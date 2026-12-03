@@ -1,0 +1,360 @@
+{
+    "version": 6,
+    "cmakeMinimumRequired": {
+        "major": 3,
+        "minor": 28,
+        "patch": 0
+    },
+    "configurePresets": [
+        {
+            "name": "base",
+            "hidden": true,
+            "generator": "Ninja",
+            "binaryDir": "${sourceDir}/build/${presetName}",
+            "cacheVariables": {
+                "CMAKE_COLOR_DIAGNOSTICS": "ON"
+            }
+        },
+        {
+            "name": "clang",
+            "hidden": true,
+            "inherits": "base",
+            "cacheVariables": {
+                "CMAKE_C_COMPILER": "clang",
+                "RIFOSH_HIP": "OFF"
+            }
+        },
+        {
+            "name": "clang-hip",
+            "hidden": true,
+            "inherits": "base",
+            "cacheVariables": {
+                "CMAKE_C_COMPILER": "clang",
+                "CMAKE_HIP_COMPILER": "clang++",
+                "CMAKE_HIP_COMPILER_ROCM_ROOT": "/opt/rocm",
+                "CMAKE_PREFIX_PATH": "/opt/rocm",
+                "RIFOSH_HIP": "ON"
+            }
+        },
+        {
+            "name": "rocm",
+            "hidden": true,
+            "inherits": "base",
+            "cacheVariables": {
+                "CMAKE_C_COMPILER": "/opt/rocm/lib/llvm/bin/clang",
+                "CMAKE_HIP_COMPILER": "/opt/rocm/lib/llvm/bin/clang++",
+                "CMAKE_PREFIX_PATH": "/opt/rocm",
+                "RIFOSH_HIP": "ON"
+            }
+        },
+        {
+            "name": "sanitizer",
+            "hidden": true,
+            "inherits": "clang",
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "Debug",
+                "CMAKE_C_FLAGS_DEBUG": "-O1 -g3"
+            }
+        },
+        {
+            "name": "asan",
+            "displayName": "clang, AddressSanitizer + LeakSanitizer + UBSan, with GPU code",
+            "inherits": [
+                "clang-hip",
+                "sanitizer"
+            ],
+            "cacheVariables": {
+                "RIFOSH_SANITIZE": "address;undefined"
+            }
+        },
+        {
+            "name": "msan",
+            "displayName": "clang, MemorySanitizer, host code only",
+            "inherits": "sanitizer",
+            "cacheVariables": {
+                "RIFOSH_SANITIZE": "memory"
+            }
+        },
+        {
+            "name": "tsan",
+            "displayName": "clang, ThreadSanitizer, host code only",
+            "inherits": "sanitizer",
+            "cacheVariables": {
+                "RIFOSH_SANITIZE": "thread"
+            }
+        },
+        {
+            "name": "release",
+            "displayName": "ROCm clang, optimised, with GPU code",
+            "inherits": "rocm",
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "Release"
+            }
+        },
+        {
+            "name": "gcc",
+            "displayName": "gcc for C (+ -fanalyzer), ROCm clang for HIP, optimised",
+            "inherits": "base",
+            "cacheVariables": {
+                "CMAKE_C_COMPILER": "gcc",
+                "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+                "RIFOSH_GCC_ANALYZER": "ON",
+                "CMAKE_HIP_COMPILER": "/opt/rocm/lib/llvm/bin/clang++",
+                "CMAKE_PREFIX_PATH": "/opt/rocm",
+                "RIFOSH_HIP": "ON"
+            }
+        },
+        {
+            "name": "tidy",
+            "displayName": "clang, clang-tidy on every C file, with GPU code",
+            "inherits": "clang-hip",
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "Debug",
+                "RIFOSH_CLANG_TIDY": "ON"
+            }
+        },
+        {
+            "name": "coverage",
+            "displayName": "clang, llvm-cov source coverage of host C, with GPU code",
+            "inherits": "clang-hip",
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "Debug",
+                "RIFOSH_COVERAGE": "ON"
+            }
+        },
+        {
+            "name": "fuzz",
+            "displayName": "clang, libFuzzer + AddressSanitizer + UBSan, host code only",
+            "inherits": "clang",
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+                "RIFOSH_FUZZ": "ON",
+                "RIFOSH_SANITIZE": "address;undefined"
+            }
+        }
+    ],
+    "buildPresets": [
+        {
+            "name": "asan",
+            "configurePreset": "asan"
+        },
+        {
+            "name": "msan",
+            "configurePreset": "msan"
+        },
+        {
+            "name": "tsan",
+            "configurePreset": "tsan"
+        },
+        {
+            "name": "release",
+            "configurePreset": "release"
+        },
+        {
+            "name": "gcc",
+            "configurePreset": "gcc"
+        },
+        {
+            "name": "tidy",
+            "configurePreset": "tidy"
+        },
+        {
+            "name": "coverage",
+            "configurePreset": "coverage"
+        },
+        {
+            "name": "fuzz",
+            "configurePreset": "fuzz"
+        }
+    ],
+    "testPresets": [
+        {
+            "name": "base",
+            "hidden": true,
+            "output": {
+                "outputOnFailure": true
+            },
+            "execution": {
+                "noTestsAction": "error"
+            }
+        },
+        {
+            "name": "asan",
+            "inherits": "base",
+            "configurePreset": "asan"
+        },
+        {
+            "name": "msan",
+            "inherits": "base",
+            "configurePreset": "msan"
+        },
+        {
+            "name": "tsan",
+            "inherits": "base",
+            "configurePreset": "tsan"
+        },
+        {
+            "name": "release",
+            "inherits": "base",
+            "configurePreset": "release"
+        },
+        {
+            "name": "gcc",
+            "inherits": "base",
+            "configurePreset": "gcc"
+        },
+        {
+            "name": "tidy",
+            "inherits": "base",
+            "configurePreset": "tidy"
+        },
+        {
+            "name": "coverage",
+            "inherits": "base",
+            "configurePreset": "coverage"
+        },
+        {
+            "name": "fuzz",
+            "inherits": "base",
+            "configurePreset": "fuzz"
+        }
+    ],
+    "workflowPresets": [
+        {
+            "name": "asan",
+            "steps": [
+                {
+                    "type": "configure",
+                    "name": "asan"
+                },
+                {
+                    "type": "build",
+                    "name": "asan"
+                },
+                {
+                    "type": "test",
+                    "name": "asan"
+                }
+            ]
+        },
+        {
+            "name": "msan",
+            "steps": [
+                {
+                    "type": "configure",
+                    "name": "msan"
+                },
+                {
+                    "type": "build",
+                    "name": "msan"
+                },
+                {
+                    "type": "test",
+                    "name": "msan"
+                }
+            ]
+        },
+        {
+            "name": "tsan",
+            "steps": [
+                {
+                    "type": "configure",
+                    "name": "tsan"
+                },
+                {
+                    "type": "build",
+                    "name": "tsan"
+                },
+                {
+                    "type": "test",
+                    "name": "tsan"
+                }
+            ]
+        },
+        {
+            "name": "release",
+            "steps": [
+                {
+                    "type": "configure",
+                    "name": "release"
+                },
+                {
+                    "type": "build",
+                    "name": "release"
+                },
+                {
+                    "type": "test",
+                    "name": "release"
+                }
+            ]
+        },
+        {
+            "name": "gcc",
+            "steps": [
+                {
+                    "type": "configure",
+                    "name": "gcc"
+                },
+                {
+                    "type": "build",
+                    "name": "gcc"
+                },
+                {
+                    "type": "test",
+                    "name": "gcc"
+                }
+            ]
+        },
+        {
+            "name": "tidy",
+            "steps": [
+                {
+                    "type": "configure",
+                    "name": "tidy"
+                },
+                {
+                    "type": "build",
+                    "name": "tidy"
+                },
+                {
+                    "type": "test",
+                    "name": "tidy"
+                }
+            ]
+        },
+        {
+            "name": "coverage",
+            "steps": [
+                {
+                    "type": "configure",
+                    "name": "coverage"
+                },
+                {
+                    "type": "build",
+                    "name": "coverage"
+                },
+                {
+                    "type": "test",
+                    "name": "coverage"
+                }
+            ]
+        },
+        {
+            "name": "fuzz",
+            "steps": [
+                {
+                    "type": "configure",
+                    "name": "fuzz"
+                },
+                {
+                    "type": "build",
+                    "name": "fuzz"
+                },
+                {
+                    "type": "test",
+                    "name": "fuzz"
+                }
+            ]
+        }
+    ]
+}

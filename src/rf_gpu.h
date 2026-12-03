@@ -1,0 +1,35 @@
+#ifndef RF_GPU_H
+#define RF_GPU_H
+
+/*
+ * Host-side GPU helpers. Host code is C23 and calls the HIP runtime API directly; kernels
+ * live in .hip files and are reached through small extern "C" launch functions.
+ */
+
+#include <hip/hip_runtime_api.h>
+
+#include <stddef.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/*
+ * Returns true when err is hipSuccess. Otherwise prints the failed expression, its location
+ * and the HIP error to stderr and returns false. Use through RF_HIP_CHECK.
+ */
+[[nodiscard]] bool rf_hip_check(hipError_t err, const char *expr, const char *file, int line);
+
+#define RF_HIP_CHECK(expr) rf_hip_check((expr), #expr, __FILE__, __LINE__)
+
+/* Exit status for a test or benchmark that cannot run because no GPU is visible (CTest: SKIP). */
+#define RF_EXIT_SKIP 77
+
+/* True when at least one HIP device is visible; says why on stderr when not. */
+[[nodiscard]] bool rf_gpu_available(void);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

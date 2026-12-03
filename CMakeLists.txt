@@ -1,0 +1,63 @@
+cmake_minimum_required(VERSION 3.28)
+
+project(rifosh
+    VERSION 0.1.0
+    DESCRIPTION "Inference engine for Inkling 2 Mini on Strix Halo"
+    LANGUAGES C)
+
+if(PROJECT_SOURCE_DIR STREQUAL PROJECT_BINARY_DIR)
+    message(FATAL_ERROR "Build out of tree: use a preset, e.g. cmake --workflow --preset asan")
+endif()
+
+set(CMAKE_C_STANDARD 23)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_C_EXTENSIONS OFF)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+option(RIFOSH_HIP "Build the GPU code (HIP, ROCm)" ON)
+option(RIFOSH_WERROR "Treat compiler warnings as errors" ON)
+option(RIFOSH_NATIVE "Generate host code for the build machine (-march=native)" ON)
+set(RIFOSH_SANITIZE "" CACHE STRING
+    "Sanitizers to build with: empty, address;undefined, memory or thread")
+option(RIFOSH_FUZZ "Build libFuzzer binaries (clang only)" OFF)
+option(RIFOSH_COVERAGE "Instrument for llvm-cov source coverage (clang only)" OFF)
+option(RIFOSH_CLANG_TIDY "Run clang-tidy on every file as it compiles" OFF)
+option(RIFOSH_GCC_ANALYZER "Compile with gcc -fanalyzer (gcc only)" OFF)
+
+if(RIFOSH_HIP)
+    # Kernels are HIP C++; everything that runs on the host stays C23.
+    if(NOT DEFINED CMAKE_HIP_ARCHITECTURES)
+        set(CMAKE_HIP_ARCHITECTURES gfx1151)
+    endif()
+    enable_language(HIP)
+    set(CMAKE_HIP_STANDARD 20)
+    set(CMAKE_HIP_STANDARD_REQUIRED ON)
+    set(CMAKE_HIP_EXTENSIONS OFF)
+    # hip::host gives C code the runtime API, with its headers as system headers.
+    find_package(hip REQUIRED CONFIG)
+endif()
+
+# Every target links this to pick up the warning, sanitizer and instrumentation flags.
+add_library(rifosh_options INTERFACE)
+
+include(cmake/Warnings.cmake)
+include(cmake/Sanitizers.cmake)
+include(cmake/Analysis.cmake)
+
+enable_testing()
+
+add_subdirectory(src)
+add_subdirectory(tests)
+add_subdirectory(fuzz)
+add_subdirectory(bench)
+
+# tools/coverage.sh reads this to know which binaries carry coverage data, and
+# tools/bench.sh to know which benchmarks to run.
+foreach(list_name IN ITEMS COVERAGE_BINARIES BENCH_BINARIES)
+    get_property(binaries GLOBAL PROPERTY RIFOSH_${list_name})
+    string(TOLOWER "${list_name}" file_stem)
+    string(REPLACE "_" "-" file_stem "${file_stem}")
+    file(GENERATE
+        OUTPUT "${PROJECT_BINARY_DIR}/${file_stem}.txt"
+        CONTENT "$<JOIN:${binaries},\n>\n")
+endforeach()

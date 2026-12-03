@@ -1,0 +1,54 @@
+# Every enabled check is an error. Disable a check here, with the reason, rather than
+# scattering NOLINT through the code.
+Checks: >
+  -*,
+  bugprone-*,
+  cert-*,
+  clang-analyzer-*,
+  concurrency-*,
+  misc-*,
+  performance-*,
+  portability-*,
+  readability-*,
+  -bugprone-easily-swappable-parameters,
+  -cert-err33-c,
+  -clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling,
+  -concurrency-mt-unsafe,
+  -readability-identifier-length,
+  -readability-implicit-bool-conversion,
+  -readability-magic-numbers,
+  -readability-math-missing-parentheses,
+  -readability-trailing-comma,
+  -readability-uppercase-literal-suffix
+
+# Reasons for the exclusions above:
+#   bugprone-easily-swappable-parameters   fires on any (rows, cols) or (src, dst) pair
+#   cert-err33-c                           demands a checked return from every printf
+#   ...DeprecatedOrUnsafeBufferHandling    demands the Annex K *_s functions glibc lacks
+#   concurrency-mt-unsafe                  flags exit() and strerror() in single-threaded code
+#   readability-identifier-length          i, n and x are fine in numeric code
+#   readability-implicit-bool-conversion   in C, && and comparisons yield int, so it fires on `ok = a && b`
+#   readability-magic-numbers              model constants are named where they matter
+#   readability-math-missing-parentheses   wants parentheses in `a + b * c`
+#   readability-trailing-comma             layout belongs to clang-format
+#   readability-uppercase-literal-suffix   wants 1.0F; cert-dcl16-c still rejects a lowercase l
+
+WarningsAsErrors: '*'
+HeaderFilterRegex: '.*/(src|tests|fuzz)/.*'
+
+CheckOptions:
+  readability-identifier-naming.FunctionCase: lower_case
+  readability-identifier-naming.FunctionIgnoredRegexp: '^LLVMFuzzer.*'
+  readability-identifier-naming.VariableCase: lower_case
+  readability-identifier-naming.ParameterCase: lower_case
+  readability-identifier-naming.StructCase: lower_case
+  readability-identifier-naming.UnionCase: lower_case
+  readability-identifier-naming.EnumCase: lower_case
+  readability-identifier-naming.TypedefCase: lower_case
+  readability-identifier-naming.EnumConstantCase: UPPER_CASE
+  readability-identifier-naming.MacroDefinitionCase: UPPER_CASE
+  readability-function-cognitive-complexity.IgnoreMacros: true
+  # Still flags signed operands that can be negative; `x >> 30` on a uint64_t is fine.
+  bugprone-signed-bitwise.IgnorePositiveIntegerLiterals: true
+  # The HIP runtime headers are an umbrella: symbols live in internal headers nobody includes.
+  misc-include-cleaner.IgnoreHeaders: 'hip/.*;amd_detail/.*'

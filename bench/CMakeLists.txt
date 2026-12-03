@@ -1,0 +1,24 @@
+# Benchmarks. They are not CTest tests: tools/bench.sh runs them in the release preset and
+# compares the results with bench/baseline.json. Their kernels are tested in tests/gpu.
+
+if(NOT RIFOSH_HIP)
+    return()
+endif()
+
+add_library(rf_membench STATIC membench.c membench_kernels.hip)
+target_include_directories(rf_membench PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+# MAP_ANONYMOUS is not POSIX.
+target_compile_definitions(rf_membench PRIVATE _DEFAULT_SOURCE)
+target_link_libraries(rf_membench PUBLIC rifosh_gpu PRIVATE rifosh_options)
+
+# rifosh_add_bench(<name> <source>...) builds bench_<name> for tools/bench.sh. The executable
+# must accept --json and then print one result per line on stdout:
+#   {"name": "...", "value": 123.4, "unit": "GB/s", "better": "higher"}
+function(rifosh_add_bench name)
+    add_executable(bench_${name} ${ARGN})
+    target_link_libraries(bench_${name} PRIVATE rifosh_options ${RIFOSH_BENCH_LIBS})
+    set_property(GLOBAL APPEND PROPERTY RIFOSH_BENCH_BINARIES "$<TARGET_FILE:bench_${name}>")
+endfunction()
+
+set(RIFOSH_BENCH_LIBS rf_membench)
+rifosh_add_bench(bandwidth bandwidth.c)

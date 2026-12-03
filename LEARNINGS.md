@@ -1,0 +1,160 @@
+# rifosh — what we know before writing any code
+
+rifosh is a from-scratch inference engine in C23 for exactly one model, Thinking Machines' Inkling 2 Mini, on exactly one machine, a Strix Halo box with a Radeon 8060S (gfx1151).
+
+This file collects what earlier work established: the llama.cpp HIP branches, the hipfire experiments, and what other people report for the same model and hardware. Every item says where it comes from. Items marked *(claim)* are other people's numbers that we have not reproduced.
+
+Collected 2026-12-02.
+
+## 1. The machine
+
+Read from the running system on 2026-12-02.
+
+| Item | Value |
+|---|---|
+| CPU / GPU | AMD Ryzen AI Max+ 395 with Radeon 8060S (gfx1151, RDNA 3.5) |
+| RAM visible to Linux | 124 GiB |
+| GPU memory | 512 MiB dedicated carve-out, 120 GiB GTT (`mem_info_gtt_total` = 128849018880) |
+| Kernel | 7.2.15-4-omarchy, booted with `ttm.pages_limit=31457280` (120 GiB of 4 KiB pages) |
+| Vulkan | RADV STRIX_HALO, Mesa 26.2.5, API 1.4.354 |
+| ROCm | 7.2.4 from Arch `extra` (HIP runtime 7.2.53211), `/opt/rocm`, amdclang 22.0.0git |
+| Host compilers | gcc 16.2.1 and clang 23.1.3; both accept `-std=c23` (`constexpr`, `typeof`, `nullptr`, `bool`, attributes checked) |
+
+Model files already on disk:
+
+- `~/.lmstudio/models/lmstudio-community/Inkling-2-Mini-GGUF/Inkling-2-Mini-Q4_K_M.gguf` (16.28 GiB, stock) and `mmproj-Inkling-2-Mini-BF16.gguf` (vision projector)
+- `~/models/inkling2/` — our own requants: `A4-H4`, `A5-H5`, `A4-H4-E4`, `A4-H4-E4i` (13.87 GiB), `NVFP4-Q6_K-ctrlbf16` (16.11 GiB), and smaller `-G*` variants down to 9.51 GiB
+- `~/models/inkling2/dspark/dspark-Inkling-2-Mini-Q8_0.gguf` (0.47 GiB drafter) and a `-w2q8` variant
+
+## 2. The model, exactly
+
+Source: `src/models/inkling2.cpp`, `src/models/inkling2-loop.cpp` and `src/llama-graph.cpp` in our llama.cpp tree, plus the GGUF metadata of the stock Q4_K_M file. This is the reference rifosh has to match.
+
+### 2.1 Dimensions
+
+| Parameter | Value |
+|---|---|
+| Architecture name | `inkling2_loop` |
+| Hidden size | 2304 |
+| Physical layers | 24 |
+| Loop | layers 6–17 run 3 times, so 48 layer visits per token (6 + 36 + 6) |
+| Attention heads | 24 query heads, 8 key/value heads (3:1 grouped), head size 128 |
+| Projection widths | Q 3072, K 1024, V 1024, output 3072 → 2304 |
+| Global-attention layers | 5, 11, 17, 23 (the last layer of each block of 6) |
+| Sliding-window layers | the other 20, window 1024 |
+| Experts | 128 per layer, 8 used per token, expert width 1152 |
+| Vocabulary | 200058 real tokens, tables padded to 201024 |
+| Context | 1048576 |
+| Short-convolution length | 4 taps (3 tokens of history) |
+| Residual block size | 6 |
+| Loop controller rank | 64 |
+| Tensors in the file | 704 |
+
+Constants: RMS-norm epsilon 1e-6; Q/K clip 22.627 (16·√2); relative clip 8.0; relative length 16; relative extent 1024; log-scale floor 8192 and alpha 0.1; SiTU betas 4.0 and 25.0; expert weight scale 8.0; final logit soft-cap 30.0. There is no RoPE.
+
+Parameter split: one expert is 2304×2304 (merged gate and up) plus 1152×2304 (down), about 7.96 M weights. With 128 experts over 24 layers that is about 24.5 B, so the experts are roughly 94% of the model.
+
+### 2.2 Order of layer visits
+
+1. Prelude: layers 0–5.
+2. Core: layers 6–17, three passes. Every pass starts again from the prelude output, not from the previous pass's output.
+3. Coda: layers 18–23.
+
+Each of the 48 visits has its own KV cache and its own convolution state. Pass 0 uses the physical layer's slot; pass p ≥ 1 uses slot `24 + (p−1)·12 + (layer−6)`. Weights are shared between passes.
+
+From pass 1 onward, each core layer receives four messages from the previous pass (for Q, K, V and the feed-forward input). The message source is a "bank": the previous pass's residual streams after its first core block, plus that pass's final output. In practice the bank is [stream of layers 6–11] and the output is the stream of layers 12–17.
+
+### 2.3 Building blocks
+
+**Depth mix.** Used wherever a layer reads from earlier blocks. Take the finished residual streams of earlier blocks plus the current stream, RMS-normalise each (no learned weight), score each against a learned query vector, softmax the scores with scale 1/√2304, and return the score-weighted sum of the normalised states. Queries per layer: `attn_res_query` (one column on window layers, three on global layers for separate Q, K, V inputs; layer 0 has none), `ffn_res_query`, and on core layers `loop_msg_query` (four columns). The model also has one `output_res_query`.
+
+**Residual streams.** The first layer of every block of 6 (layers 0, 6, 12, 18) pushes its input onto the list of finished streams and starts a new stream from its attention output alone. All other layers add the attention output to their input.
+
+**Loop control.** `out = cur − forget·cur + gain·message`. The gate input is RMS-norm(cur) and RMS-norm(message) concatenated (4608), projected down to rank 64, then `gain = tanh(W_gain·g)` and `forget = tanh(W_forget·g)`. There is one such controller for each of Q, K, V and FFN on each core layer.
+
+**Short convolution.** A causal depthwise convolution over the last 4 values of each channel, with a residual: `out = (x + conv(x)) / √5`. On global layers the K and V convolutions also add input-dependent taps (4 taps per KV head, from `attn_k_conv_proj` / `attn_v_conv_proj`), and the divisor becomes 3. It is applied to K, V, the attention output and the feed-forward output, so each visit keeps 3 tokens of history for 2·1024 + 2·2304 = 6656 channels.
+
+**Clip.** Optionally multiply by a learned per-channel scale, then shrink the vector so its L2 norm is at most a threshold: `x · t / max(|x|, t)`.
+
+### 2.4 One layer visit
+
+1. **Inputs.** Depth-mix gives the attention input (three separate inputs on global layers). On loop passes 1 and 2 each of Q, K, V then goes through its loop controller. Apply the input norm: one shared `attn_norm` on window layers, separate `attn_q/k/v_inp_norm` on global layers.
+2. **Projections.**
+   - Q = `attn_q`·x, per head scaled by `attn_q_clip` and clipped at 22.627.
+   - K = short-conv(`attn_k`·x), clipped at 22.627 per KV head.
+   - V = short-conv(`attn_v`·x), RMS-normalised per KV head.
+   - R = `attn_rel`·x (16 values per head), scaled by `attn_rel_clip` and clipped at 8.0.
+   - Sink logit t = `attn_sink_proj`·x, one per head.
+   - On global layers Q and R are multiplied by τ = 1 + 0.1·ln(max(1, (pos+1)/8192)), which is 1 for the first 8191 positions.
+3. **Position bias.** For key distance d = pos_q − pos_k, bias = Σ_r `attn_rel_bias`[r, d]·R[r] when 0 ≤ d < 1024, and 0 otherwise. This holds on global layers too: keys more than 1023 back get no positional bias.
+4. **Attention.** Logit = q·k/√128 + bias − t. The softmax has one extra zero-logit sink term in the denominator, so attention weights can sum to less than 1.
+5. **Output.** Multiply the attention output (3072) elementwise by sigmoid(`attn_gate`·x), project with `attn_output`, then short-conv.
+6. **Residual** as described above.
+7. **Feed-forward input.** Depth-mix with `ffn_res_query`, loop controller on passes 1 and 2, then `ffn_norm`.
+8. **Routing.** Logits = `ffn_gate_inp`·x in float32; probabilities = sigmoid; add `exp_probs_b` for selection only; take the top 8. Weights = the unbiased probabilities of the selected experts, divided by (their sum + 1e-20), times 8.0.
+9. **Experts.** `gate_up` = W·x (2304 wide); split into gate and up halves of 1152. Activation: `4·tanh(gate/4)·sigmoid(gate) · 25·tanh(up/25)`. Project down to 2304 and take the weighted sum over the 8 experts.
+10. Short-conv on the result, then add to the stream.
+
+### 2.5 Input and output
+
+- Input: embedding row, then RMS-norm with `token_embd_norm`. Image embeddings from the vision projector skip that norm.
+- Output: depth-mix with `output_res_query`, `output_norm`, `output` projection to 201024, soft-cap `30·tanh(x/30)`, then drop the padding rows.
+
+### 2.6 The DSpark drafter
+
+`dspark-Inkling-2-Mini-Q8_0.gguf` is a separate 368 M model (architecture name `dflash`): 3 blocks, hidden 2304, feed-forward 9216, 24/8 heads, RoPE on 128 dims, window 1025, block size 8, a Markov head (`markov_w1`, `markov_w2`) and no confidence head. It reads the target model's hidden states at layer visits 5, 23, 41 and at the final norm (index 48), so the main forward pass has to expose those four states.
+
+## 3. The decode budget: bytes read per token
+
+Computed from the tensor tables of the files on disk, assuming one token at a time and 8 distinct experts per visit. This is arithmetic, not a measurement.
+
+| Weights read per token | Stock Q4_K_M | Our A4-H4-E4i | Our NVFP4-Q6_K-ctrlbf16 |
+|---|---|---|---|
+| Experts, gate+up | 1094 MiB | 1088 MiB | 1175 MiB |
+| Experts, down | 820 MiB | 547 MiB | 587 MiB |
+| Attention and small tensors | 715 MiB | 704 MiB | 1021 MiB |
+| Output projection, all rows | 362 MiB | 248 MiB | 362 MiB |
+| Loop controllers | 217 MiB (F32) | 109 MiB (BF16) | 109 MiB (BF16) |
+| Router | 54 MiB | 54 MiB | 54 MiB |
+| **Total** | **3262 MiB** | **2750 MiB** | **3308 MiB** |
+| Memory traffic per 1 tok/s | 3.42 GB/s | 2.88 GB/s | 3.47 GB/s |
+
+What follows from this:
+
+- Single-stream decode is bound by memory bandwidth. At 30 tok/s the stock file already needs about 100 GB/s of weight reads; 60 tok/s needs about 205 GB/s.
+- The experts are about 60% of the traffic, but the non-expert parts are not small: attention projections, the output projection and the loop controllers together are 1.0–1.5 GiB per token.
+- Cheap wins on bytes: the output projection is read in full for every token (a reduced or screened vocabulary would cut up to 362 MiB), and the loop controllers are stored in F32 in the stock file.
+- Prefill is a different regime: with many tokens per batch the same weights are reused, so prefill is compute-bound and decode is bandwidth-bound. They need different kernels.
+
+KV cache size follows from the layout: 8 global streams (layers 5 and 23 once, 11 and 17 three times), each 2·1024 values per token. That is 32 KiB per token in F16, so 32 GiB at 1M context, plus 40 window streams of 1024 tokens each.
+
+### 3.1 Measured: GPU read bandwidth
+
+Measured with `bench/bench_bandwidth` (release preset, ROCm clang) on 2026-12-03. A kernel streams a 4 GiB buffer in 16-byte loads, four in flight per thread, and every read is checked against a CPU checksum.
+
+| Memory | Best read, GB/s |
+|---|---|
+| `hipMalloc` | 240–242 |
+| `hipHostMalloc`, fine-grained | 238–239 |
+| `hipHostMalloc`, coarse-grained | 238–240 |
+| `hipMallocManaged` | 239–241 |
+| anonymous `mmap` + `hipHostRegister` | 240–242 |
+
+- **About 240 GB/s is the practical ceiling.** A 16 GiB buffer gives the same 240.7 GB/s, so caches play no part. That is about 94% of the 256 GB/s a 256-bit LPDDR5X-8000 bus would give *(claim: the memory spec is not read from this system)*.
+- **The kind of memory makes no measurable difference.** That includes a registered host mapping, so mapping the model file and registering it is not slower to read than copying it into `hipMalloc` memory. Registering a read-only *file* mapping is not yet tested.
+- **Oversubscribing the GPU costs about 12%.** The best grid was 15 blocks of 256 threads, fewer than one per compute unit (20 reported), each streaming a long contiguous range. 80 or more blocks drop to 211–221 GB/s. Decode kernels should give each block a long run of weights rather than launching one block per small tile.
+- **Ceilings from section 3's budget:** about 70 tok/s for the stock Q4_K_M (3262 MiB per token) and about 83 tok/s for A4-H4-E4i (2750 MiB), if every weight byte were read at the measured 240 GB/s and nothing else took time.
+- `hipMemGetInfo` reports 120 GiB free: `hipMalloc` draws on GTT, not on the 512 MiB carve-out.
+
+### 3.2 Confirmed by a golden dump
+
+A CPU-backend run of llama.cpp (commit `35121471409d`, stock Q4_K_M, `tools/golden.sh`) agrees with section 2:
+
+- Visits run in cache-slot order 0–17, 24–47, 18–23, which is prelude, core pass 0, passes 1 and 2, then coda.
+- The residual stream is 2304 wide.
+- 8 distinct experts are chosen out of 128, and their normalised weights sum to 1 before the ×8 scale.
+- The logits are 200058 wide (padding dropped) and lie within the ±30 soft cap.
+- 8 visits per token multiply Q and R by τ, matching the 8 global-attention visits.
+- The prompt "The capital of France is" continues greedily as " Paris.".
+
+The CPU path uses an F16 KV cache and flash attention, so the golden K and V go through F16 rounding.

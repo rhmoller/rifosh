@@ -1,0 +1,19 @@
+add_library(rifosh_core STATIC
+    rf_cursor.c
+    rf_file.c
+    rf_tensor_file.c)
+target_include_directories(rifosh_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(rifosh_core PRIVATE rifosh_options)
+
+if(RIFOSH_HIP)
+    # Host C that talks to the HIP runtime, plus the kernels (none yet).
+    add_library(rifosh_gpu STATIC
+        rf_gpu.c)
+    target_include_directories(rifosh_gpu PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_link_libraries(rifosh_gpu PUBLIC hip::host PRIVATE rifosh_options)
+endif()
+
+add_executable(rifosh main.c)
+target_compile_definitions(rifosh PRIVATE RIFOSH_VERSION="${PROJECT_VERSION}")
+target_link_libraries(rifosh PRIVATE rifosh_core rifosh_options)
+set_property(GLOBAL APPEND PROPERTY RIFOSH_COVERAGE_BINARIES "$<TARGET_FILE:rifosh>")

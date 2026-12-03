@@ -1,0 +1,72 @@
+add_library(rf_test STATIC rf_test.c)
+target_include_directories(rf_test PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(rf_test PRIVATE rifosh_options m)
+
+# rifosh_add_test(<name> <source>...) builds one test executable and registers it with CTest.
+function(rifosh_add_test name)
+    add_executable(${name} ${ARGN})
+    target_link_libraries(${name} PRIVATE rifosh_core rf_test rifosh_options)
+    add_test(NAME ${name} COMMAND ${name})
+    set_tests_properties(${name} PROPERTIES ENVIRONMENT "${RIFOSH_TEST_ENV}" TIMEOUT 60)
+    set_property(GLOBAL APPEND PROPERTY RIFOSH_COVERAGE_BINARIES "$<TARGET_FILE:${name}>")
+endfunction()
+
+rifosh_add_test(test_rf_test test_rf_test.c)
+rifosh_add_test(test_cursor test_cursor.c)
+rifosh_add_test(test_tensor_file test_tensor_file.c)
+
+# GPU tests run on the real GPU in every preset built with RIFOSH_HIP, and report "Not Run"
+# (exit 77) when no GPU is visible. Label: gpu.
+if(RIFOSH_HIP)
+    rifosh_add_test(test_membench gpu/test_membench.c)
+    target_link_libraries(test_membench PRIVATE rf_membench)
+    set_tests_properties(test_membench PROPERTIES LABELS gpu SKIP_RETURN_CODE 77)
+endif()
+
+# Model tests read real model data (a golden dump, later the model file itself) named by
+# environment variables, and report "Not Run" without it. Label: model.
+rifosh_add_test(test_golden model/test_golden.c)
+target_link_libraries(test_golden PRIVATE m)
+set_tests_properties(test_golden PROPERTIES LABELS model SKIP_RETURN_CODE 77 TIMEOUT 300)
+
+add_test(NAME cli.version COMMAND rifosh --version)
+set_tests_properties(cli.version PROPERTIES
+    ENVIRONMENT "${RIFOSH_TEST_ENV}"
+    PASS_REGULAR_EXPRESSION "^rifosh [0-9]+\\.[0-9]+\\.[0-9]+\n$")
+
+add_test(NAME cli.usage COMMAND rifosh)
+set_tests_properties(cli.usage PROPERTIES
+    ENVIRONMENT "${RIFOSH_TEST_ENV}"
+    WILL_FAIL TRUE)
+
+# Sanitizer canaries: prove that each sanitizer in this build really reports its class of bug.
+if(RIFOSH_SANITIZE)
+    find_package(Threads REQUIRED)
+    add_executable(sanitizer_canary canary.c)
+    target_link_libraries(sanitizer_canary PRIVATE rifosh_options Threads::Threads)
+    set_target_properties(sanitizer_canary PROPERTIES C_CLANG_TIDY "")
+
+    function(rifosh_add_canary mode report)
+        add_test(NAME canary.${mode} COMMAND sanitizer_canary ${mode})
+        set_tests_properties(canary.${mode} PROPERTIES
+            ENVIRONMENT "${RIFOSH_TEST_ENV}"
+            PASS_REGULAR_EXPRESSION "${report}"
+            TIMEOUT 60)
+    endfunction()
+
+    if("address" IN_LIST RIFOSH_SANITIZE)
+        rifosh_add_canary(heap-overflow "AddressSanitizer: heap-buffer-overflow")
+        rifosh_add_canary(use-after-free "AddressSanitizer: heap-use-after-free")
+        rifosh_add_canary(leak "LeakSanitizer: detected memory leaks")
+    endif()
+    if("undefined" IN_LIST RIFOSH_SANITIZE)
+        rifosh_add_canary(signed-overflow "runtime error: signed integer overflow")
+        rifosh_add_canary(out-of-bounds-index "runtime error: index 4 out of bounds")
+    endif()
+    if("memory" IN_LIST RIFOSH_SANITIZE)
+        rifosh_add_canary(uninitialised-read "MemorySanitizer: use-of-uninitialized-value")
+    endif()
+    if("thread" IN_LIST RIFOSH_SANITIZE)
+        rifosh_add_canary(data-race "ThreadSanitizer: data race")
+    endif()
+endif()
