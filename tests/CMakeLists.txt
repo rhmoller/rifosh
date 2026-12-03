@@ -17,6 +17,7 @@ rifosh_add_test(test_rf_test test_rf_test.c)
 rifosh_add_test(test_cursor test_cursor.c)
 rifosh_add_test(test_tensor_file test_tensor_file.c)
 rifosh_add_test(test_quant test_quant.c)
+rifosh_add_test(test_gguf test_gguf.c)
 target_link_libraries(test_quant PRIVATE m)
 
 # GPU tests run on the real GPU in every preset built with RIFOSH_HIP, and report "Not Run"
@@ -32,9 +33,25 @@ endif()
 
 # Model tests read real model data (a golden dump, later the model file itself) named by
 # environment variables, and report "Not Run" without it. Label: model.
-rifosh_add_test(test_golden model/test_golden.c)
-target_link_libraries(test_golden PRIVATE m)
-set_tests_properties(test_golden PROPERTIES LABELS model SKIP_RETURN_CODE 77 TIMEOUT 300)
+add_library(rf_golden STATIC model/golden.c)
+target_include_directories(rf_golden PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/model")
+target_link_libraries(rf_golden PRIVATE rifosh_core rf_test rifosh_options)
+
+# rifosh_add_model_test(<name> <source>) registers a model-tier test.
+function(rifosh_add_model_test name source)
+    rifosh_add_test(${name} ${source})
+    target_link_libraries(${name} PRIVATE rf_golden m)
+    set_tests_properties(${name} PROPERTIES LABELS model SKIP_RETURN_CODE 77 TIMEOUT 600)
+endfunction()
+
+rifosh_add_model_test(test_golden model/test_golden.c)
+rifosh_add_model_test(test_model_file model/test_model_file.c)
+rifosh_add_model_test(test_golden_moe model/test_golden_moe.c)
+if(RIFOSH_HIP)
+    rifosh_add_model_test(test_golden_moe_gpu model/test_golden_moe_gpu.c)
+    target_link_libraries(test_golden_moe_gpu PRIVATE rifosh_gpu)
+    set_tests_properties(test_golden_moe_gpu PROPERTIES LABELS "model;gpu")
+endif()
 
 add_test(NAME cli.version COMMAND rifosh --version)
 set_tests_properties(cli.version PROPERTIES

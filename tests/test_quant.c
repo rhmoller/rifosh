@@ -9,6 +9,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 RF_TEST(half_to_float_handles_every_class)
 {
@@ -44,6 +45,65 @@ RF_TEST(half_to_float_is_exact_for_all_finite_values)
     RF_CHECK_UINT_EQ(mismatches, 0);
 }
 
+/* Round trip: every half, finite or not, converts to float and back to itself. */
+RF_TEST(float_to_half_inverts_half_to_float)
+{
+    unsigned mismatches = 0;
+    for (uint32_t h = 0; h < 0x10000; h++) {
+        const bool nan = (h & 0x7C00U) == 0x7C00U && (h & 0x3FFU) != 0;
+        const uint16_t back = rf_float_to_half(rf_half_to_float((uint16_t)h));
+        /* A NaN comes back quiet, with its sign and payload. */
+        mismatches += back != (nan ? (h | 0x200U) : h);
+    }
+    RF_CHECK_UINT_EQ(mismatches, 0);
+}
+
+/* Halfway between two halves goes to the even one; a hair either side goes to the nearer. */
+RF_TEST(float_to_half_rounds_to_nearest_even)
+{
+    unsigned mismatches = 0;
+    for (uint32_t h = 0; h < 0x7BFF; h++) { /* every pair of neighbouring non-negative halves */
+        const double lo = (double)rf_half_to_float((uint16_t)h);
+        const double hi = (double)rf_half_to_float((uint16_t)(h + 1));
+        const float mid = (float)((lo + hi) / 2); /* exact: a float has 13 more bits */
+        const uint16_t even = (h & 1U) == 0 ? (uint16_t)h : (uint16_t)(h + 1);
+        mismatches += rf_float_to_half(mid) != even;
+        mismatches += rf_float_to_half(nextafterf(mid, 0.0f)) != h;
+        mismatches += rf_float_to_half(nextafterf(mid, INFINITY)) != h + 1;
+        mismatches += rf_float_to_half(-mid) != (even | 0x8000U);
+    }
+    RF_CHECK_UINT_EQ(mismatches, 0);
+    RF_CHECK_UINT_EQ(rf_float_to_half(65519.99f), 0x7BFF); /* below the halfway point to 2^16 */
+    RF_CHECK_UINT_EQ(rf_float_to_half(65520.0f), 0x7C00);  /* halfway rounds to "even", inf */
+    RF_CHECK_UINT_EQ(rf_float_to_half(1e30f), 0x7C00);
+    RF_CHECK_UINT_EQ(rf_float_to_half(-INFINITY), 0xFC00);
+    RF_CHECK_UINT_EQ(rf_float_to_half(ldexpf(1.0f, -25)), 0x0000); /* half of the smallest: even */
+    RF_CHECK_UINT_EQ(rf_float_to_half(nextafterf(ldexpf(1.0f, -25), 1.0f)), 0x0001);
+    RF_CHECK_UINT_EQ(rf_float_to_half(-ldexpf(1.0f, -30)), 0x8000);
+    RF_CHECK(isnan(rf_half_to_float(rf_float_to_half(NAN))));
+}
+
+#ifdef __FLT16_MANT_DIG__
+/* The compiler's own conversion (vcvtps2ph with F16C, else its runtime) on a spread of floats. */
+RF_TEST(float_to_half_matches_the_compiler)
+{
+    unsigned mismatches = 0;
+    for (uint64_t bits = 0; bits <= UINT32_MAX; bits += 4099) {
+        float f = 0.0f;
+        const uint32_t b = (uint32_t)bits;
+        memcpy(&f, &b, sizeof f);
+        if (isnan(f)) {
+            continue;
+        }
+        const _Float16 expected = (_Float16)f;
+        uint16_t expected_bits = 0;
+        memcpy(&expected_bits, &expected, sizeof expected_bits);
+        mismatches += rf_float_to_half(f) != expected_bits;
+    }
+    RF_CHECK_UINT_EQ(mismatches, 0);
+}
+#endif
+
 RF_TEST(type_table)
 {
     RF_CHECK_UINT_EQ(rf_qtype_block_weights(RF_Q4_K), 256);
@@ -56,12 +116,35 @@ RF_TEST(type_table)
     RF_CHECK_STR_EQ(rf_qtype_name(RF_Q8_0), "q8_0");
     RF_CHECK_STR_EQ(rf_qtype_name(RF_Q5_0), "q5_0");
 
-    /* An unknown type (Q4_0 is 2) is refused, not guessed at. A GGUF file can name any type
-     * number, so the value is outside the enumerators on purpose. */
+    /* Every type ggml defines has a size and a name; removed numbers have neither. A GGUF
+     * file can name any type number, so values outside the enumerators are cast on purpose. */
+    RF_CHECK_UINT_EQ(rf_qtype_block_weights(RF_Q6_K), 256);
+    RF_CHECK_UINT_EQ(rf_qtype_block_bytes(RF_Q6_K), 210);
+    RF_CHECK_STR_EQ(rf_qtype_name(RF_BF16), "bf16");
+    const uint32_t mxfp4 = 39;
+    // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange)
+    RF_CHECK_STR_EQ(rf_qtype_name((enum rf_qtype)mxfp4), "mxfp4");
+    // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange)
+    RF_CHECK_UINT_EQ(rf_qtype_block_bytes((enum rf_qtype)mxfp4), 17);
+    const uint32_t removed[] = {4, 5, 31, 32, 33, 36, 37, 38, 44, 1000};
+    for (size_t i = 0; i < sizeof removed / sizeof removed[0]; i++) {
+        // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange)
+        const enum rf_qtype type = (enum rf_qtype)removed[i];
+        RF_CHECK_UINT_EQ(rf_qtype_block_weights(type), 0);
+        RF_CHECK_UINT_EQ(rf_qtype_block_bytes(type), 0);
+        RF_CHECK_STR_EQ(rf_qtype_name(type), "unknown");
+        RF_CHECK_UINT_EQ(rf_qtype_row_bytes(type, 256), 0);
+    }
+    RF_CHECK_UINT_EQ(rf_qtype_row_bytes(RF_Q4_K, 2304), 9 * 144);
+    RF_CHECK_UINT_EQ(rf_qtype_row_bytes(RF_Q4_K, 2300), 0);
+    RF_CHECK_UINT_EQ(rf_qtype_row_bytes(RF_F32, UINT64_MAX / 2), 0); /* overflows */
+    RF_CHECK(rf_qtype_supported(RF_Q5_0) && !rf_qtype_supported(RF_Q6_K));
+
+    /* A type with a size but no dequantizer (Q4_0 is 2) is refused, not guessed at. */
     // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange)
     const enum rf_qtype q4_0 = (enum rf_qtype)2;
-    RF_CHECK_UINT_EQ(rf_qtype_block_weights(q4_0), 0);
-    RF_CHECK_STR_EQ(rf_qtype_name(q4_0), "unknown");
+    RF_CHECK_STR_EQ(rf_qtype_name(q4_0), "q4_0");
+    RF_CHECK(!rf_qtype_supported(q4_0));
     const uint8_t block[34] = {0};
     float out[32] = {0};
     RF_CHECK(!rf_dequantize(q4_0, block, 1, out));
@@ -196,4 +279,65 @@ RF_TEST(matvec_ref_matches_dequantized_dot_products)
     check_matvec_ref(RF_Q4_K, "q4_k", 3, 2304);
     check_matvec_ref(RF_Q8_0, "q8_0", 2, 1152);
     check_matvec_ref(RF_Q5_0, "q5_0", 2, 1152);
+}
+
+/* Q8_K: one f32 scale from the signed input of largest magnitude, ties to even. */
+RF_TEST(ggml_round_input_q8_k)
+{
+    float x[256] = {0};
+    float out[256];
+    x[0] = -127.0f; /* max is negative, so iscale = 1 and the quants are the inputs, rounded */
+    x[1] = 2.5f;
+    x[2] = 3.5f;
+    x[3] = -0.5f;
+    x[4] = 1.25f;
+    x[255] = 127.0f; /* same magnitude as x[0]: the first one sets the sign */
+    RF_REQUIRE(rf_ggml_round_input(RF_Q4_K, x, 256, out));
+    RF_CHECK(out[0] == -127.0f && out[1] == 2.0f && out[2] == 4.0f && out[3] == 0.0f &&
+             out[4] == 1.0f && out[255] == 127.0f);
+
+    /* A general block: every output is a multiple of the scale and within half a step. */
+    for (size_t i = 0; i < 256; i++) {
+        x[i] = (float)((int)(i * 37 % 101) - 50) * 0.013f;
+    }
+    RF_REQUIRE(rf_ggml_round_input(RF_Q4_K, x, 256, out));
+    const float scale = 1.0f / (-127.0f / (-50.0f * 0.013f));
+    unsigned bad = 0;
+    for (size_t i = 0; i < 256; i++) {
+        const float q = out[i] / scale;
+        bad += fabsf(q - rintf(q)) > 1e-3f || fabsf(out[i] - x[i]) > fabsf(scale) * 0.5001f;
+    }
+    RF_CHECK_UINT_EQ(bad, 0);
+
+    for (size_t i = 0; i < 256; i++) {
+        x[i] = 0.0f;
+    }
+    out[7] = 1.0f;
+    RF_REQUIRE(rf_ggml_round_input(RF_Q4_K, x, 256, out));
+    RF_CHECK(out[7] == 0.0f);
+}
+
+/* Q8_0 as x86 does it: quants from 127 / amax in f32, the scale amax / 127 rounded to f16. */
+RF_TEST(ggml_round_input_q8_0)
+{
+    float x[64] = {0};
+    float out[64];
+    x[0] = 127.0f; /* scale 1, exact in f16 */
+    x[1] = 2.5f;
+    x[2] = -3.5f;
+    x[32] = 1.0f; /* second block: scale 1/127, which f16 cannot hold */
+    x[33] = -0.5f;
+    RF_REQUIRE(rf_ggml_round_input(RF_Q8_0, x, 64, out));
+    RF_CHECK(out[0] == 127.0f && out[1] == 2.0f && out[2] == -4.0f);
+    const float d = rf_half_to_float(rf_float_to_half(1.0f / 127.0f));
+    RF_CHECK(d != 1.0f / 127.0f);
+    RF_CHECK(out[32] == 127.0f * d); /* the quant is 127, the scale the f16 one */
+    RF_CHECK(out[33] == -64.0f * d); /* -63.5 rounds to the even -64 */
+    RF_CHECK(out[34] == 0.0f);
+    RF_REQUIRE(rf_ggml_round_input(RF_Q5_0, x, 64, out)); /* Q5_0 weights take Q8_0 inputs too */
+    RF_CHECK(out[32] == 127.0f * d);
+
+    RF_CHECK(!rf_ggml_round_input(RF_Q8_0, x, 48, out));
+    RF_CHECK(!rf_ggml_round_input(RF_Q4_K, x, 64, out));
+    RF_CHECK(!rf_ggml_round_input(RF_Q6_K, x, 64, out));
 }

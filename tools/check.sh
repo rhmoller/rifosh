@@ -9,6 +9,8 @@
 #   RIFOSH_GOLDEN_DIR=DIR     golden dump for the model tier (default
 #                             ~/models/inkling2/golden/q4km-cpu-france when it exists;
 #                             without one the model tests report "Not Run")
+#   RIFOSH_MODEL=FILE         the stock model for the model tier (default LM Studio's
+#                             Inkling-2-Mini-Q4_K_M.gguf when it exists)
 #   RIFOSH_SKIP_BENCH=1       leave out the benchmark comparison (e.g. on a busy machine)
 
 set -uo pipefail
@@ -18,6 +20,10 @@ fuzz_seconds=${RIFOSH_FUZZ_SECONDS:-10}
 default_golden=$HOME/models/inkling2/golden/q4km-cpu-france
 if [[ -z ${RIFOSH_GOLDEN_DIR:-} && -d $default_golden ]]; then
     export RIFOSH_GOLDEN_DIR=$default_golden
+fi
+default_model=$HOME/.lmstudio/models/lmstudio-community/Inkling-2-Mini-GGUF/Inkling-2-Mini-Q4_K_M.gguf
+if [[ -z ${RIFOSH_MODEL:-} && -f $default_model ]]; then
+    export RIFOSH_MODEL=$default_model
 fi
 
 results=()
@@ -59,7 +65,7 @@ fi
 
 printf '\n\033[1mSummary\033[0m\n'
 printf '  %s\n' "${results[@]}"
-if [[ -z ${RIFOSH_GOLDEN_DIR:-} ]]; then
-    printf '  (model tests did not run: no golden dump; see tools/golden.sh)\n'
+if [[ -z ${RIFOSH_GOLDEN_DIR:-} || -z ${RIFOSH_MODEL:-} ]]; then
+    printf '  (some model tests did not run: set RIFOSH_GOLDEN_DIR and RIFOSH_MODEL)\n'
 fi
 exit "$failed"

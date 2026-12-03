@@ -103,8 +103,9 @@ Then I took the median kernel duration and the gaps between consecutive launches
 - With a real router, experts repeat across consecutive tokens. Does anything in the cache
   hierarchy help, or is every token a cold read? (Not measured; the benchmark's experts are
   uniform random.)
-- The kernel is not yet compared with llama.cpp's own `ffn_moe_gate_up` output. That needs
-  the GGUF reader and a `--filter .` golden dump.
+- ~~The kernel is not yet compared with llama.cpp's own `ffn_moe_gate_up` output.~~ Done in
+  the [GGUF reader entry](2026-12-03-gguf-reader-and-golden-moe.md): it matches to 1e-7 of
+  Σ|w·x| on llama.cpp's rounded input.
 
 ## Next
 

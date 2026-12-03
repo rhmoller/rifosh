@@ -27,3 +27,4 @@ endfunction()
 
 rifosh_add_fuzzer(cursor)
 rifosh_add_fuzzer(tensor_file)
+rifosh_add_fuzzer(gguf)

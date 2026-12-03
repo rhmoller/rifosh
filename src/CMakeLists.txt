@@ -1,10 +1,13 @@
 add_library(rifosh_core STATIC
     rf_cursor.c
     rf_file.c
+    rf_gguf.c
     rf_quant.c
     rf_tensor_file.c)
 target_include_directories(rifosh_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
-target_link_libraries(rifosh_core PRIVATE rifosh_options)
+target_link_libraries(rifosh_core PUBLIC m PRIVATE rifosh_options)
+# rf_gguf.c maps files (mmap, fstat).
+target_compile_definitions(rifosh_core PRIVATE _POSIX_C_SOURCE=200809L)
 
 if(RIFOSH_HIP)
     # Host C that talks to the HIP runtime, plus the kernels.

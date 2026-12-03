@@ -159,4 +159,13 @@ A CPU-backend run of llama.cpp (commit `35121471409d`, stock Q4_K_M, `tools/gold
 
 The CPU path uses an F16 KV cache and flash attention, so the golden K and V go through F16 rounding.
 
-The CPU path also quantizes the input vector of every quantized matrix product to 8 bits first: to Q8_K (an f32 scale per 256) for Q4_K weights, and to Q8_0 (an f16 scale per 32, rounded half-to-even on x86) for Q8_0 and Q5_0. llama.cpp's HIP backend quantizes it to Q8_1. rifosh's kernels keep it in f32, so golden matrix outputs differ from ours by roughly 1e-4 to 1e-3 of Σ|w·x| (estimate). The details and a plan for the comparison are in [notes/2026-12-03-down-projection.md](notes/2026-12-03-down-projection.md).
+The CPU path also quantizes the input vector of every quantized matrix product to 8 bits first: to Q8_K (an f32 scale per 256) for Q4_K weights, and to Q8_0 (an f16 scale per 32, rounded half-to-even on x86) for Q8_0 and Q5_0. llama.cpp's HIP backend quantizes it to Q8_1. Measured over a whole dump ([notes/2026-12-03-gguf-reader-and-golden-moe.md](notes/2026-12-03-gguf-reader-and-golden-moe.md)):
+
+- With the input rounded the same way (`rf_ggml_round_input`), rifosh's dequantizers and kernels reproduce `ffn_moe_gate_up` and `ffn_moe_down` to about 1e-7 of Σ|w·x|.
+- With the input kept in f32, as rifosh's kernels take it, the expert outputs differ from llama.cpp's by 0.6% RMS (gate+up) and 1% (down). That is llama.cpp's quantization error, not ours.
+- `ffn_moe_situ` is exactly `4 tanh(g/4) · sigmoid(g) · 25 tanh(u/25)`, bit for bit.
+
+Two traps in making the dump:
+
+- With a ROCm device present, llama.cpp puts the weights in the ROCm host buffer even at `-ngl 0`. They are not repacked for the CPU, and by default (`op_offload`) the scheduler sends some ops to the GPU. `tools/golden.sh` turns op offload off; a dump made with it on was not purely CPU and differed by up to 1e-3 relative within four layers.
+- The MoE input (`ffn_norm` times the normed residual) is an unnamed graph node. The dump tool writes each dumped matrix product's input as `<name>.src1` so that it can be compared.

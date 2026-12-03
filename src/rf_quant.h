@@ -2,9 +2,10 @@
 #define RF_QUANT_H
 
 /*
- * ggml's quantized weight formats that the stock model uses for its expert tensors, with a
- * CPU dequantizer and a reference matrix-vector product for each. Formats from ggml-common.h
- * and ggml-quants.c; checked against gguf-py's independent dequantizer by tests/test_quant.c.
+ * ggml's tensor types: the block size, byte size and name of every type a GGUF file can hold
+ * (ggml.h, ggml.c), and, for the formats the stock model uses for its expert tensors, a CPU
+ * dequantizer and a reference matrix-vector product. Formats from ggml-common.h and
+ * ggml-quants.c; checked against gguf-py's independent dequantizer by tests/test_quant.c.
  *
  * Every format stores a row of k weights as k / block_weights consecutive blocks, and every
  * f16 field is little-endian IEEE binary16.
@@ -38,11 +39,19 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* ggml's type numbers, as GGUF stores them. */
+/*
+ * ggml's type numbers, as GGUF stores them. Only the types rifosh names are listed; every
+ * other number ggml defines (up to F8_E4M3 = 43) is known to the size and name functions too.
+ */
 enum rf_qtype : uint32_t {
+    RF_F32 = 0,
+    RF_F16 = 1,
     RF_Q5_0 = 6,
     RF_Q8_0 = 8,
     RF_Q4_K = 12,
+    RF_Q6_K = 14,
+    RF_Q8_K = 15,
+    RF_BF16 = 30,
 };
 
 #define RF_Q4_K_BLOCK_WEIGHTS 256
@@ -52,18 +61,27 @@ enum rf_qtype : uint32_t {
 #define RF_Q5_0_BLOCK_WEIGHTS 32
 #define RF_Q5_0_BLOCK_BYTES 22
 
-/* Weights per block, or 0 for a type this module does not know. */
+/* Weights per block, or 0 for a number ggml does not define (or has removed). */
 [[nodiscard]] size_t rf_qtype_block_weights(enum rf_qtype type);
 
-/* Bytes per block, or 0 for a type this module does not know. */
+/* Bytes per block, or 0 for a number ggml does not define (or has removed). */
 [[nodiscard]] size_t rf_qtype_block_bytes(enum rf_qtype type);
 
 /* The type's name as ggml spells it ("q4_K"), or "unknown". */
 [[nodiscard]] const char *rf_qtype_name(enum rf_qtype type);
 
 /*
+ * Bytes of a row of k elements, or 0 if the type is unknown, k is not a whole number of
+ * blocks, or the size overflows.
+ */
+[[nodiscard]] size_t rf_qtype_row_bytes(enum rf_qtype type, uint64_t k);
+
+/* Whether rf_dequantize and rf_matvec_ref handle the type: Q4_K, Q8_0 and Q5_0. */
+[[nodiscard]] bool rf_qtype_supported(enum rf_qtype type);
+
+/*
  * Dequantizes `blocks` consecutive blocks into blocks * block_weights floats. Returns false,
- * writing nothing, for an unknown type.
+ * writing nothing, for a type it does not support.
  */
 [[nodiscard]] bool rf_dequantize(enum rf_qtype type, const uint8_t *src, size_t blocks, float *dst);
 
@@ -79,5 +97,24 @@ enum rf_qtype : uint32_t {
  */
 [[nodiscard]] bool rf_matvec_ref(enum rf_qtype type, const uint8_t *weights, size_t rows, size_t k,
                                  const float *x, float *y, double *magnitude);
+
+/*
+ * The input vector as llama.cpp's CPU backend feeds it to a dot product with weights of
+ * `weight_type`: quantized to 8 bits and back, out[i] = scale * q[i] (checked in llama.cpp
+ * 351214714, see notes/2026-12-03-down-projection.md):
+ *
+ *   Q4_K weights: Q8_K, per 256 inputs. max is the input of largest magnitude, with its sign
+ *     (the first, on ties); iscale = -127 / max; q = min(127, round(iscale * x)), rounding
+ *     half to even; scale = 1 / iscale, an f32. All zero if every input is.
+ *   Q8_0 and Q5_0 weights: Q8_0, per 32 inputs, as the x86 AVX code does it. amax is the
+ *     largest magnitude; q = round(x * (127 / amax)), rounding half to even (0 if amax is 0);
+ *     scale = (amax / 127) rounded to f16.
+ *
+ * A dot product of dequantized weights with `out` then equals llama.cpp's, up to the order of
+ * float rounding. k must be a multiple of 256 (Q4_K) or 32. Returns false, writing nothing,
+ * for another weight type or k.
+ */
+[[nodiscard]] bool rf_ggml_round_input(enum rf_qtype weight_type, const float *x, size_t k,
+                                       float *out);
 
 #endif

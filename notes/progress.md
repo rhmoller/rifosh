@@ -38,20 +38,28 @@ Measured times come from benchmarks in `bench/`, include launch gaps, and are re
   gguf-py.
 - Q8_0 and Q5_0 MoE matvec kernels (down), 206 GB/s over a token's 48 visits; the kernels
   alone run at 231.5 and 220.6 GB/s.
+- GGUF reader (`rf_gguf`), fuzzed, checked against gguf-py and the real model file.
+  [Entry](2026-12-03-gguf-reader-and-golden-moe.md).
+- Expert matmuls checked against llama.cpp over a whole golden dump. On the input rounded as
+  llama.cpp rounds it, our CPU reference and GPU kernels match to ~1e-7 of Σ|w·x|, so the
+  formats are read exactly. On the f32 input they differ from llama.cpp by 0.6% (gate+up) and
+  1% (down) RMS: llama.cpp's input quantization, not our error.
 
 ## Next
 
-1. GGUF reader, then compare the expert outputs with a full golden dump (`--filter .`):
-   tightly against a CPU reference that quantizes the input as llama.cpp does, and loosely
-   against our f32 kernels, recording the difference. How llama.cpp quantizes the input is
-   in the [down projection entry](2026-12-03-down-projection.md#answered-how-llamacpps-cpu-backend-treats-the-input-vector).
-2. Fuse around the down projection: silu(gate) · up on its input, the router-weighted sum
+1. Fuse around the down projection: silu(gate) · up on its input, the router-weighted sum
    of the 8 expert outputs on its output.
-3. The remaining decode parts in budget order: attention, output projection, controllers.
-4. Launch gaps (~6.8 µs between kernels) cost 5% of gate+up and 8% of down; HIP graphs or
+2. The remaining decode parts in budget order: attention, output projection, controllers.
+3. Launch gaps (~6.8 µs between kernels) cost 5% of gate+up and 8% of down; HIP graphs or
    fewer, longer launches once a whole layer visit exists.
 
 ## Open questions
+
+- **f32 or llama.cpp's 8-bit inputs?** Keeping matmul inputs in f32 puts each expert output
+  about 1% from llama.cpp's CPU result. Whether that changes tokens can only be seen with the
+  whole model running. Emulating Q8_K/Q8_0 would match tightly at little bandwidth cost.
+  llama.cpp's own HIP backend uses Q8_1 and so differs from its CPU backend too.
+  [Details](2026-12-03-gguf-reader-and-golden-moe.md#what-this-means).
 
 - Does a read-only *file* mapping registered with `hipHostRegister` read at 240 GB/s like an
   anonymous one? That decides whether the model is mapped or copied.

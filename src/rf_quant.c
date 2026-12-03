@@ -12,26 +12,34 @@ static float load_half(const uint8_t *p)
 }
 
 struct qtype_info {
-    size_t block_weights;
-    size_t block_bytes;
+    uint32_t block_weights;
+    uint32_t block_bytes;
     const char *name;
+};
+
+/* ggml.c's type_traits, indexed by type number; removed numbers are left empty. */
+static const struct qtype_info types[] = {
+    [0] = {1, 4, "f32"},         [1] = {1, 2, "f16"},         [2] = {32, 18, "q4_0"},
+    [3] = {32, 20, "q4_1"},      [6] = {32, 22, "q5_0"},      [7] = {32, 24, "q5_1"},
+    [8] = {32, 34, "q8_0"},      [9] = {32, 36, "q8_1"},      [10] = {256, 84, "q2_K"},
+    [11] = {256, 110, "q3_K"},   [12] = {256, 144, "q4_K"},   [13] = {256, 176, "q5_K"},
+    [14] = {256, 210, "q6_K"},   [15] = {256, 292, "q8_K"},   [16] = {256, 66, "iq2_xxs"},
+    [17] = {256, 74, "iq2_xs"},  [18] = {256, 98, "iq3_xxs"}, [19] = {256, 50, "iq1_s"},
+    [20] = {32, 18, "iq4_nl"},   [21] = {256, 110, "iq3_s"},  [22] = {256, 82, "iq2_s"},
+    [23] = {256, 136, "iq4_xs"}, [24] = {1, 1, "i8"},         [25] = {1, 2, "i16"},
+    [26] = {1, 4, "i32"},        [27] = {1, 8, "i64"},        [28] = {1, 8, "f64"},
+    [29] = {256, 56, "iq1_m"},   [30] = {1, 2, "bf16"},       [34] = {256, 54, "tq1_0"},
+    [35] = {256, 66, "tq2_0"},   [39] = {32, 17, "mxfp4"},    [40] = {64, 36, "nvfp4"},
+    [41] = {128, 18, "q1_0"},    [42] = {64, 18, "q2_0"},     [43] = {1, 1, "f8_e4m3"},
 };
 
 static const struct qtype_info *info(enum rf_qtype type)
 {
-    static const struct qtype_info q4_k = {RF_Q4_K_BLOCK_WEIGHTS, RF_Q4_K_BLOCK_BYTES, "q4_K"};
-    static const struct qtype_info q8_0 = {RF_Q8_0_BLOCK_WEIGHTS, RF_Q8_0_BLOCK_BYTES, "q8_0"};
-    static const struct qtype_info q5_0 = {RF_Q5_0_BLOCK_WEIGHTS, RF_Q5_0_BLOCK_BYTES, "q5_0"};
     static const struct qtype_info unknown = {0, 0, "unknown"};
-    switch (type) {
-    case RF_Q4_K:
-        return &q4_k;
-    case RF_Q8_0:
-        return &q8_0;
-    case RF_Q5_0:
-        return &q5_0;
+    if ((size_t)type >= sizeof types / sizeof types[0] || types[type].block_weights == 0) {
+        return &unknown;
     }
-    return &unknown;
+    return &types[type];
 }
 
 size_t rf_qtype_block_weights(enum rf_qtype type)
@@ -47,6 +55,24 @@ size_t rf_qtype_block_bytes(enum rf_qtype type)
 const char *rf_qtype_name(enum rf_qtype type)
 {
     return info(type)->name;
+}
+
+size_t rf_qtype_row_bytes(enum rf_qtype type, uint64_t k)
+{
+    const struct qtype_info *t = info(type);
+    if (t->block_weights == 0 || k % t->block_weights != 0) {
+        return 0;
+    }
+    const uint64_t blocks = k / t->block_weights;
+    if (blocks > SIZE_MAX / t->block_bytes) {
+        return 0;
+    }
+    return (size_t)blocks * t->block_bytes;
+}
+
+bool rf_qtype_supported(enum rf_qtype type)
+{
+    return type == RF_Q4_K || type == RF_Q8_0 || type == RF_Q5_0;
 }
 
 static void q4_k_scale_min(const uint8_t *scales, unsigned j, unsigned *sc, unsigned *m)
@@ -108,16 +134,12 @@ static void dequantize_q5_0(const uint8_t *block, float *out)
 bool rf_dequantize(enum rf_qtype type, const uint8_t *src, size_t blocks, float *dst)
 {
     void (*one)(const uint8_t *, float *) = nullptr;
-    switch (type) {
-    case RF_Q4_K:
+    if (type == RF_Q4_K) {
         one = dequantize_q4_k;
-        break;
-    case RF_Q8_0:
+    } else if (type == RF_Q8_0) {
         one = dequantize_q8_0;
-        break;
-    case RF_Q5_0:
+    } else if (type == RF_Q5_0) {
         one = dequantize_q5_0;
-        break;
     }
     if (one == nullptr) {
         return false;
@@ -134,7 +156,7 @@ bool rf_matvec_ref(enum rf_qtype type, const uint8_t *weights, size_t rows, size
                    const float *x, float *y, double *magnitude)
 {
     const size_t block_weights = rf_qtype_block_weights(type);
-    if (block_weights == 0 || k % block_weights != 0) {
+    if (!rf_qtype_supported(type) || block_weights == 0 || k % block_weights != 0) {
         return false;
     }
     const size_t block_bytes = rf_qtype_block_bytes(type);
@@ -155,6 +177,65 @@ bool rf_matvec_ref(enum rf_qtype type, const uint8_t *weights, size_t rows, size
         if (magnitude != nullptr) {
             magnitude[r] = abs_sum;
         }
+    }
+    return true;
+}
+
+/* ggml's Q8_K of 256 inputs, dequantized (quantize_row_q8_K_ref). */
+static void round_q8_k(const float *x, float *out)
+{
+    float amax = 0.0f;
+    float max = 0.0f;
+    for (size_t j = 0; j < 256; j++) {
+        if (fabsf(x[j]) > amax) {
+            amax = fabsf(x[j]);
+            max = x[j];
+        }
+    }
+    if (amax == 0.0f) {
+        for (size_t j = 0; j < 256; j++) {
+            out[j] = 0.0f;
+        }
+        return;
+    }
+    const float iscale = -127.0f / max;
+    const float scale = 1.0f / iscale;
+    for (size_t j = 0; j < 256; j++) {
+        const float q = fminf(127.0f, rintf(iscale * x[j]));
+        out[j] = scale * q;
+    }
+}
+
+/* ggml's Q8_0 of 32 inputs as x86 computes it (quantize_row_q8_0, AVX), dequantized. */
+static void round_q8_0(const float *x, float *out)
+{
+    float amax = 0.0f;
+    for (size_t j = 0; j < 32; j++) {
+        amax = fmaxf(amax, fabsf(x[j]));
+    }
+    const float scale = rf_half_to_float(rf_float_to_half(amax / 127.0f));
+    const float inverse = amax != 0.0f ? 127.0f / amax : 0.0f;
+    for (size_t j = 0; j < 32; j++) {
+        out[j] = scale * rintf(x[j] * inverse);
+    }
+}
+
+bool rf_ggml_round_input(enum rf_qtype weight_type, const float *x, size_t k, float *out)
+{
+    size_t block = 0;
+    void (*round_block)(const float *, float *) = nullptr;
+    if (weight_type == RF_Q4_K) {
+        block = 256;
+        round_block = round_q8_k;
+    } else if (weight_type == RF_Q8_0 || weight_type == RF_Q5_0) {
+        block = 32;
+        round_block = round_q8_0;
+    }
+    if (round_block == nullptr || k % block != 0) {
+        return false;
+    }
+    for (size_t b = 0; b < k; b += block) {
+        round_block(x + b, out + b);
     }
     return true;
 }

@@ -6,11 +6,13 @@
 //
 // Step 0 evaluates the whole prompt; each later step evaluates the greedy next token. Every
 // tensor the graph names that matches the filter is written to
-// OUT_DIR/step-SSS/NNNNN-<name>.rft, NNNNN being the order of evaluation within the step. The
+// OUT_DIR/step-SSS/NNNNN-<name>.rft, NNNNN being the order of evaluation within the step; a
+// matching matrix product's input follows it as <name>.src1. The
 // order matters: llama.cpp numbers tensors by cache slot (0-47), which is not the order of
 // layer visits once the loop starts.
 //
-// OUT_DIR/index.tsv lists every file with its step, order, name, op, dtype and shape.
+// OUT_DIR/index.tsv lists every file with its step, order, name, op, dtype and shape, then the
+// names of the tensor's sources (the op's inputs, comma-separated, "?" for an unnamed one).
 // OUT_DIR/meta.tsv records the model, the llama.cpp commit, the settings, and the tokens of
 // each step: the input tokens and the greedy next token.
 //
@@ -37,11 +39,13 @@
 namespace
 {
 
-// The residual stream and each block's outputs, per layer visit; plus the final norm and
-// logits. --filter . dumps every named tensor (several hundred MiB per step).
+// The residual stream and each block's outputs, per layer visit, and the expert matmuls
+// (with their inputs, see eval_callback); plus the final norm and logits. --filter . dumps
+// every named tensor (about 900 MiB for a 5-token prompt step).
 const char *const default_filter =
     "^(attn_norm|Qcur|Kcur|Vcur|Rcur|kqv_out|attn_out|ffn_inp|ffn_moe_logits|ffn_moe_probs|"
-    "ffn_moe_topk|ffn_moe_weights_norm|ffn_moe_out|ffn_out|l_out)-[0-9]+$|"
+    "ffn_moe_topk|ffn_moe_weights_norm|ffn_moe_gate_up|ffn_moe_down|ffn_moe_out|ffn_out|l_out)"
+    "-[0-9]+$|"
     "^(result_norm|result_output)$";
 
 struct options {
@@ -119,7 +123,8 @@ void put_element(std::vector<uint8_t> &out, const ggml_tensor *t, const uint8_t 
     put_u32(out, bits);
 }
 
-bool write_tensor(dump_state &s, const ggml_tensor *t)
+// Writes t under `name`, which is t->name except for a matmul input (see eval_callback).
+bool write_tensor(dump_state &s, const ggml_tensor *t, const std::string &name)
 {
     const bool host = t->buffer == nullptr || ggml_backend_buffer_is_host(t->buffer);
     const uint8_t *base = static_cast<const uint8_t *>(t->data);
@@ -139,9 +144,8 @@ bool write_tensor(dump_state &s, const ggml_tensor *t)
     for (int d = 0; d < ndim; d++) {
         put_u64(f, static_cast<uint64_t>(t->ne[d]));
     }
-    const size_t name_len = std::strlen(t->name);
-    put_u32(f, static_cast<uint32_t>(name_len));
-    f.insert(f.end(), t->name, t->name + name_len);
+    put_u32(f, static_cast<uint32_t>(name.size()));
+    f.insert(f.end(), name.begin(), name.end());
     for (int64_t i3 = 0; i3 < t->ne[3]; i3++) {
         for (int64_t i2 = 0; i2 < t->ne[2]; i2++) {
             for (int64_t i1 = 0; i1 < t->ne[1]; i1++) {
@@ -152,8 +156,8 @@ bool write_tensor(dump_state &s, const ggml_tensor *t)
         }
     }
 
-    char file_name[GGML_MAX_NAME + 32];
-    std::snprintf(file_name, sizeof file_name, "%05d-%s.rft", s.order, t->name);
+    char file_name[GGML_MAX_NAME + 64];
+    std::snprintf(file_name, sizeof file_name, "%05d-%s.rft", s.order, name.c_str());
     char step_dir[32];
     std::snprintf(step_dir, sizeof step_dir, "step-%03d", s.step);
     const std::filesystem::path relative = std::filesystem::path(step_dir) / file_name;
@@ -172,12 +176,20 @@ bool write_tensor(dump_state &s, const ggml_tensor *t)
         return false;
     }
 
-    std::fprintf(s.index, "%d\t%d\t%s\t%s\t%s\t", s.step, s.order, t->name, ggml_op_desc(t),
+    std::fprintf(s.index, "%d\t%d\t%s\t%s\t%s\t", s.step, s.order, name.c_str(), ggml_op_desc(t),
                  dtype == 1 ? "i32" : "f32");
     for (int d = 0; d < ndim; d++) {
         std::fprintf(s.index, "%s%lld", d == 0 ? "" : ",", static_cast<long long>(t->ne[d]));
     }
-    std::fprintf(s.index, "\t%s\n", relative.c_str());
+    std::fprintf(s.index, "\t%s\t", relative.c_str());
+    bool first = true;
+    for (const ggml_tensor *src : t->src) {
+        if (src != nullptr) {
+            std::fprintf(s.index, "%s%s", first ? "" : ",", src->name[0] != '\0' ? src->name : "?");
+            first = false;
+        }
+    }
+    std::fputc('\n', s.index);
     s.files++;
     s.bytes += f.size();
     return true;
@@ -192,10 +204,21 @@ bool eval_callback(ggml_tensor *t, bool ask, void *user_data)
         return wanted;
     }
     if (wanted && !s.failed) {
-        if (!write_tensor(s, t)) {
+        if (!write_tensor(s, t, t->name)) {
             s.failed = true;
         }
         s.order++;
+        // A matrix product's input is often an unnamed node (for the MoE block, the normed
+        // residual), so it is written too, as <name>.src1. A matmul never runs in place, so its
+        // input is still intact here.
+        const ggml_tensor *in = t->src[1];
+        if ((t->op == GGML_OP_MUL_MAT || t->op == GGML_OP_MUL_MAT_ID) && in != nullptr &&
+            dumpable(in->type) && !s.failed) {
+            if (!write_tensor(s, in, std::string(t->name) + ".src1")) {
+                s.failed = true;
+            }
+            s.order++;
+        }
     }
     return true;
 }
@@ -324,6 +347,9 @@ int main(int argc, char **argv)
     cp.n_ubatch = cp.n_ctx;
     cp.n_threads = o.threads;
     cp.n_threads_batch = o.threads;
+    // With the model on the CPU, keep every op there: by default llama.cpp moves large batches
+    // of host-weight matmuls to the GPU.
+    cp.op_offload = o.ngl > 0;
     cp.cb_eval = eval_callback;
     cp.cb_eval_user_data = &s;
     llama_context *ctx = llama_init_from_model(model, cp);
@@ -340,7 +366,7 @@ int main(int argc, char **argv)
         std::fprintf(stderr, "cannot write %s\n", o.out_dir.c_str());
         return 1;
     }
-    std::fputs("step\torder\tname\top\tdtype\tshape\tfile\n", s.index);
+    std::fputs("step\torder\tname\top\tdtype\tshape\tfile\tsrcs\n", s.index);
     std::fprintf(meta, "model\t%s\n", o.model.c_str());
     std::fprintf(meta, "model_bytes\t%llu\n",
                  static_cast<unsigned long long>(std::filesystem::file_size(o.model)));

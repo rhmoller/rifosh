@@ -111,7 +111,9 @@ kernels keep it in f32.
   format the input is converted to. It is Q8_K for Q4_K, and Q8_0 for both Q8_0 and Q5_0.
   `ggml_compute_forward_mul_mat_id`, the MoE path, converts the whole input with that type's
   `from_float` before any dot product.
-- **The golden run takes the repack path for Q4_K.**
+- **The golden run takes the repack path for Q4_K.** *Wrong; corrected in the
+  [GGUF reader entry](2026-12-03-gguf-reader-and-golden-moe.md): with a ROCm device present
+  the weights go to the ROCm host buffer and are not repacked. The input is Q8_K either way.*
   - `llama_model_default_params` sets `use_extra_bufts = true`, and on AVX2 Q4_K expert
     tensors are repacked to `q4_K_8x8_q8_K`, which also covers `MUL_MAT_ID`. The input is
     still Q8_K.
@@ -130,7 +132,8 @@ kernels keep it in f32.
     up to one f16 rounding.
   - The C reference `quantize_row_q8_0_ref` differs: it uses `roundf`, which rounds half away
     from zero, and `1 / d`. A faithful emulation must follow the AVX code, not the reference.
-- **Size of the difference (estimate, not measured).** Each input is off by at most half a
+- **Size of the difference (estimate, not measured; measured since, and about 10× larger:
+  see the [GGUF reader entry](2026-12-03-gguf-reader-and-golden-moe.md)).** Each input is off by at most half a
   step, `amax / 254` of its block. Over a row of 1152–2304 terms the errors mostly cancel,
   leaving perhaps 1e-4 to 1e-3 of Σ|w·x|. That is far above our kernels' 1e-5 tolerance
   against the f32 reference.
