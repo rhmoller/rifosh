@@ -1,7 +1,7 @@
 add_library(rifosh_core STATIC
     rf_cursor.c
     rf_file.c
-    rf_q4k.c
+    rf_quant.c
     rf_tensor_file.c)
 target_include_directories(rifosh_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(rifosh_core PRIVATE rifosh_options)
@@ -10,7 +10,8 @@ if(RIFOSH_HIP)
     # Host C that talks to the HIP runtime, plus the kernels.
     add_library(rifosh_gpu STATIC
         rf_gpu.c
-        kernels/moe_q4k.hip)
+        kernels/moe_q4_k.hip
+        kernels/moe_legacy.hip)
     target_include_directories(rifosh_gpu PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
     target_link_libraries(rifosh_gpu PUBLIC hip::host PRIVATE rifosh_options)
 endif()

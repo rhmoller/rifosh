@@ -16,8 +16,8 @@ endfunction()
 rifosh_add_test(test_rf_test test_rf_test.c)
 rifosh_add_test(test_cursor test_cursor.c)
 rifosh_add_test(test_tensor_file test_tensor_file.c)
-rifosh_add_test(test_q4k test_q4k.c)
-target_link_libraries(test_q4k PRIVATE m)
+rifosh_add_test(test_quant test_quant.c)
+target_link_libraries(test_quant PRIVATE m)
 
 # GPU tests run on the real GPU in every preset built with RIFOSH_HIP, and report "Not Run"
 # (exit 77) when no GPU is visible. Label: gpu.
@@ -25,9 +25,9 @@ if(RIFOSH_HIP)
     rifosh_add_test(test_membench gpu/test_membench.c)
     target_link_libraries(test_membench PRIVATE rf_membench)
     set_tests_properties(test_membench PROPERTIES LABELS gpu SKIP_RETURN_CODE 77)
-    rifosh_add_test(test_moe_q4k gpu/test_moe_q4k.c)
-    target_link_libraries(test_moe_q4k PRIVATE rifosh_gpu m)
-    set_tests_properties(test_moe_q4k PROPERTIES LABELS gpu SKIP_RETURN_CODE 77)
+    rifosh_add_test(test_moe_matvec gpu/test_moe_matvec.c)
+    target_link_libraries(test_moe_matvec PRIVATE rifosh_gpu m)
+    set_tests_properties(test_moe_matvec PROPERTIES LABELS gpu SKIP_RETURN_CODE 77)
 endif()
 
 # Model tests read real model data (a golden dump, later the model file itself) named by

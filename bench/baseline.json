@@ -1,38 +1,68 @@
 {
     "tolerance": 0.05,
     "metrics": {
-        "moe_q4k.gate_up.gbps": {
-            "value": 214.55,
+        "moe.down.gbps": {
+            "value": 206.44,
             "unit": "GB/s",
             "better": "higher"
         },
-        "moe_q4k.gate_up.us_per_token": {
-            "value": 5344.4,
+        "moe.down.us_per_token": {
+            "value": 4165.7,
+            "unit": "us",
+            "better": "lower"
+        },
+        "moe.down_q5_0.gbps": {
+            "value": 197.32,
+            "unit": "GB/s",
+            "better": "higher"
+        },
+        "moe.down_q5_0.us_per_token": {
+            "value": 2071.5,
+            "unit": "us",
+            "better": "lower"
+        },
+        "moe.down_q8_0.gbps": {
+            "value": 216.3,
+            "unit": "GB/s",
+            "better": "higher"
+        },
+        "moe.down_q8_0.us_per_token": {
+            "value": 2086.0,
+            "unit": "us",
+            "better": "lower"
+        },
+        "moe.gate_up.gbps": {
+            "value": 211.47,
+            "unit": "GB/s",
+            "better": "higher"
+        },
+        "moe.gate_up.us_per_token": {
+            "value": 5422.1,
             "unit": "us",
             "better": "lower"
         },
         "read.device": {
-            "value": 242.21,
+            "value": 236.99,
             "unit": "GB/s",
             "better": "higher"
         },
         "read.host-coherent": {
-            "value": 241.46,
+            "value": 237.88,
             "unit": "GB/s",
             "better": "higher"
         },
         "read.host-noncoherent": {
-            "value": 241.48,
+            "value": 237.07,
             "unit": "GB/s",
             "better": "higher"
         },
         "read.managed": {
-            "value": 242.07,
+            "value": 237.84,
             "unit": "GB/s",
             "better": "higher"
         },
         "read.registered": {
-            "value": 242.04,
+            "value": 237.18,
             "unit": "GB/s",
             "better": "higher"
         }

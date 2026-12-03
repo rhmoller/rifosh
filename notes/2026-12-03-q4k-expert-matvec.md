@@ -3,6 +3,12 @@
 Branch `expert-matvec`. Kernel `src/kernels/moe_q4k.hip`, launcher `rf_moe_matvec_q4k` in
 `src/rf_kernels.h`.
 
+> **Renamed since** ([down projection entry](2026-12-03-down-projection.md)): the kernel is
+> `src/kernels/moe_q4_k.hip` and the launcher `rf_moe_matvec_q4_k`; `rf_q4k_*` became
+> `rf_dequantize` / `rf_matvec_ref` in `src/rf_quant.h`; the test is
+> `tests/gpu/test_moe_matvec.c`, the fixture generator `tools/fixtures/make_quant_fixtures.py`,
+> and the benchmark `bench_moe` (metric `moe.gate_up.*`). The commands below use the old names.
+
 ## The job
 
 Per layer visit, `blk.N.ffn_gate_up_exps.weight` (Q4_K, 128 experts × 2304 rows × 2304) times

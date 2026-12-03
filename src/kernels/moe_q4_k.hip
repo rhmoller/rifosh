@@ -1,4 +1,4 @@
-// Mixture-of-experts matrix-vector product with Q4_K weights (see rf_kernels.h, rf_q4k.h).
+// Mixture-of-experts matrix-vector product with Q4_K weights (see rf_kernels.h, rf_quant.h).
 //
 // Eight lanes compute one output row, so a wave of 32 works on four rows and a workgroup of
 // 256 threads on 32. For each Q4_K block of its row, a lane loads 16 of the block's 128 nibble
@@ -8,7 +8,7 @@
 //
 //   sum_i (d*sc*q_i - dmin*m) * x_i = d*sc * sum_i q_i*x_i - dmin*m * sum_i x_i
 //
-// How this layout was chosen (bench_moe_q4k, decode shape, ROCm clang, 2026-12-03):
+// How this layout was chosen (bench_moe gate+up, decode shape, ROCm clang, 2026-12-03):
 //   one wave per row, 4 bytes per lane, 9 blocks unrolled   178 GB/s  (134 VGPRs, 10 waves)
 //   the same, not unrolled                                   199 GB/s  ( 36 VGPRs, 16 waves)
 //   8 lanes per row, 16 bytes per lane, not unrolled         213 GB/s  ( 61 VGPRs, 16 waves)
@@ -41,7 +41,7 @@ __device__ float half_to_float(uint32_t bits)
     return static_cast<float>(__builtin_bit_cast(_Float16, static_cast<uint16_t>(bits)));
 }
 
-// The 6-bit scale and min of sub-block j (0..7) from the 12 packed bytes s0..s2 (rf_q4k.h).
+// The 6-bit scale and min of sub-block j (0..7) from the 12 packed bytes s0..s2 (rf_quant.h).
 __device__ void scale_min(unsigned j, uint32_t s0, uint32_t s1, uint32_t s2, unsigned &sc,
                           unsigned &m)
 {
@@ -109,10 +109,11 @@ __device__ float block_partial(const uint8_t *block, const float *x, unsigned su
 // row_blocks_fixed > 0 fixes the blocks per row at compile time (the model's 9), unrolled by
 // 3; 0 takes row_blocks at run time.
 template <unsigned row_blocks_fixed>
-__global__ __launch_bounds__(threads) void moe_matvec_q4k(const uint8_t *weights,
-                                                          size_t expert_stride, uint32_t rows,
-                                                          uint32_t row_blocks, const int32_t *ids,
-                                                          const float *x, size_t x_stride, float *y)
+__global__ __launch_bounds__(threads) void moe_matvec_q4_k(const uint8_t *weights,
+                                                           size_t expert_stride, uint32_t rows,
+                                                           uint32_t row_blocks, const int32_t *ids,
+                                                           const float *x, size_t x_stride,
+                                                           float *y)
 {
     const unsigned sub = threadIdx.x % lanes_per_row;
     const unsigned row = blockIdx.x * rows_per_workgroup + threadIdx.x / lanes_per_row;
@@ -169,10 +170,10 @@ int device_wave_size()
 
 } // namespace
 
-extern "C" hipError_t rf_moe_matvec_q4k(const uint8_t *weights, size_t expert_stride, uint32_t rows,
-                                        uint32_t k, const int32_t *ids, uint32_t n_ids,
-                                        const float *x, size_t x_stride, float *y,
-                                        hipStream_t stream)
+extern "C" hipError_t rf_moe_matvec_q4_k(const uint8_t *weights, size_t expert_stride,
+                                         uint32_t rows, uint32_t k, const int32_t *ids,
+                                         uint32_t n_ids, const float *x, size_t x_stride, float *y,
+                                         hipStream_t stream)
 {
     if (k == 0 || k % block_weights != 0 || !aligned16(weights) || expert_stride % 16 != 0 ||
         !aligned16(x) || x_stride % 4 != 0) {
@@ -188,11 +189,11 @@ extern "C" hipError_t rf_moe_matvec_q4k(const uint8_t *weights, size_t expert_st
     const uint32_t row_blocks = k / block_weights;
 
     if (row_blocks == 9) { // k = 2304, the model's hidden size
-        moe_matvec_q4k<9><<<grid, threads, 0, stream>>>(weights, expert_stride, rows, row_blocks,
-                                                        ids, x, x_stride, y);
+        moe_matvec_q4_k<9><<<grid, threads, 0, stream>>>(weights, expert_stride, rows, row_blocks,
+                                                         ids, x, x_stride, y);
     } else {
-        moe_matvec_q4k<0><<<grid, threads, 0, stream>>>(weights, expert_stride, rows, row_blocks,
-                                                        ids, x, x_stride, y);
+        moe_matvec_q4_k<0><<<grid, threads, 0, stream>>>(weights, expert_stride, rows, row_blocks,
+                                                         ids, x, x_stride, y);
     }
     return hipGetLastError();
 }
