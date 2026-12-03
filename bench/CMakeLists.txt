@@ -22,3 +22,6 @@ endfunction()
 
 set(RIFOSH_BENCH_LIBS rf_membench)
 rifosh_add_bench(bandwidth bandwidth.c)
+
+rifosh_add_bench(moe_q4k moe_q4k.c)
+target_link_libraries(bench_moe_q4k PRIVATE rifosh_gpu)

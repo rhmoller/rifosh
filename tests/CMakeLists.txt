@@ -6,6 +6,8 @@ target_link_libraries(rf_test PRIVATE rifosh_options m)
 function(rifosh_add_test name)
     add_executable(${name} ${ARGN})
     target_link_libraries(${name} PRIVATE rifosh_core rf_test rifosh_options)
+    target_compile_definitions(${name} PRIVATE
+        RIFOSH_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data")
     add_test(NAME ${name} COMMAND ${name})
     set_tests_properties(${name} PROPERTIES ENVIRONMENT "${RIFOSH_TEST_ENV}" TIMEOUT 60)
     set_property(GLOBAL APPEND PROPERTY RIFOSH_COVERAGE_BINARIES "$<TARGET_FILE:${name}>")
@@ -14,6 +16,8 @@ endfunction()
 rifosh_add_test(test_rf_test test_rf_test.c)
 rifosh_add_test(test_cursor test_cursor.c)
 rifosh_add_test(test_tensor_file test_tensor_file.c)
+rifosh_add_test(test_q4k test_q4k.c)
+target_link_libraries(test_q4k PRIVATE m)
 
 # GPU tests run on the real GPU in every preset built with RIFOSH_HIP, and report "Not Run"
 # (exit 77) when no GPU is visible. Label: gpu.
@@ -21,6 +25,9 @@ if(RIFOSH_HIP)
     rifosh_add_test(test_membench gpu/test_membench.c)
     target_link_libraries(test_membench PRIVATE rf_membench)
     set_tests_properties(test_membench PROPERTIES LABELS gpu SKIP_RETURN_CODE 77)
+    rifosh_add_test(test_moe_q4k gpu/test_moe_q4k.c)
+    target_link_libraries(test_moe_q4k PRIVATE rifosh_gpu m)
+    set_tests_properties(test_moe_q4k PROPERTIES LABELS gpu SKIP_RETURN_CODE 77)
 endif()
 
 # Model tests read real model data (a golden dump, later the model file itself) named by

@@ -1,28 +1,38 @@
 {
     "tolerance": 0.05,
     "metrics": {
+        "moe_q4k.gate_up.gbps": {
+            "value": 214.55,
+            "unit": "GB/s",
+            "better": "higher"
+        },
+        "moe_q4k.gate_up.us_per_token": {
+            "value": 5344.4,
+            "unit": "us",
+            "better": "lower"
+        },
         "read.device": {
-            "value": 241.97,
+            "value": 242.21,
             "unit": "GB/s",
             "better": "higher"
         },
         "read.host-coherent": {
-            "value": 238.55,
+            "value": 241.46,
             "unit": "GB/s",
             "better": "higher"
         },
         "read.host-noncoherent": {
-            "value": 237.77,
+            "value": 241.48,
             "unit": "GB/s",
             "better": "higher"
         },
         "read.managed": {
-            "value": 241.41,
+            "value": 242.07,
             "unit": "GB/s",
             "better": "higher"
         },
         "read.registered": {
-            "value": 241.86,
+            "value": 242.04,
             "unit": "GB/s",
             "better": "higher"
         }

@@ -6,6 +6,31 @@
 #include <stdlib.h>
 #include <string.h>
 
+/*
+ * Sanitizer hooks: the runtime looks these functions up by name, so they need these reserved
+ * names and external linkage.
+ *
+ * LeakSanitizer reads its built-in suppressions from __lsan_default_suppressions, so a test
+ * binary run by hand behaves as it does under CTest. Only third-party code belongs here, each
+ * with the reason. The HSA runtime under libamdhip64 allocates its device, queue and signal
+ * state once per process and never frees it. A leak that passes through rifosh code on its way
+ * into the runtime is still reported, because the stack must match the library to be
+ * suppressed. print_suppressions=0 keeps the list of matched suppressions out of the output.
+ */
+// NOLINTBEGIN(cert-dcl37-c,cert-dcl51-cpp,bugprone-reserved-identifier,misc-use-internal-linkage,readability-identifier-naming)
+const char *__lsan_default_suppressions(void);
+const char *__lsan_default_suppressions(void)
+{
+    return "leak:libhsa-runtime64.so\n";
+}
+
+const char *__lsan_default_options(void);
+const char *__lsan_default_options(void)
+{
+    return "print_suppressions=0";
+}
+// NOLINTEND(cert-dcl37-c,cert-dcl51-cpp,bugprone-reserved-identifier,misc-use-internal-linkage,readability-identifier-naming)
+
 static struct rf_test_case *first_case;
 static struct rf_test_case **next_slot = &first_case;
 static unsigned failed_checks;

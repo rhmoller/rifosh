@@ -23,6 +23,7 @@ endif()
 file(GLOB_RECURSE format_files CONFIGURE_DEPENDS
     "${PROJECT_SOURCE_DIR}/src/*.[ch]"
     "${PROJECT_SOURCE_DIR}/src/*.hip"
+    "${PROJECT_SOURCE_DIR}/src/kernels/*.hip"
     "${PROJECT_SOURCE_DIR}/bench/*.[ch]"
     "${PROJECT_SOURCE_DIR}/bench/*.hip"
     "${PROJECT_SOURCE_DIR}/tools/golden/*.cpp"

@@ -2,7 +2,7 @@
 
 A from-scratch inference engine for Inkling 2 Mini on a Strix Halo box (Radeon 8060S, gfx1151):
 host code in C23, GPU kernels in HIP. What is known about the model and the machine is in
-[LEARNINGS.md](LEARNINGS.md).
+[LEARNINGS.md](LEARNINGS.md); where the work stands is in [notes/progress.md](notes/progress.md).
 
 ## Requirements
 
@@ -19,6 +19,7 @@ built with HIP (default `~/code/3rdparty/llama.cpp/build-hip`).
 | `fuzz/` | libFuzzer targets for everything that parses bytes, with seed corpora. |
 | `bench/` | Benchmarks, compared against `bench/baseline.json`. |
 | `tools/` | The gate (`check.sh`), fuzzing, coverage, benchmarks, and the golden-dump tool. |
+| `notes/` | The notebook: findings and progress, one dated entry per piece of work. |
 
 ## Building and testing
 
@@ -169,7 +170,8 @@ Coverage is of host C only.
   false `odr-violation`. The `asan` preset therefore compiles HIP with the system clang, which
   targets gfx1151 against the same ROCm; CMake refuses a sanitizer build with ROCm's clang.
 - **Sanitizer flags reach HIP files as `-Xarch_host`**, host side only.
-- **LeakSanitizer ignores the HSA runtime's own allocations** (`tests/lsan.supp`); it frees
+- **LeakSanitizer ignores the HSA runtime's own allocations** (`__lsan_default_suppressions` in
+  `tests/rf_test.c`, so it applies when a test binary is run by hand too); it frees
   nothing at exit. GPU memory is not malloc memory, so LSan does not see GPU leaks at all.
 - **MemorySanitizer and ThreadSanitizer builds have no GPU code**: the ROCm runtime is not
   instrumented, which MSan cannot tolerate and which floods TSan.

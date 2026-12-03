@@ -1,6 +1,0 @@
-# LeakSanitizer suppressions. Each entry silences leaks whose allocation stack passes through
-# the named library. Only third-party code belongs here, each with the reason.
-
-# The HSA runtime under libamdhip64 allocates its device, queue and signal state once per
-# process and never frees it.
-leak:libhsa-runtime64.so
