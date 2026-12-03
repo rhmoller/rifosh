@@ -158,3 +158,5 @@ A CPU-backend run of llama.cpp (commit `35121471409d`, stock Q4_K_M, `tools/gold
 - The prompt "The capital of France is" continues greedily as " Paris.".
 
 The CPU path uses an F16 KV cache and flash attention, so the golden K and V go through F16 rounding.
+
+The CPU path also quantizes the input vector of every quantized matrix product to 8 bits first: to Q8_K (an f32 scale per 256) for Q4_K weights, and to Q8_0 (an f16 scale per 32, rounded half-to-even on x86) for Q8_0 and Q5_0. llama.cpp's HIP backend quantizes it to Q8_1. rifosh's kernels keep it in f32, so golden matrix outputs differ from ours by roughly 1e-4 to 1e-3 of Σ|w·x| (estimate). The details and a plan for the comparison are in [notes/2026-12-03-down-projection.md](notes/2026-12-03-down-projection.md).

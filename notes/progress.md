@@ -41,9 +41,10 @@ Measured times come from benchmarks in `bench/`, include launch gaps, and are re
 
 ## Next
 
-1. GGUF reader, then compare the expert outputs with a full golden dump (`--filter .`).
-   First check how llama.cpp's CPU backend quantizes activations (open question in the
-   [down projection entry](2026-12-03-down-projection.md)).
+1. GGUF reader, then compare the expert outputs with a full golden dump (`--filter .`):
+   tightly against a CPU reference that quantizes the input as llama.cpp does, and loosely
+   against our f32 kernels, recording the difference. How llama.cpp quantizes the input is
+   in the [down projection entry](2026-12-03-down-projection.md#answered-how-llamacpps-cpu-backend-treats-the-input-vector).
 2. Fuse around the down projection: silu(gate) · up on its input, the router-weighted sum
    of the 8 expert outputs on its output.
 3. The remaining decode parts in budget order: attention, output projection, controllers.

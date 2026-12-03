@@ -96,13 +96,60 @@ The gate+up figure in the combined benchmark is 211 GB/s, against 215 in the old
 
 ## Open questions
 
-- **Activation quantization in llama.cpp** (from memory of ggml-cpu's type traits, not checked
-  here): the CPU backend quantizes the input vector before a quantized dot product, to Q8_K
-  for Q4_K weights and to Q8_0 for Q8_0 and Q5_0. Our kernels keep x in f32. The golden
-  comparison's tolerance will have to allow for that difference, or we match it on purpose.
-  Check `vec_dot_type` in ggml-cpu before writing that test.
+- ~~Activation quantization in llama.cpp~~ **Answered below** (checked in the source the same
+  day).
 - Launch gaps: what in the 6.8 µs is dispatch and what is the end-of-kernel cache flush?
   Would a HIP graph of one visit's kernels close it?
+
+## Answered: how llama.cpp's CPU backend treats the input vector
+
+Read in `~/code/3rdparty/llama.cpp` at `351214714`, the commit the golden dumps come from.
+llama.cpp quantizes the input vector to 8 bits before every quantized dot product; our
+kernels keep it in f32.
+
+- **Which format.** `type_traits_cpu[type].vec_dot_type` in `ggml-cpu/ggml-cpu.c` names the
+  format the input is converted to. It is Q8_K for Q4_K, and Q8_0 for both Q8_0 and Q5_0.
+  `ggml_compute_forward_mul_mat_id`, the MoE path, converts the whole input with that type's
+  `from_float` before any dot product.
+- **The golden run takes the repack path for Q4_K.**
+  - `llama_model_default_params` sets `use_extra_bufts = true`, and on AVX2 Q4_K expert
+    tensors are repacked to `q4_K_8x8_q8_K`, which also covers `MUL_MAT_ID`. The input is
+    still Q8_K.
+  - On x86, Q8_0 and Q5_0 have no repacked layout, so they take the plain path with Q8_0
+    inputs.
+- **Q8_K** (`quantize_row_q8_K_ref`, which x86 calls directly, and `quantize_mat_q8_K_4x8`,
+  which does the same):
+  - one f32 scale per 256 inputs;
+  - `iscale = -127 / max`, where `max` is the element of largest magnitude with its sign;
+  - `q = min(127, nearest_int(iscale * x))`, with ties rounding to even;
+  - the scale `d = 1 / iscale` can be negative.
+- **Q8_0** (`quantize_row_q8_0` in `arch/x86/quants.c`, AVX):
+  - one f16 scale per 32 inputs: `d = amax / 127`, stored as f16;
+  - the quants use `127 / amax` in f32, rounded half-to-even (`_mm256_round_ps`, nearest).
+  - The dot product then multiplies by the f16-rounded `d`, so scale and quants disagree by
+    up to one f16 rounding.
+  - The C reference `quantize_row_q8_0_ref` differs: it uses `roundf`, which rounds half away
+    from zero, and `1 / d`. A faithful emulation must follow the AVX code, not the reference.
+- **Size of the difference (estimate, not measured).** Each input is off by at most half a
+  step, `amax / 254` of its block. Over a row of 1152–2304 terms the errors mostly cancel,
+  leaving perhaps 1e-4 to 1e-3 of Σ|w·x|. That is far above our kernels' 1e-5 tolerance
+  against the f32 reference.
+
+What this means for the golden comparison:
+
+1. **Check our dequantization against llama.cpp tightly.** A CPU reference that quantizes x
+   exactly as above (Q8_K for Q4_K, AVX-style Q8_0 for Q8_0/Q5_0) should reproduce
+   `ffn_moe_gate_up` and `ffn_moe_down` to float rounding. If it does not, our reading of the
+   formats is wrong.
+2. **Measure the f32 kernels' difference.** Compare them with the golden values at a looser
+   tolerance and record how large the difference is.
+3. **Keep the kernels in f32 unless the numbers say otherwise.**
+   - Decode is bandwidth-bound, so an 8-bit input buys no speed.
+   - Quantizing x costs a pass, or work in a fused kernel.
+   - f32 is the more accurate of the two.
+   - llama.cpp's HIP backend quantizes too (to Q8_1 in `mmvq`), so no llama.cpp path keeps x
+     in f32. "Matching llama.cpp" therefore means the same tokens and close logits, not
+     identical bits.
 
 ## Next
 
