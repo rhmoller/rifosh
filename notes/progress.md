@@ -107,6 +107,11 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
 - **Prefill on WMMA**: `rf_forward_prefill` (up to 512 tokens), dense and expert products on
   the f16 matrix instructions, the rest 8 tokens a launch. 140 → 502 tok/s (llama.cpp ROCm:
   971); router, controllers and convolution in one launch a batch: 643; attention in one: 688; attention on WMMA: 815; packed dequantization: +8%; the last launches a visit, Q6_K on WMMA: 1058 (llama.cpp 936 at 2048 tokens); batches of 2048: 1235. [Entry](2026-12-04-prefill.md).
+- **A token's experts in one launch** (`rf_moe_decode`): router, gate+up and down as phases
+  of one kernel that wait on counters, the same bits as the three kernels: 20.0 → 19.65 ms a
+  token, 96 fewer launches. A whole token in a HIP graph saves nothing (the gaps are on the
+  GPU). Batches stay four launches: fused, they ran 1-3% slower (waits, registers).
+  [Entry](2026-12-04-moe-decode-launches.md).
 - **Drafter attention once per KV head**: a block of 7 drafts at 128K, 35.1 → 14.0 ms
   (1K: 9.9 → 8.9). [Entry](2026-12-04-long-context-attention.md#the-drafter-past-16k-keys).
   [Entry](2026-12-04-two-tier-kv.md).
@@ -114,8 +119,9 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
 ## Next
 
 1. Cheaper rounds: the target's batch is most of a speculative round (grouped MoE ~25 ms of
-   36.6 at n = 4); the drafter's fixed ~4 ms limits speculation on unpredictable text. Then decode kernels: MoE (9.1
-   ms against 8.4 ideal), the remaining ~865 launches.
+   36.6 at n = 4); the drafter's fixed ~4 ms limits speculation on unpredictable text. The
+   router reads its weights once per token (36.5 us a visit at n = 8, ~5 us ideal). Then the
+   remaining ~770 launches a token.
 2. A longer golden dump, to watch free-running drift over hundreds of tokens and to run past
    the 1024-token window.
 3. A tokenizer encoder, so the CLI takes text; compute-bound prefill kernels.

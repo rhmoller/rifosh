@@ -395,6 +395,202 @@ RF_TEST(grouped_experts_reject_bad_arguments)
     release(groups);
 }
 
+/* --- one token's experts in one launch --------------------------------------------------- */
+
+struct decode_case {
+    uint32_t k;
+    uint32_t ff;
+    uint32_t experts;
+    uint32_t used;
+    enum rf_qtype down_type;
+};
+
+/* The router's outputs and the experts' for one token. */
+struct decode_out {
+    float *logits;
+    int32_t *ids;
+    float *norm;
+    float *scaled;
+    float *s;
+    float *out;
+    uint32_t *counter;
+};
+
+static struct decode_out decode_out(const struct decode_case *c)
+{
+    struct decode_out o = {
+        .logits = device_alloc(c->experts * sizeof(float)),
+        .ids = device_alloc(c->used * sizeof(int32_t)),
+        .norm = device_alloc(c->used * sizeof(float)),
+        .scaled = device_alloc(c->used * sizeof(float)),
+        .s = device_alloc((size_t)c->used * c->ff * sizeof(float)),
+        .out = device_alloc(c->k * sizeof(float)),
+        .counter = device_alloc(sizeof(uint32_t)),
+    };
+    return o;
+}
+
+static void decode_out_release(struct decode_out *o)
+{
+    void *all[] = {o->logits, o->ids, o->norm, o->scaled, o->s, o->out, o->counter};
+    for (size_t i = 0; i < sizeof all / sizeof all[0]; i++) {
+        release(all[i]);
+    }
+}
+
+static struct rf_router_f32_args router_args(const struct decode_case *c, const float *w,
+                                             const float *bias, const float *x,
+                                             const struct decode_out *o)
+{
+    const struct rf_router_f32_args a = {
+        .weights = w,
+        .x = x,
+        .k = c->k,
+        .bias = bias,
+        .n_expert = c->experts,
+        .n_used = c->used,
+        .scale = 2.5f,
+        .logits = o->logits,
+        .ids = o->ids,
+        .norm = o->norm,
+        .scaled = o->scaled,
+        .counter = o->counter,
+    };
+    return a;
+}
+
+/* rf_moe_decode against rf_router_f32, rf_moe_matvec_situ_q4_k and rf_moe_matvec_sum_*, for
+ * several inputs through the same counters, which must come back as they were. */
+static void check_decode(const struct decode_case *c, uint64_t seed)
+{
+    const size_t gate_up_stride = (size_t)2 * c->ff * rf_qtype_row_bytes(RF_Q4_K, c->k);
+    const size_t down_stride = (size_t)c->k * rf_qtype_row_bytes(c->down_type, c->ff);
+    uint8_t *gate_up = random_weights(RF_Q4_K, (size_t)c->experts * 2 * c->ff, c->k, seed);
+    uint8_t *down = random_weights(c->down_type, (size_t)c->experts * c->k, c->ff, seed + 1);
+    float *w = random_device((size_t)c->experts * c->k, seed + 2, 0.05f);
+    float *bias = random_device(c->experts, seed + 3, 0.1f);
+    uint32_t *counters = device_alloc(RF_MOE_DECODE_COUNTERS * sizeof(uint32_t));
+    struct decode_out want = decode_out(c);
+    struct decode_out got = decode_out(c);
+    const bool q8 = c->down_type == RF_Q8_0;
+    for (uint32_t launch = 1; launch <= 4; launch++) {
+        float *x = random_device(c->k, seed + 10 + launch, 1.0f);
+        const struct rf_router_f32_args ref = router_args(c, w, bias, x, &want);
+        RF_CHECK(RF_HIP_CHECK(rf_router_f32(&ref, nullptr)));
+        RF_CHECK(
+            RF_HIP_CHECK(rf_moe_matvec_situ_q4_k(gate_up, gate_up_stride, 2 * c->ff, c->k, want.ids,
+                                                 c->used, x, 0, 1.5f, 6.0f, want.s, nullptr)));
+        RF_CHECK(RF_HIP_CHECK((q8 ? rf_moe_matvec_sum_q8_0 : rf_moe_matvec_sum_q5_0)(
+            down, down_stride, c->k, c->ff, want.ids, want.scaled, c->used, want.s, want.out,
+            nullptr)));
+        const struct rf_moe_decode_args args = {
+            .router = router_args(c, w, bias, x, &got),
+            .gate_up = gate_up,
+            .gate_up_stride = gate_up_stride,
+            .situ_beta = 1.5f,
+            .situ_linear_beta = 6.0f,
+            .down = down,
+            .down_stride = down_stride,
+            .down_type = c->down_type,
+            .ff = c->ff,
+            .s = got.s,
+            .out = got.out,
+            .counters = counters,
+            .launch = launch,
+        };
+        RF_CHECK(RF_HIP_CHECK(rf_moe_decode(&args, nullptr)));
+        same_bits("decode ids", launch, got.ids, want.ids, c->used * sizeof(int32_t));
+        same_bits("decode weights", launch, got.scaled, want.scaled, c->used * sizeof(float));
+        same_bits("decode situ", launch, got.s, want.s, (size_t)c->used * c->ff * sizeof(float));
+        same_bits("decode out", launch, got.out, want.out, c->k * sizeof(float));
+        release(x);
+    }
+    /* every counter but the first (the last launch's number) back at 0 */
+    uint32_t *host = calloc(RF_MOE_DECODE_COUNTERS, sizeof *host);
+    if (host != nullptr &&
+        RF_CHECK(RF_HIP_CHECK(hipMemcpy(host, counters, RF_MOE_DECODE_COUNTERS * sizeof *host,
+                                        hipMemcpyDeviceToHost)))) {
+        RF_CHECK_UINT_EQ(host[0], 4);
+        uint32_t nonzero = 0;
+        for (size_t i = 1; i < RF_MOE_DECODE_COUNTERS; i++) {
+            nonzero += host[i] != 0;
+        }
+        RF_CHECK_UINT_EQ(nonzero, 0);
+    }
+    free(host);
+    decode_out_release(&want);
+    decode_out_release(&got);
+    void *all[] = {gate_up, down, w, bias, counters};
+    for (size_t i = 0; i < sizeof all / sizeof all[0]; i++) {
+        release(all[i]);
+    }
+}
+
+RF_TEST(moe_decode_is_router_situ_and_sum)
+{
+    require_gpu();
+    const struct decode_case cases[] = {
+        {N, 1152, 16, 8, RF_Q8_0}, /* the model's shapes: the unrolled kernels */
+        {N, 1152, 16, 8, RF_Q5_0},
+        {512, FF, EXPERTS, USED, RF_Q8_0},
+        {768, 192, 40, 3, RF_Q5_0},
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        check_decode(&cases[i], 1000 * (i + 1));
+    }
+}
+
+RF_TEST(moe_decode_rejects_bad_arguments)
+{
+    require_gpu();
+    float *f = device_alloc(4096);
+    uint32_t *counters = device_alloc(RF_MOE_DECODE_COUNTERS * sizeof(uint32_t));
+    const struct rf_moe_decode_args good = {
+        .router = {.weights = f,
+                   .x = f,
+                   .k = 256,
+                   .n_expert = 4,
+                   .n_used = 2,
+                   .logits = f,
+                   .ids = (int32_t *)(void *)f,
+                   .norm = f,
+                   .scaled = f,
+                   .counter = counters},
+        .gate_up = (const uint8_t *)f,
+        .situ_beta = 1.0f,
+        .down = (const uint8_t *)f,
+        .down_type = RF_Q8_0,
+        .ff = 64,
+        .s = f,
+        .out = f,
+        .counters = counters,
+        .launch = 1,
+    };
+    struct rf_moe_decode_args a = good;
+    a.launch = 0;
+    expect_invalid(rf_moe_decode(&a, nullptr));
+    a = good;
+    a.router.tokens = 2; /* one token only */
+    expect_invalid(rf_moe_decode(&a, nullptr));
+    a = good;
+    a.down_type = RF_Q4_K;
+    expect_invalid(rf_moe_decode(&a, nullptr));
+    a = good;
+    a.ff = 96;
+    expect_invalid(rf_moe_decode(&a, nullptr));
+    a = good;
+    a.router.k = 300;
+    expect_invalid(rf_moe_decode(&a, nullptr));
+    a = good;
+    a.counters = nullptr;
+    expect_invalid(rf_moe_decode(&a, nullptr));
+    a = good;
+    a.situ_beta = 0.0f;
+    expect_invalid(rf_moe_decode(&a, nullptr));
+    release(counters);
+    release(f);
+}
+
 /* --- small kernels ---------------------------------------------------------------------- */
 
 RF_TEST(mix_gives_each_token_its_own_bits)

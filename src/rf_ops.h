@@ -381,6 +381,41 @@ struct rf_router_f32_args {
 
 [[nodiscard]] hipError_t rf_router_f32(const struct rf_router_f32_args *args, hipStream_t stream);
 
+/*
+ * One token's experts in one launch, with the bits of the separate calls:
+ *   rf_router_f32 (`router`: one token, no groups; logits are scratch),
+ *   s = SITU(gate, up) as rf_moe_matvec_situ_q4_k (the input router.x; gate_up Q4_K, 2 ff
+ *       rows of router.k a expert),
+ *   out = down with the router-weighted sum as rf_moe_matvec_sum_* (down Q8_0 or Q5_0,
+ *       router.k rows of ff).
+ * Its phases wait for each other through `counters`, RF_MOE_DECODE_COUNTERS device words, all
+ * 0 at first and left as the kernel needs them; `launch` must not be 0 and must differ from
+ * the previous launch's on the same counters (a launch count). One launch at a time per
+ * buffer. That relies on the GPU starting a kernel's workgroups in order of their index, as
+ * AMD GPUs do.
+ */
+enum {
+    RF_MOE_DECODE_COUNTERS = 2048
+};
+
+struct rf_moe_decode_args {
+    struct rf_router_f32_args router;
+    const uint8_t *gate_up;
+    size_t gate_up_stride;
+    float situ_beta;
+    float situ_linear_beta;
+    const uint8_t *down;
+    size_t down_stride;
+    enum rf_qtype down_type;
+    uint32_t ff;
+    float *s;   /* n_used x ff */
+    float *out; /* router.k */
+    uint32_t *counters;
+    uint32_t launch;
+};
+
+[[nodiscard]] hipError_t rf_moe_decode(const struct rf_moe_decode_args *args, hipStream_t stream);
+
 /* Q6_K matvec for `tokens` inputs (token t's x at x + t * x_stride, y at y + t * y_stride). */
 [[nodiscard]] hipError_t rf_matvec_q6_k_tokens(const uint8_t *weights, uint32_t rows, uint32_t k,
                                                const float *x, size_t x_stride, float *y,

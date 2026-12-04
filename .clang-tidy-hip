@@ -24,7 +24,8 @@ Checks: >
   -readability-trailing-comma,
   -readability-uppercase-literal-suffix,
   -misc-include-cleaner,
-  -readability-static-accessed-through-instance
+  -readability-static-accessed-through-instance,
+  -bugprone-dynamic-static-initializers
 
 # Reasons for the exclusions above:
 #   bugprone-easily-swappable-parameters   fires on any (rows, cols) or (src, dst) pair
@@ -39,6 +40,8 @@ Checks: >
 #   readability-uppercase-literal-suffix   wants 1.0F; cert-dcl16-c still rejects a lowercase l
 #   misc-include-cleaner                   threadIdx, __shfl_down etc. come from the implicit HIP wrapper
 #   readability-static-accessed-through-instance   fires on threadIdx.x and friends
+#   bugprone-dynamic-static-initializers   fires on __shared__ variables in device headers, which
+#                                          have no initializer at all
 
 WarningsAsErrors: '*'
 HeaderFilterRegex: '.*/(src|tests|fuzz)/.*'

@@ -20,6 +20,7 @@ enum {
     ARENA_FLOATS = 1 << 19,
     MAX_BLOCKS = RF_MIX_MAX_STATES - 1,
     ROUTER_COUNTERS = RF_PREFILL_MAX / RF_BATCH_MAX,
+    COUNTERS = ROUTER_COUNTERS + RF_MOE_DECODE_COUNTERS,
     /* Channel offsets of the four convolutions in a visit's history (llama.cpp's order). */
     CONV_K = 0,
     CONV_V = RF_KV_WIDTH,
@@ -71,9 +72,11 @@ struct rf_forward {
     int32_t *zero_id;      /* a device 0: dense Q4_K runs as one "expert" of the MoE kernel */
     int32_t *ids;          /* the current visit's experts, RF_PREFILL_MAX x RF_EXPERTS_USED */
     float *expert_weights;
-    float *logits;     /* RF_BATCH_MAX x RF_VOCAB_PADDED */
-    int32_t *argmax;   /* RF_BATCH_MAX */
-    uint32_t *counter; /* rf_router_f32's, RF_PREFILL_MAX / RF_BATCH_MAX, 0 between launches */
+    float *logits;          /* RF_BATCH_MAX x RF_VOCAB_PADDED */
+    int32_t *argmax;        /* RF_BATCH_MAX */
+    uint32_t *counter;      /* rf_router_f32's, RF_PREFILL_MAX / RF_BATCH_MAX, 0 between launches */
+    uint32_t *moe_counters; /* rf_moe_decode's, after the router's in the same allocation */
+    uint32_t moe_launch;    /* the last rf_moe_decode launch's number */
     struct rf_moe_groups *groups; /* the current visit's experts, grouped (batches) */
     struct rf_moe_sorted *sorted; /* the same sorted, for a prefill batch */
     float *features;              /* null, or RF_PREFILL_MAX x RF_FEATURES x RF_HIDDEN */
@@ -704,6 +707,46 @@ static void experts_tile(struct rf_forward *f, const struct rf_layer *layer, int
     float *logits = scratch(f, (size_t)n * RF_EXPERTS);
     float *probs = scratch(f, (size_t)n * RF_EXPERTS);
     float *norm = scratch(f, (size_t)n * RF_EXPERTS_USED);
+    const size_t situ_count = (size_t)n * RF_EXPERTS_USED * RF_EXPERT_FF;
+    const uint32_t picks = n * RF_EXPERTS_USED;
+    const bool grouped = n > 1; /* one token: the tuned one-token kernels */
+    const bool q8 = layer->down.type == RF_Q8_0;
+    if (n == 1 && f->o.trace == nullptr && layer->router.type == RF_F32 && !f->o.llama_rounding &&
+        (q8 || layer->down.type == RF_Q5_0)) {
+        /* all in one launch, the same bits as the calls below (in batches that ran slower) */
+        const struct rf_moe_decode_args args = {
+            .router =
+                {
+                    .weights = (const float *)(const void *)layer->router.data,
+                    .x = x,
+                    .k = RF_HIDDEN,
+                    .bias = layer->router_bias,
+                    .n_expert = RF_EXPERTS,
+                    .n_used = RF_EXPERTS_USED,
+                    .scale = m->expert_weights_scale,
+                    .logits = logits,
+                    .ids = f->ids,
+                    .norm = norm,
+                    .scaled = f->expert_weights,
+                    .counter = f->counter,
+                },
+            .gate_up = layer->gate_up.data,
+            .gate_up_stride = layer->gate_up_stride,
+            .situ_beta = m->situ_beta,
+            .situ_linear_beta = m->situ_linear_beta,
+            .down = layer->down.data,
+            .down_stride = layer->down_stride,
+            .down_type = layer->down.type,
+            .ff = RF_EXPERT_FF,
+            .s = scratch(f, situ_count),
+            .out = out,
+            .counters = f->moe_counters,
+            .launch = f->moe_launch == UINT32_MAX ? 1 : f->moe_launch + 1,
+        };
+        f->moe_launch = args.launch;
+        LAUNCH(f, rf_moe_decode(&args, f->stream));
+        return;
+    }
     if (f->o.trace == nullptr && layer->router.type == RF_F32) {
         const struct rf_router_f32_args args = {
             .weights = (const float *)(const void *)layer->router.data,
@@ -745,9 +788,6 @@ static void experts_tile(struct rf_forward *f, const struct rf_layer *layer, int
     if (f->o.llama_rounding) {
         in = round_view(f, RF_Q4_K, in, RF_HIDDEN);
     }
-    const size_t situ_count = (size_t)n * RF_EXPERTS_USED * RF_EXPERT_FF;
-    const uint32_t picks = n * RF_EXPERTS_USED;
-    const bool grouped = n > 1; /* one token: the tuned one-token kernels */
     float *s = scratch(f, situ_count);
     if (grouped) { /* the router grouped the picks */
         LAUNCH(f, rf_moe_matvec_situ_q4_k_grouped(layer->gate_up.data, layer->gate_up_stride,
@@ -766,7 +806,6 @@ static void experts_tile(struct rf_forward *f, const struct rf_layer *layer, int
         LAUNCH(f, rf_round_input(layer->down.type, s, (uint32_t)situ_count, rounded, f->stream));
         s_in = rounded;
     }
-    const bool q8 = layer->down.type == RF_Q8_0;
     if (grouped) {
         float *picked = scratch(f, (size_t)picks * RF_HIDDEN);
         LAUNCH(f, (q8 ? rf_moe_matvec_q8_0_grouped : rf_moe_matvec_q5_0_grouped)(
@@ -1328,7 +1367,7 @@ bool rf_forward_create(const struct rf_model *model, const struct rf_forward_opt
         RF_HIP_CHECK(hipMalloc(&weights, used * sizeof(float))) &&
         RF_HIP_CHECK(hipMalloc(&logits, (size_t)RF_BATCH_MAX * RF_VOCAB_PADDED * sizeof(float))) &&
         RF_HIP_CHECK(hipMalloc(&argmax, RF_BATCH_MAX * sizeof(int32_t))) &&
-        RF_HIP_CHECK(hipMalloc(&counter, ROUTER_COUNTERS * sizeof(uint32_t))) &&
+        RF_HIP_CHECK(hipMalloc(&counter, COUNTERS * sizeof(uint32_t))) &&
         RF_HIP_CHECK(hipMalloc(&groups, sizeof(struct rf_moe_groups))) &&
         RF_HIP_CHECK(hipMalloc(&sorted, sizeof(struct rf_moe_sorted))) &&
         (!options->features || RF_HIP_CHECK(hipMalloc(&features, features_bytes()))) &&
@@ -1351,6 +1390,7 @@ bool rf_forward_create(const struct rf_model *model, const struct rf_forward_opt
     f->logits = logits;
     f->argmax = argmax;
     f->counter = counter;
+    f->moe_counters = f->counter + ROUTER_COUNTERS;
     f->features = features;
     f->groups = groups;
     f->sorted = sorted;
@@ -1360,7 +1400,7 @@ bool rf_forward_create(const struct rf_model *model, const struct rf_forward_opt
     f->tier_threshold = tier_threshold;
     f->tier_tail = tier_tail;
     ok = ok && RF_HIP_CHECK(hipMemset(f->zero_id, 0, sizeof(int32_t))) &&
-         RF_HIP_CHECK(hipMemset(f->counter, 0, ROUTER_COUNTERS * sizeof(uint32_t))) &&
+         RF_HIP_CHECK(hipMemset(f->counter, 0, COUNTERS * sizeof(uint32_t))) &&
          RF_HIP_CHECK(hipMemset(f->attn_counters, 0,
                                 (size_t)RF_ATTENTION_GROUPS * RF_HEADS_KV * sizeof(uint32_t))) &&
          rf_forward_reset(f);
