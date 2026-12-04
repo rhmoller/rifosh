@@ -188,98 +188,238 @@ __global__ __launch_bounds__(half_head) void heads_kernel(rf_draft_heads_args a)
 
 // --- attention --------------------------------------------------------------------------------
 
-constexpr unsigned attention_chunk = RF_DRAFT_SPLIT;
-constexpr unsigned attention_partial = head + 2; // the sums, then m, then l
+constexpr unsigned attention_chunk = RF_DRAFT_SPLIT; // keys a workgroup takes at a time
+constexpr unsigned attention_partial = head + 2;     // the sums, then m, then l
+constexpr unsigned attention_max_splits = 32;
+constexpr unsigned attention_parts = threads / (head / 2); // threads per dimension pair
+static_assert(attention_chunk == threads);
 
-// Dimension d of query head h of token t: the output, or with several splits this split's
-// partial sums.
-__device__ void write_attention(const rf_draft_attention_args &a, unsigned h, unsigned t,
-                                unsigned d, float acc, float m, float l)
+// Keys in a slice: the fewest whole chunks that make at most attention_max_splits slices.
+uint32_t attention_per_split(uint32_t keys)
 {
-    if (gridDim.z == 1) {
-        a.out[t * a.out_stride + static_cast<size_t>(h) * head + d] = acc / l;
+    const uint32_t chunks = (keys + attention_chunk - 1) / attention_chunk;
+    return (chunks + attention_max_splits - 1) / attention_max_splits * attention_chunk;
+}
+
+// Slices of the keys; none empty.
+uint32_t attention_splits(uint32_t keys)
+{
+    return (keys + attention_per_split(keys) - 1) / attention_per_split(keys);
+}
+
+// One workgroup per (KV head g, slice of the keys) and Q queries: the group = heads / heads_kv
+// query heads of g for each token (query i is head g * group + i % group of token i / group;
+// Q may round that count up, the extra queries are zero and not written). Keys go in chunks
+// of 256 with a running max and sum per query (the usual online softmax):
+//   1. thread j: the logits of key j for every query, from one read of its row;
+//   2. a wave per query: the chunk's max, exp(logit - max), the sum;
+//   3. thread (part, pair): dimensions 2 pair, 2 pair + 1 of every query, over keys
+//      part, part + 4, ... (4 bytes of each value row a thread).
+// One slice writes out; more leave (sums, m, l) for the combine.
+// Dimensions d, d + 1 of query head h of token t: the output, or with several slices this
+// slice's partial sums (and m, l with d = 0).
+__device__ void write_attention(const rf_draft_attention_args &a, unsigned h, unsigned t,
+                                unsigned d, float s0, float s1, float m, float l)
+{
+    if (gridDim.y == 1) {
+        float *out = a.out + t * a.out_stride + static_cast<size_t>(h) * head + d;
+        out[0] = s0 / l;
+        out[1] = s1 / l;
         return;
     }
-    float *partial = a.partials + ((static_cast<size_t>(blockIdx.z) * a.tokens + t) * a.heads + h) *
+    float *partial = a.partials + ((static_cast<size_t>(blockIdx.y) * a.tokens + t) * a.heads + h) *
                                       attention_partial;
-    partial[d] = acc;
+    partial[d] = s0;
+    partial[d + 1] = s1;
     if (d == 0) {
         partial[head] = m;
         partial[head + 1] = l;
     }
 }
 
-// One workgroup per (query head, token, split of RF_DRAFT_SPLIT keys). Keys go in chunks with
-// a running max and sum (the usual online softmax); thread d % 128 accumulates dimension d
-// over every other key. One split writes out; more leave (sums, m, l) for the combine.
-__global__ __launch_bounds__(threads) void draft_attention_kernel(rf_draft_attention_args a)
+// Phase 1 for key `key` (thread j of a chunk): its logits for every query, into column j of
+// p (Q x attention_chunk), -inf past the chunk's n keys.
+template <unsigned Q>
+__device__ void draft_logits(const uint16_t *key, const float (&q)[Q][head], bool valid, float *p)
 {
-    __shared__ float q[head];
-    __shared__ float p[attention_chunk];
-    __shared__ float slots[waves_per_group];
-    __shared__ float halves[head];
-    const unsigned h = blockIdx.x;
-    const unsigned t = blockIdx.y;
-    const unsigned kv = h / (a.heads / a.heads_kv);
-    const size_t row = static_cast<size_t>(a.heads_kv) * head;
-    if (threadIdx.x < head) {
-        q[threadIdx.x] = a.q[t * a.q_stride + static_cast<size_t>(h) * head + threadIdx.x];
-    }
-    __syncthreads();
-    const unsigned d = threadIdx.x % head;
-    const unsigned part = threadIdx.x / head; // 0 or 1
-    float m = -INFINITY;
-    float l = 0.0f;
-    float acc = 0.0f;
-    const uint32_t lo = a.key_lo + blockIdx.z * attention_chunk;
-    const uint32_t hi = gridDim.z == 1 ? a.key_hi : min(a.key_hi, lo + attention_chunk);
-    for (uint32_t start = lo; start < hi; start += attention_chunk) {
-        const uint32_t n = min(attention_chunk, hi - start);
-        float local_max = -INFINITY;
-        for (uint32_t j = threadIdx.x; j < n && j < attention_chunk; j += blockDim.x) {
-            const auto *k = reinterpret_cast<const uint4 *>(a.k_cache + (start + j) * row +
-                                                            static_cast<size_t>(kv) * head);
-            float s = 0.0f;
-#pragma unroll 4
-            for (unsigned c = 0; c < head / 8; c++) {
-                const uint4 bits = k[c];
-                const uint32_t words[4] = {bits.x, bits.y, bits.z, bits.w};
+    float s[Q] = {};
+    if (valid) {
+        const auto *k = reinterpret_cast<const uint4 *>(key);
+        for (unsigned c = 0; c < head / 8; c++) {
+            const uint4 bits = k[c];
+            const uint32_t words[4] = {bits.x, bits.y, bits.z, bits.w};
+            float x[4][2];
 #pragma unroll
-                for (unsigned u = 0; u < 4; u++) {
-                    s += q[8 * c + 2 * u] * half_bits_to_float(static_cast<uint16_t>(words[u]));
-                    s += q[8 * c + 2 * u + 1] *
-                         half_bits_to_float(static_cast<uint16_t>(words[u] >> 16));
+            for (unsigned u = 0; u < 4; u++) {
+                x[u][0] = half_bits_to_float(static_cast<uint16_t>(words[u]));
+                x[u][1] = half_bits_to_float(static_cast<uint16_t>(words[u] >> 16));
+            }
+#pragma unroll
+            for (unsigned i = 0; i < Q; i++) {
+#pragma unroll
+                for (unsigned e = 0; e < 8; e++) {
+                    s[i] += q[i][8 * c + e] * x[e / 2][e % 2];
                 }
             }
-            s *= a.scale;
-            p[j] = s;
-            local_max = fmaxf(local_max, s);
         }
-        const float chunk_max = group_reduce<true>(local_max, slots);
-        const float new_m = fmaxf(m, chunk_max);
-        float local_sum = 0.0f;
-        for (uint32_t j = threadIdx.x; j < n && j < attention_chunk; j += blockDim.x) {
-            const float e = expf(p[j] - new_m);
-            p[j] = e;
-            local_sum += e;
-        }
-        const float chunk_sum = group_reduce<false>(local_sum, slots); // also orders the p writes
-        const float correction = expf(m - new_m);
-        l = l * correction + chunk_sum;
-        acc *= correction;
-        for (uint32_t j = part; j < n && j < attention_chunk; j += 2) {
-            acc += p[j] * half_bits_to_float(
-                              a.v_cache[(start + j) * row + static_cast<size_t>(kv) * head + d]);
-        }
-        m = new_m;
-        __syncthreads();
     }
+#pragma unroll
+    for (unsigned i = 0; i < Q; i++) {
+        p[i * attention_chunk + threadIdx.x] = valid ? s[i] : -INFINITY;
+    }
+}
+
+// Phase 2, a wave per query: the chunk's logits become exp(logit - m) with m the running max,
+// and state (m, l, correction) moves on.
+template <unsigned Q> __device__ void draft_weights(float *p, float (&state)[3][Q])
+{
+    const unsigned lane = threadIdx.x % wave;
+    for (unsigned i = threadIdx.x / wave; i < Q; i += waves_per_group) {
+        float *row = p + static_cast<size_t>(i) * attention_chunk;
+        float mx = -INFINITY;
+        for (unsigned j = lane; j < attention_chunk; j += wave) {
+            mx = fmaxf(mx, row[j]);
+        }
+        const float m = fmaxf(state[0][i], wave_max(mx));
+        float sum = 0.0f;
+        for (unsigned j = lane; j < attention_chunk; j += wave) {
+            const float e = expf(row[j] - m);
+            row[j] = e;
+            sum += e;
+        }
+        sum = wave_sum(sum);
+        if (lane == 0) {
+            const float correction = expf(state[0][i] - m);
+            state[1][i] = state[1][i] * correction + sum;
+            state[2][i] = correction;
+            state[0][i] = m;
+        }
+    }
+}
+
+// Phase 3, thread (part, pair): acc += weight times the value's dimensions 2 pair, 2 pair + 1,
+// over the chunk's keys part, part + attention_parts, ...; values at v, rows `row` apart.
+template <unsigned Q>
+__device__ void draft_accumulate(const uint16_t *v, size_t row, uint32_t n, const float *p,
+                                 const float (&correction)[Q], float (&acc)[Q][2])
+{
+    const unsigned part = threadIdx.x / (head / 2);
+#pragma unroll
+    for (unsigned i = 0; i < Q; i++) {
+        acc[i][0] *= correction[i];
+        acc[i][1] *= correction[i];
+    }
+    for (uint32_t j = part; j < n; j += attention_parts) {
+        const uint32_t bits = *reinterpret_cast<const uint32_t *>(v + j * row);
+        const float v0 = half_bits_to_float(static_cast<uint16_t>(bits));
+        const float v1 = half_bits_to_float(static_cast<uint16_t>(bits >> 16));
+#pragma unroll
+        for (unsigned i = 0; i < Q; i++) {
+            const float w = p[static_cast<size_t>(i) * attention_chunk + j];
+            acc[i][0] += w * v0;
+            acc[i][1] += w * v1;
+        }
+    }
+}
+
+// The 4 parts' sums added (0 + 2) + (1 + 3) into part 0's acc, through lds (Q x 2 x head
+// floats). Ends with a barrier.
+template <unsigned Q> __device__ void draft_add_parts(float *lds, float (&acc)[Q][2])
+{
+    static_assert(attention_parts == 4);
+    const unsigned part = threadIdx.x / (head / 2);
+    const unsigned d = 2 * (threadIdx.x % (head / 2));
+    const unsigned slot = part & 1U;
+    if (part >= 2) {
+#pragma unroll
+        for (unsigned i = 0; i < Q; i++) {
+            lds[(2 * i + slot) * head + d] = acc[i][0];
+            lds[(2 * i + slot) * head + d + 1] = acc[i][1];
+        }
+    }
+    __syncthreads();
+    if (part < 2) {
+#pragma unroll
+        for (unsigned i = 0; i < Q; i++) {
+            acc[i][0] += lds[(2 * i + slot) * head + d];
+            acc[i][1] += lds[(2 * i + slot) * head + d + 1];
+        }
+    }
+    __syncthreads();
     if (part == 1) {
-        halves[d] = acc;
+#pragma unroll
+        for (unsigned i = 0; i < Q; i++) {
+            lds[2 * i * head + d] = acc[i][0];
+            lds[2 * i * head + d + 1] = acc[i][1];
+        }
     }
     __syncthreads();
     if (part == 0) {
-        write_attention(a, h, t, d, acc + halves[d], m, l);
+#pragma unroll
+        for (unsigned i = 0; i < Q; i++) {
+            acc[i][0] += lds[2 * i * head + d];
+            acc[i][1] += lds[2 * i * head + d + 1];
+        }
+    }
+}
+
+// One workgroup per (KV head g, slice of per_split keys) and Q queries: the group = heads /
+// heads_kv query heads of g for each token (query i is head g * group + i % group of token
+// i / group; Q may round that count up, the extra queries are zero and not written). Keys
+// go in chunks of 256 with a running max and sum per query (the usual online softmax):
+//   1. thread j: the logits of key j for every query, from one read of its row;
+//   2. a wave per query: the chunk's max, exp(logit - max), the sum;
+//   3. thread (part, pair): dimensions 2 pair, 2 pair + 1 of every query, over keys
+//      part, part + 4, ... (4 bytes of each value row a thread).
+// One slice writes out; more leave (sums, m, l) for the combine.
+template <unsigned Q>
+__global__ __launch_bounds__(threads) void draft_attention_kernel(rf_draft_attention_args a,
+                                                                  uint32_t per_split)
+{
+    static_assert(2 * head == attention_chunk); // lds holds the parts' sums at the end
+    __shared__ float q[Q][head];
+    __shared__ float lds[Q * attention_chunk]; // p: logits, then weights
+    __shared__ float state[3][Q];              // m, l, the last chunk's correction
+    const unsigned g = blockIdx.x;
+    const unsigned group = a.heads / a.heads_kv;
+    const unsigned queries = group * a.tokens;
+    const size_t row = static_cast<size_t>(a.heads_kv) * head;
+    const size_t at = static_cast<size_t>(g) * head;
+    for (unsigned w = threadIdx.x; w < Q * head; w += threads) {
+        const unsigned i = w / head;
+        const size_t h = static_cast<size_t>(g) * group + i % group;
+        q[i][w % head] =
+            i < queries ? a.q[(i / group) * a.q_stride + h * head + w % head] * a.scale : 0.0f;
+    }
+    for (unsigned i = threadIdx.x; i < Q; i += threads) {
+        state[0][i] = -INFINITY;
+        state[1][i] = 0.0f;
+    }
+    const unsigned pair = threadIdx.x % (head / 2);
+    float acc[Q][2] = {};
+    const uint32_t lo = a.key_lo + blockIdx.y * per_split;
+    const uint32_t hi = min(a.key_hi, lo + per_split);
+    __syncthreads();
+    for (uint32_t start = lo; start < hi; start += attention_chunk) {
+        const uint32_t n = min(attention_chunk, hi - start);
+        draft_logits<Q>(a.k_cache + (start + threadIdx.x) * row + at, q, threadIdx.x < n, lds);
+        __syncthreads();
+        draft_weights<Q>(lds, state);
+        __syncthreads();
+        draft_accumulate<Q>(a.v_cache + start * row + at + static_cast<size_t>(2 * pair), row, n,
+                            lds, state[2], acc);
+        __syncthreads();
+    }
+    draft_add_parts<Q>(lds, acc);
+    if (threadIdx.x >= head / 2) {
+        return;
+    }
+#pragma unroll
+    for (unsigned i = 0; i < Q; i++) {
+        if (i < queries) {
+            write_attention(a, g * group + i % group, i / group, 2 * pair, acc[i][0], acc[i][1],
+                            state[0][i], state[1][i]);
+        }
     }
 }
 
@@ -619,13 +759,26 @@ extern "C" hipError_t rf_draft_attention(const rf_draft_attention_args *args, hi
         return hipErrorInvalidValue;
     }
     const uint32_t keys = args->key_hi - args->key_lo;
-    const uint32_t splits = (keys + attention_chunk - 1) / attention_chunk;
-    if (splits > 1 &&
-        (args->partials == nullptr ||
-         args->partial_floats < rf_draft_attention_partials(args->heads, args->tokens, keys))) {
+    const uint32_t splits = attention_splits(keys);
+    const uint32_t per_split = attention_per_split(keys);
+    const uint32_t queries = args->heads / args->heads_kv * args->tokens;
+    if (queries > RF_DRAFT_MAX_QUERIES ||
+        (splits > 1 &&
+         (args->partials == nullptr ||
+          args->partial_floats < rf_draft_attention_partials(args->heads, args->tokens, keys)))) {
         return hipErrorInvalidValue;
     }
-    draft_attention_kernel<<<dim3(args->heads, args->tokens, splits), threads, 0, stream>>>(*args);
+    const dim3 grid(args->heads_kv, splits);
+    if (queries <= 3) {
+        draft_attention_kernel<3><<<grid, threads, 0, stream>>>(*args, per_split);
+    } else if (queries <= 6) {
+        draft_attention_kernel<6><<<grid, threads, 0, stream>>>(*args, per_split);
+    } else if (queries <= 12) {
+        draft_attention_kernel<12><<<grid, threads, 0, stream>>>(*args, per_split);
+    } else {
+        draft_attention_kernel<RF_DRAFT_MAX_QUERIES>
+            <<<grid, threads, 0, stream>>>(*args, per_split);
+    }
     if (splits > 1) {
         draft_attention_combine_kernel<<<dim3(args->heads, args->tokens), head, 0, stream>>>(
             *args, splits);
@@ -635,7 +788,7 @@ extern "C" hipError_t rf_draft_attention(const rf_draft_attention_args *args, hi
 
 extern "C" size_t rf_draft_attention_partials(uint32_t heads, uint32_t tokens, uint32_t keys)
 {
-    const size_t splits = (static_cast<size_t>(keys) + attention_chunk - 1) / attention_chunk;
+    const size_t splits = attention_splits(keys);
     return splits * tokens * heads * attention_partial;
 }
 

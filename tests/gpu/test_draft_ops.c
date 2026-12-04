@@ -294,11 +294,10 @@ RF_TEST(heads_norm_and_rotate_like_the_reference)
 
 /* --- attention ---------------------------------------------------------------------------- */
 
-static void check_attention(uint32_t lo, uint32_t hi)
+static void check_attention(uint32_t lo, uint32_t hi, uint32_t tokens)
 {
     const uint32_t heads = 6;
     const uint32_t heads_kv = 2;
-    const uint32_t tokens = 3;
     const size_t q_width = (size_t)heads * RF_DRAFT_HEAD;
     const size_t kv_width = (size_t)heads_kv * RF_DRAFT_HEAD;
     float *q = random_host(tokens * q_width, 1, 1.0f);
@@ -379,12 +378,15 @@ static void check_attention(uint32_t lo, uint32_t hi)
 RF_TEST(attention_matches_reference)
 {
     require_gpu();
-    check_attention(0, 1);
-    check_attention(0, 100);
-    check_attention(30, 2049);  /* across a chunk */
-    check_attention(0, 5000);   /* 3 splits */
-    check_attention(7, 20000);  /* 10 splits, the last partly used */
-    check_attention(100, 2148); /* exactly one split */
+    /* 3 queries a KV head per token: 3, 6, 9 (as 12) and 24 */
+    check_attention(0, 1, 3);
+    check_attention(0, 100, 1);
+    check_attention(0, 256, 2);   /* exactly one chunk, no split */
+    check_attention(30, 2049, 8); /* 8 splits, the last partly used */
+    check_attention(0, 5000, 3);  /* 20 splits */
+    check_attention(7, 20000, 8); /* 27 splits of 3 chunks, the last partly used */
+    check_attention(100, 2148, 1);
+    check_attention(5, 70000, 8); /* 31 splits of 9 chunks */
     float *f = to_device(nullptr, 4096);
     uint16_t *halves = to_device(nullptr, 4096);
     struct rf_draft_attention_args a = {.q = f,
@@ -405,6 +407,12 @@ RF_TEST(attention_matches_reference)
     RF_CHECK(rf_draft_attention(&a, nullptr) == hipErrorInvalidValue);
     a.partials = f;
     a.partial_floats = rf_draft_attention_partials(4, 1, RF_DRAFT_SPLIT + 1) - 1;
+    RF_CHECK(rf_draft_attention(&a, nullptr) == hipErrorInvalidValue);
+    a.partial_floats = rf_draft_attention_partials(4, 1, RF_DRAFT_SPLIT + 1);
+    RF_CHECK(RF_HIP_CHECK(rf_draft_attention(&a, nullptr)));
+    a.key_hi = 4;
+    a.heads = 8;
+    a.tokens = RF_DRAFT_MAX_QUERIES / 4 + 1; /* 4 queries a KV head per token */
     RF_CHECK(rf_draft_attention(&a, nullptr) == hipErrorInvalidValue);
     release(halves);
     release(f);

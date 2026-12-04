@@ -91,8 +91,23 @@ times a block of 7 drafts (p_min 0) at the bench's position:
 Its global layer still reads every key once per (head, token) workgroup, 24 x 8 times a
 block; the target's kernel reads them once per KV head. That is the ~25 ms at 128K.
 
+Then the target's way: a workgroup per (KV head, slice of the keys) takes all 3 x tokens
+queries of that head (up to RF_DRAFT_MAX_QUERIES = 24, templated as 3, 6, 12 or 24): a
+thread per key computes every query's logit from one read of the key, a wave per query
+keeps the running max and sum, and a thread per (part of 4, pair of dimensions) adds up
+the values, 4 bytes of each row a thread. Slices are whole chunks of 256 keys, at most 32
+of them, so at short context there are fewer, smaller workgroups; the combine is unchanged.
+
+| context | drafter block of 7, before | after |
+|---|---|---|
+| 1024 | 9.9 ms | 8.9 ms |
+| 16000 | 12.8 ms | 9.5 ms |
+| 65536 | 21.9 ms | 11.2 ms |
+| 131072 | 35.1 ms | 14.0 ms |
+
+Acceptance on the spec test's prompt is unchanged (37 of 70 drafts at 7 a round).
+
 ## Next
 
-- The drafter's global-layer attention the target's way (once per KV head and batch).
 - JetBrains' two-tier KV, to read ~1/8 of the 32 KiB per key per step.
 - Prefill is ~140 tok/s: a 128K prompt takes 15 minutes.

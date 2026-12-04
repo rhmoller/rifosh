@@ -103,6 +103,8 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
   1024 keys, still bit for bit the same in a batch as alone. At 128K
   with top 4096: 47.0 → 30.0 ms a token, top-1 the same as exact on 64 of 64 steps
   (KLD 0.002); top 1024: 28.5 ms, 95.3%.
+- **Drafter attention once per KV head**: a block of 7 drafts at 128K, 35.1 → 14.0 ms
+  (1K: 9.9 → 8.9). [Entry](2026-12-04-long-context-attention.md#the-drafter-past-16k-keys).
   [Entry](2026-12-04-two-tier-kv.md).
 
 ## Next
@@ -113,8 +115,7 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
 2. A longer golden dump, to watch free-running drift over hundreds of tokens and to run past
    the 1024-token window.
 3. A tokenizer encoder, so the CLI takes text; compute-bound prefill kernels.
-4. Long context, the rest: the drafter's global-layer attention reads its keys 24 x 8 times
-   a block (35 ms a block at 128K, against 10 at 1K), prefill (~140 tok/s, so a
+4. Long context, the rest: prefill (~140 tok/s, so a
    128K prompt takes 15 minutes). The 8 global visits read 32 KiB of K/V per key per step
    (~160 GB/s measured: 47.7 ms a token at 128K).
    Two-tier KV is in (opt-in); next for it: the tail from the 1-bit values, and making it
