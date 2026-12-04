@@ -112,6 +112,7 @@ How it computes (checked by acceptance equal to llama.cpp's, `notes/2026-12-04-d
 - Markov head, one draft at a time: joint = joint_proj·[state, w1[prev], hidden_i, f_rnn] + b (5120 → 768, three parts); state = cand + sigmoid(j0)·(state − cand) with cand = tanh(j1); logits += w2·tanh(j2) + b2. prev starts at the anchor token, state at 0; f_rnn = rms_norm(Σ markov_ctx_mix[i]·feature_i)·markov_ctx_norm of the last committed token.
 - Acceptance is prompt-dependent: 69% of 3-token drafts on code, ~23% on "The capital of France is" (llama.cpp and rifosh alike).
 - The Markov w2 rows have norms ~1.2 (max 3.3) and |tanh(j2)| reaches 16, so a norm bound cannot prune the vocabulary for the argmax.
+- w2 as Q8_0 (32-value blocks, F16 scale), quantized at load, accepts exactly the same drafts as BF16 on five prompts and reads 272 bytes a row instead of 512: the pick goes from 524 to 324 µs a step. rifosh's drafts are then no longer bit-for-bit llama.cpp's; the output tokens are unaffected. ([notes/2026-12-04-batch-segments.md](notes/2026-12-04-batch-segments.md))
 - Drafting until the drafter's own probability falls under p_min = 0.8 (up to 7 drafts) beats any fixed draft length on every prompt tried; the late drafts of a fixed length are mostly rejected. In float that probability can be exactly 1.
 - On prose the drafter's first draft is usually under p_min, in runs of rounds; skipping the drafter after two such rounds keeps speculation from costing more than plain decoding.
 

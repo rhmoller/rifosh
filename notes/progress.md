@@ -142,6 +142,9 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
   A batch's routing by wave-wide argmax per token: n = 8 → 45.88 ms.
   The rms_norm after each controller as its third phase: a token → 19.31 ms, plain 51.5
   tok/s.
+  The drafter's Markov head w2 as Q8_0, quantized at load: the pick 524 → 324 µs a step,
+  the same drafts accepted on five prompts, speculative 92.3 → 93.9 tok/s on the Python
+  prompt.
   [Entry](2026-12-04-batch-segments.md).
 - **Drafter attention once per KV head**: a block of 7 drafts at 128K, 35.1 → 14.0 ms
   (1K: 9.9 → 8.9). [Entry](2026-12-04-long-context-attention.md#the-drafter-past-16k-keys).

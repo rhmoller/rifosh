@@ -324,8 +324,42 @@ The draft policy after all this, 128 tokens, tok/s (before the controller change
 (C, JSON, prose and France are new texts in the spirit of the drafter entry's, given with
 `-f`, so not the same prompts.)
 
+## The drafter's Markov pick in 8 bits
+
+Every draft step, `rf_markov_pick` reads the Markov head's `markov_w2` (BF16, 256 values for
+each of ~200k vocabulary rows, 102 MB). That took 524 µs a step (~195 GB/s), 73 ms of the
+1.39 s speculative decode on the Python prompt. The drafter now quantizes it to Q8_0 when it
+loads (`rf_markov_w2_quantize`: ggml's quantize_row_q8_0, per 32 values a scale of max |x| /
+127 as F16). The quants and scales live in two arrays, 272 bytes a row, 54 MB in all. The
+BF16 path stays in `rf_markov_pick` (w2 set), but the drafter no longer uses it.
+
+The drafts are no longer exactly llama.cpp's DSpark drafts, but the generated tokens are the
+target's greedy tokens either way. Over 128 tokens, on the five prompts of the p_min table,
+the drafts accepted did not change at all:
+
+| | code | C | JSON | prose | France |
+|---|---|---|---|---|---|
+| accepted, BF16 | 96 of 116 | 84 of 113 | 110 of 114 | 30 of 45 | 15 of 24 |
+| accepted, Q8_0 | 96 of 116 | 84 of 113 | 110 of 114 | 30 of 45 | 15 of 24 |
+| tok/s, BF16 | 92.3 | 78.2 | 114.6 | 51.4 | 50.0 |
+| tok/s, Q8_0 | 93.9 | 79.4 | 116.9 | 51.8 | 50.3 |
+
+The kernel, µs a working step (median, kernel trace):
+
+- the BF16 kernel's layout with 8 bytes a lane (8 quants and their block's scale), 16 rows
+  a wave: 408;
+- the same with 32 rows a wave: 442. More loads in flight did not help;
+- `markov_pick_q8_kernel`: two rows to a 16-byte load (half a wave a row, 16 quants a lane),
+  32 rows a wave: 324 (~168 GB/s). Lane j keeps row j's dot product for the softmax summary,
+  as before.
+
+The pick is now 45 ms of the decode instead of 73. The tests run the pick cases on both
+paths (the reference uses the dequantized weights) and compare the quantizer bit for bit with
+a host Q8_0, an all-zero block included. Taking the wrong half of a pair, or truncating
+instead of rounding, fails them.
+
 ## Next
 
 In the speculative profile, after these changes the target's grouped MoE kernels are still
-~60% of a round. The rest of a round is the drafter (~4.4 ms busy, over half of it the
-Markov pick's 102 MB of BF16 a step, already near the bus) and ~3 ms of launch gaps.
+~60% of a round. The rest of a round is the drafter (~3.5 ms busy, of it the Markov pick's 54 MB of
+Q8_0 a step) and ~3 ms of launch gaps.

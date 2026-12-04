@@ -587,14 +587,35 @@ RF_TEST(markov_step_matches_reference)
     free(w1);
 }
 
+/* rf_markov_w2_quantize on the host: ggml's quantize_row_q8_0 per 32 values. */
+static void host_quantize_w2(const uint16_t *w2, size_t blocks, int8_t *q, uint16_t *d)
+{
+    for (size_t b = 0; b < blocks; b++) {
+        float amax = 0.0f;
+        for (size_t i = 0; i < 32; i++) {
+            amax = fmaxf(amax, fabsf((float)from_bf16(w2[b * 32 + i])));
+        }
+        const float scale = amax / 127.0f;
+        const float inv = scale != 0.0f ? 1.0f / scale : 0.0f;
+        for (size_t i = 0; i < 32; i++) {
+            const float r = roundf((float)from_bf16(w2[b * 32 + i]) * inv);
+            q[b * 32 + i] = (int8_t)r;
+        }
+        const _Float16 h = (_Float16)scale;
+        memcpy(&d[b], &h, sizeof h);
+    }
+}
+
 /* One pick against a double reference: the argmax (lowest on ties) and its probability. */
 struct pick_case {
     uint32_t rows;
     float softcap;
-    bool tie; /* rows 100 and rows - 2 identical and far above the rest */
+    bool tie;       /* rows 100 and rows - 2 identical and far above the rest */
+    bool quantized; /* w2 as rf_markov_w2_quantize gives it */
 };
 
-static void reference_pick(const uint16_t *w2, const float *bias, const float *markov,
+/* w: rows x RF_DRAFT_RANK, the weights the pick should see */
+static void reference_pick(const double *w, const float *bias, const float *markov,
                            const float *base, uint32_t rows, float softcap, uint32_t *best,
                            double *p, double *second_gap)
 {
@@ -603,7 +624,7 @@ static void reference_pick(const uint16_t *w2, const float *bias, const float *m
     for (uint32_t r = 0; r < rows; r++) {
         double s = 0.0;
         for (uint32_t i = 0; i < RF_DRAFT_RANK; i++) {
-            s += from_bf16(w2[(size_t)r * RF_DRAFT_RANK + i]) * (double)markov[i];
+            s += w[(size_t)r * RF_DRAFT_RANK + i] * (double)markov[i];
         }
         l[r] = s + (double)bias[r] + (double)base[r];
         if (softcap > 0.0f) {
@@ -627,6 +648,45 @@ static void reference_pick(const uint16_t *w2, const float *bias, const float *m
     free(l);
 }
 
+/* A pick's device buffers, for release. */
+struct pick_device {
+    uint16_t *w2;
+    int8_t *q;
+    uint16_t *d;
+    float *floats[5]; /* bias, markov, base, partials, p */
+    int32_t *ints;
+};
+
+/* The weights a pick sees, on the host (BF16 or its Q8_0, dequantized), and on the device in
+ * a's w2 or w2_q and w2_d. */
+static double *pick_weights(const uint16_t *w2, uint32_t rows, bool quantized,
+                            struct pick_device *dev, struct rf_markov_pick_args *a)
+{
+    const size_t values = (size_t)rows * RF_DRAFT_RANK;
+    double *w = host_alloc(values * sizeof *w);
+    if (!quantized) {
+        for (size_t i = 0; i < values; i++) {
+            w[i] = from_bf16(w2[i]);
+        }
+        dev->w2 = to_device(w2, values * sizeof *w2);
+        a->w2 = dev->w2;
+        return w;
+    }
+    int8_t *q = host_alloc(values);
+    uint16_t *d = host_alloc(values / 32 * sizeof *d);
+    host_quantize_w2(w2, values / 32, q, d);
+    for (size_t i = 0; i < values; i++) {
+        w[i] = from_half(d[i / 32]) * q[i];
+    }
+    dev->q = to_device(q, values);
+    dev->d = to_device(d, values / 32 * sizeof *d);
+    a->w2_q = dev->q;
+    a->w2_d = dev->d;
+    free(d);
+    free(q);
+    return w;
+}
+
 static void check_pick(struct pick_case c)
 {
     const uint32_t rows = c.rows;
@@ -642,35 +702,32 @@ static void check_pick(struct pick_case c)
         base[100] = 60.0f;
         base[twin] = 60.0f;
     }
+    struct pick_device dev = {0};
+    struct rf_markov_pick_args a = {.rows = rows, .softcap = c.softcap, .step = 3, .p_min = 0.0f};
+    double *w = pick_weights(w2, rows, c.quantized, &dev, &a);
     uint32_t want = 0;
     double want_p = 0.0;
     double gap = 0.0;
-    reference_pick(w2, bias, markov, base, rows, c.softcap, &want, &want_p, &gap);
-    uint16_t *dw2 = to_device(w2, (size_t)rows * RF_DRAFT_RANK * 2);
-    float *dbias = to_device(bias, rows * sizeof(float));
-    float *dmarkov = to_device(markov, RF_DRAFT_RANK * sizeof(float));
-    float *dbase = to_device(base, rows * sizeof(float));
-    float *dpartials = to_device(nullptr, rf_markov_pick_partials(rows) * sizeof(float));
+    reference_pick(w, bias, markov, base, rows, c.softcap, &want, &want_p, &gap);
     const int32_t start[2] = {-7, 0}; /* pick, stop */
-    int32_t *dints = to_device(start, sizeof start);
-    float *dp = to_device(nullptr, sizeof(float));
-    struct rf_markov_pick_args a = {.w2 = dw2,
-                                    .bias = dbias,
-                                    .markov = dmarkov,
-                                    .base = dbase,
-                                    .rows = rows,
-                                    .softcap = c.softcap,
-                                    .partials = dpartials,
-                                    .pick = dints,
-                                    .p = dp,
-                                    .stop = dints + 1,
-                                    .step = 3,
-                                    .p_min = 0.0f};
+    dev.floats[0] = to_device(bias, rows * sizeof(float));
+    dev.floats[1] = to_device(markov, RF_DRAFT_RANK * sizeof(float));
+    dev.floats[2] = to_device(base, rows * sizeof(float));
+    dev.floats[3] = to_device(nullptr, rf_markov_pick_partials(rows) * sizeof(float));
+    dev.floats[4] = to_device(nullptr, sizeof(float));
+    dev.ints = to_device(start, sizeof start);
+    a.bias = dev.floats[0];
+    a.markov = dev.floats[1];
+    a.base = dev.floats[2];
+    a.partials = dev.floats[3];
+    a.p = dev.floats[4];
+    a.pick = dev.ints;
+    a.stop = dev.ints + 1;
     RF_CHECK(RF_HIP_CHECK(rf_markov_pick(&a, nullptr)));
     int32_t got[2];
-    from_device(got, dints, sizeof got);
+    from_device(got, dev.ints, sizeof got);
     float got_p = 0.0f;
-    from_device(&got_p, dp, sizeof got_p);
+    from_device(&got_p, a.p, sizeof got_p);
     if (c.tie) {
         RF_CHECK_INT_EQ(got[0], 100);
     } else if (gap > 1e-4) {
@@ -681,21 +738,22 @@ static void check_pick(struct pick_case c)
     /* p_min above p stops at this step; a set stop leaves the pick alone */
     a.p_min = 1.0f;
     RF_CHECK(RF_HIP_CHECK(rf_markov_pick(&a, nullptr)));
-    from_device(got, dints, sizeof got);
+    from_device(got, dev.ints, sizeof got);
     RF_CHECK_INT_EQ(got[1], 3);
-    RF_CHECK(RF_HIP_CHECK(hipMemcpy(dints, start, sizeof(int32_t), hipMemcpyHostToDevice)));
+    RF_CHECK(RF_HIP_CHECK(hipMemcpy(dev.ints, start, sizeof(int32_t), hipMemcpyHostToDevice)));
     a.step = 4;
     RF_CHECK(RF_HIP_CHECK(rf_markov_pick(&a, nullptr)));
-    from_device(got, dints, sizeof got);
+    from_device(got, dev.ints, sizeof got);
     RF_CHECK_INT_EQ(got[0], -7);
     RF_CHECK_INT_EQ(got[1], 3);
-    release(dp);
-    release(dints);
-    release(dpartials);
-    release(dbase);
-    release(dmarkov);
-    release(dbias);
-    release(dw2);
+    release(dev.w2);
+    release(dev.q);
+    release(dev.d);
+    for (size_t i = 0; i < sizeof dev.floats / sizeof dev.floats[0]; i++) {
+        release(dev.floats[i]);
+    }
+    release(dev.ints);
+    free(w);
     free(base);
     free(markov);
     free(bias);
@@ -705,11 +763,50 @@ static void check_pick(struct pick_case c)
 RF_TEST(markov_pick_matches_reference)
 {
     require_gpu();
-    check_pick((struct pick_case){.rows = 1001, .softcap = 30.0f});
-    check_pick((struct pick_case){.rows = 1001, .softcap = 0.0f});
-    /* more workgroups than the final kernel has threads */
-    check_pick((struct pick_case){.rows = 70001, .softcap = 30.0f});
-    check_pick((struct pick_case){.rows = 70001, .softcap = 30.0f, .tie = true});
+    for (int quantized = 0; quantized <= 1; quantized++) {
+        const bool q = quantized != 0;
+        check_pick((struct pick_case){.rows = 1001, .softcap = 30.0f, .quantized = q});
+        check_pick((struct pick_case){.rows = 1001, .softcap = 0.0f, .quantized = q});
+        /* more workgroups than the final kernel has threads */
+        check_pick((struct pick_case){.rows = 70001, .softcap = 30.0f, .quantized = q});
+        check_pick(
+            (struct pick_case){.rows = 70001, .softcap = 30.0f, .tie = true, .quantized = q});
+    }
+}
+
+/* rf_markov_w2_quantize gives ggml's Q8_0 bits, an all-zero block included. */
+RF_TEST(markov_w2_quantize_matches_ggml)
+{
+    require_gpu();
+    const uint32_t rows = 1001;
+    const size_t values = (size_t)rows * RF_DRAFT_RANK;
+    uint16_t *w2 = random_bf16(values, 9, 0.1f);
+    memset(w2 + 64, 0, 32 * sizeof *w2);
+    w2[5 * 32 + 7] = to_bf16(-3.0f); /* a block whose largest is negative */
+    int8_t *want_q = host_alloc(values);
+    uint16_t *want_d = host_alloc(values / 32 * sizeof *want_d);
+    host_quantize_w2(w2, values / 32, want_q, want_d);
+    uint16_t *dw2 = to_device(w2, values * sizeof *w2);
+    int8_t *dq = to_device(nullptr, values);
+    uint16_t *dd = to_device(nullptr, values / 32 * sizeof *dd);
+    RF_CHECK(RF_HIP_CHECK(rf_markov_w2_quantize(dw2, rows, dq, dd, nullptr)));
+    int8_t *got_q = host_alloc(values);
+    uint16_t *got_d = host_alloc(values / 32 * sizeof *got_d);
+    from_device(got_q, dq, values);
+    from_device(got_d, dd, values / 32 * sizeof *got_d);
+    RF_CHECK(memcmp(got_q, want_q, values) == 0);
+    RF_CHECK(memcmp(got_d, want_d, values / 32 * sizeof *got_d) == 0);
+    RF_CHECK_INT_EQ(want_q[5 * 32 + 7], -127);
+    RF_CHECK(rf_markov_w2_quantize(dw2, 0, dq, dd, nullptr) == hipErrorInvalidValue);
+    RF_CHECK(rf_markov_w2_quantize(nullptr, rows, dq, dd, nullptr) == hipErrorInvalidValue);
+    release(dd);
+    release(dq);
+    release(dw2);
+    free(got_d);
+    free(got_q);
+    free(want_d);
+    free(want_q);
+    free(w2);
 }
 
 RF_TEST(markov_pick_refuses_bad_arguments)
@@ -731,6 +828,20 @@ RF_TEST(markov_pick_refuses_bad_arguments)
     RF_CHECK(RF_HIP_CHECK(rf_markov_pick(&good, nullptr)));
     struct rf_markov_pick_args a = good;
     a.w2 = dw2 + 1;
+    RF_CHECK(rf_markov_pick(&a, nullptr) == hipErrorInvalidValue);
+    /* quantized: both parts, the quants 16-byte aligned */
+    a = good;
+    a.w2 = nullptr;
+    a.w2_q = (const int8_t *)dw2;
+    a.w2_d = dw2;
+    RF_CHECK(RF_HIP_CHECK(rf_markov_pick(&a, nullptr)));
+    a.w2_q = (const int8_t *)dw2 + 8;
+    RF_CHECK(rf_markov_pick(&a, nullptr) == hipErrorInvalidValue);
+    a.w2_q = (const int8_t *)dw2;
+    a.w2_d = nullptr;
+    RF_CHECK(rf_markov_pick(&a, nullptr) == hipErrorInvalidValue);
+    a.w2_d = dw2;
+    a.w2_q = nullptr;
     RF_CHECK(rf_markov_pick(&a, nullptr) == hipErrorInvalidValue);
     a = good;
     a.rows = 0;

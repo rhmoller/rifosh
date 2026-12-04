@@ -7,6 +7,7 @@
 
 #include <hip/hip_runtime.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 
@@ -669,6 +670,105 @@ __global__ __launch_bounds__(threads) void markov_pick_kernel(rf_markov_pick_arg
     }
 }
 
+// markov_pick_kernel on rf_markov_w2_quantize's rows (272 bytes each): a wave takes
+// q8_rows_per_wave rows, two to a 16-byte load (lanes 0-15 the even row, 16-31 the odd one;
+// lane l of a half the 16 quants from 16 (l % 16), in block (l % 16) / 2). An 8-byte load per
+// lane and row, as BF16's layout would give, ran at 133 GB/s (408 us a step).
+constexpr unsigned q8_rows_per_wave = 32;
+constexpr unsigned q8_pick_group_rows = waves_per_group * q8_rows_per_wave;
+
+__global__ __launch_bounds__(threads) void markov_pick_q8_kernel(rf_markov_pick_args a)
+{
+    __shared__ summary slots[waves_per_group];
+    if (a.stop != nullptr && *a.stop != 0) {
+        return;
+    }
+    const unsigned lane = threadIdx.x % wave;
+    const unsigned part = lane % 16; // the lane's 16 values of a row
+    const unsigned half = lane / 16; // the row of a pair
+    float m[16];
+#pragma unroll
+    for (unsigned i = 0; i < 16; i++) {
+        m[i] = a.markov[16 * part + i];
+    }
+    const uint32_t first = (blockIdx.x * waves_per_group + threadIdx.x / wave) * q8_rows_per_wave;
+    constexpr unsigned loads = q8_rows_per_wave / 2;
+    uint4 bits[loads];
+    float scale[loads];
+#pragma unroll
+    for (unsigned j = 0; j < loads; j++) {
+        const size_t row = first + 2 * j + half;
+        const bool in = row < a.rows;
+        bits[j] = in ? *reinterpret_cast<const uint4 *>(a.w2_q + row * rank + size_t{16} * part)
+                     : uint4{0, 0, 0, 0};
+        scale[j] = in ? half_bits_to_float(a.w2_d[row * (rank / 32) + part / 2]) : 0.0f;
+    }
+    // lane j's row: its bias and base, loaded with the weights
+    const uint32_t mine_row = first + lane;
+    const bool has_row = mine_row < a.rows;
+    const float row_bias = has_row ? a.bias[mine_row] : 0.0f;
+    const float row_base = has_row ? a.base[mine_row] : 0.0f;
+    float mine_dot = 0.0f;
+#pragma unroll
+    for (unsigned j = 0; j < loads; j++) {
+        const uint32_t words[4] = {bits[j].x, bits[j].y, bits[j].z, bits[j].w};
+        float s = 0.0f;
+#pragma unroll
+        for (unsigned i = 0; i < 16; i++) {
+            const auto q = static_cast<int8_t>(static_cast<uint8_t>(words[i / 4] >> (8 * (i % 4))));
+            s += m[i] * static_cast<float>(q);
+        }
+        s *= scale[j];
+        for (unsigned offset = 8; offset > 0; offset /= 2) {
+            s += __shfl_xor(s, static_cast<int>(offset), 16);
+        }
+        // every lane of half h holds row 2 j + h; lane 2 j + h takes it
+        const float row_dot = __shfl(s, static_cast<int>((lane % 2) * 16), static_cast<int>(wave));
+        if (lane / 2 == j) {
+            mine_dot = row_dot;
+        }
+    }
+    summary mine = {0.0f, 0.0f, 0};
+    if (has_row) {
+        float l = (mine_dot + row_bias) + row_base;
+        if (a.softcap > 0.0f) {
+            l = a.softcap * tanhf(l / a.softcap);
+        }
+        mine = {l, 1.0f, mine_row};
+    }
+    const summary g = group_combine(mine, slots);
+    if (threadIdx.x == 0) {
+        float *mine_partial = a.partials + static_cast<size_t>(3) * blockIdx.x;
+        mine_partial[0] = g.m;
+        mine_partial[1] = g.s;
+        mine_partial[2] = __builtin_bit_cast(float, g.i);
+    }
+}
+
+// One thread per Q8_0 block of 32 (rf_markov_w2_quantize).
+__global__ void markov_w2_quantize_kernel(const uint16_t *w2, uint32_t blocks, int8_t *q,
+                                          uint16_t *d)
+{
+    const unsigned b = blockIdx.x * blockDim.x + threadIdx.x;
+    if (b >= blocks) {
+        return;
+    }
+    float x[32];
+    float amax = 0.0f;
+#pragma unroll
+    for (unsigned i = 0; i < 32; i++) {
+        x[i] = bf16_to_float(w2[static_cast<size_t>(b) * 32 + i]);
+        amax = fmaxf(amax, fabsf(x[i]));
+    }
+    const float scale = amax / 127.0f;
+    const float inv = scale != 0.0f ? 1.0f / scale : 0.0f;
+#pragma unroll
+    for (unsigned i = 0; i < 32; i++) {
+        q[static_cast<size_t>(b) * 32 + i] = static_cast<int8_t>(roundf(x[i] * inv));
+    }
+    d[b] = __builtin_bit_cast(uint16_t, static_cast<_Float16>(scale));
+}
+
 __global__
 __launch_bounds__(pick_final_threads) void markov_pick_final_kernel(rf_markov_pick_args a,
                                                                     uint32_t groups)
@@ -834,21 +934,41 @@ extern "C" hipError_t rf_markov_step(const rf_markov_step_args *args, hipStream_
     return hipGetLastError();
 }
 
+extern "C" hipError_t rf_markov_w2_quantize(const uint16_t *w2, uint32_t rows, int8_t *q,
+                                            uint16_t *d, hipStream_t stream)
+{
+    if (w2 == nullptr || q == nullptr || d == nullptr || rows == 0) {
+        return hipErrorInvalidValue;
+    }
+    const uint32_t blocks = rows * (rank / 32);
+    markov_w2_quantize_kernel<<<groups_for(blocks, threads), threads, 0, stream>>>(w2, blocks, q,
+                                                                                   d);
+    return hipGetLastError();
+}
+
 extern "C" size_t rf_markov_pick_partials(uint32_t rows)
 {
-    return 3 * static_cast<size_t>(groups_for(rows, pick_group_rows));
+    return 3 * static_cast<size_t>(groups_for(rows, std::min(pick_group_rows, q8_pick_group_rows)));
 }
 
 extern "C" hipError_t rf_markov_pick(const rf_markov_pick_args *args, hipStream_t stream)
 {
-    if (args == nullptr || args->w2 == nullptr || args->bias == nullptr ||
+    const bool quantized = args != nullptr && args->w2 == nullptr && args->w2_q != nullptr &&
+                           args->w2_d != nullptr && aligned16(args->w2_q);
+    if (args == nullptr || (args->w2 == nullptr && !quantized) ||
+        (args->w2 != nullptr && !aligned16(args->w2)) || args->bias == nullptr ||
         args->markov == nullptr || args->base == nullptr || args->partials == nullptr ||
-        args->pick == nullptr || args->p == nullptr || args->rows == 0 || !aligned16(args->w2) ||
+        args->pick == nullptr || args->p == nullptr || args->rows == 0 ||
         (args->stop != nullptr && args->step <= 0)) {
         return hipErrorInvalidValue;
     }
-    const unsigned groups = groups_for(args->rows, pick_group_rows);
-    markov_pick_kernel<<<groups, threads, 0, stream>>>(*args);
+    const unsigned groups =
+        groups_for(args->rows, quantized ? q8_pick_group_rows : pick_group_rows);
+    if (quantized) {
+        markov_pick_q8_kernel<<<groups, threads, 0, stream>>>(*args);
+    } else {
+        markov_pick_kernel<<<groups, threads, 0, stream>>>(*args);
+    }
     markov_pick_final_kernel<<<1, pick_final_threads, 0, stream>>>(*args, groups);
     return hipGetLastError();
 }

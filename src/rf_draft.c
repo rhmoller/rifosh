@@ -44,6 +44,8 @@ struct rf_draft_model {
     float markov_ctx_mix[RF_FEATURES]; /* host */
     const uint16_t *markov_w1;         /* BF16, RF_VOCAB x RF_DRAFT_RANK */
     const uint16_t *markov_w2;
+    int8_t *markov_w2_q;   /* rf_markov_w2_quantize of markov_w2 (device) */
+    uint16_t *markov_w2_d; /* and its scales */
     const float *markov_w2_bias;
     const uint16_t *joint; /* BF16, 3 rank x (2 rank + 2 hidden) */
     const float *joint_bias;
@@ -264,6 +266,29 @@ static bool upload(struct loader *l)
     return true;
 }
 
+/* The Markov head's w2 as Q8_0 (rf_markov_w2_quantize), which rf_markov_pick reads in half
+ * the bytes (notes/2026-12-04-batch-segments.md). */
+static void quantize_w2(struct loader *l)
+{
+    struct rf_draft_model *m = l->m;
+    void *q = nullptr;
+    void *d = nullptr;
+    const size_t values = (size_t)RF_VOCAB * RF_DRAFT_RANK;
+    if (!RF_HIP_CHECK(hipMalloc(&q, values)) ||
+        !RF_HIP_CHECK(hipMalloc(&d, values / 32 * sizeof(uint16_t)))) {
+        (void)RF_HIP_CHECK(hipFree(q));
+        fail(l, "cannot allocate the quantized Markov head");
+        return;
+    }
+    m->markov_w2_q = q;
+    m->markov_w2_d = d;
+    if (!RF_HIP_CHECK(rf_markov_w2_quantize(m->markov_w2, RF_VOCAB, m->markov_w2_q, m->markov_w2_d,
+                                            nullptr)) ||
+        !RF_HIP_CHECK(hipDeviceSynchronize())) {
+        fail(l, "quantizing the Markov head failed");
+    }
+}
+
 bool rf_draft_model_load(const char *path, struct rf_draft_model **out, char *error,
                          size_t error_size)
 {
@@ -284,6 +309,9 @@ bool rf_draft_model_load(const char *path, struct rf_draft_model **out, char *er
     if (l.ok && upload(&l)) {
         load_tensors(&l);
     }
+    if (l.ok) {
+        quantize_w2(&l);
+    }
     if (!l.ok) {
         rf_draft_model_free(m);
         return false;
@@ -296,6 +324,12 @@ void rf_draft_model_free(struct rf_draft_model *model)
 {
     if (model == nullptr) {
         return;
+    }
+    if (model->markov_w2_q != nullptr) {
+        (void)RF_HIP_CHECK(hipFree(model->markov_w2_q));
+    }
+    if (model->markov_w2_d != nullptr) {
+        (void)RF_HIP_CHECK(hipFree(model->markov_w2_d));
     }
     if (model->device != nullptr) {
         (void)RF_HIP_CHECK(hipFree(model->device));
@@ -608,7 +642,8 @@ bool rf_draft_block(struct rf_draft *d, int32_t anchor, uint32_t n, float p_min,
                                               .markov = d->markov,
                                               .stop = stop};
         LAUNCH(d, rf_markov_step(&s, d->stream));
-        const struct rf_markov_pick_args p = {.w2 = m->markov_w2,
+        const struct rf_markov_pick_args p = {.w2_q = m->markov_w2_q,
+                                              .w2_d = m->markov_w2_d,
                                               .bias = m->markov_w2_bias,
                                               .markov = d->markov,
                                               .base = d->base + (size_t)(i - 1) * RF_VOCAB_PADDED,

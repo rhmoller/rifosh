@@ -140,7 +140,11 @@ struct rf_markov_step_args {
  * *p < p_min. partials is device scratch of rf_markov_pick_partials(rows) floats.
  */
 struct rf_markov_pick_args {
+    /* BF16, rows x RF_DRAFT_RANK (llama.cpp's picks); or null, and the Q8_0 of it from
+     * rf_markov_w2_quantize in w2_q (16-byte aligned) and w2_d */
     const uint16_t *w2;
+    const int8_t *w2_q;
+    const uint16_t *w2_d;
     const float *bias;
     const float *markov;
     const float *base;
@@ -155,6 +159,15 @@ struct rf_markov_pick_args {
 };
 
 size_t rf_markov_pick_partials(uint32_t rows);
+
+/*
+ * The Markov head's w2 (BF16, rows x RF_DRAFT_RANK) as Q8_0 is quantized (ggml's
+ * quantize_row_q8_0: per 32 values d = max |x| / 127, q = round(x / d), d stored as F16),
+ * repacked for rf_markov_pick: q (rows x RF_DRAFT_RANK int8, row-major) and d (rows x
+ * RF_DRAFT_RANK / 32 F16 bits). 272 bytes a row instead of 512.
+ */
+[[nodiscard]] hipError_t rf_markov_w2_quantize(const uint16_t *w2, uint32_t rows, int8_t *q,
+                                               uint16_t *d, hipStream_t stream);
 
 [[nodiscard]] hipError_t rf_markov_pick(const struct rf_markov_pick_args *args, hipStream_t stream);
 
