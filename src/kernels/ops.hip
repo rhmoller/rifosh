@@ -10,6 +10,7 @@
 
 #include <hip/hip_runtime.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 
@@ -649,14 +650,19 @@ __device__ void control_down_token(const rf_loop_controller_args &a, unsigned t,
     }
 }
 
-// Each workgroup reads its rows once and applies them to every token.
-__global__ __launch_bounds__(threads) void control_down_kernel(rf_loop_controller_args a)
+// Workgroup row y takes tokens per_row y .. per_row (y + 1) - 1, each workgroup reading its
+// rows once for them. A batch of up to RF_BATCH_MAX tokens takes one token a row, the rows of
+// the other tokens' workgroups coming from the cache: 16 workgroups walking 8 tokens took
+// 27.9 us at T = 8, 16 x 8 one token each 13.1. Prefill keeps 8 a row (one a row: 1356 -> 1336
+// tok/s at 2048 tokens).
+__global__ __launch_bounds__(threads) void control_down_kernel(rf_loop_controller_args a,
+                                                               unsigned per_row)
 {
     const unsigned first = blockIdx.x * control_down_rows;
     float4 wv[control_down_rows][2][control_quads];
     control_rows(a.down, first, a.rank, a.n, wv);
-    const uint32_t end = min(a.tokens, (blockIdx.y + 1) * RF_BATCH_MAX);
-    for (unsigned t = blockIdx.y * RF_BATCH_MAX; t < end; t++) {
+    const unsigned end = min(a.tokens, (blockIdx.y + 1) * per_row);
+    for (unsigned t = blockIdx.y * per_row; t < end; t++) {
         control_down_token(a, t, first, wv);
     }
 }
@@ -665,48 +671,72 @@ __global__ __launch_bounds__(threads) void control_down_kernel(rf_loop_controlle
 //   out = (cur - tanh(forget) * cur) + tanh(gain) * message
 // with every product and sum rounded, as ggml's separate ops round them. A half-wave takes a
 // channel: its 16 lanes read one float4 of each 64-float row. Each thread does
-// control_up_steps channels' worth, all loads in flight together.
+// control_up_steps channels' worth. Every load, of every token, is issued before the first
+// product: a token at a time, each token's loads waited on the last token's.
 constexpr unsigned control_rank = 64;
 constexpr unsigned control_up_steps = CONTROL_UP_STEPS;
 constexpr unsigned control_up_channels = threads / 16 * control_up_steps; // per workgroup
 
+// Tokens t0 .. t0 + count - 1 (zeros past count): each one's low row (l, the lane's float4)
+// and, in lane 0, cur and message at the thread's channels.
+template <unsigned T>
+__device__ void control_up_inputs(const rf_loop_controller_args &a, unsigned t0, unsigned count,
+                                  unsigned lane, const unsigned (&channel)[control_up_steps],
+                                  float4 (&l)[T], float (&c)[T][control_up_steps],
+                                  float (&m)[T][control_up_steps])
+{
+#pragma unroll
+    for (unsigned t = 0; t < T; t++) {
+        const bool in_t = t < count;
+        const size_t token = t0 + t;
+        l[t] = in_t ? reinterpret_cast<const float4 *>(a.low + token * a.rank)[lane] : float4{};
+#pragma unroll
+        for (unsigned u = 0; u < control_up_steps; u++) {
+            const bool in = in_t && lane == 0 && channel[u] < a.n;
+            c[t][u] = in ? a.cur[token * a.cur_stride + channel[u]] : 0.0f;
+            m[t][u] = in ? a.message[token * a.message_stride + channel[u]] : 0.0f;
+        }
+    }
+}
+
+template <unsigned T>
 __global__ __launch_bounds__(threads) void control_up_kernel(rf_loop_controller_args a)
 {
     const unsigned lane = threadIdx.x % 16;
     const unsigned half_wave = threadIdx.x / 16;
+    const unsigned t0 = blockIdx.y * RF_BATCH_MAX;
+    const unsigned count = min(a.tokens - t0, T);
     float4 g[control_up_steps];
     float4 f[control_up_steps];
+    unsigned channel[control_up_steps];
 #pragma unroll
     for (unsigned u = 0; u < control_up_steps; u++) {
-        const unsigned channel = blockIdx.x * control_up_channels + u * (threads / 16) + half_wave;
-        const bool in = channel < a.n;
-        const size_t at = static_cast<size_t>(channel) * (control_rank / 4) + lane;
+        channel[u] = blockIdx.x * control_up_channels + u * (threads / 16) + half_wave;
+        const bool in = channel[u] < a.n;
+        const size_t at = static_cast<size_t>(channel[u]) * (control_rank / 4) + lane;
         g[u] = in ? reinterpret_cast<const float4 *>(a.gain)[at] : float4{};
         f[u] = in ? reinterpret_cast<const float4 *>(a.forget)[at] : float4{};
     }
-    const uint32_t end = min(a.tokens, (blockIdx.y + 1) * RF_BATCH_MAX);
-    for (unsigned t = blockIdx.y * RF_BATCH_MAX; t < end; t++) {
-        const float4 l =
-            reinterpret_cast<const float4 *>(a.low + static_cast<size_t>(t) * a.rank)[lane];
-        const float *cur = a.cur + t * a.cur_stride;
-        const float *message = a.message + t * a.message_stride;
-        float *out = a.out + static_cast<size_t>(t) * a.n;
+    float4 l[T];
+    float c[T][control_up_steps];
+    float m[T][control_up_steps];
+    control_up_inputs<T>(a, t0, count, lane, channel, l, c, m);
+#pragma unroll
+    for (unsigned t = 0; t < T; t++) {
+        float *out = a.out + static_cast<size_t>(t0 + t) * a.n;
 #pragma unroll
         for (unsigned u = 0; u < control_up_steps; u++) {
-            float dg = g[u].x * l.x + g[u].y * l.y + g[u].z * l.z + g[u].w * l.w;
-            float df = f[u].x * l.x + f[u].y * l.y + f[u].z * l.z + f[u].w * l.w;
+            float dg = g[u].x * l[t].x + g[u].y * l[t].y + g[u].z * l[t].z + g[u].w * l[t].w;
+            float df = f[u].x * l[t].x + f[u].y * l[t].y + f[u].z * l[t].z + f[u].w * l[t].w;
             for (int offset = 8; offset > 0; offset /= 2) {
                 dg += __shfl_xor(dg, offset, 16);
                 df += __shfl_xor(df, offset, 16);
             }
-            const unsigned channel =
-                blockIdx.x * control_up_channels + u * (threads / 16) + half_wave;
-            if (lane == 0 && channel < a.n) {
+            if (t < count && lane == 0 && channel[u] < a.n) {
 #pragma clang fp contract(off)
-                const float c = cur[channel];
-                const float kept = c - tanhf(df) * c;
-                const float added = tanhf(dg) * message[channel];
-                out[channel] = kept + added;
+                const float kept = c[t][u] - tanhf(df) * c[t][u];
+                const float added = tanhf(dg) * m[t][u];
+                out[channel[u]] = kept + added;
             }
         }
     }
@@ -1845,6 +1875,22 @@ extern "C" hipError_t rf_mix_norm(rf_mix_states states, const float *query, uint
     return launch_mix<true>(states, query, n_queries, n, eps, scale, *norm, out, stream);
 }
 
+namespace
+{
+
+template <unsigned T>
+void control_launch(const rf_loop_controller_args &a, unsigned chunks, hipStream_t stream)
+{
+    const unsigned per_row = a.tokens <= RF_BATCH_MAX ? 1 : RF_BATCH_MAX;
+    control_down_kernel<<<dim3(groups_for(a.rank, control_down_rows),
+                               groups_for(a.tokens, per_row)),
+                          threads, 0, stream>>>(a, per_row);
+    control_up_kernel<T>
+        <<<dim3(groups_for(a.n, control_up_channels), chunks), threads, 0, stream>>>(a);
+}
+
+} // namespace
+
 extern "C" hipError_t rf_loop_controller(const struct rf_loop_controller_args *args,
                                          hipStream_t stream)
 {
@@ -1860,10 +1906,33 @@ extern "C" hipError_t rf_loop_controller(const struct rf_loop_controller_args *a
     }
     // workgroup row y takes tokens 8 y .. 8 y + 7, as a batch of its own would
     const unsigned chunks = groups_for(a.tokens, RF_BATCH_MAX);
-    control_down_kernel<<<dim3(groups_for(a.rank, control_down_rows), chunks), threads, 0,
-                          stream>>>(a);
-    control_up_kernel<<<dim3(groups_for(a.n, control_up_channels), chunks), threads, 0, stream>>>(
-        a);
+    static_assert(RF_BATCH_MAX == 8);
+    switch (std::min<uint32_t>(a.tokens, RF_BATCH_MAX)) {
+    case 1:
+        control_launch<1>(a, chunks, stream);
+        break;
+    case 2:
+        control_launch<2>(a, chunks, stream);
+        break;
+    case 3:
+        control_launch<3>(a, chunks, stream);
+        break;
+    case 4:
+        control_launch<4>(a, chunks, stream);
+        break;
+    case 5:
+        control_launch<5>(a, chunks, stream);
+        break;
+    case 6:
+        control_launch<6>(a, chunks, stream);
+        break;
+    case 7:
+        control_launch<7>(a, chunks, stream);
+        break;
+    default:
+        control_launch<8>(a, chunks, stream);
+        break;
+    }
     return hipGetLastError();
 }
 

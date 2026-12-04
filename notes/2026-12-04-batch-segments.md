@@ -189,6 +189,58 @@ in tiles of 14 leave a last tile of 8. Letting that tile write one row too many 
 
 Speculative decoding, Python prompt: 89.7 → 90.2 tok/s.
 
+## The loop controllers: tokens across workgroups
+
+The 96 loop controllers of a pass (two kernels each, 2.36 MB of F32 weights) took 2.5 ms of a
+batch. A microbenchmark of 96 controllers with their own weights, µs per controller with
+launch gaps, T = 1..8: 18.2 20.5 22.9 25.3 27.7 30.0 32.4 34.8. That is 2.4 µs per token
+over a bus floor of ~10.
+
+The down kernel ran 16 workgroups (64 rows, 4 each), and each walked its tokens in turn. A
+token costs two workgroup reductions (the rms_norm squares, then the dots) and two reads of
+its inputs. Per kernel at T = 8: down 27.9 µs, up 12.4.
+
+- **Every token's reductions batched into two** (group_sum_each over 2T and 4T values, the
+  inputs read twice). Faster to T = 4, then worse: registers grew from ~150 to 255, with
+  100 bytes of scratch at T = 8. Even capped at 4 tokens at a time, down still added
+  ~3 µs a token. The barriers were not the cost.
+- **One token per workgroup row** (grid 16 × T, each workgroup doing what it does for one
+  token). The weights are read T times, the repeats from the cache. Down at T = 8: 27.9 →
+  13.1 µs. Kept, up to RF_BATCH_MAX tokens. Prefill (2048 tokens) keeps 8 tokens a row:
+  one a row cost it 1356 → 1336 tok/s.
+- **Up: every token's loads issued before the first product** (template on T, the
+  `low` row and the cur/message values of all tokens first). Prefill gains from it too.
+
+| T | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 |
+|---|---|---|---|---|---|---|---|---|
+| µs per controller, before | 18.2 | 20.5 | 22.9 | 25.3 | 27.7 | 30.0 | 32.4 | 34.8 |
+| after | 17.9 | 18.7 | 20.1 | 21.3 | 22.0 | 23.9 | 25.0 | 26.5 |
+
+The same bits: each token's work is the same code as before. `test_ops`, `test_batch`,
+`test_forward_batch` and `test_spec` pass. No scratch under either compiler.
+
+| n | 1 | 2 | 4 | 6 | 8 |
+|---|---|---|---|---|---|
+| bench_forward before (ms) | 19.68 | 26.72 | 34.41 | 40.42 | 47.27 |
+| after | 19.67 | 26.50 | 34.05 | 39.71 | 46.30 |
+
+Speculative decoding, Python prompt: 90.2 → 91.1 tok/s. Prefill, 2048 tokens: 1356 → 1380
+tok/s.
+
+The draft policy after all this, 128 tokens, tok/s (before the controller change). p_min
+0.8 stays within ~1 tok/s of the best on every prompt:
+
+| p_min | code | C | JSON | prose | France |
+|---|---|---|---|---|---|
+| 0.6 | 89.7 | 81.8 | 111.9 | 48.5 | 48.3 |
+| 0.7 | 89.5 | 82.1 | 112.2 | 49.2 | 49.1 |
+| 0.8 | 90.3 | 76.6 | 112.5 | 50.6 | 49.2 |
+| 0.9 | 91.2 | 76.1 | 113.8 | 50.4 | 49.7 |
+| plain | 50.6 | 50.6 | 50.6 | 50.6 | 50.6 |
+
+(C, JSON, prose and France are new texts in the spirit of the drafter entry's, given with
+`-f`, so not the same prompts.)
+
 ## Next
 
 In the speculative profile, after these changes the target's grouped MoE kernels are still

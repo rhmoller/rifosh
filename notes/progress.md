@@ -135,7 +135,9 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
   batch) with 2-3 rows per wave: T = 8 113 → 153 GB/s, n = 8 → 47.49 ms. Speculative decoding
   on Python 84.5 → 89.7 tok/s. The grouped down kernels take 14-row tiles (one pair per
   thread, where 16 rows left a 32-thread second pass): n = 8 48.04 → 47.23 ms, Python
-  90.2 tok/s. [Entry](2026-12-04-batch-segments.md).
+  90.2 tok/s. Loop controllers with one token per workgroup row (the weights' repeats from
+  the cache) and every load first: 34.8 → 26.5 µs at T = 8, n = 8 → 46.30 ms, Python
+  91.1 tok/s, prefill 1356 → 1380 tok/s. [Entry](2026-12-04-batch-segments.md).
 - **Drafter attention once per KV head**: a block of 7 drafts at 128K, 35.1 → 14.0 ms
   (1K: 9.9 → 8.9). [Entry](2026-12-04-long-context-attention.md#the-drafter-past-16k-keys).
   [Entry](2026-12-04-two-tier-kv.md).
