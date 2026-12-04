@@ -158,6 +158,9 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
   and decode unchanged): 1.27 + 1.04 → 0.44 + 0.44 ms a call at 2048 tokens, prefill
   1374 → 1516 tok/s, KLD against batches of 8 unchanged.
   [Entry](2026-12-04-prefill.md#the-loop-controllers-as-tiled-products).
+  The dense GEMM in token tiles of 48 instead of 64 (more workgroups a WGP): 1516 → 1543
+  tok/s, same bits. Measured WMMA peak 47-50 TFLOPS; the GEMMs run at ~42-50% of it.
+  [Entry](2026-12-04-prefill.md#dense-token-tiles-and-the-wmma-ceiling).
 - **Drafter attention once per KV head**: a block of 7 drafts at 128K, 35.1 → 14.0 ms
   (1K: 9.9 → 8.9). [Entry](2026-12-04-long-context-attention.md#the-drafter-past-16k-keys).
   [Entry](2026-12-04-two-tier-kv.md).
@@ -167,8 +170,9 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
 1. Cheaper rounds: the target's batch is most of a speculative round (grouped MoE ~25 ms of
    36.2 at n = 4); the drafter's fixed ~4 ms limits speculation on unpredictable text. Then
    the remaining ~770 launches a token.
-2. Prefill (1516 tok/s in batches of 2048; llama.cpp 936-971): the GEMMs at ~20% of WMMA
-   peak are 66% of its kernel time, [entry](2026-12-04-prefill.md#next).
+2. Prefill (1543 tok/s in batches of 2048; llama.cpp 936-971): the GEMMs at ~42-50% of the
+   measured WMMA peak are ~65% of its kernel time; their dequantization serializes with the
+   products, [entry](2026-12-04-prefill.md#next).
 3. Long context, the rest: the 8
    global visits read 32 KiB of K/V per key per step (~160 GB/s measured: 47.7 ms a token
    at 128K).

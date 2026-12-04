@@ -28,7 +28,9 @@ constexpr unsigned wave = 32;
 constexpr unsigned threads = 256;
 constexpr unsigned waves = threads / wave;
 constexpr unsigned tile_rows = 16 * waves; // a workgroup's rows
-constexpr unsigned token_tiles = 4;
+// 16 tokens each. 3 (25 KB of LDS for the inputs) beat 2, 4 and 6 at 2048 tokens: more reuse of
+// each dequantized fragment against fewer workgroups a WGP (notes/2026-12-04-prefill.md).
+constexpr unsigned token_tiles = 3;
 constexpr unsigned tile_tokens = 16 * token_tiles;
 constexpr unsigned block_weights = 256;
 constexpr unsigned x_row = block_weights + 8; // halves; the padding spreads LDS banks
