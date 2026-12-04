@@ -227,6 +227,36 @@ The same bits: each token's work is the same code as before. `test_ops`, `test_b
 Speculative decoding, Python prompt: 90.2 → 91.1 tok/s. Prefill, 2048 tokens: 1356 → 1380
 tok/s.
 
+### One launch for both kernels
+
+With the counters the forward pass already keeps (`rf_moe_decode`'s scheme, its wait and
+arrive functions now in `phase_wait.h`), a controller of up to 8 tokens is one launch
+(`control_fused_kernel`). The down workgroups come first in the grid and each adds 1 to a
+counter when its `low` values are written. The up workgroups load their gain/forget rows
+and their cur/message values, then wait for the count, then read `low`. The last up
+workgroup sets the counters back to 0. Prefill (more than 8 tokens) keeps two launches.
+
+| T | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 |
+|---|---|---|---|---|---|---|---|---|
+| µs per controller, two launches | 18.2 | 18.8 | 20.2 | 21.4 | 22.0 | 22.9 | 24.9 | 26.1 |
+| one | 15.5 | 15.9 | 17.1 | 18.3 | 19.2 | 21.5 | 22.3 | 23.4 |
+
+That is ~3 µs a controller: the launch gap and a little more. I had hoped the up weights,
+loaded while down runs, would save most of up's ~7 µs. They did not: the two phases share
+the bus.
+
+`test_ops` checks one launch against two, for 1-8 tokens, twice on the same counters, and
+checks that the counters are left 0. Its first version could not see an up phase that skipped
+its wait: the two-launch run before it left the right `low` in the buffer. `low` is now NaN
+before each run, and dropping the wait fails the test.
+
+| n | 1 | 2 | 4 | 6 | 8 |
+|---|---|---|---|---|---|
+| bench_forward, two launches (ms) | 19.67 | 26.50 | 34.05 | 39.71 | 46.30 |
+| one | 19.46 | 26.27 | 33.86 | 39.66 | 46.09 |
+
+Decoding, Python prompt: plain 50.6 → 51.2 tok/s, speculative 91.1 → 91.7.
+
 The draft policy after all this, 128 tokens, tok/s (before the controller change). p_min
 0.8 stays within ~1 tok/s of the best on every prompt:
 

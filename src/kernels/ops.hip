@@ -4,6 +4,7 @@
 //
 // Compiled for wave32 (gfx1151); every launch uses workgroups of whole waves.
 
+#include "phase_wait.h"
 #include "rf_ops.h"
 #include "rf_tier.h"
 #include "router.h"
@@ -260,8 +261,50 @@ constexpr unsigned q6_k_block_bytes = 210;
 constexpr unsigned q6_k_rows_by_tokens[RF_BATCH_MAX + 1] = {1, 1, 1, 2, 2, 2, 3, 3, 3};
 template <unsigned T> constexpr unsigned q6_k_rows = q6_k_rows_by_tokens[T];
 
+// The lane's four quants of half n of a Q6_K block (l + 32 i, i = 0..3, of its 128 weights);
+// returns the half's 8 scales.
+__device__ const int8_t *q6_k_half(const uint8_t *block, unsigned n, unsigned l, int (&q)[4])
+{
+    const uint8_t *low = block + size_t{64} * n;
+    const unsigned h = block[128 + 32 * n + l];
+    const unsigned lo0 = low[l];
+    const unsigned lo1 = low[l + 32];
+    q[0] = static_cast<int>((lo0 & 15U) | (h & 3U) << 4) - 32;
+    q[1] = static_cast<int>((lo1 & 15U) | ((h >> 2) & 3U) << 4) - 32;
+    q[2] = static_cast<int>((lo0 >> 4) | ((h >> 4) & 3U) << 4) - 32;
+    q[3] = static_cast<int>((lo1 >> 4) | (h >> 6) << 4) - 32;
+    return reinterpret_cast<const int8_t *>(block + 192 + size_t{8} * n);
+}
+
+// Half n of a block of R rows (scale d[r], quants q[r], scales sc[r]) applied to T tokens'
+// inputs (in: the block's first input of token 0).
+template <unsigned T, unsigned R>
+__device__ void q6_k_half_dots(const float (&d)[R], const int (&q)[R][4],
+                               const int8_t *const (&sc)[R], const float *in, size_t x_stride,
+                               unsigned n, unsigned l, float (&acc)[R][T])
+{
+    const unsigned is = l / 16;
+#pragma unroll
+    for (unsigned t = 0; t < T; t++) {
+        const float *xs = in + t * x_stride + static_cast<size_t>(128 * n + l);
+        const float x0 = xs[0];
+        const float x1 = xs[32];
+        const float x2 = xs[64];
+        const float x3 = xs[96];
+#pragma unroll
+        for (unsigned r = 0; r < R; r++) {
+            acc[r][t] += d[r] * static_cast<float>(sc[r][is]) * static_cast<float>(q[r][0]) * x0;
+            acc[r][t] +=
+                d[r] * static_cast<float>(sc[r][is + 2]) * static_cast<float>(q[r][1]) * x1;
+            acc[r][t] +=
+                d[r] * static_cast<float>(sc[r][is + 4]) * static_cast<float>(q[r][2]) * x2;
+            acc[r][t] +=
+                d[r] * static_cast<float>(sc[r][is + 6]) * static_cast<float>(q[r][3]) * x3;
+        }
+    }
+}
+
 template <unsigned T>
-// NOLINTNEXTLINE(readability-function-cognitive-complexity)
 __global__ __launch_bounds__(threads) void matvec_q6_k_kernel(const uint8_t *weights, uint32_t rows,
                                                               uint32_t blocks, const float *x,
                                                               size_t x_stride, float *y,
@@ -283,7 +326,6 @@ __global__ __launch_bounds__(threads) void matvec_q6_k_kernel(const uint8_t *wei
     }
     const float *in = x;
     float acc[wave_rows][T] = {};
-    const unsigned is = l / 16;
     for (uint32_t b = 0; b < blocks; b++) {
         float d[wave_rows];
 #pragma unroll
@@ -298,35 +340,9 @@ __global__ __launch_bounds__(threads) void matvec_q6_k_kernel(const uint8_t *wei
             const int8_t *sc[wave_rows];
 #pragma unroll
             for (unsigned r = 0; r < wave_rows; r++) {
-                const uint8_t *low = block[r] + size_t{64} * n;
-                const unsigned h = block[r][128 + 32 * n + l];
-                sc[r] = reinterpret_cast<const int8_t *>(block[r] + 192 + size_t{8} * n);
-                const unsigned lo0 = low[l];
-                const unsigned lo1 = low[l + 32];
-                q[r][0] = static_cast<int>((lo0 & 15U) | (h & 3U) << 4) - 32;
-                q[r][1] = static_cast<int>((lo1 & 15U) | ((h >> 2) & 3U) << 4) - 32;
-                q[r][2] = static_cast<int>((lo0 >> 4) | ((h >> 4) & 3U) << 4) - 32;
-                q[r][3] = static_cast<int>((lo1 >> 4) | (h >> 6) << 4) - 32;
+                sc[r] = q6_k_half(block[r], n, l, q[r]);
             }
-#pragma unroll
-            for (unsigned t = 0; t < T; t++) {
-                const float *xs = in + t * x_stride + static_cast<size_t>(128 * n + l);
-                const float x0 = xs[0];
-                const float x1 = xs[32];
-                const float x2 = xs[64];
-                const float x3 = xs[96];
-#pragma unroll
-                for (unsigned r = 0; r < wave_rows; r++) {
-                    acc[r][t] +=
-                        d[r] * static_cast<float>(sc[r][is]) * static_cast<float>(q[r][0]) * x0;
-                    acc[r][t] +=
-                        d[r] * static_cast<float>(sc[r][is + 2]) * static_cast<float>(q[r][1]) * x1;
-                    acc[r][t] +=
-                        d[r] * static_cast<float>(sc[r][is + 4]) * static_cast<float>(q[r][2]) * x2;
-                    acc[r][t] +=
-                        d[r] * static_cast<float>(sc[r][is + 6]) * static_cast<float>(q[r][3]) * x3;
-                }
-            }
+            q6_k_half_dots<T, wave_rows>(d, q, sc, in, x_stride, n, l, acc);
         }
 #pragma unroll
         for (unsigned r = 0; r < wave_rows; r++) {
@@ -650,21 +666,27 @@ __device__ void control_down_token(const rf_loop_controller_args &a, unsigned t,
     }
 }
 
-// Workgroup row y takes tokens per_row y .. per_row (y + 1) - 1, each workgroup reading its
-// rows once for them. A batch of up to RF_BATCH_MAX tokens takes one token a row, the rows of
-// the other tokens' workgroups coming from the cache: 16 workgroups walking 8 tokens took
-// 27.9 us at T = 8, 16 x 8 one token each 13.1. Prefill keeps 8 a row (one a row: 1356 -> 1336
-// tok/s at 2048 tokens).
+// Workgroup (bx, by) takes rows control_down_rows bx.. and tokens per_row by .. per_row
+// (by + 1) - 1, reading its rows once for them. A batch of up to RF_BATCH_MAX tokens takes one
+// token a row, the rows of the other tokens' workgroups coming from the cache: 16 workgroups
+// walking 8 tokens took 27.9 us at T = 8, 16 x 8 one token each 13.1. Prefill keeps 8 a row
+// (one a row: 1356 -> 1336 tok/s at 2048 tokens).
+__device__ void control_down_body(const rf_loop_controller_args &a, unsigned bx, unsigned by,
+                                  unsigned per_row)
+{
+    const unsigned first = bx * control_down_rows;
+    float4 wv[control_down_rows][2][control_quads];
+    control_rows(a.down, first, a.rank, a.n, wv);
+    const unsigned end = min(a.tokens, (by + 1) * per_row);
+    for (unsigned t = by * per_row; t < end; t++) {
+        control_down_token(a, t, first, wv);
+    }
+}
+
 __global__ __launch_bounds__(threads) void control_down_kernel(rf_loop_controller_args a,
                                                                unsigned per_row)
 {
-    const unsigned first = blockIdx.x * control_down_rows;
-    float4 wv[control_down_rows][2][control_quads];
-    control_rows(a.down, first, a.rank, a.n, wv);
-    const unsigned end = min(a.tokens, (blockIdx.y + 1) * per_row);
-    for (unsigned t = blockIdx.y * per_row; t < end; t++) {
-        control_down_token(a, t, first, wv);
-    }
+    control_down_body(a, blockIdx.x, blockIdx.y, per_row);
 }
 
 // Up and update: gain = W_gain low and forget = W_forget low (n x 64 each), then
@@ -677,50 +699,58 @@ constexpr unsigned control_rank = 64;
 constexpr unsigned control_up_steps = CONTROL_UP_STEPS;
 constexpr unsigned control_up_channels = threads / 16 * control_up_steps; // per workgroup
 
-// Tokens t0 .. t0 + count - 1 (zeros past count): each one's low row (l, the lane's float4)
-// and, in lane 0, cur and message at the thread's channels.
+// Tokens t0 .. t0 + count - 1 (zeros past count): in lane 0, cur and message at the thread's
+// channels.
 template <unsigned T>
 __device__ void control_up_inputs(const rf_loop_controller_args &a, unsigned t0, unsigned count,
                                   unsigned lane, const unsigned (&channel)[control_up_steps],
-                                  float4 (&l)[T], float (&c)[T][control_up_steps],
-                                  float (&m)[T][control_up_steps])
+                                  float (&c)[T][control_up_steps], float (&m)[T][control_up_steps])
 {
 #pragma unroll
     for (unsigned t = 0; t < T; t++) {
-        const bool in_t = t < count;
         const size_t token = t0 + t;
-        l[t] = in_t ? reinterpret_cast<const float4 *>(a.low + token * a.rank)[lane] : float4{};
 #pragma unroll
         for (unsigned u = 0; u < control_up_steps; u++) {
-            const bool in = in_t && lane == 0 && channel[u] < a.n;
+            const bool in = t < count && lane == 0 && channel[u] < a.n;
             c[t][u] = in ? a.cur[token * a.cur_stride + channel[u]] : 0.0f;
             m[t][u] = in ? a.message[token * a.message_stride + channel[u]] : 0.0f;
         }
     }
 }
 
-template <unsigned T>
-__global__ __launch_bounds__(threads) void control_up_kernel(rf_loop_controller_args a)
+// Workgroup (bx, by): channels control_up_channels bx.., tokens RF_BATCH_MAX by.. (T: their
+// count, or more). ready() is called after the weights and inputs are loaded and before low
+// is read: the fused kernel waits there for the down projection.
+template <unsigned T, typename Ready>
+__device__ void control_up_body(const rf_loop_controller_args &a, unsigned bx, unsigned by,
+                                Ready ready)
 {
     const unsigned lane = threadIdx.x % 16;
     const unsigned half_wave = threadIdx.x / 16;
-    const unsigned t0 = blockIdx.y * RF_BATCH_MAX;
+    const unsigned t0 = by * RF_BATCH_MAX;
     const unsigned count = min(a.tokens - t0, T);
     float4 g[control_up_steps];
     float4 f[control_up_steps];
     unsigned channel[control_up_steps];
 #pragma unroll
     for (unsigned u = 0; u < control_up_steps; u++) {
-        channel[u] = blockIdx.x * control_up_channels + u * (threads / 16) + half_wave;
+        channel[u] = bx * control_up_channels + u * (threads / 16) + half_wave;
         const bool in = channel[u] < a.n;
         const size_t at = static_cast<size_t>(channel[u]) * (control_rank / 4) + lane;
         g[u] = in ? reinterpret_cast<const float4 *>(a.gain)[at] : float4{};
         f[u] = in ? reinterpret_cast<const float4 *>(a.forget)[at] : float4{};
     }
-    float4 l[T];
     float c[T][control_up_steps];
     float m[T][control_up_steps];
-    control_up_inputs<T>(a, t0, count, lane, channel, l, c, m);
+    control_up_inputs<T>(a, t0, count, lane, channel, c, m);
+    ready();
+    float4 l[T];
+#pragma unroll
+    for (unsigned t = 0; t < T; t++) {
+        l[t] = t < count ? reinterpret_cast<const float4 *>(a.low + static_cast<size_t>(t0 + t) *
+                                                                        a.rank)[lane]
+                         : float4{};
+    }
 #pragma unroll
     for (unsigned t = 0; t < T; t++) {
         float *out = a.out + static_cast<size_t>(t0 + t) * a.n;
@@ -739,6 +769,46 @@ __global__ __launch_bounds__(threads) void control_up_kernel(rf_loop_controller_
                 out[channel[u]] = kept + added;
             }
         }
+    }
+}
+
+struct control_no_wait {
+    __device__ void operator()() const
+    {
+    }
+};
+
+template <unsigned T>
+__global__ __launch_bounds__(threads) void control_up_kernel(rf_loop_controller_args a)
+{
+    control_up_body<T>(a, blockIdx.x, blockIdx.y, control_no_wait{});
+}
+
+// Both in one launch, for up to RF_BATCH_MAX tokens: workgroups 0 .. down_x * tokens - 1 are
+// the down projection's (one token a row), the rest up's, which load their weights and inputs
+// while down runs and then wait for every down workgroup. Counters (rf_wait, one 128-byte line
+// each): done, which each down workgroup adds 1 to, and finished, which each up workgroup adds
+// 1 to; the last up workgroup sets both back to 0. Same bits as the two kernels.
+constexpr unsigned control_line = 32;
+
+template <unsigned T>
+__global__ __launch_bounds__(threads) void control_fused_kernel(rf_loop_controller_args a,
+                                                                unsigned down_x, unsigned up_groups)
+{
+    uint32_t *done = a.counters;
+    uint32_t *finished = a.counters + control_line;
+    const unsigned down_groups = down_x * a.tokens;
+    if (blockIdx.x < down_groups) {
+        control_down_body(a, blockIdx.x % down_x, blockIdx.x / down_x, 1);
+        (void)rf_wait::arrive(*done);
+        return;
+    }
+    control_up_body<T>(a, blockIdx.x - down_groups, 0,
+                       [&] { rf_wait::wait_for(done, down_groups); });
+    if (rf_wait::arrive(*finished) == up_groups - 1 && threadIdx.x == 0) {
+        // every up workgroup is past its wait
+        *done = 0;
+        *finished = 0;
     }
 }
 
@@ -1881,6 +1951,13 @@ namespace
 template <unsigned T>
 void control_launch(const rf_loop_controller_args &a, unsigned chunks, hipStream_t stream)
 {
+    const unsigned down_x = groups_for(a.rank, control_down_rows);
+    if (a.counters != nullptr && a.tokens <= RF_BATCH_MAX) {
+        const unsigned up_groups = groups_for(a.n, control_up_channels);
+        control_fused_kernel<T>
+            <<<down_x * a.tokens + up_groups, threads, 0, stream>>>(a, down_x, up_groups);
+        return;
+    }
     const unsigned per_row = a.tokens <= RF_BATCH_MAX ? 1 : RF_BATCH_MAX;
     control_down_kernel<<<dim3(groups_for(a.rank, control_down_rows),
                                groups_for(a.tokens, per_row)),

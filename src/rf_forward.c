@@ -20,7 +20,7 @@ enum {
     ARENA_FLOATS = 1 << 19,
     MAX_BLOCKS = RF_MIX_MAX_STATES - 1,
     ROUTER_COUNTERS = RF_PREFILL_MAX / RF_BATCH_MAX,
-    COUNTERS = ROUTER_COUNTERS + RF_MOE_DECODE_COUNTERS,
+    COUNTERS = ROUTER_COUNTERS + RF_MOE_DECODE_COUNTERS + RF_CONTROL_COUNTERS,
     /* Channel offsets of the four convolutions in a visit's history (llama.cpp's order). */
     CONV_K = 0,
     CONV_V = RF_KV_WIDTH,
@@ -77,6 +77,7 @@ struct rf_forward {
     uint32_t *counter;      /* rf_router_f32's, RF_PREFILL_MAX / RF_BATCH_MAX, 0 between launches */
     uint32_t *moe_counters; /* rf_moe_decode's, after the router's in the same allocation */
     uint32_t moe_launch;    /* the last rf_moe_decode launch's number */
+    uint32_t *control_counters;   /* rf_loop_controller's, after rf_moe_decode's */
     struct rf_moe_groups *groups; /* the current visit's experts, grouped (batches) */
     struct rf_moe_sorted *sorted; /* the same sorted, for a prefill batch */
     float *features;              /* null, or RF_PREFILL_MAX x RF_FEATURES x RF_HIDDEN */
@@ -274,6 +275,7 @@ static struct view control(struct rf_forward *f, const struct rf_layer *layer, i
         .tokens = f->n,
         .cur_stride = cur.stride,
         .message_stride = message.stride,
+        .counters = f->control_counters,
     };
     LAUNCH(f, rf_loop_controller(&args, f->stream));
     return dense(out);
@@ -1391,6 +1393,7 @@ bool rf_forward_create(const struct rf_model *model, const struct rf_forward_opt
     f->argmax = argmax;
     f->counter = counter;
     f->moe_counters = f->counter + ROUTER_COUNTERS;
+    f->control_counters = f->moe_counters + RF_MOE_DECODE_COUNTERS;
     f->features = features;
     f->groups = groups;
     f->sorted = sorted;

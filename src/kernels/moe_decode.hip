@@ -27,6 +27,7 @@
 
 #include "moe_pairs.h"
 #include "moe_q4_k.h"
+#include "phase_wait.h"
 #include "rf_ops.h"
 #include "rf_quant.h"
 #include "router.h"
@@ -69,35 +70,13 @@ __device__ uint32_t *counter(const decode_plan &p, unsigned i)
     return p.a.counters + static_cast<size_t>(i) * line;
 }
 
-// Returns once *c == target, with what was written before it got there visible to the whole
-// workgroup. Polled with relaxed loads: on gfx11 an acquire invalidates the L0 and GL1 caches,
-// and hundreds of waiting workgroups doing that at every poll would empty the caches the
-// working ones read their inputs through. One acquire, by one thread, once (GL1 is shared by
-// the workgroup's waves; the barrier's own acquire covers the L0 of a second CU in WGP mode).
-__device__ void wait_for(const uint32_t *c, uint32_t target)
-{
-    if (threadIdx.x == 0) {
-        while (__hip_atomic_load(c, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) != target) {
-            __builtin_amdgcn_s_sleep(1);
-        }
-        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
-    }
-    __syncthreads();
-}
+using rf_wait::wait_for;
 
 // Adds 1 to counter i once the workgroup's writes are visible to whoever sees the new count;
 // returns the count before, to every thread.
 __device__ uint32_t arrive(const decode_plan &p, unsigned i)
 {
-    __shared__ uint32_t before;
-    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent"); // each wave's own stores done
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        before =
-            __hip_atomic_fetch_add(counter(p, i), 1U, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
-    }
-    __syncthreads();
-    return before;
+    return rf_wait::arrive(*counter(p, i));
 }
 
 template <bool fixed> __device__ void gate_up_phase(const decode_plan &p, unsigned b)

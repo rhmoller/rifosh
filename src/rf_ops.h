@@ -110,7 +110,8 @@ struct rf_norm_after {
  *   out    = (cur - tanh(forget low) * cur) + tanh(gain low) * message
  * down is rank x 2n, gain and forget n x rank, all F32. rank must be 64; n at most
  * RF_NORM_MAX_N. low (rank floats a token) is scratch. low, gain and forget must be 16-byte
- * aligned. Up to RF_TOKENS_MAX tokens, each with the bits it gets alone. Two launches.
+ * aligned. Up to RF_TOKENS_MAX tokens, each with the bits it gets alone. Two launches, or one
+ * with counters (below).
  */
 struct rf_loop_controller_args {
     const float *cur;
@@ -126,6 +127,13 @@ struct rf_loop_controller_args {
     uint32_t tokens;
     size_t cur_stride;     /* floats from one token's cur to the next; 0: n */
     size_t message_stride; /* the same for message */
+    /* Optional, for up to RF_BATCH_MAX tokens: RF_CONTROL_COUNTERS device words, all 0 at
+     * first and left 0, which make it one launch (one launch at a time per counters). */
+    uint32_t *counters;
+};
+
+enum {
+    RF_CONTROL_COUNTERS = 64
 };
 
 [[nodiscard]] hipError_t rf_loop_controller(const struct rf_loop_controller_args *args,

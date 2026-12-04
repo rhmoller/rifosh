@@ -631,11 +631,12 @@ RF_TEST(elementwise_ops_match_reference)
  * to a tolerance: |got - want| <= 2e-6 * (|cur| + |message|), the size of a few roundings of
  * the update's terms.
  */
+enum : size_t {
+    RANK = 64 /* the loop controllers' rank */
+};
+
 static void check_loop_controller(size_t n, uint64_t seed)
 {
-    enum : size_t {
-        RANK = 64
-    };
     float *cur = zalloc(n * sizeof *cur);
     float *msg = zalloc(n * sizeof *msg);
     float *down = zalloc(RANK * 2 * n * sizeof *down);
@@ -733,6 +734,88 @@ RF_TEST(loop_controller_matches_reference)
     check_loop_controller(2304, 141);
     check_loop_controller(100, 142);  /* one partial workgroup up, partial rows down */
     check_loop_controller(3072, 143); /* the largest n */
+}
+
+/* With counters, up to RF_BATCH_MAX tokens take one launch: the same bits as two launches,
+ * twice in a row on the same counters, which are left 0. */
+static void check_loop_controller_fused(size_t n, uint64_t seed)
+{
+    const size_t stride = n + 4; /* tokens' inputs apart, as in a batch's views */
+    const size_t inputs = RF_BATCH_MAX * stride;
+    float *cur = zalloc(inputs * sizeof *cur);
+    float *msg = zalloc(inputs * sizeof *msg);
+    float *down = zalloc(RANK * 2 * n * sizeof *down);
+    float *gain = zalloc(n * RANK * sizeof *gain);
+    float *forget = zalloc(n * RANK * sizeof *forget);
+    float *want = zalloc(RF_BATCH_MAX * n * sizeof *want);
+    float *got = zalloc(RF_BATCH_MAX * n * sizeof *got);
+    uint32_t *counts = zalloc(RF_CONTROL_COUNTERS * sizeof *counts);
+    fill(cur, inputs, seed, 2.0f);
+    fill(msg, inputs, seed + 1, 1.0f);
+    fill(down, RANK * 2 * n, seed + 2, 0.05f);
+    fill(gain, n * RANK, seed + 3, 0.3f);
+    fill(forget, n * RANK, seed + 4, 0.3f);
+    float *d_cur = upload(cur, inputs * sizeof *cur);
+    float *d_msg = upload(msg, inputs * sizeof *msg);
+    float *d_down = upload(down, RANK * 2 * n * sizeof *down);
+    float *d_gain = upload(gain, n * RANK * sizeof *gain);
+    float *d_forget = upload(forget, n * RANK * sizeof *forget);
+    float *d_low = upload(want, RF_BATCH_MAX * RANK * sizeof *want);
+    float *d_out = upload(want, RF_BATCH_MAX * n * sizeof *want);
+    uint32_t *d_counts = upload(counts, RF_CONTROL_COUNTERS * sizeof *counts);
+    for (uint32_t tokens = 1; tokens <= RF_BATCH_MAX; tokens++) {
+        struct rf_loop_controller_args args = {
+            .cur = d_cur,
+            .message = d_msg,
+            .down = d_down,
+            .gain = d_gain,
+            .forget = d_forget,
+            .n = (uint32_t)n,
+            .rank = RANK,
+            .eps = 1e-6f,
+            .low = d_low,
+            .out = d_out,
+            .tokens = tokens,
+            .cur_stride = stride,
+            .message_stride = stride,
+        };
+        const size_t bytes = tokens * n * sizeof *got;
+        if (!RF_CHECK(RF_HIP_CHECK(rf_loop_controller(&args, nullptr))) ||
+            !download(want, d_out, bytes)) {
+            break;
+        }
+        args.counters = d_counts;
+        for (int run = 0; run < 2; run++) {
+            /* low as NaN: an up phase that read it before the down phase wrote it shows */
+            RF_CHECK(RF_HIP_CHECK(hipMemset(d_low, 0xff, RF_BATCH_MAX * RANK * sizeof(float))));
+            RF_CHECK(RF_HIP_CHECK(hipMemset(d_out, 0, bytes)));
+            if (RF_CHECK(RF_HIP_CHECK(rf_loop_controller(&args, nullptr))) &&
+                download(got, d_out, bytes) && !RF_CHECK(memcmp(got, want, bytes) == 0)) {
+                printf("    n %zu, %u tokens, run %d: not the bits of two launches\n", n, tokens,
+                       run);
+            }
+        }
+    }
+    if (download(counts, d_counts, RF_CONTROL_COUNTERS * sizeof *counts)) {
+        for (size_t i = 0; i < RF_CONTROL_COUNTERS; i++) {
+            RF_CHECK_UINT_EQ(counts[i], 0);
+        }
+    }
+    void *device[] = {d_cur, d_msg, d_down, d_gain, d_forget, d_low, d_out, d_counts};
+    for (size_t i = 0; i < sizeof device / sizeof device[0]; i++) {
+        release(device[i]);
+    }
+    void *host[] = {cur, msg, down, gain, forget, want, got, counts};
+    for (size_t i = 0; i < sizeof host / sizeof host[0]; i++) {
+        free(host[i]);
+    }
+}
+
+RF_TEST(loop_controller_in_one_launch_gives_the_bits_of_two)
+{
+    require_gpu();
+    check_loop_controller_fused(2304, 151);
+    check_loop_controller_fused(100, 152); /* partial workgroups */
 }
 
 /* --- clip ---------------------------------------------------------------------------------- */
