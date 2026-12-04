@@ -143,6 +143,8 @@ Measured (2026-12-04, split-key attention): from 128K to 512K keys a token's dec
 
 Measured (2026-12-04, two-tier KV, opt-in): keeping every global key also as 2-bit rotated codes (56 bytes a key and head) and attending exactly to each query's top 4096 by them plus its newest 1024 gives 30.0 ms a token at 128K against 47.0, with the same top-1 as exact attention on 64 of 64 steps of real text (KLD mean 0.002). Top 1024: 28.5 ms, 95.3%. On unified memory the gain is only the bytes not read; JetBrains' streaming and prefetching exist for PCIe.
 
+Measured (2026-12-04, prefill): with 512 tokens a batch the products are compute-bound (~4 G multiply-adds a token: experts 3.1 G, dense 0.9 G). gfx1151's `v_wmma_f32_16x16x16_f16` (wave32) does them at 10-20 TFLOPS in rifosh's kernels, f16 weights and inputs with f32 sums. Its layout: A lane l % 16 holds row l % 16 for k 0..15, B lane l % 16 column l % 16, D lane l column l % 16 of rows 2v + l / 16 (v 0..7); lanes 16-31 repeat A and B. Prefill 140 → 502 tok/s; llama.cpp's ROCm build does 971 (`llama-bench -p 512`), Vulkan 716. The f16 rounding moves the last prompt token's distribution by KLD ~5e-4 on real text.
+
 ### 3.1 Measured: GPU read bandwidth
 
 Measured with `bench/bench_bandwidth` (release preset, ROCm clang) on 2026-12-03. A kernel streams a 4 GiB buffer in 16-byte loads, four in flight per thread, and every read is checked against a CPU checksum.

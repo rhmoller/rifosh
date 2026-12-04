@@ -107,6 +107,18 @@ void rf_forward_free(struct rf_forward *f);
 [[nodiscard]] bool rf_forward_batch(struct rf_forward *f, const int32_t *tokens, uint32_t n,
                                     float *logits, int32_t *argmax);
 
+enum {
+    RF_PREFILL_MAX = 512 /* tokens of rf_forward_prefill */
+};
+
+/*
+ * Runs n tokens (1 to RF_PREFILL_MAX) at the next n positions, for a prompt: logits (RF_VOCAB
+ * floats) and argmax, either may be null, of the last token only. Not with a trace, and not
+ * rewound (rf_forward_rewind refuses until the next batch).
+ */
+[[nodiscard]] bool rf_forward_prefill(struct rf_forward *f, const int32_t *tokens, uint32_t n,
+                                      float *logits, int32_t *argmax);
+
 /*
  * Keeps only the first `keep` tokens of the last batch: the position goes back to just after
  * them, and the convolution histories to what they were then. (Their KV rows past it are
@@ -116,8 +128,8 @@ void rf_forward_free(struct rf_forward *f);
 [[nodiscard]] bool rf_forward_rewind(struct rf_forward *f, uint32_t keep);
 
 /*
- * The last batch's target features, if options.features: RF_BATCH_MAX x RF_FEATURES x
- * RF_HIDDEN floats on the device, token after token. Null otherwise.
+ * The last batch's target features, if options.features: up to RF_PREFILL_MAX x
+ * RF_FEATURES x RF_HIDDEN floats on the device, token after token. Null otherwise.
  */
 [[nodiscard]] const float *rf_forward_features(const struct rf_forward *f);
 

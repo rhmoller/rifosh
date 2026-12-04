@@ -1,0 +1,570 @@
+// Matrix products for prefill batches (rf_kernels.h, rf_gemm_q4_k_segments): many tokens per
+// weight read, on the 16x16x16 f16 matrix instructions of gfx1151 (WMMA, f32 sums).
+//
+// A wave computes 16 weight rows for 64 tokens: lane l % 16 dequantizes row l % 16 of its
+// tile straight into the A fragment (16 weights of k), lanes 16-31 the same again, as the
+// instruction wants. The workgroup's 64 tokens of x go through LDS as f16 a Q4_K block (256
+// of k) at a time; B fragment j holds token l % 16 of tile j. Results: lane l holds rows
+// 2 v + l / 16 (v = 0..7) of token l % 16.
+//
+// Weights and inputs are rounded to f16 on the way in, so the results differ from the
+// matrix-vector kernels' (f32 throughout) by ~1e-3 relative: for prefill only, where batch
+// invariance with decode is not needed.
+
+#include "rf_kernels.h"
+
+#include <hip/hip_runtime.h>
+
+#include <cstddef>
+#include <cstdint>
+
+namespace
+{
+
+using half16 = _Float16 __attribute__((ext_vector_type(16)));
+using float8 = float __attribute__((ext_vector_type(8)));
+
+constexpr unsigned wave = 32;
+constexpr unsigned threads = 256;
+constexpr unsigned waves = threads / wave;
+constexpr unsigned tile_rows = 16 * waves; // a workgroup's rows
+constexpr unsigned token_tiles = 4;
+constexpr unsigned tile_tokens = 16 * token_tiles;
+constexpr unsigned block_bytes = 144;
+constexpr unsigned block_weights = 256;
+constexpr unsigned x_row = block_weights + 8; // halves; the padding spreads LDS banks
+
+struct segment_table {
+    rf_q4_k_segment seg[RF_Q4_K_MAX_SEGMENTS];
+    uint32_t first_tile[RF_Q4_K_MAX_SEGMENTS + 1]; // workgroup row tiles of the segments
+    uint32_t count;
+    uint32_t k;
+    uint32_t tokens;
+};
+
+__device__ float half_to_float(uint32_t bits)
+{
+    return static_cast<float>(__builtin_bit_cast(_Float16, static_cast<uint16_t>(bits)));
+}
+
+// Scale and min of sub-block j (0..7) from the 12 packed bytes (rf_quant.h).
+__device__ void scale_min(unsigned j, const uint8_t *s, float &sc, float &m)
+{
+    const auto at = [&](unsigned i) { return static_cast<unsigned>(s[i]); };
+    if (j < 4) {
+        sc = static_cast<float>(at(j) & 63U);
+        m = static_cast<float>(at(j + 4) & 63U);
+    } else {
+        sc = static_cast<float>((at(j + 4) & 15U) | ((at(j - 4) >> 6) << 4));
+        m = static_cast<float>((at(j + 4) >> 4) | ((at(j) >> 6) << 4));
+    }
+}
+
+// Tokens tok0.. of x, block b of k, into LDS as f16 (zeros past the batch).
+__device__ void load_x(const rf_q4_k_segment &s, uint32_t k, uint32_t tokens, uint32_t tok0,
+                       uint32_t b, _Float16 (&xs)[tile_tokens][x_row])
+{
+    const size_t stride = s.x_stride != 0 ? s.x_stride : k;
+    for (unsigned i = threadIdx.x; i < tile_tokens * block_weights / 4; i += threads) {
+        const unsigned t = i / (block_weights / 4);
+        const unsigned c = 4 * (i % (block_weights / 4));
+        float4 v = {0.0f, 0.0f, 0.0f, 0.0f};
+        if (tok0 + t < tokens) {
+            v = *reinterpret_cast<const float4 *>(s.x + (tok0 + t) * stride +
+                                                  static_cast<size_t>(b) * block_weights + c);
+        }
+        xs[t][c] = static_cast<_Float16>(v.x);
+        xs[t][c + 1] = static_cast<_Float16>(v.y);
+        xs[t][c + 2] = static_cast<_Float16>(v.z);
+        xs[t][c + 3] = static_cast<_Float16>(v.w);
+    }
+}
+
+// The A fragments of one 32-weight sub-block pair: 16 bytes of nibbles give 16 weights of
+// sub-block 2g (low nibbles) and 16 of sub-block 2g + 1 (high).
+__device__ void dequant16(uint4 q, float s0, float m0, float s1, float m1, half16 &lo, half16 &hi)
+{
+    const uint32_t words[4] = {q.x, q.y, q.z, q.w};
+#pragma unroll
+    for (unsigned i = 0; i < 16; i++) {
+        const uint32_t byte = (words[i / 4] >> (8 * (i % 4))) & 0xFFU;
+        lo[i] = static_cast<_Float16>(s0 * static_cast<float>(byte & 15U) - m0);
+        hi[i] = static_cast<_Float16>(s1 * static_cast<float>(byte >> 4) - m1);
+    }
+}
+
+// A row's Q4_K block, for A fragments: weights 64 g + 16 h .. + 15 (sub-block 2 g, low
+// nibbles) and the 16 at + 32 (sub-block 2 g + 1, high nibbles) come from the same 16 bytes.
+class q4_k_block
+{
+  public:
+    __device__ explicit q4_k_block(const uint8_t *block) : p(block)
+    {
+        const uint4 header = *reinterpret_cast<const uint4 *>(block);
+        d = half_to_float(header.x);
+        dmin = half_to_float(header.x >> 16);
+        const uint32_t packed[3] = {header.y, header.z, header.w};
+#pragma unroll
+        for (unsigned i = 0; i < 12; i++) {
+            scales[i] = static_cast<uint8_t>(packed[i / 4] >> (8 * (i % 4)));
+        }
+    }
+
+    __device__ void fragments(unsigned g, unsigned h, half16 &lo, half16 &hi) const
+    {
+        float sc0 = 0.0f;
+        float m0 = 0.0f;
+        float sc1 = 0.0f;
+        float m1 = 0.0f;
+        scale_min(2 * g, scales, sc0, m0);
+        scale_min(2 * g + 1, scales, sc1, m1);
+        const uint4 q = *reinterpret_cast<const uint4 *>(p + 16 + size_t{32 * g + 16 * h});
+        dequant16(q, d * sc0, dmin * m0, d * sc1, dmin * m1, lo, hi);
+    }
+
+  private:
+    const uint8_t *p;
+    float d;
+    float dmin;
+    uint8_t scales[12];
+};
+
+__device__ half16 b_fragment(const _Float16 *x)
+{
+    half16 b = {};
+#pragma unroll
+    for (unsigned i = 0; i < 16; i++) {
+        b[i] = x[i];
+    }
+    return b;
+}
+
+// Workgroup (row tile, token tile): 128 rows of one segment for 64 tokens.
+__global__ __launch_bounds__(threads) void gemm_q4_k_kernel(segment_table table)
+{
+    __shared__ _Float16 xs[tile_tokens][x_row];
+    unsigned si = 0;
+    while (si + 1 < table.count && blockIdx.x >= table.first_tile[si + 1]) {
+        si++;
+    }
+    const rf_q4_k_segment &s = table.seg[si];
+    const unsigned lane = threadIdx.x % wave;
+    const unsigned row0 = (blockIdx.x - table.first_tile[si]) * tile_rows + threadIdx.x / wave * 16;
+    const unsigned row = min(row0 + lane % 16, s.rows - 1); // past the end: a copy, not written
+    const uint32_t tok0 = blockIdx.y * tile_tokens;
+    const uint32_t blocks = table.k / block_weights;
+    const uint8_t *w = s.weights + static_cast<size_t>(row) * blocks * block_bytes;
+    float8 acc[token_tiles] = {};
+    for (uint32_t b = 0; b < blocks; b++) {
+        __syncthreads(); // the last block's x is read
+        load_x(s, table.k, table.tokens, tok0, b, xs);
+        __syncthreads();
+        const q4_k_block block(w + static_cast<size_t>(b) * block_bytes);
+#pragma unroll
+        for (unsigned g = 0; g < 4; g++) {
+#pragma unroll
+            for (unsigned h = 0; h < 2; h++) {
+                half16 lo;
+                half16 hi;
+                block.fragments(g, h, lo, hi);
+                const unsigned k_lo = 64 * g + 16 * h; // weights k_lo.. and k_lo + 32..
+#pragma unroll
+                for (unsigned t = 0; t < token_tiles; t++) {
+                    const _Float16 *x = &xs[16 * t + lane % 16][0];
+                    acc[t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(lo, b_fragment(x + k_lo),
+                                                                        acc[t]);
+                    acc[t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(
+                        hi, b_fragment(x + k_lo + 32), acc[t]);
+                }
+            }
+        }
+    }
+    const size_t y_stride = s.y_stride != 0 ? s.y_stride : s.rows;
+#pragma unroll
+    for (unsigned t = 0; t < token_tiles; t++) {
+        const uint32_t token = tok0 + 16 * t + lane % 16;
+#pragma unroll
+        for (unsigned v = 0; v < 8; v++) {
+            const unsigned r = row0 + 2 * v + lane / 16;
+            if (token < table.tokens && r < s.rows) {
+                s.y[token * y_stride + r] = acc[t][v];
+            }
+        }
+    }
+}
+
+// --- experts ----------------------------------------------------------------------------------
+
+constexpr unsigned sort_threads = 256;
+static_assert(RF_EXPERTS_SORT_MAX <= sort_threads);
+constexpr unsigned moe_tiles = RF_MOE_TILE / 16; // token tiles of a workgroup
+
+// One workgroup: thread e lists expert e's picks in order (so the result does not depend on
+// timing), then thread 0 lays out the offsets and the tiles.
+__global__ __launch_bounds__(sort_threads) void moe_sort_kernel(const int32_t *ids,
+                                                                uint32_t n_picks,
+                                                                uint32_t n_experts,
+                                                                rf_moe_sorted *sorted)
+{
+    __shared__ int32_t id[RF_MOE_SORT_MAX_PICKS];
+    __shared__ uint32_t count[sort_threads];
+    __shared__ uint32_t offset[sort_threads];
+    for (uint32_t p = threadIdx.x; p < n_picks; p += sort_threads) {
+        id[p] = ids[p];
+    }
+    __syncthreads();
+    const unsigned e = threadIdx.x;
+    uint32_t c = 0;
+    for (uint32_t p = 0; p < n_picks && e < n_experts; p++) {
+        c += id[p] == static_cast<int32_t>(e) ? 1U : 0U;
+    }
+    count[e] = c;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        uint32_t at = 0;
+        uint32_t tiles = 0;
+        for (unsigned x = 0; x < n_experts; x++) {
+            offset[x] = at;
+            for (uint32_t first = 0; first < count[x]; first += RF_MOE_TILE) {
+                sorted->tile_expert[tiles] = x;
+                sorted->tile_start[tiles] = at + first;
+                sorted->tile_count[tiles] = min(uint32_t{RF_MOE_TILE}, count[x] - first);
+                tiles++;
+            }
+            at += count[x];
+        }
+        sorted->n_tiles = tiles;
+    }
+    __syncthreads();
+    uint32_t at = offset[e];
+    for (uint32_t p = 0; p < n_picks && e < n_experts; p++) {
+        if (id[p] == static_cast<int32_t>(e)) {
+            sorted->pick[at++] = p;
+        }
+    }
+}
+
+// SITU constants; the reciprocals rounded to float on the host, as ggml_scale's are.
+struct situ_params {
+    float beta;
+    float inv_beta;
+    float linear_beta;
+    float inv_linear_beta;
+};
+
+// rf_situ (rf_moe.h), in the same float operations and order as moe_q4_k.hip's.
+__device__ float situ(float gate, float up, situ_params p)
+{
+    const float act = tanhf(gate * p.inv_beta) * p.beta * (1.0f / (1.0f + expf(-gate)));
+    const float u = p.linear_beta > 0.0f ? tanhf(up * p.inv_linear_beta) * p.linear_beta : up;
+    return act * u;
+}
+
+// The tile's picks' inputs, k values from k0 on (width of them), into LDS as f16: row t is
+// pick t of the tile (zeros past its count). A pick's input is row pick / per_row of x.
+template <unsigned width>
+__device__ void load_picks(const float *x, size_t x_stride, uint32_t per_row,
+                           const uint32_t (&pick)[RF_MOE_TILE], uint32_t count, uint32_t k0,
+                           _Float16 (&xs)[RF_MOE_TILE][width + 8])
+{
+    for (unsigned i = threadIdx.x; i < RF_MOE_TILE * width / 4; i += threads) {
+        const unsigned t = i / (width / 4);
+        const unsigned c = 4 * (i % (width / 4));
+        float4 v = {0.0f, 0.0f, 0.0f, 0.0f};
+        if (t < count) {
+            v = *reinterpret_cast<const float4 *>(x + (pick[t] / per_row) * x_stride + k0 + c);
+        }
+        xs[t][c] = static_cast<_Float16>(v.x);
+        xs[t][c + 1] = static_cast<_Float16>(v.y);
+        xs[t][c + 2] = static_cast<_Float16>(v.z);
+        xs[t][c + 3] = static_cast<_Float16>(v.w);
+    }
+}
+
+// The tile's picks and count, into LDS.
+__device__ uint32_t tile_picks(const rf_moe_sorted *sorted, unsigned tile,
+                               uint32_t (&pick)[RF_MOE_TILE])
+{
+    const uint32_t count = sorted->tile_count[tile];
+    const uint32_t start = sorted->tile_start[tile];
+    for (unsigned t = threadIdx.x; t < RF_MOE_TILE; t += threads) {
+        pick[t] = t < count ? sorted->pick[start + t] : 0;
+    }
+    __syncthreads();
+    return count;
+}
+
+// Workgroup (column tile, pick tile): gate rows j and up rows ff + j of the tile's expert for
+// 128 j, so each lane has gate and up of the same j: s[pick * ff + j] = situ(gate, up).
+__global__ __launch_bounds__(threads) void moe_gemm_situ_q4_k_kernel(
+    const uint8_t *weights, size_t expert_stride, uint32_t ff, uint32_t k,
+    const rf_moe_sorted *sorted, uint32_t n_used, const float *x, size_t x_stride, situ_params sp,
+    float *s)
+{
+    __shared__ _Float16 xs[RF_MOE_TILE][block_weights + 8];
+    __shared__ uint32_t pick[RF_MOE_TILE];
+    if (blockIdx.y >= sorted->n_tiles) {
+        return;
+    }
+    const uint32_t count = tile_picks(sorted, blockIdx.y, pick);
+    const unsigned lane = threadIdx.x % wave;
+    const unsigned j0 = blockIdx.x * tile_rows + threadIdx.x / wave * 16;
+    const unsigned j = min(j0 + lane % 16, ff - 1);
+    const uint32_t blocks = k / block_weights;
+    const uint8_t *expert = weights + sorted->tile_expert[blockIdx.y] * expert_stride;
+    const uint8_t *gate_row = expert + static_cast<size_t>(j) * blocks * block_bytes;
+    const uint8_t *up_row = expert + static_cast<size_t>(ff + j) * blocks * block_bytes;
+    float8 gate[moe_tiles] = {};
+    float8 up[moe_tiles] = {};
+    for (uint32_t b = 0; b < blocks; b++) {
+        __syncthreads();
+        load_picks<block_weights>(x, x_stride, n_used, pick, count, b * block_weights, xs);
+        __syncthreads();
+        const q4_k_block g_block(gate_row + static_cast<size_t>(b) * block_bytes);
+        const q4_k_block u_block(up_row + static_cast<size_t>(b) * block_bytes);
+#pragma unroll
+        for (unsigned g = 0; g < 4; g++) {
+#pragma unroll
+            for (unsigned h = 0; h < 2; h++) {
+                half16 g_lo;
+                half16 g_hi;
+                half16 u_lo;
+                half16 u_hi;
+                g_block.fragments(g, h, g_lo, g_hi);
+                u_block.fragments(g, h, u_lo, u_hi);
+                const unsigned k_lo = 64 * g + 16 * h;
+#pragma unroll
+                for (unsigned t = 0; t < moe_tiles; t++) {
+                    const _Float16 *xt = &xs[16 * t + lane % 16][0];
+                    const half16 b_lo = b_fragment(xt + k_lo);
+                    const half16 b_hi = b_fragment(xt + k_lo + 32);
+                    gate[t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(g_lo, b_lo, gate[t]);
+                    gate[t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(g_hi, b_hi, gate[t]);
+                    up[t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(u_lo, b_lo, up[t]);
+                    up[t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(u_hi, b_hi, up[t]);
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (unsigned t = 0; t < moe_tiles; t++) {
+        const unsigned i = 16 * t + lane % 16;
+#pragma unroll
+        for (unsigned v = 0; v < 8; v++) {
+            const unsigned r = j0 + 2 * v + lane / 16;
+            if (i < count && r < ff) {
+                s[static_cast<size_t>(pick[i]) * ff + r] = situ(gate[t][v], up[t][v], sp);
+            }
+        }
+    }
+}
+
+// Q8_0: 34-byte blocks, d then 32 signed bytes. Q5_0: 22-byte blocks, d, 4 bytes of fifth
+// bits, 16 bytes of nibbles (weights i and i + 16 in byte i). A fragment: weights 16 h ..
+// 16 h + 15 of a block, from its 2-byte aligned bytes.
+struct q8_0_format {
+    static constexpr unsigned bytes = 34;
+
+    __device__ static half16 fragment(const uint8_t *block, unsigned h)
+    {
+        const auto *p = reinterpret_cast<const uint16_t *>(block);
+        const float d = half_to_float(p[0]);
+        half16 a = {};
+#pragma unroll
+        for (unsigned i = 0; i < 8; i++) {
+            const uint32_t pair = p[1 + 8 * h + i];
+            a[2 * i] = static_cast<_Float16>(d * static_cast<float>(static_cast<int8_t>(pair)));
+            a[2 * i + 1] =
+                static_cast<_Float16>(d * static_cast<float>(static_cast<int8_t>(pair >> 8)));
+        }
+        return a;
+    }
+};
+
+struct q5_0_format {
+    static constexpr unsigned bytes = 22;
+
+    __device__ static half16 fragment(const uint8_t *block, unsigned h)
+    {
+        const auto *p = reinterpret_cast<const uint16_t *>(block);
+        const float d = half_to_float(p[0]);
+        const uint32_t high =
+            (static_cast<uint32_t>(p[1]) | static_cast<uint32_t>(p[2]) << 16) >> (16 * h);
+        half16 a = {};
+#pragma unroll
+        for (unsigned i = 0; i < 8; i++) {
+            const uint32_t pair = p[3 + i];
+#pragma unroll
+            for (unsigned u = 0; u < 2; u++) {
+                const unsigned w = 2 * i + u;
+                const uint32_t nibble = (pair >> (8 * u + 4 * h)) & 15U;
+                const uint32_t q = nibble | (((high >> w) & 1U) << 4);
+                a[w] = static_cast<_Float16>(d * (static_cast<float>(q) - 16.0f));
+            }
+        }
+        return a;
+    }
+};
+
+constexpr unsigned down_width = 128; // k per LDS fill: 4 blocks of 32
+
+// Workgroup (row tile, pick tile): y[pick * rows + r] = row r of the tile's expert times the
+// pick's input (x + pick * k).
+template <typename Format>
+__global__ __launch_bounds__(threads) void moe_gemm_down_kernel(const uint8_t *weights,
+                                                                size_t expert_stride, uint32_t rows,
+                                                                uint32_t k,
+                                                                const rf_moe_sorted *sorted,
+                                                                const float *x, float *y)
+{
+    __shared__ _Float16 xs[RF_MOE_TILE][down_width + 8];
+    __shared__ uint32_t pick[RF_MOE_TILE];
+    if (blockIdx.y >= sorted->n_tiles) {
+        return;
+    }
+    const uint32_t count = tile_picks(sorted, blockIdx.y, pick);
+    const unsigned lane = threadIdx.x % wave;
+    const unsigned r0 = blockIdx.x * tile_rows + threadIdx.x / wave * 16;
+    const unsigned r = min(r0 + lane % 16, rows - 1);
+    const uint32_t blocks = k / 32;
+    const uint8_t *row = weights + sorted->tile_expert[blockIdx.y] * expert_stride +
+                         static_cast<size_t>(r) * blocks * Format::bytes;
+    float8 acc[moe_tiles] = {};
+    for (uint32_t k0 = 0; k0 < k; k0 += down_width) {
+        __syncthreads();
+        load_picks<down_width>(x, k, 1, pick, count, k0, xs);
+        __syncthreads();
+#pragma unroll
+        for (unsigned c = 0; c < down_width / 16; c++) {
+            const half16 a = Format::fragment(
+                row + static_cast<size_t>((k0 + 16 * c) / 32) * Format::bytes, c % 2);
+#pragma unroll
+            for (unsigned t = 0; t < moe_tiles; t++) {
+                acc[t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(
+                    a, b_fragment(&xs[16 * t + lane % 16][size_t{16} * c]), acc[t]);
+            }
+        }
+    }
+#pragma unroll
+    for (unsigned t = 0; t < moe_tiles; t++) {
+        const unsigned i = 16 * t + lane % 16;
+#pragma unroll
+        for (unsigned v = 0; v < 8; v++) {
+            const unsigned out = r0 + 2 * v + lane / 16;
+            if (i < count && out < rows) {
+                y[static_cast<size_t>(pick[i]) * rows + out] = acc[t][v];
+            }
+        }
+    }
+}
+
+bool aligned16(const void *p)
+{
+    return reinterpret_cast<uintptr_t>(p) % 16 == 0;
+}
+
+template <typename Format>
+hipError_t launch_down(const uint8_t *weights, size_t expert_stride, uint32_t rows, uint32_t k,
+                       const rf_moe_sorted *sorted, uint32_t n_picks, const float *x, float *y,
+                       hipStream_t stream)
+{
+    if (weights == nullptr || sorted == nullptr || x == nullptr || y == nullptr ||
+        expert_stride % 2 != 0 || k == 0 || k % down_width != 0 || !aligned16(x) ||
+        n_picks > RF_MOE_SORT_MAX_PICKS) {
+        return hipErrorInvalidValue;
+    }
+    if (rows == 0 || n_picks == 0) {
+        return hipSuccess;
+    }
+    const dim3 grid((rows + tile_rows - 1) / tile_rows, rf_moe_max_tiles(n_picks));
+    moe_gemm_down_kernel<Format>
+        <<<grid, threads, 0, stream>>>(weights, expert_stride, rows, k, sorted, x, y);
+    return hipGetLastError();
+}
+
+} // namespace
+
+extern "C" uint32_t rf_moe_max_tiles(uint32_t n_picks)
+{
+    return (n_picks + RF_MOE_TILE - 1) / RF_MOE_TILE + RF_EXPERTS_SORT_MAX;
+}
+
+extern "C" hipError_t rf_moe_sort(const int32_t *ids, uint32_t n_picks, uint32_t n_experts,
+                                  rf_moe_sorted *sorted, hipStream_t stream)
+{
+    if (ids == nullptr || sorted == nullptr || n_picks == 0 || n_picks > RF_MOE_SORT_MAX_PICKS ||
+        n_experts == 0 || n_experts > RF_EXPERTS_SORT_MAX) {
+        return hipErrorInvalidValue;
+    }
+    moe_sort_kernel<<<1, sort_threads, 0, stream>>>(ids, n_picks, n_experts, sorted);
+    return hipGetLastError();
+}
+
+extern "C" hipError_t rf_moe_gemm_situ_q4_k(const uint8_t *weights, size_t expert_stride,
+                                            uint32_t ff, uint32_t k, const rf_moe_sorted *sorted,
+                                            uint32_t n_picks, uint32_t n_used, const float *x,
+                                            size_t x_stride, float beta, float linear_beta,
+                                            float *s, hipStream_t stream)
+{
+    if (weights == nullptr || sorted == nullptr || x == nullptr || s == nullptr ||
+        !aligned16(weights) || expert_stride % 16 != 0 || k == 0 || k % block_weights != 0 ||
+        !aligned16(x) || x_stride % 4 != 0 || x_stride < k || n_used == 0 ||
+        n_picks > RF_MOE_SORT_MAX_PICKS || !(beta > 0.0f)) {
+        return hipErrorInvalidValue;
+    }
+    if (ff == 0 || n_picks == 0) {
+        return hipSuccess;
+    }
+    const situ_params sp = {beta, 1.0f / beta, linear_beta,
+                            linear_beta > 0.0f ? 1.0f / linear_beta : 0.0f};
+    const dim3 grid((ff + tile_rows - 1) / tile_rows, rf_moe_max_tiles(n_picks));
+    moe_gemm_situ_q4_k_kernel<<<grid, threads, 0, stream>>>(weights, expert_stride, ff, k, sorted,
+                                                            n_used, x, x_stride, sp, s);
+    return hipGetLastError();
+}
+
+extern "C" hipError_t rf_moe_gemm_q8_0(const uint8_t *weights, size_t expert_stride, uint32_t rows,
+                                       uint32_t k, const rf_moe_sorted *sorted, uint32_t n_picks,
+                                       const float *x, float *y, hipStream_t stream)
+{
+    return launch_down<q8_0_format>(weights, expert_stride, rows, k, sorted, n_picks, x, y, stream);
+}
+
+extern "C" hipError_t rf_moe_gemm_q5_0(const uint8_t *weights, size_t expert_stride, uint32_t rows,
+                                       uint32_t k, const rf_moe_sorted *sorted, uint32_t n_picks,
+                                       const float *x, float *y, hipStream_t stream)
+{
+    return launch_down<q5_0_format>(weights, expert_stride, rows, k, sorted, n_picks, x, y, stream);
+}
+
+extern "C" hipError_t rf_gemm_q4_k_segments(const rf_q4_k_segment *segments, uint32_t count,
+                                            uint32_t k, uint32_t tokens, hipStream_t stream)
+{
+    if (segments == nullptr || count == 0 || count > RF_Q4_K_MAX_SEGMENTS || k == 0 ||
+        k % block_weights != 0 || tokens == 0) {
+        return hipErrorInvalidValue;
+    }
+    segment_table table = {};
+    table.count = count;
+    table.k = k;
+    table.tokens = tokens;
+    uint32_t tiles = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        const rf_q4_k_segment &s = segments[i];
+        if (s.weights == nullptr || s.x == nullptr || s.y == nullptr || !aligned16(s.weights) ||
+            !aligned16(s.x) || s.x_stride % 4 != 0 || (s.x_stride != 0 && s.x_stride < k) ||
+            (s.y_stride != 0 && s.y_stride < s.rows)) {
+            return hipErrorInvalidValue;
+        }
+        table.seg[i] = s;
+        table.first_tile[i] = tiles;
+        tiles += (s.rows + tile_rows - 1) / tile_rows;
+    }
+    table.first_tile[count] = tiles;
+    if (tiles == 0) {
+        return hipSuccess;
+    }
+    const dim3 grid(tiles, (tokens + tile_tokens - 1) / tile_tokens);
+    gemm_q4_k_kernel<<<grid, threads, 0, stream>>>(table);
+    return hipGetLastError();
+}

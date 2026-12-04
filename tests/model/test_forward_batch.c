@@ -15,6 +15,7 @@
 
 #include <hip/hip_runtime_api.h>
 
+#include <math.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -405,4 +406,72 @@ RF_TEST(two_tier_batches_give_the_bits_of_single_tokens)
     free(exact);
     free(batch);
     rf_forward_free(f);
+}
+
+/* Largest |a - b| over a token's logits, and whether their argmaxes agree. */
+static double logit_gap(const float *a, const float *b, bool *same_top)
+{
+    double gap = 0.0;
+    size_t top_a = 0;
+    size_t top_b = 0;
+    for (size_t i = 0; i < RF_VOCAB; i++) {
+        gap = fmax(gap, fabs((double)a[i] - (double)b[i]));
+        top_a = a[i] > a[top_a] ? i : top_a;
+        top_b = b[i] > b[top_b] ? i : top_b;
+    }
+    *same_top = top_a == top_b;
+    return gap;
+}
+
+/* A prompt of 37 tokens in one prefill (tiles of 8, 8, 8, 8, 5), then a token, against the
+ * same in batches of RF_BATCH_MAX: the last prompt token's logits and the next one's. */
+RF_TEST(prefill_matches_batches)
+{
+    enum {
+        PROMPT = 37
+    };
+    const struct rf_model *m = load_model();
+    int32_t seq[PROMPT + 1];
+    for (uint32_t i = 0; i <= PROMPT; i++) {
+        seq[i] = tokens[i % TOKENS] + (int32_t)i;
+    }
+    float *want = logits_for(2);
+    float *got = logits_for(2);
+    float *batch = logits_for(RF_BATCH_MAX);
+    struct rf_forward *f = create(m, false);
+    for (uint32_t at = 0; at < PROMPT; at += RF_BATCH_MAX) {
+        const uint32_t n = PROMPT - at < RF_BATCH_MAX ? PROMPT - at : RF_BATCH_MAX;
+        must(rf_forward_batch(f, seq + at, n, batch, nullptr), "batch");
+        memcpy(want, batch + (size_t)(n - 1) * RF_VOCAB, RF_VOCAB * sizeof *want);
+    }
+    must(rf_forward_batch(f, seq + PROMPT, 1, want + RF_VOCAB, nullptr), "next");
+    rf_forward_free(f);
+
+    f = create(m, false);
+    int32_t top = -1;
+    RF_REQUIRE(rf_forward_prefill(f, seq, PROMPT, got, &top));
+    RF_CHECK_UINT_EQ(rf_forward_position(f), PROMPT);
+    RF_CHECK(!rf_forward_rewind(f, PROMPT - 1)); /* a prefill is not rewound */
+    RF_REQUIRE(rf_forward_batch(f, seq + PROMPT, 1, got + RF_VOCAB, nullptr));
+    for (uint32_t t = 0; t < 2; t++) {
+        bool same = false;
+        const double gap =
+            logit_gap(got + (size_t)t * RF_VOCAB, want + (size_t)t * RF_VOCAB, &same);
+        (void)fprintf(stderr, "prefill: token %u, largest logit difference %.3g\n", t, gap);
+        RF_CHECK(same);
+        /* logits span ~30; f16 matrix products (prefill) moved them by up to 0.5 here, on
+         * arbitrary tokens; on real text the KLD is ~5e-4 (bench_prefill --compare) */
+        RF_CHECK(gap < 1.0);
+    }
+    size_t top_want = 0;
+    for (size_t i = 0; i < RF_VOCAB; i++) {
+        top_want = want[i] > want[top_want] ? i : top_want;
+    }
+    RF_CHECK_UINT_EQ((uint32_t)top, (uint32_t)top_want);
+    RF_CHECK(!rf_forward_prefill(f, seq, RF_PREFILL_MAX + 1, nullptr, nullptr));
+    RF_CHECK(!rf_forward_prefill(f, seq, 0, nullptr, nullptr));
+    rf_forward_free(f);
+    free(batch);
+    free(got);
+    free(want);
 }

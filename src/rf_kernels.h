@@ -159,6 +159,65 @@ struct rf_q4_k_segment {
                                                         hipStream_t stream);
 
 /*
+ * rf_matvec_q4_k_segments for any number of tokens, for prefill: weights and inputs rounded to
+ * f16, products summed in f32 by the matrix instructions (WMMA), so ~1e-3 relative from the
+ * matrix-vector kernels. Same rules for the segments; x_stride at least k, y_stride at least
+ * rows (or 0).
+ */
+[[nodiscard]] hipError_t rf_gemm_q4_k_segments(const struct rf_q4_k_segment *segments,
+                                               uint32_t count, uint32_t k, uint32_t tokens,
+                                               hipStream_t stream);
+
+/*
+ * Experts for a prefill batch: the picks sorted by expert, each expert's list cut into tiles
+ * of up to RF_MOE_TILE picks; each tile's inputs then go through its expert's rows on the
+ * matrix instructions (f16 in, f32 sums, as rf_gemm_q4_k_segments).
+ */
+enum {
+    RF_MOE_SORT_MAX_PICKS = 4096,
+    RF_EXPERTS_SORT_MAX = 256,
+    RF_MOE_TILE = 32,
+    RF_MOE_MAX_TILES = RF_MOE_SORT_MAX_PICKS / RF_MOE_TILE + RF_EXPERTS_SORT_MAX
+};
+
+struct rf_moe_sorted {
+    uint32_t n_tiles;
+    uint32_t tile_expert[RF_MOE_MAX_TILES];
+    uint32_t tile_start[RF_MOE_MAX_TILES]; /* into pick */
+    uint32_t tile_count[RF_MOE_MAX_TILES];
+    uint32_t pick[RF_MOE_SORT_MAX_PICKS]; /* expert by expert, each in order */
+};
+
+/* The most tiles n_picks picks can make. */
+uint32_t rf_moe_max_tiles(uint32_t n_picks);
+
+/* Sorts picks ids[0 .. n_picks - 1] (experts below n_experts, at most RF_EXPERTS_SORT_MAX). */
+[[nodiscard]] hipError_t rf_moe_sort(const int32_t *ids, uint32_t n_picks, uint32_t n_experts,
+                                     struct rf_moe_sorted *sorted, hipStream_t stream);
+
+/*
+ * s[p * ff + j] = situ(gate_j . x_p, up_j . x_p) for each sorted pick p, gate_j row j and up_j
+ * row ff + j of its expert (Q4_K, expert_stride bytes apart, k a multiple of 256), x_p the
+ * input of token p / n_used (x + token * x_stride). SITU as rf_moe_matvec_situ_q4_k_grouped.
+ */
+[[nodiscard]] hipError_t rf_moe_gemm_situ_q4_k(const uint8_t *weights, size_t expert_stride,
+                                               uint32_t ff, uint32_t k,
+                                               const struct rf_moe_sorted *sorted, uint32_t n_picks,
+                                               uint32_t n_used, const float *x, size_t x_stride,
+                                               float beta, float linear_beta, float *s,
+                                               hipStream_t stream);
+
+/* y[p * rows + r] = row r of pick p's expert (Q8_0 or Q5_0) . x + p * k (k a multiple of 128). */
+[[nodiscard]] hipError_t rf_moe_gemm_q8_0(const uint8_t *weights, size_t expert_stride,
+                                          uint32_t rows, uint32_t k,
+                                          const struct rf_moe_sorted *sorted, uint32_t n_picks,
+                                          const float *x, float *y, hipStream_t stream);
+[[nodiscard]] hipError_t rf_moe_gemm_q5_0(const uint8_t *weights, size_t expert_stride,
+                                          uint32_t rows, uint32_t k,
+                                          const struct rf_moe_sorted *sorted, uint32_t n_picks,
+                                          const float *x, float *y, hipStream_t stream);
+
+/*
  * Grouped experts for a batch (rifosh's MoE for 2 or more tokens): the batch's picks (token t's
  * n_used experts at ids[t * n_used ..]) grouped by expert, so that each expert's weights are
  * read once for all the tokens that picked it. Consecutive tokens share about half their

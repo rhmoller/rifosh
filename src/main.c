@@ -194,7 +194,7 @@ static int run_speculative(const struct generate_args *a, const struct rf_model 
     return EXIT_SUCCESS;
 }
 
-/* Feeds the prompt in batches, then decodes greedily; prints the text and the timing. */
+/* Feeds the prompt (rf_forward_prefill), then decodes greedily; prints the text and the timing. */
 static int run_generate(const struct generate_args *a, const struct rf_model *m,
                         const struct rf_vocab *vocab)
 {
@@ -213,14 +213,11 @@ static int run_generate(const struct generate_args *a, const struct rf_model *m,
     }
     const double start = now();
     bool ok = true;
-    int32_t ids[RF_BATCH_MAX] = {0};
     int32_t next = 0;
     for (size_t at = 0; at < a->prompt_count && ok;) {
         const size_t left = a->prompt_count - at;
-        const uint32_t n = left < RF_BATCH_MAX ? (uint32_t)left : RF_BATCH_MAX;
-        const bool last = n == left;
-        ok = rf_forward_batch(f, a->prompt + at, n, nullptr, last ? ids : nullptr);
-        next = ids[n - 1];
+        const uint32_t n = left < RF_PREFILL_MAX ? (uint32_t)left : RF_PREFILL_MAX;
+        ok = rf_forward_prefill(f, a->prompt + at, n, nullptr, n == left ? &next : nullptr);
         at += n;
     }
     const double prompt_done = now();

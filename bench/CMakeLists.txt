@@ -39,3 +39,8 @@ target_compile_definitions(bench_forward PRIVATE _POSIX_C_SOURCE=200809L)
 add_executable(bench_tier tier.c)
 target_link_libraries(bench_tier PRIVATE rifosh_options rifosh_gpu rifosh_core m)
 target_compile_definitions(bench_tier PRIVATE _POSIX_C_SOURCE=200809L)
+
+# Prompt processing speed on real text; needs the model file.
+add_executable(bench_prefill prefill.c)
+target_link_libraries(bench_prefill PRIVATE rifosh_options rifosh_gpu rifosh_core m)
+target_compile_definitions(bench_prefill PRIVATE _POSIX_C_SOURCE=200809L)

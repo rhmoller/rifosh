@@ -2,6 +2,7 @@
 
 #include "rf_draft.h"
 #include "rf_forward.h"
+#include "rf_model.h"
 #include "rf_ops.h"
 
 #include <stddef.h>
@@ -20,19 +21,24 @@ static double now(void)
     return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
 }
 
-/* The prompt through the target in batches, each batch's features into the drafter. */
+/* The prompt through the target (rf_forward_prefill), each batch's features into the drafter
+ * RF_BATCH_MAX tokens at a time. */
 static bool prefill(struct rf_forward *f, struct rf_draft *d, const int32_t *prompt,
                     size_t n_prompt, int32_t *next)
 {
-    int32_t ids[RF_BATCH_MAX] = {0};
     for (size_t at = 0; at < n_prompt;) {
         const size_t left = n_prompt - at;
-        const uint32_t n = left < RF_BATCH_MAX ? (uint32_t)left : RF_BATCH_MAX;
-        if (!rf_forward_batch(f, prompt + at, n, nullptr, n == left ? ids : nullptr) ||
-            !rf_draft_inject(d, rf_forward_features(f), n)) {
+        const uint32_t n = left < RF_PREFILL_MAX ? (uint32_t)left : RF_PREFILL_MAX;
+        if (!rf_forward_prefill(f, prompt + at, n, nullptr, n == left ? next : nullptr)) {
             return false;
         }
-        *next = ids[n - 1];
+        for (uint32_t t0 = 0; t0 < n; t0 += RF_BATCH_MAX) {
+            const uint32_t tn = n - t0 < RF_BATCH_MAX ? n - t0 : RF_BATCH_MAX;
+            if (!rf_draft_inject(d, rf_forward_features(f) + (size_t)t0 * RF_FEATURES * RF_HIDDEN,
+                                 tn)) {
+                return false;
+            }
+        }
         at += n;
     }
     return true;
