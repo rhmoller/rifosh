@@ -142,8 +142,55 @@ both compilers. `test_batch`'s 50 rows leave the last workgroup partial at R = 2
 Speculative decoding, Python prompt, 128 tokens: 87.7 → 89.7 tok/s. When the drafter
 landed it was 84.5.
 
+## The grouped down kernels: a tile that fits the workgroup
+
+The grouped down projections (`rf_moe_matvec_q8_0_grouped`, `_q5_0_grouped`; 317 ms of the
+1.28 s the target is busy in the speculative run) have the slope too. A microbenchmark of 8
+experts with m picks each (k = 1152, 2304 rows), GB/s:
+
+| m | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 |
+|---|---|---|---|---|---|---|---|---|
+| Q8_0, 16-row tiles (before) | 219 | 209 | 195 | 178 | 157 | 143 | 129 | 119 |
+| Q5_0, 16-row tiles (before) | 199 | 181 | 161 | 135 | 106 | 95 | 85 | 77 |
+| Q8_0, 14-row tiles | 222 | 216 | 205 | 186 | 171 | 158 | 147 | 136 |
+| Q5_0, 14-row tiles | 200 | 194 | 165 | 141 | 120 | 104 | 93 | 83 |
+
+A thread takes one 64-weight pair at a time. A 16-row tile at k = 1152 is 288 pairs for 256
+threads, so each pick's pass ends with 32 threads working. 14 rows (252 pairs) need one pass.
+The launcher now takes `threads / pairs` rows.
+
+Tried and dropped (bench_forward, 60 reps, ms at n = 2 / 4 / 6 / 8):
+
+| Variant | n = 2 | 4 | 6 | 8 |
+|---|---|---|---|---|
+| 16 rows (before) | 26.92 | 34.67 | 41.09 | 48.04 |
+| 14 rows | 26.73 | 34.38 | 40.43 | 47.23 |
+| 12 / 13 / 7 rows | | 34.63 / 34.46 / 34.83 | | 47.61 / 47.48 / 48.67 |
+| two rows per thread from one input read, 28 rows | 26.89 | 34.36 | 40.45 | 47.24 |
+| two rows per thread, 16 rows | 26.92 | 35.21 | 42.28 | 50.13 |
+
+- **Two or more rows per thread.** This is what helped the Q4_K kernels. At Q8_0, m = 8 it
+  reached 153 GB/s in the microbenchmark. Q5_0 lost at 16 rows, down to 45 GB/s, and in the
+  model it gave nothing over 14 rows. A batch's experts mostly hold 1-3 picks, so there is
+  little input to share.
+- **Each weight decoded once for all the picks of a chunk** (as Q6_K does with its tokens).
+  It was slower even at one row: Q8_0 m = 8 119 → 94 GB/s. At three rows it collapsed
+  (49 GB/s), probably from spills. My guess had been that Q5_0's decoding cost the time.
+  The numbers say otherwise: at m = 8 the Q8_0 kernel reads ~3.6 TB/s of input from the
+  cache. The bound is the input reads.
+
+`test_batch`'s down projection (k = 128) gives whole 128-row tiles. The model's 2304 rows
+in tiles of 14 leave a last tile of 8. Letting that tile write one row too many fails
+`test_forward_batch` (every logit differs).
+
+| n | 2 | 4 | 6 | 8 |
+|---|---|---|---|---|
+| bench_forward (ms) | 26.72 | 34.41 | 40.42 | 47.27 |
+
+Speculative decoding, Python prompt: 89.7 → 90.2 tok/s.
+
 ## Next
 
- The grouped down kernels (Q8_0, Q5_0;
-9.4 ms of a batch of 4) read a different input for each pick, so two rows would save their
-input reads too.
+In the speculative profile, after these changes the target's grouped MoE kernels are still
+~60% of a round. The rest of a round is the drafter (~4.4 ms busy, over half of it the
+Markov pick's 102 MB of BF16 a step, already near the bus) and ~3 ms of launch gaps.

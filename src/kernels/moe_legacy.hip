@@ -178,8 +178,12 @@ hipError_t launch_grouped(const uint8_t *weights, size_t expert_stride, uint32_t
     if (rows == 0 || n_picks == 0) {
         return hipSuccess;
     }
-    const auto tile_rows =
-        static_cast<uint32_t>(std::min(tile_rows_wanted, max_partials / (pairs * group_chunk)));
+    // as many rows as give the workgroup's threads one pair each: 14 at k = 1152. 16 rows (288
+    // pairs) left the second pass 32 threads, and bench_forward n = 8 ran 48.04 against 47.23
+    // ms; 12, 13 and 7 rows, and two rows per thread (26 or 28 rows), were no faster
+    // (notes/2026-12-04-batch-segments.md).
+    const auto tile_rows = static_cast<uint32_t>(
+        std::min(std::max<size_t>(1, threads / pairs), max_partials / (pairs * group_chunk)));
     const dim3 grid((rows + tile_rows - 1) / tile_rows, n_picks);
     const size_t lds = size_t{group_chunk} * tile_rows * pairs * sizeof(float);
     if (pairs == 18) {
