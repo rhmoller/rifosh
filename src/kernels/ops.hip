@@ -123,6 +123,32 @@ template <typename T> __device__ T group_sum(T v)
     return total;
 }
 
+// group_sum for S values at once: one pair of barriers instead of S.
+template <unsigned S, typename T> __device__ void group_sum_each(T (&v)[S])
+{
+    __shared__ T partial[waves_per_group][S];
+#pragma unroll
+    for (unsigned s = 0; s < S; s++) {
+        v[s] = wave_sum(v[s]);
+    }
+    if (threadIdx.x % wave == 0) {
+#pragma unroll
+        for (unsigned s = 0; s < S; s++) {
+            partial[threadIdx.x / wave][s] = v[s];
+        }
+    }
+    __syncthreads();
+#pragma unroll
+    for (unsigned s = 0; s < S; s++) {
+        T total{};
+        for (unsigned w = 0; w < waves_per_group; w++) {
+            total = total + partial[w][s];
+        }
+        v[s] = total;
+    }
+    __syncthreads();
+}
+
 __device__ float group_max(float v)
 {
     __shared__ float partial[waves_per_group];
@@ -168,26 +194,42 @@ bool aligned16(const void *p)
 
 // The 1 / sqrt(mean(x^2) + eps) of one row, as ggml_rms_norm computes it: float squares summed
 // in double, the mean rounded to float.
-__device__ float rms_scale(const float *x, uint32_t n, float eps)
-{
-    double sum = 0.0;
-    for (uint32_t i = threadIdx.x; i < n; i += threads) {
-        sum += static_cast<double>(x[i] * x[i]);
-    }
-    sum = group_sum(sum);
-    const auto mean = static_cast<float>(sum / static_cast<double>(n));
-    return 1.0f / sqrtf(mean + eps);
-}
+// The values of a row live in registers: n <= norm_per_thread * threads (RF_NORM_MAX_N). Each
+// row is read once, its squares summed as a pair_sum (ggml sums them in double), and reduced
+// once. The first version read the row twice, around an f64 reduction: 4.7 us a call
+// (notes/2026-12-04-rms-norm-kernel.md).
+constexpr unsigned norm_per_thread = 12;
+static_assert(norm_per_thread * threads == RF_NORM_MAX_N);
 
+template <bool weighted>
 __global__ __launch_bounds__(threads) void rms_norm_kernel(const float *x, const float *weight,
                                                            uint32_t n, float eps, float *y)
 {
     const float *row = x + static_cast<size_t>(blockIdx.x) * n;
     float *out = y + static_cast<size_t>(blockIdx.x) * n;
-    const float scale = rms_scale(row, n, eps);
-    for (uint32_t i = threadIdx.x; i < n; i += threads) {
-        const float v = row[i] * scale;
-        out[i] = weight != nullptr ? v * weight[i] : v;
+    float v[norm_per_thread];
+    float w[norm_per_thread];
+#pragma unroll
+    for (unsigned j = 0; j < norm_per_thread; j++) {
+        const unsigned i = threadIdx.x + j * threads;
+        const bool in = i < n;
+        v[j] = in ? row[i] : 0.0f;
+        w[j] = weighted && in ? weight[i] : 1.0f;
+    }
+    pair_sum squares[1] = {};
+#pragma unroll
+    for (unsigned j = 0; j < norm_per_thread; j++) {
+        squares[0] = add_square(squares[0], v[j]);
+    }
+    group_sum_each(squares);
+    const float scale = 1.0f / sqrtf(divide(squares[0], static_cast<float>(n)) + eps);
+#pragma unroll
+    for (unsigned j = 0; j < norm_per_thread; j++) {
+        const unsigned i = threadIdx.x + j * threads;
+        if (i < n) {
+            const float s = v[j] * scale;
+            out[i] = weighted ? s * w[j] : s;
+        }
     }
 }
 
@@ -329,32 +371,6 @@ __global__ void round_q8_0_kernel(const float *x, uint32_t blocks, float *out)
 // group_sum does.
 constexpr unsigned mix_per_thread = 12;
 static_assert(mix_per_thread * threads == RF_MIX_MAX_N);
-
-// group_sum for S values at once: one pair of barriers instead of S.
-template <unsigned S, typename T> __device__ void group_sum_each(T (&v)[S])
-{
-    __shared__ T partial[waves_per_group][S];
-#pragma unroll
-    for (unsigned s = 0; s < S; s++) {
-        v[s] = wave_sum(v[s]);
-    }
-    if (threadIdx.x % wave == 0) {
-#pragma unroll
-        for (unsigned s = 0; s < S; s++) {
-            partial[threadIdx.x / wave][s] = v[s];
-        }
-    }
-    __syncthreads();
-#pragma unroll
-    for (unsigned s = 0; s < S; s++) {
-        T total{};
-        for (unsigned w = 0; w < waves_per_group; w++) {
-            total = total + partial[w][s];
-        }
-        v[s] = total;
-    }
-    __syncthreads();
-}
 
 // One workgroup per query column, S states.
 template <unsigned S>
@@ -682,10 +698,17 @@ __global__ __launch_bounds__(router_max_experts) void router_kernel(const float 
 extern "C" hipError_t rf_rms_norm(const float *x, const float *weight, uint32_t rows, uint32_t n,
                                   float eps, float *y, hipStream_t stream)
 {
+    if (n > RF_NORM_MAX_N) {
+        return hipErrorInvalidValue;
+    }
     if (rows == 0 || n == 0) {
         return hipSuccess;
     }
-    rms_norm_kernel<<<rows, threads, 0, stream>>>(x, weight, n, eps, y);
+    if (weight != nullptr) {
+        rms_norm_kernel<true><<<rows, threads, 0, stream>>>(x, weight, n, eps, y);
+    } else {
+        rms_norm_kernel<false><<<rows, threads, 0, stream>>>(x, weight, n, eps, y);
+    }
     return hipGetLastError();
 }
 

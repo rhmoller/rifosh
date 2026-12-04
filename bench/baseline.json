@@ -86,6 +86,11 @@
             "unit": "us",
             "better": "lower"
         },
+        "ops.rms_norm.us_per_token": {
+            "value": 1073.1,
+            "unit": "us",
+            "better": "lower"
+        },
         "read.device": {
             "value": 240.43,
             "unit": "GB/s",

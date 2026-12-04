@@ -129,24 +129,37 @@ static void rms_norm_ref(const float *x, const float *w, size_t rows, size_t n, 
     }
 }
 
-static void check_rms_norm(size_t rows, size_t n, bool weighted)
+/*
+ * rf_rms_norm against rms_norm_ref, bit for bit: ggml sums the float squares in double, and
+ * the kernel's sum must round to the same float mean. `outlier` puts one value 300 times the
+ * others in each row: the small squares then fall below the ulp of the large partial sums,
+ * where a plain float sum loses them.
+ */
+static void check_rms_norm(size_t rows, size_t n, bool weighted, float magnitude, bool outlier)
 {
     float *x = zalloc(rows * n * sizeof *x);
     float *w = zalloc(n * sizeof *w);
     float *got = zalloc(rows * n * sizeof *got);
     double *want = zalloc(rows * n * sizeof *want);
-    fill(x, rows * n, 11 + n, 3.0f);
+    fill(x, rows * n, 11 + n + (size_t)(magnitude * 1e3f), magnitude);
     fill(w, n, 12 + n, 2.0f);
+    for (size_t r = 0; outlier && r < rows; r++) {
+        x[r * n + (r * 37) % n] = 300.0f * magnitude;
+    }
     rms_norm_ref(x, weighted ? w : nullptr, rows, n, 1e-6f, want);
     float *d_x = upload(x, rows * n * sizeof *x);
     float *d_w = upload(w, n * sizeof *w);
-    if (d_x != nullptr && d_w != nullptr &&
-        RF_CHECK(RF_HIP_CHECK(rf_rms_norm(d_x, weighted ? d_w : nullptr, (uint32_t)rows,
+    if (RF_CHECK(RF_HIP_CHECK(rf_rms_norm(d_x, weighted ? d_w : nullptr, (uint32_t)rows,
                                           (uint32_t)n, 1e-6f, d_x, nullptr))) &&
         download(got, d_x, rows * n * sizeof *got)) {
-        /* The double sum may be added in another order: allow a float rounding or two of
-         * values up to ~4. */
-        check_close("rms_norm", got, want, rows * n, 4e-6);
+        size_t wrong = 0;
+        for (size_t i = 0; i < rows * n; i++) {
+            if (!((double)got[i] == want[i]) && wrong++ == 0) {
+                printf("    %zu x %zu, magnitude %g%s: [%zu] = %.9g, want %.9g\n", rows, n,
+                       (double)magnitude, outlier ? ", outlier" : "", i, (double)got[i], want[i]);
+            }
+        }
+        RF_CHECK_UINT_EQ(wrong, 0);
     }
     release(d_w);
     release(d_x);
@@ -156,12 +169,18 @@ static void check_rms_norm(size_t rows, size_t n, bool weighted)
     free(x);
 }
 
-RF_TEST(rms_norm_matches_reference)
+RF_TEST(rms_norm_matches_ggml_bit_for_bit)
 {
     require_gpu();
-    check_rms_norm(3, 2304, true); /* in place, weighted */
-    check_rms_norm(8, 128, false); /* the per-head V norm */
-    check_rms_norm(1, 100, true);  /* fewer values than threads */
+    for (int e = -6; e <= 6; e += 3) {
+        const float magnitude = ldexpf(3.0f, 2 * e); /* 3/4096 .. 12288 */
+        for (int outlier = 0; outlier <= 1; outlier++) {
+            check_rms_norm(3, 2304, true, magnitude, outlier); /* in place, weighted */
+            check_rms_norm(8, 128, false, magnitude, outlier); /* the per-head V norm */
+            check_rms_norm(1, 100, true, magnitude, outlier);  /* fewer values than threads */
+            check_rms_norm(2, 3000, false, magnitude, outlier);
+        }
+    }
 }
 
 /* --- dense matvecs ------------------------------------------------------------------------- */
@@ -987,6 +1006,7 @@ RF_TEST(bad_arguments_are_rejected)
     expect_invalid(rf_round_input(RF_Q8_0, f, 48, f, nullptr));
     struct rf_mix_states none = {.count = 0};
     expect_invalid(rf_mix(none, f, 1, 16, 1e-6f, 1.0f, f, nullptr));
+    expect_invalid(rf_rms_norm(f, nullptr, 1, RF_NORM_MAX_N + 1, 1e-6f, f, nullptr));
     struct rf_mix_states one = {.count = 1, .state = {f}};
     expect_invalid(rf_mix(one, f, 1, RF_MIX_MAX_N + 1, 1e-6f, 1.0f, f, nullptr));
     struct rf_mix_states many = {.count = RF_MIX_MAX_STATES + 1};

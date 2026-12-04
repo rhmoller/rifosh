@@ -4,10 +4,13 @@
  *
  *   bench_ops [--tokens N] [--json]
  *
- * mix: the 120 depth mixes of one decode token, in the shapes the forward pass uses (counted
- * on the golden prompt, 2026-12-04): 2-5 states of 2304 floats, 1, 3 or 4 query columns.
- * Each token's calls go back to back on one stream, as in the forward pass, so the time
- * includes launch gaps.
+ * Each part replays the calls of one decode token, in the shapes the forward pass uses
+ * (counted on the golden prompt, 2026-12-04). A token's calls go back to back on one stream,
+ * as in the forward pass, so the time includes launch gaps.
+ *
+ *   mix       120 depth mixes: 2-5 states of 2304 floats, 1, 3 or 4 query columns
+ *   rms_norm  394 norms: 192 of one 2304 row without a weight (the loop controllers), 154 with
+ *             one, and 48 of 8 rows of 128 (the per-head V norm)
  */
 
 #include "rf_gpu.h"
@@ -26,17 +29,111 @@ enum {
     MAX_COLUMNS = 4
 };
 
+/* Device buffers: states, query columns, an output and a weight, filled with small values. */
+struct buffers {
+    struct rf_mix_states states; /* all RF_MIX_MAX_STATES */
+    const float *query;
+    const float *weight;
+    float *out;
+};
+
 struct mix_shape {
     uint32_t states;
     uint32_t columns;
     uint32_t calls; /* per token */
 };
 
-/* One decode token of the stock model. */
 static const struct mix_shape mix_shapes[] = {
     {2, 1, 13}, {2, 3, 1}, {2, 4, 24}, {3, 1, 33}, {3, 3, 3},
     {4, 1, 31}, {4, 3, 3}, {5, 1, 11}, {5, 3, 1},
 };
+
+struct norm_shape {
+    uint32_t rows;
+    uint32_t n;
+    bool weighted;
+    uint32_t calls; /* per token */
+};
+
+static const struct norm_shape norm_shapes[] = {
+    {1, HIDDEN, false, 192},
+    {1, HIDDEN, true, 154},
+    {8, 128, false, 48},
+};
+
+/* One token's mixes; returns the number of calls, 0 on failure. */
+static unsigned mix_token(const struct buffers *b)
+{
+    unsigned calls = 0;
+    for (size_t s = 0; s < sizeof mix_shapes / sizeof mix_shapes[0]; s++) {
+        struct rf_mix_states st = b->states;
+        st.count = mix_shapes[s].states;
+        for (uint32_t c = 0; c < mix_shapes[s].calls; c++, calls++) {
+            if (!RF_HIP_CHECK(rf_mix(st, b->query, mix_shapes[s].columns, HIDDEN, 1e-6f,
+                                     0.020833334f, b->out, nullptr))) {
+                return 0;
+            }
+        }
+    }
+    return calls;
+}
+
+/* One token's norms, out of place as most of the forward pass's are. */
+static unsigned norm_token(const struct buffers *b)
+{
+    unsigned calls = 0;
+    for (size_t s = 0; s < sizeof norm_shapes / sizeof norm_shapes[0]; s++) {
+        const struct norm_shape *n = &norm_shapes[s];
+        for (uint32_t c = 0; c < n->calls; c++, calls++) {
+            if (!RF_HIP_CHECK(rf_rms_norm(b->states.state[0], n->weighted ? b->weight : nullptr,
+                                          n->rows, n->n, 1e-6f, b->out, nullptr))) {
+                return 0;
+            }
+        }
+    }
+    return calls;
+}
+
+/* Times `tokens` tokens of one part and prints the result. */
+static bool time_part(const char *name, unsigned (*token)(const struct buffers *),
+                      const struct buffers *b, unsigned tokens, bool json)
+{
+    hipEvent_t start = nullptr;
+    hipEvent_t stop = nullptr;
+    float ms = 0.0f;
+    unsigned calls = 0;
+    bool ok = RF_HIP_CHECK(hipEventCreate(&start)) && RF_HIP_CHECK(hipEventCreate(&stop));
+    for (unsigned t = 0; t < 10 && ok; t++) { /* warm up */
+        ok = token(b) > 0;
+    }
+    ok = ok && RF_HIP_CHECK(hipEventRecord(start, nullptr));
+    for (unsigned t = 0; t < tokens && ok; t++) {
+        calls = token(b);
+        ok = calls > 0;
+    }
+    ok = ok && RF_HIP_CHECK(hipEventRecord(stop, nullptr)) &&
+         RF_HIP_CHECK(hipEventSynchronize(stop)) &&
+         RF_HIP_CHECK(hipEventElapsedTime(&ms, start, stop));
+    if (start != nullptr) {
+        (void)RF_HIP_CHECK(hipEventDestroy(start));
+    }
+    if (stop != nullptr) {
+        (void)RF_HIP_CHECK(hipEventDestroy(stop));
+    }
+    if (!ok) {
+        return false;
+    }
+    const double us_per_token = 1e3 * (double)ms / (double)tokens;
+    if (json) {
+        printf("{\"name\": \"ops.%s.us_per_token\", \"value\": %.1f, \"unit\": \"us\", "
+               "\"better\": \"lower\"}\n",
+               name, us_per_token);
+    } else {
+        printf("%-9s %u calls per token, %7.1f us per token, %.2f us per call (gaps included)\n",
+               name, calls, us_per_token, us_per_token / (double)calls);
+    }
+    return true;
+}
 
 static bool parse_args(int argc, char **argv, unsigned *tokens, bool *json)
 {
@@ -56,22 +153,6 @@ static bool parse_args(int argc, char **argv, unsigned *tokens, bool *json)
     return true;
 }
 
-/* All of one token's mixes. */
-static bool mix_token(const struct rf_mix_states *all, const float *query, float *out)
-{
-    for (size_t s = 0; s < sizeof mix_shapes / sizeof mix_shapes[0]; s++) {
-        struct rf_mix_states st = *all;
-        st.count = mix_shapes[s].states;
-        for (uint32_t c = 0; c < mix_shapes[s].calls; c++) {
-            if (!RF_HIP_CHECK(rf_mix(st, query, mix_shapes[s].columns, HIDDEN, 1e-6f, 0.020833334f,
-                                     out, nullptr))) {
-                return false;
-            }
-        }
-    }
-    return true;
-}
-
 int main(int argc, char **argv)
 {
     unsigned tokens = 200;
@@ -85,8 +166,8 @@ int main(int argc, char **argv)
         return 77;
     }
 
-    /* states, query columns and output in one allocation, filled with small values */
-    const size_t floats = (size_t)(RF_MIX_MAX_STATES + 2 * MAX_COLUMNS) * HIDDEN;
+    /* states, query columns, output columns and a weight row in one allocation */
+    const size_t floats = (size_t)(RF_MIX_MAX_STATES + 2 * MAX_COLUMNS + 1) * HIDDEN;
     float *host = malloc(floats * sizeof *host);
     float *device = nullptr;
     if (host == nullptr || !RF_HIP_CHECK(hipMalloc((void **)&device, floats * sizeof *device))) {
@@ -96,52 +177,19 @@ int main(int argc, char **argv)
     for (size_t i = 0; i < floats; i++) {
         host[i] = (float)((i * 2654435761U) % 1000) * 1e-3f - 0.5f;
     }
-    struct rf_mix_states all = {.count = RF_MIX_MAX_STATES};
+    struct buffers b = {.states = {.count = RF_MIX_MAX_STATES}};
     for (size_t s = 0; s < RF_MIX_MAX_STATES; s++) {
-        all.state[s] = device + s * HIDDEN;
+        b.states.state[s] = device + s * HIDDEN;
     }
-    const float *query = device + (size_t)RF_MIX_MAX_STATES * HIDDEN;
-    float *out = device + (size_t)(RF_MIX_MAX_STATES + MAX_COLUMNS) * HIDDEN;
+    b.query = device + (size_t)RF_MIX_MAX_STATES * HIDDEN;
+    b.out = device + (size_t)(RF_MIX_MAX_STATES + MAX_COLUMNS) * HIDDEN;
+    b.weight = device + (size_t)(RF_MIX_MAX_STATES + 2 * MAX_COLUMNS) * HIDDEN;
 
-    hipEvent_t start = nullptr;
-    hipEvent_t stop = nullptr;
-    float ms = 0.0f;
-    bool ok = RF_HIP_CHECK(hipMemcpy(device, host, floats * sizeof *host, hipMemcpyHostToDevice)) &&
-              RF_HIP_CHECK(hipEventCreate(&start)) && RF_HIP_CHECK(hipEventCreate(&stop));
-    for (unsigned t = 0; t < 10 && ok; t++) { /* warm up */
-        ok = mix_token(&all, query, out);
-    }
-    ok = ok && RF_HIP_CHECK(hipEventRecord(start, nullptr));
-    for (unsigned t = 0; t < tokens && ok; t++) {
-        ok = mix_token(&all, query, out);
-    }
-    ok = ok && RF_HIP_CHECK(hipEventRecord(stop, nullptr)) &&
-         RF_HIP_CHECK(hipEventSynchronize(stop)) &&
-         RF_HIP_CHECK(hipEventElapsedTime(&ms, start, stop));
-    if (start != nullptr) {
-        (void)RF_HIP_CHECK(hipEventDestroy(start));
-    }
-    if (stop != nullptr) {
-        (void)RF_HIP_CHECK(hipEventDestroy(stop));
-    }
+    const bool ok =
+        RF_HIP_CHECK(hipMemcpy(device, host, floats * sizeof *host, hipMemcpyHostToDevice)) &&
+        time_part("mix", mix_token, &b, tokens, json) &&
+        time_part("rms_norm", norm_token, &b, tokens, json);
     (void)RF_HIP_CHECK(hipFree(device));
     free(host);
-    if (!ok) {
-        return 1;
-    }
-
-    unsigned calls = 0;
-    for (size_t s = 0; s < sizeof mix_shapes / sizeof mix_shapes[0]; s++) {
-        calls += mix_shapes[s].calls;
-    }
-    const double us_per_token = 1e3 * (double)ms / (double)tokens;
-    if (json) {
-        printf("{\"name\": \"ops.mix.us_per_token\", \"value\": %.1f, \"unit\": \"us\", "
-               "\"better\": \"lower\"}\n",
-               us_per_token);
-    } else {
-        printf("mix: %u calls per token, %.1f us per token, %.2f us per call (gaps included)\n",
-               calls, us_per_token, us_per_token / (double)calls);
-    }
-    return 0;
+    return ok ? 0 : 1;
 }

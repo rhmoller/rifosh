@@ -21,9 +21,9 @@ if everything ran at 240 GB/s with no gaps.
 | Attention and small tensors (dense Q4_K) | 715 | 3.12 | | 4.06 | first cut |
 | Output projection (Q6_K, with some attn_v) | 362 | 1.58 | | 1.84 | first cut |
 | Loop controllers + router (F32) | 271 | 1.18 | | 2.52 | ~110 GB/s |
-| Not bandwidth: rms_norm 1.76, mix 0.59, the rest 1.40 | – | 0 | | 3.75 | mix done, [entry](2026-12-04-mix-kernel.md); rms_norm next |
-| Launch gaps (~2000 launches) | – | 0 | | ~3–4 | |
-| **Total** | **3262** | **14.25** | | **24.5** | **40.8 tok/s, ~140 GB/s** |
+| Not bandwidth: rms_norm 0.73, mix 0.59, the rest 1.40 | – | 0 | | 2.72 | [mix](2026-12-04-mix-kernel.md), [rms_norm](2026-12-04-rms-norm-kernel.md) done |
+| Launch gaps (~2000 launches) | – | 0 | | ~4 | next |
+| **Total** | **3262** | **14.25** | | **23.6** | **42.3 tok/s, ~145 GB/s** |
 
 "Bench ms" comes from the benchmarks in `bench/` (launch gaps included) and is recorded in
 `bench/baseline.json`. "In model ms" is kernel time per decode token, taken from a
@@ -66,11 +66,15 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
   the first version. An FMA that HIP's `-ffp-contract=fast` had fused, where ggml rounds, is
   now pinned by tests. [Entry](2026-12-04-mix-kernel.md).
 
+- **rms_norm 2.4× faster** (1.76 → 0.73 ms per token; decode 42.3 tok/s), the mix's fix
+  carried over: one read, a float-pair sum, one reduction. Checked bit for bit against
+  ggml's order. [Entry](2026-12-04-rms-norm-kernel.md).
+
 ## Next
 
-1. Decode speed, in order of ms to win: rms_norm (1.76 ms: the same f64 and extra pass as
-   the mix had), launch count (fold norms and elementwise ops into neighbours, then HIP
-   graphs), matvec_f32 at ~110 GB/s, the dense Q4_K shapes.
+1. Decode speed, in order of ms to win: launch count (~2000 launches, ~4 ms of gaps: fold
+   norms and elementwise ops into neighbours, then HIP graphs), matvec_f32 at ~110 GB/s,
+   the dense Q4_K shapes.
 2. A longer golden dump, to watch free-running drift over hundreds of tokens and to run past
    the 1024-token window.
 3. A tokenizer encoder, so the CLI takes text; batched prefill.

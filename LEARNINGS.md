@@ -146,7 +146,8 @@ Measured with `bench/bench_bandwidth` (release preset, ROCm clang) on 2026-12-03
 - **Ceilings from section 3's budget:** about 70 tok/s for the stock Q4_K_M (3262 MiB per token) and about 83 tok/s for A4-H4-E4i (2750 MiB), if every weight byte were read at the measured 240 GB/s and nothing else took time.
 - `hipMemGetInfo` reports 120 GiB free: `hipMalloc` draws on GTT, not on the 512 MiB carve-out.
 
-- **f64 is slow on gfx1151.** In the depth-mix kernel (latency-bound, tiny data), the f64 sums that copy ggml's `ggml_float` took 3.3 of 7.5 µs per call. A float-pair (TwoSum) sum, with an FMA-corrected divide and a Newton-step reciprocal, gave bit-identical results over 800 random calls at nearly float speed ([notes/2026-12-04-mix-kernel.md](notes/2026-12-04-mix-kernel.md)).
+- **f64 is slow on gfx1151.** In the depth-mix kernel (latency-bound, tiny data), the f64 sums that copy ggml's `ggml_float` took 3.3 of 7.5 µs per call. A float-pair (TwoSum) sum, with an FMA-corrected divide and a Newton-step reciprocal, gave bit-identical results over 800 random calls at nearly float speed ([notes/2026-12-04-mix-kernel.md](notes/2026-12-04-mix-kernel.md)). The same change made rms_norm 2.4× faster, and it is bit-exact against ggml's sequential double sum, outliers included ([notes/2026-12-04-rms-norm-kernel.md](notes/2026-12-04-rms-norm-kernel.md)).
+- **Small kernels are launch-bound.** After those fixes, a 2304-float rms_norm is ~1 µs of kernel and ~1.8 µs of gap between back-to-back launches on one stream.
 - **HIP compiles with `-ffp-contract=fast`.** The backend may fuse a multiply into an add in a later statement, so rounding follows code shape, not source. In the mix it fused `score * scale - max`, where ggml rounds the scaled score first. Use `#pragma clang fp contract(off)` where ggml rounds an intermediate. LLVM fuses only if both the multiply and the add allow it.
 
 ### 3.2 Confirmed by a golden dump
