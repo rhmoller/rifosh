@@ -1,0 +1,1 @@
+<|message_user|><|content_text|>Write a long, detailed essay on the history of computing, from mechanical calculators to modern GPUs. Cover each era in depth.<|end_message|><|message_model|><|content_text|>

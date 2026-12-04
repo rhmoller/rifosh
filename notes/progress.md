@@ -121,6 +121,11 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
 - **Contraction policy**: C and HIP compile with `-ffp-contract=on` (fuse within an
   expression, as written), not HIP's `fast` or gcc's `off`. No speed change; teacher-forced
   golden errors identical. [Entry](2026-12-04-fp-contract.md).
+- **Long golden dumps**: 1714 steps of llama.cpp (`--top 16`), a 1584-token prompt and a
+  1200-step decode across position 1024. Teacher-forced and free running, rifosh differs
+  only at near ties (llama.cpp margin < 0.61), and its error past 1024 is the error before
+  it; dropping even the oldest 8 window keys trips the test (`test_forward_long`).
+  [Entry](2026-12-04-long-golden.md).
 - **Drafter attention once per KV head**: a block of 7 drafts at 128K, 35.1 → 14.0 ms
   (1K: 9.9 → 8.9). [Entry](2026-12-04-long-context-attention.md#the-drafter-past-16k-keys).
   [Entry](2026-12-04-two-tier-kv.md).
@@ -130,22 +135,14 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
 1. Cheaper rounds: the target's batch is most of a speculative round (grouped MoE ~25 ms of
    36.2 at n = 4); the drafter's fixed ~4 ms limits speculation on unpredictable text. Then
    the remaining ~770 launches a token.
-2. A longer golden dump, to watch free-running drift over hundreds of tokens and to run past
-   the 1024-token window.
-3. Compute-bound prefill kernels.
-4. Long context, the rest: prefill (1235 tok/s in batches of 2048; llama.cpp 936-971): the GEMMs and controllers next, [entry](2026-12-04-prefill.md#next). The 8
+2. Compute-bound prefill kernels.
+3. Long context, the rest: prefill (1235 tok/s in batches of 2048; llama.cpp 936-971): the GEMMs and controllers next, [entry](2026-12-04-prefill.md#next). The 8
    global visits read 32 KiB of K/V per key per step (~160 GB/s measured: 47.7 ms a token
    at 128K).
    Two-tier KV is in (opt-in), with the tail; next for it: a cheaper scan, and making it
    the default past some context if its fidelity holds on more texts.
 
 ## Open questions
-
-- **f32 or llama.cpp's 8-bit inputs?** Both now pick llama.cpp's tokens on the golden
-  prompt. Free running, the logits end 5% (f32) or 2.4% (rounded) from llama.cpp's, because
-  rounding flips compound. f32 is the default; `--llama-rounding` is for checking. A longer
-  dump is needed to tell whether f32 ever changes a token.
-  [Details](2026-12-04-whole-model.md#does-it-match-llamacpp).
 
 - Does a read-only *file* mapping registered with `hipHostRegister` read at 240 GB/s like an
   anonymous one? That decides whether the model is mapped or copied.

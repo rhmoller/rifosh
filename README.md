@@ -80,7 +80,7 @@ cmake --build --preset asan --target cppcheck       # C only
 |---|---|---|---|
 | Unit | none | every preset | nothing |
 | GPU | `gpu` | presets with GPU code | a visible GPU, else "Not Run" |
-| Model | `model` | every preset | `RIFOSH_GOLDEN_DIR` (a golden dump), and for the whole-model tests `RIFOSH_MODEL` (the GGUF), else "Not Run" |
+| Model | `model` | every preset | `RIFOSH_GOLDEN_DIR` (a golden dump), and for the whole-model tests `RIFOSH_MODEL` (the GGUF) and `RIFOSH_GOLDEN_LONG_DIR` (the long dumps), else "Not Run" |
 | Benchmarks | none (not CTest) | `tools/bench.sh` | the GPU, a quiet machine |
 
 Select by label with CTest, e.g. `ctest --preset asan -L gpu` or `-LE model`. The few tests that
@@ -132,7 +132,17 @@ RIFOSH_GOLDEN_DIR=~/models/inkling2/golden/q4km-cpu-france ctest --preset asan -
 The file format is specified in `src/rf_tensor_file.h`. Each dump has `index.tsv` (every tensor
 in evaluation order with its shape) and `meta.tsv` (model, llama.cpp commit, tokens per step).
 Dumps stay outside the repository. Pass `--filter .` for every named tensor, `-n` for more
-decode steps, `-p` for another prompt.
+decode steps, `-p` for another prompt (`-f` for one from a file; special tokens such as
+`<|end_message|>` are parsed) and `--top K` to keep each step's K largest logits.
+
+`test_forward_long` checks rifosh past the window layers' 1024 keys against two long dumps
+without tensors (`RIFOSH_GOLDEN_LONG_DIR`; notes/2026-12-04-long-golden.md):
+
+```sh
+L=~/models/inkling2/golden/long
+tools/golden.sh $L/prompt -f tools/fixtures/golden_long_prompt.txt -n 512 --top 16 --filter '^$'
+tools/golden.sh $L/decode -f tools/fixtures/golden_long_decode.txt -n 1200 --top 16 --filter '^$'
+```
 
 ## Benchmarks
 

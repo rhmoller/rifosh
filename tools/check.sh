@@ -24,6 +24,9 @@
 #   RIFOSH_GOLDEN_DIR=DIR     golden dump for the model tier (default
 #                             ~/models/inkling2/golden/q4km-cpu-france when it exists;
 #                             without one the model tests report "Not Run")
+#   RIFOSH_GOLDEN_LONG_DIR=DIR  the long dumps, prompt/ and decode/, for test_forward_long
+#                             (default ~/models/inkling2/golden/long when it exists; see
+#                             notes/2026-12-04-long-golden.md for how to write them)
 #   RIFOSH_MODEL=FILE         the stock model for the model tier (default LM Studio's
 #                             Inkling-2-Mini-Q4_K_M.gguf when it exists)
 #   RIFOSH_DRAFT=FILE         the DSpark drafter for the speculative tests (default
@@ -80,6 +83,10 @@ default_golden=$HOME/models/inkling2/golden/q4km-cpu-france
 if [[ -z ${RIFOSH_GOLDEN_DIR:-} && -d $default_golden ]]; then
     export RIFOSH_GOLDEN_DIR=$default_golden
 fi
+default_golden_long=$HOME/models/inkling2/golden/long
+if [[ -z ${RIFOSH_GOLDEN_LONG_DIR:-} && -d $default_golden_long ]]; then
+    export RIFOSH_GOLDEN_LONG_DIR=$default_golden_long
+fi
 default_model=$HOME/.lmstudio/models/lmstudio-community/Inkling-2-Mini-GGUF/Inkling-2-Mini-Q4_K_M.gguf
 if [[ -z ${RIFOSH_MODEL:-} && -f $default_model ]]; then
     export RIFOSH_MODEL=$default_model
@@ -96,8 +103,10 @@ started=$EPOCHREALTIME
 summary() {
     printf '\n\033[1mSummary (%s%s)\033[0m\n' "$tier" "$( ((changed)) && echo ", changed tests only")"
     printf '  %s\n' "${results[@]}"
-    if [[ -z ${RIFOSH_GOLDEN_DIR:-} || -z ${RIFOSH_MODEL:-} || -z ${RIFOSH_DRAFT:-} ]]; then
-        printf '  (some model tests did not run: set RIFOSH_GOLDEN_DIR, RIFOSH_MODEL and RIFOSH_DRAFT)\n'
+    if [[ -z ${RIFOSH_GOLDEN_DIR:-} || -z ${RIFOSH_GOLDEN_LONG_DIR:-} || -z ${RIFOSH_MODEL:-} ||
+        -z ${RIFOSH_DRAFT:-} ]]; then
+        printf '  (some model tests did not run: set RIFOSH_GOLDEN_DIR, RIFOSH_GOLDEN_LONG_DIR,'
+        printf ' RIFOSH_MODEL and RIFOSH_DRAFT)\n'
     fi
     printf '  %s s in all\n' "$(seconds_since "$started")"
 }

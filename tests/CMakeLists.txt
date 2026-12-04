@@ -90,6 +90,13 @@ if(RIFOSH_HIP)
     rifosh_add_model_test(test_forward_batch model/test_forward_batch.c)
     target_link_libraries(test_forward_batch PRIVATE rifosh_gpu)
     set_tests_properties(test_forward_batch PROPERTIES LABELS "model;gpu")
+    # ~2 minutes of GPU work whose own host code is a text parser; under a sanitizer it would
+    # repeat that for nothing new (test_forward_batch covers rf_forward's host side there).
+    if(NOT RIFOSH_SANITIZE)
+        rifosh_add_model_test(test_forward_long model/test_forward_long.c)
+        target_link_libraries(test_forward_long PRIVATE rifosh_gpu)
+        set_tests_properties(test_forward_long PROPERTIES LABELS "model;gpu")
+    endif()
     rifosh_add_model_test(test_spec model/test_spec.c)
     target_link_libraries(test_spec PRIVATE rifosh_gpu)
     set_tests_properties(test_spec PROPERTIES LABELS "model;gpu")
@@ -100,6 +107,9 @@ endif()
 if(RIFOSH_HIP)
     set_property(TEST test_spec test_forward_batch test_golden_moe_gpu APPEND PROPERTY
         LABELS slow)
+    if(NOT RIFOSH_SANITIZE)
+        set_property(TEST test_forward_long APPEND PROPERTY LABELS slow)
+    endif()
 endif()
 
 # GPU tests take turns on the one GPU, so `ctest -j` runs only the CPU tests alongside them.

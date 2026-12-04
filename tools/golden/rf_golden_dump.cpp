@@ -1,10 +1,11 @@
 // Runs Inkling 2 in llama.cpp and writes its named intermediate tensors as golden references
 // for rifosh, in the format of src/rf_tensor_file.h.
 //
-//   rf_golden_dump -m MODEL.gguf -o OUT_DIR [-p PROMPT] [-n DECODE_STEPS] [-t THREADS]
-//                  [--ngl N] [--filter REGEX]
+//   rf_golden_dump -m MODEL.gguf -o OUT_DIR [-p PROMPT | -f PROMPT_FILE] [-n DECODE_STEPS]
+//                  [-t THREADS] [--ngl N] [--filter REGEX] [--top K]
 //
-// Step 0 evaluates the whole prompt; each later step evaluates the greedy next token. Every
+// Step 0 evaluates the whole prompt (special tokens such as <|end_message|> parsed, as
+// llama-cli does); each later step evaluates the greedy next token. Every
 // tensor the graph names that matches the filter is written to
 // OUT_DIR/step-SSS/NNNNN-<name>.rft, NNNNN being the order of evaluation within the step; a
 // matching matrix product's input follows it as <name>.src1. The
@@ -14,7 +15,9 @@
 // OUT_DIR/index.tsv lists every file with its step, order, name, op, dtype and shape, then the
 // names of the tensor's sources (the op's inputs, comma-separated, "?" for an unnamed one).
 // OUT_DIR/meta.tsv records the model, the llama.cpp commit, the settings, and the tokens of
-// each step: the input tokens and the greedy next token.
+// each step: the input tokens and the greedy next token; with --top K, also each step's K
+// largest logits ("top STEP id:logit,..."), largest first. Text values (the prompt and the
+// generated text) are written with \\, \t and \n escaped, one line each.
 //
 // This is a tool, not part of rifosh: it is C++ because llama.cpp is.
 
@@ -22,6 +25,7 @@
 #include "ggml.h"
 #include "llama.h"
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
@@ -56,6 +60,7 @@ struct options {
     int threads = 16;
     int ngl = 0;
     std::string filter = default_filter;
+    int top = 0;
 };
 
 struct dump_state {
@@ -248,6 +253,22 @@ bool parse_options(int argc, char **argv, options &o)
             o.out_dir = value;
         } else if (arg == "-p") {
             o.prompt = value;
+        } else if (arg == "-f") {
+            std::FILE *f = std::fopen(value, "rb");
+            if (f == nullptr) {
+                return false;
+            }
+            o.prompt.clear();
+            char buffer[4096];
+            size_t n = 0;
+            while ((n = std::fread(buffer, 1, sizeof buffer, f)) > 0) {
+                o.prompt.append(buffer, n);
+            }
+            std::fclose(f);
+        } else if (arg == "--top") {
+            if (!parse_int(value, 1, &o.top)) {
+                return false;
+            }
         } else if (arg == "-n") {
             if (!parse_int(value, 0, &o.decode_steps)) {
                 return false;
@@ -280,6 +301,43 @@ llama_token argmax(const float *logits, int n)
     return best;
 }
 
+// Writes key, then text with backslash, tab and newline escaped, on one line.
+void write_text(FILE *meta, const char *key, const std::string &text)
+{
+    std::fprintf(meta, "%s\t", key);
+    for (const char c : text) {
+        if (c == '\\') {
+            std::fputs("\\\\", meta);
+        } else if (c == '\t') {
+            std::fputs("\\t", meta);
+        } else if (c == '\n') {
+            std::fputs("\\n", meta);
+        } else {
+            std::fputc(c, meta);
+        }
+    }
+    std::fputc('\n', meta);
+}
+
+// The k largest logits of a step, largest first (ties: lower id first).
+void write_top(FILE *meta, int step, const float *logits, int n_vocab, int k)
+{
+    std::vector<int> ids(static_cast<size_t>(n_vocab));
+    for (int i = 0; i < n_vocab; i++) {
+        ids[static_cast<size_t>(i)] = i;
+    }
+    k = std::min(k, n_vocab);
+    std::partial_sort(ids.begin(), ids.begin() + k, ids.end(), [logits](int a, int b) {
+        return logits[a] > logits[b] || (logits[a] == logits[b] && a < b);
+    });
+    std::fprintf(meta, "top\t%d\t", step);
+    for (int i = 0; i < k; i++) {
+        const int id = ids[static_cast<size_t>(i)];
+        std::fprintf(meta, "%s%d:%.9g", i == 0 ? "" : ",", id, static_cast<double>(logits[id]));
+    }
+    std::fputc('\n', meta);
+}
+
 void write_tokens(FILE *meta, const char *key, int step, const std::vector<llama_token> &tokens)
 {
     std::fprintf(meta, "%s\t%d\t", key, step);
@@ -295,9 +353,11 @@ int main(int argc, char **argv)
 {
     options o;
     if (!parse_options(argc, argv, o)) {
-        std::fputs("usage: rf_golden_dump -m MODEL.gguf -o OUT_DIR [-p PROMPT] [-n DECODE_STEPS]\n"
-                   "                      [-t THREADS] [--ngl N] [--filter REGEX]\n",
-                   stderr);
+        std::fputs(
+            "usage: rf_golden_dump -m MODEL.gguf -o OUT_DIR [-p PROMPT | -f PROMPT_FILE]\n"
+            "                      [-n DECODE_STEPS] [-t THREADS] [--ngl N] [--filter REGEX]\n"
+            "                      [--top K]\n",
+            stderr);
         return 2;
     }
 
@@ -332,9 +392,8 @@ int main(int argc, char **argv)
     const llama_vocab *vocab = llama_model_get_vocab(model);
 
     std::vector<llama_token> tokens(o.prompt.size() + 16);
-    const int n_prompt =
-        llama_tokenize(vocab, o.prompt.c_str(), static_cast<int>(o.prompt.size()), tokens.data(),
-                       static_cast<int>(tokens.size()), true, false);
+    const int n_prompt = llama_tokenize(vocab, o.prompt.c_str(), static_cast<int>(o.prompt.size()),
+                                        tokens.data(), static_cast<int>(tokens.size()), true, true);
     if (n_prompt <= 0) {
         std::fputs("tokenization failed\n", stderr);
         return 1;
@@ -373,7 +432,7 @@ int main(int argc, char **argv)
     std::fprintf(meta, "llama_cpp_commit\t%s\n", LLAMA_CPP_COMMIT);
     std::fprintf(meta, "n_gpu_layers\t%d\n", o.ngl);
     std::fprintf(meta, "filter\t%s\n", o.filter.c_str());
-    std::fprintf(meta, "prompt\t%s\n", o.prompt.c_str());
+    write_text(meta, "prompt", o.prompt);
     std::fprintf(meta, "n_vocab\t%d\n", llama_vocab_n_tokens(vocab));
 
     std::vector<llama_token> input = tokens;
@@ -400,6 +459,9 @@ int main(int argc, char **argv)
         const llama_token next = argmax(logits, llama_vocab_n_tokens(vocab));
         write_tokens(meta, "input", step, input);
         write_tokens(meta, "next", step, {next});
+        if (o.top > 0) {
+            write_top(meta, step, logits, llama_vocab_n_tokens(vocab), o.top);
+        }
 
         char piece[256];
         const int n = llama_token_to_piece(vocab, next, piece, sizeof piece, 0, false);
@@ -411,7 +473,7 @@ int main(int argc, char **argv)
         input = {next};
     }
 
-    std::fprintf(meta, "text\t%s\n", text.c_str());
+    write_text(meta, "text", text);
     std::fclose(meta);
     std::fclose(s.index);
     std::fprintf(stderr, "%zu tensors, %.1f MiB in %s\ntext: %s\n", s.files,
