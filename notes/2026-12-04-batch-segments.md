@@ -490,6 +490,21 @@ its bits alone; summing rows after a wave's first in another order fails it. Dra
 accepted are unchanged on the five prompts. tok/s: C 79.9 → 80.3, JSON 117.7 → 118.1, prose
 52.2 → 52.3, France 50.5 → 50.6, code 95.0 → 95.1 (noise level).
 
+## The Markov pick: loads up front (2026-12-05)
+
+`markov_pick_q8_kernel` read each row pair's 16 quants and its 2-byte scale under
+`in ? ... : 0`. In the ISA each pair was a branch whose scale load (`global_load_d16_b16`)
+was waited on (`s_waitcnt vmcnt(1)`) before the next pair's loads: 16 round trips in series a
+wave. Now every load is unconditional (rows past the end read row 0 and count as 0) and the
+scales stay as bits until all loads are out. The pick 327 → 276 µs a step (54 MB: 166 → 197
+GB/s), a block of 7 drafts 6.35 → 6.06 ms; same bits (`markov_pick_matches_reference`,
+`test_spec`). With the mix change of the same day (mix-kernel note), speculative tok/s: code
+95.1 → 95.8, C 80.3 → 81.3, JSON 118.1 → 120.8, prose 52.3 → 52.9, France 50.6 → 51.1.
+
+A scan of every kernel's ISA for `s_waitcnt vmcnt(0|1)` followed by more global loads finds
+the batch attention kernels (`attention_kernel<2..8>`, 18-79 such waits) and the llama-rounding
+kernels; not looked into yet.
+
 ## Next
 
 In the speculative profile, after these changes the target's grouped MoE kernels are still

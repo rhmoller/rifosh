@@ -157,6 +157,9 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
 - **Depth mix loads up front** (no branch per load, no argument reload per state): the
   normed mix 2.5-3.6 µs faster a call, a token 19.33 → 19.08 ms.
   [Entry](2026-12-04-mix-kernel.md#later-every-load-up-front-2026-12-05).
+  The Markov pick likewise: 327 → 276 µs a step, a block of 7 drafts 6.35 → 6.06 ms;
+  speculative code 95.8, C 81.3, JSON 120.8, prose 52.9, France 51.1 tok/s.
+  [Entry](2026-12-04-batch-segments.md#the-markov-pick-loads-up-front-2026-12-05).
 - **Prefill loop controllers as tiled FP32 products** (past RF_BATCH_MAX tokens; batches
   and decode unchanged): 1.27 + 1.04 → 0.44 + 0.44 ms a call at 2048 tokens, prefill
   1374 → 1516 tok/s, KLD against batches of 8 unchanged.

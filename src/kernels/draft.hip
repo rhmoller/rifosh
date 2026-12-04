@@ -725,21 +725,33 @@ __global__ __launch_bounds__(threads) void markov_pick_q8_kernel(rf_markov_pick_
     }
     const uint32_t first = (blockIdx.x * waves_per_group + threadIdx.x / wave) * q8_rows_per_wave;
     constexpr unsigned loads = q8_rows_per_wave / 2;
+    // Every load unconditional (rows past the end read row 0, then count as 0) and the scales
+    // kept as bits until all are out: a load under `in ? ... : 0` was a branch, and each
+    // branch waited for its scale before the next (16 round trips in series a wave).
+    const auto *w2_q = a.w2_q;
+    const auto *w2_d = a.w2_d;
     uint4 bits[loads];
-    float scale[loads];
+    uint16_t scale_bits[loads];
 #pragma unroll
     for (unsigned j = 0; j < loads; j++) {
         const size_t row = first + 2 * j + half;
-        const bool in = row < a.rows;
-        bits[j] = in ? *reinterpret_cast<const uint4 *>(a.w2_q + row * rank + size_t{16} * part)
-                     : uint4{0, 0, 0, 0};
-        scale[j] = in ? half_bits_to_float(a.w2_d[row * (rank / 32) + part / 2]) : 0.0f;
+        const size_t r = row < a.rows ? row : 0;
+        bits[j] = *reinterpret_cast<const uint4 *>(w2_q + r * rank + size_t{16} * part);
+        scale_bits[j] = w2_d[r * (rank / 32) + part / 2];
     }
     // lane j's row: its bias and base, loaded with the weights
     const uint32_t mine_row = first + lane;
     const bool has_row = mine_row < a.rows;
-    const float row_bias = has_row ? a.bias[mine_row] : 0.0f;
-    const float row_base = has_row ? a.base[mine_row] : 0.0f;
+    const uint32_t mine_at = has_row ? mine_row : 0;
+    const float bias_v = a.bias[mine_at];
+    const float base_v = a.base[mine_at];
+    const float row_bias = has_row ? bias_v : 0.0f;
+    const float row_base = has_row ? base_v : 0.0f;
+    float scale[loads];
+#pragma unroll
+    for (unsigned j = 0; j < loads; j++) {
+        scale[j] = first + 2 * j + half < a.rows ? half_bits_to_float(scale_bits[j]) : 0.0f;
+    }
     float mine_dot = 0.0f;
 #pragma unroll
     for (unsigned j = 0; j < loads; j++) {
