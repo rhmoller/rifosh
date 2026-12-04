@@ -300,53 +300,92 @@ __global__ __launch_bounds__(threads) void gemm_kernel(segment_table table)
 
 // --- experts ----------------------------------------------------------------------------------
 
-constexpr unsigned sort_threads = 256;
+constexpr unsigned sort_threads = 1024;
 static_assert(RF_EXPERTS_SORT_MAX <= sort_threads);
 constexpr unsigned moe_tiles = RF_MOE_TILE / 16; // token tiles of a workgroup
 
-// One workgroup: thread e lists expert e's picks in order (so the result does not depend on
-// timing), then thread 0 lays out the offsets and the tiles.
+// Ids equal to e among groups q0 .. q1 - 1 of 8.
+__device__ uint32_t sort_count(const uint4 *id, uint32_t q0, uint32_t q1, unsigned e)
+{
+    uint32_t c = 0;
+    for (uint32_t q = q0; q < q1; q++) {
+        const uint4 v = id[q];
+        const uint32_t words[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+        for (unsigned i = 0; i < 4; i++) {
+            c += (words[i] & 0xFFFFU) == e ? 1U : 0U;
+            c += words[i] >> 16 == e ? 1U : 0U;
+        }
+    }
+    return c;
+}
+
+// Each thread's count into its first position (expert by expert, segment by segment), and the
+// tiles: one thread.
+__device__ void sort_lay_out(uint32_t *count, unsigned segs, uint32_t n_experts,
+                             rf_moe_sorted *sorted)
+{
+    uint32_t at = 0;
+    uint32_t tiles = 0;
+    for (unsigned x = 0; x < n_experts; x++) {
+        const uint32_t first_pick = at;
+        for (unsigned g = 0; g < segs; g++) {
+            const uint32_t n = count[x * segs + g];
+            count[x * segs + g] = at;
+            at += n;
+        }
+        for (uint32_t first = first_pick; first < at; first += RF_MOE_TILE) {
+            sorted->tile_expert[tiles] = x;
+            sorted->tile_start[tiles] = first;
+            sorted->tile_count[tiles] = min(uint32_t{RF_MOE_TILE}, at - first);
+            tiles++;
+        }
+    }
+    sorted->n_tiles = tiles;
+}
+
+// One workgroup: expert e's picks are counted and then listed by `segs` threads, each over its
+// own contiguous run of the picks, so that the result is in pick order whatever the timing.
+// Thread 0 lays out the offsets and the tiles in between. One thread an expert over all the
+// picks took 0.72 ms at 16384 picks (LDS latency, an id a read).
 __global__ __launch_bounds__(sort_threads) void moe_sort_kernel(const int32_t *ids,
                                                                 uint32_t n_picks,
                                                                 uint32_t n_experts,
                                                                 rf_moe_sorted *sorted)
 {
-    // 16 bits an id (experts below RF_EXPERTS_SORT_MAX; others become one that matches none)
-    __shared__ uint16_t id[RF_MOE_SORT_MAX_PICKS];
-    __shared__ uint32_t count[sort_threads];
-    __shared__ uint32_t offset[sort_threads];
-    for (uint32_t p = threadIdx.x; p < n_picks; p += sort_threads) {
-        const int32_t e = ids[p];
-        id[p] = static_cast<uint16_t>(e >= 0 && e < RF_EXPERTS_SORT_MAX ? e : 0xFFFF);
+    // 16 bits an id (experts below RF_EXPERTS_SORT_MAX; others, and the padding to a whole
+    // number of 8, become one that matches none), read 8 at a time
+    __shared__ uint4 id[RF_MOE_SORT_MAX_PICKS / 8];
+    __shared__ uint32_t count[sort_threads]; // then each thread's first position
+    auto *id16 = reinterpret_cast<uint16_t *>(id);
+    const uint32_t padded = (n_picks + 7) / 8 * 8;
+    for (uint32_t p = threadIdx.x; p < padded; p += sort_threads) {
+        const int32_t e = p < n_picks ? ids[p] : -1;
+        id16[p] = static_cast<uint16_t>(e >= 0 && e < RF_EXPERTS_SORT_MAX ? e : 0xFFFF);
     }
     __syncthreads();
-    const unsigned e = threadIdx.x;
-    uint32_t c = 0;
-    for (uint32_t p = 0; p < n_picks && e < n_experts; p++) {
-        c += id[p] == e ? 1U : 0U;
-    }
-    count[e] = c;
+    const unsigned segs = sort_threads / n_experts; // threads an expert, at least 1
+    const unsigned e = threadIdx.x / segs;
+    const unsigned seg = threadIdx.x % segs;
+    const uint32_t groups = padded / 8;
+    const uint32_t per_seg = (groups + segs - 1) / segs;
+    const uint32_t q0 = min(groups, seg * per_seg);
+    const uint32_t q1 = e < n_experts ? min(groups, q0 + per_seg) : q0;
+    count[threadIdx.x] = sort_count(id, q0, q1, e);
     __syncthreads();
     if (threadIdx.x == 0) {
-        uint32_t at = 0;
-        uint32_t tiles = 0;
-        for (unsigned x = 0; x < n_experts; x++) {
-            offset[x] = at;
-            for (uint32_t first = 0; first < count[x]; first += RF_MOE_TILE) {
-                sorted->tile_expert[tiles] = x;
-                sorted->tile_start[tiles] = at + first;
-                sorted->tile_count[tiles] = min(uint32_t{RF_MOE_TILE}, count[x] - first);
-                tiles++;
-            }
-            at += count[x];
-        }
-        sorted->n_tiles = tiles;
+        sort_lay_out(count, segs, n_experts, sorted);
     }
     __syncthreads();
-    uint32_t at = offset[e];
-    for (uint32_t p = 0; p < n_picks && e < n_experts; p++) {
-        if (id[p] == e) {
-            sorted->pick[at++] = p;
+    uint32_t at = count[threadIdx.x];
+    for (uint32_t q = q0; q < q1; q++) {
+        const uint4 v = id[q];
+        const uint32_t words[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+        for (unsigned i = 0; i < 8; i++) {
+            if ((words[i / 2] >> (16 * (i % 2)) & 0xFFFFU) == e) {
+                sorted->pick[at++] = 8 * q + i;
+            }
         }
     }
 }

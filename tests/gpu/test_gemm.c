@@ -421,6 +421,83 @@ RF_TEST(expert_gemms_match_the_dequantized_products)
     check_experts(200, false);
 }
 
+/* rf_moe_sort against a host listing: picks expert by expert, each in pick order, cut into
+ * tiles of RF_MOE_TILE; ids outside 0 .. n_experts - 1 dropped. */
+/* rf_moe_sort's result for ids, on the host; returns the picks listed. */
+static uint32_t sort_reference(const int32_t *ids, uint32_t picks, uint32_t n_experts,
+                               struct rf_moe_sorted *want)
+{
+    uint32_t listed = 0;
+    uint32_t tiles = 0;
+    for (uint32_t x = 0; x < n_experts; x++) {
+        const uint32_t first = listed;
+        for (uint32_t p = 0; p < picks; p++) {
+            if (ids[p] == (int32_t)x) {
+                want->pick[listed++] = p;
+            }
+        }
+        for (uint32_t at = first; at < listed; at += RF_MOE_TILE) {
+            want->tile_start[tiles] = at;
+            want->tile_count[tiles] = listed - at < RF_MOE_TILE ? listed - at : RF_MOE_TILE;
+            want->tile_expert[tiles++] = x;
+        }
+    }
+    want->n_tiles = tiles;
+    return listed;
+}
+
+static void check_sort(uint32_t picks, uint32_t n_experts, uint64_t seed)
+{
+    int32_t *ids = host_alloc(picks * sizeof *ids);
+    uint64_t r = seed;
+    for (uint32_t p = 0; p < picks; p++) {
+        r = r * 6364136223846793005ULL + 1442695040888963407ULL;
+        const uint32_t v = (uint32_t)(r >> 33);
+        ids[p] = (int32_t)(v % n_experts * (v / 7 % n_experts) / n_experts); /* skewed low */
+        if (v % 97 == 0) { /* about 1 in 97 out of range */
+            ids[p] = v % 2 == 0 ? -1 : (int32_t)n_experts;
+        }
+    }
+    struct rf_moe_sorted *want = host_alloc(sizeof *want);
+    const uint32_t listed = sort_reference(ids, picks, n_experts, want);
+    int32_t *d_ids = to_device(ids, picks * sizeof *ids);
+    struct rf_moe_sorted *d_sorted = to_device(nullptr, sizeof *d_sorted);
+    struct rf_moe_sorted *sorted = host_alloc(sizeof *sorted);
+    if (RF_CHECK(RF_HIP_CHECK(rf_moe_sort(d_ids, picks, n_experts, d_sorted, nullptr)))) {
+        from_device(sorted, d_sorted, sizeof *sorted);
+        RF_CHECK_UINT_EQ(sorted->n_tiles, want->n_tiles);
+        size_t bad = 0;
+        for (uint32_t t = 0; t < want->n_tiles && t < sorted->n_tiles; t++) {
+            bad += sorted->tile_start[t] != want->tile_start[t] ||
+                   sorted->tile_count[t] != want->tile_count[t] ||
+                   sorted->tile_expert[t] != want->tile_expert[t];
+        }
+        for (uint32_t i = 0; i < listed; i++) {
+            bad += sorted->pick[i] != want->pick[i];
+        }
+        if (bad != 0) {
+            printf("    %u picks, %u experts\n", picks, n_experts);
+        }
+        RF_CHECK_UINT_EQ(bad, 0);
+    }
+    free(sorted);
+    release(d_sorted);
+    release(d_ids);
+    free(want);
+    free(ids);
+}
+
+RF_TEST(expert_sort_lists_each_experts_picks_in_order)
+{
+    require_gpu();
+    check_sort(16384, 128, 1); /* a 2048-token prefill: 8 threads an expert */
+    check_sort(16384, 256, 2); /* the most experts: 4 threads each */
+    check_sort(1000, 200, 3);  /* 5 threads an expert, 24 idle */
+    check_sort(5, 3, 4);       /* fewer picks than segments */
+    check_sort(9001, 1, 5);
+    check_sort(777, 7, 6);
+}
+
 /* --- prefill attention ---------------------------------------------------------------------- */
 
 struct flash_case {

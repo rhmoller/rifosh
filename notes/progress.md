@@ -161,6 +161,8 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
   The dense GEMM in token tiles of 48 instead of 64 (more workgroups a WGP): 1516 → 1543
   tok/s, same bits. Measured WMMA peak 47-50 TFLOPS; the GEMMs run at ~42-50% of it.
   [Entry](2026-12-04-prefill.md#dense-token-tiles-and-the-wmma-ceiling).
+  The expert sort 8 threads an expert over runs of the picks: 0.72 → 0.27 ms a call, prefill
+  → 1582 tok/s. [Entry](2026-12-04-prefill.md#the-expert-sort).
 - **Drafter attention once per KV head**: a block of 7 drafts at 128K, 35.1 → 14.0 ms
   (1K: 9.9 → 8.9). [Entry](2026-12-04-long-context-attention.md#the-drafter-past-16k-keys).
   [Entry](2026-12-04-two-tier-kv.md).
@@ -170,7 +172,7 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
 1. Cheaper rounds: the target's batch is most of a speculative round (grouped MoE ~25 ms of
    36.2 at n = 4); the drafter's fixed ~4 ms limits speculation on unpredictable text. Then
    the remaining ~770 launches a token.
-2. Prefill (1543 tok/s in batches of 2048; llama.cpp 936-971): the GEMMs at ~42-50% of the
+2. Prefill (1582 tok/s in batches of 2048; llama.cpp 936-971): the GEMMs at ~42-50% of the
    measured WMMA peak are ~65% of its kernel time; their dequantization serializes with the
    products, [entry](2026-12-04-prefill.md#next).
 3. Long context, the rest: the 8
