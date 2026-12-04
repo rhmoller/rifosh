@@ -151,6 +151,8 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
   The output projection's inputs staged in LDS from 5 tokens, weights read as global:
   T = 7 167 → 187 GB/s (the drafter's base logits every round), n = 8 → 45.38 ms;
   speculative 95.0 tok/s on the Python prompt.
+  The drafter's Q8_0 matvec, three rows a wave from 2 tokens: 170-176 → 174-192 GB/s at
+  T = 8. The same staging in the Q4_K segments was slower and is not in.
   [Entry](2026-12-04-batch-segments.md).
 - **Drafter attention once per KV head**: a block of 7 drafts at 128K, 35.1 → 14.0 ms
   (1K: 9.9 → 8.9). [Entry](2026-12-04-long-context-attention.md#the-drafter-past-16k-keys).

@@ -453,6 +453,43 @@ place, fails it.
 Speculative decoding, 128 tokens: code 93.9 → 95.0 tok/s, C 79.4 → 79.9, JSON 116.9 →
 117.7, prose 51.8 → 52.2, France 50.3 → 50.5.
 
+### The same staging in the Q4_K segments: no
+
+`segments_q4_k` at T = 7 takes 76 µs for the 8192-row QKV against 50 at T = 1. I copied
+each block's inputs to LDS the same way, as a plan option (µs, 8192 rows, T = 3..8; before:
+58.5 58.2 68.5 72.3 76.1 84.5):
+
+- in the block's own order: 92 115 133 165 181 212. The lanes of a row read float4s 64
+  floats apart, so four of them hit the same LDS banks;
+- permuted so a row's 8 lanes read consecutive float4s: 56.8 67.5 65.1 73.9 80.0 87.3,
+  T = 5 better and the rest worse;
+- three rows per lane group, staged or not (T = 5..8): spilled, 67-119.
+
+Reverted. Its inputs are already 16-byte loads that a wave's four row groups share, and its
+sums already come from LDS; the Q6_K kernel read 4 bytes at a time per weight. (A guess at
+why the one gains and the other does not.)
+
+## The drafter's Q8_0 layers: three rows a wave
+
+The drafter's 3 dense layers run `matvec_q8_0_kernel<8>` for its 8 block tokens, 21
+launches and ~1.47 ms a round. It had one wave per row and read 4 bytes of input per weight
+per token, the same pattern the Q6_K kernel had. Now a wave computes R rows (waves_per_group
+apart) from one read of the inputs, each row with its lane arithmetic as alone. GB/s
+(microbenchmark, 8 copies of each matrix; T = 1..8 for R = 1, T = 8 for each R):
+
+| shape | R = 1, T = 1 → 8 | R = 2 | R = 3 | R = 4 |
+|---|---|---|---|---|
+| 9216 x 2304 | 206 … 176 | 188 | 186 | 128 |
+| 2304 x 9216 | 214 … 170 | 186 | 192 | 95 |
+| 3072 x 2304 | 199 … 160 | 150 | 174 | 99 |
+| 2304 x 2304 | 208 … 166 | 176 | 175 | 93 |
+
+R = 3 from T = 2 (also best or even at T = 2..7). R = 4 falls apart from T = 6 without
+scratch (a guess: occupancy). `test_draft_ops` now also compares every token's output with
+its bits alone; summing rows after a wave's first in another order fails it. Drafts
+accepted are unchanged on the five prompts. tok/s: C 79.9 → 80.3, JSON 117.7 → 118.1, prose
+52.2 → 52.3, France 50.5 → 50.6, code 95.0 → 95.1 (noise level).
+
 ## Next
 
 In the speculative profile, after these changes the target's grouped MoE kernels are still

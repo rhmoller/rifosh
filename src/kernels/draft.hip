@@ -90,44 +90,76 @@ constexpr unsigned q8_block = 32;
 constexpr unsigned q8_bytes = 34;
 constexpr unsigned q8_lanes_per_block = 8; // 4 weights a lane
 
-// One wave per row: lane l takes weights 4 * (l % 8) .. + 3 of every fourth block from l / 8.
+// Rows per wave by tokens (q8_0_rows): each of a wave's rows (waves_per_group apart, so a
+// workgroup's waves still read consecutive rows) from one read of the inputs, each with the
+// lane arithmetic of one row alone, so the same bits. With more tokens the input reads (4
+// bytes per weight per token) bound the kernel. GB/s at T = 8 on the drafter's shapes (9216 x
+// 2304, 2304 x 9216, 3072 x 2304, 2304 x 2304): R = 1 176 170 160 166; R = 2 188 186 150 176;
+// R = 3 186 192 174 175; R = 4 128 95 99 93. R = 3 is also best or even from T = 2.
+constexpr unsigned q8_0_rows_by_tokens[RF_BATCH_MAX + 1] = {1, 1, 3, 3, 3, 3, 3, 3, 3};
+template <unsigned T> constexpr unsigned q8_0_rows = q8_0_rows_by_tokens[T];
+
+// A wave per row (R rows): lane l takes weights 4 * (l % 8) .. + 3 of every fourth block from
+// l / 8.
 template <unsigned T>
 __global__ __launch_bounds__(threads) void matvec_q8_0_kernel(const uint8_t *w, uint32_t rows,
                                                               uint32_t k, const float *x,
                                                               size_t x_stride, float *y,
                                                               size_t y_stride)
 {
+    constexpr unsigned wave_rows = q8_0_rows<T>;
     const unsigned lane = threadIdx.x % wave;
-    const uint32_t row = blockIdx.x * waves_per_group + threadIdx.x / wave;
-    if (row >= rows) {
+    const uint32_t first = blockIdx.x * waves_per_group * wave_rows + threadIdx.x / wave;
+    if (first >= rows) {
         return;
     }
     const uint32_t blocks = k / q8_block;
-    const uint8_t *wr = w + static_cast<size_t>(row) * blocks * q8_bytes;
+    const uint8_t *wr[wave_rows];
+#pragma unroll
+    for (unsigned r = 0; r < wave_rows; r++) {
+        // a row past the end reads the first and writes nothing
+        const uint32_t row =
+            first + r * waves_per_group < rows ? first + r * waves_per_group : first;
+        wr[r] = w + static_cast<size_t>(row) * blocks * q8_bytes;
+    }
     const unsigned sub = lane % q8_lanes_per_block;
-    float acc[T] = {};
+    float acc[wave_rows][T] = {};
     for (uint32_t b = lane / q8_lanes_per_block; b < blocks; b += wave / q8_lanes_per_block) {
-        const uint8_t *blk = wr + static_cast<size_t>(b) * q8_bytes;
-        const float d = half_bits_to_float(*reinterpret_cast<const uint16_t *>(blk));
-        const auto *qs = reinterpret_cast<const uint16_t *>(blk + 2 + static_cast<size_t>(4) * sub);
-        const uint16_t q01 = qs[0];
-        const uint16_t q23 = qs[1];
-        const float w0 = static_cast<float>(static_cast<int8_t>(q01 & 0xFFU));
-        const float w1 = static_cast<float>(static_cast<int8_t>(q01 >> 8));
-        const float w2 = static_cast<float>(static_cast<int8_t>(q23 & 0xFFU));
-        const float w3 = static_cast<float>(static_cast<int8_t>(q23 >> 8));
+        float d[wave_rows];
+        float wv[wave_rows][4];
+#pragma unroll
+        for (unsigned r = 0; r < wave_rows; r++) {
+            const uint8_t *blk = wr[r] + static_cast<size_t>(b) * q8_bytes;
+            d[r] = half_bits_to_float(*reinterpret_cast<const uint16_t *>(blk));
+            const auto *qs =
+                reinterpret_cast<const uint16_t *>(blk + 2 + static_cast<size_t>(4) * sub);
+            const uint16_t q01 = qs[0];
+            const uint16_t q23 = qs[1];
+            wv[r][0] = static_cast<float>(static_cast<int8_t>(q01 & 0xFFU));
+            wv[r][1] = static_cast<float>(static_cast<int8_t>(q01 >> 8));
+            wv[r][2] = static_cast<float>(static_cast<int8_t>(q23 & 0xFFU));
+            wv[r][3] = static_cast<float>(static_cast<int8_t>(q23 >> 8));
+        }
         const size_t e = static_cast<size_t>(b) * q8_block + static_cast<size_t>(4) * sub;
 #pragma unroll
         for (unsigned t = 0; t < T; t++) {
             const float4 xv = *reinterpret_cast<const float4 *>(x + t * x_stride + e);
-            acc[t] += d * (w0 * xv.x + w1 * xv.y + w2 * xv.z + w3 * xv.w);
+#pragma unroll
+            for (unsigned r = 0; r < wave_rows; r++) {
+                acc[r][t] +=
+                    d[r] * (wv[r][0] * xv.x + wv[r][1] * xv.y + wv[r][2] * xv.z + wv[r][3] * xv.w);
+            }
         }
     }
 #pragma unroll
-    for (unsigned t = 0; t < T; t++) {
-        const float s = wave_sum(acc[t]);
-        if (lane == 0) {
-            y[t * y_stride + row] = s;
+    for (unsigned r = 0; r < wave_rows; r++) {
+        const uint32_t row = first + r * waves_per_group;
+#pragma unroll
+        for (unsigned t = 0; t < T; t++) {
+            const float sum = wave_sum(acc[r][t]);
+            if (lane == 0 && row < rows) {
+                y[t * y_stride + row] = sum;
+            }
         }
     }
 }
@@ -136,7 +168,7 @@ template <unsigned T>
 void launch_q8_0(const uint8_t *w, uint32_t rows, uint32_t k, const float *x, size_t x_stride,
                  float *y, size_t y_stride, hipStream_t stream)
 {
-    matvec_q8_0_kernel<T><<<groups_for(rows, waves_per_group), threads, 0, stream>>>(
+    matvec_q8_0_kernel<T><<<groups_for(rows, waves_per_group * q8_0_rows<T>), threads, 0, stream>>>(
         w, rows, k, x, x_stride, y, y_stride);
 }
 

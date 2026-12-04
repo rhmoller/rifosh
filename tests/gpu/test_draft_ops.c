@@ -154,12 +154,21 @@ static void check_q8_0(uint32_t rows, uint32_t k, uint32_t tokens)
     from_device(got, dy, (size_t)tokens * (rows + 1) * sizeof(float));
     struct errors e = {"q8_0", 0};
     double *magnitude = host_alloc(rows * sizeof(double));
+    float *alone = host_alloc(rows * sizeof(float));
     for (uint32_t t = 0; t < tokens; t++) {
         RF_CHECK(rf_matvec_ref(RF_Q8_0, w, rows, k, x + t * stride, want, magnitude));
         for (uint32_t r = 0; r < rows; r++) {
             near(&e, r, got[t * (rows + 1) + r], (double)want[r], magnitude[r], 1e-5);
         }
+        /* and the bits the token gets alone: a batch's drafts are those of one token */
+        RF_CHECK(RF_HIP_CHECK(
+            rf_matvec_q8_0_tokens(dw, rows, k, dx + t * stride, stride, dy, rows + 1, 1, nullptr)));
+        from_device(alone, dy, rows * sizeof(float));
+        if (!RF_CHECK(memcmp(alone, got + (size_t)t * (rows + 1), rows * sizeof(float)) == 0)) {
+            printf("    q8_0 %u x %u, token %u of %u: not its bits alone\n", rows, k, t, tokens);
+        }
     }
+    free(alone);
     free(magnitude);
     release(dy);
     release(dx);
