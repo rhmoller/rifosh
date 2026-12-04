@@ -95,6 +95,28 @@ extern "C" {
                                                 const float *expert_weights, uint32_t n_ids,
                                                 const float *x, float *y, hipStream_t stream);
 
+/*
+ * Several dense Q4_K matrix-vector products in one launch (one row per output, no experts):
+ *   segment s:  y_s[r] = sum_c W_s[r][c] * x_s[c]      for r < rows_s, c < k
+ * Each segment has its own weights, input and output; all share k (a positive multiple of
+ * 256). weights and x 16-byte aligned; at most RF_Q4_K_MAX_SEGMENTS segments, rows 0 allowed.
+ * Each output equals rf_moe_matvec_q4_k's for the same matrix, bit for bit. Returns
+ * hipErrorInvalidValue, launching nothing, if an argument breaks these rules.
+ */
+enum {
+    RF_Q4_K_MAX_SEGMENTS = 8
+};
+
+struct rf_q4_k_segment {
+    const uint8_t *weights;
+    const float *x;
+    float *y;
+    uint32_t rows;
+};
+
+[[nodiscard]] hipError_t rf_matvec_q4_k_segments(const struct rf_q4_k_segment *segments,
+                                                 uint32_t count, uint32_t k, hipStream_t stream);
+
 #ifdef __cplusplus
 }
 #endif

@@ -81,6 +81,11 @@
             "unit": "us",
             "better": "lower"
         },
+        "ops.control.us_per_token": {
+            "value": 1655.0,
+            "unit": "us",
+            "better": "lower"
+        },
         "ops.mix.us_per_token": {
             "value": 591.6,
             "unit": "us",

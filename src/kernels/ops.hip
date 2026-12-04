@@ -14,6 +14,13 @@
 namespace
 {
 
+#ifndef CONTROL_DOWN_ROWS
+#define CONTROL_DOWN_ROWS 4
+#endif
+#ifndef CONTROL_UP_STEPS
+#define CONTROL_UP_STEPS 2
+#endif
+
 constexpr unsigned wave = 32;
 constexpr unsigned threads = 256;
 constexpr unsigned waves_per_group = threads / wave;
@@ -201,12 +208,12 @@ bool aligned16(const void *p)
 constexpr unsigned norm_per_thread = 12;
 static_assert(norm_per_thread * threads == RF_NORM_MAX_N);
 
+// rms_norm of one row by a whole workgroup (rms_norm_kernel, and the per-head V norm of
+// attention_prep_kernel). out may be row.
 template <bool weighted>
-__global__ __launch_bounds__(threads) void rms_norm_kernel(const float *x, const float *weight,
-                                                           uint32_t n, float eps, float *y)
+__device__ void rms_norm_row(const float *row, const float *weight, uint32_t n, float eps,
+                             float *out)
 {
-    const float *row = x + static_cast<size_t>(blockIdx.x) * n;
-    float *out = y + static_cast<size_t>(blockIdx.x) * n;
     float v[norm_per_thread];
     float w[norm_per_thread];
 #pragma unroll
@@ -233,7 +240,33 @@ __global__ __launch_bounds__(threads) void rms_norm_kernel(const float *x, const
     }
 }
 
+template <bool weighted>
+__global__ __launch_bounds__(threads) void rms_norm_kernel(const float *x, const float *weight,
+                                                           uint32_t n, float eps, float *y)
+{
+    rms_norm_row<weighted>(x + static_cast<size_t>(blockIdx.x) * n, weight, n, eps,
+                           y + static_cast<size_t>(blockIdx.x) * n);
+}
+
 // --- Dense matvecs ---------------------------------------------------------------------------
+
+// One wave per row.
+// One row of an F32 matvec by one wave; lane 0 gets the sum.
+__device__ float matvec_f32_row(const float *weights, uint32_t k, const float *x, unsigned row,
+                                unsigned lane)
+{
+    const auto *w = reinterpret_cast<const float4 *>(weights + static_cast<size_t>(row) * k);
+    const auto *in = reinterpret_cast<const float4 *>(x);
+    float acc = 0.0f;
+    // Unrolled so that several loads are in flight; the sum keeps its order.
+#pragma unroll 6
+    for (unsigned i = lane; i < k / 4; i += wave) {
+        const float4 a = w[i];
+        const float4 b = in[i];
+        acc += a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+    }
+    return wave_sum(acc);
+}
 
 // One wave per row.
 __global__ __launch_bounds__(threads) void matvec_f32_kernel(const float *weights, uint32_t rows,
@@ -244,15 +277,7 @@ __global__ __launch_bounds__(threads) void matvec_f32_kernel(const float *weight
     if (row >= rows) {
         return;
     }
-    const auto *w = reinterpret_cast<const float4 *>(weights + static_cast<size_t>(row) * k);
-    const auto *in = reinterpret_cast<const float4 *>(x);
-    float acc = 0.0f;
-    for (unsigned i = lane; i < k / 4; i += wave) {
-        const float4 a = w[i];
-        const float4 b = in[i];
-        acc += a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
-    }
-    acc = wave_sum(acc);
+    const float acc = matvec_f32_row(weights, k, x, row, lane);
     if (lane == 0) {
         y[row] = acc;
     }
@@ -371,29 +396,47 @@ __global__ void round_q8_0_kernel(const float *x, uint32_t blocks, float *out)
 // group_sum does.
 constexpr unsigned mix_per_thread = 12;
 static_assert(mix_per_thread * threads == RF_MIX_MAX_N);
+static_assert(mix_per_thread == norm_per_thread); // the mix's output goes through norm_registers
 
-// One workgroup per query column, S states.
-template <unsigned S>
-__global__ __launch_bounds__(threads) void mix_kernel(rf_mix_states states, const float *query,
-                                                      uint32_t n, float eps, float scale,
-                                                      float *out)
+// A row held in registers as rms_norm_row holds it (element threadIdx.x + j * threads), stored.
+__device__ void store_registers(const float (&v)[norm_per_thread], uint32_t n, float *out)
 {
-    const float *q = query + static_cast<size_t>(blockIdx.x) * n;
-    float *o = out + static_cast<size_t>(blockIdx.x) * n;
-
-    float x[S][mix_per_thread];
-    float qv[mix_per_thread];
-    pair_sum squares[S] = {};
 #pragma unroll
-    for (unsigned j = 0; j < mix_per_thread; j++) {
+    for (unsigned j = 0; j < norm_per_thread; j++) {
         const unsigned i = threadIdx.x + j * threads;
-        const bool in = i < n;
-        qv[j] = in ? q[i] : 0.0f;
-#pragma unroll
-        for (unsigned s = 0; s < S; s++) {
-            x[s][j] = in ? states.state[s][i] : 0.0f;
+        if (i < n) {
+            out[i] = v[j];
         }
     }
+}
+
+// The same row through rms_norm_row's arithmetic (zeros past n), then stored.
+__device__ void norm_registers(const float (&v)[norm_per_thread], const float *w, uint32_t n,
+                               float eps, float *out)
+{
+    pair_sum squares[1] = {};
+#pragma unroll
+    for (unsigned j = 0; j < norm_per_thread; j++) {
+        squares[0] = add_square(squares[0], v[j]);
+    }
+    group_sum_each(squares);
+    const float scale = 1.0f / sqrtf(divide(squares[0], static_cast<float>(n)) + eps);
+#pragma unroll
+    for (unsigned j = 0; j < norm_per_thread; j++) {
+        const unsigned i = threadIdx.x + j * threads;
+        if (i < n) {
+            const float s = v[j] * scale;
+            out[i] = w != nullptr ? s * w[i] : s;
+        }
+    }
+}
+
+// The mix's softmax weights: the rms_norm factor of each state (norm) and its weight (score).
+template <unsigned S>
+__device__ void mix_weights(const float (&x)[S][mix_per_thread], const float (&qv)[mix_per_thread],
+                            uint32_t n, float eps, float scale, float (&norm)[S], float (&score)[S])
+{
+    pair_sum squares[S] = {};
 #pragma unroll
     for (unsigned j = 0; j < mix_per_thread; j++) {
 #pragma unroll
@@ -404,12 +447,11 @@ __global__ __launch_bounds__(threads) void mix_kernel(rf_mix_states states, cons
     group_sum_each(squares);
 
     // rms_norm of each state, then its dot with the query: (x * norm) * q, as ggml rounds it.
-    float norm[S];
-    float score[S] = {};
 #pragma unroll
     for (unsigned s = 0; s < S; s++) {
         const float mean = divide(squares[s], static_cast<float>(n));
         norm[s] = 1.0f / sqrtf(mean + eps);
+        score[s] = 0.0f;
     }
 #pragma unroll
     for (unsigned j = 0; j < mix_per_thread; j++) {
@@ -442,31 +484,204 @@ __global__ __launch_bounds__(threads) void mix_kernel(rf_mix_states states, cons
     for (unsigned s = 0; s < S; s++) {
         score[s] *= inv;
     }
+}
+
+// One workgroup per query column, S states.
+// With normed, each output column then goes through rms_norm_row's arithmetic with weight
+// norm.weight[column], as a separate rf_rms_norm would (the same element-to-thread mapping).
+template <unsigned S, bool normed>
+__global__ __launch_bounds__(threads) void mix_kernel(rf_mix_states states, const float *query,
+                                                      uint32_t n, float eps, float scale,
+                                                      rf_norm_after norm_after, float *out)
+{
+    const float *q = query + static_cast<size_t>(blockIdx.x) * n;
+    float *o = out + static_cast<size_t>(blockIdx.x) * n;
+
+    float x[S][mix_per_thread];
+    float qv[mix_per_thread];
 #pragma unroll
     for (unsigned j = 0; j < mix_per_thread; j++) {
         const unsigned i = threadIdx.x + j * threads;
-        if (i < n) {
-            float acc = 0.0f;
+        const bool in = i < n;
+        qv[j] = in ? q[i] : 0.0f;
 #pragma unroll
-            for (unsigned s = 0; s < S; s++) {
-                acc += (x[s][j] * norm[s]) * score[s];
+        for (unsigned s = 0; s < S; s++) {
+            x[s][j] = in ? states.state[s][i] : 0.0f;
+        }
+    }
+    float norm[S];
+    float score[S];
+    mix_weights<S>(x, qv, n, eps, scale, norm, score);
+
+    float mixed[mix_per_thread];
+#pragma unroll
+    for (unsigned j = 0; j < mix_per_thread; j++) {
+        float acc = 0.0f;
+#pragma unroll
+        for (unsigned s = 0; s < S; s++) {
+            acc += (x[s][j] * norm[s]) * score[s];
+        }
+        mixed[j] = threadIdx.x + j * threads < n ? acc : 0.0f;
+    }
+    if constexpr (normed) {
+        norm_registers(mixed, norm_after.weight[blockIdx.x], n, norm_after.eps, o);
+    } else {
+        store_registers(mixed, n, o);
+    }
+}
+
+// --- Loop controller -------------------------------------------------------------------------
+
+// graph::control in two kernels, where it took six launches (two norms, three matvecs, the
+// update): ~2.5 us of launch latency each (notes/2026-12-04-launch-fusion.md).
+//
+// Down: low = W_down [rms_norm(cur); rms_norm(message)], W_down rank x 2n. Every workgroup
+// normalizes both inputs itself (18 KB from L2) and then takes control_down_rows rows.
+constexpr unsigned control_down_rows = CONTROL_DOWN_ROWS;
+constexpr unsigned control_quads = norm_per_thread / 4; // float4s per thread and input
+
+// Thread t holds float4 number t + j * threads of each input (n a multiple of 4); returns
+// the squares of each input summed over the thread's elements.
+__device__ void control_inputs(const float *cur, const float *message, unsigned quads,
+                               float4 (&x)[2][control_quads], pair_sum (&squares)[2])
+{
+#pragma unroll
+    for (unsigned j = 0; j < control_quads; j++) {
+        const unsigned q = threadIdx.x + j * threads;
+        const bool in = q < quads;
+        x[0][j] = in ? reinterpret_cast<const float4 *>(cur)[q] : float4{};
+        x[1][j] = in ? reinterpret_cast<const float4 *>(message)[q] : float4{};
+#pragma unroll
+        for (unsigned h = 0; h < 2; h++) {
+            squares[h] = add_square(squares[h], x[h][j].x);
+            squares[h] = add_square(squares[h], x[h][j].y);
+            squares[h] = add_square(squares[h], x[h][j].z);
+            squares[h] = add_square(squares[h], x[h][j].w);
+        }
+    }
+}
+
+// The thread's float4s of rows first.. of the down projection (zeros past rank).
+__device__ void control_rows(const float *w, unsigned first, uint32_t rank, uint32_t n,
+                             float4 (&wv)[control_down_rows][2][control_quads])
+{
+    const unsigned quads = n / 4;
+#pragma unroll
+    for (unsigned r = 0; r < control_down_rows; r++) {
+        const bool row_in = first + r < rank;
+        const auto *row =
+            reinterpret_cast<const float4 *>(w + static_cast<size_t>(first + r) * 2 * n);
+#pragma unroll
+        for (unsigned h = 0; h < 2; h++) {
+#pragma unroll
+            for (unsigned j = 0; j < control_quads; j++) {
+                const unsigned q = threadIdx.x + j * threads;
+                wv[r][h][j] = row_in && q < quads ? row[h * quads + q] : float4{};
             }
-            o[i] = acc;
+        }
+    }
+}
+
+// Both inputs times their rms_norm factor, rounded as rms_norm rounds them.
+__device__ void control_normalize(float4 (&x)[2][control_quads], const pair_sum (&squares)[2],
+                                  uint32_t n, float eps)
+{
+#pragma unroll
+    for (unsigned h = 0; h < 2; h++) {
+        const float scale = 1.0f / sqrtf(divide(squares[h], static_cast<float>(n)) + eps);
+#pragma unroll
+        for (unsigned j = 0; j < control_quads; j++) {
+            x[h][j].x = x[h][j].x * scale;
+            x[h][j].y = x[h][j].y * scale;
+            x[h][j].z = x[h][j].z * scale;
+            x[h][j].w = x[h][j].w * scale;
+        }
+    }
+}
+
+__global__ __launch_bounds__(threads) void control_down_kernel(const float *cur,
+                                                               const float *message, const float *w,
+                                                               uint32_t n, uint32_t rank, float eps,
+                                                               float *low)
+{
+    float4 x[2][control_quads];
+    pair_sum squares[2] = {};
+    control_inputs(cur, message, n / 4, x, squares);
+    const unsigned first = blockIdx.x * control_down_rows;
+    float4 wv[control_down_rows][2][control_quads];
+    control_rows(w, first, rank, n, wv); // in flight during the reduction
+    group_sum_each(squares);
+    control_normalize(x, squares, n, eps);
+    float dot[control_down_rows] = {};
+#pragma unroll
+    for (unsigned r = 0; r < control_down_rows; r++) {
+#pragma unroll
+        for (unsigned h = 0; h < 2; h++) {
+#pragma unroll
+            for (unsigned j = 0; j < control_quads; j++) {
+                dot[r] += wv[r][h][j].x * x[h][j].x + wv[r][h][j].y * x[h][j].y +
+                          wv[r][h][j].z * x[h][j].z + wv[r][h][j].w * x[h][j].w;
+            }
+        }
+    }
+    group_sum_each(dot);
+    if (threadIdx.x == 0) {
+#pragma unroll
+        for (unsigned r = 0; r < control_down_rows; r++) {
+            if (first + r < rank) {
+                low[first + r] = dot[r];
+            }
+        }
+    }
+}
+
+// Up and update: gain = W_gain low and forget = W_forget low (n x 64 each), then
+//   out = (cur - tanh(forget) * cur) + tanh(gain) * message
+// with every product and sum rounded, as ggml's separate ops round them. A half-wave takes a
+// channel: its 16 lanes read one float4 of each 64-float row. Each thread does
+// control_up_steps channels' worth, all loads in flight together.
+constexpr unsigned control_rank = 64;
+constexpr unsigned control_up_steps = CONTROL_UP_STEPS;
+constexpr unsigned control_up_channels = threads / 16 * control_up_steps; // per workgroup
+
+__global__ __launch_bounds__(threads) void control_up_kernel(const float *cur, const float *message,
+                                                             const float *low, const float *gain_w,
+                                                             const float *forget_w, uint32_t n,
+                                                             float *out)
+{
+    const unsigned lane = threadIdx.x % 16;
+    const unsigned half_wave = threadIdx.x / 16;
+    const float4 l = reinterpret_cast<const float4 *>(low)[lane];
+    float4 g[control_up_steps];
+    float4 f[control_up_steps];
+#pragma unroll
+    for (unsigned u = 0; u < control_up_steps; u++) {
+        const unsigned channel = blockIdx.x * control_up_channels + u * (threads / 16) + half_wave;
+        const bool in = channel < n;
+        const size_t at = static_cast<size_t>(channel) * (control_rank / 4) + lane;
+        g[u] = in ? reinterpret_cast<const float4 *>(gain_w)[at] : float4{};
+        f[u] = in ? reinterpret_cast<const float4 *>(forget_w)[at] : float4{};
+    }
+#pragma unroll
+    for (unsigned u = 0; u < control_up_steps; u++) {
+        float dg = g[u].x * l.x + g[u].y * l.y + g[u].z * l.z + g[u].w * l.w;
+        float df = f[u].x * l.x + f[u].y * l.y + f[u].z * l.z + f[u].w * l.w;
+        for (int offset = 8; offset > 0; offset /= 2) {
+            dg += __shfl_xor(dg, offset, 16);
+            df += __shfl_xor(df, offset, 16);
+        }
+        const unsigned channel = blockIdx.x * control_up_channels + u * (threads / 16) + half_wave;
+        if (lane == 0 && channel < n) {
+#pragma clang fp contract(off)
+            const float c = cur[channel];
+            const float kept = c - tanhf(df) * c;
+            const float added = tanhf(dg) * message[channel];
+            out[channel] = kept + added;
         }
     }
 }
 
 // --- Elementwise -----------------------------------------------------------------------------
-
-__global__ void loop_control_kernel(const float *cur, const float *message, const float *gain,
-                                    const float *forget, uint32_t n, float *out)
-{
-    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) {
-        const float c = cur[i];
-        out[i] = (c - tanhf(forget[i]) * c) + tanhf(gain[i]) * message[i];
-    }
-}
 
 __global__ void mul_sigmoid_kernel(const float *a, const float *gate, uint32_t n, float *out)
 {
@@ -503,16 +718,10 @@ __global__ void softcap_kernel(float *x, uint32_t n, float inv_cap, float cap)
 // --- Clip ------------------------------------------------------------------------------------
 
 // One wave per head.
-__global__ __launch_bounds__(threads) void clip_kernel(float *x, const float *scale, uint32_t heads,
-                                                       uint32_t dim, float threshold, float tau)
+// graph::clip of one row of dim floats by one wave (lane 0..31), in place.
+__device__ void clip_row(float *row, const float *s, uint32_t dim, unsigned lane, float threshold,
+                         float tau)
 {
-    const unsigned head = blockIdx.x * waves_per_group + threadIdx.x / wave;
-    const unsigned lane = threadIdx.x % wave;
-    if (head >= heads) {
-        return;
-    }
-    float *row = x + static_cast<size_t>(head) * dim;
-    const float *s = scale != nullptr ? scale + static_cast<size_t>(head) * dim : nullptr;
     double sum = 0.0;
     for (unsigned i = lane; i < dim; i += wave) {
         const float v = s != nullptr ? row[i] * s[i] : row[i];
@@ -531,16 +740,24 @@ __global__ __launch_bounds__(threads) void clip_kernel(float *x, const float *sc
     }
 }
 
-// --- Short convolution -----------------------------------------------------------------------
-
-__global__ void short_conv_kernel(const float *x, const float *weight, const float *taps,
-                                  uint32_t per_head, float *history, uint32_t channels,
-                                  float inv_scale, float *y)
+__global__ __launch_bounds__(threads) void clip_kernel(float *x, const float *scale, uint32_t heads,
+                                                       uint32_t dim, float threshold, float tau)
 {
-    const unsigned c = blockIdx.x * blockDim.x + threadIdx.x;
-    if (c >= channels) {
+    const unsigned head = blockIdx.x * waves_per_group + threadIdx.x / wave;
+    if (head >= heads) {
         return;
     }
+    clip_row(x + static_cast<size_t>(head) * dim,
+             scale != nullptr ? scale + static_cast<size_t>(head) * dim : nullptr, dim,
+             threadIdx.x % wave, threshold, tau);
+}
+
+// --- Short convolution -----------------------------------------------------------------------
+
+// Channel c of graph::convolve (rf_short_conv). Returns y[c]; x and y may alias.
+__device__ float conv_channel(const float *x, const float *weight, const float *taps,
+                              uint32_t per_head, float *history, unsigned c, float inv_scale)
+{
     float *h = history + static_cast<size_t>(c) * 3;
     const float cur = x[c];
     const float w[4] = {h[0], h[1], h[2], cur};
@@ -558,7 +775,34 @@ __global__ void short_conv_kernel(const float *x, const float *weight, const flo
     h[0] = w[1];
     h[1] = w[2];
     h[2] = cur;
-    y[c] = (cur + s) * inv_scale;
+    return (cur + s) * inv_scale;
+}
+
+__global__ void short_conv_kernel(const float *x, const float *weight, const float *taps,
+                                  uint32_t per_head, float *history, uint32_t channels,
+                                  float inv_scale, float *y)
+{
+    const unsigned c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c < channels) {
+        y[c] = conv_channel(x, weight, taps, per_head, history, c, inv_scale);
+    }
+}
+
+__global__ void short_conv_add_kernel(const float *x, const float *weight, float *history,
+                                      uint32_t channels, float inv_scale, float *y,
+                                      const float *base, float *sum)
+{
+    const unsigned c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c < channels) {
+        const float out = conv_channel(x, weight, nullptr, 1, history, c, inv_scale);
+        y[c] = out;
+        {
+            // As add_kernel: the convolution's last multiply is rounded first. Contraction
+            // would fuse it into this add (it did: the test caught it).
+#pragma clang fp contract(off)
+            sum[c] = base[c] + out;
+        }
+    }
 }
 
 __global__ void store_kv_kernel(const float *k, const float *v, uint32_t width, uint16_t *k_row,
@@ -568,6 +812,61 @@ __global__ void store_kv_kernel(const float *k, const float *v, uint32_t width, 
     if (i < width) {
         k_row[i] = float_to_half_bits(k[i]);
         v_row[i] = float_to_half_bits(v[i]);
+    }
+}
+
+// --- Attention inputs ------------------------------------------------------------------------
+
+// rf_attention_prep: one workgroup per head of each part, in the order q, k, v, rel. Each part
+// runs the same device code as its own kernel did, so the results are the same bits.
+// K or V head h of rf_attention_prep: convolution, then clip (K) or rms_norm (V), then the
+// f16 store.
+__device__ void prep_kv_head(const rf_attention_prep_args &a, bool value, unsigned h)
+{
+    constexpr uint32_t dim = RF_HEAD_DIM;
+    float *x = value ? a.v : a.k;
+    const unsigned c = h * dim + threadIdx.x;
+    if (threadIdx.x < dim) {
+        x[c] = conv_channel(x, value ? a.v_conv : a.k_conv, value ? a.v_taps : a.k_taps, dim,
+                            value ? a.v_history : a.k_history, c, a.conv_scale);
+    }
+    __syncthreads();
+    float *head = x + static_cast<size_t>(h) * dim;
+    if (value) {
+        rms_norm_row<false>(head, nullptr, dim, a.v_eps, head);
+    } else if (threadIdx.x < wave) {
+        clip_row(head, nullptr, dim, threadIdx.x, a.qk_threshold, 1.0f);
+    }
+    uint16_t *cache = value ? a.v_cache : a.k_cache;
+    if (cache != nullptr) {
+        __syncthreads();
+        if (threadIdx.x < dim) {
+            cache[c] = float_to_half_bits(x[c]);
+        }
+    }
+}
+
+// rf_attention_prep: one workgroup per head of each part, in the order q, k, v, rel. Each part
+// runs the same device code as its own kernel did, so the results are the same bits.
+__global__ __launch_bounds__(threads) void attention_prep_kernel(rf_attention_prep_args a)
+{
+    const unsigned lane = threadIdx.x % wave;
+    const bool first_wave = threadIdx.x < wave;
+    const unsigned b = blockIdx.x;
+    constexpr uint32_t dim = RF_HEAD_DIM;
+    if (b < a.heads) { // q
+        if (first_wave) {
+            clip_row(a.q + static_cast<size_t>(b) * dim, a.q_scale + static_cast<size_t>(b) * dim,
+                     dim, lane, a.qk_threshold, a.tau);
+        }
+    } else if (b < a.heads + 2 * a.heads_kv) { // k, then v
+        const unsigned h = b - a.heads;
+        prep_kv_head(a, h >= a.heads_kv, h % a.heads_kv);
+    } else if (first_wave) { // rel
+        const unsigned h = b - a.heads - 2 * a.heads_kv;
+        clip_row(a.rel + static_cast<size_t>(h) * a.n_rel,
+                 a.rel_scale + static_cast<size_t>(h) * a.n_rel, a.n_rel, lane, a.rel_threshold,
+                 a.tau);
     }
 }
 
@@ -642,8 +941,12 @@ __global__ __launch_bounds__(threads) void attention_kernel(rf_attention_args a)
     out_half[part][dim] = acc;
     __syncthreads();
     if (threadIdx.x < RF_HEAD_DIM) {
-        a.out[static_cast<size_t>(h) * RF_HEAD_DIM + dim] =
-            (out_half[0][dim] + out_half[1][dim]) / sum;
+        const size_t at = static_cast<size_t>(h) * RF_HEAD_DIM + dim;
+        const float o = (out_half[0][dim] + out_half[1][dim]) / sum;
+        a.out[at] = o;
+        if (a.gate != nullptr) {
+            a.gated[at] = o * sigmoid(a.gate[at]); // as mul_sigmoid_kernel
+        }
     }
 }
 
@@ -652,11 +955,10 @@ __global__ __launch_bounds__(threads) void attention_kernel(rf_attention_args a)
 constexpr unsigned router_max_experts = 256;
 constexpr unsigned router_max_used = 32;
 
-__global__ __launch_bounds__(router_max_experts) void router_kernel(const float *logits,
-                                                                    const float *bias,
-                                                                    uint32_t n_expert,
-                                                                    uint32_t n_used, float *probs,
-                                                                    int32_t *ids, float *norm)
+// The router for threads e < n_expert of one workgroup of at least n_expert threads.
+// With scaled, also scaled[i] = norm[i] * scale (ggml_scale).
+__device__ void route(const float *logits, const float *bias, uint32_t n_expert, uint32_t n_used,
+                      float *probs, int32_t *ids, float *norm, float scale, float *scaled)
 {
     __shared__ float selection[router_max_experts];
     __shared__ float chosen[router_max_used];
@@ -689,7 +991,51 @@ __global__ __launch_bounds__(router_max_experts) void router_kernel(const float 
         const float sum = fmaxf(static_cast<float>(total), 6.103515625e-5f);
         for (unsigned i = 0; i < n_used; i++) {
             norm[i] = chosen[i] / sum;
+            if (scaled != nullptr) {
+                scaled[i] = norm[i] * scale; // as scale_kernel
+            }
         }
+    }
+}
+
+__global__ __launch_bounds__(router_max_experts) void router_kernel(const float *logits,
+                                                                    const float *bias,
+                                                                    uint32_t n_expert,
+                                                                    uint32_t n_used, float *probs,
+                                                                    int32_t *ids, float *norm)
+{
+    route(logits, bias, n_expert, n_used, probs, ids, norm, 1.0f, nullptr);
+}
+
+// rf_router_f32: the logits as matvec_f32_kernel computes them (a wave per row), then the
+// last workgroup to finish runs the router. router_waves rows per workgroup spread the
+// 1.2 MB of weights over more CUs than matvec_f32_kernel's 8.
+constexpr unsigned router_waves = 4;
+
+__global__ __launch_bounds__(router_max_experts) void router_f32_kernel(rf_router_f32_args a)
+{
+    const unsigned row = blockIdx.x * router_waves + threadIdx.x / wave;
+    const unsigned lane = threadIdx.x % wave;
+    if (threadIdx.x < router_waves * wave && row < a.n_expert) {
+        const float acc = matvec_f32_row(a.weights, a.k, a.x, row, lane);
+        if (lane == 0) {
+            a.logits[row] = acc;
+        }
+    }
+    __shared__ bool last;
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        last = atomicAdd(a.counter, 1U) == gridDim.x - 1;
+    }
+    __syncthreads();
+    if (!last) {
+        return;
+    }
+    __threadfence();
+    route(a.logits, a.bias, a.n_expert, a.n_used, a.probs, a.ids, a.norm, a.scale, a.scaled);
+    if (threadIdx.x == 0) {
+        *a.counter = 0; // for the next launch
     }
 }
 
@@ -764,10 +1110,24 @@ extern "C" hipError_t rf_round_input(enum rf_qtype weight_type, const float *x, 
     return hipGetLastError();
 }
 
-extern "C" hipError_t rf_mix(rf_mix_states states, const float *query, uint32_t n_queries,
-                             uint32_t n, float eps, float scale, float *out, hipStream_t stream)
+namespace
 {
-    if (states.count == 0 || states.count > RF_MIX_MAX_STATES || n > mix_per_thread * threads) {
+
+template <unsigned S, bool normed>
+void mix_launch(const rf_mix_states &states, const float *query, uint32_t n_queries, uint32_t n,
+                float eps, float scale, const rf_norm_after &norm, float *out, hipStream_t stream)
+{
+    mix_kernel<S, normed>
+        <<<n_queries, threads, 0, stream>>>(states, query, n, eps, scale, norm, out);
+}
+
+template <bool normed>
+hipError_t launch_mix(const rf_mix_states &states, const float *query, uint32_t n_queries,
+                      uint32_t n, float eps, float scale, const rf_norm_after &norm, float *out,
+                      hipStream_t stream)
+{
+    if (states.count == 0 || states.count > RF_MIX_MAX_STATES || n > mix_per_thread * threads ||
+        (normed && n_queries > RF_MIX_MAX_COLUMNS)) {
         return hipErrorInvalidValue;
     }
     if (n_queries == 0 || n == 0) {
@@ -776,42 +1136,61 @@ extern "C" hipError_t rf_mix(rf_mix_states states, const float *query, uint32_t 
     static_assert(RF_MIX_MAX_STATES == 8);
     switch (states.count) {
     case 1:
-        mix_kernel<1><<<n_queries, threads, 0, stream>>>(states, query, n, eps, scale, out);
+        mix_launch<1, normed>(states, query, n_queries, n, eps, scale, norm, out, stream);
         break;
     case 2:
-        mix_kernel<2><<<n_queries, threads, 0, stream>>>(states, query, n, eps, scale, out);
+        mix_launch<2, normed>(states, query, n_queries, n, eps, scale, norm, out, stream);
         break;
     case 3:
-        mix_kernel<3><<<n_queries, threads, 0, stream>>>(states, query, n, eps, scale, out);
+        mix_launch<3, normed>(states, query, n_queries, n, eps, scale, norm, out, stream);
         break;
     case 4:
-        mix_kernel<4><<<n_queries, threads, 0, stream>>>(states, query, n, eps, scale, out);
+        mix_launch<4, normed>(states, query, n_queries, n, eps, scale, norm, out, stream);
         break;
     case 5:
-        mix_kernel<5><<<n_queries, threads, 0, stream>>>(states, query, n, eps, scale, out);
+        mix_launch<5, normed>(states, query, n_queries, n, eps, scale, norm, out, stream);
         break;
     case 6:
-        mix_kernel<6><<<n_queries, threads, 0, stream>>>(states, query, n, eps, scale, out);
+        mix_launch<6, normed>(states, query, n_queries, n, eps, scale, norm, out, stream);
         break;
     case 7:
-        mix_kernel<7><<<n_queries, threads, 0, stream>>>(states, query, n, eps, scale, out);
+        mix_launch<7, normed>(states, query, n_queries, n, eps, scale, norm, out, stream);
         break;
     default:
-        mix_kernel<8><<<n_queries, threads, 0, stream>>>(states, query, n, eps, scale, out);
+        mix_launch<8, normed>(states, query, n_queries, n, eps, scale, norm, out, stream);
         break;
     }
     return hipGetLastError();
 }
 
-extern "C" hipError_t rf_loop_control(const float *cur, const float *message, const float *gain,
-                                      const float *forget, uint32_t n, float *out,
-                                      hipStream_t stream)
+} // namespace
+
+extern "C" hipError_t rf_mix(rf_mix_states states, const float *query, uint32_t n_queries,
+                             uint32_t n, float eps, float scale, float *out, hipStream_t stream)
 {
-    if (n == 0) {
-        return hipSuccess;
+    return launch_mix<false>(states, query, n_queries, n, eps, scale, rf_norm_after{}, out, stream);
+}
+
+extern "C" hipError_t rf_mix_norm(rf_mix_states states, const float *query, uint32_t n_queries,
+                                  uint32_t n, float eps, float scale, const rf_norm_after *norm,
+                                  float *out, hipStream_t stream)
+{
+    return launch_mix<true>(states, query, n_queries, n, eps, scale, *norm, out, stream);
+}
+
+extern "C" hipError_t rf_loop_controller(const struct rf_loop_controller_args *a,
+                                         hipStream_t stream)
+{
+    const auto aligned = [](const void *p) { return reinterpret_cast<uintptr_t>(p) % 16 == 0; };
+    if (a->rank != control_rank || a->n == 0 || a->n > RF_NORM_MAX_N || a->n % 4 != 0 ||
+        !aligned(a->cur) || !aligned(a->message) || !aligned(a->down) || !aligned(a->low) ||
+        !aligned(a->gain) || !aligned(a->forget)) {
+        return hipErrorInvalidValue;
     }
-    loop_control_kernel<<<groups_for(n, threads), threads, 0, stream>>>(cur, message, gain, forget,
-                                                                        n, out);
+    control_down_kernel<<<groups_for(a->rank, control_down_rows), threads, 0, stream>>>(
+        a->cur, a->message, a->down, a->n, a->rank, a->eps, a->low);
+    control_up_kernel<<<groups_for(a->n, control_up_channels), threads, 0, stream>>>(
+        a->cur, a->message, a->low, a->gain, a->forget, a->n, a->out);
     return hipGetLastError();
 }
 
@@ -857,6 +1236,17 @@ extern "C" hipError_t rf_store_kv(const float *k, const float *v, uint32_t width
     return hipGetLastError();
 }
 
+extern "C" hipError_t rf_attention_prep(const rf_attention_prep_args *args, hipStream_t stream)
+{
+    const rf_attention_prep_args &a = *args;
+    if (!(a.qk_threshold > 0.0f) || !(a.rel_threshold > 0.0f) || a.n_rel > RF_HEAD_DIM ||
+        a.heads == 0 || a.heads_kv == 0) {
+        return hipErrorInvalidValue;
+    }
+    attention_prep_kernel<<<2 * (a.heads + a.heads_kv), threads, 0, stream>>>(a);
+    return hipGetLastError();
+}
+
 extern "C" hipError_t rf_attention(const rf_attention_args *args, hipStream_t stream)
 {
     const rf_attention_args &a = *args;
@@ -898,6 +1288,30 @@ extern "C" hipError_t rf_router(const float *logits, const float *bias, uint32_t
     }
     router_kernel<<<1, router_max_experts, 0, stream>>>(logits, bias, n_expert, n_used, probs, ids,
                                                         norm);
+    return hipGetLastError();
+}
+
+extern "C" hipError_t rf_router_f32(const rf_router_f32_args *args, hipStream_t stream)
+{
+    const rf_router_f32_args &a = *args;
+    if (a.n_expert == 0 || a.n_expert > router_max_experts || a.n_used == 0 ||
+        a.n_used > router_max_used || a.n_used > a.n_expert || a.k % 4 != 0 ||
+        !aligned16(a.weights) || !aligned16(a.x) || a.counter == nullptr) {
+        return hipErrorInvalidValue;
+    }
+    router_f32_kernel<<<groups_for(a.n_expert, router_waves), router_max_experts, 0, stream>>>(a);
+    return hipGetLastError();
+}
+
+extern "C" hipError_t rf_short_conv_add(const float *x, const float *weight, float *history,
+                                        uint32_t channels, float inv_scale, float *y,
+                                        const float *base, float *sum, hipStream_t stream)
+{
+    if (channels == 0) {
+        return hipSuccess;
+    }
+    short_conv_add_kernel<<<groups_for(channels, threads), threads, 0, stream>>>(
+        x, weight, history, channels, inv_scale, y, base, sum);
     return hipGetLastError();
 }
 

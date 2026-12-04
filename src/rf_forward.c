@@ -44,7 +44,8 @@ struct rf_forward {
     int32_t *zero_id; /* a device 0: dense Q4_K runs as one "expert" of the MoE kernel */
     int32_t *ids;     /* the current visit's experts */
     float *expert_weights;
-    float *logits; /* RF_VOCAB_PADDED */
+    float *logits;     /* RF_VOCAB_PADDED */
+    uint32_t *counter; /* rf_router_f32's, 0 between launches */
     float embd[RF_HIDDEN];
 };
 
@@ -118,9 +119,13 @@ static float *rms_norm(struct rf_forward *f, const float *x, const float *weight
     return y;
 }
 
-/* Depth mix over the blocks and cur, in llama.cpp's order: blocks newest first, then cur. */
-static float *mix(struct rf_forward *f, const struct blocks *blocks, const float *cur,
-                  const float *query, uint32_t columns)
+/*
+ * Depth mix over the blocks and cur, in llama.cpp's order: blocks newest first, then cur.
+ * With weights, column j then goes through rms_norm with weights[j] (the model's eps).
+ */
+static float *mix_then(struct rf_forward *f, const struct blocks *blocks, const float *cur,
+                       const float *query, uint32_t columns, const float *const *weights,
+                       uint32_t n_weights)
 {
     struct rf_mix_states states = {0};
     for (uint32_t i = blocks->n; i-- > 0;) {
@@ -129,26 +134,43 @@ static float *mix(struct rf_forward *f, const struct blocks *blocks, const float
     states.state[states.count++] = cur;
     float *out = scratch(f, (size_t)columns * RF_HIDDEN);
     /* graph::mix: rms_norm with a fixed 1e-6, softmax scale 1/sqrt(n_embd) */
-    LAUNCH(f, rf_mix(states, query, columns, RF_HIDDEN, 1e-6f, 1.0f / sqrtf((float)RF_HIDDEN), out,
-                     f->stream));
+    const float scale = 1.0f / sqrtf((float)RF_HIDDEN);
+    if (weights == nullptr) {
+        LAUNCH(f, rf_mix(states, query, columns, RF_HIDDEN, 1e-6f, scale, out, f->stream));
+        return out;
+    }
+    struct rf_norm_after norm = {.eps = f->m->rms_eps};
+    for (uint32_t j = 0; j < columns && j < n_weights && j < RF_MIX_MAX_COLUMNS; j++) {
+        norm.weight[j] = weights[j];
+    }
+    LAUNCH(f, rf_mix_norm(states, query, columns, RF_HIDDEN, 1e-6f, scale, &norm, out, f->stream));
     return out;
+}
+
+static float *mix(struct rf_forward *f, const struct blocks *blocks, const float *cur,
+                  const float *query, uint32_t columns)
+{
+    return mix_then(f, blocks, cur, query, columns, nullptr, 0);
 }
 
 /* Loop controller c of a core layer (graph::control). */
 static const float *control(struct rf_forward *f, const struct rf_layer *layer, int c,
                             const float *cur, const float *message)
 {
-    float *gate = scratch(f, (size_t)2 * RF_HIDDEN);
-    LAUNCH(f, rf_rms_norm(cur, nullptr, 1, RF_HIDDEN, 1e-6f, gate, f->stream));
-    LAUNCH(f, rf_rms_norm(message, nullptr, 1, RF_HIDDEN, 1e-6f, gate + RF_HIDDEN, f->stream));
-    float *low = scratch(f, RF_LOOP_RANK);
-    matvec(f, &layer->ctrl_down[c], gate, low);
-    float *gain = scratch(f, RF_HIDDEN);
-    float *forget = scratch(f, RF_HIDDEN);
-    matvec(f, &layer->ctrl_gain[c], low, gain);
-    matvec(f, &layer->ctrl_forget[c], low, forget);
     float *out = scratch(f, RF_HIDDEN);
-    LAUNCH(f, rf_loop_control(cur, message, gain, forget, RF_HIDDEN, out, f->stream));
+    const struct rf_loop_controller_args args = {
+        .cur = cur,
+        .message = message,
+        .down = (const float *)(const void *)layer->ctrl_down[c].data,
+        .gain = (const float *)(const void *)layer->ctrl_gain[c].data,
+        .forget = (const float *)(const void *)layer->ctrl_forget[c].data,
+        .n = RF_HIDDEN,
+        .rank = RF_LOOP_RANK,
+        .eps = 1e-6f,
+        .low = scratch(f, RF_LOOP_RANK),
+        .out = out,
+    };
+    LAUNCH(f, rf_loop_controller(&args, f->stream));
     return out;
 }
 
@@ -169,6 +191,19 @@ static void attention_inputs(struct rf_forward *f, const struct rf_layer *layer,
                              const float *normed[3])
 {
     const float *inputs[3] = {cur, cur, cur};
+    if (layer->attn_res_query != nullptr && messages == nullptr) {
+        /* The mix and the norms after it in one launch. */
+        const float *weights[3] = {layer->q_norm, layer->k_norm, layer->v_norm};
+        if (!layer->global) {
+            weights[0] = layer->attn_norm;
+        }
+        const float *normed_mix =
+            mix_then(f, blocks, cur, layer->attn_res_query, layer->attn_res_columns, weights, 3);
+        for (size_t j = 0; j < 3; j++) {
+            normed[j] = normed_mix + (layer->global ? j : 0) * RF_HIDDEN;
+        }
+        return;
+    }
     if (layer->attn_res_query != nullptr) {
         const float *mixed = mix(f, blocks, cur, layer->attn_res_query, layer->attn_res_columns);
         for (size_t j = 0; j < 3; j++) {
@@ -195,23 +230,47 @@ static void attention_inputs(struct rf_forward *f, const struct rf_layer *layer,
     }
 }
 
-/* K or V of the current token: projection, short convolution (with taps on global layers). */
-static float *key_or_value(struct rf_forward *f, const struct rf_layer *layer, int slot, bool value,
-                           const float *input)
+/* Dense projections that may share inputs, as many in one launch as can be. */
+struct projections {
+    struct rf_q4_k_segment q4_k[RF_Q4_K_MAX_SEGMENTS];
+    uint32_t count;
+    const float *rounded_from[RF_Q4_K_MAX_SEGMENTS]; /* llama rounding: each input once */
+    const float *rounded[RF_Q4_K_MAX_SEGMENTS];
+    uint32_t n_rounded;
+};
+
+/* Queues y = W x: Q4_K joins the batch (x rounded as llama.cpp does if asked), anything
+ * else runs now. */
+static void project(struct rf_forward *f, struct projections *p, const struct rf_weight *w,
+                    const float *x, float *y)
 {
-    float *x = scratch(f, RF_KV_WIDTH);
-    matvec(f, value ? &layer->v : &layer->k, input, x);
-    float *taps = nullptr;
-    if (layer->global) {
-        taps = scratch(f, (size_t)RF_CONV * RF_HEADS_KV);
-        matvec(f, value ? &layer->v_conv_proj : &layer->k_conv_proj, input, taps);
+    if (w->type != RF_Q4_K || w->k != RF_HIDDEN || p->count == RF_Q4_K_MAX_SEGMENTS) {
+        matvec(f, w, x, y);
+        return;
     }
-    /* (x + conv) / sqrt(5), or / sqrt(9) = 3 with the dynamic taps */
-    const float inv = 1.0f / sqrtf(layer->global ? 9.0f : 5.0f);
-    LAUNCH(f, rf_short_conv(x, value ? layer->v_conv : layer->k_conv, taps, RF_HEADS_KV,
-                            history(f, slot, value ? CONV_V : CONV_K), RF_KV_WIDTH, inv, x,
-                            f->stream));
-    return x;
+    const float *in = x;
+    if (f->o.llama_rounding) {
+        uint32_t r = 0;
+        while (r < p->n_rounded && p->rounded_from[r] != x) {
+            r++;
+        }
+        if (r == p->n_rounded) {
+            float *rounded = scratch(f, RF_HIDDEN);
+            LAUNCH(f, rf_round_input(RF_Q4_K, x, RF_HIDDEN, rounded, f->stream));
+            p->rounded_from[r] = x;
+            p->rounded[r] = rounded;
+            p->n_rounded++;
+        }
+        in = p->rounded[r];
+    }
+    p->q4_k[p->count++] =
+        (struct rf_q4_k_segment){.weights = w->data, .x = in, .y = y, .rows = w->rows};
+}
+
+static void project_run(struct rf_forward *f, struct projections *p)
+{
+    LAUNCH(f, rf_matvec_q4_k_segments(p->q4_k, p->count, RF_HIDDEN, f->stream));
+    p->count = 0;
 }
 
 /* Attention of a visit, from its normalized inputs to attn_out. */
@@ -219,30 +278,67 @@ static float *attention(struct rf_forward *f, const struct rf_layer *layer, int 
                         const float *const normed[3], float tau)
 {
     const struct rf_model *m = f->m;
-    const float q_tau = layer->global ? tau : 1.0f;
     float *q = scratch(f, RF_Q_WIDTH);
-    matvec(f, &layer->q, normed[0], q);
-    LAUNCH(f, rf_clip(q, layer->q_clip, RF_HEADS, RF_HEAD_SIZE, m->qk_clip, q_tau, f->stream));
-    trace(f, "Qcur", slot, q, RF_Q_WIDTH);
-
-    float *k = key_or_value(f, layer, slot, false, normed[1]);
-    LAUNCH(f, rf_clip(k, nullptr, RF_HEADS_KV, RF_HEAD_SIZE, m->qk_clip, 1.0f, f->stream));
-    trace(f, "Kcur", slot, k, RF_KV_WIDTH);
-
-    float *v = key_or_value(f, layer, slot, true, normed[2]);
-    LAUNCH(f, rf_rms_norm(v, nullptr, RF_HEADS_KV, RF_HEAD_SIZE, m->rms_eps, v, f->stream));
-    trace(f, "Vcur", slot, v, RF_KV_WIDTH);
-
+    float *k = scratch(f, RF_KV_WIDTH);
+    float *v = scratch(f, RF_KV_WIDTH);
     float *rel = scratch(f, (size_t)RF_REL * RF_HEADS);
-    matvec(f, &layer->rel, normed[0], rel);
-    LAUNCH(f, rf_clip(rel, layer->rel_clip, RF_HEADS, RF_REL, m->rel_clip, q_tau, f->stream));
-    trace(f, "Rcur", slot, rel, (size_t)RF_REL * RF_HEADS);
-
     float *sink = scratch(f, RF_HEADS);
-    matvec(f, &layer->sink, normed[0], sink);
+    float *gate = scratch(f, RF_Q_WIDTH);
+    float *k_taps = nullptr;
+    float *v_taps = nullptr;
+    struct projections p = {0};
+    project(f, &p, &layer->q, normed[0], q);
+    project(f, &p, &layer->rel, normed[0], rel);
+    project(f, &p, &layer->sink, normed[0], sink);
+    project(f, &p, &layer->gate, normed[0], gate);
+    project(f, &p, &layer->k, normed[1], k);
+    project(f, &p, &layer->v, normed[2], v);
+    if (layer->global) {
+        k_taps = scratch(f, (size_t)RF_CONV * RF_HEADS_KV);
+        v_taps = scratch(f, (size_t)RF_CONV * RF_HEADS_KV);
+        project(f, &p, &layer->k_conv_proj, normed[1], k_taps);
+        project(f, &p, &layer->v_conv_proj, normed[2], v_taps);
+    }
+    project_run(f, &p);
 
-    LAUNCH(f, rf_store_kv(k, v, RF_KV_WIDTH, cache(f, slot, false), cache(f, slot, true), f->pos,
-                          f->stream));
+    const size_t row = (size_t)f->pos * RF_KV_WIDTH;
+    const bool tracing = f->o.trace != nullptr;
+    const struct rf_attention_prep_args prep = {
+        .q = q,
+        .q_scale = layer->q_clip,
+        .k = k,
+        .k_conv = layer->k_conv,
+        .k_taps = k_taps,
+        .k_history = history(f, slot, CONV_K),
+        .v = v,
+        .v_conv = layer->v_conv,
+        .v_taps = v_taps,
+        .v_history = history(f, slot, CONV_V),
+        .rel = rel,
+        .rel_scale = layer->rel_clip,
+        /* A trace may replace K and V: then they are stored after it, below. */
+        .k_cache = tracing ? nullptr : cache(f, slot, false) + row,
+        .v_cache = tracing ? nullptr : cache(f, slot, true) + row,
+        .heads = RF_HEADS,
+        .heads_kv = RF_HEADS_KV,
+        .n_rel = RF_REL,
+        .qk_threshold = m->qk_clip,
+        .rel_threshold = m->rel_clip,
+        .tau = layer->global ? tau : 1.0f,
+        /* (x + conv) / sqrt(5), or / sqrt(9) = 3 with the dynamic taps */
+        .conv_scale = 1.0f / sqrtf(layer->global ? 9.0f : 5.0f),
+        .v_eps = m->rms_eps,
+    };
+    LAUNCH(f, rf_attention_prep(&prep, f->stream));
+    trace(f, "Qcur", slot, q, RF_Q_WIDTH);
+    trace(f, "Kcur", slot, k, RF_KV_WIDTH);
+    trace(f, "Vcur", slot, v, RF_KV_WIDTH);
+    trace(f, "Rcur", slot, rel, (size_t)RF_REL * RF_HEADS);
+    if (tracing) {
+        LAUNCH(f, rf_store_kv(k, v, RF_KV_WIDTH, cache(f, slot, false), cache(f, slot, true),
+                              f->pos, f->stream));
+    }
+
     float *kqv = scratch(f, RF_Q_WIDTH);
     const struct rf_attention_args args = {
         .q = q,
@@ -259,17 +355,19 @@ static float *attention(struct rf_forward *f, const struct rf_layer *layer, int 
         .sink = sink,
         .scale = 1.0f / sqrtf((float)RF_HEAD_SIZE),
         .out = kqv,
+        /* gated in place: each element is read just before it is written. A trace may
+         * replace kqv_out, so then the gate comes after it. */
+        .gate = tracing ? nullptr : gate,
+        .gated = gate,
     };
     LAUNCH(f, rf_attention(&args, f->stream));
     trace(f, "kqv_out", slot, kqv, RF_Q_WIDTH);
-
-    float *gate = scratch(f, RF_Q_WIDTH);
-    matvec(f, &layer->gate, normed[0], gate);
-    LAUNCH(f, rf_mul_sigmoid(kqv, gate, RF_Q_WIDTH, kqv, f->stream));
+    if (tracing) {
+        LAUNCH(f, rf_mul_sigmoid(kqv, gate, RF_Q_WIDTH, gate, f->stream));
+    }
+    /* The output projection; its convolution is the caller's, fused with the add after it. */
     float *out = scratch(f, RF_HIDDEN);
-    matvec(f, &layer->out, kqv, out);
-    LAUNCH(f, rf_short_conv(out, layer->attn_post_conv, nullptr, 0, history(f, slot, CONV_ATTN),
-                            RF_HIDDEN, 1.0f / sqrtf(5.0f), out, f->stream));
+    matvec(f, &layer->out, gate, out);
     return out;
 }
 
@@ -278,18 +376,38 @@ static float *experts(struct rf_forward *f, const struct rf_layer *layer, int sl
 {
     const struct rf_model *m = f->m;
     float *logits = scratch(f, RF_EXPERTS);
-    matvec(f, &layer->router, x, logits);
-    trace(f, "ffn_moe_logits", slot, logits, RF_EXPERTS);
     float *probs = scratch(f, RF_EXPERTS);
     float *norm = scratch(f, RF_EXPERTS_USED);
-    LAUNCH(f, rf_router(logits, layer->router_bias, RF_EXPERTS, RF_EXPERTS_USED, probs, f->ids,
-                        norm, f->stream));
-    trace(f, "ffn_moe_probs", slot, probs, RF_EXPERTS);
-    trace(f, "ffn_moe_topk", slot, f->ids, RF_EXPERTS_USED);
-    trace(f, "ffn_moe_weights_norm", slot, norm, RF_EXPERTS_USED);
-    /* ggml_scale by expert_weights_scale, after the trace so a forced norm takes effect */
-    LAUNCH(f,
-           rf_scale(norm, RF_EXPERTS_USED, m->expert_weights_scale, f->expert_weights, f->stream));
+    if (f->o.trace == nullptr && layer->router.type == RF_F32) {
+        const struct rf_router_f32_args args = {
+            .weights = (const float *)(const void *)layer->router.data,
+            .x = x,
+            .k = RF_HIDDEN,
+            .bias = layer->router_bias,
+            .n_expert = RF_EXPERTS,
+            .n_used = RF_EXPERTS_USED,
+            .scale = m->expert_weights_scale,
+            .logits = logits,
+            .probs = nullptr,
+            .ids = f->ids,
+            .norm = norm,
+            .scaled = f->expert_weights,
+            .counter = f->counter,
+        };
+        LAUNCH(f, rf_router_f32(&args, f->stream));
+    } else {
+        /* Traced: each step on its own, so that a trace can replace what the next one reads. */
+        matvec(f, &layer->router, x, logits);
+        trace(f, "ffn_moe_logits", slot, logits, RF_EXPERTS);
+        LAUNCH(f, rf_router(logits, layer->router_bias, RF_EXPERTS, RF_EXPERTS_USED, probs, f->ids,
+                            norm, f->stream));
+        trace(f, "ffn_moe_probs", slot, probs, RF_EXPERTS);
+        trace(f, "ffn_moe_topk", slot, f->ids, RF_EXPERTS_USED);
+        trace(f, "ffn_moe_weights_norm", slot, norm, RF_EXPERTS_USED);
+        /* ggml_scale by expert_weights_scale */
+        LAUNCH(f, rf_scale(norm, RF_EXPERTS_USED, m->expert_weights_scale, f->expert_weights,
+                           f->stream));
+    }
 
     const float *in = x;
     if (f->o.llama_rounding) {
@@ -328,6 +446,7 @@ static const float *visit(struct rf_forward *f, int slot, int ip, const float *c
     const float *normed[3] = {nullptr, nullptr, nullptr};
     attention_inputs(f, layer, cur, blocks, messages, normed);
     float *attn = attention(f, layer, slot, normed, tau);
+    const float inv_sqrt5 = 1.0f / sqrtf(5.0f);
 
     /* The first layer of each block starts a new stream; its input joins the blocks. */
     float *ffn_inp = attn;
@@ -337,25 +456,38 @@ static const float *visit(struct rf_forward *f, int slot, int ip, const float *c
             return cur;
         }
         blocks->b[blocks->n++] = cur;
+        LAUNCH(f,
+               rf_short_conv(attn, layer->attn_post_conv, nullptr, 0, history(f, slot, CONV_ATTN),
+                             RF_HIDDEN, inv_sqrt5, attn, f->stream));
     } else {
         /* (On the first layer of a block attn_out is ffn_inp, the name llama.cpp keeps.) */
-        trace(f, "attn_out", slot, attn, RF_HIDDEN);
         float *sum = scratch(f, RF_HIDDEN);
-        LAUNCH(f, rf_add(cur, attn, RF_HIDDEN, sum, f->stream));
+        LAUNCH(f, rf_short_conv_add(attn, layer->attn_post_conv, history(f, slot, CONV_ATTN),
+                                    RF_HIDDEN, inv_sqrt5, attn, cur, sum, f->stream));
+        trace(f, "attn_out", slot, attn, RF_HIDDEN);
+        if (f->o.trace != nullptr) { /* the trace may have replaced attn_out */
+            LAUNCH(f, rf_add(cur, attn, RF_HIDDEN, sum, f->stream));
+        }
         ffn_inp = sum;
     }
     trace(f, "ffn_inp", slot, ffn_inp, RF_HIDDEN);
 
-    const float *h = mix(f, blocks, ffn_inp, layer->ffn_res_query, 1);
-    if (messages != nullptr) {
+    const float *x = nullptr;
+    if (messages == nullptr) {
+        x = mix_then(f, blocks, ffn_inp, layer->ffn_res_query, 1, &layer->ffn_norm, 1);
+    } else {
+        const float *h = mix(f, blocks, ffn_inp, layer->ffn_res_query, 1);
         h = control(f, layer, 3, h, messages + (size_t)3 * RF_HIDDEN);
+        x = rms_norm(f, h, layer->ffn_norm);
     }
-    float *ffn = experts(f, layer, slot, rms_norm(f, h, layer->ffn_norm));
-    LAUNCH(f, rf_short_conv(ffn, layer->ffn_post_conv, nullptr, 0, history(f, slot, CONV_FFN),
-                            RF_HIDDEN, 1.0f / sqrtf(5.0f), ffn, f->stream));
-    trace(f, "ffn_out", slot, ffn, RF_HIDDEN);
+    float *ffn = experts(f, layer, slot, x);
     float *out = scratch(f, RF_HIDDEN);
-    LAUNCH(f, rf_add(ffn_inp, ffn, RF_HIDDEN, out, f->stream));
+    LAUNCH(f, rf_short_conv_add(ffn, layer->ffn_post_conv, history(f, slot, CONV_FFN), RF_HIDDEN,
+                                inv_sqrt5, ffn, ffn_inp, out, f->stream));
+    trace(f, "ffn_out", slot, ffn, RF_HIDDEN);
+    if (f->o.trace != nullptr) { /* the trace may have replaced ffn_out */
+        LAUNCH(f, rf_add(ffn_inp, ffn, RF_HIDDEN, out, f->stream));
+    }
     trace(f, "l_out", slot, out, RF_HIDDEN);
     return out;
 }
@@ -437,7 +569,7 @@ bool rf_forward_token(struct rf_forward *f, int32_t token, float *logits)
     struct blocks blocks = {0};
     const float *cur = layers(f, embed(f, token), &blocks, tau_at(m, f->pos));
 
-    float *h = rms_norm(f, mix(f, &blocks, cur, m->output_res_query, 1), m->output_norm);
+    float *h = mix_then(f, &blocks, cur, m->output_res_query, 1, &m->output_norm, 1);
     trace(f, "result_norm", -1, h, RF_HIDDEN);
     if (logits != nullptr) {
         matvec(f, &m->output, h, f->logits);
@@ -494,6 +626,7 @@ bool rf_forward_create(const struct rf_model *model, const struct rf_forward_opt
     void *ids = nullptr;
     void *weights = nullptr;
     void *logits = nullptr;
+    void *counter = nullptr;
     bool ok = RF_HIP_CHECK(hipStreamCreate(&f->stream)) &&
               RF_HIP_CHECK(hipMalloc(&kv, kv_bytes(options->max_context))) &&
               RF_HIP_CHECK(hipMalloc(&hist, history_bytes())) &&
@@ -501,7 +634,8 @@ bool rf_forward_create(const struct rf_model *model, const struct rf_forward_opt
               RF_HIP_CHECK(hipMalloc(&zero, sizeof(int32_t))) &&
               RF_HIP_CHECK(hipMalloc(&ids, RF_EXPERTS_USED * sizeof(int32_t))) &&
               RF_HIP_CHECK(hipMalloc(&weights, RF_EXPERTS_USED * sizeof(float))) &&
-              RF_HIP_CHECK(hipMalloc(&logits, (size_t)RF_VOCAB_PADDED * sizeof(float)));
+              RF_HIP_CHECK(hipMalloc(&logits, (size_t)RF_VOCAB_PADDED * sizeof(float))) &&
+              RF_HIP_CHECK(hipMalloc(&counter, sizeof(uint32_t)));
     f->kv = kv;
     f->history = hist;
     f->arena = arena;
@@ -509,7 +643,9 @@ bool rf_forward_create(const struct rf_model *model, const struct rf_forward_opt
     f->ids = ids;
     f->expert_weights = weights;
     f->logits = logits;
-    ok = ok && RF_HIP_CHECK(hipMemset(f->zero_id, 0, sizeof(int32_t))) && rf_forward_reset(f);
+    f->counter = counter;
+    ok = ok && RF_HIP_CHECK(hipMemset(f->zero_id, 0, sizeof(int32_t))) &&
+         RF_HIP_CHECK(hipMemset(f->counter, 0, sizeof(uint32_t))) && rf_forward_reset(f);
     if (!ok) {
         rf_forward_free(f);
         return false;
@@ -523,8 +659,8 @@ void rf_forward_free(struct rf_forward *f)
     if (f == nullptr) {
         return;
     }
-    void *buffers[] = {f->kv,  f->history,        f->arena, f->zero_id,
-                       f->ids, f->expert_weights, f->logits};
+    void *buffers[] = {f->kv,  f->history,        f->arena,  f->zero_id,
+                       f->ids, f->expert_weights, f->logits, f->counter};
     for (size_t i = 0; i < sizeof buffers / sizeof buffers[0]; i++) {
         if (buffers[i] != nullptr) {
             (void)RF_HIP_CHECK(hipFree(buffers[i]));

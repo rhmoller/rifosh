@@ -174,6 +174,15 @@ static void load_loop_controls(struct loader *l, int i, struct rf_layer *layer)
         layer->ctrl_gain[c] = matrix(l, name, RF_LOOP_RANK, RF_HIDDEN, 1);
         (void)snprintf(name, sizeof name, "blk.%d.loop_%s_ctrl_forget.weight", i, names[c]);
         layer->ctrl_forget[c] = matrix(l, name, RF_LOOP_RANK, RF_HIDDEN, 1);
+        /* rf_loop_controller reads them as F32, as the stock files store them */
+        const struct rf_weight *w[3] = {&layer->ctrl_down[c], &layer->ctrl_gain[c],
+                                        &layer->ctrl_forget[c]};
+        for (size_t j = 0; j < 3; j++) {
+            if (w[j]->data != nullptr && w[j]->type != RF_F32) {
+                fail(l, "loop controller %d of layer %d is %s, not f32", c, i,
+                     rf_qtype_name(w[j]->type));
+            }
+        }
     }
 }
 

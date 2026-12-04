@@ -183,6 +183,54 @@ __global__ __launch_bounds__(threads) void moe_matvec_q4_k(const uint8_t *weight
     }
 }
 
+// Several dense matrices in one launch (rf_matvec_q4_k_segments): workgroup g works on
+// segment s where first_group[s] <= g < first_group[s + 1], with the plain kernel's layout.
+struct segment_table {
+    rf_q4_k_segment segment[RF_Q4_K_MAX_SEGMENTS];
+    uint32_t first_group[RF_Q4_K_MAX_SEGMENTS + 1];
+    uint32_t count;
+};
+
+template <unsigned row_blocks_fixed>
+__global__ __launch_bounds__(threads) void segments_q4_k(segment_table table, uint32_t row_blocks)
+{
+    unsigned s = 0;
+    while (s + 1 < table.count && blockIdx.x >= table.first_group[s + 1]) {
+        s++;
+    }
+    const rf_q4_k_segment seg = table.segment[s];
+    const unsigned sub = threadIdx.x % lanes_per_row;
+    const unsigned row =
+        (blockIdx.x - table.first_group[s]) * rows_per_workgroup + threadIdx.x / lanes_per_row;
+    const unsigned blocks = row_blocks_fixed > 0 ? row_blocks_fixed : row_blocks;
+
+    float acc = 0.0f;
+    if (row < seg.rows) {
+        const uint8_t *row_weights = seg.weights + static_cast<size_t>(row) * blocks * block_bytes;
+        const float *input = seg.x;
+        if constexpr (row_blocks_fixed > 0) {
+#pragma unroll 3
+            for (unsigned b = 0; b < row_blocks_fixed; b++) {
+                acc += block_partial(row_weights, input, sub);
+                row_weights += block_bytes;
+                input += block_weights;
+            }
+        } else {
+            for (unsigned b = 0; b < blocks; b++) {
+                acc += block_partial(row_weights, input, sub);
+                row_weights += block_bytes;
+                input += block_weights;
+            }
+        }
+    }
+    for (unsigned offset = lanes_per_row / 2; offset > 0; offset /= 2) {
+        acc += __shfl_xor(acc, static_cast<int>(offset), static_cast<int>(lanes_per_row));
+    }
+    if (row < seg.rows && sub == 0) {
+        seg.y[row] = acc;
+    }
+}
+
 bool aligned16(const void *p)
 {
     return reinterpret_cast<uintptr_t>(p) % 16 == 0;
@@ -252,4 +300,38 @@ extern "C" hipError_t rf_moe_matvec_situ_q4_k(const uint8_t *weights, size_t exp
     const situ_params sp = {beta, beta > 0.0f ? 1.0f / beta : 0.0f, linear_beta,
                             linear_beta > 0.0f ? 1.0f / linear_beta : 0.0f};
     return launch<true>(weights, expert_stride, rows, k, ids, n_ids, x, x_stride, sp, s, stream);
+}
+
+extern "C" hipError_t rf_matvec_q4_k_segments(const struct rf_q4_k_segment *segments,
+                                              uint32_t count, uint32_t k, hipStream_t stream)
+{
+    if (count > RF_Q4_K_MAX_SEGMENTS || k == 0 || k % block_weights != 0) {
+        return hipErrorInvalidValue;
+    }
+    segment_table table = {};
+    uint32_t groups = 0;
+    for (uint32_t s = 0; s < count; s++) {
+        const rf_q4_k_segment &seg = segments[s];
+        if (!aligned16(seg.weights) || !aligned16(seg.x)) {
+            return hipErrorInvalidValue;
+        }
+        table.segment[table.count] = seg;
+        table.first_group[table.count] = groups;
+        table.count += seg.rows > 0 ? 1 : 0;
+        groups += (seg.rows + rows_per_workgroup - 1) / rows_per_workgroup;
+    }
+    if (groups == 0) {
+        return hipSuccess;
+    }
+    if (device_wave_size() != static_cast<int>(wave_size)) {
+        return hipErrorInvalidDeviceFunction;
+    }
+    table.first_group[table.count] = groups;
+    const uint32_t row_blocks = k / block_weights;
+    if (row_blocks == 9) {
+        segments_q4_k<9><<<groups, threads, 0, stream>>>(table, row_blocks);
+    } else {
+        segments_q4_k<0><<<groups, threads, 0, stream>>>(table, row_blocks);
+    }
+    return hipGetLastError();
 }

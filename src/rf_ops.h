@@ -75,13 +75,47 @@ struct rf_mix_states {
                                 uint32_t n, float eps, float scale, float *out, hipStream_t stream);
 
 /*
- * Loop controller output (llama.cpp's graph::control), from the pre-activations of its gain
- * and forget projections:
- *   out = (cur - tanh(forget) * cur) + tanh(gain) * message
+ * rf_mix, then each output column through rms_norm (rf_rms_norm's arithmetic, so the same
+ * bits): column j by norm->weight[j] (null: no weight) with norm->eps. At most
+ * RF_MIX_MAX_COLUMNS columns.
  */
-[[nodiscard]] hipError_t rf_loop_control(const float *cur, const float *message, const float *gain,
-                                         const float *forget, uint32_t n, float *out,
-                                         hipStream_t stream);
+enum {
+    RF_MIX_MAX_COLUMNS = 4
+};
+
+struct rf_norm_after {
+    const float *weight[RF_MIX_MAX_COLUMNS];
+    float eps;
+};
+
+[[nodiscard]] hipError_t rf_mix_norm(struct rf_mix_states states, const float *query,
+                                     uint32_t n_queries, uint32_t n, float eps, float scale,
+                                     const struct rf_norm_after *norm, float *out,
+                                     hipStream_t stream);
+
+/*
+ * Loop controller c of a core layer (llama.cpp's graph::control), whole:
+ *   low    = down [rms_norm(cur); rms_norm(message)]       (rank values; eps, no weight)
+ *   out    = (cur - tanh(forget low) * cur) + tanh(gain low) * message
+ * down is rank x 2n, gain and forget n x rank, all F32. rank must be 64; n at most
+ * RF_NORM_MAX_N. low (rank floats) is scratch. low, gain and forget must be 16-byte aligned.
+ * Two launches.
+ */
+struct rf_loop_controller_args {
+    const float *cur;
+    const float *message;
+    const float *down;
+    const float *gain;
+    const float *forget;
+    uint32_t n;
+    uint32_t rank;
+    float eps;
+    float *low;
+    float *out;
+};
+
+[[nodiscard]] hipError_t rf_loop_controller(const struct rf_loop_controller_args *args,
+                                            hipStream_t stream);
 
 /*
  * In place, for each of `heads` rows of dim floats (llama.cpp's graph::clip, then the global
@@ -106,6 +140,14 @@ struct rf_mix_states {
 [[nodiscard]] hipError_t rf_short_conv(const float *x, const float *weight, const float *taps,
                                        uint32_t heads, float *history, uint32_t channels,
                                        float inv_scale, float *y, hipStream_t stream);
+
+/*
+ * rf_short_conv without taps, then sum = base + y, in one launch (llama.cpp's post-attention
+ * and post-FFN convolutions and the residual add after them).
+ */
+[[nodiscard]] hipError_t rf_short_conv_add(const float *x, const float *weight, float *history,
+                                           uint32_t channels, float inv_scale, float *y,
+                                           const float *base, float *sum, hipStream_t stream);
 
 /* Stores one token's key and value, rounded to f16, at row `pos` of the caches. */
 [[nodiscard]] hipError_t rf_store_kv(const float *k, const float *v, uint32_t width,
@@ -144,10 +186,52 @@ struct rf_attention_args {
     uint32_t extent;
     const float *sink; /* n_head */
     float scale;
-    float *out; /* n_head x 128 */
+    float *out;        /* n_head x 128 */
+    const float *gate; /* null, or n_head x 128: then also gated = out * sigmoid(gate) */
+    float *gated;
 };
 
 [[nodiscard]] hipError_t rf_attention(const struct rf_attention_args *args, hipStream_t stream);
+
+/*
+ * A visit's attention inputs after their projections, in place, in one launch: the same
+ * results as
+ *   rf_clip(q, q_scale, heads, 128, qk_threshold, tau)
+ *   rf_short_conv(k, k_conv, k_taps, heads_kv, k_history, heads_kv * 128, conv_scale, k)
+ *   rf_clip(k, nullptr, heads_kv, 128, qk_threshold, 1)
+ *   rf_short_conv(v, v_conv, v_taps, heads_kv, v_history, heads_kv * 128, conv_scale, v)
+ *   rf_rms_norm(v, nullptr, heads_kv, 128, v_eps, v)
+ *   rf_clip(rel, rel_scale, heads, n_rel, rel_threshold, tau)
+ *   rf_store_kv(k, v, heads_kv * 128, k_cache, v_cache, 0)    unless k_cache is null
+ * k_cache and v_cache point at the token's row. Taps may be null. n_rel at most 128.
+ */
+struct rf_attention_prep_args {
+    float *q;
+    const float *q_scale;
+    float *k;
+    const float *k_conv;
+    const float *k_taps;
+    float *k_history;
+    float *v;
+    const float *v_conv;
+    const float *v_taps;
+    float *v_history;
+    float *rel;
+    const float *rel_scale;
+    uint16_t *k_cache;
+    uint16_t *v_cache;
+    uint32_t heads;
+    uint32_t heads_kv;
+    uint32_t n_rel;
+    float qk_threshold;
+    float rel_threshold;
+    float tau;
+    float conv_scale;
+    float v_eps;
+};
+
+[[nodiscard]] hipError_t rf_attention_prep(const struct rf_attention_prep_args *args,
+                                           hipStream_t stream);
 
 /* out = a * sigmoid(gate), sigmoid(g) = 1 / (1 + exp(-g)). out may be a. */
 [[nodiscard]] hipError_t rf_mul_sigmoid(const float *a, const float *gate, uint32_t n, float *out,
@@ -168,6 +252,30 @@ struct rf_attention_args {
 [[nodiscard]] hipError_t rf_router(const float *logits, const float *bias, uint32_t n_expert,
                                    uint32_t n_used, float *probs, int32_t *ids, float *norm,
                                    hipStream_t stream);
+
+/*
+ * The router's logits = weights x (rf_matvec_f32: F32 weights, n_expert x k), then rf_router,
+ * then scaled = norm * scale (rf_scale), in one launch: the same bits as the three calls.
+ * counter is a device uint32 that must be 0; the kernel leaves it 0. One launch at a time
+ * per counter.
+ */
+struct rf_router_f32_args {
+    const float *weights;
+    const float *x;
+    uint32_t k;
+    const float *bias;
+    uint32_t n_expert;
+    uint32_t n_used;
+    float scale;
+    float *logits;
+    float *probs; /* may be null */
+    int32_t *ids;
+    float *norm;
+    float *scaled;
+    uint32_t *counter;
+};
+
+[[nodiscard]] hipError_t rf_router_f32(const struct rf_router_f32_args *args, hipStream_t stream);
 
 /* out = x * s (ggml_scale). out may be x. */
 [[nodiscard]] hipError_t rf_scale(const float *x, uint32_t n, float s, float *out,

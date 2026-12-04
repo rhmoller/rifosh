@@ -589,14 +589,6 @@ RF_TEST(elementwise_ops_match_reference)
         download(got, dout, sizeof got)) {
         check_close("scale", got, want, N, 0.0);
     }
-    for (size_t i = 0; i < N; i++) {
-        want[i] =
-            ((double)a[i] - tanh((double)d[i]) * (double)a[i]) + tanh((double)c[i]) * (double)b[i];
-    }
-    if (RF_CHECK(RF_HIP_CHECK(rf_loop_control(da, db, dc, dd, N, dout, nullptr))) &&
-        download(got, dout, sizeof got)) {
-        check_close("loop_control", got, want, N, 1e-5);
-    }
     static float big[N];
     for (size_t i = 0; i < N; i++) {
         big[i] = a[i] * 20.0f;
@@ -612,6 +604,119 @@ RF_TEST(elementwise_ops_match_reference)
     release(dc);
     release(db);
     release(da);
+}
+
+/* --- loop controller ---------------------------------------------------------------------- */
+
+/*
+ * rf_loop_controller against a CPU reference in ggml's order: both norms as rms_norm rounds
+ * them (bit-exact, tested above), the three matvecs in double, then the update with every op
+ * rounded to float. The matvecs' float sums run in another order, so the output is checked
+ * to a tolerance: |got - want| <= 2e-6 * (|cur| + |message|), the size of a few roundings of
+ * the update's terms.
+ */
+static void check_loop_controller(size_t n, uint64_t seed)
+{
+    enum : size_t {
+        RANK = 64
+    };
+    float *cur = zalloc(n * sizeof *cur);
+    float *msg = zalloc(n * sizeof *msg);
+    float *down = zalloc(RANK * 2 * n * sizeof *down);
+    float *gain = zalloc(n * RANK * sizeof *gain);
+    float *forget = zalloc(n * RANK * sizeof *forget);
+    float *gate = zalloc(2 * n * sizeof *gate);
+    float *got = zalloc(n * sizeof *got);
+    fill(cur, n, seed, 4.0f);
+    fill(msg, n, seed + 1, 1.0f);
+    fill(down, RANK * 2 * n, seed + 2, 0.05f);
+    fill(gain, n * RANK, seed + 3, 0.3f);
+    fill(forget, n * RANK, seed + 4, 0.3f);
+
+    double *normed = zalloc(2 * n * sizeof *normed);
+    rms_norm_ref(cur, nullptr, 1, n, 1e-6f, normed);
+    rms_norm_ref(msg, nullptr, 1, n, 1e-6f, normed + n);
+    for (size_t i = 0; i < 2 * n; i++) {
+        gate[i] = (float)normed[i]; /* exact: rms_norm_ref rounds to float */
+    }
+    float low[RANK] = {0};
+    for (size_t r = 0; r < RANK; r++) {
+        double dot = 0.0;
+        for (size_t i = 0; i < 2 * n; i++) {
+            dot += (double)down[r * 2 * n + i] * (double)gate[i];
+        }
+        low[r] = (float)dot;
+    }
+    size_t bad = 0;
+    float *d_cur = upload(cur, n * sizeof *cur);
+    float *d_msg = upload(msg, n * sizeof *msg);
+    float *d_down = upload(down, RANK * 2 * n * sizeof *down);
+    float *d_gain = upload(gain, n * RANK * sizeof *gain);
+    float *d_forget = upload(forget, n * RANK * sizeof *forget);
+    float *d_low = upload(low, sizeof low);
+    float *d_out = upload(got, n * sizeof *got);
+    const struct rf_loop_controller_args args = {
+        .cur = d_cur,
+        .message = d_msg,
+        .down = d_down,
+        .gain = d_gain,
+        .forget = d_forget,
+        .n = (uint32_t)n,
+        .rank = RANK,
+        .eps = 1e-6f,
+        .low = d_low,
+        .out = d_out,
+    };
+    float got_low[RANK];
+    if (RF_CHECK(RF_HIP_CHECK(rf_loop_controller(&args, nullptr))) &&
+        download(got, d_out, n * sizeof *got) && download(got_low, d_low, sizeof got_low)) {
+        for (size_t r = 0; r < RANK; r++) {
+            if (!(fabsf(got_low[r] - low[r]) <= 1e-5f * (1.0f + fabsf(low[r])))) {
+                bad++;
+                printf("    n %zu: low[%zu] = %.9g, want %.9g\n", n, r, (double)got_low[r],
+                       (double)low[r]);
+            }
+        }
+        for (size_t i = 0; i < n; i++) {
+            double g = 0.0;
+            double f = 0.0;
+            for (size_t r = 0; r < RANK; r++) {
+                g += (double)gain[i * RANK + r] * (double)low[r];
+                f += (double)forget[i * RANK + r] * (double)low[r];
+            }
+            const float kept = cur[i] - tanhf((float)f) * cur[i];
+            const float want = kept + tanhf((float)g) * msg[i];
+            const float tol = 2e-6f * (fabsf(cur[i]) + fabsf(msg[i]));
+            if (!(fabsf(got[i] - want) <= tol) && bad++ < 3) {
+                printf("    n %zu: out[%zu] = %.9g, want %.9g\n", n, i, (double)got[i],
+                       (double)want);
+            }
+        }
+    }
+    RF_CHECK_UINT_EQ(bad, 0);
+    release(d_out);
+    release(d_low);
+    release(d_forget);
+    release(d_gain);
+    release(d_down);
+    release(d_msg);
+    release(d_cur);
+    free(normed);
+    free(got);
+    free(gate);
+    free(forget);
+    free(gain);
+    free(down);
+    free(msg);
+    free(cur);
+}
+
+RF_TEST(loop_controller_matches_reference)
+{
+    require_gpu();
+    check_loop_controller(2304, 141);
+    check_loop_controller(100, 142);  /* one partial workgroup up, partial rows down */
+    check_loop_controller(3072, 143); /* the largest n */
 }
 
 /* --- clip ---------------------------------------------------------------------------------- */
@@ -1007,6 +1112,23 @@ RF_TEST(bad_arguments_are_rejected)
     struct rf_mix_states none = {.count = 0};
     expect_invalid(rf_mix(none, f, 1, 16, 1e-6f, 1.0f, f, nullptr));
     expect_invalid(rf_rms_norm(f, nullptr, 1, RF_NORM_MAX_N + 1, 1e-6f, f, nullptr));
+    struct rf_loop_controller_args ctrl = {.cur = f,
+                                           .message = f,
+                                           .down = f,
+                                           .gain = f,
+                                           .forget = f,
+                                           .n = 2304,
+                                           .rank = 32,
+                                           .eps = 1e-6f,
+                                           .low = f,
+                                           .out = f};
+    expect_invalid(rf_loop_controller(&ctrl, nullptr)); /* rank */
+    ctrl.rank = 64;
+    ctrl.low = f + 1;
+    expect_invalid(rf_loop_controller(&ctrl, nullptr)); /* alignment */
+    ctrl.low = f;
+    ctrl.n = RF_NORM_MAX_N + 1;
+    expect_invalid(rf_loop_controller(&ctrl, nullptr));
     struct rf_mix_states one = {.count = 1, .state = {f}};
     expect_invalid(rf_mix(one, f, 1, RF_MIX_MAX_N + 1, 1e-6f, 1.0f, f, nullptr));
     struct rf_mix_states many = {.count = RF_MIX_MAX_STATES + 1};

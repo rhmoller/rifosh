@@ -18,12 +18,12 @@ if everything ran at 240 GB/s with no gaps.
 |---|---|---|---|---|---|
 | Experts, gate+up+SITU (Q4_K) | 1094 | 4.78 | 5.45 | 5.15 | fused, [entry](2026-12-04-moe-fusion.md) |
 | Experts, down+weighted sum (Q8_0 / Q5_0) | 820 | 3.58 | 4.22 | 3.94 | fused, [entry](2026-12-04-moe-fusion.md) |
-| Attention and small tensors (dense Q4_K) | 715 | 3.12 | | 4.06 | first cut |
+| Attention and small tensors (dense Q4_K) | 715 | 3.12 | | 3.33 | one launch per visit, [entry](2026-12-04-launch-fusion.md) |
 | Output projection (Q6_K, with some attn_v) | 362 | 1.58 | | 1.84 | first cut |
-| Loop controllers + router (F32) | 271 | 1.18 | | 2.52 | ~110 GB/s |
-| Not bandwidth: rms_norm 0.73, mix 0.59, the rest 1.40 | – | 0 | | 2.72 | [mix](2026-12-04-mix-kernel.md), [rms_norm](2026-12-04-rms-norm-kernel.md) done |
-| Launch gaps (~2000 launches) | – | 0 | | ~4 | next |
-| **Total** | **3262** | **14.25** | | **23.6** | **42.3 tok/s, ~145 GB/s** |
+| Loop controllers + router (F32) | 271 | 1.18 | 1.66 (ctrl) | 2.09 | fused, ~150 GB/s |
+| Not bandwidth: mix+norm 0.85, rms_norm 0.21, attention 0.30, prep 0.16, conv+add 0.17 | – | 0 | | 1.7 | [mix](2026-12-04-mix-kernel.md), [rms_norm](2026-12-04-rms-norm-kernel.md), [fusion](2026-12-04-launch-fusion.md) |
+| Launch gaps (865 launches) | – | 0 | | ~2.3 | [fused](2026-12-04-launch-fusion.md) from 1677 |
+| **Total** | **3262** | **14.25** | | **19.7** | **50.9 tok/s, ~174 GB/s** |
 
 "Bench ms" comes from the benchmarks in `bench/` (launch gaps included) and is recorded in
 `bench/baseline.json`. "In model ms" is kernel time per decode token, taken from a
@@ -70,11 +70,18 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
   carried over: one read, a float-pair sum, one reduction. Checked bit for bit against
   ggml's order. [Entry](2026-12-04-rms-norm-kernel.md).
 
+- **Launches fused, 1677 → 865 per token** (decode 42.3 → 50.9 tok/s): loop controller in
+  two kernels, all dense Q4_K projections of a visit in one, the attention inputs'
+  post-processing in one, mix+norm, attention+gate, conv+add, matvec+router. All but the
+  controller give the same bits as the separate calls (`test_fused.c`), which found an FMA
+  contraction in conv+add that the golden test could not see. The remaining gap is
+  GPU-side; HIP graphs would save ~6%. [Entry](2026-12-04-launch-fusion.md).
+
 ## Next
 
-1. Decode speed, in order of ms to win: launch count (~2000 launches, ~4 ms of gaps: fold
-   norms and elementwise ops into neighbours, then HIP graphs), matvec_f32 at ~110 GB/s,
-   the dense Q4_K shapes.
+1. Batched forward (several tokens per weight read) and the DSpark drafter: speculative
+   decoding is the next multiplier. Then decode kernels: MoE (9.1 ms against 8.4 ideal),
+   the remaining ~865 launches.
 2. A longer golden dump, to watch free-running drift over hundreds of tokens and to run past
    the 1024-token window.
 3. A tokenizer encoder, so the CLI takes text; batched prefill.

@@ -9,8 +9,10 @@
  * as in the forward pass, so the time includes launch gaps.
  *
  *   mix       120 depth mixes: 2-5 states of 2304 floats, 1, 3 or 4 query columns
- *   rms_norm  394 norms: 192 of one 2304 row without a weight (the loop controllers), 154 with
- *             one, and 48 of 8 rows of 128 (the per-head V norm)
+ *   rms_norm  394 norms: 192 of one 2304 row without a weight (the loop controllers before
+ *             they were fused), 154 with one, and 48 of 8 rows of 128 (the per-head V norm)
+ *   control   the 96 loop controllers, each with its own 2.36 MB of F32 weights (226 MB a
+ *             token, the size the model reads)
  */
 
 #include "rf_gpu.h"
@@ -35,6 +37,17 @@ struct buffers {
     const float *query;
     const float *weight;
     float *out;
+    hipStream_t stream; /* null: the default stream */
+    float *controllers; /* CONTROLLERS sets of down, gain, forget: ~226 MB, more than any cache */
+    float *low;
+};
+
+/* The 96 loop controllers of a token (4 per core visit on passes 1 and 2), each with its own
+ * weights as in the model. */
+enum {
+    CONTROLLERS = 96,
+    RANK = 64,
+    CONTROLLER_FLOATS = 2 * HIDDEN * RANK + 2 * HIDDEN * RANK
 };
 
 struct mix_shape {
@@ -70,7 +83,7 @@ static unsigned mix_token(const struct buffers *b)
         st.count = mix_shapes[s].states;
         for (uint32_t c = 0; c < mix_shapes[s].calls; c++, calls++) {
             if (!RF_HIP_CHECK(rf_mix(st, b->query, mix_shapes[s].columns, HIDDEN, 1e-6f,
-                                     0.020833334f, b->out, nullptr))) {
+                                     0.020833334f, b->out, b->stream))) {
                 return 0;
             }
         }
@@ -86,12 +99,35 @@ static unsigned norm_token(const struct buffers *b)
         const struct norm_shape *n = &norm_shapes[s];
         for (uint32_t c = 0; c < n->calls; c++, calls++) {
             if (!RF_HIP_CHECK(rf_rms_norm(b->states.state[0], n->weighted ? b->weight : nullptr,
-                                          n->rows, n->n, 1e-6f, b->out, nullptr))) {
+                                          n->rows, n->n, 1e-6f, b->out, b->stream))) {
                 return 0;
             }
         }
     }
     return calls;
+}
+
+static unsigned controller_token(const struct buffers *b)
+{
+    for (unsigned c = 0; c < CONTROLLERS; c++) {
+        const float *w = b->controllers + (size_t)c * CONTROLLER_FLOATS;
+        const struct rf_loop_controller_args args = {
+            .cur = b->states.state[0],
+            .message = b->states.state[1],
+            .down = w,
+            .gain = w + (size_t)2 * HIDDEN * RANK,
+            .forget = w + (size_t)3 * HIDDEN * RANK,
+            .n = HIDDEN,
+            .rank = RANK,
+            .eps = 1e-6f,
+            .low = b->low,
+            .out = b->out,
+        };
+        if (!RF_HIP_CHECK(rf_loop_controller(&args, b->stream))) {
+            return 0;
+        }
+    }
+    return CONTROLLERS;
 }
 
 /* Times `tokens` tokens of one part and prints the result. */
@@ -185,10 +221,23 @@ int main(int argc, char **argv)
     b.out = device + (size_t)(RF_MIX_MAX_STATES + MAX_COLUMNS) * HIDDEN;
     b.weight = device + (size_t)(RF_MIX_MAX_STATES + 2 * MAX_COLUMNS) * HIDDEN;
 
+    const size_t controller_bytes = (size_t)CONTROLLERS * CONTROLLER_FLOATS * sizeof(float);
+    void *controllers = nullptr;
+    void *low = nullptr;
+    if (!RF_HIP_CHECK(hipMalloc(&controllers, controller_bytes)) ||
+        !RF_HIP_CHECK(hipMemset(controllers, 0, controller_bytes)) ||
+        !RF_HIP_CHECK(hipMalloc(&low, RANK * sizeof(float)))) {
+        return 1;
+    }
+    b.controllers = controllers;
+    b.low = low;
     const bool ok =
         RF_HIP_CHECK(hipMemcpy(device, host, floats * sizeof *host, hipMemcpyHostToDevice)) &&
+        time_part("control", controller_token, &b, tokens, json) &&
         time_part("mix", mix_token, &b, tokens, json) &&
         time_part("rms_norm", norm_token, &b, tokens, json);
+    (void)RF_HIP_CHECK(hipFree(low));
+    (void)RF_HIP_CHECK(hipFree(controllers));
     (void)RF_HIP_CHECK(hipFree(device));
     free(host);
     return ok ? 0 : 1;
