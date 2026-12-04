@@ -147,7 +147,7 @@ __global__ __launch_bounds__(threads) void moe_decode_kernel(decode_plan p)
 {
     unsigned b = blockIdx.x;
     if (b < p.router_groups) {
-        if (rf_routing::router_f32_block(p.a.router, b, 0, p.router_groups)) {
+        if (rf_routing::router_f32_block<1>(p.a.router, b, 0, p.router_groups)) {
             __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
             __syncthreads();
             if (threadIdx.x == 0) {

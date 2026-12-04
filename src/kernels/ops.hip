@@ -1523,7 +1523,7 @@ __global__ __launch_bounds__(router_max_experts) void router_kernel(const float 
 
 __global__ __launch_bounds__(router_max_experts) void router_f32_kernel(rf_router_f32_args a)
 {
-    (void)rf_routing::router_f32_block(a, blockIdx.x, blockIdx.y, gridDim.x);
+    (void)rf_routing::router_f32_block<RF_BATCH_MAX>(a, blockIdx.x, blockIdx.y, gridDim.x);
 }
 
 } // namespace

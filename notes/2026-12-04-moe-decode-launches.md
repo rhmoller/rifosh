@@ -89,9 +89,33 @@ counters, which must end at 0 but for `routed`. Taking out down's wait for gate+
 `moe_decode_rejects_bad_arguments`. The golden and batch model tests run the fused path for
 every single token.
 
+## The router of a batch: 36.7 → 15.7 us at n=8
+
+The router (`rf_router_f32`, 1.2 MB of F32 weights) took 10 us for one token, 19 at n=4,
+37 at n=8 (a timer around `rf_router_f32` alone, gaps included). Two serial parts:
+
+- **Each wave read its expert's row once per token.** Now once for all of a workgroup row's
+  tokens (`matvec_f32_row_tokens`), each token's sum still in `matvec_f32_row`'s order: the
+  logits alone take 7-8 us for 1 to 8 tokens. Routing only the first token showed that the
+  rest was routing.
+- **The last workgroup routed the tokens one after another, ~3.3 us each.** `route_tokens`
+  routes them together, each token's arithmetic route()'s (`test_fused` and `test_batch`
+  compare the bits with the separate router and with one token at a time). Its rank loop
+  (128 LDS reads a thread) and `group_picks` (loops over the picks) were latency-bound
+  loops; unrolled, with the picks' experts compared as a bit mask, a pass of two tokens
+  takes ~2.4 us.
+
+| tokens | before (with groups) | after |
+|---|---|---|
+| 1 | 10.6 | 6.3 |
+| 4 | 19.2 | 10.3 |
+| 8 | 36.7 | 15.7 |
+
+`bench_forward` ms a batch: n=2 26.9 → 26.8, n=4 36.6 → 36.2, n=8 52.0-52.4 → 50.9-51.05.
+Prefill uses the same router, 8 tokens a workgroup row: 4096 tokens 1290.9 → 1324.8 tok/s
+(same machine state, best of 2).
+
 ## Next
 
-- The router is slow for its 1.2 MB: 10 us for one token, 26 at n=4, 36.5 at n=8, because
-  each wave reads its expert's row again for every token, a token at a time. Reading the row
-  once for all tokens keeps each token's sum order (the bits) and should bring a batch's
-  router near 5 us: ~1.5 ms of a batch of 8.
+- The rank loop is still ~2.4 us a pass of two tokens: a top-8 that reads less than all 128
+  selections a thread, or several workgroups routing, would take a batch's router to ~9 us.

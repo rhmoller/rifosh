@@ -110,7 +110,9 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
 - **A token's experts in one launch** (`rf_moe_decode`): router, gate+up and down as phases
   of one kernel that wait on counters, the same bits as the three kernels: 20.0 → 19.65 ms a
   token, 96 fewer launches. A whole token in a HIP graph saves nothing (the gaps are on the
-  GPU). Batches stay four launches: fused, they ran 1-3% slower (waits, registers).
+  GPU). Batches stay four launches: fused, they ran 1-3% slower (waits, registers). The
+  router reads its row once for a batch and routes the tokens together: 36.7 → 15.7 us at
+  n = 8 (a batch of 8 52.0 → 51.0 ms; prefill 1291 → 1325 tok/s).
   [Entry](2026-12-04-moe-decode-launches.md).
 - **Drafter attention once per KV head**: a block of 7 drafts at 128K, 35.1 → 14.0 ms
   (1K: 9.9 → 8.9). [Entry](2026-12-04-long-context-attention.md#the-drafter-past-16k-keys).
@@ -119,9 +121,8 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
 ## Next
 
 1. Cheaper rounds: the target's batch is most of a speculative round (grouped MoE ~25 ms of
-   36.6 at n = 4); the drafter's fixed ~4 ms limits speculation on unpredictable text. The
-   router reads its weights once per token (36.5 us a visit at n = 8, ~5 us ideal). Then the
-   remaining ~770 launches a token.
+   36.2 at n = 4); the drafter's fixed ~4 ms limits speculation on unpredictable text. Then
+   the remaining ~770 launches a token.
 2. A longer golden dump, to watch free-running drift over hundreds of tokens and to run past
    the 1024-token window.
 3. A tokenizer encoder, so the CLI takes text; compute-bound prefill kernels.
