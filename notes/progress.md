@@ -77,14 +77,35 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
   contraction in conv+add that the golden test could not see. The remaining gap is
   GPU-side; HIP graphs would save ~6%. [Entry](2026-12-04-launch-fusion.md).
 
+- **Batched forward pass**: `rf_forward_batch` runs up to 8 tokens per weight read, giving
+  each token the same bits as running alone, and `rf_forward_rewind` drops a rejected tail
+  (conv histories restored from a backup). 8 tokens cost 2.64× one; 2 cost 1.34×. Real text
+  shares experts between neighbours (41% distinct at 8 tokens), so the MoE reads each
+  distinct expert once. A scratch-memory bug that slowed the *other* kernels by 8–10% is now
+  caught by a test. The CLI prefills in batches and argmaxes on the GPU.
+  [Entry](2026-12-04-batched-forward.md).
+
 ## Next
 
-1. Batched forward (several tokens per weight read) and the DSpark drafter: speculative
-   decoding is the next multiplier. Then decode kernels: MoE (9.1 ms against 8.4 ideal),
-   the remaining ~865 launches.
+1. The DSpark drafter and the speculative loop on top of the batched pass. Then decode
+   kernels: MoE (9.1 ms against 8.4 ideal), the remaining ~865 launches, and cheaper
+   batches (the grouped MoE is still bandwidth-bound; the router routes tokens serially).
 2. A longer golden dump, to watch free-running drift over hundreds of tokens and to run past
    the 1024-token window.
-3. A tokenizer encoder, so the CLI takes text; batched prefill.
+3. A tokenizer encoder, so the CLI takes text; compute-bound prefill kernels.
+4. Long context. `rf_attention` keeps every score in LDS, so 16384 keys is the limit; an
+   online-softmax attention lifts it. Then measure decode against context: the 8 global
+   visits read 32 KiB of K/V per context token per step, ~18 ms at 128K *(estimate)*.
+   Then JetBrains' two-tier KV (Junie Local post, 2026-12-03). Every global key is also
+   kept at ~2 bits and every value at ~1 bit (K2V1, with rotations shared per 8K entries;
+   ~1/4 of Q8). Each step scans that tier for approximate weights, attends exactly to the
+   top 1024 candidates and approximates the tail from the 1-bit values. Their streaming,
+   prediction from two layers back and LRU exist only for PCIe; with unified memory the
+   chosen rows are read in place. Measured by them: decode 2.15x faster at 384K on a
+   128 GB GB10, ahead from 17K; top-1 agreement 97.8%, KLD 0.008, flat over 32K-384K.
+   Here *(estimate)*: ~4 GiB read per step at 128K, against ~0.4 GiB. An opt-in mode
+   (exact stays the default), judged against exact attention on top-1 agreement, KLD
+   and top-64 recall.
 
 ## Open questions
 

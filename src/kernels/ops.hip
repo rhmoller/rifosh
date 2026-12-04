@@ -286,10 +286,13 @@ __global__ __launch_bounds__(threads) void matvec_f32_kernel(const float *weight
 constexpr unsigned q6_k_block_bytes = 210;
 
 // One wave per row; lane l takes, in each block, weights 128n + l + 32i for n = 0, 1 and
-// i = 0..3: the four values one ql/qh byte pair encodes in each half (rf_quant.h).
+// i = 0..3: the four values one ql/qh byte pair encodes in each half (rf_quant.h). With T
+// tokens, each weight is decoded once and applied to every token, in the same order.
+template <unsigned T>
 __global__ __launch_bounds__(threads) void matvec_q6_k_kernel(const uint8_t *weights, uint32_t rows,
                                                               uint32_t blocks, const float *x,
-                                                              float *y)
+                                                              size_t x_stride, float *y,
+                                                              size_t y_stride)
 {
     const unsigned row = blockIdx.x * waves_per_group + threadIdx.x / wave;
     const unsigned l = threadIdx.x % wave;
@@ -298,7 +301,7 @@ __global__ __launch_bounds__(threads) void matvec_q6_k_kernel(const uint8_t *wei
     }
     const uint8_t *block = weights + static_cast<size_t>(row) * blocks * q6_k_block_bytes;
     const float *in = x;
-    float acc = 0.0f;
+    float acc[T] = {};
     for (uint32_t b = 0; b < blocks; b++) {
         const auto d_bits =
             static_cast<uint16_t>(block[208] | static_cast<unsigned>(block[209]) << 8);
@@ -316,18 +319,24 @@ __global__ __launch_bounds__(threads) void matvec_q6_k_kernel(const uint8_t *wei
             const int q1 = static_cast<int>((lo1 & 15U) | ((h >> 2) & 3U) << 4) - 32;
             const int q2 = static_cast<int>((lo0 >> 4) | ((h >> 4) & 3U) << 4) - 32;
             const int q3 = static_cast<int>((lo1 >> 4) | (h >> 6) << 4) - 32;
-            const float *xs = in + static_cast<size_t>(128 * n + l);
-            acc += d * static_cast<float>(sc[is]) * static_cast<float>(q0) * xs[0];
-            acc += d * static_cast<float>(sc[is + 2]) * static_cast<float>(q1) * xs[32];
-            acc += d * static_cast<float>(sc[is + 4]) * static_cast<float>(q2) * xs[64];
-            acc += d * static_cast<float>(sc[is + 6]) * static_cast<float>(q3) * xs[96];
+#pragma unroll
+            for (unsigned t = 0; t < T; t++) {
+                const float *xs = in + t * x_stride + static_cast<size_t>(128 * n + l);
+                acc[t] += d * static_cast<float>(sc[is]) * static_cast<float>(q0) * xs[0];
+                acc[t] += d * static_cast<float>(sc[is + 2]) * static_cast<float>(q1) * xs[32];
+                acc[t] += d * static_cast<float>(sc[is + 4]) * static_cast<float>(q2) * xs[64];
+                acc[t] += d * static_cast<float>(sc[is + 6]) * static_cast<float>(q3) * xs[96];
+            }
         }
         block += q6_k_block_bytes;
         in += 256;
     }
-    acc = wave_sum(acc);
-    if (l == 0) {
-        y[row] = acc;
+#pragma unroll
+    for (unsigned t = 0; t < T; t++) {
+        const float sum = wave_sum(acc[t]);
+        if (l == 0) {
+            y[t * y_stride + row] = sum;
+        }
     }
 }
 
@@ -495,7 +504,10 @@ __global__ __launch_bounds__(threads) void mix_kernel(rf_mix_states states, cons
                                                       rf_norm_after norm_after, float *out)
 {
     const float *q = query + static_cast<size_t>(blockIdx.x) * n;
-    float *o = out + static_cast<size_t>(blockIdx.x) * n;
+    // token blockIdx.y: its states at + t * stride, its columns after the previous token's
+    const size_t t = blockIdx.y;
+    float *o = out + (t * gridDim.x + blockIdx.x) * n;
+    const size_t at = t * states.stride;
 
     float x[S][mix_per_thread];
     float qv[mix_per_thread];
@@ -506,7 +518,7 @@ __global__ __launch_bounds__(threads) void mix_kernel(rf_mix_states states, cons
         qv[j] = in ? q[i] : 0.0f;
 #pragma unroll
         for (unsigned s = 0; s < S; s++) {
-            x[s][j] = in ? states.state[s][i] : 0.0f;
+            x[s][j] = in ? states.state[s][at + i] : 0.0f;
         }
     }
     float norm[S];
@@ -599,19 +611,15 @@ __device__ void control_normalize(float4 (&x)[2][control_quads], const pair_sum 
     }
 }
 
-__global__ __launch_bounds__(threads) void control_down_kernel(const float *cur,
-                                                               const float *message, const float *w,
-                                                               uint32_t n, uint32_t rank, float eps,
-                                                               float *low)
+// Token t of the down projection, with the workgroup's rows already in wv.
+__device__ void control_down_token(const rf_loop_controller_args &a, unsigned t, unsigned first,
+                                   const float4 (&wv)[control_down_rows][2][control_quads])
 {
     float4 x[2][control_quads];
     pair_sum squares[2] = {};
-    control_inputs(cur, message, n / 4, x, squares);
-    const unsigned first = blockIdx.x * control_down_rows;
-    float4 wv[control_down_rows][2][control_quads];
-    control_rows(w, first, rank, n, wv); // in flight during the reduction
+    control_inputs(a.cur + t * a.cur_stride, a.message + t * a.message_stride, a.n / 4, x, squares);
     group_sum_each(squares);
-    control_normalize(x, squares, n, eps);
+    control_normalize(x, squares, a.n, a.eps);
     float dot[control_down_rows] = {};
 #pragma unroll
     for (unsigned r = 0; r < control_down_rows; r++) {
@@ -628,10 +636,21 @@ __global__ __launch_bounds__(threads) void control_down_kernel(const float *cur,
     if (threadIdx.x == 0) {
 #pragma unroll
         for (unsigned r = 0; r < control_down_rows; r++) {
-            if (first + r < rank) {
-                low[first + r] = dot[r];
+            if (first + r < a.rank) {
+                a.low[static_cast<size_t>(t) * a.rank + first + r] = dot[r];
             }
         }
+    }
+}
+
+// Each workgroup reads its rows once and applies them to every token.
+__global__ __launch_bounds__(threads) void control_down_kernel(rf_loop_controller_args a)
+{
+    const unsigned first = blockIdx.x * control_down_rows;
+    float4 wv[control_down_rows][2][control_quads];
+    control_rows(a.down, first, a.rank, a.n, wv);
+    for (unsigned t = 0; t < a.tokens; t++) {
+        control_down_token(a, t, first, wv);
     }
 }
 
@@ -644,39 +663,43 @@ constexpr unsigned control_rank = 64;
 constexpr unsigned control_up_steps = CONTROL_UP_STEPS;
 constexpr unsigned control_up_channels = threads / 16 * control_up_steps; // per workgroup
 
-__global__ __launch_bounds__(threads) void control_up_kernel(const float *cur, const float *message,
-                                                             const float *low, const float *gain_w,
-                                                             const float *forget_w, uint32_t n,
-                                                             float *out)
+__global__ __launch_bounds__(threads) void control_up_kernel(rf_loop_controller_args a)
 {
     const unsigned lane = threadIdx.x % 16;
     const unsigned half_wave = threadIdx.x / 16;
-    const float4 l = reinterpret_cast<const float4 *>(low)[lane];
     float4 g[control_up_steps];
     float4 f[control_up_steps];
 #pragma unroll
     for (unsigned u = 0; u < control_up_steps; u++) {
         const unsigned channel = blockIdx.x * control_up_channels + u * (threads / 16) + half_wave;
-        const bool in = channel < n;
+        const bool in = channel < a.n;
         const size_t at = static_cast<size_t>(channel) * (control_rank / 4) + lane;
-        g[u] = in ? reinterpret_cast<const float4 *>(gain_w)[at] : float4{};
-        f[u] = in ? reinterpret_cast<const float4 *>(forget_w)[at] : float4{};
+        g[u] = in ? reinterpret_cast<const float4 *>(a.gain)[at] : float4{};
+        f[u] = in ? reinterpret_cast<const float4 *>(a.forget)[at] : float4{};
     }
+    for (unsigned t = 0; t < a.tokens; t++) {
+        const float4 l =
+            reinterpret_cast<const float4 *>(a.low + static_cast<size_t>(t) * a.rank)[lane];
+        const float *cur = a.cur + t * a.cur_stride;
+        const float *message = a.message + t * a.message_stride;
+        float *out = a.out + static_cast<size_t>(t) * a.n;
 #pragma unroll
-    for (unsigned u = 0; u < control_up_steps; u++) {
-        float dg = g[u].x * l.x + g[u].y * l.y + g[u].z * l.z + g[u].w * l.w;
-        float df = f[u].x * l.x + f[u].y * l.y + f[u].z * l.z + f[u].w * l.w;
-        for (int offset = 8; offset > 0; offset /= 2) {
-            dg += __shfl_xor(dg, offset, 16);
-            df += __shfl_xor(df, offset, 16);
-        }
-        const unsigned channel = blockIdx.x * control_up_channels + u * (threads / 16) + half_wave;
-        if (lane == 0 && channel < n) {
+        for (unsigned u = 0; u < control_up_steps; u++) {
+            float dg = g[u].x * l.x + g[u].y * l.y + g[u].z * l.z + g[u].w * l.w;
+            float df = f[u].x * l.x + f[u].y * l.y + f[u].z * l.z + f[u].w * l.w;
+            for (int offset = 8; offset > 0; offset /= 2) {
+                dg += __shfl_xor(dg, offset, 16);
+                df += __shfl_xor(df, offset, 16);
+            }
+            const unsigned channel =
+                blockIdx.x * control_up_channels + u * (threads / 16) + half_wave;
+            if (lane == 0 && channel < a.n) {
 #pragma clang fp contract(off)
-            const float c = cur[channel];
-            const float kept = c - tanhf(df) * c;
-            const float added = tanhf(dg) * message[channel];
-            out[channel] = kept + added;
+                const float c = cur[channel];
+                const float kept = c - tanhf(df) * c;
+                const float added = tanhf(dg) * message[channel];
+                out[channel] = kept + added;
+            }
         }
     }
 }
@@ -754,54 +777,89 @@ __global__ __launch_bounds__(threads) void clip_kernel(float *x, const float *sc
 
 // --- Short convolution -----------------------------------------------------------------------
 
-// Channel c of graph::convolve (rf_short_conv). Returns y[c]; x and y may alias.
-__device__ float conv_channel(const float *x, const float *weight, const float *taps,
-                              uint32_t per_head, float *history, unsigned c, float inv_scale)
+// Channel c of graph::convolve (rf_short_conv) over `tokens` tokens, token t's input at
+// x[t * stride + c] and output at y[t * stride + c] (x and y may alias); token t's taps at
+// taps + t * taps_stride. The history moves on by all the tokens; with backup, its old
+// values and the inputs go to backup + c * RF_CONV_BACKUP (rf_conv_rollback).
+__device__ void conv_tokens(const float *x, size_t stride, const float *weight, const float *taps,
+                            size_t taps_stride, uint32_t per_head, float *history, float *backup,
+                            unsigned c, float inv_scale, uint32_t tokens, float *y)
 {
     float *h = history + static_cast<size_t>(c) * 3;
-    const float cur = x[c];
-    const float w[4] = {h[0], h[1], h[2], cur};
+    float h0 = h[0];
+    float h1 = h[1];
+    float h2 = h[2];
+    float *b = backup != nullptr ? backup + static_cast<size_t>(c) * RF_CONV_BACKUP : nullptr;
+    if (b != nullptr) {
+        b[0] = h0;
+        b[1] = h1;
+        b[2] = h2;
+    }
     const float *k = weight + static_cast<size_t>(c) * 4;
-    float s = 0.0f;
-    for (unsigned j = 0; j < 4; j++) {
-        s += w[j] * k[j];
-    }
-    if (taps != nullptr) {
-        const float *t = taps + static_cast<size_t>(c / per_head) * 4;
-        for (unsigned lag = 0; lag < 4; lag++) {
-            s = s + w[3 - lag] * t[lag];
+    for (unsigned t = 0; t < tokens; t++) {
+        const float cur = x[t * stride + c];
+        if (b != nullptr) {
+            b[3 + t] = cur;
         }
+        const float w[4] = {h0, h1, h2, cur};
+        float s = 0.0f;
+        for (unsigned j = 0; j < 4; j++) {
+            s += w[j] * k[j];
+        }
+        if (taps != nullptr) {
+            const float *tp = taps + t * taps_stride + static_cast<size_t>(c / per_head) * 4;
+            for (unsigned lag = 0; lag < 4; lag++) {
+                s = s + w[3 - lag] * tp[lag];
+            }
+        }
+        y[t * stride + c] = (cur + s) * inv_scale;
+        h0 = h1;
+        h1 = h2;
+        h2 = cur;
     }
-    h[0] = w[1];
-    h[1] = w[2];
-    h[2] = cur;
-    return (cur + s) * inv_scale;
+    h[0] = h0;
+    h[1] = h1;
+    h[2] = h2;
 }
 
-__global__ void short_conv_kernel(const float *x, const float *weight, const float *taps,
-                                  uint32_t per_head, float *history, uint32_t channels,
-                                  float inv_scale, float *y)
+__global__ void short_conv_kernel(rf_conv_args a)
 {
     const unsigned c = blockIdx.x * blockDim.x + threadIdx.x;
-    if (c < channels) {
-        y[c] = conv_channel(x, weight, taps, per_head, history, c, inv_scale);
+    if (c < a.channels) {
+        conv_tokens(a.x, a.channels, a.weight, a.taps, a.taps_stride, a.per_head, a.history,
+                    a.backup, c, a.inv_scale, a.tokens, a.y);
     }
 }
 
-__global__ void short_conv_add_kernel(const float *x, const float *weight, float *history,
-                                      uint32_t channels, float inv_scale, float *y,
-                                      const float *base, float *sum)
+__global__ void short_conv_add_kernel(rf_conv_args a)
 {
     const unsigned c = blockIdx.x * blockDim.x + threadIdx.x;
-    if (c < channels) {
-        const float out = conv_channel(x, weight, nullptr, 1, history, c, inv_scale);
-        y[c] = out;
-        {
+    if (c < a.channels) {
+        conv_tokens(a.x, a.channels, a.weight, nullptr, 0, 1, a.history, a.backup, c, a.inv_scale,
+                    a.tokens, a.y);
+        for (unsigned t = 0; t < a.tokens; t++) {
             // As add_kernel: the convolution's last multiply is rounded first. Contraction
             // would fuse it into this add (it did: the test caught it).
 #pragma clang fp contract(off)
-            sum[c] = base[c] + out;
+            const size_t at = static_cast<size_t>(t) * a.channels + c;
+            a.sum[at] = a.base[at] + a.y[at];
         }
+    }
+}
+
+// Back to the history after `accepted` of a batch's tokens (rf_conv_rollback).
+__global__ void conv_rollback_kernel(float *history, const float *backup, size_t channels,
+                                     uint32_t accepted)
+{
+    const size_t c = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (c >= channels) {
+        return;
+    }
+    const float *b = backup + c * RF_CONV_BACKUP;
+    float *h = history + c * 3;
+    // the last three of [b0, b1, b2, x_0 .. x_{accepted-1}]
+    for (unsigned i = 0; i < 3; i++) {
+        h[i] = b[accepted + i];
     }
 }
 
@@ -819,54 +877,79 @@ __global__ void store_kv_kernel(const float *k, const float *v, uint32_t width, 
 
 // rf_attention_prep: one workgroup per head of each part, in the order q, k, v, rel. Each part
 // runs the same device code as its own kernel did, so the results are the same bits.
-// K or V head h of rf_attention_prep: convolution, then clip (K) or rms_norm (V), then the
-// f16 store.
+// K or V head h of rf_attention_prep for every token: convolution, then clip (K) or rms_norm
+// (V), then the f16 store.
 __device__ void prep_kv_head(const rf_attention_prep_args &a, bool value, unsigned h)
 {
     constexpr uint32_t dim = RF_HEAD_DIM;
+    const size_t width = static_cast<size_t>(a.heads_kv) * dim;
     float *x = value ? a.v : a.k;
     const unsigned c = h * dim + threadIdx.x;
     if (threadIdx.x < dim) {
-        x[c] = conv_channel(x, value ? a.v_conv : a.k_conv, value ? a.v_taps : a.k_taps, dim,
-                            value ? a.v_history : a.k_history, c, a.conv_scale);
+        conv_tokens(x, width, value ? a.v_conv : a.k_conv, value ? a.v_taps : a.k_taps,
+                    static_cast<size_t>(a.heads_kv) * 4, dim, value ? a.v_history : a.k_history,
+                    value ? a.v_backup : a.k_backup, c, a.conv_scale, a.tokens, x);
     }
     __syncthreads();
-    float *head = x + static_cast<size_t>(h) * dim;
     if (value) {
-        rms_norm_row<false>(head, nullptr, dim, a.v_eps, head);
-    } else if (threadIdx.x < wave) {
-        clip_row(head, nullptr, dim, threadIdx.x, a.qk_threshold, 1.0f);
+        for (unsigned t = 0; t < a.tokens; t++) {
+            float *head = x + t * width + static_cast<size_t>(h) * dim;
+            rms_norm_row<false>(head, nullptr, dim, a.v_eps, head);
+        }
+    } else {
+        // a wave per token
+        for (unsigned t = threadIdx.x / wave; t < a.tokens; t += waves_per_group) {
+            clip_row(x + t * width + static_cast<size_t>(h) * dim, nullptr, dim, threadIdx.x % wave,
+                     a.qk_threshold, 1.0f);
+        }
     }
     uint16_t *cache = value ? a.v_cache : a.k_cache;
     if (cache != nullptr) {
         __syncthreads();
         if (threadIdx.x < dim) {
-            cache[c] = float_to_half_bits(x[c]);
+            for (unsigned t = 0; t < a.tokens; t++) {
+                cache[t * width + c] = float_to_half_bits(x[t * width + c]);
+            }
         }
     }
 }
 
 // rf_attention_prep: one workgroup per head of each part, in the order q, k, v, rel. Each part
 // runs the same device code as its own kernel did, so the results are the same bits.
+// tau[t] with constant indices only: indexing the by-value argument with a variable puts the
+// whole argument struct in scratch memory (200 bytes a thread, written to DRAM on every launch;
+// it cost ~1 ms a token).
+__device__ float tau_of(const rf_attention_prep_args &a, unsigned t)
+{
+    float tau = 1.0f;
+#pragma unroll
+    for (unsigned i = 0; i < RF_BATCH_MAX; i++) {
+        tau = i == t ? a.tau[i] : tau;
+    }
+    return tau;
+}
+
 __global__ __launch_bounds__(threads) void attention_prep_kernel(rf_attention_prep_args a)
 {
     const unsigned lane = threadIdx.x % wave;
-    const bool first_wave = threadIdx.x < wave;
     const unsigned b = blockIdx.x;
     constexpr uint32_t dim = RF_HEAD_DIM;
-    if (b < a.heads) { // q
-        if (first_wave) {
-            clip_row(a.q + static_cast<size_t>(b) * dim, a.q_scale + static_cast<size_t>(b) * dim,
-                     dim, lane, a.qk_threshold, a.tau);
+    if (b < a.heads) { // q: a wave per token
+        for (unsigned t = threadIdx.x / wave; t < a.tokens; t += waves_per_group) {
+            const size_t at = (static_cast<size_t>(t) * a.heads + b) * dim;
+            clip_row(a.q + at, a.q_scale + static_cast<size_t>(b) * dim, dim, lane, a.qk_threshold,
+                     tau_of(a, t));
         }
     } else if (b < a.heads + 2 * a.heads_kv) { // k, then v
         const unsigned h = b - a.heads;
         prep_kv_head(a, h >= a.heads_kv, h % a.heads_kv);
-    } else if (first_wave) { // rel
+    } else { // rel
         const unsigned h = b - a.heads - 2 * a.heads_kv;
-        clip_row(a.rel + static_cast<size_t>(h) * a.n_rel,
-                 a.rel_scale + static_cast<size_t>(h) * a.n_rel, a.n_rel, lane, a.rel_threshold,
-                 a.tau);
+        for (unsigned t = threadIdx.x / wave; t < a.tokens; t += waves_per_group) {
+            const size_t at = (static_cast<size_t>(t) * a.heads + h) * a.n_rel;
+            clip_row(a.rel + at, a.rel_scale + static_cast<size_t>(h) * a.n_rel, a.n_rel, lane,
+                     a.rel_threshold, tau_of(a, t));
+        }
     }
 }
 
@@ -881,21 +964,25 @@ __global__ __launch_bounds__(threads) void attention_kernel(rf_attention_args a)
     __shared__ float out_half[2][RF_HEAD_DIM];
 
     const unsigned h = blockIdx.x;
+    // token blockIdx.y of the batch sees one more key than the token before it
+    const unsigned t = blockIdx.y;
+    const unsigned n_keys = a.n_keys + t;
+    const size_t head_at = static_cast<size_t>(t) * a.n_head + h;
     const unsigned kv = h / (a.n_head / a.n_head_kv);
     const size_t row_width = static_cast<size_t>(a.n_head_kv) * RF_HEAD_DIM;
     for (unsigned i = threadIdx.x; i < RF_HEAD_DIM; i += threads) {
-        q[i] = a.q[static_cast<size_t>(h) * RF_HEAD_DIM + i];
+        q[i] = a.q[head_at * RF_HEAD_DIM + i];
     }
     // The launcher allows n_rel <= 32; the bound is repeated for the analyzer.
     for (unsigned i = threadIdx.x; i < a.n_rel && i < 32; i += threads) {
-        rel[i] = a.rel[static_cast<size_t>(h) * a.n_rel + i];
+        rel[i] = a.rel[head_at * a.n_rel + i];
     }
     __syncthreads();
 
-    const float sink = a.sink[h];
-    const unsigned pos = a.n_keys - 1;
+    const float sink = a.sink[head_at];
+    const unsigned pos = n_keys - 1;
     float m = 0.0f; // the zero sink logit takes part in the max
-    for (unsigned j = threadIdx.x; j < a.n_keys; j += threads) {
+    for (unsigned j = threadIdx.x; j < n_keys; j += threads) {
         const unsigned d = pos - j;
         if (a.window > 0 && d >= a.window) {
             key_logits[j] = -INFINITY;
@@ -920,7 +1007,7 @@ __global__ __launch_bounds__(threads) void attention_kernel(rf_attention_args a)
     }
     m = group_max(m);
     float sum = 0.0f;
-    for (unsigned j = threadIdx.x; j < a.n_keys; j += threads) {
+    for (unsigned j = threadIdx.x; j < n_keys; j += threads) {
         const float p = expf(key_logits[j] - m); // exp(-inf) = 0 for skipped keys
         key_logits[j] = p;
         sum += p;
@@ -931,7 +1018,7 @@ __global__ __launch_bounds__(threads) void attention_kernel(rf_attention_args a)
     const unsigned dim = threadIdx.x % RF_HEAD_DIM;
     const unsigned part = threadIdx.x / RF_HEAD_DIM;
     float acc = 0.0f;
-    for (unsigned j = part; j < a.n_keys; j += 2) {
+    for (unsigned j = part; j < n_keys; j += 2) {
         const float p = key_logits[j];
         if (p != 0.0f) {
             const uint16_t *v = a.v_cache + j * row_width + static_cast<size_t>(kv) * RF_HEAD_DIM;
@@ -941,7 +1028,7 @@ __global__ __launch_bounds__(threads) void attention_kernel(rf_attention_args a)
     out_half[part][dim] = acc;
     __syncthreads();
     if (threadIdx.x < RF_HEAD_DIM) {
-        const size_t at = static_cast<size_t>(h) * RF_HEAD_DIM + dim;
+        const size_t at = head_at * RF_HEAD_DIM + dim;
         const float o = (out_half[0][dim] + out_half[1][dim]) / sum;
         a.out[at] = o;
         if (a.gate != nullptr) {
@@ -998,13 +1085,62 @@ __device__ void route(const float *logits, const float *bias, uint32_t n_expert,
     }
 }
 
+// The picks ids[0 .. n) grouped by expert (rf_moe_group), by a workgroup of at least n
+// threads: each pick finds whether it is its expert's first, the first ones count the firsts
+// before them for their group's index and collect their expert's picks.
+__device__ void group_picks(const int32_t *ids, uint32_t n, rf_moe_groups *groups)
+{
+    __shared__ int32_t id[RF_MOE_MAX_PICKS];
+    __shared__ bool first_of[RF_MOE_MAX_PICKS];
+    const unsigned p = threadIdx.x;
+    if (p < n) {
+        id[p] = ids[p];
+    }
+    __syncthreads();
+    bool first = p < n;
+    for (unsigned q = 0; q < p && first; q++) {
+        first = id[q] != id[p];
+    }
+    if (p < n) {
+        first_of[p] = first;
+    }
+    __syncthreads();
+    if (first) {
+        unsigned u = 0;
+        for (unsigned q = 0; q < p; q++) {
+            u += first_of[q] ? 1 : 0;
+        }
+        uint64_t members = 0;
+        for (unsigned q = p; q < n; q++) {
+            members |= id[q] == id[p] ? uint64_t{1} << q : 0;
+        }
+        groups->expert[u] = id[p];
+        groups->members[u] = members;
+    }
+    if (p == 0) {
+        unsigned count = 0;
+        for (unsigned q = 0; q < n; q++) {
+            count += first_of[q] ? 1 : 0;
+        }
+        groups->count = count;
+    }
+}
+
+__global__ void group_kernel(const int32_t *ids, uint32_t n, rf_moe_groups *groups)
+{
+    group_picks(ids, n, groups);
+}
+
 __global__ __launch_bounds__(router_max_experts) void router_kernel(const float *logits,
                                                                     const float *bias,
                                                                     uint32_t n_expert,
                                                                     uint32_t n_used, float *probs,
                                                                     int32_t *ids, float *norm)
 {
-    route(logits, bias, n_expert, n_used, probs, ids, norm, 1.0f, nullptr);
+    const size_t t = blockIdx.x; // a workgroup per token
+    route(logits + t * n_expert, bias, n_expert, n_used,
+          probs != nullptr ? probs + t * n_expert : nullptr, ids + t * n_used, norm + t * n_used,
+          1.0f, nullptr);
 }
 
 // rf_router_f32: the logits as matvec_f32_kernel computes them (a wave per row), then the
@@ -1017,9 +1153,11 @@ __global__ __launch_bounds__(router_max_experts) void router_f32_kernel(rf_route
     const unsigned row = blockIdx.x * router_waves + threadIdx.x / wave;
     const unsigned lane = threadIdx.x % wave;
     if (threadIdx.x < router_waves * wave && row < a.n_expert) {
-        const float acc = matvec_f32_row(a.weights, a.k, a.x, row, lane);
-        if (lane == 0) {
-            a.logits[row] = acc;
+        for (unsigned t = 0; t < a.tokens; t++) {
+            const float acc = matvec_f32_row(a.weights, a.k, a.x + t * a.x_stride, row, lane);
+            if (lane == 0) {
+                a.logits[static_cast<size_t>(t) * a.n_expert + row] = acc;
+            }
         }
     }
     __shared__ bool last;
@@ -1033,7 +1171,17 @@ __global__ __launch_bounds__(router_max_experts) void router_f32_kernel(rf_route
         return;
     }
     __threadfence();
-    route(a.logits, a.bias, a.n_expert, a.n_used, a.probs, a.ids, a.norm, a.scale, a.scaled);
+    for (unsigned t = 0; t < a.tokens; t++) {
+        const size_t e = static_cast<size_t>(t) * a.n_expert;
+        const size_t u = static_cast<size_t>(t) * a.n_used;
+        route(a.logits + e, a.bias, a.n_expert, a.n_used,
+              a.probs != nullptr ? a.probs + e : nullptr, a.ids + u, a.norm + u, a.scale,
+              a.scaled + u);
+    }
+    if (a.groups != nullptr) {
+        __syncthreads(); // the ids, written by this workgroup
+        group_picks(a.ids, a.tokens * a.n_used, a.groups);
+    }
     if (threadIdx.x == 0) {
         *a.counter = 0; // for the next launch
     }
@@ -1072,17 +1220,149 @@ extern "C" hipError_t rf_matvec_f32(const float *weights, uint32_t rows, uint32_
     return hipGetLastError();
 }
 
-extern "C" hipError_t rf_matvec_q6_k(const uint8_t *weights, uint32_t rows, uint32_t k,
-                                     const float *x, float *y, hipStream_t stream)
+namespace
 {
-    if (k == 0 || k % 256 != 0) {
+
+template <unsigned T>
+void q6_k_launch(const uint8_t *weights, uint32_t rows, uint32_t k, const float *x, size_t x_stride,
+                 float *y, size_t y_stride, hipStream_t stream)
+{
+    matvec_q6_k_kernel<T><<<groups_for(rows, waves_per_group), threads, 0, stream>>>(
+        weights, rows, k / 256, x, x_stride, y, y_stride);
+}
+
+} // namespace
+
+extern "C" hipError_t rf_matvec_q6_k_tokens(const uint8_t *weights, uint32_t rows, uint32_t k,
+                                            const float *x, size_t x_stride, float *y,
+                                            size_t y_stride, uint32_t tokens, hipStream_t stream)
+{
+    if (k == 0 || k % 256 != 0 || tokens == 0 || tokens > RF_BATCH_MAX) {
         return hipErrorInvalidValue;
     }
     if (rows == 0) {
         return hipSuccess;
     }
-    matvec_q6_k_kernel<<<groups_for(rows, waves_per_group), threads, 0, stream>>>(weights, rows,
-                                                                                  k / 256, x, y);
+    static_assert(RF_BATCH_MAX == 8);
+    switch (tokens) {
+    case 1:
+        q6_k_launch<1>(weights, rows, k, x, x_stride, y, y_stride, stream);
+        break;
+    case 2:
+        q6_k_launch<2>(weights, rows, k, x, x_stride, y, y_stride, stream);
+        break;
+    case 3:
+        q6_k_launch<3>(weights, rows, k, x, x_stride, y, y_stride, stream);
+        break;
+    case 4:
+        q6_k_launch<4>(weights, rows, k, x, x_stride, y, y_stride, stream);
+        break;
+    case 5:
+        q6_k_launch<5>(weights, rows, k, x, x_stride, y, y_stride, stream);
+        break;
+    case 6:
+        q6_k_launch<6>(weights, rows, k, x, x_stride, y, y_stride, stream);
+        break;
+    case 7:
+        q6_k_launch<7>(weights, rows, k, x, x_stride, y, y_stride, stream);
+        break;
+    default:
+        q6_k_launch<8>(weights, rows, k, x, x_stride, y, y_stride, stream);
+        break;
+    }
+    return hipGetLastError();
+}
+
+extern "C" hipError_t rf_matvec_q6_k(const uint8_t *weights, uint32_t rows, uint32_t k,
+                                     const float *x, float *y, hipStream_t stream)
+{
+    return rf_matvec_q6_k_tokens(weights, rows, k, x, k, y, rows, 1, stream);
+}
+
+// --- Argmax ----------------------------------------------------------------------------------
+
+namespace
+{
+
+// The largest value of a range and its index, the lowest index on ties.
+struct best_of {
+    float value;
+    unsigned at;
+};
+
+__device__ best_of better(best_of a, best_of b)
+{
+    return b.value > a.value || (b.value == a.value && b.at < a.at) ? b : a;
+}
+
+// The workgroup's best of the values each thread offers.
+__device__ best_of group_best(best_of mine)
+{
+    __shared__ float value[threads];
+    __shared__ unsigned at[threads];
+    value[threadIdx.x] = mine.value;
+    at[threadIdx.x] = mine.at;
+    __syncthreads();
+    for (unsigned half = threads / 2; half > 0; half /= 2) {
+        if (threadIdx.x < half) {
+            const best_of b = better({value[threadIdx.x], at[threadIdx.x]},
+                                     {value[threadIdx.x + half], at[threadIdx.x + half]});
+            value[threadIdx.x] = b.value;
+            at[threadIdx.x] = b.at;
+        }
+        __syncthreads();
+    }
+    return {value[0], at[0]};
+}
+
+// Two passes: argmax_chunks chunks per row, each a workgroup's best, then one workgroup per
+// row over those.
+constexpr unsigned argmax_chunks = 64;
+constexpr unsigned argmax_max_rows = 64;
+__device__ best_of argmax_partial[argmax_max_rows * argmax_chunks];
+
+__global__ __launch_bounds__(threads) void argmax_chunk_kernel(const float *x, uint32_t n,
+                                                               size_t stride)
+{
+    const float *row = x + static_cast<size_t>(blockIdx.y) * stride;
+    const unsigned per_chunk = (n + argmax_chunks - 1) / argmax_chunks;
+    const unsigned first = blockIdx.x * per_chunk;
+    const unsigned end = min(n, first + per_chunk);
+    best_of mine = {-INFINITY, 0xFFFFFFFFU};
+    for (unsigned i = first + threadIdx.x; i < end; i += threads) {
+        mine = better(mine, {row[i], i}); // ascending i: keeps the first of equal values
+    }
+    const best_of b = group_best(mine);
+    if (threadIdx.x == 0) {
+        argmax_partial[blockIdx.y * argmax_chunks + blockIdx.x] = b;
+    }
+}
+
+__global__ __launch_bounds__(threads) void argmax_final_kernel(int32_t *out)
+{
+    best_of mine = {-INFINITY, 0xFFFFFFFFU};
+    if (threadIdx.x < argmax_chunks) {
+        mine = argmax_partial[blockIdx.x * argmax_chunks + threadIdx.x];
+    }
+    const best_of b = group_best(mine);
+    if (threadIdx.x == 0) {
+        out[blockIdx.x] = static_cast<int32_t>(b.at);
+    }
+}
+
+} // namespace
+
+extern "C" hipError_t rf_argmax_rows(const float *x, uint32_t rows, uint32_t n, size_t stride,
+                                     int32_t *out, hipStream_t stream)
+{
+    if (n == 0 || stride < n || rows > argmax_max_rows) {
+        return hipErrorInvalidValue;
+    }
+    if (rows == 0) {
+        return hipSuccess;
+    }
+    argmax_chunk_kernel<<<dim3(argmax_chunks, rows), threads, 0, stream>>>(x, n, stride);
+    argmax_final_kernel<<<rows, threads, 0, stream>>>(out);
     return hipGetLastError();
 }
 
@@ -1117,8 +1397,8 @@ template <unsigned S, bool normed>
 void mix_launch(const rf_mix_states &states, const float *query, uint32_t n_queries, uint32_t n,
                 float eps, float scale, const rf_norm_after &norm, float *out, hipStream_t stream)
 {
-    mix_kernel<S, normed>
-        <<<n_queries, threads, 0, stream>>>(states, query, n, eps, scale, norm, out);
+    const dim3 grid(n_queries, states.tokens > 0 ? states.tokens : 1);
+    mix_kernel<S, normed><<<grid, threads, 0, stream>>>(states, query, n, eps, scale, norm, out);
 }
 
 template <bool normed>
@@ -1127,7 +1407,8 @@ hipError_t launch_mix(const rf_mix_states &states, const float *query, uint32_t 
                       hipStream_t stream)
 {
     if (states.count == 0 || states.count > RF_MIX_MAX_STATES || n > mix_per_thread * threads ||
-        (normed && n_queries > RF_MIX_MAX_COLUMNS)) {
+        (normed && n_queries > RF_MIX_MAX_COLUMNS) || states.tokens > RF_BATCH_MAX ||
+        (states.tokens > 1 && states.stride < n)) {
         return hipErrorInvalidValue;
     }
     if (n_queries == 0 || n == 0) {
@@ -1178,19 +1459,21 @@ extern "C" hipError_t rf_mix_norm(rf_mix_states states, const float *query, uint
     return launch_mix<true>(states, query, n_queries, n, eps, scale, *norm, out, stream);
 }
 
-extern "C" hipError_t rf_loop_controller(const struct rf_loop_controller_args *a,
+extern "C" hipError_t rf_loop_controller(const struct rf_loop_controller_args *args,
                                          hipStream_t stream)
 {
-    const auto aligned = [](const void *p) { return reinterpret_cast<uintptr_t>(p) % 16 == 0; };
-    if (a->rank != control_rank || a->n == 0 || a->n > RF_NORM_MAX_N || a->n % 4 != 0 ||
-        !aligned(a->cur) || !aligned(a->message) || !aligned(a->down) || !aligned(a->low) ||
-        !aligned(a->gain) || !aligned(a->forget)) {
+    rf_loop_controller_args a = *args;
+    a.tokens = a.tokens > 0 ? a.tokens : 1;
+    a.cur_stride = a.cur_stride > 0 ? a.cur_stride : a.n;
+    a.message_stride = a.message_stride > 0 ? a.message_stride : a.n;
+    if (a.rank != control_rank || a.n == 0 || a.n > RF_NORM_MAX_N || a.n % 4 != 0 ||
+        a.tokens > RF_BATCH_MAX || a.cur_stride % 4 != 0 || a.message_stride % 4 != 0 ||
+        !aligned16(a.cur) || !aligned16(a.message) || !aligned16(a.down) || !aligned16(a.low) ||
+        !aligned16(a.gain) || !aligned16(a.forget)) {
         return hipErrorInvalidValue;
     }
-    control_down_kernel<<<groups_for(a->rank, control_down_rows), threads, 0, stream>>>(
-        a->cur, a->message, a->down, a->n, a->rank, a->eps, a->low);
-    control_up_kernel<<<groups_for(a->n, control_up_channels), threads, 0, stream>>>(
-        a->cur, a->message, a->low, a->gain, a->forget, a->n, a->out);
+    control_down_kernel<<<groups_for(a.rank, control_down_rows), threads, 0, stream>>>(a);
+    control_up_kernel<<<groups_for(a.n, control_up_channels), threads, 0, stream>>>(a);
     return hipGetLastError();
 }
 
@@ -1208,19 +1491,43 @@ extern "C" hipError_t rf_clip(float *x, const float *scale, uint32_t heads, uint
     return hipGetLastError();
 }
 
-extern "C" hipError_t rf_short_conv(const float *x, const float *weight, const float *taps,
-                                    uint32_t heads, float *history, uint32_t channels,
-                                    float inv_scale, float *y, hipStream_t stream)
+extern "C" hipError_t rf_short_conv(const rf_conv_args *args, hipStream_t stream)
 {
-    if (taps != nullptr && (heads == 0 || channels % heads != 0)) {
+    rf_conv_args a = *args;
+    a.tokens = a.tokens > 0 ? a.tokens : 1;
+    if ((a.taps != nullptr && (a.heads == 0 || a.channels % a.heads != 0)) ||
+        a.tokens > RF_BATCH_MAX) {
+        return hipErrorInvalidValue;
+    }
+    if (a.channels == 0) {
+        return hipSuccess;
+    }
+    a.per_head = a.taps != nullptr ? a.channels / a.heads : 1;
+    if (a.taps_stride == 0) {
+        a.taps_stride = static_cast<size_t>(a.heads) * 4;
+    }
+    if (a.sum != nullptr) {
+        if (a.taps != nullptr || a.base == nullptr) {
+            return hipErrorInvalidValue;
+        }
+        short_conv_add_kernel<<<groups_for(a.channels, threads), threads, 0, stream>>>(a);
+    } else {
+        short_conv_kernel<<<groups_for(a.channels, threads), threads, 0, stream>>>(a);
+    }
+    return hipGetLastError();
+}
+
+extern "C" hipError_t rf_conv_rollback(float *history, const float *backup, size_t channels,
+                                       uint32_t accepted, hipStream_t stream)
+{
+    if (accepted > RF_BATCH_MAX) {
         return hipErrorInvalidValue;
     }
     if (channels == 0) {
         return hipSuccess;
     }
-    const uint32_t per_head = taps != nullptr ? channels / heads : 1;
-    short_conv_kernel<<<groups_for(channels, threads), threads, 0, stream>>>(
-        x, weight, taps, per_head, history, channels, inv_scale, y);
+    conv_rollback_kernel<<<groups_for(channels, threads), threads, 0, stream>>>(history, backup,
+                                                                                channels, accepted);
     return hipGetLastError();
 }
 
@@ -1238,9 +1545,10 @@ extern "C" hipError_t rf_store_kv(const float *k, const float *v, uint32_t width
 
 extern "C" hipError_t rf_attention_prep(const rf_attention_prep_args *args, hipStream_t stream)
 {
-    const rf_attention_prep_args &a = *args;
+    rf_attention_prep_args a = *args;
+    a.tokens = a.tokens > 0 ? a.tokens : 1;
     if (!(a.qk_threshold > 0.0f) || !(a.rel_threshold > 0.0f) || a.n_rel > RF_HEAD_DIM ||
-        a.heads == 0 || a.heads_kv == 0) {
+        a.heads == 0 || a.heads_kv == 0 || a.tokens > RF_BATCH_MAX) {
         return hipErrorInvalidValue;
     }
     attention_prep_kernel<<<2 * (a.heads + a.heads_kv), threads, 0, stream>>>(a);
@@ -1250,11 +1558,13 @@ extern "C" hipError_t rf_attention_prep(const rf_attention_prep_args *args, hipS
 extern "C" hipError_t rf_attention(const rf_attention_args *args, hipStream_t stream)
 {
     const rf_attention_args &a = *args;
-    if (a.n_keys == 0 || a.n_keys > RF_ATTENTION_MAX_KEYS || a.n_head == 0 || a.n_head_kv == 0 ||
-        a.n_head % a.n_head_kv != 0 || a.n_rel > 32) {
+    const uint32_t queries = a.n_queries > 0 ? a.n_queries : 1;
+    if (a.n_keys == 0 || queries > RF_BATCH_MAX || a.n_keys + queries - 1 > RF_ATTENTION_MAX_KEYS ||
+        a.n_head == 0 || a.n_head_kv == 0 || a.n_head % a.n_head_kv != 0 || a.n_rel > 32) {
         return hipErrorInvalidValue;
     }
-    attention_kernel<<<a.n_head, threads, a.n_keys * sizeof(float), stream>>>(a);
+    const dim3 grid(a.n_head, queries);
+    attention_kernel<<<grid, threads, (a.n_keys + queries - 1) * sizeof(float), stream>>>(a);
     return hipGetLastError();
 }
 
@@ -1279,39 +1589,40 @@ extern "C" hipError_t rf_add(const float *a, const float *b, uint32_t n, float *
 }
 
 extern "C" hipError_t rf_router(const float *logits, const float *bias, uint32_t n_expert,
-                                uint32_t n_used, float *probs, int32_t *ids, float *norm,
-                                hipStream_t stream)
+                                uint32_t n_used, uint32_t tokens, float *probs, int32_t *ids,
+                                float *norm, hipStream_t stream)
 {
     if (n_expert == 0 || n_expert > router_max_experts || n_used == 0 || n_used > router_max_used ||
-        n_used > n_expert) {
+        n_used > n_expert || tokens == 0 || tokens > RF_BATCH_MAX) {
         return hipErrorInvalidValue;
     }
-    router_kernel<<<1, router_max_experts, 0, stream>>>(logits, bias, n_expert, n_used, probs, ids,
-                                                        norm);
+    router_kernel<<<tokens, router_max_experts, 0, stream>>>(logits, bias, n_expert, n_used, probs,
+                                                             ids, norm);
+    return hipGetLastError();
+}
+
+extern "C" hipError_t rf_moe_group(const int32_t *ids, uint32_t n_picks, rf_moe_groups *groups,
+                                   hipStream_t stream)
+{
+    if (n_picks > RF_MOE_MAX_PICKS || groups == nullptr) {
+        return hipErrorInvalidValue;
+    }
+    group_kernel<<<1, RF_MOE_MAX_PICKS, 0, stream>>>(ids, n_picks, groups);
     return hipGetLastError();
 }
 
 extern "C" hipError_t rf_router_f32(const rf_router_f32_args *args, hipStream_t stream)
 {
-    const rf_router_f32_args &a = *args;
+    rf_router_f32_args a = *args;
+    a.tokens = a.tokens > 0 ? a.tokens : 1;
+    a.x_stride = a.x_stride > 0 ? a.x_stride : a.k;
     if (a.n_expert == 0 || a.n_expert > router_max_experts || a.n_used == 0 ||
         a.n_used > router_max_used || a.n_used > a.n_expert || a.k % 4 != 0 ||
+        a.x_stride % 4 != 0 || a.tokens > RF_BATCH_MAX || a.tokens * a.n_used > RF_MOE_MAX_PICKS ||
         !aligned16(a.weights) || !aligned16(a.x) || a.counter == nullptr) {
         return hipErrorInvalidValue;
     }
     router_f32_kernel<<<groups_for(a.n_expert, router_waves), router_max_experts, 0, stream>>>(a);
-    return hipGetLastError();
-}
-
-extern "C" hipError_t rf_short_conv_add(const float *x, const float *weight, float *history,
-                                        uint32_t channels, float inv_scale, float *y,
-                                        const float *base, float *sum, hipStream_t stream)
-{
-    if (channels == 0) {
-        return hipSuccess;
-    }
-    short_conv_add_kernel<<<groups_for(channels, threads), threads, 0, stream>>>(
-        x, weight, history, channels, inv_scale, y, base, sum);
     return hipGetLastError();
 }
 

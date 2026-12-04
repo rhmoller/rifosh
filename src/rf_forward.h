@@ -8,7 +8,11 @@
  * on, six coda layers, then the output. Each of the 48 layer visits keeps its own KV cache
  * and short-convolution history.
  *
- * A prompt is fed token by token; positions count up from 0.
+ * Tokens go in batches of up to RF_BATCH_MAX (rf_ops.h) at consecutive positions, from 0.
+ * A batch gives each token the same bits as running its tokens one at a time: every kernel
+ * does each token's arithmetic as it would alone. So a prompt can go in as batches, and a
+ * speculative decoder can check several drafted tokens in one pass and keep a prefix of them
+ * (rf_forward_rewind).
  */
 
 #include "rf_model.h"
@@ -20,12 +24,17 @@
  * Called with intermediate tensors under llama.cpp's names ("Qcur", "l_out", ...), slot the
  * layer visit's cache slot (-1 for result_norm and result_output), after the stream has been
  * synchronized. data is a device pointer to count values: int32 for "ffn_moe_topk", float
- * otherwise. Only valid during the call.
+ * otherwise. Only valid during the call. For a batch of n tokens, count is n times one
+ * token's, token after token; "result_output" then has RF_VOCAB_PADDED values per token.
  *
  * The callback may overwrite the values; the pass goes on from what it leaves there. A test
  * uses that to feed llama.cpp's own tensors back in, so that every op is checked on llama.cpp's
  * inputs.
  */
+enum {
+    RF_FEATURES = 4 /* target features the DSpark drafter reads */
+};
+
 typedef void (*rf_trace_fn)(void *ctx, const char *name, int slot, void *data, size_t count);
 
 struct rf_forward_options {
@@ -37,6 +46,12 @@ struct rf_forward_options {
     bool llama_rounding;
     rf_trace_fn trace; /* may be null */
     void *trace_ctx;
+    /*
+     * Keep the DSpark drafter's target features of each batch (rf_forward_features): the
+     * inputs of the layer visits in feature_visits, RF_VISITS meaning the final norm output.
+     */
+    bool features;
+    uint32_t feature_visits[RF_FEATURES];
 };
 
 struct rf_forward;
@@ -60,5 +75,28 @@ void rf_forward_free(struct rf_forward *f);
  * a full context.
  */
 [[nodiscard]] bool rf_forward_token(struct rf_forward *f, int32_t token, float *logits);
+
+/*
+ * Runs n tokens (1 to RF_BATCH_MAX) at the next n positions. logits, if not null, receives
+ * n x RF_VOCAB floats; argmax, if not null, each token's most likely next token (the first of
+ * equal logits). With both null the output projection is skipped. False on a bad argument, a
+ * HIP error or a full context.
+ */
+[[nodiscard]] bool rf_forward_batch(struct rf_forward *f, const int32_t *tokens, uint32_t n,
+                                    float *logits, int32_t *argmax);
+
+/*
+ * Keeps only the first `keep` tokens of the last batch: the position goes back to just after
+ * them, and the convolution histories to what they were then. (Their KV rows past it are
+ * left; the next batch overwrites them.) False if keep is more than the last batch had, or
+ * less than a batch of one token (single tokens keep no backup).
+ */
+[[nodiscard]] bool rf_forward_rewind(struct rf_forward *f, uint32_t keep);
+
+/*
+ * The last batch's target features, if options.features: RF_BATCH_MAX x RF_FEATURES x
+ * RF_HIDDEN floats on the device, token after token. Null otherwise.
+ */
+[[nodiscard]] const float *rf_forward_features(const struct rf_forward *f);
 
 #endif

@@ -190,6 +190,12 @@ __global__ __launch_bounds__(threads) void moe_matvec_sum(const uint8_t *weights
     float *partial = dynamic_lds();
     const unsigned pairs = pairs_fixed > 0 ? pairs_fixed : pairs_per_row;
     const unsigned k = pairs * pair_weights;
+    // token blockIdx.y: its own experts, weights, inputs and output row
+    const size_t token = blockIdx.y;
+    ids += token * n_ids;
+    expert_weights += token * n_ids;
+    x += token * n_ids * k;
+    y += token * rows;
     const unsigned first_row = blockIdx.x * tile_rows;
     const unsigned tile = min(tile_rows, rows - first_row);
     const unsigned per_expert = tile * pairs;
@@ -235,6 +241,125 @@ __global__ __launch_bounds__(threads) void moe_matvec_sum(const uint8_t *weights
     }
 }
 
+// rf_moe_matvec_*_grouped: workgroup (tile, u) takes group u's expert and its picks in chunks
+// of up to group_chunk, each pair loaded once per chunk and its dot product taken with each
+// pick's input; then one thread per (pick, row) adds the row's partials in order, as
+// moe_matvec_sum does. Dynamic LDS: group_chunk * tile_rows * pairs floats.
+constexpr unsigned group_chunk = 4;
+
+// The next up to group_chunk picks of a group (lowest first), taken out of `left`; their count.
+__device__ unsigned next_picks(uint64_t &left, unsigned (&pick)[group_chunk])
+{
+    unsigned m = 0;
+#pragma unroll
+    for (unsigned i = 0; i < group_chunk; i++) {
+        pick[i] = left != 0 ? static_cast<unsigned>(__builtin_ctzll(left)) : 0;
+        m += left != 0 ? 1 : 0;
+        left &= left - 1;
+    }
+    return m;
+}
+
+// Every pair of a tile against each of m picks' inputs, into partial[c * count + i].
+template <typename Pair>
+__device__ void tile_partials(const uint32_t *tile_words, unsigned count, unsigned pairs,
+                              unsigned k, const float *x, const unsigned (&pick)[group_chunk],
+                              unsigned m, float *partial)
+{
+    for (unsigned i = threadIdx.x; i < count; i += threads) {
+        const uint32_t *p = tile_words + static_cast<size_t>(i) * Pair::words;
+        uint32_t w[Pair::words];
+#pragma unroll
+        for (unsigned j = 0; j < Pair::words; j++) {
+            w[j] = p[j];
+        }
+        const unsigned pair = i % pairs;
+#pragma unroll
+        for (unsigned c = 0; c < group_chunk; c++) {
+            if (c < m) {
+                const auto *input =
+                    reinterpret_cast<const float4 *>(x + static_cast<size_t>(pick[c]) * k +
+                                                     static_cast<size_t>(pair) * pair_weights);
+                partial[c * count + i] = Pair::dot(w, input);
+            }
+        }
+    }
+}
+
+// Each (pick, row) of the tile: its partials added in order, into pick's output row.
+__device__ void tile_sums(const float *partial, unsigned count, unsigned pairs, unsigned tile,
+                          const unsigned (&pick)[group_chunk], unsigned m, uint32_t rows,
+                          unsigned first_row, float *y)
+{
+    for (unsigned t = threadIdx.x; t < m * tile; t += threads) {
+        const unsigned c = t / tile;
+        const unsigned r = t - c * tile;
+        const float *row =
+            partial + static_cast<size_t>(c) * count + static_cast<size_t>(r) * pairs;
+        float sum = 0.0f;
+        for (unsigned q = 0; q < pairs; q++) {
+            sum += row[q];
+        }
+        unsigned p = pick[0];
+#pragma unroll
+        for (unsigned i = 1; i < group_chunk; i++) {
+            p = c == i ? pick[i] : p;
+        }
+        y[static_cast<size_t>(p) * rows + first_row + r] = sum;
+    }
+}
+
+template <typename Pair, unsigned pairs_fixed>
+__global__ __launch_bounds__(threads) void moe_pairs_grouped(
+    const uint8_t *weights, size_t expert_stride, uint32_t rows, uint32_t pairs_per_row,
+    uint32_t tile_rows, const rf_moe_groups *groups, const float *x, float *y)
+{
+    const unsigned u = blockIdx.y;
+    if (u >= groups->count) {
+        return;
+    }
+    float *partial = dynamic_lds();
+    const unsigned pairs = pairs_fixed > 0 ? pairs_fixed : pairs_per_row;
+    const unsigned k = pairs * pair_weights;
+    const unsigned first_row = blockIdx.x * tile_rows;
+    const unsigned tile = min(tile_rows, rows - first_row);
+    const unsigned count = tile * pairs;
+    const auto expert = static_cast<size_t>(groups->expert[u]);
+    const auto *tile_words = reinterpret_cast<const uint32_t *>(weights + expert * expert_stride) +
+                             static_cast<size_t>(first_row) * pairs * Pair::words;
+
+    uint64_t left = groups->members[u];
+    while (left != 0) {
+        unsigned pick[group_chunk];
+        const unsigned m = next_picks(left, pick);
+        tile_partials<Pair>(tile_words, count, pairs, k, x, pick, m, partial);
+        __syncthreads();
+        tile_sums(partial, count, pairs, tile, pick, m, rows, first_row, y);
+        __syncthreads();
+    }
+}
+
+// rf_moe_weighted_sum: one thread per (token, row).
+__global__ void weighted_sum_kernel(const float *y, const float *expert_weights, uint32_t n_used,
+                                    uint32_t rows, uint32_t tokens, float *out)
+{
+    // As moe_matvec_sum: each product rounded (it goes through LDS there), then added in order.
+#pragma clang fp contract(off)
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= static_cast<size_t>(rows) * tokens) {
+        return;
+    }
+    const size_t t = i / rows;
+    const size_t r = i - t * rows;
+    const float *w = expert_weights + t * n_used;
+    const float *pick = y + t * n_used * rows + r;
+    float sum = pick[0] * w[0];
+    for (unsigned j = 1; j < n_used; j++) {
+        sum += pick[static_cast<size_t>(j) * rows] * w[j];
+    }
+    out[i] = sum;
+}
+
 bool aligned(const void *p, uintptr_t alignment)
 {
     return reinterpret_cast<uintptr_t>(p) % alignment == 0;
@@ -271,7 +396,7 @@ hipError_t launch(const uint8_t *weights, size_t expert_stride, uint32_t rows, u
 template <typename Pair>
 hipError_t launch_sum(const uint8_t *weights, size_t expert_stride, uint32_t rows, uint32_t k,
                       const int32_t *ids, const float *expert_weights, uint32_t n_ids,
-                      const float *x, float *y, hipStream_t stream)
+                      uint32_t tokens, const float *x, float *y, hipStream_t stream)
 {
     if (k == 0 || k % pair_weights != 0 || !aligned(weights, 4) || expert_stride % 4 != 0 ||
         !aligned(x, 16) || !aligned(expert_weights, 4)) {
@@ -282,12 +407,15 @@ hipError_t launch_sum(const uint8_t *weights, size_t expert_stride, uint32_t row
     if (per_row > max_partials) {
         return hipErrorInvalidValue;
     }
+    if (tokens == 0 || tokens > 64) {
+        return hipErrorInvalidValue;
+    }
     if (rows == 0 || n_ids == 0) {
         return hipSuccess;
     }
     const auto tile_rows =
         static_cast<uint32_t>(std::min(sum_tile_rows_wanted, max_partials / per_row));
-    const dim3 grid((rows + tile_rows - 1) / tile_rows);
+    const dim3 grid((rows + tile_rows - 1) / tile_rows, tokens);
     const size_t lds = tile_rows * per_row * sizeof(float);
 
     if (pairs == 18) { // k = 1152, the model's expert feed-forward width
@@ -304,13 +432,92 @@ hipError_t launch_sum(const uint8_t *weights, size_t expert_stride, uint32_t row
 
 } // namespace
 
+namespace
+{
+
+template <typename Pair>
+hipError_t launch_grouped(const uint8_t *weights, size_t expert_stride, uint32_t rows, uint32_t k,
+                          const rf_moe_groups *groups, uint32_t n_picks, const float *x, float *y,
+                          hipStream_t stream)
+{
+    if (k == 0 || k % pair_weights != 0 || !aligned(weights, 4) || expert_stride % 4 != 0 ||
+        !aligned(x, 16) || n_picks > RF_MOE_MAX_PICKS || groups == nullptr) {
+        return hipErrorInvalidValue;
+    }
+    const size_t pairs = k / pair_weights;
+    if (pairs * group_chunk > max_partials) {
+        return hipErrorInvalidValue;
+    }
+    if (rows == 0 || n_picks == 0) {
+        return hipSuccess;
+    }
+    const auto tile_rows =
+        static_cast<uint32_t>(std::min(tile_rows_wanted, max_partials / (pairs * group_chunk)));
+    const dim3 grid((rows + tile_rows - 1) / tile_rows, n_picks);
+    const size_t lds = size_t{group_chunk} * tile_rows * pairs * sizeof(float);
+    if (pairs == 18) {
+        moe_pairs_grouped<Pair, 18><<<grid, threads, lds, stream>>>(
+            weights, expert_stride, rows, static_cast<uint32_t>(pairs), tile_rows, groups, x, y);
+    } else {
+        moe_pairs_grouped<Pair, 0><<<grid, threads, lds, stream>>>(
+            weights, expert_stride, rows, static_cast<uint32_t>(pairs), tile_rows, groups, x, y);
+    }
+    return hipGetLastError();
+}
+
+} // namespace
+
+extern "C" hipError_t rf_moe_matvec_q8_0_grouped(const uint8_t *weights, size_t expert_stride,
+                                                 uint32_t rows, uint32_t k,
+                                                 const rf_moe_groups *groups, uint32_t n_picks,
+                                                 const float *x, float *y, hipStream_t stream)
+{
+    return launch_grouped<q8_0_pair>(weights, expert_stride, rows, k, groups, n_picks, x, y,
+                                     stream);
+}
+
+extern "C" hipError_t rf_moe_matvec_q5_0_grouped(const uint8_t *weights, size_t expert_stride,
+                                                 uint32_t rows, uint32_t k,
+                                                 const rf_moe_groups *groups, uint32_t n_picks,
+                                                 const float *x, float *y, hipStream_t stream)
+{
+    return launch_grouped<q5_0_pair>(weights, expert_stride, rows, k, groups, n_picks, x, y,
+                                     stream);
+}
+
+extern "C" hipError_t rf_moe_weighted_sum(const float *y, const float *expert_weights,
+                                          uint32_t n_used, uint32_t rows, uint32_t tokens,
+                                          float *out, hipStream_t stream)
+{
+    if (n_used == 0 || n_used * tokens > RF_MOE_MAX_PICKS) {
+        return hipErrorInvalidValue;
+    }
+    const size_t n = static_cast<size_t>(rows) * tokens;
+    if (n == 0) {
+        return hipSuccess;
+    }
+    weighted_sum_kernel<<<static_cast<uint32_t>((n + threads - 1) / threads), threads, 0, stream>>>(
+        y, expert_weights, n_used, rows, tokens, out);
+    return hipGetLastError();
+}
+
 extern "C" hipError_t rf_moe_matvec_sum_q8_0(const uint8_t *weights, size_t expert_stride,
                                              uint32_t rows, uint32_t k, const int32_t *ids,
                                              const float *expert_weights, uint32_t n_ids,
                                              const float *x, float *y, hipStream_t stream)
 {
-    return launch_sum<q8_0_pair>(weights, expert_stride, rows, k, ids, expert_weights, n_ids, x, y,
-                                 stream);
+    return launch_sum<q8_0_pair>(weights, expert_stride, rows, k, ids, expert_weights, n_ids, 1, x,
+                                 y, stream);
+}
+
+extern "C" hipError_t rf_moe_matvec_sum_q8_0_tokens(const uint8_t *weights, size_t expert_stride,
+                                                    uint32_t rows, uint32_t k, const int32_t *ids,
+                                                    const float *expert_weights, uint32_t n_ids,
+                                                    uint32_t tokens, const float *x, float *y,
+                                                    hipStream_t stream)
+{
+    return launch_sum<q8_0_pair>(weights, expert_stride, rows, k, ids, expert_weights, n_ids,
+                                 tokens, x, y, stream);
 }
 
 extern "C" hipError_t rf_moe_matvec_sum_q5_0(const uint8_t *weights, size_t expert_stride,
@@ -318,8 +525,18 @@ extern "C" hipError_t rf_moe_matvec_sum_q5_0(const uint8_t *weights, size_t expe
                                              const float *expert_weights, uint32_t n_ids,
                                              const float *x, float *y, hipStream_t stream)
 {
-    return launch_sum<q5_0_pair>(weights, expert_stride, rows, k, ids, expert_weights, n_ids, x, y,
-                                 stream);
+    return launch_sum<q5_0_pair>(weights, expert_stride, rows, k, ids, expert_weights, n_ids, 1, x,
+                                 y, stream);
+}
+
+extern "C" hipError_t rf_moe_matvec_sum_q5_0_tokens(const uint8_t *weights, size_t expert_stride,
+                                                    uint32_t rows, uint32_t k, const int32_t *ids,
+                                                    const float *expert_weights, uint32_t n_ids,
+                                                    uint32_t tokens, const float *x, float *y,
+                                                    hipStream_t stream)
+{
+    return launch_sum<q5_0_pair>(weights, expert_stride, rows, k, ids, expert_weights, n_ids,
+                                 tokens, x, y, stream);
 }
 
 extern "C" hipError_t rf_moe_matvec_q8_0(const uint8_t *weights, size_t expert_stride,

@@ -84,15 +84,28 @@ __device__ float situ(float gate, float up, situ_params p)
     return act * u;
 }
 
+// A lane's 16 bytes of a block, and the block's header.
+struct block_load {
+    uint4 header;
+    uint4 q;
+};
+
+__device__ block_load load_block(const uint8_t *block, unsigned sub)
+{
+    const unsigned group = sub / 2;
+    const unsigned pos = (sub % 2) * 16;
+    return {*reinterpret_cast<const uint4 *>(block),
+            *reinterpret_cast<const uint4 *>(block + size_t{16 + 32 * group + pos})};
+}
+
 // One lane's share (32 weights) of a block's dot product with x, which points at the block's
 // first input. sub is the lane's index within its row, 0..7.
-__device__ float block_partial(const uint8_t *block, const float *x, unsigned sub)
+__device__ float block_dot(const block_load &l, const float *x, unsigned sub)
 {
-    const uint4 header = *reinterpret_cast<const uint4 *>(block);
+    const uint4 header = l.header;
     const unsigned group = sub / 2;      // 64-weight group, 0..3
     const unsigned pos = (sub % 2) * 16; // first of this lane's 16 bytes within the group
-    const uint4 q = *reinterpret_cast<const uint4 *>(block + size_t{16 + 32 * group + pos});
-    const uint32_t words[4] = {q.x, q.y, q.z, q.w};
+    const uint32_t words[4] = {l.q.x, l.q.y, l.q.z, l.q.w};
     const auto *x_low = reinterpret_cast<const float4 *>(x + size_t{64 * group + pos});
     const auto *x_high = reinterpret_cast<const float4 *>(x + size_t{64 * group + pos + 32});
 
@@ -127,15 +140,20 @@ __device__ float block_partial(const uint8_t *block, const float *x, unsigned su
            dmin * (static_cast<float>(m_low) * sum_low + static_cast<float>(m_high) * sum_high);
 }
 
+__device__ float block_partial(const uint8_t *block, const float *x, unsigned sub)
+{
+    return block_dot(load_block(block, sub), x, sub);
+}
+
 // row_blocks_fixed > 0 fixes the blocks per row at compile time (the model's 9), unrolled by
 // 3; 0 takes row_blocks at run time. with_situ pairs gate and up rows (see the top) and writes
 // rows / 2 SITU values per expert instead of rows sums.
 template <unsigned row_blocks_fixed, bool with_situ>
-__global__ __launch_bounds__(threads) void moe_matvec_q4_k(const uint8_t *weights,
-                                                           size_t expert_stride, uint32_t rows,
-                                                           uint32_t row_blocks, const int32_t *ids,
-                                                           const float *x, size_t x_stride,
-                                                           situ_params sp, float *y)
+__global__
+__launch_bounds__(threads) void moe_matvec_q4_k(const uint8_t *weights, size_t expert_stride,
+                                                uint32_t rows, uint32_t row_blocks,
+                                                const int32_t *ids, const float *x, size_t x_stride,
+                                                uint32_t ids_per_x, situ_params sp, float *y)
 {
     const unsigned sub = threadIdx.x % lanes_per_row;
     const unsigned group = blockIdx.x * rows_per_workgroup + threadIdx.x / lanes_per_row;
@@ -152,7 +170,7 @@ __global__ __launch_bounds__(threads) void moe_matvec_q4_k(const uint8_t *weight
         const auto expert = static_cast<size_t>(ids[selected]);
         const uint8_t *row_weights =
             weights + expert * expert_stride + static_cast<size_t>(row) * blocks * block_bytes;
-        const float *input = x + selected * x_stride;
+        const float *input = x + (selected / ids_per_x) * x_stride;
         if constexpr (row_blocks_fixed > 0) {
 #pragma unroll 3
             for (unsigned b = 0; b < row_blocks_fixed; b++) {
@@ -183,6 +201,90 @@ __global__ __launch_bounds__(threads) void moe_matvec_q4_k(const uint8_t *weight
     }
 }
 
+// rf_moe_matvec_situ_q4_k_grouped: workgroup row u takes group u's expert, and its picks in
+// chunks of up to group_chunk: each lane loads its share of a block once and takes its dot
+// product with each pick's input, in the one-token order. Chunks after the first read the
+// rows again, from cache.
+constexpr unsigned group_chunk = 4;
+
+// The next up to group_chunk picks of a group (lowest first), taken out of `left`; their count.
+__device__ unsigned next_picks(uint64_t &left, unsigned (&pick)[group_chunk])
+{
+    unsigned m = 0;
+#pragma unroll
+    for (unsigned i = 0; i < group_chunk; i++) {
+        pick[i] = left != 0 ? static_cast<unsigned>(__builtin_ctzll(left)) : 0;
+        m += left != 0 ? 1 : 0;
+        left &= left - 1;
+    }
+    return m;
+}
+
+// A row's blocks against each of m picks' inputs (pick / n_used is the pick's token).
+__device__ void chunk_dots(const uint8_t *row_weights, unsigned blocks, const float *x,
+                           size_t x_stride, uint32_t n_used, const unsigned (&pick)[group_chunk],
+                           unsigned m, unsigned sub, float (&acc)[group_chunk])
+{
+    const float *input[group_chunk];
+#pragma unroll
+    for (unsigned i = 0; i < group_chunk; i++) {
+        input[i] = x + (pick[i] / n_used) * x_stride;
+    }
+    for (unsigned b = 0; b < blocks; b++) {
+        const block_load l = load_block(row_weights, sub);
+#pragma unroll
+        for (unsigned i = 0; i < group_chunk; i++) {
+            if (i < m) {
+                acc[i] += block_dot(l, input[i], sub);
+            }
+            input[i] += block_weights;
+        }
+        row_weights += block_bytes;
+    }
+}
+
+template <unsigned row_blocks_fixed>
+__global__ __launch_bounds__(threads) void moe_situ_q4_k_grouped(
+    const uint8_t *weights, size_t expert_stride, uint32_t rows, uint32_t row_blocks,
+    const rf_moe_groups *groups, uint32_t n_used, const float *x, size_t x_stride, situ_params sp,
+    float *y)
+{
+    const unsigned u = blockIdx.y;
+    if (u >= groups->count) {
+        return;
+    }
+    const unsigned sub = threadIdx.x % lanes_per_row;
+    const unsigned group = blockIdx.x * rows_per_workgroup + threadIdx.x / lanes_per_row;
+    const unsigned half = rows / 2;
+    const unsigned row = (group % 2) * half + group / 2;
+    const unsigned blocks = row_blocks_fixed > 0 ? row_blocks_fixed : row_blocks;
+    const auto expert = static_cast<size_t>(groups->expert[u]);
+    const uint8_t *first_block =
+        weights + expert * expert_stride + static_cast<size_t>(row) * blocks * block_bytes;
+
+    uint64_t left = groups->members[u];
+    while (left != 0) {
+        unsigned pick[group_chunk];
+        const unsigned m = next_picks(left, pick);
+        float acc[group_chunk] = {};
+        if (group < rows) {
+            chunk_dots(first_block, blocks, x, x_stride, n_used, pick, m, sub, acc);
+        }
+#pragma unroll
+        for (unsigned i = 0; i < group_chunk; i++) {
+            float a = acc[i];
+            for (unsigned offset = lanes_per_row / 2; offset > 0; offset /= 2) {
+                a += __shfl_xor(a, static_cast<int>(offset), static_cast<int>(lanes_per_row));
+            }
+            const float up =
+                __shfl_xor(a, static_cast<int>(lanes_per_row), static_cast<int>(wave_size));
+            if (i < m && group < rows && sub == 0 && group % 2 == 0) {
+                y[static_cast<size_t>(pick[i]) * half + group / 2] = situ(a, up, sp);
+            }
+        }
+    }
+}
+
 // Several dense matrices in one launch (rf_matvec_q4_k_segments): workgroup g works on
 // segment s where first_group[s] <= g < first_group[s + 1], with the plain kernel's layout.
 struct segment_table {
@@ -191,7 +293,13 @@ struct segment_table {
     uint32_t count;
 };
 
-template <unsigned row_blocks_fixed>
+// With T tokens each lane loads its share of a block once and takes its dot product with
+// every token's input, each in the one-token order.
+// The code shape matters: under -ffp-contract=fast, which multiplies fuse into adds follows
+// it, and every T must give the bits of T = 1 (tests/gpu/test_batch.c). Moving the token
+// loop into a helper broke that, so it stays in one piece.
+template <unsigned row_blocks_fixed, unsigned T>
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
 __global__ __launch_bounds__(threads) void segments_q4_k(segment_table table, uint32_t row_blocks)
 {
     unsigned s = 0;
@@ -204,30 +312,58 @@ __global__ __launch_bounds__(threads) void segments_q4_k(segment_table table, ui
         (blockIdx.x - table.first_group[s]) * rows_per_workgroup + threadIdx.x / lanes_per_row;
     const unsigned blocks = row_blocks_fixed > 0 ? row_blocks_fixed : row_blocks;
 
-    float acc = 0.0f;
+    float acc[T] = {};
     if (row < seg.rows) {
         const uint8_t *row_weights = seg.weights + static_cast<size_t>(row) * blocks * block_bytes;
         const float *input = seg.x;
-        if constexpr (row_blocks_fixed > 0) {
+        if constexpr (row_blocks_fixed > 0 && T == 1) {
+            // as moe_matvec_q4_k: unrolled by 3 (a template value in the pragma is not)
 #pragma unroll 3
             for (unsigned b = 0; b < row_blocks_fixed; b++) {
-                acc += block_partial(row_weights, input, sub);
+                acc[0] += block_partial(row_weights, input, sub);
+                row_weights += block_bytes;
+                input += block_weights;
+            }
+        } else if constexpr (row_blocks_fixed > 0) {
+            for (unsigned b = 0; b < row_blocks_fixed; b++) {
+                const block_load l = load_block(row_weights, sub);
+#pragma unroll
+                for (unsigned t = 0; t < T; t++) {
+                    acc[t] += block_dot(l, input + t * seg.x_stride, sub);
+                    if (t % 4 == 3) {
+                        // keep the next tokens' input loads below: hoisted, 8 tokens' loads
+                        // took 256 VGPRs and spilled to scratch
+                        __builtin_amdgcn_sched_barrier(0);
+                    }
+                }
                 row_weights += block_bytes;
                 input += block_weights;
             }
         } else {
             for (unsigned b = 0; b < blocks; b++) {
-                acc += block_partial(row_weights, input, sub);
+                const block_load l = load_block(row_weights, sub);
+#pragma unroll
+                for (unsigned t = 0; t < T; t++) {
+                    acc[t] += block_dot(l, input + t * seg.x_stride, sub);
+                    if (t % 4 == 3) {
+                        // keep the next tokens' input loads below: hoisted, 8 tokens' loads
+                        // took 256 VGPRs and spilled to scratch
+                        __builtin_amdgcn_sched_barrier(0);
+                    }
+                }
                 row_weights += block_bytes;
                 input += block_weights;
             }
         }
     }
-    for (unsigned offset = lanes_per_row / 2; offset > 0; offset /= 2) {
-        acc += __shfl_xor(acc, static_cast<int>(offset), static_cast<int>(lanes_per_row));
-    }
-    if (row < seg.rows && sub == 0) {
-        seg.y[row] = acc;
+#pragma unroll
+    for (unsigned t = 0; t < T; t++) {
+        for (unsigned offset = lanes_per_row / 2; offset > 0; offset /= 2) {
+            acc[t] += __shfl_xor(acc[t], static_cast<int>(offset), static_cast<int>(lanes_per_row));
+        }
+        if (row < seg.rows && sub == 0) {
+            seg.y[t * seg.y_stride + row] = acc[t];
+        }
     }
 }
 
@@ -251,10 +387,10 @@ int device_wave_size()
 template <bool with_situ>
 hipError_t launch(const uint8_t *weights, size_t expert_stride, uint32_t rows, uint32_t k,
                   const int32_t *ids, uint32_t n_ids, const float *x, size_t x_stride,
-                  situ_params sp, float *y, hipStream_t stream)
+                  uint32_t ids_per_x, situ_params sp, float *y, hipStream_t stream)
 {
     if (k == 0 || k % block_weights != 0 || !aligned16(weights) || expert_stride % 16 != 0 ||
-        !aligned16(x) || x_stride % 4 != 0) {
+        !aligned16(x) || x_stride % 4 != 0 || ids_per_x == 0) {
         return hipErrorInvalidValue;
     }
     if (with_situ && (rows % 2 != 0 || !(sp.beta > 0.0f))) {
@@ -271,10 +407,10 @@ hipError_t launch(const uint8_t *weights, size_t expert_stride, uint32_t rows, u
 
     if (row_blocks == 9) { // k = 2304, the model's hidden size
         moe_matvec_q4_k<9, with_situ><<<grid, threads, 0, stream>>>(
-            weights, expert_stride, rows, row_blocks, ids, x, x_stride, sp, y);
+            weights, expert_stride, rows, row_blocks, ids, x, x_stride, ids_per_x, sp, y);
     } else {
         moe_matvec_q4_k<0, with_situ><<<grid, threads, 0, stream>>>(
-            weights, expert_stride, rows, row_blocks, ids, x, x_stride, sp, y);
+            weights, expert_stride, rows, row_blocks, ids, x, x_stride, ids_per_x, sp, y);
     }
     return hipGetLastError();
 }
@@ -286,8 +422,8 @@ extern "C" hipError_t rf_moe_matvec_q4_k(const uint8_t *weights, size_t expert_s
                                          uint32_t n_ids, const float *x, size_t x_stride, float *y,
                                          hipStream_t stream)
 {
-    return launch<false>(weights, expert_stride, rows, k, ids, n_ids, x, x_stride, situ_params{}, y,
-                         stream);
+    return launch<false>(weights, expert_stride, rows, k, ids, n_ids, x, x_stride, 1, situ_params{},
+                         y, stream);
 }
 
 extern "C" hipError_t rf_moe_matvec_situ_q4_k(const uint8_t *weights, size_t expert_stride,
@@ -299,20 +435,60 @@ extern "C" hipError_t rf_moe_matvec_situ_q4_k(const uint8_t *weights, size_t exp
     // launch refuses beta <= 0 (and NaN); the reciprocal is only taken of a valid one.
     const situ_params sp = {beta, beta > 0.0f ? 1.0f / beta : 0.0f, linear_beta,
                             linear_beta > 0.0f ? 1.0f / linear_beta : 0.0f};
-    return launch<true>(weights, expert_stride, rows, k, ids, n_ids, x, x_stride, sp, s, stream);
+    return launch<true>(weights, expert_stride, rows, k, ids, n_ids, x, x_stride, 1, sp, s, stream);
 }
 
-extern "C" hipError_t rf_matvec_q4_k_segments(const struct rf_q4_k_segment *segments,
-                                              uint32_t count, uint32_t k, hipStream_t stream)
+extern "C" hipError_t rf_moe_matvec_situ_q4_k_tokens(const uint8_t *weights, size_t expert_stride,
+                                                     uint32_t rows, uint32_t k, const int32_t *ids,
+                                                     uint32_t n_ids, uint32_t tokens,
+                                                     const float *x, size_t x_stride, float beta,
+                                                     float linear_beta, float *s,
+                                                     hipStream_t stream)
 {
-    if (count > RF_Q4_K_MAX_SEGMENTS || k == 0 || k % block_weights != 0) {
+    const situ_params sp = {beta, beta > 0.0f ? 1.0f / beta : 0.0f, linear_beta,
+                            linear_beta > 0.0f ? 1.0f / linear_beta : 0.0f};
+    if (tokens == 0 || tokens > 64) {
+        return hipErrorInvalidValue;
+    }
+    return launch<true>(weights, expert_stride, rows, k, ids, n_ids * tokens, x, x_stride, n_ids,
+                        sp, s, stream);
+}
+
+namespace
+{
+
+template <unsigned T>
+void segments_launch(const segment_table &table, uint32_t groups, uint32_t row_blocks,
+                     hipStream_t stream)
+{
+    if (row_blocks == 9) {
+        segments_q4_k<9, T><<<groups, threads, 0, stream>>>(table, row_blocks);
+    } else {
+        segments_q4_k<0, T><<<groups, threads, 0, stream>>>(table, row_blocks);
+    }
+}
+
+} // namespace
+
+extern "C" hipError_t rf_matvec_q4_k_segments_tokens(const struct rf_q4_k_segment *segments,
+                                                     uint32_t count, uint32_t k, uint32_t tokens,
+                                                     hipStream_t stream)
+{
+    if (count > RF_Q4_K_MAX_SEGMENTS || k == 0 || k % block_weights != 0 || tokens == 0 ||
+        tokens > RF_Q4_K_MAX_TOKENS) {
         return hipErrorInvalidValue;
     }
     segment_table table = {};
     uint32_t groups = 0;
     for (uint32_t s = 0; s < count; s++) {
-        const rf_q4_k_segment &seg = segments[s];
-        if (!aligned16(seg.weights) || !aligned16(seg.x)) {
+        rf_q4_k_segment seg = segments[s];
+        if (seg.x_stride == 0) {
+            seg.x_stride = k;
+        }
+        if (seg.y_stride == 0) {
+            seg.y_stride = seg.rows;
+        }
+        if (!aligned16(seg.weights) || !aligned16(seg.x) || seg.x_stride % 4 != 0) {
             return hipErrorInvalidValue;
         }
         table.segment[table.count] = seg;
@@ -328,10 +504,69 @@ extern "C" hipError_t rf_matvec_q4_k_segments(const struct rf_q4_k_segment *segm
     }
     table.first_group[table.count] = groups;
     const uint32_t row_blocks = k / block_weights;
-    if (row_blocks == 9) {
-        segments_q4_k<9><<<groups, threads, 0, stream>>>(table, row_blocks);
-    } else {
-        segments_q4_k<0><<<groups, threads, 0, stream>>>(table, row_blocks);
+    static_assert(RF_Q4_K_MAX_TOKENS == 8);
+    switch (tokens) {
+    case 1:
+        segments_launch<1>(table, groups, row_blocks, stream);
+        break;
+    case 2:
+        segments_launch<2>(table, groups, row_blocks, stream);
+        break;
+    case 3:
+        segments_launch<3>(table, groups, row_blocks, stream);
+        break;
+    case 4:
+        segments_launch<4>(table, groups, row_blocks, stream);
+        break;
+    case 5:
+        segments_launch<5>(table, groups, row_blocks, stream);
+        break;
+    case 6:
+        segments_launch<6>(table, groups, row_blocks, stream);
+        break;
+    case 7:
+        segments_launch<7>(table, groups, row_blocks, stream);
+        break;
+    default:
+        segments_launch<8>(table, groups, row_blocks, stream);
+        break;
     }
     return hipGetLastError();
+}
+
+extern "C" hipError_t
+rf_moe_matvec_situ_q4_k_grouped(const uint8_t *weights, size_t expert_stride, uint32_t rows,
+                                uint32_t k, const rf_moe_groups *groups, uint32_t n_picks,
+                                uint32_t n_used, const float *x, size_t x_stride, float beta,
+                                float linear_beta, float *s, hipStream_t stream)
+{
+    if (k == 0 || k % block_weights != 0 || !aligned16(weights) || expert_stride % 16 != 0 ||
+        !aligned16(x) || x_stride % 4 != 0 || n_used == 0 || n_picks > RF_MOE_MAX_PICKS ||
+        rows % 2 != 0 || !(beta > 0.0f) || groups == nullptr) {
+        return hipErrorInvalidValue;
+    }
+    if (rows == 0 || n_picks == 0) {
+        return hipSuccess;
+    }
+    if (device_wave_size() != static_cast<int>(wave_size)) {
+        return hipErrorInvalidDeviceFunction;
+    }
+    const situ_params sp = {beta, 1.0f / beta, linear_beta,
+                            linear_beta > 0.0f ? 1.0f / linear_beta : 0.0f};
+    const dim3 grid((rows + rows_per_workgroup - 1) / rows_per_workgroup, n_picks);
+    const uint32_t row_blocks = k / block_weights;
+    if (row_blocks == 9) {
+        moe_situ_q4_k_grouped<9><<<grid, threads, 0, stream>>>(
+            weights, expert_stride, rows, row_blocks, groups, n_used, x, x_stride, sp, s);
+    } else {
+        moe_situ_q4_k_grouped<0><<<grid, threads, 0, stream>>>(
+            weights, expert_stride, rows, row_blocks, groups, n_used, x, x_stride, sp, s);
+    }
+    return hipGetLastError();
+}
+
+extern "C" hipError_t rf_matvec_q4_k_segments(const struct rf_q4_k_segment *segments,
+                                              uint32_t count, uint32_t k, hipStream_t stream)
+{
+    return rf_matvec_q4_k_segments_tokens(segments, count, k, 1, stream);
 }

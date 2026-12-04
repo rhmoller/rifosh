@@ -68,6 +68,17 @@ extern "C" {
                                                  hipStream_t stream);
 
 /*
+ * rf_moe_matvec_situ_q4_k for `tokens` tokens (1 to 64) of n_ids experts each: ids holds
+ * tokens * n_ids experts, token t's input is x + t * x_stride, and s gets tokens * n_ids rows
+ * of rows / 2 values. Each value is the one-token call's, bit for bit.
+ */
+[[nodiscard]] hipError_t
+rf_moe_matvec_situ_q4_k_tokens(const uint8_t *weights, size_t expert_stride, uint32_t rows,
+                               uint32_t k, const int32_t *ids, uint32_t n_ids, uint32_t tokens,
+                               const float *x, size_t x_stride, float beta, float linear_beta,
+                               float *s, hipStream_t stream);
+
+/*
  * The down product with the router-weighted sum of the selected experts on its output, for
  * one token:
  *
@@ -96,6 +107,25 @@ extern "C" {
                                                 const float *x, float *y, hipStream_t stream);
 
 /*
+ * The two above for `tokens` tokens (1 to 64) in one launch, each with n_ids experts: token
+ * t's ids and expert_weights at t * n_ids, its inputs at x + t * n_ids * k, its output at
+ * y + t * rows. Each token's output is the one-token call's, bit for bit.
+ */
+[[nodiscard]] hipError_t rf_moe_matvec_sum_q8_0_tokens(const uint8_t *weights, size_t expert_stride,
+                                                       uint32_t rows, uint32_t k,
+                                                       const int32_t *ids,
+                                                       const float *expert_weights, uint32_t n_ids,
+                                                       uint32_t tokens, const float *x, float *y,
+                                                       hipStream_t stream);
+
+[[nodiscard]] hipError_t rf_moe_matvec_sum_q5_0_tokens(const uint8_t *weights, size_t expert_stride,
+                                                       uint32_t rows, uint32_t k,
+                                                       const int32_t *ids,
+                                                       const float *expert_weights, uint32_t n_ids,
+                                                       uint32_t tokens, const float *x, float *y,
+                                                       hipStream_t stream);
+
+/*
  * Several dense Q4_K matrix-vector products in one launch (one row per output, no experts):
  *   segment s:  y_s[r] = sum_c W_s[r][c] * x_s[c]      for r < rows_s, c < k
  * Each segment has its own weights, input and output; all share k (a positive multiple of
@@ -104,7 +134,8 @@ extern "C" {
  * hipErrorInvalidValue, launching nothing, if an argument breaks these rules.
  */
 enum {
-    RF_Q4_K_MAX_SEGMENTS = 8
+    RF_Q4_K_MAX_SEGMENTS = 8,
+    RF_Q4_K_MAX_TOKENS = 8
 };
 
 struct rf_q4_k_segment {
@@ -112,10 +143,79 @@ struct rf_q4_k_segment {
     const float *x;
     float *y;
     uint32_t rows;
+    size_t x_stride; /* floats from one token's input to the next; 0: k (a multiple of 4) */
+    size_t y_stride; /* the same for outputs; 0: rows */
 };
 
 [[nodiscard]] hipError_t rf_matvec_q4_k_segments(const struct rf_q4_k_segment *segments,
                                                  uint32_t count, uint32_t k, hipStream_t stream);
+
+/*
+ * rf_matvec_q4_k_segments for `tokens` inputs (1 to RF_Q4_K_MAX_TOKENS) per segment, read
+ * from the weights once: each output equals the one-token call's, bit for bit.
+ */
+[[nodiscard]] hipError_t rf_matvec_q4_k_segments_tokens(const struct rf_q4_k_segment *segments,
+                                                        uint32_t count, uint32_t k, uint32_t tokens,
+                                                        hipStream_t stream);
+
+/*
+ * Grouped experts for a batch (rifosh's MoE for 2 or more tokens): the batch's picks (token t's
+ * n_used experts at ids[t * n_used ..]) grouped by expert, so that each expert's weights are
+ * read once for all the tokens that picked it. Consecutive tokens share about half their
+ * experts (notes/2026-12-04-batched-forward.md).
+ *
+ * rf_moe_group fills the table on the device: the distinct experts in order of first pick,
+ * each with a mask of the picks (bit p for pick p) that chose it. The kernels below launch a
+ * workgroup row for each possible group and skip the ones past count.
+ */
+enum {
+    RF_MOE_MAX_PICKS = 64
+};
+
+struct rf_moe_groups {
+    uint32_t count;
+    int32_t expert[RF_MOE_MAX_PICKS];
+    uint64_t members[RF_MOE_MAX_PICKS];
+};
+
+[[nodiscard]] hipError_t rf_moe_group(const int32_t *ids, uint32_t n_picks,
+                                      struct rf_moe_groups *groups, hipStream_t stream);
+
+/*
+ * rf_moe_matvec_situ_q4_k_tokens over grouped picks: pick p's input is x + (p / n_used) *
+ * x_stride, its rows / 2 values go to s + p * rows / 2, and each equals the one-token
+ * kernel's, bit for bit.
+ */
+[[nodiscard]] hipError_t
+rf_moe_matvec_situ_q4_k_grouped(const uint8_t *weights, size_t expert_stride, uint32_t rows,
+                                uint32_t k, const struct rf_moe_groups *groups, uint32_t n_picks,
+                                uint32_t n_used, const float *x, size_t x_stride, float beta,
+                                float linear_beta, float *s, hipStream_t stream);
+
+/*
+ * The down projection of grouped picks, without the weighted sum: y[p * rows + r] = row r of
+ * pick p's expert times pick p's input x + p * k, each the value rf_moe_matvec_sum_* scales
+ * by the router weight. Then rf_moe_weighted_sum.
+ */
+[[nodiscard]] hipError_t rf_moe_matvec_q8_0_grouped(const uint8_t *weights, size_t expert_stride,
+                                                    uint32_t rows, uint32_t k,
+                                                    const struct rf_moe_groups *groups,
+                                                    uint32_t n_picks, const float *x, float *y,
+                                                    hipStream_t stream);
+
+[[nodiscard]] hipError_t rf_moe_matvec_q5_0_grouped(const uint8_t *weights, size_t expert_stride,
+                                                    uint32_t rows, uint32_t k,
+                                                    const struct rf_moe_groups *groups,
+                                                    uint32_t n_picks, const float *x, float *y,
+                                                    hipStream_t stream);
+
+/*
+ * out[t * rows + r] = sum over j of y[(t * n_used + j) * rows + r] * expert_weights[t * n_used
+ * + j], each product rounded, added in order of j: rf_moe_matvec_sum_*'s arithmetic.
+ */
+[[nodiscard]] hipError_t rf_moe_weighted_sum(const float *y, const float *expert_weights,
+                                             uint32_t n_used, uint32_t rows, uint32_t tokens,
+                                             float *out, hipStream_t stream);
 
 #ifdef __cplusplus
 }

@@ -57,6 +57,21 @@ static void *clone(const void *device, size_t bytes)
     return copy;
 }
 
+/* rf_short_conv for one token, in the arguments it used to take. */
+static hipError_t short_conv(const float *x, const float *weight, const float *taps, uint32_t heads,
+                             float *history, uint32_t channels, float inv_scale, float *y)
+{
+    const struct rf_conv_args args = {.x = x,
+                                      .weight = weight,
+                                      .taps = taps,
+                                      .heads = heads,
+                                      .history = history,
+                                      .channels = channels,
+                                      .inv_scale = inv_scale,
+                                      .y = y};
+    return rf_short_conv(&args, nullptr);
+}
+
 static void release(void *device)
 {
     if (device != nullptr) {
@@ -211,11 +226,11 @@ static void check_prep(bool taps, float tau, uint64_t seed)
     const float eps = 1e-6f;
 
     bool ok = RF_CHECK(RF_HIP_CHECK(rf_clip(a.q, q_scale, HEADS, D, qk, tau, nullptr))) &&
-              RF_CHECK(RF_HIP_CHECK(rf_short_conv(a.k, k_conv, k_taps, HEADS_KV, a.k_history, KV,
-                                                  conv_scale, a.k, nullptr))) &&
+              RF_CHECK(RF_HIP_CHECK(
+                  short_conv(a.k, k_conv, k_taps, HEADS_KV, a.k_history, KV, conv_scale, a.k))) &&
               RF_CHECK(RF_HIP_CHECK(rf_clip(a.k, nullptr, HEADS_KV, D, qk, 1.0f, nullptr))) &&
-              RF_CHECK(RF_HIP_CHECK(rf_short_conv(a.v, v_conv, v_taps, HEADS_KV, a.v_history, KV,
-                                                  conv_scale, a.v, nullptr))) &&
+              RF_CHECK(RF_HIP_CHECK(
+                  short_conv(a.v, v_conv, v_taps, HEADS_KV, a.v_history, KV, conv_scale, a.v))) &&
               RF_CHECK(RF_HIP_CHECK(rf_rms_norm(a.v, nullptr, HEADS_KV, D, eps, a.v, nullptr))) &&
               RF_CHECK(RF_HIP_CHECK(
                   rf_clip(a.rel, rel_scale, HEADS, REL, rel_threshold, tau, nullptr))) &&
@@ -240,7 +255,7 @@ static void check_prep(bool taps, float tau, uint64_t seed)
         .n_rel = REL,
         .qk_threshold = qk,
         .rel_threshold = rel_threshold,
-        .tau = tau,
+        .tau = {tau},
         .conv_scale = conv_scale,
         .v_eps = eps,
     };
@@ -341,10 +356,17 @@ RF_TEST(short_conv_add_is_short_conv_then_add)
     float *got = random_device(N, 0, 0.0f);
     const float inv = 1.0f / sqrtf(5.0f);
     /* in place (y = x), as the forward pass runs both */
-    if (RF_CHECK(RF_HIP_CHECK(rf_short_conv(x, weight, nullptr, 0, history, N, inv, x, nullptr))) &&
+    const struct rf_conv_args fused = {.x = x2,
+                                       .weight = weight,
+                                       .history = history2,
+                                       .channels = N,
+                                       .inv_scale = inv,
+                                       .y = x2,
+                                       .base = base,
+                                       .sum = got};
+    if (RF_CHECK(RF_HIP_CHECK(short_conv(x, weight, nullptr, 0, history, N, inv, x))) &&
         RF_CHECK(RF_HIP_CHECK(rf_add(base, x, N, want, nullptr))) &&
-        RF_CHECK(RF_HIP_CHECK(
-            rf_short_conv_add(x2, weight, history2, N, inv, x2, base, got, nullptr)))) {
+        RF_CHECK(RF_HIP_CHECK(rf_short_conv(&fused, nullptr)))) {
         same_bits("convolved", x2, x, N * sizeof(float));
         same_bits("history", history2, history, (size_t)N * 3 * sizeof(float));
         same_bits("sum", got, want, N * sizeof(float));
@@ -401,7 +423,7 @@ RF_TEST(router_f32_is_matvec_router_and_scale)
         };
         if (RF_CHECK(RF_HIP_CHECK(rf_matvec_f32(w, EXPERTS, N, x, logits, nullptr))) &&
             RF_CHECK(RF_HIP_CHECK(
-                rf_router(logits, args.bias, EXPERTS, USED, probs, ids, norm, nullptr))) &&
+                rf_router(logits, args.bias, EXPERTS, USED, 1, probs, ids, norm, nullptr))) &&
             RF_CHECK(RF_HIP_CHECK(rf_scale(norm, USED, 2.5f, scaled, nullptr))) &&
             RF_CHECK(RF_HIP_CHECK(rf_router_f32(&args, nullptr)))) {
             same_bits("logits", got_logits, logits, EXPERTS * sizeof(float));

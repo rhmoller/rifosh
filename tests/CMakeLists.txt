@@ -36,9 +36,21 @@ if(RIFOSH_HIP)
     rifosh_add_test(test_fused gpu/test_fused.c)
     target_link_libraries(test_fused PRIVATE rifosh_gpu m)
     set_tests_properties(test_fused PROPERTIES LABELS gpu SKIP_RETURN_CODE 77)
+    rifosh_add_test(test_batch gpu/test_batch.c)
+    target_link_libraries(test_batch PRIVATE rifosh_gpu rifosh_core m)
+    set_tests_properties(test_batch PROPERTIES LABELS gpu SKIP_RETURN_CODE 77)
     rifosh_add_test(test_moe_fused gpu/test_moe_fused.c)
     target_link_libraries(test_moe_fused PRIVATE rifosh_gpu m)
     set_tests_properties(test_moe_fused PROPERTIES LABELS gpu SKIP_RETURN_CODE 77)
+endif()
+
+if(RIFOSH_HIP)
+    # No kernel may use scratch memory (tools/no_scratch.sh).
+    file(GLOB rifosh_kernel_sources CONFIGURE_DEPENDS "${PROJECT_SOURCE_DIR}/src/kernels/*.hip")
+    add_test(NAME kernels.no_scratch
+             COMMAND "${PROJECT_SOURCE_DIR}/tools/no_scratch.sh" "${CMAKE_HIP_COMPILER}"
+                     "${PROJECT_SOURCE_DIR}/src" "${CMAKE_HIP_ARCHITECTURES}"
+                     ${rifosh_kernel_sources})
 endif()
 
 # Model tests read real model data (a golden dump, later the model file itself) named by
@@ -64,6 +76,9 @@ if(RIFOSH_HIP)
     rifosh_add_model_test(test_forward_golden model/test_forward_golden.c)
     target_link_libraries(test_forward_golden PRIVATE rifosh_gpu)
     set_tests_properties(test_forward_golden PROPERTIES LABELS "model;gpu")
+    rifosh_add_model_test(test_forward_batch model/test_forward_batch.c)
+    target_link_libraries(test_forward_batch PRIVATE rifosh_gpu)
+    set_tests_properties(test_forward_batch PROPERTIES LABELS "model;gpu")
 endif()
 
 add_test(NAME cli.version COMMAND rifosh --version)

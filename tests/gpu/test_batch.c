@@ -1,0 +1,877 @@
+/*
+ * Each batched kernel against the same kernel one token at a time (rf_ops.h, rf_kernels.h):
+ * a batch must give every token the bits it gets alone, which is what lets the forward pass
+ * run a prompt or a speculative check as a batch. The one-token kernels are checked against
+ * references in test_ops.c, test_fused.c and the MoE tests, so equality is enough here.
+ */
+
+#include "rf_gpu.h"
+#include "rf_kernels.h"
+#include "rf_ops.h"
+#include "rf_quant.h"
+#include "rf_test.h"
+
+#include <hip/hip_runtime_api.h>
+
+#include <math.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static uint64_t splitmix64(uint64_t *state)
+{
+    uint64_t x = (*state += 0x9e3779b97f4a7c15ULL);
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    return x ^ (x >> 31);
+}
+
+static void *device_alloc(size_t bytes)
+{
+    void *device = nullptr;
+    if (!RF_HIP_CHECK(hipMalloc(&device, bytes > 0 ? bytes : 1)) ||
+        !RF_HIP_CHECK(hipMemset(device, 0, bytes > 0 ? bytes : 1))) {
+        (void)fputs("test_batch: out of device memory\n", stderr);
+        abort();
+    }
+    return device;
+}
+
+static void upload_to(void *device, const void *host, size_t bytes)
+{
+    if (!RF_HIP_CHECK(hipMemcpy(device, host, bytes, hipMemcpyHostToDevice))) {
+        abort();
+    }
+}
+
+/* A device buffer of n random floats in [-scale, scale). */
+static float *random_device(size_t n, uint64_t seed, float scale)
+{
+    float *host = calloc(n > 0 ? n : 1, sizeof *host);
+    if (host == nullptr) {
+        abort();
+    }
+    uint64_t state = seed;
+    for (size_t i = 0; i < n; i++) {
+        const double unit = (double)(splitmix64(&state) >> 11) / 9007199254740992.0;
+        host[i] = (float)((2.0 * unit - 1.0) * (double)scale);
+    }
+    float *device = device_alloc(n * sizeof *host);
+    upload_to(device, host, n * sizeof *host);
+    free(host);
+    return device;
+}
+
+/* rows x k weights of a quantized type: random bytes, each f16 scale a valid small number. */
+static uint8_t *random_weights(enum rf_qtype type, size_t rows, size_t k, uint64_t seed)
+{
+    const size_t block_bytes = rf_qtype_block_bytes(type);
+    const size_t bytes = rows * rf_qtype_row_bytes(type, (uint32_t)k);
+    uint8_t *host = malloc(bytes);
+    if (host == nullptr) {
+        abort();
+    }
+    uint64_t state = seed;
+    for (size_t i = 0; i < bytes; i++) {
+        host[i] = (uint8_t)splitmix64(&state);
+    }
+    /* where each block keeps its f16 scales */
+    size_t at[2] = {0, 0};
+    size_t halves = 1;
+    if (type == RF_Q4_K) {
+        at[1] = 2;
+        halves = 2;
+    } else if (type == RF_Q6_K) {
+        at[0] = 208;
+    }
+    for (size_t b = 0; b < bytes / block_bytes; b++) {
+        for (size_t i = 0; i < halves; i++) {
+            const uint64_t r = splitmix64(&state);
+            const uint16_t d = (uint16_t)((3 + r % 8) << 10 | ((r >> 8) & 0x3FFU));
+            memcpy(host + b * block_bytes + at[i], &d, 2);
+        }
+    }
+    uint8_t *device = device_alloc(bytes);
+    upload_to(device, host, bytes);
+    free(host);
+    return device;
+}
+
+static void release(void *device)
+{
+    if (device != nullptr) {
+        (void)RF_HIP_CHECK(hipFree(device));
+    }
+}
+
+/* Two device ranges hold the same bytes. */
+static void same_bits(const char *what, unsigned token, const void *a, const void *b, size_t bytes)
+{
+    uint8_t *ha = malloc(bytes);
+    uint8_t *hb = malloc(bytes);
+    if (ha == nullptr || hb == nullptr) {
+        abort();
+    }
+    if (RF_CHECK(RF_HIP_CHECK(hipDeviceSynchronize())) &&
+        RF_CHECK(RF_HIP_CHECK(hipMemcpy(ha, a, bytes, hipMemcpyDeviceToHost))) &&
+        RF_CHECK(RF_HIP_CHECK(hipMemcpy(hb, b, bytes, hipMemcpyDeviceToHost)))) {
+        for (size_t i = 0; i < bytes; i++) {
+            if (ha[i] != hb[i]) {
+                rf_test_fail(__FILE__, __LINE__, "%s, token %u: differs from byte %zu on", what,
+                             token, i);
+                break;
+            }
+        }
+    }
+    free(hb);
+    free(ha);
+}
+
+static void expect_invalid(hipError_t e)
+{
+    RF_CHECK_INT_EQ(e, hipErrorInvalidValue);
+}
+
+static void require_gpu(void)
+{
+    if (!rf_gpu_available()) {
+        RF_SKIP("no GPU");
+    }
+}
+
+enum : size_t {
+    N = 2304,
+    PAD = 64 /* floats between one token's input and the next, to test strides */
+};
+
+/* --- dense matvecs ---------------------------------------------------------------------- */
+
+static void check_segments(uint32_t k, uint32_t tokens)
+{
+    enum : size_t {
+        SEGMENTS = 3
+    };
+    static const uint32_t rows[SEGMENTS] = {40, 33, 64};
+    const size_t stride = k + PAD;
+    struct rf_q4_k_segment batch[SEGMENTS];
+    uint8_t *w[SEGMENTS];
+    float *y[SEGMENTS];
+    float *x = random_device(tokens * stride, k + tokens, 1.0f);
+    for (size_t s = 0; s < SEGMENTS; s++) {
+        w[s] = random_weights(RF_Q4_K, rows[s], k, 10 + s);
+        y[s] = device_alloc((size_t)tokens * rows[s] * sizeof(float));
+        batch[s] = (struct rf_q4_k_segment){
+            .weights = w[s], .x = x, .y = y[s], .rows = rows[s], .x_stride = stride};
+    }
+    batch[1].x = x + 0; /* segments may share inputs */
+    RF_CHECK(RF_HIP_CHECK(rf_matvec_q4_k_segments_tokens(batch, SEGMENTS, k, tokens, nullptr)));
+    float *one = device_alloc(64 * sizeof(float));
+    for (uint32_t t = 0; t < tokens; t++) {
+        for (size_t s = 0; s < SEGMENTS; s++) {
+            const struct rf_q4_k_segment alone = {
+                .weights = w[s], .x = x + t * stride, .y = one, .rows = rows[s]};
+            RF_CHECK(RF_HIP_CHECK(rf_matvec_q4_k_segments(&alone, 1, k, nullptr)));
+            same_bits("q4_k segment", t, y[s] + (size_t)t * rows[s], one, rows[s] * sizeof(float));
+        }
+    }
+    release(one);
+    for (size_t s = 0; s < SEGMENTS; s++) {
+        release(w[s]);
+        release(y[s]);
+    }
+    release(x);
+}
+
+RF_TEST(q4_k_segments_give_each_token_its_own_bits)
+{
+    require_gpu();
+    for (uint32_t tokens = 1; tokens <= RF_Q4_K_MAX_TOKENS; tokens++) {
+        check_segments(N, tokens);   /* the unrolled k = 2304 kernel */
+        check_segments(512, tokens); /* the general one */
+    }
+    const struct rf_q4_k_segment seg = {.rows = 0};
+    expect_invalid(rf_matvec_q4_k_segments_tokens(&seg, 1, N, 0, nullptr));
+    expect_invalid(rf_matvec_q4_k_segments_tokens(&seg, 1, N, RF_Q4_K_MAX_TOKENS + 1, nullptr));
+}
+
+RF_TEST(q6_k_gives_each_token_its_own_bits)
+{
+    require_gpu();
+    const uint32_t rows = 50;
+    const uint32_t k = 512;
+    const size_t stride = k + PAD;
+    uint8_t *w = random_weights(RF_Q6_K, rows, k, 3);
+    float *one = device_alloc(rows * sizeof(float));
+    for (uint32_t tokens = 1; tokens <= RF_BATCH_MAX; tokens++) {
+        float *x = random_device(tokens * stride, tokens, 1.0f);
+        float *y = device_alloc((size_t)tokens * (rows + 3) * sizeof(float));
+        RF_CHECK(RF_HIP_CHECK(
+            rf_matvec_q6_k_tokens(w, rows, k, x, stride, y, rows + 3, tokens, nullptr)));
+        for (uint32_t t = 0; t < tokens; t++) {
+            RF_CHECK(RF_HIP_CHECK(rf_matvec_q6_k(w, rows, k, x + t * stride, one, nullptr)));
+            same_bits("q6_k", t, y + (size_t)t * (rows + 3), one, rows * sizeof(float));
+        }
+        release(y);
+        release(x);
+    }
+    release(one);
+    release(w);
+}
+
+/* --- grouped experts -------------------------------------------------------------------- */
+
+enum : uint32_t {
+    EXPERTS = 6,
+    USED = 4,
+    FF = 128 /* gate+up rows 2 * FF, down k = FF */
+};
+
+/* Each token picks USED different experts; neighbours share some. */
+static void random_ids(int32_t *ids, uint32_t tokens, uint64_t seed)
+{
+    uint64_t state = seed;
+    for (uint32_t t = 0; t < tokens; t++) {
+        bool taken[EXPERTS] = {false};
+        for (uint32_t j = 0; j < USED; j++) {
+            uint32_t e = (uint32_t)(splitmix64(&state) % EXPERTS);
+            while (taken[e]) {
+                e = (e + 1) % EXPERTS;
+            }
+            taken[e] = true;
+            ids[t * USED + j] = (int32_t)e;
+        }
+    }
+}
+
+static void check_groups(const int32_t *ids, uint32_t picks, const struct rf_moe_groups *got)
+{
+    uint32_t count = 0;
+    for (uint32_t p = 0; p < picks; p++) {
+        uint32_t u = 0;
+        while (u < count && got->expert[u] != ids[p]) {
+            u++;
+        }
+        if (u == count) {
+            if (!RF_CHECK(count < got->count) || !RF_CHECK_INT_EQ(got->expert[count], ids[p])) {
+                return;
+            }
+            count++;
+        }
+        RF_CHECK((got->members[u] >> p) & 1U);
+    }
+    RF_CHECK_UINT_EQ(got->count, count);
+    uint64_t all = 0;
+    for (uint32_t u = 0; u < got->count; u++) {
+        RF_CHECK((all & got->members[u]) == 0); /* each pick in one group */
+        all |= got->members[u];
+    }
+    RF_CHECK(all == (picks == 64 ? ~0ULL : (1ULL << picks) - 1));
+}
+
+struct moe_weights {
+    uint8_t *gate_up;
+    size_t gate_up_stride;
+    uint8_t *down;
+    size_t down_stride;
+    enum rf_qtype down_type;
+};
+
+static void check_grouped(const struct moe_weights *w, uint32_t k, uint32_t tokens, uint64_t seed)
+{
+    const uint32_t picks = tokens * USED;
+    int32_t host_ids[RF_MOE_MAX_PICKS];
+    random_ids(host_ids, tokens, seed);
+    int32_t *ids = device_alloc(sizeof host_ids);
+    upload_to(ids, host_ids, picks * sizeof(int32_t));
+    struct rf_moe_groups *groups = device_alloc(sizeof *groups);
+    const size_t stride = k + PAD;
+    float *x = random_device(tokens * stride, seed + 1, 1.0f);
+    float *s = device_alloc((size_t)picks * FF * sizeof(float));
+    float *picked = device_alloc((size_t)picks * N * sizeof(float));
+    float *weights = random_device(picks, seed + 2, 1.0f);
+    float *out = device_alloc((size_t)tokens * N * sizeof(float));
+    const bool q8 = w->down_type == RF_Q8_0;
+
+    RF_CHECK(RF_HIP_CHECK(rf_moe_group(ids, picks, groups, nullptr)));
+    RF_CHECK(RF_HIP_CHECK(rf_moe_matvec_situ_q4_k_grouped(w->gate_up, w->gate_up_stride, 2 * FF, k,
+                                                          groups, picks, USED, x, stride, 1.5f,
+                                                          6.0f, s, nullptr)));
+    RF_CHECK(RF_HIP_CHECK((q8 ? rf_moe_matvec_q8_0_grouped : rf_moe_matvec_q5_0_grouped)(
+        w->down, w->down_stride, N, FF, groups, picks, s, picked, nullptr)));
+    RF_CHECK(RF_HIP_CHECK(rf_moe_weighted_sum(picked, weights, USED, N, tokens, out, nullptr)));
+    struct rf_moe_groups host_groups;
+    if (RF_CHECK(RF_HIP_CHECK(
+            hipMemcpy(&host_groups, groups, sizeof host_groups, hipMemcpyDeviceToHost)))) {
+        check_groups(host_ids, picks, &host_groups);
+    }
+
+    float *s_one = device_alloc((size_t)USED * FF * sizeof(float));
+    float *out_one = device_alloc(N * sizeof(float));
+    for (uint32_t t = 0; t < tokens; t++) {
+        RF_CHECK(RF_HIP_CHECK(rf_moe_matvec_situ_q4_k(w->gate_up, w->gate_up_stride, 2 * FF, k,
+                                                      ids + (size_t)t * USED, USED, x + t * stride,
+                                                      0, 1.5f, 6.0f, s_one, nullptr)));
+        same_bits("grouped situ", t, s + (size_t)t * USED * FF, s_one,
+                  (size_t)USED * FF * sizeof(float));
+        RF_CHECK(RF_HIP_CHECK((q8 ? rf_moe_matvec_sum_q8_0 : rf_moe_matvec_sum_q5_0)(
+            w->down, w->down_stride, N, FF, ids + (size_t)t * USED, weights + (size_t)t * USED,
+            USED, s + (size_t)t * USED * FF, out_one, nullptr)));
+        same_bits("grouped down + weighted sum", t, out + (size_t)t * N, out_one,
+                  N * sizeof(float));
+    }
+    /* the token kernels: the same again */
+    float *s_tokens = device_alloc((size_t)picks * FF * sizeof(float));
+    float *out_tokens = device_alloc((size_t)tokens * N * sizeof(float));
+    RF_CHECK(RF_HIP_CHECK(rf_moe_matvec_situ_q4_k_tokens(w->gate_up, w->gate_up_stride, 2 * FF, k,
+                                                         ids, USED, tokens, x, stride, 1.5f, 6.0f,
+                                                         s_tokens, nullptr)));
+    RF_CHECK(RF_HIP_CHECK((q8 ? rf_moe_matvec_sum_q8_0_tokens : rf_moe_matvec_sum_q5_0_tokens)(
+        w->down, w->down_stride, N, FF, ids, weights, USED, tokens, s, out_tokens, nullptr)));
+    same_bits("situ tokens", 0, s_tokens, s, (size_t)picks * FF * sizeof(float));
+    same_bits("sum tokens", 0, out_tokens, out, (size_t)tokens * N * sizeof(float));
+
+    void *all[] = {ids, groups, x, s, picked, weights, out, s_one, out_one, s_tokens, out_tokens};
+    for (size_t i = 0; i < sizeof all / sizeof all[0]; i++) {
+        release(all[i]);
+    }
+}
+
+static void check_grouped_format(enum rf_qtype down_type)
+{
+    for (uint32_t k = 512; k <= N; k += N - 512) { /* the general and the unrolled kernel */
+        struct moe_weights w = {.down_type = down_type};
+        w.gate_up_stride = (size_t)2 * FF * rf_qtype_row_bytes(RF_Q4_K, k);
+        w.down_stride = (size_t)N * rf_qtype_row_bytes(down_type, FF);
+        w.gate_up = random_weights(RF_Q4_K, (size_t)EXPERTS * 2 * FF, k, k);
+        w.down = random_weights(down_type, (size_t)EXPERTS * N, FF, k + 1);
+        for (uint32_t tokens = 1; tokens <= RF_BATCH_MAX; tokens++) {
+            check_grouped(&w, k, tokens, 100 * tokens + k);
+        }
+        release(w.gate_up);
+        release(w.down);
+    }
+}
+
+RF_TEST(grouped_experts_give_each_token_its_own_bits_q8_0)
+{
+    require_gpu();
+    check_grouped_format(RF_Q8_0);
+}
+
+RF_TEST(grouped_experts_give_each_token_its_own_bits_q5_0)
+{
+    require_gpu();
+    check_grouped_format(RF_Q5_0);
+}
+
+RF_TEST(grouped_experts_reject_bad_arguments)
+{
+    require_gpu();
+    struct rf_moe_groups *groups = device_alloc(sizeof *groups);
+    float *f = device_alloc(4096);
+    uint8_t *w = device_alloc(4096);
+    int32_t *ids = device_alloc(4096);
+    expect_invalid(rf_moe_group(ids, RF_MOE_MAX_PICKS + 1, groups, nullptr));
+    expect_invalid(rf_moe_group(ids, 4, nullptr, nullptr));
+    expect_invalid(rf_moe_matvec_situ_q4_k_grouped(w, 0, 2, 256, groups, 4, 0, f, 0, 1.0f, 0.0f, f,
+                                                   nullptr)); /* n_used */
+    expect_invalid(rf_moe_matvec_situ_q4_k_grouped(w, 0, 2, 256, groups, 4, 1, f, 0, 0.0f, 0.0f, f,
+                                                   nullptr)); /* beta */
+    expect_invalid(rf_moe_matvec_situ_q4_k_grouped(w, 0, 3, 256, groups, 4, 1, f, 0, 1.0f, 0.0f, f,
+                                                   nullptr)); /* odd rows */
+    expect_invalid(rf_moe_matvec_q8_0_grouped(w, 0, 2, 100, groups, 4, f, f, nullptr));
+    expect_invalid(
+        rf_moe_matvec_q5_0_grouped(w, 0, 2, 64, groups, RF_MOE_MAX_PICKS + 1, f, f, nullptr));
+    expect_invalid(rf_moe_weighted_sum(f, f, 0, 4, 1, f, nullptr));
+    expect_invalid(rf_moe_weighted_sum(f, f, 8, 4, 9, f, nullptr));
+    expect_invalid(rf_moe_matvec_sum_q8_0_tokens(w, 0, 2, 64, ids, f, 1, 0, f, f, nullptr));
+    expect_invalid(
+        rf_moe_matvec_situ_q4_k_tokens(w, 0, 2, 256, ids, 1, 0, f, 0, 1.0f, 0.0f, f, nullptr));
+    release(ids);
+    release(w);
+    release(f);
+    release(groups);
+}
+
+/* --- small kernels ---------------------------------------------------------------------- */
+
+RF_TEST(mix_gives_each_token_its_own_bits)
+{
+    require_gpu();
+    const uint32_t tokens = 5;
+    const uint32_t count = 3;
+    const uint32_t columns = 3;
+    float *states[3];
+    struct rf_mix_states batch = {.count = count, .tokens = tokens, .stride = N};
+    for (uint32_t i = 0; i < count; i++) {
+        states[i] = random_device(tokens * N, 20 + i, ldexpf(1.0f, (int)(3 * i) - 4));
+        batch.state[i] = states[i];
+    }
+    float *query = random_device((size_t)columns * N, 30, 0.2f);
+    float *weights = random_device((size_t)columns * N, 31, 2.0f);
+    const struct rf_norm_after norm = {.weight = {weights, weights + N, weights + 2 * N},
+                                       .eps = 1e-6f};
+    float *out = device_alloc((size_t)tokens * columns * N * sizeof(float));
+    float *normed = device_alloc((size_t)tokens * columns * N * sizeof(float));
+    float *one = device_alloc((size_t)columns * N * sizeof(float));
+    const float scale = 1.0f / sqrtf((float)N);
+    RF_CHECK(RF_HIP_CHECK(rf_mix(batch, query, columns, N, 1e-6f, scale, out, nullptr)));
+    RF_CHECK(
+        RF_HIP_CHECK(rf_mix_norm(batch, query, columns, N, 1e-6f, scale, &norm, normed, nullptr)));
+    for (uint32_t t = 0; t < tokens; t++) {
+        struct rf_mix_states alone = {.count = count};
+        for (uint32_t i = 0; i < count; i++) {
+            alone.state[i] = states[i] + (size_t)t * N;
+        }
+        const size_t at = (size_t)t * columns * N;
+        RF_CHECK(RF_HIP_CHECK(rf_mix(alone, query, columns, N, 1e-6f, scale, one, nullptr)));
+        same_bits("mix", t, out + at, one, (size_t)columns * N * sizeof(float));
+        RF_CHECK(
+            RF_HIP_CHECK(rf_mix_norm(alone, query, columns, N, 1e-6f, scale, &norm, one, nullptr)));
+        same_bits("mix + norm", t, normed + at, one, (size_t)columns * N * sizeof(float));
+    }
+    batch.tokens = RF_BATCH_MAX + 1;
+    expect_invalid(rf_mix(batch, query, 1, N, 1e-6f, scale, out, nullptr));
+    batch.tokens = 2;
+    batch.stride = N - 4;
+    expect_invalid(rf_mix(batch, query, 1, N, 1e-6f, scale, out, nullptr));
+    void *all[] = {states[0], states[1], states[2], query, weights, out, normed, one};
+    for (size_t i = 0; i < sizeof all / sizeof all[0]; i++) {
+        release(all[i]);
+    }
+}
+
+RF_TEST(loop_controller_gives_each_token_its_own_bits)
+{
+    require_gpu();
+    const uint32_t tokens = 6;
+    const uint32_t rank = 64;
+    const size_t cur_stride = 3 * N; /* as a mix column */
+    float *cur = random_device(tokens * cur_stride, 1, 4.0f);
+    float *message = random_device((size_t)tokens * 4 * N, 2, 1.0f);
+    float *w = random_device((size_t)3 * rank * N, 3, 0.05f);
+    float *low = device_alloc((size_t)tokens * rank * sizeof(float));
+    float *out = device_alloc((size_t)tokens * N * sizeof(float));
+    float *one = device_alloc(N * sizeof(float));
+    struct rf_loop_controller_args a = {.cur = cur,
+                                        .message = message + N,
+                                        .down = w,
+                                        .gain = w + (size_t)rank * N,
+                                        .forget = w + (size_t)2 * rank * N,
+                                        .n = N,
+                                        .rank = rank,
+                                        .eps = 1e-6f,
+                                        .low = low,
+                                        .out = out,
+                                        .tokens = tokens,
+                                        .cur_stride = cur_stride,
+                                        .message_stride = 4 * N};
+    RF_CHECK(RF_HIP_CHECK(rf_loop_controller(&a, nullptr)));
+    for (uint32_t t = 0; t < tokens; t++) {
+        struct rf_loop_controller_args alone = a;
+        alone.cur = cur + t * cur_stride;
+        alone.message = message + N + (size_t)t * 4 * N;
+        alone.out = one;
+        alone.tokens = 1;
+        alone.cur_stride = 0;
+        alone.message_stride = 0;
+        RF_CHECK(RF_HIP_CHECK(rf_loop_controller(&alone, nullptr)));
+        same_bits("controller", t, out + (size_t)t * N, one, N * sizeof(float));
+    }
+    a.cur_stride = N + 2; /* not a whole number of float4s */
+    expect_invalid(rf_loop_controller(&a, nullptr));
+    a.cur_stride = N;
+    a.tokens = RF_BATCH_MAX + 1;
+    expect_invalid(rf_loop_controller(&a, nullptr));
+    void *all[] = {cur, message, w, low, out, one};
+    for (size_t i = 0; i < sizeof all / sizeof all[0]; i++) {
+        release(all[i]);
+    }
+}
+
+/* A batch of convolutions against one token at a time, then rollback to each prefix. */
+static void check_conv(bool taps, bool add)
+{
+    const uint32_t tokens = 7;
+    const uint32_t heads = 4;
+    const uint32_t channels = 512;
+    float *x = random_device((size_t)tokens * channels, 1, 2.0f);
+    float *weight = random_device((size_t)channels * 4, 2, 0.5f);
+    float *tap = taps ? random_device((size_t)tokens * heads * 4, 3, 0.5f) : nullptr;
+    float *base = random_device((size_t)tokens * channels, 4, 4.0f);
+    float *history = random_device((size_t)channels * 3, 5, 2.0f);
+    float *start = device_alloc((size_t)channels * 3 * sizeof(float));
+    RF_CHECK(RF_HIP_CHECK(
+        hipMemcpy(start, history, (size_t)channels * 3 * sizeof(float), hipMemcpyDeviceToDevice)));
+    float *backup = device_alloc((size_t)channels * RF_CONV_BACKUP * sizeof(float));
+    float *y = device_alloc((size_t)tokens * channels * sizeof(float));
+    float *sum = device_alloc((size_t)tokens * channels * sizeof(float));
+    const struct rf_conv_args batch = {.x = x,
+                                       .weight = weight,
+                                       .taps = tap,
+                                       .heads = heads,
+                                       .history = history,
+                                       .backup = backup,
+                                       .channels = channels,
+                                       .inv_scale = 1.0f / 3.0f,
+                                       .y = y,
+                                       .base = add ? base : nullptr,
+                                       .sum = add ? sum : nullptr,
+                                       .tokens = tokens};
+    RF_CHECK(RF_HIP_CHECK(rf_short_conv(&batch, nullptr)));
+
+    /* one at a time, from the same start; the history after each token kept */
+    float *h = device_alloc((size_t)channels * 3 * sizeof(float));
+    float *after = device_alloc((size_t)(tokens + 1) * channels * 3 * sizeof(float));
+    float *y1 = device_alloc(channels * sizeof(float));
+    float *sum1 = device_alloc(channels * sizeof(float));
+    const size_t h_bytes = (size_t)channels * 3 * sizeof(float);
+    RF_CHECK(RF_HIP_CHECK(hipMemcpy(h, start, h_bytes, hipMemcpyDeviceToDevice)));
+    RF_CHECK(RF_HIP_CHECK(hipMemcpy(after, start, h_bytes, hipMemcpyDeviceToDevice)));
+    for (uint32_t t = 0; t < tokens; t++) {
+        const struct rf_conv_args one = {.x = x + (size_t)t * channels,
+                                         .weight = weight,
+                                         .taps = taps ? tap + (size_t)t * heads * 4 : nullptr,
+                                         .heads = heads,
+                                         .history = h,
+                                         .channels = channels,
+                                         .inv_scale = 1.0f / 3.0f,
+                                         .y = y1,
+                                         .base = add ? base + (size_t)t * channels : nullptr,
+                                         .sum = add ? sum1 : nullptr};
+        RF_CHECK(RF_HIP_CHECK(rf_short_conv(&one, nullptr)));
+        same_bits("conv", t, y + (size_t)t * channels, y1, channels * sizeof(float));
+        if (add) {
+            same_bits("conv + add", t, sum + (size_t)t * channels, sum1, channels * sizeof(float));
+        }
+        RF_CHECK(RF_HIP_CHECK(hipMemcpy(after + (size_t)(t + 1) * channels * 3, h, h_bytes,
+                                        hipMemcpyDeviceToDevice)));
+    }
+    same_bits("history after the batch", tokens, history, h, h_bytes);
+    for (uint32_t keep = 0; keep <= tokens; keep++) {
+        RF_CHECK(RF_HIP_CHECK(rf_conv_rollback(history, backup, channels, keep, nullptr)));
+        same_bits("rolled back history", keep, history, after + (size_t)keep * channels * 3,
+                  h_bytes);
+    }
+    void *all[] = {x, weight, tap, base, history, start, backup, y, sum, h, after, y1, sum1};
+    for (size_t i = 0; i < sizeof all / sizeof all[0]; i++) {
+        release(all[i]);
+    }
+}
+
+RF_TEST(convolution_gives_each_token_its_own_bits_and_rolls_back)
+{
+    require_gpu();
+    check_conv(false, false);
+    check_conv(true, false);
+    check_conv(false, true);
+}
+
+enum : uint32_t {
+    HEADS = 6,
+    HEADS_KV = 2,
+    D = RF_HEAD_DIM,
+    REL = 16
+};
+
+RF_TEST(attention_prep_gives_each_token_its_own_bits)
+{
+    require_gpu();
+    const uint32_t tokens = 5;
+    const size_t q_n = (size_t)HEADS * D;
+    const size_t kv_n = (size_t)HEADS_KV * D;
+    const size_t rel_n = (size_t)HEADS * REL;
+    float *q = random_device(tokens * q_n, 1, 8.0f);
+    float *k = random_device(tokens * kv_n, 2, 8.0f);
+    float *v = random_device(tokens * kv_n, 3, 8.0f);
+    float *rel = random_device(tokens * rel_n, 4, 8.0f);
+    float *k_taps = random_device((size_t)tokens * HEADS_KV * 4, 5, 0.5f);
+    float *v_taps = random_device((size_t)tokens * HEADS_KV * 4, 6, 0.5f);
+    float *k_hist = random_device(kv_n * 3, 7, 2.0f);
+    float *v_hist = random_device(kv_n * 3, 8, 2.0f);
+    float *q_scale = random_device(q_n, 9, 2.0f);
+    float *rel_scale = random_device(rel_n, 10, 2.0f);
+    float *k_conv = random_device(kv_n * 4, 11, 0.5f);
+    float *v_conv = random_device(kv_n * 4, 12, 0.5f);
+    uint16_t *k_cache = device_alloc(tokens * kv_n * sizeof(uint16_t));
+    uint16_t *v_cache = device_alloc(tokens * kv_n * sizeof(uint16_t));
+    /* the one-token copies, run first: the batch works in place */
+    float *q1 = device_alloc(tokens * q_n * sizeof(float));
+    float *k1 = device_alloc(tokens * kv_n * sizeof(float));
+    float *v1 = device_alloc(tokens * kv_n * sizeof(float));
+    float *rel1 = device_alloc(tokens * rel_n * sizeof(float));
+    float *k_hist1 = device_alloc(kv_n * 3 * sizeof(float));
+    float *v_hist1 = device_alloc(kv_n * 3 * sizeof(float));
+    uint16_t *k_cache1 = device_alloc(tokens * kv_n * sizeof(uint16_t));
+    uint16_t *v_cache1 = device_alloc(tokens * kv_n * sizeof(uint16_t));
+    const struct {
+        void *to;
+        const void *from;
+        size_t bytes;
+    } copies[] = {{q1, q, tokens * q_n * 4},    {k1, k, tokens * kv_n * 4},
+                  {v1, v, tokens * kv_n * 4},   {rel1, rel, tokens * rel_n * 4},
+                  {k_hist1, k_hist, kv_n * 12}, {v_hist1, v_hist, kv_n * 12}};
+    for (size_t i = 0; i < sizeof copies / sizeof copies[0]; i++) {
+        RF_CHECK(RF_HIP_CHECK(
+            hipMemcpy(copies[i].to, copies[i].from, copies[i].bytes, hipMemcpyDeviceToDevice)));
+    }
+    struct rf_attention_prep_args a = {.q_scale = q_scale,
+                                       .k_conv = k_conv,
+                                       .v_conv = v_conv,
+                                       .rel_scale = rel_scale,
+                                       .heads = HEADS,
+                                       .heads_kv = HEADS_KV,
+                                       .n_rel = REL,
+                                       .qk_threshold = 3.5f,
+                                       .rel_threshold = 2.0f,
+                                       .tau = {1.0f, 1.1f, 1.2f, 1.3f, 1.4f},
+                                       .conv_scale = 1.0f / 3.0f,
+                                       .v_eps = 1e-6f};
+    for (uint32_t t = 0; t < tokens; t++) {
+        struct rf_attention_prep_args one = a;
+        one.q = q1 + t * q_n;
+        one.k = k1 + t * kv_n;
+        one.v = v1 + t * kv_n;
+        one.rel = rel1 + t * rel_n;
+        one.k_taps = k_taps + (size_t)t * HEADS_KV * 4;
+        one.v_taps = v_taps + (size_t)t * HEADS_KV * 4;
+        one.k_history = k_hist1;
+        one.v_history = v_hist1;
+        one.k_cache = k_cache1 + t * kv_n;
+        one.v_cache = v_cache1 + t * kv_n;
+        one.tau[0] = a.tau[t];
+        RF_CHECK(RF_HIP_CHECK(rf_attention_prep(&one, nullptr)));
+    }
+    a.q = q;
+    a.k = k;
+    a.v = v;
+    a.rel = rel;
+    a.k_taps = k_taps;
+    a.v_taps = v_taps;
+    a.k_history = k_hist;
+    a.v_history = v_hist;
+    a.k_cache = k_cache;
+    a.v_cache = v_cache;
+    a.tokens = tokens;
+    RF_CHECK(RF_HIP_CHECK(rf_attention_prep(&a, nullptr)));
+    same_bits("prep q", 0, q, q1, tokens * q_n * sizeof(float));
+    same_bits("prep k", 0, k, k1, tokens * kv_n * sizeof(float));
+    same_bits("prep v", 0, v, v1, tokens * kv_n * sizeof(float));
+    same_bits("prep rel", 0, rel, rel1, tokens * rel_n * sizeof(float));
+    same_bits("prep k history", 0, k_hist, k_hist1, kv_n * 3 * sizeof(float));
+    same_bits("prep v history", 0, v_hist, v_hist1, kv_n * 3 * sizeof(float));
+    same_bits("prep k cache", 0, k_cache, k_cache1, tokens * kv_n * sizeof(uint16_t));
+    same_bits("prep v cache", 0, v_cache, v_cache1, tokens * kv_n * sizeof(uint16_t));
+    a.tokens = RF_BATCH_MAX + 1;
+    expect_invalid(rf_attention_prep(&a, nullptr));
+    void *all[] = {q,       k,         v,       rel,     k_taps,   v_taps,  k_hist, v_hist,
+                   q_scale, rel_scale, k_conv,  v_conv,  k_cache,  v_cache, q1,     k1,
+                   v1,      rel1,      k_hist1, v_hist1, k_cache1, v_cache1};
+    for (size_t i = 0; i < sizeof all / sizeof all[0]; i++) {
+        release(all[i]);
+    }
+}
+
+/* Query t of a batch sees n_keys + t keys, as if it came alone after the ones before it. */
+static void check_attention(uint32_t window, bool with_gate)
+{
+    const uint32_t queries = 6;
+    const uint32_t keys = 40; /* the first query's */
+    const uint32_t total = keys + queries - 1;
+    const size_t q_n = (size_t)HEADS * D;
+    const size_t kv_n = (size_t)HEADS_KV * D;
+    uint16_t host_cache[2][45 * 2 * 128];
+    uint64_t state = 99;
+    for (size_t c = 0; c < 2; c++) {
+        for (size_t i = 0; i < total * kv_n; i++) {
+            const float value =
+                (float)((double)(splitmix64(&state) >> 11) / 9007199254740992.0 - 0.5);
+            _Float16 h = (_Float16)value;
+            memcpy(&host_cache[c][i], &h, sizeof h);
+        }
+    }
+    uint16_t *k_cache = device_alloc(total * kv_n * sizeof(uint16_t));
+    uint16_t *v_cache = device_alloc(total * kv_n * sizeof(uint16_t));
+    upload_to(k_cache, host_cache[0], total * kv_n * sizeof(uint16_t));
+    upload_to(v_cache, host_cache[1], total * kv_n * sizeof(uint16_t));
+    float *q = random_device(queries * q_n, 1, 1.0f);
+    float *rel = random_device((size_t)queries * HEADS * REL, 2, 1.0f);
+    float *rel_bias = random_device((size_t)8 * REL, 3, 1.0f);
+    float *sink = random_device((size_t)queries * HEADS, 4, 1.0f);
+    float *gate = random_device(queries * q_n, 5, 2.0f);
+    float *out = device_alloc(queries * q_n * sizeof(float));
+    float *gated = device_alloc(queries * q_n * sizeof(float));
+    float *one = device_alloc(q_n * sizeof(float));
+    float *gated1 = device_alloc(q_n * sizeof(float));
+    struct rf_attention_args a = {.q = q,
+                                  .k_cache = k_cache,
+                                  .v_cache = v_cache,
+                                  .n_keys = keys,
+                                  .n_head = HEADS,
+                                  .n_head_kv = HEADS_KV,
+                                  .window = window,
+                                  .rel_bias = rel_bias,
+                                  .rel = rel,
+                                  .n_rel = REL,
+                                  .extent = 8,
+                                  .sink = sink,
+                                  .scale = 0.088f,
+                                  .out = out,
+                                  .gate = with_gate ? gate : nullptr,
+                                  .gated = with_gate ? gated : nullptr,
+                                  .n_queries = queries};
+    RF_CHECK(RF_HIP_CHECK(rf_attention(&a, nullptr)));
+    for (uint32_t t = 0; t < queries; t++) {
+        struct rf_attention_args alone = a;
+        alone.q = q + t * q_n;
+        alone.rel = rel + (size_t)t * HEADS * REL;
+        alone.sink = sink + (size_t)t * HEADS;
+        alone.gate = with_gate ? gate + t * q_n : nullptr;
+        alone.gated = with_gate ? gated1 : nullptr;
+        alone.n_keys = keys + t;
+        alone.out = one;
+        alone.n_queries = 0;
+        RF_CHECK(RF_HIP_CHECK(rf_attention(&alone, nullptr)));
+        same_bits("attention", t, out + t * q_n, one, q_n * sizeof(float));
+        if (with_gate) {
+            same_bits("gated attention", t, gated + t * q_n, gated1, q_n * sizeof(float));
+        }
+    }
+    a.n_queries = RF_BATCH_MAX + 1;
+    expect_invalid(rf_attention(&a, nullptr));
+    a.n_queries = 2;
+    a.n_keys = RF_ATTENTION_MAX_KEYS;
+    expect_invalid(rf_attention(&a, nullptr));
+    void *all[] = {k_cache, v_cache, q, rel, rel_bias, sink, gate, out, gated, one, gated1};
+    for (size_t i = 0; i < sizeof all / sizeof all[0]; i++) {
+        release(all[i]);
+    }
+}
+
+RF_TEST(attention_gives_each_query_its_own_bits)
+{
+    require_gpu();
+    check_attention(0, false);
+    check_attention(16, true); /* a sliding window that starts inside the batch */
+}
+
+RF_TEST(router_gives_each_token_its_own_bits_and_groups_the_picks)
+{
+    require_gpu();
+    enum : uint32_t {
+        E = 128,
+        K = 512,
+        TOKENS = 5
+    };
+    const uint32_t used = 8;
+    float *w = random_device((size_t)E * K, 1, 0.05f);
+    float *bias = random_device(E, 2, 0.1f);
+    const size_t stride = K + PAD;
+    float *x = random_device(TOKENS * stride, 3, 1.0f);
+    float *logits = device_alloc((size_t)TOKENS * E * sizeof(float));
+    float *probs = device_alloc((size_t)TOKENS * E * sizeof(float));
+    int32_t *ids = device_alloc((size_t)TOKENS * used * sizeof(int32_t));
+    float *norm = device_alloc((size_t)TOKENS * used * sizeof(float));
+    float *scaled = device_alloc((size_t)TOKENS * used * sizeof(float));
+    uint32_t *counter = device_alloc(sizeof(uint32_t));
+    struct rf_moe_groups *groups = device_alloc(sizeof *groups);
+    struct rf_moe_groups *groups1 = device_alloc(sizeof *groups1);
+    const struct rf_router_f32_args a = {.weights = w,
+                                         .x = x,
+                                         .k = K,
+                                         .bias = bias,
+                                         .n_expert = E,
+                                         .n_used = used,
+                                         .scale = 2.5f,
+                                         .logits = logits,
+                                         .probs = probs,
+                                         .ids = ids,
+                                         .norm = norm,
+                                         .scaled = scaled,
+                                         .counter = counter,
+                                         .tokens = TOKENS,
+                                         .x_stride = stride,
+                                         .groups = groups};
+    RF_CHECK(RF_HIP_CHECK(rf_router_f32(&a, nullptr)));
+    /* the separate router over the batch's logits, and the grouping on its own */
+    int32_t *ids1 = device_alloc((size_t)TOKENS * used * sizeof(int32_t));
+    float *norm1 = device_alloc((size_t)TOKENS * used * sizeof(float));
+    RF_CHECK(RF_HIP_CHECK(rf_router(logits, bias, E, used, TOKENS, nullptr, ids1, norm1, nullptr)));
+    RF_CHECK(RF_HIP_CHECK(rf_moe_group(ids, TOKENS * used, groups1, nullptr)));
+    same_bits("router ids", 0, ids1, ids, (size_t)TOKENS * used * sizeof(int32_t));
+    same_bits("router norm", 0, norm1, norm, (size_t)TOKENS * used * sizeof(float));
+    same_bits("groups", 0, groups1, groups, sizeof *groups);
+    float *one = device_alloc((size_t)E * sizeof(float));
+    float *scaled1 = device_alloc(used * sizeof(float));
+    for (uint32_t t = 0; t < TOKENS; t++) {
+        struct rf_router_f32_args alone = a;
+        alone.x = x + t * stride;
+        alone.tokens = 1;
+        alone.x_stride = 0;
+        alone.logits = one;
+        alone.probs = nullptr;
+        alone.ids = ids1;
+        alone.norm = norm1;
+        alone.scaled = scaled1;
+        alone.groups = nullptr;
+        RF_CHECK(RF_HIP_CHECK(rf_router_f32(&alone, nullptr)));
+        same_bits("router logits", t, logits + (size_t)t * E, one, E * sizeof(float));
+        same_bits("router ids", t, ids + (size_t)t * used, ids1, used * sizeof(int32_t));
+        same_bits("router scaled", t, scaled + (size_t)t * used, scaled1, used * sizeof(float));
+    }
+    uint32_t left = 1;
+    RF_CHECK(RF_HIP_CHECK(hipMemcpy(&left, counter, sizeof left, hipMemcpyDeviceToHost)));
+    RF_CHECK_UINT_EQ(left, 0);
+    struct rf_router_f32_args too_many = a;
+    too_many.tokens = RF_BATCH_MAX + 1;
+    expect_invalid(rf_router_f32(&too_many, nullptr));
+    void *all[] = {w,       bias,   x,       logits, probs, ids, norm,   scaled,
+                   counter, groups, groups1, ids1,   norm1, one, scaled1};
+    for (size_t i = 0; i < sizeof all / sizeof all[0]; i++) {
+        release(all[i]);
+    }
+}
+
+RF_TEST(argmax_takes_the_first_of_the_largest)
+{
+    require_gpu();
+    enum : uint32_t {
+        ROWS = 5,
+        COLS = 70001, /* not a multiple of anything */
+        STRIDE = 70016
+    };
+    float *host = malloc((size_t)ROWS * STRIDE * sizeof *host);
+    if (host == nullptr) {
+        abort();
+    }
+    uint64_t state = 7;
+    for (size_t i = 0; i < (size_t)ROWS * STRIDE; i++) {
+        host[i] = (float)((double)(splitmix64(&state) >> 11) / 9007199254740992.0);
+    }
+    const uint32_t at[ROWS][2] = {{0, 5}, {69999, 70000}, {12345, 12345}, {3, 40000}, {70000, 1}};
+    for (uint32_t r = 0; r < ROWS; r++) {
+        host[(size_t)r * STRIDE + at[r][0]] = 2.0f;
+        host[(size_t)r * STRIDE + at[r][1]] = 2.0f; /* a tie: the lower index wins */
+        host[(size_t)r * STRIDE + COLS] = 9.0f;     /* past n: not looked at */
+    }
+    host[(size_t)3 * STRIDE + 7] = NAN; /* passed over */
+    float *x = device_alloc((size_t)ROWS * STRIDE * sizeof *host);
+    upload_to(x, host, (size_t)ROWS * STRIDE * sizeof *host);
+    int32_t *out = device_alloc(ROWS * sizeof(int32_t));
+    int32_t got[ROWS] = {0};
+    if (RF_CHECK(RF_HIP_CHECK(rf_argmax_rows(x, ROWS, COLS, STRIDE, out, nullptr))) &&
+        RF_CHECK(RF_HIP_CHECK(hipMemcpy(got, out, sizeof got, hipMemcpyDeviceToHost)))) {
+        for (uint32_t r = 0; r < ROWS; r++) {
+            const uint32_t want = at[r][0] < at[r][1] ? at[r][0] : at[r][1];
+            RF_CHECK_INT_EQ(got[r], (int32_t)want);
+        }
+    }
+    expect_invalid(rf_argmax_rows(x, 65, COLS, STRIDE, out, nullptr));
+    expect_invalid(rf_argmax_rows(x, 1, 0, STRIDE, out, nullptr));
+    RF_CHECK(rf_argmax_rows(x, 0, COLS, STRIDE, out, nullptr) == hipSuccess);
+    release(out);
+    release(x);
+    free(host);
+}

@@ -1,0 +1,311 @@
+/*
+ * Model and GPU tiers: batches through the whole forward pass (rf_forward_batch) give each
+ * token the same bits as feeding the tokens one at a time, with and without llama.cpp's input
+ * rounding; rf_forward_rewind undoes the tail of a batch; argmax and the drafter's target
+ * features come out right.
+ *
+ * Needs RIFOSH_MODEL and a GPU. Labels: model, gpu.
+ */
+
+#include "rf_forward.h"
+#include "rf_gpu.h"
+#include "rf_model.h"
+#include "rf_ops.h"
+#include "rf_test.h"
+
+#include <hip/hip_runtime_api.h>
+
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+enum {
+    TOKENS = 20,
+    CONTEXT = 64
+};
+
+/* The golden prompt, then arbitrary tokens. */
+static const int32_t tokens[TOKENS] = {371,    151451, 149879, 151194, 149884, 1000,  2000,
+                                       3000,   4000,   5000,   6000,   7000,   8000,  9000,
+                                       100000, 120000, 140000, 160000, 180000, 199999};
+
+static const struct rf_model *load_model(void)
+{
+    static struct rf_model *model = nullptr;
+    if (model != nullptr) {
+        return model;
+    }
+    const char *path = getenv("RIFOSH_MODEL");
+    if (path == nullptr || *path == '\0') {
+        RF_SKIP("RIFOSH_MODEL is not set");
+    }
+    if (!rf_gpu_available()) {
+        RF_SKIP("no GPU");
+    }
+    char error[256] = "";
+    if (!rf_model_load(path, &model, error, sizeof error)) {
+        rf_test_fail(__FILE__, __LINE__, "loading %s: %s", path, error);
+        return nullptr;
+    }
+    return model;
+}
+
+static float *logits_for(size_t n)
+{
+    float *x = calloc(n * RF_VOCAB, sizeof *x);
+    if (x == nullptr) {
+        abort();
+    }
+    return x;
+}
+
+/* Ends the test executable: what follows cannot run without it. */
+static void must(bool ok, const char *what)
+{
+    if (!ok) {
+        rf_test_fail(__FILE__, __LINE__, "%s failed", what);
+        exit(1);
+    }
+}
+
+static struct rf_forward *create(const struct rf_model *m, bool llama_rounding)
+{
+    const struct rf_forward_options o = {.max_context = CONTEXT, .llama_rounding = llama_rounding};
+    struct rf_forward *f = nullptr;
+    must(rf_forward_create(m, &o, &f), "rf_forward_create");
+    return f;
+}
+
+/* The logits of every token fed one at a time. */
+static float *one_at_a_time(const struct rf_model *m, bool llama_rounding)
+{
+    struct rf_forward *f = create(m, llama_rounding);
+    float *want = logits_for(TOKENS);
+    for (size_t t = 0; t < TOKENS; t++) {
+        must(rf_forward_token(f, tokens[t], want + t * RF_VOCAB), "rf_forward_token");
+    }
+    rf_forward_free(f);
+    return want;
+}
+
+static uint32_t bits(float x)
+{
+    uint32_t b = 0;
+    memcpy(&b, &x, sizeof b);
+    return b;
+}
+
+static void same_logits(const char *what, size_t token, const float *got, const float *want)
+{
+    for (size_t i = 0; i < RF_VOCAB; i++) {
+        if (bits(got[i]) != bits(want[i])) {
+            rf_test_fail(__FILE__, __LINE__,
+                         "%s: token %zu differs first at logit %zu: %.9g vs %.9g", what, token, i,
+                         (double)got[i], (double)want[i]);
+            return;
+        }
+    }
+}
+
+/* Batches of every size from 1 to RF_BATCH_MAX, against one token at a time. */
+static void check_batches(bool llama_rounding)
+{
+    const struct rf_model *m = load_model();
+    float *want = one_at_a_time(m, llama_rounding);
+    static const uint32_t sizes[] = {8, 1, 5, 2, 4}; /* 20 tokens; 3, 6, 7 below */
+    static const uint32_t more[] = {3, 7, 6, 4};
+    float *got = logits_for(TOKENS);
+    for (int round = 0; round < 2; round++) {
+        const uint32_t *s = round == 0 ? sizes : more;
+        const size_t count =
+            round == 0 ? sizeof sizes / sizeof sizes[0] : sizeof more / sizeof more[0];
+        struct rf_forward *f = create(m, llama_rounding);
+        size_t at = 0;
+        for (size_t i = 0; i < count; i++) {
+            RF_REQUIRE(rf_forward_batch(f, tokens + at, s[i], got + at * RF_VOCAB, nullptr));
+            at += s[i];
+        }
+        RF_CHECK_UINT_EQ(rf_forward_position(f), at);
+        for (size_t t = 0; t < at; t++) {
+            same_logits(llama_rounding ? "batch, llama rounding" : "batch", t, got + t * RF_VOCAB,
+                        want + t * RF_VOCAB);
+        }
+        rf_forward_free(f);
+    }
+    free(got);
+    free(want);
+}
+
+RF_TEST(a_batch_gives_the_same_bits_as_one_token_at_a_time)
+{
+    check_batches(false);
+}
+
+RF_TEST(a_batch_with_llama_rounding_gives_the_same_bits)
+{
+    check_batches(true);
+}
+
+/*
+ * A speculative step: the batch holds the next real token and three wrong guesses; keeping
+ * only the real one and going on must give what feeding the real tokens did.
+ */
+RF_TEST(rewind_keeps_a_prefix_of_the_batch)
+{
+    const struct rf_model *m = load_model();
+    float *want = one_at_a_time(m, false);
+    float *got = logits_for(TOKENS);
+    for (uint32_t keep = 0; keep <= 3; keep++) {
+        struct rf_forward *f = create(m, false);
+        RF_REQUIRE(rf_forward_batch(f, tokens, 5, got, nullptr));
+        /* tokens 5 .. 5 + keep, then guesses that are wrong */
+        int32_t guess[4] = {tokens[5], tokens[6], tokens[7], 424242};
+        for (uint32_t i = keep; i < 4; i++) {
+            guess[i] = 77 + (int32_t)i;
+        }
+        RF_REQUIRE(rf_forward_batch(f, guess, 4, got + (size_t)5 * RF_VOCAB, nullptr));
+        RF_CHECK(!rf_forward_rewind(f, 5));
+        RF_REQUIRE(rf_forward_rewind(f, keep));
+        RF_CHECK_UINT_EQ(rf_forward_position(f), 5 + keep);
+        RF_CHECK(rf_forward_rewind(f, keep)); /* nothing more to undo */
+        RF_CHECK(!rf_forward_rewind(f, keep + 1));
+        const uint32_t next = 5 + keep;
+        for (uint32_t at = next; at < TOKENS;) {
+            const uint32_t n = TOKENS - at < 6 ? TOKENS - at : 6;
+            RF_REQUIRE(rf_forward_batch(f, tokens + at, n, got + (size_t)at * RF_VOCAB, nullptr));
+            at += n;
+        }
+        for (size_t t = 0; t < TOKENS; t++) {
+            same_logits("after rewind", t, got + t * RF_VOCAB, want + t * RF_VOCAB);
+        }
+        rf_forward_free(f);
+    }
+    free(got);
+    free(want);
+}
+
+RF_TEST(a_single_token_cannot_be_rewound)
+{
+    struct rf_forward *f = create(load_model(), false);
+    RF_REQUIRE(rf_forward_token(f, tokens[0], nullptr));
+    RF_CHECK(rf_forward_rewind(f, 1));
+    RF_CHECK(!rf_forward_rewind(f, 0));
+    RF_CHECK_UINT_EQ(rf_forward_position(f), 1);
+    rf_forward_free(f);
+}
+
+RF_TEST(argmax_is_the_first_largest_logit)
+{
+    const struct rf_model *m = load_model();
+    struct rf_forward *f = create(m, false);
+    float *logits = logits_for(RF_BATCH_MAX);
+    int32_t ids[RF_BATCH_MAX] = {0};
+    RF_REQUIRE(rf_forward_batch(f, tokens, RF_BATCH_MAX, logits, ids));
+    for (size_t t = 0; t < RF_BATCH_MAX; t++) {
+        const float *row = logits + t * RF_VOCAB;
+        size_t best = 0;
+        for (size_t i = 1; i < RF_VOCAB; i++) {
+            best = row[i] > row[best] ? i : best;
+        }
+        RF_CHECK_INT_EQ(ids[t], (int32_t)best);
+    }
+    /* argmax alone, without the logits copied out */
+    int32_t again[RF_BATCH_MAX] = {0};
+    RF_REQUIRE(rf_forward_reset(f));
+    RF_REQUIRE(rf_forward_batch(f, tokens, RF_BATCH_MAX, nullptr, again));
+    RF_CHECK_MEM_EQ(again, ids, sizeof ids);
+    free(logits);
+    rf_forward_free(f);
+}
+
+RF_TEST(bad_batches_are_refused)
+{
+    struct rf_forward *f = create(load_model(), false);
+    const int32_t bad[2] = {1, RF_VOCAB_PADDED};
+    const int32_t negative[1] = {-1};
+    RF_CHECK(!rf_forward_batch(f, tokens, 0, nullptr, nullptr));
+    RF_CHECK(!rf_forward_batch(f, tokens, RF_BATCH_MAX + 1, nullptr, nullptr));
+    RF_CHECK(!rf_forward_batch(f, bad, 2, nullptr, nullptr));
+    RF_CHECK(!rf_forward_batch(f, negative, 1, nullptr, nullptr));
+    RF_CHECK_UINT_EQ(rf_forward_position(f), 0);
+    /* the context ends at CONTEXT: a batch must fit */
+    for (uint32_t at = 0; at + RF_BATCH_MAX < CONTEXT - 4; at += RF_BATCH_MAX) { /* to 56 */
+        RF_REQUIRE(rf_forward_batch(f, tokens, RF_BATCH_MAX, nullptr, nullptr));
+    }
+    RF_REQUIRE(rf_forward_batch(f, tokens, 4, nullptr, nullptr));
+    RF_CHECK_UINT_EQ(rf_forward_position(f), CONTEXT - 4);
+    RF_CHECK(!rf_forward_batch(f, tokens, 5, nullptr, nullptr));
+    RF_CHECK(rf_forward_batch(f, tokens, 4, nullptr, nullptr));
+    RF_CHECK_UINT_EQ(rf_forward_position(f), CONTEXT);
+    rf_forward_free(f);
+}
+
+/* The trace of one tensor, kept on the host. */
+struct capture {
+    const char *name;
+    int slot;
+    float *host;
+    size_t count;
+};
+
+static void capture_trace(void *ctx, const char *name, int slot, void *data, size_t count)
+{
+    struct capture *c = ctx;
+    for (; c->name != nullptr; c++) {
+        if (strcmp(c->name, name) == 0 && c->slot == slot) {
+            c->count = count;
+            RF_CHECK(RF_HIP_CHECK(
+                hipMemcpy(c->host, data, count * sizeof(float), hipMemcpyDeviceToHost)));
+        }
+    }
+}
+
+/*
+ * The features are the inputs of the chosen visits: visit 5's is the prelude's last l_out
+ * (slot 4), visit 17's the first core pass's next to last (slot 16), RF_VISITS the final
+ * norm. (Visit 18's would be the prelude's output again: each pass starts from it.)
+ */
+RF_TEST(features_are_the_chosen_visit_inputs)
+{
+    const struct rf_model *m = load_model();
+    enum {
+        N = 3
+    };
+    static float l_out4[N * RF_HIDDEN];
+    static float l_out16[N * RF_HIDDEN];
+    static float norm[N * RF_HIDDEN];
+    struct capture want[] = {
+        {.name = "l_out", .slot = 4, .host = l_out4},
+        {.name = "l_out", .slot = 16, .host = l_out16},
+        {.name = "result_norm", .slot = -1, .host = norm},
+        {0},
+    };
+    const struct rf_forward_options o = {.max_context = CONTEXT,
+                                         .trace = capture_trace,
+                                         .trace_ctx = want,
+                                         .features = true,
+                                         .feature_visits = {5, 17, 0, RF_VISITS}};
+    struct rf_forward *f = nullptr;
+    RF_REQUIRE(rf_forward_create(m, &o, &f));
+    RF_REQUIRE(rf_forward_batch(f, tokens, N, nullptr, nullptr));
+    static float got[RF_BATCH_MAX * RF_FEATURES * RF_HIDDEN];
+    RF_REQUIRE(rf_forward_features(f) != nullptr);
+    RF_REQUIRE(
+        RF_HIP_CHECK(hipMemcpy(got, rf_forward_features(f), sizeof got, hipMemcpyDeviceToHost)));
+    for (size_t t = 0; t < N; t++) {
+        const float *row = got + t * RF_FEATURES * RF_HIDDEN;
+        RF_CHECK_MEM_EQ(row, l_out4 + t * RF_HIDDEN, RF_HIDDEN * sizeof(float));
+        RF_CHECK_MEM_EQ(row + RF_HIDDEN, l_out16 + t * RF_HIDDEN, RF_HIDDEN * sizeof(float));
+        RF_CHECK(row[(size_t)2 * RF_HIDDEN] != 0.0f); /* visit 0: the normalized embedding */
+        RF_CHECK_MEM_EQ(row + (size_t)3 * RF_HIDDEN, norm + t * RF_HIDDEN,
+                        RF_HIDDEN * sizeof(float));
+    }
+    RF_CHECK_UINT_EQ(want[0].count, (size_t)N * RF_HIDDEN);
+    rf_forward_free(f);
+
+    struct rf_forward *plain = create(m, false);
+    RF_CHECK(rf_forward_features(plain) == nullptr);
+    rf_forward_free(plain);
+}

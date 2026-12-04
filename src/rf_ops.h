@@ -3,14 +3,19 @@
 
 /*
  * Launchers for the GPU kernels of one Inkling 2 layer visit outside the expert matmuls
- * (rf_kernels.h), for one token at a time. Every pointer is a device pointer; every function
- * only enqueues work on `stream` and returns the launch's error.
+ * (rf_kernels.h). Every pointer is a device pointer; every function only enqueues work on
+ * `stream` and returns the launch's error.
+ *
+ * Batches: where a launcher takes a token count (up to RF_BATCH_MAX; 0 means 1), each token
+ * gets exactly the arithmetic it would get alone, so a batch gives the same bits as its tokens
+ * one at a time. Token t's values follow token t - 1's, unless a stride says otherwise.
  *
  * Where llama.cpp's CPU backend rounds in a particular order, these kernels round in the same
  * order (named in each comment), so that the golden dump can be matched closely. Sums may be
  * added in another order.
  */
 
+#include "rf_kernels.h"
 #include "rf_quant.h"
 
 #include <hip/hip_runtime_api.h>
@@ -23,7 +28,9 @@ extern "C" {
 #endif
 
 enum {
-    RF_NORM_MAX_N = 3072
+    RF_NORM_MAX_N = 3072,
+    RF_BATCH_MAX = 8,                 /* tokens per batched launch */
+    RF_CONV_BACKUP = 3 + RF_BATCH_MAX /* floats per channel of a convolution backup */
 };
 
 /*
@@ -60,6 +67,8 @@ enum {
 struct rf_mix_states {
     const float *state[RF_MIX_MAX_STATES];
     uint32_t count;
+    uint32_t tokens; /* 0 or 1: one token; more: token t's states at state[i] + t * stride */
+    size_t stride;   /* at least n */
 };
 
 /*
@@ -110,8 +119,11 @@ struct rf_loop_controller_args {
     uint32_t n;
     uint32_t rank;
     float eps;
-    float *low;
-    float *out;
+    float *low; /* tokens x rank */
+    float *out; /* tokens x n */
+    uint32_t tokens;
+    size_t cur_stride;     /* floats from one token's cur to the next; 0: n */
+    size_t message_stride; /* the same for message */
 };
 
 [[nodiscard]] hipError_t rf_loop_controller(const struct rf_loop_controller_args *args,
@@ -128,26 +140,45 @@ struct rf_loop_controller_args {
                                  float threshold, float tau, hipStream_t stream);
 
 /*
- * Causal short convolution of one token (llama.cpp's graph::convolve) over `channels`
- * channels, with 3 values of history per channel (history + c * 3, oldest first):
+ * Causal short convolution (llama.cpp's graph::convolve) over `channels` channels, with 3
+ * values of history per channel (history + c * 3, oldest first). For each token in order:
  *   w = [h0, h1, h2, x]
  *   s = sum_j w_j * weight[c * 4 + j]
  *   s = s + w[3 - lag] * taps[head * 4 + lag], lag = 0..3   if taps is not null, head =
  *       c / (channels / heads)
  *   y = (x + s) * inv_scale
- * and the history becomes [h1, h2, x]. y may be x.
+ *   sum = base + y                                         if sum is not null (no taps then)
+ * and the history becomes [h1, h2, x]. Token t's x, y, base and sum start at t * channels;
+ * its taps at taps + t * taps_stride (0: heads * 4). y may be x.
+ * With backup (channels * RF_CONV_BACKUP floats), the old history and the inputs are kept
+ * there, so that rf_conv_rollback can undo tokens of the batch.
  */
-[[nodiscard]] hipError_t rf_short_conv(const float *x, const float *weight, const float *taps,
-                                       uint32_t heads, float *history, uint32_t channels,
-                                       float inv_scale, float *y, hipStream_t stream);
+struct rf_conv_args {
+    const float *x;
+    const float *weight;
+    const float *taps;
+    size_t taps_stride;
+    uint32_t heads;
+    float *history;
+    float *backup;
+    uint32_t channels;
+    float inv_scale;
+    float *y;
+    const float *base;
+    float *sum;
+    uint32_t tokens;
+    uint32_t per_head; /* set by the launcher */
+};
+
+[[nodiscard]] hipError_t rf_short_conv(const struct rf_conv_args *args, hipStream_t stream);
 
 /*
- * rf_short_conv without taps, then sum = base + y, in one launch (llama.cpp's post-attention
- * and post-FFN convolutions and the residual add after them).
+ * Sets each of `channels` histories to what it was after the first `accepted` tokens of the
+ * batch that filled backup (accepted at most RF_BATCH_MAX; 0 restores the old history).
+ * history and backup are laid out as rf_short_conv's, over all the channels at once.
  */
-[[nodiscard]] hipError_t rf_short_conv_add(const float *x, const float *weight, float *history,
-                                           uint32_t channels, float inv_scale, float *y,
-                                           const float *base, float *sum, hipStream_t stream);
+[[nodiscard]] hipError_t rf_conv_rollback(float *history, const float *backup, size_t channels,
+                                          uint32_t accepted, hipStream_t stream);
 
 /* Stores one token's key and value, rounded to f16, at row `pos` of the caches. */
 [[nodiscard]] hipError_t rf_store_kv(const float *k, const float *v, uint32_t width,
@@ -189,6 +220,7 @@ struct rf_attention_args {
     float *out;        /* n_head x 128 */
     const float *gate; /* null, or n_head x 128: then also gated = out * sigmoid(gate) */
     float *gated;
+    uint32_t n_queries; /* 0 or 1, or a batch: query t sees n_keys + t keys */
 };
 
 [[nodiscard]] hipError_t rf_attention(const struct rf_attention_args *args, hipStream_t stream);
@@ -225,9 +257,12 @@ struct rf_attention_prep_args {
     uint32_t n_rel;
     float qk_threshold;
     float rel_threshold;
-    float tau;
+    float tau[RF_BATCH_MAX]; /* per token */
     float conv_scale;
     float v_eps;
+    uint32_t tokens;
+    float *k_backup; /* null, or rf_short_conv's backup for the K and V channels */
+    float *v_backup;
 };
 
 [[nodiscard]] hipError_t rf_attention_prep(const struct rf_attention_prep_args *args,
@@ -247,11 +282,12 @@ struct rf_attention_prep_args {
  *   ids   = the n_used largest probs + bias, largest first (ties to the lower index)
  *   norm  = probs[ids] / max(sum probs[ids], 6.103515625e-5)
  * The sum is taken in double, as ggml_sum_rows does. probs may be null. n_expert at most
- * 256, n_used at most 32.
+ * 256, n_used at most 32. For `tokens` tokens (1 to RF_BATCH_MAX), each with its own logits,
+ * probs, ids and norm.
  */
 [[nodiscard]] hipError_t rf_router(const float *logits, const float *bias, uint32_t n_expert,
-                                   uint32_t n_used, float *probs, int32_t *ids, float *norm,
-                                   hipStream_t stream);
+                                   uint32_t n_used, uint32_t tokens, float *probs, int32_t *ids,
+                                   float *norm, hipStream_t stream);
 
 /*
  * The router's logits = weights x (rf_matvec_f32: F32 weights, n_expert x k), then rf_router,
@@ -273,9 +309,26 @@ struct rf_router_f32_args {
     float *norm;
     float *scaled;
     uint32_t *counter;
+    uint32_t tokens;
+    size_t x_stride;              /* 0: k */
+    struct rf_moe_groups *groups; /* null, or also rf_moe_group of the ids (rf_kernels.h) */
 };
 
 [[nodiscard]] hipError_t rf_router_f32(const struct rf_router_f32_args *args, hipStream_t stream);
+
+/* Q6_K matvec for `tokens` inputs (token t's x at x + t * x_stride, y at y + t * y_stride). */
+[[nodiscard]] hipError_t rf_matvec_q6_k_tokens(const uint8_t *weights, uint32_t rows, uint32_t k,
+                                               const float *x, size_t x_stride, float *y,
+                                               size_t y_stride, uint32_t tokens,
+                                               hipStream_t stream);
+
+/*
+ * out[r] = the index of the largest of row r's n values (rows `stride` apart), the first of
+ * equals; NaNs are passed over. At most 64 rows. Uses a buffer of the library's: one call at a
+ * time per process (calls on one stream are fine).
+ */
+[[nodiscard]] hipError_t rf_argmax_rows(const float *x, uint32_t rows, uint32_t n, size_t stride,
+                                        int32_t *out, hipStream_t stream);
 
 /* out = x * s (ggml_scale). out may be x. */
 [[nodiscard]] hipError_t rf_scale(const float *x, uint32_t n, float s, float *out,

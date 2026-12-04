@@ -94,17 +94,6 @@ static double now(void)
     return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
 }
 
-static int32_t argmax(const float *x, size_t n)
-{
-    size_t best = 0;
-    for (size_t i = 1; i < n; i++) {
-        if (x[i] > x[best]) {
-            best = i;
-        }
-    }
-    return (int32_t)best;
-}
-
 static void print_token(const struct rf_vocab *vocab, int32_t id)
 {
     char text[256];
@@ -113,9 +102,9 @@ static void print_token(const struct rf_vocab *vocab, int32_t id)
     (void)fflush(stdout);
 }
 
-/* Feeds the prompt, then decodes greedily; prints the text and the timing. */
+/* Feeds the prompt in batches, then decodes greedily; prints the text and the timing. */
 static int run_generate(const struct generate_args *a, const struct rf_model *m,
-                        const struct rf_vocab *vocab, float *logits)
+                        const struct rf_vocab *vocab)
 {
     struct rf_forward *f = nullptr;
     const struct rf_forward_options o = {.max_context = a->context,
@@ -129,15 +118,21 @@ static int run_generate(const struct generate_args *a, const struct rf_model *m,
     }
     const double start = now();
     bool ok = true;
-    for (size_t i = 0; i < a->prompt_count && ok; i++) {
-        ok = rf_forward_token(f, a->prompt[i], i + 1 == a->prompt_count ? logits : nullptr);
+    int32_t ids[RF_BATCH_MAX] = {0};
+    int32_t next = 0;
+    for (size_t at = 0; at < a->prompt_count && ok;) {
+        const size_t left = a->prompt_count - at;
+        const uint32_t n = left < RF_BATCH_MAX ? (uint32_t)left : RF_BATCH_MAX;
+        const bool last = n == left;
+        ok = rf_forward_batch(f, a->prompt + at, n, nullptr, last ? ids : nullptr);
+        next = ids[n - 1];
+        at += n;
     }
     const double prompt_done = now();
     long generated = 0;
     for (; generated < a->steps && ok; generated++) {
-        const int32_t next = argmax(logits, RF_VOCAB);
         print_token(vocab, next);
-        ok = rf_forward_token(f, next, logits);
+        ok = rf_forward_batch(f, &next, 1, nullptr, &next);
     }
     const double end = now();
     (void)putchar('\n');
@@ -167,14 +162,12 @@ static int generate(const struct generate_args *a)
     }
     (void)fprintf(stderr, "loaded %s in %.1f s\n", a->model, now() - start);
     struct rf_vocab vocab = {0};
-    float *logits = malloc((size_t)RF_VOCAB * sizeof *logits);
     int status = EXIT_FAILURE;
-    if (logits == nullptr || !rf_vocab_load(&m->gguf, &vocab)) {
+    if (!rf_vocab_load(&m->gguf, &vocab)) {
         (void)fputs("rifosh: cannot read the vocabulary\n", stderr);
     } else {
-        status = run_generate(a, m, &vocab, logits);
+        status = run_generate(a, m, &vocab);
     }
-    free(logits);
     rf_vocab_free(&vocab);
     rf_model_free(m);
     return status;

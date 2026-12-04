@@ -110,6 +110,21 @@ static void check_close(const char *what, const float *got, const double *want, 
     }
 }
 
+/* rf_short_conv for one token, in the arguments it used to take. */
+static hipError_t short_conv(const float *x, const float *weight, const float *taps, uint32_t heads,
+                             float *history, uint32_t channels, float inv_scale, float *y)
+{
+    const struct rf_conv_args args = {.x = x,
+                                      .weight = weight,
+                                      .taps = taps,
+                                      .heads = heads,
+                                      .history = history,
+                                      .channels = channels,
+                                      .inv_scale = inv_scale,
+                                      .y = y};
+    return rf_short_conv(&args, nullptr);
+}
+
 /* --- rms norm ------------------------------------------------------------------------------ */
 
 static void rms_norm_ref(const float *x, const float *w, size_t rows, size_t n, float eps,
@@ -813,8 +828,8 @@ static void check_short_conv(size_t channels, size_t heads, bool with_taps)
             hist[c * 3 + 2] = xt[c];
         }
         if (!RF_CHECK(RF_HIP_CHECK(
-                rf_short_conv(d_x + t * channels, d_w, with_taps ? d_taps + t * heads * 4 : nullptr,
-                              (uint32_t)heads, d_hist, (uint32_t)channels, inv, d_y, nullptr))) ||
+                short_conv(d_x + t * channels, d_w, with_taps ? d_taps + t * heads * 4 : nullptr,
+                           (uint32_t)heads, d_hist, (uint32_t)channels, inv, d_y))) ||
             !download(got, d_y, channels * sizeof *got)) {
             break;
         }
@@ -1055,8 +1070,8 @@ static void check_router(const float *logits, const float *bias)
     float *d_norm = upload(norm, sizeof norm);
     if (d_logits != nullptr && d_bias != nullptr && d_probs != nullptr && d_ids != nullptr &&
         d_norm != nullptr &&
-        RF_CHECK(
-            RF_HIP_CHECK(rf_router(d_logits, d_bias, E, USED, d_probs, d_ids, d_norm, nullptr))) &&
+        RF_CHECK(RF_HIP_CHECK(
+            rf_router(d_logits, d_bias, E, USED, 1, d_probs, d_ids, d_norm, nullptr))) &&
         download(ids, d_ids, sizeof ids) && download(norm, d_norm, sizeof norm)) {
         RF_CHECK_MEM_EQ(ids, want_ids, sizeof ids);
         check_close("router norm", norm, want_norm, USED, 1e-6);
@@ -1134,11 +1149,30 @@ RF_TEST(bad_arguments_are_rejected)
     struct rf_mix_states many = {.count = RF_MIX_MAX_STATES + 1};
     expect_invalid(rf_mix(many, f, 1, 16, 1e-6f, 1.0f, f, nullptr));
     expect_invalid(rf_clip(f, nullptr, 2, 16, 0.0f, 1.0f, nullptr));
-    expect_invalid(rf_short_conv(f, f, f, 3, f, 16, 1.0f, f, nullptr));
+    expect_invalid(short_conv(f, f, f, 3, f, 16, 1.0f, f));
+    const struct rf_conv_args too_many = {
+        .x = f, .weight = f, .history = f, .channels = 16, .y = f, .tokens = RF_BATCH_MAX + 1};
+    expect_invalid(rf_short_conv(&too_many, nullptr));
+    const struct rf_conv_args sum_with_taps = {.x = f,
+                                               .weight = f,
+                                               .taps = f,
+                                               .heads = 1,
+                                               .history = f,
+                                               .channels = 16,
+                                               .y = f,
+                                               .base = f,
+                                               .sum = f};
+    expect_invalid(rf_short_conv(&sum_with_taps, nullptr));
+    expect_invalid(rf_conv_rollback(f, f, 16, RF_BATCH_MAX + 1, nullptr));
+    expect_invalid(rf_router(f, f, 128, 8, 0, f, mem, f, nullptr));
+    expect_invalid(rf_router(f, f, 128, 8, RF_BATCH_MAX + 1, f, mem, f, nullptr));
+    expect_invalid(rf_argmax_rows(f, 1, 16, 8, mem, nullptr));
+    expect_invalid(rf_matvec_q6_k_tokens(nullptr, 1, 256, f, 256, f, 1, 0, nullptr));
+    expect_invalid(rf_matvec_q6_k_tokens(nullptr, 1, 100, f, 256, f, 1, 1, nullptr));
     expect_invalid(rf_softcap(f, 16, 0.0f, nullptr));
-    expect_invalid(rf_router(f, f, 300, 8, f, mem, f, nullptr));
-    expect_invalid(rf_router(f, f, 128, 33, f, mem, f, nullptr));
-    expect_invalid(rf_router(f, f, 4, 8, f, mem, f, nullptr));
+    expect_invalid(rf_router(f, f, 300, 8, 1, f, mem, f, nullptr));
+    expect_invalid(rf_router(f, f, 128, 33, 1, f, mem, f, nullptr));
+    expect_invalid(rf_router(f, f, 4, 8, 1, f, mem, f, nullptr));
     struct rf_attention_args a = {.q = f,
                                   .k_cache = mem,
                                   .v_cache = mem,
