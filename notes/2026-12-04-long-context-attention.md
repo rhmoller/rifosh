@@ -73,9 +73,26 @@ selecting zero lets them go in flight together.
 - Splitting by token at up to 5 chunks was slower than not splitting (40 workgroups
   already), so only a single chunk splits.
 
+## The drafter past 16K keys
+
+`rf_draft_attention` ran one workgroup per (query head, token) over every key, with a 16384
+key limit. It now splits the keys into RF_DRAFT_SPLIT = 2048 per workgroup (grid z), each
+leaving (sum of e v, m, l), and a second kernel adds the splits up. The drafter only
+proposes tokens, so it need not give batch-independent bits. `bench_forward --draft FILE`
+times a block of 7 drafts (p_min 0) at the bench's position:
+
+| context | drafter block of 7 | target batch of 8 |
+|---|---|---|
+| 1024 | 9.9 ms | 58.9 ms |
+| 16000 | 12.8 ms | 64.7 ms |
+| 65536 | 21.9 ms | 85.2 ms |
+| 131072 | 35.1 ms | 110.1 ms |
+
+Its global layer still reads every key once per (head, token) workgroup, 24 x 8 times a
+block; the target's kernel reads them once per KV head. That is the ~25 ms at 128K.
+
 ## Next
 
-- The drafter's attention still runs one workgroup per (head, token) over every key: fine
-  at 16K (its limit, `RF_DRAFT_MAX_KEYS`), slow beyond.
+- The drafter's global-layer attention the target's way (once per KV head and batch).
 - JetBrains' two-tier KV, to read ~1/8 of the 32 KiB per key per step.
 - Prefill is ~140 tok/s: a 128K prompt takes 15 minutes.

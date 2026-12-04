@@ -27,7 +27,8 @@ extern "C" {
 enum {
     RF_DRAFT_HEAD = 128, /* head size, and the rotated dimensions */
     RF_DRAFT_RANK = 256, /* the Markov head's rank */
-    RF_DRAFT_MAX_KEYS = 16384
+    RF_DRAFT_MAX_KEYS = 1 << 20,
+    RF_DRAFT_SPLIT = 2048 /* keys per workgroup of rf_draft_attention */
 };
 
 /*
@@ -65,7 +66,9 @@ struct rf_draft_heads_args {
 /*
  * Attention of every query over the same keys key_lo .. key_hi - 1 of an f16 cache (rows of
  * heads_kv * RF_DRAFT_HEAD), with no causal mask: query head h reads kv head
- * h / (heads / heads_kv). out has heads * RF_DRAFT_HEAD floats per token.
+ * h / (heads / heads_kv). out has heads * RF_DRAFT_HEAD floats per token. Past RF_DRAFT_SPLIT
+ * keys, workgroups take RF_DRAFT_SPLIT keys each and leave partial sums in `partials`
+ * (rf_draft_attention_partials floats), which a second kernel adds up.
  */
 struct rf_draft_attention_args {
     const float *q;
@@ -80,7 +83,12 @@ struct rf_draft_attention_args {
     float *out;
     size_t out_stride;
     uint32_t tokens;
+    float *partials; /* null when key_hi - key_lo <= RF_DRAFT_SPLIT */
+    size_t partial_floats;
 };
+
+/* Floats of partials for rf_draft_attention over up to `keys` keys. */
+size_t rf_draft_attention_partials(uint32_t heads, uint32_t tokens, uint32_t keys);
 
 [[nodiscard]] hipError_t rf_draft_attention(const struct rf_draft_attention_args *args,
                                             hipStream_t stream);

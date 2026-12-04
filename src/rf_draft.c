@@ -324,6 +324,8 @@ struct rf_draft {
 
     /* scratch, T tokens each */
     float *x, *h, *q, *k, *v, *attn, *gate, *up, *base, *partials, *p;
+    float *attn_partials; /* rf_draft_attention's, for max_context + T keys */
+    size_t attn_partial_floats;
     float *state[2];
     float *markov;
     int32_t *prev; /* T + 1: the anchor, then each draft, then the stop step (0: none) */
@@ -378,6 +380,8 @@ bool rf_draft_create(const struct rf_draft_model *model, const struct rf_model *
     d->base = alloc(d, (T - 1) * (size_t)RF_VOCAB_PADDED * sizeof(float));
     d->partials = alloc(d, rf_markov_pick_partials(RF_VOCAB) * sizeof(float));
     d->p = alloc(d, T * sizeof(float));
+    d->attn_partial_floats = rf_draft_attention_partials(RF_HEADS, T, max_context + T);
+    d->attn_partials = alloc(d, d->attn_partial_floats * sizeof(float));
     d->state[0] = alloc(d, RF_DRAFT_RANK * sizeof(float));
     d->state[1] = alloc(d, RF_DRAFT_RANK * sizeof(float));
     d->markov = alloc(d, RF_DRAFT_RANK * sizeof(float));
@@ -395,9 +399,10 @@ void rf_draft_free(struct rf_draft *d)
     if (d == nullptr) {
         return;
     }
-    void *buffers[] = {d->f_rnn,    d->x,        d->h,      d->q,    d->k,        d->v,
-                       d->attn,     d->gate,     d->up,     d->base, d->partials, d->p,
-                       d->state[0], d->state[1], d->markov, d->prev};
+    void *buffers[] = {
+        d->f_rnn,        d->x,    d->h,        d->q, d->k,        d->v,        d->attn,   d->gate,
+        d->up,           d->base, d->partials, d->p, d->state[0], d->state[1], d->markov, d->prev,
+        d->attn_partials};
     for (size_t i = 0; i < sizeof buffers / sizeof buffers[0]; i++) {
         if (buffers[i] != nullptr) {
             (void)RF_HIP_CHECK(hipFree(buffers[i]));
@@ -420,6 +425,15 @@ void rf_draft_free(struct rf_draft *d)
 void rf_draft_reset(struct rf_draft *d)
 {
     d->pos = 0;
+}
+
+bool rf_draft_seek(struct rf_draft *d, uint32_t pos)
+{
+    if (pos > d->max_context) {
+        return false;
+    }
+    d->pos = pos;
+    return true;
 }
 
 uint32_t rf_draft_position(const struct rf_draft *d)
@@ -540,7 +554,9 @@ static void block_layer(struct rf_draft *d, int i, uint32_t pos0, uint32_t token
                                               .scale = 1.0f / sqrtf((float)RF_DRAFT_HEAD),
                                               .out = d->attn,
                                               .out_stride = RF_Q_WIDTH,
-                                              .tokens = tokens};
+                                              .tokens = tokens,
+                                              .partials = d->attn_partials,
+                                              .partial_floats = d->attn_partial_floats};
     LAUNCH(d, rf_draft_attention(&a, d->stream));
     q8_matvec(d, &y->out, d->attn, d->h, tokens);
     LAUNCH(d, rf_add(d->h, d->x, tokens * RF_HIDDEN, d->x, d->stream));

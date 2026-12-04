@@ -106,7 +106,8 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
 2. A longer golden dump, to watch free-running drift over hundreds of tokens and to run past
    the 1024-token window.
 3. A tokenizer encoder, so the CLI takes text; compute-bound prefill kernels.
-4. Long context, the rest: the drafter's attention past 16K keys, prefill (~140 tok/s, so a
+4. Long context, the rest: the drafter's global-layer attention reads its keys 24 x 8 times
+   a block (35 ms a block at 128K, against 10 at 1K), prefill (~140 tok/s, so a
    128K prompt takes 15 minutes). The 8 global visits read 32 KiB of K/V per key per step
    (~160 GB/s measured: 47.7 ms a token at 128K).
    Then JetBrains' two-tier KV (Junie Local post, 2026-12-03). Every global key is also

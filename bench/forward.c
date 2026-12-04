@@ -10,9 +10,11 @@
  * experts, which a batch reads once. Prints ms per batch and per token. --batch times that
  * size only (for a profiler). --context C times the batches at position C instead, with the
  * caches holding whatever they hold (rf_forward_seek): the cost of attention over C keys
- * without filling them. Not part of tools/bench.sh: it needs the model file.
+ * without filling them. --draft FILE then times blocks of 7 drafts (rf_draft_block, p_min 0)
+ * with the drafter at the same position. Not part of tools/bench.sh: it needs the model file.
  */
 
+#include "rf_draft.h"
 #include "rf_forward.h"
 #include "rf_model.h"
 #include "rf_ops.h"
@@ -40,6 +42,7 @@ struct options {
     uint32_t reps;
     uint32_t only;    /* 0: every batch size */
     uint32_t context; /* 0: real text up to the position */
+    const char *draft;
 };
 
 static bool parse_args(int argc, char **argv, struct options *o)
@@ -47,6 +50,10 @@ static bool parse_args(int argc, char **argv, struct options *o)
     for (int i = 2; i < argc; i += 2) {
         if (i + 1 >= argc) {
             return false;
+        }
+        if (strcmp(argv[i], "--draft") == 0) {
+            o->draft = argv[i + 1];
+            continue;
         }
         const long v = strtol(argv[i + 1], nullptr, 10);
         if (strcmp(argv[i], "--position") == 0 && v >= 8 && v <= MAX_POSITION) {
@@ -113,6 +120,33 @@ static double time_batches(struct rf_forward *f, const int32_t *tokens, uint32_t
     return 1e3 * (now() - start) / (double)reps;
 }
 
+/* ms per block of 7 drafts at the bench's position, or a negative on failure. */
+static double time_drafts(const struct rf_model *m, const struct options *o, uint32_t max_context)
+{
+    struct rf_draft_model *dm = nullptr;
+    char error[256] = "";
+    if (!rf_draft_model_load(o->draft, &dm, error, sizeof error)) {
+        (void)fprintf(stderr, "bench_forward: %s: %s\n", o->draft, error);
+        return -1.0;
+    }
+    struct rf_draft *d = nullptr;
+    double ms = -1.0;
+    const uint32_t at = o->context > 0 ? o->context : o->position;
+    if (rf_draft_create(dm, m, max_context, &d) && rf_draft_seek(d, at)) {
+        int32_t drafts[RF_DRAFT_BLOCK];
+        uint32_t made = 0;
+        bool ok = rf_draft_block(d, 1000, 7, 0.0f, drafts, &made); /* warm up */
+        const double start = now();
+        for (uint32_t r = 0; r < o->reps && ok; r++) {
+            ok = rf_draft_block(d, 1000, 7, 0.0f, drafts, &made);
+        }
+        ms = ok ? 1e3 * (now() - start) / (double)o->reps : -1.0;
+    }
+    rf_draft_free(d);
+    rf_draft_model_free(dm);
+    return ms;
+}
+
 static bool run(struct rf_forward *f, const struct options *o, int32_t *seq)
 {
     if (!greedy(f, seq, o->position + RF_BATCH_MAX)) {
@@ -149,7 +183,7 @@ int main(int argc, char **argv)
     struct options o = {.position = 64, .reps = 20};
     if (!parse_args(argc, argv, &o)) {
         (void)fputs("usage: bench_forward MODEL [--position P] [--reps R] [--batch N] "
-                    "[--context C]\n",
+                    "[--context C] [--draft FILE]\n",
                     stderr);
         return 2;
     }
@@ -166,6 +200,11 @@ int main(int argc, char **argv)
     if (rf_forward_create(m, &fo, &f)) {
         static int32_t seq[MAX_POSITION + RF_BATCH_MAX];
         status = run(f, &o, seq) ? 0 : 1;
+        if (status == 0 && o.draft != nullptr) {
+            const double ms = time_drafts(m, &o, fo.max_context);
+            status = ms < 0.0 ? 1 : 0;
+            printf("drafter: %.2f ms per block of 7 drafts\n", ms);
+        }
         rf_forward_free(f);
     }
     rf_model_free(m);

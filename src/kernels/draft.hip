@@ -188,10 +188,30 @@ __global__ __launch_bounds__(half_head) void heads_kernel(rf_draft_heads_args a)
 
 // --- attention --------------------------------------------------------------------------------
 
-constexpr unsigned attention_chunk = 2048;
+constexpr unsigned attention_chunk = RF_DRAFT_SPLIT;
+constexpr unsigned attention_partial = head + 2; // the sums, then m, then l
 
-// One workgroup per (query head, token). Keys go in chunks with a running max and sum (the
-// usual online softmax); thread d % 128 accumulates dimension d over every other key.
+// Dimension d of query head h of token t: the output, or with several splits this split's
+// partial sums.
+__device__ void write_attention(const rf_draft_attention_args &a, unsigned h, unsigned t,
+                                unsigned d, float acc, float m, float l)
+{
+    if (gridDim.z == 1) {
+        a.out[t * a.out_stride + static_cast<size_t>(h) * head + d] = acc / l;
+        return;
+    }
+    float *partial = a.partials + ((static_cast<size_t>(blockIdx.z) * a.tokens + t) * a.heads + h) *
+                                      attention_partial;
+    partial[d] = acc;
+    if (d == 0) {
+        partial[head] = m;
+        partial[head + 1] = l;
+    }
+}
+
+// One workgroup per (query head, token, split of RF_DRAFT_SPLIT keys). Keys go in chunks with
+// a running max and sum (the usual online softmax); thread d % 128 accumulates dimension d
+// over every other key. One split writes out; more leave (sums, m, l) for the combine.
 __global__ __launch_bounds__(threads) void draft_attention_kernel(rf_draft_attention_args a)
 {
     __shared__ float q[head];
@@ -211,8 +231,10 @@ __global__ __launch_bounds__(threads) void draft_attention_kernel(rf_draft_atten
     float m = -INFINITY;
     float l = 0.0f;
     float acc = 0.0f;
-    for (uint32_t start = a.key_lo; start < a.key_hi; start += attention_chunk) {
-        const uint32_t n = min(attention_chunk, a.key_hi - start);
+    const uint32_t lo = a.key_lo + blockIdx.z * attention_chunk;
+    const uint32_t hi = gridDim.z == 1 ? a.key_hi : min(a.key_hi, lo + attention_chunk);
+    for (uint32_t start = lo; start < hi; start += attention_chunk) {
+        const uint32_t n = min(attention_chunk, hi - start);
         float local_max = -INFINITY;
         for (uint32_t j = threadIdx.x; j < n && j < attention_chunk; j += blockDim.x) {
             const auto *k = reinterpret_cast<const uint4 *>(a.k_cache + (start + j) * row +
@@ -257,8 +279,32 @@ __global__ __launch_bounds__(threads) void draft_attention_kernel(rf_draft_atten
     }
     __syncthreads();
     if (part == 0) {
-        a.out[t * a.out_stride + static_cast<size_t>(h) * head + d] = (acc + halves[d]) / l;
+        write_attention(a, h, t, d, acc + halves[d], m, l);
     }
+}
+
+// Workgroup (h, t): the splits of query head h of token t added up.
+__global__ __launch_bounds__(head) void draft_attention_combine_kernel(rf_draft_attention_args a,
+                                                                       uint32_t splits)
+{
+    const unsigned h = blockIdx.x;
+    const unsigned t = blockIdx.y;
+    const unsigned d = threadIdx.x;
+    const size_t stride = static_cast<size_t>(a.tokens) * a.heads * attention_partial;
+    const float *first = a.partials + (static_cast<size_t>(t) * a.heads + h) * attention_partial;
+    float m = -INFINITY;
+    for (uint32_t s = 0; s < splits; s++) {
+        m = fmaxf(m, first[s * stride + head]);
+    }
+    float l = 0.0f;
+    float acc = 0.0f;
+    for (uint32_t s = 0; s < splits; s++) {
+        const float *p = first + s * stride;
+        const float scale = expf(p[head] - m);
+        l += scale * p[head + 1];
+        acc += scale * p[d];
+    }
+    a.out[t * a.out_stride + static_cast<size_t>(h) * head + d] = acc / l;
 }
 
 // --- small elementwise ------------------------------------------------------------------------
@@ -572,8 +618,25 @@ extern "C" hipError_t rf_draft_attention(const rf_draft_attention_args *args, hi
                               args->out_stride < static_cast<size_t>(args->heads) * head))) {
         return hipErrorInvalidValue;
     }
-    draft_attention_kernel<<<dim3(args->heads, args->tokens), threads, 0, stream>>>(*args);
+    const uint32_t keys = args->key_hi - args->key_lo;
+    const uint32_t splits = (keys + attention_chunk - 1) / attention_chunk;
+    if (splits > 1 &&
+        (args->partials == nullptr ||
+         args->partial_floats < rf_draft_attention_partials(args->heads, args->tokens, keys))) {
+        return hipErrorInvalidValue;
+    }
+    draft_attention_kernel<<<dim3(args->heads, args->tokens, splits), threads, 0, stream>>>(*args);
+    if (splits > 1) {
+        draft_attention_combine_kernel<<<dim3(args->heads, args->tokens), head, 0, stream>>>(
+            *args, splits);
+    }
     return hipGetLastError();
+}
+
+extern "C" size_t rf_draft_attention_partials(uint32_t heads, uint32_t tokens, uint32_t keys)
+{
+    const size_t splits = (static_cast<size_t>(keys) + attention_chunk - 1) / attention_chunk;
+    return splits * tokens * heads * attention_partial;
 }
 
 extern "C" hipError_t rf_silu_mul(const float *gate, const float *up, uint32_t n, float *out,

@@ -315,6 +315,8 @@ static void check_attention(uint32_t lo, uint32_t hi)
     uint16_t *dk = to_device(k, hi * kv_width * sizeof(uint16_t));
     uint16_t *dv = to_device(v, hi * kv_width * sizeof(uint16_t));
     float *dout = to_device(nullptr, tokens * q_width * sizeof(float));
+    const size_t n_partials = rf_draft_attention_partials(heads, tokens, hi - lo);
+    float *partials = to_device(nullptr, n_partials * sizeof(float));
     const float scale = 0.3f;
     const struct rf_draft_attention_args a = {.q = dq,
                                               .q_stride = q_width,
@@ -327,7 +329,9 @@ static void check_attention(uint32_t lo, uint32_t hi)
                                               .scale = scale,
                                               .out = dout,
                                               .out_stride = q_width,
-                                              .tokens = tokens};
+                                              .tokens = tokens,
+                                              .partials = partials,
+                                              .partial_floats = n_partials};
     RF_CHECK(RF_HIP_CHECK(rf_draft_attention(&a, nullptr)));
     float *got = host_alloc(tokens * q_width * sizeof(float));
     from_device(got, dout, tokens * q_width * sizeof(float));
@@ -362,6 +366,7 @@ static void check_attention(uint32_t lo, uint32_t hi)
     }
     free(s);
     free(got);
+    release(partials);
     release(dout);
     release(dv);
     release(dk);
@@ -376,8 +381,10 @@ RF_TEST(attention_matches_reference)
     require_gpu();
     check_attention(0, 1);
     check_attention(0, 100);
-    check_attention(30, 2049); /* across a chunk */
-    check_attention(0, 5000);
+    check_attention(30, 2049);  /* across a chunk */
+    check_attention(0, 5000);   /* 3 splits */
+    check_attention(7, 20000);  /* 10 splits, the last partly used */
+    check_attention(100, 2148); /* exactly one split */
     float *f = to_device(nullptr, 4096);
     uint16_t *halves = to_device(nullptr, 4096);
     struct rf_draft_attention_args a = {.q = f,
@@ -392,6 +399,12 @@ RF_TEST(attention_matches_reference)
     RF_CHECK(rf_draft_attention(&a, nullptr) == hipErrorInvalidValue); /* no keys */
     a.key_hi = 4;
     a.heads_kv = 3;
+    RF_CHECK(rf_draft_attention(&a, nullptr) == hipErrorInvalidValue);
+    a.heads_kv = 2;
+    a.key_hi = 3 + RF_DRAFT_SPLIT + 1; /* two splits and no partials */
+    RF_CHECK(rf_draft_attention(&a, nullptr) == hipErrorInvalidValue);
+    a.partials = f;
+    a.partial_floats = rf_draft_attention_partials(4, 1, RF_DRAFT_SPLIT + 1) - 1;
     RF_CHECK(rf_draft_attention(&a, nullptr) == hipErrorInvalidValue);
     release(halves);
     release(f);

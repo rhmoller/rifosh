@@ -54,6 +54,9 @@ void rf_draft_free(struct rf_draft *d);
 /* Forgets every injected position. */
 void rf_draft_reset(struct rf_draft *d);
 
+/* For benchmarks: pos positions injected, with whatever the caches hold. */
+[[nodiscard]] bool rf_draft_seek(struct rf_draft *d, uint32_t pos);
+
 /* Positions injected so far: the next injection goes there, and a block's anchor too. */
 [[nodiscard]] uint32_t rf_draft_position(const struct rf_draft *d);
 
