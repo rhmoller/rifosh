@@ -1,6 +1,6 @@
 # Progress
 
-Last updated 2026-12-04 (branch `expert-matvec`).
+Last updated 2026-12-05 (branch `expert-matvec`).
 
 ## Goal
 
@@ -154,6 +154,9 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
   The drafter's Q8_0 matvec, three rows a wave from 2 tokens: 170-176 → 174-192 GB/s at
   T = 8. The same staging in the Q4_K segments was slower and is not in.
   [Entry](2026-12-04-batch-segments.md).
+- **Depth mix loads up front** (no branch per load, no argument reload per state): the
+  normed mix 2.5-3.6 µs faster a call, a token 19.33 → 19.08 ms.
+  [Entry](2026-12-04-mix-kernel.md#later-every-load-up-front-2026-12-05).
 - **Prefill loop controllers as tiled FP32 products** (past RF_BATCH_MAX tokens; batches
   and decode unchanged): 1.27 + 1.04 → 0.44 + 0.44 ms a call at 2048 tokens, prefill
   1374 → 1516 tok/s, KLD against batches of 8 unchanged.

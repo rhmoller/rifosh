@@ -94,6 +94,33 @@ multiply and the add allow contraction.
 `rf_mix` now also rejects n > `RF_MIX_MAX_N` (3072). The states live in registers,
 12 values per thread.
 
+## Later: every load up front (2026-12-05)
+
+A decode profile showed a mix taking 3.4-12.8 µs a call, growing ~1.8 µs with each state,
+and the normed variant (the rms_norm after it) 4-5 µs more. The ISA explained the first:
+`x[s][j] = in ? states.state[s][at + i] : 0.0f` compiled to a branch per load, and each
+branch reloaded its state pointer from the kernel arguments and waited for it (`s_load_b64`,
+`s_waitcnt lgkmcnt(0)`): 36 scalar round trips in series for 4 states. The state pointers
+are now taken once and every load is unconditional (index clamped to 0 past n, then the value
+selected): all 60 loads of a 4-state mix go out together. The norm's weights are loaded with
+the states rather than after the two reductions.
+
+| median µs (decode profile) | 2 | 3 | 4 | 5 states |
+|---|---|---|---|---|
+| mix, before | 3.8 | 5.5 | 7.3 | |
+| mix, after | 3.4 | 4.5 | 6.3 | |
+| mix + rms_norm, before | 7.2 | 9.5 | 11.4 | 12.8 |
+| mix + rms_norm, after | 4.3 | 5.9 | 8.0 | 9.2 |
+
+A token 19.33 → 19.08 ms (bench_forward n = 1), n = 4 33.54 → 33.3 ms. Same bits (the mix
+tests compare with ggml's rounding).
+
+Still ~1.4 µs a state. Interleaving the S wave reductions (each value's shuffles in the same
+order, all S issued together) changed nothing measurable and is kept as the simpler shape. A
+microbenchmark of rf_mix (events around one launch) gives ~0.7 µs a state with the states in
+L2 and ~1 µs from DRAM, so the rest is one workgroup's arithmetic and memory latency; more
+workgroups a mix would need a reduction across them (twice: squares, then scores).
+
 ## Open questions and next steps
 
 1. **rms_norm has the same two problems**: f64 sums and a separate global pass for the

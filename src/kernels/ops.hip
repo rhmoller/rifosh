@@ -103,17 +103,6 @@ __device__ float inverse(pair_sum v)
     return fmaf(r, e, r);
 }
 
-// Adds a float term to the sum.
-__device__ pair_sum wave_sum(pair_sum v)
-{
-    for (unsigned offset = wave / 2; offset > 0; offset /= 2) {
-        const pair_sum other = {__shfl_xor(v.hi, static_cast<int>(offset), static_cast<int>(wave)),
-                                __shfl_xor(v.lo, static_cast<int>(offset), static_cast<int>(wave))};
-        v = v + other;
-    }
-    return v;
-}
-
 // Sum over a workgroup of `threads` threads; every thread gets the result.
 template <typename T> __device__ T group_sum(T v)
 {
@@ -131,14 +120,47 @@ template <typename T> __device__ T group_sum(T v)
     return total;
 }
 
+// wave_sum of S values side by side: each value summed in the same order, but the S
+// shuffles of a step go out together (one value after another, each step waited on its
+// shuffle: ~0.6 us a value in the mix, notes/2026-12-04-mix-kernel.md).
+template <unsigned S> __device__ void wave_sum_each(pair_sum (&v)[S])
+{
+#pragma unroll
+    for (unsigned offset = wave / 2; offset > 0; offset /= 2) {
+        pair_sum other[S];
+#pragma unroll
+        for (unsigned s = 0; s < S; s++) {
+            other[s] = {__shfl_xor(v[s].hi, static_cast<int>(offset), static_cast<int>(wave)),
+                        __shfl_xor(v[s].lo, static_cast<int>(offset), static_cast<int>(wave))};
+        }
+#pragma unroll
+        for (unsigned s = 0; s < S; s++) {
+            v[s] = v[s] + other[s];
+        }
+    }
+}
+
+template <unsigned S> __device__ void wave_sum_each(float (&v)[S])
+{
+#pragma unroll
+    for (unsigned offset = wave / 2; offset > 0; offset /= 2) {
+        float other[S];
+#pragma unroll
+        for (unsigned s = 0; s < S; s++) {
+            other[s] = __shfl_xor(v[s], static_cast<int>(offset), static_cast<int>(wave));
+        }
+#pragma unroll
+        for (unsigned s = 0; s < S; s++) {
+            v[s] = v[s] + other[s];
+        }
+    }
+}
+
 // group_sum for S values at once: one pair of barriers instead of S.
 template <unsigned S, typename T> __device__ void group_sum_each(T (&v)[S])
 {
     __shared__ T partial[waves_per_group][S];
-#pragma unroll
-    for (unsigned s = 0; s < S; s++) {
-        v[s] = wave_sum(v[s]);
-    }
+    wave_sum_each(v);
     if (threadIdx.x % wave == 0) {
 #pragma unroll
         for (unsigned s = 0; s < S; s++) {
@@ -527,9 +549,10 @@ __device__ void store_registers(const float (&v)[norm_per_thread], uint32_t n, f
     }
 }
 
-// The same row through rms_norm_row's arithmetic (zeros past n), then stored.
-__device__ void norm_registers(const float (&v)[norm_per_thread], const float *w, uint32_t n,
-                               float eps, float *out)
+// The same row through rms_norm_row's arithmetic (zeros past n), then stored; w holds the
+// thread's weights, loaded beforehand (weighted false: no weight).
+__device__ void norm_registers(const float (&v)[norm_per_thread], bool weighted,
+                               const float (&w)[norm_per_thread], uint32_t n, float eps, float *out)
 {
     pair_sum squares[1] = {};
 #pragma unroll
@@ -543,7 +566,7 @@ __device__ void norm_registers(const float (&v)[norm_per_thread], const float *w
         const unsigned i = threadIdx.x + j * threads;
         if (i < n) {
             const float s = v[j] * scale;
-            out[i] = w != nullptr ? s * w[i] : s;
+            out[i] = weighted ? s * w[j] : s;
         }
     }
 }
@@ -617,17 +640,31 @@ __global__ __launch_bounds__(threads) void mix_kernel(rf_mix_states states, cons
     float *o = out + (t * gridDim.x + blockIdx.x) * n;
     const size_t at = t * states.stride;
 
+    // Every load up front and unconditional (index clamped, then the value selected): loads
+    // under `in ? ... : 0` became branches, each reloading its state pointer from the
+    // arguments and waiting for it, ~1.8 us a state (notes/2026-12-04-mix-kernel.md).
+    const float *st[S];
+#pragma unroll
+    for (unsigned s = 0; s < S; s++) {
+        st[s] = states.state[s] + at;
+    }
+    const float *w = normed ? norm_after.weight[blockIdx.x] : nullptr;
     float x[S][mix_per_thread];
     float qv[mix_per_thread];
+    float wv[mix_per_thread];
 #pragma unroll
     for (unsigned j = 0; j < mix_per_thread; j++) {
         const unsigned i = threadIdx.x + j * threads;
         const bool in = i < n;
-        qv[j] = in ? q[i] : 0.0f;
+        const unsigned ic = in ? i : 0;
+        const float qi = q[ic];
+        qv[j] = in ? qi : 0.0f;
 #pragma unroll
         for (unsigned s = 0; s < S; s++) {
-            x[s][j] = in ? states.state[s][at + i] : 0.0f;
+            const float v = st[s][ic];
+            x[s][j] = in ? v : 0.0f;
         }
+        wv[j] = w != nullptr ? w[ic] : 1.0f;
     }
     float norm[S];
     float score[S];
@@ -644,7 +681,7 @@ __global__ __launch_bounds__(threads) void mix_kernel(rf_mix_states states, cons
         mixed[j] = threadIdx.x + j * threads < n ? acc : 0.0f;
     }
     if constexpr (normed) {
-        norm_registers(mixed, norm_after.weight[blockIdx.x], n, norm_after.eps, o);
+        norm_registers(mixed, w != nullptr, wv, n, norm_after.eps, o);
     } else {
         store_registers(mixed, n, o);
     }
