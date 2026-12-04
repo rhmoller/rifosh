@@ -22,6 +22,7 @@ if(RIFOSH_HIP)
         kernels/draft.hip
         kernels/tier.hip
         kernels/gemm.hip
+        kernels/flash.hip
         kernels/moe_q4_k.hip
         kernels/moe_legacy.hip
         kernels/ops.hip)

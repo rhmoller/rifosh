@@ -583,8 +583,8 @@ static float *attention(struct rf_forward *f, const struct rf_layer *layer, int 
                                     .k_taps = k_taps,
                                     .v_taps = v_taps,
                                     .kqv = kqv};
-    /* A prefill batch's keys all go in first, then its queries in one call (groups of 8
-     * side by side, each as a batch of its own); two-tier selects per tile. */
+    /* A prefill batch's keys all go in first, then its queries in one call, on the matrix
+     * instructions; two-tier selects per tile. */
     const bool whole =
         f->n > RF_BATCH_MAX && !(layer->global && f->tier != nullptr && f->tier_top > 0);
     for (uint32_t t0 = 0; t0 < f->n; t0 += RF_BATCH_MAX) {
@@ -592,7 +592,7 @@ static float *attention(struct rf_forward *f, const struct rf_layer *layer, int 
     }
     if (whole) {
         const struct rf_attention_args args = attention_args(f, layer, slot, 0, f->n, io, false);
-        LAUNCH(f, rf_attention(&args, f->stream));
+        LAUNCH(f, rf_attention_prefill(&args, f->stream));
     }
     trace(f, "kqv_out", slot, kqv, RF_Q_WIDTH);
     if (f->o.trace != nullptr) {

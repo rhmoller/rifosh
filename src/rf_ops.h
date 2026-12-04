@@ -259,6 +259,16 @@ struct rf_attention_args {
 [[nodiscard]] hipError_t rf_attention(const struct rf_attention_args *args, hipStream_t stream);
 
 /*
+ * rf_attention for a prefill batch, on the f16 matrix instructions (kernels/flash.hip): q and
+ * the softmax weights are rounded to f16 on the way into the products (f32 sums), so results
+ * differ from rf_attention's by ~1e-3 and depend on the batch. Each key is read once per 32
+ * queries. Up to RF_TOKENS_MAX queries; n_rel at most 16; not two-tier (scores null);
+ * scratch and counters unused.
+ */
+[[nodiscard]] hipError_t rf_attention_prefill(const struct rf_attention_args *args,
+                                              hipStream_t stream);
+
+/*
  * A visit's attention inputs after their projections, in place, in one launch: the same
  * results as
  *   rf_clip(q, q_scale, heads, 128, qk_threshold, tau)

@@ -105,7 +105,7 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
   (KLD 0.002); top 1024: 28.5 ms, 95.3%.
 - **Prefill on WMMA**: `rf_forward_prefill` (up to 512 tokens), dense and expert products on
   the f16 matrix instructions, the rest 8 tokens a launch. 140 → 502 tok/s (llama.cpp ROCm:
-  971); router, controllers and convolution in one launch a batch: 643; attention in one: 688. [Entry](2026-12-04-prefill.md).
+  971); router, controllers and convolution in one launch a batch: 643; attention in one: 688; attention on WMMA: 815. [Entry](2026-12-04-prefill.md).
 - **Drafter attention once per KV head**: a block of 7 drafts at 128K, 35.1 → 14.0 ms
   (1K: 9.9 → 8.9). [Entry](2026-12-04-long-context-attention.md#the-drafter-past-16k-keys).
   [Entry](2026-12-04-two-tier-kv.md).
@@ -118,7 +118,7 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
 2. A longer golden dump, to watch free-running drift over hundreds of tokens and to run past
    the 1024-token window.
 3. A tokenizer encoder, so the CLI takes text; compute-bound prefill kernels.
-4. Long context, the rest: prefill (688 tok/s; llama.cpp 971): attention on WMMA next, [entry](2026-12-04-prefill.md#next). The 8
+4. Long context, the rest: prefill (815 tok/s; llama.cpp 971): the prep and mix launches next, [entry](2026-12-04-prefill.md#next). The 8
    global visits read 32 KiB of K/V per key per step (~160 GB/s measured: 47.7 ms a token
    at 128K).
    Two-tier KV is in (opt-in); next for it: the tail from the 1-bit values, and making it

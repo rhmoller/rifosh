@@ -7,6 +7,7 @@
 #include "rf_half.h"
 #include "rf_kernels.h"
 #include "rf_moe.h"
+#include "rf_ops.h"
 #include "rf_quant.h"
 #include "rf_test.h"
 
@@ -15,6 +16,7 @@
 #include <math.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -357,4 +359,240 @@ RF_TEST(expert_gemms_match_the_dequantized_products)
     check_experts(40, true); /* experts with more than a tile of picks */
     check_experts(40, false);
     check_experts(200, false);
+}
+
+/* --- prefill attention ---------------------------------------------------------------------- */
+
+struct flash_case {
+    uint32_t queries;
+    uint32_t keys; /* the first query's */
+    uint32_t window;
+    bool ring;
+    bool gate;
+};
+
+enum {
+    F_HEADS = 6,
+    F_KV = 2,
+    F_D = RF_HEAD_DIM,
+    F_REL = 16,
+    F_EXTENT = 256
+};
+
+/* The inputs of a prefill attention case, on the host. */
+struct flash_inputs {
+    const float *q;
+    const float *k;
+    const float *v;
+    const float *rel_bias;
+    const float *rel;
+    const float *sink;
+    float scale;
+};
+
+/* Query qh's logit for key j at distance dist (rf_ops.h), in doubles. */
+static double reference_logit(const struct flash_inputs *in, size_t qh, size_t g, uint32_t j,
+                              uint32_t dist)
+{
+    const float *kj = in->k + ((size_t)j * F_KV + g) * F_D;
+    double dot = 0.0;
+    for (uint32_t d = 0; d < F_D; d++) {
+        dot += (double)in->q[qh * F_D + d] * (double)kj[d];
+    }
+    double bias = 0.0;
+    for (uint32_t r = 0; dist < F_EXTENT && r < F_REL; r++) {
+        bias += (double)in->rel_bias[(size_t)dist * F_REL + r] * (double)in->rel[qh * F_REL + r];
+    }
+    return dot * (double)in->scale + bias - (double)in->sink[qh];
+}
+
+/* rf_attention's definition (rf_ops.h) in doubles, for query t and head h. */
+static void attention_reference(const struct flash_case *c, const struct flash_inputs *in,
+                                uint32_t t, uint32_t h, double *out)
+{
+    const uint32_t pos = c->keys - 1 + t;
+    const uint32_t lo = c->window > 0 && pos >= c->window ? pos + 1 - c->window : 0;
+    const size_t qh = (size_t)t * F_HEADS + h;
+    const size_t g = h / 3;
+    double m = 0.0; /* the sink's zero logit */
+    for (uint32_t j = lo; j <= pos; j++) {
+        const double l = reference_logit(in, qh, g, j, pos - j);
+        m = l > m ? l : m;
+    }
+    double sum = exp(-m);
+    for (uint32_t d = 0; d < F_D; d++) {
+        out[d] = 0.0;
+    }
+    for (uint32_t j = lo; j <= pos; j++) {
+        const double e = exp(reference_logit(in, qh, g, j, pos - j) - m);
+        sum += e;
+        const float *vj = in->v + ((size_t)j * F_KV + g) * F_D;
+        for (uint32_t d = 0; d < F_D; d++) {
+            out[d] += e * (double)vj[d];
+        }
+    }
+    for (uint32_t d = 0; d < F_D; d++) {
+        out[d] /= sum;
+    }
+}
+
+/* The largest differences of out and gated (gate null: none) from the definition. */
+static void flash_errors(const struct flash_case *c, const struct flash_inputs *in,
+                         const float *out, const float *gate, const float *gated, double *worst,
+                         double *worst_gated)
+{
+    double want[F_D];
+    *worst = 0.0;
+    *worst_gated = 0.0;
+    for (uint32_t t = 0; t < c->queries; t++) {
+        for (uint32_t h = 0; h < F_HEADS; h++) {
+            attention_reference(c, in, t, h, want);
+            for (uint32_t d = 0; d < F_D; d++) {
+                const size_t at = ((size_t)t * F_HEADS + h) * F_D + d;
+                const double e = fabs((double)out[at] - want[d]);
+                *worst = e > *worst ? e : *worst;
+                if (gate != nullptr) {
+                    const double g = want[d] / (1.0 + exp(-(double)gate[at]));
+                    const double eg = fabs((double)gated[at] - g);
+                    *worst_gated = eg > *worst_gated ? eg : *worst_gated;
+                }
+            }
+        }
+    }
+}
+
+static void check_flash(struct flash_case c)
+{
+    const uint32_t total = c.keys + c.queries - 1;
+    const uint32_t rows = c.ring ? c.window + c.queries - 1 : total;
+    const size_t q_n = (size_t)F_HEADS * F_D;
+    const size_t kv_n = (size_t)F_KV * F_D;
+    /* keys and values as f16, and the same values as floats for the reference */
+    float *k = random_host(total * kv_n, 1, 1.0f);
+    float *v = random_host(total * kv_n, 2, 1.0f);
+    uint16_t *k_rows = host_alloc(rows * kv_n * sizeof(uint16_t));
+    uint16_t *v_rows = host_alloc(rows * kv_n * sizeof(uint16_t));
+    for (uint32_t p = 0; p < total; p++) {
+        for (size_t i = 0; i < kv_n; i++) {
+            const size_t at = (size_t)p * kv_n + i;
+            const size_t row = (size_t)(p % rows) * kv_n + i;
+            k_rows[row] = rf_float_to_half(k[at]);
+            v_rows[row] = rf_float_to_half(v[at]);
+            k[at] = rf_half_to_float(k_rows[row]);
+            v[at] = rf_half_to_float(v_rows[row]);
+        }
+    }
+    float *q = random_host(c.queries * q_n, 3, 1.0f);
+    float *rel = random_host((size_t)c.queries * F_HEADS * F_REL, 4, 1.0f);
+    float *rel_bias = random_host((size_t)F_EXTENT * F_REL, 5, 0.5f);
+    float *sink = random_host((size_t)c.queries * F_HEADS, 6, 1.0f);
+    float *gate = random_host(c.queries * q_n, 7, 2.0f);
+    const float scale = 0.25f;
+    uint16_t *dk = to_device(k_rows, rows * kv_n * sizeof(uint16_t));
+    uint16_t *dv = to_device(v_rows, rows * kv_n * sizeof(uint16_t));
+    float *dq = to_device(q, c.queries * q_n * sizeof(float));
+    float *drel = to_device(rel, (size_t)c.queries * F_HEADS * F_REL * sizeof(float));
+    float *dbias = to_device(rel_bias, (size_t)F_EXTENT * F_REL * sizeof(float));
+    float *dsink = to_device(sink, (size_t)c.queries * F_HEADS * sizeof(float));
+    float *dgate = to_device(gate, c.queries * q_n * sizeof(float));
+    float *dout = to_device(nullptr, c.queries * q_n * sizeof(float));
+    float *dgated = to_device(nullptr, c.queries * q_n * sizeof(float));
+    const struct rf_attention_args a = {.q = dq,
+                                        .k_cache = dk,
+                                        .v_cache = dv,
+                                        .n_keys = c.keys,
+                                        .n_head = F_HEADS,
+                                        .n_head_kv = F_KV,
+                                        .window = c.window,
+                                        .rel_bias = dbias,
+                                        .rel = drel,
+                                        .n_rel = F_REL,
+                                        .extent = F_EXTENT,
+                                        .sink = dsink,
+                                        .scale = scale,
+                                        .out = dout,
+                                        .gate = c.gate ? dgate : nullptr,
+                                        .gated = c.gate ? dgated : nullptr,
+                                        .n_queries = c.queries,
+                                        .ring = c.ring ? rows : 0};
+    RF_CHECK(RF_HIP_CHECK(rf_attention_prefill(&a, nullptr)));
+    float *out = host_alloc(c.queries * q_n * sizeof(float));
+    float *gated = host_alloc(c.queries * q_n * sizeof(float));
+    from_device(out, dout, c.queries * q_n * sizeof(float));
+    from_device(gated, dgated, c.queries * q_n * sizeof(float));
+    const struct flash_inputs in = {
+        .q = q, .k = k, .v = v, .rel_bias = rel_bias, .rel = rel, .sink = sink, .scale = scale};
+    double worst = 0.0;
+    double worst_gated = 0.0;
+    flash_errors(&c, &in, out, c.gate ? gate : nullptr, gated, &worst, &worst_gated);
+    /* values up to 1; q and the weights rounded to f16 */
+    RF_CHECK(worst < 1e-3);
+    RF_CHECK(worst_gated < 1e-3);
+    if (worst >= 1e-3 || worst_gated >= 1e-3) {
+        (void)fprintf(stderr, "flash %u queries at %u keys, window %u: worst %g, gated %g\n",
+                      c.queries, c.keys, c.window, worst, worst_gated);
+    }
+    void *device[] = {dk, dv, dq, drel, dbias, dsink, dgate, dout, dgated};
+    for (size_t i = 0; i < sizeof device / sizeof device[0]; i++) {
+        release(device[i]);
+    }
+    void *host[] = {k, v, k_rows, v_rows, q, rel, rel_bias, sink, gate, out, gated};
+    for (size_t i = 0; i < sizeof host / sizeof host[0]; i++) {
+        free(host[i]);
+    }
+}
+
+RF_TEST(prefill_attention_matches_the_definition)
+{
+    require_gpu();
+    const struct flash_case cases[] = {
+        {.queries = 37, .keys = 1},                  /* from position 0 */
+        {.queries = 100, .keys = 600, .gate = true}, /* past the bias's extent */
+        {.queries = 70, .keys = 900, .window = 300}, /* the window inside a tile */
+        {.queries = 65, .keys = 1500, .window = 1024, .ring = true, .gate = true},
+        {.queries = 5, .keys = 20}, /* fewer than a tile */
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        check_flash(cases[i]);
+    }
+}
+
+static void expect_refused(hipError_t e)
+{
+    RF_CHECK_INT_EQ(e, hipErrorInvalidValue);
+}
+
+RF_TEST(prefill_attention_refuses_bad_arguments)
+{
+    require_gpu();
+    float x = 0.0f;
+    uint16_t h = 0;
+    const struct rf_attention_args ok = {.q = &x,
+                                         .k_cache = &h,
+                                         .v_cache = &h,
+                                         .n_keys = 10,
+                                         .n_head = F_HEADS,
+                                         .n_head_kv = F_KV,
+                                         .rel_bias = &x,
+                                         .rel = &x,
+                                         .n_rel = F_REL,
+                                         .sink = &x,
+                                         .out = &x,
+                                         .n_queries = 40};
+    struct rf_attention_args a = ok;
+    a.n_head = F_HEADS + 1; /* not 3 query heads a KV head */
+    expect_refused(rf_attention_prefill(&a, nullptr));
+    a = ok;
+    a.n_rel = F_REL + 1;
+    expect_refused(rf_attention_prefill(&a, nullptr));
+    a = ok;
+    a.window = 16;
+    a.ring = 16 + 38; /* holds 39 queries */
+    expect_refused(rf_attention_prefill(&a, nullptr));
+    a = ok;
+    a.n_keys = 0;
+    expect_refused(rf_attention_prefill(&a, nullptr));
+    a = ok;
+    a.scores = &x; /* not two-tier */
+    expect_refused(rf_attention_prefill(&a, nullptr));
 }
