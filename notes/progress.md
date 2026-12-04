@@ -139,6 +139,7 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
   the cache) and every load first: 34.8 → 26.5 µs at T = 8, n = 8 → 46.30 ms, Python
   91.1 tok/s, prefill 1356 → 1380 tok/s. Then each controller in one launch (counters, as
   rf_moe_decode): a token 19.67 → 19.46 ms, plain decode 51.2 tok/s, speculative 91.7.
+  A batch's routing by wave-wide argmax per token: n = 8 → 45.88 ms.
   [Entry](2026-12-04-batch-segments.md).
 - **Drafter attention once per KV head**: a block of 7 drafts at 128K, 35.1 → 14.0 ms
   (1K: 9.9 → 8.9). [Entry](2026-12-04-long-context-attention.md#the-drafter-past-16k-keys).

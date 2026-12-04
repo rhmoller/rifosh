@@ -257,6 +257,36 @@ before each run, and dropping the wait fails the test.
 
 Decoding, Python prompt: plain 50.6 → 51.2 tok/s, speculative 91.1 → 91.7.
 
+## The router: picking the experts
+
+`rf_router_f32` took 23.5 µs a visit at n = 7 (1.13 ms a batch). A microbenchmark (48 routers
+with their own weights, µs with the launch) shows 11.0 at T = 1 rising to 19.3 at T = 8, in
+steps of two tokens: 14.0 at 3 and 4, 16.6-16.9 at 5 and 6. Grouping the picks costs ~1 µs.
+
+- **Logits spread over workgroups** (as the controllers: one token per workgroup row). It
+  was slower: 1.13 → 1.20 ms a batch. Reading the rows is not the cost.
+- **The routing.** `route_tokens` gave each (token, expert) a thread that counts its rank
+  over the token's 128 selection values in LDS: ceil(128 T / 256) passes, hence the steps.
+  Now from 3 tokens on, a wave takes a token and picks its 8 by repeated wave-wide argmax
+  (`select_top`), in rank_of's order (larger first, a tie to the lower index). That gives
+  the same ids in the same order. µs, T = 1..8: 12.3 12.8 13.2 13.3 13.9 14.0 14.5 14.7.
+  It is slower than counting at 1-2 tokens, so those keep counting, and decode is as it was.
+  As committed, with the selection split into helpers for clang-tidy: 11.0 11.7 13.8 14.0
+  14.5 14.6 14.9 15.3. That is ~0.5 µs slower from 3 tokens than in one piece; a guess
+  is code shape.
+
+`test_batch` compared a batch's picks with each token's alone, but on random values, which
+never tie. A new case gives every expert a twin row, so the top 8 are tied pairs. Breaking
+ties toward the higher index in `select_top` fails it.
+
+| n | 2 | 4 | 6 | 8 |
+|---|---|---|---|---|
+| bench_forward before (ms) | 26.27 | 33.86 | 39.66 | 46.09 |
+| after | 26.33 | 33.82 | 39.56 | 45.88 |
+
+A fifth of a millisecond at n = 8. Speculative decoding (91.6 tok/s) and prefill (1374 tok/s
+against 1377-1382) do not change outside noise.
+
 The draft policy after all this, 128 tokens, tok/s (before the controller change). p_min
 0.8 stays within ~1 tok/s of the best on every prompt:
 

@@ -1200,6 +1200,61 @@ RF_TEST(router_gives_each_token_its_own_bits_and_groups_the_picks)
     }
 }
 
+/* Every expert with a twin (the same row, no bias), so the picks tie: a batch, which picks a
+ * wave per token, and a token alone, which counts ranks, must break the ties alike (the lower
+ * index first). */
+RF_TEST(router_breaks_ties_in_a_batch_as_alone)
+{
+    require_gpu();
+    enum : uint32_t {
+        E = 128,
+        K = 512,
+        TOKENS = 5,
+        PICKED = 8
+    };
+    float *w = random_device((size_t)E * K, 4, 0.05f);
+    for (uint32_t e = 1; e < E; e += 2) {
+        RF_CHECK(RF_HIP_CHECK(hipMemcpy(w + (size_t)e * K, w + (size_t)(e - 1) * K,
+                                        K * sizeof(float), hipMemcpyDeviceToDevice)));
+    }
+    float *x = random_device((size_t)TOKENS * K, 5, 1.0f);
+    float *logits = device_alloc((size_t)TOKENS * E * sizeof(float));
+    int32_t *ids = device_alloc((size_t)TOKENS * PICKED * sizeof(int32_t));
+    float *norm = device_alloc((size_t)TOKENS * PICKED * sizeof(float));
+    float *scaled = device_alloc((size_t)TOKENS * PICKED * sizeof(float));
+    uint32_t *counter = device_alloc(sizeof(uint32_t));
+    int32_t *ids1 = device_alloc(PICKED * sizeof(int32_t));
+    const struct rf_router_f32_args a = {.weights = w,
+                                         .x = x,
+                                         .k = K,
+                                         .n_expert = E,
+                                         .n_used = PICKED,
+                                         .scale = 1.0f,
+                                         .logits = logits,
+                                         .ids = ids,
+                                         .norm = norm,
+                                         .scaled = scaled,
+                                         .counter = counter,
+                                         .tokens = TOKENS};
+    RF_CHECK(RF_HIP_CHECK(rf_router_f32(&a, nullptr)));
+    int32_t host[TOKENS * PICKED];
+    RF_CHECK(RF_HIP_CHECK(hipMemcpy(host, ids, sizeof host, hipMemcpyDeviceToHost)));
+    for (uint32_t t = 0; t < TOKENS; t++) {
+        const int32_t *mine = host + (size_t)t * PICKED; /* the best pair first */
+        RF_CHECK(mine[0] % 2 == 0 && mine[1] == mine[0] + 1);
+        struct rf_router_f32_args alone = a;
+        alone.x = x + (size_t)t * K;
+        alone.tokens = 1;
+        alone.ids = ids1;
+        RF_CHECK(RF_HIP_CHECK(rf_router_f32(&alone, nullptr)));
+        same_bits("tied router ids", t, ids + (size_t)t * PICKED, ids1, PICKED * sizeof(int32_t));
+    }
+    void *all[] = {w, x, logits, ids, norm, scaled, counter, ids1};
+    for (size_t i = 0; i < sizeof all / sizeof all[0]; i++) {
+        release(all[i]);
+    }
+}
+
 /* Without groups, more than a batch: workgroup rows of 8 tokens, a counter each. */
 RF_TEST(router_takes_any_number_of_tokens_without_groups)
 {

@@ -191,6 +191,97 @@ inline __device__ unsigned rank_of(const float (&sel)[router_max_experts], unsig
     return rank;
 }
 
+// One wave: the n_used (at most router_max_used) best of sel[0..n) in rank_of's order (larger
+// first, a tie to the lower index), as ids[rank] = e and chosen[rank] = sigmoid(logits[e]):
+// the experts route() picks, in its order. Each round, every lane's best not yet taken of its
+// experts (lane, lane + 32, ...) and a wave-wide reduction to the best of all. A thread
+// counting its expert's rank over all n took 128 reads of LDS; a batch's routing grew
+// ~1.3 us a token (notes/2026-12-04-batch-segments.md).
+// The same picks either way: from 3 tokens on select_top is faster, below it rank_of (one
+// router, µs with the launch, T = 1..8: rank_of 11.0 11.7 14.0 14.0 16.6 16.9 19.2 19.3,
+// select_top 12.3 12.8 13.2 13.3 13.9 14.0 14.5 14.7).
+constexpr unsigned select_top_from = 3;
+
+// Is (v, e) before (best, best_e) in rank_of's order? best_e == none: anything is.
+constexpr unsigned no_expert = ~0U;
+inline __device__ bool ranks_before(float v, unsigned e, float best, unsigned best_e)
+{
+    return best_e == no_expert || v > best || (v == best && e < best_e);
+}
+
+// The best of the wave's candidates (one a lane, e == no_expert for none), to every lane.
+inline __device__ void wave_best(float &best, unsigned &best_e)
+{
+    for (unsigned offset = wave / 2; offset > 0; offset /= 2) {
+        const float other = __shfl_xor(best, static_cast<int>(offset), static_cast<int>(wave));
+        const auto other_e = static_cast<unsigned>(
+            __shfl_xor(static_cast<int>(best_e), static_cast<int>(offset), static_cast<int>(wave)));
+        if (other_e != no_expert && ranks_before(other, other_e, best, best_e)) {
+            best = other;
+            best_e = other_e;
+        }
+    }
+}
+
+inline __device__ void select_top(const float (&sel)[router_max_experts], unsigned n,
+                                  unsigned n_used, const float *logits, int32_t *ids,
+                                  float (&chosen)[router_max_used])
+{
+    constexpr unsigned per_lane = router_max_experts / wave;
+    const unsigned lane = threadIdx.x % wave;
+    float v[per_lane];
+    unsigned left = 0; // bit j: expert lane + wave j is there and not taken
+#pragma unroll
+    for (unsigned j = 0; j < per_lane; j++) {
+        const unsigned e = lane + wave * j;
+        v[j] = e < n ? sel[e] : 0.0f;
+        left |= e < n ? 1U << j : 0U;
+    }
+    for (unsigned r = 0; r < n_used && r < router_max_used; r++) {
+        float best = 0.0f;
+        unsigned best_e = no_expert;
+#pragma unroll
+        for (unsigned j = 0; j < per_lane; j++) {
+            const unsigned e = lane + wave * j;
+            if (((left >> j) & 1U) != 0 && ranks_before(v[j], e, best, best_e)) {
+                best = v[j];
+                best_e = e;
+            }
+        }
+        wave_best(best, best_e);
+        if (best_e == no_expert) {
+            break; // never: n_used <= n
+        }
+        if (best_e % wave == lane) {
+            left &= ~(1U << (best_e / wave));
+            ids[r] = static_cast<int32_t>(best_e);
+            chosen[r] = sigmoid(logits[best_e]);
+        }
+    }
+}
+
+// The same for `count` tokens by counting ranks: a thread per (token, expert).
+template <unsigned max_tokens>
+__device__ void rank_tokens(const rf_router_f32_args &a, uint32_t first, uint32_t count,
+                            const float (&selection)[max_tokens][router_max_experts],
+                            float (&chosen)[max_tokens][router_max_used])
+{
+    const unsigned n = a.n_expert;
+    for (unsigned i = threadIdx.x; i < count * n; i += router_max_experts) {
+        const unsigned t = i / n;
+        const unsigned e = i - t * n;
+        if (t >= max_tokens || e >= router_max_experts) {
+            break; // never: the launcher keeps both in bounds (said for the analyzer)
+        }
+        const unsigned rank = rank_of(selection[t % max_tokens], n, e); // (t %: the analyzer)
+        if (rank < a.n_used && rank < router_max_used) {
+            a.ids[(first + t) * a.n_used + rank] = static_cast<int32_t>(e);
+            chosen[t % max_tokens][rank] =
+                sigmoid(a.logits[(first + t) * static_cast<size_t>(n) + e]);
+        }
+    }
+}
+
 // route() for `count` (at most max_tokens) tokens from first on at once, by one workgroup of
 // router_max_experts threads: each token's arithmetic is route()'s, the tokens' work spread
 // over the threads (one after another, the routing was ~3.3 us a token).
@@ -214,18 +305,16 @@ __device__ void route_tokens(const rf_router_f32_args &a, uint32_t first, uint32
         }
     }
     __syncthreads();
-    for (unsigned i = threadIdx.x; i < count * n; i += router_max_experts) {
-        const unsigned t = i / n;
-        const unsigned e = i - t * n;
-        if (t >= max_tokens || e >= router_max_experts) {
-            break; // as above
+    if (count >= select_top_from) {
+        // a wave per token picks the n_used best in rank order (select_top)
+        for (unsigned t = threadIdx.x / wave; t < count && t < max_tokens;
+             t += router_max_experts / wave) {
+            const size_t token = first + t;
+            select_top(selection[t], n, a.n_used, a.logits + token * n, a.ids + token * a.n_used,
+                       chosen[t]);
         }
-        const unsigned rank = rank_of(selection[t % max_tokens], n, e); // (t % : the analyzer)
-        if (rank < a.n_used && rank < router_max_used) {
-            a.ids[(first + t) * a.n_used + rank] = static_cast<int32_t>(e);
-            chosen[t % max_tokens][rank] =
-                sigmoid(a.logits[(first + t) * static_cast<size_t>(n) + e]);
-        }
+    } else {
+        rank_tokens<max_tokens>(a, first, count, selection, chosen);
     }
     __syncthreads();
     if (threadIdx.x < count && threadIdx.x < max_tokens) {

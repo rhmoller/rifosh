@@ -119,8 +119,10 @@ constexpr segment_plan segment_plans[RF_Q4_K_MAX_TOKENS + 1] = {
     {2, true, false, 2},  // T = 8: barrier 4 is 3% faster but spills under clang 23
 };
 
+// One function on purpose: segment_plans were scanned on this shape, and the register
+// allocation, so the speed, moves with it.
 template <unsigned row_blocks_fixed, unsigned T>
-// NOLINTNEXTLINE(readability-function-cognitive-complexity)
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): see above
 __global__ __launch_bounds__(threads) void segments_q4_k(segment_table table, uint32_t row_blocks)
 {
     unsigned s = 0;
