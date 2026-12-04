@@ -256,11 +256,13 @@ static float *mix(struct rf_forward *f, const struct blocks *blocks, const float
     return mix_then(f, blocks, cur, query, columns, nullptr, 0);
 }
 
-/* Loop controller c of a core layer (graph::control). */
-static struct view control(struct rf_forward *f, const struct rf_layer *layer, int c,
-                           struct view cur, struct view message)
+/* Loop controller c of a core layer (graph::control), then rms_norm with norm_weight: in one
+ * launch for a batch (the controller's counters). */
+static float *control_norm(struct rf_forward *f, const struct rf_layer *layer, int c,
+                           struct view cur, struct view message, const float *norm_weight)
 {
     float *out = scratch(f, (size_t)f->n * RF_HIDDEN);
+    float *normed = scratch(f, (size_t)f->n * RF_HIDDEN);
     const struct rf_loop_controller_args args = {
         .cur = cur.p,
         .message = message.p,
@@ -276,9 +278,12 @@ static struct view control(struct rf_forward *f, const struct rf_layer *layer, i
         .cur_stride = cur.stride,
         .message_stride = message.stride,
         .counters = f->control_counters,
+        .norm_weight = norm_weight,
+        .norm_eps = f->m->rms_eps,
+        .normed = normed,
     };
     LAUNCH(f, rf_loop_controller(&args, f->stream));
-    return dense(out);
+    return normed;
 }
 
 static float *history(const struct rf_forward *f, int slot, uint32_t channel)
@@ -335,18 +340,19 @@ static void attention_inputs(struct rf_forward *f, const struct rf_layer *layer,
         }
     }
     if (messages != nullptr) {
+        /* each controller with the norm after it */
+        const float *global_norms[3] = {layer->q_norm, layer->k_norm, layer->v_norm};
         for (uint32_t j = 0; j < 3; j++) {
-            inputs[j] = control(f, layer, (int)j, inputs[j], column(messages, RF_LOOP_CONTROLS, j));
+            const float *weight = layer->global ? global_norms[j] : layer->attn_norm;
+            normed[j] = dense(control_norm(f, layer, (int)j, inputs[j],
+                                           column(messages, RF_LOOP_CONTROLS, j), weight));
         }
+        return;
     }
     if (layer->global) {
         normed[0] = dense(rms_norm(f, inputs[0], layer->q_norm));
         normed[1] = dense(rms_norm(f, inputs[1], layer->k_norm));
         normed[2] = dense(rms_norm(f, inputs[2], layer->v_norm));
-    } else if (messages != nullptr) {
-        for (size_t j = 0; j < 3; j++) {
-            normed[j] = dense(rms_norm(f, inputs[j], layer->attn_norm));
-        }
     } else {
         normed[0] = dense(rms_norm(f, inputs[0], layer->attn_norm));
         normed[1] = normed[0];
@@ -959,8 +965,8 @@ static void visit(struct rf_forward *f, int slot, int ip, const float *cur, stru
         x = mix_then(f, blocks, ffn_inp, layer->ffn_res_query, 1, &layer->ffn_norm, 1);
     } else {
         const float *h = mix(f, blocks, ffn_inp, layer->ffn_res_query, 1);
-        const struct view c = control(f, layer, 3, dense(h), column(messages, RF_LOOP_CONTROLS, 3));
-        x = rms_norm(f, c, layer->ffn_norm);
+        x = control_norm(f, layer, 3, dense(h), column(messages, RF_LOOP_CONTROLS, 3),
+                         layer->ffn_norm);
     }
     float *ffn = experts(f, layer, slot, x);
     ffn = conv_add(f, layer->ffn_post_conv, slot, CONV_FFN, ffn, ffn_inp, out);

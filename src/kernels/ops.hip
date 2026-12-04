@@ -785,11 +785,14 @@ __global__ __launch_bounds__(threads) void control_up_kernel(rf_loop_controller_
 }
 
 // Both in one launch, for up to RF_BATCH_MAX tokens: workgroups 0 .. down_x * tokens - 1 are
-// the down projection's (one token a row), the rest up's, which load their weights and inputs
-// while down runs and then wait for every down workgroup. Counters (rf_wait, one 128-byte line
-// each): done, which each down workgroup adds 1 to, and finished, which each up workgroup adds
-// 1 to; the last up workgroup sets both back to 0. Same bits as the two kernels.
+// the down projection's (one token a row), then up's, which load their weights and inputs
+// while down runs and then wait for every down workgroup, then, with a norm after
+// (a.norm_weight), one a token that waits for every up workgroup and normalizes its row as
+// rms_norm_kernel does. Counters (rf_wait, one 128-byte line each): done, finished and normed,
+// which each workgroup of the down, up and norm phase adds 1 to; the last workgroup of the last
+// phase sets them back to 0. Same bits as the separate kernels.
 constexpr unsigned control_line = 32;
+static_assert(3 * control_line <= RF_CONTROL_COUNTERS);
 
 template <unsigned T>
 __global__ __launch_bounds__(threads) void control_fused_kernel(rf_loop_controller_args a,
@@ -797,18 +800,32 @@ __global__ __launch_bounds__(threads) void control_fused_kernel(rf_loop_controll
 {
     uint32_t *done = a.counters;
     uint32_t *finished = a.counters + control_line;
+    uint32_t *normed = a.counters + size_t{2} * control_line;
     const unsigned down_groups = down_x * a.tokens;
+    const bool norm_after = a.norm_weight != nullptr;
     if (blockIdx.x < down_groups) {
         control_down_body(a, blockIdx.x % down_x, blockIdx.x / down_x, 1);
         (void)rf_wait::arrive(*done);
         return;
     }
-    control_up_body<T>(a, blockIdx.x - down_groups, 0,
-                       [&] { rf_wait::wait_for(done, down_groups); });
-    if (rf_wait::arrive(*finished) == up_groups - 1 && threadIdx.x == 0) {
-        // every up workgroup is past its wait
+    const unsigned b = blockIdx.x - down_groups;
+    if (b < up_groups) {
+        control_up_body<T>(a, b, 0, [&] { rf_wait::wait_for(done, down_groups); });
+        if (rf_wait::arrive(*finished) == up_groups - 1 && !norm_after && threadIdx.x == 0) {
+            // every up workgroup is past its wait
+            *done = 0;
+            *finished = 0;
+        }
+        return;
+    }
+    const size_t t = b - up_groups;
+    rf_wait::wait_for(finished, up_groups);
+    rms_norm_row<true>(a.out + t * a.n, a.norm_weight, a.n, a.norm_eps, a.normed + t * a.n);
+    if (rf_wait::arrive(*normed) == a.tokens - 1 && threadIdx.x == 0) {
+        // every workgroup is past its wait
         *done = 0;
         *finished = 0;
+        *normed = 0;
     }
 }
 
@@ -1954,8 +1971,10 @@ void control_launch(const rf_loop_controller_args &a, unsigned chunks, hipStream
     const unsigned down_x = groups_for(a.rank, control_down_rows);
     if (a.counters != nullptr && a.tokens <= RF_BATCH_MAX) {
         const unsigned up_groups = groups_for(a.n, control_up_channels);
+        const unsigned norm_groups = a.norm_weight != nullptr ? a.tokens : 0;
         control_fused_kernel<T>
-            <<<down_x * a.tokens + up_groups, threads, 0, stream>>>(a, down_x, up_groups);
+            <<<down_x * a.tokens + up_groups + norm_groups, threads, 0, stream>>>(a, down_x,
+                                                                                  up_groups);
         return;
     }
     const unsigned per_row = a.tokens <= RF_BATCH_MAX ? 1 : RF_BATCH_MAX;
@@ -1964,6 +1983,10 @@ void control_launch(const rf_loop_controller_args &a, unsigned chunks, hipStream
                           threads, 0, stream>>>(a, per_row);
     control_up_kernel<T>
         <<<dim3(groups_for(a.n, control_up_channels), chunks), threads, 0, stream>>>(a);
+    if (a.norm_weight != nullptr) {
+        rms_norm_kernel<true>
+            <<<a.tokens, threads, 0, stream>>>(a.out, a.norm_weight, a.n, a.norm_eps, a.normed);
+    }
 }
 
 } // namespace
@@ -1978,7 +2001,8 @@ extern "C" hipError_t rf_loop_controller(const struct rf_loop_controller_args *a
     if (a.rank != control_rank || a.n == 0 || a.n > RF_NORM_MAX_N || a.n % 4 != 0 ||
         a.tokens > RF_TOKENS_MAX || a.cur_stride % 4 != 0 || a.message_stride % 4 != 0 ||
         !aligned16(a.cur) || !aligned16(a.message) || !aligned16(a.down) || !aligned16(a.low) ||
-        !aligned16(a.gain) || !aligned16(a.forget)) {
+        !aligned16(a.gain) || !aligned16(a.forget) ||
+        (a.norm_weight != nullptr && (a.normed == nullptr || a.normed == a.out))) {
         return hipErrorInvalidValue;
     }
     // workgroup row y takes tokens 8 y .. 8 y + 7, as a batch of its own would

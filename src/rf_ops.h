@@ -130,10 +130,15 @@ struct rf_loop_controller_args {
     /* Optional, for up to RF_BATCH_MAX tokens: RF_CONTROL_COUNTERS device words, all 0 at
      * first and left 0, which make it one launch (one launch at a time per counters). */
     uint32_t *counters;
+    /* Optional: also normed = rf_rms_norm(out, norm_weight, norm_eps), tokens x n (not out);
+     * in the same launch with counters. */
+    const float *norm_weight;
+    float norm_eps;
+    float *normed;
 };
 
 enum {
-    RF_CONTROL_COUNTERS = 64
+    RF_CONTROL_COUNTERS = 96 /* three 128-byte lines */
 };
 
 [[nodiscard]] hipError_t rf_loop_controller(const struct rf_loop_controller_args *args,

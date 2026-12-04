@@ -736,35 +736,67 @@ RF_TEST(loop_controller_matches_reference)
     check_loop_controller(3072, 143); /* the largest n */
 }
 
-/* With counters, up to RF_BATCH_MAX tokens take one launch: the same bits as two launches,
- * twice in a row on the same counters, which are left 0. */
+/* With counters, up to RF_BATCH_MAX tokens take one launch: the same bits as two launches, and
+ * with a norm after, as rf_rms_norm after them; twice in a row on the same counters, which
+ * are left 0. Without counters a norm after is a separate launch: the same bits again. */
+struct fused_buffers {
+    float *low;
+    float *out;
+    float *normed;
+};
+
+/* One controller call into b (low and normed NaN first: a phase that read them before they
+ * were written shows); out and, with a norm, normed downloaded into got. */
+static bool run_controller(struct rf_loop_controller_args args, const struct fused_buffers *b,
+                           size_t n, float *got, float *got_normed)
+{
+    const size_t bytes = args.tokens * n * sizeof(float);
+    args.low = b->low;
+    args.out = b->out;
+    args.normed = b->normed;
+    return RF_CHECK(RF_HIP_CHECK(hipMemset(b->low, 0xff, RF_BATCH_MAX * RANK * sizeof(float)))) &&
+           RF_CHECK(RF_HIP_CHECK(hipMemset(b->normed, 0xff, bytes))) &&
+           RF_CHECK(RF_HIP_CHECK(hipMemset(b->out, 0, bytes))) &&
+           RF_CHECK(RF_HIP_CHECK(rf_loop_controller(&args, nullptr))) &&
+           download(got, b->out, bytes) &&
+           (args.norm_weight == nullptr || download(got_normed, b->normed, bytes));
+}
+
 static void check_loop_controller_fused(size_t n, uint64_t seed)
 {
     const size_t stride = n + 4; /* tokens' inputs apart, as in a batch's views */
     const size_t inputs = RF_BATCH_MAX * stride;
+    const size_t outputs = RF_BATCH_MAX * n;
     float *cur = zalloc(inputs * sizeof *cur);
     float *msg = zalloc(inputs * sizeof *msg);
     float *down = zalloc(RANK * 2 * n * sizeof *down);
     float *gain = zalloc(n * RANK * sizeof *gain);
     float *forget = zalloc(n * RANK * sizeof *forget);
-    float *want = zalloc(RF_BATCH_MAX * n * sizeof *want);
-    float *got = zalloc(RF_BATCH_MAX * n * sizeof *got);
+    float *weight = zalloc(n * sizeof *weight);
+    float *want = zalloc(outputs * sizeof *want);
+    float *want_normed = zalloc(outputs * sizeof *want);
+    float *got = zalloc(outputs * sizeof *got);
+    float *got_normed = zalloc(outputs * sizeof *got);
     uint32_t *counts = zalloc(RF_CONTROL_COUNTERS * sizeof *counts);
     fill(cur, inputs, seed, 2.0f);
     fill(msg, inputs, seed + 1, 1.0f);
     fill(down, RANK * 2 * n, seed + 2, 0.05f);
     fill(gain, n * RANK, seed + 3, 0.3f);
     fill(forget, n * RANK, seed + 4, 0.3f);
+    fill(weight, n, seed + 5, 1.0f);
     float *d_cur = upload(cur, inputs * sizeof *cur);
     float *d_msg = upload(msg, inputs * sizeof *msg);
     float *d_down = upload(down, RANK * 2 * n * sizeof *down);
     float *d_gain = upload(gain, n * RANK * sizeof *gain);
     float *d_forget = upload(forget, n * RANK * sizeof *forget);
-    float *d_low = upload(want, RF_BATCH_MAX * RANK * sizeof *want);
-    float *d_out = upload(want, RF_BATCH_MAX * n * sizeof *want);
+    float *d_weight = upload(weight, n * sizeof *weight);
+    float *d_ref = upload(want, outputs * sizeof *want);
+    const struct fused_buffers b = {.low = upload(want, RF_BATCH_MAX * RANK * sizeof *want),
+                                    .out = upload(want, outputs * sizeof *want),
+                                    .normed = upload(want, outputs * sizeof *want)};
     uint32_t *d_counts = upload(counts, RF_CONTROL_COUNTERS * sizeof *counts);
     for (uint32_t tokens = 1; tokens <= RF_BATCH_MAX; tokens++) {
-        struct rf_loop_controller_args args = {
+        const struct rf_loop_controller_args two = {
             .cur = d_cur,
             .message = d_msg,
             .down = d_down,
@@ -773,26 +805,31 @@ static void check_loop_controller_fused(size_t n, uint64_t seed)
             .n = (uint32_t)n,
             .rank = RANK,
             .eps = 1e-6f,
-            .low = d_low,
-            .out = d_out,
             .tokens = tokens,
             .cur_stride = stride,
             .message_stride = stride,
         };
         const size_t bytes = tokens * n * sizeof *got;
-        if (!RF_CHECK(RF_HIP_CHECK(rf_loop_controller(&args, nullptr))) ||
-            !download(want, d_out, bytes)) {
+        if (!run_controller(two, &b, n, want, nullptr) ||
+            !RF_CHECK(RF_HIP_CHECK(hipMemcpy(d_ref, b.out, bytes, hipMemcpyDeviceToDevice))) ||
+            !RF_CHECK(RF_HIP_CHECK(
+                rf_rms_norm(d_ref, d_weight, tokens, (uint32_t)n, 1e-5f, d_ref, nullptr))) ||
+            !download(want_normed, d_ref, bytes)) {
             break;
         }
-        args.counters = d_counts;
-        for (int run = 0; run < 2; run++) {
-            /* low as NaN: an up phase that read it before the down phase wrote it shows */
-            RF_CHECK(RF_HIP_CHECK(hipMemset(d_low, 0xff, RF_BATCH_MAX * RANK * sizeof(float))));
-            RF_CHECK(RF_HIP_CHECK(hipMemset(d_out, 0, bytes)));
-            if (RF_CHECK(RF_HIP_CHECK(rf_loop_controller(&args, nullptr))) &&
-                download(got, d_out, bytes) && !RF_CHECK(memcmp(got, want, bytes) == 0)) {
-                printf("    n %zu, %u tokens, run %d: not the bits of two launches\n", n, tokens,
-                       run);
+        for (int variant = 0; variant < 5; variant++) {
+            /* one launch twice, one launch with the norm twice, two launches with the norm */
+            struct rf_loop_controller_args args = two;
+            args.counters = variant < 4 ? d_counts : nullptr;
+            const bool norm = variant >= 2;
+            args.norm_weight = norm ? d_weight : nullptr;
+            args.norm_eps = 1e-5f;
+            const bool same = run_controller(args, &b, n, got, got_normed) &&
+                              memcmp(got, want, bytes) == 0 &&
+                              (!norm || memcmp(got_normed, want_normed, bytes) == 0);
+            if (!RF_CHECK(same)) {
+                printf("    n %zu, %u tokens, variant %d: not the bits of separate launches\n", n,
+                       tokens, variant);
             }
         }
     }
@@ -801,17 +838,19 @@ static void check_loop_controller_fused(size_t n, uint64_t seed)
             RF_CHECK_UINT_EQ(counts[i], 0);
         }
     }
-    void *device[] = {d_cur, d_msg, d_down, d_gain, d_forget, d_low, d_out, d_counts};
+    void *device[] = {d_cur, d_msg, d_down, d_gain,   d_forget, d_weight,
+                      d_ref, b.low, b.out,  b.normed, d_counts};
     for (size_t i = 0; i < sizeof device / sizeof device[0]; i++) {
         release(device[i]);
     }
-    void *host[] = {cur, msg, down, gain, forget, want, got, counts};
+    void *host[] = {cur,  msg,         down, gain,       forget, weight,
+                    want, want_normed, got,  got_normed, counts};
     for (size_t i = 0; i < sizeof host / sizeof host[0]; i++) {
         free(host[i]);
     }
 }
 
-RF_TEST(loop_controller_in_one_launch_gives_the_bits_of_two)
+RF_TEST(loop_controller_in_one_launch_gives_the_bits_of_separate_launches)
 {
     require_gpu();
     check_loop_controller_fused(2304, 151);

@@ -257,6 +257,29 @@ before each run, and dropping the wait fails the test.
 
 Decoding, Python prompt: plain 50.6 → 51.2 tok/s, speculative 91.1 → 91.7.
 
+### The norm after it, as a third phase
+
+96 of a pass's 98 `rms_norm` launches normalize a controller's output, the next kernel in the
+stream. The norm needs the whole row, so it cannot go into up's workgroups. With a norm
+weight in the args, the fused launch adds one workgroup per token that waits for every up
+workgroup and runs `rms_norm_row`, rms_norm_kernel's own code. Without counters, the
+launcher runs the norm kernel itself. The forward pass's `control_norm` replaces each
+controller-then-norm pair.
+
+The first run hung `test_forward_batch`. The third counter line sat at word 64 of a 64-word
+allocation, so it started non-zero, the reset never came, and the next launch waited forever
+on `done`. `RF_CONTROL_COUNTERS` is now 96, with a static_assert tying it to the lines used.
+`test_ops` now also checks `normed` against `rf_rms_norm` after two launches, and the norm
+launched separately without counters. `low` and `normed` are NaN before each run. A norm
+phase without its wait hangs that test (the ctest timeout fails it).
+
+| n | 1 | 2 | 4 | 6 | 8 |
+|---|---|---|---|---|---|
+| bench_forward before (ms) | 19.42 | 26.33 | 33.82 | 39.56 | 45.88 |
+| after | 19.31 | 26.18 | 33.70 | 39.60 | 45.95 |
+
+Plain decode 51.5 tok/s. n = 6 and 8 do not move outside noise.
+
 ## The router: picking the experts
 
 `rf_router_f32` took 23.5 µs a visit at n = 7 (1.13 ms a batch). A microbenchmark (48 routers
