@@ -30,7 +30,6 @@ constexpr unsigned waves = threads / wave;
 constexpr unsigned tile_rows = 16 * waves; // a workgroup's rows
 constexpr unsigned token_tiles = 4;
 constexpr unsigned tile_tokens = 16 * token_tiles;
-constexpr unsigned block_bytes = 144;
 constexpr unsigned block_weights = 256;
 constexpr unsigned x_row = block_weights + 8; // halves; the padding spreads LDS banks
 
@@ -160,11 +159,87 @@ class q4_k_block
         dequant16(q, d * sc0, dmin * m0, d * sc1, dmin * m1, lo, hi);
     }
 
+    // f(a, k0) for its 16 A fragments, a holding weights k0 .. k0 + 15
+    template <typename F> __device__ void each(F f) const
+    {
+#pragma unroll
+        for (unsigned g = 0; g < 4; g++) {
+#pragma unroll
+            for (unsigned h = 0; h < 2; h++) {
+                half16 lo;
+                half16 hi;
+                fragments(g, h, lo, hi);
+                f(lo, 64 * g + 16 * h);
+                f(hi, 64 * g + 16 * h + 32);
+            }
+        }
+    }
+
+    static constexpr unsigned bytes = 144;
+
   private:
     const uint8_t *p;
     float d;
     float dmin;
     uint8_t scales[12];
+};
+
+// A row's Q6_K block (rf_quant.h): ql[128], qh[64], scales[16] (int8), d. Weight 128 n + 32 s
+// + l (n 0..1, s 0..3, l 0..31) is ql[64 n + 32 (s & 1) + l] >> 4 (s >> 1) & 15, with bits 4-5
+// from qh[32 n + l] >> 2 s, minus 32, times d scales[8 n + 2 s + l / 16]. Blocks are 210 bytes,
+// so only 2-byte aligned: read in halfwords.
+class q6_k_block
+{
+  public:
+    __device__ explicit q6_k_block(const uint8_t *block)
+        : p(reinterpret_cast<const uint16_t *>(block)), d(half_to_float(p[104]))
+    {
+    }
+
+    template <typename F> __device__ void each(F f) const
+    {
+#pragma unroll
+        for (unsigned j = 0; j < 16; j++) {
+            f(fragment(j), 16 * j);
+        }
+    }
+
+    static constexpr unsigned bytes = 210;
+
+  private:
+    // weights 16 j .. 16 j + 15
+    [[nodiscard]] __device__ half16 fragment(unsigned j) const
+    {
+        const unsigned n = j / 8;
+        const unsigned s = (j % 8) / 2;
+        const unsigned l0 = 16 * (j % 2);
+        const unsigned ql = (64 * n + 32 * (s & 1) + l0) / 2; // halfwords
+        const unsigned qh = (128 + 32 * n + l0) / 2;
+        const auto scale_byte =
+            static_cast<uint8_t>(p[(192 + 8 * n + 2 * s + l0 / 16) / 2] >> (8 * ((l0 / 16) % 2)));
+        const half2 scale = splat(d * static_cast<float>(static_cast<int8_t>(scale_byte)));
+        half16 a = {};
+#pragma unroll
+        for (unsigned w = 0; w < 4; w++) {
+            const uint32_t low = static_cast<uint32_t>(p[ql + 2 * w]) |
+                                 static_cast<uint32_t>(p[ql + 2 * w + 1]) << 16;
+            const uint32_t high = static_cast<uint32_t>(p[qh + 2 * w]) |
+                                  static_cast<uint32_t>(p[qh + 2 * w + 1]) << 16;
+            const uint32_t q = ((low >> (4 * (s >> 1))) & 0x0F0F0F0FU) |
+                               (((high >> (2 * s)) & 0x03030303U) << 4); // 6-bit q per byte
+#pragma unroll
+            for (unsigned pair = 0; pair < 2; pair++) {
+                // (1024 + q) - 1056 = q - 32, exactly
+                const half2 v = (plus_1024(q, pair) - half2{1056.0f16, 1056.0f16}) * scale;
+                a[4 * w + 2 * pair] = v.x;
+                a[4 * w + 2 * pair + 1] = v.y;
+            }
+        }
+        return a;
+    }
+
+    const uint16_t *p;
+    float d;
 };
 
 __device__ half16 b_fragment(const _Float16 *x)
@@ -178,7 +253,8 @@ __device__ half16 b_fragment(const _Float16 *x)
 }
 
 // Workgroup (row tile, token tile): 128 rows of one segment for 64 tokens.
-__global__ __launch_bounds__(threads) void gemm_q4_k_kernel(segment_table table)
+template <typename Block>
+__global__ __launch_bounds__(threads) void gemm_kernel(segment_table table)
 {
     __shared__ _Float16 xs[tile_tokens][x_row];
     unsigned si = 0;
@@ -191,31 +267,20 @@ __global__ __launch_bounds__(threads) void gemm_q4_k_kernel(segment_table table)
     const unsigned row = min(row0 + lane % 16, s.rows - 1); // past the end: a copy, not written
     const uint32_t tok0 = blockIdx.y * tile_tokens;
     const uint32_t blocks = table.k / block_weights;
-    const uint8_t *w = s.weights + static_cast<size_t>(row) * blocks * block_bytes;
+    const uint8_t *w = s.weights + static_cast<size_t>(row) * blocks * Block::bytes;
     float8 acc[token_tiles] = {};
     for (uint32_t b = 0; b < blocks; b++) {
         __syncthreads(); // the last block's x is read
         load_x(s, table.k, table.tokens, tok0, b, xs);
         __syncthreads();
-        const q4_k_block block(w + static_cast<size_t>(b) * block_bytes);
+        const Block block(w + static_cast<size_t>(b) * Block::bytes);
+        block.each([&](const half16 &a, unsigned k0) {
 #pragma unroll
-        for (unsigned g = 0; g < 4; g++) {
-#pragma unroll
-            for (unsigned h = 0; h < 2; h++) {
-                half16 lo;
-                half16 hi;
-                block.fragments(g, h, lo, hi);
-                const unsigned k_lo = 64 * g + 16 * h; // weights k_lo.. and k_lo + 32..
-#pragma unroll
-                for (unsigned t = 0; t < token_tiles; t++) {
-                    const _Float16 *x = &xs[16 * t + lane % 16][0];
-                    acc[t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(lo, b_fragment(x + k_lo),
-                                                                        acc[t]);
-                    acc[t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(
-                        hi, b_fragment(x + k_lo + 32), acc[t]);
-                }
+            for (unsigned t = 0; t < token_tiles; t++) {
+                const _Float16 *x = &xs[16 * t + lane % 16][k0];
+                acc[t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b_fragment(x), acc[t]);
             }
-        }
+        });
     }
     const size_t y_stride = s.y_stride != 0 ? s.y_stride : s.rows;
 #pragma unroll
@@ -350,16 +415,16 @@ __global__ __launch_bounds__(threads) void moe_gemm_situ_q4_k_kernel(
     const unsigned j = min(j0 + lane % 16, ff - 1);
     const uint32_t blocks = k / block_weights;
     const uint8_t *expert = weights + sorted->tile_expert[blockIdx.y] * expert_stride;
-    const uint8_t *gate_row = expert + static_cast<size_t>(j) * blocks * block_bytes;
-    const uint8_t *up_row = expert + static_cast<size_t>(ff + j) * blocks * block_bytes;
+    const uint8_t *gate_row = expert + static_cast<size_t>(j) * blocks * q4_k_block::bytes;
+    const uint8_t *up_row = expert + static_cast<size_t>(ff + j) * blocks * q4_k_block::bytes;
     float8 gate[moe_tiles] = {};
     float8 up[moe_tiles] = {};
     for (uint32_t b = 0; b < blocks; b++) {
         __syncthreads();
         load_picks<block_weights>(x, x_stride, n_used, pick, count, b * block_weights, xs);
         __syncthreads();
-        const q4_k_block g_block(gate_row + static_cast<size_t>(b) * block_bytes);
-        const q4_k_block u_block(up_row + static_cast<size_t>(b) * block_bytes);
+        const q4_k_block g_block(gate_row + static_cast<size_t>(b) * q4_k_block::bytes);
+        const q4_k_block u_block(up_row + static_cast<size_t>(b) * q4_k_block::bytes);
 #pragma unroll
         for (unsigned g = 0; g < 4; g++) {
 #pragma unroll
@@ -585,8 +650,12 @@ extern "C" hipError_t rf_moe_gemm_q5_0(const uint8_t *weights, size_t expert_str
     return launch_down<q5_0_format>(weights, expert_stride, rows, k, sorted, n_picks, x, y, stream);
 }
 
-extern "C" hipError_t rf_gemm_q4_k_segments(const rf_q4_k_segment *segments, uint32_t count,
-                                            uint32_t k, uint32_t tokens, hipStream_t stream)
+namespace
+{
+
+template <typename Block>
+hipError_t launch_gemm(const rf_q4_k_segment *segments, uint32_t count, uint32_t k, uint32_t tokens,
+                       bool aligned_rows, hipStream_t stream)
 {
     if (segments == nullptr || count == 0 || count > RF_Q4_K_MAX_SEGMENTS || k == 0 ||
         k % block_weights != 0 || tokens == 0) {
@@ -599,7 +668,9 @@ extern "C" hipError_t rf_gemm_q4_k_segments(const rf_q4_k_segment *segments, uin
     uint32_t tiles = 0;
     for (uint32_t i = 0; i < count; i++) {
         const rf_q4_k_segment &s = segments[i];
-        if (s.weights == nullptr || s.x == nullptr || s.y == nullptr || !aligned16(s.weights) ||
+        const bool weights_aligned =
+            aligned_rows ? aligned16(s.weights) : reinterpret_cast<uintptr_t>(s.weights) % 2 == 0;
+        if (s.weights == nullptr || s.x == nullptr || s.y == nullptr || !weights_aligned ||
             !aligned16(s.x) || s.x_stride % 4 != 0 || (s.x_stride != 0 && s.x_stride < k) ||
             (s.y_stride != 0 && s.y_stride < s.rows)) {
             return hipErrorInvalidValue;
@@ -613,6 +684,20 @@ extern "C" hipError_t rf_gemm_q4_k_segments(const rf_q4_k_segment *segments, uin
         return hipSuccess;
     }
     const dim3 grid(tiles, (tokens + tile_tokens - 1) / tile_tokens);
-    gemm_q4_k_kernel<<<grid, threads, 0, stream>>>(table);
+    gemm_kernel<Block><<<grid, threads, 0, stream>>>(table);
     return hipGetLastError();
+}
+
+} // namespace
+
+extern "C" hipError_t rf_gemm_q4_k_segments(const rf_q4_k_segment *segments, uint32_t count,
+                                            uint32_t k, uint32_t tokens, hipStream_t stream)
+{
+    return launch_gemm<q4_k_block>(segments, count, k, tokens, true, stream);
+}
+
+extern "C" hipError_t rf_gemm_q6_k(const rf_q4_k_segment *segment, uint32_t k, uint32_t tokens,
+                                   hipStream_t stream)
+{
+    return launch_gemm<q6_k_block>(segment, 1, k, tokens, false, stream);
 }

@@ -171,6 +171,66 @@ static void check_gemm(struct gemm_case c)
     }
 }
 
+/* Q6_K: random quants and scales, d around a real one; the rows 2 bytes off a 16-byte
+ * boundary, as a 210-byte block leaves them. */
+static void check_gemm_q6_k(size_t rows, size_t k, size_t tokens)
+{
+    const size_t row_bytes = (k / RF_Q6_K_BLOCK_WEIGHTS) * RF_Q6_K_BLOCK_BYTES;
+    uint8_t *w = host_alloc(rows * row_bytes + 2);
+    uint64_t state = 77;
+    for (size_t b = 0; b < rows * (k / RF_Q6_K_BLOCK_WEIGHTS); b++) {
+        uint8_t *block = w + 2 + b * RF_Q6_K_BLOCK_BYTES;
+        for (size_t i = 0; i < RF_Q6_K_BLOCK_BYTES - 2; i++) {
+            block[i] = (uint8_t)splitmix64(&state);
+        }
+        const uint16_t d = rf_float_to_half(0.0005f + 0.0002f * uniform(&state, 1.0f));
+        memcpy(block + RF_Q6_K_BLOCK_BYTES - 2, &d, 2);
+    }
+    float *x = random_host(tokens * k, 3, 2.0f);
+    uint8_t *dw = to_device(w, rows * row_bytes + 2);
+    float *dx = to_device(x, tokens * k * sizeof(float));
+    float *dy = to_device(nullptr, tokens * rows * sizeof(float));
+    const struct rf_q4_k_segment seg = {
+        .weights = dw + 2, .x = dx, .y = dy, .rows = (uint32_t)rows};
+    RF_CHECK(RF_HIP_CHECK(rf_gemm_q6_k(&seg, (uint32_t)k, (uint32_t)tokens, nullptr)));
+    float *y = host_alloc(tokens * rows * sizeof *y);
+    from_device(y, dy, tokens * rows * sizeof *y);
+    float *row = host_alloc(k * sizeof *row);
+    size_t misses = 0;
+    for (size_t r = 0; r < rows; r++) {
+        RF_CHECK(rf_dequantize(RF_Q6_K, w + 2 + r * row_bytes,
+                               (uint32_t)(k / RF_Q6_K_BLOCK_WEIGHTS), row));
+        for (size_t t = 0; t < tokens; t++) {
+            double want = 0.0;
+            double size = 0.0;
+            for (size_t i = 0; i < k; i++) {
+                want += (double)row[i] * (double)x[t * k + i];
+                size += fabs((double)row[i] * (double)x[t * k + i]);
+            }
+            misses += fabs((double)y[t * rows + r] - want) > 1e-3 * size;
+        }
+    }
+    RF_CHECK_UINT_EQ(misses, 0);
+    struct rf_q4_k_segment odd = seg;
+    odd.weights = dw + 1; /* not even 2-byte aligned */
+    const hipError_t refused = rf_gemm_q6_k(&odd, (uint32_t)k, (uint32_t)tokens, nullptr);
+    RF_CHECK_INT_EQ(refused, hipErrorInvalidValue);
+    release(dw);
+    release(dx);
+    release(dy);
+    free(w);
+    free(x);
+    free(y);
+    free(row);
+}
+
+RF_TEST(q6_k_gemm_matches_the_dequantized_product)
+{
+    require_gpu();
+    check_gemm_q6_k(200, 512, 70);
+    check_gemm_q6_k(128, 256, 9);
+}
+
 RF_TEST(gemm_matches_the_dequantized_product)
 {
     require_gpu();

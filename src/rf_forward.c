@@ -86,6 +86,9 @@ struct rf_forward {
     size_t tier_stride;
     uint32_t *tier_threshold; /* RF_BATCH_MAX x RF_HEADS */
     float (*embd)[RF_HIDDEN]; /* host, RF_PREFILL_MAX rows */
+    /* a prefill batch's tau per token (global layers) and 1s (window layers), on the device */
+    const float *tau_global;
+    const float *tau_window;
 };
 
 /* Tokens in the tile of the batch from token t0: kernels with a token count take at most
@@ -168,6 +171,12 @@ static void matvec(struct rf_forward *f, const struct rf_weight *w, struct view 
         }
         break;
     case RF_Q6_K:
+        if (f->n > RF_BATCH_MAX) {
+            const struct rf_q4_k_segment seg = {
+                .weights = w->data, .x = in.p, .y = y, .rows = w->rows, .x_stride = in.stride};
+            LAUNCH(f, rf_gemm_q6_k(&seg, w->k, f->n, f->stream));
+            break;
+        }
         for (uint32_t t0 = 0; t0 < f->n; t0 += RF_BATCH_MAX) {
             LAUNCH(f, rf_matvec_q6_k_tokens(w->data, w->rows, w->k, in.p + t0 * in.stride,
                                             in.stride, y + (size_t)t0 * w->rows, w->rows,
@@ -215,19 +224,15 @@ static float *mix_then(struct rf_forward *f, const struct blocks *blocks, const 
          weights != nullptr && j < columns && j < n_weights && j < RF_MIX_MAX_COLUMNS; j++) {
         norm.weight[j] = weights[j];
     }
-    for (uint32_t t0 = 0; t0 < f->n; t0 += RF_BATCH_MAX) {
-        const size_t at = (size_t)t0 * RF_HIDDEN;
-        struct rf_mix_states states = {.tokens = tile(f, t0), .stride = RF_HIDDEN};
-        for (uint32_t i = blocks->n; i-- > 0;) {
-            states.state[states.count++] = blocks->b[i] + at;
-        }
-        states.state[states.count++] = cur + at;
-        float *o = out + at * columns;
-        LAUNCH(f, weights == nullptr
-                      ? rf_mix(states, query, columns, RF_HIDDEN, 1e-6f, scale, o, f->stream)
-                      : rf_mix_norm(states, query, columns, RF_HIDDEN, 1e-6f, scale, &norm, o,
-                                    f->stream));
+    struct rf_mix_states states = {.tokens = f->n, .stride = RF_HIDDEN};
+    for (uint32_t i = blocks->n; i-- > 0;) {
+        states.state[states.count++] = blocks->b[i];
     }
+    states.state[states.count++] = cur;
+    LAUNCH(f, weights == nullptr
+                  ? rf_mix(states, query, columns, RF_HIDDEN, 1e-6f, scale, out, f->stream)
+                  : rf_mix_norm(states, query, columns, RF_HIDDEN, 1e-6f, scale, &norm, out,
+                                f->stream));
     return out;
 }
 
@@ -545,6 +550,50 @@ static void attend(struct rf_forward *f, const struct rf_layer *layer, int slot,
     LAUNCH(f, rf_attention(&args, f->stream));
 }
 
+/* The keys and values of a whole prefill batch into the caches (and the tier), its queries
+ * prepared: rf_attention_prep out of place, its tokens in parallel. */
+static void prep_whole(struct rf_forward *f, const struct rf_layer *layer, int slot,
+                       struct attention_io io)
+{
+    const struct rf_model *m = f->m;
+    const uint32_t n = f->n;
+    const struct rf_attention_prep_args prep = {
+        .q = io.q,
+        .q_scale = layer->q_clip,
+        .k = scratch(f, (size_t)n * RF_KV_WIDTH),
+        .k_conv = layer->k_conv,
+        .k_taps = io.k_taps,
+        .k_history = history(f, slot, CONV_K),
+        .v = scratch(f, (size_t)n * RF_KV_WIDTH),
+        .v_conv = layer->v_conv,
+        .v_taps = io.v_taps,
+        .v_history = history(f, slot, CONV_V),
+        .rel = io.rel,
+        .rel_scale = layer->rel_clip,
+        .k_cache = cache(f, slot, false),
+        .v_cache = cache(f, slot, true),
+        .cache_pos = f->pos,
+        .ring = f->kv_ring[slot],
+        .heads = RF_HEADS,
+        .heads_kv = RF_HEADS_KV,
+        .n_rel = RF_REL,
+        .qk_threshold = m->qk_clip,
+        .rel_threshold = m->rel_clip,
+        .conv_scale = 1.0f / sqrtf(layer->global ? 9.0f : 5.0f),
+        .v_eps = m->rms_eps,
+        .tokens = n,
+        .k_in = io.k,
+        .v_in = io.v,
+        .tau_tokens = layer->global ? f->tau_global : f->tau_window,
+    };
+    LAUNCH(f, rf_attention_prep(&prep, f->stream));
+    if (layer->global && f->tier != nullptr) {
+        LAUNCH(f, rf_tier_store(cache(f, slot, false), cache(f, slot, true), RF_HEADS_KV,
+                                f->o.max_context, f->pos, n, f->tier + f->tier_first[slot],
+                                f->stream));
+    }
+}
+
 /* Attention of a visit, from its normalized inputs to attn_out. */
 static float *attention(struct rf_forward *f, const struct rf_layer *layer, int slot,
                         const struct view normed[3], const float *tau)
@@ -587,10 +636,11 @@ static float *attention(struct rf_forward *f, const struct rf_layer *layer, int 
      * instructions; two-tier selects per tile. */
     const bool whole =
         f->n > RF_BATCH_MAX && !(layer->global && f->tier != nullptr && f->tier_top > 0);
-    for (uint32_t t0 = 0; t0 < f->n; t0 += RF_BATCH_MAX) {
-        attend(f, layer, slot, t0, tau, io, !whole);
+    for (uint32_t t0 = 0; !whole && t0 < f->n; t0 += RF_BATCH_MAX) {
+        attend(f, layer, slot, t0, tau, io, true);
     }
     if (whole) {
+        prep_whole(f, layer, slot, io);
         const struct rf_attention_args args = attention_args(f, layer, slot, 0, f->n, io, false);
         LAUNCH(f, rf_attention_prefill(&args, f->stream));
     }
@@ -734,11 +784,9 @@ static void experts_prefill(struct rf_forward *f, const struct rf_layer *layer, 
     LAUNCH(f, (layer->down.type == RF_Q8_0 ? rf_moe_gemm_q8_0 : rf_moe_gemm_q5_0)(
                   layer->down.data, layer->down_stride, RF_HIDDEN, RF_EXPERT_FF, f->sorted, picks,
                   s, picked, f->stream));
-    for (uint32_t t0 = 0; t0 < n; t0 += RF_BATCH_MAX) {
-        LAUNCH(f, rf_moe_weighted_sum(picked + (size_t)t0 * RF_EXPERTS_USED * RF_HIDDEN,
-                                      f->expert_weights + (size_t)t0 * RF_EXPERTS_USED,
-                                      RF_EXPERTS_USED, RF_HIDDEN, tile(f, t0),
-                                      out + (size_t)t0 * RF_HIDDEN, f->stream));
+    {
+        LAUNCH(f, rf_moe_weighted_sum(picked, f->expert_weights, RF_EXPERTS_USED, RF_HIDDEN, n, out,
+                                      f->stream));
     }
 }
 
@@ -760,9 +808,11 @@ static float *experts(struct rf_forward *f, const struct rf_layer *layer, int sl
 
 /* A post-attention or post-FFN convolution (no taps) with the residual add after it:
  * x = conv(x) in place, sum = base + x. sum null: the convolution alone. */
-static void conv_add(struct rf_forward *f, const float *weight, int slot, uint32_t channel,
-                     float *x, const float *base, float *sum)
+static float *conv_add(struct rf_forward *f, const float *weight, int slot, uint32_t channel,
+                       float *x, const float *base, float *sum)
 {
+    /* in place, or for a prefill batch apart, so that its tokens go in parallel */
+    float *y = f->n > RF_BATCH_MAX ? scratch(f, (size_t)f->n * RF_HIDDEN) : x;
     const struct rf_conv_args args = {
         .x = x,
         .weight = weight,
@@ -770,12 +820,13 @@ static void conv_add(struct rf_forward *f, const float *weight, int slot, uint32
         .backup = backup(f, slot, channel),
         .channels = RF_HIDDEN,
         .inv_scale = 1.0f / sqrtf(5.0f),
-        .y = x,
+        .y = y,
         .base = base,
         .sum = sum,
         .tokens = f->n,
     };
     LAUNCH(f, rf_short_conv(&args, f->stream));
+    return y;
 }
 
 /* The previous loop pass's blocks after its first core block, and its output. */
@@ -799,18 +850,19 @@ static void visit(struct rf_forward *f, int slot, int ip, const float *cur, stru
     float *attn = attention(f, layer, slot, normed, tau);
 
     /* The first layer of each block starts a new stream; its input joins the blocks. */
-    float *ffn_inp = attn;
+    float *ffn_inp = nullptr;
     if (ip % RF_BLOCK == 0) {
         if (blocks->n == MAX_BLOCKS) {
             launch(f, hipErrorInvalidValue, "too many residual blocks");
             return;
         }
         blocks->b[blocks->n++] = cur;
-        conv_add(f, layer->attn_post_conv, slot, CONV_ATTN, attn, nullptr, nullptr);
+        attn = conv_add(f, layer->attn_post_conv, slot, CONV_ATTN, attn, nullptr, nullptr);
+        ffn_inp = attn;
     } else {
         /* (On the first layer of a block attn_out is ffn_inp, the name llama.cpp keeps.) */
         float *sum = scratch(f, n * RF_HIDDEN);
-        conv_add(f, layer->attn_post_conv, slot, CONV_ATTN, attn, cur, sum);
+        attn = conv_add(f, layer->attn_post_conv, slot, CONV_ATTN, attn, cur, sum);
         trace(f, "attn_out", slot, attn, RF_HIDDEN);
         if (f->o.trace != nullptr) { /* the trace may have replaced attn_out */
             LAUNCH(f, rf_add(cur, attn, (uint32_t)(n * RF_HIDDEN), sum, f->stream));
@@ -828,7 +880,7 @@ static void visit(struct rf_forward *f, int slot, int ip, const float *cur, stru
         x = rms_norm(f, c, layer->ffn_norm);
     }
     float *ffn = experts(f, layer, slot, x);
-    conv_add(f, layer->ffn_post_conv, slot, CONV_FFN, ffn, ffn_inp, out);
+    ffn = conv_add(f, layer->ffn_post_conv, slot, CONV_FFN, ffn, ffn_inp, out);
     trace(f, "ffn_out", slot, ffn, RF_HIDDEN);
     if (f->o.trace != nullptr) { /* the trace may have replaced ffn_out */
         LAUNCH(f, rf_add(ffn_inp, ffn, (uint32_t)(n * RF_HIDDEN), out, f->stream));
@@ -956,8 +1008,21 @@ static bool run(struct rf_forward *f, const int32_t *tokens, uint32_t n, uint32_
     f->arena_used = 0;
     const struct rf_model *m = f->m;
     float tau[RF_PREFILL_MAX];
+    float ones[RF_PREFILL_MAX];
     for (uint32_t t = 0; t < n; t++) {
         tau[t] = tau_at(m, f->pos + t);
+        ones[t] = 1.0f;
+    }
+    f->tau_global = nullptr;
+    f->tau_window = nullptr;
+    if (n > RF_BATCH_MAX) { /* pageable: each copy is done once its call returns */
+        float *global = scratch(f, n);
+        float *window = scratch(f, n);
+        LAUNCH(f, hipMemcpyAsync(global, tau, n * sizeof tau[0], hipMemcpyHostToDevice, f->stream));
+        LAUNCH(f,
+               hipMemcpyAsync(window, ones, n * sizeof ones[0], hipMemcpyHostToDevice, f->stream));
+        f->tau_global = global;
+        f->tau_window = window;
     }
     struct blocks blocks = {0};
     const float *cur = layers(f, embed(f, tokens, n), &blocks, tau);

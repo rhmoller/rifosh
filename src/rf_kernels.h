@@ -169,6 +169,13 @@ struct rf_q4_k_segment {
                                                hipStream_t stream);
 
 /*
+ * The same for one Q6_K matrix (segment->weights: rows of k / 256 blocks of 210 bytes, 2-byte
+ * aligned).
+ */
+[[nodiscard]] hipError_t rf_gemm_q6_k(const struct rf_q4_k_segment *segment, uint32_t k,
+                                      uint32_t tokens, hipStream_t stream);
+
+/*
  * Experts for a prefill batch: the picks sorted by expert, each expert's list cut into tiles
  * of up to RF_MOE_TILE picks; each tile's inputs then go through its expert's rows on the
  * matrix instructions (f16 in, f32 sums, as rf_gemm_q4_k_segments).
@@ -270,7 +277,8 @@ rf_moe_matvec_situ_q4_k_grouped(const uint8_t *weights, size_t expert_stride, ui
 
 /*
  * out[t * rows + r] = sum over j of y[(t * n_used + j) * rows + r] * expert_weights[t * n_used
- * + j], each product rounded, added in order of j: rf_moe_matvec_sum_*'s arithmetic.
+ * + j], each product rounded, added in order of j: rf_moe_matvec_sum_*'s arithmetic. Up to
+ * RF_TOKENS_MAX (rf_ops.h) tokens.
  */
 [[nodiscard]] hipError_t rf_moe_weighted_sum(const float *y, const float *expert_weights,
                                              uint32_t n_used, uint32_t rows, uint32_t tokens,

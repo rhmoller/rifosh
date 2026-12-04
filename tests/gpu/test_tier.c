@@ -409,7 +409,9 @@ RF_TEST(bad_arguments_are_rejected)
     uint32_t *thr = to_device(nullptr, 4096);
     RF_CHECK(rf_tier_store(nullptr, c, KV, 4, 0, 1, t, nullptr) == hipErrorInvalidValue);
     RF_CHECK(rf_tier_store(c, c, KV, 4, 0, 0, t, nullptr) == hipErrorInvalidValue);
-    RF_CHECK(rf_tier_store(c, c, KV, 16, 0, RF_BATCH_MAX + 1, t, nullptr) == hipErrorInvalidValue);
+    RF_CHECK(rf_tier_store(c, c, KV, 16, 0, 17, t, nullptr) == hipErrorInvalidValue); /* rows */
+    RF_CHECK(rf_tier_store(c, c, KV, RF_TOKENS_MAX + 2, 0, RF_TOKENS_MAX + 1, t, nullptr) ==
+             hipErrorInvalidValue);
     RF_CHECK(rf_tier_store(c, c, KV, 4, 3, 2, t, nullptr) == hipErrorInvalidValue); /* past rows */
     struct rf_tier_scan_args s = {.q = f,
                                   .tier = t,

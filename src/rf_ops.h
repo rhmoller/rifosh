@@ -30,7 +30,7 @@ extern "C" {
 enum {
     RF_NORM_MAX_N = 3072,
     RF_BATCH_MAX = 8,                 /* tokens per batched launch */
-    RF_TOKENS_MAX = 1 << 16,          /* tokens of the launchers that take more (say so) */
+    RF_TOKENS_MAX = 1 << 15,          /* tokens of the launchers that take more (say so) */
     RF_CONV_BACKUP = 3 + RF_BATCH_MAX /* floats per channel of a convolution backup */
 };
 
@@ -80,7 +80,8 @@ struct rf_mix_states {
  *   p     = softmax_i(scale * (s_i . q))  (ggml_soft_max_ext)
  *   out_j = sum_i p_i s_i                 n floats, at out + j * n
  */
-/* Invalid value for no states, more than RF_MIX_MAX_STATES, or n over RF_MIX_MAX_N. */
+/* Invalid value for no states, more than RF_MIX_MAX_STATES, or n over RF_MIX_MAX_N. Up to
+ * RF_TOKENS_MAX tokens. */
 [[nodiscard]] hipError_t rf_mix(struct rf_mix_states states, const float *query, uint32_t n_queries,
                                 uint32_t n, float eps, float scale, float *out, hipStream_t stream);
 
@@ -153,7 +154,9 @@ struct rf_loop_controller_args {
  * its taps at taps + t * taps_stride (0: heads * 4). y may be x.
  * With backup (channels * RF_CONV_BACKUP floats), the old history and the inputs are kept
  * there, so that rf_conv_rollback can undo tokens of the batch; then at most RF_BATCH_MAX
- * tokens, otherwise up to RF_TOKENS_MAX.
+ * tokens. Without, up to RF_TOKENS_MAX; more than RF_BATCH_MAX need y apart from x (then the
+ * tokens go in parallel: each output reads only inputs). Every token gets the bits it gets
+ * alone.
  */
 struct rf_conv_args {
     const float *x;
@@ -303,12 +306,21 @@ struct rf_attention_prep_args {
     uint32_t n_rel;
     float qk_threshold;
     float rel_threshold;
-    float tau[RF_BATCH_MAX]; /* per token */
+    float tau[RF_BATCH_MAX]; /* per token, unless tau_tokens */
     float conv_scale;
     float v_eps;
     uint32_t tokens;
     float *k_backup; /* null, or rf_short_conv's backup for the K and V channels */
     float *v_backup;
+    /*
+     * Out of place (both or neither): K and V are read from k_in and v_in and the results
+     * written to k and v, so the convolution's tokens go in parallel. Then up to
+     * RF_TOKENS_MAX tokens, with tau_tokens (device, a float per token) and no backups;
+     * each token gets the bits it gets alone.
+     */
+    const float *k_in;
+    const float *v_in;
+    const float *tau_tokens;
 };
 
 [[nodiscard]] hipError_t rf_attention_prep(const struct rf_attention_prep_args *args,

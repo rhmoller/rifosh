@@ -387,7 +387,7 @@ extern "C" hipError_t rf_tier_store(const uint16_t *k_cache, const uint16_t *v_c
                                     uint32_t tokens, rf_tier_row *tier, hipStream_t stream)
 {
     if (k_cache == nullptr || v_cache == nullptr || tier == nullptr || n_head_kv == 0 ||
-        tokens == 0 || tokens > RF_BATCH_MAX || first_row > rows || tokens > rows - first_row) {
+        tokens == 0 || tokens > RF_TOKENS_MAX || first_row > rows || tokens > rows - first_row) {
         return hipErrorInvalidValue;
     }
     store_kernel<<<dim3(n_head_kv, tokens), dim, 0, stream>>>(k_cache, v_cache, rows, first_row,

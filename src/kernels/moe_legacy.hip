@@ -21,6 +21,7 @@
 // no scratch, 16 waves per SIMD.
 
 #include "rf_kernels.h"
+#include "rf_ops.h"
 
 #include <hip/hip_runtime.h>
 
@@ -489,7 +490,7 @@ extern "C" hipError_t rf_moe_weighted_sum(const float *y, const float *expert_we
                                           uint32_t n_used, uint32_t rows, uint32_t tokens,
                                           float *out, hipStream_t stream)
 {
-    if (n_used == 0 || n_used * tokens > RF_MOE_MAX_PICKS) {
+    if (n_used == 0 || tokens > RF_TOKENS_MAX) {
         return hipErrorInvalidValue;
     }
     const size_t n = static_cast<size_t>(rows) * tokens;

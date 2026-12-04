@@ -385,7 +385,7 @@ RF_TEST(grouped_experts_reject_bad_arguments)
     expect_invalid(
         rf_moe_matvec_q5_0_grouped(w, 0, 2, 64, groups, RF_MOE_MAX_PICKS + 1, f, f, nullptr));
     expect_invalid(rf_moe_weighted_sum(f, f, 0, 4, 1, f, nullptr));
-    expect_invalid(rf_moe_weighted_sum(f, f, 8, 4, 9, f, nullptr));
+    expect_invalid(rf_moe_weighted_sum(f, f, 8, 4, RF_TOKENS_MAX + 1, f, nullptr));
     expect_invalid(rf_moe_matvec_sum_q8_0_tokens(w, 0, 2, 64, ids, f, 1, 0, f, f, nullptr));
     expect_invalid(
         rf_moe_matvec_situ_q4_k_tokens(w, 0, 2, 256, ids, 1, 0, f, 0, 1.0f, 0.0f, f, nullptr));
@@ -400,7 +400,7 @@ RF_TEST(grouped_experts_reject_bad_arguments)
 RF_TEST(mix_gives_each_token_its_own_bits)
 {
     require_gpu();
-    const uint32_t tokens = 5;
+    const uint32_t tokens = 2 * RF_BATCH_MAX + 5; /* more than a batch: a grid row a token */
     const uint32_t count = 3;
     const uint32_t columns = 3;
     float *states[3];
@@ -432,7 +432,7 @@ RF_TEST(mix_gives_each_token_its_own_bits)
             RF_HIP_CHECK(rf_mix_norm(alone, query, columns, N, 1e-6f, scale, &norm, one, nullptr)));
         same_bits("mix + norm", t, normed + at, one, (size_t)columns * N * sizeof(float));
     }
-    batch.tokens = RF_BATCH_MAX + 1;
+    batch.tokens = RF_TOKENS_MAX + 1;
     expect_invalid(rf_mix(batch, query, 1, N, 1e-6f, scale, out, nullptr));
     batch.tokens = 2;
     batch.stride = N - 4;
@@ -560,6 +560,10 @@ static void check_conv(bool taps, bool add, uint32_t tokens)
         struct rf_conv_args more = batch;
         more.tokens = RF_BATCH_MAX + 1;
         expect_invalid(rf_short_conv(&more, nullptr));
+    } else { /* more than a batch goes in parallel: not in place */
+        struct rf_conv_args in_place = batch;
+        in_place.y = x;
+        expect_invalid(rf_short_conv(&in_place, nullptr));
     }
     void *all[] = {x, weight, tap, base, history, start, backup, y, sum, h, after, y1, sum1};
     for (size_t i = 0; i < sizeof all / sizeof all[0]; i++) {
@@ -584,10 +588,10 @@ enum : uint32_t {
     REL = 16
 };
 
-RF_TEST(attention_prep_gives_each_token_its_own_bits)
+/* A batch of attention prep against one token at a time (in place, inline tau), the batch in
+ * place too or out of place with a device tau per token. */
+static void check_prep(uint32_t tokens, bool out_of_place)
 {
-    require_gpu();
-    const uint32_t tokens = 5;
     const size_t q_n = (size_t)HEADS * D;
     const size_t kv_n = (size_t)HEADS_KV * D;
     const size_t rel_n = (size_t)HEADS * REL;
@@ -605,7 +609,15 @@ RF_TEST(attention_prep_gives_each_token_its_own_bits)
     float *v_conv = random_device(kv_n * 4, 12, 0.5f);
     uint16_t *k_cache = device_alloc(tokens * kv_n * sizeof(uint16_t));
     uint16_t *v_cache = device_alloc(tokens * kv_n * sizeof(uint16_t));
-    /* the one-token copies, run first: the batch works in place */
+    float *k_out = device_alloc(tokens * kv_n * sizeof(float));
+    float *v_out = device_alloc(tokens * kv_n * sizeof(float));
+    float host_tau[64] = {0};
+    for (uint32_t t = 0; t < tokens && t < 64; t++) {
+        host_tau[t] = 1.0f + 0.1f * (float)t;
+    }
+    float *tau = device_alloc(64 * sizeof(float));
+    upload_to(tau, host_tau, 64 * sizeof(float));
+    /* the one-token copies, run first: an in-place batch overwrites its inputs */
     float *q1 = device_alloc(tokens * q_n * sizeof(float));
     float *k1 = device_alloc(tokens * kv_n * sizeof(float));
     float *v1 = device_alloc(tokens * kv_n * sizeof(float));
@@ -634,7 +646,6 @@ RF_TEST(attention_prep_gives_each_token_its_own_bits)
                                        .n_rel = REL,
                                        .qk_threshold = 3.5f,
                                        .rel_threshold = 2.0f,
-                                       .tau = {1.0f, 1.1f, 1.2f, 1.3f, 1.4f},
                                        .conv_scale = 1.0f / 3.0f,
                                        .v_eps = 1e-6f};
     for (uint32_t t = 0; t < tokens; t++) {
@@ -649,12 +660,18 @@ RF_TEST(attention_prep_gives_each_token_its_own_bits)
         one.v_history = v_hist1;
         one.k_cache = k_cache1 + t * kv_n;
         one.v_cache = v_cache1 + t * kv_n;
-        one.tau[0] = a.tau[t];
+        one.tau[0] = host_tau[t];
         RF_CHECK(RF_HIP_CHECK(rf_attention_prep(&one, nullptr)));
     }
+    for (uint32_t t = 0; t < tokens && t < RF_BATCH_MAX; t++) {
+        a.tau[t] = host_tau[t];
+    }
     a.q = q;
-    a.k = k;
-    a.v = v;
+    a.k = out_of_place ? k_out : k;
+    a.v = out_of_place ? v_out : v;
+    a.k_in = out_of_place ? k : nullptr;
+    a.v_in = out_of_place ? v : nullptr;
+    a.tau_tokens = out_of_place ? tau : nullptr;
     a.rel = rel;
     a.k_taps = k_taps;
     a.v_taps = v_taps;
@@ -664,22 +681,45 @@ RF_TEST(attention_prep_gives_each_token_its_own_bits)
     a.v_cache = v_cache;
     a.tokens = tokens;
     RF_CHECK(RF_HIP_CHECK(rf_attention_prep(&a, nullptr)));
-    same_bits("prep q", 0, q, q1, tokens * q_n * sizeof(float));
-    same_bits("prep k", 0, k, k1, tokens * kv_n * sizeof(float));
-    same_bits("prep v", 0, v, v1, tokens * kv_n * sizeof(float));
-    same_bits("prep rel", 0, rel, rel1, tokens * rel_n * sizeof(float));
-    same_bits("prep k history", 0, k_hist, k_hist1, kv_n * 3 * sizeof(float));
-    same_bits("prep v history", 0, v_hist, v_hist1, kv_n * 3 * sizeof(float));
-    same_bits("prep k cache", 0, k_cache, k_cache1, tokens * kv_n * sizeof(uint16_t));
-    same_bits("prep v cache", 0, v_cache, v_cache1, tokens * kv_n * sizeof(uint16_t));
-    a.tokens = RF_BATCH_MAX + 1;
-    expect_invalid(rf_attention_prep(&a, nullptr));
-    void *all[] = {q,       k,         v,       rel,     k_taps,   v_taps,  k_hist, v_hist,
-                   q_scale, rel_scale, k_conv,  v_conv,  k_cache,  v_cache, q1,     k1,
-                   v1,      rel1,      k_hist1, v_hist1, k_cache1, v_cache1};
+    same_bits("prep q", tokens, q, q1, tokens * q_n * sizeof(float));
+    same_bits("prep k", tokens, a.k, k1, tokens * kv_n * sizeof(float));
+    same_bits("prep v", tokens, a.v, v1, tokens * kv_n * sizeof(float));
+    same_bits("prep rel", tokens, rel, rel1, tokens * rel_n * sizeof(float));
+    same_bits("prep k history", tokens, k_hist, k_hist1, kv_n * 3 * sizeof(float));
+    same_bits("prep v history", tokens, v_hist, v_hist1, kv_n * 3 * sizeof(float));
+    same_bits("prep k cache", tokens, k_cache, k_cache1, tokens * kv_n * sizeof(uint16_t));
+    same_bits("prep v cache", tokens, v_cache, v_cache1, tokens * kv_n * sizeof(uint16_t));
+    struct rf_attention_prep_args bad = a;
+    bad.tokens = (out_of_place ? RF_TOKENS_MAX : RF_BATCH_MAX) + 1;
+    expect_invalid(rf_attention_prep(&bad, nullptr));
+    if (out_of_place) {
+        bad = a;
+        bad.v_in = nullptr; /* both or neither */
+        expect_invalid(rf_attention_prep(&bad, nullptr));
+        bad = a;
+        bad.k_backup = k_out; /* no rollback out of place */
+        expect_invalid(rf_attention_prep(&bad, nullptr));
+    }
+    if (tokens > RF_BATCH_MAX) {
+        bad = a;
+        bad.tau_tokens = nullptr; /* more than a batch needs tau per token */
+        expect_invalid(rf_attention_prep(&bad, nullptr));
+    }
+    void *all[] = {q,         k,      v,      rel,     k_taps,  v_taps,   k_hist,  v_hist, q_scale,
+                   rel_scale, k_conv, v_conv, k_cache, v_cache, k_out,    v_out,   tau,    q1,
+                   k1,        v1,     rel1,   k_hist1, v_hist1, k_cache1, v_cache1};
     for (size_t i = 0; i < sizeof all / sizeof all[0]; i++) {
         release(all[i]);
     }
+}
+
+RF_TEST(attention_prep_gives_each_token_its_own_bits)
+{
+    require_gpu();
+    check_prep(5, false);
+    check_prep(5, true);
+    check_prep(2, true);                    /* fewer tokens than the history */
+    check_prep(4 * RF_BATCH_MAX + 3, true); /* chunks side by side */
 }
 
 /* rf_attention's scratch and counters, for up to `keys` keys and a batch. */
