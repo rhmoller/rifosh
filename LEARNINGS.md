@@ -143,6 +143,10 @@ Measured (2026-12-04, split-key attention): from 128K to 512K keys a token's dec
 
 Measured (2026-12-04, two-tier KV, opt-in): keeping every global key also as 2-bit rotated codes (56 bytes a key and head) and attending exactly to each query's top 4096 by them plus its newest 1024 gives 30.0 ms a token at 128K against 47.0, with the same top-1 as exact attention on 64 of 64 steps of real text (KLD mean 0.002). Top 1024: 28.5 ms, 95.3%. On unified memory the gain is only the bytes not read; JetBrains' streaming and prefetching exist for PCIe.
 
+Measured (2026-12-04, the two-tier tail): adding back the left-out keys from the tier (scan score as logit, v_scale x signs as value) cuts KLD 2-3x (128K, top 4096: 0.0021 → 0.0010; top 1024: 0.0055 → 0.0020) for 1.7 ms a token at 128K. The values matter: the tail's weight in the denominator alone does not help, a per-1024-key mean value gets half the gain. The tail is dense on real text: 99% of left-out keys score within 16 of the top-k threshold.
+
+Measured (2026-12-04, gfx1151 kernel shape): a weighted sum of +-1 vectors for 3 heads ran no faster on WMMA (A with 3 useful rows of 16) than on `v_dot2_f32_f16`; what helped was the data layout (word planes and transposed sign words, so a wave's loads are consecutive and one shift gives a pair of f16 signs) and keeping LDS small enough that workgroups overlap their loads with each other's arithmetic.
+
 Measured (2026-12-04, prefill): with 512 tokens a batch the products are compute-bound (~4 G multiply-adds a token: experts 3.1 G, dense 0.9 G). gfx1151's `v_wmma_f32_16x16x16_f16` (wave32) does them at 10-20 TFLOPS in rifosh's kernels, f16 weights and inputs with f32 sums. Its layout: A lane l % 16 holds row l % 16 for k 0..15, B lane l % 16 column l % 16, D lane l column l % 16 of rows 2v + l / 16 (v 0..7); lanes 16-31 repeat A and B. Prefill 140 → 502 tok/s; llama.cpp's ROCm build does 971 (`llama-bench -p 512`), Vulkan 716. The f16 rounding moves the last prompt token's distribution by KLD ~5e-4 on real text.
 
 ### 3.1 Measured: GPU read bandwidth

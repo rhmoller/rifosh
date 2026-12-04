@@ -354,6 +354,8 @@ RF_TEST(seek_moves_the_position)
     struct rf_forward *f = create(load_model(), false);
     RF_CHECK(!rf_forward_set_tier_top(f, 1)); /* created without a tier */
     RF_CHECK(rf_forward_set_tier_top(f, 0));
+    RF_CHECK(!rf_forward_set_tier_tail(f, true));
+    RF_CHECK(rf_forward_set_tier_tail(f, false));
     RF_CHECK(rf_forward_seek(f, CONTEXT - 1));
     RF_CHECK_UINT_EQ(rf_forward_position(f), CONTEXT - 1);
     RF_CHECK(!rf_forward_seek(f, CONTEXT));
@@ -363,49 +365,70 @@ RF_TEST(seek_moves_the_position)
     rf_forward_free(f);
 }
 
-/* Two-tier attention (rf_tier.h) past the bias extent: each query takes its own top keys, so a
- * batch still gives each token the bits it gets alone; and the tier does change the logits. */
-RF_TEST(two_tier_batches_give_the_bits_of_single_tokens)
+enum {
+    TIER_TOP = 8,
+    TIER_AT = RF_REL_EXTENT + 3 * TIER_TOP, /* every query has more than TOP old keys */
+    TIER_LONG = TIER_AT + 2 * RF_BATCH_MAX
+};
+
+/* A batch with the tier (and its tail if `tail`) from position TIER_AT into batch, and the
+ * same batch exactly into exact; the first TIER_AT tokens exact. f is left at TIER_AT. */
+static struct rf_forward *two_tier_batch(const int32_t *seq, bool tail, float *batch, float *exact)
 {
-    const struct rf_model *m = load_model();
-    enum {
-        TOP = 8,
-        AT = RF_REL_EXTENT + 3 * TOP, /* every query has more than TOP old keys */
-        LONG = AT + 2 * RF_BATCH_MAX
-    };
-    const struct rf_forward_options o = {.max_context = LONG, .tier_top = TOP};
+    const struct rf_forward_options o = {
+        .max_context = TIER_LONG, .tier_top = TIER_TOP, .tier_tail = tail};
     struct rf_forward *f = nullptr;
-    must(rf_forward_create(m, &o, &f) && rf_forward_set_tier_top(f, 0), "create");
-    int32_t seq[LONG];
-    for (uint32_t i = 0; i < LONG; i++) {
-        seq[i] = (int32_t)((i * 7919U) % 150000U + 1000U);
-    }
-    for (uint32_t at = 0; at < AT; at += RF_BATCH_MAX) {
-        const uint32_t n = AT - at < RF_BATCH_MAX ? AT - at : RF_BATCH_MAX;
+    must(rf_forward_create(load_model(), &o, &f) && rf_forward_set_tier_top(f, 0), "create");
+    for (uint32_t at = 0; at < TIER_AT; at += RF_BATCH_MAX) {
+        const uint32_t n = TIER_AT - at < RF_BATCH_MAX ? TIER_AT - at : RF_BATCH_MAX;
         must(rf_forward_batch(f, seq + at, n, nullptr, nullptr), "prefill");
     }
-    float *batch = logits_for(RF_BATCH_MAX);
+    must(rf_forward_set_tier_top(f, TIER_TOP) &&
+             rf_forward_batch(f, seq + TIER_AT, RF_BATCH_MAX, batch, nullptr) &&
+             rf_forward_rewind(f, 0) && rf_forward_set_tier_top(f, 0) &&
+             rf_forward_batch(f, seq + TIER_AT, RF_BATCH_MAX, exact, nullptr) &&
+             rf_forward_rewind(f, 0) && rf_forward_set_tier_top(f, TIER_TOP),
+         "batches");
+    return f;
+}
+
+static bool any_bits_differ(const float *a, const float *b)
+{
+    for (size_t i = 0; i < (size_t)RF_BATCH_MAX * RF_VOCAB; i++) {
+        if (bits(a[i]) != bits(b[i])) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Two-tier attention (rf_tier.h) past the bias extent: each query takes its own top keys, so a
+ * batch still gives each token the bits it gets alone; and the tier does change the logits.
+ * The same with the tail (rf_tier_tail), which changes them again. */
+RF_TEST(two_tier_batches_give_the_bits_of_single_tokens)
+{
+    int32_t seq[TIER_LONG];
+    for (uint32_t i = 0; i < TIER_LONG; i++) {
+        seq[i] = (int32_t)((i * 7919U) % 150000U + 1000U);
+    }
+    float *batch[2] = {logits_for(RF_BATCH_MAX), logits_for(RF_BATCH_MAX)};
     float *exact = logits_for(RF_BATCH_MAX);
     float *one = logits_for(1);
-    must(rf_forward_set_tier_top(f, TOP) &&
-             rf_forward_batch(f, seq + AT, RF_BATCH_MAX, batch, nullptr) &&
-             rf_forward_rewind(f, 0) && rf_forward_set_tier_top(f, 0) &&
-             rf_forward_batch(f, seq + AT, RF_BATCH_MAX, exact, nullptr) &&
-             rf_forward_rewind(f, 0) && rf_forward_set_tier_top(f, TOP),
-         "batches");
-    bool differs = false;
-    for (size_t i = 0; i < (size_t)RF_BATCH_MAX * RF_VOCAB && !differs; i++) {
-        differs = bits(batch[i]) != bits(exact[i]);
+    for (int tail = 0; tail < 2; tail++) {
+        struct rf_forward *f = two_tier_batch(seq, tail == 1, batch[tail], exact);
+        RF_CHECK(any_bits_differ(batch[tail], exact));
+        for (uint32_t t = 0; t < RF_BATCH_MAX; t++) {
+            must(rf_forward_batch(f, seq + TIER_AT + t, 1, one, nullptr), "one token");
+            same_logits(tail == 1 ? "two-tier and tail" : "two-tier", t, one,
+                        batch[tail] + (size_t)t * RF_VOCAB);
+        }
+        rf_forward_free(f);
     }
-    RF_CHECK(differs);
-    for (uint32_t t = 0; t < RF_BATCH_MAX; t++) {
-        must(rf_forward_batch(f, seq + AT + t, 1, one, nullptr), "one token");
-        same_logits("two-tier", t, one, batch + (size_t)t * RF_VOCAB);
-    }
+    RF_CHECK(any_bits_differ(batch[0], batch[1]));
     free(one);
     free(exact);
-    free(batch);
-    rf_forward_free(f);
+    free(batch[1]);
+    free(batch[0]);
 }
 
 /* Largest |a - b| over a token's logits, and whether their argmaxes agree. */

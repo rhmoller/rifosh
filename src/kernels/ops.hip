@@ -5,6 +5,7 @@
 // Compiled for wave32 (gfx1151); every launch uses workgroups of whole waves.
 
 #include "rf_ops.h"
+#include "rf_tier.h"
 
 #include <hip/hip_runtime.h>
 
@@ -1088,6 +1089,7 @@ constexpr unsigned attention_group = 3;
 constexpr unsigned attention_max_rel = 32;
 // a chunk's partial: the sums, then m, then l, padded so that each partial is 16-byte aligned
 constexpr unsigned attention_partial = RF_HEAD_DIM + 4;
+static_assert(attention_partial == RF_TIER_TAIL);
 
 // Loads a thread keeps in flight for a batch of that many tokens (`small` up to 2): the larger
 // batches' sums take the registers (T = 5..8 spilled to scratch with 16).
@@ -1199,6 +1201,18 @@ __device__ bool chunk_logits(const rf_attention_args &a, uint32_t pos,
 // are added in order after the sink. The order depends only on which chunks hold a query's
 // keys, not on the batch, and chunks a query does not see (l = 0) are left out. A token's
 // attention_group heads go together.
+// Query i's (token i / attention_group, head of the workgroup's group i % attention_group)
+// tier tail (rf_tier.h), or null.
+__device__ const float *tail_of(const rf_attention_args &a, unsigned i)
+{
+    if (a.tail == nullptr) {
+        return nullptr;
+    }
+    const size_t head_at = static_cast<size_t>(i / attention_group) * a.n_head +
+                           static_cast<size_t>(blockIdx.x) * attention_group + i % attention_group;
+    return a.tail + head_at * attention_partial;
+}
+
 template <unsigned Q>
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): one piece, as attention_kernel
 __device__ void combine_chunks(const rf_attention_args &a, const attention_plan &plan)
@@ -1227,7 +1241,8 @@ __device__ void combine_chunks(const rf_attention_args &a, const attention_plan 
         }
         m = wave_max(m);
         if (lane == 0) {
-            max_of[i] = m;
+            const float *tail = tail_of(a, i);
+            max_of[i] = tail != nullptr && tail[dim + 1] > 0.0f ? fmaxf(m, tail[dim]) : m;
         }
     }
     __syncthreads();
@@ -1275,11 +1290,18 @@ __device__ void combine_chunks(const rf_attention_args &a, const attention_plan 
         for (unsigned w = threadIdx.x; w < attention_group * dim; w += threads) {
             const unsigned h = w / dim;
             const unsigned d = w % dim;
-            float total = expf(-max_of[t * attention_group + h]);
+            const float m_h = max_of[t * attention_group + h];
+            float total = expf(-m_h);
             float o = 0.0f;
             for (unsigned k = 0; k < combine_slices; k++) {
                 total += slice_sum[h][k];
                 o += reinterpret_cast<const float *>(slice_acc[h][k])[d];
+            }
+            const float *tail = tail_of(a, t * attention_group + h);
+            if (tail != nullptr && tail[dim + 1] > 0.0f) { // the keys the tier left out
+                const float scale = expf(tail[dim] - m_h);
+                total += scale * tail[dim + 1];
+                o += scale * tail[d];
             }
             o = o / total;
             const size_t at = (static_cast<size_t>(t) * a.n_head +
@@ -2150,6 +2172,7 @@ extern "C" hipError_t rf_attention(const rf_attention_args *args, hipStream_t st
         a.scratch == nullptr || a.counters == nullptr ||
         (a.scores != nullptr && (queries > RF_BATCH_MAX || a.threshold == nullptr ||
                                  a.scores_stride < a.n_keys + queries - 1)) ||
+        (a.tail != nullptr && a.scores == nullptr) ||
         (a.ring > 0 && (a.window == 0 || a.ring < a.window + queries - 1))) {
         return hipErrorInvalidValue;
     }

@@ -64,6 +64,12 @@ struct rf_forward_options {
      * RF_REL_EXTENT. rf_forward_set_tier_top changes how many (0: exact again).
      */
     uint32_t tier_top;
+    /*
+     * With tier_top: also add what the keys global attention leaves out would give, from the
+     * tier alone (rf_tier_tail: their approximate logits, values as scaled signs).
+     * rf_forward_set_tier_tail turns it on and off.
+     */
+    bool tier_tail;
 };
 
 struct rf_forward;
@@ -90,6 +96,10 @@ void rf_forward_free(struct rf_forward *f);
 /* How many keys global attention takes by the tier from the next batch on; 0: every key.
  * False if f keeps no tier (tier_top was 0) and top is not 0. */
 [[nodiscard]] bool rf_forward_set_tier_top(struct rf_forward *f, uint32_t top);
+
+/* Whether tiered attention adds the tail (options.tier_tail) from the next batch on. False if
+ * f keeps no tier and on is true. */
+[[nodiscard]] bool rf_forward_set_tier_tail(struct rf_forward *f, bool on);
 
 /*
  * Runs one token at the next position. If logits is not null it receives RF_VOCAB floats

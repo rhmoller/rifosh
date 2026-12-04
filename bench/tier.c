@@ -4,12 +4,13 @@
  *   bench_tier MODEL TOKENS [--context C] [--steps N] [--top K[,K...]] [--reps R]
  *
  * TOKENS is a file of comma-separated token ids (llama-tokenize --ids, brackets removed). The
- * first C tokens go in with exact attention (the tier is kept all the same). Then, for each of
- * N steps, the same two tokens run with the tier and exactly from the same caches, and the
- * first one's logits are compared: top-1 agreement, KL divergence of the tier's distribution
- * from the exact one, and how often exact attention predicts the text. Then R single-token
- * steps at position C time both. Up to 4 values of K, compared and timed in turn. Not part
- * of tools/bench.sh: it needs the model file.
+ * first C tokens go in as a prompt (rf_forward_prefill; the tier is kept all the same). Then,
+ * for each of N steps, the same two tokens run with the tier, with the tier and its tail
+ * (rf_tier_tail), and exactly, from the same caches, and the first one's logits are
+ * compared: top-1 agreement, KL divergence of each tier's distribution from the exact one,
+ * and how often exact attention predicts the text. Then R single-token steps at position C
+ * time all three. Up to 4 values of K, compared and timed in turn. Not part of
+ * tools/bench.sh: it needs the model file.
  */
 
 #include "rf_forward.h"
@@ -145,12 +146,12 @@ static bool prefill(struct rf_forward *f, const int32_t *seq, uint32_t context)
 {
     const double start = now();
     for (uint32_t at = 0; at < context;) {
-        const uint32_t n = context - at < RF_BATCH_MAX ? context - at : RF_BATCH_MAX;
-        if (!rf_forward_batch(f, seq + at, n, nullptr, nullptr)) {
+        const uint32_t n = context - at < RF_PREFILL_MAX ? context - at : RF_PREFILL_MAX;
+        if (!rf_forward_prefill(f, seq + at, n, nullptr, nullptr)) {
             return false;
         }
         at += n;
-        if (at % 4096 == 0) {
+        if (at % 16384 == 0) {
             (void)fprintf(stderr, "prefill %u / %u (%.0f tok/s)\n", at, context,
                           (double)at / (now() - start));
         }
@@ -158,46 +159,76 @@ static bool prefill(struct rf_forward *f, const int32_t *seq, uint32_t context)
     return true;
 }
 
+struct agreement {
+    uint32_t agree;
+    double kl_sum;
+    double kl_max;
+};
+
+static void agreement_add(struct agreement *a, const float *exact, const float *tier)
+{
+    bool same = false;
+    const double kl = kl_divergence(exact, tier, &same);
+    a->agree += same;
+    a->kl_sum += kl;
+    a->kl_max = kl > a->kl_max ? kl : a->kl_max;
+}
+
+static void agreement_print(const struct options *o, uint32_t skip, const char *what,
+                            const struct agreement *a, uint32_t predicted)
+{
+    printf("context %u + %u, top %u%s, %u steps: top-1 agreement %.1f%%, KLD mean %.5f max %.5f, "
+           "exact predicts the text %.1f%%\n",
+           o->context, skip, o->top, what, o->steps, 100.0 * a->agree / o->steps,
+           a->kl_sum / o->steps, a->kl_max, 100.0 * predicted / o->steps);
+}
+
+/* The pair's logits with the tier (and its tail if `tail`), then back to before it. */
+static bool tiered(struct rf_forward *f, const struct options *o, const int32_t *pair, bool tail,
+                   float *logits)
+{
+    return rf_forward_set_tier_top(f, o->top) && rf_forward_set_tier_tail(f, tail) &&
+           rf_forward_batch(f, pair, 2, logits, nullptr) && rf_forward_rewind(f, 0);
+}
+
 /* Steps `skip` to skip + steps - 1 after the context. */
 static bool compare(struct rf_forward *f, const struct options *o, const int32_t *seq,
                     uint32_t skip)
 {
     float *tier = malloc((size_t)2 * RF_VOCAB * sizeof *tier);
+    float *tail = malloc((size_t)2 * RF_VOCAB * sizeof *tail);
     float *exact = malloc((size_t)2 * RF_VOCAB * sizeof *exact);
-    bool ok = tier != nullptr && exact != nullptr;
-    uint32_t agree = 0;
+    bool ok = tier != nullptr && tail != nullptr && exact != nullptr;
+    struct agreement plain = {0};
+    struct agreement with_tail = {0};
     uint32_t predicted = 0;
-    double kl_sum = 0.0;
-    double kl_max = 0.0;
     for (uint32_t s = 0; s < o->steps && ok; s++) {
         const int32_t *pair = seq + o->context + skip + s;
         int32_t ids[2] = {-1, -1};
-        ok = rf_forward_set_tier_top(f, o->top) && rf_forward_batch(f, pair, 2, tier, nullptr) &&
-             rf_forward_rewind(f, 0) && rf_forward_set_tier_top(f, 0) &&
-             rf_forward_batch(f, pair, 2, exact, ids) && rf_forward_rewind(f, 1);
-        bool same = false;
-        const double kl = ok ? kl_divergence(exact, tier, &same) : 0.0;
-        agree += same;
-        predicted += ids[0] == pair[1];
-        kl_sum += kl;
-        kl_max = kl > kl_max ? kl : kl_max;
+        ok = tiered(f, o, pair, false, tier) && tiered(f, o, pair, true, tail) &&
+             rf_forward_set_tier_top(f, 0) && rf_forward_batch(f, pair, 2, exact, ids) &&
+             rf_forward_rewind(f, 1);
+        if (ok) {
+            agreement_add(&plain, exact, tier);
+            agreement_add(&with_tail, exact, tail);
+            predicted += ids[0] == pair[1];
+        }
     }
     if (ok) {
-        printf("context %u + %u, top %u, %u steps: top-1 agreement %.1f%%, KLD mean %.5f max %.5f, "
-               "exact predicts the text %.1f%%\n",
-               o->context, skip, o->top, o->steps, 100.0 * agree / o->steps, kl_sum / o->steps,
-               kl_max, 100.0 * predicted / o->steps);
+        agreement_print(o, skip, "", &plain, predicted);
+        agreement_print(o, skip, " and tail", &with_tail, predicted);
     }
     free(exact);
+    free(tail);
     free(tier);
     return ok;
 }
 
 /* ms per single-token step at position C, with top keys (0: exact). */
 static double time_steps(struct rf_forward *f, const struct options *o, const int32_t *seq,
-                         uint32_t top)
+                         uint32_t top, bool tail)
 {
-    if (!rf_forward_set_tier_top(f, top)) {
+    if (!rf_forward_set_tier_top(f, top) || !rf_forward_set_tier_tail(f, tail)) {
         return -1.0;
     }
     double total = 0.0;
@@ -227,12 +258,14 @@ static bool measure(struct rf_forward *f, struct options *o, const int32_t *seq)
     if (o->reps == 0) {
         return true;
     }
-    const double exact = time_steps(f, o, seq, 0);
+    const double exact = time_steps(f, o, seq, 0, false);
     printf("one token at %u: exact %.2f ms\n", o->context, exact);
     for (uint32_t i = 0; i < o->n_tops && exact >= 0.0; i++) {
-        const double tier = time_steps(f, o, seq, o->tops[i]);
-        printf("one token at %u: top %u %.2f ms\n", o->context, o->tops[i], tier);
-        if (tier < 0.0) {
+        const double tier = time_steps(f, o, seq, o->tops[i], false);
+        const double tail = time_steps(f, o, seq, o->tops[i], true);
+        printf("one token at %u: top %u %.2f ms, and tail %.2f ms\n", o->context, o->tops[i], tier,
+               tail);
+        if (tier < 0.0 || tail < 0.0) {
             return false;
         }
     }

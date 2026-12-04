@@ -895,6 +895,7 @@ struct attention_case {
     uint32_t window;
     uint32_t ring; /* 0, or the cache is a ring of this many rows */
     uint32_t top;  /* 0, or two-tier: each head takes its top keys by random scores */
+    bool tail;     /* two-tier with a random tail (rf_tier_tail's output) */
 };
 
 enum {
@@ -921,47 +922,65 @@ static bool left_out(uint32_t d, uint32_t window, const float *scores, const uin
     return scores != nullptr && d >= TIER_RECENT && rf_tier_order(scores[at]) < threshold[h];
 }
 
-/* scores and threshold: null, or the two-tier selection (head h's scores at h * n_keys). */
+struct tier_ref {
+    const float *scores; /* null, or the two-tier selection (head h's scores at h * n_keys) */
+    const uint32_t *threshold;
+    const float *tail; /* null, or RF_TIER_TAIL a head: what the left-out keys add */
+};
+
+/* The tail's max, or m if it has none. */
+static double with_tail(double m, const float *tail)
+{
+    return tail != nullptr && tail[D + 1] > 0.0f ? fmax(m, (double)tail[D]) : m;
+}
+
+/* Head h's logit of key j (d before the query). */
+static double ref_logit(const float *q, const uint16_t *k, const float *rel_bias, const float *rel,
+                        const float *sink, size_t h, uint32_t j, uint32_t d)
+{
+    const size_t g = h / (HEADS / KV);
+    double bias = 0.0;
+    for (size_t r = 0; d < EXTENT && r < REL; r++) {
+        bias += (double)rel_bias[(size_t)d * REL + r] * (double)rel[h * REL + r];
+    }
+    double dot = 0.0;
+    for (size_t i = 0; i < D; i++) {
+        dot += (double)rf_half_to_float(k[(size_t)j * KV * D + g * D + i]) * (double)q[h * D + i];
+    }
+    return dot / sqrt((double)D) + bias - (double)sink[h];
+}
+
 static void attention_ref(const float *q, const uint16_t *k, const uint16_t *v, uint32_t n_keys,
                           uint32_t window, const float *rel_bias, const float *rel,
-                          const float *sink, const float *scores, const uint32_t *threshold,
-                          double *out)
+                          const float *sink, struct tier_ref tier, double *out)
 {
     double *p = zalloc(n_keys * sizeof *p);
-    const double scale = 1.0 / sqrt((double)D);
     for (size_t h = 0; h < HEADS; h++) {
         const size_t g = h / (HEADS / KV);
         double m = 0.0;
         for (uint32_t j = 0; j < n_keys; j++) {
             const uint32_t d = n_keys - 1 - j;
-            if (left_out(d, window, scores, threshold, h * n_keys + j, h)) {
-                p[j] = -(double)INFINITY;
-                continue;
-            }
-            double bias = 0.0;
-            if (d < EXTENT) {
-                for (size_t r = 0; r < REL; r++) {
-                    bias += (double)rel_bias[(size_t)d * REL + r] * (double)rel[h * REL + r];
-                }
-            }
-            double dot = 0.0;
-            for (size_t i = 0; i < D; i++) {
-                dot += (double)rf_half_to_float(k[(size_t)j * KV * D + g * D + i]) *
-                       (double)q[h * D + i];
-            }
-            p[j] = dot * scale + bias - (double)sink[h];
+            const bool out_of_it =
+                left_out(d, window, tier.scores, tier.threshold, h * n_keys + j, h);
+            p[j] = out_of_it ? -(double)INFINITY : ref_logit(q, k, rel_bias, rel, sink, h, j, d);
             m = fmax(m, p[j]);
         }
+        const float *tail = tier.tail != nullptr ? tier.tail + h * RF_TIER_TAIL : nullptr;
+        m = with_tail(m, tail);
         double sum = exp(-m);
         for (uint32_t j = 0; j < n_keys; j++) {
             p[j] = exp(p[j] - m);
             sum += p[j];
         }
+        const double tail_scale =
+            tail != nullptr && tail[D + 1] > 0.0f ? exp((double)tail[D] - m) : 0.0;
+        sum += tail != nullptr ? tail_scale * (double)tail[D + 1] : 0.0;
         for (size_t i = 0; i < D; i++) {
             double acc = 0.0;
             for (uint32_t j = 0; j < n_keys; j++) {
                 acc += p[j] * (double)rf_half_to_float(v[(size_t)j * KV * D + g * D + i]);
             }
+            acc += tail != nullptr ? tail_scale * (double)tail[i] : 0.0;
             out[h * D + i] = acc / sum;
         }
     }
@@ -976,6 +995,42 @@ static int compare_desc(const void *a, const void *b)
         return 0;
     }
     return x < y ? 1 : -1;
+}
+
+/* Two-tier: random scores, and each head's threshold at its top-th best old key. Null if the
+ * case is not two-tier. */
+static float *tier_scores(struct attention_case c, uint32_t *threshold)
+{
+    if (c.top == 0) {
+        return nullptr;
+    }
+    const size_t rows = c.n_keys;
+    float *scores = zalloc(HEADS * rows * sizeof *scores);
+    fill(scores, HEADS * rows, 97, 10.0f);
+    uint32_t *order = zalloc(rows * sizeof *order);
+    const uint32_t old = c.n_keys - TIER_RECENT;
+    for (size_t h = 0; h < HEADS; h++) {
+        for (uint32_t j = 0; j < old; j++) {
+            order[j] = rf_tier_order(scores[h * rows + j]);
+        }
+        qsort(order, old, sizeof *order, compare_desc);
+        threshold[h] = order[c.top - 1];
+    }
+    free(order);
+    return scores;
+}
+
+/* A tail with its max now above, now below the keys', and none for every fourth head. */
+static float *random_tail(void)
+{
+    float *tail = zalloc(HEADS * RF_TIER_TAIL * sizeof *tail);
+    fill(tail, HEADS * RF_TIER_TAIL, 98, 3.0f);
+    for (size_t h = 0; h < HEADS; h++) {
+        float *th = tail + h * RF_TIER_TAIL;
+        th[D] = h % 4 == 0 ? -INFINITY : 4.0f * th[D];
+        th[D + 1] = h % 4 == 0 ? 0.0f : 50.0f + 10.0f * th[D + 1];
+    }
+    return tail;
 }
 
 static void check_attention(struct attention_case c)
@@ -1001,24 +1056,13 @@ static void check_attention(struct attention_case c)
         k[i] = rf_float_to_half(kf[i]);
         v[i] = rf_float_to_half(vf[i]);
     }
-    /* two-tier: random scores, and each head's threshold at its top-th best old key */
-    float *scores = c.top > 0 ? zalloc(HEADS * rows * sizeof *scores) : nullptr;
     uint32_t threshold[HEADS] = {0};
-    if (scores != nullptr) {
-        fill(scores, HEADS * rows, 97, 10.0f);
-        uint32_t *order = zalloc(rows * sizeof *order);
-        const uint32_t old = c.n_keys - TIER_RECENT;
-        for (size_t h = 0; h < HEADS; h++) {
-            for (uint32_t j = 0; j < old; j++) {
-                order[j] = rf_tier_order(scores[h * rows + j]);
-            }
-            qsort(order, old, sizeof *order, compare_desc);
-            threshold[h] = order[c.top - 1];
-        }
-        free(order);
-    }
-    attention_ref(q, k, v, c.n_keys, c.window, rel_bias, rel, sink, scores, threshold, want);
+    float *scores = tier_scores(c, threshold);
+    float *tail = c.tail ? random_tail() : nullptr;
+    const struct tier_ref tier = {.scores = scores, .threshold = threshold, .tail = tail};
+    attention_ref(q, k, v, c.n_keys, c.window, rel_bias, rel, sink, tier, want);
     float *d_scores = scores != nullptr ? upload(scores, HEADS * rows * sizeof *scores) : nullptr;
+    float *d_tail = tail != nullptr ? upload(tail, HEADS * RF_TIER_TAIL * sizeof *tail) : nullptr;
     uint32_t *d_threshold = upload(threshold, sizeof threshold);
 
     const size_t cache_rows = c.ring > 0 ? c.ring : rows;
@@ -1071,6 +1115,7 @@ static void check_attention(struct attention_case c)
         .scores_stride = rows,
         .threshold = d_threshold,
         .recent = TIER_RECENT,
+        .tail = d_tail,
     };
     /* twice: the counters must be back at zero after a launch */
     for (int run = 0; run < 2 && ok; run++) {
@@ -1078,8 +1123,8 @@ static void check_attention(struct attention_case c)
             download(got, d_out, sizeof got)) {
             char what[128];
             (void)snprintf(what, sizeof what,
-                           "attention, %u keys, window %u, ring %u, top %u, run %d", c.n_keys,
-                           c.window, c.ring, c.top, run);
+                           "attention, %u keys, window %u, ring %u, top %u%s, run %d", c.n_keys,
+                           c.window, c.ring, c.top, c.tail ? " and a tail" : "", run);
             check_close(what, got, want, HEADS * D, 2e-5);
         }
     }
@@ -1088,6 +1133,10 @@ static void check_attention(struct attention_case c)
         release(d_scores);
     }
     release(d_threshold);
+    if (d_tail != nullptr) {
+        release(d_tail);
+    }
+    free(tail);
     free(scores);
     release(d_out);
     release(d_sink);
@@ -1110,17 +1159,19 @@ RF_TEST(attention_matches_reference)
 {
     require_gpu();
     const struct attention_case cases[] = {
-        {1, 1024, 0, 0},       /* the first token: one key and the sink */
-        {7, 1024, 0, 0},       /* the golden dump's length */
-        {1500, 1024, 0, 0},    /* past the window: the oldest 476 keys are skipped */
-        {1500, 0, 0, 0},       /* global: every key, the oldest past the bias extent */
-        {3000, 0, 0, 0},       /* chunks: 11, the last one partly used */
-        {256, 0, 0, 0},        /* exactly one chunk */
-        {3000, 1024, 1031, 0}, /* a ring: the window's keys are all that is left */
-        {1030, 1024, 1031, 0}, /* a ring not yet full */
-        {20001, 0, 0, 0},      /* past the first version's 16384-key limit */
-        {3000, 0, 0, 200},     /* two-tier: 200 of the 2936 old keys, and the newest 64 */
-        {20001, 0, 0, 1024},
+        {1, 1024, 0, 0, false},       /* the first token: one key and the sink */
+        {7, 1024, 0, 0, false},       /* the golden dump's length */
+        {1500, 1024, 0, 0, false},    /* past the window: the oldest 476 keys are skipped */
+        {1500, 0, 0, 0, false},       /* global: every key, the oldest past the bias extent */
+        {3000, 0, 0, 0, false},       /* chunks: 11, the last one partly used */
+        {256, 0, 0, 0, false},        /* exactly one chunk */
+        {3000, 1024, 1031, 0, false}, /* a ring: the window's keys are all that is left */
+        {1030, 1024, 1031, 0, false}, /* a ring not yet full */
+        {20001, 0, 0, 0, false},      /* past the first version's 16384-key limit */
+        {3000, 0, 0, 200, false},     /* two-tier: 200 of the 2936 old keys, and the newest 64 */
+        {20001, 0, 0, 1024, false},
+        {3000, 0, 0, 200, true}, /* and what the tier gives for the keys left out */
+        {20001, 0, 0, 1024, true},
     };
     for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
         check_attention(cases[i]);

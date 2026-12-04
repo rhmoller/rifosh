@@ -102,7 +102,8 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
   rotated codes; global attention reads only each query's top k by them plus its newest
   1024 keys, still bit for bit the same in a batch as alone. At 128K
   with top 4096: 47.0 → 30.0 ms a token, top-1 the same as exact on 64 of 64 steps
-  (KLD 0.002); top 1024: 28.5 ms, 95.3%.
+  (KLD 0.002); top 1024: 28.5 ms, 95.3%. The tail (`tier_tail`): the keys left out added
+  back from the 1-bit values, KLD 2-3x lower for 1.7 ms at 128K (top 4096: 0.0010).
 - **Prefill on WMMA**: `rf_forward_prefill` (up to 512 tokens), dense and expert products on
   the f16 matrix instructions, the rest 8 tokens a launch. 140 → 502 tok/s (llama.cpp ROCm:
   971); router, controllers and convolution in one launch a batch: 643; attention in one: 688; attention on WMMA: 815; packed dequantization: +8%; the last launches a visit, Q6_K on WMMA: 1058 (llama.cpp 936 at 2048 tokens); batches of 2048: 1235. [Entry](2026-12-04-prefill.md).
@@ -121,7 +122,7 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
 4. Long context, the rest: prefill (1235 tok/s in batches of 2048; llama.cpp 936-971): the GEMMs and controllers next, [entry](2026-12-04-prefill.md#next). The 8
    global visits read 32 KiB of K/V per key per step (~160 GB/s measured: 47.7 ms a token
    at 128K).
-   Two-tier KV is in (opt-in); next for it: the tail from the 1-bit values, and making it
+   Two-tier KV is in (opt-in), with the tail; next for it: a cheaper scan, and making it
    the default past some context if its fidelity holds on more texts.
 
 ## Open questions

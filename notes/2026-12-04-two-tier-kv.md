@@ -79,19 +79,76 @@ Tuning:
   its own scores over its own keys, so batches still give each token its own bits
   (`two_tier_batches_give_the_bits_of_single_tokens`), and with every key selected the
   result is the exact result.
-- The values' tier is kept but not read yet: JetBrains approximate the tail (the keys left
-  out) from it; here the tail is dropped.
+- **Tail** (`rf_tier_tail`, `tier_tail` / `rf_forward_set_tier_tail`, below): what the
+  keys left out would add, from the tier alone.
+
+## The tail
+
+The keys a query leaves out still carry weight. `rf_tier_tail` adds it back from the tier:
+logit = the scan's score - sink (no relative bias reaches past the newest 1024), value =
+v_scale x the signs, rotated back. Its result has the layout of an attention chunk's
+partial (sums, max, sum of weights), and `rf_attention`'s combine adds it after the exact
+chunks (`rf_attention_args.tail`). Per query, at fixed chunk positions: batches still give
+each token its own bits.
+
+`bench_tier` now compares the tier, the tier and tail, and exact attention at the same
+positions (64 steps; prefill by `rf_forward_prefill`, so 128K fills in 2.7 minutes, not 20):
+
+| context | top | KLD mean | KLD max | top-1 | with tail: KLD mean | max | top-1 |
+|---|---|---|---|---|---|---|---|
+| 32K | 256 | 0.0059 | 0.043 | 96.9% | 0.0021 | 0.016 | 96.9% |
+| 32K | 1024 | 0.00024 | 0.0049 | 100% | 0.00008 | 0.0020 | 100% |
+| 128K | 1024 | 0.0055 | 0.042 | 100% | 0.0020 | 0.012 | 98.4% |
+| 128K | 4096 | 0.0021 | 0.012 | 100% | 0.0010 | 0.0085 | 100% |
+
+The tail cuts KLD 2-3x (the one top-1 loss at 128K/1024 is a near tie: KLD max 0.012).
+ms a token at 128K: exact 46.7; top 1024 27.1, with tail 28.8; top 4096 28.5, with tail
+30.3. So top 1024 + tail matches top 4096 alone at the same cost, and top 4096 + tail
+halves its KLD for 1.8 ms.
+
+What the variants measured (32K, KLD mean, top 256 / top 1024): no tail 0.0059 / 0.00024;
+only the tail's weight in the denominator 0.0064 / 0.00020 (the values matter); each
+1024-key chunk's mean value 0.0038 / 0.00012; per-key signs 0.0021 / 0.00008.
+
+### Making it cheap: 6.2 -> 1.7 ms a token at 128K
+
+A call reads the scores (4 bytes a key and query head) and each key's value scale and signs
+(20 bytes a key and KV head): 34 MB at 128K, ~140 us at 240 GB/s. Steps:
+
+1. First version, a thread per (head, dimension) walking 1024 keys with the signs in LDS:
+   0.78 ms a call.
+2. The tier split into a key part and a value part, then into word planes (word w of every
+   row together, so a wave's loads are consecutive): the scan reads 36 of the 56 bytes
+   (-1.3 ms a token at 128K), the tail 20.
+3. The signs stored transposed: a word holds one dimension's signs of 32 keys (even keys in
+   bits 0-7 of a half-word, odd in 16-23), so two shifts make a pair of f16 +-1. The store
+   sets or clears its key's bit with an atomic (each bit is one row's, so the result does
+   not depend on order, and a rewritten row clears its stale bit).
+4. Sums on WMMA (weights as A, a row a head; signs as B): no faster than `v_dot2_f32_f16`
+   on the VALU, since A has 3 useful rows of 16. Kept the dot products: a lane per
+   dimension, three accumulators, a pair of keys an instruction.
+5. The signs straight to registers at the start (16 words a lane, the loop unrolled so they
+   stay registers), behind the score loads, instead of staged in LDS: 241 -> 189 us a call.
+6. The combine reads every chunk's max and sum at once (was a serial loop): 13.6 -> 3.3 us at
+   32K.
+
+A cutoff leaves out keys more than 16 below the threshold's score (each weighs < e^-16 of
+any key taken, so all together < (keys / top) e^-16 of those, 1.4e-5 at 128K / 1024). On real
+text it removes almost nothing: 99% of tail keys are within 16 of the threshold. The tail
+is dense.
 
 ## Tests
 
 - `test_tier`: the rotation is orthonormal; codes and scales against the host (all but
   near-edge codes equal; the codes keep >85% of the energy); scan logits against the host
   to float rounding of the terms; thresholds select at least k and fewer than k lie above
-  the threshold's bin, with ties and a tight cluster; bad arguments.
+  the threshold's bin, with ties and a tight cluster; the tail against the host (rows put
+  together from the planes, rotated back by R^T): max and weight sums exact to float, sums
+  to the f16 weights' 1e-3, with the cutoff, chunks, no tail, and batches; bad arguments.
 - `test_ops`: attention with random scores and thresholds against the reference that leaves
-  the same keys out (3000 and 20001 keys).
+  the same keys out (3000 and 20001 keys), and with a random tail (some heads none).
 - `test_forward_batch`: two-tier batches give the bits of single tokens and differ from
-  exact attention.
+  exact attention; the same with the tail, which changes them again.
 
 ## Things that went wrong
 
@@ -101,5 +158,8 @@ Tuning:
 
 ## Next
 
-- Approximate the tail from the 1-bit values, as JetBrains do, and see whether KLD drops.
-- Scan scores in f16, or fused with the select's first histogram, to cut the score traffic.
+- The scan at 128K is ~330 us a call (~100 GB/s), the select ~26-80 us: the scan's
+  per-key decode, not its 36 bytes, is the cost now.
+- Scores in f16, or the select's first histogram fused into the scan, to cut the score
+  traffic (written once, read by the select twice and by the tail).
+- More texts before making the tier a default past some context.

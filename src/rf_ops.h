@@ -257,6 +257,12 @@ struct rf_attention_args {
     size_t scores_stride;
     const uint32_t *threshold;
     uint32_t recent;
+    /*
+     * With scores: null, or what the left-out keys would add, from the tier (rf_tier_tail,
+     * RF_TIER_TAIL floats a query i, the layout of a chunk's partial): added in after the
+     * keys read exactly.
+     */
+    const float *tail;
 };
 
 [[nodiscard]] hipError_t rf_attention(const struct rf_attention_args *args, hipStream_t stream);

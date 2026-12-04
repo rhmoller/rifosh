@@ -79,12 +79,14 @@ struct rf_forward {
     float *features;              /* null, or RF_PREFILL_MAX x RF_FEATURES x RF_HIDDEN */
     /* two-tier keys and values (o.tier_top > 0): per global slot, max_context x RF_HEADS_KV
      * rows from tier_first[slot] on */
-    struct rf_tier_row *tier;
+    struct rf_tier tier; /* keys, then values, in one allocation (keys null: no tier) */
     size_t tier_first[RF_VISITS];
     uint32_t tier_top;  /* keys taken by the tier now; 0: exact attention */
     float *tier_scores; /* RF_BATCH_MAX x RF_HEADS x tier_stride */
     size_t tier_stride;
     uint32_t *tier_threshold; /* RF_BATCH_MAX x RF_HEADS */
+    bool tier_tail_on;        /* add the left-out keys from the tier (rf_tier_tail) */
+    float *tier_tail;         /* RF_BATCH_MAX x RF_HEADS x RF_TIER_TAIL, then the partials */
     float (*embd)[RF_HIDDEN]; /* host, RF_PREFILL_MAX rows */
     /* a prefill batch's tau per token (global layers) and 1s (window layers), on the device */
     const float *tau_global;
@@ -448,7 +450,45 @@ static struct rf_attention_args attention_args(const struct rf_forward *f,
         .scores_stride = f->tier_stride,
         .threshold = f->tier_threshold,
         .recent = RF_REL_EXTENT,
+        .tail = tiered && f->tier_tail_on ? f->tier_tail : nullptr,
     };
+}
+
+enum {
+    TIER_TAIL_FLOATS = RF_BATCH_MAX * RF_HEADS * RF_TIER_TAIL
+};
+
+/* The tier of a global slot (keys null if f keeps none). */
+static struct rf_tier slot_tier(const struct rf_forward *f, int slot)
+{
+    if (f->tier.keys == nullptr) {
+        return f->tier;
+    }
+    /* the global slots before this one */
+    const size_t before = f->tier_first[slot] / ((size_t)RF_HEADS_KV * f->o.max_context);
+    return (struct rf_tier){.keys = f->tier.keys + RF_TIER_KEY_WORDS * f->tier_first[slot],
+                            .values = f->tier.values +
+                                      before * rf_tier_value_words(RF_HEADS_KV, f->o.max_context)};
+}
+
+/* What the keys the select left out would add, from the tier alone (rf_tier_tail). */
+static void tail(struct rf_forward *f, struct rf_tier tier, uint32_t pos, uint32_t n,
+                 const float *sink)
+{
+    const struct rf_tier_tail_args args = {.scores = f->tier_scores,
+                                           .stride = f->tier_stride,
+                                           .threshold = f->tier_threshold,
+                                           .tier = tier,
+                                           .rows = f->o.max_context,
+                                           .sink = sink,
+                                           .n_keys = pos + 1,
+                                           .n_head = RF_HEADS,
+                                           .n_head_kv = RF_HEADS_KV,
+                                           .n_queries = n,
+                                           .recent = RF_REL_EXTENT,
+                                           .partials = f->tier_tail + TIER_TAIL_FLOATS,
+                                           .tail = f->tier_tail};
+    LAUNCH(f, rf_tier_tail(&args, f->stream));
 }
 
 /* The tile from token t0: its keys and values into the caches (and the tier), then, if
@@ -511,9 +551,9 @@ static void attend(struct rf_forward *f, const struct rf_layer *layer, int slot,
     }
 
     /* the tier follows the f16 rows; global attention may read by it */
-    struct rf_tier_row *tier =
-        layer->global && f->tier != nullptr ? f->tier + f->tier_first[slot] : nullptr;
-    if (tier != nullptr) {
+    const bool has_tier = layer->global && f->tier.keys != nullptr;
+    const struct rf_tier tier = slot_tier(f, slot);
+    if (has_tier) {
         LAUNCH(f, rf_tier_store(cache(f, slot, false), cache(f, slot, true), RF_HEADS_KV,
                                 f->o.max_context, pos, n, tier, f->stream));
     }
@@ -522,7 +562,7 @@ static void attend(struct rf_forward *f, const struct rf_layer *layer, int slot,
     }
     /* worth it once some query has more than tier_top keys past the newest RF_REL_EXTENT */
     const bool tiered =
-        tier != nullptr && f->tier_top > 0 && pos + n > (size_t)RF_REL_EXTENT + f->tier_top;
+        has_tier && f->tier_top > 0 && pos + n > (size_t)RF_REL_EXTENT + f->tier_top;
     if (tiered) {
         const struct rf_tier_scan_args scan = {.q = q,
                                                .tier = tier,
@@ -544,6 +584,9 @@ static void attend(struct rf_forward *f, const struct rf_layer *layer, int slot,
                                                    .threshold = f->tier_threshold};
         LAUNCH(f, rf_tier_scan(&scan, f->stream));
         LAUNCH(f, rf_tier_select(&select, f->stream));
+        if (f->tier_tail_on) {
+            tail(f, tier, pos, n, io.sink + (size_t)t0 * RF_HEADS);
+        }
     }
 
     const struct rf_attention_args args = attention_args(f, layer, slot, t0, n, io, tiered);
@@ -587,10 +630,9 @@ static void prep_whole(struct rf_forward *f, const struct rf_layer *layer, int s
         .tau_tokens = layer->global ? f->tau_global : f->tau_window,
     };
     LAUNCH(f, rf_attention_prep(&prep, f->stream));
-    if (layer->global && f->tier != nullptr) {
+    if (layer->global && f->tier.keys != nullptr) {
         LAUNCH(f, rf_tier_store(cache(f, slot, false), cache(f, slot, true), RF_HEADS_KV,
-                                f->o.max_context, f->pos, n, f->tier + f->tier_first[slot],
-                                f->stream));
+                                f->o.max_context, f->pos, n, slot_tier(f, slot), f->stream));
     }
 }
 
@@ -635,7 +677,7 @@ static float *attention(struct rf_forward *f, const struct rf_layer *layer, int 
     /* A prefill batch's keys all go in first, then its queries in one call, on the matrix
      * instructions; two-tier selects per tile. */
     const bool whole =
-        f->n > RF_BATCH_MAX && !(layer->global && f->tier != nullptr && f->tier_top > 0);
+        f->n > RF_BATCH_MAX && !(layer->global && f->tier.keys != nullptr && f->tier_top > 0);
     for (uint32_t t0 = 0; !whole && t0 < f->n; t0 += RF_BATCH_MAX) {
         attend(f, layer, slot, t0, tau, io, true);
     }
@@ -1132,10 +1174,19 @@ uint32_t rf_forward_position(const struct rf_forward *f)
 
 bool rf_forward_set_tier_top(struct rf_forward *f, uint32_t top)
 {
-    if (f->tier == nullptr && top > 0) {
+    if (f->tier.keys == nullptr && top > 0) {
         return false;
     }
     f->tier_top = top;
+    return true;
+}
+
+bool rf_forward_set_tier_tail(struct rf_forward *f, bool on)
+{
+    if (f->tier.keys == nullptr && on) {
+        return false;
+    }
+    f->tier_tail_on = on;
     return true;
 }
 
@@ -1243,14 +1294,24 @@ bool rf_forward_create(const struct rf_model *model, const struct rf_forward_opt
     void *tier = nullptr;
     void *tier_scores = nullptr;
     void *tier_threshold = nullptr;
+    void *tier_tail = nullptr;
     size_t tier_rows = 0;
+    size_t global_slots = 0;
     for (int slot = 0; slot < RF_VISITS; slot++) {
         if (model->layers[slot_layer(slot)].global) {
             f->tier_first[slot] = tier_rows * RF_HEADS_KV;
             tier_rows += options->max_context;
+            global_slots++;
         }
     }
+    /* keys, then values (rf_tier.h), of each global slot */
+    const size_t key_words = (size_t)RF_TIER_KEY_WORDS * tier_rows * RF_HEADS_KV;
+    const size_t tier_words =
+        key_words + global_slots * rf_tier_value_words(RF_HEADS_KV, options->max_context);
     f->tier_top = options->tier_top;
+    f->tier_tail_on = options->tier_top > 0 && options->tier_tail;
+    const size_t tail_floats =
+        TIER_TAIL_FLOATS + rf_tier_tail_partials(RF_HEADS, options->max_context, RF_BATCH_MAX);
     f->tier_stride = (size_t)options->max_context + RF_BATCH_MAX;
     const bool tiers = options->tier_top > 0;
     const size_t used = (size_t)RF_PREFILL_MAX * RF_EXPERTS_USED;
@@ -1271,12 +1332,12 @@ bool rf_forward_create(const struct rf_model *model, const struct rf_forward_opt
         RF_HIP_CHECK(hipMalloc(&groups, sizeof(struct rf_moe_groups))) &&
         RF_HIP_CHECK(hipMalloc(&sorted, sizeof(struct rf_moe_sorted))) &&
         (!options->features || RF_HIP_CHECK(hipMalloc(&features, features_bytes()))) &&
-        (!tiers ||
-         (RF_HIP_CHECK(hipMalloc(&tier, tier_rows * RF_HEADS_KV * sizeof(struct rf_tier_row))) &&
-          RF_HIP_CHECK(hipMalloc(&tier_scores, (size_t)RF_BATCH_MAX * RF_HEADS * f->tier_stride *
-                                                   sizeof(float))) &&
-          RF_HIP_CHECK(
-              hipMalloc(&tier_threshold, (size_t)RF_BATCH_MAX * RF_HEADS * sizeof(uint32_t)))));
+        (!tiers || (RF_HIP_CHECK(hipMalloc(&tier, tier_words * sizeof(uint32_t))) &&
+                    RF_HIP_CHECK(hipMalloc(&tier_scores, (size_t)RF_BATCH_MAX * RF_HEADS *
+                                                             f->tier_stride * sizeof(float))) &&
+                    RF_HIP_CHECK(hipMalloc(&tier_threshold,
+                                           (size_t)RF_BATCH_MAX * RF_HEADS * sizeof(uint32_t))) &&
+                    RF_HIP_CHECK(hipMalloc(&tier_tail, tail_floats * sizeof(float)))));
     f->kv = kv;
     f->attn_scratch = attn_scratch;
     f->attn_counters = attn_counters;
@@ -1293,9 +1354,11 @@ bool rf_forward_create(const struct rf_model *model, const struct rf_forward_opt
     f->features = features;
     f->groups = groups;
     f->sorted = sorted;
-    f->tier = tier;
+    f->tier.keys = tier;
+    f->tier.values = tier != nullptr ? f->tier.keys + key_words : nullptr;
     f->tier_scores = tier_scores;
     f->tier_threshold = tier_threshold;
+    f->tier_tail = tier_tail;
     ok = ok && RF_HIP_CHECK(hipMemset(f->zero_id, 0, sizeof(int32_t))) &&
          RF_HIP_CHECK(hipMemset(f->counter, 0, ROUTER_COUNTERS * sizeof(uint32_t))) &&
          RF_HIP_CHECK(hipMemset(f->attn_counters, 0,
@@ -1317,8 +1380,8 @@ void rf_forward_free(struct rf_forward *f)
     void *buffers[] = {
         f->kv,          f->attn_scratch,   f->attn_counters, f->history,        f->backup,
         f->arena,       f->zero_id,        f->ids,           f->expert_weights, f->logits,
-        f->argmax,      f->counter,        f->features,      f->groups,         f->tier,
-        f->tier_scores, f->tier_threshold, f->sorted};
+        f->argmax,      f->counter,        f->features,      f->groups,         f->tier.keys,
+        f->tier_scores, f->tier_threshold, f->tier_tail,     f->sorted};
     for (size_t i = 0; i < sizeof buffers / sizeof buffers[0]; i++) {
         if (buffers[i] != nullptr) {
             (void)RF_HIP_CHECK(hipFree(buffers[i]));
