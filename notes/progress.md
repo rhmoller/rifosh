@@ -98,6 +98,13 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
   to 1M keys (was 16384). Decode at 8K: 42.3 → 22.6 ms (batch of 8: 133.8 → 61.5); 128K:
   47.7 ms; 512K: 127 ms. [Entry](2026-12-04-long-context-attention.md).
 
+- **Two-tier KV** (JetBrains' K2V1, opt-in: `tier_top`): every global key also kept as 2-bit
+  rotated codes; global attention reads only each query's top k by them plus its newest
+  1024 keys, still bit for bit the same in a batch as alone. At 128K
+  with top 4096: 47.0 → 30.0 ms a token, top-1 the same as exact on 64 of 64 steps
+  (KLD 0.002); top 1024: 28.5 ms, 95.3%.
+  [Entry](2026-12-04-two-tier-kv.md).
+
 ## Next
 
 1. Cheaper rounds: the target's batch is most of a speculative round (grouped MoE ~25 ms of
@@ -110,16 +117,8 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
    a block (35 ms a block at 128K, against 10 at 1K), prefill (~140 tok/s, so a
    128K prompt takes 15 minutes). The 8 global visits read 32 KiB of K/V per key per step
    (~160 GB/s measured: 47.7 ms a token at 128K).
-   Then JetBrains' two-tier KV (Junie Local post, 2026-12-03). Every global key is also
-   kept at ~2 bits and every value at ~1 bit (K2V1, with rotations shared per 8K entries;
-   ~1/4 of Q8). Each step scans that tier for approximate weights, attends exactly to the
-   top 1024 candidates and approximates the tail from the 1-bit values. Their streaming,
-   prediction from two layers back and LRU exist only for PCIe; with unified memory the
-   chosen rows are read in place. Measured by them: decode 2.15x faster at 384K on a
-   128 GB GB10, ahead from 17K; top-1 agreement 97.8%, KLD 0.008, flat over 32K-384K.
-   Here *(estimate)*: ~4 GiB read per step at 128K, against ~0.4 GiB. An opt-in mode
-   (exact stays the default), judged against exact attention on top-1 agreement, KLD
-   and top-64 recall.
+   Two-tier KV is in (opt-in); next for it: the tail from the 1-bit values, and making it
+   the default past some context if its fidelity holds on more texts.
 
 ## Open questions
 

@@ -141,6 +141,8 @@ KV cache size follows from the layout: 8 global streams (layers 5 and 23 once, 1
 
 Measured (2026-12-04, split-key attention): from 128K to 512K keys a token's decode costs 0.20 µs more per key, ~160 GB/s on those 32 KiB; 47.7 ms per token at 128K, 127 ms at 512K. The window streams are rings of 1032 rows (window plus a batch). A batch of up to 8 tokens reads the keys once.
 
+Measured (2026-12-04, two-tier KV, opt-in): keeping every global key also as 2-bit rotated codes (56 bytes a key and head) and attending exactly to each query's top 4096 by them plus its newest 1024 gives 30.0 ms a token at 128K against 47.0, with the same top-1 as exact attention on 64 of 64 steps of real text (KLD mean 0.002). Top 1024: 28.5 ms, 95.3%. On unified memory the gain is only the bytes not read; JetBrains' streaming and prefetching exist for PCIe.
+
 ### 3.1 Measured: GPU read bandwidth
 
 Measured with `bench/bench_bandwidth` (release preset, ROCm clang) on 2026-12-03. A kernel streams a 4 GiB buffer in 16-byte loads, four in flight per thread, and every read is checked against a CPU checksum.

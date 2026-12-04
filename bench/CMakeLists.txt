@@ -34,3 +34,8 @@ add_executable(bench_forward forward.c)
 target_link_libraries(bench_forward PRIVATE rifosh_options rifosh_gpu rifosh_core)
 # clock_gettime is POSIX.
 target_compile_definitions(bench_forward PRIVATE _POSIX_C_SOURCE=200809L)
+
+# Two-tier attention against exact on real text; needs the model file.
+add_executable(bench_tier tier.c)
+target_link_libraries(bench_tier PRIVATE rifosh_options rifosh_gpu rifosh_core m)
+target_compile_definitions(bench_tier PRIVATE _POSIX_C_SOURCE=200809L)

@@ -10,6 +10,7 @@
 #include "rf_ops.h"
 #include "rf_quant.h"
 #include "rf_test.h"
+#include "rf_tier.h"
 
 #include <hip/hip_runtime_api.h>
 
@@ -893,6 +894,11 @@ struct attention_case {
     uint32_t n_keys;
     uint32_t window;
     uint32_t ring; /* 0, or the cache is a ring of this many rows */
+    uint32_t top;  /* 0, or two-tier: each head takes its top keys by random scores */
+};
+
+enum {
+    TIER_RECENT = 64 /* keys always taken in the two-tier cases */
 };
 
 /* Inkling 2's attention shape. */
@@ -905,9 +911,21 @@ enum : size_t {
     WIDTH = KV * D
 };
 
+/* Whether key j (d before the query) is out of head h's window or two-tier selection. */
+static bool left_out(uint32_t d, uint32_t window, const float *scores, const uint32_t *threshold,
+                     size_t at, size_t h)
+{
+    if (window > 0 && d >= window) {
+        return true;
+    }
+    return scores != nullptr && d >= TIER_RECENT && rf_tier_order(scores[at]) < threshold[h];
+}
+
+/* scores and threshold: null, or the two-tier selection (head h's scores at h * n_keys). */
 static void attention_ref(const float *q, const uint16_t *k, const uint16_t *v, uint32_t n_keys,
                           uint32_t window, const float *rel_bias, const float *rel,
-                          const float *sink, double *out)
+                          const float *sink, const float *scores, const uint32_t *threshold,
+                          double *out)
 {
     double *p = zalloc(n_keys * sizeof *p);
     const double scale = 1.0 / sqrt((double)D);
@@ -916,7 +934,7 @@ static void attention_ref(const float *q, const uint16_t *k, const uint16_t *v, 
         double m = 0.0;
         for (uint32_t j = 0; j < n_keys; j++) {
             const uint32_t d = n_keys - 1 - j;
-            if (window > 0 && d >= window) {
+            if (left_out(d, window, scores, threshold, h * n_keys + j, h)) {
                 p[j] = -(double)INFINITY;
                 continue;
             }
@@ -950,6 +968,16 @@ static void attention_ref(const float *q, const uint16_t *k, const uint16_t *v, 
     free(p);
 }
 
+static int compare_desc(const void *a, const void *b)
+{
+    const uint32_t x = *(const uint32_t *)a;
+    const uint32_t y = *(const uint32_t *)b;
+    if (x == y) {
+        return 0;
+    }
+    return x < y ? 1 : -1;
+}
+
 static void check_attention(struct attention_case c)
 {
     const size_t rows = c.n_keys;
@@ -973,7 +1001,25 @@ static void check_attention(struct attention_case c)
         k[i] = rf_float_to_half(kf[i]);
         v[i] = rf_float_to_half(vf[i]);
     }
-    attention_ref(q, k, v, c.n_keys, c.window, rel_bias, rel, sink, want);
+    /* two-tier: random scores, and each head's threshold at its top-th best old key */
+    float *scores = c.top > 0 ? zalloc(HEADS * rows * sizeof *scores) : nullptr;
+    uint32_t threshold[HEADS] = {0};
+    if (scores != nullptr) {
+        fill(scores, HEADS * rows, 97, 10.0f);
+        uint32_t *order = zalloc(rows * sizeof *order);
+        const uint32_t old = c.n_keys - TIER_RECENT;
+        for (size_t h = 0; h < HEADS; h++) {
+            for (uint32_t j = 0; j < old; j++) {
+                order[j] = rf_tier_order(scores[h * rows + j]);
+            }
+            qsort(order, old, sizeof *order, compare_desc);
+            threshold[h] = order[c.top - 1];
+        }
+        free(order);
+    }
+    attention_ref(q, k, v, c.n_keys, c.window, rel_bias, rel, sink, scores, threshold, want);
+    float *d_scores = scores != nullptr ? upload(scores, HEADS * rows * sizeof *scores) : nullptr;
+    uint32_t *d_threshold = upload(threshold, sizeof threshold);
 
     const size_t cache_rows = c.ring > 0 ? c.ring : rows;
     float *d_q = upload(q, HEADS * D * sizeof *q);
@@ -1021,18 +1067,28 @@ static void check_attention(struct attention_case c)
         .scratch = scratch.floats,
         .scratch_floats = scratch.n,
         .counters = scratch.counters,
+        .scores = d_scores,
+        .scores_stride = rows,
+        .threshold = d_threshold,
+        .recent = TIER_RECENT,
     };
     /* twice: the counters must be back at zero after a launch */
     for (int run = 0; run < 2 && ok; run++) {
         if (RF_CHECK(RF_HIP_CHECK(rf_attention(&args, nullptr))) &&
             download(got, d_out, sizeof got)) {
-            char what[80];
-            (void)snprintf(what, sizeof what, "attention, %u keys, window %u, ring %u, run %d",
-                           c.n_keys, c.window, c.ring, run);
+            char what[128];
+            (void)snprintf(what, sizeof what,
+                           "attention, %u keys, window %u, ring %u, top %u, run %d", c.n_keys,
+                           c.window, c.ring, c.top, run);
             check_close(what, got, want, HEADS * D, 2e-5);
         }
     }
     attention_scratch_free(&scratch);
+    if (d_scores != nullptr) {
+        release(d_scores);
+    }
+    release(d_threshold);
+    free(scores);
     release(d_out);
     release(d_sink);
     release(d_rel);
@@ -1054,15 +1110,17 @@ RF_TEST(attention_matches_reference)
 {
     require_gpu();
     const struct attention_case cases[] = {
-        {1, 1024, 0},       /* the first token: one key and the sink */
-        {7, 1024, 0},       /* the golden dump's length */
-        {1500, 1024, 0},    /* past the window: the oldest 476 keys are skipped */
-        {1500, 0, 0},       /* global: every key, the oldest past the bias extent */
-        {3000, 0, 0},       /* chunks: 11, the last one partly used */
-        {256, 0, 0},        /* exactly one chunk */
-        {3000, 1024, 1031}, /* a ring: the window's keys are all that is left */
-        {1030, 1024, 1031}, /* a ring not yet full */
-        {20001, 0, 0},      /* past the first version's 16384-key limit */
+        {1, 1024, 0, 0},       /* the first token: one key and the sink */
+        {7, 1024, 0, 0},       /* the golden dump's length */
+        {1500, 1024, 0, 0},    /* past the window: the oldest 476 keys are skipped */
+        {1500, 0, 0, 0},       /* global: every key, the oldest past the bias extent */
+        {3000, 0, 0, 0},       /* chunks: 11, the last one partly used */
+        {256, 0, 0, 0},        /* exactly one chunk */
+        {3000, 1024, 1031, 0}, /* a ring: the window's keys are all that is left */
+        {1030, 1024, 1031, 0}, /* a ring not yet full */
+        {20001, 0, 0, 0},      /* past the first version's 16384-key limit */
+        {3000, 0, 0, 200},     /* two-tier: 200 of the 2936 old keys, and the newest 64 */
+        {20001, 0, 0, 1024},
     };
     for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
         check_attention(cases[i]);

@@ -237,6 +237,15 @@ struct rf_attention_args {
     float *scratch;     /* rf_attention_scratch floats */
     size_t scratch_floats;
     uint32_t *counters; /* RF_BATCH_MAX x n_head_kv */
+    /*
+     * Two-tier (rf_tier.h): null, or query i = t * n_head + h reads key j only if j is among
+     * its newest `recent` keys or rf_tier_order(scores[i * scores_stride + j]) is at least
+     * threshold[i]; it leaves the other keys out.
+     */
+    const float *scores;
+    size_t scores_stride;
+    const uint32_t *threshold;
+    uint32_t recent;
 };
 
 [[nodiscard]] hipError_t rf_attention(const struct rf_attention_args *args, hipStream_t stream);

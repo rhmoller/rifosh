@@ -336,9 +336,9 @@ RF_TEST(window_rings_give_the_bits_of_full_caches)
         for (int i = 0; i < 2; i++) {
             must(rf_forward_batch(f[i], seq, n, got[i], nullptr), "rf_forward_batch");
         }
-        if (memcmp(got[0], got[1], (size_t)n * RF_VOCAB * sizeof(float)) != 0) {
-            rf_test_fail(__FILE__, __LINE__, "logits differ at positions %u..%u", at, at + n - 1);
-            break;
+        for (uint32_t t = 0; t < n; t++) {
+            same_logits("ring", at + t, got[0] + (size_t)t * RF_VOCAB,
+                        got[1] + (size_t)t * RF_VOCAB);
         }
     }
     free(got[1]);
@@ -351,11 +351,58 @@ RF_TEST(window_rings_give_the_bits_of_full_caches)
 RF_TEST(seek_moves_the_position)
 {
     struct rf_forward *f = create(load_model(), false);
+    RF_CHECK(!rf_forward_set_tier_top(f, 1)); /* created without a tier */
+    RF_CHECK(rf_forward_set_tier_top(f, 0));
     RF_CHECK(rf_forward_seek(f, CONTEXT - 1));
     RF_CHECK_UINT_EQ(rf_forward_position(f), CONTEXT - 1);
     RF_CHECK(!rf_forward_seek(f, CONTEXT));
     RF_CHECK_UINT_EQ(rf_forward_position(f), CONTEXT - 1);
     RF_CHECK(rf_forward_batch(f, tokens, 1, nullptr, nullptr));
     RF_CHECK_UINT_EQ(rf_forward_position(f), CONTEXT);
+    rf_forward_free(f);
+}
+
+/* Two-tier attention (rf_tier.h) past the bias extent: each query takes its own top keys, so a
+ * batch still gives each token the bits it gets alone; and the tier does change the logits. */
+RF_TEST(two_tier_batches_give_the_bits_of_single_tokens)
+{
+    const struct rf_model *m = load_model();
+    enum {
+        TOP = 8,
+        AT = RF_REL_EXTENT + 3 * TOP, /* every query has more than TOP old keys */
+        LONG = AT + 2 * RF_BATCH_MAX
+    };
+    const struct rf_forward_options o = {.max_context = LONG, .tier_top = TOP};
+    struct rf_forward *f = nullptr;
+    must(rf_forward_create(m, &o, &f) && rf_forward_set_tier_top(f, 0), "create");
+    int32_t seq[LONG];
+    for (uint32_t i = 0; i < LONG; i++) {
+        seq[i] = (int32_t)((i * 7919U) % 150000U + 1000U);
+    }
+    for (uint32_t at = 0; at < AT; at += RF_BATCH_MAX) {
+        const uint32_t n = AT - at < RF_BATCH_MAX ? AT - at : RF_BATCH_MAX;
+        must(rf_forward_batch(f, seq + at, n, nullptr, nullptr), "prefill");
+    }
+    float *batch = logits_for(RF_BATCH_MAX);
+    float *exact = logits_for(RF_BATCH_MAX);
+    float *one = logits_for(1);
+    must(rf_forward_set_tier_top(f, TOP) &&
+             rf_forward_batch(f, seq + AT, RF_BATCH_MAX, batch, nullptr) &&
+             rf_forward_rewind(f, 0) && rf_forward_set_tier_top(f, 0) &&
+             rf_forward_batch(f, seq + AT, RF_BATCH_MAX, exact, nullptr) &&
+             rf_forward_rewind(f, 0) && rf_forward_set_tier_top(f, TOP),
+         "batches");
+    bool differs = false;
+    for (size_t i = 0; i < (size_t)RF_BATCH_MAX * RF_VOCAB && !differs; i++) {
+        differs = bits(batch[i]) != bits(exact[i]);
+    }
+    RF_CHECK(differs);
+    for (uint32_t t = 0; t < RF_BATCH_MAX; t++) {
+        must(rf_forward_batch(f, seq + AT + t, 1, one, nullptr), "one token");
+        same_logits("two-tier", t, one, batch + (size_t)t * RF_VOCAB);
+    }
+    free(one);
+    free(exact);
+    free(batch);
     rf_forward_free(f);
 }

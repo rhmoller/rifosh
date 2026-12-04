@@ -20,6 +20,7 @@ if(RIFOSH_HIP)
         rf_model.c
         rf_spec.c
         kernels/draft.hip
+        kernels/tier.hip
         kernels/moe_q4_k.hip
         kernels/moe_legacy.hip
         kernels/ops.hip)

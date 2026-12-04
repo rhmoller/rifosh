@@ -57,6 +57,13 @@ struct rf_forward_options {
      * batch: the same results with more memory, for testing the ring.
      */
     bool full_window_caches;
+    /*
+     * 0: exact attention only. Otherwise also keep the two-tier copy of the global keys and
+     * values (rf_tier.h, 448 bytes a position for the 8 global visits), and let global
+     * attention read only each query's tier_top best keys by it, and its newest
+     * RF_REL_EXTENT. rf_forward_set_tier_top changes how many (0: exact again).
+     */
+    uint32_t tier_top;
 };
 
 struct rf_forward;
@@ -79,6 +86,10 @@ void rf_forward_free(struct rf_forward *f);
  * caches hold. What comes out is meaningless; how long it takes is that of real text.
  */
 [[nodiscard]] bool rf_forward_seek(struct rf_forward *f, uint32_t pos);
+
+/* How many keys global attention takes by the tier from the next batch on; 0: every key.
+ * False if f keeps no tier (tier_top was 0) and top is not 0. */
+[[nodiscard]] bool rf_forward_set_tier_top(struct rf_forward *f, uint32_t top);
 
 /*
  * Runs one token at the next position. If logits is not null it receives RF_VOCAB floats
