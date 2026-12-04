@@ -82,14 +82,52 @@ __device__ void load_x(const rf_q4_k_segment &s, uint32_t k, uint32_t tokens, ui
 
 // The A fragments of one 32-weight sub-block pair: 16 bytes of nibbles give 16 weights of
 // sub-block 2g (low nibbles) and 16 of sub-block 2g + 1 (high).
+using half2 = _Float16 __attribute__((ext_vector_type(2)));
+
+// Bytes 0 and 1 (`pair` 0) or 2 and 3 (`pair` 1) of `bytes`, each below 256, as the halves
+// 1024 + byte: 0x64 above each byte is 1024 and the byte is its low mantissa bits. One
+// v_perm_b32 for two weights, instead of a conversion each.
+__device__ half2 plus_1024(uint32_t bytes, unsigned pair)
+{
+    const uint32_t select = pair == 0 ? 0x04010400U : 0x04030402U;
+    return __builtin_bit_cast(half2, __builtin_amdgcn_perm(0x64646464U, bytes, select));
+}
+
+// Two weights s n - m from their 1024 + n: the subtraction is exact, the multiply-add rounds
+// once (v_pk_add_f16, v_pk_fma_f16).
+__device__ half2 scaled(half2 biased, half2 s, half2 m)
+{
+    const half2 n = biased - half2{1024.0f16, 1024.0f16};
+    return n * s - m;
+}
+
+__device__ half2 splat(float x)
+{
+    const auto h = static_cast<_Float16>(x);
+    return half2{h, h};
+}
+
+// lo: s0 (low nibble of byte i) - m0, hi: s1 (high nibble) - m1, i = 0..15.
 __device__ void dequant16(uint4 q, float s0, float m0, float s1, float m1, half16 &lo, half16 &hi)
 {
     const uint32_t words[4] = {q.x, q.y, q.z, q.w};
+    const half2 scale_lo = splat(s0);
+    const half2 min_lo = splat(m0);
+    const half2 scale_hi = splat(s1);
+    const half2 min_hi = splat(m1);
 #pragma unroll
-    for (unsigned i = 0; i < 16; i++) {
-        const uint32_t byte = (words[i / 4] >> (8 * (i % 4))) & 0xFFU;
-        lo[i] = static_cast<_Float16>(s0 * static_cast<float>(byte & 15U) - m0);
-        hi[i] = static_cast<_Float16>(s1 * static_cast<float>(byte >> 4) - m1);
+    for (unsigned j = 0; j < 4; j++) {
+        const uint32_t low = words[j] & 0x0F0F0F0FU;
+        const uint32_t high = (words[j] >> 4) & 0x0F0F0F0FU;
+#pragma unroll
+        for (unsigned pair = 0; pair < 2; pair++) {
+            const half2 l = scaled(plus_1024(low, pair), scale_lo, min_lo);
+            const half2 h = scaled(plus_1024(high, pair), scale_hi, min_hi);
+            lo[4 * j + 2 * pair] = l.x;
+            lo[4 * j + 2 * pair + 1] = l.y;
+            hi[4 * j + 2 * pair] = h.x;
+            hi[4 * j + 2 * pair + 1] = h.y;
+        }
     }
 }
 
@@ -367,15 +405,21 @@ struct q8_0_format {
 
     __device__ static half16 fragment(const uint8_t *block, unsigned h)
     {
-        const auto *p = reinterpret_cast<const uint16_t *>(block);
-        const float d = half_to_float(p[0]);
+        const auto *p = reinterpret_cast<const uint16_t *>(block); // 2-byte aligned
+        const half2 d = splat(half_to_float(p[0]));
         half16 a = {};
 #pragma unroll
-        for (unsigned i = 0; i < 8; i++) {
-            const uint32_t pair = p[1 + 8 * h + i];
-            a[2 * i] = static_cast<_Float16>(d * static_cast<float>(static_cast<int8_t>(pair)));
-            a[2 * i + 1] =
-                static_cast<_Float16>(d * static_cast<float>(static_cast<int8_t>(pair >> 8)));
+        for (unsigned j = 0; j < 4; j++) {
+            // weights q + 128 as unsigned bytes, then (1024 + q + 128) - 1152 = q, exactly
+            const uint32_t word = (static_cast<uint32_t>(p[1 + 8 * h + 2 * j]) |
+                                   static_cast<uint32_t>(p[2 + 8 * h + 2 * j]) << 16) ^
+                                  0x80808080U;
+#pragma unroll
+            for (unsigned pair = 0; pair < 2; pair++) {
+                const half2 w = (plus_1024(word, pair) - half2{1152.0f16, 1152.0f16}) * d;
+                a[4 * j + 2 * pair] = w.x;
+                a[4 * j + 2 * pair + 1] = w.y;
+            }
         }
         return a;
     }
@@ -386,20 +430,24 @@ struct q5_0_format {
 
     __device__ static half16 fragment(const uint8_t *block, unsigned h)
     {
-        const auto *p = reinterpret_cast<const uint16_t *>(block);
-        const float d = half_to_float(p[0]);
+        const auto *p = reinterpret_cast<const uint16_t *>(block); // 2-byte aligned
+        const half2 d = splat(half_to_float(p[0]));
         const uint32_t high =
             (static_cast<uint32_t>(p[1]) | static_cast<uint32_t>(p[2]) << 16) >> (16 * h);
         half16 a = {};
 #pragma unroll
-        for (unsigned i = 0; i < 8; i++) {
-            const uint32_t pair = p[3 + i];
+        for (unsigned j = 0; j < 4; j++) {
+            const uint32_t word =
+                static_cast<uint32_t>(p[3 + 2 * j]) | static_cast<uint32_t>(p[4 + 2 * j]) << 16;
+            // bits 4 j .. 4 j + 3 of high to bit 4 of bytes 0..3
+            const uint32_t spread = (((high >> (4 * j)) & 15U) * 0x00204081U & 0x01010101U) << 4;
+            const uint32_t q = ((word >> (4 * h)) & 0x0F0F0F0FU) | spread; // 5-bit q per byte
 #pragma unroll
-            for (unsigned u = 0; u < 2; u++) {
-                const unsigned w = 2 * i + u;
-                const uint32_t nibble = (pair >> (8 * u + 4 * h)) & 15U;
-                const uint32_t q = nibble | (((high >> w) & 1U) << 4);
-                a[w] = static_cast<_Float16>(d * (static_cast<float>(q) - 16.0f));
+            for (unsigned pair = 0; pair < 2; pair++) {
+                // (1024 + q) - 1040 = q - 16, exactly
+                const half2 w = (plus_1024(q, pair) - half2{1040.0f16, 1040.0f16}) * d;
+                a[4 * j + 2 * pair] = w.x;
+                a[4 * j + 2 * pair + 1] = w.y;
             }
         }
         return a;
