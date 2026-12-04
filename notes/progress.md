@@ -114,6 +114,9 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
   router reads its row once for a batch and routes the tokens together: 36.7 → 15.7 us at
   n = 8 (a batch of 8 52.0 → 51.0 ms; prefill 1291 → 1325 tok/s).
   [Entry](2026-12-04-moe-decode-launches.md).
+- **Contraction policy**: C and HIP compile with `-ffp-contract=on` (fuse within an
+  expression, as written), not HIP's `fast` or gcc's `off`. No speed change; teacher-forced
+  golden errors identical. [Entry](2026-12-04-fp-contract.md).
 - **Drafter attention once per KV head**: a block of 7 drafts at 128K, 35.1 → 14.0 ms
   (1K: 9.9 → 8.9). [Entry](2026-12-04-long-context-attention.md#the-drafter-past-16k-keys).
   [Entry](2026-12-04-two-tier-kv.md).
@@ -133,10 +136,6 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
    the default past some context if its fidelity holds on more texts.
 
 ## Open questions
-
-- **`-ffp-contract=on` for the kernels?** HIP's default `fast` fuses multiplies into adds
-  across statements, so rounding depends on code shape, not source. `on` would fuse only
-  within an expression, as C does. It needs the MoE benchmarks and golden tests rerun.
 
 - **f32 or llama.cpp's 8-bit inputs?** Both now pick llama.cpp's tokens on the golden
   prompt. Free running, the logits end 5% (f32) or 2.4% (rounded) from llama.cpp's, because

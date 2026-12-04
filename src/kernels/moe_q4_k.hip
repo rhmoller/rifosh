@@ -70,9 +70,10 @@ struct segment_table {
 
 // With T tokens each lane loads its share of a block once and takes its dot product with
 // every token's input, each in the one-token order.
-// The code shape matters: under -ffp-contract=fast, which multiplies fuse into adds follows
-// it, and every T must give the bits of T = 1 (tests/gpu/test_batch.c). Moving the token
-// loop into a helper broke that, so it stays in one piece.
+// Every T must give the bits of T = 1 (tests/gpu/test_batch.c). It stays in one piece: with
+// the token loop in an inlined helper the bits hold (since -ffp-contract=on; under `fast`
+// they did not), but the sched_barrier no longer keeps the loads back: 256 VGPRs at T = 8
+// against 173, and scratch.
 template <unsigned row_blocks_fixed, unsigned T>
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
 __global__ __launch_bounds__(threads) void segments_q4_k(segment_table table, uint32_t row_blocks)

@@ -49,6 +49,13 @@ if(RIFOSH_HIP)
         "$<$<AND:$<COMPILE_LANGUAGE:HIP>,$<CONFIG:Debug>>:SHELL:-Xarch_device -O3>")
 endif()
 
+# Multiply-add contraction within one expression only, never across statements, so that the
+# source decides where a product is rounded. HIP's default, `fast`, fused across statements:
+# rounding followed the code's shape, and a refactor or a kernel fusion changed bits three
+# times. For C, clang's default is `on` and gcc's (in ISO mode) `off`, so the two builds of
+# the CPU reference rounded differently (notes/2026-12-04-fp-contract.md).
+target_compile_options(rifosh_options INTERFACE "$<$<COMPILE_LANGUAGE:C,HIP>:-ffp-contract=on>")
+
 include(cmake/Warnings.cmake)
 include(cmake/Sanitizers.cmake)
 include(cmake/Analysis.cmake)

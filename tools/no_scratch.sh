@@ -15,7 +15,9 @@ trap 'rm -rf "$out"' EXIT
 status=0
 for source in "$@"; do
     asm=$out/$(basename "$source").s
+    # the build's flags that change code (CMakeLists.txt)
     if ! "$compiler" -x hip --offload-arch="$arch" --cuda-device-only -S -O3 -std=c++20 \
+        -ffp-contract=on \
         -I "$include" "$source" -o "$asm"; then
         echo "no_scratch: cannot compile $source" >&2
         status=1
