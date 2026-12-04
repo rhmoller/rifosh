@@ -20,6 +20,7 @@ enum {
     ARENA_FLOATS = 1 << 19,
     MAX_BLOCKS = RF_MIX_MAX_STATES - 1,
     ROUTER_COUNTERS = RF_PREFILL_MAX / RF_BATCH_MAX,
+    PREFILL_KEYS = 2048,
     /* Channel offsets of the four convolutions in a visit's history (llama.cpp's order). */
     CONV_K = 0,
     CONV_V = RF_KV_WIDTH,
@@ -408,10 +409,47 @@ struct attention_io {
     float *kqv;
 };
 
-/* Attention of the tile from token t0: its keys and values into the caches (and the tier),
- * then its queries over every key up to each. */
+/* rf_attention's arguments for tokens t0 .. t0 + n - 1 of the batch. */
+static struct rf_attention_args attention_args(const struct rf_forward *f,
+                                               const struct rf_layer *layer, int slot, uint32_t t0,
+                                               uint32_t n, struct attention_io io, bool tiered)
+{
+    float *gate = io.gate + (size_t)t0 * RF_Q_WIDTH;
+    return (struct rf_attention_args){
+        .q = io.q + (size_t)t0 * RF_Q_WIDTH,
+        .k_cache = cache(f, slot, false),
+        .v_cache = cache(f, slot, true),
+        .n_keys = f->pos + t0 + 1,
+        .n_head = RF_HEADS,
+        .n_head_kv = RF_HEADS_KV,
+        .window = layer->global ? 0 : RF_WINDOW,
+        .rel_bias = layer->rel_bias,
+        .rel = io.rel + (size_t)t0 * RF_REL * RF_HEADS,
+        .n_rel = RF_REL,
+        .extent = RF_REL_EXTENT,
+        .sink = io.sink + (size_t)t0 * RF_HEADS,
+        .scale = 1.0f / sqrtf((float)RF_HEAD_SIZE),
+        .out = io.kqv + (size_t)t0 * RF_Q_WIDTH,
+        /* gated in place: each element is read just before it is written. A trace may
+         * replace kqv_out, so then the gate comes after it. */
+        .gate = f->o.trace != nullptr ? nullptr : gate,
+        .gated = gate,
+        .n_queries = n,
+        .ring = f->kv_ring[slot],
+        .scratch = f->attn_scratch,
+        .scratch_floats = f->attn_scratch_floats,
+        .counters = f->attn_counters,
+        .scores = tiered ? f->tier_scores : nullptr,
+        .scores_stride = f->tier_stride,
+        .threshold = f->tier_threshold,
+        .recent = RF_REL_EXTENT,
+    };
+}
+
+/* The tile from token t0: its keys and values into the caches (and the tier), then, if
+ * `queries`, its queries over every key up to each. */
 static void attend(struct rf_forward *f, const struct rf_layer *layer, int slot, uint32_t t0,
-                   const float *tau, struct attention_io io)
+                   const float *tau, struct attention_io io, bool queries)
 {
     const struct rf_model *m = f->m;
     const uint32_t n = tile(f, t0);
@@ -420,9 +458,6 @@ static void attend(struct rf_forward *f, const struct rf_layer *layer, int slot,
     float *k = io.k + (size_t)t0 * RF_KV_WIDTH;
     float *v = io.v + (size_t)t0 * RF_KV_WIDTH;
     float *rel = io.rel + (size_t)t0 * RF_REL * RF_HEADS;
-    float *sink = io.sink + (size_t)t0 * RF_HEADS;
-    float *gate = io.gate + (size_t)t0 * RF_Q_WIDTH;
-    float *kqv = io.kqv + (size_t)t0 * RF_Q_WIDTH;
     const size_t taps = (size_t)t0 * RF_CONV * RF_HEADS_KV;
     const bool tracing = f->o.trace != nullptr;
     struct rf_attention_prep_args prep = {
@@ -477,6 +512,9 @@ static void attend(struct rf_forward *f, const struct rf_layer *layer, int slot,
         LAUNCH(f, rf_tier_store(cache(f, slot, false), cache(f, slot, true), RF_HEADS_KV,
                                 f->o.max_context, pos, n, tier, f->stream));
     }
+    if (!queries) {
+        return;
+    }
     /* worth it once some query has more than tier_top keys past the newest RF_REL_EXTENT */
     const bool tiered =
         tier != nullptr && f->tier_top > 0 && pos + n > (size_t)RF_REL_EXTENT + f->tier_top;
@@ -503,35 +541,7 @@ static void attend(struct rf_forward *f, const struct rf_layer *layer, int slot,
         LAUNCH(f, rf_tier_select(&select, f->stream));
     }
 
-    const struct rf_attention_args args = {
-        .q = q,
-        .k_cache = cache(f, slot, false),
-        .v_cache = cache(f, slot, true),
-        .n_keys = pos + 1,
-        .n_head = RF_HEADS,
-        .n_head_kv = RF_HEADS_KV,
-        .window = layer->global ? 0 : RF_WINDOW,
-        .rel_bias = layer->rel_bias,
-        .rel = rel,
-        .n_rel = RF_REL,
-        .extent = RF_REL_EXTENT,
-        .sink = sink,
-        .scale = 1.0f / sqrtf((float)RF_HEAD_SIZE),
-        .out = kqv,
-        /* gated in place: each element is read just before it is written. A trace may
-         * replace kqv_out, so then the gate comes after it. */
-        .gate = tracing ? nullptr : gate,
-        .gated = gate,
-        .n_queries = n,
-        .ring = f->kv_ring[slot],
-        .scratch = f->attn_scratch,
-        .scratch_floats = f->attn_scratch_floats,
-        .counters = f->attn_counters,
-        .scores = tiered ? f->tier_scores : nullptr,
-        .scores_stride = f->tier_stride,
-        .threshold = f->tier_threshold,
-        .recent = RF_REL_EXTENT,
-    };
+    const struct rf_attention_args args = attention_args(f, layer, slot, t0, n, io, tiered);
     LAUNCH(f, rf_attention(&args, f->stream));
 }
 
@@ -564,17 +574,25 @@ static float *attention(struct rf_forward *f, const struct rf_layer *layer, int 
     project_run(f, &p);
 
     float *kqv = scratch(f, n * RF_Q_WIDTH);
+    const struct attention_io io = {.q = q,
+                                    .k = k,
+                                    .v = v,
+                                    .rel = rel,
+                                    .sink = sink,
+                                    .gate = gate,
+                                    .k_taps = k_taps,
+                                    .v_taps = v_taps,
+                                    .kqv = kqv};
+    /* A prefill batch's keys all go in first, then its queries in one call (groups of 8
+     * side by side, each as a batch of its own); two-tier selects per tile. */
+    const bool whole =
+        f->n > RF_BATCH_MAX && !(layer->global && f->tier != nullptr && f->tier_top > 0);
     for (uint32_t t0 = 0; t0 < f->n; t0 += RF_BATCH_MAX) {
-        attend(f, layer, slot, t0, tau,
-               (struct attention_io){.q = q,
-                                     .k = k,
-                                     .v = v,
-                                     .rel = rel,
-                                     .sink = sink,
-                                     .gate = gate,
-                                     .k_taps = k_taps,
-                                     .v_taps = v_taps,
-                                     .kqv = kqv});
+        attend(f, layer, slot, t0, tau, io, !whole);
+    }
+    if (whole) {
+        const struct rf_attention_args args = attention_args(f, layer, slot, 0, f->n, io, false);
+        LAUNCH(f, rf_attention(&args, f->stream));
     }
     trace(f, "kqv_out", slot, kqv, RF_Q_WIDTH);
     if (f->o.trace != nullptr) {
@@ -1044,9 +1062,10 @@ bool rf_forward_seek(struct rf_forward *f, uint32_t pos)
     return true;
 }
 
-/* A window layer's ring: its window and a batch. */
+/* A window layer's ring: its window and a prefill batch (whose keys all go in before its
+ * attention). */
 enum {
-    RING_ROWS = RF_WINDOW + RF_BATCH_MAX
+    RING_ROWS = RF_WINDOW + RF_PREFILL_MAX
 };
 
 /* Layer of visit slot (core_slot's inverse). */
@@ -1117,7 +1136,13 @@ bool rf_forward_create(const struct rf_model *model, const struct rf_forward_opt
     f->m = model;
     f->o = *options;
     plan_kv(f);
-    f->attn_scratch_floats = rf_attention_scratch(RF_HEADS, options->max_context, RF_BATCH_MAX);
+    /* a batch at any position; and a prefill batch at once up to PREFILL_KEYS (beyond, its
+     * attention goes in more launches) */
+    const size_t batch_scratch = rf_attention_scratch(RF_HEADS, options->max_context, RF_BATCH_MAX);
+    const size_t prefill_scratch = rf_attention_scratch(
+        RF_HEADS, options->max_context < PREFILL_KEYS ? options->max_context : PREFILL_KEYS,
+        RF_PREFILL_MAX);
+    f->attn_scratch_floats = batch_scratch > prefill_scratch ? batch_scratch : prefill_scratch;
     void *attn_scratch = nullptr;
     void *attn_counters = nullptr;
     void *kv = nullptr;
@@ -1150,8 +1175,8 @@ bool rf_forward_create(const struct rf_model *model, const struct rf_forward_opt
     bool ok =
         RF_HIP_CHECK(hipStreamCreate(&f->stream)) && RF_HIP_CHECK(hipMalloc(&kv, kv_bytes(f))) &&
         RF_HIP_CHECK(hipMalloc(&attn_scratch, f->attn_scratch_floats * sizeof(float))) &&
-        RF_HIP_CHECK(
-            hipMalloc(&attn_counters, (size_t)RF_BATCH_MAX * RF_HEADS_KV * sizeof(uint32_t))) &&
+        RF_HIP_CHECK(hipMalloc(&attn_counters,
+                               (size_t)RF_ATTENTION_GROUPS * RF_HEADS_KV * sizeof(uint32_t))) &&
         RF_HIP_CHECK(hipMalloc(&hist, history_bytes())) &&
         RF_HIP_CHECK(hipMalloc(&back, backup_bytes())) &&
         RF_HIP_CHECK(hipMalloc(&arena, (size_t)ARENA_FLOATS * RF_PREFILL_MAX * sizeof(float))) &&
@@ -1191,7 +1216,7 @@ bool rf_forward_create(const struct rf_model *model, const struct rf_forward_opt
     ok = ok && RF_HIP_CHECK(hipMemset(f->zero_id, 0, sizeof(int32_t))) &&
          RF_HIP_CHECK(hipMemset(f->counter, 0, ROUTER_COUNTERS * sizeof(uint32_t))) &&
          RF_HIP_CHECK(hipMemset(f->attn_counters, 0,
-                                (size_t)RF_BATCH_MAX * RF_HEADS_KV * sizeof(uint32_t))) &&
+                                (size_t)RF_ATTENTION_GROUPS * RF_HEADS_KV * sizeof(uint32_t))) &&
          rf_forward_reset(f);
     if (!ok) {
         rf_forward_free(f);

@@ -690,12 +690,12 @@ struct attention_scratch {
 };
 
 static struct attention_scratch attention_scratch(uint32_t n_head, uint32_t n_head_kv,
-                                                  uint32_t keys)
+                                                  uint32_t keys, uint32_t queries)
 {
-    struct attention_scratch s = {.n = rf_attention_scratch(n_head, keys, RF_BATCH_MAX)};
+    struct attention_scratch s = {.n = rf_attention_scratch(n_head, keys, queries)};
     void *floats = nullptr;
     void *counters = nullptr;
-    const size_t n_counters = (size_t)RF_BATCH_MAX * n_head_kv;
+    const size_t n_counters = (size_t)RF_ATTENTION_GROUPS * n_head_kv;
     RF_CHECK(RF_HIP_CHECK(hipMalloc(&floats, s.n * sizeof(float))) &&
              RF_HIP_CHECK(hipMalloc(&counters, n_counters * sizeof(uint32_t))) &&
              RF_HIP_CHECK(hipMemset(counters, 0, n_counters * sizeof(uint32_t))));
@@ -710,22 +710,41 @@ static void attention_scratch_free(struct attention_scratch *s)
     (void)RF_HIP_CHECK(hipFree(s->counters));
 }
 
+struct attention_case {
+    uint32_t window;
+    bool gate;
+    bool ring;
+    uint32_t queries;
+    uint32_t keys;        /* the first query's */
+    uint32_t scratch_for; /* the scratch holds this many queries' partials */
+};
+
 /* Query t of a batch sees n_keys + t keys, as if it came alone after the ones before it. */
-static void check_attention(uint32_t window, bool with_gate, bool ring)
+static void check_attention(struct attention_case c)
 {
-    const uint32_t queries = 6;
-    const uint32_t keys = 40; /* the first query's */
+    const uint32_t window = c.window;
+    const bool with_gate = c.gate;
+    const bool ring = c.ring;
+    const uint32_t queries = c.queries;
+    const uint32_t keys = c.keys;
     const uint32_t total = keys + queries - 1;
     const size_t q_n = (size_t)HEADS * D;
     const size_t kv_n = (size_t)HEADS_KV * D;
-    uint16_t host_cache[2][45 * 2 * 128];
+    uint16_t *host_cache[2] = {malloc(total * kv_n * sizeof(uint16_t)),
+                               malloc(total * kv_n * sizeof(uint16_t))};
+    if (host_cache[0] == nullptr || host_cache[1] == nullptr) {
+        RF_CHECK(false);
+        free(host_cache[0]);
+        free(host_cache[1]);
+        return;
+    }
     uint64_t state = 99;
-    for (size_t c = 0; c < 2; c++) {
+    for (size_t h = 0; h < 2; h++) {
         for (size_t i = 0; i < total * kv_n; i++) {
             const float value =
                 (float)((double)(splitmix64(&state) >> 11) / 9007199254740992.0 - 0.5);
-            _Float16 h = (_Float16)value;
-            memcpy(&host_cache[c][i], &h, sizeof h);
+            _Float16 x = (_Float16)value;
+            memcpy(&host_cache[h][i], &x, sizeof x);
         }
     }
     /* a ring of just the window and the batch: position p in row p % rows */
@@ -737,7 +756,7 @@ static void check_attention(uint32_t window, bool with_gate, bool ring)
         upload_to(k_cache + row, host_cache[0] + (size_t)p * kv_n, kv_n * sizeof(uint16_t));
         upload_to(v_cache + row, host_cache[1] + (size_t)p * kv_n, kv_n * sizeof(uint16_t));
     }
-    struct attention_scratch scratch = attention_scratch(HEADS, HEADS_KV, total);
+    struct attention_scratch scratch = attention_scratch(HEADS, HEADS_KV, total, c.scratch_for);
     float *q = random_device(queries * q_n, 1, 1.0f);
     float *rel = random_device((size_t)queries * HEADS * REL, 2, 1.0f);
     float *rel_bias = random_device((size_t)8 * REL, 3, 1.0f);
@@ -785,11 +804,17 @@ static void check_attention(uint32_t window, bool with_gate, bool ring)
             same_bits("gated attention", t, gated + t * q_n, gated1, q_n * sizeof(float));
         }
     }
-    a.n_queries = RF_BATCH_MAX + 1;
+    if (ring) { /* one more query would overwrite a key the first still needs */
+        a.n_queries = queries + 1;
+        expect_invalid(rf_attention(&a, nullptr));
+    }
+    a.n_queries = RF_TOKENS_MAX + 1;
     expect_invalid(rf_attention(&a, nullptr));
     a.n_queries = 2;
     a.n_keys = RF_ATTENTION_MAX_KEYS;
     expect_invalid(rf_attention(&a, nullptr));
+    free(host_cache[0]);
+    free(host_cache[1]);
     void *all[] = {k_cache, v_cache, q, rel, rel_bias, sink, gate, out, gated, one, gated1};
     for (size_t i = 0; i < sizeof all / sizeof all[0]; i++) {
         release(all[i]);
@@ -800,9 +825,28 @@ static void check_attention(uint32_t window, bool with_gate, bool ring)
 RF_TEST(attention_gives_each_query_its_own_bits)
 {
     require_gpu();
-    check_attention(0, false, false);
-    check_attention(16, true, false); /* a sliding window that starts inside the batch */
-    check_attention(16, true, true);  /* the same window in a ring that just holds it */
+    const uint32_t b = RF_BATCH_MAX;
+    const struct attention_case cases[] = {
+        {.window = 0, .queries = 6, .keys = 40, .scratch_for = b},
+        /* a sliding window that starts inside the batch */
+        {.window = 16, .gate = true, .queries = 6, .keys = 40, .scratch_for = b},
+        /* the same window in a ring that just holds it */
+        {.window = 16, .gate = true, .ring = true, .queries = 6, .keys = 40, .scratch_for = b},
+        /* more than a batch: groups of 8 side by side and the rest; with scratch for one
+         * group a launch, then for all of them in one */
+        {.window = 0, .gate = true, .queries = 4 * b + 5, .keys = 700, .scratch_for = b},
+        {.window = 0, .queries = 4 * b + 5, .keys = 700, .scratch_for = 4 * b + 5},
+        {.window = 300,
+         .gate = true,
+         .ring = true,
+         .queries = 3 * b,
+         .keys = 500,
+         .scratch_for = 2 * b},
+        {.window = 0, .queries = 2 * b + 1, .keys = 3, .scratch_for = b}, /* a single chunk */
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        check_attention(cases[i]);
+    }
 }
 
 RF_TEST(router_gives_each_token_its_own_bits_and_groups_the_picks)

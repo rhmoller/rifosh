@@ -1910,25 +1910,45 @@ extern "C" size_t rf_attention_scratch(uint32_t n_head, uint32_t max_keys, uint3
            attention_partial;
 }
 
-extern "C" hipError_t rf_attention(const rf_attention_args *args, hipStream_t stream)
+namespace
 {
-    const rf_attention_args &a = *args;
-    const uint32_t queries = a.n_queries > 0 ? a.n_queries : 1;
-    if (a.n_keys == 0 || queries > RF_BATCH_MAX || a.n_keys + queries - 1 > RF_ATTENTION_MAX_KEYS ||
-        a.n_head_kv == 0 || a.n_head != attention_group * a.n_head_kv ||
-        a.n_rel > attention_max_rel || a.scratch == nullptr || a.counters == nullptr ||
-        (a.scores != nullptr &&
-         (a.threshold == nullptr || a.scores_stride < a.n_keys + queries - 1)) ||
-        (a.ring > 0 && (a.window == 0 || a.ring < a.window + queries - 1))) {
-        return hipErrorInvalidValue;
+
+// Query t0 on of a, as the first of its own batch.
+rf_attention_args attention_from(const rf_attention_args &a, uint32_t t0)
+{
+    rf_attention_args b = a;
+    const size_t heads = static_cast<size_t>(t0) * a.n_head;
+    b.n_keys += t0;
+    b.q += heads * RF_HEAD_DIM;
+    b.rel += heads * a.n_rel;
+    b.sink += heads;
+    b.out += heads * RF_HEAD_DIM;
+    if (a.gate != nullptr) {
+        b.gate += heads * RF_HEAD_DIM;
+        b.gated += heads * RF_HEAD_DIM;
     }
-    // token 0's oldest key to its last token's newest
+    return b;
+}
+
+// The chunks from the first query's oldest key to the newest key of query `queries` - 1.
+attention_plan plan_for(const rf_attention_args &a, uint32_t queries)
+{
     const uint32_t lo = a.window > 0 && a.n_keys > a.window ? a.n_keys - a.window : 0;
     const uint32_t hi = a.n_keys + queries - 1;
-    const attention_plan plan = {lo / attention_chunk,
-                                 (hi - 1) / attention_chunk - lo / attention_chunk + 1};
-    if (static_cast<size_t>(queries) * a.n_head * plan.chunks * attention_partial >
-        a.scratch_floats) {
+    return {lo / attention_chunk, (hi - 1) / attention_chunk - lo / attention_chunk + 1};
+}
+
+bool plan_fits(const rf_attention_args &a, uint32_t queries, const attention_plan &plan)
+{
+    return static_cast<size_t>(queries) * a.n_head * plan.chunks * attention_partial <=
+           a.scratch_floats;
+}
+
+// Up to RF_BATCH_MAX queries.
+hipError_t attention_batch(const rf_attention_args &a, uint32_t queries, hipStream_t stream)
+{
+    const attention_plan plan = plan_for(a, queries);
+    if (!plan_fits(a, queries, plan)) {
         return hipErrorInvalidValue;
     }
     // One chunk makes one workgroup per KV head: then one per token too, each reading the keys
@@ -1968,6 +1988,51 @@ extern "C" hipError_t rf_attention(const rf_attention_args *args, hipStream_t st
         break;
     }
     return hipGetLastError();
+}
+
+} // namespace
+
+extern "C" hipError_t rf_attention(const rf_attention_args *args, hipStream_t stream)
+{
+    const rf_attention_args &a = *args;
+    const uint32_t queries = a.n_queries > 0 ? a.n_queries : 1;
+    if (a.n_keys == 0 || queries > RF_TOKENS_MAX ||
+        a.n_keys + queries - 1 > RF_ATTENTION_MAX_KEYS || a.n_head_kv == 0 ||
+        a.n_head != attention_group * a.n_head_kv || a.n_rel > attention_max_rel ||
+        a.scratch == nullptr || a.counters == nullptr ||
+        (a.scores != nullptr && (queries > RF_BATCH_MAX || a.threshold == nullptr ||
+                                 a.scores_stride < a.n_keys + queries - 1)) ||
+        (a.ring > 0 && (a.window == 0 || a.ring < a.window + queries - 1))) {
+        return hipErrorInvalidValue;
+    }
+    if (queries <= RF_BATCH_MAX) {
+        return attention_batch(a, queries, stream);
+    }
+    // Groups of RF_BATCH_MAX side by side (grid z), each as a batch of its own; as many to a
+    // launch as the counters and scratch hold. Then the rest as a batch.
+    const uint32_t full = queries / RF_BATCH_MAX * RF_BATCH_MAX;
+    for (uint32_t t0 = 0; t0 < full;) {
+        const rf_attention_args b = attention_from(a, t0);
+        uint32_t groups = (full - t0) / RF_BATCH_MAX;
+        groups = groups < RF_ATTENTION_GROUPS ? groups : uint32_t{RF_ATTENTION_GROUPS};
+        attention_plan plan = plan_for(b, groups * RF_BATCH_MAX);
+        while (groups > 1 && !plan_fits(b, groups * RF_BATCH_MAX, plan)) {
+            groups--;
+            plan = plan_for(b, groups * RF_BATCH_MAX);
+        }
+        if (!plan_fits(b, groups * RF_BATCH_MAX, plan)) {
+            return hipErrorInvalidValue;
+        }
+        attention_kernel<RF_BATCH_MAX>
+            <<<dim3(a.n_head_kv, plan.chunks, groups), threads, 0, stream>>>(b, plan);
+        const hipError_t e = hipGetLastError();
+        if (e != hipSuccess) {
+            return e;
+        }
+        t0 += groups * RF_BATCH_MAX;
+    }
+    return full < queries ? attention_batch(attention_from(a, full), queries - full, stream)
+                          : hipSuccess;
 }
 
 extern "C" hipError_t rf_mul_sigmoid(const float *a, const float *gate, uint32_t n, float *out,

@@ -204,13 +204,19 @@ struct rf_conv_args {
  *
  * The keys go in chunks of RF_ATTENTION_CHUNK at fixed positions, each read once for all the
  * queries of the batch (or, with few chunks, once for each token); scratch holds each chunk's
- * partial result and counters (RF_BATCH_MAX x n_head_kv of them, zero before the first launch,
- * zero again after each) find the last chunk to finish, which adds them up. A query's result does
- * not depend on the batch around it.
+ * partial result and counters (zero before the first launch, zero again after each) find the
+ * last chunk to finish, which adds them up. A query's result does not depend on the batch
+ * around it.
+ *
+ * Up to RF_BATCH_MAX queries take RF_BATCH_MAX x n_head_kv counters. More (up to
+ * RF_TOKENS_MAX, not two-tier) go as groups of RF_BATCH_MAX side by side, each as a batch of
+ * its own, as many to a launch as fit in the scratch: RF_ATTENTION_GROUPS x n_head_kv counters,
+ * and at least rf_attention_scratch(n_head, keys, RF_BATCH_MAX) floats.
  */
 enum {
     RF_ATTENTION_MAX_KEYS = 1 << 20,
     RF_ATTENTION_CHUNK = 256,
+    RF_ATTENTION_GROUPS = 64,
     RF_HEAD_DIM = 128
 };
 
@@ -238,7 +244,7 @@ struct rf_attention_args {
     uint32_t ring;      /* 0, or the rows of a ring cache */
     float *scratch;     /* rf_attention_scratch floats */
     size_t scratch_floats;
-    uint32_t *counters; /* RF_BATCH_MAX x n_head_kv */
+    uint32_t *counters; /* RF_BATCH_MAX or RF_ATTENTION_GROUPS x n_head_kv (above) */
     /*
      * Two-tier (rf_tier.h): null, or query i = t * n_head + h reads key j only if j is among
      * its newest `recent` keys or rf_tier_order(scores[i * scores_stride + j]) is at least
