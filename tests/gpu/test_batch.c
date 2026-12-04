@@ -197,10 +197,10 @@ RF_TEST(q4_k_segments_give_each_token_its_own_bits)
     expect_invalid(rf_matvec_q4_k_segments_tokens(&seg, 1, N, RF_Q4_K_MAX_TOKENS + 1, nullptr));
 }
 
-RF_TEST(q6_k_gives_each_token_its_own_bits)
+/* 50 rows: a partial last workgroup; 3: whole waves past the end, which still take part in
+ * the staged kernels' barriers. */
+static void check_q6_k_tokens(uint32_t rows)
 {
-    require_gpu();
-    const uint32_t rows = 50;
     const uint32_t k = 512;
     const size_t stride = k + PAD;
     uint8_t *w = random_weights(RF_Q6_K, rows, k, 3);
@@ -219,6 +219,14 @@ RF_TEST(q6_k_gives_each_token_its_own_bits)
     }
     release(one);
     release(w);
+}
+
+RF_TEST(q6_k_gives_each_token_its_own_bits)
+{
+    require_gpu();
+    check_q6_k_tokens(50);
+    check_q6_k_tokens(3);
+    check_q6_k_tokens(1001);
 }
 
 /* --- grouped experts -------------------------------------------------------------------- */

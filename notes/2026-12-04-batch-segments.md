@@ -403,6 +403,56 @@ x null. Reading token 0's router weights for every token fails it.
 
 About 0.1 ms a batch, at the edge of the noise.
 
+## The output projection of a batch, again: inputs from LDS
+
+A whole speculative run's trace shows the 200058-row Q6_K output projection twice a round:
+- the drafter's base logits for its 7 mask positions: 2.29 ms, ~165 GB/s;
+- the target's batch: 2.41 ms at 8 tokens.
+One token takes 1.63 ms (232 GB/s). That is ~4.5 ms of a ~44 ms round.
+
+The instruction mix of the T = 7 loop (per block of 3 rows): 168 FMAs, all fused (121 dual
+issued), ~100 integer decode, 48 conversions, 7 input loads... The arithmetic is not wasted.
+Guessing the 63 KB of 7 tokens' inputs falls out of the CU's vector cache while its waves
+work on different blocks, the workgroup now copies each block's T x 256 inputs to LDS
+(`q6_k_staged`, a thread an input), in the order a lane reads them: a lane's four inputs
+of a half in one 16-byte LDS read. The arithmetic is unchanged, so are the bits.
+
+- **First try: +3-6 GB/s from T = 5, -40 at T = 2.** The weight bytes had become
+  `flat_load`s: with LDS in the kernel the compiler no longer knew the weights were global,
+  and flat loads also wait on the LDS counter. `__builtin_assume(!is_shared && !is_private)`
+  only helped at R = 1. Pointer types in address space 1 (`q6_k_global`, a C-style cast,
+  the only cast clang allows for it) fixed every T.
+- **Then staging wins from T = 5,** loses at 2 and is even at 3-4. So T >= 5 only. Rows per
+  wave rescanned for the staged kernel (GB/s, T = 5..8):
+
+| R | 5 | 6 | 7 | 8 |
+|---|---|---|---|---|
+| 2 | 203 | 176 | 166 | 152 |
+| 3 | 206 | 190 | 189 | 174 |
+| 4 | 209 | 199 | 187 | 181 |
+| 5 | 185 | 177 | 164 | 160 |
+
+| T | 2 | 3 | 4 | 5 | 6 | 7 | 8 |
+|---|---|---|---|---|---|---|---|
+| GB/s before | 228 | 214 | 213 | 180 | 172 | 167 | 156 |
+| after | 227 | 221 | 214 | 210 | 200 | 187 | 178 |
+
+(Two runs each; the global pointers also lift the unstaged T = 3.) Splitting the kernel for
+clang-tidy's complexity limit mattered. With the final write loop in a helper (inlined
+all the same), T = 8 took 156 VGPRs instead of 131 and fell to ~165 GB/s. Helpers for the row
+pointers, the scales and the step to the next block keep 131. `test_batch` now runs
+the per-token bits for 3, 50 and 1001 rows: at 3 rows whole waves are past the end and still
+take part in the barriers. Dropping the barrier before the copy, or copying to the wrong
+place, fails it.
+
+| n | 1 | 2 | 4 | 6 | 7 | 8 |
+|---|---|---|---|---|---|---|
+| bench_forward before (ms) | 19.29 | 26.10 | 33.58 | 39.46 | 42.62 | 45.91 |
+| after | 19.33 | 26.10 | 33.54 | 39.06 | 42.33 | 45.38 |
+
+Speculative decoding, 128 tokens: code 93.9 → 95.0 tok/s, C 79.4 → 79.9, JSON 116.9 →
+117.7, prose 51.8 → 52.2, France 50.3 → 50.5.
+
 ## Next
 
 In the speculative profile, after these changes the target's grouped MoE kernels are still
