@@ -674,8 +674,36 @@ RF_TEST(attention_prep_gives_each_token_its_own_bits)
     }
 }
 
+/* rf_attention's scratch and counters, for up to `keys` keys and a batch. */
+struct attention_scratch {
+    float *floats;
+    size_t n;
+    uint32_t *counters;
+};
+
+static struct attention_scratch attention_scratch(uint32_t n_head, uint32_t n_head_kv,
+                                                  uint32_t keys)
+{
+    struct attention_scratch s = {.n = rf_attention_scratch(n_head, keys, RF_BATCH_MAX)};
+    void *floats = nullptr;
+    void *counters = nullptr;
+    const size_t n_counters = (size_t)RF_BATCH_MAX * n_head_kv;
+    RF_CHECK(RF_HIP_CHECK(hipMalloc(&floats, s.n * sizeof(float))) &&
+             RF_HIP_CHECK(hipMalloc(&counters, n_counters * sizeof(uint32_t))) &&
+             RF_HIP_CHECK(hipMemset(counters, 0, n_counters * sizeof(uint32_t))));
+    s.floats = floats;
+    s.counters = counters;
+    return s;
+}
+
+static void attention_scratch_free(struct attention_scratch *s)
+{
+    (void)RF_HIP_CHECK(hipFree(s->floats));
+    (void)RF_HIP_CHECK(hipFree(s->counters));
+}
+
 /* Query t of a batch sees n_keys + t keys, as if it came alone after the ones before it. */
-static void check_attention(uint32_t window, bool with_gate)
+static void check_attention(uint32_t window, bool with_gate, bool ring)
 {
     const uint32_t queries = 6;
     const uint32_t keys = 40; /* the first query's */
@@ -692,10 +720,16 @@ static void check_attention(uint32_t window, bool with_gate)
             memcpy(&host_cache[c][i], &h, sizeof h);
         }
     }
-    uint16_t *k_cache = device_alloc(total * kv_n * sizeof(uint16_t));
-    uint16_t *v_cache = device_alloc(total * kv_n * sizeof(uint16_t));
-    upload_to(k_cache, host_cache[0], total * kv_n * sizeof(uint16_t));
-    upload_to(v_cache, host_cache[1], total * kv_n * sizeof(uint16_t));
+    /* a ring of just the window and the batch: position p in row p % rows */
+    const uint32_t rows = ring ? window + queries - 1 : total;
+    uint16_t *k_cache = device_alloc(rows * kv_n * sizeof(uint16_t));
+    uint16_t *v_cache = device_alloc(rows * kv_n * sizeof(uint16_t));
+    for (uint32_t p = 0; p < total; p++) {
+        const size_t row = (size_t)(p % rows) * kv_n;
+        upload_to(k_cache + row, host_cache[0] + (size_t)p * kv_n, kv_n * sizeof(uint16_t));
+        upload_to(v_cache + row, host_cache[1] + (size_t)p * kv_n, kv_n * sizeof(uint16_t));
+    }
+    struct attention_scratch scratch = attention_scratch(HEADS, HEADS_KV, total);
     float *q = random_device(queries * q_n, 1, 1.0f);
     float *rel = random_device((size_t)queries * HEADS * REL, 2, 1.0f);
     float *rel_bias = random_device((size_t)8 * REL, 3, 1.0f);
@@ -721,7 +755,11 @@ static void check_attention(uint32_t window, bool with_gate)
                                   .out = out,
                                   .gate = with_gate ? gate : nullptr,
                                   .gated = with_gate ? gated : nullptr,
-                                  .n_queries = queries};
+                                  .n_queries = queries,
+                                  .ring = ring ? rows : 0,
+                                  .scratch = scratch.floats,
+                                  .scratch_floats = scratch.n,
+                                  .counters = scratch.counters};
     RF_CHECK(RF_HIP_CHECK(rf_attention(&a, nullptr)));
     for (uint32_t t = 0; t < queries; t++) {
         struct rf_attention_args alone = a;
@@ -748,13 +786,15 @@ static void check_attention(uint32_t window, bool with_gate)
     for (size_t i = 0; i < sizeof all / sizeof all[0]; i++) {
         release(all[i]);
     }
+    attention_scratch_free(&scratch);
 }
 
 RF_TEST(attention_gives_each_query_its_own_bits)
 {
     require_gpu();
-    check_attention(0, false);
-    check_attention(16, true); /* a sliding window that starts inside the batch */
+    check_attention(0, false, false);
+    check_attention(16, true, false); /* a sliding window that starts inside the batch */
+    check_attention(16, true, true);  /* the same window in a ring that just holds it */
 }
 
 RF_TEST(router_gives_each_token_its_own_bits_and_groups_the_picks)

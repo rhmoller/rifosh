@@ -52,6 +52,11 @@ struct rf_forward_options {
      */
     bool features;
     uint32_t feature_visits[RF_FEATURES];
+    /*
+     * Keep every row for the window layers too, instead of a ring of their window and a
+     * batch: the same results with more memory, for testing the ring.
+     */
+    bool full_window_caches;
 };
 
 struct rf_forward;
@@ -68,6 +73,12 @@ void rf_forward_free(struct rf_forward *f);
 
 /* The position the next token will take. */
 [[nodiscard]] uint32_t rf_forward_position(const struct rf_forward *f);
+
+/*
+ * For benchmarks: the next token goes to position pos (below max_context), with whatever the
+ * caches hold. What comes out is meaningless; how long it takes is that of real text.
+ */
+[[nodiscard]] bool rf_forward_seek(struct rf_forward *f, uint32_t pos);
 
 /*
  * Runs one token at the next position. If logits is not null it receives RF_VOCAB floats

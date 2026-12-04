@@ -861,9 +861,38 @@ RF_TEST(short_conv_matches_reference_and_keeps_history)
 
 /* --- attention ----------------------------------------------------------------------------- */
 
+/* rf_attention's scratch and counters, for up to `keys` keys and a batch. */
+struct attention_scratch {
+    float *floats;
+    size_t n;
+    uint32_t *counters;
+};
+
+static struct attention_scratch attention_scratch(uint32_t n_head, uint32_t n_head_kv,
+                                                  uint32_t keys)
+{
+    struct attention_scratch s = {.n = rf_attention_scratch(n_head, keys, RF_BATCH_MAX)};
+    void *floats = nullptr;
+    void *counters = nullptr;
+    const size_t n_counters = (size_t)RF_BATCH_MAX * n_head_kv;
+    RF_CHECK(RF_HIP_CHECK(hipMalloc(&floats, s.n * sizeof(float))) &&
+             RF_HIP_CHECK(hipMalloc(&counters, n_counters * sizeof(uint32_t))) &&
+             RF_HIP_CHECK(hipMemset(counters, 0, n_counters * sizeof(uint32_t))));
+    s.floats = floats;
+    s.counters = counters;
+    return s;
+}
+
+static void attention_scratch_free(struct attention_scratch *s)
+{
+    (void)RF_HIP_CHECK(hipFree(s->floats));
+    (void)RF_HIP_CHECK(hipFree(s->counters));
+}
+
 struct attention_case {
     uint32_t n_keys;
     uint32_t window;
+    uint32_t ring; /* 0, or the cache is a ring of this many rows */
 };
 
 /* Inkling 2's attention shape. */
@@ -946,24 +975,28 @@ static void check_attention(struct attention_case c)
     }
     attention_ref(q, k, v, c.n_keys, c.window, rel_bias, rel, sink, want);
 
+    const size_t cache_rows = c.ring > 0 ? c.ring : rows;
     float *d_q = upload(q, HEADS * D * sizeof *q);
     float *d_kf = upload(kf, rows * WIDTH * sizeof *kf);
     float *d_vf = upload(vf, rows * WIDTH * sizeof *vf);
-    uint16_t *d_k = upload(k, rows * WIDTH * sizeof *k); /* overwritten by rf_store_kv */
-    uint16_t *d_v = upload(v, rows * WIDTH * sizeof *v);
+    uint16_t *d_k = upload(k, cache_rows * WIDTH * sizeof *k); /* overwritten by rf_store_kv */
+    uint16_t *d_v = upload(v, cache_rows * WIDTH * sizeof *v);
+    struct attention_scratch scratch = attention_scratch(HEADS, KV, c.n_keys);
     float *d_rb = upload(rel_bias, EXTENT * REL * sizeof *rel_bias);
     float *d_rel = upload(rel, sizeof rel);
     float *d_sink = upload(sink, sizeof sink);
     float *d_out = upload(got, sizeof got);
     bool ok = d_q != nullptr && d_kf != nullptr && d_vf != nullptr && d_k != nullptr &&
               d_v != nullptr && d_rb != nullptr && d_rel != nullptr && d_sink != nullptr &&
-              d_out != nullptr && RF_CHECK(RF_HIP_CHECK(hipMemset(d_k, 0xFF, rows * WIDTH * 2))) &&
-              RF_CHECK(RF_HIP_CHECK(hipMemset(d_v, 0xFF, rows * WIDTH * 2)));
+              d_out != nullptr &&
+              RF_CHECK(RF_HIP_CHECK(hipMemset(d_k, 0xFF, cache_rows * WIDTH * 2))) &&
+              RF_CHECK(RF_HIP_CHECK(hipMemset(d_v, 0xFF, cache_rows * WIDTH * 2)));
     /* fill the caches the way the forward pass does, one row per position */
     for (uint32_t pos = 0; pos < c.n_keys && ok; pos++) {
+        const uint32_t row = c.ring > 0 ? pos % c.ring : pos;
         ok = RF_CHECK(
             RF_HIP_CHECK(rf_store_kv(d_kf + (size_t)pos * WIDTH, d_vf + (size_t)pos * WIDTH, WIDTH,
-                                     d_k, d_v, pos, nullptr)));
+                                     d_k, d_v, row, nullptr)));
     }
     if (ok && c.n_keys == 1) {
         uint16_t row[WIDTH];
@@ -984,13 +1017,22 @@ static void check_attention(struct attention_case c)
         .sink = d_sink,
         .scale = 1.0f / sqrtf((float)D),
         .out = d_out,
+        .ring = c.ring,
+        .scratch = scratch.floats,
+        .scratch_floats = scratch.n,
+        .counters = scratch.counters,
     };
-    if (ok && RF_CHECK(RF_HIP_CHECK(rf_attention(&args, nullptr))) &&
-        download(got, d_out, sizeof got)) {
-        char what[64];
-        (void)snprintf(what, sizeof what, "attention, %u keys, window %u", c.n_keys, c.window);
-        check_close(what, got, want, HEADS * D, 2e-5);
+    /* twice: the counters must be back at zero after a launch */
+    for (int run = 0; run < 2 && ok; run++) {
+        if (RF_CHECK(RF_HIP_CHECK(rf_attention(&args, nullptr))) &&
+            download(got, d_out, sizeof got)) {
+            char what[80];
+            (void)snprintf(what, sizeof what, "attention, %u keys, window %u, ring %u, run %d",
+                           c.n_keys, c.window, c.ring, run);
+            check_close(what, got, want, HEADS * D, 2e-5);
+        }
     }
+    attention_scratch_free(&scratch);
     release(d_out);
     release(d_sink);
     release(d_rel);
@@ -1012,11 +1054,15 @@ RF_TEST(attention_matches_reference)
 {
     require_gpu();
     const struct attention_case cases[] = {
-        {1, 1024},    /* the first token: one key and the sink */
-        {7, 1024},    /* the golden dump's length */
-        {1500, 1024}, /* past the window: the oldest 476 keys are skipped */
-        {1500, 0},    /* global: every key, the oldest past the bias extent */
-        {3000, 0},
+        {1, 1024, 0},       /* the first token: one key and the sink */
+        {7, 1024, 0},       /* the golden dump's length */
+        {1500, 1024, 0},    /* past the window: the oldest 476 keys are skipped */
+        {1500, 0, 0},       /* global: every key, the oldest past the bias extent */
+        {3000, 0, 0},       /* chunks: 11, the last one partly used */
+        {256, 0, 0},        /* exactly one chunk */
+        {3000, 1024, 1031}, /* a ring: the window's keys are all that is left */
+        {1030, 1024, 1031}, /* a ring not yet full */
+        {20001, 0, 0},      /* past the first version's 16384-key limit */
     };
     for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
         check_attention(cases[i]);
@@ -1173,6 +1219,7 @@ RF_TEST(bad_arguments_are_rejected)
     expect_invalid(rf_router(f, f, 300, 8, 1, f, mem, f, nullptr));
     expect_invalid(rf_router(f, f, 128, 33, 1, f, mem, f, nullptr));
     expect_invalid(rf_router(f, f, 4, 8, 1, f, mem, f, nullptr));
+    struct attention_scratch scratch = attention_scratch(24, 8, 64);
     struct rf_attention_args a = {.q = f,
                                   .k_cache = mem,
                                   .v_cache = mem,
@@ -1184,16 +1231,39 @@ RF_TEST(bad_arguments_are_rejected)
                                   .rel = f,
                                   .sink = f,
                                   .scale = 1.0f,
-                                  .out = f};
+                                  .out = f,
+                                  .scratch = scratch.floats,
+                                  .scratch_floats = scratch.n,
+                                  .counters = scratch.counters};
     expect_invalid(rf_attention(&a, nullptr));
+    a.n_keys = 10000; /* more keys than the scratch has room for */
+    expect_invalid(rf_attention(&a, nullptr));
+    a.n_keys = 1;
+    a.counters = nullptr;
+    expect_invalid(rf_attention(&a, nullptr));
+    a.counters = scratch.counters;
+    a.scratch = nullptr;
+    expect_invalid(rf_attention(&a, nullptr));
+    a.scratch = scratch.floats;
+    a.ring = 16; /* a ring needs a window */
+    expect_invalid(rf_attention(&a, nullptr));
+    a.window = 16;
+    a.n_queries = 2; /* and room for it and the batch */
+    expect_invalid(rf_attention(&a, nullptr));
+    a.ring = 0;
+    a.window = 0;
+    a.n_queries = 0;
     a.n_keys = RF_ATTENTION_MAX_KEYS + 1;
     expect_invalid(rf_attention(&a, nullptr));
     a.n_keys = 1;
     a.n_head_kv = 7;
     expect_invalid(rf_attention(&a, nullptr));
+    a.n_head_kv = 12; /* 24 / 12: two query heads a KV head, where Inkling has 3 */
+    expect_invalid(rf_attention(&a, nullptr));
     a.n_head_kv = 8;
     a.n_rel = 33;
     expect_invalid(rf_attention(&a, nullptr));
     RF_CHECK(RF_HIP_CHECK(hipDeviceSynchronize()));
+    attention_scratch_free(&scratch);
     (void)RF_HIP_CHECK(hipFree(mem));
 }

@@ -139,6 +139,8 @@ What follows from this:
 
 KV cache size follows from the layout: 8 global streams (layers 5 and 23 once, 11 and 17 three times), each 2·1024 values per token. That is 32 KiB per token in F16, so 32 GiB at 1M context, plus 40 window streams of 1024 tokens each.
 
+Measured (2026-12-04, split-key attention): from 128K to 512K keys a token's decode costs 0.20 µs more per key, ~160 GB/s on those 32 KiB; 47.7 ms per token at 128K, 127 ms at 512K. The window streams are rings of 1032 rows (window plus a batch). A batch of up to 8 tokens reads the keys once.
+
 ### 3.1 Measured: GPU read bandwidth
 
 Measured with `bench/bench_bandwidth` (release preset, ROCm clang) on 2026-12-03. A kernel streams a 4 GiB buffer in 16-byte loads, four in flight per thread, and every read is checked against a CPU checksum.

@@ -309,3 +309,53 @@ RF_TEST(features_are_the_chosen_visit_inputs)
     RF_CHECK(rf_forward_features(plain) == nullptr);
     rf_forward_free(plain);
 }
+
+/* Past the window: the window layers' rings (RF_WINDOW + RF_BATCH_MAX rows) wrap around, and
+ * the logits stay those of full caches, bit for bit. Both start at position START with zeroed
+ * caches (rf_forward_seek), which both layouts hold alike, so the ring wraps in a few batches. */
+RF_TEST(window_rings_give_the_bits_of_full_caches)
+{
+    const struct rf_model *m = load_model();
+    enum {
+        START = RF_WINDOW - 24,
+        LONG = RF_WINDOW + 4 * RF_BATCH_MAX + 5 /* the last batches straddle the ring's end */
+    };
+    struct rf_forward *f[2] = {nullptr, nullptr};
+    for (int i = 0; i < 2; i++) {
+        const struct rf_forward_options o = {.max_context = LONG, .full_window_caches = i == 1};
+        must(rf_forward_create(m, &o, &f[i]) && rf_forward_seek(f[i], START), "create and seek");
+    }
+    float *got[2] = {logits_for(RF_BATCH_MAX), logits_for(RF_BATCH_MAX)};
+    int32_t seq[RF_BATCH_MAX] = {0};
+    uint32_t n = 0;
+    for (uint32_t at = START; at < LONG; at += n) {
+        n = LONG - at < RF_BATCH_MAX ? LONG - at : RF_BATCH_MAX;
+        for (uint32_t i = 0; i < n; i++) {
+            seq[i] = (int32_t)(((at + i) * 7919U) % 150000U + 1000U);
+        }
+        for (int i = 0; i < 2; i++) {
+            must(rf_forward_batch(f[i], seq, n, got[i], nullptr), "rf_forward_batch");
+        }
+        if (memcmp(got[0], got[1], (size_t)n * RF_VOCAB * sizeof(float)) != 0) {
+            rf_test_fail(__FILE__, __LINE__, "logits differ at positions %u..%u", at, at + n - 1);
+            break;
+        }
+    }
+    free(got[1]);
+    free(got[0]);
+    rf_forward_free(f[1]);
+    rf_forward_free(f[0]);
+}
+
+/* rf_forward_seek moves the position (for benchmarks), within the context only. */
+RF_TEST(seek_moves_the_position)
+{
+    struct rf_forward *f = create(load_model(), false);
+    RF_CHECK(rf_forward_seek(f, CONTEXT - 1));
+    RF_CHECK_UINT_EQ(rf_forward_position(f), CONTEXT - 1);
+    RF_CHECK(!rf_forward_seek(f, CONTEXT));
+    RF_CHECK_UINT_EQ(rf_forward_position(f), CONTEXT - 1);
+    RF_CHECK(rf_forward_batch(f, tokens, 1, nullptr, nullptr));
+    RF_CHECK_UINT_EQ(rf_forward_position(f), CONTEXT);
+    rf_forward_free(f);
+}

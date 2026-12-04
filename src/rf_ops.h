@@ -194,14 +194,26 @@ struct rf_conv_args {
  *   l_j    = (q_h . k_j) * scale + bias
  *   out_h  = sum_j exp(l_j - m) v_j / (sum_j exp(l_j - m) + exp(-m)),  m = max(0, max_j l_j)
  *
- * q: n_head x 128, f32; caches: n_keys rows of n_head_kv x 128 f16; head h reads kv head
- * h / (n_head / n_head_kv). n_keys at most RF_ATTENTION_MAX_KEYS. (llama.cpp's CPU flash
- * attention matches with q in f32, not rounded to f16: checked against the golden dump.)
+ * q: n_head x 128, f32; caches: rows of n_head_kv x 128 f16, key j in row j, or in row
+ * j % ring when ring > 0 (a sliding window's ring: ring >= window + queries - 1). Head h reads
+ * kv head h / 3: n_head must be 3 n_head_kv. n_keys at most RF_ATTENTION_MAX_KEYS. (llama.cpp's
+ * CPU flash attention matches with q in f32, not rounded to f16: checked against the golden
+ * dump.)
+ *
+ * The keys go in chunks of RF_ATTENTION_CHUNK at fixed positions, each read once for all the
+ * queries of the batch (or, with few chunks, once for each token); scratch holds each chunk's
+ * partial result and counters (RF_BATCH_MAX x n_head_kv of them, zero before the first launch,
+ * zero again after each) find the last chunk to finish, which adds them up. A query's result does
+ * not depend on the batch around it.
  */
 enum {
-    RF_ATTENTION_MAX_KEYS = 16384,
+    RF_ATTENTION_MAX_KEYS = 1 << 20,
+    RF_ATTENTION_CHUNK = 256,
     RF_HEAD_DIM = 128
 };
+
+/* Floats of scratch for rf_attention with up to max_keys + queries - 1 keys. */
+size_t rf_attention_scratch(uint32_t n_head, uint32_t max_keys, uint32_t queries);
 
 struct rf_attention_args {
     const float *q;
@@ -221,6 +233,10 @@ struct rf_attention_args {
     const float *gate; /* null, or n_head x 128: then also gated = out * sigmoid(gate) */
     float *gated;
     uint32_t n_queries; /* 0 or 1, or a batch: query t sees n_keys + t keys */
+    uint32_t ring;      /* 0, or the rows of a ring cache */
+    float *scratch;     /* rf_attention_scratch floats */
+    size_t scratch_floats;
+    uint32_t *counters; /* RF_BATCH_MAX x n_head_kv */
 };
 
 [[nodiscard]] hipError_t rf_attention(const struct rf_attention_args *args, hipStream_t stream);
@@ -235,7 +251,8 @@ struct rf_attention_args {
  *   rf_rms_norm(v, nullptr, heads_kv, 128, v_eps, v)
  *   rf_clip(rel, rel_scale, heads, n_rel, rel_threshold, tau)
  *   rf_store_kv(k, v, heads_kv * 128, k_cache, v_cache, 0)    unless k_cache is null
- * k_cache and v_cache point at the token's row. Taps may be null. n_rel at most 128.
+ * Token t's K and V go to row cache_pos + t of k_cache and v_cache, or (cache_pos + t) % ring
+ * when ring > 0. Taps may be null. n_rel at most 128.
  */
 struct rf_attention_prep_args {
     float *q;
@@ -252,6 +269,8 @@ struct rf_attention_prep_args {
     const float *rel_scale;
     uint16_t *k_cache;
     uint16_t *v_cache;
+    uint32_t cache_pos;
+    uint32_t ring;
     uint32_t heads;
     uint32_t heads_kv;
     uint32_t n_rel;

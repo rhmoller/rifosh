@@ -50,7 +50,16 @@ struct rf_forward {
     uint32_t last_batch; /* tokens of the last batch, for rf_forward_rewind */
     bool ok;             /* false after the first failure of the current batch */
 
-    uint16_t *kv;   /* per visit slot: K then V, max_context rows of RF_KV_WIDTH f16 each */
+    /* per visit slot: K then V, kv_rows[slot] rows of RF_KV_WIDTH f16 each, from row
+     * kv_first[slot]: max_context rows for a global layer, a ring of RING_ROWS for a window */
+    uint16_t *kv;
+    size_t kv_first[RF_VISITS];
+    uint32_t kv_rows[RF_VISITS];
+    uint32_t kv_ring[RF_VISITS]; /* 0: key j in row j */
+    size_t kv_total;             /* rows, K and V */
+    float *attn_scratch;         /* rf_attention's */
+    size_t attn_scratch_floats;
+    uint32_t *attn_counters;
     float *history; /* per visit slot: RF_CONV_CHANNELS x 3 */
     float *backup;  /* per visit slot: RF_CONV_CHANNELS x RF_CONV_BACKUP (rf_conv_rollback) */
     float *arena;   /* per-batch scratch, ARENA_FLOATS * RF_BATCH_MAX */
@@ -240,8 +249,13 @@ static float *backup(const struct rf_forward *f, int slot, uint32_t channel)
 
 static uint16_t *cache(const struct rf_forward *f, int slot, bool value)
 {
-    const size_t rows = f->o.max_context;
-    return f->kv + ((size_t)slot * 2 + (value ? 1 : 0)) * rows * RF_KV_WIDTH;
+    return f->kv + (f->kv_first[slot] + (value ? f->kv_rows[slot] : 0)) * RF_KV_WIDTH;
+}
+
+/* The row of position pos in slot's caches. */
+static size_t cache_row(const struct rf_forward *f, int slot, uint32_t pos)
+{
+    return f->kv_ring[slot] > 0 ? pos % f->kv_ring[slot] : pos;
 }
 
 /* The three normalized attention inputs (Q, K, V) of a visit, steps 1 of LEARNINGS.md 2.4.
@@ -361,7 +375,6 @@ static float *attention(struct rf_forward *f, const struct rf_layer *layer, int 
     }
     project_run(f, &p);
 
-    const size_t row = (size_t)f->pos * RF_KV_WIDTH;
     const bool tracing = f->o.trace != nullptr;
     struct rf_attention_prep_args prep = {
         .q = q,
@@ -377,8 +390,10 @@ static float *attention(struct rf_forward *f, const struct rf_layer *layer, int 
         .rel = rel,
         .rel_scale = layer->rel_clip,
         /* A trace may replace K and V: then they are stored after it, below. */
-        .k_cache = tracing ? nullptr : cache(f, slot, false) + row,
-        .v_cache = tracing ? nullptr : cache(f, slot, true) + row,
+        .k_cache = tracing ? nullptr : cache(f, slot, false),
+        .v_cache = tracing ? nullptr : cache(f, slot, true),
+        .cache_pos = f->pos,
+        .ring = f->kv_ring[slot],
         .heads = RF_HEADS,
         .heads_kv = RF_HEADS_KV,
         .n_rel = RF_REL,
@@ -399,9 +414,11 @@ static float *attention(struct rf_forward *f, const struct rf_layer *layer, int 
     trace(f, "Kcur", slot, k, RF_KV_WIDTH);
     trace(f, "Vcur", slot, v, RF_KV_WIDTH);
     trace(f, "Rcur", slot, rel, (size_t)RF_REL * RF_HEADS);
-    if (tracing) {
-        LAUNCH(f, rf_store_kv(k, v, (uint32_t)(n * RF_KV_WIDTH), cache(f, slot, false) + row,
-                              cache(f, slot, true) + row, 0, f->stream));
+    for (uint32_t t = 0; tracing && t < n; t++) {
+        const size_t row = cache_row(f, slot, f->pos + t) * RF_KV_WIDTH;
+        LAUNCH(f,
+               rf_store_kv(k + (size_t)t * RF_KV_WIDTH, v + (size_t)t * RF_KV_WIDTH, RF_KV_WIDTH,
+                           cache(f, slot, false) + row, cache(f, slot, true) + row, 0, f->stream));
     }
 
     float *kqv = scratch(f, n * RF_Q_WIDTH);
@@ -425,6 +442,10 @@ static float *attention(struct rf_forward *f, const struct rf_layer *layer, int 
         .gate = tracing ? nullptr : gate,
         .gated = gate,
         .n_queries = f->n,
+        .ring = f->kv_ring[slot],
+        .scratch = f->attn_scratch,
+        .scratch_floats = f->attn_scratch_floats,
+        .counters = f->attn_counters,
     };
     LAUNCH(f, rf_attention(&args, f->stream));
     trace(f, "kqv_out", slot, kqv, RF_Q_WIDTH);
@@ -773,9 +794,46 @@ uint32_t rf_forward_position(const struct rf_forward *f)
     return f->pos;
 }
 
-static size_t kv_bytes(uint32_t max_context)
+bool rf_forward_seek(struct rf_forward *f, uint32_t pos)
 {
-    return (size_t)RF_VISITS * 2 * max_context * RF_KV_WIDTH * sizeof(uint16_t);
+    if (pos >= f->o.max_context) {
+        return false;
+    }
+    f->pos = pos;
+    f->last_batch = 0;
+    return true;
+}
+
+/* A window layer's ring: its window and a batch. */
+enum {
+    RING_ROWS = RF_WINDOW + RF_BATCH_MAX
+};
+
+/* Layer of visit slot (core_slot's inverse). */
+static int slot_layer(int slot)
+{
+    return slot < RF_LAYERS ? slot
+                            : RF_CORE_FIRST + (slot - RF_LAYERS) % (RF_CORE_END - RF_CORE_FIRST);
+}
+
+/* Each slot's rows: all of max_context for a global layer, a ring for a window layer. */
+static void plan_kv(struct rf_forward *f)
+{
+    size_t first = 0;
+    for (int slot = 0; slot < RF_VISITS; slot++) {
+        const bool ring = !f->m->layers[slot_layer(slot)].global && !f->o.full_window_caches &&
+                          f->o.max_context > RING_ROWS;
+        f->kv_rows[slot] = ring ? RING_ROWS : f->o.max_context;
+        f->kv_ring[slot] = ring ? RING_ROWS : 0;
+        f->kv_first[slot] = first;
+        first += 2 * (size_t)f->kv_rows[slot];
+    }
+    f->kv_total = first;
+}
+
+static size_t kv_bytes(const struct rf_forward *f)
+{
+    return f->kv_total * RF_KV_WIDTH * sizeof(uint16_t);
 }
 
 static size_t history_bytes(void)
@@ -797,7 +855,7 @@ bool rf_forward_reset(struct rf_forward *f)
 {
     f->pos = 0;
     f->last_batch = 0;
-    return RF_HIP_CHECK(hipMemset(f->kv, 0, kv_bytes(f->o.max_context))) &&
+    return RF_HIP_CHECK(hipMemset(f->kv, 0, kv_bytes(f))) &&
            RF_HIP_CHECK(hipMemset(f->history, 0, history_bytes()));
 }
 
@@ -813,6 +871,10 @@ bool rf_forward_create(const struct rf_model *model, const struct rf_forward_opt
     }
     f->m = model;
     f->o = *options;
+    plan_kv(f);
+    f->attn_scratch_floats = rf_attention_scratch(RF_HEADS, options->max_context, RF_BATCH_MAX);
+    void *attn_scratch = nullptr;
+    void *attn_counters = nullptr;
     void *kv = nullptr;
     void *hist = nullptr;
     void *back = nullptr;
@@ -827,8 +889,10 @@ bool rf_forward_create(const struct rf_model *model, const struct rf_forward_opt
     void *groups = nullptr;
     const size_t used = (size_t)RF_BATCH_MAX * RF_EXPERTS_USED;
     bool ok =
-        RF_HIP_CHECK(hipStreamCreate(&f->stream)) &&
-        RF_HIP_CHECK(hipMalloc(&kv, kv_bytes(options->max_context))) &&
+        RF_HIP_CHECK(hipStreamCreate(&f->stream)) && RF_HIP_CHECK(hipMalloc(&kv, kv_bytes(f))) &&
+        RF_HIP_CHECK(hipMalloc(&attn_scratch, f->attn_scratch_floats * sizeof(float))) &&
+        RF_HIP_CHECK(
+            hipMalloc(&attn_counters, (size_t)RF_BATCH_MAX * RF_HEADS_KV * sizeof(uint32_t))) &&
         RF_HIP_CHECK(hipMalloc(&hist, history_bytes())) &&
         RF_HIP_CHECK(hipMalloc(&back, backup_bytes())) &&
         RF_HIP_CHECK(hipMalloc(&arena, (size_t)ARENA_FLOATS * RF_BATCH_MAX * sizeof(float))) &&
@@ -841,6 +905,8 @@ bool rf_forward_create(const struct rf_model *model, const struct rf_forward_opt
         RF_HIP_CHECK(hipMalloc(&groups, sizeof(struct rf_moe_groups))) &&
         (!options->features || RF_HIP_CHECK(hipMalloc(&features, features_bytes())));
     f->kv = kv;
+    f->attn_scratch = attn_scratch;
+    f->attn_counters = attn_counters;
     f->history = hist;
     f->backup = back;
     f->arena = arena;
@@ -853,7 +919,10 @@ bool rf_forward_create(const struct rf_model *model, const struct rf_forward_opt
     f->features = features;
     f->groups = groups;
     ok = ok && RF_HIP_CHECK(hipMemset(f->zero_id, 0, sizeof(int32_t))) &&
-         RF_HIP_CHECK(hipMemset(f->counter, 0, sizeof(uint32_t))) && rf_forward_reset(f);
+         RF_HIP_CHECK(hipMemset(f->counter, 0, sizeof(uint32_t))) &&
+         RF_HIP_CHECK(hipMemset(f->attn_counters, 0,
+                                (size_t)RF_BATCH_MAX * RF_HEADS_KV * sizeof(uint32_t))) &&
+         rf_forward_reset(f);
     if (!ok) {
         rf_forward_free(f);
         return false;
@@ -867,9 +936,9 @@ void rf_forward_free(struct rf_forward *f)
     if (f == nullptr) {
         return;
     }
-    void *buffers[] = {f->kv,      f->history, f->backup,         f->arena,
-                       f->zero_id, f->ids,     f->expert_weights, f->logits,
-                       f->argmax,  f->counter, f->features,       f->groups};
+    void *buffers[] = {f->kv,     f->attn_scratch, f->attn_counters, f->history,        f->backup,
+                       f->arena,  f->zero_id,      f->ids,           f->expert_weights, f->logits,
+                       f->argmax, f->counter,      f->features,      f->groups};
     for (size_t i = 0; i < sizeof buffers / sizeof buffers[0]; i++) {
         if (buffers[i] != nullptr) {
             (void)RF_HIP_CHECK(hipFree(buffers[i]));

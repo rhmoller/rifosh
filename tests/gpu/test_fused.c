@@ -286,6 +286,34 @@ RF_TEST(attention_prep_is_the_separate_ops)
 
 /* --- attention with its gate ------------------------------------------------------------ */
 
+/* rf_attention's scratch and counters, for up to `keys` keys and a batch. */
+struct attention_scratch {
+    float *floats;
+    size_t n;
+    uint32_t *counters;
+};
+
+static struct attention_scratch attention_scratch(uint32_t n_head, uint32_t n_head_kv,
+                                                  uint32_t keys)
+{
+    struct attention_scratch s = {.n = rf_attention_scratch(n_head, keys, RF_BATCH_MAX)};
+    void *floats = nullptr;
+    void *counters = nullptr;
+    const size_t n_counters = (size_t)RF_BATCH_MAX * n_head_kv;
+    RF_CHECK(RF_HIP_CHECK(hipMalloc(&floats, s.n * sizeof(float))) &&
+             RF_HIP_CHECK(hipMalloc(&counters, n_counters * sizeof(uint32_t))) &&
+             RF_HIP_CHECK(hipMemset(counters, 0, n_counters * sizeof(uint32_t))));
+    s.floats = floats;
+    s.counters = counters;
+    return s;
+}
+
+static void attention_scratch_free(struct attention_scratch *s)
+{
+    (void)RF_HIP_CHECK(hipFree(s->floats));
+    (void)RF_HIP_CHECK(hipFree(s->counters));
+}
+
 RF_TEST(gated_attention_is_attention_then_mul_sigmoid)
 {
     require_gpu();
@@ -308,6 +336,7 @@ RF_TEST(gated_attention_is_attention_then_mul_sigmoid)
     float *want = random_device(HEADS * D, 0, 0.0f);
     float *got = random_device(HEADS * D, 0, 0.0f);
     float *want_gated = random_device(HEADS * D, 0, 0.0f);
+    struct attention_scratch scratch = attention_scratch(HEADS, HEADS_KV, keys);
     struct rf_attention_args args = {
         .q = q,
         .k_cache = k_cache,
@@ -323,6 +352,9 @@ RF_TEST(gated_attention_is_attention_then_mul_sigmoid)
         .sink = sink,
         .scale = 1.0f / sqrtf((float)D),
         .out = want,
+        .scratch = scratch.floats,
+        .scratch_floats = scratch.n,
+        .counters = scratch.counters,
     };
     if (RF_CHECK(RF_HIP_CHECK(rf_attention(&args, nullptr))) &&
         RF_CHECK(RF_HIP_CHECK(rf_mul_sigmoid(want, gate, HEADS * D, want_gated, nullptr)))) {
@@ -334,6 +366,7 @@ RF_TEST(gated_attention_is_attention_then_mul_sigmoid)
             same_bits("gated", gate_copy, want_gated, HEADS * D * sizeof(float));
         }
     }
+    attention_scratch_free(&scratch);
     void *all[] = {q,    kv,   k_cache,   v_cache, rel_bias, rel,
                    sink, gate, gate_copy, want,    got,      want_gated};
     for (size_t i = 0; i < sizeof all / sizeof all[0]; i++) {

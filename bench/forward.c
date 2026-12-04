@@ -1,14 +1,16 @@
 /*
  * The whole forward pass per batch size: what checking n drafted tokens costs.
  *
- *   bench_forward MODEL [--position P] [--reps R] [--batch N]
+ *   bench_forward MODEL [--position P] [--reps R] [--batch N] [--context C]
  *
  * Decodes a greedy continuation of a fixed prompt to position P + RF_BATCH_MAX (default P
  * 64), then, from position P, times R batches (default 20) of the next n real tokens for each
  * n from 1 to RF_BATCH_MAX, with argmax out, each rewound to P before the next (a single token
  * cannot be rewound: those go on from P). Real text matters: consecutive tokens share
  * experts, which a batch reads once. Prints ms per batch and per token. --batch times that
- * size only (for a profiler). Not part of tools/bench.sh: it needs the model file.
+ * size only (for a profiler). --context C times the batches at position C instead, with the
+ * caches holding whatever they hold (rf_forward_seek): the cost of attention over C keys
+ * without filling them. Not part of tools/bench.sh: it needs the model file.
  */
 
 #include "rf_forward.h"
@@ -36,7 +38,8 @@ static double now(void)
 struct options {
     uint32_t position;
     uint32_t reps;
-    uint32_t only; /* 0: every batch size */
+    uint32_t only;    /* 0: every batch size */
+    uint32_t context; /* 0: real text up to the position */
 };
 
 static bool parse_args(int argc, char **argv, struct options *o)
@@ -52,6 +55,8 @@ static bool parse_args(int argc, char **argv, struct options *o)
             o->reps = (uint32_t)v;
         } else if (strcmp(argv[i], "--batch") == 0 && v >= 1 && v <= RF_BATCH_MAX) {
             o->only = (uint32_t)v;
+        } else if (strcmp(argv[i], "--context") == 0 && v >= 1 && v <= RF_ATTENTION_MAX_KEYS / 2) {
+            o->context = (uint32_t)v;
         } else {
             return false;
         }
@@ -118,9 +123,14 @@ static bool run(struct rf_forward *f, const struct options *o, int32_t *seq)
         if (o->only != 0 && n != o->only) {
             continue;
         }
-        /* two batches to warm up, then from position P again */
-        if (!fill(f, seq, o->position) || time_batches(f, seq + o->position, n, 2) < 0.0 ||
-            !fill(f, seq, o->position)) {
+        /* two batches to warm up, then from position P (or C) again */
+        if (o->context > 0) {
+            if (!rf_forward_seek(f, o->context) || time_batches(f, seq + o->position, n, 2) < 0.0 ||
+                !rf_forward_seek(f, o->context)) {
+                return false;
+            }
+        } else if (!fill(f, seq, o->position) || time_batches(f, seq + o->position, n, 2) < 0.0 ||
+                   !fill(f, seq, o->position)) {
             return false;
         }
         const double ms = time_batches(f, seq + o->position, n, o->reps);
@@ -138,7 +148,9 @@ int main(int argc, char **argv)
 {
     struct options o = {.position = 64, .reps = 20};
     if (!parse_args(argc, argv, &o)) {
-        (void)fputs("usage: bench_forward MODEL [--position P] [--reps R] [--batch N]\n", stderr);
+        (void)fputs("usage: bench_forward MODEL [--position P] [--reps R] [--batch N] "
+                    "[--context C]\n",
+                    stderr);
         return 2;
     }
     struct rf_model *m = nullptr;
@@ -147,7 +159,8 @@ int main(int argc, char **argv)
         (void)fprintf(stderr, "bench_forward: %s: %s\n", argv[1], error);
         return 1;
     }
-    const struct rf_forward_options fo = {.max_context = o.position + o.reps + 2 * RF_BATCH_MAX};
+    const uint32_t last = o.context > o.position ? o.context : o.position;
+    const struct rf_forward_options fo = {.max_context = last + o.reps + 4 * RF_BATCH_MAX};
     struct rf_forward *f = nullptr;
     int status = 1;
     if (rf_forward_create(m, &fo, &f)) {

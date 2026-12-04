@@ -93,6 +93,11 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
   gives less than 0.8, and a backoff that leaves the drafter out on text it cannot predict.
   [Entry](2026-12-04-dspark-drafter.md).
 
+- **Long context**: attention split by keys in chunks of 256, each read once per batch, with
+  a combine that keeps each token's bits; the 40 window visits keep rings of 1032 rows. Up
+  to 1M keys (was 16384). Decode at 8K: 42.3 → 22.6 ms (batch of 8: 133.8 → 61.5); 128K:
+  47.7 ms; 512K: 127 ms. [Entry](2026-12-04-long-context-attention.md).
+
 ## Next
 
 1. Cheaper rounds: the target's batch is most of a speculative round (grouped MoE ~25 ms of
@@ -101,9 +106,9 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
 2. A longer golden dump, to watch free-running drift over hundreds of tokens and to run past
    the 1024-token window.
 3. A tokenizer encoder, so the CLI takes text; compute-bound prefill kernels.
-4. Long context. `rf_attention` keeps every score in LDS, so 16384 keys is the limit; an
-   online-softmax attention lifts it. Then measure decode against context: the 8 global
-   visits read 32 KiB of K/V per context token per step, ~18 ms at 128K *(estimate)*.
+4. Long context, the rest: the drafter's attention past 16K keys, prefill (~140 tok/s, so a
+   128K prompt takes 15 minutes). The 8 global visits read 32 KiB of K/V per key per step
+   (~160 GB/s measured: 47.7 ms a token at 128K).
    Then JetBrains' two-tier KV (Junie Local post, 2026-12-03). Every global key is also
    kept at ~2 bits and every value at ~1 bit (K2V1, with rotations shared per 8K entries;
    ~1/4 of Q8). Each step scans that tier for approximate weights, attends exactly to the

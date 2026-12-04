@@ -1,0 +1,81 @@
+# 2026-12-04: long-context attention (split by keys, ring caches)
+
+`rf_attention` kept every score of a query in LDS, so 16384 keys was the limit, and a batch
+read each key once per token. It now splits the keys into chunks of 256 at fixed positions:
+workgroup (KV head g, chunk s) reads its keys once for every query of the batch that uses
+head g (3 query heads per token, up to 8 tokens), and the last workgroup of head g to finish
+adds the chunks up. The 40 window visits keep a ring of RF_WINDOW + RF_BATCH_MAX = 1032
+rows instead of the whole context. `RF_ATTENTION_MAX_KEYS` is now 1 << 20.
+
+## Result
+
+`bench_forward --context C` (`rf_forward_seek`: the caches hold whatever they hold, the cost
+is the same), ms per batch:
+
+| context | before: 1 token | before: batch of 8 | now: 1 token | now: batch of 8 |
+|---|---|---|---|---|
+| 64 (`--position`) | 20.5 | 55.5 | 20.5 | 55.5 |
+| 1024 | 27.7 | 67.6 | 21.1 | 58.7 |
+| 4096 | 34.1 | 82.0 | 21.8 | 60.6 |
+| 8192 | 42.3 | 133.8 | 22.6 | 61.5 |
+| 16000 | (limit) | | 24.3 | 65.3 |
+| 32768 | | | 27.6 | 71.9 |
+| 65536 | | | 34.3 | 84.4 |
+| 131072 | | | 47.7 | 111.1 |
+| 262144 | | | 74.4 | 163.4 |
+| 524288 | | | 127.3 | 266.4 |
+
+From 128K to 512K a token costs 0.20 us more per key: the 8 global visits read 32 KiB of
+K/V per key, so ~160 GB/s. A batch of 4 costs ~10% more attention than one token at 128K
+(3.7 against 3.3 ms per global visit): the keys are read once.
+
+## How it works
+
+- **Chunks at fixed positions.** Chunk c holds keys 256c..256c+255. A query's chunks, the
+  sums inside a chunk (a thread per key for the logits, a wave per query for max and sum,
+  then thread (part, pair) for the values over keys j = part mod 4 and a fixed tree over
+  the 4 parts) and the order of the combine do not depend on the batch, so a token gets
+  the bits it gets alone (`test_batch`, `test_forward_batch`).
+- **The combine.** Each chunk leaves (sum of e v, m, l) per query, padded to 132 floats.
+  The last workgroup of head g (an atomic counter per head, reset by that workgroup) takes
+  the largest m with a wave per query, then thread (slice, 4 dims) adds the chunks whose
+  absolute index is slice mod 8, in order, a token's 3 heads together, then the 8 slices
+  after the sink in order. Chunks a query does not see (l = 0) are left out.
+- **One chunk**: one workgroup per KV head is too little; then the grid also goes over
+  tokens, each workgroup acting as a batch of one (its args shifted by the token).
+- **Rings.** A window visit's token at position p lives in row p mod 1032. The ring holds
+  the window and a batch, so no batch overwrites a key an earlier token in it still sees.
+  `test_forward_batch` checks that rings give the bits of full caches across the wrap
+  (`full_window_caches` keeps the old layout for that test).
+
+## Kernel tuning (rocprofv3, us per call)
+
+| change | window visit at 1K, batch 1 | global at 128K, batch 1 | global at 128K, batch 8 |
+|---|---|---|---|
+| first version | 65.8 | 4588 | |
+| combine across the workgroup (was one thread per dimension walking 513 chunks) | 65.8 | 4298 | 10664 |
+| values 2 dims a thread, 4-byte loads, rows of unused keys read anyway and zeroed | 29.4 | 3319 | 16280 |
+| unroll by batch size (T = 5..8 had spilled to scratch) | 29.5 | 3314 | 6844 |
+
+The combine was ~0.8 ms per global visit at 128K: one workgroup's dependent loads over
+513 partials. The value loop read 2 bytes per thread per key behind a branch on `used`, so
+the loads could not be hoisted; reading the newest key's row for an unused key and
+selecting zero lets them go in flight together.
+
+## Things that went wrong
+
+- The newest key of a batch is n_keys + T - 2, not - 1. Reading one row past it faulted
+  only when the context was exactly full, in the last slot (`bad_batches_are_refused`).
+  `hipMalloc` rounds sizes up, so the kernel tests could not see it.
+- 16 loads in flight with 2 x 24 sums spilled T = 5..8 to scratch; the release build's
+  `no_scratch` check would have caught it in the gate, the timing caught it first (16.3 ms
+  for a batch of 8).
+- Splitting by token at up to 5 chunks was slower than not splitting (40 workgroups
+  already), so only a single chunk splits.
+
+## Next
+
+- The drafter's attention still runs one workgroup per (head, token) over every key: fine
+  at 16K (its limit, `RF_DRAFT_MAX_KEYS`), slow beyond.
+- JetBrains' two-tier KV, to read ~1/8 of the 32 KiB per key per step.
+- Prefill is ~140 tok/s: a 128K prompt takes 15 minutes.
