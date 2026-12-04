@@ -104,6 +104,17 @@ From pass 1 onward, each core layer receives four messages from the previous pas
 
 `dspark-Inkling-2-Mini-Q8_0.gguf` is a separate 368 M model (architecture name `dflash`): 3 blocks, hidden 2304, feed-forward 9216, 24/8 heads, RoPE on 128 dims, window 1025, block size 8, a Markov head (`markov_w1`, `markov_w2`) and no confidence head. It reads the target model's hidden states at layer visits 5, 23, 41 and at the final norm (index 48), so the main forward pass has to expose those four states.
 
+How it computes (checked by acceptance equal to llama.cpp's, `notes/2026-12-04-dspark-drafter.md`):
+
+- The four features are the *inputs* of visits 5, 23 and 41 and the final norm's output.
+- Per committed target token at position p, each layer stores K = rope(head_norm(W_k_ctx·c)·k_ctx_norm, p) and V = W_v_ctx·c at p, with c = rms_norm(Σ ctx_mix[i]·feature_i)·ctx_norm. The block's own K/V go after them and are thrown away.
+- A block of n drafts: the anchor (last token's embedding, rms-normed with `token_embd_norm`) and mask embedding rows 0..n−1 at the next n+1 positions; non-causal attention over the context and the block (layers 0 and 2 see the last 1025 keys); NeoX rope base 1e6, rms eps 1e-6. Base logits use the *target's* `output` (Q6_K), without soft-cap.
+- Markov head, one draft at a time: joint = joint_proj·[state, w1[prev], hidden_i, f_rnn] + b (5120 → 768, three parts); state = cand + sigmoid(j0)·(state − cand) with cand = tanh(j1); logits += w2·tanh(j2) + b2. prev starts at the anchor token, state at 0; f_rnn = rms_norm(Σ markov_ctx_mix[i]·feature_i)·markov_ctx_norm of the last committed token.
+- Acceptance is prompt-dependent: 69% of 3-token drafts on code, ~23% on "The capital of France is" (llama.cpp and rifosh alike).
+- The Markov w2 rows have norms ~1.2 (max 3.3) and |tanh(j2)| reaches 16, so a norm bound cannot prune the vocabulary for the argmax.
+- Drafting until the drafter's own probability falls under p_min = 0.8 (up to 7 drafts) beats any fixed draft length on every prompt tried; the late drafts of a fixed length are mostly rejected. In float that probability can be exactly 1.
+- On prose the drafter's first draft is usually under p_min, in runs of rounds; skipping the drafter after two such rounds keeps speculation from costing more than plain decoding.
+
 ## 3. The decode budget: bytes read per token
 
 Computed from the tensor tables of the files on disk, assuming one token at a time and 8 distinct experts per visit. This is arithmetic, not a measurement.

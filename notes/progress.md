@@ -85,11 +85,19 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
   caught by a test. The CLI prefills in batches and argmaxes on the GPU.
   [Entry](2026-12-04-batched-forward.md).
 
+- **Speculative decoding with DSpark** (`--draft FILE`): 49.5 → 84.5 tok/s on Python, 102.7
+  on JSON, and no worse than plain on prose (51.1). With 3 fixed drafts, as llama.cpp
+  runs it by default, rifosh does 70.1 on Python where llama.cpp does 62.1 (43.9 plain). The
+  output is the greedy output (tested). Acceptance equals llama.cpp's on two prompts, the
+  main evidence that the drafter is right. Up to 7 drafts, cut at the first one the drafter
+  gives less than 0.8, and a backoff that leaves the drafter out on text it cannot predict.
+  [Entry](2026-12-04-dspark-drafter.md).
+
 ## Next
 
-1. The DSpark drafter and the speculative loop on top of the batched pass. Then decode
-   kernels: MoE (9.1 ms against 8.4 ideal), the remaining ~865 launches, and cheaper
-   batches (the grouped MoE is still bandwidth-bound; the router routes tokens serially).
+1. Cheaper rounds: the target's batch is most of a speculative round (grouped MoE ~25 ms of
+   36.6 at n = 4); the drafter's fixed ~4 ms limits speculation on unpredictable text. Then decode kernels: MoE (9.1
+   ms against 8.4 ideal), the remaining ~865 launches.
 2. A longer golden dump, to watch free-running drift over hundreds of tokens and to run past
    the 1024-token window.
 3. A tokenizer encoder, so the CLI takes text; compute-bound prefill kernels.

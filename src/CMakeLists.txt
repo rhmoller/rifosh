@@ -14,14 +14,19 @@ target_compile_definitions(rifosh_core PRIVATE _POSIX_C_SOURCE=200809L)
 if(RIFOSH_HIP)
     # Host C that talks to the HIP runtime, plus the kernels.
     add_library(rifosh_gpu STATIC
+        rf_draft.c
         rf_forward.c
         rf_gpu.c
         rf_model.c
+        rf_spec.c
+        kernels/draft.hip
         kernels/moe_q4_k.hip
         kernels/moe_legacy.hip
         kernels/ops.hip)
     target_include_directories(rifosh_gpu PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
     target_link_libraries(rifosh_gpu PUBLIC rifosh_core hip::host PRIVATE rifosh_options)
+    # rf_spec.c times the prompt (clock_gettime).
+    set_source_files_properties(rf_spec.c PROPERTIES COMPILE_DEFINITIONS _POSIX_C_SOURCE=200809L)
 endif()
 
 add_executable(rifosh main.c)

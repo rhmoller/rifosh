@@ -4,9 +4,11 @@
 #include <string.h>
 
 #ifdef RIFOSH_HAVE_GPU
+#include "rf_draft.h"
 #include "rf_forward.h"
 #include "rf_model.h"
 #include "rf_ops.h"
+#include "rf_spec.h"
 #include "rf_vocab.h"
 
 #include <errno.h>
@@ -23,6 +25,9 @@ struct generate_args {
     long steps;
     uint32_t context;
     bool llama_rounding;
+    const char *draft; /* the DSpark drafter's file, or null */
+    uint32_t n_draft;
+    float p_min;
 };
 
 static bool parse_long(const char *text, long min, long max, long *out)
@@ -57,9 +62,21 @@ static bool parse_tokens(const char *text, struct generate_args *a)
     return a->prompt_count > 0;
 }
 
+/* A probability, 0 to 1. */
+static bool parse_probability(const char *s, float *out)
+{
+    char *end = nullptr;
+    const double v = strtod(s, &end);
+    if (end == s || *end != '\0' || !(v >= 0.0 && v <= 1.0)) {
+        return false;
+    }
+    *out = (float)v;
+    return true;
+}
+
 static bool parse_generate(int argc, char **argv, struct generate_args *a)
 {
-    *a = (struct generate_args){.steps = 32, .context = 4096};
+    *a = (struct generate_args){.steps = 32, .context = 4096, .n_draft = 7, .p_min = 0.8f};
     if (argc < 4) {
         return false;
     }
@@ -74,6 +91,15 @@ static bool parse_generate(int argc, char **argv, struct generate_args *a)
         } else if (strcmp(argv[i], "-n") == 0 && i + 1 < argc &&
                    parse_long(argv[i + 1], 0, 1 << 20, &value)) {
             a->steps = value;
+            i++;
+        } else if (strcmp(argv[i], "--draft") == 0 && i + 1 < argc) {
+            a->draft = argv[++i];
+        } else if (strcmp(argv[i], "--draft-n") == 0 && i + 1 < argc &&
+                   parse_long(argv[i + 1], 1, RF_DRAFT_BLOCK - 1, &value)) {
+            a->n_draft = (uint32_t)value;
+            i++;
+        } else if (strcmp(argv[i], "--draft-p-min") == 0 && i + 1 < argc &&
+                   parse_probability(argv[i + 1], &a->p_min)) {
             i++;
         } else if (strcmp(argv[i], "--context") == 0 && i + 1 < argc &&
                    parse_long(argv[i + 1], 1, RF_ATTENTION_MAX_KEYS, &value)) {
@@ -102,10 +128,79 @@ static void print_token(const struct rf_vocab *vocab, int32_t id)
     (void)fflush(stdout);
 }
 
+struct printer {
+    const struct rf_vocab *vocab;
+};
+
+// cppcheck-suppress constParameterCallback ; an rf_emit_fn
+static void print_emitted(void *ctx, int32_t token)
+{
+    const struct printer *p = ctx;
+    print_token(p->vocab, token);
+}
+
+/* Greedy decoding with the drafter: the same text, more tokens per target pass. */
+static int run_speculative(const struct generate_args *a, const struct rf_model *m,
+                           const struct rf_vocab *vocab)
+{
+    struct rf_draft_model *dm = nullptr;
+    char error[256] = "";
+    if (!rf_draft_model_load(a->draft, &dm, error, sizeof error)) {
+        (void)fprintf(stderr, "rifosh: %s: %s\n", a->draft, error);
+        return EXIT_FAILURE;
+    }
+    const struct rf_forward_options o = {.max_context = a->context,
+                                         .llama_rounding = a->llama_rounding,
+                                         .features = true,
+                                         .feature_visits = {5, 23, 41, RF_VISITS}};
+    struct rf_forward *f = nullptr;
+    struct rf_draft *d = nullptr;
+    if (!rf_forward_create(m, &o, &f) || !rf_draft_create(dm, m, a->context, &d)) {
+        (void)fputs("rifosh: cannot set up the forward pass\n", stderr);
+        rf_forward_free(f);
+        rf_draft_model_free(dm);
+        return EXIT_FAILURE;
+    }
+    for (size_t i = 0; i < a->prompt_count; i++) {
+        print_token(vocab, a->prompt[i]);
+    }
+    const double start = now();
+    struct rf_spec_stats s;
+    struct printer printer = {vocab};
+    const bool ok = rf_spec_generate(f, d, a->prompt, a->prompt_count, (uint32_t)a->steps,
+                                     a->n_draft, a->p_min, print_emitted, &printer, &s);
+    const double end = now();
+    (void)putchar('\n');
+    rf_draft_free(d);
+    rf_forward_free(f);
+    rf_draft_model_free(dm);
+    if (!ok) {
+        (void)fputs("rifosh: the forward pass failed\n", stderr);
+        return EXIT_FAILURE;
+    }
+    const double decode = end - start - s.prompt_seconds;
+    (void)fprintf(stderr, "prompt: %zu tokens in %.3f s (%.2f tok/s)\n", a->prompt_count,
+                  s.prompt_seconds, (double)a->prompt_count / s.prompt_seconds);
+    if (a->steps > 0) {
+        (void)fprintf(stderr, "decode: %ld tokens in %.3f s (%.2f tok/s, %.2f ms/token)\n",
+                      a->steps, decode, (double)a->steps / decode, 1e3 * decode / (double)a->steps);
+        (void)fprintf(stderr,
+                      "drafts: %u of %u accepted (%.1f%%), %.2f tokens per target pass, %u of %u "
+                      "passes without the drafter\n",
+                      s.accepted, s.drafted, 100.0 * s.accepted / (s.drafted > 0 ? s.drafted : 1),
+                      (double)(s.rounds + s.accepted) / (s.rounds > 0 ? s.rounds : 1), s.skipped,
+                      s.rounds);
+    }
+    return EXIT_SUCCESS;
+}
+
 /* Feeds the prompt in batches, then decodes greedily; prints the text and the timing. */
 static int run_generate(const struct generate_args *a, const struct rf_model *m,
                         const struct rf_vocab *vocab)
 {
+    if (a->draft != nullptr) {
+        return run_speculative(a, m, vocab);
+    }
     struct rf_forward *f = nullptr;
     const struct rf_forward_options o = {.max_context = a->context,
                                          .llama_rounding = a->llama_rounding};
@@ -178,7 +273,10 @@ static const char usage[] =
     "usage: rifosh --version\n"
 #ifdef RIFOSH_HAVE_GPU
     "       rifosh generate MODEL TOKEN,TOKEN,... [-n STEPS] [--context N] [--llama-rounding]\n"
-    "         greedy decoding from a prompt of token ids\n"
+    "                       [--draft DRAFTER [--draft-n N] [--draft-p-min P]]\n"
+    "         greedy decoding from a prompt of token ids; with a DSpark drafter, up to N\n"
+    "         tokens drafted at a time (default 7), stopping at one the drafter gives less\n"
+    "         than P (default 0.8), and checked in one pass: the same text\n"
 #endif
     ;
 

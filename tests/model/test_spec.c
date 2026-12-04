@@ -1,0 +1,249 @@
+/*
+ * Model and GPU tiers: speculative decoding with the DSpark drafter (rf_spec.h) emits exactly
+ * the tokens of plain greedy decoding, for every draft length, and the drafter's guesses are
+ * accepted often enough to show that it reads the target's features right (a broken drafter
+ * is accepted almost never).
+ *
+ * Needs RIFOSH_MODEL, RIFOSH_DRAFT (the dspark GGUF) and a GPU. Labels: model, gpu.
+ */
+
+#include "rf_draft.h"
+#include "rf_forward.h"
+#include "rf_gpu.h"
+#include "rf_model.h"
+#include "rf_ops.h"
+#include "rf_spec.h"
+#include "rf_test.h"
+
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+enum {
+    STEPS = 48,
+    CONTEXT = 128
+};
+
+/* "def quicksort(arr):\n    \"\"\"Sort a list of numbers in ascending order using
+ * quicksort.\"\"\"\n", tokenized by llama.cpp. Code is what the drafter predicts well. */
+static const int32_t prompt[] = {1719,   157021, 2227,   7,      4754,   8,      25,     198,
+                                 149862, 172706, 32690,  149878, 150299, 149879, 150920, 149881,
+                                 160218, 150410, 150151, 157021, 2227,   13,     70646,  198};
+enum {
+    PROMPT = sizeof prompt / sizeof prompt[0]
+};
+
+static const struct rf_model *target(void)
+{
+    static struct rf_model *model = nullptr;
+    if (model != nullptr) {
+        return model;
+    }
+    const char *path = getenv("RIFOSH_MODEL");
+    if (path == nullptr || *path == '\0') {
+        RF_SKIP("RIFOSH_MODEL is not set");
+    }
+    if (!rf_gpu_available()) {
+        RF_SKIP("no GPU");
+    }
+    char error[256] = "";
+    if (!rf_model_load(path, &model, error, sizeof error)) {
+        rf_test_fail(__FILE__, __LINE__, "loading %s: %s", path, error);
+        exit(1);
+    }
+    return model;
+}
+
+static const struct rf_draft_model *drafter(void)
+{
+    static struct rf_draft_model *model = nullptr;
+    if (model != nullptr) {
+        return model;
+    }
+    const char *path = getenv("RIFOSH_DRAFT");
+    if (path == nullptr || *path == '\0') {
+        RF_SKIP("RIFOSH_DRAFT is not set");
+    }
+    (void)target();
+    char error[256] = "";
+    if (!rf_draft_model_load(path, &model, error, sizeof error)) {
+        rf_test_fail(__FILE__, __LINE__, "loading %s: %s", path, error);
+        exit(1);
+    }
+    return model;
+}
+
+static void must(bool ok, const char *what)
+{
+    if (!ok) {
+        rf_test_fail(__FILE__, __LINE__, "%s failed", what);
+        exit(1);
+    }
+}
+
+static struct rf_forward *create_target(bool features)
+{
+    const struct rf_forward_options o = {
+        .max_context = CONTEXT, .features = features, .feature_visits = {5, 23, 41, RF_VISITS}};
+    struct rf_forward *f = nullptr;
+    must(rf_forward_create(target(), &o, &f), "rf_forward_create");
+    return f;
+}
+
+/* Plain greedy decoding, one token at a time. */
+static void greedy(int32_t *out)
+{
+    struct rf_forward *f = create_target(false);
+    int32_t ids[RF_BATCH_MAX] = {0};
+    int32_t next = 0;
+    for (uint32_t at = 0; at < PROMPT; at += RF_BATCH_MAX) {
+        const uint32_t n = PROMPT - at < RF_BATCH_MAX ? PROMPT - at : RF_BATCH_MAX;
+        must(rf_forward_batch(f, prompt + at, n, nullptr, ids), "prompt");
+        next = ids[n - 1];
+    }
+    for (int i = 0; i < STEPS; i++) {
+        out[i] = next;
+        must(rf_forward_batch(f, &next, 1, nullptr, &next), "decode");
+    }
+    rf_forward_free(f);
+}
+
+struct collected {
+    int32_t tokens[STEPS];
+    uint32_t n;
+};
+
+static void collect(void *ctx, int32_t token)
+{
+    struct collected *c = ctx;
+    if (c->n < STEPS) {
+        c->tokens[c->n] = token;
+    }
+    c->n++;
+}
+
+static struct rf_spec_stats speculate(uint32_t n_draft, float p_min, struct collected *out)
+{
+    struct rf_forward *f = create_target(true);
+    struct rf_draft *d = nullptr;
+    must(rf_draft_create(drafter(), target(), CONTEXT, &d), "rf_draft_create");
+    struct rf_spec_stats stats;
+    *out = (struct collected){0};
+    must(rf_spec_generate(f, d, prompt, PROMPT, STEPS, n_draft, p_min, collect, out, &stats),
+         "rf_spec_generate");
+    rf_draft_free(d);
+    rf_forward_free(f);
+    return stats;
+}
+
+RF_TEST(speculative_decoding_gives_the_greedy_tokens)
+{
+    (void)drafter();
+    int32_t want[STEPS];
+    greedy(want);
+    /* 1, 3, 5, 7 drafts a round; then 7 with p_min, which drafts fewer, and with 1 */
+    static const uint32_t drafts[] = {1, 3, 5, 7, 7, 7};
+    static const float p_mins[] = {0.0f, 0.0f, 0.0f, 0.0f, 0.5f, 1.0f};
+    for (size_t run = 0; run < sizeof drafts / sizeof drafts[0]; run++) {
+        const uint32_t n_draft = drafts[run];
+        const float p_min = p_mins[run];
+        struct collected got;
+        const struct rf_spec_stats s = speculate(n_draft, p_min, &got);
+        RF_CHECK_UINT_EQ(got.n, STEPS);
+        for (uint32_t i = 0; i < STEPS && i < got.n; i++) {
+            if (got.tokens[i] != want[i]) {
+                rf_test_fail(__FILE__, __LINE__, "n_draft %u: token %u is %d, want %d", n_draft, i,
+                             got.tokens[i], want[i]);
+                break;
+            }
+        }
+        /* every round emits its accepted drafts and the target's next token, except that the
+         * last round may end on its drafts */
+        RF_CHECK(s.rounds + s.accepted == STEPS - 1 || s.rounds + s.accepted == STEPS);
+        RF_CHECK(s.accepted <= s.drafted);
+        printf("n_draft %u, p_min %.1f: %u rounds, %u of %u drafts accepted (%.0f%%)\n", n_draft,
+               (double)p_min, s.rounds, s.accepted, s.drafted,
+               100.0 * s.accepted / (s.drafted > 0 ? s.drafted : 1));
+        if (p_min == 1.0f) {
+            RF_CHECK(s.drafted < 8); /* only drafts whose probability rounds to 1 */
+            RF_CHECK(s.skipped > 0); /* the drafter makes nothing, so it is left out */
+        } else if (p_min > 0.0f) {
+            RF_CHECK(s.drafted < s.rounds * n_draft);
+        }
+    }
+}
+
+RF_TEST(the_drafter_is_usually_right)
+{
+    (void)drafter();
+    struct collected got;
+    const struct rf_spec_stats s = speculate(3, 0.0f, &got);
+    /* llama.cpp's DSpark keeps 85 of 124 3-token drafts on this prompt (128 tokens), rifosh
+     * 86 of 125; a drafter that reads its inputs wrong keeps a few percent */
+    RF_CHECK(s.drafted > 0 && (double)s.accepted / s.drafted >= 0.5);
+}
+
+RF_TEST(the_drafter_refuses_bad_calls)
+{
+    struct rf_draft *d = nullptr;
+    must(rf_draft_create(drafter(), target(), CONTEXT, &d), "rf_draft_create");
+    int32_t drafts[RF_DRAFT_BLOCK];
+    uint32_t made = 0;
+    RF_CHECK(!rf_draft_block(d, 1000, 3, 0.0f, drafts, &made)); /* nothing injected yet */
+    struct rf_forward *f = create_target(true);
+    must(rf_forward_batch(f, prompt, 5, nullptr, nullptr), "prompt");
+    RF_CHECK(rf_draft_inject(d, rf_forward_features(f), 5));
+    RF_CHECK_UINT_EQ(rf_draft_position(d), 5);
+    RF_CHECK(!rf_draft_block(d, 1000, 0, 0.0f, drafts, &made));
+    RF_CHECK(!rf_draft_block(d, 1000, RF_DRAFT_BLOCK, 0.0f, drafts, &made));
+    RF_CHECK(!rf_draft_block(d, -1, 3, 0.0f, drafts, &made));
+    RF_CHECK(!rf_draft_block(d, RF_VOCAB, 3, 0.0f, drafts, &made));
+    RF_CHECK(!rf_draft_block(d, 1000, 3, -0.1f, drafts, &made));
+    RF_CHECK(!rf_draft_block(d, 1000, 3, 1.5f, drafts, &made));
+    RF_CHECK(!rf_draft_block(d, 1000, 3, 0.0f, drafts, nullptr));
+    RF_CHECK(!rf_draft_inject(d, rf_forward_features(f), 0));
+    RF_CHECK(!rf_draft_inject(d, rf_forward_features(f), RF_DRAFT_BLOCK + 1));
+    RF_CHECK(rf_draft_block(d, 1000, 3, 0.0f, drafts, &made));
+    RF_CHECK_UINT_EQ(made, 3);
+    for (int i = 0; i < 3; i++) {
+        RF_CHECK(drafts[i] >= 0 && drafts[i] < RF_VOCAB);
+    }
+    RF_CHECK_UINT_EQ(rf_draft_position(d), 5); /* a block injects nothing */
+    rf_draft_reset(d);
+    RF_CHECK_UINT_EQ(rf_draft_position(d), 0);
+    rf_forward_free(f);
+    rf_draft_free(d);
+    struct rf_draft_model *wrong = nullptr;
+    char error[256] = "";
+    RF_CHECK(!rf_draft_model_load(getenv("RIFOSH_MODEL"), &wrong, error, sizeof error));
+    RF_CHECK(strstr(error, "dflash") != nullptr);
+}
+
+RF_TEST(generate_checks_its_arguments)
+{
+    struct rf_draft *d = nullptr;
+    must(rf_draft_create(drafter(), target(), CONTEXT, &d), "rf_draft_create");
+    struct collected got = {0};
+    struct rf_spec_stats s;
+    struct rf_forward *plain = create_target(false);
+    RF_CHECK(!rf_spec_generate(plain, d, prompt, PROMPT, 4, 3, 0.0f, collect, &got, &s));
+    rf_forward_free(plain);
+    struct rf_forward *f = create_target(true);
+    RF_CHECK(!rf_spec_generate(f, d, prompt, 0, 4, 3, 0.0f, collect, &got, &s));
+    RF_CHECK(!rf_spec_generate(f, d, prompt, PROMPT, 4, 0, 0.0f, collect, &got, &s));
+    RF_CHECK(!rf_spec_generate(f, d, prompt, PROMPT, 4, RF_DRAFT_BLOCK, 0.0f, collect, &got, &s));
+    /* no steps: the prompt goes in, nothing comes out */
+    RF_CHECK(rf_spec_generate(f, d, prompt, PROMPT, 0, 3, 0.0f, collect, &got, &s));
+    RF_CHECK_UINT_EQ(got.n, 0);
+    RF_CHECK_UINT_EQ(rf_forward_position(f), PROMPT);
+    /* the target must start at position 0 */
+    RF_CHECK(!rf_spec_generate(f, d, prompt, PROMPT, 4, 3, 0.0f, collect, &got, &s));
+    /* a bad p_min is the drafter's to refuse */
+    rf_forward_free(f);
+    f = create_target(true);
+    RF_CHECK(!rf_spec_generate(f, d, prompt, PROMPT, 4, 3, 2.0f, collect, &got, &s));
+    rf_forward_free(f);
+    rf_draft_free(d);
+}
