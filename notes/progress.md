@@ -126,6 +126,11 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
   only at near ties (llama.cpp margin < 0.61), and its error past 1024 is the error before
   it; dropping even the oldest 8 window keys trips the test (`test_forward_long`).
   [Entry](2026-12-04-long-golden.md).
+- **Dense Q4_K batches, two rows per lane group**: with T tokens the input reads (4 bytes
+  per weight per token, per row) bound the kernel, not the weights. For T >= 3, each 8 lanes
+  compute two rows from one read, with each token's input sums shared in LDS. The plan is
+  chosen per T: T = 4 127 → 172 GB/s, T = 8 101 → 114, same bits. Batches 1-2.5% faster
+  (n = 8 51.07 → 49.90 ms). [Entry](2026-12-04-batch-segments.md).
 - **Drafter attention once per KV head**: a block of 7 drafts at 128K, 35.1 → 14.0 ms
   (1K: 9.9 → 8.9). [Entry](2026-12-04-long-context-attention.md#the-drafter-past-16k-keys).
   [Entry](2026-12-04-two-tier-kv.md).

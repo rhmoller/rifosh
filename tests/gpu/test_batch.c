@@ -153,7 +153,8 @@ static void check_segments(uint32_t k, uint32_t tokens)
     enum : size_t {
         SEGMENTS = 3
     };
-    static const uint32_t rows[SEGMENTS] = {40, 33, 64};
+    /* 130 rows: three workgroups when each lane group computes 2 rows */
+    static const uint32_t rows[SEGMENTS] = {40, 33, 130};
     const size_t stride = k + PAD;
     struct rf_q4_k_segment batch[SEGMENTS];
     uint8_t *w[SEGMENTS];
@@ -167,7 +168,7 @@ static void check_segments(uint32_t k, uint32_t tokens)
     }
     batch[1].x = x + 0; /* segments may share inputs */
     RF_CHECK(RF_HIP_CHECK(rf_matvec_q4_k_segments_tokens(batch, SEGMENTS, k, tokens, nullptr)));
-    float *one = device_alloc(64 * sizeof(float));
+    float *one = device_alloc(130 * sizeof(float));
     for (uint32_t t = 0; t < tokens; t++) {
         for (size_t s = 0; s < SEGMENTS; s++) {
             const struct rf_q4_k_segment alone = {

@@ -69,11 +69,44 @@ struct segment_table {
 };
 
 // With T tokens each lane loads its share of a block once and takes its dot product with
-// every token's input, each in the one-token order.
-// Every T must give the bits of T = 1 (tests/gpu/test_batch.c). It stays in one piece: with
-// the token loop in an inlined helper the bits hold (since -ffp-contract=on; under `fast`
-// they did not), but the sched_barrier no longer keeps the loads back: 256 VGPRs at T = 8
-// against 173, and scratch.
+// every token's input, each in the one-token order, so that every T gives the bits of T = 1
+// (tests/gpu/test_batch.c).
+//
+// With T > 1 the input reads, not the weights, bound the kernel: a lane reads 4 bytes of x
+// per weight per token, from the cache, for each of its workgroup's rows, and the cache
+// delivers ~64 bytes a clock per CU. bench: 213 GB/s at T = 1, 142 at T = 4, 101 at T = 8
+// (notes/2026-12-04-batch-segments.md). Two remedies, chosen per T by segment_plan:
+//   rows    each group of 8 lanes computes this many rows (rows_per_workgroup apart, so a
+//           wave's weight loads stay consecutive rows) from one read of x (block_dot_rows);
+//   sums    each token's sums of 16 inputs (block_dot's sum_low and sum_high, the same for
+//           every row) once per workgroup, in LDS: without them two rows' sums take the
+//           registers that the second row was to save;
+//   prefetch  the next block's weights are loaded before this block's tokens are computed;
+//   barrier   a sched_barrier after this many tokens keeps the next tokens' input loads from
+//           being hoisted (8 tokens' loads took 256 VGPRs and spilled).
+// The register allocation, and so the speed, changes erratically with each choice; the table
+// is the best measured for each T (bench in the note). {1, false, false, 4} is the original
+// kernel. It stays in one piece: with the token loop in an inlined helper the bits hold, but
+// the sched_barrier no longer keeps the loads back (256 VGPRs at T = 8, and scratch).
+struct segment_plan {
+    unsigned rows;
+    bool sums;
+    bool prefetch;
+    unsigned barrier;
+};
+
+constexpr segment_plan segment_plans[RF_Q4_K_MAX_TOKENS + 1] = {
+    {1, false, false, 4}, // (T = 0, unused)
+    {1, false, false, 4}, // T = 1 has its own path
+    {1, false, false, 4}, // T = 2: the original is best
+    {2, true, true, 2},   // T = 3
+    {2, true, true, 4},   // T = 4
+    {2, true, false, 2},  // T = 5
+    {2, true, false, 2},  // T = 6
+    {2, true, false, 4},  // T = 7
+    {2, true, false, 2},  // T = 8: barrier 4 is 3% faster but spills under clang 23
+};
+
 template <unsigned row_blocks_fixed, unsigned T>
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
 __global__ __launch_bounds__(threads) void segments_q4_k(segment_table table, uint32_t row_blocks)
@@ -84,63 +117,134 @@ __global__ __launch_bounds__(threads) void segments_q4_k(segment_table table, ui
     }
     const rf_q4_k_segment seg = table.segment[s];
     const unsigned sub = threadIdx.x % lanes_per_row;
-    const unsigned row =
-        (blockIdx.x - table.first_group[s]) * rows_per_workgroup + threadIdx.x / lanes_per_row;
     const unsigned blocks = row_blocks_fixed > 0 ? row_blocks_fixed : row_blocks;
+    const float *input = seg.x;
 
-    float acc[T] = {};
-    if (row < seg.rows) {
-        const uint8_t *row_weights = seg.weights + static_cast<size_t>(row) * blocks * block_bytes;
-        const float *input = seg.x;
-        if constexpr (row_blocks_fixed > 0 && T == 1) {
-            // as moe_matvec_q4_k: unrolled by 3 (a template value in the pragma is not)
+    if constexpr (T == 1) {
+        const unsigned row =
+            (blockIdx.x - table.first_group[s]) * rows_per_workgroup + threadIdx.x / lanes_per_row;
+        float acc = 0.0f;
+        if (row < seg.rows) {
+            const uint8_t *row_weights =
+                seg.weights + static_cast<size_t>(row) * blocks * block_bytes;
+            if constexpr (row_blocks_fixed > 0) {
+                // as moe_matvec_q4_k: unrolled by 3 (a template value in the pragma is not)
 #pragma unroll 3
-            for (unsigned b = 0; b < row_blocks_fixed; b++) {
-                acc[0] += block_partial(row_weights, input, sub);
-                row_weights += block_bytes;
-                input += block_weights;
-            }
-        } else if constexpr (row_blocks_fixed > 0) {
-            for (unsigned b = 0; b < row_blocks_fixed; b++) {
-                const block_load l = load_block(row_weights, sub);
-#pragma unroll
-                for (unsigned t = 0; t < T; t++) {
-                    acc[t] += block_dot(l, input + t * seg.x_stride, sub);
-                    if (t % 4 == 3) {
-                        // keep the next tokens' input loads below: hoisted, 8 tokens' loads
-                        // took 256 VGPRs and spilled to scratch
-                        __builtin_amdgcn_sched_barrier(0);
-                    }
+                for (unsigned b = 0; b < row_blocks_fixed; b++) {
+                    acc += block_partial(row_weights, input, sub);
+                    row_weights += block_bytes;
+                    input += block_weights;
                 }
-                row_weights += block_bytes;
-                input += block_weights;
-            }
-        } else {
-            for (unsigned b = 0; b < blocks; b++) {
-                const block_load l = load_block(row_weights, sub);
-#pragma unroll
-                for (unsigned t = 0; t < T; t++) {
-                    acc[t] += block_dot(l, input + t * seg.x_stride, sub);
-                    if (t % 4 == 3) {
-                        // keep the next tokens' input loads below: hoisted, 8 tokens' loads
-                        // took 256 VGPRs and spilled to scratch
-                        __builtin_amdgcn_sched_barrier(0);
-                    }
+            } else {
+                for (unsigned b = 0; b < blocks; b++) {
+                    acc += block_partial(row_weights, input, sub);
+                    row_weights += block_bytes;
+                    input += block_weights;
                 }
-                row_weights += block_bytes;
-                input += block_weights;
             }
         }
-    }
-#pragma unroll
-    for (unsigned t = 0; t < T; t++) {
         for (unsigned offset = lanes_per_row / 2; offset > 0; offset /= 2) {
-            acc[t] += __shfl_xor(acc[t], static_cast<int>(offset), static_cast<int>(lanes_per_row));
+            acc += __shfl_xor(acc, static_cast<int>(offset), static_cast<int>(lanes_per_row));
         }
         if (row < seg.rows && sub == 0) {
-            seg.y[t * seg.y_stride + row] = acc[t];
+            seg.y[row] = acc;
+        }
+    } else {
+        constexpr segment_plan plan = segment_plans[T];
+        constexpr unsigned lane_rows = plan.rows;
+        const unsigned first =
+            (blockIdx.x - table.first_group[s]) * rows_per_workgroup * lane_rows +
+            threadIdx.x / lanes_per_row;
+        // A row past the end reads the last row (so that every lane takes part in the
+        // shuffles) and writes nothing.
+        const uint8_t *row_weights[lane_rows];
+#pragma unroll
+        for (unsigned r = 0; r < lane_rows; r++) {
+            const unsigned row = first + r * rows_per_workgroup;
+            row_weights[r] =
+                seg.weights +
+                static_cast<size_t>(row < seg.rows ? row : seg.rows - 1) * blocks * block_bytes;
+        }
+        extern __shared__ float sums[]; // [T][blocks * 16] with plan.sums
+        const unsigned chunks = blocks * 16;
+        if constexpr (plan.sums) {
+            for (unsigned i = threadIdx.x; i < T * chunks; i += threads) {
+                const unsigned token = i / chunks;
+                const unsigned at = (i % chunks) * 16;
+                sums[i] = chunk_sum(input + token * seg.x_stride + at);
+            }
+            __syncthreads();
+        }
+        const unsigned lane_chunk = 4 * (sub / 2) + sub % 2; // x + 64 * group + pos, in 16s
+        float acc[lane_rows][T] = {};
+        block_load next[lane_rows];
+        if constexpr (plan.prefetch) {
+#pragma unroll
+            for (unsigned r = 0; r < lane_rows; r++) {
+                next[r] = load_block(row_weights[r], sub);
+            }
+        }
+        for (unsigned b = 0; b < blocks; b++) {
+            block_load l[lane_rows];
+#pragma unroll
+            for (unsigned r = 0; r < lane_rows; r++) {
+                if constexpr (plan.prefetch) {
+                    l[r] = next[r];
+                    if (b + 1 < blocks) {
+                        row_weights[r] += block_bytes;
+                        next[r] = load_block(row_weights[r], sub);
+                    }
+                } else {
+                    next[r] = load_block(row_weights[r], sub);
+                    l[r] = next[r];
+                    row_weights[r] += block_bytes;
+                }
+            }
+#pragma unroll
+            for (unsigned t = 0; t < T; t++) {
+                const float *x_t = input + t * seg.x_stride;
+                if constexpr (plan.sums) {
+                    float out[lane_rows];
+                    const unsigned at = t * chunks + b * 16 + lane_chunk;
+                    const float *s_t = sums + at;
+                    block_dot_rows<lane_rows>(l, x_t, sub, s_t[0], s_t[2], out);
+#pragma unroll
+                    for (unsigned r = 0; r < lane_rows; r++) {
+                        acc[r][t] += out[r];
+                    }
+                } else {
+#pragma unroll
+                    for (unsigned r = 0; r < lane_rows; r++) {
+                        acc[r][t] += block_dot(l[r], x_t, sub);
+                    }
+                }
+                if (t % plan.barrier == plan.barrier - 1) {
+                    __builtin_amdgcn_sched_barrier(0);
+                }
+            }
+            input += block_weights;
+        }
+#pragma unroll
+        for (unsigned r = 0; r < lane_rows; r++) {
+            const unsigned row = first + r * rows_per_workgroup;
+#pragma unroll
+            for (unsigned t = 0; t < T; t++) {
+                for (unsigned offset = lanes_per_row / 2; offset > 0; offset /= 2) {
+                    acc[r][t] += __shfl_xor(acc[r][t], static_cast<int>(offset),
+                                            static_cast<int>(lanes_per_row));
+                }
+                if (row < seg.rows && sub == 0) {
+                    seg.y[t * seg.y_stride + row] = acc[r][t];
+                }
+            }
         }
     }
+}
+
+// Rows of a segment per workgroup with T tokens.
+constexpr uint32_t segment_group_rows(uint32_t tokens)
+{
+    return rows_per_workgroup * (tokens > 1 ? segment_plans[tokens].rows : 1);
 }
 
 bool aligned16(const void *p)
@@ -237,10 +341,11 @@ template <unsigned T>
 void segments_launch(const segment_table &table, uint32_t groups, uint32_t row_blocks,
                      hipStream_t stream)
 {
+    const size_t lds = T > 1 && segment_plans[T].sums ? sizeof(float) * T * row_blocks * 16 : 0;
     if (row_blocks == 9) {
-        segments_q4_k<9, T><<<groups, threads, 0, stream>>>(table, row_blocks);
+        segments_q4_k<9, T><<<groups, threads, lds, stream>>>(table, row_blocks);
     } else {
-        segments_q4_k<0, T><<<groups, threads, 0, stream>>>(table, row_blocks);
+        segments_q4_k<0, T><<<groups, threads, lds, stream>>>(table, row_blocks);
     }
 }
 
@@ -270,7 +375,8 @@ extern "C" hipError_t rf_matvec_q4_k_segments_tokens(const struct rf_q4_k_segmen
         table.segment[table.count] = seg;
         table.first_group[table.count] = groups;
         table.count += seg.rows > 0 ? 1 : 0;
-        groups += (seg.rows + rows_per_workgroup - 1) / rows_per_workgroup;
+        const uint32_t per_group = segment_group_rows(tokens);
+        groups += (seg.rows + per_group - 1) / per_group;
     }
     if (groups == 0) {
         return hipSuccess;

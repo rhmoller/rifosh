@@ -122,6 +122,69 @@ inline __device__ float block_dot(const block_load &l, const float *x, unsigned 
            dmin * (static_cast<float>(m_low) * sum_low + static_cast<float>(m_high) * sum_high);
 }
 
+// The sum of the 16 inputs from x on, as block_dot adds them up (x 16-byte aligned).
+inline __device__ float chunk_sum(const float *x)
+{
+    const auto *v = reinterpret_cast<const float4 *>(x);
+    float sum = 0.0f;
+#pragma unroll
+    for (unsigned w = 0; w < 4; w++) {
+        const float4 a = v[w];
+        sum += (a.x + a.y) + (a.z + a.w);
+    }
+    return sum;
+}
+
+// block_dot for R rows (their loads in l) against the same x, which is read once, with the
+// lane's two input sums given (chunk_sum of x + 64 * group + pos and of 32 further on): out[r]
+// is block_dot(l[r], x, sub), bit for bit (the same expressions).
+template <unsigned R>
+inline __device__ void block_dot_rows(const block_load (&l)[R], const float *x, unsigned sub,
+                                      float sum_low, float sum_high, float (&out)[R])
+{
+    const unsigned group = sub / 2;
+    const unsigned pos = (sub % 2) * 16;
+    const auto *x_low = reinterpret_cast<const float4 *>(x + size_t{64 * group + pos});
+    const auto *x_high = reinterpret_cast<const float4 *>(x + size_t{64 * group + pos + 32});
+
+    float dot_low[R] = {};
+    float dot_high[R] = {};
+#pragma unroll
+    for (unsigned w = 0; w < 4; w++) {
+        const float4 a = x_low[w];
+        const float4 b = x_high[w];
+#pragma unroll
+        for (unsigned r = 0; r < R; r++) {
+            const uint32_t words[4] = {l[r].q.x, l[r].q.y, l[r].q.z, l[r].q.w};
+            const uint32_t v = words[w];
+            dot_low[r] += static_cast<float>(v & 15U) * a.x +
+                          static_cast<float>((v >> 8) & 15U) * a.y +
+                          static_cast<float>((v >> 16) & 15U) * a.z +
+                          static_cast<float>((v >> 24) & 15U) * a.w;
+            dot_high[r] += static_cast<float>((v >> 4) & 15U) * b.x +
+                           static_cast<float>((v >> 12) & 15U) * b.y +
+                           static_cast<float>((v >> 20) & 15U) * b.z +
+                           static_cast<float>(v >> 28) * b.w;
+        }
+    }
+#pragma unroll
+    for (unsigned r = 0; r < R; r++) {
+        const uint4 header = l[r].header;
+        unsigned sc_low = 0;
+        unsigned m_low = 0;
+        unsigned sc_high = 0;
+        unsigned m_high = 0;
+        scale_min(2 * group, header.y, header.z, header.w, sc_low, m_low);
+        scale_min(2 * group + 1, header.y, header.z, header.w, sc_high, m_high);
+        const float d = half_to_float(header.x);
+        const float dmin = half_to_float(header.x >> 16);
+        out[r] =
+            d * (static_cast<float>(sc_low) * dot_low[r] +
+                 static_cast<float>(sc_high) * dot_high[r]) -
+            dmin * (static_cast<float>(m_low) * sum_low + static_cast<float>(m_high) * sum_high);
+    }
+}
+
 inline __device__ float block_partial(const uint8_t *block, const float *x, unsigned sub)
 {
     return block_dot(load_block(block, sub), x, sub);
