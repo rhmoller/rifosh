@@ -358,6 +358,51 @@ paths (the reference uses the dequantized weights) and compare the quantizer bit
 a host Q8_0, an all-zero block included. Taking the wrong half of a pair, or truncating
 instead of rounding, fails them.
 
+## Launch gaps: what the 6.8 µs is
+
+The kernel trace of a pass at n = 7 shows 42.0 ms busy and 44.4 ms wall over 728 launches.
+Most gaps are ~2.2 µs, but those after the grouped gate+up, the grouped down kernels and the
+QKV segments are 6.85 µs (~1 ms a pass). The same holds for `moe_decode_kernel` in a token's
+pass. A microbenchmark (a kernel, then an empty one, gaps from the trace) rules out the
+kernel's properties. Dynamic or static LDS up to 16 KiB, 2D grids, 4096 workgroups and
+writing 16 MB all give ~2.1 µs. Only the predecessor's duration matters (a spinning kernel):
+
+| predecessor (µs) | ≤ 55 | 105-505 | ≥ 755 |
+|---|---|---|---|
+| gap under the profiler (µs, median) | 2.1 | 6.6 | 11.2 |
+
+The steps of ~4.5 µs look like a poll with backoff somewhere. Without the profiler (events
+around 100 iterations, median of 15), one empty kernel more costs 1.7 µs after a 15 µs kernel
+and 3.7-5.5 µs after 57-515 µs ones. So it is not only the profiler, though the profiler adds
+to it. Unprofiled, bench_forward's n = 7 (42.60 ms) is closer to the trace's busy time than
+to its wall time. A guess: power management or the command processor's wait for a long
+kernel. `power_dpm_force_performance_level` is `auto` and needs root to change, so I have not
+tried it. In rifosh's hands: fewer launches after long kernels.
+
+## The experts' sum in the convolution after it
+
+In a batch, the grouped down kernels leave each pick's output, and `weighted_sum_kernel` (one
+thread per token and row) sums them by the router weights. Then `short_conv_add` convolves
+the sum and adds the residual. `rf_conv_args.picked` now gives the convolution the picks
+instead: `short_conv_experts_kernel` forms the sums (a wave per token, 32 channels a
+workgroup, `weighted_row` shared with weighted_sum_kernel for the same bits) into y, then
+its first wave runs the 32 channels' convolutions. The forward pass defers the sum when a
+batch takes one tile and is not traced.
+
+The first version had one thread per channel do all its tokens' sums. It was slower (n = 7
+42.60 → 43.07 ms): 9 workgroups, each thread waiting on its loads token after token.
+
+The kernel takes 8.3 µs a visit at n = 7, where weighted_sum, its gap and short_conv_add
+took ~11.5. `test_fused` checks the bits against the two launches for 1 to 8 tokens, with
+x null. Reading token 0's router weights for every token fails it.
+
+| n | 1 | 2 | 4 | 6 | 7 | 8 |
+|---|---|---|---|---|---|---|
+| bench_forward before (ms) | 19.30 | 26.18 | 33.70 | 39.60 | 42.60 | 45.95 |
+| after | 19.29 | 26.10 | 33.58 | 39.46 | 42.62 | 45.91 |
+
+About 0.1 ms a batch, at the edge of the noise.
+
 ## Next
 
 In the speculative profile, after these changes the target's grouped MoE kernels are still

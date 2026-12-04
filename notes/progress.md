@@ -145,6 +145,9 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
   The drafter's Markov head w2 as Q8_0, quantized at load: the pick 524 → 324 µs a step,
   the same drafts accepted on five prompts, speculative 92.3 → 93.9 tok/s on the Python
   prompt.
+  The experts' weighted sum in the convolution after it, one launch a visit fewer: ~0.1 ms a
+  batch. The 6.8 µs gaps follow from the previous kernel's length (> ~60 µs), not its
+  writes.
   [Entry](2026-12-04-batch-segments.md).
 - **Drafter attention once per KV head**: a block of 7 drafts at 128K, 35.1 → 14.0 ms
   (1K: 9.9 → 8.9). [Entry](2026-12-04-long-context-attention.md#the-drafter-past-16k-keys).

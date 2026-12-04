@@ -170,6 +170,10 @@ enum {
  * tokens. Without, up to RF_TOKENS_MAX; more than RF_BATCH_MAX need y apart from x (then the
  * tokens go in parallel: each output reads only inputs). Every token gets the bits it gets
  * alone.
+ * With picked (and sum; at most RF_BATCH_MAX tokens), x is not read: token t's input is
+ * rf_moe_weighted_sum of n_used rows of picked (token t's from picked + t * n_used *
+ * channels) by expert_weights + t * n_used, with its bits. It is left in y before the
+ * convolution overwrites it there, so y must not alias picked.
  */
 struct rf_conv_args {
     const float *x;
@@ -185,6 +189,9 @@ struct rf_conv_args {
     const float *base;
     float *sum;
     uint32_t tokens;
+    const float *picked;
+    const float *expert_weights;
+    uint32_t n_used;
     uint32_t per_head; /* set by the launcher */
 };
 

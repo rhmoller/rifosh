@@ -708,8 +708,11 @@ static float *attention(struct rf_forward *f, const struct rf_layer *layer, int 
 }
 
 /* The router and experts of the tile from token t0 (n tokens): x and out are the tile's. */
+/* One tile's experts into out; or, given *deferred and when the grouped kernels ran, their
+ * outputs left in *deferred for the convolution to sum (rf_conv_args.picked) and out
+ * unwritten. */
 static void experts_tile(struct rf_forward *f, const struct rf_layer *layer, int slot,
-                         const float *x, uint32_t n, float *out)
+                         const float *x, uint32_t n, float *out, const float **deferred)
 {
     const struct rf_model *m = f->m;
     float *logits = scratch(f, (size_t)n * RF_EXPERTS);
@@ -819,6 +822,10 @@ static void experts_tile(struct rf_forward *f, const struct rf_layer *layer, int
         LAUNCH(f, (q8 ? rf_moe_matvec_q8_0_grouped : rf_moe_matvec_q5_0_grouped)(
                       layer->down.data, layer->down_stride, RF_HIDDEN, RF_EXPERT_FF, f->groups,
                       picks, s_in, picked, f->stream));
+        if (deferred != nullptr) {
+            *deferred = picked;
+            return;
+        }
         LAUNCH(f, rf_moe_weighted_sum(picked, f->expert_weights, RF_EXPERTS_USED, RF_HIDDEN, n, out,
                                       f->stream));
     } else {
@@ -879,26 +886,32 @@ static void experts_prefill(struct rf_forward *f, const struct rf_layer *layer, 
     }
 }
 
-/* The mixture of experts of a visit, from the normalized input to ffn_moe_out. */
-static float *experts(struct rf_forward *f, const struct rf_layer *layer, int slot, const float *x)
+/* The mixture of experts of a visit, from the normalized input to ffn_moe_out. *picked set:
+ * the experts' outputs, still to be summed (experts_tile), and the result not yet written. */
+static float *experts(struct rf_forward *f, const struct rf_layer *layer, int slot, const float *x,
+                      const float **picked)
 {
     float *out = scratch(f, (size_t)f->n * RF_HIDDEN);
+    *picked = nullptr;
     if (f->n > RF_BATCH_MAX && layer->router.type == RF_F32) {
         experts_prefill(f, layer, x, out);
         return out;
     }
+    /* one tile, untraced: the sum can go into the convolution after */
+    const bool defer = f->n <= RF_BATCH_MAX && f->o.trace == nullptr;
     for (uint32_t t0 = 0; t0 < f->n; t0 += RF_BATCH_MAX) {
         experts_tile(f, layer, slot, x + (size_t)t0 * RF_HIDDEN, tile(f, t0),
-                     out + (size_t)t0 * RF_HIDDEN);
+                     out + (size_t)t0 * RF_HIDDEN, defer ? picked : nullptr);
     }
     trace(f, "ffn_moe_out", slot, out, RF_HIDDEN);
     return out;
 }
 
 /* A post-attention or post-FFN convolution (no taps) with the residual add after it:
- * x = conv(x) in place, sum = base + x. sum null: the convolution alone. */
+ * x = conv(x) in place, sum = base + x. sum null: the convolution alone. picked not null:
+ * x is the weighted sum of these expert outputs, which the convolution forms (experts). */
 static float *conv_add(struct rf_forward *f, const float *weight, int slot, uint32_t channel,
-                       float *x, const float *base, float *sum)
+                       float *x, const float *base, float *sum, const float *picked)
 {
     /* in place, or for a prefill batch apart, so that its tokens go in parallel */
     float *y = f->n > RF_BATCH_MAX ? scratch(f, (size_t)f->n * RF_HIDDEN) : x;
@@ -913,6 +926,9 @@ static float *conv_add(struct rf_forward *f, const float *weight, int slot, uint
         .base = base,
         .sum = sum,
         .tokens = f->n,
+        .picked = picked,
+        .expert_weights = f->expert_weights,
+        .n_used = RF_EXPERTS_USED,
     };
     LAUNCH(f, rf_short_conv(&args, f->stream));
     return y;
@@ -946,12 +962,12 @@ static void visit(struct rf_forward *f, int slot, int ip, const float *cur, stru
             return;
         }
         blocks->b[blocks->n++] = cur;
-        attn = conv_add(f, layer->attn_post_conv, slot, CONV_ATTN, attn, nullptr, nullptr);
+        attn = conv_add(f, layer->attn_post_conv, slot, CONV_ATTN, attn, nullptr, nullptr, nullptr);
         ffn_inp = attn;
     } else {
         /* (On the first layer of a block attn_out is ffn_inp, the name llama.cpp keeps.) */
         float *sum = scratch(f, n * RF_HIDDEN);
-        attn = conv_add(f, layer->attn_post_conv, slot, CONV_ATTN, attn, cur, sum);
+        attn = conv_add(f, layer->attn_post_conv, slot, CONV_ATTN, attn, cur, sum, nullptr);
         trace(f, "attn_out", slot, attn, RF_HIDDEN);
         if (f->o.trace != nullptr) { /* the trace may have replaced attn_out */
             LAUNCH(f, rf_add(cur, attn, (uint32_t)(n * RF_HIDDEN), sum, f->stream));
@@ -968,8 +984,9 @@ static void visit(struct rf_forward *f, int slot, int ip, const float *cur, stru
         x = control_norm(f, layer, 3, dense(h), column(messages, RF_LOOP_CONTROLS, 3),
                          layer->ffn_norm);
     }
-    float *ffn = experts(f, layer, slot, x);
-    ffn = conv_add(f, layer->ffn_post_conv, slot, CONV_FFN, ffn, ffn_inp, out);
+    const float *picked = nullptr;
+    float *ffn = experts(f, layer, slot, x, &picked);
+    ffn = conv_add(f, layer->ffn_post_conv, slot, CONV_FFN, ffn, ffn_inp, out, picked);
     trace(f, "ffn_out", slot, ffn, RF_HIDDEN);
     if (f->o.trace != nullptr) { /* the trace may have replaced ffn_out */
         LAUNCH(f, rf_add(ffn_inp, ffn, (uint32_t)(n * RF_HIDDEN), out, f->stream));

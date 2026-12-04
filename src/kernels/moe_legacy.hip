@@ -23,6 +23,7 @@
 #include "moe_pairs.h"
 #include "rf_kernels.h"
 #include "rf_ops.h"
+#include "weighted_sum.h"
 
 #include <hip/hip_runtime.h>
 
@@ -70,21 +71,13 @@ __global__ __launch_bounds__(threads) void moe_pairs_grouped(
 __global__ void weighted_sum_kernel(const float *y, const float *expert_weights, uint32_t n_used,
                                     uint32_t rows, uint32_t tokens, float *out)
 {
-    // As moe_matvec_sum: each product rounded (it goes through LDS there), then added in order.
-#pragma clang fp contract(off)
     const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= static_cast<size_t>(rows) * tokens) {
         return;
     }
     const size_t t = i / rows;
     const size_t r = i - t * rows;
-    const float *w = expert_weights + t * n_used;
-    const float *pick = y + t * n_used * rows + r;
-    float sum = pick[0] * w[0];
-    for (unsigned j = 1; j < n_used; j++) {
-        sum += pick[static_cast<size_t>(j) * rows] * w[j];
-    }
-    out[i] = sum;
+    out[i] = weighted_row(y + t * n_used * rows, expert_weights + t * n_used, n_used, rows, r);
 }
 
 bool aligned(const void *p, uintptr_t alignment)

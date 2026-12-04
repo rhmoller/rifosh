@@ -8,6 +8,7 @@
 #include "rf_ops.h"
 #include "rf_tier.h"
 #include "router.h"
+#include "weighted_sum.h"
 
 #include <hip/hip_runtime.h>
 
@@ -1030,19 +1031,46 @@ __global__ void short_conv_kernel(rf_conv_args a)
     }
 }
 
+// Channel c's convolution of a.x (or what is already in a.y, x == a.y) and the add.
+__device__ void conv_add_channel(const rf_conv_args &a, const float *x, unsigned c)
+{
+    conv_tokens(x, a.channels, a.weight, nullptr, 0, 1, a.history, a.backup, c, a.inv_scale,
+                a.tokens, a.y);
+    for (unsigned t = 0; t < a.tokens; t++) {
+        // As add_kernel: the convolution's last multiply is rounded first. Contraction
+        // would fuse it into this add (it did: the test caught it).
+#pragma clang fp contract(off)
+        const size_t at = static_cast<size_t>(t) * a.channels + c;
+        a.sum[at] = a.base[at] + a.y[at];
+    }
+}
+
 __global__ void short_conv_add_kernel(rf_conv_args a)
 {
     const unsigned c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c < a.channels) {
-        conv_tokens(a.x, a.channels, a.weight, nullptr, 0, 1, a.history, a.backup, c, a.inv_scale,
-                    a.tokens, a.y);
-        for (unsigned t = 0; t < a.tokens; t++) {
-            // As add_kernel: the convolution's last multiply is rounded first. Contraction
-            // would fuse it into this add (it did: the test caught it).
-#pragma clang fp contract(off)
-            const size_t at = static_cast<size_t>(t) * a.channels + c;
-            a.sum[at] = a.base[at] + a.y[at];
-        }
+        conv_add_channel(a, a.x, c);
+    }
+}
+
+// short_conv_add_kernel on the experts' weighted sum (picked): a wave per token forms its sums
+// for the workgroup's 32 channels into y, all at once; then the first wave runs the channels'
+// convolutions over them. One thread per channel doing all of it waited on its loads one
+// token after another, in 9 workgroups.
+static_assert(threads / wave == RF_BATCH_MAX);
+
+__global__ __launch_bounds__(threads) void short_conv_experts_kernel(rf_conv_args a)
+{
+    const unsigned t = threadIdx.x / wave;
+    const unsigned c = blockIdx.x * wave + threadIdx.x % wave;
+    if (t < a.tokens && c < a.channels) {
+        a.y[static_cast<size_t>(t) * a.channels + c] = weighted_row(
+            a.picked + static_cast<size_t>(t) * a.n_used * a.channels,
+            a.expert_weights + static_cast<size_t>(t) * a.n_used, a.n_used, a.channels, c);
+    }
+    __syncthreads(); // the global writes, visible to the workgroup
+    if (t == 0 && c < a.channels) {
+        conv_add_channel(a, a.y, c);
     }
 }
 
@@ -2071,13 +2099,19 @@ extern "C" hipError_t rf_short_conv(const rf_conv_args *args, hipStream_t stream
     if (a.sum != nullptr && (a.taps != nullptr || a.base == nullptr)) {
         return hipErrorInvalidValue;
     }
+    if (a.picked != nullptr && (a.sum == nullptr || a.expert_weights == nullptr || a.n_used == 0 ||
+                                a.y == nullptr || parallel)) {
+        return hipErrorInvalidValue;
+    }
     if (parallel) {
         const dim3 grid(groups_for(a.channels, threads),
                         groups_for(a.tokens, conv_tokens_per_group));
         short_conv_parallel_kernel<<<grid, threads, 0, stream>>>(a);
         return hipGetLastError();
     }
-    if (a.sum != nullptr) {
+    if (a.picked != nullptr) {
+        short_conv_experts_kernel<<<groups_for(a.channels, wave), threads, 0, stream>>>(a);
+    } else if (a.sum != nullptr) {
         short_conv_add_kernel<<<groups_for(a.channels, threads), threads, 0, stream>>>(a);
     } else {
         short_conv_kernel<<<groups_for(a.channels, threads), threads, 0, stream>>>(a);

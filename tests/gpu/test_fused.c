@@ -5,6 +5,7 @@
  */
 
 #include "rf_gpu.h"
+#include "rf_kernels.h"
 #include "rf_ops.h"
 #include "rf_test.h"
 
@@ -408,6 +409,99 @@ RF_TEST(short_conv_add_is_short_conv_then_add)
     for (size_t i = 0; i < sizeof all / sizeof all[0]; i++) {
         release(all[i]);
     }
+}
+
+/* With picked, the convolution's input is the experts' weighted sum: the bits of
+ * rf_moe_weighted_sum, then the convolution in place with the add, for every batch size;
+ * x is not read (null). */
+static void check_conv_of_experts(uint32_t tokens)
+{
+    enum : uint32_t {
+        USED = 8
+    };
+    const size_t values = (size_t)tokens * N;
+    float *picked = random_device(values * USED, 20 + tokens, 1.5f);
+    float *weights = random_device((size_t)tokens * USED, 30 + tokens, 0.4f);
+    float *weight = random_device((size_t)N * 4, 2, 0.5f);
+    float *history = random_device((size_t)N * 3, 3, 2.0f);
+    float *base = random_device(values, 4, 8.0f);
+    float *history2 = clone(history, (size_t)N * 3 * sizeof(float));
+    float *backup = random_device((size_t)N * RF_CONV_BACKUP, 0, 0.0f);
+    float *backup2 = random_device((size_t)N * RF_CONV_BACKUP, 0, 0.0f);
+    float *x = random_device(values, 0, 0.0f);
+    float *y = random_device(values, 5, 1.0f); /* overwritten */
+    float *want = random_device(values, 0, 0.0f);
+    float *got = random_device(values, 0, 0.0f);
+    const float inv = 1.0f / sqrtf(5.0f);
+    const struct rf_conv_args apart = {.x = x,
+                                       .weight = weight,
+                                       .history = history,
+                                       .backup = backup,
+                                       .channels = N,
+                                       .inv_scale = inv,
+                                       .y = x,
+                                       .base = base,
+                                       .sum = want,
+                                       .tokens = tokens};
+    const struct rf_conv_args fused = {.weight = weight,
+                                       .history = history2,
+                                       .backup = backup2,
+                                       .channels = N,
+                                       .inv_scale = inv,
+                                       .y = y,
+                                       .base = base,
+                                       .sum = got,
+                                       .tokens = tokens,
+                                       .picked = picked,
+                                       .expert_weights = weights,
+                                       .n_used = USED};
+    if (RF_CHECK(RF_HIP_CHECK(rf_moe_weighted_sum(picked, weights, USED, N, tokens, x, nullptr))) &&
+        RF_CHECK(RF_HIP_CHECK(rf_short_conv(&apart, nullptr))) &&
+        RF_CHECK(RF_HIP_CHECK(rf_short_conv(&fused, nullptr)))) {
+        same_bits("convolved", y, x, values * sizeof(float));
+        same_bits("history", history2, history, (size_t)N * 3 * sizeof(float));
+        same_bits("backup", backup2, backup, (size_t)N * RF_CONV_BACKUP * sizeof(float));
+        same_bits("sum", got, want, values * sizeof(float));
+    }
+    void *all[] = {picked, weights, weight, history, base, history2,
+                   backup, backup2, x,      y,       want, got};
+    for (size_t i = 0; i < sizeof all / sizeof all[0]; i++) {
+        release(all[i]);
+    }
+}
+
+RF_TEST(short_conv_add_sums_the_experts_first)
+{
+    require_gpu();
+    for (uint32_t tokens = 1; tokens <= RF_BATCH_MAX; tokens++) {
+        check_conv_of_experts(tokens);
+    }
+    /* picked needs the add, the expert weights and a batch's size at most */
+    float *f = random_device(N, 0, 0.0f);
+    const struct rf_conv_args good = {.weight = f,
+                                      .history = f,
+                                      .channels = 4,
+                                      .y = f,
+                                      .base = f,
+                                      .sum = f,
+                                      .tokens = 1,
+                                      .picked = f,
+                                      .expert_weights = f,
+                                      .n_used = 1};
+    struct rf_conv_args a = good;
+    a.sum = nullptr;
+    RF_CHECK(rf_short_conv(&a, nullptr) == hipErrorInvalidValue);
+    a = good;
+    a.expert_weights = nullptr;
+    RF_CHECK(rf_short_conv(&a, nullptr) == hipErrorInvalidValue);
+    a = good;
+    a.n_used = 0;
+    RF_CHECK(rf_short_conv(&a, nullptr) == hipErrorInvalidValue);
+    a = good;
+    a.tokens = RF_BATCH_MAX + 1;
+    RF_CHECK(rf_short_conv(&a, nullptr) == hipErrorInvalidValue);
+    RF_CHECK(RF_HIP_CHECK(hipDeviceSynchronize()));
+    release(f);
 }
 
 /* --- router ----------------------------------------------------------------------------- */

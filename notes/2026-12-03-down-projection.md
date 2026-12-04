@@ -98,8 +98,9 @@ The gate+up figure in the combined benchmark is 211 GB/s, against 215 in the old
 
 - ~~Activation quantization in llama.cpp~~ **Answered below** (checked in the source the same
   day).
-- Launch gaps: what in the 6.8 µs is dispatch and what is the end-of-kernel cache flush?
-  Would a HIP graph of one visit's kernels close it?
+- ~~Launch gaps: what in the 6.8 µs is dispatch and what is the end-of-kernel cache flush?
+  Would a HIP graph of one visit's kernels close it?~~ It depends on the previous kernel's
+  duration alone, not its writes, LDS or grid: [2026-12-04-batch-segments.md](2026-12-04-batch-segments.md#launch-gaps-what-the-68-µs-is).
 
 ## Answered: how llama.cpp's CPU backend treats the input vector
 
