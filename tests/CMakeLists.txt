@@ -87,6 +87,22 @@ if(RIFOSH_HIP)
     set_tests_properties(test_spec PROPERTIES LABELS "model;gpu")
 endif()
 
+# The tests that take most of the suite's time (seconds in release, minutes in the Debug
+# presets). Label: slow. `ctest -LE slow` leaves them out while iterating.
+if(RIFOSH_HIP)
+    set_property(TEST test_spec test_forward_batch test_golden_moe_gpu APPEND PROPERTY
+        LABELS slow)
+endif()
+
+# GPU tests take turns on the one GPU, so `ctest -j` runs only the CPU tests alongside them.
+get_property(rifosh_tests DIRECTORY PROPERTY TESTS)
+foreach(test IN LISTS rifosh_tests)
+    get_test_property(${test} LABELS labels)
+    if("gpu" IN_LIST labels)
+        set_property(TEST ${test} PROPERTY RESOURCE_LOCK gpu)
+    endif()
+endforeach()
+
 add_test(NAME cli.version COMMAND rifosh --version)
 set_tests_properties(cli.version PROPERTIES
     ENVIRONMENT "${RIFOSH_TEST_ENV}"

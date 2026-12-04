@@ -40,6 +40,15 @@ endif()
 # Every target links this to pick up the warning, sanitizer and instrumentation flags.
 add_library(rifosh_options INTERFACE)
 
+if(RIFOSH_HIP)
+    # Debug builds keep host code unoptimised for the debugger and the sanitizers, but build
+    # kernels at -O3 as release does. gfx1151 has no device-side sanitizers, so -O0 kernels
+    # checked nothing more. They only made the model tests ~50x slower
+    # (notes/2026-12-04-test-overhead.md).
+    target_compile_options(rifosh_options INTERFACE
+        "$<$<AND:$<COMPILE_LANGUAGE:HIP>,$<CONFIG:Debug>>:SHELL:-Xarch_device -O3>")
+endif()
+
 include(cmake/Warnings.cmake)
 include(cmake/Sanitizers.cmake)
 include(cmake/Analysis.cmake)

@@ -57,6 +57,9 @@ cmake --workflow --preset asan
 compiler llama.cpp's HIP build uses. Kernels are therefore built and tested by both.
 
 Warnings are errors in every preset, and any sanitizer report fails the test that produced it.
+The Debug presets (`asan`, `tidy`, `coverage`) leave host code unoptimised but build kernels at
+`-O3`, as release does: there is no device-side sanitizer to help, and -O0 kernels made the model
+tests ~50× slower.
 
 Other targets, available in any configured preset:
 
@@ -75,18 +78,39 @@ cmake --build --preset asan --target cppcheck       # C only
 | Model | `model` | every preset | `RIFOSH_GOLDEN_DIR` (a golden dump), and for the whole-model tests `RIFOSH_MODEL` (the GGUF), else "Not Run" |
 | Benchmarks | none (not CTest) | `tools/bench.sh` | the GPU, a quiet machine |
 
-Select by label with CTest, e.g. `ctest --preset asan -L gpu` or `-LE model`.
+Select by label with CTest, e.g. `ctest --preset asan -L gpu` or `-LE model`. The few tests that
+take most of the suite's time also carry the label `slow`; `-LE slow` leaves them out while
+iterating. CTest runs 8 tests at a time; GPU tests hold the resource lock `gpu`, so they run one
+at a time, alongside CPU tests.
 
 ## The gate
 
 ```sh
-tools/check.sh
+tools/check.sh [quick|commit|full] [--changed] [--keep-going] [--snapshot]
 ```
 
-runs everything: the format check, all six build-and-test presets, cppcheck, each fuzz target
-for 10 seconds (`RIFOSH_FUZZ_SECONDS` changes that), the coverage report, and the benchmark
-comparison (`RIFOSH_SKIP_BENCH=1` leaves it out). It keeps going after a failure and ends with
-a pass/fail line per step.
+runs the checks cheapest first, stops at the first failure, and ends with a pass/fail line and
+the time of each step.
+
+| Tier | What | When |
+|---|---|---|
+| `quick` | format check, cppcheck, the release build, its tests without `slow` | while iterating |
+| `commit` | format check, cppcheck, every preset built (so gcc `-fanalyzer` and clang-tidy too), then the tests of release, asan, msan and tsan and the fuzz corpus replay | before each commit |
+| `full` (default) | `commit`, plus gcc's tests, each fuzz target for 10 seconds (`RIFOSH_FUZZ_SECONDS`), the coverage report and the benchmark comparison (`RIFOSH_SKIP_BENCH=1` leaves it out) | before merging, and for milestones |
+
+The `tidy` preset is built but its tests are not run: they would repeat asan's without the
+sanitizers.
+
+- `--changed` runs only the tests whose inputs changed since they last passed in that preset:
+  the test executable, which Ninja relinks when anything compiled into it changes, and the
+  sources or corpus named on its command line (`tools/changed_tests.py`). A documentation-only
+  change runs no tests; a kernel change runs no msan or tsan tests, as those builds have no GPU
+  code. It does not track the environment (`RIFOSH_MODEL` and the like) or `tests/data`. After
+  changing those, run without it.
+- `--keep-going` runs every step after a failure.
+- `--snapshot` runs the gate in a second worktree (`../rifosh-gate`, or `RIFOSH_GATE_TREE`)
+  holding the current tree, uncommitted and untracked files included. You can go on editing
+  while it runs. The worktree keeps its build directories, so later runs build incrementally.
 
 ## Golden references
 

@@ -1,9 +1,24 @@
 #!/usr/bin/env bash
-# The full local gate: formatting, every build flavour with its tests (GPU tests included),
-# static analysis, a short fuzz run per target, coverage, and the benchmark comparison. Runs
-# every step even after a failure and exits non-zero if any step failed.
+# The local gate, in three tiers. Cheap checks come first, and the gate stops at the first
+# failure unless --keep-going is given.
 #
-#   tools/check.sh
+#   tools/check.sh [quick|commit|full] [--changed] [--keep-going] [--snapshot]
+#
+#   quick     format check, cppcheck, the release build and its tests without the slow ones.
+#             For iterating: about a minute.
+#   commit    format check and cppcheck. Then every preset is built, which includes gcc's
+#             -fanalyzer and clang-tidy. Then the tests of release, asan, msan and tsan, and
+#             the fuzz corpus replay. Before each commit.
+#   full      (the default) commit, plus gcc's tests, a short fuzz run per target, the
+#             coverage report and the benchmark comparison. Before merging, and for milestones.
+#
+#   --changed     run only the tests whose inputs changed since they last passed in that
+#                 preset (tools/changed_tests.py). Builds and static checks still run in full.
+#   --keep-going  run every step even after a failure, then report them all.
+#   --snapshot    run the gate in a separate worktree (RIFOSH_GATE_TREE, default
+#                 ../<repo>-gate) holding the current tree, including uncommitted and
+#                 untracked files. Editing can go on meanwhile. Its build directories persist,
+#                 so later snapshots build incrementally.
 #
 #   RIFOSH_FUZZ_SECONDS=120   fuzz each target for longer (default 10)
 #   RIFOSH_GOLDEN_DIR=DIR     golden dump for the model tier (default
@@ -17,6 +32,48 @@
 
 set -uo pipefail
 cd "$(dirname "$0")/.."
+# $EPOCHREALTIME uses the locale's decimal separator; the arithmetic below needs a point.
+export LC_NUMERIC=C
+
+tier=full
+changed=0
+keep_going=0
+snapshot=0
+for arg in "$@"; do
+    case $arg in
+    quick | commit | full) tier=$arg ;;
+    --changed) changed=1 ;;
+    --keep-going) keep_going=1 ;;
+    --snapshot) snapshot=1 ;;
+    *)
+        sed -n '2,/^$/s/^# \{0,1\}//p' "$0" >&2
+        exit 2
+        ;;
+    esac
+done
+
+if ((snapshot)); then
+    repo=$PWD
+    gate=${RIFOSH_GATE_TREE:-$(dirname "$repo")/$(basename "$repo")-gate}
+    # A commit of the working tree as it is, untracked files included, without touching
+    # this tree's index or stash.
+    index=$(mktemp)
+    cp "$(git rev-parse --git-path index)" "$index"
+    GIT_INDEX_FILE=$index git add -A
+    commit=$(git commit-tree "$(GIT_INDEX_FILE=$index git write-tree)" -p HEAD \
+        -m "tools/check.sh snapshot")
+    rm -f "$index"
+    if [[ ! -e $gate ]]; then
+        git worktree add --detach "$gate" "$commit" >/dev/null || exit 1
+    fi
+    # Only changed files are rewritten, so the gate tree's builds stay incremental.
+    git -C "$gate" checkout --quiet --detach --force "$commit" || exit 1
+    git -C "$gate" clean -fdq
+    echo "Gate tree: $gate at snapshot $(git rev-parse --short "$commit") of $repo"
+    args=()
+    for arg in "$@"; do [[ $arg == --snapshot ]] || args+=("$arg"); done
+    exec "$gate/tools/check.sh" "${args[@]}"
+fi
 
 fuzz_seconds=${RIFOSH_FUZZ_SECONDS:-10}
 default_golden=$HOME/models/inkling2/golden/q4km-cpu-france
@@ -34,44 +91,113 @@ fi
 
 results=()
 failed=0
+started=$EPOCHREALTIME
+
+summary() {
+    printf '\n\033[1mSummary (%s%s)\033[0m\n' "$tier" "$( ((changed)) && echo ", changed tests only")"
+    printf '  %s\n' "${results[@]}"
+    if [[ -z ${RIFOSH_GOLDEN_DIR:-} || -z ${RIFOSH_MODEL:-} || -z ${RIFOSH_DRAFT:-} ]]; then
+        printf '  (some model tests did not run: set RIFOSH_GOLDEN_DIR, RIFOSH_MODEL and RIFOSH_DRAFT)\n'
+    fi
+    printf '  %s s in all\n' "$(seconds_since "$started")"
+}
+
+seconds_since() {
+    python3 -c "print(f'{$EPOCHREALTIME - $1:.0f}')"
+}
 
 step() {
     local name=$1
     shift
     printf '\n\033[1m==> %s\033[0m\n' "$name"
-    if "$@"; then
-        results+=("ok    $name")
+    local t0=$EPOCHREALTIME
+    "$@"
+    local rc=$?
+    local secs
+    secs=$(seconds_since "$t0")
+    if ((rc == 0)); then
+        results+=("ok    $name (${secs} s)")
     else
-        results+=("FAIL  $name")
+        results+=("FAIL  $name (${secs} s)")
         failed=1
+        if ((!keep_going)); then
+            summary
+            printf '\nStopped at the first failure (--keep-going runs every step).\n'
+            exit 1
+        fi
     fi
 }
 
+declare -A built_at
+
+build() {
+    local preset=$1
+    cmake --preset "$preset" >/dev/null && cmake --build --preset "$preset" || return 1
+    built_at[$preset]=$EPOCHREALTIME
+}
+
+# run_tests <preset> [ctest args]: the preset's tests, or with --changed only those whose inputs
+# changed since they passed. Tests that pass are recorded either way.
+run_tests() {
+    local preset=$1
+    shift
+    local state=build/$preset/changed-tests.json junit=build/$preset/check-junit.xml
+    local select=()
+    if ((changed)); then
+        local regex
+        regex=$(tools/changed_tests.py select "$preset" "$state") || return 1
+        if [[ -z $regex ]]; then
+            echo "No test's inputs changed since it last passed."
+            return 0
+        fi
+        select=(-R "$regex")
+    fi
+    rm -f "$junit"
+    ctest --preset "$preset" --output-junit "$PWD/$junit" "${select[@]}" "$@"
+    local rc=$?
+    tools/changed_tests.py record "$state" "$junit" "${built_at[$preset]:-0}"
+    return $rc
+}
+
+# 1. Seconds: formatting and cppcheck.
 step "configure" cmake --preset asan
 step "format-check" cmake --build --preset asan --target format-check
-
-for preset in asan msan tsan release gcc tidy; do
-    step "$preset: build + test" cmake --workflow --preset "$preset"
-done
-
 step "cppcheck" cmake --build --preset asan --target cppcheck
 
-step "fuzz: build + corpus" cmake --workflow --preset fuzz
-for source in fuzz/fuzz_*.c; do
-    target=${source#fuzz/fuzz_}
-    target=${target%.c}
-    step "fuzz: $target for ${fuzz_seconds}s" tools/fuzz.sh "$target" "$fuzz_seconds"
+# 2. Builds: compile errors, warnings, gcc -fanalyzer and clang-tidy, before any test.
+if [[ $tier == quick ]]; then
+    presets=(release)
+else
+    presets=(release asan msan tsan gcc tidy fuzz)
+fi
+for preset in "${presets[@]}"; do
+    step "$preset: build" build "$preset"
 done
 
-step "coverage" tools/coverage.sh
-
-if [[ -z ${RIFOSH_SKIP_BENCH:-} ]]; then
-    step "bench vs baseline" tools/bench.sh
+# 3. Tests, fastest feedback first. tidy's build is its check: its tests would repeat asan's.
+if [[ $tier == quick ]]; then
+    step "release: test (not slow)" run_tests release -LE slow
+else
+    step "release: test" run_tests release
+    step "asan: test" run_tests asan
+    step "msan: test" run_tests msan
+    step "tsan: test" run_tests tsan
+    step "fuzz: corpus" run_tests fuzz
 fi
 
-printf '\n\033[1mSummary\033[0m\n'
-printf '  %s\n' "${results[@]}"
-if [[ -z ${RIFOSH_GOLDEN_DIR:-} || -z ${RIFOSH_MODEL:-} || -z ${RIFOSH_DRAFT:-} ]]; then
-    printf '  (some model tests did not run: set RIFOSH_GOLDEN_DIR, RIFOSH_MODEL and RIFOSH_DRAFT)\n'
+# 4. The full gate only.
+if [[ $tier == full ]]; then
+    step "gcc: test" run_tests gcc
+    for source in fuzz/fuzz_*.c; do
+        target=${source#fuzz/fuzz_}
+        target=${target%.c}
+        step "fuzz: $target for ${fuzz_seconds}s" tools/fuzz.sh "$target" "$fuzz_seconds"
+    done
+    step "coverage" tools/coverage.sh
+    if [[ -z ${RIFOSH_SKIP_BENCH:-} ]]; then
+        step "bench vs baseline" tools/bench.sh
+    fi
 fi
+
+summary
 exit "$failed"
