@@ -19,6 +19,7 @@ enum {
     /* per token of a batch: the 48 visit outputs (~113 K), then one visit's temporaries */
     ARENA_FLOATS = 1 << 19,
     MAX_BLOCKS = RF_MIX_MAX_STATES - 1,
+    ROUTER_COUNTERS = RF_PREFILL_MAX / RF_BATCH_MAX,
     /* Channel offsets of the four convolutions in a visit's history (llama.cpp's order). */
     CONV_K = 0,
     CONV_V = RF_KV_WIDTH,
@@ -69,9 +70,9 @@ struct rf_forward {
     int32_t *zero_id; /* a device 0: dense Q4_K runs as one "expert" of the MoE kernel */
     int32_t *ids;     /* the current visit's experts, RF_PREFILL_MAX x RF_EXPERTS_USED */
     float *expert_weights;
-    float *logits;                /* RF_BATCH_MAX x RF_VOCAB_PADDED */
-    int32_t *argmax;              /* RF_BATCH_MAX */
-    uint32_t *counter;            /* rf_router_f32's, 0 between launches */
+    float *logits;     /* RF_BATCH_MAX x RF_VOCAB_PADDED */
+    int32_t *argmax;   /* RF_BATCH_MAX */
+    uint32_t *counter; /* rf_router_f32's, RF_PREFILL_MAX / RF_BATCH_MAX, 0 between launches */
     struct rf_moe_groups *groups; /* the current visit's experts, grouped (batches) */
     struct rf_moe_sorted *sorted; /* the same sorted, for a prefill batch */
     float *features;              /* null, or RF_PREFILL_MAX x RF_FEATURES x RF_HIDDEN */
@@ -248,25 +249,22 @@ static struct view control(struct rf_forward *f, const struct rf_layer *layer, i
                            struct view cur, struct view message)
 {
     float *out = scratch(f, (size_t)f->n * RF_HIDDEN);
-    float *low = scratch(f, (size_t)f->n * RF_LOOP_RANK);
-    for (uint32_t t0 = 0; t0 < f->n; t0 += RF_BATCH_MAX) {
-        const struct rf_loop_controller_args args = {
-            .cur = cur.p + t0 * cur.stride,
-            .message = message.p + t0 * message.stride,
-            .down = (const float *)(const void *)layer->ctrl_down[c].data,
-            .gain = (const float *)(const void *)layer->ctrl_gain[c].data,
-            .forget = (const float *)(const void *)layer->ctrl_forget[c].data,
-            .n = RF_HIDDEN,
-            .rank = RF_LOOP_RANK,
-            .eps = 1e-6f,
-            .low = low + (size_t)t0 * RF_LOOP_RANK,
-            .out = out + (size_t)t0 * RF_HIDDEN,
-            .tokens = tile(f, t0),
-            .cur_stride = cur.stride,
-            .message_stride = message.stride,
-        };
-        LAUNCH(f, rf_loop_controller(&args, f->stream));
-    }
+    const struct rf_loop_controller_args args = {
+        .cur = cur.p,
+        .message = message.p,
+        .down = (const float *)(const void *)layer->ctrl_down[c].data,
+        .gain = (const float *)(const void *)layer->ctrl_gain[c].data,
+        .forget = (const float *)(const void *)layer->ctrl_forget[c].data,
+        .n = RF_HIDDEN,
+        .rank = RF_LOOP_RANK,
+        .eps = 1e-6f,
+        .low = scratch(f, (size_t)f->n * RF_LOOP_RANK),
+        .out = out,
+        .tokens = f->n,
+        .cur_stride = cur.stride,
+        .message_stride = message.stride,
+    };
+    LAUNCH(f, rf_loop_controller(&args, f->stream));
     return dense(out);
 }
 
@@ -279,7 +277,7 @@ static float *history(const struct rf_forward *f, int slot, uint32_t channel)
  * is never rewound (the backups cost ~0.2 ms a token). */
 static float *backup(const struct rf_forward *f, int slot, uint32_t channel)
 {
-    if (f->n < 2) {
+    if (f->n < 2 || f->n > RF_BATCH_MAX) { /* nor for a prefill batch, never rewound */
         return nullptr;
     }
     return f->backup + ((size_t)slot * RF_CONV_CHANNELS + channel) * RF_CONV_BACKUP;
@@ -673,34 +671,31 @@ static void experts_tile(struct rf_forward *f, const struct rf_layer *layer, int
     }
 }
 
-/* The experts of a prefill batch: routed a tile at a time, then the picks sorted by expert
- * and each expert's rows read once for all its picks. */
+/* The experts of a prefill batch: routed, then the picks sorted by expert and each expert's
+ * rows read once for all its picks. */
 static void experts_prefill(struct rf_forward *f, const struct rf_layer *layer, const float *x,
                             float *out)
 {
     const struct rf_model *m = f->m;
     const uint32_t n = f->n;
-    for (uint32_t t0 = 0; t0 < n; t0 += RF_BATCH_MAX) {
-        const uint32_t tn = tile(f, t0);
-        const struct rf_router_f32_args args = {
-            .weights = (const float *)(const void *)layer->router.data,
-            .x = x + (size_t)t0 * RF_HIDDEN,
-            .k = RF_HIDDEN,
-            .bias = layer->router_bias,
-            .n_expert = RF_EXPERTS,
-            .n_used = RF_EXPERTS_USED,
-            .scale = m->expert_weights_scale,
-            .logits = scratch(f, (size_t)tn * RF_EXPERTS),
-            .probs = nullptr,
-            .ids = f->ids + (size_t)t0 * RF_EXPERTS_USED,
-            .norm = scratch(f, (size_t)tn * RF_EXPERTS_USED),
-            .scaled = f->expert_weights + (size_t)t0 * RF_EXPERTS_USED,
-            .counter = f->counter,
-            .tokens = tn,
-            .groups = nullptr,
-        };
-        LAUNCH(f, rf_router_f32(&args, f->stream));
-    }
+    const struct rf_router_f32_args args = {
+        .weights = (const float *)(const void *)layer->router.data,
+        .x = x,
+        .k = RF_HIDDEN,
+        .bias = layer->router_bias,
+        .n_expert = RF_EXPERTS,
+        .n_used = RF_EXPERTS_USED,
+        .scale = m->expert_weights_scale,
+        .logits = scratch(f, (size_t)n * RF_EXPERTS),
+        .probs = nullptr,
+        .ids = f->ids,
+        .norm = scratch(f, (size_t)n * RF_EXPERTS_USED),
+        .scaled = f->expert_weights,
+        .counter = f->counter,
+        .tokens = n,
+        .groups = nullptr,
+    };
+    LAUNCH(f, rf_router_f32(&args, f->stream));
     const uint32_t picks = n * RF_EXPERTS_USED;
     LAUNCH(f, rf_moe_sort(f->ids, picks, RF_EXPERTS, f->sorted, f->stream));
     struct view in = dense(x);
@@ -750,22 +745,19 @@ static float *experts(struct rf_forward *f, const struct rf_layer *layer, int sl
 static void conv_add(struct rf_forward *f, const float *weight, int slot, uint32_t channel,
                      float *x, const float *base, float *sum)
 {
-    for (uint32_t t0 = 0; t0 < f->n; t0 += RF_BATCH_MAX) {
-        const size_t at = (size_t)t0 * RF_HIDDEN;
-        const struct rf_conv_args args = {
-            .x = x + at,
-            .weight = weight,
-            .history = history(f, slot, channel),
-            .backup = backup(f, slot, channel),
-            .channels = RF_HIDDEN,
-            .inv_scale = 1.0f / sqrtf(5.0f),
-            .y = x + at,
-            .base = base != nullptr ? base + at : nullptr,
-            .sum = sum != nullptr ? sum + at : nullptr,
-            .tokens = tile(f, t0),
-        };
-        LAUNCH(f, rf_short_conv(&args, f->stream));
-    }
+    const struct rf_conv_args args = {
+        .x = x,
+        .weight = weight,
+        .history = history(f, slot, channel),
+        .backup = backup(f, slot, channel),
+        .channels = RF_HIDDEN,
+        .inv_scale = 1.0f / sqrtf(5.0f),
+        .y = x,
+        .base = base,
+        .sum = sum,
+        .tokens = f->n,
+    };
+    LAUNCH(f, rf_short_conv(&args, f->stream));
 }
 
 /* The previous loop pass's blocks after its first core block, and its output. */
@@ -1168,7 +1160,7 @@ bool rf_forward_create(const struct rf_model *model, const struct rf_forward_opt
         RF_HIP_CHECK(hipMalloc(&weights, used * sizeof(float))) &&
         RF_HIP_CHECK(hipMalloc(&logits, (size_t)RF_BATCH_MAX * RF_VOCAB_PADDED * sizeof(float))) &&
         RF_HIP_CHECK(hipMalloc(&argmax, RF_BATCH_MAX * sizeof(int32_t))) &&
-        RF_HIP_CHECK(hipMalloc(&counter, sizeof(uint32_t))) &&
+        RF_HIP_CHECK(hipMalloc(&counter, ROUTER_COUNTERS * sizeof(uint32_t))) &&
         RF_HIP_CHECK(hipMalloc(&groups, sizeof(struct rf_moe_groups))) &&
         RF_HIP_CHECK(hipMalloc(&sorted, sizeof(struct rf_moe_sorted))) &&
         (!options->features || RF_HIP_CHECK(hipMalloc(&features, features_bytes()))) &&
@@ -1197,7 +1189,7 @@ bool rf_forward_create(const struct rf_model *model, const struct rf_forward_opt
     f->tier_scores = tier_scores;
     f->tier_threshold = tier_threshold;
     ok = ok && RF_HIP_CHECK(hipMemset(f->zero_id, 0, sizeof(int32_t))) &&
-         RF_HIP_CHECK(hipMemset(f->counter, 0, sizeof(uint32_t))) &&
+         RF_HIP_CHECK(hipMemset(f->counter, 0, ROUTER_COUNTERS * sizeof(uint32_t))) &&
          RF_HIP_CHECK(hipMemset(f->attn_counters, 0,
                                 (size_t)RF_BATCH_MAX * RF_HEADS_KV * sizeof(uint32_t))) &&
          rf_forward_reset(f);

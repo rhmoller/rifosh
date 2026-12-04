@@ -633,7 +633,8 @@ __global__ __launch_bounds__(threads) void control_down_kernel(rf_loop_controlle
     const unsigned first = blockIdx.x * control_down_rows;
     float4 wv[control_down_rows][2][control_quads];
     control_rows(a.down, first, a.rank, a.n, wv);
-    for (unsigned t = 0; t < a.tokens; t++) {
+    const uint32_t end = min(a.tokens, (blockIdx.y + 1) * RF_BATCH_MAX);
+    for (unsigned t = blockIdx.y * RF_BATCH_MAX; t < end; t++) {
         control_down_token(a, t, first, wv);
     }
 }
@@ -661,7 +662,8 @@ __global__ __launch_bounds__(threads) void control_up_kernel(rf_loop_controller_
         g[u] = in ? reinterpret_cast<const float4 *>(a.gain)[at] : float4{};
         f[u] = in ? reinterpret_cast<const float4 *>(a.forget)[at] : float4{};
     }
-    for (unsigned t = 0; t < a.tokens; t++) {
+    const uint32_t end = min(a.tokens, (blockIdx.y + 1) * RF_BATCH_MAX);
+    for (unsigned t = blockIdx.y * RF_BATCH_MAX; t < end; t++) {
         const float4 l =
             reinterpret_cast<const float4 *>(a.low + static_cast<size_t>(t) * a.rank)[lane];
         const float *cur = a.cur + t * a.cur_stride;
@@ -1480,8 +1482,12 @@ __global__ __launch_bounds__(router_max_experts) void router_f32_kernel(rf_route
 {
     const unsigned row = blockIdx.x * router_waves + threadIdx.x / wave;
     const unsigned lane = threadIdx.x % wave;
+    // workgroup row y: tokens 8 y .. 8 y + 7, with counter y
+    const uint32_t first = blockIdx.y * RF_BATCH_MAX;
+    const uint32_t end = min(a.tokens, first + RF_BATCH_MAX);
+    uint32_t *counter = a.counter + blockIdx.y;
     if (threadIdx.x < router_waves * wave && row < a.n_expert) {
-        for (unsigned t = 0; t < a.tokens; t++) {
+        for (unsigned t = first; t < end; t++) {
             const float acc = matvec_f32_row(a.weights, a.k, a.x + t * a.x_stride, row, lane);
             if (lane == 0) {
                 a.logits[static_cast<size_t>(t) * a.n_expert + row] = acc;
@@ -1492,14 +1498,14 @@ __global__ __launch_bounds__(router_max_experts) void router_f32_kernel(rf_route
     __threadfence();
     __syncthreads();
     if (threadIdx.x == 0) {
-        last = atomicAdd(a.counter, 1U) == gridDim.x - 1;
+        last = atomicAdd(counter, 1U) == gridDim.x - 1;
     }
     __syncthreads();
     if (!last) {
         return;
     }
     __threadfence();
-    for (unsigned t = 0; t < a.tokens; t++) {
+    for (unsigned t = first; t < end; t++) {
         const size_t e = static_cast<size_t>(t) * a.n_expert;
         const size_t u = static_cast<size_t>(t) * a.n_used;
         route(a.logits + e, a.bias, a.n_expert, a.n_used,
@@ -1511,7 +1517,7 @@ __global__ __launch_bounds__(router_max_experts) void router_f32_kernel(rf_route
         group_picks(a.ids, a.tokens * a.n_used, a.groups);
     }
     if (threadIdx.x == 0) {
-        *a.counter = 0; // for the next launch
+        *counter = 0; // for the next launch
     }
 }
 
@@ -1795,13 +1801,17 @@ extern "C" hipError_t rf_loop_controller(const struct rf_loop_controller_args *a
     a.cur_stride = a.cur_stride > 0 ? a.cur_stride : a.n;
     a.message_stride = a.message_stride > 0 ? a.message_stride : a.n;
     if (a.rank != control_rank || a.n == 0 || a.n > RF_NORM_MAX_N || a.n % 4 != 0 ||
-        a.tokens > RF_BATCH_MAX || a.cur_stride % 4 != 0 || a.message_stride % 4 != 0 ||
+        a.tokens > RF_TOKENS_MAX || a.cur_stride % 4 != 0 || a.message_stride % 4 != 0 ||
         !aligned16(a.cur) || !aligned16(a.message) || !aligned16(a.down) || !aligned16(a.low) ||
         !aligned16(a.gain) || !aligned16(a.forget)) {
         return hipErrorInvalidValue;
     }
-    control_down_kernel<<<groups_for(a.rank, control_down_rows), threads, 0, stream>>>(a);
-    control_up_kernel<<<groups_for(a.n, control_up_channels), threads, 0, stream>>>(a);
+    // workgroup row y takes tokens 8 y .. 8 y + 7, as a batch of its own would
+    const unsigned chunks = groups_for(a.tokens, RF_BATCH_MAX);
+    control_down_kernel<<<dim3(groups_for(a.rank, control_down_rows), chunks), threads, 0,
+                          stream>>>(a);
+    control_up_kernel<<<dim3(groups_for(a.n, control_up_channels), chunks), threads, 0, stream>>>(
+        a);
     return hipGetLastError();
 }
 
@@ -1824,7 +1834,7 @@ extern "C" hipError_t rf_short_conv(const rf_conv_args *args, hipStream_t stream
     rf_conv_args a = *args;
     a.tokens = a.tokens > 0 ? a.tokens : 1;
     if ((a.taps != nullptr && (a.heads == 0 || a.channels % a.heads != 0)) ||
-        a.tokens > RF_BATCH_MAX) {
+        a.tokens > (a.backup != nullptr ? uint32_t{RF_BATCH_MAX} : uint32_t{RF_TOKENS_MAX})) {
         return hipErrorInvalidValue;
     }
     if (a.channels == 0) {
@@ -2010,11 +2020,13 @@ extern "C" hipError_t rf_router_f32(const rf_router_f32_args *args, hipStream_t 
     a.x_stride = a.x_stride > 0 ? a.x_stride : a.k;
     if (a.n_expert == 0 || a.n_expert > router_max_experts || a.n_used == 0 ||
         a.n_used > router_max_used || a.n_used > a.n_expert || a.k % 4 != 0 ||
-        a.x_stride % 4 != 0 || a.tokens > RF_BATCH_MAX || a.tokens * a.n_used > RF_MOE_MAX_PICKS ||
-        !aligned16(a.weights) || !aligned16(a.x) || a.counter == nullptr) {
+        a.x_stride % 4 != 0 || a.tokens > RF_TOKENS_MAX ||
+        (a.groups != nullptr && a.tokens * a.n_used > RF_MOE_MAX_PICKS) || !aligned16(a.weights) ||
+        !aligned16(a.x) || a.counter == nullptr) {
         return hipErrorInvalidValue;
     }
-    router_f32_kernel<<<groups_for(a.n_expert, router_waves), router_max_experts, 0, stream>>>(a);
+    const dim3 grid(groups_for(a.n_expert, router_waves), groups_for(a.tokens, RF_BATCH_MAX));
+    router_f32_kernel<<<grid, router_max_experts, 0, stream>>>(a);
     return hipGetLastError();
 }
 

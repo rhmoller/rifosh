@@ -30,6 +30,7 @@ extern "C" {
 enum {
     RF_NORM_MAX_N = 3072,
     RF_BATCH_MAX = 8,                 /* tokens per batched launch */
+    RF_TOKENS_MAX = 1 << 16,          /* tokens of the launchers that take more (say so) */
     RF_CONV_BACKUP = 3 + RF_BATCH_MAX /* floats per channel of a convolution backup */
 };
 
@@ -107,8 +108,8 @@ struct rf_norm_after {
  *   low    = down [rms_norm(cur); rms_norm(message)]       (rank values; eps, no weight)
  *   out    = (cur - tanh(forget low) * cur) + tanh(gain low) * message
  * down is rank x 2n, gain and forget n x rank, all F32. rank must be 64; n at most
- * RF_NORM_MAX_N. low (rank floats) is scratch. low, gain and forget must be 16-byte aligned.
- * Two launches.
+ * RF_NORM_MAX_N. low (rank floats a token) is scratch. low, gain and forget must be 16-byte
+ * aligned. Up to RF_TOKENS_MAX tokens, each with the bits it gets alone. Two launches.
  */
 struct rf_loop_controller_args {
     const float *cur;
@@ -151,7 +152,8 @@ struct rf_loop_controller_args {
  * and the history becomes [h1, h2, x]. Token t's x, y, base and sum start at t * channels;
  * its taps at taps + t * taps_stride (0: heads * 4). y may be x.
  * With backup (channels * RF_CONV_BACKUP floats), the old history and the inputs are kept
- * there, so that rf_conv_rollback can undo tokens of the batch.
+ * there, so that rf_conv_rollback can undo tokens of the batch; then at most RF_BATCH_MAX
+ * tokens, otherwise up to RF_TOKENS_MAX.
  */
 struct rf_conv_args {
     const float *x;
@@ -320,8 +322,9 @@ struct rf_attention_prep_args {
 /*
  * The router's logits = weights x (rf_matvec_f32: F32 weights, n_expert x k), then rf_router,
  * then scaled = norm * scale (rf_scale), in one launch: the same bits as the three calls.
- * counter is a device uint32 that must be 0; the kernel leaves it 0. One launch at a time
- * per counter.
+ * Up to RF_TOKENS_MAX tokens (RF_BATCH_MAX with groups). counter points at one device uint32
+ * per RF_BATCH_MAX tokens, all 0; the kernel leaves them 0. One launch at a time per
+ * counter.
  */
 struct rf_router_f32_args {
     const float *weights;

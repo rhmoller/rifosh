@@ -1254,9 +1254,19 @@ RF_TEST(bad_arguments_are_rejected)
     expect_invalid(rf_mix(many, f, 1, 16, 1e-6f, 1.0f, f, nullptr));
     expect_invalid(rf_clip(f, nullptr, 2, 16, 0.0f, 1.0f, nullptr));
     expect_invalid(short_conv(f, f, f, 3, f, 16, 1.0f, f));
-    const struct rf_conv_args too_many = {
-        .x = f, .weight = f, .history = f, .channels = 16, .y = f, .tokens = RF_BATCH_MAX + 1};
+    /* a backup holds a batch; without one, up to RF_TOKENS_MAX */
+    const struct rf_conv_args too_many = {.x = f,
+                                          .weight = f,
+                                          .history = f,
+                                          .backup = f,
+                                          .channels = 16,
+                                          .y = f,
+                                          .tokens = RF_BATCH_MAX + 1};
     expect_invalid(rf_short_conv(&too_many, nullptr));
+    struct rf_conv_args far_too_many = too_many;
+    far_too_many.backup = nullptr;
+    far_too_many.tokens = RF_TOKENS_MAX + 1;
+    expect_invalid(rf_short_conv(&far_too_many, nullptr));
     const struct rf_conv_args sum_with_taps = {.x = f,
                                                .weight = f,
                                                .taps = f,

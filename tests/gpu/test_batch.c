@@ -446,7 +446,7 @@ RF_TEST(mix_gives_each_token_its_own_bits)
 RF_TEST(loop_controller_gives_each_token_its_own_bits)
 {
     require_gpu();
-    const uint32_t tokens = 6;
+    const uint32_t tokens = 2 * RF_BATCH_MAX + 5; /* workgroup rows of 8, 8 and 5 tokens */
     const uint32_t rank = 64;
     const size_t cur_stride = 3 * N; /* as a mix column */
     float *cur = random_device(tokens * cur_stride, 1, 4.0f);
@@ -483,7 +483,7 @@ RF_TEST(loop_controller_gives_each_token_its_own_bits)
     a.cur_stride = N + 2; /* not a whole number of float4s */
     expect_invalid(rf_loop_controller(&a, nullptr));
     a.cur_stride = N;
-    a.tokens = RF_BATCH_MAX + 1;
+    a.tokens = RF_TOKENS_MAX + 1;
     expect_invalid(rf_loop_controller(&a, nullptr));
     void *all[] = {cur, message, w, low, out, one};
     for (size_t i = 0; i < sizeof all / sizeof all[0]; i++) {
@@ -491,10 +491,11 @@ RF_TEST(loop_controller_gives_each_token_its_own_bits)
     }
 }
 
-/* A batch of convolutions against one token at a time, then rollback to each prefix. */
-static void check_conv(bool taps, bool add)
+/* A batch of convolutions against one token at a time, then rollback to each prefix (with a
+ * backup: up to RF_BATCH_MAX tokens). */
+static void check_conv(bool taps, bool add, uint32_t tokens)
 {
-    const uint32_t tokens = 7;
+    const bool keep = tokens <= RF_BATCH_MAX;
     const uint32_t heads = 4;
     const uint32_t channels = 512;
     float *x = random_device((size_t)tokens * channels, 1, 2.0f);
@@ -513,7 +514,7 @@ static void check_conv(bool taps, bool add)
                                        .taps = tap,
                                        .heads = heads,
                                        .history = history,
-                                       .backup = backup,
+                                       .backup = keep ? backup : nullptr,
                                        .channels = channels,
                                        .inv_scale = 1.0f / 3.0f,
                                        .y = y,
@@ -550,10 +551,15 @@ static void check_conv(bool taps, bool add)
                                         hipMemcpyDeviceToDevice)));
     }
     same_bits("history after the batch", tokens, history, h, h_bytes);
-    for (uint32_t keep = 0; keep <= tokens; keep++) {
-        RF_CHECK(RF_HIP_CHECK(rf_conv_rollback(history, backup, channels, keep, nullptr)));
-        same_bits("rolled back history", keep, history, after + (size_t)keep * channels * 3,
+    for (uint32_t accepted = 0; keep && accepted <= tokens; accepted++) {
+        RF_CHECK(RF_HIP_CHECK(rf_conv_rollback(history, backup, channels, accepted, nullptr)));
+        same_bits("rolled back history", accepted, history, after + (size_t)accepted * channels * 3,
                   h_bytes);
+    }
+    if (keep) { /* a backup holds at most a batch */
+        struct rf_conv_args more = batch;
+        more.tokens = RF_BATCH_MAX + 1;
+        expect_invalid(rf_short_conv(&more, nullptr));
     }
     void *all[] = {x, weight, tap, base, history, start, backup, y, sum, h, after, y1, sum1};
     for (size_t i = 0; i < sizeof all / sizeof all[0]; i++) {
@@ -564,9 +570,11 @@ static void check_conv(bool taps, bool add)
 RF_TEST(convolution_gives_each_token_its_own_bits_and_rolls_back)
 {
     require_gpu();
-    check_conv(false, false);
-    check_conv(true, false);
-    check_conv(false, true);
+    check_conv(false, false, 7);
+    check_conv(true, false, 7);
+    check_conv(false, true, 7);
+    check_conv(true, false, 3 * RF_BATCH_MAX + 2); /* no backup: any number of tokens */
+    check_conv(false, true, 3 * RF_BATCH_MAX + 2);
 }
 
 enum : uint32_t {
@@ -869,6 +877,70 @@ RF_TEST(router_gives_each_token_its_own_bits_and_groups_the_picks)
     expect_invalid(rf_router_f32(&too_many, nullptr));
     void *all[] = {w,       bias,   x,       logits, probs, ids, norm,   scaled,
                    counter, groups, groups1, ids1,   norm1, one, scaled1};
+    for (size_t i = 0; i < sizeof all / sizeof all[0]; i++) {
+        release(all[i]);
+    }
+}
+
+/* Without groups, more than a batch: workgroup rows of 8 tokens, a counter each. */
+RF_TEST(router_takes_any_number_of_tokens_without_groups)
+{
+    require_gpu();
+    enum : uint32_t {
+        E = 128,
+        K = 512,
+        TOKENS = 2 * RF_BATCH_MAX + 3,
+        CHUNKS = 3,
+        PICKED = 8
+    };
+    float *w = random_device((size_t)E * K, 1, 0.05f);
+    float *bias = random_device(E, 2, 0.1f);
+    float *x = random_device((size_t)TOKENS * K, 3, 1.0f);
+    float *logits = device_alloc((size_t)TOKENS * E * sizeof(float));
+    int32_t *ids = device_alloc((size_t)TOKENS * PICKED * sizeof(int32_t));
+    float *norm = device_alloc((size_t)TOKENS * PICKED * sizeof(float));
+    float *scaled = device_alloc((size_t)TOKENS * PICKED * sizeof(float));
+    uint32_t *counter = device_alloc(CHUNKS * sizeof(uint32_t));
+    const struct rf_router_f32_args a = {.weights = w,
+                                         .x = x,
+                                         .k = K,
+                                         .bias = bias,
+                                         .n_expert = E,
+                                         .n_used = PICKED,
+                                         .scale = 2.5f,
+                                         .logits = logits,
+                                         .ids = ids,
+                                         .norm = norm,
+                                         .scaled = scaled,
+                                         .counter = counter,
+                                         .tokens = TOKENS};
+    RF_CHECK(RF_HIP_CHECK(rf_router_f32(&a, nullptr)));
+    float *one = device_alloc((size_t)E * sizeof(float));
+    int32_t *ids1 = device_alloc(PICKED * sizeof(int32_t));
+    float *norm1 = device_alloc(PICKED * sizeof(float));
+    float *scaled1 = device_alloc(PICKED * sizeof(float));
+    for (uint32_t t = 0; t < TOKENS; t++) {
+        struct rf_router_f32_args alone = a;
+        alone.x = x + (size_t)t * K;
+        alone.tokens = 1;
+        alone.logits = one;
+        alone.ids = ids1;
+        alone.norm = norm1;
+        alone.scaled = scaled1;
+        RF_CHECK(RF_HIP_CHECK(rf_router_f32(&alone, nullptr)));
+        same_bits("router logits", t, logits + (size_t)t * E, one, E * sizeof(float));
+        same_bits("router ids", t, ids + (size_t)t * PICKED, ids1, PICKED * sizeof(int32_t));
+        same_bits("router scaled", t, scaled + (size_t)t * PICKED, scaled1, PICKED * sizeof(float));
+    }
+    uint32_t left[CHUNKS] = {1, 1, 1};
+    RF_CHECK(RF_HIP_CHECK(hipMemcpy(left, counter, sizeof left, hipMemcpyDeviceToHost)));
+    for (uint32_t c = 0; c < CHUNKS; c++) {
+        RF_CHECK_UINT_EQ(left[c], 0);
+    }
+    struct rf_router_f32_args too_many = a;
+    too_many.tokens = RF_TOKENS_MAX + 1;
+    expect_invalid(rf_router_f32(&too_many, nullptr));
+    void *all[] = {w, bias, x, logits, ids, norm, scaled, counter, one, ids1, norm1, scaled1};
     for (size_t i = 0; i < sizeof all / sizeof all[0]; i++) {
         release(all[i]);
     }
