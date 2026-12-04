@@ -57,6 +57,8 @@ struct buffers {
     float *host_y;
     double *magnitude; /* sum |w * x| per row, from the CPU */
     float *w;          /* one dequantized row */
+    float *router;     /* device: 8 router weights */
+    float *s;          /* device: 8 x 1152 SITU outputs */
 };
 
 static launcher launcher_for(enum rf_qtype type)
@@ -167,7 +169,67 @@ static bool run_both(const struct device_tensor *d, const struct buffers *b, con
 
 struct totals {
     struct stats gate_up_rounded, gate_up_f32, down_rounded, down_f32;
+    struct stats sum_rounded; /* rf_moe_matvec_sum on llama.cpp's rounded SITU output */
+    struct stats fused_f32;   /* gate+up+SITU, then down+sum, all in f32, from the MoE input */
 };
+
+typedef hipError_t (*sum_launcher)(const uint8_t *weights, size_t expert_stride, uint32_t rows,
+                                   uint32_t k, const int32_t *ids, const float *expert_weights,
+                                   uint32_t n_ids, const float *x, float *y, hipStream_t stream);
+
+/*
+ * The fused kernels for one token, against ffn_moe_out. Runs after run_both for the down
+ * product, which leaves the token's ids in b->ids and sum |w * x| per (expert, row) of the
+ * golden SITU input in b->magnitude; the tolerance scale is sum_i |router_i| times that.
+ *   1. rf_moe_matvec_sum_* on llama.cpp's rounding of the golden SITU output (tight);
+ *   2. rf_moe_matvec_situ_q4_k on the golden MoE input, then rf_moe_matvec_sum_*: rifosh's
+ *      f32 pipeline (reported).
+ */
+static bool run_fused(const struct device_tensor *gu, const struct device_tensor *dn,
+                      const struct buffers *b, const float *x, const float *situ, const float *norm,
+                      const float *golden, struct totals *t)
+{
+    const sum_launcher sum =
+        dn->t->type == RF_Q8_0 ? rf_moe_matvec_sum_q8_0 : rf_moe_matvec_sum_q5_0;
+    const size_t down_stride = (size_t)HIDDEN * dn->row_bytes;
+    const size_t gate_up_stride = (size_t)2 * EXPERT_FF * gu->row_bytes;
+    float router[EXPERTS_USED];
+    for (size_t i = 0; i < EXPERTS_USED; i++) {
+        router[i] = norm[i] * 8.0f; /* expert_weights_scale, as ggml_scale applies it */
+        if (!rf_ggml_round_input(dn->t->type, situ + i * EXPERT_FF, EXPERT_FF,
+                                 b->host_x + i * EXPERT_FF)) {
+            return false;
+        }
+    }
+    for (size_t r = 0; r < HIDDEN; r++) {
+        double magnitude = 0.0;
+        for (size_t i = 0; i < EXPERTS_USED; i++) {
+            magnitude += fabs((double)router[i]) * b->magnitude[i * HIDDEN + r];
+        }
+        b->magnitude[r] = magnitude; /* row r is read before any later row is written */
+    }
+    bool ok =
+        RF_HIP_CHECK(hipMemcpy(b->router, router, sizeof router, hipMemcpyHostToDevice)) &&
+        RF_HIP_CHECK(hipMemcpy(b->x, b->host_x, (size_t)EXPERTS_USED * EXPERT_FF * sizeof(float),
+                               hipMemcpyHostToDevice)) &&
+        RF_HIP_CHECK(sum(dn->data, down_stride, HIDDEN, EXPERT_FF, b->ids, b->router, EXPERTS_USED,
+                         b->x, b->y, nullptr)) &&
+        RF_HIP_CHECK(hipMemcpy(b->host_y, b->y, HIDDEN * sizeof(float), hipMemcpyDeviceToHost));
+    for (size_t r = 0; r < HIDDEN && ok; r++) {
+        stats_add(&t->sum_rounded, (double)b->host_y[r], (double)golden[r], b->magnitude[r]);
+    }
+    ok = ok && RF_HIP_CHECK(hipMemcpy(b->x, x, HIDDEN * sizeof(float), hipMemcpyHostToDevice)) &&
+         RF_HIP_CHECK(rf_moe_matvec_situ_q4_k(gu->data, gate_up_stride, 2 * EXPERT_FF, HIDDEN,
+                                              b->ids, EXPERTS_USED, b->x, 0, 4.0f, 25.0f, b->s,
+                                              nullptr)) &&
+         RF_HIP_CHECK(sum(dn->data, down_stride, HIDDEN, EXPERT_FF, b->ids, b->router, EXPERTS_USED,
+                          b->s, b->y, nullptr)) &&
+         RF_HIP_CHECK(hipMemcpy(b->host_y, b->y, HIDDEN * sizeof(float), hipMemcpyDeviceToHost));
+    for (size_t r = 0; r < HIDDEN && ok; r++) {
+        stats_add(&t->fused_f32, (double)b->host_y[r], (double)golden[r], b->magnitude[r]);
+    }
+    return ok;
+}
 
 /* Loads one visit's five tensors and runs both products for each of its tokens. */
 static bool run_visit(const struct golden *g, int step, int slot, const struct device_tensor *gu,
@@ -176,13 +238,14 @@ static bool run_visit(const struct golden *g, int step, int slot, const struct d
     static const struct {
         const char *base;
         const char *suffix;
-    } names[5] = {
+    } names[7] = {
         {"ffn_moe_topk", ""},      {"ffn_moe_gate_up", ".src1"}, {"ffn_moe_gate_up", ""},
-        {"ffn_moe_down", ".src1"}, {"ffn_moe_down", ""},
+        {"ffn_moe_down", ".src1"}, {"ffn_moe_down", ""},         {"ffn_moe_weights_norm", ""},
+        {"ffn_moe_out", ""},
     };
-    struct rf_tensor tensors[5] = {0};
+    struct rf_tensor tensors[7] = {0};
     bool ok = true;
-    for (int i = 0; i < 5 && ok; i++) {
+    for (int i = 0; i < 7 && ok; i++) {
         char name[96];
         snprintf(name, sizeof name, "%s-%d%s", names[i].base, slot, names[i].suffix);
         const struct entry *e = golden_find(g, step, name);
@@ -198,7 +261,8 @@ static bool run_visit(const struct golden *g, int step, int slot, const struct d
          tensors[1].count == (size_t)HIDDEN * n &&
          tensors[2].count == (size_t)HIDDEN * EXPERTS_USED * n &&
          tensors[3].count == (size_t)EXPERT_FF * EXPERTS_USED * n &&
-         tensors[4].count == (size_t)HIDDEN * EXPERTS_USED * n;
+         tensors[4].count == (size_t)HIDDEN * EXPERTS_USED * n &&
+         tensors[5].count == (size_t)EXPERTS_USED * n && tensors[6].count == (size_t)HIDDEN * n;
     for (size_t tok = 0; tok < n && ok; tok++) {
         const int32_t *ids = (const int32_t *)tensors[0].data + tok * EXPERTS_USED;
         const size_t out = tok * EXPERTS_USED * HIDDEN;
@@ -206,9 +270,13 @@ static bool run_visit(const struct golden *g, int step, int slot, const struct d
                       (const float *)tensors[2].data + out, &t->gate_up_rounded, &t->gate_up_f32) &&
              run_both(dn, b, ids, (const float *)tensors[3].data + tok * EXPERTS_USED * EXPERT_FF,
                       EXPERT_FF, (const float *)tensors[4].data + out, &t->down_rounded,
-                      &t->down_f32);
+                      &t->down_f32) &&
+             run_fused(gu, dn, b, (const float *)tensors[1].data + tok * HIDDEN,
+                       (const float *)tensors[3].data + tok * EXPERTS_USED * EXPERT_FF,
+                       (const float *)tensors[5].data + tok * EXPERTS_USED,
+                       (const float *)tensors[6].data + tok * HIDDEN, t);
     }
-    for (int i = 0; i < 5; i++) {
+    for (int i = 0; i < 7; i++) {
         rf_tensor_free(&tensors[i]);
     }
     if (!ok) {
@@ -261,11 +329,13 @@ RF_TEST(kernels_match_llama_cpp_on_golden_inputs)
     b.host_y = malloc((size_t)EXPERTS_USED * HIDDEN * sizeof *b.host_y);
     b.magnitude = malloc((size_t)EXPERTS_USED * HIDDEN * sizeof *b.magnitude);
     b.w = malloc((size_t)HIDDEN * sizeof *b.w);
-    bool ok = b.host_x != nullptr && b.host_y != nullptr && b.magnitude != nullptr &&
-              b.w != nullptr &&
-              RF_HIP_CHECK(hipMalloc((void **)&b.ids, EXPERTS_USED * sizeof *b.ids)) &&
-              RF_HIP_CHECK(hipMalloc((void **)&b.x, (size_t)EXPERTS_USED * HIDDEN * sizeof *b.x)) &&
-              RF_HIP_CHECK(hipMalloc((void **)&b.y, (size_t)EXPERTS_USED * HIDDEN * sizeof *b.y));
+    bool ok =
+        b.host_x != nullptr && b.host_y != nullptr && b.magnitude != nullptr && b.w != nullptr &&
+        RF_HIP_CHECK(hipMalloc((void **)&b.ids, EXPERTS_USED * sizeof *b.ids)) &&
+        RF_HIP_CHECK(hipMalloc((void **)&b.x, (size_t)EXPERTS_USED * HIDDEN * sizeof *b.x)) &&
+        RF_HIP_CHECK(hipMalloc((void **)&b.y, (size_t)EXPERTS_USED * HIDDEN * sizeof *b.y)) &&
+        RF_HIP_CHECK(hipMalloc((void **)&b.router, EXPERTS_USED * sizeof *b.router)) &&
+        RF_HIP_CHECK(hipMalloc((void **)&b.s, (size_t)EXPERTS_USED * EXPERT_FF * sizeof *b.s));
     RF_CHECK(ok);
 
     struct totals t = {0};
@@ -282,8 +352,13 @@ RF_TEST(kernels_match_llama_cpp_on_golden_inputs)
     print_stats("gate_up, f32 input", &t.gate_up_f32);
     print_stats("down, input as llama.cpp", &t.down_rounded);
     print_stats("down, f32 input", &t.down_f32);
+    print_stats("down+sum, input as llama.cpp", &t.sum_rounded);
+    print_stats("gate_up+situ, down+sum, f32", &t.fused_f32);
     check_tight("gate_up", &t.gate_up_rounded);
     check_tight("down", &t.down_rounded);
+    check_tight("down+sum", &t.sum_rounded);
+    (void)RF_HIP_CHECK(hipFree(b.s));
+    (void)RF_HIP_CHECK(hipFree(b.router));
 
     (void)RF_HIP_CHECK(hipFree(b.y));
     (void)RF_HIP_CHECK(hipFree(b.x));

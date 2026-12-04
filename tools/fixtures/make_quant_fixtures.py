@@ -14,6 +14,8 @@ values (f32, shape block_weights x blocks, in the format of src/rf_tensor_file.h
         rows, including the last row of a tensor), 5 edge cases, 32 random
   q8_0  128 blocks: 72 real (two rows of blk.0.ffn_down_exps), 4 edge cases, 52 random
   q5_0  128 blocks: 72 real (two rows of blk.6.ffn_down_exps), 4 edge cases, 52 random
+  q6_k  64 blocks: 27 real (the first and last rows of output and a row of a Q6_K attn_v),
+        5 edge cases, 32 random
 
 Random blocks are random bytes with a random finite f16 in every f16 field. The q4_k output
 is byte-identical to what the earlier make_q4k_fixture.py wrote.
@@ -50,6 +52,7 @@ class Format:
 Q4_K = Format("q4_k", GGMLQuantizationType.Q4_K, 144, 256, (0, 2))
 Q8_0 = Format("q8_0", GGMLQuantizationType.Q8_0, 34, 32, (0,))
 Q5_0 = Format("q5_0", GGMLQuantizationType.Q5_0, 22, 32, (0,))
+Q6_K = Format("q6_k", GGMLQuantizationType.Q6_K, 210, 256, (208,))
 
 
 def real_blocks(reader, fmt, tensor_name, rows_wanted, shape):
@@ -126,6 +129,50 @@ def q5_0_edge_blocks():
     return blocks
 
 
+def dense_blocks(reader, fmt, tensor_name, rows_wanted):
+    """Blocks of the given rows (negative from the end) of a 2-D tensor."""
+    tensors = {t.name: t for t in reader.tensors}
+    t = tensors[tensor_name]
+    assert t.tensor_type == fmt.qtype, (t.name, t.tensor_type)
+    k, rows = (int(x) for x in t.shape)
+    raw = np.asarray(t.data).view(np.uint8).reshape(-1)
+    row_bytes = k // fmt.block_weights * fmt.block_bytes
+    out = []
+    for row in rows_wanted:
+        row = row % rows
+        out.append(raw[row * row_bytes:(row + 1) * row_bytes].copy())
+    return np.concatenate(out).reshape(-1, fmt.block_bytes)
+
+
+def first_q6_k_attn_v(reader):
+    for t in reader.tensors:
+        if t.name.endswith("attn_v.weight") and t.tensor_type == GGMLQuantizationType.Q6_K:
+            return t.name
+    raise SystemExit("no Q6_K attn_v in the model")
+
+
+def q6_k_edge_blocks():
+    blocks = np.zeros((5, 210), dtype=np.uint8)
+    # 0: all zero.
+    # 1: d = 1, scales 127, every quant 63 (ql and qh all ones).
+    blocks[1, 0:192] = 0xFF
+    blocks[1, 192:208] = 0x7F
+    blocks[1, 208:210] = f16(1.0)
+    # 2: negative d, scales -128 and counting, mixed quants.
+    blocks[2, 0:128] = np.arange(128, dtype=np.uint8) * 11
+    blocks[2, 128:192] = np.arange(64, dtype=np.uint8) * 37
+    blocks[2, 192:208] = (np.arange(16) * 17 - 128).astype(np.int8).view(np.uint8)
+    blocks[2, 208:210] = f16(-0.0123)
+    # 3: subnormal d.
+    blocks[3, 0:192] = 0xA5
+    blocks[3, 192:208] = 0x81
+    blocks[3, 208:210] = u16(0x0001)
+    # 4: largest finite d, small scales, every quant 0 (value -32).
+    blocks[4, 192:208] = 1
+    blocks[4, 208:210] = u16(0x7BFF)
+    return blocks
+
+
 def random_blocks(fmt, count, seed):
     rng = np.random.default_rng(seed)
     blocks = rng.integers(0, 256, size=(count, fmt.block_bytes), dtype=np.uint8)
@@ -179,6 +226,12 @@ def main(argv):
         real_blocks(reader, Q5_0, down, [(6, 0, 0), (22, 127, 2303)], (1152, 2304, 128)),
         q5_0_edge_blocks(),
         random_blocks(Q5_0, 52, 0x5150),
+    ]))
+    write_fixture(Q6_K, np.concatenate([
+        dense_blocks(reader, Q6_K, "output.weight", [0, -1]),
+        dense_blocks(reader, Q6_K, first_q6_k_attn_v(reader), [5]),
+        q6_k_edge_blocks(),
+        random_blocks(Q6_K, 32, 0x5166),
     ]))
 
 

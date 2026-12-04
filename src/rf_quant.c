@@ -5,6 +5,7 @@
 #include <math.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 static float load_half(const uint8_t *p)
 {
@@ -72,7 +73,8 @@ size_t rf_qtype_row_bytes(enum rf_qtype type, uint64_t k)
 
 bool rf_qtype_supported(enum rf_qtype type)
 {
-    return type == RF_Q4_K || type == RF_Q8_0 || type == RF_Q5_0;
+    return type == RF_F32 || type == RF_Q4_K || type == RF_Q6_K || type == RF_Q8_0 ||
+           type == RF_Q5_0;
 }
 
 static void q4_k_scale_min(const uint8_t *scales, unsigned j, unsigned *sc, unsigned *m)
@@ -109,6 +111,35 @@ static void dequantize_q4_k(const uint8_t *block, float *out)
     }
 }
 
+/* dequantize_row_q6_K: (d * scale) * q, in that order. */
+static void dequantize_q6_k(const uint8_t *block, float *out)
+{
+    const float d = load_half(block + 208);
+    for (size_t n = 0; n < 2; n++) {
+        const uint8_t *low = block + 64 * n;
+        const uint8_t *high = block + 128 + 32 * n;
+        const int8_t *sc = (const int8_t *)(block + 192 + 8 * n);
+        float *y = out + 128 * n;
+        for (size_t l = 0; l < 32; l++) {
+            const size_t is = l / 16;
+            const unsigned h = high[l];
+            const int a = (int)(((unsigned)low[l] & 15U) | ((h & 3U) << 4)) - 32;
+            const int b = (int)(((unsigned)low[l + 32] & 15U) | (((h >> 2) & 3U) << 4)) - 32;
+            const int c = (int)(((unsigned)low[l] >> 4) | (((h >> 4) & 3U) << 4)) - 32;
+            const int e = (int)(((unsigned)low[l + 32] >> 4) | ((h >> 6) << 4)) - 32;
+            y[l] = d * (float)sc[is] * (float)a;
+            y[l + 32] = d * (float)sc[is + 2] * (float)b;
+            y[l + 64] = d * (float)sc[is + 4] * (float)c;
+            y[l + 96] = d * (float)sc[is + 6] * (float)e;
+        }
+    }
+}
+
+static void dequantize_f32(const uint8_t *block, float *out)
+{
+    memcpy(out, block, sizeof *out);
+}
+
 static void dequantize_q8_0(const uint8_t *block, float *out)
 {
     const float d = load_half(block);
@@ -136,6 +167,10 @@ bool rf_dequantize(enum rf_qtype type, const uint8_t *src, size_t blocks, float 
     void (*one)(const uint8_t *, float *) = nullptr;
     if (type == RF_Q4_K) {
         one = dequantize_q4_k;
+    } else if (type == RF_Q6_K) {
+        one = dequantize_q6_k;
+    } else if (type == RF_F32) {
+        one = dequantize_f32;
     } else if (type == RF_Q8_0) {
         one = dequantize_q8_0;
     } else if (type == RF_Q5_0) {
@@ -224,7 +259,7 @@ bool rf_ggml_round_input(enum rf_qtype weight_type, const float *x, size_t k, fl
 {
     size_t block = 0;
     void (*round_block)(const float *, float *) = nullptr;
-    if (weight_type == RF_Q4_K) {
+    if (weight_type == RF_Q4_K || weight_type == RF_Q6_K) {
         block = 256;
         round_block = round_q8_k;
     } else if (weight_type == RF_Q8_0 || weight_type == RF_Q5_0) {

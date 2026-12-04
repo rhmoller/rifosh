@@ -51,6 +51,50 @@ extern "C" {
                                             uint32_t n_ids, const float *x, size_t x_stride,
                                             float *y, hipStream_t stream);
 
+/*
+ * The gate+up product with the SITU activation on its output (rf_moe.h): for each selected
+ * expert, rows / 2 values
+ *
+ *   s[i][j] = situ(sum_c W[ids[i]][j][c] x_i[c], sum_c W[ids[i]][rows/2 + j][c] x_i[c])
+ *
+ * since the first half of the rows is gate and the second up. rows must be even; beta > 0
+ * (situ_beta); linear_beta <= 0 uses up as is. s is n_ids * rows / 2 floats. Otherwise as
+ * rf_moe_matvec_q4_k.
+ */
+[[nodiscard]] hipError_t rf_moe_matvec_situ_q4_k(const uint8_t *weights, size_t expert_stride,
+                                                 uint32_t rows, uint32_t k, const int32_t *ids,
+                                                 uint32_t n_ids, const float *x, size_t x_stride,
+                                                 float beta, float linear_beta, float *s,
+                                                 hipStream_t stream);
+
+/*
+ * The down product with the router-weighted sum of the selected experts on its output, for
+ * one token:
+ *
+ *   y[r] = sum_i expert_weights[i] * sum_c W[ids[i]][r][c] * x[i * k + c]      r < rows
+ *
+ * Each d_i[r] * expert_weights[i] is rounded to float, and the products are added in order of
+ * i, as llama.cpp adds its ffn_moe_weighted views.
+ *
+ * weights         as rf_moe_matvec_q8_0 / _q5_0: 4-byte aligned, expert_stride a multiple of 4.
+ * expert_weights  n_ids router weights, already scaled (expert_weights_scale).
+ * x               n_ids inputs of k floats, one per expert (the SITU output); 16-byte aligned.
+ * y               rows floats.
+ *
+ * k a positive multiple of 64, and one row's partial sums for all experts must fit a
+ * workgroup's LDS: n_ids * (k / 64 + 1) <= 16384. Returns hipErrorInvalidValue, launching
+ * nothing, otherwise; hipSuccess, launching nothing, if rows or n_ids is 0.
+ */
+[[nodiscard]] hipError_t rf_moe_matvec_sum_q8_0(const uint8_t *weights, size_t expert_stride,
+                                                uint32_t rows, uint32_t k, const int32_t *ids,
+                                                const float *expert_weights, uint32_t n_ids,
+                                                const float *x, float *y, hipStream_t stream);
+
+[[nodiscard]] hipError_t rf_moe_matvec_sum_q5_0(const uint8_t *weights, size_t expert_stride,
+                                                uint32_t rows, uint32_t k, const int32_t *ids,
+                                                const float *expert_weights, uint32_t n_ids,
+                                                const float *x, float *y, hipStream_t stream);
+
 #ifdef __cplusplus
 }
 #endif

@@ -165,6 +165,13 @@ The CPU path also quantizes the input vector of every quantized matrix product t
 - With the input kept in f32, as rifosh's kernels take it, the expert outputs differ from llama.cpp's by 0.6% RMS (gate+up) and 1% (down). That is llama.cpp's quantization error, not ours.
 - `ffn_moe_situ` is exactly `4 tanh(g/4) · sigmoid(g) · 25 tanh(u/25)`, bit for bit.
 
+The whole forward pass reproduces the dump op for op ([notes/2026-12-04-whole-model.md](notes/2026-12-04-whole-model.md)):
+
+- **Teacher forcing.** Each traced tensor is replaced by llama.cpp's before the next op runs, with the input rounding emulated. Every op of all 336 visits (global layers, loop controllers and the output included) then matches to ~1e-7 relative.
+- **Rounding flips.** An input within ~1e-7 of a Q8 rounding boundary can round the other way and move its matmul by up to ~1e-3. These flips compound over 48 visits, so a free-running pass cannot match exactly in either mode. The logits end 2.4% (rounded inputs) or 5% (f32 inputs) from llama.cpp's. Greedy tokens still match.
+- **Attention Q stays f32.** The dump used flash attention, which keeps Q in f32. Rounding Q to f16, as the non-flash path does, is 100× further off. K and V are f16 in the cache.
+- **Trace names.** On the first layer of each 6-layer block, the attention output is traced as `ffn_inp`; no `attn_out` exists there. `ffn_moe_weights_norm` is traced before the ×8 scale.
+
 Two traps in making the dump:
 
 - With a ROCm device present, llama.cpp puts the weights in the ROCm host buffer even at `-ngl 0`. They are not repacked for the CPU, and by default (`op_offload`) the scheduler sends some ops to the GPU. `tools/golden.sh` turns op offload off; a dump made with it on was not purely CPU and differed by up to 1e-3 relative within four layers.

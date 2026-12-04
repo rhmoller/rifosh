@@ -1,0 +1,855 @@
+/*
+ * GPU tier: the layer-visit kernels of rf_ops.h against CPU references written here from
+ * their documented formulas, including the cases the golden dump's 7 tokens never reach: more
+ * keys than the 1024-token window and the relative-bias extent, tau != 1, router ties.
+ */
+
+#include "rf_file.h"
+#include "rf_gpu.h"
+#include "rf_half.h"
+#include "rf_ops.h"
+#include "rf_quant.h"
+#include "rf_test.h"
+
+#include <hip/hip_runtime_api.h>
+
+#include <math.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static uint64_t splitmix64(uint64_t *state)
+{
+    uint64_t x = (*state += 0x9e3779b97f4a7c15ULL);
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    return x ^ (x >> 31);
+}
+
+/* Uniform in [-scale, scale). */
+static float random_float(uint64_t *state, float scale)
+{
+    const double unit = (double)(splitmix64(state) >> 11) / 9007199254740992.0;
+    return (float)((2.0 * unit - 1.0) * (double)scale);
+}
+
+static void fill(float *x, size_t n, uint64_t seed, float scale)
+{
+    uint64_t state = seed;
+    for (size_t i = 0; i < n; i++) {
+        x[i] = random_float(&state, scale);
+    }
+}
+
+/* Zeroed host memory; a test cannot go on without it, so failure aborts. */
+static void *zalloc(size_t bytes)
+{
+    void *p = calloc(1, bytes);
+    if (p == nullptr) {
+        (void)fputs("test_ops: out of memory\n", stderr);
+        abort();
+    }
+    return p;
+}
+
+static void require_gpu(void)
+{
+    if (!rf_gpu_available()) {
+        RF_SKIP("no GPU");
+    }
+}
+
+/* A device copy of host bytes. Failure aborts, like zalloc. */
+static void *upload(const void *host, size_t bytes)
+{
+    void *device = nullptr;
+    if (!RF_HIP_CHECK(hipMalloc(&device, bytes > 0 ? bytes : 1)) ||
+        (bytes > 0 && !RF_HIP_CHECK(hipMemcpy(device, host, bytes, hipMemcpyHostToDevice)))) {
+        (void)fputs("test_ops: cannot upload to the GPU\n", stderr);
+        abort();
+    }
+    return device;
+}
+
+static bool download(void *host, const void *device, size_t bytes)
+{
+    return RF_CHECK(RF_HIP_CHECK(hipDeviceSynchronize())) &&
+           RF_CHECK(RF_HIP_CHECK(hipMemcpy(host, device, bytes, hipMemcpyDeviceToHost)));
+}
+
+static void release(void *device)
+{
+    if (device != nullptr) {
+        (void)RF_HIP_CHECK(hipFree(device));
+    }
+}
+
+/* Checks got against want element by element: |got - want| <= tol. Reports the worst. */
+static void check_close(const char *what, const float *got, const double *want, size_t n,
+                        double tol)
+{
+    size_t bad = 0;
+    size_t worst = 0;
+    double worst_err = -1.0;
+    for (size_t i = 0; i < n; i++) {
+        const double err = fabs((double)got[i] - want[i]);
+        if (!(err <= tol)) {
+            bad++;
+        }
+        if (!(err <= worst_err)) {
+            worst_err = err;
+            worst = i;
+        }
+    }
+    if (bad > 0) {
+        rf_test_fail(__FILE__, __LINE__,
+                     "%s: %zu of %zu off; worst [%zu] = %.9g, want %.9g (tol %.3g)", what, bad, n,
+                     worst, (double)got[worst], want[worst], tol);
+    }
+}
+
+/* --- rms norm ------------------------------------------------------------------------------ */
+
+static void rms_norm_ref(const float *x, const float *w, size_t rows, size_t n, float eps,
+                         double *y)
+{
+    for (size_t r = 0; r < rows; r++) {
+        const float *row = x + r * n;
+        double sum = 0.0;
+        for (size_t i = 0; i < n; i++) {
+            sum += (double)(row[i] * row[i]);
+        }
+        const float scale = 1.0f / sqrtf((float)(sum / (double)n) + eps);
+        for (size_t i = 0; i < n; i++) {
+            const float v = row[i] * scale;
+            y[r * n + i] = w != nullptr ? (double)(v * w[i]) : (double)v;
+        }
+    }
+}
+
+static void check_rms_norm(size_t rows, size_t n, bool weighted)
+{
+    float *x = zalloc(rows * n * sizeof *x);
+    float *w = zalloc(n * sizeof *w);
+    float *got = zalloc(rows * n * sizeof *got);
+    double *want = zalloc(rows * n * sizeof *want);
+    fill(x, rows * n, 11 + n, 3.0f);
+    fill(w, n, 12 + n, 2.0f);
+    rms_norm_ref(x, weighted ? w : nullptr, rows, n, 1e-6f, want);
+    float *d_x = upload(x, rows * n * sizeof *x);
+    float *d_w = upload(w, n * sizeof *w);
+    if (d_x != nullptr && d_w != nullptr &&
+        RF_CHECK(RF_HIP_CHECK(rf_rms_norm(d_x, weighted ? d_w : nullptr, (uint32_t)rows,
+                                          (uint32_t)n, 1e-6f, d_x, nullptr))) &&
+        download(got, d_x, rows * n * sizeof *got)) {
+        /* The double sum may be added in another order: allow a float rounding or two of
+         * values up to ~4. */
+        check_close("rms_norm", got, want, rows * n, 4e-6);
+    }
+    release(d_w);
+    release(d_x);
+    free(want);
+    free(got);
+    free(w);
+    free(x);
+}
+
+RF_TEST(rms_norm_matches_reference)
+{
+    require_gpu();
+    check_rms_norm(3, 2304, true); /* in place, weighted */
+    check_rms_norm(8, 128, false); /* the per-head V norm */
+    check_rms_norm(1, 100, true);  /* fewer values than threads */
+}
+
+/* --- dense matvecs ------------------------------------------------------------------------- */
+
+typedef hipError_t (*dense_launcher)(const void *weights, uint32_t rows, uint32_t k, const float *x,
+                                     float *y, hipStream_t stream);
+
+static hipError_t launch_f32(const void *w, uint32_t rows, uint32_t k, const float *x, float *y,
+                             hipStream_t s)
+{
+    return rf_matvec_f32(w, rows, k, x, y, s);
+}
+
+static hipError_t launch_q6_k(const void *w, uint32_t rows, uint32_t k, const float *x, float *y,
+                              hipStream_t s)
+{
+    return rf_matvec_q6_k(w, rows, k, x, y, s);
+}
+
+static void check_dense(enum rf_qtype type, const uint8_t *weights, size_t rows, size_t k)
+{
+    const size_t bytes = rows * rf_qtype_row_bytes(type, k);
+    float *x = zalloc(k * sizeof *x);
+    float *got = zalloc(rows * sizeof *got);
+    float *want = zalloc(rows * sizeof *want);
+    double *mag = zalloc(rows * sizeof *mag);
+    double *want_d = zalloc(rows * sizeof *want_d);
+    fill(x, k, 21 + k, 2.0f);
+    RF_CHECK(rf_matvec_ref(type, weights, rows, k, x, want, mag));
+    void *d_w = upload(weights, bytes);
+    float *d_x = upload(x, k * sizeof *x);
+    float *d_y = upload(got, rows * sizeof *got);
+    const dense_launcher launch = type == RF_F32 ? launch_f32 : launch_q6_k;
+    if (d_w != nullptr && d_x != nullptr && d_y != nullptr &&
+        RF_CHECK(RF_HIP_CHECK(launch(d_w, (uint32_t)rows, (uint32_t)k, d_x, d_y, nullptr))) &&
+        download(got, d_y, rows * sizeof *got)) {
+        for (size_t r = 0; r < rows; r++) {
+            if (!(fabs((double)got[r] - (double)want[r]) <= 1e-5 * mag[r] + 1e-30)) {
+                rf_test_fail(__FILE__, __LINE__, "%s row %zu: %.9g, want %.9g (sum|wx| %.3g)",
+                             rf_qtype_name(type), r, (double)got[r], (double)want[r], mag[r]);
+                break;
+            }
+        }
+    }
+    release(d_y);
+    release(d_x);
+    release(d_w);
+    free(want_d);
+    free(mag);
+    free(want);
+    free(got);
+    free(x);
+}
+
+RF_TEST(matvec_f32_matches_reference)
+{
+    require_gpu();
+    const size_t cases[][2] = {{37, 2304}, {2304, 64}, {5, 4608}};
+    for (size_t c = 0; c < 3; c++) {
+        const size_t rows = cases[c][0];
+        const size_t k = cases[c][1];
+        float *w = zalloc(rows * k * sizeof *w);
+        fill(w, rows * k, 31 + c, 0.1f);
+        check_dense(RF_F32, (const uint8_t *)w, rows, k);
+        free(w);
+    }
+}
+
+RF_TEST(matvec_q6_k_matches_reference)
+{
+    require_gpu();
+    char path[512];
+    (void)snprintf(path, sizeof path, "%s/q6_k_blocks.bin", RIFOSH_TEST_DATA_DIR);
+    uint8_t *blocks = nullptr;
+    size_t size = 0;
+    RF_REQUIRE(rf_read_file(path, &blocks, &size));
+    if (!RF_CHECK_UINT_EQ(size, (size_t)64 * 210)) {
+        free(blocks);
+        return;
+    }
+    /* The fixture's real rows (three of 2304), then all 64 blocks as rows of one block,
+     * then rows of 2 blocks (an odd row count, 13 of 32 lanes' worth of rows in a group). */
+    check_dense(RF_Q6_K, blocks, 3, 2304);
+    check_dense(RF_Q6_K, blocks, 64, 256);
+    check_dense(RF_Q6_K, blocks, 13, 512);
+    free(blocks);
+}
+
+/* --- input rounding ------------------------------------------------------------------------ */
+
+RF_TEST(round_input_matches_cpu_bit_for_bit)
+{
+    require_gpu();
+    enum {
+        K = 9216
+    };
+    static float x[K];
+    static float got[K];
+    static float want[K];
+    fill(x, K, 41, 5.0f);
+    for (size_t i = 256; i < 512; i++) {
+        x[i] = 0.0f; /* an all-zero Q8_K block and eight Q8_0 ones */
+    }
+    for (size_t i = 512; i < 544; i++) {
+        x[i] = (float)(i % 4) * 0.5f - 0.75f; /* halves: ties to even */
+    }
+    const enum rf_qtype types[] = {RF_Q4_K, RF_Q6_K, RF_Q8_0, RF_Q5_0};
+    float *d_x = upload(x, sizeof x);
+    float *d_out = upload(got, sizeof got);
+    for (size_t t = 0; t < 4 && d_x != nullptr && d_out != nullptr; t++) {
+        RF_CHECK(rf_ggml_round_input(types[t], x, K, want));
+        if (RF_CHECK(RF_HIP_CHECK(rf_round_input(types[t], d_x, K, d_out, nullptr))) &&
+            download(got, d_out, sizeof got)) {
+            size_t wrong = 0;
+            for (size_t i = 0; i < K; i++) {
+                wrong += !rf_test_same_float(got[i], want[i]);
+            }
+            RF_CHECK_UINT_EQ(wrong, 0);
+        }
+    }
+    release(d_out);
+    release(d_x);
+}
+
+/* --- depth mix ----------------------------------------------------------------------------- */
+
+RF_TEST(mix_matches_reference)
+{
+    require_gpu();
+    enum : size_t {
+        N = 2304,
+        STATES = 5,
+        QUERIES = 4
+    };
+    static float states[STATES][N];
+    static float query[QUERIES * N];
+    static float got[QUERIES * N];
+    static double want[QUERIES * N];
+    for (size_t s = 0; s < STATES; s++) {
+        fill(states[s], N, 51 + s, 1.0f + (float)s);
+    }
+    fill(query, QUERIES * N, 57, 0.5f);
+    const float scale = 1.0f / sqrtf((float)N);
+
+    /* reference in double from the float normalized states */
+    static double normed[STATES][N];
+    for (size_t s = 0; s < STATES; s++) {
+        rms_norm_ref(states[s], nullptr, 1, N, 1e-6f, normed[s]);
+    }
+    for (size_t q = 0; q < QUERIES; q++) {
+        double score[STATES];
+        double m = -(double)INFINITY;
+        for (size_t s = 0; s < STATES; s++) {
+            double dot = 0.0;
+            for (size_t i = 0; i < N; i++) {
+                dot += normed[s][i] * (double)query[q * N + i];
+            }
+            score[s] = dot * (double)scale;
+            m = fmax(m, score[s]);
+        }
+        double sum = 0.0;
+        for (size_t s = 0; s < STATES; s++) {
+            score[s] = exp(score[s] - m);
+            sum += score[s];
+        }
+        for (size_t i = 0; i < N; i++) {
+            double acc = 0.0;
+            for (size_t s = 0; s < STATES; s++) {
+                acc += normed[s][i] * score[s] / sum;
+            }
+            want[q * N + i] = acc;
+        }
+    }
+
+    struct rf_mix_states st = {.count = STATES};
+    float *d_states[STATES] = {nullptr};
+    bool ok = true;
+    for (size_t s = 0; s < STATES; s++) {
+        d_states[s] = upload(states[s], sizeof states[s]);
+        st.state[s] = d_states[s];
+        ok = ok && d_states[s] != nullptr;
+    }
+    float *d_query = upload(query, sizeof query);
+    float *d_out = upload(got, sizeof got);
+    if (ok && d_query != nullptr && d_out != nullptr &&
+        RF_CHECK(RF_HIP_CHECK(rf_mix(st, d_query, QUERIES, N, 1e-6f, scale, d_out, nullptr))) &&
+        download(got, d_out, sizeof got)) {
+        /* normalized values are O(1); float scores and products: a few 1e-6 */
+        check_close("mix", got, want, QUERIES * N, 2e-5);
+    }
+    release(d_out);
+    release(d_query);
+    for (size_t s = 0; s < STATES; s++) {
+        release(d_states[s]);
+    }
+}
+
+/* --- elementwise --------------------------------------------------------------------------- */
+
+RF_TEST(elementwise_ops_match_reference)
+{
+    require_gpu();
+    enum {
+        N = 3000
+    };
+    static float a[N];
+    static float b[N];
+    static float c[N];
+    static float d[N];
+    static float got[N];
+    static double want[N];
+    fill(a, N, 61, 4.0f);
+    fill(b, N, 62, 4.0f);
+    fill(c, N, 63, 2.0f);
+    fill(d, N, 64, 2.0f);
+    float *da = upload(a, sizeof a);
+    float *db = upload(b, sizeof b);
+    float *dc = upload(c, sizeof c);
+    float *dd = upload(d, sizeof d);
+    float *dout = upload(got, sizeof got);
+
+    for (size_t i = 0; i < N; i++) {
+        want[i] = (double)a[i] + (double)b[i];
+    }
+    if (RF_CHECK(RF_HIP_CHECK(rf_add(da, db, N, dout, nullptr))) &&
+        download(got, dout, sizeof got)) {
+        check_close("add", got, want, N, 1e-6);
+    }
+    for (size_t i = 0; i < N; i++) {
+        want[i] = (double)a[i] / (1.0 + exp(-(double)b[i]));
+    }
+    if (RF_CHECK(RF_HIP_CHECK(rf_mul_sigmoid(da, db, N, dout, nullptr))) &&
+        download(got, dout, sizeof got)) {
+        check_close("mul_sigmoid", got, want, N, 4e-6);
+    }
+    for (size_t i = 0; i < N; i++) {
+        want[i] = (double)a[i] * 8.0;
+    }
+    if (RF_CHECK(RF_HIP_CHECK(rf_scale(da, N, 8.0f, dout, nullptr))) &&
+        download(got, dout, sizeof got)) {
+        check_close("scale", got, want, N, 0.0);
+    }
+    for (size_t i = 0; i < N; i++) {
+        want[i] =
+            ((double)a[i] - tanh((double)d[i]) * (double)a[i]) + tanh((double)c[i]) * (double)b[i];
+    }
+    if (RF_CHECK(RF_HIP_CHECK(rf_loop_control(da, db, dc, dd, N, dout, nullptr))) &&
+        download(got, dout, sizeof got)) {
+        check_close("loop_control", got, want, N, 1e-5);
+    }
+    static float big[N];
+    for (size_t i = 0; i < N; i++) {
+        big[i] = a[i] * 20.0f;
+        want[i] = tanh((double)big[i] / 30.0) * 30.0;
+    }
+    if (RF_CHECK(RF_HIP_CHECK(hipMemcpy(dout, big, sizeof big, hipMemcpyHostToDevice))) &&
+        RF_CHECK(RF_HIP_CHECK(rf_softcap(dout, N, 30.0f, nullptr))) &&
+        download(got, dout, sizeof got)) {
+        check_close("softcap", got, want, N, 1e-5);
+    }
+    release(dout);
+    release(dd);
+    release(dc);
+    release(db);
+    release(da);
+}
+
+/* --- clip ---------------------------------------------------------------------------------- */
+
+static void check_clip(size_t heads, size_t dim, bool scaled, float threshold, float tau)
+{
+    float *x = zalloc(heads * dim * sizeof *x);
+    float *s = zalloc(heads * dim * sizeof *s);
+    float *got = zalloc(heads * dim * sizeof *got);
+    double *want = zalloc(heads * dim * sizeof *want);
+    fill(x, heads * dim, 71 + dim, 4.0f);
+    fill(s, heads * dim, 72 + dim, 1.5f);
+    for (size_t i = 0; i < dim; i++) {
+        x[i] *= 1e-3f; /* head 0 well inside the threshold: left as is */
+    }
+    for (size_t h = 0; h < heads; h++) {
+        double norm2 = 0.0;
+        for (size_t i = 0; i < dim; i++) {
+            const double v = (double)x[h * dim + i] * (scaled ? (double)s[h * dim + i] : 1.0);
+            norm2 += v * v;
+        }
+        const double factor = (double)threshold / fmax(sqrt(norm2), (double)threshold);
+        for (size_t i = 0; i < dim; i++) {
+            const double v = (double)x[h * dim + i] * (scaled ? (double)s[h * dim + i] : 1.0);
+            want[h * dim + i] = v * factor * (double)tau;
+        }
+    }
+    float *d_x = upload(x, heads * dim * sizeof *x);
+    float *d_s = upload(s, heads * dim * sizeof *s);
+    if (d_x != nullptr && d_s != nullptr &&
+        RF_CHECK(RF_HIP_CHECK(rf_clip(d_x, scaled ? d_s : nullptr, (uint32_t)heads, (uint32_t)dim,
+                                      threshold, tau, nullptr))) &&
+        download(got, d_x, heads * dim * sizeof *got)) {
+        check_close("clip", got, want, heads * dim, 1e-5 * (double)threshold * (double)tau);
+    }
+    release(d_s);
+    release(d_x);
+    free(want);
+    free(got);
+    free(s);
+    free(x);
+}
+
+RF_TEST(clip_matches_reference)
+{
+    require_gpu();
+    check_clip(24, 128, true, 22.627417f, 1.0f); /* Q */
+    check_clip(8, 128, false, 22.627417f, 1.0f); /* K */
+    check_clip(24, 16, true, 8.0f, 1.25f);       /* R on a global layer past 8191 */
+}
+
+/* --- short convolution --------------------------------------------------------------------- */
+
+static void check_short_conv(size_t channels, size_t heads, bool with_taps)
+{
+    enum {
+        TOKENS = 5
+    };
+    const size_t per_head = channels / heads;
+    float *x = zalloc(TOKENS * channels * sizeof *x);
+    float *w = zalloc(channels * 4 * sizeof *w);
+    float *taps = zalloc(TOKENS * heads * 4 * sizeof *taps);
+    float *hist = zalloc(channels * 3 * sizeof *hist);
+    float *got = zalloc(channels * sizeof *got);
+    double *want = zalloc(channels * sizeof *want);
+    fill(x, TOKENS * channels, 81, 3.0f);
+    fill(w, channels * 4, 82, 1.0f);
+    fill(taps, TOKENS * heads * 4, 83, 1.0f);
+    const float inv = 1.0f / sqrtf(with_taps ? 9.0f : 5.0f);
+    float *d_x = upload(x, TOKENS * channels * sizeof *x);
+    float *d_w = upload(w, channels * 4 * sizeof *w);
+    float *d_taps = upload(taps, TOKENS * heads * 4 * sizeof *taps);
+    float *d_hist = upload(hist, channels * 3 * sizeof *hist);
+    float *d_y = upload(got, channels * sizeof *got);
+    /* history on the host as the window: [t-3, t-2, t-1] per channel */
+    for (size_t t = 0; t < TOKENS; t++) {
+        const float *xt = x + t * channels;
+        const float *tt = taps + t * heads * 4;
+        for (size_t c = 0; c < channels; c++) {
+            const double win[4] = {(double)hist[c * 3], (double)hist[c * 3 + 1],
+                                   (double)hist[c * 3 + 2], (double)xt[c]};
+            double s = 0.0;
+            for (size_t j = 0; j < 4; j++) {
+                s += win[j] * (double)w[c * 4 + j];
+            }
+            if (with_taps) {
+                for (size_t lag = 0; lag < 4; lag++) {
+                    s += win[3 - lag] * (double)tt[(c / per_head) * 4 + lag];
+                }
+            }
+            want[c] = ((double)xt[c] + s) * (double)inv;
+            hist[c * 3] = hist[c * 3 + 1];
+            hist[c * 3 + 1] = hist[c * 3 + 2];
+            hist[c * 3 + 2] = xt[c];
+        }
+        if (!RF_CHECK(RF_HIP_CHECK(
+                rf_short_conv(d_x + t * channels, d_w, with_taps ? d_taps + t * heads * 4 : nullptr,
+                              (uint32_t)heads, d_hist, (uint32_t)channels, inv, d_y, nullptr))) ||
+            !download(got, d_y, channels * sizeof *got)) {
+            break;
+        }
+        check_close("short_conv", got, want, channels, 1e-5);
+    }
+    static float hist_got[2304 * 3];
+    if (download(hist_got, d_hist, channels * 3 * sizeof(float))) {
+        RF_CHECK_MEM_EQ(hist_got, hist, channels * 3 * sizeof(float));
+    }
+    release(d_y);
+    release(d_hist);
+    release(d_taps);
+    release(d_w);
+    release(d_x);
+    free(want);
+    free(got);
+    free(hist);
+    free(taps);
+    free(w);
+    free(x);
+}
+
+RF_TEST(short_conv_matches_reference_and_keeps_history)
+{
+    require_gpu();
+    check_short_conv(1024, 8, true);  /* K or V of a global layer */
+    check_short_conv(2304, 1, false); /* the post-attention and post-FFN convolutions */
+}
+
+/* --- attention ----------------------------------------------------------------------------- */
+
+struct attention_case {
+    uint32_t n_keys;
+    uint32_t window;
+};
+
+/* Inkling 2's attention shape. */
+enum : size_t {
+    HEADS = 24,
+    KV = 8,
+    D = 128,
+    REL = 16,
+    EXTENT = 1024,
+    WIDTH = KV * D
+};
+
+static void attention_ref(const float *q, const uint16_t *k, const uint16_t *v, uint32_t n_keys,
+                          uint32_t window, const float *rel_bias, const float *rel,
+                          const float *sink, double *out)
+{
+    double *p = zalloc(n_keys * sizeof *p);
+    const double scale = 1.0 / sqrt((double)D);
+    for (size_t h = 0; h < HEADS; h++) {
+        const size_t g = h / (HEADS / KV);
+        double m = 0.0;
+        for (uint32_t j = 0; j < n_keys; j++) {
+            const uint32_t d = n_keys - 1 - j;
+            if (window > 0 && d >= window) {
+                p[j] = -(double)INFINITY;
+                continue;
+            }
+            double bias = 0.0;
+            if (d < EXTENT) {
+                for (size_t r = 0; r < REL; r++) {
+                    bias += (double)rel_bias[(size_t)d * REL + r] * (double)rel[h * REL + r];
+                }
+            }
+            double dot = 0.0;
+            for (size_t i = 0; i < D; i++) {
+                dot += (double)rf_half_to_float(k[(size_t)j * KV * D + g * D + i]) *
+                       (double)q[h * D + i];
+            }
+            p[j] = dot * scale + bias - (double)sink[h];
+            m = fmax(m, p[j]);
+        }
+        double sum = exp(-m);
+        for (uint32_t j = 0; j < n_keys; j++) {
+            p[j] = exp(p[j] - m);
+            sum += p[j];
+        }
+        for (size_t i = 0; i < D; i++) {
+            double acc = 0.0;
+            for (uint32_t j = 0; j < n_keys; j++) {
+                acc += p[j] * (double)rf_half_to_float(v[(size_t)j * KV * D + g * D + i]);
+            }
+            out[h * D + i] = acc / sum;
+        }
+    }
+    free(p);
+}
+
+static void check_attention(struct attention_case c)
+{
+    const size_t rows = c.n_keys;
+    float *q = zalloc(HEADS * D * sizeof *q);
+    float *kf = zalloc(rows * WIDTH * sizeof *kf);
+    float *vf = zalloc(rows * WIDTH * sizeof *vf);
+    uint16_t *k = zalloc(rows * WIDTH * sizeof *k);
+    uint16_t *v = zalloc(rows * WIDTH * sizeof *v);
+    float *rel_bias = zalloc(EXTENT * REL * sizeof *rel_bias);
+    float rel[HEADS * REL];
+    float sink[HEADS];
+    float got[HEADS * D] = {0};
+    double want[HEADS * D];
+    fill(q, HEADS * D, 91, 1.5f);
+    fill(kf, rows * WIDTH, 92, 1.5f);
+    fill(vf, rows * WIDTH, 93, 2.0f);
+    fill(rel_bias, EXTENT * REL, 94, 0.5f);
+    fill(rel, HEADS * REL, 95, 2.0f);
+    fill(sink, HEADS, 96, 3.0f);
+    for (size_t i = 0; i < rows * WIDTH; i++) {
+        k[i] = rf_float_to_half(kf[i]);
+        v[i] = rf_float_to_half(vf[i]);
+    }
+    attention_ref(q, k, v, c.n_keys, c.window, rel_bias, rel, sink, want);
+
+    float *d_q = upload(q, HEADS * D * sizeof *q);
+    float *d_kf = upload(kf, rows * WIDTH * sizeof *kf);
+    float *d_vf = upload(vf, rows * WIDTH * sizeof *vf);
+    uint16_t *d_k = upload(k, rows * WIDTH * sizeof *k); /* overwritten by rf_store_kv */
+    uint16_t *d_v = upload(v, rows * WIDTH * sizeof *v);
+    float *d_rb = upload(rel_bias, EXTENT * REL * sizeof *rel_bias);
+    float *d_rel = upload(rel, sizeof rel);
+    float *d_sink = upload(sink, sizeof sink);
+    float *d_out = upload(got, sizeof got);
+    bool ok = d_q != nullptr && d_kf != nullptr && d_vf != nullptr && d_k != nullptr &&
+              d_v != nullptr && d_rb != nullptr && d_rel != nullptr && d_sink != nullptr &&
+              d_out != nullptr && RF_CHECK(RF_HIP_CHECK(hipMemset(d_k, 0xFF, rows * WIDTH * 2))) &&
+              RF_CHECK(RF_HIP_CHECK(hipMemset(d_v, 0xFF, rows * WIDTH * 2)));
+    /* fill the caches the way the forward pass does, one row per position */
+    for (uint32_t pos = 0; pos < c.n_keys && ok; pos++) {
+        ok = RF_CHECK(
+            RF_HIP_CHECK(rf_store_kv(d_kf + (size_t)pos * WIDTH, d_vf + (size_t)pos * WIDTH, WIDTH,
+                                     d_k, d_v, pos, nullptr)));
+    }
+    if (ok && c.n_keys == 1) {
+        uint16_t row[WIDTH];
+        RF_CHECK(download(row, d_k, sizeof row) && memcmp(row, k, sizeof row) == 0);
+    }
+    const struct rf_attention_args args = {
+        .q = d_q,
+        .k_cache = d_k,
+        .v_cache = d_v,
+        .n_keys = c.n_keys,
+        .n_head = HEADS,
+        .n_head_kv = KV,
+        .window = c.window,
+        .rel_bias = d_rb,
+        .rel = d_rel,
+        .n_rel = REL,
+        .extent = EXTENT,
+        .sink = d_sink,
+        .scale = 1.0f / sqrtf((float)D),
+        .out = d_out,
+    };
+    if (ok && RF_CHECK(RF_HIP_CHECK(rf_attention(&args, nullptr))) &&
+        download(got, d_out, sizeof got)) {
+        char what[64];
+        (void)snprintf(what, sizeof what, "attention, %u keys, window %u", c.n_keys, c.window);
+        check_close(what, got, want, HEADS * D, 2e-5);
+    }
+    release(d_out);
+    release(d_sink);
+    release(d_rel);
+    release(d_rb);
+    release(d_v);
+    release(d_k);
+    release(d_vf);
+    release(d_kf);
+    release(d_q);
+    free(rel_bias);
+    free(v);
+    free(k);
+    free(vf);
+    free(kf);
+    free(q);
+}
+
+RF_TEST(attention_matches_reference)
+{
+    require_gpu();
+    const struct attention_case cases[] = {
+        {1, 1024},    /* the first token: one key and the sink */
+        {7, 1024},    /* the golden dump's length */
+        {1500, 1024}, /* past the window: the oldest 476 keys are skipped */
+        {1500, 0},    /* global: every key, the oldest past the bias extent */
+        {3000, 0},
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        check_attention(cases[i]);
+    }
+}
+
+/* --- router -------------------------------------------------------------------------------- */
+
+static void check_router(const float *logits, const float *bias)
+{
+    enum {
+        E = 128,
+        USED = 8
+    };
+    float probs[E];
+    float sel[E];
+    for (size_t e = 0; e < E; e++) {
+        probs[e] = 1.0f / (1.0f + expf(-logits[e]));
+        sel[e] = probs[e] + bias[e];
+    }
+    int32_t want_ids[USED];
+    bool taken[E] = {false};
+    for (size_t i = 0; i < USED; i++) {
+        size_t best = E;
+        for (size_t e = 0; e < E; e++) {
+            if (!taken[e] && (best == E || sel[e] > sel[best])) {
+                best = e; /* strict: ties keep the lower index */
+            }
+        }
+        if (best == E) {
+            break; /* cannot happen: there are more experts than picks */
+        }
+        taken[best] = true;
+        want_ids[i] = (int32_t)best;
+    }
+    double sum = 0.0;
+    for (size_t i = 0; i < USED; i++) {
+        sum += (double)probs[want_ids[i]];
+    }
+    double want_norm[USED];
+    for (size_t i = 0; i < USED; i++) {
+        want_norm[i] = (double)probs[want_ids[i]] / fmax(sum, 6.103515625e-5);
+    }
+
+    float *d_logits = upload(logits, E * sizeof *logits);
+    float *d_bias = upload(bias, E * sizeof *bias);
+    float *d_probs = upload(probs, sizeof probs);
+    int32_t ids[USED] = {0};
+    float norm[USED] = {0};
+    int32_t *d_ids = upload(ids, sizeof ids);
+    float *d_norm = upload(norm, sizeof norm);
+    if (d_logits != nullptr && d_bias != nullptr && d_probs != nullptr && d_ids != nullptr &&
+        d_norm != nullptr &&
+        RF_CHECK(
+            RF_HIP_CHECK(rf_router(d_logits, d_bias, E, USED, d_probs, d_ids, d_norm, nullptr))) &&
+        download(ids, d_ids, sizeof ids) && download(norm, d_norm, sizeof norm)) {
+        RF_CHECK_MEM_EQ(ids, want_ids, sizeof ids);
+        check_close("router norm", norm, want_norm, USED, 1e-6);
+    }
+    release(d_norm);
+    release(d_ids);
+    release(d_probs);
+    release(d_bias);
+    release(d_logits);
+}
+
+RF_TEST(router_picks_the_top_experts)
+{
+    require_gpu();
+    float logits[128];
+    float bias[128];
+    fill(logits, 128, 101, 6.0f);
+    fill(bias, 128, 102, 0.5f);
+    check_router(logits, bias);
+    /* ties: equal scores everywhere, so the lowest indices win, in order */
+    for (size_t e = 0; e < 128; e++) {
+        logits[e] = 0.5f;
+        bias[e] = 0.0f;
+    }
+    check_router(logits, bias);
+    /* the bias decides the choice, not the weights */
+    for (size_t e = 0; e < 128; e++) {
+        logits[e] = (float)e * 0.01f;
+        bias[e] = e % 16 == 3 ? 10.0f : 0.0f;
+    }
+    check_router(logits, bias);
+}
+
+/* --- argument checks ----------------------------------------------------------------------- */
+
+static void expect_invalid(hipError_t e)
+{
+    RF_CHECK_INT_EQ(e, hipErrorInvalidValue);
+}
+
+RF_TEST(bad_arguments_are_rejected)
+{
+    require_gpu();
+    void *mem = nullptr;
+    RF_REQUIRE(RF_HIP_CHECK(hipMalloc(&mem, 1 << 16)));
+    float *f = mem;
+    expect_invalid(rf_matvec_f32(f, 4, 6, f, f, nullptr));     /* k % 4 */
+    expect_invalid(rf_matvec_f32(f + 1, 4, 8, f, f, nullptr)); /* alignment */
+    expect_invalid(rf_matvec_q6_k(mem, 4, 100, f, f, nullptr));
+    expect_invalid(rf_round_input(RF_F32, f, 256, f, nullptr));
+    expect_invalid(rf_round_input(RF_Q4_K, f, 128, f, nullptr));
+    expect_invalid(rf_round_input(RF_Q8_0, f, 48, f, nullptr));
+    struct rf_mix_states none = {.count = 0};
+    expect_invalid(rf_mix(none, f, 1, 16, 1e-6f, 1.0f, f, nullptr));
+    struct rf_mix_states many = {.count = RF_MIX_MAX_STATES + 1};
+    expect_invalid(rf_mix(many, f, 1, 16, 1e-6f, 1.0f, f, nullptr));
+    expect_invalid(rf_clip(f, nullptr, 2, 16, 0.0f, 1.0f, nullptr));
+    expect_invalid(rf_short_conv(f, f, f, 3, f, 16, 1.0f, f, nullptr));
+    expect_invalid(rf_softcap(f, 16, 0.0f, nullptr));
+    expect_invalid(rf_router(f, f, 300, 8, f, mem, f, nullptr));
+    expect_invalid(rf_router(f, f, 128, 33, f, mem, f, nullptr));
+    expect_invalid(rf_router(f, f, 4, 8, f, mem, f, nullptr));
+    struct rf_attention_args a = {.q = f,
+                                  .k_cache = mem,
+                                  .v_cache = mem,
+                                  .n_keys = 0,
+                                  .n_head = 24,
+                                  .n_head_kv = 8,
+                                  .n_rel = 16,
+                                  .rel_bias = f,
+                                  .rel = f,
+                                  .sink = f,
+                                  .scale = 1.0f,
+                                  .out = f};
+    expect_invalid(rf_attention(&a, nullptr));
+    a.n_keys = RF_ATTENTION_MAX_KEYS + 1;
+    expect_invalid(rf_attention(&a, nullptr));
+    a.n_keys = 1;
+    a.n_head_kv = 7;
+    expect_invalid(rf_attention(&a, nullptr));
+    a.n_head_kv = 8;
+    a.n_rel = 33;
+    expect_invalid(rf_attention(&a, nullptr));
+    RF_CHECK(RF_HIP_CHECK(hipDeviceSynchronize()));
+    (void)RF_HIP_CHECK(hipFree(mem));
+}

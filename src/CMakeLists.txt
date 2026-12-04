@@ -2,8 +2,10 @@ add_library(rifosh_core STATIC
     rf_cursor.c
     rf_file.c
     rf_gguf.c
+    rf_moe.c
     rf_quant.c
-    rf_tensor_file.c)
+    rf_tensor_file.c
+    rf_vocab.c)
 target_include_directories(rifosh_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(rifosh_core PUBLIC m PRIVATE rifosh_options)
 # rf_gguf.c maps files (mmap, fstat).
@@ -12,14 +14,21 @@ target_compile_definitions(rifosh_core PRIVATE _POSIX_C_SOURCE=200809L)
 if(RIFOSH_HIP)
     # Host C that talks to the HIP runtime, plus the kernels.
     add_library(rifosh_gpu STATIC
+        rf_forward.c
         rf_gpu.c
+        rf_model.c
         kernels/moe_q4_k.hip
-        kernels/moe_legacy.hip)
+        kernels/moe_legacy.hip
+        kernels/ops.hip)
     target_include_directories(rifosh_gpu PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
-    target_link_libraries(rifosh_gpu PUBLIC hip::host PRIVATE rifosh_options)
+    target_link_libraries(rifosh_gpu PUBLIC rifosh_core hip::host PRIVATE rifosh_options)
 endif()
 
 add_executable(rifosh main.c)
 target_compile_definitions(rifosh PRIVATE RIFOSH_VERSION="${PROJECT_VERSION}")
 target_link_libraries(rifosh PRIVATE rifosh_core rifosh_options)
+if(RIFOSH_HIP)
+    target_link_libraries(rifosh PRIVATE rifosh_gpu)
+    target_compile_definitions(rifosh PRIVATE RIFOSH_HAVE_GPU _POSIX_C_SOURCE=200809L)
+endif()
 set_property(GLOBAL APPEND PROPERTY RIFOSH_COVERAGE_BINARIES "$<TARGET_FILE:rifosh>")

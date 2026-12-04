@@ -2,67 +2,107 @@
     "tolerance": 0.05,
     "metrics": {
         "moe.down.gbps": {
-            "value": 206.44,
+            "value": 205.9,
             "unit": "GB/s",
             "better": "higher"
         },
         "moe.down.us_per_token": {
-            "value": 4165.7,
+            "value": 4176.5,
             "unit": "us",
             "better": "lower"
         },
         "moe.down_q5_0.gbps": {
-            "value": 197.32,
+            "value": 196.51,
             "unit": "GB/s",
             "better": "higher"
         },
         "moe.down_q5_0.us_per_token": {
-            "value": 2071.5,
+            "value": 2080.0,
             "unit": "us",
             "better": "lower"
         },
         "moe.down_q8_0.gbps": {
-            "value": 216.3,
+            "value": 216.19,
             "unit": "GB/s",
             "better": "higher"
         },
         "moe.down_q8_0.us_per_token": {
-            "value": 2086.0,
+            "value": 2087.2,
+            "unit": "us",
+            "better": "lower"
+        },
+        "moe.down_sum.gbps": {
+            "value": 204.02,
+            "unit": "GB/s",
+            "better": "higher"
+        },
+        "moe.down_sum.us_per_token": {
+            "value": 4215.1,
+            "unit": "us",
+            "better": "lower"
+        },
+        "moe.down_sum_q5_0.gbps": {
+            "value": 198.86,
+            "unit": "GB/s",
+            "better": "higher"
+        },
+        "moe.down_sum_q5_0.us_per_token": {
+            "value": 2055.4,
+            "unit": "us",
+            "better": "lower"
+        },
+        "moe.down_sum_q8_0.gbps": {
+            "value": 211.01,
+            "unit": "GB/s",
+            "better": "higher"
+        },
+        "moe.down_sum_q8_0.us_per_token": {
+            "value": 2138.3,
             "unit": "us",
             "better": "lower"
         },
         "moe.gate_up.gbps": {
-            "value": 211.47,
+            "value": 211.69,
             "unit": "GB/s",
             "better": "higher"
         },
         "moe.gate_up.us_per_token": {
-            "value": 5422.1,
+            "value": 5416.5,
+            "unit": "us",
+            "better": "lower"
+        },
+        "moe.gate_up_situ.gbps": {
+            "value": 210.48,
+            "unit": "GB/s",
+            "better": "higher"
+        },
+        "moe.gate_up_situ.us_per_token": {
+            "value": 5447.7,
             "unit": "us",
             "better": "lower"
         },
         "read.device": {
-            "value": 236.99,
+            "value": 240.43,
             "unit": "GB/s",
             "better": "higher"
         },
         "read.host-coherent": {
-            "value": 237.88,
+            "value": 239.77,
             "unit": "GB/s",
             "better": "higher"
         },
         "read.host-noncoherent": {
-            "value": 237.07,
+            "value": 239.15,
             "unit": "GB/s",
             "better": "higher"
         },
         "read.managed": {
-            "value": 237.84,
+            "value": 239.04,
             "unit": "GB/s",
             "better": "higher"
         },
         "read.registered": {
-            "value": 237.18,
+            "value": 240.52,
             "unit": "GB/s",
             "better": "higher"
         }

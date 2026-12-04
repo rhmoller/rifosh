@@ -14,6 +14,7 @@
 #include "rf_tensor_file.h"
 
 #include <stddef.h>
+#include <stdint.h>
 
 enum {
     HIDDEN = 2304,
@@ -27,6 +28,7 @@ enum {
     EXPERTS_USED = 8,
     MAX_STEPS = 64,
     MAX_ENTRIES = 65536,
+    MAX_STEP_TOKENS = 256,
 };
 
 struct entry {
@@ -46,7 +48,8 @@ struct golden {
     size_t count;
     int steps;
     long long n_vocab;
-    size_t input_tokens[MAX_STEPS];
+    size_t input_tokens[MAX_STEPS];             /* how many tokens each step fed */
+    int32_t tokens[MAX_STEPS][MAX_STEP_TOKENS]; /* and which */
     long long next_token[MAX_STEPS];
 };
 

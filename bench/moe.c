@@ -13,9 +13,13 @@
  *   gate+up  Q4_K, one shared input                     1093.5 MiB per token
  *   down     Q8_0 on 20 visits, Q5_0 on 28, an input     820.0 MiB per token
  *            per expert
+ *   gate_up_situ  the gate+up weights through rf_moe_matvec_situ_q4_k, which writes
+ *            SITU(gate, up) instead of gate and up
+ *   down_sum the down weights through rf_moe_matvec_sum_*, which adds the 8 experts' outputs
+ *            weighted by the router instead of writing them
  *
- * Each part is timed on its own, and down also per format. Reports effective read bandwidth
- * and time per token; the ceiling is the ~240 GB/s of bench_bandwidth.
+ * Each part is timed on its own, and down and down_sum also per format. Reports effective read
+ * bandwidth and time per token; the ceiling is the ~240 GB/s of bench_bandwidth.
  *
  * Weight values are random bytes: the kernels' speed does not depend on them, and their
  * correctness is tested in tests/gpu/test_moe_matvec.c.
@@ -95,8 +99,9 @@ static void choose_experts(int32_t *ids, unsigned tokens)
 struct buffers {
     uint8_t *gate_up[LAYERS];
     uint8_t *down[LAYERS];
-    float *x; /* EXPERTS_USED inputs of HIDDEN floats; gate+up reads the first */
-    float *y; /* EXPERTS_USED outputs of HIDDEN floats */
+    float *x;              /* EXPERTS_USED inputs of HIDDEN floats; gate+up reads the first */
+    float *y;              /* EXPERTS_USED outputs of HIDDEN floats */
+    float *expert_weights; /* EXPERTS_USED router weights */
     int32_t *ids;
     hipEvent_t start;
     hipEvent_t stop;
@@ -134,6 +139,9 @@ static bool setup(struct buffers *b, unsigned tokens)
         RF_HIP_CHECK(hipMalloc((void **)&b->x, sizeof x)) &&
         RF_HIP_CHECK(hipMalloc((void **)&b->y, (size_t)EXPERTS_USED * HIDDEN * sizeof(float))) &&
         RF_HIP_CHECK(hipMalloc((void **)&b->ids, id_count * sizeof *ids)) &&
+        RF_HIP_CHECK(hipMalloc((void **)&b->expert_weights, EXPERTS_USED * sizeof(float))) &&
+        RF_HIP_CHECK(
+            hipMemcpy(b->expert_weights, x, EXPERTS_USED * sizeof(float), hipMemcpyHostToDevice)) &&
         RF_HIP_CHECK(hipMemcpy(b->x, x, sizeof x, hipMemcpyHostToDevice)) &&
         RF_HIP_CHECK(hipMemcpy(b->ids, ids, id_count * sizeof *ids, hipMemcpyHostToDevice)) &&
         RF_HIP_CHECK(hipEventCreate(&b->start)) && RF_HIP_CHECK(hipEventCreate(&b->stop)) &&
@@ -150,6 +158,7 @@ static void teardown(struct buffers *b)
     if (b->start != nullptr) {
         (void)RF_HIP_CHECK(hipEventDestroy(b->start));
     }
+    (void)RF_HIP_CHECK(hipFree(b->expert_weights));
     (void)RF_HIP_CHECK(hipFree(b->ids));
     (void)RF_HIP_CHECK(hipFree(b->y));
     (void)RF_HIP_CHECK(hipFree(b->x));
@@ -162,10 +171,26 @@ static void teardown(struct buffers *b)
 /* What a timed run launches. */
 enum part {
     GATE_UP,
+    GATE_UP_SITU,
     DOWN,      /* every visit's down projection */
     DOWN_Q8_0, /* only the visits whose down projection is Q8_0 */
     DOWN_Q5_0,
+    SUM, /* the down projection with the weighted sum, every visit */
+    SUM_Q8_0,
+    SUM_Q5_0,
 };
+
+/* Whether a part launches anything for a visit whose down weights are of this type. */
+static bool part_covers(enum part part, enum rf_qtype type)
+{
+    if (part == DOWN_Q8_0 || part == SUM_Q8_0) {
+        return type == RF_Q8_0;
+    }
+    if (part == DOWN_Q5_0 || part == SUM_Q5_0) {
+        return type == RF_Q5_0;
+    }
+    return true;
+}
 
 static bool launch_visit(const struct buffers *b, enum part part, const int32_t *ids, int visit)
 {
@@ -175,11 +200,25 @@ static bool launch_visit(const struct buffers *b, enum part part, const int32_t 
                                                expert_bytes(RF_Q4_K, HIDDEN, HIDDEN), HIDDEN,
                                                HIDDEN, ids, EXPERTS_USED, b->x, 0, b->y, nullptr));
     }
+    if (part == GATE_UP_SITU) {
+        return RF_HIP_CHECK(rf_moe_matvec_situ_q4_k(
+            b->gate_up[layer], expert_bytes(RF_Q4_K, HIDDEN, HIDDEN), HIDDEN, HIDDEN, ids,
+            EXPERTS_USED, b->x, 0, 4.0f, 25.0f, b->y, nullptr));
+    }
     const enum rf_qtype type = down_type(layer);
-    if ((part == DOWN_Q8_0 && type != RF_Q8_0) || (part == DOWN_Q5_0 && type != RF_Q5_0)) {
+    if (!part_covers(part, type)) {
         return true;
     }
     const size_t stride = expert_bytes(type, HIDDEN, FFN);
+    if (part == SUM || part == SUM_Q8_0 || part == SUM_Q5_0) {
+        const hipError_t err =
+            type == RF_Q8_0
+                ? rf_moe_matvec_sum_q8_0(b->down[layer], stride, HIDDEN, FFN, ids,
+                                         b->expert_weights, EXPERTS_USED, b->x, b->y, nullptr)
+                : rf_moe_matvec_sum_q5_0(b->down[layer], stride, HIDDEN, FFN, ids,
+                                         b->expert_weights, EXPERTS_USED, b->x, b->y, nullptr);
+        return RF_HIP_CHECK(err);
+    }
     const hipError_t err = type == RF_Q8_0
                                ? rf_moe_matvec_q8_0(b->down[layer], stride, HIDDEN, FFN, ids,
                                                     EXPERTS_USED, b->x, FFN, b->y, nullptr)
@@ -215,10 +254,9 @@ static double part_bytes(enum part part)
     for (int v = 0; v < VISITS; v++) {
         const enum rf_qtype type = down_type(visit_layer(v));
         size_t expert = 0;
-        if (part == GATE_UP) {
+        if (part == GATE_UP || part == GATE_UP_SITU) {
             expert = expert_bytes(RF_Q4_K, HIDDEN, HIDDEN);
-        } else if (part == DOWN || (part == DOWN_Q8_0 && type == RF_Q8_0) ||
-                   (part == DOWN_Q5_0 && type == RF_Q5_0)) {
+        } else if (part_covers(part, type)) {
             expert = expert_bytes(type, HIDDEN, FFN);
         }
         bytes += (double)EXPERTS_USED * (double)expert;
@@ -267,9 +305,13 @@ int main(int argc, char **argv)
 
     struct result results[] = {
         {"gate_up", GATE_UP, 0.0, 0.0},
+        {"gate_up_situ", GATE_UP_SITU, 0.0, 0.0},
         {"down", DOWN, 0.0, 0.0},
         {"down_q8_0", DOWN_Q8_0, 0.0, 0.0},
         {"down_q5_0", DOWN_Q5_0, 0.0, 0.0},
+        {"down_sum", SUM, 0.0, 0.0},
+        {"down_sum_q8_0", SUM_Q8_0, 0.0, 0.0},
+        {"down_sum_q5_0", SUM_Q5_0, 0.0, 0.0},
     };
     const unsigned warmup = 3;
     struct buffers b = {0};
@@ -290,7 +332,7 @@ int main(int argc, char **argv)
 
     for (size_t i = 0; i < sizeof results / sizeof results[0]; i++) {
         const struct result *r = &results[i];
-        fprintf(stderr, "%-10s %7.1f MiB per token, %7.1f us per token, %6.1f GB/s\n", r->name,
+        fprintf(stderr, "%-16s %7.1f MiB per token, %7.1f us per token, %6.1f GB/s\n", r->name,
                 part_bytes(r->part) / (1 << 20), r->us_per_token, r->gbps);
         if (json) {
             printf("{\"name\": \"moe.%s.gbps\", \"value\": %.2f, \"unit\": \"GB/s\", "

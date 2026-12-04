@@ -18,6 +18,7 @@
 
 #include "golden.h"
 #include "rf_gguf.h"
+#include "rf_moe.h"
 #include "rf_quant.h"
 #include "rf_tensor_file.h"
 #include "rf_test.h"
@@ -42,6 +43,8 @@ struct visit {
     struct rf_tensor gate_up; /* [2304, 8, tokens] */
     struct rf_tensor situ;    /* [1152, 8, tokens] */
     struct rf_tensor down;    /* [2304, 8, tokens] */
+    struct rf_tensor weights; /* ffn_moe_weights_norm: [8, tokens], before the scale of 8 */
+    struct rf_tensor out;     /* ffn_moe_out: [2304, tokens] */
 };
 
 struct stats {
@@ -114,6 +117,8 @@ static void free_visit(struct visit *v)
     rf_tensor_free(&v->gate_up);
     rf_tensor_free(&v->situ);
     rf_tensor_free(&v->down);
+    rf_tensor_free(&v->weights);
+    rf_tensor_free(&v->out);
 }
 
 static bool load_visit(const struct golden *g, int step, int slot, struct visit *v)
@@ -128,6 +133,9 @@ static bool load_visit(const struct golden *g, int step, int slot, struct visit 
     ok = ok && load(g, step, "ffn_moe_down", slot, ".src1", (size_t)EXPERT_FF * EXPERTS_USED * n,
                     &v->situ);
     ok = ok && load(g, step, "ffn_moe_down", slot, "", (size_t)HIDDEN * EXPERTS_USED * n, &v->down);
+    ok = ok &&
+         load(g, step, "ffn_moe_weights_norm", slot, "", (size_t)EXPERTS_USED * n, &v->weights);
+    ok = ok && load(g, step, "ffn_moe_out", slot, "", (size_t)HIDDEN * n, &v->out);
     if (ok && v->topk.dtype != RF_DTYPE_I32) {
         rf_test_fail(__FILE__, __LINE__, "ffn_moe_topk-%d is not i32", slot);
         ok = false;
@@ -304,32 +312,61 @@ RF_TEST(down_matches_llama_cpp)
     run_products(down_visit, "down");
 }
 
-/* ffn_moe_situ from ffn_moe_gate_up, as llama-graph.cpp builds it (LLM_FFN_SITU, beta 4 and
- * linear beta 25, checked in test_model_file.c). */
+/* ffn_moe_situ from ffn_moe_gate_up by rf_situ (beta 4 and linear beta 25, checked in
+ * test_model_file.c). */
 static void situ_visit(const struct rf_gguf *m, const struct visit *v, void *ctx)
 {
     (void)m;
-    double *max_err = ctx;
+    size_t *mismatches = ctx;
     const float *gu = v->gate_up.data;
     const float *s = v->situ.data;
     for (size_t i = 0; i < v->tokens * EXPERTS_USED; i++) {
         for (size_t j = 0; j < EXPERT_FF; j++) {
             const float gate = gu[(i * 2 * EXPERT_FF) + j];
-            const float up = gu[i * 2 * EXPERT_FF + EXPERT_FF + j];
-            const float act = tanhf(gate * (1.0f / 4.0f)) * 4.0f * (1.0f / (1.0f + expf(-gate)));
-            const float expected = act * (tanhf(up * (1.0f / 25.0f)) * 25.0f);
-            const float got = s[i * EXPERT_FF + j];
-            const double err =
-                fabs((double)got - (double)expected) / fmax(fabs((double)expected), 1e-3);
-            *max_err = fmax(*max_err, err);
+            const float up = gu[(i * 2 * EXPERT_FF) + EXPERT_FF + j];
+            const float want = s[i * EXPERT_FF + j];
+            *mismatches += !rf_test_same_float(rf_situ(gate, up, 4.0f, 25.0f), want);
         }
     }
 }
 
-RF_TEST(situ_is_the_documented_activation)
+RF_TEST(situ_matches_llama_cpp_bit_for_bit)
 {
-    double max_err = 0.0;
-    RF_REQUIRE(each_visit(situ_visit, &max_err));
-    printf("situ: max relative error %.3g (absolute below 1e-3)\n", max_err);
-    RF_CHECK(max_err < 1e-5);
+    size_t mismatches = 0;
+    RF_REQUIRE(each_visit(situ_visit, &mismatches));
+    RF_CHECK_UINT_EQ(mismatches, 0);
+}
+
+/*
+ * ffn_moe_out from ffn_moe_down and ffn_moe_weights_norm as llama.cpp computes it: each
+ * expert's output times its weight times expert_weights_scale (8), each product rounded to
+ * float, added in order of expert. The order and the roundings are the ones
+ * rf_moe_matvec_sum_* follows (rf_kernels.h).
+ */
+static void weighted_sum_visit(const struct rf_gguf *m, const struct visit *v, void *ctx)
+{
+    (void)m;
+    size_t *mismatches = ctx;
+    const float *down = v->down.data;
+    const float *w = v->weights.data;
+    const float *out = v->out.data;
+    for (size_t token = 0; token < v->tokens; token++) {
+        for (size_t r = 0; r < HIDDEN; r++) {
+            float sum = 0.0f;
+            for (size_t i = 0; i < EXPERTS_USED; i++) {
+                const float scaled = w[token * EXPERTS_USED + i] * 8.0f;
+                const float product = down[(token * EXPERTS_USED + i) * HIDDEN + r] * scaled;
+                sum = i == 0 ? product : sum + product;
+            }
+            const float want = out[token * HIDDEN + r];
+            *mismatches += !rf_test_same_float(sum, want);
+        }
+    }
+}
+
+RF_TEST(weighted_sum_matches_llama_cpp_bit_for_bit)
+{
+    size_t mismatches = 0;
+    RF_REQUIRE(each_visit(weighted_sum_visit, &mismatches));
+    RF_CHECK_UINT_EQ(mismatches, 0);
 }

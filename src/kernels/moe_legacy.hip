@@ -36,6 +36,10 @@ constexpr unsigned pair_weights = 64;
 constexpr size_t max_partials = size_t{64} * 1024 / sizeof(float); // the LDS of one workgroup
 // Rows per workgroup. At the model's k = 1152 that is 288 pairs, 5.6 KiB of LDS partials.
 constexpr size_t tile_rows_wanted = 16;
+// Rows per workgroup of moe_matvec_sum, which covers every selected expert: at k = 1152 and
+// 8 experts, 19.0 KiB of LDS. 4, 8, 16 and 32 rows all ran within 2 GB/s of each other
+// (bench_moe down_sum, 2026-12-04); 32 was ahead in both runs.
+constexpr size_t sum_tile_rows_wanted = 32;
 
 __device__ float half_to_float(uint32_t bits)
 {
@@ -118,6 +122,13 @@ struct q5_0_pair {
     }
 };
 
+// The workgroup's dynamic LDS; declared once, for both kernels.
+__device__ float *dynamic_lds()
+{
+    extern __shared__ float dynamic_shared[];
+    return dynamic_shared;
+}
+
 // pairs_fixed > 0 fixes the pairs per row at compile time (18: the model's k = 1152); 0 takes
 // pairs_per_row at run time. Dynamic LDS: tile_rows * pairs per row floats.
 template <typename Pair, unsigned pairs_fixed>
@@ -125,7 +136,7 @@ __global__ __launch_bounds__(threads) void moe_matvec_pairs(
     const uint8_t *weights, size_t expert_stride, uint32_t rows, uint32_t pairs_per_row,
     uint32_t tile_rows, const int32_t *ids, const float *x, size_t x_stride, float *y)
 {
-    extern __shared__ float partial[];
+    float *partial = dynamic_lds();
     const unsigned pairs = pairs_fixed > 0 ? pairs_fixed : pairs_per_row;
     const unsigned selected = blockIdx.y;
     const unsigned first_row = blockIdx.x * tile_rows;
@@ -156,6 +167,71 @@ __global__ __launch_bounds__(threads) void moe_matvec_pairs(
             sum += partial[r * pairs + q];
         }
         y[static_cast<size_t>(selected) * rows + first_row + r] = sum;
+    }
+}
+
+// The down projection with the router-weighted sum on its output. One workgroup takes a tile
+// of rows for every selected expert:
+//   1. the tile's pairs of all experts, expert after expert, streamed as in moe_matvec_pairs,
+//      partial dot products to LDS;
+//   2. one thread per (expert, row) adds its row's partials in order and scales the sum by
+//      the expert's router weight;
+//   3. one thread per row adds the n_ids weighted values in order of expert, as llama.cpp
+//      adds its ffn_moe_weighted views.
+// Dynamic LDS: n_ids * tile_rows * (pairs + 1) floats.
+template <typename Pair, unsigned pairs_fixed>
+__global__ __launch_bounds__(threads) void moe_matvec_sum(const uint8_t *weights,
+                                                          size_t expert_stride, uint32_t rows,
+                                                          uint32_t pairs_per_row,
+                                                          uint32_t tile_rows, const int32_t *ids,
+                                                          const float *expert_weights,
+                                                          uint32_t n_ids, const float *x, float *y)
+{
+    float *partial = dynamic_lds();
+    const unsigned pairs = pairs_fixed > 0 ? pairs_fixed : pairs_per_row;
+    const unsigned k = pairs * pair_weights;
+    const unsigned first_row = blockIdx.x * tile_rows;
+    const unsigned tile = min(tile_rows, rows - first_row);
+    const unsigned per_expert = tile * pairs;
+    float *weighted = partial + static_cast<size_t>(n_ids) * tile_rows * pairs;
+
+    const size_t first_pair = static_cast<size_t>(first_row) * pairs;
+    for (unsigned i = threadIdx.x; i < n_ids * per_expert; i += threads) {
+        const unsigned e = i / per_expert;
+        const unsigned local = i - e * per_expert;
+        const auto expert = static_cast<size_t>(ids[e]);
+        const uint32_t *p = reinterpret_cast<const uint32_t *>(weights + expert * expert_stride) +
+                            (first_pair + local) * Pair::words;
+        uint32_t w[Pair::words];
+#pragma unroll
+        for (unsigned j = 0; j < Pair::words; j++) {
+            w[j] = p[j];
+        }
+        const unsigned pair = local % pairs;
+        const auto *input = reinterpret_cast<const float4 *>(x + static_cast<size_t>(e) * k);
+        partial[i] = Pair::dot(w, input + static_cast<size_t>(pair) * (pair_weights / 4));
+    }
+    __syncthreads();
+
+    for (unsigned t = threadIdx.x; t < n_ids * tile; t += threads) {
+        const unsigned e = t / tile;
+        const unsigned r = t - e * tile;
+        const float *row =
+            partial + static_cast<size_t>(e) * per_expert + static_cast<size_t>(r) * pairs;
+        float sum = 0.0f;
+        for (unsigned q = 0; q < pairs; q++) {
+            sum += row[q];
+        }
+        weighted[t] = sum * expert_weights[e];
+    }
+    __syncthreads();
+
+    for (unsigned r = threadIdx.x; r < tile; r += threads) {
+        float sum = weighted[r];
+        for (unsigned e = 1; e < n_ids; e++) {
+            sum += weighted[e * tile + r];
+        }
+        y[first_row + r] = sum;
     }
 }
 
@@ -192,7 +268,59 @@ hipError_t launch(const uint8_t *weights, size_t expert_stride, uint32_t rows, u
     return hipGetLastError();
 }
 
+template <typename Pair>
+hipError_t launch_sum(const uint8_t *weights, size_t expert_stride, uint32_t rows, uint32_t k,
+                      const int32_t *ids, const float *expert_weights, uint32_t n_ids,
+                      const float *x, float *y, hipStream_t stream)
+{
+    if (k == 0 || k % pair_weights != 0 || !aligned(weights, 4) || expert_stride % 4 != 0 ||
+        !aligned(x, 16) || !aligned(expert_weights, 4)) {
+        return hipErrorInvalidValue;
+    }
+    const size_t pairs = k / pair_weights;
+    const size_t per_row = static_cast<size_t>(n_ids) * (pairs + 1); // partials + weighted
+    if (per_row > max_partials) {
+        return hipErrorInvalidValue;
+    }
+    if (rows == 0 || n_ids == 0) {
+        return hipSuccess;
+    }
+    const auto tile_rows =
+        static_cast<uint32_t>(std::min(sum_tile_rows_wanted, max_partials / per_row));
+    const dim3 grid((rows + tile_rows - 1) / tile_rows);
+    const size_t lds = tile_rows * per_row * sizeof(float);
+
+    if (pairs == 18) { // k = 1152, the model's expert feed-forward width
+        moe_matvec_sum<Pair, 18><<<grid, threads, lds, stream>>>(
+            weights, expert_stride, rows, static_cast<uint32_t>(pairs), tile_rows, ids,
+            expert_weights, n_ids, x, y);
+    } else {
+        moe_matvec_sum<Pair, 0><<<grid, threads, lds, stream>>>(
+            weights, expert_stride, rows, static_cast<uint32_t>(pairs), tile_rows, ids,
+            expert_weights, n_ids, x, y);
+    }
+    return hipGetLastError();
+}
+
 } // namespace
+
+extern "C" hipError_t rf_moe_matvec_sum_q8_0(const uint8_t *weights, size_t expert_stride,
+                                             uint32_t rows, uint32_t k, const int32_t *ids,
+                                             const float *expert_weights, uint32_t n_ids,
+                                             const float *x, float *y, hipStream_t stream)
+{
+    return launch_sum<q8_0_pair>(weights, expert_stride, rows, k, ids, expert_weights, n_ids, x, y,
+                                 stream);
+}
+
+extern "C" hipError_t rf_moe_matvec_sum_q5_0(const uint8_t *weights, size_t expert_stride,
+                                             uint32_t rows, uint32_t k, const int32_t *ids,
+                                             const float *expert_weights, uint32_t n_ids,
+                                             const float *x, float *y, hipStream_t stream)
+{
+    return launch_sum<q5_0_pair>(weights, expert_stride, rows, k, ids, expert_weights, n_ids, x, y,
+                                 stream);
+}
 
 extern "C" hipError_t rf_moe_matvec_q8_0(const uint8_t *weights, size_t expert_stride,
                                          uint32_t rows, uint32_t k, const int32_t *ids,

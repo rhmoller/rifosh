@@ -138,7 +138,8 @@ RF_TEST(type_table)
     RF_CHECK_UINT_EQ(rf_qtype_row_bytes(RF_Q4_K, 2304), 9 * 144);
     RF_CHECK_UINT_EQ(rf_qtype_row_bytes(RF_Q4_K, 2300), 0);
     RF_CHECK_UINT_EQ(rf_qtype_row_bytes(RF_F32, UINT64_MAX / 2), 0); /* overflows */
-    RF_CHECK(rf_qtype_supported(RF_Q5_0) && !rf_qtype_supported(RF_Q6_K));
+    RF_CHECK(rf_qtype_supported(RF_Q5_0) && rf_qtype_supported(RF_Q6_K) &&
+             rf_qtype_supported(RF_F32) && !rf_qtype_supported(RF_F16));
 
     /* A type with a size but no dequantizer (Q4_0 is 2) is refused, not guessed at. */
     // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange)
@@ -231,6 +232,19 @@ RF_TEST(q5_0_dequantize_matches_gguf_py)
     check_dequantize(RF_Q5_0, "q5_0");
 }
 
+RF_TEST(q6_k_dequantize_matches_gguf_py)
+{
+    check_dequantize(RF_Q6_K, "q6_k");
+}
+
+RF_TEST(f32_dequantize_copies)
+{
+    const float values[3] = {1.5f, -0.0f, 3e38f};
+    float out[3] = {0};
+    RF_REQUIRE(rf_dequantize(RF_F32, (const uint8_t *)values, 3, out));
+    RF_CHECK_MEM_EQ(out, values, sizeof values);
+}
+
 /* rf_matvec_ref against dot products of dequantized rows, on the fixture's real rows. */
 static void check_matvec_ref(enum rf_qtype type, const char *name, size_t rows, size_t k)
 {
@@ -279,6 +293,7 @@ RF_TEST(matvec_ref_matches_dequantized_dot_products)
     check_matvec_ref(RF_Q4_K, "q4_k", 3, 2304);
     check_matvec_ref(RF_Q8_0, "q8_0", 2, 1152);
     check_matvec_ref(RF_Q5_0, "q5_0", 2, 1152);
+    check_matvec_ref(RF_Q6_K, "q6_k", 3, 2304);
 }
 
 /* Q8_K: one f32 scale from the signed input of largest magnitude, ties to even. */
@@ -295,6 +310,9 @@ RF_TEST(ggml_round_input_q8_k)
     RF_REQUIRE(rf_ggml_round_input(RF_Q4_K, x, 256, out));
     RF_CHECK(out[0] == -127.0f && out[1] == 2.0f && out[2] == 4.0f && out[3] == 0.0f &&
              out[4] == 1.0f && out[255] == 127.0f);
+    float out_q6_k[256];
+    RF_REQUIRE(rf_ggml_round_input(RF_Q6_K, x, 256, out_q6_k)); /* Q6_K takes Q8_K inputs too */
+    RF_CHECK_MEM_EQ(out_q6_k, out, sizeof out);
 
     /* A general block: every output is a multiple of the scale and within half a step. */
     for (size_t i = 0; i < 256; i++) {
@@ -340,4 +358,5 @@ RF_TEST(ggml_round_input_q8_0)
     RF_CHECK(!rf_ggml_round_input(RF_Q8_0, x, 48, out));
     RF_CHECK(!rf_ggml_round_input(RF_Q4_K, x, 64, out));
     RF_CHECK(!rf_ggml_round_input(RF_Q6_K, x, 64, out));
+    RF_CHECK(!rf_ggml_round_input(RF_F32, x, 64, out));
 }

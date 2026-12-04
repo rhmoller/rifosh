@@ -95,9 +95,19 @@ static bool parse_meta_line(char *line)
         return false;
     }
     if (is_input) {
-        size_t tokens = 1;
-        for (const char *c = f[2]; *c != '\0'; c++) {
-            tokens += *c == ',';
+        size_t tokens = 0;
+        const char *c = f[2];
+        while (tokens < MAX_STEP_TOKENS) {
+            char *end = nullptr;
+            const long id = strtol(c, &end, 10);
+            if (end == c || id < 0 || id > INT32_MAX) {
+                return false;
+            }
+            golden.tokens[step][tokens++] = (int32_t)id;
+            if (*end != ',') {
+                break;
+            }
+            c = end + 1;
         }
         golden.input_tokens[step] = tokens;
         return true;

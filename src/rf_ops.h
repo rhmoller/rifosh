@@ -1,0 +1,177 @@
+#ifndef RF_OPS_H
+#define RF_OPS_H
+
+/*
+ * Launchers for the GPU kernels of one Inkling 2 layer visit outside the expert matmuls
+ * (rf_kernels.h), for one token at a time. Every pointer is a device pointer; every function
+ * only enqueues work on `stream` and returns the launch's error.
+ *
+ * Where llama.cpp's CPU backend rounds in a particular order, these kernels round in the same
+ * order (named in each comment), so that the golden dump can be matched closely. Sums may be
+ * added in another order.
+ */
+
+#include "rf_quant.h"
+
+#include <hip/hip_runtime_api.h>
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/*
+ * RMS norm of `rows` rows of n floats (ggml_rms_norm, then ggml_mul by weight):
+ *   y = (x * (1 / sqrt(mean(x^2) + eps))) * weight
+ * The squares are summed in double, as ggml does. weight may be null (no multiply). y may be
+ * x.
+ */
+[[nodiscard]] hipError_t rf_rms_norm(const float *x, const float *weight, uint32_t rows, uint32_t n,
+                                     float eps, float *y, hipStream_t stream);
+
+/* Dense y = W x for an F32 W of `rows` rows of k (k a multiple of 4, W and x 16-byte aligned). */
+[[nodiscard]] hipError_t rf_matvec_f32(const float *weights, uint32_t rows, uint32_t k,
+                                       const float *x, float *y, hipStream_t stream);
+
+/* Dense y = W x for a Q6_K W (rf_quant.h) of `rows` rows of k (k a multiple of 256). */
+[[nodiscard]] hipError_t rf_matvec_q6_k(const uint8_t *weights, uint32_t rows, uint32_t k,
+                                        const float *x, float *y, hipStream_t stream);
+
+/*
+ * The input as llama.cpp's CPU backend rounds it for weights of `weight_type`
+ * (rf_ggml_round_input, rf_quant.h): Q8_K per 256 for Q4_K and Q6_K, Q8_0 per 32 for Q8_0
+ * and Q5_0. k a multiple of the block. hipErrorInvalidValue for other types.
+ */
+[[nodiscard]] hipError_t rf_round_input(enum rf_qtype weight_type, const float *x, uint32_t k,
+                                        float *out, hipStream_t stream);
+
+/* The states of a depth mix: up to RF_MIX_MAX_STATES vectors of n floats. */
+enum {
+    RF_MIX_MAX_STATES = 8
+};
+
+struct rf_mix_states {
+    const float *state[RF_MIX_MAX_STATES];
+    uint32_t count;
+};
+
+/*
+ * Depth mix (llama.cpp's inkling2 graph::mix) of the states, in the order given (llama.cpp's
+ * is the earlier blocks last first, then the current stream). For each of n_queries query
+ * columns q (query + j * n):
+ *   s_i   = rms_norm(state_i)             (eps, no weight)
+ *   p     = softmax_i(scale * (s_i . q))  (ggml_soft_max_ext)
+ *   out_j = sum_i p_i s_i                 n floats, at out + j * n
+ */
+[[nodiscard]] hipError_t rf_mix(struct rf_mix_states states, const float *query, uint32_t n_queries,
+                                uint32_t n, float eps, float scale, float *out, hipStream_t stream);
+
+/*
+ * Loop controller output (llama.cpp's graph::control), from the pre-activations of its gain
+ * and forget projections:
+ *   out = (cur - tanh(forget) * cur) + tanh(gain) * message
+ */
+[[nodiscard]] hipError_t rf_loop_control(const float *cur, const float *message, const float *gain,
+                                         const float *forget, uint32_t n, float *out,
+                                         hipStream_t stream);
+
+/*
+ * In place, for each of `heads` rows of dim floats (llama.cpp's graph::clip, then the global
+ * layers' tau):
+ *   x = x * scale                          if scale is not null (heads * dim floats)
+ *   x = (x * (1 / max(|x|, threshold))) * threshold
+ *   x = x * tau                            if tau != 1
+ */
+[[nodiscard]] hipError_t rf_clip(float *x, const float *scale, uint32_t heads, uint32_t dim,
+                                 float threshold, float tau, hipStream_t stream);
+
+/*
+ * Causal short convolution of one token (llama.cpp's graph::convolve) over `channels`
+ * channels, with 3 values of history per channel (history + c * 3, oldest first):
+ *   w = [h0, h1, h2, x]
+ *   s = sum_j w_j * weight[c * 4 + j]
+ *   s = s + w[3 - lag] * taps[head * 4 + lag], lag = 0..3   if taps is not null, head =
+ *       c / (channels / heads)
+ *   y = (x + s) * inv_scale
+ * and the history becomes [h1, h2, x]. y may be x.
+ */
+[[nodiscard]] hipError_t rf_short_conv(const float *x, const float *weight, const float *taps,
+                                       uint32_t heads, float *history, uint32_t channels,
+                                       float inv_scale, float *y, hipStream_t stream);
+
+/* Stores one token's key and value, rounded to f16, at row `pos` of the caches. */
+[[nodiscard]] hipError_t rf_store_kv(const float *k, const float *v, uint32_t width,
+                                     uint16_t *k_cache, uint16_t *v_cache, uint32_t pos,
+                                     hipStream_t stream);
+
+/*
+ * Attention of one query token at position n_keys - 1 over the cached keys 0 .. n_keys - 1
+ * (llama.cpp's flash attention with an indexed bias and a zero sink):
+ *
+ *   d      = n_keys - 1 - j; key j is skipped if window > 0 and d >= window
+ *   bias   = (d < extent ? sum_r rel_bias[d * n_rel + r] * rel[h * n_rel + r] : 0) - sink[h]
+ *   l_j    = (q_h . k_j) * scale + bias
+ *   out_h  = sum_j exp(l_j - m) v_j / (sum_j exp(l_j - m) + exp(-m)),  m = max(0, max_j l_j)
+ *
+ * q: n_head x 128, f32; caches: n_keys rows of n_head_kv x 128 f16; head h reads kv head
+ * h / (n_head / n_head_kv). n_keys at most RF_ATTENTION_MAX_KEYS. (llama.cpp's CPU flash
+ * attention matches with q in f32, not rounded to f16: checked against the golden dump.)
+ */
+enum {
+    RF_ATTENTION_MAX_KEYS = 16384,
+    RF_HEAD_DIM = 128
+};
+
+struct rf_attention_args {
+    const float *q;
+    const uint16_t *k_cache;
+    const uint16_t *v_cache;
+    uint32_t n_keys;
+    uint32_t n_head;
+    uint32_t n_head_kv;
+    uint32_t window;
+    const float *rel_bias; /* extent x n_rel */
+    const float *rel;      /* n_head x n_rel */
+    uint32_t n_rel;
+    uint32_t extent;
+    const float *sink; /* n_head */
+    float scale;
+    float *out; /* n_head x 128 */
+};
+
+[[nodiscard]] hipError_t rf_attention(const struct rf_attention_args *args, hipStream_t stream);
+
+/* out = a * sigmoid(gate), sigmoid(g) = 1 / (1 + exp(-g)). out may be a. */
+[[nodiscard]] hipError_t rf_mul_sigmoid(const float *a, const float *gate, uint32_t n, float *out,
+                                        hipStream_t stream);
+
+/* out = a + b. out may be a or b. */
+[[nodiscard]] hipError_t rf_add(const float *a, const float *b, uint32_t n, float *out,
+                                hipStream_t stream);
+
+/*
+ * Router (llama.cpp's build_moe_ffn, sigmoid gating with a selection bias, normalized):
+ *   probs = sigmoid(logits)                         n_expert
+ *   ids   = the n_used largest probs + bias, largest first (ties to the lower index)
+ *   norm  = probs[ids] / max(sum probs[ids], 6.103515625e-5)
+ * The sum is taken in double, as ggml_sum_rows does. probs may be null. n_expert at most
+ * 256, n_used at most 32.
+ */
+[[nodiscard]] hipError_t rf_router(const float *logits, const float *bias, uint32_t n_expert,
+                                   uint32_t n_used, float *probs, int32_t *ids, float *norm,
+                                   hipStream_t stream);
+
+/* out = x * s (ggml_scale). out may be x. */
+[[nodiscard]] hipError_t rf_scale(const float *x, uint32_t n, float s, float *out,
+                                  hipStream_t stream);
+
+/* y = tanh(x * (1 / cap)) * cap, in place. */
+[[nodiscard]] hipError_t rf_softcap(float *x, uint32_t n, float cap, hipStream_t stream);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

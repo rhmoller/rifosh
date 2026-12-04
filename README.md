@@ -4,6 +4,18 @@ A from-scratch inference engine for Inkling 2 Mini on a Strix Halo box (Radeon 8
 host code in C23, GPU kernels in HIP. What is known about the model and the machine is in
 [LEARNINGS.md](LEARNINGS.md); where the work stands is in [notes/progress.md](notes/progress.md).
 
+## Running
+
+The model runs from token ids (there is no text encoder yet), greedy, printing text and timing:
+
+```sh
+cmake --workflow --preset release
+build/release/src/rifosh generate path/to/Inkling-2-Mini-Q4_K_M.gguf 371,151451,149879,151194,149884 -n 40
+```
+
+`--llama-rounding` rounds every matmul input as llama.cpp's CPU backend does, for comparing
+with its golden dumps; `--context N` sets the KV cache length (default 4096).
+
 ## Requirements
 
 CMake 3.28+, Ninja, clang (with compiler-rt, clang-tidy, clang-format, llvm-cov), gcc, cppcheck,
@@ -60,7 +72,7 @@ cmake --build --preset asan --target cppcheck       # C only
 |---|---|---|---|
 | Unit | none | every preset | nothing |
 | GPU | `gpu` | presets with GPU code | a visible GPU, else "Not Run" |
-| Model | `model` | every preset | `RIFOSH_GOLDEN_DIR` (a golden dump), else "Not Run" |
+| Model | `model` | every preset | `RIFOSH_GOLDEN_DIR` (a golden dump), and for the whole-model tests `RIFOSH_MODEL` (the GGUF), else "Not Run" |
 | Benchmarks | none (not CTest) | `tools/bench.sh` | the GPU, a quiet machine |
 
 Select by label with CTest, e.g. `ctest --preset asan -L gpu` or `-LE model`.

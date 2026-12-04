@@ -16,6 +16,11 @@
 //   8 lanes per row, fully unrolled: 256 VGPRs and 516 bytes of scratch per lane, 84 GB/s.
 // Giving each wave several consecutive rows instead lost bandwidth (181 -> 161 GB/s at 16).
 //
+// rf_moe_matvec_situ_q4_k runs the same kernel with row groups paired: group 2j computes gate
+// row j and group 2j + 1 up row j (rows / 2 + j). One shuffle across 8 lanes brings up next to
+// gate, and lane 0 of the even group writes situ(gate, up). Each workgroup still streams 32
+// rows, now 16 consecutive gate rows and the 16 up rows that go with them.
+//
 // The kernel is compiled for wave32, the only wave size of gfx1151 (RDNA 3.5), so the
 // launcher refuses a device that runs another size.
 
@@ -63,6 +68,22 @@ __device__ void scale_min(unsigned j, uint32_t s0, uint32_t s1, uint32_t s2, uns
     }
 }
 
+// SITU constants; the reciprocals are rounded to float on the host, as ggml_scale's are.
+struct situ_params {
+    float beta;
+    float inv_beta;
+    float linear_beta;
+    float inv_linear_beta;
+};
+
+// rf_situ (rf_moe.h), in the same float operations and order.
+__device__ float situ(float gate, float up, situ_params p)
+{
+    const float act = tanhf(gate * p.inv_beta) * p.beta * (1.0f / (1.0f + expf(-gate)));
+    const float u = p.linear_beta > 0.0f ? tanhf(up * p.inv_linear_beta) * p.linear_beta : up;
+    return act * u;
+}
+
 // One lane's share (32 weights) of a block's dot product with x, which points at the block's
 // first input. sub is the lane's index within its row, 0..7.
 __device__ float block_partial(const uint8_t *block, const float *x, unsigned sub)
@@ -107,23 +128,27 @@ __device__ float block_partial(const uint8_t *block, const float *x, unsigned su
 }
 
 // row_blocks_fixed > 0 fixes the blocks per row at compile time (the model's 9), unrolled by
-// 3; 0 takes row_blocks at run time.
-template <unsigned row_blocks_fixed>
+// 3; 0 takes row_blocks at run time. with_situ pairs gate and up rows (see the top) and writes
+// rows / 2 SITU values per expert instead of rows sums.
+template <unsigned row_blocks_fixed, bool with_situ>
 __global__ __launch_bounds__(threads) void moe_matvec_q4_k(const uint8_t *weights,
                                                            size_t expert_stride, uint32_t rows,
                                                            uint32_t row_blocks, const int32_t *ids,
                                                            const float *x, size_t x_stride,
-                                                           float *y)
+                                                           situ_params sp, float *y)
 {
     const unsigned sub = threadIdx.x % lanes_per_row;
-    const unsigned row = blockIdx.x * rows_per_workgroup + threadIdx.x / lanes_per_row;
+    const unsigned group = blockIdx.x * rows_per_workgroup + threadIdx.x / lanes_per_row;
+    const unsigned half = rows / 2;
+    const unsigned row = with_situ ? (group % 2) * half + group / 2 : group;
     const unsigned selected = blockIdx.y;
     const unsigned blocks = row_blocks_fixed > 0 ? row_blocks_fixed : row_blocks;
 
     // Lanes past the last row stay to the end: the shuffles below need every lane of a row
-    // group, and a row group is either all in range or all out.
+    // group (and with SITU of its partner), and a row group is either all in range or all
+    // out; paired groups are in range together.
     float acc = 0.0f;
-    if (row < rows) {
+    if (group < rows) {
         const auto expert = static_cast<size_t>(ids[selected]);
         const uint8_t *row_weights =
             weights + expert * expert_stride + static_cast<size_t>(row) * blocks * block_bytes;
@@ -147,7 +172,13 @@ __global__ __launch_bounds__(threads) void moe_matvec_q4_k(const uint8_t *weight
     for (unsigned offset = lanes_per_row / 2; offset > 0; offset /= 2) {
         acc += __shfl_xor(acc, static_cast<int>(offset), static_cast<int>(lanes_per_row));
     }
-    if (row < rows && sub == 0) {
+    if constexpr (with_situ) {
+        const float up =
+            __shfl_xor(acc, static_cast<int>(lanes_per_row), static_cast<int>(wave_size));
+        if (group < rows && sub == 0 && group % 2 == 0) {
+            y[static_cast<size_t>(selected) * half + group / 2] = situ(acc, up, sp);
+        }
+    } else if (group < rows && sub == 0) {
         y[static_cast<size_t>(selected) * rows + row] = acc;
     }
 }
@@ -168,15 +199,17 @@ int device_wave_size()
     return size;
 }
 
-} // namespace
-
-extern "C" hipError_t rf_moe_matvec_q4_k(const uint8_t *weights, size_t expert_stride,
-                                         uint32_t rows, uint32_t k, const int32_t *ids,
-                                         uint32_t n_ids, const float *x, size_t x_stride, float *y,
-                                         hipStream_t stream)
+// Shared by both launchers; sp is used only with_situ.
+template <bool with_situ>
+hipError_t launch(const uint8_t *weights, size_t expert_stride, uint32_t rows, uint32_t k,
+                  const int32_t *ids, uint32_t n_ids, const float *x, size_t x_stride,
+                  situ_params sp, float *y, hipStream_t stream)
 {
     if (k == 0 || k % block_weights != 0 || !aligned16(weights) || expert_stride % 16 != 0 ||
         !aligned16(x) || x_stride % 4 != 0) {
+        return hipErrorInvalidValue;
+    }
+    if (with_situ && (rows % 2 != 0 || !(sp.beta > 0.0f))) {
         return hipErrorInvalidValue;
     }
     if (rows == 0 || n_ids == 0) {
@@ -189,11 +222,34 @@ extern "C" hipError_t rf_moe_matvec_q4_k(const uint8_t *weights, size_t expert_s
     const uint32_t row_blocks = k / block_weights;
 
     if (row_blocks == 9) { // k = 2304, the model's hidden size
-        moe_matvec_q4_k<9><<<grid, threads, 0, stream>>>(weights, expert_stride, rows, row_blocks,
-                                                         ids, x, x_stride, y);
+        moe_matvec_q4_k<9, with_situ><<<grid, threads, 0, stream>>>(
+            weights, expert_stride, rows, row_blocks, ids, x, x_stride, sp, y);
     } else {
-        moe_matvec_q4_k<0><<<grid, threads, 0, stream>>>(weights, expert_stride, rows, row_blocks,
-                                                         ids, x, x_stride, y);
+        moe_matvec_q4_k<0, with_situ><<<grid, threads, 0, stream>>>(
+            weights, expert_stride, rows, row_blocks, ids, x, x_stride, sp, y);
     }
     return hipGetLastError();
+}
+
+} // namespace
+
+extern "C" hipError_t rf_moe_matvec_q4_k(const uint8_t *weights, size_t expert_stride,
+                                         uint32_t rows, uint32_t k, const int32_t *ids,
+                                         uint32_t n_ids, const float *x, size_t x_stride, float *y,
+                                         hipStream_t stream)
+{
+    return launch<false>(weights, expert_stride, rows, k, ids, n_ids, x, x_stride, situ_params{}, y,
+                         stream);
+}
+
+extern "C" hipError_t rf_moe_matvec_situ_q4_k(const uint8_t *weights, size_t expert_stride,
+                                              uint32_t rows, uint32_t k, const int32_t *ids,
+                                              uint32_t n_ids, const float *x, size_t x_stride,
+                                              float beta, float linear_beta, float *s,
+                                              hipStream_t stream)
+{
+    // launch refuses beta <= 0 (and NaN); the reciprocal is only taken of a valid one.
+    const situ_params sp = {beta, beta > 0.0f ? 1.0f / beta : 0.0f, linear_beta,
+                            linear_beta > 0.0f ? 1.0f / linear_beta : 0.0f};
+    return launch<true>(weights, expert_stride, rows, k, ids, n_ids, x, x_stride, sp, s, stream);
 }

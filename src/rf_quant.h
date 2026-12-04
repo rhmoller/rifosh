@@ -33,7 +33,22 @@
  *   Weight i (i = 0..15) is d * (q - 16) with q = (qs[i] & 15) | ((h >> i) & 1) << 4;
  *   weight 16 + i is d * (q - 16) with q = (qs[i] >> 4) | ((h >> (16 + i)) & 1) << 4.
  *
- * Q8_0 and Q5_0 blocks are only 2-byte aligned; a pair of blocks is 4-byte aligned.
+ * Q6_K (output, and attn_v of some layers): 256 weights in 210 bytes.
+ *   uint8   ql[128]     low 4 bits
+ *   uint8   qh[64]      high 2 bits
+ *   int8    scales[16]  one per 16 weights
+ *   uint16  d           f16, at byte 208
+ *   For half n (0, 1) and l = 0..31, with ql' = ql + 64n, qh' = qh + 32n, sc = scales + 8n,
+ *   is = l / 16, each q taken minus 32:
+ *     weight 128n + l      = d * sc[is]     * (ql'[l]      & 15 | (qh'[l]      & 3) << 4)
+ *     weight 128n + l + 32 = d * sc[is + 2] * (ql'[l + 32] & 15 | (qh'[l] >> 2 & 3) << 4)
+ *     weight 128n + l + 64 = d * sc[is + 4] * (ql'[l]     >> 4  | (qh'[l] >> 4 & 3) << 4)
+ *     weight 128n + l + 96 = d * sc[is + 6] * (ql'[l + 32] >> 4 | (qh'[l] >> 6)     << 4)
+ *
+ * F32 (norms, router, loop controllers): one weight per 4-byte "block".
+ *
+ * Q8_0 and Q5_0 blocks are only 2-byte aligned; a pair of blocks is 4-byte aligned. So are
+ * Q6_K blocks.
  */
 
 #include <stddef.h>
@@ -43,7 +58,7 @@
  * ggml's type numbers, as GGUF stores them. Only the types rifosh names are listed; every
  * other number ggml defines (up to F8_E4M3 = 43) is known to the size and name functions too.
  */
-enum rf_qtype : uint32_t {
+enum rf_qtype : uint32_t { // NOLINT(performance-enum-size): GGUF stores it as uint32
     RF_F32 = 0,
     RF_F16 = 1,
     RF_Q5_0 = 6,
@@ -60,6 +75,8 @@ enum rf_qtype : uint32_t {
 #define RF_Q8_0_BLOCK_BYTES 34
 #define RF_Q5_0_BLOCK_WEIGHTS 32
 #define RF_Q5_0_BLOCK_BYTES 22
+#define RF_Q6_K_BLOCK_WEIGHTS 256
+#define RF_Q6_K_BLOCK_BYTES 210
 
 /* Weights per block, or 0 for a number ggml does not define (or has removed). */
 [[nodiscard]] size_t rf_qtype_block_weights(enum rf_qtype type);
@@ -76,7 +93,7 @@ enum rf_qtype : uint32_t {
  */
 [[nodiscard]] size_t rf_qtype_row_bytes(enum rf_qtype type, uint64_t k);
 
-/* Whether rf_dequantize and rf_matvec_ref handle the type: Q4_K, Q8_0 and Q5_0. */
+/* Whether rf_dequantize and rf_matvec_ref handle the type: F32, Q4_K, Q6_K, Q8_0 and Q5_0. */
 [[nodiscard]] bool rf_qtype_supported(enum rf_qtype type);
 
 /*
@@ -103,16 +120,16 @@ enum rf_qtype : uint32_t {
  * `weight_type`: quantized to 8 bits and back, out[i] = scale * q[i] (checked in llama.cpp
  * 351214714, see notes/2026-12-03-down-projection.md):
  *
- *   Q4_K weights: Q8_K, per 256 inputs. max is the input of largest magnitude, with its sign
- *     (the first, on ties); iscale = -127 / max; q = min(127, round(iscale * x)), rounding
- *     half to even; scale = 1 / iscale, an f32. All zero if every input is.
- *   Q8_0 and Q5_0 weights: Q8_0, per 32 inputs, as the x86 AVX code does it. amax is the
- *     largest magnitude; q = round(x * (127 / amax)), rounding half to even (0 if amax is 0);
- *     scale = (amax / 127) rounded to f16.
+ *   Q4_K and Q6_K weights: Q8_K, per 256 inputs. max is the input of largest magnitude, with its
+ * sign (the first, on ties); iscale = -127 / max; q = min(127, round(iscale * x)), rounding half to
+ * even; scale = 1 / iscale, an f32. All zero if every input is. Q8_0 and Q5_0 weights: Q8_0, per 32
+ * inputs, as the x86 AVX code does it. amax is the largest magnitude; q = round(x * (127 / amax)),
+ * rounding half to even (0 if amax is 0); scale = (amax / 127) rounded to f16.
  *
  * A dot product of dequantized weights with `out` then equals llama.cpp's, up to the order of
- * float rounding. k must be a multiple of 256 (Q4_K) or 32. Returns false, writing nothing,
- * for another weight type or k.
+ * float rounding. k must be a multiple of 256 (Q4_K, Q6_K) or 32. F32 weights take the input
+ * as it is, so there is nothing to round. Returns false, writing nothing, for another weight
+ * type or k.
  */
 [[nodiscard]] bool rf_ggml_round_input(enum rf_qtype weight_type, const float *x, size_t k,
                                        float *out);

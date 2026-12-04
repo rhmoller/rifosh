@@ -1,6 +1,6 @@
 # Progress
 
-Last updated 2026-12-03 (branch `expert-matvec`).
+Last updated 2026-12-04 (branch `expert-matvec`).
 
 ## Goal
 
@@ -14,18 +14,21 @@ measure of a kernel is its effective read bandwidth against the ~240 GB/s ceilin
 Bytes from LEARNINGS.md 3; "ideal" is those bytes at 240 GB/s. 70 tok/s is the ceiling
 if everything ran at 240 GB/s with no gaps.
 
-| Part | MiB / token | Ideal ms | Measured ms | GB/s | Status |
+| Part | MiB / token | Ideal ms | Bench ms | In model ms | Status |
 |---|---|---|---|---|---|
-| Experts, gate+up (Q4_K) | 1094 | 4.78 | 5.42 | 211 | kernel done, [entry](2026-12-03-q4k-expert-matvec.md) |
-| Experts, down (Q8_0 / Q5_0) | 820 | 3.58 | 4.17 | 206 | kernels done, [entry](2026-12-03-down-projection.md) |
-| Attention and small tensors | 715 | 3.12 | | | |
-| Output projection | 362 | 1.58 | | | |
-| Loop controllers (F32) | 217 | 0.95 | | | |
-| Router | 54 | 0.24 | | | |
-| **Total** | **3262** | **14.25** | | | |
+| Experts, gate+up+SITU (Q4_K) | 1094 | 4.78 | 5.45 | 5.15 | fused, [entry](2026-12-04-moe-fusion.md) |
+| Experts, down+weighted sum (Q8_0 / Q5_0) | 820 | 3.58 | 4.22 | 3.94 | fused, [entry](2026-12-04-moe-fusion.md) |
+| Attention and small tensors (dense Q4_K) | 715 | 3.12 | | 4.06 | first cut |
+| Output projection (Q6_K, with some attn_v) | 362 | 1.58 | | 1.84 | first cut |
+| Loop controllers + router (F32) | 271 | 1.18 | | 2.52 | ~110 GB/s |
+| Not bandwidth: mix 2.03, rms_norm 1.76, the rest 1.40 | – | 0 | | 5.19 | to fuse or fix |
+| Launch gaps (~2000 launches) | – | 0 | | ~3–4 | |
+| **Total** | **3262** | **14.25** | | **25.77** | **38.8 tok/s, ~133 GB/s** |
 
-Measured times come from benchmarks in `bench/`, include launch gaps, and are recorded in
-`bench/baseline.json`.
+"Bench ms" comes from the benchmarks in `bench/` (launch gaps included) and is recorded in
+`bench/baseline.json`. "In model ms" is kernel time per decode token, taken from a
+`rocprofv3` kernel trace of `rifosh generate`. The total is wall time without the profiler.
+See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
 
 ## Done
 
@@ -45,21 +48,34 @@ Measured times come from benchmarks in `bench/`, include launch gaps, and are re
   formats are read exactly. On the f32 input they differ from llama.cpp by 0.6% (gate+up) and
   1% (down) RMS: llama.cpp's input quantization, not our error.
 
+- MoE fused to two kernels per visit: SITU in the gate+up kernel's epilogue (free), the
+  router-weighted sum in down (~1%). SITU staged into down's LDS cost 40% and was dropped.
+  Checked bit for bit (CPU) and to 1.5e-7 (GPU) against llama.cpp's `ffn_moe_out`.
+  [Entry](2026-12-04-moe-fusion.md).
+
+- **The whole model runs** on the GPU, from token ids to logits (`rf_forward`, `rifosh generate`).
+  It picks llama.cpp's greedy token at all three golden steps, in f32 and with llama.cpp's
+  rounding. With llama.cpp's own inputs fed back in, every traced op of all 336 visits
+  matches to ~1e-7, apart from rare rounding flips. Mutation checks show the teacher-forced
+  test catches bugs that still give the right tokens. Decode runs at 38.8 tok/s.
+  [Entry](2026-12-04-whole-model.md).
+
 ## Next
 
-1. Fuse around the down projection: silu(gate) · up on its input, the router-weighted sum
-   of the 8 expert outputs on its output.
-2. The remaining decode parts in budget order: attention, output projection, controllers.
-3. Launch gaps (~6.8 µs between kernels) cost 5% of gate+up and 8% of down; HIP graphs or
-   fewer, longer launches once a whole layer visit exists.
+1. Decode speed, in order of ms to win: the mix kernel (2 ms for tiny data), launch count
+   (fold norms and elementwise ops into neighbours, then HIP graphs), matvec_f32 at
+   ~110 GB/s, the dense Q4_K shapes.
+2. A longer golden dump, to watch free-running drift over hundreds of tokens and to run past
+   the 1024-token window.
+3. A tokenizer encoder, so the CLI takes text; batched prefill.
 
 ## Open questions
 
-- **f32 or llama.cpp's 8-bit inputs?** Keeping matmul inputs in f32 puts each expert output
-  about 1% from llama.cpp's CPU result. Whether that changes tokens can only be seen with the
-  whole model running. Emulating Q8_K/Q8_0 would match tightly at little bandwidth cost.
-  llama.cpp's own HIP backend uses Q8_1 and so differs from its CPU backend too.
-  [Details](2026-12-03-gguf-reader-and-golden-moe.md#what-this-means).
+- **f32 or llama.cpp's 8-bit inputs?** Both now pick llama.cpp's tokens on the golden
+  prompt. Free running, the logits end 5% (f32) or 2.4% (rounded) from llama.cpp's, because
+  rounding flips compound. f32 is the default; `--llama-rounding` is for checking. A longer
+  dump is needed to tell whether f32 ever changes a token.
+  [Details](2026-12-04-whole-model.md#does-it-match-llamacpp).
 
 - Does a read-only *file* mapping registered with `hipHostRegister` read at 240 GB/s like an
   anonymous one? That decides whether the model is mapped or copied.
