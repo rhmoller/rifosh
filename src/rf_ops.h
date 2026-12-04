@@ -47,9 +47,10 @@ extern "C" {
 [[nodiscard]] hipError_t rf_round_input(enum rf_qtype weight_type, const float *x, uint32_t k,
                                         float *out, hipStream_t stream);
 
-/* The states of a depth mix: up to RF_MIX_MAX_STATES vectors of n floats. */
+/* The states of a depth mix: up to RF_MIX_MAX_STATES vectors of at most RF_MIX_MAX_N floats. */
 enum {
-    RF_MIX_MAX_STATES = 8
+    RF_MIX_MAX_STATES = 8,
+    RF_MIX_MAX_N = 3072
 };
 
 struct rf_mix_states {
@@ -65,6 +66,7 @@ struct rf_mix_states {
  *   p     = softmax_i(scale * (s_i . q))  (ggml_soft_max_ext)
  *   out_j = sum_i p_i s_i                 n floats, at out + j * n
  */
+/* Invalid value for no states, more than RF_MIX_MAX_STATES, or n over RF_MIX_MAX_N. */
 [[nodiscard]] hipError_t rf_mix(struct rf_mix_states states, const float *query, uint32_t n_queries,
                                 uint32_t n, float eps, float scale, float *out, hipStream_t stream);
 

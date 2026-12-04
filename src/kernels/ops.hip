@@ -42,6 +42,70 @@ __device__ float wave_max(float v)
     return v;
 }
 
+// A float sum carried as hi + lo, with lo holding what hi's rounding dropped (Knuth's TwoSum):
+// ~48 significant bits at float speed. ggml sums squares in double; gfx1151's double rate made
+// that the larger part of a depth mix's time. Rounded to float at the end, a pair sum and a
+// double sum of the same float terms agree except in near-ties (none seen in tests).
+struct pair_sum { // zero with {}; no member initializers, so that it can live in LDS
+    float hi;
+    float lo;
+};
+
+// The TwoSum steps must round as written: no FMA contraction, no reassociation.
+__device__ pair_sum operator+(pair_sum a, pair_sum b)
+{
+#pragma clang fp contract(off)
+    const float s = a.hi + b.hi;
+    const float bb = s - a.hi;
+    const float e = ((a.hi - (s - bb)) + (b.hi - bb)) + (a.lo + b.lo);
+    const float hi = s + e; // renormalize, so that |lo| stays below an ulp of hi
+    return {hi, e - (hi - s)};
+}
+
+__device__ pair_sum add_term(pair_sum acc, float p)
+{
+#pragma clang fp contract(off)
+    const float s = acc.hi + p;
+    const float bb = s - acc.hi;
+    return {s, acc.lo + ((acc.hi - (s - bb)) + (p - bb))};
+}
+
+// Adds x * x, rounded to float first as ggml does, to the sum.
+__device__ pair_sum add_square(pair_sum acc, float x)
+{
+#pragma clang fp contract(off)
+    const float p = x * x;
+    return add_term(acc, p);
+}
+
+// (hi + lo) / d rounded to float: the remainder of hi / d, computed exactly by the FMA, plus
+// lo, corrects the quotient. The same as rounding the double quotient, but near ties.
+__device__ float divide(pair_sum v, float d)
+{
+    const float q = v.hi / d;
+    const float r = fmaf(-q, d, v.hi) + v.lo;
+    return q + r / d;
+}
+
+// 1 / (hi + lo) rounded to float: one Newton step from 1 / hi, with lo in the residual.
+__device__ float inverse(pair_sum v)
+{
+    const float r = 1.0f / v.hi;
+    const float e = fmaf(-v.hi, r, 1.0f) - v.lo * r;
+    return fmaf(r, e, r);
+}
+
+// Adds a float term to the sum.
+__device__ pair_sum wave_sum(pair_sum v)
+{
+    for (unsigned offset = wave / 2; offset > 0; offset /= 2) {
+        const pair_sum other = {__shfl_xor(v.hi, static_cast<int>(offset), static_cast<int>(wave)),
+                                __shfl_xor(v.lo, static_cast<int>(offset), static_cast<int>(wave))};
+        v = v + other;
+    }
+    return v;
+}
+
 // Sum over a workgroup of `threads` threads; every thread gets the result.
 template <typename T> __device__ T group_sum(T v)
 {
@@ -254,45 +318,125 @@ __global__ void round_q8_0_kernel(const float *x, uint32_t blocks, float *out)
 
 // --- Depth mix -------------------------------------------------------------------------------
 
-// One workgroup per query column. The normalized states are recomputed rather than stored:
-// there are at most 8 of 2304 floats.
+// Every value a mix needs fits in registers: at most 8 states, and n <= mix_per_thread *
+// threads. So the kernel reads global memory once, all loads in flight together, and then
+// does two reductions with every state batched into each. The first version took a global
+// pass and a reduction per state for the norm and again for the score: 2-5 states made 4-10
+// dependent round trips, ~14 us a call (notes/2026-12-04-mix-kernel.md).
+//
+// The squares are summed as a pair_sum, not in double. Otherwise rounding is unchanged from
+// that version: each thread sums its elements in the same order, and group_sum_each reduces as
+// group_sum does.
+constexpr unsigned mix_per_thread = 12;
+static_assert(mix_per_thread * threads == RF_MIX_MAX_N);
+
+// group_sum for S values at once: one pair of barriers instead of S.
+template <unsigned S, typename T> __device__ void group_sum_each(T (&v)[S])
+{
+    __shared__ T partial[waves_per_group][S];
+#pragma unroll
+    for (unsigned s = 0; s < S; s++) {
+        v[s] = wave_sum(v[s]);
+    }
+    if (threadIdx.x % wave == 0) {
+#pragma unroll
+        for (unsigned s = 0; s < S; s++) {
+            partial[threadIdx.x / wave][s] = v[s];
+        }
+    }
+    __syncthreads();
+#pragma unroll
+    for (unsigned s = 0; s < S; s++) {
+        T total{};
+        for (unsigned w = 0; w < waves_per_group; w++) {
+            total = total + partial[w][s];
+        }
+        v[s] = total;
+    }
+    __syncthreads();
+}
+
+// One workgroup per query column, S states.
+template <unsigned S>
 __global__ __launch_bounds__(threads) void mix_kernel(rf_mix_states states, const float *query,
                                                       uint32_t n, float eps, float scale,
                                                       float *out)
 {
     const float *q = query + static_cast<size_t>(blockIdx.x) * n;
     float *o = out + static_cast<size_t>(blockIdx.x) * n;
-    float norm[RF_MIX_MAX_STATES];
-    float score[RF_MIX_MAX_STATES];
-    for (uint32_t s = 0; s < states.count; s++) {
-        norm[s] = rms_scale(states.state[s], n, eps);
-        float dot = 0.0f;
-        for (uint32_t i = threadIdx.x; i < n; i += threads) {
-            dot += (states.state[s][i] * norm[s]) * q[i];
+
+    float x[S][mix_per_thread];
+    float qv[mix_per_thread];
+    pair_sum squares[S] = {};
+#pragma unroll
+    for (unsigned j = 0; j < mix_per_thread; j++) {
+        const unsigned i = threadIdx.x + j * threads;
+        const bool in = i < n;
+        qv[j] = in ? q[i] : 0.0f;
+#pragma unroll
+        for (unsigned s = 0; s < S; s++) {
+            x[s][j] = in ? states.state[s][i] : 0.0f;
         }
-        score[s] = group_sum(dot);
     }
-    // ggml_soft_max_ext: scale, subtract the max, exp, divide by the sum.
+#pragma unroll
+    for (unsigned j = 0; j < mix_per_thread; j++) {
+#pragma unroll
+        for (unsigned s = 0; s < S; s++) {
+            squares[s] = add_square(squares[s], x[s][j]);
+        }
+    }
+    group_sum_each(squares);
+
+    // rms_norm of each state, then its dot with the query: (x * norm) * q, as ggml rounds it.
+    float norm[S];
+    float score[S] = {};
+#pragma unroll
+    for (unsigned s = 0; s < S; s++) {
+        const float mean = divide(squares[s], static_cast<float>(n));
+        norm[s] = 1.0f / sqrtf(mean + eps);
+    }
+#pragma unroll
+    for (unsigned j = 0; j < mix_per_thread; j++) {
+#pragma unroll
+        for (unsigned s = 0; s < S; s++) {
+            score[s] += (x[s][j] * norm[s]) * qv[j];
+        }
+    }
+    group_sum_each(score);
+
+    // ggml_soft_max_ext: scale, subtract the max, exp, divide by the sum. ggml stores the scaled
+    // scores before subtracting the max, so they are rounded: HIP's default -ffp-contract=fast
+    // would fuse the two into one FMA here (it did, and it moved scores by an ulp).
     float m = -INFINITY;
-    for (uint32_t s = 0; s < states.count; s++) {
-        score[s] *= scale;
+#pragma unroll
+    for (unsigned s = 0; s < S; s++) {
+#pragma clang fp contract(off)
+        score[s] = score[s] * scale;
         m = fmaxf(m, score[s]);
     }
-    double sum = 0.0;
-    for (uint32_t s = 0; s < states.count; s++) {
+    pair_sum sum = {}; // ggml sums in double
+#pragma unroll
+    for (unsigned s = 0; s < S; s++) {
+#pragma clang fp contract(off)
         score[s] = expf(score[s] - m);
-        sum += static_cast<double>(score[s]);
+        sum = add_term(sum, score[s]);
     }
-    const auto inv = static_cast<float>(1.0 / sum);
-    for (uint32_t s = 0; s < states.count; s++) {
+    const float inv = inverse(sum);
+#pragma unroll
+    for (unsigned s = 0; s < S; s++) {
         score[s] *= inv;
     }
-    for (uint32_t i = threadIdx.x; i < n; i += threads) {
-        float acc = 0.0f;
-        for (uint32_t s = 0; s < states.count; s++) {
-            acc += (states.state[s][i] * norm[s]) * score[s];
+#pragma unroll
+    for (unsigned j = 0; j < mix_per_thread; j++) {
+        const unsigned i = threadIdx.x + j * threads;
+        if (i < n) {
+            float acc = 0.0f;
+#pragma unroll
+            for (unsigned s = 0; s < S; s++) {
+                acc += (x[s][j] * norm[s]) * score[s];
+            }
+            o[i] = acc;
         }
-        o[i] = acc;
     }
 }
 
@@ -600,13 +744,39 @@ extern "C" hipError_t rf_round_input(enum rf_qtype weight_type, const float *x, 
 extern "C" hipError_t rf_mix(rf_mix_states states, const float *query, uint32_t n_queries,
                              uint32_t n, float eps, float scale, float *out, hipStream_t stream)
 {
-    if (states.count == 0 || states.count > RF_MIX_MAX_STATES) {
+    if (states.count == 0 || states.count > RF_MIX_MAX_STATES || n > mix_per_thread * threads) {
         return hipErrorInvalidValue;
     }
     if (n_queries == 0 || n == 0) {
         return hipSuccess;
     }
-    mix_kernel<<<n_queries, threads, 0, stream>>>(states, query, n, eps, scale, out);
+    static_assert(RF_MIX_MAX_STATES == 8);
+    switch (states.count) {
+    case 1:
+        mix_kernel<1><<<n_queries, threads, 0, stream>>>(states, query, n, eps, scale, out);
+        break;
+    case 2:
+        mix_kernel<2><<<n_queries, threads, 0, stream>>>(states, query, n, eps, scale, out);
+        break;
+    case 3:
+        mix_kernel<3><<<n_queries, threads, 0, stream>>>(states, query, n, eps, scale, out);
+        break;
+    case 4:
+        mix_kernel<4><<<n_queries, threads, 0, stream>>>(states, query, n, eps, scale, out);
+        break;
+    case 5:
+        mix_kernel<5><<<n_queries, threads, 0, stream>>>(states, query, n, eps, scale, out);
+        break;
+    case 6:
+        mix_kernel<6><<<n_queries, threads, 0, stream>>>(states, query, n, eps, scale, out);
+        break;
+    case 7:
+        mix_kernel<7><<<n_queries, threads, 0, stream>>>(states, query, n, eps, scale, out);
+        break;
+    default:
+        mix_kernel<8><<<n_queries, threads, 0, stream>>>(states, query, n, eps, scale, out);
+        break;
+    }
     return hipGetLastError();
 }
 

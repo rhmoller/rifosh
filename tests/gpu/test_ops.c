@@ -359,6 +359,172 @@ RF_TEST(mix_matches_reference)
     }
 }
 
+/* --- depth mix rounding: shared by the next two tests --- */
+
+enum : size_t {
+    MIX_N = 2304
+};
+
+/* ggml's rms_norm scale: float squares summed in double, in order. */
+static float ggml_rms_scale(const float *x, size_t n)
+{
+    double squares = 0.0;
+    for (size_t j = 0; j < n; j++) {
+        squares += (double)(x[j] * x[j]);
+    }
+    return 1.0f / sqrtf((float)(squares / (double)n) + 1e-6f);
+}
+
+/* Host states and query of one trial; element j belongs to state j % count alone. */
+struct mix_trial {
+    float states[RF_MIX_MAX_STATES][MIX_N];
+    float query[MIX_N];
+    float got[MIX_N];
+    uint32_t count;
+};
+
+static void mix_trial_fill(struct mix_trial *t, uint32_t count, float magnitude, uint64_t *rng)
+{
+    memset(t->states, 0, sizeof t->states);
+    memset(t->query, 0, sizeof t->query);
+    t->count = count;
+    for (size_t j = 0; j < MIX_N; j++) {
+        t->states[j % count][j] = random_float(rng, magnitude);
+    }
+}
+
+/* Runs rf_mix on the trial with one query column, through device buffers of the same layout. */
+static bool mix_trial_run(struct mix_trial *t, struct mix_trial *device)
+{
+    struct rf_mix_states st = {.count = t->count};
+    for (size_t k = 0; k < t->count; k++) {
+        st.state[k] = device->states[k];
+    }
+    const float scale = 1.0f / sqrtf((float)MIX_N);
+    return RF_CHECK(RF_HIP_CHECK(
+               hipMemcpy(device, t, offsetof(struct mix_trial, got), hipMemcpyHostToDevice))) &&
+           RF_CHECK(RF_HIP_CHECK(
+               rf_mix(st, device->query, 1, MIX_N, 1e-6f, scale, device->got, nullptr))) &&
+           download(t->got, device->got, sizeof t->got);
+}
+
+/*
+ * A mix whose result is exactly known, to pin its rounding to ggml's. Element j belongs to
+ * state j % count alone, and the query is zero but at one element of state d, so the score of
+ * d is one product, exact on the CPU, and the others are 0. That score, scaled, is 110-140:
+ * every other state's weight, e^-110 or less, is 0 in float, and d's is exp(0) = 1 if, as
+ * ggml does, the scaled score is rounded before the max is subtracted. Then the output is
+ * rms_norm(state d) on d's elements and 0 elsewhere, bit for bit. A fused scale-and-subtract
+ * would make d's weight exp(±an ulp) != 1 (the other weights are 0 either way: see the next
+ * test for them). A norm summed less exactly than ggml's double moves rms_norm by an ulp:
+ * half the trials put one large value in each state, where a float sum loses the small ones.
+ */
+RF_TEST(mix_rounds_as_ggml)
+{
+    require_gpu();
+    static struct mix_trial t;
+    struct mix_trial *device = upload(&t, sizeof t);
+    uint64_t rng = 121;
+    size_t wrong = 0;
+    for (uint32_t trial = 0; trial < 64; trial++) {
+        const uint32_t count = 1 + trial % RF_MIX_MAX_STATES;
+        const uint32_t d = (trial / RF_MIX_MAX_STATES) % count;
+        const float magnitude = 0.01f * (float)(1U << (trial % 12)); /* 0.01 .. 20 */
+        mix_trial_fill(&t, count, magnitude, &rng);
+        for (size_t k = 0; trial % 2 == 1 && k < count; k++) {
+            /* One large value per state: the small squares then fall below the ulp of the
+             * large partial sums, and a float sum, unlike ggml's double one, loses them. */
+            t.states[k][k + (size_t)count * (trial % 7)] = 300.0f * magnitude;
+        }
+        const float norm = ggml_rms_scale(t.states[d], MIX_N);
+        size_t at = d;
+        while (t.states[d][at] == 0.0f) {
+            at += count;
+        }
+        const float scale = 1.0f / sqrtf((float)MIX_N);
+        t.query[at] = (125.0f + random_float(&rng, 15.0f)) / ((t.states[d][at] * norm) * scale);
+        if (!mix_trial_run(&t, device)) {
+            break;
+        }
+        for (size_t j = 0; j < MIX_N; j++) {
+            const float want = j % count == d ? t.states[d][j] * norm : 0.0f;
+            if (!(t.got[j] == want) && wrong++ == 0) {
+                printf("    trial %u (%u states): [%zu] = %.9g, want %.9g\n", trial, count, j,
+                       (double)t.got[j], (double)want);
+            }
+        }
+    }
+    RF_CHECK_UINT_EQ(wrong, 0);
+    release(device);
+}
+
+/*
+ * The softmax weights of a mix, against ggml's rounding to within float exp's error. As in
+ * mix_rounds_as_ggml every element belongs to one state, but the query takes one element of
+ * each, so every score is one exact product: the max scaled to 110-140, the others 4-12
+ * below it. Output element j is then exactly state j's rms_norm times its weight, computed
+ * here as ggml does: scale (rounded), subtract the max, exp, sum in double, multiply by the
+ * float inverse. GPU and CPU expf may differ by an ulp or two (~2e-7); fusing the scale into
+ * the subtraction moves the exponent by up to half an ulp of the scaled score (~4e-6).
+ */
+
+/* Sets the query of a trial and returns, in weight[], ggml's softmax weight of each state. */
+static void mix_trial_weights(struct mix_trial *t, size_t place, const float *norm, float *weight,
+                              uint64_t *rng)
+{
+    const float scale = 1.0f / sqrtf((float)MIX_N);
+    const float top = 125.0f + random_float(rng, 15.0f);
+    float m = -INFINITY;
+    for (size_t k = 0; k < t->count; k++) {
+        const size_t at = k + t->count * place;
+        const float x = t->states[k][at] * norm[k];
+        const float target = k == 0 ? top : top - 8.0f + random_float(rng, 4.0f);
+        t->query[at] = target / (x * scale);
+        weight[k] = (x * t->query[at]) * scale; /* ggml: the product, then the rounded scale */
+        m = fmaxf(m, weight[k]);
+    }
+    double sum = 0.0;
+    for (size_t k = 0; k < t->count; k++) {
+        weight[k] = expf(weight[k] - m);
+        sum += (double)weight[k];
+    }
+    const float inv = (float)(1.0 / sum);
+    for (size_t k = 0; k < t->count; k++) {
+        weight[k] *= inv;
+    }
+}
+
+RF_TEST(mix_weights_round_as_ggml)
+{
+    require_gpu();
+    static struct mix_trial t;
+    struct mix_trial *device = upload(&t, sizeof t);
+    uint64_t rng = 131;
+    double worst = 0.0;
+    for (uint32_t trial = 0; trial < 64; trial++) {
+        mix_trial_fill(&t, 2 + trial % (RF_MIX_MAX_STATES - 1), 2.0f, &rng);
+        float norm[RF_MIX_MAX_STATES] = {0};
+        float weight[RF_MIX_MAX_STATES] = {0};
+        for (size_t k = 0; k < t.count; k++) {
+            norm[k] = ggml_rms_scale(t.states[k], MIX_N);
+        }
+        mix_trial_weights(&t, 1 + trial % 5, norm, weight, &rng);
+        if (!mix_trial_run(&t, device)) {
+            break;
+        }
+        for (size_t j = 0; j < MIX_N; j++) {
+            const size_t k = j % t.count;
+            const double want = (double)((t.states[k][j] * norm[k]) * weight[k]);
+            if (want != 0.0) {
+                worst = fmax(worst, fabs((double)t.got[j] - want) / fabs(want));
+            }
+        }
+    }
+    printf("    worst relative error %.3g\n", worst);
+    RF_CHECK(worst < 4e-7);
+    release(device);
+}
+
 /* --- elementwise --------------------------------------------------------------------------- */
 
 RF_TEST(elementwise_ops_match_reference)
@@ -821,6 +987,8 @@ RF_TEST(bad_arguments_are_rejected)
     expect_invalid(rf_round_input(RF_Q8_0, f, 48, f, nullptr));
     struct rf_mix_states none = {.count = 0};
     expect_invalid(rf_mix(none, f, 1, 16, 1e-6f, 1.0f, f, nullptr));
+    struct rf_mix_states one = {.count = 1, .state = {f}};
+    expect_invalid(rf_mix(one, f, 1, RF_MIX_MAX_N + 1, 1e-6f, 1.0f, f, nullptr));
     struct rf_mix_states many = {.count = RF_MIX_MAX_STATES + 1};
     expect_invalid(rf_mix(many, f, 1, 16, 1e-6f, 1.0f, f, nullptr));
     expect_invalid(rf_clip(f, nullptr, 2, 16, 0.0f, 1.0f, nullptr));

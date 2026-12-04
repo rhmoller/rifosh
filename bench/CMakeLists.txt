@@ -25,3 +25,6 @@ rifosh_add_bench(bandwidth bandwidth.c)
 
 rifosh_add_bench(moe moe.c)
 target_link_libraries(bench_moe PRIVATE rifosh_gpu rifosh_core)
+
+rifosh_add_bench(ops ops.c)
+target_link_libraries(bench_ops PRIVATE rifosh_gpu rifosh_core)

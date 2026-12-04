@@ -81,6 +81,11 @@
             "unit": "us",
             "better": "lower"
         },
+        "ops.mix.us_per_token": {
+            "value": 591.6,
+            "unit": "us",
+            "better": "lower"
+        },
         "read.device": {
             "value": 240.43,
             "unit": "GB/s",

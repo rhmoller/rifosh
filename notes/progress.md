@@ -21,9 +21,9 @@ if everything ran at 240 GB/s with no gaps.
 | Attention and small tensors (dense Q4_K) | 715 | 3.12 | | 4.06 | first cut |
 | Output projection (Q6_K, with some attn_v) | 362 | 1.58 | | 1.84 | first cut |
 | Loop controllers + router (F32) | 271 | 1.18 | | 2.52 | ~110 GB/s |
-| Not bandwidth: mix 2.03, rms_norm 1.76, the rest 1.40 | – | 0 | | 5.19 | to fuse or fix |
+| Not bandwidth: rms_norm 1.76, mix 0.59, the rest 1.40 | – | 0 | | 3.75 | mix done, [entry](2026-12-04-mix-kernel.md); rms_norm next |
 | Launch gaps (~2000 launches) | – | 0 | | ~3–4 | |
-| **Total** | **3262** | **14.25** | | **25.77** | **38.8 tok/s, ~133 GB/s** |
+| **Total** | **3262** | **14.25** | | **24.5** | **40.8 tok/s, ~140 GB/s** |
 
 "Bench ms" comes from the benchmarks in `bench/` (launch gaps included) and is recorded in
 `bench/baseline.json`. "In model ms" is kernel time per decode token, taken from a
@@ -60,16 +60,26 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
   test catches bugs that still give the right tokens. Decode runs at 38.8 tok/s.
   [Entry](2026-12-04-whole-model.md).
 
+- **Depth mix 3.4× faster** (2.03 → 0.59 ms per token; decode 38.8 → 40.8 tok/s). One read
+  of all states into registers instead of a pass per state. f64 sums replaced by float pairs,
+  which round the same: gfx1151's f64 rate was most of the remaining time. Bit-identical to
+  the first version. An FMA that HIP's `-ffp-contract=fast` had fused, where ggml rounds, is
+  now pinned by tests. [Entry](2026-12-04-mix-kernel.md).
+
 ## Next
 
-1. Decode speed, in order of ms to win: the mix kernel (2 ms for tiny data), launch count
-   (fold norms and elementwise ops into neighbours, then HIP graphs), matvec_f32 at
-   ~110 GB/s, the dense Q4_K shapes.
+1. Decode speed, in order of ms to win: rms_norm (1.76 ms: the same f64 and extra pass as
+   the mix had), launch count (fold norms and elementwise ops into neighbours, then HIP
+   graphs), matvec_f32 at ~110 GB/s, the dense Q4_K shapes.
 2. A longer golden dump, to watch free-running drift over hundreds of tokens and to run past
    the 1024-token window.
 3. A tokenizer encoder, so the CLI takes text; batched prefill.
 
 ## Open questions
+
+- **`-ffp-contract=on` for the kernels?** HIP's default `fast` fuses multiplies into adds
+  across statements, so rounding depends on code shape, not source. `on` would fuse only
+  within an expression, as C does. It needs the MoE benchmarks and golden tests rerun.
 
 - **f32 or llama.cpp's 8-bit inputs?** Both now pick llama.cpp's tokens on the golden
   prompt. Free running, the logits end 5% (f32) or 2.4% (rounded) from llama.cpp's, because
