@@ -331,6 +331,130 @@ __device__ void moe_situ_q4_k_grouped_body(unsigned bx, unsigned by, const uint8
     }
 }
 
+// Each of a chunk's m picks' input sums of 16 (chunk_sum), into sums[i * chunks + c], once for
+// the workgroup.
+inline __device__ void chunk_input_sums(const float *x, size_t x_stride, uint32_t n_used,
+                                        const unsigned (&pick)[group_chunk], unsigned m,
+                                        unsigned chunks, float *sums)
+{
+    __syncthreads(); // the last chunk's sums are used up
+    for (unsigned i = threadIdx.x; i < m * chunks; i += threads) {
+        const unsigned p = i / chunks;
+        const unsigned at = (i % chunks) * 16;
+        sums[i] = chunk_sum(x + (pick[p] / n_used) * x_stride + at);
+    }
+    __syncthreads();
+}
+
+// chunk_dots for R rows from one read of each pick's input, with the sums given.
+template <unsigned R>
+inline __device__ void
+chunk_dots_rows(const uint8_t *const (&first_block)[R], unsigned blocks, const float *x,
+                size_t x_stride, uint32_t n_used, const unsigned (&pick)[group_chunk], unsigned m,
+                unsigned sub, const float *sums, float (&acc)[R][group_chunk])
+{
+    const unsigned chunks = blocks * 16;
+    const unsigned lane_chunk = 4 * (sub / 2) + sub % 2; // x + 64 * group + pos, in 16s
+    const float *input[group_chunk];
+#pragma unroll
+    for (unsigned i = 0; i < group_chunk; i++) {
+        input[i] = x + (pick[i] / n_used) * x_stride;
+    }
+    const uint8_t *row_weights[R];
+#pragma unroll
+    for (unsigned r = 0; r < R; r++) {
+        row_weights[r] = first_block[r];
+    }
+    for (unsigned b = 0; b < blocks; b++) {
+        block_load l[R];
+#pragma unroll
+        for (unsigned r = 0; r < R; r++) {
+            l[r] = load_block(row_weights[r], sub);
+            row_weights[r] += block_bytes;
+        }
+#pragma unroll
+        for (unsigned i = 0; i < group_chunk; i++) {
+            if (i < m) {
+                const unsigned at = i * chunks + b * 16 + lane_chunk;
+                float out[R];
+                block_dot_rows<R>(l, input[i], sub, sums[at], sums[at + 2], out);
+#pragma unroll
+                for (unsigned r = 0; r < R; r++) {
+                    acc[r][i] += out[r];
+                }
+            }
+            input[i] += block_weights;
+        }
+    }
+}
+
+// Row group `group`'s sums of a chunk's picks, reduced over its 8 lanes; the even group of each
+// SITU pair writes situ(gate, up) for each pick.
+inline __device__ void write_situ(const float (&acc)[group_chunk], unsigned group, uint32_t rows,
+                                  const unsigned (&pick)[group_chunk], unsigned m, unsigned sub,
+                                  situ_params sp, float *y)
+{
+    const unsigned half = rows / 2;
+#pragma unroll
+    for (unsigned i = 0; i < group_chunk; i++) {
+        float a = acc[i];
+        for (unsigned offset = lanes_per_row / 2; offset > 0; offset /= 2) {
+            a += __shfl_xor(a, static_cast<int>(offset), static_cast<int>(lanes_per_row));
+        }
+        const float up =
+            __shfl_xor(a, static_cast<int>(lanes_per_row), static_cast<int>(wave_size));
+        if (i < m && group < rows && sub == 0 && group % 2 == 0) {
+            y[static_cast<size_t>(pick[i]) * half + group / 2] = situ(a, up, sp);
+        }
+    }
+}
+
+// moe_situ_q4_k_grouped_body with each group of 8 lanes computing R row groups
+// (rows_per_workgroup apart, so a wave's weight loads stay consecutive rows; a group and its
+// SITU partner stay 8 lanes apart) from one read of each pick's input, and each chunk's input
+// sums computed once per workgroup into LDS (sums: group_chunk * blocks * 16 floats). Same
+// bits. bx counts workgroups of R * rows_per_workgroup row groups.
+template <unsigned row_blocks_fixed, unsigned R>
+__device__ void moe_situ_q4_k_grouped_rows_body(unsigned bx, unsigned by, const uint8_t *weights,
+                                                size_t expert_stride, uint32_t rows,
+                                                uint32_t row_blocks, const rf_moe_groups *groups,
+                                                uint32_t n_used, const float *x, size_t x_stride,
+                                                situ_params sp, float *y, float *sums)
+{
+    const unsigned u = by;
+    if (u >= groups->count) {
+        return;
+    }
+    const unsigned sub = threadIdx.x % lanes_per_row;
+    const unsigned first = bx * rows_per_workgroup * R + threadIdx.x / lanes_per_row;
+    const unsigned half = rows / 2;
+    const unsigned blocks = row_blocks_fixed > 0 ? row_blocks_fixed : row_blocks;
+    const auto expert = static_cast<size_t>(groups->expert[u]);
+    const uint8_t *first_block[R];
+#pragma unroll
+    for (unsigned r = 0; r < R; r++) {
+        // a row group past the end reads the last pair's row and writes nothing
+        const unsigned wanted = first + r * rows_per_workgroup;
+        const unsigned group = wanted < rows ? wanted : rows - 2 + (first % 2);
+        const unsigned row = (group % 2) * half + group / 2;
+        first_block[r] =
+            weights + expert * expert_stride + static_cast<size_t>(row) * blocks * block_bytes;
+    }
+
+    uint64_t left = groups->members[u];
+    while (left != 0) {
+        unsigned pick[group_chunk];
+        const unsigned m = next_picks(left, pick);
+        chunk_input_sums(x, x_stride, n_used, pick, m, blocks * 16, sums);
+        float acc[R][group_chunk] = {};
+        chunk_dots_rows<R>(first_block, blocks, x, x_stride, n_used, pick, m, sub, sums, acc);
+#pragma unroll
+        for (unsigned r = 0; r < R; r++) {
+            write_situ(acc[r], first + r * rows_per_workgroup, rows, pick, m, sub, sp, y);
+        }
+    }
+}
+
 } // namespace rf_q4k
 
 #endif

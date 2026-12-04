@@ -355,6 +355,43 @@ static void check_grouped_format(enum rf_qtype down_type)
     }
 }
 
+/* Gate+up alone with 160 rows: from 4 tokens on each lane group computes two row groups, and
+ * the last workgroup (64 row groups) is half past the end. */
+RF_TEST(grouped_situ_takes_rows_past_the_last_workgroup)
+{
+    require_gpu();
+    enum : uint32_t {
+        ROWS = 160,
+        K = 512,
+        TOKENS = 5
+    };
+    const uint32_t picks = TOKENS * USED;
+    const size_t stride = (size_t)ROWS * rf_qtype_row_bytes(RF_Q4_K, K);
+    uint8_t *gate_up = random_weights(RF_Q4_K, (size_t)EXPERTS * ROWS, K, 7);
+    int32_t host_ids[RF_MOE_MAX_PICKS];
+    random_ids(host_ids, TOKENS, 8);
+    int32_t *ids = device_alloc(sizeof host_ids);
+    upload_to(ids, host_ids, picks * sizeof(int32_t));
+    struct rf_moe_groups *groups = device_alloc(sizeof *groups);
+    float *x = random_device((size_t)TOKENS * K, 9, 1.0f);
+    float *s = device_alloc((size_t)picks * ROWS / 2 * sizeof(float));
+    float *s_one = device_alloc((size_t)USED * ROWS / 2 * sizeof(float));
+    RF_CHECK(RF_HIP_CHECK(rf_moe_group(ids, picks, groups, nullptr)));
+    RF_CHECK(RF_HIP_CHECK(rf_moe_matvec_situ_q4_k_grouped(gate_up, stride, ROWS, K, groups, picks,
+                                                          USED, x, K, 1.5f, 6.0f, s, nullptr)));
+    for (uint32_t t = 0; t < TOKENS; t++) {
+        RF_CHECK(RF_HIP_CHECK(
+            rf_moe_matvec_situ_q4_k(gate_up, stride, ROWS, K, ids + (size_t)t * USED, USED,
+                                    x + (size_t)t * K, 0, 1.5f, 6.0f, s_one, nullptr)));
+        same_bits("grouped situ, 160 rows", t, s + (size_t)t * USED * ROWS / 2, s_one,
+                  (size_t)USED * ROWS / 2 * sizeof(float));
+    }
+    void *all[] = {gate_up, ids, groups, x, s, s_one};
+    for (size_t i = 0; i < sizeof all / sizeof all[0]; i++) {
+        release(all[i]);
+    }
+}
+
 RF_TEST(grouped_experts_give_each_token_its_own_bits_q8_0)
 {
     require_gpu();

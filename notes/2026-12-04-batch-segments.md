@@ -88,11 +88,34 @@ row offsets for R = 2 fails it at row 128; the old 64-row segment would not have
 
 That is 0.4-1.3 ms a batch (1-2.5%), what the dense kernel's share allows.
 
+## The grouped MoE gate+up kernel
+
+`rf_moe_matvec_situ_q4_k_grouped` has the same slope. In a microbenchmark of 8 experts, each
+shared by m tokens, it runs at 211 GB/s at m = 1, 157 at m = 4 and 91 at m = 8. The same
+remedy applies (`moe_situ_q4_k_grouped_rows_body`): two row groups per lane group, paired
+for SITU as before (a group and its partner stay 8 lanes apart), with each chunk's input sums
+in LDS.
+
+| m | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 |
+|---|---|---|---|---|---|---|---|---|
+| one row group (GB/s) | 211 | 200 | 181 | 157 | 125 | 111 | 99 | 91 |
+| two | 209 | 200 | 188 | 169 | 132 | 120 | 112 | 104 |
+
+In a real batch most experts hold one or two picks. Two rows pay from 4 tokens on, and lose
+a little at 2 (26.79 → 26.92 ms), so the launcher takes them from 4 tokens on. `bench_forward`,
+ms per batch:
+
+| n | 4 | 5 | 6 | 7 | 8 |
+|---|---|---|---|---|---|
+| dense change only | 35.04 | 38.97 | 41.87 | 46.04 | 49.90 |
+| with grouped | 35.02 | 38.83 | 41.46 | 45.33 | 49.01 |
+
+`test_batch` already compared every token count against the one-token kernel, but its 256
+gate+up rows fill whole workgroups. A new 160-row case at 5 tokens covers the last workgroup
+half past the end. Writing the rows past the end fails it, and nothing else catches that.
+
 ## Next
 
-The grouped MoE gate+up kernel has the same slope: 211 GB/s with one token per expert, 157
-with four, 91 with eight (8 experts, all sharing the tokens). In real batches most experts
-hold one or two tokens. With an n = 4 spread of about 10 experts with one token, 4 with two,
-2 with three and 2 with four (a guess from the 57% distinct), the multi-token overhead is
-~6% of its 12 ms. At n = 8 it is more. The same remedy would apply. Q6_K at T = 4 (164 GB/s)
-is a third candidate.
+Q6_K at T = 4 (164 GB/s) has the same structure. The grouped down kernels (Q8_0, Q5_0;
+9.4 ms of a batch of 4) read a different input for each pick, so two rows would save their
+input reads too.

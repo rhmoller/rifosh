@@ -49,15 +49,27 @@ __launch_bounds__(threads) void moe_matvec_q4_k(const uint8_t *weights, size_t e
                                                       x_stride, ids_per_x, sp, y);
 }
 
-template <unsigned row_blocks_fixed>
+// R = 2 (moe_situ_q4_k_grouped_rows_body) from this many tokens on: with fewer, most
+// experts hold one or two picks, where two rows gain nothing (n = 2: 26.79 -> 26.92 ms a
+// batch), and from 4 on the experts that several tokens share gain (n = 8: 49.90 -> 48.93).
+constexpr uint32_t grouped_rows_from = 4;
+
+template <unsigned row_blocks_fixed, unsigned grouped_rows>
 __global__ __launch_bounds__(threads) void moe_situ_q4_k_grouped(
     const uint8_t *weights, size_t expert_stride, uint32_t rows, uint32_t row_blocks,
     const rf_moe_groups *groups, uint32_t n_used, const float *x, size_t x_stride, situ_params sp,
     float *y)
 {
-    moe_situ_q4_k_grouped_body<row_blocks_fixed>(blockIdx.x, blockIdx.y, weights, expert_stride,
-                                                 rows, row_blocks, groups, n_used, x, x_stride, sp,
-                                                 y);
+    if constexpr (grouped_rows == 1) {
+        moe_situ_q4_k_grouped_body<row_blocks_fixed>(blockIdx.x, blockIdx.y, weights, expert_stride,
+                                                     rows, row_blocks, groups, n_used, x, x_stride,
+                                                     sp, y);
+    } else {
+        extern __shared__ float grouped_sums[];
+        moe_situ_q4_k_grouped_rows_body<row_blocks_fixed, grouped_rows>(
+            blockIdx.x, blockIdx.y, weights, expert_stride, rows, row_blocks, groups, n_used, x,
+            x_stride, sp, y, grouped_sums);
+    }
 }
 
 // Several dense matrices in one launch (rf_matvec_q4_k_segments): workgroup g works on
@@ -435,13 +447,22 @@ rf_moe_matvec_situ_q4_k_grouped(const uint8_t *weights, size_t expert_stride, ui
     }
     const situ_params sp = {beta, 1.0f / beta, linear_beta,
                             linear_beta > 0.0f ? 1.0f / linear_beta : 0.0f};
-    const dim3 grid((rows + rows_per_workgroup - 1) / rows_per_workgroup, n_picks);
     const uint32_t row_blocks = k / block_weights;
-    if (row_blocks == 9) {
-        moe_situ_q4_k_grouped<9><<<grid, threads, 0, stream>>>(
+    const bool two = (n_picks + n_used - 1) / n_used >= grouped_rows_from;
+    const uint32_t per_group = rows_per_workgroup * (two ? 2 : 1);
+    const dim3 grid((rows + per_group - 1) / per_group, n_picks);
+    const size_t lds = two ? sizeof(float) * group_chunk * row_blocks * 16 : 0;
+    if (row_blocks == 9 && two) {
+        moe_situ_q4_k_grouped<9, 2><<<grid, threads, lds, stream>>>(
+            weights, expert_stride, rows, row_blocks, groups, n_used, x, x_stride, sp, s);
+    } else if (row_blocks == 9) {
+        moe_situ_q4_k_grouped<9, 1><<<grid, threads, 0, stream>>>(
+            weights, expert_stride, rows, row_blocks, groups, n_used, x, x_stride, sp, s);
+    } else if (two) {
+        moe_situ_q4_k_grouped<0, 2><<<grid, threads, lds, stream>>>(
             weights, expert_stride, rows, row_blocks, groups, n_used, x, x_stride, sp, s);
     } else {
-        moe_situ_q4_k_grouped<0><<<grid, threads, 0, stream>>>(
+        moe_situ_q4_k_grouped<0, 1><<<grid, threads, 0, stream>>>(
             weights, expert_stride, rows, row_blocks, groups, n_used, x, x_stride, sp, s);
     }
     return hipGetLastError();
