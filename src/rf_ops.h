@@ -110,8 +110,8 @@ struct rf_norm_after {
  *   out    = (cur - tanh(forget low) * cur) + tanh(gain low) * message
  * down is rank x 2n, gain and forget n x rank, all F32. rank must be 64; n at most
  * RF_NORM_MAX_N. low (rank floats a token) is scratch. low, gain and forget must be 16-byte
- * aligned. Up to RF_TOKENS_MAX tokens, each with the bits it gets alone. Two launches, or one
- * with counters (below).
+ * aligned. Up to RF_TOKENS_MAX tokens, each with the bits it gets alone (unless tiled). Two
+ * launches, or one with counters (below).
  */
 struct rf_loop_controller_args {
     const float *cur;
@@ -135,6 +135,10 @@ struct rf_loop_controller_args {
     const float *norm_weight;
     float norm_eps;
     float *normed;
+    /* Optional, for more than RF_BATCH_MAX tokens (prefill): tiled matrix products, each
+     * token's out within ~3e-6 (|cur| + |message|) of its bits alone rather than those bits.
+     * Used when n is a multiple of 32. */
+    bool tiled;
 };
 
 enum {

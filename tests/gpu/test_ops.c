@@ -635,28 +635,19 @@ enum : size_t {
     RANK = 64 /* the loop controllers' rank */
 };
 
-static void check_loop_controller(size_t n, uint64_t seed)
+/* graph::control for one token in double from the float-rounded normalized inputs: low (RANK)
+ * and out (n). */
+static void controller_reference(const float *cur, const float *msg, const float *down,
+                                 const float *gain, const float *forget, size_t n, float *low,
+                                 float *out)
 {
-    float *cur = zalloc(n * sizeof *cur);
-    float *msg = zalloc(n * sizeof *msg);
-    float *down = zalloc(RANK * 2 * n * sizeof *down);
-    float *gain = zalloc(n * RANK * sizeof *gain);
-    float *forget = zalloc(n * RANK * sizeof *forget);
-    float *gate = zalloc(2 * n * sizeof *gate);
-    float *got = zalloc(n * sizeof *got);
-    fill(cur, n, seed, 4.0f);
-    fill(msg, n, seed + 1, 1.0f);
-    fill(down, RANK * 2 * n, seed + 2, 0.05f);
-    fill(gain, n * RANK, seed + 3, 0.3f);
-    fill(forget, n * RANK, seed + 4, 0.3f);
-
     double *normed = zalloc(2 * n * sizeof *normed);
     rms_norm_ref(cur, nullptr, 1, n, 1e-6f, normed);
     rms_norm_ref(msg, nullptr, 1, n, 1e-6f, normed + n);
+    float *gate = zalloc(2 * n * sizeof *gate);
     for (size_t i = 0; i < 2 * n; i++) {
         gate[i] = (float)normed[i]; /* exact: rms_norm_ref rounds to float */
     }
-    float low[RANK] = {0};
     for (size_t r = 0; r < RANK; r++) {
         double dot = 0.0;
         for (size_t i = 0; i < 2 * n; i++) {
@@ -664,7 +655,58 @@ static void check_loop_controller(size_t n, uint64_t seed)
         }
         low[r] = (float)dot;
     }
+    free(gate);
+    for (size_t i = 0; i < n; i++) {
+        double g = 0.0;
+        double f = 0.0;
+        for (size_t r = 0; r < RANK; r++) {
+            g += (double)gain[i * RANK + r] * (double)low[r];
+            f += (double)forget[i * RANK + r] * (double)low[r];
+        }
+        const float kept = cur[i] - tanhf((float)f) * cur[i];
+        out[i] = kept + tanhf((float)g) * msg[i];
+    }
+    free(normed);
+}
+
+/* Bad values of one token's low and out against controller_reference, at most 3 printed; out
+ * within out_tol * (|cur| + |msg|). */
+static size_t controller_errors(const float *cur, const float *msg, size_t n, const float *low,
+                                const float *out, const float *got_low, const float *got,
+                                float out_tol, const char *what)
+{
     size_t bad = 0;
+    for (size_t r = 0; r < RANK; r++) {
+        if (!(fabsf(got_low[r] - low[r]) <= 1e-5f * (1.0f + fabsf(low[r]))) && bad++ < 3) {
+            printf("    %s: low[%zu] = %.9g, want %.9g\n", what, r, (double)got_low[r],
+                   (double)low[r]);
+        }
+    }
+    for (size_t i = 0; i < n; i++) {
+        const float tol = out_tol * (fabsf(cur[i]) + fabsf(msg[i]));
+        if (!(fabsf(got[i] - out[i]) <= tol) && bad++ < 3) {
+            printf("    %s: out[%zu] = %.9g, want %.9g\n", what, i, (double)got[i], (double)out[i]);
+        }
+    }
+    return bad;
+}
+
+static void check_loop_controller(size_t n, uint64_t seed)
+{
+    float *cur = zalloc(n * sizeof *cur);
+    float *msg = zalloc(n * sizeof *msg);
+    float *down = zalloc(RANK * 2 * n * sizeof *down);
+    float *gain = zalloc(n * RANK * sizeof *gain);
+    float *forget = zalloc(n * RANK * sizeof *forget);
+    float *want = zalloc(n * sizeof *want);
+    float *got = zalloc(n * sizeof *got);
+    fill(cur, n, seed, 4.0f);
+    fill(msg, n, seed + 1, 1.0f);
+    fill(down, RANK * 2 * n, seed + 2, 0.05f);
+    fill(gain, n * RANK, seed + 3, 0.3f);
+    fill(forget, n * RANK, seed + 4, 0.3f);
+    float low[RANK] = {0};
+    controller_reference(cur, msg, down, gain, forget, n, low, want);
     float *d_cur = upload(cur, n * sizeof *cur);
     float *d_msg = upload(msg, n * sizeof *msg);
     float *d_down = upload(down, RANK * 2 * n * sizeof *down);
@@ -687,45 +729,93 @@ static void check_loop_controller(size_t n, uint64_t seed)
     float got_low[RANK];
     if (RF_CHECK(RF_HIP_CHECK(rf_loop_controller(&args, nullptr))) &&
         download(got, d_out, n * sizeof *got) && download(got_low, d_low, sizeof got_low)) {
-        for (size_t r = 0; r < RANK; r++) {
-            if (!(fabsf(got_low[r] - low[r]) <= 1e-5f * (1.0f + fabsf(low[r])))) {
-                bad++;
-                printf("    n %zu: low[%zu] = %.9g, want %.9g\n", n, r, (double)got_low[r],
-                       (double)low[r]);
-            }
-        }
-        for (size_t i = 0; i < n; i++) {
-            double g = 0.0;
-            double f = 0.0;
-            for (size_t r = 0; r < RANK; r++) {
-                g += (double)gain[i * RANK + r] * (double)low[r];
-                f += (double)forget[i * RANK + r] * (double)low[r];
-            }
-            const float kept = cur[i] - tanhf((float)f) * cur[i];
-            const float want = kept + tanhf((float)g) * msg[i];
-            const float tol = 2e-6f * (fabsf(cur[i]) + fabsf(msg[i]));
-            if (!(fabsf(got[i] - want) <= tol) && bad++ < 3) {
-                printf("    n %zu: out[%zu] = %.9g, want %.9g\n", n, i, (double)got[i],
-                       (double)want);
-            }
-        }
+        RF_CHECK_UINT_EQ(
+            controller_errors(cur, msg, n, low, want, got_low, got, 2e-6f, "one token"), 0);
     }
-    RF_CHECK_UINT_EQ(bad, 0);
-    release(d_out);
-    release(d_low);
-    release(d_forget);
-    release(d_gain);
-    release(d_down);
-    release(d_msg);
-    release(d_cur);
-    free(normed);
-    free(got);
-    free(gate);
-    free(forget);
-    free(gain);
-    free(down);
-    free(msg);
-    free(cur);
+    void *device[] = {d_cur, d_msg, d_down, d_gain, d_forget, d_low, d_out};
+    for (size_t i = 0; i < sizeof device / sizeof device[0]; i++) {
+        release(device[i]);
+    }
+    void *host[] = {cur, msg, down, gain, forget, want, got};
+    for (size_t i = 0; i < sizeof host / sizeof host[0]; i++) {
+        free(host[i]);
+    }
+}
+
+/* A prefill's worth of tokens, tiled (more than a batch and n a multiple of 32: the tiled
+ * kernels), inputs strided, each token against the reference. */
+static void check_loop_controller_prefill(size_t n, uint32_t tokens, uint64_t seed)
+{
+    const size_t stride = n + 4;
+    float *cur = zalloc(tokens * stride * sizeof *cur);
+    float *msg = zalloc(tokens * stride * sizeof *msg);
+    float *down = zalloc(RANK * 2 * n * sizeof *down);
+    float *gain = zalloc(n * RANK * sizeof *gain);
+    float *forget = zalloc(n * RANK * sizeof *forget);
+    float *got = zalloc(tokens * n * sizeof *got);
+    float *got_low = zalloc((size_t)tokens * RANK * sizeof *got_low);
+    float *want = zalloc(n * sizeof *want);
+    fill(cur, tokens * stride, seed, 4.0f);
+    fill(msg, tokens * stride, seed + 1, 1.0f);
+    fill(down, RANK * 2 * n, seed + 2, 0.05f);
+    fill(gain, n * RANK, seed + 3, 0.3f);
+    fill(forget, n * RANK, seed + 4, 0.3f);
+    float *d_cur = upload(cur, tokens * stride * sizeof *cur);
+    float *d_msg = upload(msg, tokens * stride * sizeof *msg);
+    float *d_down = upload(down, RANK * 2 * n * sizeof *down);
+    float *d_gain = upload(gain, n * RANK * sizeof *gain);
+    float *d_forget = upload(forget, n * RANK * sizeof *forget);
+    float *d_low = upload(got_low, (size_t)tokens * RANK * sizeof *got_low);
+    float *d_out = upload(got, tokens * n * sizeof *got);
+    const struct rf_loop_controller_args args = {
+        .cur = d_cur,
+        .message = d_msg,
+        .down = d_down,
+        .gain = d_gain,
+        .forget = d_forget,
+        .n = (uint32_t)n,
+        .rank = RANK,
+        .eps = 1e-6f,
+        .low = d_low,
+        .out = d_out,
+        .tokens = tokens,
+        .cur_stride = stride,
+        .message_stride = stride,
+        .tiled = true,
+    };
+    if (RF_CHECK(RF_HIP_CHECK(rf_loop_controller(&args, nullptr))) &&
+        download(got, d_out, tokens * n * sizeof *got) &&
+        download(got_low, d_low, (size_t)tokens * RANK * sizeof *got_low)) {
+        size_t bad = 0;
+        for (uint32_t t = 0; t < tokens && bad == 0; t++) {
+            float low[RANK];
+            controller_reference(cur + t * stride, msg + t * stride, down, gain, forget, n, low,
+                                 want);
+            char what[48];
+            (void)snprintf(what, sizeof what, "n %zu, token %u of %u", n, t, tokens);
+            /* the tiled sums are a little less exact: worst 2.05e-6 here against 1.18e-6 for
+             * the batch kernels, one token at a time over 7 seeds */
+            bad += controller_errors(cur + t * stride, msg + t * stride, n, low, want,
+                                     got_low + (size_t)t * RANK, got + (size_t)t * n, 3e-6f, what);
+        }
+        RF_CHECK_UINT_EQ(bad, 0);
+    }
+    void *device[] = {d_cur, d_msg, d_down, d_gain, d_forget, d_low, d_out};
+    for (size_t i = 0; i < sizeof device / sizeof device[0]; i++) {
+        release(device[i]);
+    }
+    void *host[] = {cur, msg, down, gain, forget, got, got_low, want};
+    for (size_t i = 0; i < sizeof host / sizeof host[0]; i++) {
+        free(host[i]);
+    }
+}
+
+RF_TEST(loop_controller_of_a_prefill_matches_reference)
+{
+    require_gpu();
+    check_loop_controller_prefill(2304, 45, 161); /* a partial token tile */
+    check_loop_controller_prefill(384, 70, 162);  /* two token tiles up, one partial */
+    check_loop_controller_prefill(100, 20, 163);  /* n not a multiple of 32: the batch kernels */
 }
 
 RF_TEST(loop_controller_matches_reference)

@@ -2078,6 +2078,296 @@ extern "C" hipError_t rf_mix_norm(rf_mix_states states, const float *query, uint
 namespace
 {
 
+// --- Loop controller, prefill ----------------------------------------------------------------
+//
+// Past RF_BATCH_MAX tokens (prefill, whose matrix products are f16 and not the bits of single
+// tokens anyway) both projections are tiled FP32 matrix products. control_down_kernel
+// normalized each token's 18 KB of inputs again in every one of its 16 row workgroups, with two
+// workgroup reductions a token; control_up_kernel took a channel's 64 weights per half-wave
+// and token. 1.27 and 1.04 ms a call at 2048 tokens (notes/2026-12-04-batch-segments.md).
+
+// Down: a workgroup takes ctl_tokens tokens and all 64 rows, streaming both inputs through
+// LDS ctl_k at a time. The rms_norm factors come out of the same pass (each half's sum of
+// squares, as rms_norm sums them) and scale the two halves' dot products at the end:
+//   low = s_cur * (W_cur . cur) + s_msg * (W_msg . msg)
+// Every workgroup reads all of W (1.2 MB): 64 tokens a workgroup rather than 32 halves that
+// (0.48 -> 0.44 ms a call at 2048 tokens) though only 32 workgroups remain, ~3 waves a SIMD.
+// Each half in a workgroup of its own, adding to low atomically, was slower (0.56 ms); k
+// tiles of 64 and 128 too (0.54, 0.70 ms with 32 tokens).
+constexpr unsigned ctl_tokens = 64;
+constexpr unsigned ctl_tpt = ctl_tokens / 16; // tokens a thread: 4 rows x 4 tokens
+constexpr unsigned ctl_k = 32;
+constexpr unsigned ctl_step = 16; // k's read from LDS before their products
+static_assert(threads == 256 && control_rank == 64 && ctl_tpt == 4);
+
+// LDS rows (k-major) padded for vector reads: a thread reads its 4 tokens and its 4 rows as
+// float4s (scalar reads, 6 for 8 products, were the limit at 0.58 ms a call).
+constexpr unsigned ctl_xs_row = ctl_tokens + 4;
+constexpr unsigned ctl_ws_row = control_rank + 4;
+
+// A tile: ctl_k inputs (from k0) of the workgroup's tokens, and the 64 rows' weights for them,
+// ctl_quads float4 a token or row. Thread i holds float4 i % ctl_quads of tokens
+// i / ctl_quads + j ctl_x_step and of rows i / ctl_quads + j ctl_x_step. Loaded a tile
+// ahead, so that the loads overlap the previous tile's products.
+constexpr unsigned ctl_quads = ctl_k / 4;
+constexpr unsigned ctl_x_step = threads / ctl_quads;
+constexpr unsigned ctl_x_loads = ctl_tokens / ctl_x_step;
+constexpr unsigned ctl_w_loads = control_rank / ctl_x_step;
+static_assert(ctl_quads <= wave && ctl_x_loads >= 1);
+
+struct ctl_tile {
+    float4 x[ctl_x_loads];
+    float4 w[ctl_w_loads];
+};
+
+// Tile `tile` of both halves in turn: half tile / tiles, columns (tile % tiles) * ctl_k..
+__device__ ctl_tile ctl_fetch(const rf_loop_controller_args &a, unsigned t0, unsigned tile,
+                              unsigned tiles)
+{
+    const unsigned h = tile / tiles;
+    const unsigned k = tile % tiles * ctl_k + 4 * (threadIdx.x % ctl_quads);
+    const unsigned first = threadIdx.x / ctl_quads;
+    const float *src = h == 0 ? a.cur : a.message;
+    const size_t stride = h == 0 ? a.cur_stride : a.message_stride;
+    ctl_tile t;
+#pragma unroll
+    for (unsigned j = 0; j < ctl_x_loads; j++) {
+        const unsigned token = t0 + first + j * ctl_x_step;
+        t.x[j] = token < a.tokens ? *reinterpret_cast<const float4 *>(src + token * stride + k)
+                                  : float4{};
+    }
+#pragma unroll
+    for (unsigned j = 0; j < ctl_w_loads; j++) {
+        const unsigned row = first + j * ctl_x_step;
+        t.w[j] = *reinterpret_cast<const float4 *>(a.down + static_cast<size_t>(row) * 2 * a.n +
+                                                   static_cast<size_t>(h) * a.n + k);
+    }
+    return t;
+}
+
+// The tile into LDS, transposed (k-major), and its inputs' squares into sq (one a token).
+__device__ void ctl_store(const ctl_tile &t, float (*xs)[ctl_xs_row], float (*ws)[ctl_ws_row],
+                          pair_sum (&sq)[ctl_x_loads])
+{
+    const unsigned k = 4 * (threadIdx.x % ctl_quads);
+    const unsigned first = threadIdx.x / ctl_quads;
+#pragma unroll
+    for (unsigned j = 0; j < ctl_x_loads; j++) {
+        const unsigned token = first + j * ctl_x_step;
+        xs[k][token] = t.x[j].x;
+        xs[k + 1][token] = t.x[j].y;
+        xs[k + 2][token] = t.x[j].z;
+        xs[k + 3][token] = t.x[j].w;
+        sq[j] = add_square(sq[j], t.x[j].x);
+        sq[j] = add_square(sq[j], t.x[j].y);
+        sq[j] = add_square(sq[j], t.x[j].z);
+        sq[j] = add_square(sq[j], t.x[j].w);
+    }
+#pragma unroll
+    for (unsigned j = 0; j < ctl_w_loads; j++) {
+        const unsigned row = first + j * ctl_x_step;
+        ws[k][row] = t.w[j].x;
+        ws[k + 1][row] = t.w[j].y;
+        ws[k + 2][row] = t.w[j].z;
+        ws[k + 3][row] = t.w[j].w;
+    }
+}
+
+// A tile's products of rows 4 rx.. with tokens 4 ty.., added to acc 32 at a time:
+// one float over all 2304 products lost ~1e-5 (the batch kernel sums 9 a thread, then in a
+// tree).
+__device__ void ctl_products(const float (*xs)[ctl_xs_row], const float (*ws)[ctl_ws_row],
+                             unsigned rx, unsigned ty, float (&acc)[ctl_tpt][4])
+{
+    const unsigned x0 = ctl_tpt * ty;
+    const unsigned w0 = 4 * rx;
+    for (unsigned k0 = 0; k0 < ctl_k; k0 += 32) {
+        float part[ctl_tpt][4] = {};
+        // ctl_step k's reads before their products: with a read then its products, each
+        // read's latency was exposed (0.52 -> 0.48 ms a call with 32 tokens)
+        for (unsigned k1 = k0; k1 < k0 + 32; k1 += ctl_step) {
+            float4 x[ctl_step];
+            float4 w4[ctl_step];
+#pragma unroll
+            for (unsigned k = 0; k < ctl_step; k++) {
+                x[k] = *reinterpret_cast<const float4 *>(&xs[k1 + k][x0]);
+                w4[k] = *reinterpret_cast<const float4 *>(&ws[k1 + k][w0]);
+            }
+#pragma unroll
+            for (unsigned k = 0; k < ctl_step; k++) {
+                const float w[4] = {w4[k].x, w4[k].y, w4[k].z, w4[k].w};
+#pragma unroll
+                for (unsigned r = 0; r < 4; r++) {
+                    part[0][r] += w[r] * x[k].x;
+                    part[1][r] += w[r] * x[k].y;
+                    part[2][r] += w[r] * x[k].z;
+                    part[3][r] += w[r] * x[k].w;
+                }
+            }
+        }
+#pragma unroll
+        for (unsigned j = 0; j < ctl_tpt; j++) {
+#pragma unroll
+            for (unsigned r = 0; r < 4; r++) {
+                acc[j][r] += part[j][r];
+            }
+        }
+    }
+}
+
+// Thread (row group rx = i % 16, token group ty = i / 16): rows 4 rx.., tokens 4 ty..
+__global__ __launch_bounds__(threads) void control_down_prefill_kernel(rf_loop_controller_args a)
+{
+    __shared__ __attribute__((aligned(16))) float xs[ctl_k][ctl_xs_row];
+    __shared__ __attribute__((aligned(16))) float ws[ctl_k][ctl_ws_row];
+    __shared__ float scale[2][ctl_tokens];
+    const unsigned t0 = blockIdx.x * ctl_tokens;
+    const unsigned rx = threadIdx.x % 16;
+    const unsigned ty = threadIdx.x / 16;
+    float acc[2][ctl_tpt][4] = {}; // [half][token][row]
+    pair_sum sq[2][ctl_x_loads] = {};
+    const unsigned tiles = a.n / ctl_k;
+    ctl_tile next = ctl_fetch(a, t0, 0, tiles);
+#pragma unroll
+    for (unsigned h = 0; h < 2; h++) { // a constant half: acc[h] stays in registers
+        for (unsigned k = 0; k < tiles; k++) {
+            const unsigned tile = h * tiles + k;
+            __syncthreads(); // the previous tile's products done
+            ctl_store(next, xs, ws, sq[h]);
+            __syncthreads();
+            if (tile + 1 < 2 * tiles) {
+                next = ctl_fetch(a, t0, tile + 1, tiles);
+            }
+            ctl_products(xs, ws, rx, ty, acc[h]);
+        }
+    }
+    // each token's squares: the ctl_quads lanes that loaded it
+#pragma unroll
+    for (unsigned h = 0; h < 2; h++) {
+#pragma unroll
+        for (unsigned j = 0; j < ctl_x_loads; j++) {
+            for (int offset = ctl_quads / 2; offset > 0; offset /= 2) {
+                const pair_sum o = {__shfl_xor(sq[h][j].hi, offset, ctl_quads),
+                                    __shfl_xor(sq[h][j].lo, offset, ctl_quads)};
+                sq[h][j] = sq[h][j] + o;
+            }
+            if (threadIdx.x % ctl_quads == 0) {
+                scale[h][threadIdx.x / ctl_quads + j * ctl_x_step] =
+                    1.0f / sqrtf(divide(sq[h][j], static_cast<float>(a.n)) + a.eps);
+            }
+        }
+    }
+    __syncthreads();
+#pragma unroll
+    for (unsigned j = 0; j < ctl_tpt; j++) {
+        const unsigned t = ctl_tpt * ty + j;
+        if (t0 + t >= a.tokens) {
+            continue;
+        }
+        float *low = a.low + (static_cast<size_t>(t0 + t) * a.rank + size_t{4} * rx);
+#pragma unroll
+        for (unsigned r = 0; r < 4; r++) {
+            low[r] = scale[0][t] * acc[0][j][r] + scale[1][t] * acc[1][j][r];
+        }
+    }
+}
+
+// control_up_body's update, every product and sum rounded.
+__device__ float control_update(float cur, float msg, float dg, float df)
+{
+#pragma clang fp contract(off)
+    const float kept = cur - tanhf(df) * cur;
+    const float added = tanhf(dg) * msg;
+    return kept + added;
+}
+
+// Up and update: a workgroup takes ctl_up_channels channels and ctl_up_tokens tokens, with the
+// channels' gain and forget rows and the tokens' low in LDS, k-major. Thread i (i % 16, i / 16)
+// takes channels c4 = 4 (i % 16).. and tokens t4 = 4 (i / 16)..: three float4 reads a k for 32
+// products (a channel and 8 tokens a thread read 10 floats for 16: 0.64 ms a call); the update as
+// control_up_body writes it.
+constexpr unsigned ctl_up_channels = 64;
+constexpr unsigned ctl_up_tokens = 64;
+constexpr unsigned ctl_up_row = 64 + 4; // padded, rows stay 16-byte aligned
+
+// Rows r0.. (64 of them, `count` real) of a row-major [rows][64] matrix into lds k-major.
+__device__ void ctl_up_load(const float *src, size_t stride, unsigned r0, size_t count,
+                            float (*lds)[ctl_up_row])
+{
+    for (unsigned i = threadIdx.x; i < 64 * control_rank / 4; i += threads) {
+        const unsigned r = i / (control_rank / 4);
+        const unsigned k = 4 * (i % (control_rank / 4));
+        const float4 v = r0 + r < count
+                             ? *reinterpret_cast<const float4 *>(src + (r0 + r) * stride + k)
+                             : float4{};
+        lds[k][r] = v.x;
+        lds[k + 1][r] = v.y;
+        lds[k + 2][r] = v.z;
+        lds[k + 3][r] = v.w;
+    }
+}
+
+__global__ __launch_bounds__(threads) void control_up_prefill_kernel(rf_loop_controller_args a)
+{
+    __shared__ __attribute__((aligned(16))) float gs[control_rank][ctl_up_row];
+    __shared__ __attribute__((aligned(16))) float fs[control_rank][ctl_up_row];
+    __shared__ __attribute__((aligned(16))) float ls[control_rank][ctl_up_row];
+    const unsigned c0 = blockIdx.x * ctl_up_channels;
+    const unsigned t0 = blockIdx.y * ctl_up_tokens;
+    ctl_up_load(a.gain, control_rank, c0, a.n, gs);
+    ctl_up_load(a.forget, control_rank, c0, a.n, fs);
+    ctl_up_load(a.low, a.rank, t0, a.tokens, ls);
+    __syncthreads();
+    const unsigned c4 = 4 * (threadIdx.x % 16); // channels c4..
+    const unsigned t4 = 4 * (threadIdx.x / 16); // tokens t4..
+    float dg[4][4] = {};                        // [token][channel]
+    float df[4][4] = {};
+    // 8 at a time, then those sums (the batch kernel sums 4 a lane, then in a tree)
+    for (unsigned k0 = 0; k0 < control_rank; k0 += 8) {
+        float pg[4][4] = {};
+        float pf[4][4] = {};
+#pragma unroll
+        for (unsigned k = k0; k < k0 + 8; k++) {
+            const float4 g4 = *reinterpret_cast<const float4 *>(&gs[k][c4]);
+            const float4 f4 = *reinterpret_cast<const float4 *>(&fs[k][c4]);
+            const float4 l4 = *reinterpret_cast<const float4 *>(&ls[k][t4]);
+            const float g[4] = {g4.x, g4.y, g4.z, g4.w};
+            const float f[4] = {f4.x, f4.y, f4.z, f4.w};
+            const float l[4] = {l4.x, l4.y, l4.z, l4.w};
+#pragma unroll
+            for (unsigned j = 0; j < 4; j++) {
+#pragma unroll
+                for (unsigned u = 0; u < 4; u++) {
+                    pg[j][u] += g[u] * l[j];
+                    pf[j][u] += f[u] * l[j];
+                }
+            }
+        }
+#pragma unroll
+        for (unsigned j = 0; j < 4; j++) {
+#pragma unroll
+            for (unsigned u = 0; u < 4; u++) {
+                dg[j][u] += pg[j][u];
+                df[j][u] += pf[j][u];
+            }
+        }
+    }
+#pragma unroll
+    for (unsigned j = 0; j < 4; j++) {
+        const size_t t = t0 + t4 + j;
+#pragma unroll
+        for (unsigned u = 0; u < 4; u++) {
+            const unsigned channel = c0 + c4 + u;
+            if (t >= a.tokens || channel >= a.n) {
+                continue;
+            }
+            const float cur = a.cur[t * a.cur_stride + channel];
+            const float msg = a.message[t * a.message_stride + channel];
+            a.out[t * a.n + channel] = control_update(cur, msg, dg[j][u], df[j][u]);
+        }
+    }
+}
+
 template <unsigned T>
 void control_launch(const rf_loop_controller_args &a, unsigned chunks, hipStream_t stream)
 {
@@ -2090,12 +2380,19 @@ void control_launch(const rf_loop_controller_args &a, unsigned chunks, hipStream
                                                                                   up_groups);
         return;
     }
-    const unsigned per_row = a.tokens <= RF_BATCH_MAX ? 1 : RF_BATCH_MAX;
-    control_down_kernel<<<dim3(groups_for(a.rank, control_down_rows),
-                               groups_for(a.tokens, per_row)),
-                          threads, 0, stream>>>(a, per_row);
-    control_up_kernel<T>
-        <<<dim3(groups_for(a.n, control_up_channels), chunks), threads, 0, stream>>>(a);
+    if (a.tiled && a.tokens > RF_BATCH_MAX && a.n % ctl_k == 0) { // counters or not
+        control_down_prefill_kernel<<<groups_for(a.tokens, ctl_tokens), threads, 0, stream>>>(a);
+        control_up_prefill_kernel<<<dim3(groups_for(a.n, ctl_up_channels),
+                                         groups_for(a.tokens, ctl_up_tokens)),
+                                    threads, 0, stream>>>(a);
+    } else {
+        const unsigned per_row = a.tokens <= RF_BATCH_MAX ? 1 : RF_BATCH_MAX;
+        control_down_kernel<<<dim3(groups_for(a.rank, control_down_rows),
+                                   groups_for(a.tokens, per_row)),
+                              threads, 0, stream>>>(a, per_row);
+        control_up_kernel<T>
+            <<<dim3(groups_for(a.n, control_up_channels), chunks), threads, 0, stream>>>(a);
+    }
     if (a.norm_weight != nullptr) {
         rms_norm_kernel<true>
             <<<a.tokens, threads, 0, stream>>>(a.out, a.norm_weight, a.n, a.norm_eps, a.normed);

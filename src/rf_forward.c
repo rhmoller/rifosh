@@ -281,6 +281,7 @@ static float *control_norm(struct rf_forward *f, const struct rf_layer *layer, i
         .norm_weight = norm_weight,
         .norm_eps = f->m->rms_eps,
         .normed = normed,
+        .tiled = f->n > RF_BATCH_MAX, /* prefill, not bit for bit anyway */
     };
     LAUNCH(f, rf_loop_controller(&args, f->stream));
     return normed;

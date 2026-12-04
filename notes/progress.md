@@ -154,6 +154,10 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
   The drafter's Q8_0 matvec, three rows a wave from 2 tokens: 170-176 → 174-192 GB/s at
   T = 8. The same staging in the Q4_K segments was slower and is not in.
   [Entry](2026-12-04-batch-segments.md).
+- **Prefill loop controllers as tiled FP32 products** (past RF_BATCH_MAX tokens; batches
+  and decode unchanged): 1.27 + 1.04 → 0.44 + 0.44 ms a call at 2048 tokens, prefill
+  1374 → 1516 tok/s, KLD against batches of 8 unchanged.
+  [Entry](2026-12-04-prefill.md#the-loop-controllers-as-tiled-products).
 - **Drafter attention once per KV head**: a block of 7 drafts at 128K, 35.1 → 14.0 ms
   (1K: 9.9 → 8.9). [Entry](2026-12-04-long-context-attention.md#the-drafter-past-16k-keys).
   [Entry](2026-12-04-two-tier-kv.md).
@@ -163,8 +167,9 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
 1. Cheaper rounds: the target's batch is most of a speculative round (grouped MoE ~25 ms of
    36.2 at n = 4); the drafter's fixed ~4 ms limits speculation on unpredictable text. Then
    the remaining ~770 launches a token.
-2. Compute-bound prefill kernels.
-3. Long context, the rest: prefill (1235 tok/s in batches of 2048; llama.cpp 936-971): the GEMMs and controllers next, [entry](2026-12-04-prefill.md#next). The 8
+2. Prefill (1516 tok/s in batches of 2048; llama.cpp 936-971): the GEMMs at ~20% of WMMA
+   peak are 66% of its kernel time, [entry](2026-12-04-prefill.md#next).
+3. Long context, the rest: the 8
    global visits read 32 KiB of K/V per key per step (~160 GB/s measured: 47.7 ms a token
    at 128K).
    Two-tier KV is in (opt-in), with the tail; next for it: a cheaper scan, and making it
