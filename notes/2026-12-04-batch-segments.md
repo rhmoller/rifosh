@@ -114,8 +114,36 @@ ms per batch:
 gate+up rows fill whole workgroups. A new 160-row case at 5 tokens covers the last workgroup
 half past the end. Writing the rows past the end fails it, and nothing else catches that.
 
+## Q6_K: the output projection
+
+A profile of `rifosh generate --draft` on the Python prompt (31 target passes, 1.51 s of
+decode) puts `matvec_q6_k_kernel` at 179 ms: ~5.8 ms a pass, where the output projection's
+362 MiB at the bus would take ~1.6. Verification needs every token's logits, so the 200058-row
+output runs with T = the batch. The kernel (one wave per row, a lane's four weights per half
+block applied to each token) has the same slope:
+
+| R (rows per wave) | T = 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 (GB/s, 200058 rows) |
+|---|---|---|---|---|---|---|---|---|
+| 1 (before) | 231 | 227 | 207 | 177 | 157 | 140 | 124 | 113 |
+| 2 | | 216 | 214 | 213 | 180 | 164 | 158 | 139 |
+| 3 | | 224 | 206 | 172 | 176 | 170 | 166 | 153 |
+| 4 | | 196 | 200 | 166 | 182 | 157 | 168 | 139 |
+
+A wave now computes R rows, waves_per_group apart. Each lane takes the same weights of each
+row as it does alone, and reads each input once for all R. The bits are the same (the
+wave_sum is the same too). R by T: 1 at T = 2, 2 at 3-5, 3 at 6-8. Clean of scratch under
+both compilers. `test_batch`'s 50 rows leave the last workgroup partial at R = 2 and 3.
+
+| n | 4 | 5 | 6 | 7 | 8 |
+|---|---|---|---|---|---|
+| bench_forward before (ms) | 35.02 | 38.83 | 41.46 | 45.33 | 49.01 |
+| after | 34.62 | 38.49 | 40.85 | 44.23 | 47.49 |
+
+Speculative decoding, Python prompt, 128 tokens: 87.7 → 89.7 tok/s. When the drafter
+landed it was 84.5.
+
 ## Next
 
-Q6_K at T = 4 (164 GB/s) has the same structure. The grouped down kernels (Q8_0, Q5_0;
+ The grouped down kernels (Q8_0, Q5_0;
 9.4 ms of a batch of 4) read a different input for each pick, so two rows would save their
 input reads too.

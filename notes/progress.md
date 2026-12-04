@@ -131,7 +131,9 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
   compute two rows from one read, with each token's input sums shared in LDS. The plan is
   chosen per T: T = 4 127 → 172 GB/s, T = 8 101 → 114, same bits. Batches 1-2.5% faster
   (n = 8 51.07 → 49.90 ms). The grouped MoE gate+up kernel likewise from 4 tokens on: n = 8
-  → 49.01 ms, n = 7 46.04 → 45.33. [Entry](2026-12-04-batch-segments.md).
+  → 49.01 ms, n = 7 46.04 → 45.33. Q6_K (the output, which verification runs on the whole
+  batch) with 2-3 rows per wave: T = 8 113 → 153 GB/s, n = 8 → 47.49 ms. Speculative decoding
+  on Python 84.5 → 89.7 tok/s. [Entry](2026-12-04-batch-segments.md).
 - **Drafter attention once per KV head**: a block of 7 drafts at 128K, 35.1 → 14.0 ms
   (1K: 9.9 → 8.9). [Entry](2026-12-04-long-context-attention.md#the-drafter-past-16k-keys).
   [Entry](2026-12-04-two-tier-kv.md).
