@@ -1,0 +1,67 @@
+#ifndef RF_TOKENIZER_H
+#define RF_TOKENIZER_H
+
+/*
+ * Text to token ids, as llama.cpp's llama_tokenize gives them for Inkling 2 (byte-level BPE,
+ * tokenizer.ggml.pre "inkling2", no BOS or EOS added). Step by step as llama.cpp
+ * (src/llama-vocab.cpp, src/unicode.cpp):
+ *
+ * 1. Special tokens (control, and user-defined or unknown ones if there are any) are found
+ *    in the raw text, longest first, and split it into pieces of plain text.
+ * 2. Each piece is split into words by the GPT-4o regex, as llama.cpp runs it: every code
+ *    point from 0x80 up collapsed to its class (rf_unicode_classes.h, from llama.cpp's
+ *    tables), then std::regex's ECMAScript matching, alternatives in order with
+ *    backtracking. Here the regex is matched by hand. Invalid UTF-8 bytes become U+FFFD,
+ *    one each.
+ * 3. A word whose byte-level spelling is a token is that token (ignore_merges); otherwise
+ *    BPE merges its bytes, lowest merge rank first, then leftmost.
+ */
+
+#include "rf_gguf.h"
+#include "rf_vocab.h"
+
+#include <stddef.h>
+#include <stdint.h>
+
+struct rf_merge; /* rf_tokenizer.c */
+
+struct rf_tokenizer {
+    struct rf_vocab vocab;
+    const uint8_t *types; /* tokenizer.ggml.token_type: int32 each, unaligned, in the image */
+    /* token text -> id: open addressing, slots hold id + 1 (0: empty) */
+    uint32_t *token_slots;
+    size_t token_mask;
+    /* merge (left, right) -> rank */
+    struct rf_merge *merges;
+    size_t merge_count;
+    uint32_t *merge_slots;
+    size_t merge_mask;
+    /* special tokens to split out, longest first */
+    int32_t *special;
+    size_t special_count;
+};
+
+/*
+ * Reads the vocabulary, token types and merges from the model. False, with a message in
+ * error, if the tokenizer is not byte-level BPE with the GPT-4o pre-tokenizer, or memory
+ * runs out. The tokenizer points into the GGUF's file image, which must outlive it.
+ */
+[[nodiscard]] bool rf_tokenizer_load(const struct rf_gguf *gguf, struct rf_tokenizer *out,
+                                     char *error, size_t error_size);
+
+void rf_tokenizer_free(struct rf_tokenizer *t);
+
+/* The id of the token spelled exactly text (byte-level), or -1. */
+[[nodiscard]] int32_t rf_tokenizer_find(const struct rf_tokenizer *t, const char *text,
+                                        size_t length);
+
+/*
+ * Tokenizes length bytes of text. With parse_special, control tokens written in the text
+ * ("<|end_message|>") become those tokens, as llama-tokenize does by default; without, they
+ * are tokenized as text. Writes at most capacity ids to out and returns how many the whole
+ * text takes (call with capacity 0 to size the output); SIZE_MAX if memory ran out.
+ */
+[[nodiscard]] size_t rf_tokenize(const struct rf_tokenizer *t, const char *text, size_t length,
+                                 bool parse_special, int32_t *out, size_t capacity);
+
+#endif

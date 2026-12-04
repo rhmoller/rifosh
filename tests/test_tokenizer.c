@@ -1,0 +1,146 @@
+/*
+ * The tokenizer's mechanics on a toy vocabulary (toy_tokenizer.h): whole words, BPE merge
+ * order, special tokens, invalid UTF-8, the output contract and the loader's checks.
+ * Agreement with llama.cpp on the real vocabulary is tests/model/test_tokenizer_llama.c.
+ */
+
+#include "rf_gguf.h"
+#include "rf_test.h"
+#include "rf_tokenizer.h"
+#include "toy_tokenizer.h"
+
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+struct toy {
+    struct toy_image image;
+    struct rf_gguf gguf;
+    struct rf_tokenizer t;
+};
+
+static bool toy_open(struct toy *toy, struct toy_options o, char *error, size_t size)
+{
+    *toy = (struct toy){.image = toy_build(o)};
+    if (!rf_gguf_parse(toy->image.bytes, toy->image.size, &toy->gguf, error, size)) {
+        return false;
+    }
+    return rf_tokenizer_load(&toy->gguf, &toy->t, error, size);
+}
+
+static void toy_close(struct toy *toy)
+{
+    rf_tokenizer_free(&toy->t);
+    rf_gguf_free(&toy->gguf);
+    free(toy->image.bytes);
+}
+
+/* Tokenizes text and checks the ids. */
+static void check_ids(const struct toy *toy, const char *text, bool special, const int32_t *want,
+                      size_t want_count)
+{
+    int32_t ids[64];
+    const size_t n = rf_tokenize(&toy->t, text, strlen(text), special, ids, 64);
+    if (RF_CHECK_UINT_EQ(n, want_count)) {
+        RF_CHECK_MEM_EQ(ids, want, n * sizeof *ids);
+    }
+}
+
+#define IDS(...) ((const int32_t[]){__VA_ARGS__}), sizeof((const int32_t[]){__VA_ARGS__}) / 4
+
+RF_TEST(a_word_that_is_a_token_is_that_token)
+{
+    struct toy toy;
+    char error[128];
+    RF_REQUIRE(toy_open(&toy, (struct toy_options){0}, error, sizeof error));
+    check_ids(&toy, "hello", true, IDS(TOY_HELLO));
+    check_ids(&toy, " w", true, IDS(TOY_SPACE_W)); /* " w" is one word, "Ġw" one token */
+    check_ids(&toy, "wow", true, IDS(TOY_WOW));    /* no merge makes it */
+    check_ids(&toy, "wowx", true, IDS('w', 'o', 'w', 'x'));
+    toy_close(&toy);
+}
+
+RF_TEST(bpe_merges_lowest_rank_first_then_leftmost)
+{
+    struct toy toy;
+    char error[128];
+    RF_REQUIRE(toy_open(&toy, (struct toy_options){0}, error, sizeof error));
+    /* h e l l o x: he (0), ll (1), hell (2), hello (3), then x alone */
+    check_ids(&toy, "hellox", true, IDS(TOY_HELLO, 'x'));
+    /* "hel": "h e" (rank 0) before "e l" (rank 5) */
+    check_ids(&toy, "hel", true, IDS(TOY_HE, 'l'));
+    /* "lll": two "l l" of the same rank, the left one first */
+    check_ids(&toy, "lll", true, IDS(TOY_LL, 'l'));
+    /* "el" is a token, so a whole word; inside "xel" BPE finds "e l" */
+    check_ids(&toy, "xel", true, IDS('x', TOY_EL));
+    toy_close(&toy);
+}
+
+RF_TEST(words_split_as_the_regex_splits_them)
+{
+    struct toy toy;
+    char error[128];
+    RF_REQUIRE(toy_open(&toy, (struct toy_options){0}, error, sizeof error));
+    /* "hello" and " hello" are different words: no merge crosses a word boundary, and
+     * " hello" is not a token, so its space stays a byte (Ġ is byte 0x20's token). */
+    check_ids(&toy, "hello hello", true, IDS(TOY_HELLO, ' ', TOY_HELLO));
+    /* digits go three at a time, and never with letters */
+    check_ids(&toy, "1234h", true, IDS('1', '2', '3', '4', 'h'));
+    toy_close(&toy);
+}
+
+RF_TEST(special_tokens_split_the_text_longest_first)
+{
+    struct toy toy;
+    char error[128];
+    RF_REQUIRE(toy_open(&toy, (struct toy_options){0}, error, sizeof error));
+    check_ids(&toy, "x<|a|>!y<|a|>", true, IDS('x', TOY_SPECIAL_A_BANG, 'y', TOY_SPECIAL_A));
+    check_ids(&toy, "<|a|><|a|>", true, IDS(TOY_SPECIAL_A, TOY_SPECIAL_A));
+    /* without parse_special, control tokens are text; user-defined ones still split */
+    check_ids(&toy, "<|a|>", false, IDS('<', '|', 'a', '|', '>'));
+    check_ids(&toy, "<|user|>", false, IDS(TOY_USER));
+    toy_close(&toy);
+}
+
+RF_TEST(invalid_utf8_bytes_become_replacement_characters)
+{
+    struct toy toy;
+    char error[128];
+    RF_REQUIRE(toy_open(&toy, (struct toy_options){0}, error, sizeof error));
+    /* 0xFF alone and a truncated 0xC3: U+FFFD (EF BF BD) each, as llama.cpp reads them */
+    check_ids(&toy, "a\xFF", true, IDS('a', 0xEF, 0xBF, 0xBD));
+    check_ids(&toy, "\xC3", true, IDS(0xEF, 0xBF, 0xBD));
+    check_ids(&toy, "\xC3\xA9", true, IDS(0xC3, 0xA9)); /* valid: its two bytes */
+    toy_close(&toy);
+}
+
+RF_TEST(output_holds_at_most_capacity_and_the_count_is_the_whole)
+{
+    struct toy toy;
+    char error[128];
+    RF_REQUIRE(toy_open(&toy, (struct toy_options){0}, error, sizeof error));
+    RF_CHECK_UINT_EQ(rf_tokenize(&toy.t, "xyz", 3, true, nullptr, 0), 3);
+    int32_t ids[3] = {-1, -1, -1};
+    RF_CHECK_UINT_EQ(rf_tokenize(&toy.t, "xyz", 3, true, ids, 2), 3);
+    RF_CHECK(ids[0] == 'x' && ids[1] == 'y' && ids[2] == -1);
+    RF_CHECK_UINT_EQ(rf_tokenize(&toy.t, "", 0, true, ids, 3), 0);
+    RF_CHECK(rf_tokenizer_find(&toy.t, "hell", 4) == TOY_HELL);
+    RF_CHECK(rf_tokenizer_find(&toy.t, "help", 4) == -1);
+    toy_close(&toy);
+}
+
+RF_TEST(loader_rejects_other_tokenizers_and_missing_parts)
+{
+    struct toy toy;
+    char error[128];
+    RF_CHECK(!toy_open(&toy, (struct toy_options){.model = "llama"}, error, sizeof error));
+    RF_CHECK(strstr(error, "GPT-4o") != nullptr);
+    toy_close(&toy);
+    RF_CHECK(!toy_open(&toy, (struct toy_options){.pre = "qwen2"}, error, sizeof error));
+    toy_close(&toy);
+    RF_CHECK(!toy_open(&toy, (struct toy_options){.no_merges = true}, error, sizeof error));
+    toy_close(&toy);
+    RF_CHECK(!toy_open(&toy, (struct toy_options){.short_types = true}, error, sizeof error));
+    toy_close(&toy);
+}

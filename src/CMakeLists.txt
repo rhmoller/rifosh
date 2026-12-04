@@ -5,7 +5,8 @@ add_library(rifosh_core STATIC
     rf_moe.c
     rf_quant.c
     rf_tensor_file.c
-    rf_vocab.c)
+    rf_vocab.c
+    rf_tokenizer.c)
 target_include_directories(rifosh_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(rifosh_core PUBLIC m PRIVATE rifosh_options)
 # rf_gguf.c maps files (mmap, fstat).

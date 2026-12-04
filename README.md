@@ -6,12 +6,17 @@ host code in C23, GPU kernels in HIP. What is known about the model and the mach
 
 ## Running
 
-The model runs from token ids (there is no text encoder yet), greedy, printing text and timing:
+The model runs from text (tokenized as llama.cpp tokenizes it) or token ids, greedy, printing
+text and timing:
 
 ```sh
 cmake --workflow --preset release
+build/release/src/rifosh generate path/to/Inkling-2-Mini-Q4_K_M.gguf -p "The capital of France is" -n 40
 build/release/src/rifosh generate path/to/Inkling-2-Mini-Q4_K_M.gguf 371,151451,149879,151194,149884 -n 40
 ```
+
+`-f FILE` reads the prompt from a file. Special tokens written in it are parsed, so a chat
+turn is `<|message_user|><|content_text|>...<|end_message|><|message_model|><|content_text|>`.
 
 `--llama-rounding` rounds every matmul input as llama.cpp's CPU backend does, for comparing
 with its golden dumps; `--context N` sets the KV cache length (default 4096).

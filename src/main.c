@@ -5,10 +5,13 @@
 
 #ifdef RIFOSH_HAVE_GPU
 #include "rf_draft.h"
+#include "rf_file.h"
 #include "rf_forward.h"
+#include "rf_gguf.h"
 #include "rf_model.h"
 #include "rf_ops.h"
 #include "rf_spec.h"
+#include "rf_tokenizer.h"
 #include "rf_vocab.h"
 
 #include <errno.h>
@@ -22,6 +25,8 @@ struct generate_args {
     const char *model;
     int32_t prompt[MAX_PROMPT];
     size_t prompt_count;
+    const char *text;      /* -p: the prompt as text, tokenized once the model is loaded */
+    const char *text_file; /* -f: the same from a file */
     long steps;
     uint32_t context;
     bool llama_rounding;
@@ -81,10 +86,17 @@ static bool parse_generate(int argc, char **argv, struct generate_args *a)
         return false;
     }
     a->model = argv[2];
-    if (!parse_tokens(argv[3], a)) {
+    int i = 4;
+    if (strcmp(argv[3], "-p") == 0 && argc > 4) {
+        a->text = argv[4];
+        i = 5;
+    } else if (strcmp(argv[3], "-f") == 0 && argc > 4) {
+        a->text_file = argv[4];
+        i = 5;
+    } else if (!parse_tokens(argv[3], a)) {
         return false;
     }
-    for (int i = 4; i < argc; i++) {
+    for (; i < argc; i++) {
         long value = 0;
         if (strcmp(argv[i], "--llama-rounding") == 0) {
             a->llama_rounding = true;
@@ -243,7 +255,36 @@ static int run_generate(const struct generate_args *a, const struct rf_model *m,
     return EXIT_SUCCESS;
 }
 
-static int generate(const struct generate_args *a)
+/* The -p or -f prompt as tokens, as llama.cpp tokenizes it (special tokens parsed). */
+static bool tokenize_prompt(struct generate_args *a, const struct rf_gguf *gguf)
+{
+    struct rf_tokenizer t;
+    char error[256];
+    if (!rf_tokenizer_load(gguf, &t, error, sizeof error)) {
+        (void)fprintf(stderr, "rifosh: %s\n", error);
+        return false;
+    }
+    uint8_t *data = nullptr;
+    size_t size = a->text != nullptr ? strlen(a->text) : 0;
+    if (a->text_file != nullptr && !rf_read_file(a->text_file, &data, &size)) {
+        (void)fprintf(stderr, "rifosh: cannot read %s\n", a->text_file);
+        rf_tokenizer_free(&t);
+        return false;
+    }
+    const char *text = data != nullptr ? (const char *)data : a->text;
+    const size_t n = rf_tokenize(&t, text, size, true, a->prompt, MAX_PROMPT);
+    free(data);
+    rf_tokenizer_free(&t);
+    if (n == 0 || n > MAX_PROMPT) {
+        (void)fprintf(stderr, "rifosh: the prompt is %zu tokens; 1 to %d work\n",
+                      n == SIZE_MAX ? 0 : n, MAX_PROMPT);
+        return false;
+    }
+    a->prompt_count = n;
+    return true;
+}
+
+static int generate(struct generate_args *a)
 {
     struct rf_model *m = nullptr;
     char error[256] = "";
@@ -257,6 +298,8 @@ static int generate(const struct generate_args *a)
     int status = EXIT_FAILURE;
     if (!rf_vocab_load(&m->gguf, &vocab)) {
         (void)fputs("rifosh: cannot read the vocabulary\n", stderr);
+    } else if ((a->text != nullptr || a->text_file != nullptr) && !tokenize_prompt(a, &m->gguf)) {
+        status = EXIT_FAILURE;
     } else {
         status = run_generate(a, m, &vocab);
     }
@@ -269,11 +312,13 @@ static int generate(const struct generate_args *a)
 static const char usage[] =
     "usage: rifosh --version\n"
 #ifdef RIFOSH_HAVE_GPU
-    "       rifosh generate MODEL TOKEN,TOKEN,... [-n STEPS] [--context N] [--llama-rounding]\n"
-    "                       [--draft DRAFTER [--draft-n N] [--draft-p-min P]]\n"
-    "         greedy decoding from a prompt of token ids; with a DSpark drafter, up to N\n"
-    "         tokens drafted at a time (default 7), stopping at one the drafter gives less\n"
-    "         than P (default 0.8), and checked in one pass: the same text\n"
+    "       rifosh generate MODEL (TOKEN,TOKEN,... | -p TEXT | -f FILE) [-n STEPS] [--context N]\n"
+    "                       [--llama-rounding] [--draft DRAFTER [--draft-n N] [--draft-p-min P]]\n"
+    "         greedy decoding from a prompt of token ids, or of text tokenized as\n"
+    "         llama.cpp does (special tokens such as <|end_message|> included); with a\n"
+    "         DSpark drafter, up to N tokens drafted at a time (default 7), stopping at one\n"
+    "         the drafter gives less than P (default 0.8), and checked in one pass: the\n"
+    "         same text\n"
 #endif
     ;
 

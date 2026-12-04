@@ -114,6 +114,10 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
   router reads its row once for a batch and routes the tokens together: 36.7 → 15.7 us at
   n = 8 (a batch of 8 52.0 → 51.0 ms; prefill 1291 → 1325 tok/s).
   [Entry](2026-12-04-moe-decode-launches.md).
+- **Tokenizer**: `rf_tokenize` gives llama.cpp's ids (GPT-4o regex as llama.cpp runs it,
+  byte-level BPE, special tokens); `rifosh generate -p TEXT` / `-f FILE`. Every id the same
+  as llama-tokenize on 120 fixture texts and ~500 more during development; fuzzed.
+  [Entry](2026-12-04-tokenizer.md).
 - **Contraction policy**: C and HIP compile with `-ffp-contract=on` (fuse within an
   expression, as written), not HIP's `fast` or gcc's `off`. No speed change; teacher-forced
   golden errors identical. [Entry](2026-12-04-fp-contract.md).
@@ -128,7 +132,7 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
    the remaining ~770 launches a token.
 2. A longer golden dump, to watch free-running drift over hundreds of tokens and to run past
    the 1024-token window.
-3. A tokenizer encoder, so the CLI takes text; compute-bound prefill kernels.
+3. Compute-bound prefill kernels.
 4. Long context, the rest: prefill (1235 tok/s in batches of 2048; llama.cpp 936-971): the GEMMs and controllers next, [entry](2026-12-04-prefill.md#next). The 8
    global visits read 32 KiB of K/V per key per step (~160 GB/s measured: 47.7 ms a token
    at 128K).
