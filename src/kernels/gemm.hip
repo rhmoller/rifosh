@@ -309,17 +309,19 @@ __global__ __launch_bounds__(sort_threads) void moe_sort_kernel(const int32_t *i
                                                                 uint32_t n_experts,
                                                                 rf_moe_sorted *sorted)
 {
-    __shared__ int32_t id[RF_MOE_SORT_MAX_PICKS];
+    // 16 bits an id (experts below RF_EXPERTS_SORT_MAX; others become one that matches none)
+    __shared__ uint16_t id[RF_MOE_SORT_MAX_PICKS];
     __shared__ uint32_t count[sort_threads];
     __shared__ uint32_t offset[sort_threads];
     for (uint32_t p = threadIdx.x; p < n_picks; p += sort_threads) {
-        id[p] = ids[p];
+        const int32_t e = ids[p];
+        id[p] = static_cast<uint16_t>(e >= 0 && e < RF_EXPERTS_SORT_MAX ? e : 0xFFFF);
     }
     __syncthreads();
     const unsigned e = threadIdx.x;
     uint32_t c = 0;
     for (uint32_t p = 0; p < n_picks && e < n_experts; p++) {
-        c += id[p] == static_cast<int32_t>(e) ? 1U : 0U;
+        c += id[p] == e ? 1U : 0U;
     }
     count[e] = c;
     __syncthreads();
@@ -341,7 +343,7 @@ __global__ __launch_bounds__(sort_threads) void moe_sort_kernel(const int32_t *i
     __syncthreads();
     uint32_t at = offset[e];
     for (uint32_t p = 0; p < n_picks && e < n_experts; p++) {
-        if (id[p] == static_cast<int32_t>(e)) {
+        if (id[p] == e) {
             sorted->pick[at++] = p;
         }
     }

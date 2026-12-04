@@ -181,7 +181,7 @@ struct rf_q4_k_segment {
  * matrix instructions (f16 in, f32 sums, as rf_gemm_q4_k_segments).
  */
 enum {
-    RF_MOE_SORT_MAX_PICKS = 4096,
+    RF_MOE_SORT_MAX_PICKS = 16384,
     RF_EXPERTS_SORT_MAX = 256,
     RF_MOE_TILE = 32,
     RF_MOE_MAX_TILES = RF_MOE_SORT_MAX_PICKS / RF_MOE_TILE + RF_EXPERTS_SORT_MAX

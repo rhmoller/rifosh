@@ -108,13 +108,14 @@ void rf_forward_free(struct rf_forward *f);
                                     float *logits, int32_t *argmax);
 
 enum {
-    RF_PREFILL_MAX = 512 /* tokens of rf_forward_prefill */
+    RF_PREFILL_MAX = 2048 /* tokens of rf_forward_prefill */
 };
 
 /*
  * Runs n tokens (1 to RF_PREFILL_MAX) at the next n positions, for a prompt: logits (RF_VOCAB
  * floats) and argmax, either may be null, of the last token only. Not with a trace, and not
- * rewound (rf_forward_rewind refuses until the next batch).
+ * rewound (rf_forward_rewind refuses until the next batch). The first call with more than
+ * RF_BATCH_MAX tokens grows the scratch to 4 GiB (2 MiB a token of RF_PREFILL_MAX).
  */
 [[nodiscard]] bool rf_forward_prefill(struct rf_forward *f, const int32_t *tokens, uint32_t n,
                                       float *logits, int32_t *argmax);

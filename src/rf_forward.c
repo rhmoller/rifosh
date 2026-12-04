@@ -20,7 +20,6 @@ enum {
     ARENA_FLOATS = 1 << 19,
     MAX_BLOCKS = RF_MIX_MAX_STATES - 1,
     ROUTER_COUNTERS = RF_PREFILL_MAX / RF_BATCH_MAX,
-    PREFILL_KEYS = 2048,
     /* Channel offsets of the four convolutions in a visit's history (llama.cpp's order). */
     CONV_K = 0,
     CONV_V = RF_KV_WIDTH,
@@ -66,10 +65,11 @@ struct rf_forward {
     uint32_t *attn_counters;
     float *history; /* per visit slot: RF_CONV_CHANNELS x 3 */
     float *backup;  /* per visit slot: RF_CONV_CHANNELS x RF_CONV_BACKUP (rf_conv_rollback) */
-    float *arena;   /* per-batch scratch, ARENA_FLOATS * RF_PREFILL_MAX */
+    float *arena;   /* per-batch scratch, ARENA_FLOATS * arena_tokens */
     size_t arena_used;
-    int32_t *zero_id; /* a device 0: dense Q4_K runs as one "expert" of the MoE kernel */
-    int32_t *ids;     /* the current visit's experts, RF_PREFILL_MAX x RF_EXPERTS_USED */
+    uint32_t arena_tokens; /* RF_BATCH_MAX, grown to RF_PREFILL_MAX by the first prefill */
+    int32_t *zero_id;      /* a device 0: dense Q4_K runs as one "expert" of the MoE kernel */
+    int32_t *ids;          /* the current visit's experts, RF_PREFILL_MAX x RF_EXPERTS_USED */
     float *expert_weights;
     float *logits;     /* RF_BATCH_MAX x RF_VOCAB_PADDED */
     int32_t *argmax;   /* RF_BATCH_MAX */
@@ -111,7 +111,7 @@ static void launch(struct rf_forward *f, hipError_t err, const char *what)
 static float *scratch(struct rf_forward *f, size_t n)
 {
     const size_t aligned = (n + 63) & ~(size_t)63; /* 256-byte aligned pieces */
-    if (f->arena_used + aligned > (size_t)ARENA_FLOATS * RF_PREFILL_MAX) {
+    if (f->arena_used + aligned > (size_t)ARENA_FLOATS * f->arena_tokens) {
         if (f->ok) {
             (void)fprintf(stderr, "rifosh: per-token scratch exhausted\n");
         }
@@ -991,6 +991,25 @@ static const float *layers(struct rf_forward *f, const float *x, struct blocks *
 }
 
 /* n tokens; the output (logits and argmax, either may be null) of the last n_out. */
+/* The arena for a prefill batch (4 GiB at 2048 tokens) only once one comes; nothing in it is
+ * live between batches. */
+static bool arena_for(struct rf_forward *f, uint32_t n)
+{
+    if (n <= f->arena_tokens) {
+        return true;
+    }
+    void *grown = nullptr;
+    if (!RF_HIP_CHECK(hipFree(f->arena)) ||
+        !RF_HIP_CHECK(hipMalloc(&grown, (size_t)ARENA_FLOATS * RF_PREFILL_MAX * sizeof(float)))) {
+        f->arena = nullptr;
+        f->arena_tokens = 0;
+        return false;
+    }
+    f->arena = grown;
+    f->arena_tokens = RF_PREFILL_MAX;
+    return true;
+}
+
 static bool run(struct rf_forward *f, const int32_t *tokens, uint32_t n, uint32_t n_out,
                 float *logits, int32_t *argmax)
 {
@@ -1002,6 +1021,9 @@ static bool run(struct rf_forward *f, const int32_t *tokens, uint32_t n, uint32_
         if (tokens[t] < 0 || tokens[t] >= RF_VOCAB_PADDED) {
             return false;
         }
+    }
+    if (!arena_for(f, n)) {
+        return false;
     }
     f->ok = true;
     f->n = n;
@@ -1201,13 +1223,8 @@ bool rf_forward_create(const struct rf_model *model, const struct rf_forward_opt
     f->m = model;
     f->o = *options;
     plan_kv(f);
-    /* a batch at any position; and a prefill batch at once up to PREFILL_KEYS (beyond, its
-     * attention goes in more launches) */
-    const size_t batch_scratch = rf_attention_scratch(RF_HEADS, options->max_context, RF_BATCH_MAX);
-    const size_t prefill_scratch = rf_attention_scratch(
-        RF_HEADS, options->max_context < PREFILL_KEYS ? options->max_context : PREFILL_KEYS,
-        RF_PREFILL_MAX);
-    f->attn_scratch_floats = batch_scratch > prefill_scratch ? batch_scratch : prefill_scratch;
+    /* a batch at any position (prefill attention takes none) */
+    f->attn_scratch_floats = rf_attention_scratch(RF_HEADS, options->max_context, RF_BATCH_MAX);
     void *attn_scratch = nullptr;
     void *attn_counters = nullptr;
     void *kv = nullptr;
@@ -1244,7 +1261,7 @@ bool rf_forward_create(const struct rf_model *model, const struct rf_forward_opt
                                (size_t)RF_ATTENTION_GROUPS * RF_HEADS_KV * sizeof(uint32_t))) &&
         RF_HIP_CHECK(hipMalloc(&hist, history_bytes())) &&
         RF_HIP_CHECK(hipMalloc(&back, backup_bytes())) &&
-        RF_HIP_CHECK(hipMalloc(&arena, (size_t)ARENA_FLOATS * RF_PREFILL_MAX * sizeof(float))) &&
+        RF_HIP_CHECK(hipMalloc(&arena, (size_t)ARENA_FLOATS * RF_BATCH_MAX * sizeof(float))) &&
         RF_HIP_CHECK(hipMalloc(&zero, sizeof(int32_t))) &&
         RF_HIP_CHECK(hipMalloc(&ids, used * sizeof(int32_t))) &&
         RF_HIP_CHECK(hipMalloc(&weights, used * sizeof(float))) &&
@@ -1266,6 +1283,7 @@ bool rf_forward_create(const struct rf_model *model, const struct rf_forward_opt
     f->history = hist;
     f->backup = back;
     f->arena = arena;
+    f->arena_tokens = RF_BATCH_MAX;
     f->zero_id = zero;
     f->ids = ids;
     f->expert_weights = weights;
