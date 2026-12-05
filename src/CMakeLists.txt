@@ -24,6 +24,7 @@ if(RIFOSH_HIP)
         rf_forward.c
         rf_gpu.c
         rf_model.c
+        rf_qwen4.c
         rf_server.c
         rf_spec.c
         kernels/draft.hip

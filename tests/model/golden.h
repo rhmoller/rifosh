@@ -60,6 +60,9 @@ struct golden {
  */
 const struct golden *require_golden(void);
 
+/* The same for the dump another variable names (one dump a process); what says how to make it. */
+const struct golden *require_golden_from(const char *variable, const char *what);
+
 /*
  * The model file named by RIFOSH_MODEL (the stock Inkling-2-Mini-Q4_K_M.gguf), mapped once per
  * process. Skips like require_golden when the variable is unset.
@@ -71,6 +74,9 @@ const struct rf_gguf *require_model_from(const char *variable, const char *what)
 
 /* The entry with this step and name, or null. */
 const struct entry *golden_find(const struct golden *g, int step, const char *name);
+
+/* The nth (from 0) entry with this step and name, for names a step repeats; or null. */
+const struct entry *golden_find_nth(const struct golden *g, int step, const char *name, int nth);
 
 /* Loads an entry's tensor; on failure, fails the test and returns false. */
 bool golden_load(const struct golden *g, const struct entry *e, struct rf_tensor *t);

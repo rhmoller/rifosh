@@ -73,8 +73,8 @@ size_t rf_qtype_row_bytes(enum rf_qtype type, uint64_t k)
 
 bool rf_qtype_supported(enum rf_qtype type)
 {
-    return type == RF_F32 || type == RF_Q4_K || type == RF_Q6_K || type == RF_Q8_0 ||
-           type == RF_Q5_0;
+    return type == RF_F32 || type == RF_BF16 || type == RF_Q4_K || type == RF_Q6_K ||
+           type == RF_Q8_0 || type == RF_Q5_0;
 }
 
 static void q4_k_scale_min(const uint8_t *scales, unsigned j, unsigned *sc, unsigned *m)
@@ -162,6 +162,31 @@ static void dequantize_q5_0(const uint8_t *block, float *out)
     }
 }
 
+static void dequantize_bf16(const uint8_t *block, float *out)
+{
+    const uint32_t bits = ((uint32_t)block[0] | (uint32_t)block[1] << 8) << 16;
+    memcpy(out, &bits, sizeof *out);
+}
+
+float rf_round_bf16(float x)
+{
+    uint32_t u = 0;
+    memcpy(&u, &x, sizeof u);
+    if ((u & 0x7FFFFFFFU) > 0x7F800000U) {
+        u = (u >> 16 | 64U) << 16; /* a quiet NaN, as ggml keeps it */
+    } else {
+        u = (u + (0x7FFFU + ((u >> 16) & 1U))) >> 16 << 16;
+    }
+    float y = 0.0f;
+    memcpy(&y, &u, sizeof y);
+    return y;
+}
+
+static void round_bf16_one(const float *x, float *out)
+{
+    *out = rf_round_bf16(*x);
+}
+
 bool rf_dequantize(enum rf_qtype type, const uint8_t *src, size_t blocks, float *dst)
 {
     void (*one)(const uint8_t *, float *) = nullptr;
@@ -175,6 +200,8 @@ bool rf_dequantize(enum rf_qtype type, const uint8_t *src, size_t blocks, float 
         one = dequantize_q8_0;
     } else if (type == RF_Q5_0) {
         one = dequantize_q5_0;
+    } else if (type == RF_BF16) {
+        one = dequantize_bf16;
     }
     if (one == nullptr) {
         return false;
@@ -265,6 +292,9 @@ bool rf_ggml_round_input(enum rf_qtype weight_type, const float *x, size_t k, fl
     } else if (weight_type == RF_Q8_0 || weight_type == RF_Q5_0) {
         block = 32;
         round_block = round_q8_0;
+    } else if (weight_type == RF_BF16) {
+        block = 1;
+        round_block = round_bf16_one;
     }
     if (round_block == nullptr || k % block != 0) {
         return false;

@@ -186,6 +186,9 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
   compiler) and branch-free; gate+up writes f16 for the down kernels, prefill attention its
   gated output as f16 for the output projection. Same sums. Kernels 1290 → ~1210 ms per 2048
   tokens: ~1740 tok/s. [Entry](2026-12-04-prefill.md#the-inputs-f16-a-block-ahead-2026-12-05).
+- **Qwen4, 2-3/9: golden dumps and loader**: 16795 tensors of llama.cpp master's CPU pass;
+  `rf_qwen4_load` puts 21.6 GiB on the device and keeps the 14 GiB PLE table and the token
+  embeddings in the mapping; BF16 in rf_quant. The embedding and PLE gathers equal llama.cpp's.
 - **Qwen4, 1/9: tokenizer**: the `qwen4` pre-tokenizer (llama.cpp's hand-written Qwen3.5
   splitter, ported), every id of 125 texts as llama.cpp master gives them. Reference: a
   llama.cpp master worktree, as the inkling2 checkout cannot load Qwen4.

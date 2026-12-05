@@ -139,7 +139,8 @@ RF_TEST(type_table)
     RF_CHECK_UINT_EQ(rf_qtype_row_bytes(RF_Q4_K, 2300), 0);
     RF_CHECK_UINT_EQ(rf_qtype_row_bytes(RF_F32, UINT64_MAX / 2), 0); /* overflows */
     RF_CHECK(rf_qtype_supported(RF_Q5_0) && rf_qtype_supported(RF_Q6_K) &&
-             rf_qtype_supported(RF_F32) && !rf_qtype_supported(RF_F16));
+             rf_qtype_supported(RF_F32) && rf_qtype_supported(RF_BF16) &&
+             !rf_qtype_supported(RF_F16));
 
     /* A type with a size but no dequantizer (Q4_0 is 2) is refused, not guessed at. */
     // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange)
@@ -359,4 +360,32 @@ RF_TEST(ggml_round_input_q8_0)
     RF_CHECK(!rf_ggml_round_input(RF_Q4_K, x, 64, out));
     RF_CHECK(!rf_ggml_round_input(RF_Q6_K, x, 64, out));
     RF_CHECK(!rf_ggml_round_input(RF_F32, x, 64, out));
+}
+
+RF_TEST(bf16_dequantize_and_round)
+{
+    /* 1.0, -2.5, the bf16 just above 1 (1 + 2^-7), and a NaN */
+    const uint8_t raw[8] = {0x80, 0x3F, 0x20, 0xC0, 0x81, 0x3F, 0xC1, 0x7F};
+    float out[4] = {0};
+    RF_REQUIRE(rf_dequantize(RF_BF16, raw, 4, out));
+    RF_CHECK(out[0] == 1.0f && out[1] == -2.5f && out[2] == 1.0f + 0x1p-7f && isnan(out[3]));
+
+    const float step = 0x1p-7f;                                         /* a bf16 ulp at 1 */
+    RF_CHECK(rf_round_bf16(1.0f + step / 2) == 1.0f);                   /* tie: to the even 1 */
+    RF_CHECK(rf_round_bf16(1.0f + 3 * step / 2) == 1.0f + 2 * step);    /* tie: to the even */
+    RF_CHECK(rf_round_bf16(1.0f + step / 2 + 0x1p-20f) == 1.0f + step); /* above the tie */
+    RF_CHECK(rf_round_bf16(-1.0f - step / 2 - 0x1p-20f) == -1.0f - step);
+    RF_CHECK(isnan(rf_round_bf16(nanf(""))));
+    RF_CHECK(rf_round_bf16(INFINITY) == INFINITY);
+
+    const float x[3] = {1.0f + step / 2, 3.14159f, -0.0f};
+    float rounded[3];
+    RF_REQUIRE(rf_ggml_round_input(RF_BF16, x, 3, rounded)); /* any k */
+    for (size_t i = 0; i < 3; i++) {
+        RF_CHECK(rounded[i] == rf_round_bf16(x[i]));
+    }
+
+    float y = 0.0f;
+    RF_REQUIRE(rf_matvec_ref(RF_BF16, raw, 1, 3, (const float[]){1.0f, 2.0f, 4.0f}, &y, nullptr));
+    RF_CHECK(y == 1.0f - 5.0f + 4.0f * (1.0f + step));
 }

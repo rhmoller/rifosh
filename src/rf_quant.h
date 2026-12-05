@@ -93,8 +93,11 @@ enum rf_qtype : uint32_t { // NOLINT(performance-enum-size): GGUF stores it as u
  */
 [[nodiscard]] size_t rf_qtype_row_bytes(enum rf_qtype type, uint64_t k);
 
-/* Whether rf_dequantize and rf_matvec_ref handle the type: F32, Q4_K, Q6_K, Q8_0 and Q5_0. */
+/* Whether rf_dequantize and rf_matvec_ref handle the type: F32, BF16, Q4_K, Q6_K, Q8_0 and Q5_0. */
 [[nodiscard]] bool rf_qtype_supported(enum rf_qtype type);
+
+/* x rounded to bf16 and back, as ggml_compute_fp32_to_bf16 rounds it. */
+[[nodiscard]] float rf_round_bf16(float x);
 
 /*
  * Dequantizes `blocks` consecutive blocks into blocks * block_weights floats. Returns false,
@@ -126,10 +129,13 @@ enum rf_qtype : uint32_t { // NOLINT(performance-enum-size): GGUF stores it as u
  * inputs, as the x86 AVX code does it. amax is the largest magnitude; q = round(x * (127 / amax)),
  * rounding half to even (0 if amax is 0); scale = (amax / 127) rounded to f16.
  *
+ *   BF16 weights: each input rounded to bf16, to nearest, ties to even (a NaN stays a NaN), as
+ * ggml_compute_fp32_to_bf16.
+ *
  * A dot product of dequantized weights with `out` then equals llama.cpp's, up to the order of
- * float rounding. k must be a multiple of 256 (Q4_K, Q6_K) or 32. F32 weights take the input
- * as it is, so there is nothing to round. Returns false, writing nothing, for another weight
- * type or k.
+ * float rounding. k must be a multiple of 256 (Q4_K, Q6_K) or 32 (Q8_0, Q5_0). F32 weights
+ * take the input as it is, so there is nothing to round. Returns false, writing nothing, for
+ * another weight type or k.
  */
 [[nodiscard]] bool rf_ggml_round_input(enum rf_qtype weight_type, const float *x, size_t k,
                                        float *out);

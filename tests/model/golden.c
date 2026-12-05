@@ -165,12 +165,19 @@ static bool parse_index(void)
 
 const struct golden *require_golden(void)
 {
+    return require_golden_from("RIFOSH_GOLDEN_DIR", "make a dump with tools/golden.sh");
+}
+
+const struct golden *require_golden_from(const char *variable, const char *what)
+{
     if (golden.dir != nullptr) {
         return &golden;
     }
-    const char *dir = getenv("RIFOSH_GOLDEN_DIR");
+    const char *dir = getenv(variable);
     if (dir == nullptr || *dir == '\0') {
-        RF_SKIP("RIFOSH_GOLDEN_DIR is not set (make a dump with tools/golden.sh)");
+        static char reason[256];
+        (void)snprintf(reason, sizeof reason, "%s is not set (%s)", variable, what);
+        RF_SKIP(reason);
     }
     golden.index_text = read_text(dir, "index.tsv");
     golden.meta_text = read_text(dir, "meta.tsv");
@@ -208,6 +215,16 @@ const struct rf_gguf *require_model_from(const char *variable, const char *what)
     }
     loaded = true;
     return &model; /* mapped until the process exits */
+}
+
+const struct entry *golden_find_nth(const struct golden *g, int step, const char *name, int nth)
+{
+    for (size_t i = 0; i < g->count; i++) {
+        if (g->entries[i].step == step && strcmp(g->entries[i].name, name) == 0 && nth-- == 0) {
+            return &g->entries[i];
+        }
+    }
+    return nullptr;
 }
 
 const struct entry *golden_find(const struct golden *g, int step, const char *name)
