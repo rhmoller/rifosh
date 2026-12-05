@@ -199,6 +199,14 @@ top 1024 25.59 -> 24.18, with tail 27.43 -> 25.99 (exact 42.1-42.7). Fidelity ov
 steps the same to the printed digits. A mutation that picks the part by place in the list
 (`k % 4`) fails `test_batch` (tokens 1 and 3 differ).
 
+## The select's loads, 8 at a time (2026-12-05)
+
+The select's three passes over a query's scores (the range, two histograms) each loaded one
+score a thread and waited for it (`global_load_b32`, `s_waitcnt vmcnt(0)`) before the next:
+64 round trips a thread at 64K. Now 8 loads go out first (past the candidates, score 0 read
+and left out). Min, max and integer counts do not depend on order: the same thresholds.
+`bench_tier` at 64K, rocprofv3, mean over the same 224 calls (T = 1 and 2): 50.2 -> 38.8 us.
+
 ## A second text, the CLI, and prefill (2026-12-05)
 
 `rifosh tokenize MODEL FILE` prints a file's token ids, comma-separated (bench_tier's

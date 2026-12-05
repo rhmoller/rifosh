@@ -17,7 +17,8 @@ constexpr unsigned dim = RF_TIER_DIM;
 constexpr unsigned group = 3; // query heads per KV head, as rf_attention
 constexpr unsigned scan_keys = 256;
 constexpr unsigned select_threads = 1024;
-constexpr unsigned bins = 2048; // 11 bits of the order key a pass
+constexpr unsigned select_batch = 8; // score loads in flight a thread
+constexpr unsigned bins = 2048;      // 11 bits of the order key a pass
 constexpr float level_inner = 0.4528f;
 constexpr float level_outer = 1.5104f;
 constexpr float level_edge = 0.9816f; // between them, in units of the RMS
@@ -305,16 +306,58 @@ __device__ uint32_t find_bin(const uint32_t (&hist)[bins], uint32_t count, uint3
     return found[0];
 }
 
+// scores[j] for j = j0 + select_threads k, k < select_batch, all loaded before any is used
+// (one at a time, each load was waited for before the next); past `count`, the order key 0.
+__device__ void load_keys(const float *scores, uint32_t j0, uint32_t count,
+                          uint32_t (&keys)[select_batch])
+{
+    float x[select_batch];
+#pragma unroll
+    for (unsigned k = 0; k < select_batch; k++) {
+        const uint32_t j = j0 + k * select_threads;
+        x[k] = scores[j < count ? j : 0U];
+    }
+#pragma unroll
+    for (unsigned k = 0; k < select_batch; k++) {
+        keys[k] = j0 + k * select_threads < count ? order_key(x[k]) : 0U;
+    }
+}
+
+// Adds each candidate that agrees with prefix above bit `done` to the bin of its bits
+// shift .. shift + log2(mask + 1) - 1.
+__device__ void count_bins(const float *scores, uint32_t candidates, uint32_t prefix, uint32_t done,
+                           uint32_t shift, uint32_t mask, uint32_t (&hist)[bins])
+{
+    for (uint32_t j0 = threadIdx.x; j0 < candidates; j0 += select_batch * select_threads) {
+        uint32_t keys[select_batch];
+        load_keys(scores, j0, candidates, keys);
+#pragma unroll
+        for (unsigned k = 0; k < select_batch; k++) {
+            const uint32_t key = keys[k];
+            if (j0 + k * select_threads < candidates &&
+                (done >= 32 || key >> done == prefix >> done)) {
+                atomicAdd(&hist[(key >> shift) & mask], 1U);
+            }
+        }
+    }
+}
+
 // The largest and smallest order keys of the candidates, over the workgroup.
 __device__ void key_range(const float *scores, uint32_t candidates, uint32_t *hi, uint32_t *lo)
 {
     __shared__ uint32_t parts[2][select_threads / wave];
     uint32_t h = 0;
     uint32_t l = 0xFFFFFFFFU;
-    for (uint32_t j = threadIdx.x; j < candidates; j += select_threads) {
-        const uint32_t key = order_key(scores[j]);
-        h = max(h, key);
-        l = min(l, key);
+    for (uint32_t j0 = threadIdx.x; j0 < candidates; j0 += select_batch * select_threads) {
+        uint32_t keys[select_batch];
+        load_keys(scores, j0, candidates, keys);
+#pragma unroll
+        for (unsigned k = 0; k < select_batch; k++) {
+            if (j0 + k * select_threads < candidates) {
+                h = max(h, keys[k]);
+                l = min(l, keys[k]);
+            }
+        }
     }
     for (unsigned offset = wave / 2; offset > 0; offset /= 2) {
         h = max(h, static_cast<uint32_t>(__shfl_xor(h, static_cast<int>(offset), wave)));
@@ -373,13 +416,7 @@ __global__ __launch_bounds__(select_threads) void select_kernel(rf_tier_select_a
             hist[b] = 0;
         }
         __syncthreads();
-        for (uint32_t j = threadIdx.x; j < candidates; j += select_threads) {
-            const uint32_t key = order_key(scores[j]);
-            // the keys that agree with the prefix so far
-            if (done >= 32 || key >> done == prefix >> done) {
-                atomicAdd(&hist[(key >> shift) & mask], 1U);
-            }
-        }
+        count_bins(scores, candidates, prefix, done, shift, mask, hist);
         __syncthreads();
         uint32_t above = 0;
         const uint32_t b = find_bin(hist, need, &above);
