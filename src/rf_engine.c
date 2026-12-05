@@ -118,8 +118,7 @@ static bool open_qwen4(struct rf_engine *e, char *error, size_t error_size)
         return fail(error, error_size, "the model's chat tokens are missing");
     }
     const struct rf_qwen4_forward_options fo = {.max_context = e->o.context};
-    e->batch_logits = malloc((size_t)RF_QWEN4_BATCH_MAX * RF_QWEN4_VOCAB * sizeof(float));
-    if (e->batch_logits == nullptr || !rf_qwen4_forward_create(e->q, &fo, &e->qf)) {
+    if (!rf_qwen4_forward_create(e->q, &fo, &e->qf)) {
         return fail(error, error_size, "cannot set up the forward pass");
     }
     return true;
@@ -152,7 +151,6 @@ void rf_engine_close(struct rf_engine *e)
     rf_forward_free(e->f);
     rf_draft_model_free(e->dm);
     rf_qwen4_forward_free(e->qf);
-    free(e->batch_logits);
     rf_tokenizer_free(&e->tokenizer);
     rf_model_free(e->m);
     rf_qwen4_free(e->q);
@@ -174,35 +172,16 @@ bool rf_engine_reset(struct rf_engine *e)
     return e->qf != nullptr ? rf_qwen4_forward_reset(e->qf) : rf_forward_reset(e->f);
 }
 
-/* One Qwen4 pass of up to RF_QWEN4_BATCH_MAX tokens; the last one's logits or argmax out. */
-static bool qwen4_pass(struct rf_engine *e, const int32_t *tokens, uint32_t n, float *logits,
-                       int32_t *argmax)
-{
-    int32_t picks[RF_QWEN4_BATCH_MAX] = {0};
-    if (!rf_qwen4_forward_batch(e->qf, tokens, n, logits != nullptr ? e->batch_logits : nullptr,
-                                argmax != nullptr ? picks : nullptr)) {
-        return false;
-    }
-    if (logits != nullptr) {
-        memcpy(logits, e->batch_logits + (size_t)(n - 1) * RF_QWEN4_VOCAB,
-               (size_t)RF_QWEN4_VOCAB * sizeof *logits);
-    }
-    if (argmax != nullptr) {
-        *argmax = picks[n - 1];
-    }
-    return true;
-}
-
 bool rf_engine_prefill(struct rf_engine *e, const int32_t *tokens, uint32_t n, float *logits,
                        int32_t *argmax)
 {
-    const uint32_t most = e->qf != nullptr ? RF_QWEN4_BATCH_MAX : RF_PREFILL_MAX;
+    const uint32_t most = e->qf != nullptr ? RF_QWEN4_PREFILL_MAX : RF_PREFILL_MAX;
     for (uint32_t at = 0; at < n;) {
         const uint32_t k = n - at < most ? n - at : most;
         const bool last = at + k == n;
         float *l = last ? logits : nullptr;
         int32_t *a = last ? argmax : nullptr;
-        const bool ok = e->qf != nullptr ? qwen4_pass(e, tokens + at, k, l, a)
+        const bool ok = e->qf != nullptr ? rf_qwen4_forward_prefill(e->qf, tokens + at, k, l, a)
                                          : rf_forward_prefill(e->f, tokens + at, k, l, a);
         if (!ok) {
             return false;

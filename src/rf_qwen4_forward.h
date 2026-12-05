@@ -33,7 +33,8 @@ typedef void (*rf_qwen4_trace_fn)(void *ctx, const char *name, int layer, int nt
                                   size_t count);
 
 enum {
-    RF_QWEN4_BATCH_MAX = 8 /* tokens of rf_qwen4_forward_batch */
+    RF_QWEN4_BATCH_MAX = 8,    /* tokens of rf_qwen4_forward_batch */
+    RF_QWEN4_PREFILL_MAX = 512 /* tokens of rf_qwen4_forward_prefill */
 };
 
 struct rf_qwen4_forward_options {
@@ -68,6 +69,14 @@ void rf_qwen4_forward_free(struct rf_qwen4_forward *f);
  */
 [[nodiscard]] bool rf_qwen4_forward_batch(struct rf_qwen4_forward *f, const int32_t *tokens,
                                           uint32_t n, float *logits, int32_t *argmax);
+
+/*
+ * Runs n tokens (1 to RF_QWEN4_PREFILL_MAX) of a prompt at the next n positions: logits and
+ * argmax as rf_qwen4_forward_batch's, for the last token only. Its results differ from
+ * batches of RF_QWEN4_BATCH_MAX in the last bits (the products' sums go in another order).
+ */
+[[nodiscard]] bool rf_qwen4_forward_prefill(struct rf_qwen4_forward *f, const int32_t *tokens,
+                                            uint32_t n, float *logits, int32_t *argmax);
 
 /* rf_qwen4_forward_batch of one token. */
 [[nodiscard]] bool rf_qwen4_forward_token(struct rf_qwen4_forward *f, int32_t token, float *logits,

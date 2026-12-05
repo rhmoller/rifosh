@@ -41,7 +41,6 @@ struct rf_engine {
     struct rf_draft *d;
     struct rf_qwen4_model *q;
     struct rf_qwen4_forward *qf;
-    float *batch_logits; /* Qwen4: a batch's logits */
 };
 
 /* Loads the model (and the drafter) and sets up its forward pass. False with a message. */

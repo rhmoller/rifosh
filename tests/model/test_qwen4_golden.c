@@ -339,6 +339,83 @@ static const struct golden *golden(void)
 #endif
 }
 
+/* The last token's logits (and argmax) after n prompt tokens, in batches of
+ * RF_QWEN4_BATCH_MAX or in prefill passes, untraced, in f32. */
+static bool prompt_logits(const struct rf_qwen4_model *m, const int32_t *tokens, size_t n,
+                          bool prefill, float *logits, int32_t *next)
+{
+    const struct rf_qwen4_forward_options o = {.max_context = (uint32_t)n + 1};
+    struct rf_qwen4_forward *f = nullptr;
+    float *batch = malloc((size_t)RF_QWEN4_BATCH_MAX * RF_QWEN4_VOCAB * sizeof *batch);
+    if (batch == nullptr) {
+        rf_test_fail(__FILE__, __LINE__, "out of memory");
+        return false;
+    }
+    bool ok = RF_CHECK(rf_qwen4_forward_create(m, &o, &f));
+    const size_t most = prefill ? RF_QWEN4_PREFILL_MAX : RF_QWEN4_BATCH_MAX;
+    for (size_t at = 0; at < n && ok;) {
+        const uint32_t k = (uint32_t)(n - at < most ? n - at : most);
+        const bool last = at + k == n;
+        int32_t picks[RF_QWEN4_BATCH_MAX] = {0};
+        if (prefill) {
+            ok = RF_CHECK(rf_qwen4_forward_prefill(f, tokens + at, k, last ? logits : nullptr,
+                                                   last ? next : nullptr));
+        } else {
+            ok = RF_CHECK(rf_qwen4_forward_batch(f, tokens + at, k, last ? batch : nullptr,
+                                                 last ? picks : nullptr));
+            if (ok && last) {
+                memcpy(logits, batch + (size_t)(k - 1) * RF_QWEN4_VOCAB,
+                       RF_QWEN4_VOCAB * sizeof *logits);
+                *next = picks[k - 1];
+            }
+        }
+        at += k;
+    }
+    rf_qwen4_forward_free(f);
+    free(batch);
+    return ok;
+}
+
+/*
+ * A prompt in prefill passes against batches of RF_QWEN4_BATCH_MAX: the last token's argmax
+ * the same, its logits within `bound` (prefill's products sum f16 products in another order).
+ */
+static void check_prefill(const struct rf_qwen4_model *m, const int32_t *tokens, size_t n,
+                          double bound)
+{
+    float *want = calloc(RF_QWEN4_VOCAB, sizeof *want);
+    float *got = calloc(RF_QWEN4_VOCAB, sizeof *got);
+    int32_t want_next = -1;
+    int32_t got_next = -2;
+    if (want == nullptr || got == nullptr) {
+        rf_test_fail(__FILE__, __LINE__, "out of memory");
+    } else if (prompt_logits(m, tokens, n, false, want, &want_next) &&
+               prompt_logits(m, tokens, n, true, got, &got_next)) {
+        double worst = 0.0;
+        float lo = want[0];
+        float hi = want[0];
+        bool same = true;
+        for (size_t i = 0; i < RF_QWEN4_VOCAB; i++) {
+            uint32_t a = 0;
+            uint32_t b = 0;
+            memcpy(&a, &got[i], sizeof a);
+            memcpy(&b, &want[i], sizeof b);
+            same = same && a == b;
+            const double d = fabs((double)got[i] - (double)want[i]);
+            worst = d > worst ? d : worst;
+            lo = want[i] < lo ? want[i] : lo;
+            hi = want[i] > hi ? want[i] : hi;
+        }
+        printf("  prefill of %zu tokens against batches: logits max |difference| %.3g (range "
+               "%.3g)%s, next %d / %d\n",
+               n, worst, (double)(hi - lo), same ? ", the same bits" : "", got_next, want_next);
+        RF_CHECK_INT_EQ(got_next, want_next);
+        RF_CHECK(worst <= bound);
+    }
+    free(want);
+    free(got);
+}
+
 #ifdef QWEN4_QSA
 
 enum {
@@ -736,6 +813,16 @@ RF_TEST(qsa_long_prompt_matches_llama_cpp)
     free(r);
 }
 
+RF_TEST(qsa_prefill_matches_batches)
+{
+    const struct rf_qwen4_model *m = model();
+    const struct golden *g = golden();
+    if (m == nullptr || g == nullptr) {
+        return;
+    }
+    check_prefill(m, g->tokens[0], g->input_tokens[0], 1.0);
+}
+
 #else
 
 static void teacher_forced(bool batched)
@@ -914,6 +1001,23 @@ RF_TEST(batches_give_single_token_bits)
         }
     }
     free(want);
+    free(logits);
+}
+
+RF_TEST(prefill_matches_batches)
+{
+    const struct rf_qwen4_model *m = model();
+    const struct golden *g = golden();
+    if (m == nullptr || g == nullptr) {
+        return;
+    }
+    int32_t tokens[SEQUENCE] = {0};
+    float *logits = malloc((size_t)SEQUENCE * RF_QWEN4_VOCAB * sizeof *logits);
+    if (logits == nullptr) {
+        rf_test_fail(__FILE__, __LINE__, "out of memory");
+    } else if (run_single(m, g, false, tokens, logits)) {
+        check_prefill(m, tokens, SEQUENCE - 1, 1.0);
+    }
     free(logits);
 }
 

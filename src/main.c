@@ -301,7 +301,7 @@ static bool tokenize_prompt(struct generate_args *a, const struct rf_gguf *gguf)
     return true;
 }
 
-/* Qwen4: greedy decoding, the prompt in batches (no drafter or tiers yet). */
+/* Qwen4: greedy decoding, the prompt in prefill passes (no drafter or tiers yet). */
 static int run_generate_qwen4(const struct generate_args *a, const struct rf_qwen4_model *m,
                               const struct rf_vocab *vocab)
 {
@@ -320,12 +320,8 @@ static int run_generate_qwen4(const struct generate_args *a, const struct rf_qwe
     int32_t next = 0;
     for (size_t at = 0; at < a->prompt_count && ok;) {
         const size_t left = a->prompt_count - at;
-        const uint32_t n = left < RF_QWEN4_BATCH_MAX ? (uint32_t)left : RF_QWEN4_BATCH_MAX;
-        int32_t picks[RF_QWEN4_BATCH_MAX] = {0};
-        ok = rf_qwen4_forward_batch(f, a->prompt + at, n, nullptr, n == left ? picks : nullptr);
-        if (n == left) {
-            next = picks[n - 1];
-        }
+        const uint32_t n = left < RF_QWEN4_PREFILL_MAX ? (uint32_t)left : RF_QWEN4_PREFILL_MAX;
+        ok = rf_qwen4_forward_prefill(f, a->prompt + at, n, nullptr, n == left ? &next : nullptr);
         at += n;
     }
     const double prompt_done = now();
