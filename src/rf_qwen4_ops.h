@@ -378,6 +378,16 @@ enum {
                                          hipStream_t stream);
 
 /*
+ * The same for a prefill pass: a tiled F32 product (the sums in another order: not
+ * rf_qwen4_router's bits), any number of tokens. k a multiple of 16; router, shared_router
+ * and x 16-byte aligned.
+ */
+[[nodiscard]] hipError_t rf_qwen4_router_prefill(const float *router, uint32_t rows,
+                                                 const float *shared_router, uint32_t k,
+                                                 const float *x, uint32_t tokens, float *logits,
+                                                 float *shared_logit, hipStream_t stream);
+
+/*
  * The experts' down products and the shared expert's, in one launch: pick i (of n_ids) is
  * expert ids[i]'s rows of k times x + i * k, into y + i * rows; token t (of tokens), shared's
  * rows times shared_x + t * k, into shared_y + t * rows. Each as rf_moe_matvec_q4_k or

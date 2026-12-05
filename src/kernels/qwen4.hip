@@ -585,12 +585,29 @@ __global__ __launch_bounds__(delta_dim) void delta_kernel(rf_qwen4_delta_args a)
     // registers need constant indices; in memory 16 measured best (4: 22 us a call, 8: 15.5,
     // 16: 14.6, 32: 14.8; 1: 62)
     constexpr unsigned unroll = Registers ? delta_dim : 16;
+    // a token's inputs, loaded a token ahead: waiting for them took most of a long pass
+    struct inputs {
+        float k, q, v, g, beta;
+    };
+    const auto load = [&](size_t t) {
+        return inputs{a.k[t * a.qk_token + kh * delta_dim + j],
+                      a.q[t * a.qk_token + kh * delta_dim + j],
+                      a.v[t * a.v_token + h * delta_dim + j], a.g[t * a.v_heads + h],
+                      a.beta[t * a.v_heads + h]};
+    };
+    inputs next = load(0);
     for (size_t t = 0; t < a.tokens; t++) {
+        const inputs in = next;
         __syncthreads(); // the last token's ks and qs are read
-        ks[j] = a.k[t * a.qk_token + kh * delta_dim + j];
-        qs[j] = a.q[t * a.qk_token + kh * delta_dim + j];
+        ks[j] = in.k;
+        qs[j] = in.q;
         __syncthreads();
-        const float decay = expf(a.g[t * a.v_heads + h]);
+        // after the barriers, whose fences wait for every load
+        if (t + 1 < a.tokens) {
+            next = load(t + 1);
+        }
+        __atomic_signal_fence(__ATOMIC_SEQ_CST); // the loads stay here
+        const float decay = expf(in.g);
         float sk = 0.0f;
 #pragma unroll unroll
         for (size_t i = 0; i < delta_dim; i++) {
@@ -598,7 +615,7 @@ __global__ __launch_bounds__(delta_dim) void delta_kernel(rf_qwen4_delta_args a)
             s[i] = e;
             sk += e * ks[i];
         }
-        const float d = (a.v[t * a.v_token + h * delta_dim + j] - sk) * a.beta[t * a.v_heads + h];
+        const float d = (in.v - sk) * in.beta;
         // read ks again rather than keep the first loop's 128 values next to the column's 128
         // registers (52 bytes of scratch with them kept)
         asm volatile("" ::: "memory");

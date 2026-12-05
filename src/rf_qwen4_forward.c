@@ -789,7 +789,12 @@ static void moe(struct rf_qwen4_forward *f, int il)
         moe_traced(f, il);
         return;
     }
-    for (uint32_t t0 = 0; t0 < f->n; t0 += BATCH) {
+    if (f->n > BATCH) {
+        LAUNCH(f, rf_qwen4_router_prefill((const float *)(const void *)y->router.data,
+                                          RF_QWEN4_EXPERTS, y->shared_router, HIDDEN, s->mixed,
+                                          f->n, s->logits, s->s_router, f->stream));
+    }
+    for (uint32_t t0 = 0; f->n <= BATCH && t0 < f->n; t0 += BATCH) {
         LAUNCH(f, rf_qwen4_router((const float *)(const void *)y->router.data, RF_QWEN4_EXPERTS,
                                   y->shared_router, HIDDEN, s->mixed + (size_t)t0 * HIDDEN,
                                   tile(f, t0), s->logits + (size_t)t0 * RF_QWEN4_EXPERTS,

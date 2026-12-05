@@ -189,6 +189,8 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
 - **Qwen4, 7/9: prefill attention on the matrix instructions**: ~1020 → 1323 tok/s (2108
   tokens); head dim 256 as a pair of waves a head, each half of Q and O, scores exchanged
   through LDS; QSA's picks, unseen tiles skipped.
+- **Qwen4, 7/9: the router tiled, the delta rule's inputs ahead**: ~1420 tok/s at 2-2.6K
+  tokens, 1280 at 17.6K.
 - **Qwen4, 7/9: QSA's indexer for a pass at once** on the matrix instructions: a 17,622-token
   prompt 838 → 1194 tok/s.
 - **Qwen4, 7/9: prompt on the matrix instructions**: 281 → ~1020 tok/s (2108 tokens): dense,
