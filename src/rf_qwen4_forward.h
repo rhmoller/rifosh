@@ -1,0 +1,62 @@
+#ifndef RF_QWEN4_FORWARD_H
+#define RF_QWEN4_FORWARD_H
+
+/*
+ * The Qwen4 forward pass on the GPU, one token at a time: token id in, logits out. It follows
+ * llama.cpp master's graph (src/models/qwen4exp.cpp, notes/2026-12-05-qwen4.md): the embedding
+ * as 4 hyper-connection streams; 40 layers, each a token mixer (Gated DeltaNet, or attention
+ * every 4th layer) and a mixture of experts, each behind a hyper-connection mixer; the PLE
+ * n-gram embeddings before layer 1's mixer; the final mixer and the output.
+ *
+ * Attention is dense: llama.cpp's sparse selection (QSA) picks every block up to 2048 + 3
+ * positions, so the two agree there; past it they do not (milestone 6).
+ */
+
+#include "rf_qwen4.h"
+
+#include <stddef.h>
+#include <stdint.h>
+
+/*
+ * Called with intermediate tensors under llama.cpp's names ("hc_norm", "Qcur", ...), layer -1
+ * for those outside the layers; nth tells apart a name a layer repeats (0: the token mixer's
+ * hyper-connection mixer, 1: the MoE's; "Kcur" 0 before rope, 1 after). After the stream has
+ * been synchronized; data is a device pointer to count values: int32 for "ffn_moe_topk", float
+ * otherwise. The callback may overwrite them; the pass goes on from what it leaves there.
+ */
+typedef void (*rf_qwen4_trace_fn)(void *ctx, const char *name, int layer, int nth, void *data,
+                                  size_t count);
+
+struct rf_qwen4_forward_options {
+    uint32_t max_context; /* tokens */
+    /* Round every product's input as llama.cpp's CPU backend does (Q8_K, bf16): closer to its
+     * golden dumps, for checking. Otherwise f32 inputs. */
+    bool llama_rounding;
+    rf_qwen4_trace_fn trace; /* may be null */
+    void *trace_ctx;
+};
+
+struct rf_qwen4_forward;
+
+/* Allocates caches and scratch for a model. False on a bad option or allocation failure. */
+[[nodiscard]] bool rf_qwen4_forward_create(const struct rf_qwen4_model *model,
+                                           const struct rf_qwen4_forward_options *options,
+                                           struct rf_qwen4_forward **out);
+
+void rf_qwen4_forward_free(struct rf_qwen4_forward *f);
+
+/* Forgets the sequence: back to position 0, states and caches cleared. */
+[[nodiscard]] bool rf_qwen4_forward_reset(struct rf_qwen4_forward *f);
+
+/* The position the next token will take. */
+[[nodiscard]] uint32_t rf_qwen4_forward_position(const struct rf_qwen4_forward *f);
+
+/*
+ * Runs one token at the next position. logits, if not null, receives RF_QWEN4_VOCAB floats;
+ * argmax, if not null, the most likely next token (the first of equal logits). With both null
+ * the output projection is skipped. False on a bad token, a HIP error or a full context.
+ */
+[[nodiscard]] bool rf_qwen4_forward_token(struct rf_qwen4_forward *f, int32_t token, float *logits,
+                                          int32_t *argmax);
+
+#endif

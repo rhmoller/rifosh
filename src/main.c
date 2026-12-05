@@ -12,6 +12,8 @@
 #include "rf_forward.h"
 #include "rf_model.h"
 #include "rf_ops.h"
+#include "rf_qwen4.h"
+#include "rf_qwen4_forward.h"
 #include "rf_server.h"
 #include "rf_spec.h"
 #include "rf_vocab.h"
@@ -299,8 +301,98 @@ static bool tokenize_prompt(struct generate_args *a, const struct rf_gguf *gguf)
     return true;
 }
 
+/* Qwen4: greedy decoding, the prompt one token at a time (no batches, drafter or tiers yet). */
+static int run_generate_qwen4(const struct generate_args *a, const struct rf_qwen4_model *m,
+                              const struct rf_vocab *vocab)
+{
+    struct rf_qwen4_forward *f = nullptr;
+    const struct rf_qwen4_forward_options o = {.max_context = a->context,
+                                               .llama_rounding = a->llama_rounding};
+    if (!rf_qwen4_forward_create(m, &o, &f)) {
+        (void)fputs("rifosh: cannot set up the forward pass\n", stderr);
+        return EXIT_FAILURE;
+    }
+    for (size_t i = 0; i < a->prompt_count; i++) {
+        print_token(vocab, a->prompt[i]);
+    }
+    const double start = now();
+    bool ok = true;
+    int32_t next = 0;
+    for (size_t at = 0; at < a->prompt_count && ok; at++) {
+        ok = rf_qwen4_forward_token(f, a->prompt[at], nullptr,
+                                    at + 1 == a->prompt_count ? &next : nullptr);
+    }
+    const double prompt_done = now();
+    long generated = 0;
+    for (; generated < a->steps && ok; generated++) {
+        print_token(vocab, next);
+        ok = rf_qwen4_forward_token(f, next, nullptr, &next);
+    }
+    const double end = now();
+    (void)putchar('\n');
+    rf_qwen4_forward_free(f);
+    if (!ok) {
+        (void)fputs("rifosh: the forward pass failed\n", stderr);
+        return EXIT_FAILURE;
+    }
+    (void)fprintf(stderr, "prompt: %zu tokens in %.3f s (%.2f tok/s)\n", a->prompt_count,
+                  prompt_done - start, (double)a->prompt_count / (prompt_done - start));
+    if (generated > 0) {
+        (void)fprintf(stderr, "decode: %ld tokens in %.3f s (%.2f tok/s, %.2f ms/token)\n",
+                      generated, end - prompt_done, (double)generated / (end - prompt_done),
+                      1e3 * (end - prompt_done) / (double)generated);
+    }
+    return EXIT_SUCCESS;
+}
+
+static int generate_qwen4(struct generate_args *a)
+{
+    if (a->draft != nullptr || a->tier_top != 0) {
+        (void)fputs("rifosh: Qwen4 runs without a drafter or tiers so far\n", stderr);
+        return EXIT_FAILURE;
+    }
+    struct rf_qwen4_model *m = nullptr;
+    char error[256] = "";
+    const double start = now();
+    if (!rf_qwen4_load(a->model, &m, error, sizeof error)) {
+        (void)fprintf(stderr, "rifosh: %s: %s\n", a->model, error);
+        return EXIT_FAILURE;
+    }
+    (void)fprintf(stderr, "loaded %s in %.1f s\n", a->model, now() - start);
+    struct rf_vocab vocab = {0};
+    int status = EXIT_FAILURE;
+    if (!rf_vocab_load(&m->gguf, &vocab)) {
+        (void)fputs("rifosh: cannot read the vocabulary\n", stderr);
+    } else if ((a->text != nullptr || a->text_file != nullptr) && !tokenize_prompt(a, &m->gguf)) {
+        status = EXIT_FAILURE;
+    } else {
+        status = run_generate_qwen4(a, m, &vocab);
+    }
+    rf_vocab_free(&vocab);
+    rf_qwen4_free(m);
+    return status;
+}
+
+/* Whether the file's general.architecture is qwen4exp (false if it cannot be read). */
+static bool is_qwen4(const char *path)
+{
+    struct rf_gguf gguf;
+    char error[256];
+    if (!rf_gguf_open(path, &gguf, error, sizeof error)) {
+        return false;
+    }
+    struct rf_gguf_string arch = {0};
+    const bool qwen4 = rf_gguf_get_string(&gguf, "general.architecture", &arch) &&
+                       rf_gguf_string_eq(arch, "qwen4exp");
+    rf_gguf_free(&gguf);
+    return qwen4;
+}
+
 static int generate(struct generate_args *a)
 {
+    if (is_qwen4(a->model)) {
+        return generate_qwen4(a);
+    }
     struct rf_model *m = nullptr;
     char error[256] = "";
     const double start = now();

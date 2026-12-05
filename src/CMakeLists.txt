@@ -25,6 +25,7 @@ if(RIFOSH_HIP)
         rf_gpu.c
         rf_model.c
         rf_qwen4.c
+        rf_qwen4_forward.c
         rf_server.c
         rf_spec.c
         kernels/draft.hip
@@ -37,7 +38,8 @@ if(RIFOSH_HIP)
         kernels/ops.hip
         kernels/mix.hip
         kernels/control.hip
-        kernels/attention.hip)
+        kernels/attention.hip
+        kernels/qwen4.hip)
     target_include_directories(rifosh_gpu PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
     target_link_libraries(rifosh_gpu PUBLIC rifosh_core hip::host PRIVATE rifosh_options)
     # rf_spec.c times the prompt (clock_gettime).
