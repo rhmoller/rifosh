@@ -192,6 +192,10 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
 - **Two-tier scan by table lookup**: per token and query head, q's part for each 4-bit pair
   of codes in LDS; a key's score is 64 lookups a head. 147 -> 108 us a call at 64K, top 1024
   24.11 -> 23.80 ms a token. [Entry](2026-12-04-two-tier-kv.md#the-scan-by-table-lookup-2026-12-05).
+- **Two-tier: the old keys on their own**: a kernel that lists the keys some query takes
+  (2048 a workgroup) and reads only those, in place of 257 chunk workgroups a head at 64K.
+  The global visit's attention 246 -> 112 us; top 1024 23.32 -> 22.45 ms a token at 64K, 25.59 -> 24.18 at 128K.
+  Batches keep each token's bits. [Entry](2026-12-04-two-tier-kv.md#the-old-keys-on-their-own-2026-12-05).
 
 ## Next
 
@@ -209,8 +213,10 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
    by a rough count).
    Two-tier KV is in (opt-in), with the tail; the scan is now by table
    lookup (147 -> 108 us a call at 64K, [entry](2026-12-04-two-tier-kv.md#the-scan-by-table-lookup-2026-12-05));
-   next for it: the select's three passes and the tail, and making it the default past some
-   context if its fidelity holds on more texts.
+   the old keys' attention reads only the keys taken
+   ([entry](2026-12-04-two-tier-kv.md#the-old-keys-on-their-own-2026-12-05)); next for it:
+   the select's three passes and the tail, and making it the default past some context if
+   its fidelity holds on more texts.
 
 ## Open questions
 

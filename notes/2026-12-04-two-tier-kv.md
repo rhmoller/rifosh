@@ -79,8 +79,10 @@ Tuning:
 - **Attend**: `rf_attention` as before, with key j left out of query i unless it is among the
   newest `recent` or its score passes i's threshold. Each query's selection depends only on
   its own scores over its own keys, so batches still give each token its own bits
-  (`two_tier_batches_give_the_bits_of_single_tokens`), and with every key selected the
-  result is the exact result.
+  (`two_tier_batches_give_the_bits_of_single_tokens`). The old keys (past every query's
+  newest `recent` and the bias) go to a kernel of their own that reads only the keys taken
+  (below). With every key selected the result is the exact one to float rounding, no longer
+  bit for bit.
 - **Tail** (`rf_tier_tail`, `tier_tail` / `rf_forward_set_tier_tail`, below): what the
   keys left out would add, from the tier alone.
 
@@ -157,6 +159,45 @@ Fidelity over the 2 steps unchanged (KLD mean 0.00172). 128K not measured this t
 
 Also tried, not kept: the tail kernel's score, value-scale and sign loads made for every
 lane (in-range index, then a select) instead of under a branch: 129.8 -> 128.0 us, noise.
+
+## The old keys on their own (2026-12-05)
+
+In a decode step at 64K, top 1024, each global visit's `rf_attention` took 246 us: 8 heads x
+257 chunks of 256 keys, a workgroup each. The keys a query takes are spread over every
+chunk, so nearly every workgroup ran its whole chain (q in, scores, the taken keys, the
+softmax, the values, the partial, the counter) for a few keys. ~6 workgroups fit a WGP
+(18.9 KB of LDS, 112 VGPRs), each lives ~13 us. Stubbing out parts: setup and scores ~69
+us, the key loads ~54, the softmax and values ~69. Things that did not help: reading only
+the taken values (246 -> 190 us, kept for a while), 4 or 8 chunks a workgroup one after the
+other (190 -> 184), their value loads 4 at a time (no change).
+
+`sparse_attention_kernel<T>` now takes the keys before `n_keys - max(recent, extent)`
+(old for every query of the batch, no bias), 2048 a workgroup:
+
+1. the scores of all 2048 at once (8 loads a thread a query), a ballot per 256, and a list
+   in LDS of the keys some query takes, in position order, with a bit per query;
+2. thread k: entry k's logits (a dot product a query), each query's max over the range;
+3. rounds of 256 entries: the weights into LDS, then thread (part, pair) adds up the values
+   of the entries whose *position* is part mod 4, in order, 4 loads in flight; the parts
+   added as (0 + 2) + (1 + 3), as attention_kernel does.
+
+It leaves one partial per query in the range's first chunk's place (the other 7 empty), and
+`attention_kernel` does the rest of the chunks (`attention_plan.first`) and the combine, as
+before. A key another query of the batch takes adds an exact 0 to a query's sums, in a place
+that moves no other term (each part's sum runs in position order, and the part is chosen by
+position, not by place in the list): each token still gets its own bits. `test_batch` checks
+this with thresholds that take all, half, a few and hardly any old keys (lists past 256,
+ranges of 1, 3 and 8 chunks).
+
+The key loop fully unrolled (16 loads of 16 bytes) spilled to scratch (256 VGPRs): 8 at a
+time does not.
+
+At 64K, top 1024, rocprofv3: the global visit's attention 246 us -> 76 (sparse) + 36 (the
+newest chunks and the combine). `bench_tier --reps 30`, old and new binaries alternated:
+top 1024 23.32 -> 22.45 ms a token, with tail 24.36 -> 23.51 (exact 31.4). At 128K (20 reps):
+top 1024 25.59 -> 24.18, with tail 27.43 -> 25.99 (exact 42.1-42.7). Fidelity over the 2
+steps the same to the printed digits. A mutation that picks the part by place in the list
+(`k % 4`) fails `test_batch` (tokens 1 and 3 differ).
 
 ## Tests
 

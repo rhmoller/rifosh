@@ -10,6 +10,7 @@
 #include "rf_ops.h"
 #include "rf_quant.h"
 #include "rf_test.h"
+#include "rf_tier.h"
 
 #include <hip/hip_runtime_api.h>
 
@@ -996,10 +997,29 @@ struct attention_case {
     uint32_t window;
     bool gate;
     bool ring;
+    bool tier; /* two-tier: each query takes its old keys by random scores */
     uint32_t queries;
     uint32_t keys;        /* the first query's */
     uint32_t scratch_for; /* the scratch holds this many queries' partials */
 };
+
+/* Two-tier thresholds for scores in [-1, 1): query i takes all, about half, a few or hardly any
+ * of its old keys, by i % 4. */
+static uint32_t *tier_thresholds(size_t heads)
+{
+    const float levels[4] = {-2.0f, 0.0f, 0.9f, 0.995f};
+    uint32_t *host = calloc(heads, sizeof *host);
+    if (host == nullptr) {
+        abort();
+    }
+    for (size_t i = 0; i < heads; i++) {
+        host[i] = i % 4 == 0 ? 0U : rf_tier_order(levels[i % 4]);
+    }
+    uint32_t *threshold = device_alloc(heads * sizeof *threshold);
+    upload_to(threshold, host, heads * sizeof *host);
+    free(host);
+    return threshold;
+}
 
 /* Query t of a batch sees n_keys + t keys, as if it came alone after the ones before it. */
 static void check_attention(struct attention_case c)
@@ -1048,6 +1068,11 @@ static void check_attention(struct attention_case c)
     float *gated = device_alloc(queries * q_n * sizeof(float));
     float *one = device_alloc(q_n * sizeof(float));
     float *gated1 = device_alloc(q_n * sizeof(float));
+    /* two-tier: lists of every length, rounds of them past 256 */
+    const size_t stride = total;
+    const size_t heads = (size_t)queries * HEADS;
+    float *scores = c.tier ? random_device(heads * stride, 6, 1.0f) : nullptr;
+    uint32_t *threshold = c.tier ? tier_thresholds(heads) : nullptr;
     struct rf_attention_args a = {.q = q,
                                   .k_cache = k_cache,
                                   .v_cache = v_cache,
@@ -1068,7 +1093,11 @@ static void check_attention(struct attention_case c)
                                   .ring = ring ? rows : 0,
                                   .scratch = scratch.floats,
                                   .scratch_floats = scratch.n,
-                                  .counters = scratch.counters};
+                                  .counters = scratch.counters,
+                                  .scores = scores,
+                                  .scores_stride = stride,
+                                  .threshold = threshold,
+                                  .recent = c.tier ? 64 : 0};
     RF_CHECK(RF_HIP_CHECK(rf_attention(&a, nullptr)));
     for (uint32_t t = 0; t < queries; t++) {
         struct rf_attention_args alone = a;
@@ -1080,11 +1109,19 @@ static void check_attention(struct attention_case c)
         alone.n_keys = keys + t;
         alone.out = one;
         alone.n_queries = 0;
+        if (c.tier) {
+            alone.scores = scores + (size_t)t * HEADS * stride;
+            alone.threshold = threshold + (size_t)t * HEADS;
+        }
         RF_CHECK(RF_HIP_CHECK(rf_attention(&alone, nullptr)));
         same_bits("attention", t, out + t * q_n, one, q_n * sizeof(float));
         if (with_gate) {
             same_bits("gated attention", t, gated + t * q_n, gated1, q_n * sizeof(float));
         }
+    }
+    if (c.tier) {
+        release(scores);
+        release(threshold);
     }
     if (ring) { /* one more query would overwrite a key the first still needs */
         a.n_queries = queries + 1;
@@ -1128,6 +1165,11 @@ RF_TEST(attention_gives_each_query_its_own_bits)
         /* alone, enough chunks (130 workgroups) that a token loads its values early */
         {.window = 0, .gate = true, .queries = 3, .keys = 16400, .scratch_for = b},
         {.window = 16300, .ring = true, .queries = 3, .keys = 16450, .scratch_for = b},
+        /* two-tier: the old keys by the sparse kernel, 2048 a workgroup (here 2, the second
+         * with 1 and 3 chunks), the rest by the chunks */
+        {.tier = true, .queries = 3, .keys = 2400, .scratch_for = b},
+        {.tier = true, .gate = true, .queries = 6, .keys = 3000, .scratch_for = b},
+        {.tier = true, .queries = 8, .keys = 4700, .scratch_for = b},
     };
     for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
         check_attention(cases[i]);

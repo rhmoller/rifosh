@@ -1397,6 +1397,7 @@ static_assert(combine_slices * (RF_HEAD_DIM / 4) == threads);
 struct attention_plan {
     uint32_t lo_chunk;
     uint32_t chunks;
+    uint32_t first = 0; // the workgroups' first chunk (two-tier: the old keys' kernel did those)
 };
 
 __device__ uint32_t order_key(float score) // rf_tier_order
@@ -1676,7 +1677,8 @@ __global__ __launch_bounds__(threads) void attention_kernel(rf_attention_args ba
     __shared__ bool last;
 
     const unsigned g = blockIdx.x;
-    const uint32_t first = (plan.lo_chunk + blockIdx.y) * attention_chunk;
+    const uint32_t chunk = plan.first + blockIdx.y;
+    const uint32_t first = (plan.lo_chunk + chunk) * attention_chunk;
     for (unsigned i = threadIdx.x; i < Q * dim; i += threads) {
         const unsigned qi = i / dim;
         const size_t head_at = static_cast<size_t>(qi / attention_group) * a.n_head +
@@ -1749,7 +1751,7 @@ __global__ __launch_bounds__(threads) void attention_kernel(rf_attention_args ba
             const size_t head_at = static_cast<size_t>(threadIdx.x / attention_group) * a.n_head +
                                    static_cast<size_t>(g) * attention_group +
                                    threadIdx.x % attention_group;
-            float *partial = a.scratch + (head_at * plan.chunks + blockIdx.y) * attention_partial;
+            float *partial = a.scratch + (head_at * plan.chunks + chunk) * attention_partial;
             partial[dim] = -INFINITY;
             partial[dim + 1] = 0.0f;
         }
@@ -1862,8 +1864,7 @@ __global__ __launch_bounds__(threads) void attention_kernel(rf_attention_args ba
                 const size_t head_at = static_cast<size_t>(i / attention_group) * a.n_head +
                                        static_cast<size_t>(g) * attention_group +
                                        i % attention_group;
-                float *partial =
-                    a.scratch + (head_at * plan.chunks + blockIdx.y) * attention_partial;
+                float *partial = a.scratch + (head_at * plan.chunks + chunk) * attention_partial;
                 partial[d0] = acc[i].x + spill[i][0][d0];
                 partial[d0 + 1] = acc[i].y + spill[i][0][d0 + 1];
                 if (pair == 0) {
@@ -1878,7 +1879,7 @@ __global__ __launch_bounds__(threads) void attention_kernel(rf_attention_args ba
     __threadfence();
     __syncthreads();
     if (threadIdx.x == 0) {
-        last = atomicAdd(&a.counters[g], 1U) == plan.chunks - 1;
+        last = atomicAdd(&a.counters[g], 1U) == gridDim.y - 1;
     }
     __syncthreads();
     if (!last) {
@@ -1888,6 +1889,315 @@ __global__ __launch_bounds__(threads) void attention_kernel(rf_attention_args ba
     combine_chunks<Q>(a, plan);
     if (threadIdx.x == 0) {
         a.counters[g] = 0;
+    }
+}
+
+// --- Two-tier attention over the old keys ---------------------------------------------------
+
+// The keys every query of the batch sees as old (past its newest `recent`) and no relative
+// bias reaches: most of them left out, the rest scattered. Workgroup (g, r) takes chunks
+// sparse_chunks r .. + sparse_chunks - 1 of them and leaves one partial per query in the
+// first one's place (the others empty), for attention_kernel's combine:
+// 1. the scores of all its keys at once, and a list of the keys some query takes, in order;
+// 2. thread k: the logits of entry k (one dot product a query), the max of each query;
+// 3. rounds of 256 entries: weights into LDS, then thread (part, pair) adds up the values of
+//    the keys whose position is part mod 4, in order, as attention_kernel's phase 3.
+// A key another query of the batch takes adds an exact 0 to a query's sums, in a place that
+// changes no other term's order: each token gets the bits it gets alone.
+constexpr unsigned sparse_chunks = 8;
+constexpr unsigned sparse_keys = sparse_chunks * attention_chunk;
+constexpr unsigned sparse_batch = 4;
+// value loads in flight together a thread
+
+template <unsigned T>
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): one piece, as attention_kernel
+__global__ __launch_bounds__(threads) void sparse_attention_kernel(rf_attention_args a,
+                                                                   attention_plan plan,
+                                                                   uint32_t old_chunks)
+{
+    constexpr unsigned Q = attention_group * T; // NOLINT(readability-identifier-naming)
+    constexpr unsigned dim = RF_HEAD_DIM;
+    constexpr unsigned pairs = dim / 2;
+    constexpr unsigned parts = threads / pairs;
+    static_assert(parts == 4 && Q <= 32);
+    __shared__ float q[Q][dim];
+    __shared__ float sink[Q];
+    __shared__ uint32_t threshold[Q];
+    __shared__ uint32_t list[sparse_keys];   // positions, in order
+    __shared__ uint32_t takers[sparse_keys]; // bit i: query i takes it
+    __shared__ uint32_t counts[sparse_chunks][waves_per_group];
+    __shared__ float p[Q][attention_chunk];
+    __shared__ uint32_t class_bits[parts][waves_per_group];
+    __shared__ float reduce[Q][waves_per_group];
+    __shared__ float range_max[Q];
+    __shared__ float part_sum[Q][parts];
+
+    const unsigned g = blockIdx.x;
+    const unsigned lane = threadIdx.x % wave;
+    const unsigned w = threadIdx.x / wave;
+    const uint32_t c0 = blockIdx.y * sparse_chunks;
+    const uint32_t c_end = min(c0 + sparse_chunks, old_chunks);
+    const uint32_t base = c0 * attention_chunk;
+    const uint32_t end = c_end * attention_chunk;
+    const auto head_of = [&](unsigned i) {
+        return static_cast<size_t>(i / attention_group) * a.n_head +
+               static_cast<size_t>(g) * attention_group + i % attention_group;
+    };
+    for (unsigned i = threadIdx.x; i < Q * dim; i += threads) {
+        q[i / dim][i % dim] = a.q[head_of(i / dim) * dim + i % dim];
+    }
+    if (threadIdx.x < Q) {
+        sink[threadIdx.x] = a.sink[head_of(threadIdx.x)];
+        threshold[threadIdx.x] = a.threshold[head_of(threadIdx.x)];
+    }
+    __syncthreads();
+
+    // 1. which queries take key base + 256 r + thread, every r at once
+    uint32_t take[sparse_chunks];
+#pragma unroll
+    for (unsigned r = 0; r < sparse_chunks; r++) {
+        const uint32_t pos = base + r * attention_chunk + threadIdx.x;
+        take[r] = 0;
+        if (pos < end) {
+#pragma unroll
+            for (unsigned i = 0; i < Q; i++) {
+                const bool taken =
+                    order_key(a.scores[head_of(i) * a.scores_stride + pos]) >= threshold[i];
+                take[r] |= (taken ? 1U : 0U) << i;
+            }
+        }
+    }
+    uint32_t ballots[sparse_chunks];
+#pragma unroll
+    for (unsigned r = 0; r < sparse_chunks; r++) {
+        ballots[r] = static_cast<uint32_t>(__ballot(take[r] != 0));
+        if (lane == 0) {
+            counts[r][w] = static_cast<uint32_t>(__popc(ballots[r]));
+        }
+    }
+    __syncthreads();
+    uint32_t n = 0; // entries before (r, w), then all of them
+    uint32_t offset[sparse_chunks];
+#pragma unroll
+    for (unsigned r = 0; r < sparse_chunks; r++) {
+        for (unsigned v = 0; v < waves_per_group; v++) {
+            if (v == w) {
+                offset[r] = n;
+            }
+            n += counts[r][v];
+        }
+    }
+    const uint32_t below = (1U << lane) - 1U;
+#pragma unroll
+    for (unsigned r = 0; r < sparse_chunks; r++) {
+        if (take[r] != 0) {
+            const uint32_t k = offset[r] + static_cast<uint32_t>(__popc(ballots[r] & below));
+            list[k] = base + r * attention_chunk + threadIdx.x;
+            takers[k] = take[r];
+        }
+    }
+    __syncthreads();
+
+    // 2. the logits of entry k, and each query's max over the range
+    const size_t row_width = static_cast<size_t>(a.n_head_kv) * dim;
+    const auto logits = [&](uint32_t k, float (&logit)[Q]) {
+        const uint32_t mask = takers[k];
+        const auto *key = reinterpret_cast<const uint4 *>(
+            a.k_cache + static_cast<size_t>(list[k]) * row_width + static_cast<size_t>(g) * dim);
+        float dot[Q] = {};
+        // 16 (all of them) spilled
+        constexpr unsigned unroll_k = unroll_for(T, dim / 8) < 8 ? unroll_for(T, dim / 8) : 8U;
+#pragma unroll unroll_k
+        for (unsigned c = 0; c < dim / 8; c++) {
+            const uint4 bits = key[c];
+            const uint32_t words[4] = {bits.x, bits.y, bits.z, bits.w};
+            float x[8];
+#pragma unroll
+            for (unsigned u = 0; u < 4; u++) {
+                x[u + u] = half_bits_to_float(static_cast<uint16_t>(words[u]));
+                x[u + u + 1] = half_bits_to_float(static_cast<uint16_t>(words[u] >> 16));
+            }
+#pragma unroll
+            for (unsigned i = 0; i < Q; i++) {
+#pragma unroll
+                for (unsigned e = 0; e < 8; e++) {
+                    dot[i] += x[e] * q[i][8 * c + e];
+                }
+            }
+        }
+#pragma unroll
+        for (unsigned i = 0; i < Q; i++) {
+            logit[i] = ((mask >> i) & 1U) != 0 ? dot[i] * a.scale - sink[i] : -INFINITY;
+        }
+    };
+    float first_logit[Q]; // round 0's, kept for step 3
+    float m[Q];
+#pragma unroll
+    for (unsigned i = 0; i < Q; i++) {
+        first_logit[i] = -INFINITY;
+        m[i] = -INFINITY;
+    }
+    for (uint32_t k = threadIdx.x; k < n; k += threads) {
+        float logit[Q];
+        logits(k, logit);
+#pragma unroll
+        for (unsigned i = 0; i < Q; i++) {
+            m[i] = fmaxf(m[i], logit[i]);
+            if (k == threadIdx.x) {
+                first_logit[i] = logit[i];
+            }
+        }
+    }
+#pragma unroll
+    for (unsigned i = 0; i < Q; i++) {
+        const float mw = wave_max(m[i]);
+        if (lane == 0) {
+            reduce[i][w] = mw;
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x < Q) {
+        float mq = -INFINITY;
+        for (unsigned v = 0; v < waves_per_group; v++) {
+            mq = fmaxf(mq, reduce[threadIdx.x][v]);
+        }
+        range_max[threadIdx.x] = mq;
+    }
+
+    // 3. rounds of 256 entries
+    const unsigned pair = threadIdx.x % pairs;
+    const unsigned part = threadIdx.x / pairs;
+    const unsigned d0 = pair + pair;
+    const uint16_t *v_head = a.v_cache + static_cast<size_t>(g) * dim + d0;
+    float2 acc[Q];
+    float l[Q];
+#pragma unroll
+    for (unsigned i = 0; i < Q; i++) {
+        acc[i] = float2{0.0f, 0.0f};
+        l[i] = 0.0f;
+    }
+    for (uint32_t r0 = 0; r0 < n; r0 += threads) {
+        const uint32_t k = r0 + threadIdx.x;
+        const bool valid = k < n;
+        float logit[Q];
+#pragma unroll
+        for (unsigned i = 0; i < Q; i++) {
+            logit[i] = first_logit[i];
+        }
+        if (r0 > 0 && valid) {
+            logits(k, logit);
+        }
+        __syncthreads(); // range_max written; the last round's p and class_bits read
+#pragma unroll
+        for (unsigned i = 0; i < Q; i++) {
+            p[i][threadIdx.x] =
+                valid && logit[i] != -INFINITY ? expf(logit[i] - range_max[i]) : 0.0f;
+        }
+        const uint32_t cls = valid ? list[k] % parts : parts;
+#pragma unroll
+        for (unsigned c = 0; c < parts; c++) {
+            const auto bits = static_cast<uint32_t>(__ballot(cls == c));
+            if (lane == 0) {
+                class_bits[c][w] = bits;
+            }
+        }
+        __syncthreads();
+        // this part's entries in order, sparse_batch loads at a time; a slot past the last
+        // reads entry r0 and adds p * 0, an exact 0
+        unsigned v = 0;
+        uint32_t bits = class_bits[part][0];
+        for (;;) {
+            unsigned es[sparse_batch];
+            bool ok[sparse_batch];
+#pragma unroll
+            for (unsigned b = 0; b < sparse_batch; b++) {
+                while (bits == 0 && v + 1 < waves_per_group) {
+                    v++;
+                    bits = class_bits[part][v];
+                }
+                ok[b] = bits != 0;
+                es[b] = ok[b] ? wave * v + static_cast<unsigned>(__builtin_ctz(bits)) : 0U;
+                bits &= bits - 1;
+            }
+            if (!ok[0]) {
+                break;
+            }
+            uint32_t vb[sparse_batch];
+#pragma unroll
+            for (unsigned b = 0; b < sparse_batch; b++) {
+                vb[b] = *reinterpret_cast<const uint32_t *>(
+                    v_head + static_cast<size_t>(list[r0 + es[b]]) * row_width);
+            }
+#pragma unroll
+            for (unsigned b = 0; b < sparse_batch; b++) {
+                const unsigned e = es[b];
+                const float v0 = ok[b] ? half_bits_to_float(static_cast<uint16_t>(vb[b])) : 0.0f;
+                const float v1 =
+                    ok[b] ? half_bits_to_float(static_cast<uint16_t>(vb[b] >> 16)) : 0.0f;
+#pragma unroll
+                for (unsigned i = 0; i < Q; i++) {
+                    const float pe = ok[b] ? p[i][e] : 0.0f;
+                    acc[i].x += pe * v0;
+                    acc[i].y += pe * v1;
+                    l[i] += pe;
+                }
+            }
+        }
+    }
+    __syncthreads(); // p is free: the parts' sums go there, added as (0 + 2) + (1 + 3)
+
+    float (&spill)[Q][2][dim] = *reinterpret_cast<float (*)[Q][2][dim]>(&p[0][0]);
+    static_assert(sizeof spill == sizeof p);
+    if (pair == 0) {
+#pragma unroll
+        for (unsigned i = 0; i < Q; i++) {
+            part_sum[i][part] = l[i];
+        }
+    }
+    if (part >= 2) {
+#pragma unroll
+        for (unsigned i = 0; i < Q; i++) {
+            spill[i][part & 1U][d0] = acc[i].x;
+            spill[i][part & 1U][d0 + 1] = acc[i].y;
+        }
+    }
+    __syncthreads();
+    if (part < 2) {
+#pragma unroll
+        for (unsigned i = 0; i < Q; i++) {
+            acc[i].x += spill[i][part][d0];
+            acc[i].y += spill[i][part][d0 + 1];
+        }
+    }
+    __syncthreads();
+    if (part == 1) {
+#pragma unroll
+        for (unsigned i = 0; i < Q; i++) {
+            spill[i][0][d0] = acc[i].x;
+            spill[i][0][d0 + 1] = acc[i].y;
+        }
+    }
+    __syncthreads();
+    if (part == 0) {
+#pragma unroll
+        for (unsigned i = 0; i < Q; i++) {
+            float *partial = a.scratch + (head_of(i) * plan.chunks + c0) * attention_partial;
+            partial[d0] = acc[i].x + spill[i][0][d0];
+            partial[d0 + 1] = acc[i].y + spill[i][0][d0 + 1];
+            if (pair == 0) {
+                partial[dim] = range_max[i];
+                partial[dim + 1] =
+                    (part_sum[i][0] + part_sum[i][2]) + (part_sum[i][1] + part_sum[i][3]);
+            }
+        }
+    }
+    // the range's other chunks: empty
+    for (unsigned e = threadIdx.x; e < Q * (c_end - c0 - 1); e += threads) {
+        const unsigned i = e % Q;
+        const uint32_t c = c0 + 1 + e / Q;
+        float *partial = a.scratch + (head_of(i) * plan.chunks + c) * attention_partial;
+        partial[dim] = -INFINITY;
+        partial[dim + 1] = 0.0f;
     }
 }
 
@@ -2721,7 +3031,7 @@ constexpr unsigned early_groups = 128; // 3 per CU on gfx1151: a loss at 88, a g
 // Up to RF_BATCH_MAX queries.
 hipError_t attention_batch(const rf_attention_args &a, uint32_t queries, hipStream_t stream)
 {
-    const attention_plan plan = plan_for(a, queries);
+    attention_plan plan = plan_for(a, queries);
     if (!plan_fits(a, queries, plan)) {
         return hipErrorInvalidValue;
     }
@@ -2734,7 +3044,43 @@ hipError_t attention_batch(const rf_attention_args &a, uint32_t queries, hipStre
             <<<dim3(a.n_head_kv, plan.chunks, queries), threads, 0, stream>>>(a, plan);
         return hipGetLastError();
     }
-    const dim3 grid(a.n_head_kv, plan.chunks);
+    // two-tier: the old keys (before every query's newest `recent`, past the bias) on their own
+    uint32_t old_chunks = 0;
+    if (a.scores != nullptr && a.window == 0 && a.ring == 0) {
+        const uint32_t reach = a.recent > a.extent ? a.recent : a.extent;
+        old_chunks = a.n_keys > reach ? (a.n_keys - reach) / attention_chunk : 0;
+    }
+    if (old_chunks > 0) {
+        const dim3 sparse_grid(a.n_head_kv, (old_chunks + sparse_chunks - 1) / sparse_chunks);
+        switch (queries) {
+        case 1:
+            sparse_attention_kernel<1><<<sparse_grid, threads, 0, stream>>>(a, plan, old_chunks);
+            break;
+        case 2:
+            sparse_attention_kernel<2><<<sparse_grid, threads, 0, stream>>>(a, plan, old_chunks);
+            break;
+        case 3:
+            sparse_attention_kernel<3><<<sparse_grid, threads, 0, stream>>>(a, plan, old_chunks);
+            break;
+        case 4:
+            sparse_attention_kernel<4><<<sparse_grid, threads, 0, stream>>>(a, plan, old_chunks);
+            break;
+        case 5:
+            sparse_attention_kernel<5><<<sparse_grid, threads, 0, stream>>>(a, plan, old_chunks);
+            break;
+        case 6:
+            sparse_attention_kernel<6><<<sparse_grid, threads, 0, stream>>>(a, plan, old_chunks);
+            break;
+        case 7:
+            sparse_attention_kernel<7><<<sparse_grid, threads, 0, stream>>>(a, plan, old_chunks);
+            break;
+        default:
+            sparse_attention_kernel<8><<<sparse_grid, threads, 0, stream>>>(a, plan, old_chunks);
+            break;
+        }
+        plan.first = old_chunks;
+    }
+    const dim3 grid(a.n_head_kv, plan.chunks - plan.first);
     // Values loaded with the keys when the workgroups fill the GPU: at 30000 keys, 748 -> 660 us
     // a layer; with 8 to 40 workgroups slower (a guess: their latency chains are the limit).
     const bool early = a.scores == nullptr && grid.x * grid.y >= early_groups;
