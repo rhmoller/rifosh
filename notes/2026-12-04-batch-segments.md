@@ -77,6 +77,14 @@ shared sums are block_dot's own additions in its order (`chunk_sum`). `test_batc
 every T, now with a 130-row segment (three workgroups at R = 2). Breaking the workgroups'
 row offsets for R = 2 fails it at row 128; the old 64-row segment would not have caught it.
 
+Later (2026-12-05), the LDS staging again with the bank conflict taken out: each token's
+inputs into LDS once per workgroup, each 64-weight group padded to 68 floats, so that a row
+group's 8 lanes (16-byte reads at groups 0..3, offsets 0 and 16 floats) cover all 32 banks
+and the wave's 4 row groups read the same addresses. Same bits (block_dot_rows with the group
+stride a parameter). `segments_q4_k<9, T>` in `bench_forward`, us a call: T = 5 63.7 → 68.4,
+T = 6 65.6 → 77.3. Not kept: ~50 KB of LDS a workgroup (k = 3072 would need 69 KB, over the
+limit) costs occupancy, and the staging itself is a pass over the inputs.
+
 ## In the model
 
 `bench_forward`, ms per batch, 30 reps:
