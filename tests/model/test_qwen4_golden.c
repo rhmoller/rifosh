@@ -844,11 +844,26 @@ static bool same_bits(const float *a, const float *b, size_t n)
 
 /* The same tokens in batches of these sizes, over and over: each token's logits and greedy
  * token must be the single run's, bit for bit. */
-static void check_batches(const struct rf_qwen4_model *m, bool rounding, const int32_t *tokens,
-                          const float *want, float *logits)
+/* A trace that changes nothing: with one, every step of the pass runs as its own kernel. */
+static void ignore_trace(void *ctx, const char *name, int layer, int nth, void *data, size_t count)
+{
+    (void)ctx;
+    (void)name;
+    (void)layer;
+    (void)nth;
+    (void)data;
+    (void)count;
+}
+
+/* Batches of the tokens, traced (every step its own kernel) or not (fused where it can be),
+ * against want, a token at a time untraced. */
+static void check_batches(const struct rf_qwen4_model *m, bool rounding, bool traced,
+                          const int32_t *tokens, const float *want, float *logits)
 {
     static const uint32_t sizes[] = {8, 3, 1, 5, 2, 7, 4, 6};
-    const struct rf_qwen4_forward_options o = {.max_context = SEQUENCE, .llama_rounding = rounding};
+    const struct rf_qwen4_forward_options o = {.max_context = SEQUENCE,
+                                               .llama_rounding = rounding,
+                                               .trace = traced ? ignore_trace : nullptr};
     struct rf_qwen4_forward *f = nullptr;
     if (!RF_CHECK(rf_qwen4_forward_create(m, &o, &f))) {
         return;
@@ -875,8 +890,9 @@ static void check_batches(const struct rf_qwen4_model *m, bool rounding, const i
         }
         at += n;
     }
-    printf("  batches%s: %zu of %d positions with other logits\n",
-           rounding ? " with llama.cpp's rounding" : "", differ, SEQUENCE);
+    printf("  batches%s%s: %zu of %d positions with other logits\n",
+           rounding ? " with llama.cpp's rounding" : "", traced ? ", traced" : "", differ,
+           SEQUENCE);
     RF_CHECK(differ == 0);
     rf_qwen4_forward_free(f);
 }
@@ -893,7 +909,8 @@ RF_TEST(batches_give_single_token_bits)
     float *logits = malloc((size_t)RF_QWEN4_BATCH_MAX * RF_QWEN4_VOCAB * sizeof *logits);
     for (int rounding = 0; rounding < 2 && want != nullptr && logits != nullptr; rounding++) {
         if (run_single(m, g, rounding != 0, tokens, want)) {
-            check_batches(m, rounding != 0, tokens, want, logits);
+            check_batches(m, rounding != 0, false, tokens, want, logits);
+            check_batches(m, rounding != 0, true, tokens, want, logits);
         }
     }
     free(want);

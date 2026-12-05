@@ -23,6 +23,7 @@ extern "C" {
 
 enum {
     RF_QWEN4_NORM_MAX_N = 3072,
+    RF_QWEN4_HC_RANK_MAX = 256,
     RF_QWEN4_ROUTE_MAX_USED = 16, /* experts a token, at most */
     RF_QWEN4_PLE_TAPS = 4,        /* the PLE convolution's taps, */
     RF_QWEN4_PLE_HIST = 9,        /* and the inputs it keeps (taps - 1, 3 apart) */
@@ -113,6 +114,66 @@ struct rf_qwen4_norm_args {
 [[nodiscard]] hipError_t rf_qwen4_hc_post(const float *block, const float *inject, uint32_t n,
                                           uint32_t hc, uint32_t tokens, float *res,
                                           hipStream_t stream);
+
+/*
+ * Q4_K gate and up products of the picked experts and the shared expert, with silu(gate) * up
+ * (rf_qwen4_swiglu) on them, in one launch: for each of the n_ids picks i (token i / ids_per_x)
+ *   e_act[i * ff + j] = silu(gate[ids[i]] row j . x) * (up[ids[i]] row j . x)
+ * and, if shared_gate is not null, for each of the tokens t the same of the shared expert into
+ * s_act[t * ff + j]. Each product as rf_moe_matvec_q4_k_tokens computes it (the shared expert's
+ * as an expert of stride 0). k a multiple of 256; weights, strides and x 16-byte aligned.
+ */
+struct rf_qwen4_gate_up_args {
+    const uint8_t *gate, *up; /* experts, expert_stride apart */
+    size_t expert_stride;
+    const int32_t *ids;
+    uint32_t n_ids, ids_per_x;
+    const uint8_t *shared_gate, *shared_up; /* or null */
+    uint32_t tokens;
+    const float *x; /* x_stride apart, token by token */
+    size_t x_stride;
+    uint32_t ff, k;
+    float *e_act, *s_act;
+};
+
+[[nodiscard]] hipError_t rf_qwen4_gate_up_q4_k(const struct rf_qwen4_gate_up_args *args,
+                                               hipStream_t stream);
+
+/*
+ * Fused for decode, with the bits of the separate kernels: rf_qwen4_hc_post on res (if block
+ * is not null), then the grouped RMS norm of each of the hc streams of res (n each, by its
+ * part of weight) into xn: "hc_combine" then "hc_norm".
+ */
+struct rf_qwen4_hc_post_norm_args {
+    const float *block;  /* n a token, or null: only the norm */
+    const float *inject; /* hc a token */
+    float *res;          /* hc x n a token */
+    const float *weight; /* hc x n */
+    float *xn;           /* hc x n a token */
+    uint32_t n, hc, tokens;
+    float eps;
+};
+
+[[nodiscard]] hipError_t rf_qwen4_hc_post_norm(const struct rf_qwen4_hc_post_norm_args *args,
+                                               hipStream_t stream);
+
+/*
+ * Fused for decode, with the bits of the separate kernels: rf_qwen4_hc_low of down, the
+ * mixer's up product (BF16, hc x n rows of rank, as rf_qwen4_matvec_bf16 computes it) into gate,
+ * and rf_qwen4_hc_pre of xn and gate into mixed. hc = 4, n even, rank a multiple of 8 up to
+ * RF_QWEN4_HC_RANK_MAX, up to RF_QWEN4_TOKENS_MAX tokens. lo is not written.
+ */
+struct rf_qwen4_hc_up_args {
+    const uint16_t *weights; /* hc x n rows of rank */
+    const float *down;       /* rank + n_inject a token */
+    const float *xn;         /* hc x n a token */
+    float *inject;           /* n_inject a token (if n_inject > 0) */
+    float *gate;             /* hc x n a token */
+    float *mixed;            /* n a token */
+    uint32_t n, hc, rank, n_inject, tokens;
+};
+
+[[nodiscard]] hipError_t rf_qwen4_hc_up(const struct rf_qwen4_hc_up_args *args, hipStream_t stream);
 
 /*
  * The DeltaNet's causal convolution of 4 taps and silu ("conv_output_silu"):

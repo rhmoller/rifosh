@@ -26,6 +26,7 @@
 
 #include "moe_q4_k.h"
 #include "rf_kernels.h"
+#include "rf_qwen4_ops.h"
 
 #include <hip/hip_runtime.h>
 
@@ -278,6 +279,47 @@ int device_wave_size()
 }
 
 // Shared by both launchers; sp is used only with_situ.
+// rf_qwen4_gate_up_q4_k: row groups paired as with SITU, group 2j on gate row j and 2j + 1 on
+// up row j, but of two tensors; workgroup row y the pick y, or past the picks the shared
+// expert for token y - n_ids.
+__global__ __launch_bounds__(threads) void qwen4_gate_up(rf_qwen4_gate_up_args a)
+{
+    const unsigned sub = threadIdx.x % lanes_per_row;
+    const unsigned group = blockIdx.x * rows_per_workgroup + threadIdx.x / lanes_per_row;
+    const unsigned j = group / 2;
+    const bool up = group % 2 != 0;
+    const unsigned y = blockIdx.y;
+    const bool shared = y >= a.n_ids;
+    const unsigned blocks = a.k / block_weights;
+    float acc = 0.0f;
+    if (j < a.ff) {
+        const uint8_t *weights = nullptr;
+        const float *input = nullptr;
+        if (shared) {
+            weights = up ? a.shared_up : a.shared_gate;
+            input = a.x + (y - a.n_ids) * a.x_stride;
+        } else {
+            weights = (up ? a.up : a.gate) + static_cast<size_t>(a.ids[y]) * a.expert_stride;
+            input = a.x + (y / a.ids_per_x) * a.x_stride;
+        }
+        const uint8_t *row_weights = weights + static_cast<size_t>(j) * blocks * block_bytes;
+        for (unsigned b = 0; b < blocks; b++) {
+            acc += block_partial(row_weights, input, sub);
+            row_weights += block_bytes;
+            input += block_weights;
+        }
+    }
+    for (unsigned offset = lanes_per_row / 2; offset > 0; offset /= 2) {
+        acc += __shfl_xor(acc, static_cast<int>(offset), static_cast<int>(lanes_per_row));
+    }
+    const float u = __shfl_xor(acc, static_cast<int>(lanes_per_row), static_cast<int>(wave_size));
+    if (j < a.ff && sub == 0 && !up) {
+        float *out = shared ? a.s_act + static_cast<size_t>(y - a.n_ids) * a.ff
+                            : a.e_act + static_cast<size_t>(y) * a.ff;
+        out[j] = acc / (1.0f + expf(-acc)) * u; // rf_qwen4_swiglu's silu(gate) * up
+    }
+}
+
 template <bool with_situ>
 hipError_t launch(const uint8_t *weights, size_t expert_stride, uint32_t rows, uint32_t k,
                   const int32_t *ids, uint32_t n_ids, const float *x, size_t x_stride,
@@ -486,4 +528,26 @@ extern "C" hipError_t rf_matvec_q4_k_segments(const struct rf_q4_k_segment *segm
                                               uint32_t count, uint32_t k, hipStream_t stream)
 {
     return rf_matvec_q4_k_segments_tokens(segments, count, k, 1, stream);
+}
+
+extern "C" hipError_t rf_qwen4_gate_up_q4_k(const rf_qwen4_gate_up_args *args, hipStream_t stream)
+{
+    const rf_qwen4_gate_up_args &a = *args;
+    const bool with_shared = a.shared_gate != nullptr;
+    if (a.k == 0 || a.k % block_weights != 0 || !aligned16(a.gate) || !aligned16(a.up) ||
+        a.expert_stride % 16 != 0 || !aligned16(a.x) || a.x_stride % 4 != 0 || a.ids_per_x == 0 ||
+        (with_shared &&
+         (!aligned16(a.shared_gate) || a.shared_up == nullptr || !aligned16(a.shared_up)))) {
+        return hipErrorInvalidValue;
+    }
+    const uint32_t picks = a.n_ids + (with_shared ? a.tokens : 0);
+    if (a.ff == 0 || picks == 0) {
+        return hipSuccess;
+    }
+    if (device_wave_size() != static_cast<int>(wave_size)) {
+        return hipErrorInvalidDeviceFunction;
+    }
+    const dim3 grid((2 * a.ff + rows_per_workgroup - 1) / rows_per_workgroup, picks);
+    qwen4_gate_up<<<grid, threads, 0, stream>>>(a);
+    return hipGetLastError();
 }

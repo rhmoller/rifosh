@@ -76,8 +76,12 @@ struct rf_qwen4_forward {
     hipStream_t stream;
     bool stream_made;
     bool ok;
-    uint32_t pos;    /* the batch's first position */
-    uint32_t n;      /* its tokens */
+    uint32_t pos; /* the batch's first position */
+    uint32_t n;   /* its tokens */
+    /* Untraced, the mixer's steps run fused (rf_qwen4_hc_post_norm, rf_qwen4_hc_up: the same
+     * bits, fewer launches), and a hyper-connection post waits for the next mixer: its inject,
+     * or null. Traced, every step runs alone, so that a trace can replace its output. */
+    const float *post_inject;
     int32_t *tokens; /* host: the sequence so far, for the PLE's n-grams */
 
     void *state_block; /* everything below, in one allocation */
@@ -203,6 +207,44 @@ static void experts(struct rf_qwen4_forward *f, const struct rf_weight *w, const
     }
 }
 
+/* The shared expert's gate or up product: as an expert of stride 0 if Q4_K (so that it has the
+ * bits of gate_up's), else as any other. */
+static void shared_product(struct rf_qwen4_forward *f, const struct rf_weight *w, const float *x,
+                           float *y)
+{
+    if (w->type != RF_Q4_K) {
+        product(f, w, x, y);
+        return;
+    }
+    const float *in = product_input(f, w->type, w->k, x, f->n);
+    LAUNCH(f, rf_moe_matvec_q4_k_tokens(w->data, 0, w->rows, w->k, f->s.ids, 1, f->n, in, w->k, y,
+                                        f->stream));
+}
+
+/* The picked experts' and the shared expert's gate, up and swiglu, in one launch (Q4_K). */
+static void gate_up(struct rf_qwen4_forward *f, const struct rf_qwen4_layer *y)
+{
+    const struct scratch *s = &f->s;
+    const uint32_t k = y->gate_exps.k;
+    const struct rf_qwen4_gate_up_args a = {.gate = y->gate_exps.data,
+                                            .up = y->up_exps.data,
+                                            .expert_stride = (size_t)y->gate_exps.rows *
+                                                             rf_qtype_row_bytes(RF_Q4_K, k),
+                                            .ids = s->ids,
+                                            .n_ids = f->n * USED,
+                                            .ids_per_x = USED,
+                                            .shared_gate = y->shared_gate.data,
+                                            .shared_up = y->shared_up.data,
+                                            .tokens = f->n,
+                                            .x = product_input(f, RF_Q4_K, k, s->mixed, f->n),
+                                            .x_stride = k,
+                                            .ff = FF,
+                                            .k = k,
+                                            .e_act = s->e_act,
+                                            .s_act = s->s_act};
+    LAUNCH(f, rf_qwen4_gate_up_q4_k(&a, f->stream));
+}
+
 static void norm(struct rf_qwen4_forward *f, struct rf_qwen4_norm_args a)
 {
     a.tokens = f->n;
@@ -244,11 +286,71 @@ static void head_norm(struct rf_qwen4_forward *f, const float *x, const float *w
                                         .post = 1.0f});
 }
 
+/* The residual plus the block's output, weighted by inject ("hc_combine" or "l_last"): now
+ * if traced, else with the next mixer's norm. */
+static void hc_post(struct rf_qwen4_forward *f, const float *inject, const char *name, int layer)
+{
+    struct scratch *s = &f->s;
+    if (f->o.trace == nullptr) {
+        f->post_inject = inject;
+        return;
+    }
+    LAUNCH(f, rf_qwen4_hc_post(s->block, inject, HIDDEN, HC, f->n, s->res, f->stream));
+    trace(f, name, layer, 0, s->res, WIDTH);
+}
+
+/* A waiting post, now (before something other than a mixer reads the residual). */
+static void flush_post(struct rf_qwen4_forward *f)
+{
+    struct scratch *s = &f->s;
+    if (f->post_inject != nullptr) {
+        LAUNCH(f, rf_qwen4_hc_post(s->block, f->post_inject, HIDDEN, HC, f->n, s->res, f->stream));
+        f->post_inject = nullptr;
+    }
+}
+
+/* hc_mix in three launches: post (if waiting) and norm, down, and the rest. */
+static void hc_mix_fused(struct rf_qwen4_forward *f, const struct rf_qwen4_hc *hc, float *inject)
+{
+    struct scratch *s = &f->s;
+    const struct rf_qwen4_hc_post_norm_args pn = {.block = f->post_inject != nullptr ? s->block
+                                                                                     : nullptr,
+                                                  .inject = f->post_inject,
+                                                  .res = s->res,
+                                                  .weight = hc->norm,
+                                                  .xn = s->xn,
+                                                  .n = HIDDEN,
+                                                  .hc = HC,
+                                                  .tokens = f->n,
+                                                  .eps = f->m->rms_eps};
+    f->post_inject = nullptr;
+    LAUNCH(f, rf_qwen4_hc_post_norm(&pn, f->stream));
+    product(f, &hc->down, s->xn, s->down);
+    const struct rf_qwen4_hc_up_args up = {.weights = (const uint16_t *)(const void *)hc->up.data,
+                                           .down = s->down,
+                                           .xn = s->xn,
+                                           .inject = inject,
+                                           .gate = s->gate,
+                                           .mixed = s->mixed,
+                                           .n = HIDDEN,
+                                           .hc = HC,
+                                           .rank = RANK,
+                                           .n_inject = inject != nullptr ? HC : 0,
+                                           .tokens = f->n};
+    LAUNCH(f, rf_qwen4_hc_up(&up, f->stream));
+}
+
 /* A hyper-connection mixer of the residual: into s.mixed, and inject (if not null). */
 static void hc_mix(struct rf_qwen4_forward *f, const struct rf_qwen4_hc *hc, int layer, int nth,
                    float *inject)
 {
     struct scratch *s = &f->s;
+    if (f->o.trace == nullptr && hc->up.type == RF_BF16 && hc->up.k == RANK &&
+        hc->up.rows == WIDTH && !f->o.llama_rounding) {
+        hc_mix_fused(f, hc, inject);
+        return;
+    }
+    flush_post(f);
     grouped_norm(f, s->res, hc->norm, s->xn);
     trace(f, "hc_norm", layer, nth, s->xn, WIDTH);
     product(f, &hc->down, s->xn, s->down);
@@ -460,23 +562,32 @@ static void moe(struct rf_qwen4_forward *f, int il)
     trace(f, "ffn_moe_probs", il, 0, s->probs, RF_QWEN4_EXPERTS);
     trace(f, "ffn_moe_topk", il, 0, s->ids, USED);
     trace(f, "ffn_moe_weights_norm", il, 0, s->weights, USED);
-    experts(f, &y->gate_exps, s->mixed, true, s->e_gate);
-    trace(f, "ffn_moe_gate", il, 0, s->e_gate, (size_t)USED * FF);
-    experts(f, &y->up_exps, s->mixed, true, s->e_up);
-    trace(f, "ffn_moe_up", il, 0, s->e_up, (size_t)USED * FF);
-    LAUNCH(f, rf_qwen4_swiglu(s->e_gate, s->e_up, n * USED * FF, s->e_act, f->stream));
-    trace(f, "ffn_moe_swiglu", il, 0, s->e_act, (size_t)USED * FF);
+    const bool fused = f->o.trace == nullptr && y->gate_exps.type == RF_Q4_K &&
+                       y->up_exps.type == RF_Q4_K && y->shared_gate.type == RF_Q4_K &&
+                       y->shared_up.type == RF_Q4_K && y->shared_gate.rows == FF;
+    if (fused) {
+        gate_up(f, y);
+    } else {
+        experts(f, &y->gate_exps, s->mixed, true, s->e_gate);
+        trace(f, "ffn_moe_gate", il, 0, s->e_gate, (size_t)USED * FF);
+        experts(f, &y->up_exps, s->mixed, true, s->e_up);
+        trace(f, "ffn_moe_up", il, 0, s->e_up, (size_t)USED * FF);
+        LAUNCH(f, rf_qwen4_swiglu(s->e_gate, s->e_up, n * USED * FF, s->e_act, f->stream));
+        trace(f, "ffn_moe_swiglu", il, 0, s->e_act, (size_t)USED * FF);
+    }
     experts(f, &y->down_exps, s->e_act, false, s->e_down);
     trace(f, "ffn_moe_down", il, 0, s->e_down, (size_t)USED * HIDDEN);
     LAUNCH(f, rf_moe_weighted_sum(s->e_down, s->weights, USED, HIDDEN, n, s->moe, f->stream));
     trace(f, "ffn_moe_out", il, 0, s->moe, HIDDEN);
 
-    product(f, &y->shared_gate, s->mixed, s->s_gate);
-    trace(f, "ffn_gate", il, 0, s->s_gate, RF_QWEN4_SHARED_FF);
-    product(f, &y->shared_up, s->mixed, s->s_up);
-    trace(f, "ffn_up", il, 0, s->s_up, RF_QWEN4_SHARED_FF);
-    LAUNCH(f, rf_qwen4_swiglu(s->s_gate, s->s_up, n * RF_QWEN4_SHARED_FF, s->s_act, f->stream));
-    trace(f, "ffn_swiglu", il, 0, s->s_act, RF_QWEN4_SHARED_FF);
+    if (!fused) {
+        shared_product(f, &y->shared_gate, s->mixed, s->s_gate);
+        trace(f, "ffn_gate", il, 0, s->s_gate, RF_QWEN4_SHARED_FF);
+        shared_product(f, &y->shared_up, s->mixed, s->s_up);
+        trace(f, "ffn_up", il, 0, s->s_up, RF_QWEN4_SHARED_FF);
+        LAUNCH(f, rf_qwen4_swiglu(s->s_gate, s->s_up, n * RF_QWEN4_SHARED_FF, s->s_act, f->stream));
+        trace(f, "ffn_swiglu", il, 0, s->s_act, RF_QWEN4_SHARED_FF);
+    }
     product(f, &y->shared_down, s->s_act, s->s_down);
     trace(f, "ffn_shexp", il, 0, s->s_down, HIDDEN);
     matvec_f32(f, y->shared_router, 1, HIDDEN, s->mixed, s->s_router);
@@ -507,6 +618,7 @@ static void gather(struct rf_qwen4_forward *f, const uint8_t *table, enum rf_qty
 
 static void ple(struct rf_qwen4_forward *f, int il)
 {
+    flush_post(f);
     const struct rf_qwen4_model *m = f->m;
     const struct rf_qwen4_layer *y = &m->layers[il];
     struct scratch *s = &f->s;
@@ -599,6 +711,7 @@ bool rf_qwen4_forward_batch(struct rf_qwen4_forward *f, const int32_t *tokens, u
     struct scratch *s = &f->s;
     memcpy(f->tokens + f->pos, tokens, n * sizeof *tokens);
     f->n = n;
+    f->post_inject = nullptr;
     embed(f, tokens);
     for (int il = 0; il < RF_QWEN4_LAYERS && f->ok; il++) {
         if (il == RF_QWEN4_PLE_LAYER) {
@@ -610,12 +723,10 @@ bool rf_qwen4_forward_batch(struct rf_qwen4_forward *f, const int32_t *tokens, u
         } else {
             deltanet(f, il);
         }
-        LAUNCH(f, rf_qwen4_hc_post(s->block, s->inject_attn, HIDDEN, HC, n, s->res, f->stream));
-        trace(f, "hc_combine", il, 0, s->res, WIDTH);
+        hc_post(f, s->inject_attn, "hc_combine", il);
         hc_mix(f, &m->layers[il].hc_ffn, il, 1, s->inject_ffn);
         moe(f, il);
-        LAUNCH(f, rf_qwen4_hc_post(s->block, s->inject_ffn, HIDDEN, HC, n, s->res, f->stream));
-        trace(f, "l_last", il, 0, s->res, WIDTH);
+        hc_post(f, s->inject_ffn, "l_last", il);
     }
     output(f, logits, argmax);
     LAUNCH(f, hipStreamSynchronize(f->stream));
