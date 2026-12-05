@@ -263,4 +263,10 @@ Still opt-in: two texts, 64 steps each, is a small sample for a default that cha
   bytes' time at the bus.
 - Scores in f16, or the select's first histogram fused into the scan, to cut the score
   traffic (written once, read by the select twice and by the tail).
+- The tail into the old-keys attention kernel, which already reads the scores, bounded
+  first (2026-12-05, 64K, top 1024, rocprofv3): the tail with its score loads replaced by a
+  value made from the index takes 111.5 us a call against 127.6. So fusing saves at most
+  those ~16 us and a launch, ~0.15-0.2 ms of a 23.9 ms token, while the fused kernel takes
+  on the other ~110 us of sign loads and dot products. Not done. (`store_kernel`'s 73 us mean
+  in that profile is prefill's 2048-row stores, 165 us each; a decode store is 3 us.)
 - More texts before making the tier a default past some context.

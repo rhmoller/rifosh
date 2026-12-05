@@ -222,9 +222,10 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
    Two-tier KV is in (opt-in), with the tail; the scan is now by table
    lookup (147 -> 108 us a call at 64K, [entry](2026-12-04-two-tier-kv.md#the-scan-by-table-lookup-2026-12-05));
    the old keys' attention reads only the keys taken
-   ([entry](2026-12-04-two-tier-kv.md#the-old-keys-on-their-own-2026-12-05)); next for it:
-   the select's three passes and the tail, and making it the default past some context if
-   its fidelity holds on more texts.
+   ([entry](2026-12-04-two-tier-kv.md#the-old-keys-on-their-own-2026-12-05)); the select's
+   loads 8 at a time (50 -> 38 us). Fusing the tail into the old-keys kernel is bounded at
+   ~0.2 ms of 23.9 a token at 64K and not done ([entry](2026-12-04-two-tier-kv.md#next)).
+   Next for it: making it the default past some context if its fidelity holds on more texts.
 
 ## Open questions
 
