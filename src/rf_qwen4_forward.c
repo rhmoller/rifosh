@@ -140,13 +140,11 @@ static const float *product_input(struct rf_qwen4_forward *f, enum rf_qtype type
     return f->s.rounded;
 }
 
-/* y = W x for an F32 W of rows x k, a launch a token. */
+/* y = W x for an F32 W of rows x k, the batch's tokens in one launch. */
 static void matvec_f32(struct rf_qwen4_forward *f, const float *w, uint32_t rows, uint32_t k,
                        const float *x, float *y)
 {
-    for (uint32_t t = 0; t < f->n; t++) {
-        LAUNCH(f, rf_matvec_f32(w, rows, k, x + (size_t)t * k, y + (size_t)t * rows, f->stream));
-    }
+    LAUNCH(f, rf_qwen4_matvec_f32(w, rows, k, x, y, f->n, f->stream));
 }
 
 /* y = W x for a dense weight, each of the batch's inputs (w->k apart) to its output. */

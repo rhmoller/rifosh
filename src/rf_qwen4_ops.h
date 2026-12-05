@@ -27,7 +27,8 @@ enum {
     RF_QWEN4_PLE_TAPS = 4,        /* the PLE convolution's taps, */
     RF_QWEN4_PLE_HIST = 9,        /* and the inputs it keeps (taps - 1, 3 apart) */
     RF_QWEN4_TOKENS_MAX = 8,      /* tokens of the launchers that say "up to" */
-    RF_QWEN4_KPOOL = 4            /* cells a QSA block pools */
+    RF_QWEN4_KPOOL = 4,
+    RF_QWEN4_SPLIT_ROWS = 1024 /* cells a QSA block pools */
 };
 
 /*
@@ -66,11 +67,19 @@ struct rf_qwen4_norm_args {
 
 /*
  * y = W x for a BF16 W of `rows` rows of k (k a multiple of 8, W 16-byte aligned), for up to
- * RF_QWEN4_TOKENS_MAX tokens (x k floats a token, y rows), reading W once.
+ * RF_QWEN4_TOKENS_MAX tokens (x k floats a token, y rows), reading W once. Below
+ * RF_QWEN4_SPLIT_ROWS rows a workgroup shares each row (a wave a row leaves CUs idle); the
+ * choice is by shape only, so a batch gives each token the bits it gets alone.
  */
 [[nodiscard]] hipError_t rf_qwen4_matvec_bf16(const uint16_t *weights, uint32_t rows, uint32_t k,
                                               const float *x, float *y, uint32_t tokens,
                                               hipStream_t stream);
+
+/* The same for an F32 W (16-byte aligned), always a workgroup a row: Qwen4's F32 products are
+ * the router's 256 rows and the shared expert's gate, 1 row. */
+[[nodiscard]] hipError_t rf_qwen4_matvec_f32(const float *weights, uint32_t rows, uint32_t k,
+                                             const float *x, float *y, uint32_t tokens,
+                                             hipStream_t stream);
 
 /*
  * Expert products for Q6_K weights, as rf_moe_matvec_q4_k (rf_kernels.h): expert ids[s]'s

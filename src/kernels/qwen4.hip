@@ -120,6 +120,72 @@ __global__ __launch_bounds__(threads) void matvec_bf16_kernel(const uint16_t *we
     }
 }
 
+// 8 weights of a row from chunk i (of 8), as floats.
+__device__ void load8(const uint16_t *row, unsigned i, float (&w)[8])
+{
+    const uint4 p = reinterpret_cast<const uint4 *>(row)[i];
+    const uint32_t words[4] = {p.x, p.y, p.z, p.w};
+#pragma unroll
+    for (size_t j = 0; j < 4; j++) {
+        w[2 * j] = bf16_to_float(static_cast<uint16_t>(words[j] & 0xFFFFU));
+        w[2 * j + 1] = bf16_to_float(static_cast<uint16_t>(words[j] >> 16));
+    }
+}
+
+__device__ void load8(const float *row, unsigned i, float (&w)[8])
+{
+    const auto *p = reinterpret_cast<const float4 *>(row) + 2 * static_cast<size_t>(i);
+    const float4 a = p[0];
+    const float4 b = p[1];
+    w[0] = a.x;
+    w[1] = a.y;
+    w[2] = a.z;
+    w[3] = a.w;
+    w[4] = b.x;
+    w[5] = b.y;
+    w[6] = b.z;
+    w[7] = b.w;
+}
+
+// A workgroup per row, for few rows: thread i takes chunks of 8 weights i, i + 256, ...; each
+// token's sum is reduced in its wave, then over the waves in order.
+template <typename W, unsigned Tokens>
+__global__ __launch_bounds__(threads) void matvec_split_kernel(const W *weights, uint32_t rows,
+                                                               uint32_t k, const float *x, float *y)
+{
+    __shared__ float partial[Tokens][waves_per_group];
+    const unsigned row = blockIdx.x;
+    const W *w = weights + static_cast<size_t>(row) * k;
+    float acc[Tokens] = {};
+    for (unsigned i = threadIdx.x; i < k / 8; i += threads) {
+        float v[8];
+        load8(w, i, v);
+#pragma unroll
+        for (size_t t = 0; t < Tokens; t++) {
+            const float *in = x + t * k + static_cast<size_t>(i) * 8;
+#pragma unroll
+            for (size_t j = 0; j < 8; j++) {
+                acc[t] += v[j] * in[j];
+            }
+        }
+    }
+#pragma unroll
+    for (size_t t = 0; t < Tokens; t++) {
+        const float sum = wave_sum(acc[t]);
+        if (threadIdx.x % wave == 0) {
+            partial[t][threadIdx.x / wave] = sum;
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x < Tokens) {
+        float sum = 0.0f;
+        for (unsigned i = 0; i < waves_per_group; i++) {
+            sum += partial[threadIdx.x][i];
+        }
+        y[static_cast<size_t>(threadIdx.x) * rows + row] = sum;
+    }
+}
+
 template <unsigned... Counts>
 void launch_matvec_bf16(std::integer_sequence<unsigned, Counts...> /*counts*/, unsigned tokens,
                         dim3 grid, hipStream_t stream, const uint16_t *weights, uint32_t rows,
@@ -129,6 +195,17 @@ void launch_matvec_bf16(std::integer_sequence<unsigned, Counts...> /*counts*/, u
     (void)((tokens == Counts + 1 &&
             (matvec_bf16_kernel<Counts + 1><<<grid, threads, 0, stream>>>(weights, rows, k, x, y),
              true)) ||
+           ...);
+}
+
+template <typename W, unsigned... Counts>
+void launch_matvec_split(std::integer_sequence<unsigned, Counts...> /*counts*/, unsigned tokens,
+                         hipStream_t stream, const W *weights, uint32_t rows, uint32_t k,
+                         const float *x, float *y)
+{
+    (void)((tokens == Counts + 1 && (matvec_split_kernel<W, Counts + 1>
+                                     <<<dim3(rows), threads, 0, stream>>>(weights, rows, k, x, y),
+                                     true)) ||
            ...);
 }
 
@@ -571,11 +648,33 @@ __global__ __launch_bounds__(select_threads) void index_select_kernel(const floa
 // --- MoE -------------------------------------------------------------------------------------
 
 // Workgroup per token.
+// The largest key over the workgroup; every thread gets it.
+__device__ uint64_t group_max_key(uint64_t v)
+{
+    __shared__ uint64_t partial[waves_per_group];
+    for (unsigned offset = wave / 2; offset > 0; offset /= 2) {
+        const uint64_t o = __shfl_xor(v, static_cast<int>(offset), static_cast<int>(wave));
+        v = o > v ? o : v;
+    }
+    if (threadIdx.x % wave == 0) {
+        partial[threadIdx.x / wave] = v;
+    }
+    __syncthreads();
+    uint64_t m = partial[0];
+    for (unsigned i = 1; i < waves_per_group; i++) {
+        m = partial[i] > m ? partial[i] : m;
+    }
+    __syncthreads();
+    return m;
+}
+
+// Workgroup per token: softmax over the experts, then the n_used most likely, each by a
+// workgroup argmax: a probability (>= 0, so its bits order as it does) above the inverted
+// expert index, so equal probabilities go to the lower expert, as a scan from 0 picks them.
 __global__ __launch_bounds__(threads) void route_kernel(const float *logits, uint32_t n_expert,
                                                         uint32_t n_used, float *probs, int32_t *ids,
                                                         float *weights)
 {
-    __shared__ float p[threads];
     const size_t t = blockIdx.x;
     const unsigned e = threadIdx.x;
     const float x = e < n_expert ? logits[t * n_expert + e] : -INFINITY;
@@ -583,31 +682,32 @@ __global__ __launch_bounds__(threads) void route_kernel(const float *logits, uin
     const float ex = e < n_expert ? expf(x - m) : 0.0f;
     const double sum = group_sum(static_cast<double>(ex));
     const float inv = static_cast<float>(1.0 / sum);
+    const float p = ex * inv;
     if (e < n_expert) {
-        p[e] = ex * inv;
-        probs[t * n_expert + e] = p[e];
+        probs[t * n_expert + e] = p;
     }
-    __syncthreads();
-    if (e != 0) {
-        return;
-    }
+    // 0 for no expert: below every expert's key
+    uint64_t key =
+        e < n_expert ? static_cast<uint64_t>(__float_as_uint(p)) << 32U | (0xFFFFFFFFU - e) : 0;
     double total = 0.0;
     float picked[RF_QWEN4_ROUTE_MAX_USED];
     for (unsigned u = 0; u < n_used; u++) {
-        unsigned best = 0;
-        for (unsigned i = 1; i < n_expert; i++) {
-            if (p[i] > p[best]) {
-                best = i;
-            }
+        const uint64_t best = group_max_key(key);
+        const unsigned id = 0xFFFFFFFFU - static_cast<unsigned>(best & 0xFFFFFFFFU);
+        picked[u] = __uint_as_float(static_cast<unsigned>(best >> 32U));
+        total += static_cast<double>(picked[u]);
+        key = id == e ? 0 : key;
+        if (e == 0) {
+            ids[t * n_used + u] = static_cast<int32_t>(id);
         }
-        ids[t * n_used + u] = static_cast<int32_t>(best);
-        picked[u] = p[best];
-        total += static_cast<double>(p[best]);
-        p[best] = -INFINITY;
     }
     const float clamped = fmaxf(static_cast<float>(total), 6.103515625e-5f);
-    for (unsigned u = 0; u < n_used; u++) {
-        weights[t * n_used + u] = picked[u] / clamped;
+    if (e < n_used) {
+        float w = picked[0];
+        for (unsigned u = 1; u < n_used; u++) {
+            w = u == e ? picked[u] : w;
+        }
+        weights[t * n_used + e] = w / clamped;
     }
 }
 
@@ -738,8 +838,28 @@ extern "C" hipError_t rf_qwen4_matvec_bf16(const uint16_t *weights, uint32_t row
     if (rows == 0 || tokens == 0) {
         return hipSuccess;
     }
-    launch_matvec_bf16(std::make_integer_sequence<unsigned, tokens_max>{}, tokens,
-                       dim3(groups_of(rows, waves_per_group)), stream, weights, rows, k, x, y);
+    if (rows < RF_QWEN4_SPLIT_ROWS) {
+        launch_matvec_split(std::make_integer_sequence<unsigned, tokens_max>{}, tokens, stream,
+                            weights, rows, k, x, y);
+    } else {
+        launch_matvec_bf16(std::make_integer_sequence<unsigned, tokens_max>{}, tokens,
+                           dim3(groups_of(rows, waves_per_group)), stream, weights, rows, k, x, y);
+    }
+    return hipGetLastError();
+}
+
+extern "C" hipError_t rf_qwen4_matvec_f32(const float *weights, uint32_t rows, uint32_t k,
+                                          const float *x, float *y, uint32_t tokens,
+                                          hipStream_t stream)
+{
+    if (k % 8 != 0 || !aligned16(weights) || tokens > tokens_max) {
+        return hipErrorInvalidValue;
+    }
+    if (rows == 0 || tokens == 0) {
+        return hipSuccess;
+    }
+    launch_matvec_split(std::make_integer_sequence<unsigned, tokens_max>{}, tokens, stream, weights,
+                        rows, k, x, y);
     return hipGetLastError();
 }
 
