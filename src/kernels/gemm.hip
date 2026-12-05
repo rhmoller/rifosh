@@ -108,6 +108,33 @@ __device__ half2 splat(float x)
     return half2{h, h};
 }
 
+// Half fragments. Each half-wave computes its own rows of D from its own copy of A and B
+// (probed: garbage in lanes 16-31's A or B spoils only their outputs, and k permuted alike
+// in both is fine). So lane half hh dequantizes only weights 8 hh .. 8 hh + 7 of a fragment
+// and takes the other 8 from lane l ^ 16 (v_permlanex16): lanes 0-15 then hold k 0..15,
+// lanes 16-31 k 8..15, 0..7, and b_fragment reads their inputs in that order. Each weight
+// is decoded once instead of twice.
+using half8 = _Float16 __attribute__((ext_vector_type(8)));
+
+__device__ unsigned lane_half()
+{
+    return threadIdx.x % wave / 16;
+}
+
+__device__ half16 join(half8 own)
+{
+    const auto o = __builtin_bit_cast(uint4, own);
+    constexpr unsigned same_lo = 0x76543210U; // lane l ^ 16 for every lane
+    constexpr unsigned same_hi = 0xFEDCBA98U;
+    const uint4 t = {__builtin_amdgcn_permlanex16(o.x, o.x, same_lo, same_hi, false, false),
+                     __builtin_amdgcn_permlanex16(o.y, o.y, same_lo, same_hi, false, false),
+                     __builtin_amdgcn_permlanex16(o.z, o.z, same_lo, same_hi, false, false),
+                     __builtin_amdgcn_permlanex16(o.w, o.w, same_lo, same_hi, false, false)};
+    const auto other = __builtin_bit_cast(half8, t);
+    return __builtin_shufflevector(own, other, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14,
+                                   15);
+}
+
 // lo: s0 (low nibble of byte i) - m0, hi: s1 (high nibble) - m1, i = 0..15.
 __device__ void dequant16(uint4 q, float s0, float m0, float s1, float m1, half16 &lo, half16 &hi)
 {
@@ -118,6 +145,30 @@ __device__ void dequant16(uint4 q, float s0, float m0, float s1, float m1, half1
     const half2 min_hi = splat(m1);
 #pragma unroll
     for (unsigned j = 0; j < 4; j++) {
+        const uint32_t low = words[j] & 0x0F0F0F0FU;
+        const uint32_t high = (words[j] >> 4) & 0x0F0F0F0FU;
+#pragma unroll
+        for (unsigned pair = 0; pair < 2; pair++) {
+            const half2 l = scaled(plus_1024(low, pair), scale_lo, min_lo);
+            const half2 h = scaled(plus_1024(high, pair), scale_hi, min_hi);
+            lo[4 * j + 2 * pair] = l.x;
+            lo[4 * j + 2 * pair + 1] = l.y;
+            hi[4 * j + 2 * pair] = h.x;
+            hi[4 * j + 2 * pair + 1] = h.y;
+        }
+    }
+}
+
+// lo: s0 (low nibble of byte i) - m0, hi: s1 (high nibble) - m1, i = 0..7.
+__device__ void dequant8(uint2 q, float s0, float m0, float s1, float m1, half8 &lo, half8 &hi)
+{
+    const uint32_t words[2] = {q.x, q.y};
+    const half2 scale_lo = splat(s0);
+    const half2 min_lo = splat(m0);
+    const half2 scale_hi = splat(s1);
+    const half2 min_hi = splat(m1);
+#pragma unroll
+    for (unsigned j = 0; j < 2; j++) {
         const uint32_t low = words[j] & 0x0F0F0F0FU;
         const uint32_t high = (words[j] >> 4) & 0x0F0F0F0FU;
 #pragma unroll
@@ -159,6 +210,24 @@ class q4_k_block
         scale_min(2 * g + 1, scales, sc1, m1);
         const uint4 q = *reinterpret_cast<const uint4 *>(p + 16 + size_t{32 * g + 16 * h});
         dequant16(q, d * sc0, dmin * m0, d * sc1, dmin * m1, lo, hi);
+    }
+
+    // fragments, joined from halves (b_joined's order)
+    __device__ void joined_fragments(unsigned g, unsigned h, half16 &lo, half16 &hi) const
+    {
+        float sc0 = 0.0f;
+        float m0 = 0.0f;
+        float sc1 = 0.0f;
+        float m1 = 0.0f;
+        scale_min(2 * g, scales, sc0, m0);
+        scale_min(2 * g + 1, scales, sc1, m1);
+        const uint2 q =
+            *reinterpret_cast<const uint2 *>(p + 16 + size_t{32 * g + 16 * h + 8 * lane_half()});
+        half8 own_lo;
+        half8 own_hi;
+        dequant8(q, d * sc0, dmin * m0, d * sc1, dmin * m1, own_lo, own_hi);
+        lo = join(own_lo);
+        hi = join(own_hi);
     }
 
     // f(a, k0) for its 16 A fragments, a holding weights k0 .. k0 + 15
@@ -250,6 +319,21 @@ __device__ half16 b_fragment(const _Float16 *x)
 #pragma unroll
     for (unsigned i = 0; i < 16; i++) {
         b[i] = x[i];
+    }
+    return b;
+}
+
+// inputs k 0..15 from x, for lanes 16-31 in the order k 8..15, 0..7 (join). The two halves
+// read different LDS addresses: in the dense kernel, whose fragments each feed 3 products,
+// that cost more than the halved dequantization saved (212 -> 253 ms a 2048-token prefill).
+__device__ half16 b_joined(const _Float16 *x)
+{
+    const unsigned first = 8 * lane_half();
+    half16 b = {};
+#pragma unroll
+    for (unsigned i = 0; i < 8; i++) {
+        b[i] = x[first + i];
+        b[8 + i] = x[(8 - first) + i];
     }
     return b;
 }
@@ -476,14 +560,14 @@ __global__ __launch_bounds__(threads) void moe_gemm_situ_q4_k_kernel(
                 half16 g_hi;
                 half16 u_lo;
                 half16 u_hi;
-                g_block.fragments(g, h, g_lo, g_hi);
-                u_block.fragments(g, h, u_lo, u_hi);
+                g_block.joined_fragments(g, h, g_lo, g_hi);
+                u_block.joined_fragments(g, h, u_lo, u_hi);
                 const unsigned k_lo = 64 * g + 16 * h;
 #pragma unroll
                 for (unsigned t = 0; t < moe_tiles; t++) {
                     const _Float16 *xt = &xs[16 * t + lane % 16][0];
-                    const half16 b_lo = b_fragment(xt + k_lo);
-                    const half16 b_hi = b_fragment(xt + k_lo + 32);
+                    const half16 b_lo = b_joined(xt + k_lo);
+                    const half16 b_hi = b_joined(xt + k_lo + 32);
                     gate[t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(g_lo, b_lo, gate[t]);
                     gate[t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(g_hi, b_hi, gate[t]);
                     up[t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(u_lo, b_lo, up[t]);
@@ -507,7 +591,7 @@ __global__ __launch_bounds__(threads) void moe_gemm_situ_q4_k_kernel(
 
 // Q8_0: 34-byte blocks, d then 32 signed bytes. Q5_0: 22-byte blocks, d, 4 bytes of fifth
 // bits, 16 bytes of nibbles (weights i and i + 16 in byte i). A fragment: weights 16 h ..
-// 16 h + 15 of a block, from its 2-byte aligned bytes.
+// 16 h + 15 of a block, from its 2-byte aligned bytes, joined from halves (b_joined).
 struct q8_0_format {
     static constexpr unsigned bytes = 34;
 
@@ -515,9 +599,10 @@ struct q8_0_format {
     {
         const auto *p = reinterpret_cast<const uint16_t *>(block); // 2-byte aligned
         const half2 d = splat(half_to_float(p[0]));
-        half16 a = {};
+        half8 a = {};
 #pragma unroll
-        for (unsigned j = 0; j < 4; j++) {
+        for (unsigned i = 0; i < 2; i++) {
+            const unsigned j = 2 * lane_half() + i;
             // weights q + 128 as unsigned bytes, then (1024 + q + 128) - 1152 = q, exactly
             const uint32_t word = (static_cast<uint32_t>(p[1 + 8 * h + 2 * j]) |
                                    static_cast<uint32_t>(p[2 + 8 * h + 2 * j]) << 16) ^
@@ -525,11 +610,11 @@ struct q8_0_format {
 #pragma unroll
             for (unsigned pair = 0; pair < 2; pair++) {
                 const half2 w = (plus_1024(word, pair) - half2{1152.0f16, 1152.0f16}) * d;
-                a[4 * j + 2 * pair] = w.x;
-                a[4 * j + 2 * pair + 1] = w.y;
+                a[4 * i + 2 * pair] = w.x;
+                a[4 * i + 2 * pair + 1] = w.y;
             }
         }
-        return a;
+        return join(a);
     }
 };
 
@@ -542,9 +627,10 @@ struct q5_0_format {
         const half2 d = splat(half_to_float(p[0]));
         const uint32_t high =
             (static_cast<uint32_t>(p[1]) | static_cast<uint32_t>(p[2]) << 16) >> (16 * h);
-        half16 a = {};
+        half8 a = {};
 #pragma unroll
-        for (unsigned j = 0; j < 4; j++) {
+        for (unsigned i = 0; i < 2; i++) {
+            const unsigned j = 2 * lane_half() + i;
             const uint32_t word =
                 static_cast<uint32_t>(p[3 + 2 * j]) | static_cast<uint32_t>(p[4 + 2 * j]) << 16;
             // bits 4 j .. 4 j + 3 of high to bit 4 of bytes 0..3
@@ -554,11 +640,11 @@ struct q5_0_format {
             for (unsigned pair = 0; pair < 2; pair++) {
                 // (1024 + q) - 1040 = q - 16, exactly
                 const half2 w = (plus_1024(q, pair) - half2{1040.0f16, 1040.0f16}) * d;
-                a[4 * j + 2 * pair] = w.x;
-                a[4 * j + 2 * pair + 1] = w.y;
+                a[4 * i + 2 * pair] = w.x;
+                a[4 * i + 2 * pair + 1] = w.y;
             }
         }
-        return a;
+        return join(a);
     }
 };
 
@@ -597,7 +683,7 @@ __global__ __launch_bounds__(threads) void moe_gemm_down_kernel(const uint8_t *w
 #pragma unroll
             for (unsigned t = 0; t < moe_tiles; t++) {
                 acc[t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(
-                    a, b_fragment(&xs[16 * t + lane % 16][size_t{16} * c]), acc[t]);
+                    a, b_joined(&xs[16 * t + lane % 16][size_t{16} * c]), acc[t]);
             }
         }
     }
