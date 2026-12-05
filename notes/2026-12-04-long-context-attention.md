@@ -107,7 +107,50 @@ of them, so at short context there are fewer, smaller workgroups; the combine is
 
 Acceptance on the spec test's prompt is unchanged (37 of 70 drafts at 7 a round).
 
+## Values loaded with the keys (2026-12-05)
+
+Temporary `wall_clock64()` stamps per workgroup (thread 0, at each phase boundary of the last
+`attention_kernel<1>` of a decode token) gave, in µs per workgroup:
+
+| keys | groups | q load | logits | softmax | values | reduce | combine (last group) |
+|---|---|---|---|---|---|---|---|
+| 200 | 8 | 0.9 | 4.5 | 1.2 | 6.0 | 0.5 | 3.0 |
+| 1100 | 40 | 0.9 | 11.9 | 1.0 | 9.6 | 0.7 | 3.0 |
+| 4000 | 128 | 1.7 | 58.8 | 1.3 | 16.4 | 1.1 | 4.2 |
+
+The values' loads depend only on positions (two-tier aside), yet waited for the logits and the
+softmax. Now, for one token without two-tier and with at least 128 workgroups
+(`attention_kernel<1, true>`), each thread loads its 64 values' 4 bytes right after the
+first barrier, and the bias row of its key (float4s, before the key) likewise; a ring row
+steps from the chunk's first instead of a division per key. Same arithmetic and order, so
+the same bits (`test_batch` has two 16K-key cases where the token alone takes this path and
+the batch does not; a mutation of only this path fails them).
+
+Decode, ms a token (bench_forward n = 1, two runs each):
+
+| keys | 200 | 2700 | 4000 | 10000 | 30000 | 60000 | 131072 |
+|---|---|---|---|---|---|---|---|
+| before | 19.2 | 20.1 | 20.5 | 21.6 | 25.7 | 31.6 | 45.8 |
+| after | 19.2 | 20.1 | 20.4 | 21.5 | 24.9 | 29.9 | 42.0 |
+
+What did not work:
+
+- **The same with fewer workgroups.** At 8-40 workgroups (short context) every variant was
+  slower: issued before the first barrier the values made the wait for q wait for them too
+  (vmcnt counts in order: the load phase 0.9 → 5.5 µs); after it, the phase 3 that no
+  longer loaded still took ~5 µs, its ISA well pipelined, so those workgroups wait on memory
+  latency chains, not on any one phase. Threshold: a loss at 88 workgroups, a gain from 128.
+- **For two tokens** (`<2, true>`): 32.4 → 33.4 ms at 30K (256 VGPRs, twice the waits).
+- **Keeping the bias rows or the ring step in the other instantiations**: `<1>` went from 101
+  to 119 VGPRs and ~1.2 µs slower a call, `<2>` to 256 VGPRs. They stay as they were.
+- **All 64 value loads in flight in phase 3** (unroll 64): scratch, and 18.8 µs a phase.
+- **The bias loop unrolled to 32 scalar loads**: slower (6.3 against 4.5 µs). The loop hits
+  L0 after its first load; 32 scattered loads at once miss together.
+
 ## Next
 
+- Short context: a decode call is ~16 µs for 8 workgroups, a chain of round trips (q, keys,
+  softmax, values, partial, the last group's combine). More workgroups a head would need
+  smaller chunks, which change the bits and lengthen the combine at long context.
 - JetBrains' two-tier KV, to read ~1/8 of the 32 KiB per key per step.
 - Prefill is ~140 tok/s: a 128K prompt takes 15 minutes.

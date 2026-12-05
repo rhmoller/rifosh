@@ -97,6 +97,9 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
   a combine that keeps each token's bits; the 40 window visits keep rings of 1032 rows. Up
   to 1M keys (was 16384). Decode at 8K: 42.3 → 22.6 ms (batch of 8: 133.8 → 61.5); 128K:
   47.7 ms; 512K: 127 ms. [Entry](2026-12-04-long-context-attention.md).
+  Later, values and bias rows loaded with the keys when 128+ workgroups run: 30K 25.7 → 24.9,
+  128K 45.8 → 42.0 ms a token, same bits.
+  [Entry](2026-12-04-long-context-attention.md#values-loaded-with-the-keys-2026-12-05).
 
 - **Two-tier KV** (JetBrains' K2V1, opt-in: `tier_top`): every global key also kept as 2-bit
   rotated codes; global attention reads only each query's top k by them plus its newest
@@ -182,8 +185,8 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
    measured WMMA peak are ~65% of its kernel time; their dequantization serializes with the
    products, [entry](2026-12-04-prefill.md#next).
 3. Long context, the rest: the 8
-   global visits read 32 KiB of K/V per key per step (~160 GB/s measured: 47.7 ms a token
-   at 128K).
+   global visits read 32 KiB of K/V per key per step (42.0 ms a token at 128K, ~180 GB/s
+   by a rough count).
    Two-tier KV is in (opt-in), with the tail; next for it: a cheaper scan, and making it
    the default past some context if its fidelity holds on more texts.
 

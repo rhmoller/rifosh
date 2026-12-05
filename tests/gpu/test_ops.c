@@ -1371,16 +1371,18 @@ RF_TEST(attention_matches_reference)
 {
     require_gpu();
     const struct attention_case cases[] = {
-        {1, 1024, 0, 0, false},       /* the first token: one key and the sink */
-        {7, 1024, 0, 0, false},       /* the golden dump's length */
-        {1500, 1024, 0, 0, false},    /* past the window: the oldest 476 keys are skipped */
-        {1500, 0, 0, 0, false},       /* global: every key, the oldest past the bias extent */
-        {3000, 0, 0, 0, false},       /* chunks: 11, the last one partly used */
-        {256, 0, 0, 0, false},        /* exactly one chunk */
-        {3000, 1024, 1031, 0, false}, /* a ring: the window's keys are all that is left */
-        {1030, 1024, 1031, 0, false}, /* a ring not yet full */
-        {20001, 0, 0, 0, false},      /* past the first version's 16384-key limit */
-        {3000, 0, 0, 200, false},     /* two-tier: 200 of the 2936 old keys, and the newest 64 */
+        {1, 1024, 0, 0, false},        /* the first token: one key and the sink */
+        {7, 1024, 0, 0, false},        /* the golden dump's length */
+        {1500, 1024, 0, 0, false},     /* past the window: the oldest 476 keys are skipped */
+        {1500, 0, 0, 0, false},        /* global: every key, the oldest past the bias extent */
+        {3000, 0, 0, 0, false},        /* chunks: 11, the last one partly used */
+        {256, 0, 0, 0, false},         /* exactly one chunk */
+        {3000, 1024, 1031, 0, false},  /* a ring: the window's keys are all that is left */
+        {1030, 1024, 1031, 0, false},  /* a ring not yet full */
+        {20001, 0, 0, 0, false},       /* past the first version's 16384-key limit */
+        {20001, 5000, 5100, 0, false}, /* a long window's ring (values loaded early), wrapping
+                                          inside chunks */
+        {3000, 0, 0, 200, false},      /* two-tier: 200 of the 2936 old keys, and the newest 64 */
         {20001, 0, 0, 1024, false},
         {3000, 0, 0, 200, true}, /* and what the tier gives for the keys left out */
         {20001, 0, 0, 1024, true},

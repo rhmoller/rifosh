@@ -1125,6 +1125,9 @@ RF_TEST(attention_gives_each_query_its_own_bits)
          .keys = 500,
          .scratch_for = 2 * b},
         {.window = 0, .queries = 2 * b + 1, .keys = 3, .scratch_for = b}, /* a single chunk */
+        /* alone, enough chunks (130 workgroups) that a token loads its values early */
+        {.window = 0, .gate = true, .queries = 3, .keys = 16400, .scratch_for = b},
+        {.window = 16300, .ring = true, .queries = 3, .keys = 16450, .scratch_for = b},
     };
     for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
         check_attention(cases[i]);
