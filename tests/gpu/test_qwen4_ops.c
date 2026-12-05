@@ -311,7 +311,7 @@ static float *delta_in_passes(const float *in, size_t in_n, const float *start, 
             .k_heads = DELTA_K_HEADS,
             .v_heads = DELTA_V_HEADS,
             .tokens = DELTA_TOKENS - t0 < pass ? DELTA_TOKENS - t0 : pass,
-            .state = d_state,
+            .state = {.base = d_state},
             .out = d_out + t0 * v_token};
         RF_CHECK(RF_HIP_CHECK(rf_qwen4_delta(&args, nullptr)));
     }
@@ -1140,4 +1140,410 @@ RF_TEST(hc_up_has_the_bits_of_low_product_and_pre)
     check_hc_up(2048, 256, true, 1, 81);
     check_hc_up(300, 72, false, 3, 82);
     check_hc_up(256, 256, true, RF_QWEN4_TOKENS_MAX, 83);
+}
+
+/* ------------------------------------------------ the drafter's norm and pick */
+
+/* RMS norm of rows of n (both kernels: up to 3072 a thread holds 12 values, above 32), against
+ * the definition in doubles. */
+static void check_norm(uint32_t n, uint32_t rows, uint64_t seed)
+{
+    uint64_t state = seed;
+    const size_t count = (size_t)n * rows;
+    float *x = zalloc(count * sizeof *x);
+    float *w = zalloc(n * sizeof *w);
+    float *y = zalloc(count * sizeof *y);
+    for (size_t i = 0; i < count; i++) {
+        x[i] = random_float(&state, 3.0f);
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        w[i] = random_float(&state, 2.0f);
+    }
+    float *d_x = upload(x, count * sizeof *x);
+    float *d_w = upload(w, n * sizeof *w);
+    float *d_y = upload(nullptr, count * sizeof *y);
+    const struct rf_qwen4_norm_args a = {.x = d_x,
+                                         .x_stride = n,
+                                         .weight = d_w,
+                                         .y = d_y,
+                                         .y_stride = n,
+                                         .rows = rows,
+                                         .tokens = 1,
+                                         .n = n,
+                                         .eps = 1e-6f,
+                                         .post = 1.0f};
+    if (RF_CHECK(RF_HIP_CHECK(rf_qwen4_norm(&a, nullptr))) && download(y, d_y, count * sizeof *y)) {
+        double worst = 0.0;
+        for (uint32_t r = 0; r < rows; r++) {
+            double squares = 0.0;
+            for (uint32_t i = 0; i < n; i++) {
+                const double v = (double)x[(size_t)r * n + i];
+                squares += v * v;
+            }
+            const double scale = 1.0 / sqrt(squares / n + 1e-6);
+            for (uint32_t i = 0; i < n; i++) {
+                const size_t at = (size_t)r * n + i;
+                const double want = (double)x[at] * scale * (double)w[i];
+                const double err = fabs((double)y[at] - want) / (fabs(want) + 1e-3);
+                worst = err > worst ? err : worst;
+            }
+        }
+        if (!RF_CHECK(worst < 1e-5)) {
+            printf("  n %u: worst relative error %.3g\n", n, worst);
+        }
+    }
+    release(d_x);
+    release(d_w);
+    release(d_y);
+    free(x);
+    free(w);
+    free(y);
+}
+
+RF_TEST(norm_takes_rows_up_to_a_whole_residual)
+{
+    require_gpu();
+    check_norm(2048, 4, 81);
+    check_norm(3072, 2, 82); /* the last width of 12 a thread */
+    check_norm(3073, 2, 83); /* the first of 32 */
+    check_norm(RF_QWEN4_NORM_MAX_N, 3, 84);
+    float *d = upload(nullptr, sizeof(float));
+    const struct rf_qwen4_norm_args wider = {
+        .x = d, .y = d, .rows = 1, .tokens = 1, .n = RF_QWEN4_NORM_MAX_N + 1};
+    RF_CHECK(rf_qwen4_norm(&wider, nullptr) == hipErrorInvalidValue);
+    release(d);
+}
+
+/* The pick and its probability, on the host in doubles: the first of the largest (NaNs
+ * passed over). */
+static void top_reference(const float *l, uint32_t n, int32_t *pick, double *p)
+{
+    int32_t best = -1;
+    for (uint32_t i = 0; i < n; i++) {
+        if (!isnan(l[i]) && (best < 0 || l[i] > l[best])) {
+            best = (int32_t)i;
+        }
+    }
+    double sum = 0.0;
+    for (uint32_t i = 0; i < n && best >= 0; i++) {
+        if (!isnan(l[i])) {
+            sum += exp((double)l[i] - (double)l[best]);
+        }
+    }
+    *pick = best;
+    *p = best >= 0 ? 1.0 / sum : 0.0;
+}
+
+static void check_top(const float *l, uint32_t n)
+{
+    float *d_l = upload(l, (n > 0 ? n : 1) * sizeof *l);
+    int32_t *d_pick = upload(nullptr, sizeof(int32_t));
+    float *d_p = upload(nullptr, sizeof(float));
+    int32_t pick = 0;
+    float p = 0.0f;
+    int32_t want_pick = 0;
+    double want_p = 0.0;
+    top_reference(l, n, &want_pick, &want_p);
+    if (RF_CHECK(RF_HIP_CHECK(rf_qwen4_top_prob(d_l, n, d_pick, d_p, nullptr))) &&
+        download(&pick, d_pick, sizeof pick) && download(&p, d_p, sizeof p)) {
+        RF_CHECK_INT_EQ(pick, want_pick);
+        if (!RF_CHECK(fabs((double)p - want_p) <= 1e-5 * want_p + 1e-12)) {
+            printf("  n %u: p %.9g, want %.9g\n", n, (double)p, want_p);
+        }
+    }
+    release(d_l);
+    release(d_pick);
+    release(d_p);
+}
+
+RF_TEST(top_prob_is_the_first_largest_and_its_softmax)
+{
+    require_gpu();
+    enum {
+        VOCAB = 248320
+    };
+    uint64_t state = 91;
+    float *l = zalloc(VOCAB * sizeof *l);
+    for (uint32_t i = 0; i < VOCAB; i++) {
+        l[i] = random_float(&state, 8.0f);
+    }
+    check_top(l, VOCAB);
+    /* a tie between threads and a NaN above it: the lower of the two */
+    l[200001] = 30.0f;
+    l[70000] = 30.0f;
+    l[5] = NAN;
+    check_top(l, VOCAB);
+    /* one clear winner: p near 1 */
+    l[123] = 60.0f;
+    check_top(l, VOCAB);
+    /* few logits, fewer than the threads */
+    check_top(l + 1000, 7);
+    for (uint32_t i = 0; i < 9; i++) {
+        l[i] = NAN;
+    }
+    check_top(l, 9); /* nothing to pick: -1 and 0 */
+    check_top(l, 0);
+    free(l);
+}
+
+/* ------------------------------------------------ rings of states */
+
+enum {
+    RING_SLOTS = 9,
+    RING_FROM = 6, /* the pass's slot: its tokens' slots wrap around */
+    RING_TOKENS = 12,
+    RING_MAX_FLOATS = 1 << 24 /* a slot's, at most */
+};
+
+static const float ring_marker = -12345.0f; /* in the slots a pass must not write */
+
+/* A ring of RING_SLOTS slots of n floats on the device: start in slot RING_FROM, the marker in
+ * the others. */
+static float *ring_upload(const float *start, size_t n)
+{
+    if (n == 0 || n > RING_MAX_FLOATS) {
+        abort();
+    }
+    float *host = zalloc(RING_SLOTS * n * sizeof *host);
+    for (size_t i = 0; i < RING_SLOTS * n; i++) {
+        host[i] = ring_marker;
+    }
+    memcpy(host + RING_FROM * n, start, n * sizeof *start);
+    float *d = upload(host, RING_SLOTS * n * sizeof *host);
+    free(host);
+    return d;
+}
+
+/* After a pass of `tokens` from RING_FROM (got: the ring, RING_SLOTS x n): each slot holds what
+ * it should, want[t] (n floats) being the state after token t: with fewer tokens than slots,
+ * every token's in its slot; otherwise only the last's. The pass's own slot keeps start unless
+ * a token's state lands there; the others keep the marker. */
+static void check_ring(const float *got, const float *start, const float *want, size_t n,
+                       uint32_t tokens)
+{
+    if (got == nullptr || start == nullptr || want == nullptr) {
+        abort();
+    }
+    for (uint32_t k = 0; k < RING_SLOTS; k++) {
+        const float *slot = got + (size_t)k * n;
+        const uint32_t t = (k + RING_SLOTS - RING_FROM - 1) % RING_SLOTS; /* its token */
+        const bool kept = tokens < RING_SLOTS ? t < tokens : t == (tokens - 1) % RING_SLOTS;
+        const float *expect = nullptr;
+        if (kept) {
+            expect = want + (size_t)(tokens < RING_SLOTS ? t : tokens - 1) * n;
+        } else if (k == RING_FROM) {
+            expect = start;
+        }
+        bool ok = true;
+        for (size_t i = 0; i < n && ok; i++) {
+            ok = expect != nullptr ? same_bits(slot + i, expect + i, 1) : slot[i] == ring_marker;
+        }
+        const char *what = "untouched";
+        if (kept) {
+            what = "a token's";
+        } else if (k == RING_FROM) {
+            what = "the start";
+        }
+        if (!RF_CHECK(ok)) {
+            printf("  %u tokens: slot %u (%s) is wrong\n", tokens, k, what);
+        }
+    }
+}
+
+/* One pass of the delta rule on a ring (slots 0: in place on a single state): out and the
+ * ring back. */
+static void delta_ring_pass(const float *d_in, float *d_ring, uint32_t slots, uint32_t from,
+                            uint32_t t0, uint32_t tokens, float *d_out)
+{
+    const size_t qk_token = (size_t)DELTA_K_HEADS * DELTA_DIM;
+    const size_t v_token = (size_t)DELTA_V_HEADS * DELTA_DIM;
+    const float *q = d_in;
+    const float *k = q + DELTA_TOKENS * qk_token;
+    const float *v = k + DELTA_TOKENS * qk_token;
+    const float *g = v + DELTA_TOKENS * v_token;
+    const float *beta = g + (size_t)DELTA_TOKENS * DELTA_V_HEADS;
+    const struct rf_qwen4_delta_args args = {
+        .q = q + t0 * qk_token,
+        .k = k + t0 * qk_token,
+        .qk_token = qk_token,
+        .v = v + t0 * v_token,
+        .v_token = v_token,
+        .g = g + (size_t)t0 * DELTA_V_HEADS,
+        .beta = beta + (size_t)t0 * DELTA_V_HEADS,
+        .k_heads = DELTA_K_HEADS,
+        .v_heads = DELTA_V_HEADS,
+        .tokens = tokens,
+        .state = {.base = d_ring,
+                  .stride = (size_t)DELTA_V_HEADS * DELTA_DIM * DELTA_DIM,
+                  .slots = slots,
+                  .from = from},
+        .out = d_out + t0 * v_token};
+    RF_CHECK(RF_HIP_CHECK(rf_qwen4_delta(&args, nullptr)));
+}
+
+RF_TEST(delta_rule_keeps_each_tokens_state_in_its_slot)
+{
+    require_gpu();
+    const size_t qk_n = (size_t)DELTA_TOKENS * DELTA_K_HEADS * DELTA_DIM;
+    const size_t v_n = (size_t)DELTA_TOKENS * DELTA_V_HEADS * DELTA_DIM;
+    const size_t gb_n = (size_t)DELTA_TOKENS * DELTA_V_HEADS;
+    const size_t in_n = 2 * qk_n + v_n + 2 * gb_n;
+    const size_t n = (size_t)DELTA_V_HEADS * DELTA_DIM * DELTA_DIM;
+    float *in = zalloc(in_n * sizeof *in);
+    float *start = zalloc(n * sizeof *start);
+    uint64_t rng = 43;
+    for (size_t i = 0; i < in_n; i++) {
+        in[i] = random_float(&rng, 0.3f);
+    }
+    for (size_t i = 0; i < gb_n; i++) {
+        in[2 * qk_n + v_n + i] = -0.1f + random_float(&rng, 0.05f);
+        in[2 * qk_n + v_n + gb_n + i] = 0.5f + random_float(&rng, 0.4f);
+    }
+    for (size_t i = 0; i < n; i++) {
+        start[i] = random_float(&rng, 0.1f);
+    }
+    float *d_in = upload(in, in_n * sizeof *in);
+    /* the states after each token, a token at a time in place */
+    float *want = zalloc(RING_TOKENS * n * sizeof *want);
+    float *want_out = zalloc(v_n * sizeof *want_out);
+    float *d_state = upload(start, n * sizeof *start);
+    float *d_out = upload(nullptr, v_n * sizeof(float));
+    for (uint32_t t = 0; t < RING_TOKENS; t++) {
+        delta_ring_pass(d_in, d_state, 0, 0, t, 1, d_out);
+        (void)download(want + (size_t)t * n, d_state, n * sizeof *want);
+    }
+    (void)download(want_out, d_out, v_n * sizeof *want_out);
+    float *got = zalloc(RING_SLOTS * n * sizeof *got);
+    float *out = zalloc(v_n * sizeof *out);
+    const uint32_t passes[] = {1, 5, 8, RING_SLOTS, RING_TOKENS}; /* memory, then registers */
+    for (size_t p = 0; p < sizeof passes / sizeof passes[0]; p++) {
+        float *d_ring = ring_upload(start, n);
+        float *d_pass_out = upload(nullptr, v_n * sizeof(float));
+        delta_ring_pass(d_in, d_ring, RING_SLOTS, RING_FROM, 0, passes[p], d_pass_out);
+        if (download(got, d_ring, RING_SLOTS * n * sizeof *got) &&
+            download(out, d_pass_out, v_n * sizeof *out)) {
+            check_ring(got, start, want, n, passes[p]);
+            RF_CHECK(same_bits(out, want_out, (size_t)passes[p] * DELTA_V_HEADS * DELTA_DIM));
+        }
+        release(d_ring);
+        release(d_pass_out);
+    }
+    release(d_in);
+    release(d_state);
+    release(d_out);
+    free(in);
+    free(start);
+    free(want);
+    free(want_out);
+    free(got);
+    free(out);
+}
+
+/* The two convolutions on a ring against a token at a time in place: the DeltaNet's (ple
+ * false) and the PLE's. */
+static void conv_ring_pass(bool ple, const float *d_x, const void *d_w, float *d_ring,
+                           uint32_t slots, uint32_t from, uint32_t t0, uint32_t tokens,
+                           uint32_t channels, float *d_out, float *d_res)
+{
+    const size_t hist = ple ? RF_QWEN4_PLE_HIST : 3;
+    const struct rf_qwen4_ring r = {
+        .base = d_ring, .stride = channels * hist, .slots = slots, .from = from};
+    if (!ple) {
+        RF_CHECK(
+            RF_HIP_CHECK(rf_qwen4_ssm_conv(d_x + (size_t)t0 * channels, channels, d_w, r, channels,
+                                           tokens, d_out + (size_t)t0 * channels, nullptr)));
+        return;
+    }
+    const struct rf_qwen4_ple_conv_args a = {.x = d_x + (size_t)t0 * channels,
+                                             .weight = d_w,
+                                             .history = r,
+                                             .gated = d_x + (size_t)t0 * channels,
+                                             .channels = channels,
+                                             .tokens = tokens,
+                                             .conv = d_out + (size_t)t0 * channels,
+                                             .res = d_res + (size_t)t0 * channels};
+    RF_CHECK(RF_HIP_CHECK(rf_qwen4_ple_conv(&a, nullptr)));
+}
+
+static void check_conv_ring(bool ple)
+{
+    enum {
+        CHANNELS = 300
+    };
+    const size_t hist = ple ? RF_QWEN4_PLE_HIST : 3;
+    const size_t n = CHANNELS * hist;
+    const size_t x_n = (size_t)RING_TOKENS * CHANNELS;
+    uint64_t rng = ple ? 47 : 45;
+    float *x = zalloc(x_n * sizeof *x);
+    float *start = zalloc(n * sizeof *start);
+    float *w = zalloc((size_t)CHANNELS * 4 * sizeof *w);
+    uint16_t *w16 = zalloc((size_t)CHANNELS * 4 * sizeof *w16);
+    for (size_t i = 0; i < x_n; i++) {
+        x[i] = random_float(&rng, 1.0f);
+    }
+    for (size_t i = 0; i < n; i++) {
+        start[i] = random_float(&rng, 1.0f);
+    }
+    for (size_t i = 0; i < (size_t)CHANNELS * 4; i++) {
+        w[i] = random_float(&rng, 0.5f);
+        w16[i] = bf16_bits(w[i]);
+    }
+    float *d_x = upload(x, x_n * sizeof *x);
+    void *d_w = ple ? upload(w16, (size_t)CHANNELS * 4 * sizeof *w16)
+                    : upload(w, (size_t)CHANNELS * 4 * sizeof *w);
+    float *want = zalloc(RING_TOKENS * n * sizeof *want);
+    float *want_out = zalloc(x_n * sizeof *want_out);
+    float *want_res = zalloc(x_n * sizeof *want_res);
+    float *d_hist = upload(start, n * sizeof *start);
+    float *d_out = upload(nullptr, x_n * sizeof(float));
+    float *d_res = upload(nullptr, x_n * sizeof(float));
+    for (uint32_t t = 0; t < RING_TOKENS; t++) {
+        conv_ring_pass(ple, d_x, d_w, d_hist, 0, 0, t, 1, CHANNELS, d_out, d_res);
+        (void)download(want + (size_t)t * n, d_hist, n * sizeof *want);
+    }
+    (void)download(want_out, d_out, x_n * sizeof *want_out);
+    (void)download(want_res, d_res, x_n * sizeof *want_res);
+    float *got = zalloc(RING_SLOTS * n * sizeof *got);
+    float *out = zalloc(x_n * sizeof *out);
+    const uint32_t passes[] = {1, 5, 8, RING_SLOTS, RING_TOKENS};
+    for (size_t p = 0; p < sizeof passes / sizeof passes[0]; p++) {
+        float *d_ring = ring_upload(start, n);
+        float *d_pass_out = upload(nullptr, x_n * sizeof(float));
+        float *d_pass_res = upload(nullptr, x_n * sizeof(float));
+        conv_ring_pass(ple, d_x, d_w, d_ring, RING_SLOTS, RING_FROM, 0, passes[p], CHANNELS,
+                       d_pass_out, d_pass_res);
+        const size_t done = (size_t)passes[p] * CHANNELS;
+        if (download(got, d_ring, RING_SLOTS * n * sizeof *got) &&
+            download(out, d_pass_out, x_n * sizeof *out)) {
+            check_ring(got, start, want, n, passes[p]);
+            RF_CHECK(same_bits(out, want_out, done));
+        }
+        if (ple && download(out, d_pass_res, x_n * sizeof *out)) {
+            RF_CHECK(same_bits(out, want_res, done));
+        }
+        release(d_ring);
+        release(d_pass_out);
+        release(d_pass_res);
+    }
+    release(d_x);
+    release(d_w);
+    release(d_hist);
+    release(d_out);
+    release(d_res);
+    free(x);
+    free(start);
+    free(w);
+    free(w16);
+    free(want);
+    free(want_out);
+    free(want_res);
+    free(got);
+    free(out);
+}
+
+RF_TEST(convolutions_keep_each_tokens_history_in_its_slot)
+{
+    require_gpu();
+    check_conv_ring(false);
+    check_conv_ring(true);
 }

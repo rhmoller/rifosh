@@ -4,8 +4,12 @@
 and its result sent back, streaming as OpenAI clients parse it, stop strings, the cache reused
 for a continued prompt (greedy: the same tokens as a cold start), errors, and a clean SIGTERM.
 
-Usage: test_server.py RIFOSH_BINARY. Needs RIFOSH_MODEL and RIFOSH_DRAFT (Inkling 2 Mini and its
-drafter) and a GPU; exits 77 (skipped) without them. Labels: model, gpu.
+Then Qwen4 with its MTP drafter: greedy text drafted, stopped and continued from the cache is
+the text of a server without the drafter.
+
+Usage: test_server.py RIFOSH_BINARY. Needs a GPU, and RIFOSH_MODEL and RIFOSH_DRAFT (Inkling 2
+Mini and its drafter), or RIFOSH_QWEN4 and RIFOSH_QWEN4_MTP, or both; exits 77 (skipped) with
+neither. Labels: model, gpu.
 """
 
 import json
@@ -35,11 +39,11 @@ def free_port():
 
 
 class Server:
-    def __init__(self, binary, port):
+    def __init__(self, binary, port, model, draft):
         self.base = f"http://127.0.0.1:{port}"
+        drafting = ["--draft", draft] if draft else []
         self.proc = subprocess.Popen(
-            [binary, "serve", os.environ["RIFOSH_MODEL"], "--draft", os.environ["RIFOSH_DRAFT"],
-             "--port", str(port), "--context", "4096"],
+            [binary, "serve", model, *drafting, "--port", str(port), "--context", "4096"],
             stderr=subprocess.PIPE, text=True)
         deadline = time.time() + 120
         while time.time() < deadline:
@@ -240,11 +244,8 @@ def test_errors(s):
     check(status in (400, 411), "a POST without a body is refused")
 
 
-def main():
-    if len(sys.argv) != 2 or "RIFOSH_MODEL" not in os.environ or "RIFOSH_DRAFT" not in os.environ:
-        print("skipped: needs RIFOSH_MODEL and RIFOSH_DRAFT")
-        return 77
-    s = Server(sys.argv[1], free_port())
+def test_inkling(binary):
+    s = Server(binary, free_port(), os.environ["RIFOSH_MODEL"], os.environ["RIFOSH_DRAFT"])
     try:
         for test in (test_endpoints, test_connections, test_chat_and_tools, test_stream, test_completions,
                      test_reuse_is_exact, test_errors):
@@ -265,6 +266,68 @@ def main():
     check(any(" error 400 POST /v1/chat/completions: " in line for line in lines) and
           any(" error 404 POST /v1/nope: " in line for line in lines),
           "errors are logged with the request")
+
+
+QWEN4_CODE = ("<|im_start|>user\nWrite a Python function that merges two sorted lists. Just the "
+              "code.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n")
+
+
+def qwen4_greedy(s):
+    """Greedy text a Qwen4 server gives: a completion in one run and in two (30 tokens, then 60
+    more from the cache), and a chat answer."""
+    greedy = {"temperature": 0}
+    whole = s.post("/v1/completions", dict(greedy, prompt=QWEN4_CODE, max_tokens=90))[1]
+    s.post("/v1/completions", dict(greedy, prompt="unrelated", max_tokens=1))
+    short = s.post("/v1/completions", dict(greedy, prompt=QWEN4_CODE, max_tokens=30))[1]
+    text = short["choices"][0]["text"]
+    rest = s.post("/v1/completions", dict(greedy, prompt=QWEN4_CODE + text, max_tokens=60))[1]
+    msgs = [{"role": "user", "content": "List the planets of the solar system, one a line."}]
+    chat = s.post("/v1/chat/completions", dict(greedy, messages=msgs, max_tokens=200,
+                                               reasoning_effort="none"))[1]
+    return {"whole": whole["choices"][0]["text"], "parts": text + rest["choices"][0]["text"],
+            "cached": rest["usage"]["prompt_tokens_details"]["cached_tokens"],
+            "prompt": rest["usage"]["prompt_tokens"],
+            "chat": chat["choices"][0]["message"]["content"], "timings": chat.get("timings", {})}
+
+
+def test_qwen4(binary):
+    model, mtp = os.environ["RIFOSH_QWEN4"], os.environ["RIFOSH_QWEN4_MTP"]
+    s = Server(binary, free_port(), model, mtp)
+    try:
+        check(s.get("/v1/models")["data"][0]["meta"]["drafter"], "Qwen4: the drafter is on")
+        drafted = qwen4_greedy(s)
+    finally:
+        code, _ = s.stop()
+    check(code == 0, "Qwen4 with the drafter stops cleanly")
+    s = Server(binary, free_port(), model, None)
+    try:
+        plain = qwen4_greedy(s)
+    finally:
+        code, _ = s.stop()
+    check(code == 0, "Qwen4 without the drafter stops cleanly")
+    check(drafted["cached"] >= drafted["prompt"] - 1,
+          f"Qwen4: the continued text reuses the cache ({drafted['cached']} of "
+          f"{drafted['prompt']} tokens)")
+    check(drafted["whole"] == plain["whole"] and drafted["whole"],
+          "Qwen4: a drafted completion is the plain one")
+    check(drafted["parts"] == plain["parts"] == drafted["whole"],
+          "Qwen4: drafted, 30 tokens and 60 more from the cache are the 90 of one plain run")
+    check(drafted["chat"] == plain["chat"] and "Neptune" in drafted["chat"],
+          "Qwen4: a drafted chat answer is the plain one: " + repr(drafted["chat"][:80]))
+    print(f"  Qwen4 decode: {drafted['timings'].get('decode_tok_s', 0):.0f} tok/s drafted, "
+          f"{plain['timings'].get('decode_tok_s', 0):.0f} plain")
+
+
+def main():
+    inkling = "RIFOSH_MODEL" in os.environ and "RIFOSH_DRAFT" in os.environ
+    qwen4 = "RIFOSH_QWEN4" in os.environ and "RIFOSH_QWEN4_MTP" in os.environ
+    if len(sys.argv) != 2 or not (inkling or qwen4):
+        print("skipped: needs RIFOSH_MODEL and RIFOSH_DRAFT, or RIFOSH_QWEN4 and RIFOSH_QWEN4_MTP")
+        return 77
+    if inkling:
+        test_inkling(sys.argv[1])
+    if qwen4:
+        test_qwen4(sys.argv[1])
     print(f"{len(FAILURES)} failure(s)")
     return 1 if FAILURES else 0
 

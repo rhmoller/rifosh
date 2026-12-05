@@ -7,6 +7,7 @@
 #include "rf_model.h"
 #include "rf_qwen4.h"
 #include "rf_qwen4_forward.h"
+#include "rf_qwen4_spec.h"
 #include "rf_spec.h"
 #include "rf_tokenizer.h"
 
@@ -103,10 +104,10 @@ static bool open_inkling(struct rf_engine *e, char *error, size_t error_size)
 
 static bool open_qwen4(struct rf_engine *e, char *error, size_t error_size)
 {
-    if (e->o.draft != nullptr) {
-        return fail(error, error_size, "Qwen4 runs without a drafter so far");
-    }
     if (!rf_qwen4_load(e->o.model, &e->q, error, error_size)) {
+        return false;
+    }
+    if (e->o.draft != nullptr && !rf_qwen4_load_mtp(e->q, e->o.draft, error, error_size)) {
         return false;
     }
     e->gguf = &e->q->gguf;
@@ -117,11 +118,27 @@ static bool open_qwen4(struct rf_engine *e, char *error, size_t error_size)
     if (!qwen4_specials(e)) {
         return fail(error, error_size, "the model's chat tokens are missing");
     }
-    const struct rf_qwen4_forward_options fo = {.max_context = e->o.context};
+    const bool drafter = e->q->mtp != nullptr;
+    const struct rf_qwen4_forward_options fo = {
+        .max_context = e->o.context, .drafter = drafter, .rewind = drafter};
     if (!rf_qwen4_forward_create(e->q, &fo, &e->qf)) {
         return fail(error, error_size, "cannot set up the forward pass");
     }
+    e->drafter = drafter;
     return true;
+}
+
+void rf_engine_draft_settings(bool qwen4, uint32_t *n_draft, float *p_min)
+{
+    if (*n_draft == 0) {
+        *n_draft = qwen4 ? RF_QWEN4_SPEC_N_DRAFT : RF_SPEC_N_DRAFT;
+    }
+    if (qwen4 && *n_draft > RF_QWEN4_DRAFT_MAX) {
+        *n_draft = RF_QWEN4_DRAFT_MAX;
+    }
+    if (*p_min < 0.0f) {
+        *p_min = qwen4 ? RF_QWEN4_SPEC_P_MIN : RF_SPEC_P_MIN;
+    }
 }
 
 bool rf_engine_open(const struct rf_engine_options *o, struct rf_engine *e, char *error,
@@ -132,6 +149,7 @@ bool rf_engine_open(const struct rf_engine_options *o, struct rf_engine *e, char
     if (!is_qwen4(o->model, error, error_size, &qwen4)) {
         return false;
     }
+    rf_engine_draft_settings(qwen4, &e->o.n_draft, &e->o.p_min);
     const bool ok = qwen4 ? open_qwen4(e, error, error_size) : open_inkling(e, error, error_size);
     uint64_t eos = 0;
     if (ok && rf_gguf_get_uint(e->gguf, "tokenizer.ggml.eos_token_id", &eos)) {
@@ -202,8 +220,12 @@ bool rf_engine_step(struct rf_engine *e, int32_t token, float *logits, int32_t *
 bool rf_engine_speculate(struct rf_engine *e, const int32_t *prompt, size_t n_prompt,
                          uint32_t steps, rf_emit_fn emit, void *ctx, struct rf_spec_stats *stats)
 {
-    if (e->d == nullptr) {
+    if (!e->drafter) {
         return false;
+    }
+    if (e->qf != nullptr) {
+        return rf_qwen4_spec_generate(e->qf, prompt, n_prompt, steps, e->o.n_draft, e->o.p_min,
+                                      emit, ctx, stats);
     }
     return rf_spec_generate(e->f, e->d, prompt, n_prompt, steps, e->o.n_draft, e->o.p_min, emit,
                             ctx, stats);

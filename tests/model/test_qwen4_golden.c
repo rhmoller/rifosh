@@ -14,6 +14,11 @@
  * Built again with QWEN4_QSA as test_qwen4_qsa, on RIFOSH_QWEN4_QSA_GOLDEN_DIR: a prompt long
  * enough for QSA to leave blocks out (2631 tokens, notes/2026-12-05-qwen4.md), free-running in
  * batches with llama.cpp's rounding, the picks and attention compared from position 2040 on.
+ *
+ * Built again with QWEN4_MTP as test_qwen4_mtp, on RIFOSH_QWEN4_MTP_GOLDEN_DIR (tools/golden.sh
+ * --mtp) and with RIFOSH_QWEN4_MTP: the drafter's catch-up on the prompt and its draft steps,
+ * teacher-forced (llama.cpp's residuals as its inputs too) and free-running; its drafts must be
+ * llama.cpp's.
  * RIFOSH_TRACE_VERBOSE=1 prints every comparison.
  */
 
@@ -249,6 +254,27 @@ static struct rf_qwen4_model *model(void)
     return m;
 }
 
+#ifdef QWEN4_MTP
+/* The model with its drafter (RIFOSH_QWEN4_MTP). */
+static struct rf_qwen4_model *mtp_model(void)
+{
+    struct rf_qwen4_model *m = model();
+    if (m == nullptr || m->mtp != nullptr) {
+        return m;
+    }
+    const char *path = getenv("RIFOSH_QWEN4_MTP");
+    if (path == nullptr || *path == '\0') {
+        RF_SKIP("RIFOSH_QWEN4_MTP is not set (mtp-Qwen4-35B-A3B-Q4_K_M.gguf)");
+    }
+    char error[256];
+    if (!rf_qwen4_load_mtp(m, path, error, sizeof error)) {
+        rf_test_fail(__FILE__, __LINE__, "%s", error);
+        return nullptr;
+    }
+    return m;
+}
+#endif
+
 /* The step's last token: its greedy token must be llama.cpp's; returns max |logit - golden|.
  * logits: that token's. */
 static double check_step(const struct golden *g, int step, int32_t next, const float *logits)
@@ -278,7 +304,8 @@ struct golden_run {
 
 /* Feeds the dump's steps; checks every step's greedy token. Returns the worst max |logit
  * difference| of the steps' last tokens (infinite if the pass failed). */
-static double run_golden(const struct rf_qwen4_model *m, struct run *r, struct golden_run how)
+[[maybe_unused]] static double run_golden(const struct rf_qwen4_model *m, struct run *r,
+                                          struct golden_run how)
 {
     const struct golden *g = r->g;
     size_t total = 0;
@@ -333,6 +360,9 @@ static const struct golden *golden(void)
 #ifdef QWEN4_QSA
     return require_golden_from("RIFOSH_QWEN4_QSA_GOLDEN_DIR",
                                "tools/golden.sh with llama.cpp master, Qwen4 and a long prompt");
+#elifdef QWEN4_MTP
+    return require_golden_from("RIFOSH_QWEN4_MTP_GOLDEN_DIR",
+                               "tools/golden.sh with llama.cpp master, Qwen4 and --mtp");
 #else
     return require_golden_from("RIFOSH_QWEN4_GOLDEN_DIR",
                                "tools/golden.sh with llama.cpp master and Qwen4");
@@ -406,8 +436,8 @@ static double kl_divergence(const float *p, const float *q, size_t n)
  * the same, its distribution within KL divergence `bound` (prefill's products take f16
  * weights and inputs, and sum in another order).
  */
-static void check_prefill(const struct rf_qwen4_model *m, const int32_t *tokens, size_t n,
-                          double bound)
+[[maybe_unused]] static void check_prefill(const struct rf_qwen4_model *m, const int32_t *tokens,
+                                           size_t n, double bound)
 {
     float *want = calloc(RF_QWEN4_VOCAB, sizeof *want);
     float *got = calloc(RF_QWEN4_VOCAB, sizeof *got);
@@ -849,6 +879,169 @@ RF_TEST(qsa_prefill_matches_batches)
     check_prefill(m, g->tokens[0], g->input_tokens[0], 0.02);
 }
 
+#elifdef QWEN4_MTP
+
+/* ---- the drafter (RIFOSH_QWEN4_MTP) against llama.cpp's draft-mtp passes */
+
+/* The drafter's passes, told apart by their first trace: pass k is the dump's step k. */
+struct mtp_run {
+    struct run r;
+    int pass; /* -1 while the model runs */
+    size_t h_compared;
+    double h_worst;
+};
+
+/*
+ * The residual rows llama.cpp's drafter took at a step (count of them): at step 0 zeros, then
+ * the model's rows (h_tgt) but the last; at step 1 the model's last row; later the drafter's
+ * own h_nextn of the step before.
+ */
+static bool mtp_h_want(const struct golden *g, int step, float *host, size_t count)
+{
+    struct rf_tensor t = {0};
+    const struct entry *e =
+        step <= 1 ? golden_find(g, 0, "h_tgt") : golden_find(g, step - 1, "h_nextn-40");
+    if (!RF_CHECK(e != nullptr) || !golden_load(g, e, &t)) {
+        return false;
+    }
+    const size_t width = RF_QWEN4_HC_WIDTH;
+    const size_t rows = t.count / width;
+    bool ok = true;
+    if (step == 0) {
+        ok = RF_CHECK(rows == count);
+        memset(host, 0, width * sizeof *host);
+        memcpy(host + width, t.data, (count - 1) * width * sizeof *host);
+    } else {
+        ok = RF_CHECK(count == 1);
+        memcpy(host, (const float *)t.data + (rows - 1) * width, width * sizeof *host);
+    }
+    rf_tensor_free(&t);
+    return ok;
+}
+
+static void mtp_compare(void *ctx, const char *name, int layer, int nth, void *data, size_t count)
+{
+    struct mtp_run *mr = ctx;
+    struct run *r = &mr->r;
+    if (strcmp(name, "mtp_tok_embd") == 0) {
+        mr->pass++;
+        r->step = mr->pass;
+        r->token = 0;
+        r->batch = count / RF_QWEN4_HIDDEN;
+    }
+    if (mr->pass < 0 || mr->pass >= r->g->steps) {
+        return;
+    }
+    if (strcmp(name, "mtp_h_input") != 0) {
+        compare(r, name, layer, nth, data, count);
+        return;
+    }
+    float *want = calloc(count, sizeof *want);
+    if (want != nullptr && mtp_h_want(r->g, r->step, want, count / RF_QWEN4_HC_WIDTH) &&
+        RF_HIP_CHECK(hipMemcpy(r->host, data, count * sizeof(float), hipMemcpyDeviceToHost))) {
+        double err2 = 0.0;
+        double ref2 = 0.0;
+        for (size_t i = 0; i < count; i++) {
+            const double d = (double)r->host[i] - (double)want[i];
+            err2 += d * d;
+            ref2 += (double)want[i] * (double)want[i];
+        }
+        const double rel = sqrt(err2 / (ref2 > 0.0 ? ref2 : 1.0));
+        mr->h_worst = rel > mr->h_worst ? rel : mr->h_worst;
+        mr->h_compared++;
+        if (r->force) {
+            (void)RF_HIP_CHECK(hipMemcpy(data, want, count * sizeof(float), hipMemcpyHostToDevice));
+        }
+    }
+    free(want);
+}
+
+/* The model on the dump's prompt, then the drafter's catch-up and drafts from llama.cpp's next
+ * token: each draft must be llama.cpp's. */
+static void run_drafter(const struct rf_qwen4_model *m, struct mtp_run *mr, bool rounding)
+{
+    const struct golden *g = mr->r.g;
+    const struct rf_qwen4_forward_options o = {.max_context = 64,
+                                               .llama_rounding = rounding,
+                                               .trace = mtp_compare,
+                                               .trace_ctx = mr,
+                                               .drafter = true};
+    struct rf_qwen4_forward *f = nullptr;
+    if (!RF_CHECK(rf_qwen4_forward_create(m, &o, &f))) {
+        return;
+    }
+    mr->pass = -1;
+    const uint32_t prompt = (uint32_t)g->input_tokens[0];
+    int32_t drafts[RF_QWEN4_DRAFT_MAX] = {0};
+    uint32_t made = 0;
+    const uint32_t steps = (uint32_t)g->steps - 1;
+    if (RF_CHECK(prompt <= RF_QWEN4_BATCH_MAX && steps <= RF_QWEN4_DRAFT_MAX) &&
+        RF_CHECK(rf_qwen4_forward_batch(f, g->tokens[0], prompt, nullptr, nullptr)) &&
+        RF_CHECK(rf_qwen4_forward_draft(f, g->tokens[1][0], steps, 0.0f, drafts, &made))) {
+        RF_CHECK_UINT_EQ(made, steps);
+        for (uint32_t i = 0; i < made; i++) {
+            if (!RF_CHECK(drafts[i] == g->next_token[i + 1])) {
+                printf("    draft %u: %d, llama.cpp %lld\n", i, drafts[i], g->next_token[i + 1]);
+            }
+        }
+    }
+    RF_CHECK(mr->pass == g->steps - 1);
+    rf_qwen4_forward_free(f);
+}
+
+static void drafter_against_llama_cpp(bool force, bool rounding)
+{
+    const struct rf_qwen4_model *m = mtp_model();
+    const struct golden *g = golden();
+    if (m == nullptr || g == nullptr) {
+        return;
+    }
+    struct mtp_run *mr = calloc(1, sizeof *mr);
+    if (mr == nullptr) {
+        rf_test_fail(__FILE__, __LINE__, "out of memory");
+        return;
+    }
+    mr->r.g = g;
+    mr->r.force = force;
+    mr->r.host = malloc((size_t)RF_QWEN4_BATCH_MAX * RF_QWEN4_VOCAB * sizeof *mr->r.host);
+    if (mr->r.host != nullptr) {
+        run_drafter(m, mr, rounding);
+        const char *what = "free-running, f32:";
+        if (force) {
+            what = "teacher-forced, llama.cpp's rounding:";
+        } else if (rounding) {
+            what = "free-running, llama.cpp's rounding:";
+        }
+        print_stats(what, &mr->r);
+        printf("    %-26s %4zu compared               worst rel err %.3g\n", "mtp_h_input",
+               mr->h_compared, mr->h_worst);
+        RF_CHECK(mr->h_compared == (size_t)g->steps);
+        for (size_t i = 0; i < mr->r.n_names; i++) {
+            const struct name_stats *s = &mr->r.names[i];
+            RF_CHECK(s->compared > 0);
+            if (force) {
+                RF_CHECK(s->mismatches == 0);
+                if (!RF_CHECK(s->worst < 1e-3)) {
+                    printf("    %s: %.3g\n", s->name, s->worst);
+                }
+            }
+        }
+    }
+    free(mr->r.host);
+    free(mr);
+}
+
+RF_TEST(teacher_forced_drafter_matches_llama_cpp)
+{
+    drafter_against_llama_cpp(true, true);
+}
+
+RF_TEST(free_running_drafter_drafts_llama_cpp_tokens)
+{
+    drafter_against_llama_cpp(false, true);
+    drafter_against_llama_cpp(false, false);
+}
+
 #else
 
 static void teacher_forced(bool batched)
@@ -1025,6 +1218,85 @@ RF_TEST(batches_give_single_token_bits)
             check_batches(m, rounding != 0, false, tokens, want, logits);
             check_batches(m, rounding != 0, true, tokens, want, logits);
         }
+    }
+    free(want);
+    free(logits);
+}
+
+/*
+ * Rewinds (options.rewind): batches of the sequence's next tokens padded with other tokens, each
+ * taken back to its real ones, as a speculative round is: every kept token's logits must be
+ * the single run's, bit for bit, and so the next batch's (the recurrent states went back).
+ */
+static void check_rewinds(const struct rf_qwen4_model *m, const int32_t *tokens, const float *want,
+                          float *logits)
+{
+    static const uint32_t keeps[] = {1, 3, 2, 1, 4, 1, 5, 2, 1, 3};
+    static const uint32_t pads[] = {3, 0, 5, 7, 2, 4, 1, 6, 0, 2};
+    const struct rf_qwen4_forward_options o = {.max_context = SEQUENCE + RF_QWEN4_BATCH_MAX,
+                                               .rewind = true};
+    struct rf_qwen4_forward *f = nullptr;
+    if (!RF_CHECK(rf_qwen4_forward_create(m, &o, &f))) {
+        return;
+    }
+    size_t differ = 0;
+    size_t at = 0;
+    for (size_t b = 0; at < SEQUENCE; b++) {
+        const size_t i = b % (sizeof keeps / sizeof *keeps);
+        const uint32_t keep = keeps[i] < SEQUENCE - at ? keeps[i] : (uint32_t)(SEQUENCE - at);
+        uint32_t n = keep + pads[i];
+        n = n < RF_QWEN4_BATCH_MAX ? n : RF_QWEN4_BATCH_MAX;
+        int32_t batch[RF_QWEN4_BATCH_MAX] = {0};
+        for (uint32_t t = 0; t < n; t++) {
+            batch[t] = t < keep ? tokens[at + t] : (int32_t)(1000 + 37 * (at + t));
+        }
+        if (!RF_CHECK(rf_qwen4_forward_batch(f, batch, n, logits, nullptr)) ||
+            !RF_CHECK(rf_qwen4_forward_rewind(f, keep))) {
+            break;
+        }
+        RF_CHECK_UINT_EQ(rf_qwen4_forward_position(f), at + keep);
+        for (uint32_t t = 0; t < keep; t++) {
+            if (!same_bits(logits + (size_t)t * RF_QWEN4_VOCAB, want + (at + t) * RF_QWEN4_VOCAB,
+                           RF_QWEN4_VOCAB)) {
+                differ++;
+                printf("    position %zu (kept %u of %u): other logits\n", at + t, keep, n);
+            }
+        }
+        at += keep;
+    }
+    printf("  rewound batches: %zu of %d positions with other logits\n", differ, SEQUENCE);
+    RF_CHECK(differ == 0);
+    /* what cannot be taken back */
+    int32_t one = tokens[0];
+    RF_CHECK(rf_qwen4_forward_reset(f));
+    RF_CHECK(!rf_qwen4_forward_rewind(f, 1)); /* nothing to take back */
+    RF_CHECK(rf_qwen4_forward_batch(f, &one, 1, nullptr, nullptr));
+    RF_CHECK(!rf_qwen4_forward_rewind(f, 0) && !rf_qwen4_forward_rewind(f, 2));
+    RF_CHECK(rf_qwen4_forward_rewind(f, 1) && rf_qwen4_forward_rewind(f, 1));
+    RF_CHECK(rf_qwen4_forward_prefill(f, tokens, 12, nullptr, nullptr));
+    RF_CHECK(!rf_qwen4_forward_rewind(f, 3)); /* more tokens than slots */
+    rf_qwen4_forward_free(f);
+    /* nor without the option */
+    const struct rf_qwen4_forward_options plain = {.max_context = 4};
+    if (RF_CHECK(rf_qwen4_forward_create(m, &plain, &f))) {
+        RF_CHECK(rf_qwen4_forward_batch(f, &one, 1, nullptr, nullptr));
+        RF_CHECK(!rf_qwen4_forward_rewind(f, 1));
+        rf_qwen4_forward_free(f);
+    }
+}
+
+RF_TEST(rewound_batches_give_single_token_bits)
+{
+    const struct rf_qwen4_model *m = model();
+    const struct golden *g = golden();
+    if (m == nullptr || g == nullptr) {
+        return;
+    }
+    int32_t tokens[SEQUENCE] = {0};
+    float *want = malloc((size_t)SEQUENCE * RF_QWEN4_VOCAB * sizeof *want);
+    float *logits = malloc((size_t)RF_QWEN4_BATCH_MAX * RF_QWEN4_VOCAB * sizeof *logits);
+    if (want != nullptr && logits != nullptr && run_single(m, g, false, tokens, want)) {
+        check_rewinds(m, tokens, want, logits);
     }
     free(want);
     free(logits);

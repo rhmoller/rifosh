@@ -16,6 +16,7 @@
 
 enum {
     RF_QWEN4_LAYERS = 40,
+    RF_QWEN4_MTP_LAYER = RF_QWEN4_LAYERS, /* the drafter's block, after the model's */
     RF_QWEN4_HIDDEN = 2048,
     RF_QWEN4_VOCAB = 248320,
     RF_QWEN4_EOS = 248046, /* <|im_end|> */
@@ -107,6 +108,24 @@ struct rf_qwen4_layer {
     const uint16_t *ple_conv;                                   /* BF16, 8192 x 4 (tap fastest) */
 };
 
+/*
+ * The MTP drafter (llama.cpp's graph_mtp), from its own file: one more layer (attention and
+ * MoE, in the model's layers[RF_QWEN4_MTP_LAYER]) on the model's residual and the next
+ * token's embedding. Its file carries copies of the model's token_embd.weight and
+ * output.weight, which it uses: the published files' are the same bytes (checked once by
+ * hash; at load only their shapes and types), so the drafter uses the model's and leaves its
+ * own on the disk.
+ */
+struct rf_qwen4_mtp {
+    struct rf_gguf gguf; /* the mapped file */
+    uint8_t *device;     /* its block's tensors, on the device */
+    size_t device_size;
+    const float *enorm;         /* RF_QWEN4_HIDDEN: the token's embedding's norm */
+    const float *hnorm;         /* RF_QWEN4_HC_WIDTH: the residual's, one over the 4 streams */
+    struct rf_weight eh_proj;   /* Q4_K, (embedding, a stream of the residual) 4096 -> 2048 */
+    struct rf_qwen4_hc hc_head; /* the final mixer (no injection) before the output */
+};
+
 struct rf_qwen4_model {
     struct rf_gguf gguf; /* the mapped file */
     uint8_t *device;     /* the tensors copied, on the device */
@@ -126,7 +145,8 @@ struct rf_qwen4_model {
 
     struct rf_qwen4_hc hc_head; /* the final mixer, the output norm (no injection) */
     struct rf_weight output;    /* Q6_K, 2048 -> RF_QWEN4_VOCAB */
-    struct rf_qwen4_layer layers[RF_QWEN4_LAYERS];
+    struct rf_qwen4_layer layers[RF_QWEN4_LAYERS + 1]; /* the last the drafter's, if loaded */
+    struct rf_qwen4_mtp *mtp;                          /* or null */
 };
 
 /*
@@ -136,6 +156,14 @@ struct rf_qwen4_model {
 [[nodiscard]] bool rf_qwen4_load(const char *path, struct rf_qwen4_model **out, char *error,
                                  size_t error_size);
 
+/*
+ * Loads the MTP drafter's file for the model (rf_qwen4_mtp): its block onto the device. False
+ * with a message, the model unchanged, if it is not a drafter for this model or one is loaded.
+ */
+[[nodiscard]] bool rf_qwen4_load_mtp(struct rf_qwen4_model *m, const char *path, char *error,
+                                     size_t error_size);
+
+/* Frees the model and its drafter. */
 void rf_qwen4_free(struct rf_qwen4_model *model);
 
 /*

@@ -9,11 +9,13 @@
 
 #ifdef RIFOSH_HAVE_GPU
 #include "rf_draft.h"
+#include "rf_engine.h"
 #include "rf_forward.h"
 #include "rf_model.h"
 #include "rf_ops.h"
 #include "rf_qwen4.h"
 #include "rf_qwen4_forward.h"
+#include "rf_qwen4_spec.h"
 #include "rf_server.h"
 #include "rf_spec.h"
 #include "rf_vocab.h"
@@ -87,7 +89,7 @@ static bool parse_probability(const char *s, float *out)
 
 static bool parse_generate(int argc, char **argv, struct generate_args *a)
 {
-    *a = (struct generate_args){.steps = 32, .context = 4096, .n_draft = 7, .p_min = 0.8f};
+    *a = (struct generate_args){.steps = 32, .context = 4096, .p_min = -1.0f};
     if (argc < 4) {
         return false;
     }
@@ -164,6 +166,26 @@ static bool print_emitted(void *ctx, int32_t token)
     return true;
 }
 
+/* The timing of drafted generation (seconds: the prompt and the decode) and the drafts. */
+static void print_spec_stats(const struct generate_args *a, const struct rf_spec_stats *s,
+                             double seconds)
+{
+    const double decode = seconds - s->prompt_seconds;
+    (void)fprintf(stderr, "prompt: %zu tokens in %.3f s (%.2f tok/s)\n", a->prompt_count,
+                  s->prompt_seconds, (double)a->prompt_count / s->prompt_seconds);
+    if (a->steps > 0) {
+        (void)fprintf(stderr, "decode: %ld tokens in %.3f s (%.2f tok/s, %.2f ms/token)\n",
+                      a->steps, decode, (double)a->steps / decode, 1e3 * decode / (double)a->steps);
+        (void)fprintf(stderr,
+                      "drafts: %u of %u accepted (%.1f%%), %.2f tokens per target pass, %u of %u "
+                      "passes without the drafter\n",
+                      s->accepted, s->drafted,
+                      100.0 * s->accepted / (s->drafted > 0 ? s->drafted : 1),
+                      (double)(s->rounds + s->accepted) / (s->rounds > 0 ? s->rounds : 1),
+                      s->skipped, s->rounds);
+    }
+}
+
 /* Greedy decoding with the drafter: the same text, more tokens per target pass. */
 static int run_speculative(const struct generate_args *a, const struct rf_model *m,
                            const struct rf_vocab *vocab)
@@ -194,8 +216,11 @@ static int run_speculative(const struct generate_args *a, const struct rf_model 
     const double start = now();
     struct rf_spec_stats s;
     struct printer printer = {vocab};
-    const bool ok = rf_spec_generate(f, d, a->prompt, a->prompt_count, (uint32_t)a->steps,
-                                     a->n_draft, a->p_min, print_emitted, &printer, &s);
+    uint32_t n_draft = a->n_draft;
+    float p_min = a->p_min;
+    rf_engine_draft_settings(false, &n_draft, &p_min);
+    const bool ok = rf_spec_generate(f, d, a->prompt, a->prompt_count, (uint32_t)a->steps, n_draft,
+                                     p_min, print_emitted, &printer, &s);
     const double end = now();
     (void)putchar('\n');
     rf_draft_free(d);
@@ -205,19 +230,7 @@ static int run_speculative(const struct generate_args *a, const struct rf_model 
         (void)fputs("rifosh: the forward pass failed\n", stderr);
         return EXIT_FAILURE;
     }
-    const double decode = end - start - s.prompt_seconds;
-    (void)fprintf(stderr, "prompt: %zu tokens in %.3f s (%.2f tok/s)\n", a->prompt_count,
-                  s.prompt_seconds, (double)a->prompt_count / s.prompt_seconds);
-    if (a->steps > 0) {
-        (void)fprintf(stderr, "decode: %ld tokens in %.3f s (%.2f tok/s, %.2f ms/token)\n",
-                      a->steps, decode, (double)a->steps / decode, 1e3 * decode / (double)a->steps);
-        (void)fprintf(stderr,
-                      "drafts: %u of %u accepted (%.1f%%), %.2f tokens per target pass, %u of %u "
-                      "passes without the drafter\n",
-                      s.accepted, s.drafted, 100.0 * s.accepted / (s.drafted > 0 ? s.drafted : 1),
-                      (double)(s.rounds + s.accepted) / (s.rounds > 0 ? s.rounds : 1), s.skipped,
-                      s.rounds);
-    }
+    print_spec_stats(a, &s, end - start);
     return EXIT_SUCCESS;
 }
 
@@ -301,10 +314,48 @@ static bool tokenize_prompt(struct generate_args *a, const struct rf_gguf *gguf)
     return true;
 }
 
-/* Qwen4: greedy decoding, the prompt in prefill passes (no drafter or tiers yet). */
+/* Qwen4 with its MTP drafter (rf_qwen4_spec_generate): the same text, faster. */
+static int run_speculative_qwen4(const struct generate_args *a, const struct rf_qwen4_model *m,
+                                 const struct rf_vocab *vocab)
+{
+    struct rf_qwen4_forward *f = nullptr;
+    const struct rf_qwen4_forward_options o = {.max_context = a->context,
+                                               .llama_rounding = a->llama_rounding,
+                                               .drafter = true,
+                                               .rewind = true};
+    if (!rf_qwen4_forward_create(m, &o, &f)) {
+        (void)fputs("rifosh: cannot set up the forward pass\n", stderr);
+        return EXIT_FAILURE;
+    }
+    for (size_t i = 0; i < a->prompt_count; i++) {
+        print_token(vocab, a->prompt[i]);
+    }
+    const double start = now();
+    struct rf_spec_stats s;
+    struct printer printer = {vocab};
+    uint32_t n_draft = a->n_draft;
+    float p_min = a->p_min;
+    rf_engine_draft_settings(true, &n_draft, &p_min);
+    const bool ok = rf_qwen4_spec_generate(f, a->prompt, a->prompt_count, (uint32_t)a->steps,
+                                           n_draft, p_min, print_emitted, &printer, &s);
+    const double end = now();
+    (void)putchar('\n');
+    rf_qwen4_forward_free(f);
+    if (!ok) {
+        (void)fputs("rifosh: the forward pass failed\n", stderr);
+        return EXIT_FAILURE;
+    }
+    print_spec_stats(a, &s, end - start);
+    return EXIT_SUCCESS;
+}
+
+/* Qwen4: greedy decoding, the prompt in prefill passes (with the drafter if given). */
 static int run_generate_qwen4(const struct generate_args *a, const struct rf_qwen4_model *m,
                               const struct rf_vocab *vocab)
 {
+    if (a->draft != nullptr) {
+        return run_speculative_qwen4(a, m, vocab);
+    }
     struct rf_qwen4_forward *f = nullptr;
     const struct rf_qwen4_forward_options o = {.max_context = a->context,
                                                .llama_rounding = a->llama_rounding};
@@ -349,8 +400,8 @@ static int run_generate_qwen4(const struct generate_args *a, const struct rf_qwe
 
 static int generate_qwen4(struct generate_args *a)
 {
-    if (a->draft != nullptr || a->tier_top != 0) {
-        (void)fputs("rifosh: Qwen4 runs without a drafter or tiers so far\n", stderr);
+    if (a->tier_top != 0) {
+        (void)fputs("rifosh: Qwen4 runs without tiers\n", stderr);
         return EXIT_FAILURE;
     }
     struct rf_qwen4_model *m = nullptr;
@@ -358,6 +409,11 @@ static int generate_qwen4(struct generate_args *a)
     const double start = now();
     if (!rf_qwen4_load(a->model, &m, error, sizeof error)) {
         (void)fprintf(stderr, "rifosh: %s: %s\n", a->model, error);
+        return EXIT_FAILURE;
+    }
+    if (a->draft != nullptr && !rf_qwen4_load_mtp(m, a->draft, error, sizeof error)) {
+        (void)fprintf(stderr, "rifosh: %s: %s\n", a->draft, error);
+        rf_qwen4_free(m);
         return EXIT_FAILURE;
     }
     (void)fprintf(stderr, "loaded %s in %.1f s\n", a->model, now() - start);
@@ -422,7 +478,7 @@ static int generate(struct generate_args *a)
 static bool parse_serve(int argc, char **argv, struct rf_serve_options *o)
 {
     *o = (struct rf_serve_options){
-        .host = "127.0.0.1", .port = 8080, .context = 16384, .n_draft = 7, .p_min = 0.8f};
+        .host = "127.0.0.1", .port = 8080, .context = 16384, .p_min = -1.0f};
     if (argc < 3) {
         return false;
     }
@@ -509,16 +565,17 @@ static const char usage[] =
     "                       [--tier-top K [--tier-tail]]\n"
     "         greedy decoding from a prompt of token ids, or of text tokenized as\n"
     "         llama.cpp does (special tokens such as <|end_message|> included); with a\n"
-    "         DSpark drafter, up to N tokens drafted at a time (default 7), stopping at one\n"
-    "         the drafter gives less than P (default 0.8), and checked in one pass: the\n"
-    "         same text. --tier-top: global attention reads each query's K best keys by\n"
+    "         drafter (Inkling-2's DSpark, Qwen4's MTP head), up to N tokens drafted at a\n"
+    "         time (default 7; Qwen4 3, at most 7), stopping at one the drafter gives less\n"
+    "         than P (default 0.8; Qwen4 0.5), and checked in one pass: the same text. --tier-top: "
+    "global attention reads each query's K best keys by\n"
     "         a 2-bit copy of the keys (and its newest 1024), not all of them; --tier-tail\n"
     "         adds what the rest would give, from the copy. Faster past ~32K, not exact.\n"
     "       rifosh serve MODEL [--host ADDR] [--port N] [--context N] [--alias NAME]\n"
     "                    [--draft DRAFTER [--draft-n N] [--draft-p-min P]]\n"
     "         the OpenAI API (/v1/chat/completions, /v1/completions, /v1/models) on\n"
     "         http://ADDR:N (default 127.0.0.1:8080), context 16384 by default; greedy\n"
-    "         requests use the drafter if given (Inkling-2; Qwen4 runs without one)\n"
+    "         requests use the drafter if given\n"
 #endif
     ;
 

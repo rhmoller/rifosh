@@ -3,6 +3,7 @@
 //
 //   rf_golden_dump -m MODEL.gguf -o OUT_DIR [-p PROMPT | -f PROMPT_FILE] [-n DECODE_STEPS]
 //                  [-t THREADS] [--ngl N] [--filter REGEX] [--top K] [--ubatch N]
+//                  [--mtp MTP.gguf]
 //
 // Step 0 evaluates the whole prompt (special tokens such as <|end_message|> parsed, as
 // llama-cli does); each later step evaluates the greedy next token. Every
@@ -18,6 +19,9 @@
 // each step: the input tokens and the greedy next token; with --top K, also each step's K
 // largest logits ("top STEP id:logit,..."), largest first. Text values (the prompt and the
 // generated text) are written with \\, \t and \n escaped, one line each.
+//
+// With --mtp the dumps are of an MTP drafter's passes instead, the prompt's catch-up and
+// DECODE_STEPS draft steps (see run_mtp).
 //
 // This is a tool, not part of rifosh: it is C++ because llama.cpp is.
 
@@ -61,7 +65,8 @@ struct options {
     int ngl = 0;
     std::string filter = default_filter;
     int top = 0;
-    int ubatch = 0; // tokens a llama.cpp ubatch; 0: the whole prompt at once
+    int ubatch = 0;  // tokens a llama.cpp ubatch; 0: the whole prompt at once
+    std::string mtp; // the MTP drafter's file: dump its passes instead (see run_mtp)
 };
 
 struct dump_state {
@@ -288,6 +293,8 @@ bool parse_options(int argc, char **argv, options &o)
             }
         } else if (arg == "--filter") {
             o.filter = value;
+        } else if (arg == "--mtp") {
+            o.mtp = value;
         } else {
             return false;
         }
@@ -352,6 +359,160 @@ void write_tokens(FILE *meta, const char *key, int step, const std::vector<llama
     std::fputc('\n', meta);
 }
 
+// Writes count rows of width floats under `name`, as a [width, count] F32 tensor.
+bool write_rows(dump_state &s, const char *name, const float *rows, int64_t width, int64_t count)
+{
+    ggml_tensor t{};
+    t.type = GGML_TYPE_F32;
+    t.ne[0] = width;
+    t.ne[1] = count;
+    t.ne[2] = 1;
+    t.ne[3] = 1;
+    t.nb[0] = sizeof(float);
+    t.nb[1] = t.nb[0] * static_cast<size_t>(width);
+    t.nb[2] = t.nb[1] * static_cast<size_t>(count);
+    t.nb[3] = t.nb[2];
+    t.data = const_cast<float *>(rows);
+    std::snprintf(t.name, sizeof t.name, "%s", name);
+    const bool ok = write_tensor(s, &t, name);
+    s.order++;
+    return ok;
+}
+
+// One pass of the MTP context: tokens at positions pos0, pos0 + 1, ..., token i paired with
+// state row i (width floats each); the last one's logits and h_nextn out.
+bool mtp_pass(llama_context *ctx, const std::vector<llama_token> &tokens, int pos0,
+              const std::vector<float> &states, int64_t width, std::vector<float> &logits,
+              std::vector<float> &h_nextn)
+{
+    llama_batch_ext *batch = llama_batch_ext_init(ctx);
+    bool ok = batch != nullptr;
+    int32_t last = -1;
+    for (size_t i = 0; i < tokens.size() && ok; i++) {
+        const int32_t idx = llama_batch_ext_add_token(batch, 0, tokens[i]);
+        const llama_pos pos[4] = {pos0 + static_cast<int>(i), 0, 0, 0};
+        const llama_embd state = {states.data() + i * static_cast<size_t>(width), 1,
+                                  static_cast<size_t>(width)};
+        ok = idx >= 0 && llama_batch_ext_set_pos(batch, idx, pos) &&
+             llama_batch_ext_set_embd_state(batch, idx, state) &&
+             llama_batch_ext_set_output_logits(batch, idx, i + 1 == tokens.size());
+        last = idx;
+    }
+    ok = ok && llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch) == 0;
+    if (ok) {
+        const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
+        const float *l = llama_get_logits_ith(ctx, last);
+        const float *h = llama_get_embeddings_nextn_ith(ctx, last);
+        ok = l != nullptr && h != nullptr;
+        if (ok) {
+            logits.assign(l, l + n_vocab);
+            h_nextn.assign(h, h + width);
+        }
+    }
+    if (batch != nullptr) {
+        llama_batch_ext_free(batch);
+    }
+    return ok;
+}
+
+// --mtp: the target evaluates the prompt (not dumped) and gives its h_nextn rows, written as
+// "h_tgt" [width, prompt] in step 0. Step 0 is then the MTP context catching up on the prompt:
+// token i at position i paired with the target's row i - 1 (zeros for the first), as
+// llama.cpp's draft-mtp driver pairs them. Step k >= 1 is draft step k: the target's greedy
+// next token (k = 1) or the last draft at position prompt - 1 + k, paired with the target's last
+// row (k = 1) or the previous step's h_nextn. "input" and "next" record each step's tokens
+// and greedy pick (the target's own next token as "target_next").
+int run_mtp(const options &o, dump_state &s, FILE *meta, llama_model *model, llama_context *ctx_tgt,
+            llama_context_params cp, const std::vector<llama_token> &tokens)
+{
+    llama_model_params mp = llama_model_default_params();
+    mp.n_gpu_layers = o.ngl;
+    mp.load_mtp = true;
+    llama_model *mtp = llama_model_load_from_file(o.mtp.c_str(), mp);
+    if (mtp == nullptr) {
+        std::fprintf(stderr, "cannot load %s\n", o.mtp.c_str());
+        return 1;
+    }
+    const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
+    const int64_t width = llama_model_n_embd_out(model);
+    const int n = static_cast<int>(tokens.size());
+    std::vector<llama_token> prompt = tokens;
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+    if (llama_decode(ctx_tgt, llama_batch_get_one(prompt.data(), n)) != 0) {
+#pragma GCC diagnostic pop
+        std::fputs("the target's prompt pass failed\n", stderr);
+        return 1;
+    }
+    const float *rows = llama_get_embeddings_nextn(ctx_tgt);
+    if (rows == nullptr) {
+        std::fputs("the target gave no h_nextn rows\n", stderr);
+        return 1;
+    }
+    const std::vector<float> h(rows, rows + static_cast<size_t>(n) * width);
+    const llama_token target_next = argmax(llama_get_logits_ith(ctx_tgt, -1), n_vocab);
+    write_tokens(meta, "target_next", 0, {target_next});
+    std::fprintf(meta, "mtp\t%s\n", o.mtp.c_str());
+
+    cp.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
+    cp.ctx_other = ctx_tgt;
+    cp.cb_eval = eval_callback;
+    cp.cb_eval_user_data = &s;
+    llama_context *ctx = llama_init_from_model(mtp, cp);
+    if (ctx == nullptr) {
+        std::fputs("cannot create the MTP context\n", stderr);
+        return 1;
+    }
+    llama_set_embeddings_nextn(ctx, true, true);
+
+    std::vector<float> logits;
+    std::vector<float> h_nextn;
+    int status = 0;
+    llama_token draft = target_next;
+    for (int step = 0; step <= o.decode_steps; step++) {
+        s.step = step;
+        s.order = 0;
+        char step_dir[32];
+        std::snprintf(step_dir, sizeof step_dir, "step-%03d", step);
+        std::filesystem::create_directories(s.out_dir / step_dir);
+        std::vector<llama_token> input;
+        std::vector<float> states;
+        int pos0 = 0;
+        if (step == 0) {
+            if (!write_rows(s, "h_tgt", h.data(), width, n)) {
+                status = 1;
+                break;
+            }
+            input = tokens;
+            states.assign(static_cast<size_t>(width), 0.0f);
+            states.insert(states.end(), h.begin(), h.end() - width);
+        } else {
+            input = {draft};
+            pos0 = n - 1 + step;
+            states = step == 1 ? std::vector<float>(h.end() - width, h.end()) : h_nextn;
+        }
+        if (!mtp_pass(ctx, input, pos0, states, width, logits, h_nextn) || s.failed) {
+            std::fprintf(stderr, "MTP step %d failed\n", step);
+            status = 1;
+            break;
+        }
+        const llama_token next = argmax(logits.data(), n_vocab);
+        write_tokens(meta, "input", step, input);
+        write_tokens(meta, "next", step, {next});
+        if (o.top > 0) {
+            write_top(meta, step, logits.data(), n_vocab, o.top);
+        }
+        std::fprintf(stderr, "MTP step %d: %zu tokens in, %d tensors, next token %d\n", step,
+                     input.size(), s.order, next);
+        if (step > 0) {
+            draft = next;
+        }
+    }
+    llama_free(ctx);
+    llama_model_free(mtp);
+    return status;
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -361,7 +522,7 @@ int main(int argc, char **argv)
         std::fputs(
             "usage: rf_golden_dump -m MODEL.gguf -o OUT_DIR [-p PROMPT | -f PROMPT_FILE]\n"
             "                      [-n DECODE_STEPS] [-t THREADS] [--ngl N] [--filter REGEX]\n"
-            "                      [--top K]\n",
+            "                      [--top K] [--ubatch N] [--mtp MTP.gguf]\n",
             stderr);
         return 2;
     }
@@ -414,8 +575,11 @@ int main(int argc, char **argv)
     // With the model on the CPU, keep every op there: by default llama.cpp moves large batches
     // of host-weight matmuls to the GPU.
     cp.op_offload = o.ngl > 0;
-    cp.cb_eval = eval_callback;
-    cp.cb_eval_user_data = &s;
+    const llama_context_params cp_plain = cp;
+    if (o.mtp.empty()) {
+        cp.cb_eval = eval_callback;
+        cp.cb_eval_user_data = &s;
+    }
     llama_context *ctx = llama_init_from_model(model, cp);
     if (ctx == nullptr) {
         std::fputs("cannot create context\n", stderr);
@@ -440,6 +604,18 @@ int main(int argc, char **argv)
     std::fprintf(meta, "filter\t%s\n", o.filter.c_str());
     write_text(meta, "prompt", o.prompt);
     std::fprintf(meta, "n_vocab\t%d\n", llama_vocab_n_tokens(vocab));
+    if (!o.mtp.empty()) {
+        llama_set_embeddings_nextn(ctx, true, false);
+        const int status = run_mtp(o, s, meta, model, ctx, cp_plain, tokens);
+        std::fclose(meta);
+        std::fclose(s.index);
+        std::fprintf(stderr, "%zu tensors, %.1f MiB in %s\n", s.files,
+                     static_cast<double>(s.bytes) / (1 << 20), o.out_dir.c_str());
+        llama_free(ctx);
+        llama_model_free(model);
+        llama_backend_free();
+        return status;
+    }
 
     std::vector<llama_token> input = tokens;
     std::string text = o.prompt;

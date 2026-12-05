@@ -44,37 +44,39 @@ static bool prefill(struct rf_forward *f, struct rf_draft *d, const int32_t *pro
     return true;
 }
 
-/*
- * When to leave the drafter out. After a round whose drafter made nothing, the next rounds do
- * not ask it (on prose such rounds come in runs, and the drafter costs ~4 ms a round even
- * then): 1 miss skips nothing, 2 in a row skip 1 round, 3 skip 2, then 4, up to
- * RF_SPEC_MAX_SKIP.
- */
-struct backoff {
-    uint32_t misses;
-    uint32_t skip;
-};
-
-/* This round's drafts after `next` (none while backing off); false on an error. */
-static bool draft(struct rf_draft *d, struct backoff *b, int32_t next, uint32_t most, float p_min,
-                  int32_t *drafts, uint32_t *k, struct rf_spec_stats *stats)
+bool rf_spec_backoff_ask(struct rf_spec_backoff *b, struct rf_spec_stats *stats)
 {
-    *k = 0;
     if (b->skip > 0) {
         b->skip--;
         stats->skipped++;
-        return true;
-    }
-    if (!rf_draft_block(d, next, most, p_min, drafts, k)) {
         return false;
     }
-    if (*k > 0) {
+    return true;
+}
+
+void rf_spec_backoff_made(struct rf_spec_backoff *b, uint32_t made)
+{
+    if (made > 0) {
         b->misses = 0;
     } else if (b->misses < 8) {
         b->misses++;
     }
     const uint32_t skip = b->misses < 2 ? 0 : 1U << (b->misses - 2);
     b->skip = skip < RF_SPEC_MAX_SKIP ? skip : RF_SPEC_MAX_SKIP;
+}
+
+/* This round's drafts after `next` (none while backing off); false on an error. */
+static bool draft(struct rf_draft *d, struct rf_spec_backoff *b, int32_t next, uint32_t most,
+                  float p_min, int32_t *drafts, uint32_t *k, struct rf_spec_stats *stats)
+{
+    *k = 0;
+    if (!rf_spec_backoff_ask(b, stats)) {
+        return true;
+    }
+    if (!rf_draft_block(d, next, most, p_min, drafts, k)) {
+        return false;
+    }
+    rf_spec_backoff_made(b, *k);
     return true;
 }
 
@@ -128,7 +130,7 @@ bool rf_spec_generate(struct rf_forward *f, struct rf_draft *d, const int32_t *p
         return false;
     }
     stats->prompt_seconds = now() - start;
-    struct backoff b = {0};
+    struct rf_spec_backoff b = {0};
     uint32_t emitted = 0;
     while (emitted < steps) {
         emitted++;

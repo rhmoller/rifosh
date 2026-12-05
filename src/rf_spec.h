@@ -20,8 +20,31 @@
 typedef bool (*rf_emit_fn)(void *ctx, int32_t token);
 
 enum {
-    RF_SPEC_MAX_SKIP = 8 /* rounds without the drafter, at most, after it made nothing */
+    RF_SPEC_MAX_SKIP = 8, /* rounds without the drafter, at most, after it made nothing */
+    RF_SPEC_N_DRAFT = 7   /* drafts a round by default */
 };
+
+/* a draft's least probability by default */
+#define RF_SPEC_P_MIN 0.8f
+
+/*
+ * When to leave the drafter out. After a round whose drafter made nothing, the next rounds do
+ * not ask it (on prose such rounds come in runs, and a drafter costs a few ms a round even
+ * then): 1 miss skips nothing, 2 in a row skip 1 round, 3 skip 2, then 4, up to
+ * RF_SPEC_MAX_SKIP.
+ */
+struct rf_spec_backoff {
+    uint32_t misses;
+    uint32_t skip;
+};
+
+struct rf_spec_stats;
+
+/* Whether this round asks the drafter; a round that does not is counted as skipped. */
+[[nodiscard]] bool rf_spec_backoff_ask(struct rf_spec_backoff *b, struct rf_spec_stats *stats);
+
+/* What the drafter made when asked: how many drafts. */
+void rf_spec_backoff_made(struct rf_spec_backoff *b, uint32_t made);
 
 struct rf_spec_stats {
     uint32_t rounds;   /* target passes after the prompt */

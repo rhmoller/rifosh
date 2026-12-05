@@ -28,6 +28,7 @@ if(RIFOSH_HIP)
         rf_model.c
         rf_qwen4.c
         rf_qwen4_forward.c
+        rf_qwen4_spec.c
         rf_server.c
         rf_spec.c
         kernels/draft.hip
@@ -45,8 +46,8 @@ if(RIFOSH_HIP)
         kernels/qwen4_prefill.hip)
     target_include_directories(rifosh_gpu PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
     target_link_libraries(rifosh_gpu PUBLIC rifosh_core hip::host PRIVATE rifosh_options)
-    # rf_spec.c times the prompt (clock_gettime).
-    set_source_files_properties(rf_spec.c rf_server.c PROPERTIES
+    # rf_spec.c and rf_qwen4_spec.c time the prompt (clock_gettime).
+    set_source_files_properties(rf_spec.c rf_qwen4_spec.c rf_server.c PROPERTIES
         COMPILE_DEFINITIONS _POSIX_C_SOURCE=200809L)
 endif()
 

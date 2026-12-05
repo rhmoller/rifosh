@@ -14,15 +14,20 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* The tensors that stay in the mapping, gathered a few rows a token on the host:
- * token_embd.weight and per_layer_token_embd.weight. */
+/* The tensors the device copy leaves out: in the model's file the ones that stay in the
+ * mapping, gathered a few rows a token on the host (token_embd.weight and
+ * per_layer_token_embd.weight); in the drafter's, its copies of the model's token_embd.weight
+ * and output.weight. */
 enum {
     HOST_TENSORS = 2
 };
 
-/* Loading context: the model being filled and where to report the first problem. */
+/* Loading context: the model being filled, the file being read and where to report the first
+ * problem. */
 struct loader {
     struct rf_qwen4_model *m;
+    const struct rf_gguf *g;
+    uint8_t *device; /* the file's device copy; null in the checking pass */
     const struct rf_gguf_tensor *host[HOST_TENSORS];
     char *error;
     size_t error_size;
@@ -47,7 +52,7 @@ struct loader {
 static const struct rf_gguf_tensor *find(struct loader *l, const char *name, uint32_t ndim,
                                          const uint64_t *ne)
 {
-    const struct rf_gguf_tensor *t = rf_gguf_find_tensor(&l->m->gguf, name);
+    const struct rf_gguf_tensor *t = rf_gguf_find_tensor(l->g, name);
     if (t == nullptr) {
         fail(l, "tensor %s is missing", name);
         return nullptr;
@@ -67,7 +72,7 @@ static const struct rf_gguf_tensor *find(struct loader *l, const char *name, uin
  * the bytes of the host tensors before it. Null until the copy exists (the checking pass). */
 static const void *device_data(const struct loader *l, const struct rf_gguf_tensor *t)
 {
-    if (t == nullptr || l->m->device == nullptr) {
+    if (t == nullptr || l->device == nullptr) {
         return nullptr;
     }
     uint64_t offset = t->offset;
@@ -76,7 +81,7 @@ static const void *device_data(const struct loader *l, const struct rf_gguf_tens
             offset -= l->host[i]->size;
         }
     }
-    return l->m->device + offset;
+    return l->device + offset;
 }
 
 /* An F32 vector of n values (or a matrix of n x ne1), on the device. */
@@ -114,7 +119,7 @@ static void expect_uint(struct loader *l, const char *key, uint64_t want)
     uint64_t value = 0;
     char full[96];
     (void)snprintf(full, sizeof full, "qwen4exp.%s", key);
-    if (!rf_gguf_get_uint(&l->m->gguf, full, &value) || value != want) {
+    if (!rf_gguf_get_uint(l->g, full, &value) || value != want) {
         fail(l, "key %s is not %llu", full, (unsigned long long)want);
     }
 }
@@ -124,7 +129,7 @@ static float hparam_float(struct loader *l, const char *key)
     double value = 0.0;
     char full[96];
     (void)snprintf(full, sizeof full, "qwen4exp.%s", key);
-    if (!rf_gguf_get_float(&l->m->gguf, full, &value)) {
+    if (!rf_gguf_get_float(l->g, full, &value)) {
         fail(l, "key %s is missing", full);
     }
     return (float)value;
@@ -163,7 +168,7 @@ static void read_array(struct loader *l, const char *key, uint64_t n, uint64_t *
 {
     char full[96];
     (void)snprintf(full, sizeof full, "qwen4exp.%s", key);
-    const struct rf_gguf_kv *kv = rf_gguf_find_kv(&l->m->gguf, full);
+    const struct rf_gguf_kv *kv = rf_gguf_find_kv(l->g, full);
     if (kv == nullptr || kv->type != RF_GGUF_ARRAY || kv->value.array.count != n) {
         fail(l, "key %s is not an array of %llu", full, (unsigned long long)n);
         return;
@@ -176,10 +181,11 @@ static void read_array(struct loader *l, const char *key, uint64_t n, uint64_t *
     }
 }
 
-static void check_architecture(struct loader *l)
+/* The architecture and the keys the model and its drafter share. */
+static void check_shared_keys(struct loader *l)
 {
     struct rf_gguf_string arch = {0};
-    if (!rf_gguf_get_string(&l->m->gguf, "general.architecture", &arch) ||
+    if (!rf_gguf_get_string(l->g, "general.architecture", &arch) ||
         !rf_gguf_string_eq(arch, "qwen4exp")) {
         fail(l, "not a qwen4exp model");
         return;
@@ -188,7 +194,6 @@ static void check_architecture(struct loader *l)
         const char *key;
         uint64_t value;
     } fixed[] = {
-        {"block_count", RF_QWEN4_LAYERS},
         {"embedding_length", RF_QWEN4_HIDDEN},
         {"attention.head_count", RF_QWEN4_HEADS},
         {"attention.head_count_kv", RF_QWEN4_KV_HEADS},
@@ -200,16 +205,33 @@ static void check_architecture(struct loader *l)
         {"expert_used_count", RF_QWEN4_EXPERTS_USED},
         {"expert_feed_forward_length", RF_QWEN4_EXPERT_FF},
         {"expert_shared_feed_forward_length", RF_QWEN4_SHARED_FF},
-        {"ssm.conv_kernel", RF_QWEN4_SSM_CONV},
-        {"ssm.state_size", RF_QWEN4_SSM_DIM},
-        {"ssm.group_count", RF_QWEN4_SSM_K_HEADS},
-        {"ssm.time_step_rank", RF_QWEN4_SSM_V_HEADS},
-        {"ssm.inner_size", RF_QWEN4_SSM_INNER},
         {"hyper_connection.count", RF_QWEN4_HC},
         {"hyper_connection.low_rank", RF_QWEN4_HC_RANK},
         {"attention.indexer.head_count", RF_QWEN4_INDEXER_HEADS},
         {"attention.indexer.key_length", RF_QWEN4_INDEXER_DIM},
         {"attention.indexer.top_k", RF_QWEN4_INDEXER_TOP_K},
+    };
+    for (size_t i = 0; i < sizeof fixed / sizeof fixed[0]; i++) {
+        expect_uint(l, fixed[i].key, fixed[i].value);
+    }
+}
+
+static void check_architecture(struct loader *l)
+{
+    check_shared_keys(l);
+    if (!l->ok) {
+        return;
+    }
+    static const struct {
+        const char *key;
+        uint64_t value;
+    } fixed[] = {
+        {"block_count", RF_QWEN4_LAYERS},
+        {"ssm.conv_kernel", RF_QWEN4_SSM_CONV},
+        {"ssm.state_size", RF_QWEN4_SSM_DIM},
+        {"ssm.group_count", RF_QWEN4_SSM_K_HEADS},
+        {"ssm.time_step_rank", RF_QWEN4_SSM_V_HEADS},
+        {"ssm.inner_size", RF_QWEN4_SSM_INNER},
         {"ple.ngram_size", RF_QWEN4_PLE_NGRAM},
         {"ple.heads_per_ngram", RF_QWEN4_PLE_HEADS / (RF_QWEN4_PLE_NGRAM - 1)},
         {"ple.conv_kernel", RF_QWEN4_PLE_CONV},
@@ -251,7 +273,7 @@ static void check_architecture(struct loader *l)
     read_array(l, "ple.head_offsets", RF_QWEN4_PLE_HEADS, m->ple_offsets);
     read_array(l, "ple.head_vocab_sizes", RF_QWEN4_PLE_HEADS, m->ple_vocab);
     uint64_t eos = 0;
-    if (!rf_gguf_get_uint(&m->gguf, "qwen4exp.ple.eos_token_id", &eos) || eos >= RF_QWEN4_VOCAB) {
+    if (!rf_gguf_get_uint(l->g, "qwen4exp.ple.eos_token_id", &eos) || eos >= RF_QWEN4_VOCAB) {
         fail(l, "key qwen4exp.ple.eos_token_id is missing or out of range");
     }
     m->ple_eos = (int32_t)eos;
@@ -343,7 +365,7 @@ static void load_ple(struct loader *l, uint32_t i, struct rf_qwen4_layer *y)
     y->ple_norm_query = vector(l, NAME("ple_norm_query.weight"), RF_QWEN4_HC_WIDTH, 1);
     y->ple_norm_conv = vector(l, NAME("ple_norm_conv.weight"), RF_QWEN4_HC_WIDTH, 1);
     /* [4, 8192], or [4, 1, 8192] as the converter may write it */
-    const struct rf_gguf_tensor *t = rf_gguf_find_tensor(&l->m->gguf, NAME("ple_conv1d.weight"));
+    const struct rf_gguf_tensor *t = rf_gguf_find_tensor(l->g, NAME("ple_conv1d.weight"));
     if (t == nullptr || t->type != RF_BF16 || t->ne[0] != RF_QWEN4_PLE_CONV ||
         t->ne[1] * t->ne[2] * t->ne[3] != RF_QWEN4_HC_WIDTH ||
         (t->ne[1] != 1 && t->ne[1] != RF_QWEN4_HC_WIDTH)) {
@@ -362,7 +384,7 @@ static void load_tensors(struct loader *l)
     if (embd != nullptr && embd->type != RF_Q4_K) {
         fail(l, "token_embd.weight is not q4_K");
     }
-    const struct rf_gguf_tensor *ple = rf_gguf_find_tensor(&m->gguf, "per_layer_token_embd.weight");
+    const struct rf_gguf_tensor *ple = rf_gguf_find_tensor(l->g, "per_layer_token_embd.weight");
     if (ple == nullptr || ple->ndim != 2 || ple->ne[0] != RF_QWEN4_PLE_DIM ||
         ple->type != RF_Q5_0) {
         fail(l, "per_layer_token_embd.weight is missing or not q5_0 rows of %d", RF_QWEN4_PLE_DIM);
@@ -402,21 +424,22 @@ static void load_tensors(struct loader *l)
     }
 }
 
-/* Copies the data section to the device, without the host tensors, from the mapping. */
-static bool upload(struct loader *l)
+/* Copies the file's data section to the device, without the host tensors, from the mapping:
+ * into l->device and *size. */
+static bool upload(struct loader *l, size_t *size)
 {
-    struct rf_qwen4_model *m = l->m;
-    const size_t total = m->gguf.file_size - (size_t)(m->gguf.data - m->gguf.file);
-    m->device_size = total;
+    const struct rf_gguf *g = l->g;
+    const size_t total = g->file_size - (size_t)(g->data - g->file);
+    *size = total;
     for (size_t i = 0; i < HOST_TENSORS; i++) {
-        m->device_size -= l->host[i]->size;
+        *size -= l->host[i]->size;
     }
     void *device = nullptr;
-    if (!RF_HIP_CHECK(hipMalloc(&device, m->device_size))) {
-        fail(l, "cannot allocate %zu bytes of device memory", m->device_size);
+    if (!RF_HIP_CHECK(hipMalloc(&device, *size))) {
+        fail(l, "cannot allocate %zu bytes of device memory", *size);
         return false;
     }
-    m->device = device;
+    l->device = device;
     const size_t piece = (size_t)256 << 20;
     size_t to = 0;
     for (size_t from = 0; from < total;) {
@@ -432,7 +455,7 @@ static bool upload(struct loader *l)
         while (from < end) {
             const size_t n = end - from < piece ? end - from : piece;
             if (!RF_HIP_CHECK(
-                    hipMemcpy(m->device + to, m->gguf.data + from, n, hipMemcpyHostToDevice))) {
+                    hipMemcpy(l->device + to, g->data + from, n, hipMemcpyHostToDevice))) {
                 fail(l, "copying the weights to the device failed");
                 return false;
             }
@@ -451,7 +474,7 @@ bool rf_qwen4_load(const char *path, struct rf_qwen4_model **out, char *error, s
         (void)snprintf(error, error_size, "out of memory");
         return false;
     }
-    struct loader l = {.m = m, .error = error, .error_size = error_size, .ok = true};
+    struct loader l = {.m = m, .g = &m->gguf, .error = error, .error_size = error_size, .ok = true};
     if (!rf_gguf_open(path, &m->gguf, error, error_size)) {
         free(m);
         return false;
@@ -462,9 +485,10 @@ bool rf_qwen4_load(const char *path, struct rf_qwen4_model **out, char *error, s
     if (l.ok) {
         load_tensors(&l);
     }
-    if (l.ok && upload(&l)) {
+    if (l.ok && upload(&l, &m->device_size)) {
         load_tensors(&l);
     }
+    m->device = l.device;
     if (!l.ok) {
         rf_qwen4_free(m);
         return false;
@@ -473,11 +497,127 @@ bool rf_qwen4_load(const char *path, struct rf_qwen4_model **out, char *error, s
     return true;
 }
 
+/* ------------------------------------------------------------------- the drafter */
+
+/* Whether two floats have the same bits. */
+static bool same_float(float a, float b)
+{
+    uint32_t x = 0;
+    uint32_t y = 0;
+    memcpy(&x, &a, sizeof x);
+    memcpy(&y, &b, sizeof y);
+    return x == y;
+}
+
+static void check_mtp_architecture(struct loader *l)
+{
+    check_shared_keys(l);
+    expect_uint(l, "block_count", RF_QWEN4_LAYERS + 1);
+    expect_uint(l, "nextn_predict_layers", 1);
+    uint64_t recurrent[RF_QWEN4_LAYERS + 1] = {0};
+    uint64_t compress[RF_QWEN4_LAYERS + 1] = {0};
+    read_array(l, "attention.recurrent_layers", RF_QWEN4_LAYERS + 1, recurrent);
+    read_array(l, "attention.compress_ratios", RF_QWEN4_LAYERS + 1, compress);
+    if (l->ok &&
+        (recurrent[RF_QWEN4_MTP_LAYER] != 0 || compress[RF_QWEN4_MTP_LAYER] != RF_QWEN4_COMPRESS)) {
+        fail(l, "the drafter's layer is not attention as rifosh expects");
+    }
+    const float eps = hparam_float(l, "attention.layer_norm_rms_epsilon");
+    const float base = hparam_float(l, "rope.freq_base");
+    if (l->ok && (!same_float(eps, l->m->rms_eps) || !same_float(base, l->m->rope_base))) {
+        fail(l, "the drafter's norm epsilon or rope base is not the model's");
+    }
+}
+
+static void load_mtp_tensors(struct loader *l)
+{
+    struct rf_qwen4_model *m = l->m;
+    const uint64_t embd_ne[2] = {RF_QWEN4_HIDDEN, RF_QWEN4_VOCAB};
+    const struct rf_gguf_tensor *embd = find(l, "token_embd.weight", 2, embd_ne);
+    const struct rf_gguf_tensor *out = find(l, "output.weight", 2, embd_ne);
+    if (!l->ok || embd == nullptr || out == nullptr) {
+        return;
+    }
+    if (embd->type != RF_Q4_K || out->type != m->output.type) {
+        fail(l, "the drafter's token_embd.weight or output.weight is not the model's type");
+        return;
+    }
+    l->host[0] = embd;
+    l->host[1] = out;
+    const uint32_t i = RF_QWEN4_MTP_LAYER;
+    struct rf_qwen4_layer *y = &m->layers[i];
+    y->attention = true;
+    char prefix[32];
+    (void)snprintf(prefix, sizeof prefix, "blk.%u.hc_attn", i);
+    load_hc(l, prefix, true, &y->hc_attn);
+    (void)snprintf(prefix, sizeof prefix, "blk.%u.hc_ffn", i);
+    load_hc(l, prefix, true, &y->hc_ffn);
+    load_attention(l, i, y);
+    load_ffn(l, i, y);
+    struct rf_qwen4_mtp *d = m->mtp;
+    char name[96];
+#define NAME(suffix) ((void)snprintf(name, sizeof name, "blk.%u.nextn." suffix, i), name)
+    d->enorm = vector(l, NAME("enorm.weight"), RF_QWEN4_HIDDEN, 1);
+    d->hnorm = vector(l, NAME("hnorm.weight"), RF_QWEN4_HC_WIDTH, 1);
+    d->eh_proj =
+        matrix(l, NAME("eh_proj.weight"), (uint64_t)2 * RF_QWEN4_HIDDEN, RF_QWEN4_HIDDEN, 1);
+    load_hc(l, NAME("hc_head"), false, &d->hc_head);
+#undef NAME
+}
+
+static void free_mtp(struct rf_qwen4_model *m)
+{
+    if (m->mtp == nullptr) {
+        return;
+    }
+    if (m->mtp->device != nullptr) {
+        (void)RF_HIP_CHECK(hipFree(m->mtp->device));
+    }
+    rf_gguf_free(&m->mtp->gguf);
+    free(m->mtp);
+    m->mtp = nullptr;
+    m->layers[RF_QWEN4_MTP_LAYER] = (struct rf_qwen4_layer){0};
+}
+
+bool rf_qwen4_load_mtp(struct rf_qwen4_model *m, const char *path, char *error, size_t error_size)
+{
+    if (m->mtp != nullptr) {
+        (void)snprintf(error, error_size, "a drafter is loaded already");
+        return false;
+    }
+    m->mtp = calloc(1, sizeof *m->mtp);
+    if (m->mtp == nullptr) {
+        (void)snprintf(error, error_size, "out of memory");
+        return false;
+    }
+    struct loader l = {
+        .m = m, .g = &m->mtp->gguf, .error = error, .error_size = error_size, .ok = true};
+    if (!rf_gguf_open(path, &m->mtp->gguf, error, error_size)) {
+        free(m->mtp);
+        m->mtp = nullptr;
+        return false;
+    }
+    check_mtp_architecture(&l);
+    if (l.ok) {
+        load_mtp_tensors(&l);
+    }
+    if (l.ok && upload(&l, &m->mtp->device_size)) {
+        load_mtp_tensors(&l);
+    }
+    m->mtp->device = l.device;
+    if (!l.ok) {
+        free_mtp(m);
+        return false;
+    }
+    return true;
+}
+
 void rf_qwen4_free(struct rf_qwen4_model *model)
 {
     if (model == nullptr) {
         return;
     }
+    free_mtp(model);
     if (model->device != nullptr) {
         (void)RF_HIP_CHECK(hipFree(model->device));
     }

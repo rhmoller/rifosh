@@ -4,6 +4,9 @@
  * gathers must give what llama.cpp's graph gathered: the token embeddings (model.input_embed)
  * and the PLE n-gram rows (ple_embd), from the golden dump's prompt.
  *
+ * The drafter (rf_qwen4_load_mtp, RIFOSH_QWEN4_MTP): its block's tensors on the device, its
+ * copies of the embedding and the output left out.
+ *
  * Needs RIFOSH_QWEN4, RIFOSH_QWEN4_GOLDEN_DIR (tools/golden.sh with llama.cpp master) and a GPU.
  * Labels: model, gpu.
  */
@@ -47,9 +50,13 @@ static struct rf_qwen4_model *model(void)
 }
 
 /* The device bytes of the tensor named, back on the host (first and last up to n bytes). */
-static bool same_bytes(const struct rf_qwen4_model *m, const uint8_t *device,
+static bool same_bytes(const struct rf_qwen4_model *m, const void *at,
                        const struct rf_gguf_tensor *t)
 {
+    const uint8_t *device = at;
+    if (device == nullptr) {
+        return false;
+    }
     enum {
         N = 64
     };
@@ -209,4 +216,81 @@ RF_TEST(ple_window_is_cut_at_eos)
     rf_qwen4_ple_rows(m, own, 1, a);
     rf_qwen4_ple_rows(m, other, 1, b);
     RF_CHECK(memcmp(a, b, sizeof a) != 0);
+}
+
+/* The model with its drafter (RIFOSH_QWEN4_MTP), loaded once; null after a skip. */
+static struct rf_qwen4_model *with_mtp(void)
+{
+    struct rf_qwen4_model *m = model();
+    if (m == nullptr || m->mtp != nullptr) {
+        return m;
+    }
+    const char *path = getenv("RIFOSH_QWEN4_MTP");
+    if (path == nullptr || *path == '\0') {
+        RF_SKIP("RIFOSH_QWEN4_MTP is not set (mtp-Qwen4-35B-A3B-Q4_K_M.gguf)");
+    }
+    char error[256];
+    if (!rf_qwen4_load_mtp(m, path, error, sizeof error)) {
+        rf_test_fail(__FILE__, __LINE__, "%s", error);
+        return nullptr;
+    }
+    return m;
+}
+
+RF_TEST(drafter_copy_holds_its_block)
+{
+    const struct rf_qwen4_model *m = with_mtp();
+    if (m == nullptr) {
+        return;
+    }
+    const struct rf_gguf *g = &m->mtp->gguf;
+    const struct rf_gguf_tensor *embd = rf_gguf_find_tensor(g, "token_embd.weight");
+    const struct rf_gguf_tensor *out = rf_gguf_find_tensor(g, "output.weight");
+    RF_CHECK(embd != nullptr && out != nullptr);
+    if (embd == nullptr || out == nullptr) {
+        return;
+    }
+    RF_CHECK_UINT_EQ(m->mtp->device_size,
+                     g->file_size - (size_t)(g->data - g->file) - embd->size - out->size);
+    const struct rf_qwen4_layer *y = &m->layers[RF_QWEN4_MTP_LAYER];
+    const struct {
+        const char *name;
+        const void *data;
+    } tensors[] = {
+        {"blk.40.attn_q.weight", y->q.data},
+        {"blk.40.attn_v.weight", y->v.data},
+        {"blk.40.ffn_down_exps.weight", y->down_exps.data},
+        {"blk.40.hc_attn_down_inject.weight", y->hc_attn.down.data},
+        {"blk.40.hc_ffn_up.weight", y->hc_ffn.up.data},
+        {"blk.40.indexer.k_proj.weight", y->index_k.data},
+        {"blk.40.nextn.eh_proj.weight", m->mtp->eh_proj.data},
+        {"blk.40.nextn.enorm.weight", m->mtp->enorm},
+        {"blk.40.nextn.hnorm.weight", m->mtp->hnorm},
+        {"blk.40.nextn.hc_head_norm.weight", m->mtp->hc_head.norm},
+        {"blk.40.nextn.hc_head_down.weight", m->mtp->hc_head.down.data},
+        {"blk.40.nextn.hc_head_up.weight", m->mtp->hc_head.up.data},
+    };
+    for (size_t i = 0; i < sizeof tensors / sizeof tensors[0]; i++) {
+        const struct rf_gguf_tensor *t = rf_gguf_find_tensor(g, tensors[i].name);
+        RF_REQUIRE(t != nullptr && tensors[i].data != nullptr);
+        if (!RF_CHECK(same_bytes(m, tensors[i].data, t))) {
+            printf("  %s differs\n", tensors[i].name);
+        }
+    }
+    RF_CHECK(y->attention && y->down_exps.type == RF_Q6_K && y->router.type == RF_F32);
+    RF_CHECK(m->mtp->hc_head.down.rows == RF_QWEN4_HC_RANK);
+    RF_CHECK(m->mtp->eh_proj.k == 2 * RF_QWEN4_HIDDEN && m->mtp->eh_proj.rows == RF_QWEN4_HIDDEN);
+}
+
+RF_TEST(drafter_refuses_the_model_and_a_second_load)
+{
+    struct rf_qwen4_model *m = with_mtp();
+    if (m == nullptr) {
+        return;
+    }
+    const struct rf_qwen4_mtp *loaded = m->mtp;
+    char error[256] = "";
+    RF_CHECK(!rf_qwen4_load_mtp(m, getenv("RIFOSH_QWEN4_MTP"), error, sizeof error));
+    RF_CHECK(strstr(error, "loaded already") != nullptr);
+    RF_CHECK(m->mtp == loaded);
 }

@@ -17,7 +17,11 @@
 namespace
 {
 
-static_assert(norm_per_thread * threads == RF_QWEN4_NORM_MAX_N);
+// Rows up to norm_per_thread * threads (the streams' norms and the heads'); the drafter's norm of
+// a whole residual, up to RF_QWEN4_NORM_MAX_N, holds more a thread.
+constexpr unsigned norm_narrow_n = norm_per_thread * threads;
+constexpr unsigned norm_wide_per_thread = 32;
+static_assert(norm_wide_per_thread * threads == RF_QWEN4_NORM_MAX_N);
 
 __device__ float silu(float x)
 {
@@ -47,23 +51,43 @@ __device__ float half_at(const uint8_t *p)
         static_cast<uint16_t>(static_cast<unsigned>(p[0]) | static_cast<unsigned>(p[1]) << 8U));
 }
 
+// --- Rings of states (rf_qwen4_ring) ----------------------------------------------------------
+
+__device__ uint32_t ring_slots(const rf_qwen4_ring &r)
+{
+    return r.slots > 0 ? r.slots : 1;
+}
+
+// Slot k (taken modulo the slots), plus offset.
+__device__ float *ring_at(const rf_qwen4_ring &r, size_t k, size_t offset)
+{
+    return r.base + (k % ring_slots(r)) * r.stride + offset;
+}
+
+// Whether the state after token t of a pass of `tokens` goes to its slot.
+__device__ bool ring_keeps(const rf_qwen4_ring &r, size_t t, size_t tokens)
+{
+    return t + 1 == tokens || tokens < ring_slots(r);
+}
+
 // --- Norm ------------------------------------------------------------------------------------
 
 // Workgroup (row, token).
 // The RMS norm of one row's values, v[j] = row[threadIdx.x + j * threads] (0 past n), the
 // workgroup's, into out (the same positions); w (n) may be null.
-__device__ void norm_values(const float (&v)[norm_per_thread], uint32_t n, const float *w,
-                            float eps, float post, float *out)
+template <unsigned PerThread = norm_per_thread>
+__device__ void norm_values(const float (&v)[PerThread], uint32_t n, const float *w, float eps,
+                            float post, float *out)
 {
     pair_sum squares[1] = {};
 #pragma unroll
-    for (unsigned j = 0; j < norm_per_thread; j++) {
+    for (unsigned j = 0; j < PerThread; j++) {
         squares[0] = add_square(squares[0], v[j]);
     }
     group_sum_each(squares); // every thread has read its values: out may be row
     const float scale = 1.0f / sqrtf(divide(squares[0], static_cast<float>(n)) + eps);
 #pragma unroll
-    for (unsigned j = 0; j < norm_per_thread; j++) {
+    for (unsigned j = 0; j < PerThread; j++) {
         const unsigned i = threadIdx.x + j * threads;
         if (i < n) {
             float r = v[j] * scale;
@@ -78,18 +102,19 @@ __device__ void norm_values(const float (&v)[norm_per_thread], uint32_t n, const
     }
 }
 
+template <unsigned PerThread>
 __global__ __launch_bounds__(threads) void norm_kernel(rf_qwen4_norm_args a)
 {
     const float *row = a.x + blockIdx.y * a.x_token + blockIdx.x * a.x_stride;
     const float *w = a.weight != nullptr ? a.weight + blockIdx.x * a.w_stride : nullptr;
     float *out = a.y + blockIdx.y * a.y_token + blockIdx.x * a.y_stride;
-    float v[norm_per_thread];
+    float v[PerThread];
 #pragma unroll
-    for (unsigned j = 0; j < norm_per_thread; j++) {
+    for (unsigned j = 0; j < PerThread; j++) {
         const unsigned i = threadIdx.x + j * threads;
         v[j] = i < a.n ? row[i] : 0.0f;
     }
-    norm_values(v, a.n, w, a.eps, a.post, out);
+    norm_values<PerThread>(v, a.n, w, a.eps, a.post, out);
 }
 
 // --- Products --------------------------------------------------------------------------------
@@ -471,14 +496,16 @@ void launch_hc_up(std::integer_sequence<unsigned, Counts...> /*counts*/,
 
 // --- Gated DeltaNet --------------------------------------------------------------------------
 
-__global__ void ssm_conv_kernel(const float *x, size_t x_token, const float *weight, float *history,
-                                uint32_t channels, uint32_t tokens, float *out)
+__global__ void ssm_conv_kernel(const float *x, size_t x_token, const float *weight,
+                                rf_qwen4_ring history, uint32_t channels, uint32_t tokens,
+                                float *out)
 {
     const unsigned c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= channels) {
         return;
     }
-    float *h = history + static_cast<size_t>(c) * 3;
+    const size_t at = static_cast<size_t>(c) * 3;
+    const float *h = ring_at(history, history.from, at);
     const float *w = weight + static_cast<size_t>(c) * 4;
     float window[4] = {h[0], h[1], h[2], 0.0f};
     for (size_t t = 0; t < tokens; t++) {
@@ -492,10 +519,13 @@ __global__ void ssm_conv_kernel(const float *x, size_t x_token, const float *wei
         window[0] = window[1];
         window[1] = window[2];
         window[2] = window[3];
+        if (ring_keeps(history, t, tokens)) {
+            float *kept = ring_at(history, history.from + 1 + t, at);
+            kept[0] = window[0];
+            kept[1] = window[1];
+            kept[2] = window[2];
+        }
     }
-    h[0] = window[0];
-    h[1] = window[1];
-    h[2] = window[2];
 }
 
 __device__ float softplus(float x)
@@ -528,40 +558,63 @@ constexpr uint32_t delta_register_tokens = 8; // more tokens than this: in regis
 
 template <bool Registers> class delta_column;
 
+// In memory: token t reads its slot's column (previous) and writes the next slot's.
 template <> class delta_column<false>
 {
   public:
-    __device__ explicit delta_column(float *at) : p(at)
+    __device__ delta_column(const rf_qwen4_ring &r, size_t offset) : ring(r), at(offset)
     {
+    }
+    __device__ void token(size_t t)
+    {
+        in = ring_at(ring, ring.from + t, at);
+        out = ring_at(ring, ring.from + 1 + t, at);
+    }
+    __device__ float previous(size_t i) const
+    {
+        return in[i * delta_dim];
     }
     __device__ float &operator[](size_t i) const
     {
-        return p[i * delta_dim];
+        return out[i * delta_dim];
     }
-    __device__ void store()
+    __device__ void store(size_t /*tokens*/)
     {
     }
 
   private:
-    float *p;
+    rf_qwen4_ring ring;
+    size_t at;
+    const float *in = nullptr;
+    float *out = nullptr;
 };
 
+// In registers: loaded from the pass's slot, stored once to the last token's.
 template <> class delta_column<true>
 {
   public:
-    __device__ explicit delta_column(float *at) : p(at)
+    __device__ delta_column(const rf_qwen4_ring &r, size_t offset) : ring(r), at(offset)
     {
+        const float *p = ring_at(ring, ring.from, at);
 #pragma unroll
         for (size_t i = 0; i < delta_dim; i++) {
             s[i] = p[i * delta_dim];
         }
     }
+    __device__ void token(size_t /*t*/)
+    {
+    }
+    __device__ float previous(size_t i) const
+    {
+        return s[i];
+    }
     __device__ float &operator[](size_t i)
     {
         return s[i];
     }
-    __device__ void store()
+    __device__ void store(size_t tokens)
     {
+        float *p = ring_at(ring, ring.from + tokens, at);
 #pragma unroll
         for (size_t i = 0; i < delta_dim; i++) {
             p[i * delta_dim] = s[i];
@@ -569,7 +622,8 @@ template <> class delta_column<true>
     }
 
   private:
-    float *p;
+    rf_qwen4_ring ring;
+    size_t at;
     float s[delta_dim];
 };
 
@@ -581,7 +635,7 @@ __global__ __launch_bounds__(delta_dim) void delta_kernel(rf_qwen4_delta_args a)
     const size_t h = blockIdx.x;
     const size_t j = threadIdx.x;
     const size_t kh = h % a.k_heads;
-    delta_column<Registers> s(a.state + h * delta_dim * delta_dim + j);
+    delta_column<Registers> s(a.state, h * delta_dim * delta_dim + j);
     // registers need constant indices; in memory 16 measured best (4: 22 us a call, 8: 15.5,
     // 16: 14.6, 32: 14.8; 1: 62)
     constexpr unsigned unroll = Registers ? delta_dim : 16;
@@ -598,6 +652,7 @@ __global__ __launch_bounds__(delta_dim) void delta_kernel(rf_qwen4_delta_args a)
     inputs next = load(0);
     for (size_t t = 0; t < a.tokens; t++) {
         const inputs in = next;
+        s.token(t);
         __syncthreads(); // the last token's ks and qs are read
         ks[j] = in.k;
         qs[j] = in.q;
@@ -611,7 +666,7 @@ __global__ __launch_bounds__(delta_dim) void delta_kernel(rf_qwen4_delta_args a)
         float sk = 0.0f;
 #pragma unroll unroll
         for (size_t i = 0; i < delta_dim; i++) {
-            const float e = s[i] * decay;
+            const float e = s.previous(i) * decay;
             s[i] = e;
             sk += e * ks[i];
         }
@@ -629,7 +684,7 @@ __global__ __launch_bounds__(delta_dim) void delta_kernel(rf_qwen4_delta_args a)
         a.out[(t * a.v_heads + h) * delta_dim + j] =
             o * (1.0f / sqrtf(static_cast<float>(delta_dim)));
     }
-    s.store();
+    s.store(a.tokens);
 }
 
 // --- Attention -------------------------------------------------------------------------------
@@ -1016,7 +1071,8 @@ __global__ void ple_conv_kernel(rf_qwen4_ple_conv_args a)
     if (c >= a.channels) {
         return;
     }
-    float *h = a.history + static_cast<size_t>(c) * hist;
+    const size_t mine = static_cast<size_t>(c) * hist; // the channel's history in a slot
+    const float *h = ring_at(a.history, a.history.from, mine);
     float w[taps];
 #pragma unroll
     for (unsigned k = 0; k < taps; k++) {
@@ -1045,16 +1101,71 @@ __global__ void ple_conv_kernel(rf_qwen4_ple_conv_args a)
         for (unsigned j = 0; j < hist; j++) {
             window[j] = window[j + 1];
         }
-    }
+        if (ring_keeps(a.history, t, a.tokens)) {
+            float *kept = ring_at(a.history, a.history.from + 1 + t, mine);
 #pragma unroll
-    for (unsigned j = 0; j < hist; j++) {
-        h[j] = window[j];
+            for (unsigned j = 0; j < hist; j++) {
+                kept[j] = window[j];
+            }
+        }
     }
 }
 
 unsigned groups_of(size_t n, unsigned size)
 {
     return static_cast<unsigned>((n + size - 1) / size);
+}
+
+// --- The drafter's pick ----------------------------------------------------------------------
+
+constexpr unsigned top_threads = 1024;
+
+// The largest logit seen (the first of equals), its index and the sum of exp(l - max) over the
+// logits seen: kept online as the logits go by, merged across threads.
+struct top_sum {
+    float max;
+    float sum; // 0: nothing seen
+    uint32_t index;
+};
+
+__device__ top_sum merge(top_sum a, top_sum b)
+{
+    if (b.sum == 0.0f) {
+        return a;
+    }
+    if (a.sum == 0.0f) {
+        return b;
+    }
+    const bool b_first = b.max > a.max || (b.max == a.max && b.index < a.index);
+    const top_sum &hi = b_first ? b : a;
+    const top_sum &lo = b_first ? a : b;
+    return top_sum{hi.max, hi.sum + lo.sum * expf(lo.max - hi.max), hi.index};
+}
+
+__global__ __launch_bounds__(top_threads) void top_prob_kernel(const float *logits, uint32_t n,
+                                                               int32_t *pick, float *p)
+{
+    __shared__ top_sum part[top_threads];
+    top_sum mine{0.0f, 0.0f, 0};
+    for (uint32_t i = threadIdx.x; i < n; i += top_threads) {
+        const float v = logits[i];
+        if (!(v == v)) {
+            continue; // NaN
+        }
+        mine = merge(mine, top_sum{v, 1.0f, i});
+    }
+    part[threadIdx.x] = mine;
+    __syncthreads();
+    for (unsigned half = top_threads / 2; half > 0; half /= 2) {
+        if (threadIdx.x < half) {
+            part[threadIdx.x] = merge(part[threadIdx.x], part[threadIdx.x + half]);
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) {
+        *pick = part[0].sum > 0.0f ? static_cast<int32_t>(part[0].index) : -1;
+        *p = part[0].sum > 0.0f ? 1.0f / part[0].sum : 0.0f;
+    }
 }
 
 } // namespace
@@ -1067,7 +1178,12 @@ extern "C" hipError_t rf_qwen4_norm(const rf_qwen4_norm_args *args, hipStream_t 
     if (args->rows == 0 || args->tokens == 0 || args->n == 0) {
         return hipSuccess;
     }
-    norm_kernel<<<dim3(args->rows, args->tokens), threads, 0, stream>>>(*args);
+    const dim3 grid(args->rows, args->tokens);
+    if (args->n > norm_narrow_n) {
+        norm_kernel<norm_wide_per_thread><<<grid, threads, 0, stream>>>(*args);
+    } else {
+        norm_kernel<norm_per_thread><<<grid, threads, 0, stream>>>(*args);
+    }
     return hipGetLastError();
 }
 
@@ -1153,7 +1269,7 @@ extern "C" hipError_t rf_qwen4_hc_post_norm(const rf_qwen4_hc_post_norm_args *ar
                                             hipStream_t stream)
 {
     const rf_qwen4_hc_post_norm_args &a = *args;
-    if (a.hc == 0 || a.n > RF_QWEN4_NORM_MAX_N) {
+    if (a.hc == 0 || a.n > norm_narrow_n) {
         return hipErrorInvalidValue;
     }
     if (a.n == 0 || a.tokens == 0) {
@@ -1203,7 +1319,7 @@ extern "C" hipError_t rf_qwen4_hc_post(const float *block, const float *inject, 
 }
 
 extern "C" hipError_t rf_qwen4_ssm_conv(const float *x, size_t x_token, const float *weight,
-                                        float *history, uint32_t channels, uint32_t tokens,
+                                        rf_qwen4_ring history, uint32_t channels, uint32_t tokens,
                                         float *out, hipStream_t stream)
 {
     if (channels == 0 || tokens == 0) {
@@ -1236,7 +1352,9 @@ extern "C" hipError_t rf_qwen4_delta(const rf_qwen4_delta_args *args, hipStream_
     if (args->v_heads == 0 || args->tokens == 0) {
         return hipSuccess;
     }
-    if (args->tokens > delta_register_tokens) {
+    // in memory every token's state goes to its slot, which needs more slots than tokens
+    const uint32_t slots = args->state.slots > 0 ? args->state.slots : 1;
+    if (args->tokens > delta_register_tokens || (slots > 1 && args->tokens >= slots)) {
         delta_kernel<true><<<args->v_heads, delta_dim, 0, stream>>>(*args);
     } else {
         delta_kernel<false><<<args->v_heads, delta_dim, 0, stream>>>(*args);
@@ -1437,5 +1555,12 @@ extern "C" hipError_t rf_qwen4_moe_out(const float *picks, const float *weights,
     }
     moe_out_kernel<<<dim3(groups_of(n, threads), tokens), threads, 0, stream>>>(
         picks, weights, n_used, shared, shared_gate, n, out);
+    return hipGetLastError();
+}
+
+extern "C" hipError_t rf_qwen4_top_prob(const float *logits, uint32_t n, int32_t *pick, float *p,
+                                        hipStream_t stream)
+{
+    top_prob_kernel<<<1, top_threads, 0, stream>>>(logits, n, pick, p);
     return hipGetLastError();
 }

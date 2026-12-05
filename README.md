@@ -15,7 +15,7 @@ work stands is in [notes/progress.md](notes/progress.md).
 | Model | File | Speed (single stream) | Status |
 |---|---|---|---|
 | Inkling 2 Mini | `Inkling-2-Mini-Q4_K_M.gguf`, DSpark drafter `dspark-Inkling-2-Mini-Q8_0.gguf` | decode 51 tok/s, 55-116 with the drafter; prompt ~1380 tok/s | tuned |
-| Qwen4 35B-A3B | `Qwen4-35B-A3B-Q4_K_M.gguf` (MTP drafter `mtp-Qwen4-35B-A3B-Q4_K_M.gguf` to come) | decode ~48 tok/s; prompt ~195 tok/s | correct, not yet tuned ([notes](notes/2026-12-05-qwen4.md)) |
+| Qwen4 35B-A3B | `Qwen4-35B-A3B-Q4_K_M.gguf`, MTP drafter `mtp-Qwen4-35B-A3B-Q4_K_M.gguf` | decode 55 tok/s, 59-84 with the drafter; prompt ~1420 tok/s | tuned ([notes](notes/2026-12-05-qwen4.md)) |
 
 Both are the stock GGUF files llama.cpp runs; rifosh picks the model by the file's
 `general.architecture`. Each forward pass is written for its model (Inkling's looped layers
@@ -39,8 +39,8 @@ build/release/src/rifosh generate path/to/Inkling-2-Mini-Q4_K_M.gguf 371,151451,
 turn is `<|message_user|><|content_text|>...<|end_message|><|message_model|><|content_text|>`
 for Inkling, `<|im_start|>user\n...<|im_end|>\n<|im_start|>assistant\n<think>` for Qwen4.
 
-`--draft DRAFTER` decodes with Inkling's DSpark drafter (the same tokens, more of them per
-pass); `--context N` sets the KV cache length (default 4096); `--llama-rounding` rounds every
+`--draft DRAFTER` decodes with a drafter, Inkling's DSpark or Qwen4's MTP head (the same
+tokens, more of them per pass); `--context N` sets the KV cache length (default 4096); `--llama-rounding` rounds every
 matmul input as llama.cpp's CPU backend does, for comparing with its golden dumps.
 
 ## Serving
@@ -125,7 +125,7 @@ cmake --build --preset asan --target cppcheck       # C only
 |---|---|---|---|
 | Unit | none | every preset | nothing |
 | GPU | `gpu` | presets with GPU code | a visible GPU, else "Not Run" |
-| Model | `model` | every preset | Inkling: `RIFOSH_GOLDEN_DIR` (a golden dump), and for the whole-model tests `RIFOSH_MODEL` (the GGUF), `RIFOSH_DRAFT` (the drafter) and `RIFOSH_GOLDEN_LONG_DIR` (the long dumps). Qwen4: `RIFOSH_QWEN4` (the GGUF), `RIFOSH_QWEN4_GOLDEN_DIR` and `RIFOSH_QWEN4_QSA_GOLDEN_DIR` (a long-prompt dump). Else "Not Run" |
+| Model | `model` | every preset | Inkling: `RIFOSH_GOLDEN_DIR` (a golden dump), and for the whole-model tests `RIFOSH_MODEL` (the GGUF), `RIFOSH_DRAFT` (the drafter) and `RIFOSH_GOLDEN_LONG_DIR` (the long dumps). Qwen4: `RIFOSH_QWEN4` (the GGUF), `RIFOSH_QWEN4_MTP` (the drafter), `RIFOSH_QWEN4_GOLDEN_DIR`, `RIFOSH_QWEN4_QSA_GOLDEN_DIR` (a long-prompt dump) and `RIFOSH_QWEN4_MTP_GOLDEN_DIR` (the drafter's dump). Else "Not Run" |
 | Benchmarks | none (not CTest) | `tools/bench.sh` | the GPU, a quiet machine |
 
 Select by label with CTest, e.g. `ctest --preset asan -L gpu` or `-LE model`. The few tests that
@@ -186,6 +186,15 @@ llama.cpp takes at a time, which changes its own numbers; notes/2026-12-05-qwen4
 ```sh
 LLAMA_CPP_DIR=~/code/3rdparty/llama.cpp-master GOLDEN_BUILD=build/golden-master \
     RIFOSH_MODEL=$RIFOSH_QWEN4 tools/golden.sh ~/models/qwen4-35b-a3b/golden/cpu-france --filter .
+```
+
+`--mtp MTP.gguf` adds the MTP drafter's passes (the prompt's catch-up, then `-n` draft steps)
+for `test_qwen4_mtp` (`RIFOSH_QWEN4_MTP_GOLDEN_DIR`):
+
+```sh
+LLAMA_CPP_DIR=~/code/3rdparty/llama.cpp-master GOLDEN_BUILD=build/golden-master \
+    RIFOSH_MODEL=$RIFOSH_QWEN4 tools/golden.sh ~/models/qwen4-35b-a3b/golden/cpu-mtp --filter . \
+    --mtp $RIFOSH_QWEN4_MTP -n 3 --top 8 -p "The capital of France is"
 ```
 
 `test_forward_long` checks rifosh past Inkling's window layers' 1024 keys against two long dumps

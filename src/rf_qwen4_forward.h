@@ -33,8 +33,9 @@ typedef void (*rf_qwen4_trace_fn)(void *ctx, const char *name, int layer, int nt
                                   size_t count);
 
 enum {
-    RF_QWEN4_BATCH_MAX = 8,    /* tokens of rf_qwen4_forward_batch */
-    RF_QWEN4_PREFILL_MAX = 512 /* tokens of rf_qwen4_forward_prefill */
+    RF_QWEN4_BATCH_MAX = 8,                     /* tokens of rf_qwen4_forward_batch */
+    RF_QWEN4_PREFILL_MAX = 512,                 /* tokens of rf_qwen4_forward_prefill */
+    RF_QWEN4_DRAFT_MAX = RF_QWEN4_BATCH_MAX - 1 /* drafts of rf_qwen4_forward_draft */
 };
 
 struct rf_qwen4_forward_options {
@@ -44,6 +45,12 @@ struct rf_qwen4_forward_options {
     bool llama_rounding;
     rf_qwen4_trace_fn trace; /* may be null */
     void *trace_ctx;
+    /* Drafting with the model's MTP drafter (rf_qwen4_load_mtp before), for
+     * rf_qwen4_forward_draft. */
+    bool drafter;
+    /* Passes can be taken back (rf_qwen4_forward_rewind): the recurrent states are kept as
+     * they were after each token of a pass (RF_QWEN4_BATCH_MAX + 1 copies of each, 0.6 GiB). */
+    bool rewind;
 };
 
 struct rf_qwen4_forward;
@@ -61,6 +68,9 @@ void rf_qwen4_forward_free(struct rf_qwen4_forward *f);
 /* The position the next token will take. */
 [[nodiscard]] uint32_t rf_qwen4_forward_position(const struct rf_qwen4_forward *f);
 
+/* Whether it was made for speculative decoding: with the drafter and rewinds. */
+[[nodiscard]] bool rf_qwen4_forward_speculates(const struct rf_qwen4_forward *f);
+
 /*
  * Runs n tokens (1 to RF_QWEN4_BATCH_MAX) at the next n positions. logits, if not null,
  * receives n x RF_QWEN4_VOCAB floats; argmax, if not null, each token's most likely next token
@@ -77,6 +87,31 @@ void rf_qwen4_forward_free(struct rf_qwen4_forward *f);
  */
 [[nodiscard]] bool rf_qwen4_forward_prefill(struct rf_qwen4_forward *f, const int32_t *tokens,
                                             uint32_t n, float *logits, int32_t *argmax);
+
+/*
+ * Takes back the end of the last pass (options.rewind): keeps its first `keep` tokens (1 to
+ * the pass's n), as if it had been a pass of those alone; their logits stand. Only after a pass
+ * of up to RF_QWEN4_BATCH_MAX tokens and before anything else but another rewind. False
+ * otherwise, and nothing changes.
+ */
+[[nodiscard]] bool rf_qwen4_forward_rewind(struct rf_qwen4_forward *f, uint32_t keep);
+
+/*
+ * Drafts (options.drafter) up to n (1 to RF_QWEN4_DRAFT_MAX) tokens to follow `next`, the
+ * token the model takes at its position next: each the drafter's most likely (the first of
+ * equal logits), the first from next and the model's residual at the position before it, each
+ * later from the draft before it and the drafter's own residual (llama.cpp's draft-mtp).
+ * Stops before a draft whose probability is under p_min (0 to 1), or where next and the drafts
+ * would no longer fit in the context in one batch; *made says how many were written to drafts.
+ *
+ * The drafter keeps an attention cache of its own, which follows the model's tokens: first it
+ * catches up on those the model took since its last draft, each paired with the model's
+ * residual at the position before (as llama.cpp's driver pairs them). A pass of the model
+ * also does that first, when the drafter is behind. False on a bad argument, at position 0 or
+ * on a HIP error.
+ */
+[[nodiscard]] bool rf_qwen4_forward_draft(struct rf_qwen4_forward *f, int32_t next, uint32_t n,
+                                          float p_min, int32_t *drafts, uint32_t *made);
 
 /* rf_qwen4_forward_batch of one token. */
 [[nodiscard]] bool rf_qwen4_forward_token(struct rf_qwen4_forward *f, int32_t token, float *logits,

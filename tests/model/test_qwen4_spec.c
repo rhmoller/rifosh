@@ -1,0 +1,246 @@
+/*
+ * Model and GPU tiers: Qwen4's speculative decoding with its MTP drafter (rf_qwen4_spec.h) emits
+ * exactly the tokens of plain greedy decoding, for every draft length, stopped and gone on
+ * anywhere, up to the end of the context; and the drafts are accepted often enough to show that
+ * the drafter reads the model right (a broken one is accepted almost never).
+ *
+ * Needs RIFOSH_QWEN4, RIFOSH_QWEN4_MTP (the mtp- GGUF) and a GPU. Labels: model, gpu.
+ */
+
+#include "rf_gpu.h"
+#include "rf_qwen4.h"
+#include "rf_qwen4_forward.h"
+#include "rf_qwen4_spec.h"
+#include "rf_spec.h"
+#include "rf_test.h"
+
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+enum {
+    STEPS = 48,
+    CONTEXT = 256
+};
+
+/* "def quicksort(arr):\n    \"\"\"Sort a list of numbers in ascending order using
+ * quicksort.\"\"\"\n", tokenized by llama.cpp. Code is what the drafter predicts well. */
+static const int32_t prompt[] = {727, 3841, 6646, 10620, 1590, 198,  262,  4071, 9927,  264, 1103,
+                                 314, 4947, 303,  34217, 1906, 1608, 3841, 6646, 71483, 198};
+enum {
+    PROMPT = sizeof prompt / sizeof prompt[0]
+};
+
+static const struct rf_qwen4_model *model(void)
+{
+    static struct rf_qwen4_model *m = nullptr;
+    if (m != nullptr) {
+        return m;
+    }
+    const char *path = getenv("RIFOSH_QWEN4");
+    const char *mtp = getenv("RIFOSH_QWEN4_MTP");
+    if (path == nullptr || *path == '\0' || mtp == nullptr || *mtp == '\0') {
+        RF_SKIP("RIFOSH_QWEN4 or RIFOSH_QWEN4_MTP is not set");
+    }
+    if (!rf_gpu_available()) {
+        RF_SKIP("no GPU");
+    }
+    char error[256] = "";
+    if (!rf_qwen4_load(path, &m, error, sizeof error) ||
+        !rf_qwen4_load_mtp(m, mtp, error, sizeof error)) {
+        rf_test_fail(__FILE__, __LINE__, "loading: %s", error);
+        exit(1);
+    }
+    return m;
+}
+
+static void must(bool ok, const char *what)
+{
+    if (!ok) {
+        rf_test_fail(__FILE__, __LINE__, "%s failed", what);
+        exit(1);
+    }
+}
+
+static struct rf_qwen4_forward *create(bool speculating, uint32_t context)
+{
+    const struct rf_qwen4_forward_options o = {
+        .max_context = context, .drafter = speculating, .rewind = speculating};
+    struct rf_qwen4_forward *f = nullptr;
+    must(rf_qwen4_forward_create(model(), &o, &f), "rf_qwen4_forward_create");
+    return f;
+}
+
+/* Plain greedy decoding, one token at a time. */
+static void greedy(int32_t *out)
+{
+    static int32_t tokens[STEPS];
+    static bool done = false;
+    if (!done) {
+        struct rf_qwen4_forward *f = create(false, CONTEXT);
+        int32_t next = 0;
+        must(rf_qwen4_forward_prefill(f, prompt, PROMPT, nullptr, &next), "prompt");
+        for (int i = 0; i < STEPS; i++) {
+            tokens[i] = next;
+            must(rf_qwen4_forward_token(f, next, nullptr, &next), "decode");
+        }
+        rf_qwen4_forward_free(f);
+        done = true;
+    }
+    for (int i = 0; i < STEPS; i++) {
+        out[i] = tokens[i];
+    }
+}
+
+/* Collects up to `stop_after` tokens, then asks to stop. */
+struct collected {
+    int32_t tokens[STEPS];
+    uint32_t n;
+    uint32_t stop_after;
+};
+
+static bool collect(void *ctx, int32_t token)
+{
+    struct collected *c = ctx;
+    if (c->n < STEPS) {
+        c->tokens[c->n] = token;
+    }
+    c->n++;
+    return c->n < c->stop_after;
+}
+
+/* Whether got holds want's first n tokens; reports the first that differs. */
+static bool same_tokens(const struct collected *got, const int32_t *want, uint32_t n,
+                        const char *what, uint32_t value)
+{
+    for (uint32_t i = 0; i < n && i < got->n; i++) {
+        if (got->tokens[i] != want[i]) {
+            rf_test_fail(__FILE__, __LINE__, "%s %u: token %u is %d, want %d", what, value, i,
+                         got->tokens[i], want[i]);
+            return false;
+        }
+    }
+    return true;
+}
+
+static struct rf_spec_stats speculate(uint32_t n_draft, float p_min, uint32_t context,
+                                      struct collected *out)
+{
+    struct rf_qwen4_forward *f = create(true, context);
+    struct rf_spec_stats stats;
+    *out = (struct collected){.stop_after = STEPS};
+    must(rf_qwen4_spec_generate(f, prompt, PROMPT, STEPS, n_draft, p_min, collect, out, &stats),
+         "rf_qwen4_spec_generate");
+    rf_qwen4_forward_free(f);
+    return stats;
+}
+
+RF_TEST(speculative_decoding_gives_the_greedy_tokens)
+{
+    int32_t want[STEPS];
+    greedy(want);
+    /* 1 to 3 and 7 drafts a round; then 3 with p_min, which drafts fewer, and with 1 */
+    static const uint32_t drafts[] = {1, 2, 3, RF_QWEN4_DRAFT_MAX, 3, 3};
+    static const float p_mins[] = {0.0f, 0.0f, 0.0f, 0.0f, 0.5f, 1.0f};
+    for (size_t run = 0; run < sizeof drafts / sizeof drafts[0]; run++) {
+        const uint32_t n_draft = drafts[run];
+        const float p_min = p_mins[run];
+        struct collected got;
+        const struct rf_spec_stats s = speculate(n_draft, p_min, CONTEXT, &got);
+        RF_CHECK_UINT_EQ(got.n, STEPS);
+        (void)same_tokens(&got, want, STEPS, "n_draft", n_draft);
+        /* every round emits its accepted drafts and the model's next token, except that the
+         * last round may end on its drafts */
+        RF_CHECK(s.rounds + s.accepted == STEPS - 1 || s.rounds + s.accepted == STEPS);
+        RF_CHECK(s.accepted <= s.drafted);
+        printf("n_draft %u, p_min %.1f: %u rounds, %u of %u drafts accepted (%.0f%%), %u "
+               "skipped\n",
+               n_draft, (double)p_min, s.rounds, s.accepted, s.drafted,
+               100.0 * s.accepted / (s.drafted > 0 ? s.drafted : 1), s.skipped);
+        if (p_min == 1.0f) {
+            RF_CHECK(s.skipped > 0); /* the drafter makes (almost) nothing, so it is left out */
+        } else if (p_min > 0.0f) {
+            RF_CHECK(s.drafted < s.rounds * n_draft);
+        }
+    }
+}
+
+/*
+ * What a server does across requests: generation stops early (a stop token, a stop string),
+ * and the next request goes on from what the model holds. Stopped anywhere, at a token of the
+ * model's own or at a draft inside a pass, the rest is the same as one uninterrupted run.
+ */
+RF_TEST(stopping_and_going_on_gives_the_same_tokens)
+{
+    int32_t want[STEPS];
+    greedy(want);
+    static const uint32_t stops[] = {1, 2, 9, 17, 40};
+    for (size_t i = 0; i < sizeof stops / sizeof stops[0]; i++) {
+        struct rf_qwen4_forward *f = create(true, CONTEXT);
+        struct rf_spec_stats st;
+        struct collected got = {.stop_after = stops[i]};
+        must(rf_qwen4_spec_generate(f, prompt, PROMPT, STEPS, 3, 0.0f, collect, &got, &st),
+             "first part");
+        RF_CHECK_UINT_EQ(got.n, stops[i]);
+        /* the model holds the prompt and all but the last emitted token */
+        RF_CHECK_UINT_EQ(rf_qwen4_forward_position(f), PROMPT + got.n - 1);
+        const uint32_t first = got.n;
+        got.stop_after = STEPS;
+        must(rf_qwen4_spec_generate(f, got.tokens + first - 1, 1, STEPS - first, 3, 0.0f, collect,
+                                    &got, &st),
+             "the rest");
+        RF_CHECK_UINT_EQ(got.n, STEPS);
+        (void)same_tokens(&got, want, STEPS, "stopped after", stops[i]);
+        rf_qwen4_forward_free(f);
+    }
+}
+
+/* A context with room for exactly the tokens wanted: drafts near its end are cut so that their
+ * check still fits, and every token comes out. */
+RF_TEST(speculation_runs_to_the_end_of_the_context)
+{
+    int32_t want[STEPS];
+    greedy(want);
+    struct collected got;
+    /* the model holds all but the last token */
+    (void)speculate(RF_QWEN4_DRAFT_MAX, 0.0f, PROMPT + STEPS - 1, &got);
+    RF_CHECK_UINT_EQ(got.n, STEPS);
+    (void)same_tokens(&got, want, STEPS, "context", PROMPT + STEPS - 1);
+}
+
+RF_TEST(the_drafter_is_usually_right)
+{
+    struct collected got;
+    const struct rf_spec_stats s = speculate(3, 0.0f, CONTEXT, &got);
+    /* see the test's output for this prompt's rate; a drafter that reads its inputs wrong
+     * keeps a few percent */
+    RF_CHECK(s.drafted > 0 && (double)s.accepted / s.drafted >= 0.5);
+}
+
+RF_TEST(generate_checks_its_arguments)
+{
+    struct collected got = {.stop_after = STEPS};
+    struct rf_spec_stats s;
+    struct rf_qwen4_forward *plain = create(false, CONTEXT);
+    RF_CHECK(!rf_qwen4_spec_generate(plain, prompt, PROMPT, 4, 3, 0.0f, collect, &got, &s));
+    RF_CHECK_UINT_EQ(rf_qwen4_forward_position(plain), 0); /* refused before the prompt */
+    rf_qwen4_forward_free(plain);
+    const struct rf_qwen4_forward_options no_rewind = {.max_context = CONTEXT, .drafter = true};
+    must(rf_qwen4_forward_create(model(), &no_rewind, &plain), "rf_qwen4_forward_create");
+    RF_CHECK(!rf_qwen4_spec_generate(plain, prompt, PROMPT, 4, 3, 0.0f, collect, &got, &s));
+    rf_qwen4_forward_free(plain);
+    struct rf_qwen4_forward *f = create(true, CONTEXT);
+    RF_CHECK(!rf_qwen4_spec_generate(f, prompt, 0, 4, 3, 0.0f, collect, &got, &s));
+    RF_CHECK(!rf_qwen4_spec_generate(f, prompt, PROMPT, 4, 0, 0.0f, collect, &got, &s));
+    RF_CHECK(!rf_qwen4_spec_generate(f, prompt, PROMPT, 4, RF_QWEN4_DRAFT_MAX + 1, 0.0f, collect,
+                                     &got, &s));
+    RF_CHECK(!rf_qwen4_spec_generate(f, prompt, PROMPT, 4, 3, -0.1f, collect, &got, &s));
+    RF_CHECK(!rf_qwen4_spec_generate(f, prompt, PROMPT, 4, 3, 1.5f, collect, &got, &s));
+    RF_CHECK_UINT_EQ(rf_qwen4_forward_position(f), 0);
+    /* no steps: the prompt goes in, nothing comes out */
+    RF_CHECK(rf_qwen4_spec_generate(f, prompt, PROMPT, 0, 3, 0.0f, collect, &got, &s));
+    RF_CHECK_UINT_EQ(got.n, 0);
+    RF_CHECK_UINT_EQ(rf_qwen4_forward_position(f), PROMPT);
+    rf_qwen4_forward_free(f);
+}

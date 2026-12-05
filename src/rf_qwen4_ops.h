@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 enum {
-    RF_QWEN4_NORM_MAX_N = 3072,
+    RF_QWEN4_NORM_MAX_N = 8192, /* rf_qwen4_norm's n (the mixers' rows: 3072) */
     RF_QWEN4_HC_RANK_MAX = 256,
     RF_QWEN4_ROUTE_MAX_USED = 16, /* experts a token, at most */
     RF_QWEN4_PLE_TAPS = 4,        /* the PLE convolution's taps, */
@@ -142,7 +142,7 @@ struct rf_qwen4_gate_up_args {
 /*
  * Fused for decode, with the bits of the separate kernels: rf_qwen4_hc_post on res (if block
  * is not null), then the grouped RMS norm of each of the hc streams of res (n each, by its
- * part of weight) into xn: "hc_combine" then "hc_norm".
+ * part of weight) into xn: "hc_combine" then "hc_norm". n up to 3072.
  */
 struct rf_qwen4_hc_post_norm_args {
     const float *block;  /* n a token, or null: only the norm */
@@ -176,14 +176,28 @@ struct rf_qwen4_hc_up_args {
 [[nodiscard]] hipError_t rf_qwen4_hc_up(const struct rf_qwen4_hc_up_args *args, hipStream_t stream);
 
 /*
+ * A recurrent state (a convolution's history, the delta rule's state) kept as a ring of `slots`
+ * copies, `stride` floats apart from base, so that a pass can be taken back: the pass starts
+ * from slot `from`; the state after its last token goes to slot (from + tokens) % slots and,
+ * when tokens < slots, the state after each token t to slot (from + 1 + t) % slots. With one
+ * slot (or 0) the state is updated in place.
+ */
+struct rf_qwen4_ring {
+    float *base;
+    size_t stride;
+    uint32_t slots;
+    uint32_t from;
+};
+
+/*
  * The DeltaNet's causal convolution of 4 taps and silu ("conv_output_silu"):
  *   out[c] = silu(h[c][0] w[c][0] + h[c][1] w[c][1] + h[c][2] w[c][2] + x[c] w[c][3])
- * (summed in that order); then the history h[c] (3 floats a channel) moves on by x[c]. Token
- * t's x is x_token floats on.
+ * (summed in that order); then the history h[c] (3 floats a channel, in the ring) moves on by
+ * x[c]. Token t's x is x_token floats on.
  */
 [[nodiscard]] hipError_t rf_qwen4_ssm_conv(const float *x, size_t x_token, const float *weight,
-                                           float *history, uint32_t channels, uint32_t tokens,
-                                           float *out, hipStream_t stream);
+                                           struct rf_qwen4_ring history, uint32_t channels,
+                                           uint32_t tokens, float *out, hipStream_t stream);
 
 /*
  * The DeltaNet's per-head gates from "beta_alpha" (heads beta values, then heads alpha):
@@ -197,7 +211,7 @@ struct rf_qwen4_hc_up_args {
 /*
  * The gated delta rule (ggml_gated_delta_net), v_heads heads of 128: head h reads q and k
  * head h % k_heads (q, k: k_heads x 128; v: v_heads x 128) and its 128 x 128 state S[i][j]
- * (i over k, j over v; head h's at state + h * 128 * 128):
+ * (i over k, j over v; head h's h * 128 * 128 floats into a slot of the ring):
  *   S *= exp(g[h]);  d[j] = (v[j] - sum_i S[i][j] k[i]) * beta[h];  S[i][j] += k[i] d[j];
  *   out[j] = (sum_i S[i][j] q[i]) / sqrt(128)
  * Token t's q and k are qk_token floats on, its v v_token; g and beta v_heads, out v_heads x
@@ -214,7 +228,7 @@ struct rf_qwen4_delta_args {
     uint32_t k_heads;
     uint32_t v_heads;
     uint32_t tokens;
-    float *state;
+    struct rf_qwen4_ring state;
     float *out;
 };
 
@@ -441,12 +455,12 @@ struct rf_qwen4_down_args {
  *   conv  = silu(sum_k w[c][k] * window[3 k])     window = (h[c][0..8], x[c])  ("ple_conv_out")
  *   res[c] += gated[c] + conv
  * w is BF16 (4 a channel); with round_inputs the window is rounded to bf16 first (llama.cpp
- * multiplies it by the BF16 weights). Then the history moves on by x[c].
+ * multiplies it by the BF16 weights). Then the history (in the ring) moves on by x[c].
  */
 struct rf_qwen4_ple_conv_args {
     const float *x;
     const uint16_t *weight;
-    float *history;
+    struct rf_qwen4_ring history;
     const float *gated;
     uint32_t channels;
     uint32_t tokens;
@@ -456,6 +470,14 @@ struct rf_qwen4_ple_conv_args {
 };
 
 [[nodiscard]] hipError_t rf_qwen4_ple_conv(const struct rf_qwen4_ple_conv_args *args,
+                                           hipStream_t stream);
+
+/*
+ * The drafter's pick: the largest of n logits (the first of equals; NaNs passed over) into
+ * *pick and its softmax probability, 1 / sum_i exp(l_i - l_max), into *p (-1 and 0 when every
+ * logit is NaN or n is 0). One workgroup.
+ */
+[[nodiscard]] hipError_t rf_qwen4_top_prob(const float *logits, uint32_t n, int32_t *pick, float *p,
                                            hipStream_t stream);
 
 #ifdef __cplusplus
