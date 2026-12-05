@@ -790,6 +790,86 @@ RF_TEST(f16_copies_are_the_outputs_rounded)
     }
 }
 
+/* Three controllers in one launch (rf_loop_controllers) against each alone: the same out,
+ * normed and low, twice in a row on the same counters (which it must leave at 0). */
+static void check_controllers(uint32_t tokens, bool norm)
+{
+    const uint32_t rank = 64;
+    const size_t stride = 3 * N;
+    float *cur = random_device((size_t)tokens * stride, 70 + tokens, 4.0f);
+    float *message = random_device((size_t)tokens * 4 * N, 80 + tokens, 1.0f);
+    float *w = random_device((size_t)3 * 3 * rank * N, 90, 0.05f);
+    float *norm_weight = random_device((size_t)3 * N, 91, 2.0f);
+    uint32_t *counters =
+        device_alloc((size_t)RF_CONTROLLERS_MAX * RF_CONTROL_COUNTERS * sizeof(uint32_t));
+    (void)RF_CHECK(RF_HIP_CHECK(hipMemset(
+        counters, 0, (size_t)RF_CONTROLLERS_MAX * RF_CONTROL_COUNTERS * sizeof(uint32_t))));
+    const size_t outs = (size_t)tokens * N;
+    float *buf[2][3][3]; /* [run: together, alone][controller][out, normed, low] */
+    struct rf_loop_controller_args args[2][3];
+    for (uint32_t r = 0; r < 2; r++) {
+        for (uint32_t c = 0; c < 3; c++) {
+            const float *wc = w + (size_t)c * 3 * rank * N;
+            buf[r][c][0] = device_alloc(outs * sizeof(float));
+            buf[r][c][1] = device_alloc(outs * sizeof(float));
+            buf[r][c][2] = device_alloc((size_t)tokens * rank * sizeof(float));
+            args[r][c] = (struct rf_loop_controller_args){
+                .cur = cur + (size_t)c * N,
+                .message = message + (size_t)c * N,
+                .down = wc,
+                .gain = wc + (size_t)rank * N,
+                .forget = wc + (size_t)2 * rank * N,
+                .n = N,
+                .rank = rank,
+                .eps = 1e-6f,
+                .low = buf[r][c][2],
+                .out = buf[r][c][0],
+                .tokens = tokens,
+                .cur_stride = stride,
+                .message_stride = 4 * N,
+                .counters = counters + (size_t)c * RF_CONTROL_COUNTERS,
+                .norm_weight = norm ? norm_weight + (size_t)c * N : nullptr,
+                .norm_eps = 1e-6f,
+                .normed = norm ? buf[r][c][1] : nullptr};
+        }
+    }
+    for (int twice = 0; twice < 2; twice++) {
+        RF_CHECK(RF_HIP_CHECK(rf_loop_controllers(args[0], 3, nullptr)));
+        for (uint32_t c = 0; c < 3; c++) {
+            RF_CHECK(RF_HIP_CHECK(rf_loop_controller(&args[1][c], nullptr)));
+            same_bits("controllers: out", c, buf[0][c][0], buf[1][c][0], outs * sizeof(float));
+            same_bits("controllers: low", c, buf[0][c][2], buf[1][c][2],
+                      (size_t)tokens * rank * sizeof(float));
+            if (norm) {
+                same_bits("controllers: normed", c, buf[0][c][1], buf[1][c][1],
+                          outs * sizeof(float));
+            }
+        }
+    }
+    args[0][1].counters = args[0][0].counters; /* shared counters: one after another, still */
+    RF_CHECK(RF_HIP_CHECK(rf_loop_controllers(args[0], 3, nullptr)));
+    expect_invalid(rf_loop_controllers(args[0], RF_CONTROLLERS_MAX + 1, nullptr));
+    for (uint32_t r = 0; r < 2; r++) {
+        for (uint32_t c = 0; c < 3; c++) {
+            for (uint32_t k = 0; k < 3; k++) {
+                release(buf[r][c][k]);
+            }
+        }
+    }
+    void *all[] = {cur, message, w, norm_weight, counters};
+    for (size_t i = 0; i < sizeof all / sizeof all[0]; i++) {
+        release(all[i]);
+    }
+}
+
+RF_TEST(controllers_in_one_launch_are_each_alone)
+{
+    require_gpu();
+    check_controllers(1, true);
+    check_controllers(5, true);
+    check_controllers(8, false);
+}
+
 /* A batch of convolutions against one token at a time, then rollback to each prefix (with a
  * backup: up to RF_BATCH_MAX tokens). */
 static void check_conv(bool taps, bool add, uint32_t tokens)

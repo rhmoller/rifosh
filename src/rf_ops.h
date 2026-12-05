@@ -147,12 +147,8 @@ struct rf_loop_controller_args {
     const float *down;
     const float *gain;
     const float *forget;
-    uint32_t n;
-    uint32_t rank;
-    float eps;
-    float *low; /* tokens x rank */
-    float *out; /* tokens x n */
-    uint32_t tokens;
+    float *low;            /* tokens x rank */
+    float *out;            /* tokens x n */
     size_t cur_stride;     /* floats from one token's cur to the next; 0: n */
     size_t message_stride; /* the same for message */
     /* Optional, for up to RF_BATCH_MAX tokens: RF_CONTROL_COUNTERS device words, all 0 at
@@ -161,9 +157,13 @@ struct rf_loop_controller_args {
     /* Optional: also normed = rf_rms_norm(out, norm_weight, norm_eps), tokens x n (not out);
      * in the same launch with counters. */
     const float *norm_weight;
-    float norm_eps;
     float *normed;
     uint16_t *normed16; /* with norm_weight: null, or normed also as f16 (its values rounded) */
+    uint32_t n;
+    uint32_t rank;
+    float eps;
+    uint32_t tokens;
+    float norm_eps; /* with norm_weight */
     /* Optional, for more than RF_BATCH_MAX tokens (prefill): tiled matrix products, each
      * token's out within ~3e-6 (|cur| + |message|) of its bits alone rather than those bits.
      * Used when n is a multiple of 32. */
@@ -171,11 +171,20 @@ struct rf_loop_controller_args {
 };
 
 enum {
-    RF_CONTROL_COUNTERS = 96 /* three 128-byte lines */
+    RF_CONTROL_COUNTERS = 96, /* three 128-byte lines */
+    RF_CONTROLLERS_MAX = 3
 };
 
 [[nodiscard]] hipError_t rf_loop_controller(const struct rf_loop_controller_args *args,
                                             hipStream_t stream);
+
+/*
+ * Up to RF_CONTROLLERS_MAX independent controllers, each as rf_loop_controller runs it (the
+ * same bits). With counters (each its own) and the same n, tokens (at most RF_BATCH_MAX) and
+ * norm or not, they share one launch; otherwise they run one after another.
+ */
+[[nodiscard]] hipError_t rf_loop_controllers(const struct rf_loop_controller_args *args,
+                                             uint32_t count, hipStream_t stream);
 
 /*
  * In place, for each of `heads` rows of dim floats (llama.cpp's graph::clip, then the global

@@ -990,20 +990,20 @@ constexpr unsigned control_line = 32;
 static_assert(3 * control_line <= RF_CONTROL_COUNTERS);
 
 template <unsigned T>
-__global__ __launch_bounds__(threads) void control_fused_kernel(rf_loop_controller_args a,
-                                                                unsigned down_x, unsigned up_groups)
+__device__ void control_fused_body(const rf_loop_controller_args &a, unsigned block,
+                                   unsigned down_x, unsigned up_groups)
 {
     uint32_t *done = a.counters;
     uint32_t *finished = a.counters + control_line;
     uint32_t *normed = a.counters + size_t{2} * control_line;
     const unsigned down_groups = down_x * a.tokens;
     const bool norm_after = a.norm_weight != nullptr;
-    if (blockIdx.x < down_groups) {
-        control_down_body(a, blockIdx.x % down_x, blockIdx.x / down_x, 1);
+    if (block < down_groups) {
+        control_down_body(a, block % down_x, block / down_x, 1);
         (void)rf_wait::arrive(*done);
         return;
     }
-    const unsigned b = blockIdx.x - down_groups;
+    const unsigned b = block - down_groups;
     if (b < up_groups) {
         control_up_body<T>(a, b, 0, [&] { rf_wait::wait_for(done, down_groups); });
         if (rf_wait::arrive(*finished) == up_groups - 1 && !norm_after && threadIdx.x == 0) {
@@ -1014,6 +1014,9 @@ __global__ __launch_bounds__(threads) void control_fused_kernel(rf_loop_controll
         return;
     }
     const size_t t = b - up_groups;
+    if (!norm_after) {
+        return; // (no norm workgroups are launched without one)
+    }
     rf_wait::wait_for(finished, up_groups);
     rms_norm_row<true>(a.out + t * a.n, a.norm_weight, a.n, a.norm_eps, a.normed + t * a.n,
                        a.normed16 != nullptr ? a.normed16 + t * a.n : nullptr);
@@ -1022,6 +1025,56 @@ __global__ __launch_bounds__(threads) void control_fused_kernel(rf_loop_controll
         *done = 0;
         *finished = 0;
         *normed = 0;
+    }
+}
+
+template <unsigned T>
+__global__ __launch_bounds__(threads) void control_fused_kernel(rf_loop_controller_args a,
+                                                                unsigned down_x, unsigned up_groups)
+{
+    control_fused_body<T>(a, blockIdx.x, down_x, up_groups);
+}
+
+// rf_loop_controllers: up to RF_CONTROLLERS_MAX controllers of the same shape in one launch,
+// each on its own counters. Every controller's down workgroups come first, then the up ones,
+// then the norms, so that the workgroups each phase waits for are dispatched before it.
+struct control_set {
+    rf_loop_controller_args a[RF_CONTROLLERS_MAX];
+};
+
+template <unsigned T>
+__global__ __launch_bounds__(threads) void control_set_kernel(control_set s, unsigned count,
+                                                              unsigned down_x, unsigned up_groups,
+                                                              unsigned norm_groups)
+{
+    const unsigned down_groups = down_x * s.a[0].tokens;
+    unsigned b = blockIdx.x;
+    unsigned c = 0;
+    unsigned block = 0;
+    if (b < count * down_groups) {
+        c = b / down_groups;
+        block = b % down_groups;
+    } else if (b - count * down_groups < count * up_groups) {
+        b -= count * down_groups;
+        c = b / up_groups;
+        block = down_groups + b % up_groups;
+    } else {
+        b -= count * (down_groups + up_groups);
+        c = b / norm_groups;
+        block = down_groups + up_groups + b % norm_groups;
+    }
+    // constant indices: a variable one into the argument would put it all in scratch
+    static_assert(RF_CONTROLLERS_MAX == 3);
+    switch (c) {
+    case 0:
+        control_fused_body<T>(s.a[0], block, down_x, up_groups);
+        break;
+    case 1:
+        control_fused_body<T>(s.a[1], block, down_x, up_groups);
+        break;
+    default:
+        control_fused_body<T>(s.a[2], block, down_x, up_groups);
+        break;
     }
 }
 
@@ -2922,18 +2975,103 @@ void control_launch(const rf_loop_controller_args &a, unsigned chunks, hipStream
 
 } // namespace
 
-extern "C" hipError_t rf_loop_controller(const struct rf_loop_controller_args *args,
-                                         hipStream_t stream)
+namespace
 {
-    rf_loop_controller_args a = *args;
+
+// The arguments with their defaults filled in, and whether they are valid.
+bool control_args(const rf_loop_controller_args &args, rf_loop_controller_args &a)
+{
+    a = args;
     a.tokens = a.tokens > 0 ? a.tokens : 1;
     a.cur_stride = a.cur_stride > 0 ? a.cur_stride : a.n;
     a.message_stride = a.message_stride > 0 ? a.message_stride : a.n;
-    if (a.rank != control_rank || a.n == 0 || a.n > RF_NORM_MAX_N || a.n % 4 != 0 ||
-        a.tokens > RF_TOKENS_MAX || a.cur_stride % 4 != 0 || a.message_stride % 4 != 0 ||
-        !aligned16(a.cur) || !aligned16(a.message) || !aligned16(a.down) || !aligned16(a.low) ||
-        !aligned16(a.gain) || !aligned16(a.forget) ||
-        (a.norm_weight != nullptr && (a.normed == nullptr || a.normed == a.out))) {
+    return a.rank == control_rank && a.n != 0 && a.n <= RF_NORM_MAX_N && a.n % 4 == 0 &&
+           a.tokens <= RF_TOKENS_MAX && a.cur_stride % 4 == 0 && a.message_stride % 4 == 0 &&
+           aligned16(a.cur) && aligned16(a.message) && aligned16(a.down) && aligned16(a.low) &&
+           aligned16(a.gain) && aligned16(a.forget) &&
+           (a.norm_weight == nullptr || (a.normed != nullptr && a.normed != a.out));
+}
+
+template <unsigned T>
+void control_set_launch(const control_set &s, unsigned count, hipStream_t stream)
+{
+    const rf_loop_controller_args &a = s.a[0];
+    const unsigned down_x = groups_for(a.rank, control_down_rows);
+    const unsigned up_groups = groups_for(a.n, control_up_channels);
+    const unsigned norm_groups = a.norm_weight != nullptr ? a.tokens : 0;
+    control_set_kernel<T>
+        <<<count *(down_x * a.tokens + up_groups + norm_groups), threads, 0, stream>>>(
+            s, count, down_x, up_groups, norm_groups);
+}
+
+} // namespace
+
+extern "C" hipError_t rf_loop_controllers(const struct rf_loop_controller_args *args,
+                                          uint32_t count, hipStream_t stream)
+{
+    if (count > RF_CONTROLLERS_MAX) {
+        return hipErrorInvalidValue;
+    }
+    control_set s{};
+    bool together = count > 1;
+    for (uint32_t c = 0; c < count; c++) {
+        if (!control_args(args[c], s.a[c])) {
+            return hipErrorInvalidValue;
+        }
+        const rf_loop_controller_args &a = s.a[c];
+        const rf_loop_controller_args &a0 = s.a[0];
+        // one launch: counters each, one shape, the same phases
+        together = together && a.counters != nullptr && a.tokens <= RF_BATCH_MAX &&
+                   a.tokens == a0.tokens && a.n == a0.n &&
+                   (a.norm_weight != nullptr) == (a0.norm_weight != nullptr);
+        for (uint32_t e = 0; e < c; e++) {
+            together = together && a.counters != s.a[e].counters;
+        }
+    }
+    if (!together) {
+        for (uint32_t c = 0; c < count; c++) {
+            const hipError_t err = rf_loop_controller(&args[c], stream);
+            if (err != hipSuccess) {
+                return err;
+            }
+        }
+        return hipSuccess;
+    }
+    static_assert(RF_BATCH_MAX == 8);
+    switch (s.a[0].tokens) {
+    case 1:
+        control_set_launch<1>(s, count, stream);
+        break;
+    case 2:
+        control_set_launch<2>(s, count, stream);
+        break;
+    case 3:
+        control_set_launch<3>(s, count, stream);
+        break;
+    case 4:
+        control_set_launch<4>(s, count, stream);
+        break;
+    case 5:
+        control_set_launch<5>(s, count, stream);
+        break;
+    case 6:
+        control_set_launch<6>(s, count, stream);
+        break;
+    case 7:
+        control_set_launch<7>(s, count, stream);
+        break;
+    default:
+        control_set_launch<8>(s, count, stream);
+        break;
+    }
+    return hipGetLastError();
+}
+
+extern "C" hipError_t rf_loop_controller(const struct rf_loop_controller_args *args,
+                                         hipStream_t stream)
+{
+    rf_loop_controller_args a{};
+    if (!control_args(*args, a)) {
         return hipErrorInvalidValue;
     }
     // workgroup row y takes tokens 8 y .. 8 y + 7, as a batch of its own would

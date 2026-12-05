@@ -20,7 +20,8 @@ enum {
     ARENA_FLOATS = 1 << 19,
     MAX_BLOCKS = RF_MIX_MAX_STATES - 1,
     ROUTER_COUNTERS = RF_PREFILL_MAX / RF_BATCH_MAX,
-    COUNTERS = ROUTER_COUNTERS + RF_MOE_DECODE_COUNTERS + RF_CONTROL_COUNTERS,
+    /* the controllers': one set each for the Q, K and V controllers that share a launch */
+    COUNTERS = ROUTER_COUNTERS + RF_MOE_DECODE_COUNTERS + RF_CONTROLLERS_MAX * RF_CONTROL_COUNTERS,
     /* Channel offsets of the four convolutions in a visit's history (llama.cpp's order). */
     CONV_K = 0,
     CONV_V = RF_KV_WIDTH,
@@ -310,11 +311,11 @@ static float *mix(struct rf_forward *f, const struct blocks *blocks, const float
     return mix_then(f, blocks, cur, query, columns, nullptr, 0, nullptr);
 }
 
-/* Loop controller c of a core layer (graph::control), then rms_norm with norm_weight: in one
- * launch for a batch (the controller's counters). */
-static float *control_norm(struct rf_forward *f, const struct rf_layer *layer, int c,
-                           struct view cur, struct view message, const float *norm_weight,
-                           uint16_t *normed16)
+/* The arguments of loop controller c of a core layer (graph::control), then rms_norm with
+ * norm_weight into fresh scratch (args.normed), on counter set `set`. */
+static struct rf_loop_controller_args
+control_args(struct rf_forward *f, const struct rf_layer *layer, int c, struct view cur,
+             struct view message, const float *norm_weight, uint16_t *normed16, uint32_t set)
 {
     float *out = scratch(f, (size_t)f->n * RF_HIDDEN);
     float *normed = scratch(f, (size_t)f->n * RF_HIDDEN);
@@ -332,15 +333,26 @@ static float *control_norm(struct rf_forward *f, const struct rf_layer *layer, i
         .tokens = f->n,
         .cur_stride = cur.stride,
         .message_stride = message.stride,
-        .counters = f->control_counters,
+        .counters = f->control_counters + (size_t)set * RF_CONTROL_COUNTERS,
         .norm_weight = norm_weight,
         .norm_eps = f->m->rms_eps,
         .normed = normed,
         .normed16 = normed16,
         .tiled = f->n > RF_BATCH_MAX, /* prefill, not bit for bit anyway */
     };
+    return args;
+}
+
+/* Loop controller c, then rms_norm with norm_weight: in one launch for a batch (the
+ * controller's counters). */
+static float *control_norm(struct rf_forward *f, const struct rf_layer *layer, int c,
+                           struct view cur, struct view message, const float *norm_weight,
+                           uint16_t *normed16)
+{
+    const struct rf_loop_controller_args args =
+        control_args(f, layer, c, cur, message, norm_weight, normed16, 0);
     LAUNCH(f, rf_loop_controller(&args, f->stream));
-    return normed;
+    return args.normed;
 }
 
 static float *history(const struct rf_forward *f, int slot, uint32_t channel)
@@ -409,16 +421,18 @@ static void attention_inputs(struct rf_forward *f, const struct rf_layer *layer,
         }
     }
     if (messages != nullptr) {
-        /* each controller with the norm after it */
+        /* each controller with the norm after it, the three in one launch */
         const float *global_norms[3] = {layer->q_norm, layer->k_norm, layer->v_norm};
+        struct rf_loop_controller_args args[3];
         for (uint32_t j = 0; j < 3; j++) {
             const float *weight = layer->global ? global_norms[j] : layer->attn_norm;
             uint16_t *normed16 = inputs16(f, 1);
-            normed[j] =
-                dense(control_norm(f, layer, (int)j, inputs[j],
-                                   column(messages, RF_LOOP_CONTROLS, j), weight, normed16));
+            args[j] = control_args(f, layer, (int)j, inputs[j],
+                                   column(messages, RF_LOOP_CONTROLS, j), weight, normed16, j);
+            normed[j] = dense(args[j].normed);
             normed[j].p16 = normed16;
         }
+        LAUNCH(f, rf_loop_controllers(args, 3, f->stream));
         return;
     }
     if (layer->global) {

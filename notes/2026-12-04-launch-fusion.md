@@ -116,6 +116,28 @@ true>` 4.9 -> 7.1). `bench_forward` at position 2000, one token, three runs: 20.
 I don't know why; a guess is the gap after a long kernel (the next launch now has its mix's
 work to overlap).
 
+## A core visit's three controllers in one launch (2026-12-05)
+
+A core visit ran its Q, K and V loop controllers as three `control_fused_kernel` launches in
+a row, ~17 us each, each mostly waiting between its phases (down, then up, then the norm).
+They are independent: `rf_loop_controllers` now takes up to three of the same shape, each on
+its own counters (the forward pass has three sets), and runs them in one launch. Every
+controller's down workgroups come first, then the up ones, then the norms, so the
+workgroups a phase waits for are dispatched before it. The kernel picks its controller with
+a switch on constant indices: a variable index into the by-value arguments would have put
+them all in scratch (LEARNINGS). Otherwise (no counters, more than RF_BATCH_MAX tokens,
+shapes that differ, shared counters) they run one after another as before.
+
+Same bits: `controllers_in_one_launch_are_each_alone` (`test_batch`) compares out, normed and
+low with each controller alone, at 1, 5 and 8 tokens, twice on the same counters; the model
+tests pass. 512 -> 464 launches a token. `bench_forward` at position 2000, ms a batch:
+
+| n | 1 | 2 | 4 | 6 | 7 | 8 |
+|---|---|---|---|---|---|---|
+| before both fusions | 20.46-20.54 | 29.29 | 38.03 | 45.55 | 49.56 | 53.37 |
+| the convolution in the mix | 19.87-19.93 | | | | | |
+| and the controllers | 19.72-19.78 | 28.72 | 37.42 | 45.16 | 49.07 | 52.86 |
+
 ## Next
 
 - What remains per token: MoE gate+up 5.1 ms and down 4.0 ms (ideal 4.8 + 3.6), dense Q4_K
