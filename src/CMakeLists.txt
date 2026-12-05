@@ -7,6 +7,7 @@ add_library(rifosh_core STATIC
     rf_json.c
     rf_moe.c
     rf_quant.c
+    rf_sample.c
     rf_tensor_file.c
     rf_vocab.c
     rf_tokenizer.c)

@@ -1,0 +1,308 @@
+/*
+ * rf_sample: the filters on small hand-made distributions, and draw for draw against a plain
+ * reference (the whole vocabulary sorted) on a large random one.
+ */
+
+#include "rf_sample.h"
+#include "rf_test.h"
+
+#include <math.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define DRAWS 20000
+
+/* Logits for the given probabilities (softmax gives them back). */
+static void logits_of(const double *probs, uint32_t n, float *logits)
+{
+    for (uint32_t i = 0; i < n; i++) {
+        logits[i] = (float)log(probs[i]);
+    }
+}
+
+/* How often each token comes out in DRAWS draws. */
+static void histogram(struct rf_sample_params p, const float *logits, uint32_t n, uint32_t *hits)
+{
+    memset(hits, 0, n * sizeof *hits);
+    struct rf_sampler s;
+    if (!rf_sampler_init(&s, n, p, 42)) {
+        rf_test_fail(__FILE__, __LINE__, "init");
+        return;
+    }
+    float *work = malloc(n * sizeof *work);
+    for (int d = 0; d < DRAWS && work != nullptr; d++) {
+        memcpy(work, logits, n * sizeof *work);
+        const int32_t t = rf_sample(&s, work);
+        if (t >= 0 && (uint32_t)t < n) {
+            hits[t]++;
+        }
+    }
+    free(work);
+    rf_sampler_free(&s);
+}
+
+static const double four[4] = {0.5, 0.3, 0.15, 0.05};
+
+RF_TEST(greedy_is_the_argmax)
+{
+    float logits[4];
+    logits_of(four, 4, logits);
+    uint32_t hits[4];
+    histogram((struct rf_sample_params){.temperature = 0.0f, .top_p = 1.0f}, logits, 4, hits);
+    RF_CHECK_UINT_EQ(hits[0], DRAWS);
+    struct rf_sampler s;
+    RF_REQUIRE(rf_sampler_init(&s, 4, (struct rf_sample_params){.top_p = 1.0f}, 1));
+    RF_CHECK(rf_sampler_greedy(&s));
+    rf_sampler_free(&s);
+}
+
+RF_TEST(temperature_one_follows_the_softmax)
+{
+    float logits[4];
+    logits_of(four, 4, logits);
+    uint32_t hits[4];
+    histogram(rf_sample_defaults(), logits, 4, hits);
+    for (int i = 0; i < 4; i++) {
+        RF_CHECK_NEAR((double)hits[i] / (double)DRAWS, four[i], 0.015, 0.0);
+    }
+}
+
+RF_TEST(top_p_keeps_the_token_that_crosses)
+{
+    float logits[4];
+    logits_of(four, 4, logits);
+    uint32_t hits[4];
+    /* 0.5 then 0.8: the second token crosses 0.7 and stays; renormalized 0.625 / 0.375 */
+    histogram((struct rf_sample_params){.temperature = 1.0f, .top_p = 0.7f}, logits, 4, hits);
+    RF_CHECK_UINT_EQ(hits[2] + hits[3], 0);
+    RF_CHECK_NEAR((double)hits[0] / (double)DRAWS, 0.625, 0.015, 0.0);
+    histogram((struct rf_sample_params){.temperature = 1.0f, .top_p = 0.79f}, logits, 4, hits);
+    RF_CHECK_UINT_EQ(hits[2] + hits[3], 0);
+    histogram((struct rf_sample_params){.temperature = 1.0f, .top_p = 0.81f}, logits, 4, hits);
+    RF_CHECK(hits[2] > 0);
+    RF_CHECK_UINT_EQ(hits[3], 0);
+}
+
+RF_TEST(top_p_after_top_k_is_of_what_top_k_kept)
+{
+    float logits[4];
+    logits_of(four, 4, logits);
+    uint32_t hits[4];
+    /* top 2 renormalized: 0.625, 0.375; top_p 0.6 then keeps the first alone */
+    histogram((struct rf_sample_params){.temperature = 1.0f, .top_p = 0.6f, .top_k = 2}, logits, 4,
+              hits);
+    RF_CHECK_UINT_EQ(hits[0], DRAWS);
+    histogram((struct rf_sample_params){.temperature = 1.0f, .top_p = 1.0f, .top_k = 3}, logits, 4,
+              hits);
+    RF_CHECK_UINT_EQ(hits[3], 0);
+    RF_CHECK_NEAR((double)hits[2] / (double)DRAWS, 0.15 / 0.95, 0.015, 0.0);
+}
+
+RF_TEST(min_p_is_relative_to_the_best)
+{
+    float logits[4];
+    logits_of(four, 4, logits);
+    uint32_t hits[4];
+    /* at least 0.5 * 0.5 = 0.25: the first two */
+    histogram((struct rf_sample_params){.temperature = 1.0f, .top_p = 1.0f, .min_p = 0.5f}, logits,
+              4, hits);
+    RF_CHECK_UINT_EQ(hits[2] + hits[3], 0);
+    RF_CHECK(hits[1] > 0);
+    /* the same after top-p */
+    histogram((struct rf_sample_params){.temperature = 1.0f, .top_p = 0.99f, .min_p = 0.5f}, logits,
+              4, hits);
+    RF_CHECK_UINT_EQ(hits[2] + hits[3], 0);
+}
+
+RF_TEST(temperature_sharpens_and_flattens)
+{
+    float logits[4];
+    logits_of(four, 4, logits);
+    uint32_t hits[4];
+    histogram((struct rf_sample_params){.temperature = 0.1f, .top_p = 1.0f}, logits, 4, hits);
+    RF_CHECK(hits[0] > DRAWS * 99 / 100);
+    histogram((struct rf_sample_params){.temperature = 100.0f, .top_p = 1.0f}, logits, 4, hits);
+    RF_CHECK(hits[3] > DRAWS / 5);
+}
+
+RF_TEST(penalties_lower_generated_tokens)
+{
+    struct rf_sampler s;
+    RF_REQUIRE(rf_sampler_init(&s, 3,
+                               (struct rf_sample_params){.top_p = 1.0f,
+                                                         .presence_penalty = 1.0f,
+                                                         .frequency_penalty = 0.5f},
+                               1));
+    RF_CHECK(!rf_sampler_greedy(&s));
+    rf_sampler_accept(&s, 0);
+    rf_sampler_accept(&s, 0);
+    rf_sampler_accept(&s, 1);
+    rf_sampler_accept(&s, 7); /* out of range: ignored */
+    float logits[3] = {3.0f, 2.0f, 1.2f};
+    /* 3 - 1 - 2 * 0.5 = 1; 2 - 1 - 0.5 = 0.5; 1.2 untouched */
+    RF_CHECK_INT_EQ(rf_sample(&s, logits), 2);
+    RF_CHECK_NEAR(logits[0], 1.0, 1e-6, 0.0);
+    RF_CHECK_NEAR(logits[1], 0.5, 1e-6, 0.0);
+    RF_CHECK_NEAR(logits[2], 1.2, 1e-6, 0.0);
+    rf_sampler_free(&s);
+}
+
+/* ------------------------------------------------ against a plain reference, draw for draw */
+
+struct ref {
+    float logit;
+    int32_t id;
+};
+
+static int ref_order(const void *pa, const void *pb)
+{
+    const struct ref *a = pa;
+    const struct ref *b = pb;
+    if (a->logit != b->logit) {
+        return a->logit < b->logit ? 1 : -1;
+    }
+    return (a->id > b->id) - (a->id < b->id);
+}
+
+/* The filters by their definitions over the whole sorted vocabulary, then the draw with u. */
+static int32_t reference(const float *logits, uint32_t n, struct rf_sample_params p, double u,
+                         struct ref *r)
+{
+    for (uint32_t i = 0; i < n; i++) {
+        r[i] = (struct ref){logits[i], (int32_t)i};
+    }
+    const bool sorted = (p.top_k > 0 && p.top_k < n) || p.top_p < 1.0f;
+    if (sorted) {
+        qsort(r, n, sizeof *r, ref_order);
+    }
+    float max = -INFINITY;
+    for (uint32_t i = 0; i < n; i++) {
+        max = fmaxf(max, logits[i]);
+    }
+    uint32_t keep = n;
+    if (p.top_k > 0 && p.top_k < keep) {
+        keep = p.top_k;
+    }
+    if (p.top_p < 1.0f) {
+        double z = 0.0;
+        for (uint32_t i = 0; i < keep; i++) {
+            z += exp((double)(r[i].logit - max));
+        }
+        double cum = 0.0;
+        for (uint32_t i = 0; i < keep; i++) {
+            cum += exp((double)(r[i].logit - max)) / z;
+            if (cum >= (double)p.top_p) {
+                keep = i + 1;
+                break;
+            }
+        }
+    }
+    uint32_t m = 0;
+    for (uint32_t i = 0; i < keep; i++) {
+        if (p.min_p <= 0.0f || r[i].logit >= max + logf(p.min_p) || (sorted && i == 0)) {
+            r[m++] = r[i];
+        }
+    }
+    double z = 0.0;
+    for (uint32_t i = 0; i < m; i++) {
+        z += exp((double)(r[i].logit - max) / (double)p.temperature);
+    }
+    const double target = u * z;
+    double cum = 0.0;
+    for (uint32_t i = 0; i < m; i++) {
+        cum += exp((double)(r[i].logit - max) / (double)p.temperature);
+        if (target < cum) {
+            return r[i].id;
+        }
+    }
+    return r[m - 1].id;
+}
+
+enum {
+    REF_N = 50000,
+    REF_ROUNDS = 200
+};
+
+/* REF_ROUNDS draws from random logits by s and by the reference with twin's uniforms: how many
+ * agree. */
+static uint32_t draws_agreeing(struct rf_sample_params p, float *logits, float *work, struct ref *r,
+                               struct rf_sampler *s, struct rf_sampler *twin,
+                               struct rf_sampler *noise)
+{
+    enum {
+        N = REF_N,
+        ROUNDS = REF_ROUNDS
+    };
+    uint32_t same = 0;
+    for (int round = 0; round < ROUNDS; round++) {
+        /* a peaked head over a long flat tail, as language models give */
+        for (uint32_t i = 0; i < N; i++) {
+            logits[i] = (float)rf_sampler_uniform(noise) * 4.0f;
+        }
+        for (int h = 0; h < 30; h++) {
+            logits[(uint32_t)(rf_sampler_uniform(noise) * (double)N)] += 8.0f + (float)(h % 7);
+        }
+        memcpy(work, logits, N * sizeof *work);
+        const int32_t got = rf_sample(s, work);
+        const int32_t want = reference(logits, N, p, rf_sampler_uniform(twin), r);
+        same += got == want;
+    }
+    return same;
+}
+
+static void check_against_reference(struct rf_sample_params p)
+{
+    float *logits = malloc(REF_N * sizeof *logits);
+    float *work = malloc(REF_N * sizeof *work);
+    struct ref *r = malloc(REF_N * sizeof *r);
+    struct rf_sampler s = {0};
+    struct rf_sampler twin = {0};  /* the same seed: its uniforms are the draws' */
+    struct rf_sampler noise = {0}; /* the random logits' source */
+    if (logits == nullptr || work == nullptr || r == nullptr || !rf_sampler_init(&s, REF_N, p, 7) ||
+        !rf_sampler_init(&twin, REF_N, p, 7) || !rf_sampler_init(&noise, 1, p, 3)) {
+        rf_test_fail(__FILE__, __LINE__, "out of memory");
+    } else {
+        const uint32_t same = draws_agreeing(p, logits, work, r, &s, &twin, &noise);
+        /* exact but for the sums' rounding, which can move a draw that lands on a boundary */
+        if (!RF_CHECK(same >= REF_ROUNDS - 1)) {
+            (void)fprintf(stderr, "  t %g p %g k %u min_p %g: %u of %d\n", (double)p.temperature,
+                          (double)p.top_p, p.top_k, (double)p.min_p, same, REF_ROUNDS);
+        }
+    }
+    rf_sampler_free(&noise);
+    rf_sampler_free(&s);
+    rf_sampler_free(&twin);
+    free(logits);
+    free(work);
+    free(r);
+}
+
+RF_TEST(draws_match_a_full_sort_reference)
+{
+    check_against_reference((struct rf_sample_params){.temperature = 1.0f, .top_p = 1.0f});
+    check_against_reference((struct rf_sample_params){.temperature = 0.7f, .top_p = 0.9f});
+    check_against_reference(
+        (struct rf_sample_params){.temperature = 1.0f, .top_p = 0.95f, .top_k = 20});
+    check_against_reference(
+        (struct rf_sample_params){.temperature = 0.8f, .top_p = 1.0f, .top_k = 40});
+    check_against_reference(
+        (struct rf_sample_params){.temperature = 1.0f, .top_p = 1.0f, .min_p = 0.05f});
+    check_against_reference(
+        (struct rf_sample_params){.temperature = 1.3f, .top_p = 0.5f, .top_k = 100, .min_p = 0.1f});
+}
+
+RF_TEST(a_seed_repeats)
+{
+    struct rf_sampler a;
+    struct rf_sampler b;
+    RF_REQUIRE(rf_sampler_init(&a, 4, rf_sample_defaults(), 99));
+    RF_REQUIRE(rf_sampler_init(&b, 4, rf_sample_defaults(), 99));
+    for (int i = 0; i < 100; i++) {
+        RF_CHECK(rf_sampler_uniform(&a) == rf_sampler_uniform(&b));
+    }
+    rf_sampler_free(&a);
+    rf_sampler_free(&b);
+}
