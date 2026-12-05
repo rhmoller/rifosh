@@ -330,14 +330,14 @@ __global__ void mul_sigmoid_kernel(const float *a, const float *gate, size_t gat
 
 // Workgroup (head, token).
 __global__ void rope_kernel(float *x, uint32_t heads, uint32_t head_dim, uint32_t dims,
-                            uint32_t pos, float theta_scale)
+                            uint32_t pos, uint32_t pos_step, float theta_scale)
 {
     const unsigned i = threadIdx.x;
     const unsigned half = dims / 2;
     if (i >= half) {
         return;
     }
-    float theta = static_cast<float>(pos + blockIdx.y);
+    float theta = static_cast<float>(pos + blockIdx.y * pos_step);
     for (unsigned t = 0; t < i; t++) {
         theta *= theta_scale;
     }
@@ -382,8 +382,15 @@ __global__ __launch_bounds__(threads) void attention_kernel(rf_qwen4_attention_a
     }
     __syncthreads();
     float *sc = a.scores + (t * a.heads + h) * (a.n_kv + a.tokens - 1);
+    // QSA: the positions of the blocks not picked are left out (the incomplete block's stay)
+    const uint8_t *pick = a.pick != nullptr ? a.pick + t * a.pick_stride : nullptr;
+    const unsigned blocked = n_kv / RF_QWEN4_KPOOL * RF_QWEN4_KPOOL;
     float m = -INFINITY;
     for (unsigned p = threadIdx.x; p < n_kv; p += threads) {
+        if (pick != nullptr && p < blocked && pick[p / RF_QWEN4_KPOOL] == 0) {
+            sc[p] = -INFINITY;
+            continue;
+        }
         const uint16_t *kp = a.k_cache + p * width + head_at;
         float dot = 0.0f;
         for (unsigned d = 0; d < a.head_dim; d++) {
@@ -405,6 +412,159 @@ __global__ __launch_bounds__(threads) void attention_kernel(rf_qwen4_attention_a
             o += sc[p] * half_bits_to_float(a.v_cache[p * width + head_at + threadIdx.x]);
         }
         a.out[q_at + threadIdx.x] = o / sum;
+    }
+}
+
+// --- QSA indexer -----------------------------------------------------------------------------
+
+__global__ void to_f16_kernel(const float *x, uint32_t n, uint16_t *out)
+{
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        out[i] = float_to_half_bits(x[i]);
+    }
+}
+
+// Workgroup per block, thread per value.
+__global__ void pool_mean_kernel(const uint16_t *raw, uint32_t dim, uint32_t first, float *out)
+{
+    const size_t d = threadIdx.x;
+    const size_t block = first + blockIdx.x;
+    if (d >= dim) {
+        return;
+    }
+    const uint16_t *rows = raw + block * RF_QWEN4_KPOOL * dim + d;
+    float sum = half_bits_to_float(rows[0]);
+    for (size_t k = 1; k < RF_QWEN4_KPOOL; k++) {
+        sum = sum + half_bits_to_float(rows[k * dim]);
+    }
+    out[static_cast<size_t>(blockIdx.x) * dim + d] =
+        sum * (1.0f / static_cast<float>(RF_QWEN4_KPOOL));
+}
+
+constexpr unsigned index_q_max = 1024;
+
+// Workgroup (blocks, token), thread per block.
+__global__ __launch_bounds__(threads) void index_score_kernel(rf_qwen4_index_args a)
+{
+    __shared__ float qs[index_q_max];
+    const size_t t = blockIdx.y;
+    const unsigned width = a.heads * a.dim;
+    for (unsigned i = threadIdx.x; i < width; i += threads) {
+        qs[i] = a.q[t * width + i];
+    }
+    __syncthreads();
+    const size_t n_vis = (a.pos + t + 1) / RF_QWEN4_KPOOL;
+    const size_t b = static_cast<size_t>(blockIdx.x) * threads + threadIdx.x;
+    if (b >= n_vis) {
+        return;
+    }
+    const uint16_t *key = a.keys + b * a.dim;
+    float score = 0.0f;
+    for (unsigned h = 0; h < a.heads; h++) {
+        const float *qh = qs + static_cast<size_t>(h) * a.dim;
+        float dot = 0.0f;
+        for (unsigned d = 0; d < a.dim; d++) {
+            dot += qh[d] * half_bits_to_float(key[d]);
+        }
+        score += fmaxf(dot, 0.0f) * a.weight;
+    }
+    a.score[t * a.score_stride + b] = score;
+}
+
+constexpr unsigned select_threads = 1024;
+constexpr unsigned select_waves = select_threads / wave;
+
+// Of the workgroup's flags (one a thread), how many come before this thread's; total: all.
+__device__ unsigned rank_among(bool flag, unsigned &total)
+{
+    __shared__ unsigned wave_counts[select_waves];
+    const unsigned lane = threadIdx.x % wave;
+    const unsigned w = threadIdx.x / wave;
+    const auto bits = static_cast<uint64_t>(__ballot(flag)) & 0xFFFFFFFFULL;
+    if (lane == 0) {
+        wave_counts[w] = __popcll(bits);
+    }
+    __syncthreads();
+    unsigned before = 0;
+    total = 0;
+    for (unsigned i = 0; i < select_waves; i++) {
+        before += i < w ? wave_counts[i] : 0U;
+        total += wave_counts[i];
+    }
+    __syncthreads(); // wave_counts is read before the next call writes it
+    return before + __popcll(bits & ((1ULL << lane) - 1ULL));
+}
+
+// One pass of the radix select over the n scores: of those whose bits match prefix under mask,
+// the 8-bit digit at shift that holds the need-th largest. Updates prefix (with that digit)
+// and need (how many of the new prefix are still to take).
+__device__ void radix_pass(const float *sc, unsigned n, unsigned shift, unsigned mask,
+                           unsigned &prefix, unsigned &need)
+{
+    __shared__ unsigned hist[256];
+    __shared__ unsigned found[2];
+    for (unsigned i = threadIdx.x; i < 256; i += select_threads) {
+        hist[i] = 0;
+    }
+    __syncthreads();
+    for (unsigned b = threadIdx.x; b < n; b += select_threads) {
+        const unsigned key = __float_as_uint(sc[b]);
+        if ((key & mask) == prefix) {
+            atomicAdd(&hist[(key >> shift) & 255U], 1U);
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        unsigned above = 0;
+        unsigned digit = 255;
+        while (digit > 0 && above + hist[digit] < need) {
+            above += hist[digit];
+            digit--;
+        }
+        found[0] = prefix | digit << shift;
+        found[1] = need - above;
+    }
+    __syncthreads();
+    prefix = found[0];
+    need = found[1];
+    __syncthreads(); // hist and found are read before the next pass writes them
+}
+
+// Workgroup per token: the top scores by a radix select on their bits (finite scores >= 0
+// order as their bits do), 8 bits a pass from the top; then the ties at the cut by index.
+__global__ __launch_bounds__(select_threads) void index_select_kernel(const float *score,
+                                                                      uint32_t pos, uint32_t top,
+                                                                      size_t stride, uint8_t *pick)
+{
+    const size_t t = blockIdx.x;
+    const unsigned n = (pos + static_cast<unsigned>(t) + 1) / RF_QWEN4_KPOOL;
+    const float *sc = score + t * stride;
+    uint8_t *pk = pick + t * stride;
+    if (n <= top) {
+        for (unsigned b = threadIdx.x; b < n; b += select_threads) {
+            pk[b] = 1;
+        }
+        return;
+    }
+    unsigned prefix = 0;
+    unsigned need = top;
+    for (unsigned pass = 0; pass < 4; pass++) {
+        const unsigned shift = 24 - 8 * pass;
+        radix_pass(sc, n, shift, pass == 0 ? 0U : ~0U << (shift + 8), prefix, need);
+    }
+    // prefix is the cut's score: take every score above it and the first `need` equal to it
+    unsigned taken = 0;
+    for (unsigned base = 0; base < n; base += select_threads) {
+        const unsigned b = base + threadIdx.x;
+        const unsigned key = b < n ? __float_as_uint(sc[b]) : 0U;
+        const bool tie = b < n && key == prefix;
+        unsigned ties = 0;
+        const unsigned rank = rank_among(tie, ties);
+        if (b < n) {
+            pk[b] = key > prefix || (tie && taken + rank < need) ? 1 : 0;
+        }
+        taken += ties;
     }
 }
 
@@ -703,7 +863,8 @@ extern "C" hipError_t rf_qwen4_mul_sigmoid(const float *a, const float *gate, si
 }
 
 extern "C" hipError_t rf_qwen4_rope(float *x, uint32_t heads, uint32_t head_dim, uint32_t dims,
-                                    uint32_t pos, uint32_t tokens, float base, hipStream_t stream)
+                                    uint32_t pos, uint32_t pos_step, uint32_t tokens, float base,
+                                    hipStream_t stream)
 {
     if (dims % 2 != 0 || dims > head_dim || dims > 2 * threads) {
         return hipErrorInvalidValue;
@@ -714,7 +875,7 @@ extern "C" hipError_t rf_qwen4_rope(float *x, uint32_t heads, uint32_t head_dim,
     // on the host, as ggml computes it (powf, then the cache by repeated products)
     const float theta_scale = powf(base, -2.0f / static_cast<float>(dims));
     rope_kernel<<<dim3(heads, tokens), threads, 0, stream>>>(x, heads, head_dim, dims, pos,
-                                                             theta_scale);
+                                                             pos_step, theta_scale);
     return hipGetLastError();
 }
 
@@ -785,5 +946,55 @@ extern "C" hipError_t rf_qwen4_ple_conv(const rf_qwen4_ple_conv_args *args, hipS
         return hipSuccess;
     }
     ple_conv_kernel<<<groups_of(args->channels, threads), threads, 0, stream>>>(*args);
+    return hipGetLastError();
+}
+
+extern "C" hipError_t rf_qwen4_to_f16(const float *x, uint32_t n, uint16_t *out, hipStream_t stream)
+{
+    if (n == 0) {
+        return hipSuccess;
+    }
+    to_f16_kernel<<<groups_of(n, threads), threads, 0, stream>>>(x, n, out);
+    return hipGetLastError();
+}
+
+extern "C" hipError_t rf_qwen4_pool_mean(const uint16_t *raw, uint32_t dim, uint32_t first,
+                                         uint32_t n_blocks, float *out, hipStream_t stream)
+{
+    if (dim > threads) {
+        return hipErrorInvalidValue;
+    }
+    if (dim == 0 || n_blocks == 0) {
+        return hipSuccess;
+    }
+    pool_mean_kernel<<<n_blocks, threads, 0, stream>>>(raw, dim, first, out);
+    return hipGetLastError();
+}
+
+extern "C" hipError_t rf_qwen4_index_score(const rf_qwen4_index_args *args, hipStream_t stream)
+{
+    if (args->dim > threads || static_cast<size_t>(args->heads) * args->dim > index_q_max) {
+        return hipErrorInvalidValue;
+    }
+    const uint32_t n_vis = (args->pos + args->tokens) / RF_QWEN4_KPOOL; // the last token's
+    if (args->tokens == 0 || n_vis == 0) {
+        return hipSuccess;
+    }
+    index_score_kernel<<<dim3(groups_of(n_vis, threads), args->tokens), threads, 0, stream>>>(
+        *args);
+    return hipGetLastError();
+}
+
+extern "C" hipError_t rf_qwen4_index_select(const float *score, uint32_t pos, uint32_t tokens,
+                                            uint32_t top, size_t stride, uint8_t *pick,
+                                            hipStream_t stream)
+{
+    if (top == 0) {
+        return hipErrorInvalidValue;
+    }
+    if (tokens == 0) {
+        return hipSuccess;
+    }
+    index_select_kernel<<<tokens, select_threads, 0, stream>>>(score, pos, top, stride, pick);
     return hipGetLastError();
 }

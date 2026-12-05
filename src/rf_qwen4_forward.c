@@ -39,6 +39,9 @@ enum {
     SSM_HALF = RF_QWEN4_SSM_K_HEADS * RF_QWEN4_SSM_DIM, /* q (or k) of the convolution's output */
     SSM_STATE = RF_QWEN4_SSM_V_HEADS * RF_QWEN4_SSM_DIM * RF_QWEN4_SSM_DIM,
     CONV_STATE = RF_QWEN4_SSM_QKV * (RF_QWEN4_SSM_CONV - 1),
+    IDX_DIM = RF_QWEN4_INDEXER_DIM,
+    IDX_Q = RF_QWEN4_INDEXER_HEADS * RF_QWEN4_INDEXER_DIM,
+    TOP_POOLS = RF_QWEN4_INDEXER_TOP_K / RF_QWEN4_KPOOL, /* blocks QSA keeps */
     /* the widest product input a token: the mixer's down (8192), 8 experts x 512 */
     ROUNDED_MAX = WIDTH * BATCH,
 };
@@ -52,6 +55,9 @@ struct scratch {
     float *qkvz, *conv, *q_l2, *k_l2, *ba, *beta, *g, *delta, *normed, *gated;
     /* attention */
     float *q_full, *q, *k, *v, *scores, *attn;
+    /* QSA's indexer */
+    float *idx_k, *idx_q, *pooled, *idx_score;
+    uint8_t *pick;
     /* MoE */
     float *logits, *probs, *weights, *e_gate, *e_up, *e_act, *e_down, *moe;
     float *s_gate, *s_up, *s_act, *s_down, *s_router;
@@ -80,7 +86,10 @@ struct rf_qwen4_forward {
     float *ssm_state[RF_QWEN4_LAYERS];    /* DeltaNet: 32 x 128 x 128 */
     uint16_t *k_cache[RF_QWEN4_LAYERS];   /* attention: max_context x 512, f16 */
     uint16_t *v_cache[RF_QWEN4_LAYERS];
-    float *ple_history; /* WIDTH x 9 */
+    uint16_t *idx_raw[RF_QWEN4_LAYERS];    /* QSA: max_context x 128 raw indexer keys, f16 */
+    uint16_t *idx_pooled[RF_QWEN4_LAYERS]; /* and a pooled key a block of 4 */
+    float *ple_history;                    /* WIDTH x 9 */
+    size_t pools;                          /* blocks of max_context */
 
     void *scratch_block;
     struct scratch s;
@@ -317,11 +326,77 @@ static void deltanet(struct rf_qwen4_forward *f, int il)
     trace(f, "linear_attn_out", il, 0, s->block, HIDDEN);
 }
 
+/* QSA's indexer keys: the batch's raw keys into the cache, then the pooled key of each block
+ * the batch completes (its mean, normed, roped at its first position). */
+static void index_keys(struct rf_qwen4_forward *f, int il)
+{
+    const struct rf_qwen4_layer *y = &f->m->layers[il];
+    struct scratch *s = &f->s;
+    product(f, &y->index_k, s->mixed, s->idx_k);
+    trace(f, "indexer_k_raw", il, 0, s->idx_k, IDX_DIM);
+    LAUNCH(f, rf_qwen4_to_f16(s->idx_k, f->n * IDX_DIM, f->idx_raw[il] + (size_t)f->pos * IDX_DIM,
+                              f->stream));
+    const uint32_t first = f->pos / RF_QWEN4_KPOOL;
+    const uint32_t blocks = (f->pos + f->n) / RF_QWEN4_KPOOL - first;
+    if (blocks == 0) {
+        return;
+    }
+    LAUNCH(f, rf_qwen4_pool_mean(f->idx_raw[il], IDX_DIM, first, blocks, s->pooled, f->stream));
+    LAUNCH(f, rf_qwen4_norm(&(struct rf_qwen4_norm_args){.x = s->pooled,
+                                                         .x_token = IDX_DIM,
+                                                         .weight = y->index_k_norm,
+                                                         .y = s->pooled,
+                                                         .y_token = IDX_DIM,
+                                                         .rows = 1,
+                                                         .tokens = blocks,
+                                                         .n = IDX_DIM,
+                                                         .eps = f->m->rms_eps,
+                                                         .post = 1.0f},
+                            f->stream));
+    LAUNCH(f, rf_qwen4_rope(s->pooled, 1, IDX_DIM, RF_QWEN4_ROPE_DIMS, first * RF_QWEN4_KPOOL,
+                            RF_QWEN4_KPOOL, blocks, f->m->rope_base, f->stream));
+    LAUNCH(f, rf_qwen4_to_f16(s->pooled, blocks * IDX_DIM,
+                              f->idx_pooled[il] + (size_t)first * IDX_DIM, f->stream));
+}
+
+/* QSA's selection for the batch, when a token of it sees more blocks than it keeps: the
+ * picks, or null (every position). */
+static const uint8_t *index_select(struct rf_qwen4_forward *f, int il)
+{
+    if ((f->pos + f->n) / RF_QWEN4_KPOOL <= TOP_POOLS) {
+        return nullptr;
+    }
+    const struct rf_qwen4_layer *y = &f->m->layers[il];
+    struct scratch *s = &f->s;
+    const uint32_t dim = IDX_DIM;
+    product(f, &y->index_q, s->mixed, s->idx_q);
+    head_norm(f, s->idx_q, y->index_q_norm, RF_QWEN4_INDEXER_HEADS, dim, s->idx_q);
+    LAUNCH(f, rf_qwen4_rope(s->idx_q, RF_QWEN4_INDEXER_HEADS, dim, RF_QWEN4_ROPE_DIMS, f->pos, 1,
+                            f->n, f->m->rope_base, f->stream));
+    trace(f, "indexer_q", il, 0, s->idx_q, IDX_Q);
+    const struct rf_qwen4_index_args args = {.q = s->idx_q,
+                                             .keys = f->idx_pooled[il],
+                                             .heads = RF_QWEN4_INDEXER_HEADS,
+                                             .dim = dim,
+                                             .pos = f->pos,
+                                             .tokens = f->n,
+                                             .weight = 1.0f / sqrtf((float)dim),
+                                             .score = s->idx_score,
+                                             .score_stride = f->pools};
+    LAUNCH(f, rf_qwen4_index_score(&args, f->stream));
+    LAUNCH(f, rf_qwen4_index_select(s->idx_score, f->pos, f->n, TOP_POOLS, f->pools, s->pick,
+                                    f->stream));
+    trace(f, "indexer_top_k", il, 0, s->pick, f->pools);
+    return s->pick;
+}
+
 static void attention(struct rf_qwen4_forward *f, int il)
 {
     const struct rf_qwen4_layer *y = &f->m->layers[il];
     struct scratch *s = &f->s;
     const uint32_t dim = RF_QWEN4_HEAD_DIM;
+    index_keys(f, il);
+    const uint8_t *pick = index_select(f, il);
     product(f, &y->q, s->mixed, s->q_full);
     trace(f, "Qcur_full", il, 0, s->q_full, (size_t)2 * Q_WIDTH);
     norm(f, (struct rf_qwen4_norm_args){.x = s->q_full,
@@ -342,10 +417,10 @@ static void attention(struct rf_qwen4_forward *f, int il)
     trace(f, "Vcur", il, 0, s->v, KV_WIDTH);
     head_norm(f, s->k, y->k_norm, RF_QWEN4_KV_HEADS, dim, s->k);
     trace(f, "Kcur_normed", il, 0, s->k, KV_WIDTH);
-    LAUNCH(f, rf_qwen4_rope(s->q, RF_QWEN4_HEADS, dim, RF_QWEN4_ROPE_DIMS, f->pos, f->n,
+    LAUNCH(f, rf_qwen4_rope(s->q, RF_QWEN4_HEADS, dim, RF_QWEN4_ROPE_DIMS, f->pos, 1, f->n,
                             f->m->rope_base, f->stream));
     trace(f, "Qcur", il, 0, s->q, Q_WIDTH);
-    LAUNCH(f, rf_qwen4_rope(s->k, RF_QWEN4_KV_HEADS, dim, RF_QWEN4_ROPE_DIMS, f->pos, f->n,
+    LAUNCH(f, rf_qwen4_rope(s->k, RF_QWEN4_KV_HEADS, dim, RF_QWEN4_ROPE_DIMS, f->pos, 1, f->n,
                             f->m->rope_base, f->stream));
     trace(f, "Kcur", il, 1, s->k, KV_WIDTH);
     for (uint32_t t = 0; t < f->n; t++) {
@@ -362,6 +437,8 @@ static void attention(struct rf_qwen4_forward *f, int il)
                                                  .n_kv = f->pos + 1,
                                                  .tokens = f->n,
                                                  .scale = 1.0f / sqrtf((float)dim),
+                                                 .pick = pick,
+                                                 .pick_stride = f->pools,
                                                  .scores = s->scores,
                                                  .out = s->attn};
     LAUNCH(f, rf_qwen4_attention(&args, f->stream));
@@ -580,6 +657,8 @@ static void carve_state(struct rf_qwen4_forward *f, struct carver *c)
         if (f->m->layers[il].attention) {
             f->k_cache[il] = carve(c, kv * sizeof(uint16_t));
             f->v_cache[il] = carve(c, kv * sizeof(uint16_t));
+            f->idx_raw[il] = carve(c, (size_t)f->o.max_context * IDX_DIM * sizeof(uint16_t));
+            f->idx_pooled[il] = carve(c, f->pools * IDX_DIM * sizeof(uint16_t));
         } else {
             f->conv_history[il] = FLOATS(c, CONV_STATE);
             f->ssm_state[il] = FLOATS(c, SSM_STATE);
@@ -617,6 +696,11 @@ static void carve_scratch(struct rf_qwen4_forward *f, struct carver *c)
     s->v = FLOATS(c, KV_WIDTH * BATCH);
     s->scores = FLOATS(c, (size_t)RF_QWEN4_HEADS * BATCH * f->o.max_context);
     s->attn = FLOATS(c, Q_WIDTH * BATCH);
+    s->idx_k = FLOATS(c, IDX_DIM * BATCH);
+    s->idx_q = FLOATS(c, IDX_Q * BATCH);
+    s->pooled = FLOATS(c, IDX_DIM * BATCH);
+    s->idx_score = FLOATS(c, f->pools * BATCH);
+    s->pick = carve(c, f->pools * BATCH);
     s->logits = FLOATS(c, RF_QWEN4_EXPERTS * BATCH);
     s->probs = FLOATS(c, RF_QWEN4_EXPERTS * BATCH);
     s->weights = FLOATS(c, USED * BATCH);
@@ -671,6 +755,7 @@ bool rf_qwen4_forward_create(const struct rf_qwen4_model *model,
     f->m = model;
     f->o = *options;
     f->ok = true;
+    f->pools = options->max_context / RF_QWEN4_KPOOL + 1;
     f->tokens = calloc(options->max_context, sizeof *f->tokens);
     struct carver state = {0};
     carve_state(f, &state);

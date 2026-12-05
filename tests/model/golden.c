@@ -97,11 +97,11 @@ static bool parse_meta_line(char *line)
     if (is_input) {
         size_t tokens = 0;
         const char *c = f[2];
-        while (tokens < MAX_STEP_TOKENS) {
+        for (;;) {
             char *end = nullptr;
             const long id = strtol(c, &end, 10);
-            if (end == c || id < 0 || id > INT32_MAX) {
-                return false;
+            if (end == c || id < 0 || id > INT32_MAX || tokens == MAX_STEP_TOKENS) {
+                return false; /* a longer step is refused, not cut short */
             }
             golden.tokens[step][tokens++] = (int32_t)id;
             if (*end != ',') {

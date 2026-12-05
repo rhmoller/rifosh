@@ -26,7 +26,8 @@ enum {
     RF_QWEN4_ROUTE_MAX_USED = 16, /* experts a token, at most */
     RF_QWEN4_PLE_TAPS = 4,        /* the PLE convolution's taps, */
     RF_QWEN4_PLE_HIST = 9,        /* and the inputs it keeps (taps - 1, 3 apart) */
-    RF_QWEN4_TOKENS_MAX = 8       /* tokens of the launchers that say "up to" */
+    RF_QWEN4_TOKENS_MAX = 8,      /* tokens of the launchers that say "up to" */
+    RF_QWEN4_KPOOL = 4            /* cells a QSA block pools */
 };
 
 /*
@@ -159,19 +160,22 @@ struct rf_qwen4_delta_args {
 
 /*
  * NEOX rope, in place, on the first dims (even, up to 256) of `heads` heads of head_dim, token
- * t at position pos + t: pair i < dims / 2 is (x[i], x[i + dims / 2]), turned by pos *
- * theta_i with theta_i = base^(-2 / dims) multiplied i times (as ggml builds its cache).
+ * t at position pos + t * pos_step: pair i < dims / 2 is (x[i], x[i + dims / 2]), turned by
+ * pos * theta_i with theta_i = base^(-2 / dims) multiplied i times (as ggml builds its cache).
  */
 [[nodiscard]] hipError_t rf_qwen4_rope(float *x, uint32_t heads, uint32_t head_dim, uint32_t dims,
-                                       uint32_t pos, uint32_t tokens, float base,
+                                       uint32_t pos, uint32_t pos_step, uint32_t tokens, float base,
                                        hipStream_t stream);
 
 /*
- * Dense attention of queries (heads x head_dim a token) over cached positions: token t sees
- * the first n_kv + t (row p of the caches holds kv_heads x head_dim keys / values, f16 as
+ * Attention of queries (heads x head_dim a token) over cached positions: token t sees the
+ * first n_kv + t (row p of the caches holds kv_heads x head_dim keys / values, f16 as
  * llama.cpp's cache keeps them; query head h reads kv head h / (heads / kv_heads)):
  *   out = softmax(scale * q . k) v, in f32.
- * scores: tokens x heads x (n_kv + tokens - 1) floats of scratch. head_dim up to 256.
+ * With pick (QSA), of the positions in complete blocks of RF_QWEN4_KPOOL token t sees only
+ * those of the blocks b with pick[t * pick_stride + b] set; the incomplete block's always.
+ * Without, every position. scores: tokens x heads x (n_kv + tokens - 1) floats of scratch.
+ * head_dim up to 256.
  */
 struct rf_qwen4_attention_args {
     const float *q;
@@ -183,12 +187,59 @@ struct rf_qwen4_attention_args {
     uint32_t n_kv;
     uint32_t tokens;
     float scale;
+    const uint8_t *pick; /* may be null */
+    size_t pick_stride;
     float *scores;
     float *out;
 };
 
 [[nodiscard]] hipError_t rf_qwen4_attention(const struct rf_qwen4_attention_args *args,
                                             hipStream_t stream);
+
+/* out[i] = x[i] as f16 bits (round to nearest even), n values. */
+[[nodiscard]] hipError_t rf_qwen4_to_f16(const float *x, uint32_t n, uint16_t *out,
+                                         hipStream_t stream);
+
+/*
+ * QSA's pooled keys before their norm and rope ("indexer_pool_k_new"'s input): for blocks
+ * first .. first + n_blocks - 1, the mean of the block's RF_QWEN4_KPOOL raw keys (f16 rows of
+ * dim in raw, block b's at rows RF_QWEN4_KPOOL b ..), added in order, times 1 / RF_QWEN4_KPOOL:
+ *   out[i * dim + d] = (((r0 + r1) + r2) + r3) * 0.25
+ */
+[[nodiscard]] hipError_t rf_qwen4_pool_mean(const uint16_t *raw, uint32_t dim, uint32_t first,
+                                            uint32_t n_blocks, float *out, hipStream_t stream);
+
+/*
+ * QSA's lightning indexer ("indexer_score"): token t (at position pos + t) sees the blocks
+ * complete by then, n_vis = (pos + t + 1) / RF_QWEN4_KPOOL, and scores each b < n_vis as
+ *   sum over heads h of max(q[t][h] . key[b], 0) * weight
+ * q: tokens x heads x dim; keys: f16 rows of dim. Into score[t * score_stride + b]. dim up to
+ * 256, heads x dim up to 1024.
+ */
+struct rf_qwen4_index_args {
+    const float *q;
+    const uint16_t *keys;
+    uint32_t heads;
+    uint32_t dim;
+    uint32_t pos;
+    uint32_t tokens;
+    float weight;
+    float *score;
+    size_t score_stride;
+};
+
+[[nodiscard]] hipError_t rf_qwen4_index_score(const struct rf_qwen4_index_args *args,
+                                              hipStream_t stream);
+
+/*
+ * QSA's selection ("indexer_top_k"): for token t, of its n_vis = (pos + t + 1) /
+ * RF_QWEN4_KPOOL scores (score + t * stride, each finite and not negative), pick[t * stride +
+ * b] = 1 for the `top` largest, 0 for the rest. Equal scores at the cut go to the lower b
+ * (llama.cpp's CPU top_k leaves the choice to std::partial_sort). All n_vis if n_vis <= top.
+ */
+[[nodiscard]] hipError_t rf_qwen4_index_select(const float *score, uint32_t pos, uint32_t tokens,
+                                               uint32_t top, size_t stride, uint8_t *pick,
+                                               hipStream_t stream);
 
 /*
  * The router: softmax of the n_expert logits ("ffn_moe_probs"), the n_used largest

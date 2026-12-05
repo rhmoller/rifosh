@@ -28,7 +28,7 @@ enum {
     EXPERTS_USED = 8,
     MAX_STEPS = 64,
     MAX_ENTRIES = 65536,
-    MAX_STEP_TOKENS = 256,
+    MAX_STEP_TOKENS = 4096,
 };
 
 struct entry {

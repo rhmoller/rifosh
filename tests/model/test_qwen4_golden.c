@@ -10,6 +10,10 @@
  * against single tokens: the same bits.
  *
  * Needs RIFOSH_QWEN4, RIFOSH_QWEN4_GOLDEN_DIR and a GPU. Labels: model, gpu.
+ *
+ * Built again with QWEN4_QSA as test_qwen4_qsa, on RIFOSH_QWEN4_QSA_GOLDEN_DIR: a prompt long
+ * enough for QSA to leave blocks out (2631 tokens, notes/2026-12-05-qwen4.md), free-running in
+ * batches with llama.cpp's rounding, the picks and attention compared from position 2040 on.
  * RIFOSH_TRACE_VERBOSE=1 prints every comparison.
  */
 
@@ -17,6 +21,9 @@
 #include "rf_gpu.h"
 #include "rf_qwen4.h"
 #include "rf_qwen4_forward.h"
+#ifdef QWEN4_QSA
+#include "rf_qwen4_ops.h"
+#endif
 #include "rf_tensor_file.h"
 #include "rf_test.h"
 
@@ -39,14 +46,17 @@ struct name_stats {
     size_t missing;
     double worst;
     char where[64];
-    size_t mismatches; /* ffn_moe_topk */
+    size_t mismatches; /* ffn_moe_topk: tokens; indexer_top_k: picks */
+    size_t wanted;     /* indexer_top_k: llama.cpp's picks */
 };
 
 struct run {
     const struct golden *g;
     int step;
-    size_t token; /* the batch's first token in the step */
-    size_t batch; /* and its tokens */
+    size_t step_pos; /* the step's first position */
+    size_t from;     /* compare only tokens at this position or later */
+    size_t token;    /* the batch's first token in the step */
+    size_t batch;    /* and its tokens */
     bool force;
     float *host;
     struct name_stats names[MAX_NAMES];
@@ -75,9 +85,50 @@ static struct name_stats *stats_for(struct run *r, const char *name, int nth)
     return s;
 }
 
+/* QSA's picks (data: a flag a block, count / batch a token) against llama.cpp's top blocks
+ * (t: 512 ids a token): llama.cpp's that ours lack go to mismatches; worst is the largest
+ * share of a token's. */
+static void compare_picks(struct run *r, struct name_stats *s, const struct rf_tensor *t,
+                          const void *data, size_t count)
+{
+    const size_t stride = count / r->batch;
+    const size_t step_tokens = r->g->input_tokens[r->step];
+    const size_t top = t->count / step_tokens;
+    uint8_t *flags = (uint8_t *)r->host;
+    if (t->count % step_tokens != 0 ||
+        !RF_HIP_CHECK(hipMemcpy(flags, data, count, hipMemcpyDeviceToHost))) {
+        return;
+    }
+    for (size_t b = 0; b < r->batch; b++) {
+        const size_t token = r->token + b;
+        const size_t n_vis = (r->step_pos + token + 1) / 4;
+        if (r->step_pos + token < r->from) {
+            continue;
+        }
+        const int32_t *ids = (const int32_t *)t->data + token * top;
+        const size_t want = n_vis < top ? n_vis : top;
+        size_t matched = 0;
+        for (size_t i = 0; i < top; i++) {
+            const size_t id = (size_t)ids[i];
+            matched += ids[i] >= 0 && id < n_vis && flags[b * stride + id] != 0;
+        }
+        s->compared++;
+        s->wanted += want;
+        s->mismatches += want - matched;
+        const double share = (double)(want - matched) / (double)want;
+        if (share > s->worst) {
+            s->worst = share;
+            (void)snprintf(s->where, sizeof s->where, "step %d token %zu", r->step, token);
+        }
+    }
+}
+
 static void compare(void *ctx, const char *name, int layer, int nth, void *data, size_t count)
 {
     struct run *r = ctx;
+    if (r->step_pos + r->token + r->batch <= r->from) {
+        return;
+    }
     struct name_stats *s = stats_for(r, name, nth);
     if (s == nullptr) {
         return;
@@ -95,6 +146,11 @@ static void compare(void *ctx, const char *name, int layer, int nth, void *data,
     }
     struct rf_tensor t = {0};
     if (!golden_load(r->g, e, &t)) {
+        return;
+    }
+    if (strcmp(name, "indexer_top_k") == 0) {
+        compare_picks(r, s, &t, data, count);
+        rf_tensor_free(&t);
         return;
     }
     const size_t step_tokens = r->g->input_tokens[r->step];
@@ -160,6 +216,11 @@ static void print_stats(const char *title, const struct run *r)
         if (strncmp(s->name, "ffn_moe_topk", 12) == 0) {
             printf("    %-26s %4zu compared, %zu with other experts\n", s->name, s->compared,
                    s->mismatches);
+        } else if (strcmp(s->name, "indexer_top_k") == 0) {
+            printf(
+                "    %-26s %4zu tokens, %zu of llama.cpp's %zu picks not ours, at most %.3g of a "
+                "token's (%s)\n",
+                s->name, s->compared, s->mismatches, s->wanted, s->worst, s->where);
         } else {
             printf("    %-26s %4zu compared %3zu missing  worst rel err %.3g  (%s)\n", s->name,
                    s->compared, s->missing, s->worst, s->where);
@@ -220,8 +281,12 @@ struct golden_run {
 static double run_golden(const struct rf_qwen4_model *m, struct run *r, struct golden_run how)
 {
     const struct golden *g = r->g;
+    size_t total = 0;
+    for (int step = 0; step < g->steps; step++) {
+        total += g->input_tokens[step];
+    }
     const struct rf_qwen4_forward_options o = {
-        .max_context = 64,
+        .max_context = (uint32_t)total,
         .llama_rounding = how.rounding,
         .trace = how.traced ? compare : nullptr,
         .trace_ctx = r,
@@ -234,23 +299,28 @@ static double run_golden(const struct rf_qwen4_model *m, struct run *r, struct g
     }
     double worst = 0.0;
     bool ok = true;
+    size_t pos = 0;
     for (int step = 0; step < g->steps && ok; step++) {
         r->step = step;
+        r->step_pos = pos;
         const size_t tokens = g->input_tokens[step];
-        const size_t batch = how.batched ? tokens : 1;
-        for (size_t t = 0; t < tokens && ok; t += batch) {
+        pos += tokens;
+        for (size_t t = 0; t < tokens && ok;) {
+            const size_t left = tokens - t;
+            const size_t most = how.batched ? RF_QWEN4_BATCH_MAX : 1;
+            const size_t batch = left < most ? left : most;
             r->token = t;
             r->batch = batch;
-            const bool last = t + batch == tokens;
+            const bool last = batch == left;
             int32_t next[RF_QWEN4_BATCH_MAX];
-            ok = RF_CHECK(batch <= RF_QWEN4_BATCH_MAX) &&
-                 RF_CHECK(rf_qwen4_forward_batch(f, g->tokens[step] + t, (uint32_t)batch,
+            ok = RF_CHECK(rf_qwen4_forward_batch(f, g->tokens[step] + t, (uint32_t)batch,
                                                  last ? logits : nullptr, last ? next : nullptr));
             if (ok && last) {
                 const size_t at = batch - 1;
                 const double d = check_step(g, step, next[at], logits + at * RF_QWEN4_VOCAB);
                 worst = d > worst ? d : worst;
             }
+            t += batch;
         }
     }
     free(logits);
@@ -260,9 +330,413 @@ static double run_golden(const struct rf_qwen4_model *m, struct run *r, struct g
 
 static const struct golden *golden(void)
 {
+#ifdef QWEN4_QSA
+    return require_golden_from("RIFOSH_QWEN4_QSA_GOLDEN_DIR",
+                               "tools/golden.sh with llama.cpp master, Qwen4 and a long prompt");
+#else
     return require_golden_from("RIFOSH_QWEN4_GOLDEN_DIR",
                                "tools/golden.sh with llama.cpp master and Qwen4");
+#endif
 }
+
+#ifdef QWEN4_QSA
+
+enum {
+    QSA_FROM = 2040 /* QSA leaves blocks out from position 2048 on */
+};
+
+/* ---- QSA's ops on llama.cpp's own inputs (the dump's prompt step) */
+
+/* Device copies and results of one layer's check; everything null-initialized. */
+struct qsa_check {
+    int layer;
+    size_t tokens, blocks, stride; /* stride: llama.cpp's scores a token (its padded blocks) */
+    uint16_t *raw16, *pooled16, *k16, *v16;
+    float *pooled, *q_idx, *score, *q, *scores, *out;
+    uint8_t *pick;
+};
+
+/* The prompt step's `name`-layer tensor (occurrence nth), loaded; false if absent. */
+static bool load_layer(const struct golden *g, const char *name, int layer, int nth,
+                       struct rf_tensor *t)
+{
+    char full[64];
+    (void)snprintf(full, sizeof full, "%s-%d", name, layer);
+    const struct entry *e = golden_find_nth(g, 0, full, nth);
+    if (!RF_CHECK(e != nullptr)) {
+        printf("    no %s#%d in the dump\n", full, nth);
+        return false;
+    }
+    return golden_load(g, e, t);
+}
+
+/* A device copy of the first `count` values of a host tensor (count 0: all). */
+static void *upload(const struct rf_tensor *t, size_t count)
+{
+    const size_t n = count != 0 ? count : t->count;
+    void *d = nullptr;
+    if (n > t->count || !RF_HIP_CHECK(hipMalloc(&d, n * sizeof(float)))) {
+        return nullptr;
+    }
+    (void)RF_HIP_CHECK(hipMemcpy(d, t->data, n * sizeof(float), hipMemcpyHostToDevice));
+    return d;
+}
+
+/* Relative error of device values against host ones (n of them). */
+static double rel_err(const float *device, const float *want, size_t n)
+{
+    float *got = calloc(n, sizeof *got);
+    double err2 = 0.0;
+    double ref2 = 0.0;
+    if (got != nullptr &&
+        RF_HIP_CHECK(hipMemcpy(got, device, n * sizeof *got, hipMemcpyDeviceToHost))) {
+        for (size_t i = 0; i < n; i++) {
+            const double d = (double)got[i] - (double)want[i];
+            err2 += d * d;
+            ref2 += (double)want[i] * (double)want[i];
+        }
+    }
+    free(got);
+    return sqrt(err2 / (ref2 > 0.0 ? ref2 : 1.0));
+}
+
+/* An IEEE binary16 value. */
+static float half_to_float(uint16_t h)
+{
+    const unsigned bits = h;
+    const unsigned exponent = (bits >> 10U) & 31U;
+    const unsigned mantissa = bits & 1023U;
+    float v = 0.0f;
+    if (exponent == 0) {
+        v = ldexpf((float)mantissa, -24);
+    } else if (exponent == 31) {
+        v = mantissa != 0 ? NAN : INFINITY;
+    } else {
+        v = ldexpf((float)(mantissa | 1024U), (int)exponent - 25);
+    }
+    return (bits & 0x8000U) != 0 ? -v : v;
+}
+
+/* Pooled keys from llama.cpp's raw keys: against its pooled keys, before and after the f16
+ * cache. */
+static void check_pooling(const struct rf_qwen4_model *m, const struct golden *g,
+                          struct qsa_check *c)
+{
+    const struct rf_qwen4_layer *y = &m->layers[c->layer];
+    const uint32_t dim = RF_QWEN4_INDEXER_DIM;
+    struct rf_tensor raw = {0};
+    struct rf_tensor fresh = {0};
+    struct rf_tensor cached = {0};
+    if (load_layer(g, "indexer_k_raw", c->layer, 0, &raw) &&
+        load_layer(g, "indexer_pool_k_new", c->layer, 0, &fresh) &&
+        load_layer(g, "indexer_k", c->layer, 0, &cached) &&
+        RF_CHECK(raw.count == c->tokens * dim && fresh.count >= c->blocks * dim)) {
+        float *raw32 = upload(&raw, 0);
+        const uint32_t n = (uint32_t)(c->blocks * dim);
+        (void)RF_HIP_CHECK(hipMalloc((void **)&c->raw16, raw.count * sizeof(uint16_t)));
+        (void)RF_HIP_CHECK(hipMalloc((void **)&c->pooled, n * sizeof(float)));
+        (void)RF_HIP_CHECK(hipMalloc((void **)&c->pooled16, n * sizeof(uint16_t)));
+        const struct rf_qwen4_norm_args norm = {.x = c->pooled,
+                                                .x_token = dim,
+                                                .weight = y->index_k_norm,
+                                                .y = c->pooled,
+                                                .y_token = dim,
+                                                .rows = 1,
+                                                .tokens = (uint32_t)c->blocks,
+                                                .n = dim,
+                                                .eps = m->rms_eps,
+                                                .post = 1.0f};
+        RF_CHECK(
+            RF_HIP_CHECK(rf_qwen4_to_f16(raw32, (uint32_t)raw.count, c->raw16, nullptr)) &&
+            RF_HIP_CHECK(
+                rf_qwen4_pool_mean(c->raw16, dim, 0, (uint32_t)c->blocks, c->pooled, nullptr)) &&
+            RF_HIP_CHECK(rf_qwen4_norm(&norm, nullptr)) &&
+            RF_HIP_CHECK(rf_qwen4_rope(c->pooled, 1, dim, RF_QWEN4_ROPE_DIMS, 0, RF_QWEN4_KPOOL,
+                                       (uint32_t)c->blocks, m->rope_base, nullptr)) &&
+            RF_HIP_CHECK(rf_qwen4_to_f16(c->pooled, n, c->pooled16, nullptr)));
+        const double e_fresh = rel_err(c->pooled, fresh.data, n);
+        /* the cached keys, back from f16 */
+        float *back = nullptr;
+        (void)RF_HIP_CHECK(hipMalloc((void **)&back, n * sizeof(float)));
+        uint16_t *host16 = calloc(n, sizeof *host16);
+        float *host32 = malloc(n * sizeof *host32);
+        double e_cached = 1.0;
+        if (host16 != nullptr && host32 != nullptr &&
+            RF_HIP_CHECK(
+                hipMemcpy(host16, c->pooled16, n * sizeof *host16, hipMemcpyDeviceToHost))) {
+            for (size_t i = 0; i < n; i++) {
+                host32[i] = half_to_float(host16[i]);
+            }
+            (void)RF_HIP_CHECK(hipMemcpy(back, host32, n * sizeof *host32, hipMemcpyHostToDevice));
+            e_cached = rel_err(back, cached.data, n);
+        }
+        printf("    layer %d: pooled keys (%zu blocks) rel err %.3g, through f16 %.3g\n", c->layer,
+               c->blocks, e_fresh, e_cached);
+        RF_CHECK(e_fresh < 1e-5);
+        RF_CHECK(e_cached < 1e-3);
+        free(host16);
+        free(host32);
+        (void)RF_HIP_CHECK(hipFree(back));
+        (void)RF_HIP_CHECK(hipFree(raw32));
+    }
+    rf_tensor_free(&raw);
+    rf_tensor_free(&fresh);
+    rf_tensor_free(&cached);
+}
+
+/* Scores from llama.cpp's indexer queries and our pooled keys, against its scores (want:
+ * loaded here, kept for the selection). */
+static void check_scores(const struct golden *g, struct qsa_check *c, struct rf_tensor *want_out)
+{
+    const uint32_t dim = RF_QWEN4_INDEXER_DIM;
+    struct rf_tensor q = {0};
+    struct rf_tensor want = {0};
+    if (load_layer(g, "indexer_q", c->layer, 0, &q) &&
+        load_layer(g, "indexer_score", c->layer, 0, &want) &&
+        RF_CHECK(want.count % c->tokens == 0) && c->pooled16 != nullptr) {
+        c->stride = want.count / c->tokens;
+        c->q_idx = upload(&q, 0);
+        (void)RF_HIP_CHECK(hipMalloc((void **)&c->score, want.count * sizeof(float)));
+        const struct rf_qwen4_index_args args = {.q = c->q_idx,
+                                                 .keys = c->pooled16,
+                                                 .heads = RF_QWEN4_INDEXER_HEADS,
+                                                 .dim = dim,
+                                                 .pos = 0,
+                                                 .tokens = (uint32_t)c->tokens,
+                                                 .weight = 1.0f / sqrtf((float)dim),
+                                                 .score = c->score,
+                                                 .score_stride = c->stride};
+        RF_CHECK(RF_HIP_CHECK(rf_qwen4_index_score(&args, nullptr)));
+        float *got = calloc(want.count, sizeof *got);
+        double err2 = 0.0;
+        double ref2 = 0.0;
+        if (got != nullptr && RF_HIP_CHECK(hipMemcpy(got, c->score, want.count * sizeof *got,
+                                                     hipMemcpyDeviceToHost))) {
+            const float *w = want.data;
+            for (size_t t = 0; t < c->tokens; t++) {
+                const size_t n_vis = (t + 1) / RF_QWEN4_KPOOL;
+                for (size_t b = 0; b < n_vis; b++) {
+                    const double d = (double)got[t * c->stride + b] - (double)w[t * c->stride + b];
+                    err2 += d * d;
+                    ref2 += (double)w[t * c->stride + b] * (double)w[t * c->stride + b];
+                }
+            }
+        }
+        free(got);
+        const double e = sqrt(err2 / (ref2 > 0.0 ? ref2 : 1.0));
+        printf("    layer %d: scores rel err %.3g\n", c->layer, e);
+        RF_CHECK(e < 1e-4);
+    }
+    rf_tensor_free(&q);
+    *want_out = want;
+}
+
+/* The smallest score token t's picks hold. */
+static float cut_of(const float *score, const uint8_t *pick, size_t n_vis)
+{
+    float cut = INFINITY;
+    for (size_t b = 0; b < n_vis; b++) {
+        if (pick[b] != 0 && score[b] < cut) {
+            cut = score[b];
+        }
+    }
+    return cut;
+}
+
+/* Our selection from llama.cpp's scores, against its top blocks: a block of its that ours
+ * leaves out must tie with our cut (equal scores go to the lower block here, to
+ * std::partial_sort's heap order there). */
+static void check_selection(const struct golden *g, struct qsa_check *c,
+                            const struct rf_tensor *llama_scores)
+{
+    const size_t top = RF_QWEN4_INDEXER_TOP_K / RF_QWEN4_KPOOL;
+    if (c->stride == 0 || c->tokens == 0) {
+        rf_test_fail(__FILE__, __LINE__, "no scores to select from");
+        return;
+    }
+    struct rf_tensor want = {0};
+    uint8_t *picks = malloc(c->tokens * c->stride);
+    float *scores = llama_scores->count != 0 ? upload(llama_scores, 0) : nullptr;
+    (void)RF_HIP_CHECK(hipMalloc((void **)&c->pick, c->tokens * c->stride));
+    if (picks != nullptr && scores != nullptr && c->pick != nullptr &&
+        load_layer(g, "indexer_top_k", c->layer, 0, &want) &&
+        RF_CHECK(want.count == c->tokens * top) &&
+        RF_HIP_CHECK(rf_qwen4_index_select(scores, 0, (uint32_t)c->tokens, (uint32_t)top, c->stride,
+                                           c->pick, nullptr)) &&
+        RF_HIP_CHECK(hipMemcpy(picks, c->pick, c->tokens * c->stride, hipMemcpyDeviceToHost))) {
+        size_t sparse = 0;
+        size_t missed = 0;
+        size_t ties = 0;
+        for (size_t t = 0; t < c->tokens; t++) {
+            const size_t n_vis = (t + 1) / RF_QWEN4_KPOOL;
+            if (n_vis <= top) {
+                continue;
+            }
+            sparse++;
+            const int32_t *ids = (const int32_t *)want.data + t * top;
+            const float *row = (const float *)llama_scores->data + t * c->stride;
+            const uint8_t *ours = picks + t * c->stride;
+            const float cut = cut_of(row, ours, n_vis);
+            for (size_t i = 0; i < top; i++) {
+                const size_t id = (size_t)ids[i];
+                if (ids[i] < 0 || id >= n_vis || ours[id] == 0) {
+                    missed++;
+                    ties += ids[i] >= 0 && id < n_vis && row[id] == cut;
+                }
+            }
+        }
+        printf("    layer %d: %zu tokens leave blocks out; %zu of llama.cpp's picks not ours, %zu "
+               "of them ties at the cut\n",
+               c->layer, sparse, missed, ties);
+        RF_CHECK(sparse > 0);
+        RF_CHECK(missed == ties);
+    }
+    if (scores != nullptr) {
+        (void)RF_HIP_CHECK(hipFree(scores));
+    }
+    free(picks);
+    rf_tensor_free(&want);
+}
+
+/* Attention on llama.cpp's Q, K and V with our picks, against its output; in chunks of
+ * tokens, the scratch being tokens x heads x positions. */
+static void check_attention(const struct golden *g, struct qsa_check *c)
+{
+    enum {
+        CHUNK = 64
+    };
+    const uint32_t dim = RF_QWEN4_HEAD_DIM;
+    const size_t q_width = (size_t)RF_QWEN4_HEADS * dim;
+    const size_t kv_width = (size_t)RF_QWEN4_KV_HEADS * dim;
+    struct rf_tensor q = {0};
+    struct rf_tensor k = {0};
+    struct rf_tensor v = {0};
+    struct rf_tensor want = {0};
+    if (c->pick != nullptr && load_layer(g, "Qcur", c->layer, 0, &q) &&
+        load_layer(g, "Kcur", c->layer, 1, &k) && load_layer(g, "Vcur", c->layer, 0, &v) &&
+        load_layer(g, "attn_pregate", c->layer, 0, &want) &&
+        RF_CHECK(q.count == c->tokens * q_width && k.count == c->tokens * kv_width &&
+                 v.count == c->tokens * kv_width && want.count == c->tokens * q_width)) {
+        c->q = upload(&q, 0);
+        float *k32 = upload(&k, 0);
+        float *v32 = upload(&v, 0);
+        (void)RF_HIP_CHECK(hipMalloc((void **)&c->k16, k.count * sizeof(uint16_t)));
+        (void)RF_HIP_CHECK(hipMalloc((void **)&c->v16, v.count * sizeof(uint16_t)));
+        (void)RF_HIP_CHECK(hipMalloc((void **)&c->out, want.count * sizeof(float)));
+        (void)RF_HIP_CHECK(hipMalloc((void **)&c->scores,
+                                     (size_t)CHUNK * RF_QWEN4_HEADS * c->tokens * sizeof(float)));
+        bool ok = RF_HIP_CHECK(rf_qwen4_to_f16(k32, (uint32_t)k.count, c->k16, nullptr)) &&
+                  RF_HIP_CHECK(rf_qwen4_to_f16(v32, (uint32_t)v.count, c->v16, nullptr));
+        for (size_t t0 = 0; t0 < c->tokens && ok; t0 += CHUNK) {
+            const size_t n = c->tokens - t0 < CHUNK ? c->tokens - t0 : CHUNK;
+            const struct rf_qwen4_attention_args args = {.q = c->q + t0 * q_width,
+                                                         .k_cache = c->k16,
+                                                         .v_cache = c->v16,
+                                                         .heads = RF_QWEN4_HEADS,
+                                                         .kv_heads = RF_QWEN4_KV_HEADS,
+                                                         .head_dim = dim,
+                                                         .n_kv = (uint32_t)t0 + 1,
+                                                         .tokens = (uint32_t)n,
+                                                         .scale = 1.0f / sqrtf((float)dim),
+                                                         .pick = c->pick + t0 * c->stride,
+                                                         .pick_stride = c->stride,
+                                                         .scores = c->scores,
+                                                         .out = c->out + t0 * q_width};
+            ok = RF_HIP_CHECK(rf_qwen4_attention(&args, nullptr));
+        }
+        const size_t from = QSA_FROM < c->tokens ? QSA_FROM : 0;
+        const double all = rel_err(c->out, want.data, want.count);
+        const double sparse =
+            rel_err(c->out + from * q_width, (const float *)want.data + from * q_width,
+                    want.count - from * q_width);
+        printf("    layer %d: attention rel err %.3g, from position %d %.3g\n", c->layer, all,
+               QSA_FROM, sparse);
+        RF_CHECK(ok && all < 1e-4 && sparse < 1e-4);
+        (void)RF_HIP_CHECK(hipFree(k32));
+        (void)RF_HIP_CHECK(hipFree(v32));
+    }
+    rf_tensor_free(&q);
+    rf_tensor_free(&k);
+    rf_tensor_free(&v);
+    rf_tensor_free(&want);
+}
+
+static void free_check(struct qsa_check *c)
+{
+    void *const all[] = {c->raw16, c->pooled16, c->k16,    c->v16, c->pooled, c->q_idx,
+                         c->score, c->q,        c->scores, c->out, c->pick};
+    for (size_t i = 0; i < sizeof all / sizeof *all; i++) {
+        if (all[i] != nullptr) {
+            (void)RF_HIP_CHECK(hipFree(all[i]));
+        }
+    }
+}
+
+RF_TEST(qsa_ops_match_llama_cpp)
+{
+    const struct rf_qwen4_model *m = model();
+    const struct golden *g = golden();
+    if (m == nullptr || g == nullptr) {
+        return;
+    }
+    static const int layers[] = {3, 39};
+    printf("  QSA's ops on llama.cpp's inputs (the %zu-token prompt):\n", g->input_tokens[0]);
+    for (size_t i = 0; i < sizeof layers / sizeof *layers; i++) {
+        struct qsa_check c = {.layer = layers[i], .tokens = g->input_tokens[0]};
+        c.blocks = c.tokens / RF_QWEN4_KPOOL;
+        struct rf_tensor llama_scores = {0};
+        check_pooling(m, g, &c);
+        check_scores(g, &c, &llama_scores);
+        check_selection(g, &c, &llama_scores);
+        check_attention(g, &c);
+        rf_tensor_free(&llama_scores);
+        free_check(&c);
+    }
+}
+
+/*
+ * The whole pass over the long prompt, free-running in batches: QSA's wiring (the cached and
+ * pooled keys, the positions, the batches). Not a close comparison: this model's numbers are
+ * chaotic over thousands of tokens. llama.cpp itself, on a 139-token prompt in ubatches of 1, 8
+ * and all at once, gives final logits 11-14% apart (relative); rifosh, a token at a time with
+ * llama.cpp's rounding, is 13-19% from each (notes/2026-12-05-qwen4.md). So the greedy tokens
+ * must be llama.cpp's, and most of its picks ours; the errors are printed.
+ */
+RF_TEST(qsa_long_prompt_matches_llama_cpp)
+{
+    const struct rf_qwen4_model *m = model();
+    const struct golden *g = golden();
+    if (m == nullptr || g == nullptr) {
+        return;
+    }
+    struct run *r = calloc(1, sizeof *r);
+    if (r == nullptr) {
+        rf_test_fail(__FILE__, __LINE__, "out of memory");
+        return;
+    }
+    r->g = g;
+    r->from = QSA_FROM;
+    r->host = malloc((size_t)RF_QWEN4_BATCH_MAX * RF_QWEN4_VOCAB * sizeof *r->host);
+    if (r->host != nullptr) {
+        const double logits = run_golden(
+            m, r, (struct golden_run){.rounding = true, .traced = true, .batched = true});
+        print_stats("free-running in batches, llama.cpp's rounding, from position 2040:", r);
+        printf("    logits: max |difference| %.3g\n", logits);
+        const struct name_stats *picks = nullptr;
+        for (size_t i = 0; i < r->n_names; i++) {
+            if (strcmp(r->names[i].name, "indexer_top_k") == 0) {
+                picks = &r->names[i];
+            }
+        }
+        /* 0.9% seen; llama.cpp's own picks move as much between ubatch sizes (a guess) */
+        RF_CHECK(picks != nullptr && picks->compared > 0 &&
+                 (double)picks->mismatches < 0.03 * (double)picks->wanted);
+    }
+    free(r->host);
+    free(r);
+}
+
+#else
 
 static void teacher_forced(bool batched)
 {
@@ -425,3 +899,5 @@ RF_TEST(batches_give_single_token_bits)
     free(want);
     free(logits);
 }
+
+#endif

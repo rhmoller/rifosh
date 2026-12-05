@@ -2,7 +2,7 @@
 // for rifosh, in the format of src/rf_tensor_file.h.
 //
 //   rf_golden_dump -m MODEL.gguf -o OUT_DIR [-p PROMPT | -f PROMPT_FILE] [-n DECODE_STEPS]
-//                  [-t THREADS] [--ngl N] [--filter REGEX] [--top K]
+//                  [-t THREADS] [--ngl N] [--filter REGEX] [--top K] [--ubatch N]
 //
 // Step 0 evaluates the whole prompt (special tokens such as <|end_message|> parsed, as
 // llama-cli does); each later step evaluates the greedy next token. Every
@@ -61,6 +61,7 @@ struct options {
     int ngl = 0;
     std::string filter = default_filter;
     int top = 0;
+    int ubatch = 0; // tokens a llama.cpp ubatch; 0: the whole prompt at once
 };
 
 struct dump_state {
@@ -277,6 +278,10 @@ bool parse_options(int argc, char **argv, options &o)
             if (!parse_int(value, 1, &o.threads)) {
                 return false;
             }
+        } else if (arg == "--ubatch") {
+            if (!parse_int(value, 1, &o.ubatch)) {
+                return false;
+            }
         } else if (arg == "--ngl") {
             if (!parse_int(value, 0, &o.ngl)) {
                 return false;
@@ -403,7 +408,7 @@ int main(int argc, char **argv)
     llama_context_params cp = llama_context_default_params();
     cp.n_ctx = static_cast<uint32_t>(n_prompt + o.decode_steps + 16);
     cp.n_batch = cp.n_ctx;
-    cp.n_ubatch = cp.n_ctx;
+    cp.n_ubatch = o.ubatch > 0 ? static_cast<uint32_t>(o.ubatch) : cp.n_ctx;
     cp.n_threads = o.threads;
     cp.n_threads_batch = o.threads;
     // With the model on the CPU, keep every op there: by default llama.cpp moves large batches
@@ -431,6 +436,7 @@ int main(int argc, char **argv)
                  static_cast<unsigned long long>(std::filesystem::file_size(o.model)));
     std::fprintf(meta, "llama_cpp_commit\t%s\n", LLAMA_CPP_COMMIT);
     std::fprintf(meta, "n_gpu_layers\t%d\n", o.ngl);
+    std::fprintf(meta, "n_ubatch\t%u\n", cp.n_ubatch);
     std::fprintf(meta, "filter\t%s\n", o.filter.c_str());
     write_text(meta, "prompt", o.prompt);
     std::fprintf(meta, "n_vocab\t%d\n", llama_vocab_n_tokens(vocab));
