@@ -544,6 +544,11 @@ Tried, none kept (each changes no bits):
   n = 3 / 5 / 8: 33.25 / 40.62 / 52.65 and 33.33 / 40.68 / 52.94, against 33.54 / 40.68 /
   52.96 unsplit. Noise.
 
+A scan of the ISA for loops that load and then wait for every load (`s_waitcnt vmcnt(0)`)
+still puts the attention kernels first (T = 1: 9 such loops, one of them the bias row a float
+at a time). The float4 bias rows for one token alone: the 5-chunk decode call 28.8 -> 28.6
+us. That call reads 5 MB of keys and values, ~75% of the bus already.
+
 Together ~0.2 ms of a 53 ms batch. The lever would be more workgroups without reading the
 keys again, e.g. splitting a chunk's queries across workgroups that share it in cache; not
 tried.
