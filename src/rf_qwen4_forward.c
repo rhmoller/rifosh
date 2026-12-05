@@ -207,18 +207,46 @@ static void experts(struct rf_qwen4_forward *f, const struct rf_weight *w, const
     }
 }
 
-/* The shared expert's gate or up product: as an expert of stride 0 if Q4_K (so that it has the
- * bits of gate_up's), else as any other. */
+/* A shared expert's product: as an expert of stride 0 if Q4_K or Q6_K (so that it has the bits
+ * of the fused kernels, rf_qwen4_gate_up_q4_k and rf_qwen4_down_*), else as any other. */
 static void shared_product(struct rf_qwen4_forward *f, const struct rf_weight *w, const float *x,
                            float *y)
 {
-    if (w->type != RF_Q4_K) {
-        product(f, w, x, y);
-        return;
-    }
     const float *in = product_input(f, w->type, w->k, x, f->n);
-    LAUNCH(f, rf_moe_matvec_q4_k_tokens(w->data, 0, w->rows, w->k, f->s.ids, 1, f->n, in, w->k, y,
-                                        f->stream));
+    if (w->type == RF_Q4_K) {
+        LAUNCH(f, rf_moe_matvec_q4_k_tokens(w->data, 0, w->rows, w->k, f->s.ids, 1, f->n, in, w->k,
+                                            y, f->stream));
+    } else if (w->type == RF_Q6_K) {
+        LAUNCH(f, rf_qwen4_moe_matvec_q6_k(w->data, 0, w->rows, w->k, f->s.ids, f->n, 1, in, w->k,
+                                           y, f->stream));
+    } else {
+        product(f, w, x, y);
+    }
+}
+
+/* The experts' and the shared expert's down products, in one launch (both Q4_K or Q6_K). */
+static void down(struct rf_qwen4_forward *f, const struct rf_qwen4_layer *y)
+{
+    const struct scratch *s = &f->s;
+    const uint32_t k = y->down_exps.k;
+    const struct rf_qwen4_down_args a = {
+        .weights = y->down_exps.data,
+        .expert_stride = (size_t)y->down_exps.rows * rf_qtype_row_bytes(y->down_exps.type, k),
+        .ids = s->ids,
+        .n_ids = f->n * USED,
+        .x = product_input(f, y->down_exps.type, k, s->e_act, f->n * USED),
+        .shared = y->shared_down.data,
+        .shared_x = s->s_act,
+        .tokens = f->n,
+        .rows = HIDDEN,
+        .k = k,
+        .y = s->e_down,
+        .shared_y = s->s_down};
+    if (y->down_exps.type == RF_Q4_K) {
+        LAUNCH(f, rf_qwen4_down_q4_k(&a, f->stream));
+    } else {
+        LAUNCH(f, rf_qwen4_down_q6_k(&a, f->stream));
+    }
 }
 
 /* The picked experts' and the shared expert's gate, up and swiglu, in one launch (Q4_K). */
@@ -345,7 +373,9 @@ static void hc_mix(struct rf_qwen4_forward *f, const struct rf_qwen4_hc *hc, int
                    float *inject)
 {
     struct scratch *s = &f->s;
-    if (f->o.trace == nullptr && hc->up.type == RF_BF16 && hc->up.k == RANK &&
+    /* Fused for one token only: in a batch each workgroup of rf_qwen4_hc_up makes every
+     * token's lo, and the up product took 72 us for 8 tokens, the separate kernels 24. */
+    if (f->o.trace == nullptr && f->n == 1 && hc->up.type == RF_BF16 && hc->up.k == RANK &&
         hc->up.rows == WIDTH && !f->o.llama_rounding) {
         hc_mix_fused(f, hc, inject);
         return;
@@ -550,7 +580,8 @@ static void attention(struct rf_qwen4_forward *f, int il)
     trace(f, "attn_output", il, 0, s->block, HIDDEN);
 }
 
-static void moe(struct rf_qwen4_forward *f, int il)
+/* The MoE block, traced: every step alone. */
+static void moe_traced(struct rf_qwen4_forward *f, int il)
 {
     const struct rf_qwen4_layer *y = &f->m->layers[il];
     struct scratch *s = &f->s;
@@ -562,38 +593,54 @@ static void moe(struct rf_qwen4_forward *f, int il)
     trace(f, "ffn_moe_probs", il, 0, s->probs, RF_QWEN4_EXPERTS);
     trace(f, "ffn_moe_topk", il, 0, s->ids, USED);
     trace(f, "ffn_moe_weights_norm", il, 0, s->weights, USED);
-    const bool fused = f->o.trace == nullptr && y->gate_exps.type == RF_Q4_K &&
-                       y->up_exps.type == RF_Q4_K && y->shared_gate.type == RF_Q4_K &&
-                       y->shared_up.type == RF_Q4_K && y->shared_gate.rows == FF;
-    if (fused) {
-        gate_up(f, y);
-    } else {
-        experts(f, &y->gate_exps, s->mixed, true, s->e_gate);
-        trace(f, "ffn_moe_gate", il, 0, s->e_gate, (size_t)USED * FF);
-        experts(f, &y->up_exps, s->mixed, true, s->e_up);
-        trace(f, "ffn_moe_up", il, 0, s->e_up, (size_t)USED * FF);
-        LAUNCH(f, rf_qwen4_swiglu(s->e_gate, s->e_up, n * USED * FF, s->e_act, f->stream));
-        trace(f, "ffn_moe_swiglu", il, 0, s->e_act, (size_t)USED * FF);
-    }
+    experts(f, &y->gate_exps, s->mixed, true, s->e_gate);
+    trace(f, "ffn_moe_gate", il, 0, s->e_gate, (size_t)USED * FF);
+    experts(f, &y->up_exps, s->mixed, true, s->e_up);
+    trace(f, "ffn_moe_up", il, 0, s->e_up, (size_t)USED * FF);
+    LAUNCH(f, rf_qwen4_swiglu(s->e_gate, s->e_up, n * USED * FF, s->e_act, f->stream));
+    trace(f, "ffn_moe_swiglu", il, 0, s->e_act, (size_t)USED * FF);
     experts(f, &y->down_exps, s->e_act, false, s->e_down);
     trace(f, "ffn_moe_down", il, 0, s->e_down, (size_t)USED * HIDDEN);
     LAUNCH(f, rf_moe_weighted_sum(s->e_down, s->weights, USED, HIDDEN, n, s->moe, f->stream));
     trace(f, "ffn_moe_out", il, 0, s->moe, HIDDEN);
-
-    if (!fused) {
-        shared_product(f, &y->shared_gate, s->mixed, s->s_gate);
-        trace(f, "ffn_gate", il, 0, s->s_gate, RF_QWEN4_SHARED_FF);
-        shared_product(f, &y->shared_up, s->mixed, s->s_up);
-        trace(f, "ffn_up", il, 0, s->s_up, RF_QWEN4_SHARED_FF);
-        LAUNCH(f, rf_qwen4_swiglu(s->s_gate, s->s_up, n * RF_QWEN4_SHARED_FF, s->s_act, f->stream));
-        trace(f, "ffn_swiglu", il, 0, s->s_act, RF_QWEN4_SHARED_FF);
-    }
-    product(f, &y->shared_down, s->s_act, s->s_down);
+    shared_product(f, &y->shared_gate, s->mixed, s->s_gate);
+    trace(f, "ffn_gate", il, 0, s->s_gate, RF_QWEN4_SHARED_FF);
+    shared_product(f, &y->shared_up, s->mixed, s->s_up);
+    trace(f, "ffn_up", il, 0, s->s_up, RF_QWEN4_SHARED_FF);
+    LAUNCH(f, rf_qwen4_swiglu(s->s_gate, s->s_up, n * RF_QWEN4_SHARED_FF, s->s_act, f->stream));
+    trace(f, "ffn_swiglu", il, 0, s->s_act, RF_QWEN4_SHARED_FF);
+    shared_product(f, &y->shared_down, s->s_act, s->s_down);
     trace(f, "ffn_shexp", il, 0, s->s_down, HIDDEN);
     matvec_f32(f, y->shared_router, 1, HIDDEN, s->mixed, s->s_router);
     trace(f, "shared_expert_gate", il, 0, s->s_router, 1);
     LAUNCH(f, rf_qwen4_ffn_out(s->moe, s->s_down, s->s_router, HIDDEN, n, s->block, f->stream));
     trace(f, "ffn_out", il, 0, s->block, HIDDEN);
+}
+
+/* The MoE block: untraced, in 5 launches, with the traced pass's bits. */
+static void moe(struct rf_qwen4_forward *f, int il)
+{
+    const struct rf_qwen4_layer *y = &f->m->layers[il];
+    struct scratch *s = &f->s;
+    const bool q4_k_gate_up = y->gate_exps.type == RF_Q4_K && y->up_exps.type == RF_Q4_K &&
+                              y->shared_gate.type == RF_Q4_K && y->shared_up.type == RF_Q4_K;
+    const bool downs_alike = y->down_exps.type == y->shared_down.type &&
+                             (y->down_exps.type == RF_Q4_K || y->down_exps.type == RF_Q6_K) &&
+                             !f->o.llama_rounding;
+    if (f->o.trace != nullptr || !q4_k_gate_up || !downs_alike || y->router.type != RF_F32 ||
+        y->shared_gate.rows != FF) {
+        moe_traced(f, il);
+        return;
+    }
+    LAUNCH(f, rf_qwen4_router((const float *)(const void *)y->router.data, RF_QWEN4_EXPERTS,
+                              y->shared_router, HIDDEN, s->mixed, f->n, s->logits, s->s_router,
+                              f->stream));
+    LAUNCH(f, rf_qwen4_route(s->logits, RF_QWEN4_EXPERTS, USED, f->n, s->probs, s->ids, s->weights,
+                             f->stream));
+    gate_up(f, y);
+    down(f, y);
+    LAUNCH(f, rf_qwen4_moe_out(s->e_down, s->weights, USED, s->s_down, s->s_router, HIDDEN, f->n,
+                               s->block, f->stream));
 }
 
 /* Gathers rows of a host table (row_bytes each, `type`) into the device buffer, n floats a

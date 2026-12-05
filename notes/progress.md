@@ -186,8 +186,8 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
   compiler) and branch-free; gate+up writes f16 for the down kernels, prefill attention its
   gated output as f16 for the output projection. Same sums. Kernels 1290 → ~1210 ms per 2048
   tokens: ~1740 tok/s. [Entry](2026-12-04-prefill.md#the-inputs-f16-a-block-ahead-2026-12-05).
-- **Qwen4, 7/9: fewer launches**: 17.9 → 17.0 ms a token (59 tok/s): the mixer in 3 launches,
-  the experts' gate/up/swiglu in 1.
+- **Qwen4, 7/9: fewer launches**: 17.9 → 16.5 ms a token (60.5 tok/s), prompt 199 → 206
+  tok/s: the mixer in 3 launches (one token), the MoE block in 5.
 - **Qwen4, 7/9: speed, first step**: decode 20.2 → 17.9 ms a token (56 tok/s): the router's
   top-8 as workgroup argmaxes, few-row BF16 and F32 products a workgroup a row; GPU tests for
   Qwen4's kernels.

@@ -6,6 +6,7 @@
  */
 
 #include "rf_gpu.h"
+#include "rf_kernels.h"
 #include "rf_qwen4_ops.h"
 #include "rf_test.h"
 
@@ -329,4 +330,375 @@ RF_TEST(qsa_selection_keeps_the_top_ties_to_the_lower_block)
     check_select(4000, 3, 512, 33);   /* 1000 blocks, 512 kept */
     check_select(100000, 2, 512, 34); /* many blocks, few distinct scores */
     check_select(37, 5, 3, 35);       /* a small top */
+}
+
+/* ------------------------------------------------ fused kernels: the separate kernels' bits */
+
+/* n random floats, uploaded. */
+static float *random_device(size_t n, float scale, uint64_t *state)
+{
+    float *host = zalloc(n * sizeof *host);
+    for (size_t i = 0; i < n; i++) {
+        host[i] = random_float(state, scale);
+    }
+    float *device = upload(host, n * sizeof *host);
+    free(host);
+    return device;
+}
+
+/* blocks Q4_K (144 bytes: d, dmin, scales, nibbles) or Q6_K (210: nibbles, high bits, scales,
+ * d) blocks of random bits with small finite halves, uploaded. */
+static uint8_t *random_quant(bool q6_k, size_t blocks, uint64_t *state)
+{
+    const size_t block = q6_k ? 210 : 144;
+    uint8_t *host = zalloc(blocks * block);
+    for (size_t i = 0; i < blocks * block; i++) {
+        host[i] = (uint8_t)splitmix64(state);
+    }
+    for (size_t b = 0; b < blocks; b++) {
+        uint8_t *h = host + b * block + (q6_k ? 208 : 0);
+        for (size_t j = 0; j < (q6_k ? 1U : 2U); j++) {
+            const uint16_t half = (uint16_t)(0x2000U + splitmix64(state) % 0x800U);
+            memcpy(h + 2 * j, &half, sizeof half);
+        }
+    }
+    uint8_t *device = upload(host, blocks * block);
+    free(host);
+    return device;
+}
+
+/* Whether n floats at two device addresses hold the same bits. */
+static bool same_device_bits(const float *a, const float *b, size_t n)
+{
+    float *ha = zalloc(n * sizeof *ha);
+    float *hb = zalloc(n * sizeof *hb);
+    const bool same = download(ha, a, n * sizeof *ha) && download(hb, b, n * sizeof *hb) &&
+                      memcmp(ha, hb, n * sizeof *ha) == 0;
+    free(ha);
+    free(hb);
+    return same;
+}
+
+RF_TEST(router_has_the_bits_of_two_products)
+{
+    require_gpu();
+    uint64_t state = 41;
+    const uint32_t rows = 100;
+    const uint32_t k = 264;
+    float *router = random_device((size_t)rows * k, 1.0f, &state);
+    float *shared = random_device(k, 1.0f, &state);
+    float *x = random_device((size_t)k * RF_QWEN4_TOKENS_MAX, 1.0f, &state);
+    float *want = upload(nullptr, (size_t)rows * RF_QWEN4_TOKENS_MAX * sizeof(float));
+    float *got = upload(nullptr, (size_t)rows * RF_QWEN4_TOKENS_MAX * sizeof(float));
+    float *want_s = upload(nullptr, RF_QWEN4_TOKENS_MAX * sizeof(float));
+    float *got_s = upload(nullptr, RF_QWEN4_TOKENS_MAX * sizeof(float));
+    for (uint32_t tokens = 1; tokens <= RF_QWEN4_TOKENS_MAX; tokens += 3) {
+        RF_CHECK(RF_HIP_CHECK(rf_qwen4_matvec_f32(router, rows, k, x, want, tokens, nullptr)));
+        RF_CHECK(RF_HIP_CHECK(rf_qwen4_matvec_f32(shared, 1, k, x, want_s, tokens, nullptr)));
+        RF_CHECK(
+            RF_HIP_CHECK(rf_qwen4_router(router, rows, shared, k, x, tokens, got, got_s, nullptr)));
+        RF_CHECK(same_device_bits(got, want, (size_t)rows * tokens));
+        RF_CHECK(same_device_bits(got_s, want_s, tokens));
+    }
+    release(router);
+    release(shared);
+    release(x);
+    release(want);
+    release(got);
+    release(want_s);
+    release(got_s);
+}
+
+RF_TEST(moe_out_has_the_bits_of_weighted_sum_and_ffn_out)
+{
+    require_gpu();
+    uint64_t state = 42;
+    const uint32_t used = 8;
+    const uint32_t n = 300;
+    const uint32_t tokens = 3;
+    float *picks = random_device((size_t)used * n * tokens, 1.0f, &state);
+    float *weights = random_device((size_t)used * tokens, 1.0f, &state);
+    float *shared = random_device((size_t)n * tokens, 1.0f, &state);
+    float *gate = random_device(tokens, 4.0f, &state);
+    float *moe = upload(nullptr, (size_t)n * tokens * sizeof(float));
+    float *want = upload(nullptr, (size_t)n * tokens * sizeof(float));
+    float *got = upload(nullptr, (size_t)n * tokens * sizeof(float));
+    RF_CHECK(RF_HIP_CHECK(rf_moe_weighted_sum(picks, weights, used, n, tokens, moe, nullptr)));
+    RF_CHECK(RF_HIP_CHECK(rf_qwen4_ffn_out(moe, shared, gate, n, tokens, want, nullptr)));
+    RF_CHECK(RF_HIP_CHECK(
+        rf_qwen4_moe_out(picks, weights, used, shared, gate, n, tokens, got, nullptr)));
+    RF_CHECK(same_device_bits(got, want, (size_t)n * tokens));
+    release(picks);
+    release(weights);
+    release(shared);
+    release(gate);
+    release(moe);
+    release(want);
+    release(got);
+}
+
+/* The experts' and shared expert's down products, fused, against one expert-product call each
+ * (the shared expert as an expert of stride 0). */
+static void check_down(bool q6_k, uint32_t rows, uint32_t k, uint32_t tokens, uint64_t seed)
+{
+    uint64_t state = seed;
+    const uint32_t experts = 5;
+    const uint32_t used = 3;
+    const uint32_t n_ids = used * tokens;
+    const size_t row_blocks = (size_t)rows * (k / 256);
+    const size_t stride = row_blocks * (q6_k ? 210 : 144);
+    uint8_t *w = random_quant(q6_k, row_blocks * experts, &state);
+    uint8_t *shared = random_quant(q6_k, row_blocks, &state);
+    int32_t ids[3 * RF_QWEN4_TOKENS_MAX];
+    for (uint32_t i = 0; i < n_ids; i++) {
+        ids[i] = (int32_t)(splitmix64(&state) % experts);
+    }
+    int32_t *d_ids = upload(ids, n_ids * sizeof *ids);
+    float *x = random_device((size_t)k * n_ids, 1.0f, &state);
+    float *sx = random_device((size_t)k * tokens, 1.0f, &state);
+    float *want = upload(nullptr, (size_t)rows * n_ids * sizeof(float));
+    float *got = upload(nullptr, (size_t)rows * n_ids * sizeof(float));
+    float *want_s = upload(nullptr, (size_t)rows * tokens * sizeof(float));
+    float *got_s = upload(nullptr, (size_t)rows * tokens * sizeof(float));
+    if (q6_k) {
+        RF_CHECK(RF_HIP_CHECK(
+            rf_qwen4_moe_matvec_q6_k(w, stride, rows, k, d_ids, n_ids, 1, x, k, want, nullptr)));
+        RF_CHECK(RF_HIP_CHECK(rf_qwen4_moe_matvec_q6_k(shared, 0, rows, k, d_ids, tokens, 1, sx, k,
+                                                       want_s, nullptr)));
+    } else {
+        RF_CHECK(RF_HIP_CHECK(
+            rf_moe_matvec_q4_k(w, stride, rows, k, d_ids, n_ids, x, k, want, nullptr)));
+        RF_CHECK(RF_HIP_CHECK(
+            rf_moe_matvec_q4_k(shared, 0, rows, k, d_ids, tokens, sx, k, want_s, nullptr)));
+    }
+    const struct rf_qwen4_down_args a = {.weights = w,
+                                         .expert_stride = stride,
+                                         .ids = d_ids,
+                                         .n_ids = n_ids,
+                                         .x = x,
+                                         .shared = shared,
+                                         .shared_x = sx,
+                                         .tokens = tokens,
+                                         .rows = rows,
+                                         .k = k,
+                                         .y = got,
+                                         .shared_y = got_s};
+    RF_CHECK(
+        RF_HIP_CHECK(q6_k ? rf_qwen4_down_q6_k(&a, nullptr) : rf_qwen4_down_q4_k(&a, nullptr)));
+    RF_CHECK(same_device_bits(got, want, (size_t)rows * n_ids));
+    RF_CHECK(same_device_bits(got_s, want_s, (size_t)rows * tokens));
+    release(w);
+    release(shared);
+    release(d_ids);
+    release(x);
+    release(sx);
+    release(want);
+    release(got);
+    release(want_s);
+    release(got_s);
+}
+
+RF_TEST(down_has_the_bits_of_expert_products)
+{
+    require_gpu();
+    check_down(false, 100, 512, 1, 51);
+    check_down(false, 37, 768, 4, 52);
+    check_down(true, 100, 512, 1, 53);
+    check_down(true, 37, 768, 4, 54);
+}
+
+/* The experts' and shared expert's gate, up and swiglu, fused, against the separate calls. */
+static void check_gate_up(uint32_t ff, uint32_t k, uint32_t tokens, uint64_t seed)
+{
+    uint64_t state = seed;
+    const uint32_t experts = 5;
+    const uint32_t used = 3;
+    const uint32_t n_ids = used * tokens;
+    const size_t row_blocks = (size_t)ff * (k / 256);
+    const size_t stride = row_blocks * 144;
+    uint8_t *gate = random_quant(false, row_blocks * experts, &state);
+    uint8_t *up = random_quant(false, row_blocks * experts, &state);
+    uint8_t *s_gate = random_quant(false, row_blocks, &state);
+    uint8_t *s_up = random_quant(false, row_blocks, &state);
+    int32_t ids[3 * RF_QWEN4_TOKENS_MAX];
+    for (uint32_t i = 0; i < n_ids; i++) {
+        ids[i] = (int32_t)(splitmix64(&state) % experts);
+    }
+    int32_t *d_ids = upload(ids, n_ids * sizeof *ids);
+    float *x = random_device((size_t)k * tokens, 0.2f, &state);
+    const size_t n = (size_t)ff * (n_ids + tokens);
+    float *g = upload(nullptr, n * sizeof(float));
+    float *u = upload(nullptr, n * sizeof(float));
+    float *want = upload(nullptr, n * sizeof(float));
+    float *got = upload(nullptr, n * sizeof(float));
+    float *s_g = g + (size_t)ff * n_ids;
+    float *s_u = u + (size_t)ff * n_ids;
+    RF_CHECK(RF_HIP_CHECK(
+        rf_moe_matvec_q4_k_tokens(gate, stride, ff, k, d_ids, used, tokens, x, k, g, nullptr)));
+    RF_CHECK(RF_HIP_CHECK(
+        rf_moe_matvec_q4_k_tokens(up, stride, ff, k, d_ids, used, tokens, x, k, u, nullptr)));
+    RF_CHECK(RF_HIP_CHECK(
+        rf_moe_matvec_q4_k_tokens(s_gate, 0, ff, k, d_ids, 1, tokens, x, k, s_g, nullptr)));
+    RF_CHECK(RF_HIP_CHECK(
+        rf_moe_matvec_q4_k_tokens(s_up, 0, ff, k, d_ids, 1, tokens, x, k, s_u, nullptr)));
+    RF_CHECK(RF_HIP_CHECK(rf_qwen4_swiglu(g, u, (uint32_t)n, want, nullptr)));
+    const struct rf_qwen4_gate_up_args a = {.gate = gate,
+                                            .up = up,
+                                            .expert_stride = stride,
+                                            .ids = d_ids,
+                                            .n_ids = n_ids,
+                                            .ids_per_x = used,
+                                            .shared_gate = s_gate,
+                                            .shared_up = s_up,
+                                            .tokens = tokens,
+                                            .x = x,
+                                            .x_stride = k,
+                                            .ff = ff,
+                                            .k = k,
+                                            .e_act = got,
+                                            .s_act = got + (size_t)ff * n_ids};
+    RF_CHECK(RF_HIP_CHECK(rf_qwen4_gate_up_q4_k(&a, nullptr)));
+    RF_CHECK(same_device_bits(got, want, n));
+    release(gate);
+    release(up);
+    release(s_gate);
+    release(s_up);
+    release(d_ids);
+    release(x);
+    release(g);
+    release(u);
+    release(want);
+    release(got);
+}
+
+RF_TEST(gate_up_has_the_bits_of_expert_products_and_swiglu)
+{
+    require_gpu();
+    check_gate_up(100, 512, 1, 61);
+    check_gate_up(37, 768, 5, 62);
+}
+
+/* The mixer's post and norm, fused, against rf_qwen4_hc_post and the grouped rf_qwen4_norm. */
+static void check_post_norm(bool post, uint32_t n, uint32_t tokens, uint64_t seed)
+{
+    uint64_t state = seed;
+    const uint32_t hc = 4;
+    const size_t width = (size_t)hc * n;
+    float *block = random_device((size_t)n * tokens, 1.0f, &state);
+    float *inject = random_device((size_t)hc * tokens, 2.0f, &state);
+    float *weight = random_device(width, 1.0f, &state);
+    float *res = random_device(width * tokens, 1.0f, &state);
+    float *res2 = upload(nullptr, width * tokens * sizeof(float));
+    RF_CHECK(RF_HIP_CHECK(
+        hipMemcpy(res2, res, width * tokens * sizeof(float), hipMemcpyDeviceToDevice)));
+    float *want = upload(nullptr, width * tokens * sizeof(float));
+    float *got = upload(nullptr, width * tokens * sizeof(float));
+    if (post) {
+        RF_CHECK(RF_HIP_CHECK(rf_qwen4_hc_post(block, inject, n, hc, tokens, res, nullptr)));
+    }
+    const struct rf_qwen4_norm_args norm = {.x = res,
+                                            .x_stride = n,
+                                            .x_token = width,
+                                            .weight = weight,
+                                            .w_stride = n,
+                                            .y = want,
+                                            .y_stride = n,
+                                            .y_token = width,
+                                            .rows = hc,
+                                            .tokens = tokens,
+                                            .n = n,
+                                            .eps = 1e-6f,
+                                            .post = 1.0f};
+    RF_CHECK(RF_HIP_CHECK(rf_qwen4_norm(&norm, nullptr)));
+    const struct rf_qwen4_hc_post_norm_args a = {.block = post ? block : nullptr,
+                                                 .inject = inject,
+                                                 .res = res2,
+                                                 .weight = weight,
+                                                 .xn = got,
+                                                 .n = n,
+                                                 .hc = hc,
+                                                 .tokens = tokens,
+                                                 .eps = 1e-6f};
+    RF_CHECK(RF_HIP_CHECK(rf_qwen4_hc_post_norm(&a, nullptr)));
+    RF_CHECK(same_device_bits(res2, res, width * tokens));
+    RF_CHECK(same_device_bits(got, want, width * tokens));
+    release(block);
+    release(inject);
+    release(weight);
+    release(res);
+    release(res2);
+    release(want);
+    release(got);
+}
+
+RF_TEST(hc_post_norm_has_the_bits_of_post_and_norm)
+{
+    require_gpu();
+    check_post_norm(true, 2048, 1, 71);
+    check_post_norm(true, 300, 5, 72);
+    check_post_norm(false, 1000, 2, 73);
+}
+
+/* The mixer's up half, fused, against rf_qwen4_hc_low, the BF16 product and rf_qwen4_hc_pre.
+ * n of at least RF_QWEN4_SPLIT_ROWS / 4, as the model's: the fused kernel is the wave-a-row
+ * product's arithmetic. */
+static void check_hc_up(uint32_t n, uint32_t rank, bool inject, uint32_t tokens, uint64_t seed)
+{
+    uint64_t state = seed;
+    const uint32_t hc = 4;
+    const uint32_t rows = hc * n;
+    const uint32_t n_inject = inject ? hc : 0;
+    uint16_t *w16 = zalloc((size_t)rows * rank * sizeof *w16);
+    for (size_t i = 0; i < (size_t)rows * rank; i++) {
+        w16[i] = bf16_bits(random_float(&state, 0.5f));
+    }
+    uint16_t *w = upload(w16, (size_t)rows * rank * sizeof *w16);
+    free(w16);
+    float *down = random_device((size_t)(rank + n_inject) * tokens, 4.0f, &state);
+    float *xn = random_device((size_t)rows * tokens, 1.0f, &state);
+    float *lo = upload(nullptr, (size_t)rank * tokens * sizeof(float));
+    float *inj = upload(nullptr, (size_t)hc * tokens * sizeof(float));
+    float *inj2 = upload(nullptr, (size_t)hc * tokens * sizeof(float));
+    float *gate = upload(nullptr, (size_t)rows * tokens * sizeof(float));
+    float *gate2 = upload(nullptr, (size_t)rows * tokens * sizeof(float));
+    float *mixed = upload(nullptr, (size_t)n * tokens * sizeof(float));
+    float *mixed2 = upload(nullptr, (size_t)n * tokens * sizeof(float));
+    RF_CHECK(RF_HIP_CHECK(rf_qwen4_hc_low(down, rank, n_inject, hc, tokens, lo, inj, nullptr)));
+    RF_CHECK(RF_HIP_CHECK(rf_qwen4_matvec_bf16(w, rows, rank, lo, gate, tokens, nullptr)));
+    RF_CHECK(RF_HIP_CHECK(rf_qwen4_hc_pre(xn, gate, n, hc, tokens, mixed, nullptr)));
+    const struct rf_qwen4_hc_up_args a = {.weights = w,
+                                          .down = down,
+                                          .xn = xn,
+                                          .inject = inj2,
+                                          .gate = gate2,
+                                          .mixed = mixed2,
+                                          .n = n,
+                                          .hc = hc,
+                                          .rank = rank,
+                                          .n_inject = n_inject,
+                                          .tokens = tokens};
+    RF_CHECK(RF_HIP_CHECK(rf_qwen4_hc_up(&a, nullptr)));
+    RF_CHECK(same_device_bits(gate2, gate, (size_t)rows * tokens));
+    RF_CHECK(same_device_bits(mixed2, mixed, (size_t)n * tokens));
+    if (inject) {
+        RF_CHECK(same_device_bits(inj2, inj, (size_t)hc * tokens));
+    }
+    release(w);
+    release(down);
+    release(xn);
+    release(lo);
+    release(inj);
+    release(inj2);
+    release(gate);
+    release(gate2);
+    release(mixed);
+    release(mixed2);
+}
+
+RF_TEST(hc_up_has_the_bits_of_low_product_and_pre)
+{
+    require_gpu();
+    check_hc_up(2048, 256, true, 1, 81);
+    check_hc_up(300, 72, false, 3, 82);
+    check_hc_up(256, 256, true, RF_QWEN4_TOKENS_MAX, 83);
 }

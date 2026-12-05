@@ -324,6 +324,46 @@ struct rf_qwen4_index_args {
 [[nodiscard]] hipError_t rf_qwen4_swiglu(const float *gate, const float *up, uint32_t n, float *out,
                                          hipStream_t stream);
 
+/*
+ * Fused for decode, with the bits of the separate kernels: the router's logits (rows of k,
+ * F32) and the shared expert's gate logit (one row of k) as rf_qwen4_matvec_f32 computes each.
+ */
+[[nodiscard]] hipError_t rf_qwen4_router(const float *router, uint32_t rows,
+                                         const float *shared_router, uint32_t k, const float *x,
+                                         uint32_t tokens, float *logits, float *shared_logit,
+                                         hipStream_t stream);
+
+/*
+ * The experts' down products and the shared expert's, in one launch: pick i (of n_ids) is
+ * expert ids[i]'s rows of k times x + i * k, into y + i * rows; token t (of tokens), shared's
+ * rows times shared_x + t * k, into shared_y + t * rows. Each as rf_moe_matvec_q4_k or
+ * rf_qwen4_moe_matvec_q6_k computes it (the shared expert as an expert of stride 0).
+ */
+struct rf_qwen4_down_args {
+    const uint8_t *weights;
+    size_t expert_stride;
+    const int32_t *ids;
+    uint32_t n_ids;
+    const float *x;
+    const uint8_t *shared;
+    const float *shared_x;
+    uint32_t tokens, rows, k;
+    float *y, *shared_y;
+};
+
+[[nodiscard]] hipError_t rf_qwen4_down_q4_k(const struct rf_qwen4_down_args *args,
+                                            hipStream_t stream);
+[[nodiscard]] hipError_t rf_qwen4_down_q6_k(const struct rf_qwen4_down_args *args,
+                                            hipStream_t stream);
+
+/*
+ * Fused, with the bits of the separate kernels: rf_moe_weighted_sum of the n_used picks
+ * (n values each) by their weights, then rf_qwen4_ffn_out with shared and shared_gate.
+ */
+[[nodiscard]] hipError_t rf_qwen4_moe_out(const float *picks, const float *weights, uint32_t n_used,
+                                          const float *shared, const float *shared_gate, uint32_t n,
+                                          uint32_t tokens, float *out, hipStream_t stream);
+
 /* "ffn_out": out[i] = moe[i] + shared[i] * sigmoid(*shared_gate), n values a token. */
 [[nodiscard]] hipError_t rf_qwen4_ffn_out(const float *moe, const float *shared,
                                           const float *shared_gate, uint32_t n, uint32_t tokens,

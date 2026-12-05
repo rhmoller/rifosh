@@ -320,6 +320,37 @@ __global__ __launch_bounds__(threads) void qwen4_gate_up(rf_qwen4_gate_up_args a
     }
 }
 
+// rf_qwen4_down_q4_k: moe_matvec_q4_k's rows (not paired), workgroup row y past the picks on
+// the shared expert for token y - n_ids.
+__global__ __launch_bounds__(threads) void qwen4_down(rf_qwen4_down_args a)
+{
+    const unsigned sub = threadIdx.x % lanes_per_row;
+    const unsigned row = blockIdx.x * rows_per_workgroup + threadIdx.x / lanes_per_row;
+    const unsigned y = blockIdx.y;
+    const bool shared = y >= a.n_ids;
+    const unsigned t = shared ? y - a.n_ids : y;
+    const unsigned blocks = a.k / block_weights;
+    float acc = 0.0f;
+    if (row < a.rows) {
+        const size_t row_at = static_cast<size_t>(row) * blocks * block_bytes;
+        const uint8_t *row_weights =
+            shared ? a.shared + row_at
+                   : a.weights + static_cast<size_t>(a.ids[y]) * a.expert_stride + row_at;
+        const float *input = (shared ? a.shared_x : a.x) + static_cast<size_t>(t) * a.k;
+        for (unsigned b = 0; b < blocks; b++) {
+            acc += block_partial(row_weights, input, sub);
+            row_weights += block_bytes;
+            input += block_weights;
+        }
+    }
+    for (unsigned offset = lanes_per_row / 2; offset > 0; offset /= 2) {
+        acc += __shfl_xor(acc, static_cast<int>(offset), static_cast<int>(lanes_per_row));
+    }
+    if (row < a.rows && sub == 0) {
+        (shared ? a.shared_y : a.y)[static_cast<size_t>(t) * a.rows + row] = acc;
+    }
+}
+
 template <bool with_situ>
 hipError_t launch(const uint8_t *weights, size_t expert_stride, uint32_t rows, uint32_t k,
                   const int32_t *ids, uint32_t n_ids, const float *x, size_t x_stride,
@@ -549,5 +580,24 @@ extern "C" hipError_t rf_qwen4_gate_up_q4_k(const rf_qwen4_gate_up_args *args, h
     }
     const dim3 grid((2 * a.ff + rows_per_workgroup - 1) / rows_per_workgroup, picks);
     qwen4_gate_up<<<grid, threads, 0, stream>>>(a);
+    return hipGetLastError();
+}
+
+extern "C" hipError_t rf_qwen4_down_q4_k(const rf_qwen4_down_args *args, hipStream_t stream)
+{
+    const rf_qwen4_down_args &a = *args;
+    if (a.k == 0 || a.k % block_weights != 0 || !aligned16(a.weights) ||
+        a.expert_stride % 16 != 0 || !aligned16(a.shared) || a.shared == nullptr ||
+        !aligned16(a.x) || !aligned16(a.shared_x)) {
+        return hipErrorInvalidValue;
+    }
+    if (a.rows == 0 || a.n_ids + a.tokens == 0) {
+        return hipSuccess;
+    }
+    if (device_wave_size() != static_cast<int>(wave_size)) {
+        return hipErrorInvalidDeviceFunction;
+    }
+    const dim3 grid((a.rows + rows_per_workgroup - 1) / rows_per_workgroup, a.n_ids + a.tokens);
+    qwen4_down<<<grid, threads, 0, stream>>>(a);
     return hipGetLastError();
 }

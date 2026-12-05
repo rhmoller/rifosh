@@ -5,6 +5,7 @@
 
 #include "ops_common.h"
 #include "rf_qwen4_ops.h"
+#include "weighted_sum.h"
 
 #include <hip/hip_runtime.h>
 
@@ -159,14 +160,16 @@ __device__ void load8(const float *row, unsigned i, float (&w)[8])
 }
 
 // A workgroup per row, for few rows: thread i takes chunks of 8 weights i, i + 256, ...; each
-// token's sum is reduced in its wave, then over the waves in order.
+// token's sum is reduced in its wave, then over the waves in order. If extra is not null,
+// workgroup `rows` takes its one row, into extra_y + token.
 template <typename W, unsigned Tokens>
 __global__ __launch_bounds__(threads) void matvec_split_kernel(const W *weights, uint32_t rows,
-                                                               uint32_t k, const float *x, float *y)
+                                                               uint32_t k, const float *x, float *y,
+                                                               const W *extra, float *extra_y)
 {
     __shared__ float partial[Tokens][waves_per_group];
-    const unsigned row = blockIdx.x;
-    const W *w = weights + static_cast<size_t>(row) * k;
+    const unsigned row = blockIdx.x < rows ? blockIdx.x : 0;
+    const W *w = blockIdx.x < rows ? weights + static_cast<size_t>(row) * k : extra;
     float acc[Tokens] = {};
     for (unsigned i = threadIdx.x; i < k / 8; i += threads) {
         float v[8];
@@ -193,7 +196,11 @@ __global__ __launch_bounds__(threads) void matvec_split_kernel(const W *weights,
         for (unsigned i = 0; i < waves_per_group; i++) {
             sum += partial[threadIdx.x][i];
         }
-        y[static_cast<size_t>(threadIdx.x) * rows + row] = sum;
+        if (blockIdx.x < rows) {
+            y[static_cast<size_t>(threadIdx.x) * rows + row] = sum;
+        } else {
+            extra_y[threadIdx.x] = sum;
+        }
     }
 }
 
@@ -212,30 +219,21 @@ void launch_matvec_bf16(std::integer_sequence<unsigned, Counts...> /*counts*/, u
 template <typename W, unsigned... Counts>
 void launch_matvec_split(std::integer_sequence<unsigned, Counts...> /*counts*/, unsigned tokens,
                          hipStream_t stream, const W *weights, uint32_t rows, uint32_t k,
-                         const float *x, float *y)
+                         const float *x, float *y, const W *extra = nullptr,
+                         float *extra_y = nullptr)
 {
-    (void)((tokens == Counts + 1 && (matvec_split_kernel<W, Counts + 1>
-                                     <<<dim3(rows), threads, 0, stream>>>(weights, rows, k, x, y),
-                                     true)) ||
+    const dim3 grid(rows + (extra != nullptr ? 1 : 0));
+    (void)((tokens == Counts + 1 &&
+            (matvec_split_kernel<W, Counts + 1>
+             <<<grid, threads, 0, stream>>>(weights, rows, k, x, y, extra, extra_y),
+             true)) ||
            ...);
 }
 
-// One wave per (row, selected expert): lane l takes weights l, l + 32, l + 64, l + 96 of each
-// half block, as dequantize_row_q6_K lays them out.
-__global__ __launch_bounds__(threads) void moe_matvec_q6_k_kernel(
-    const uint8_t *weights, size_t expert_stride, uint32_t rows, uint32_t k, const int32_t *ids,
-    uint32_t ids_per_x, const float *x, size_t x_stride, float *y)
+// One lane's part of a Q6_K row's dot product with in: lane l takes weights l, l + 32, l + 64,
+// l + 96 of each half block, as dequantize_row_q6_K lays them out.
+__device__ float q6_k_lane_dot(const uint8_t *r, const float *in, unsigned blocks, unsigned lane)
 {
-    const unsigned row = blockIdx.x * waves_per_group + threadIdx.x / wave;
-    const unsigned lane = threadIdx.x % wave;
-    const unsigned s = blockIdx.y;
-    if (row >= rows) {
-        return;
-    }
-    const unsigned blocks = k / 256;
-    const uint8_t *r = weights + static_cast<size_t>(ids[s]) * expert_stride +
-                       static_cast<size_t>(row) * blocks * 210;
-    const float *in = x + (s / ids_per_x) * x_stride;
     float acc = 0.0f;
     for (size_t b = 0; b < blocks; b++) {
         const uint8_t *block = r + b * 210;
@@ -259,9 +257,63 @@ __global__ __launch_bounds__(threads) void moe_matvec_q6_k_kernel(
             acc += d * static_cast<float>(sc[is + 6]) * static_cast<float>(w3) * xin[96];
         }
     }
-    acc = wave_sum(acc);
+    return acc;
+}
+
+// One wave per (row, selected expert).
+__global__ __launch_bounds__(threads) void moe_matvec_q6_k_kernel(
+    const uint8_t *weights, size_t expert_stride, uint32_t rows, uint32_t k, const int32_t *ids,
+    uint32_t ids_per_x, const float *x, size_t x_stride, float *y)
+{
+    const unsigned row = blockIdx.x * waves_per_group + threadIdx.x / wave;
+    const unsigned lane = threadIdx.x % wave;
+    const unsigned s = blockIdx.y;
+    if (row >= rows) {
+        return;
+    }
+    const unsigned blocks = k / 256;
+    const uint8_t *r = weights + static_cast<size_t>(ids[s]) * expert_stride +
+                       static_cast<size_t>(row) * blocks * 210;
+    const float *in = x + (s / ids_per_x) * x_stride;
+    const float acc = wave_sum(q6_k_lane_dot(r, in, blocks, lane));
     if (lane == 0) {
         y[static_cast<size_t>(s) * rows + row] = acc;
+    }
+}
+
+// rf_qwen4_down_q6_k: moe_matvec_q6_k_kernel's waves, workgroup row s past the picks on the
+// shared expert for token s - n_ids.
+__global__ __launch_bounds__(threads) void down_q6_k_kernel(rf_qwen4_down_args a)
+{
+    const unsigned row = blockIdx.x * waves_per_group + threadIdx.x / wave;
+    const unsigned lane = threadIdx.x % wave;
+    const unsigned s = blockIdx.y;
+    if (row >= a.rows) {
+        return;
+    }
+    const unsigned blocks = a.k / 256;
+    const size_t row_at = static_cast<size_t>(row) * blocks * 210;
+    const bool shared = s >= a.n_ids;
+    const unsigned t = shared ? s - a.n_ids : s;
+    const uint8_t *r = shared
+                           ? a.shared + row_at
+                           : a.weights + static_cast<size_t>(a.ids[s]) * a.expert_stride + row_at;
+    const float *in = (shared ? a.shared_x : a.x) + static_cast<size_t>(t) * a.k;
+    const float acc = wave_sum(q6_k_lane_dot(r, in, blocks, lane));
+    if (lane == 0) {
+        (shared ? a.shared_y : a.y)[static_cast<size_t>(t) * a.rows + row] = acc;
+    }
+}
+
+__global__ void moe_out_kernel(const float *picks, const float *weights, uint32_t n_used,
+                               const float *shared, const float *shared_gate, uint32_t n,
+                               float *out)
+{
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t t = blockIdx.y;
+    if (i < n) {
+        const float moe = weighted_row(picks + t * n_used * n, weights + t * n_used, n_used, n, i);
+        out[t * n + i] = moe + shared[t * n + i] * sigmoid(shared_gate[t]);
     }
 }
 
@@ -1254,5 +1306,51 @@ extern "C" hipError_t rf_qwen4_index_select(const float *score, uint32_t pos, ui
         return hipSuccess;
     }
     index_select_kernel<<<tokens, select_threads, 0, stream>>>(score, pos, top, stride, pick);
+    return hipGetLastError();
+}
+
+extern "C" hipError_t rf_qwen4_router(const float *router, uint32_t rows,
+                                      const float *shared_router, uint32_t k, const float *x,
+                                      uint32_t tokens, float *logits, float *shared_logit,
+                                      hipStream_t stream)
+{
+    if (k % 8 != 0 || tokens > tokens_max || !aligned16(router) || !aligned16(shared_router) ||
+        !aligned16(x) || rows == 0) {
+        return hipErrorInvalidValue;
+    }
+    if (k == 0 || tokens == 0) {
+        return hipSuccess;
+    }
+    launch_matvec_split(std::make_integer_sequence<unsigned, tokens_max>{}, tokens, stream, router,
+                        rows, k, x, logits, shared_router, shared_logit);
+    return hipGetLastError();
+}
+
+extern "C" hipError_t rf_qwen4_down_q6_k(const rf_qwen4_down_args *args, hipStream_t stream)
+{
+    const rf_qwen4_down_args &a = *args;
+    if (a.k == 0 || a.k % 256 != 0 || a.shared == nullptr) {
+        return hipErrorInvalidValue;
+    }
+    if (a.rows == 0 || a.n_ids + a.tokens == 0) {
+        return hipSuccess;
+    }
+    const dim3 grid(groups_of(a.rows, waves_per_group), a.n_ids + a.tokens);
+    down_q6_k_kernel<<<grid, threads, 0, stream>>>(a);
+    return hipGetLastError();
+}
+
+extern "C" hipError_t rf_qwen4_moe_out(const float *picks, const float *weights, uint32_t n_used,
+                                       const float *shared, const float *shared_gate, uint32_t n,
+                                       uint32_t tokens, float *out, hipStream_t stream)
+{
+    if (n_used == 0) {
+        return hipErrorInvalidValue;
+    }
+    if (n == 0 || tokens == 0) {
+        return hipSuccess;
+    }
+    moe_out_kernel<<<dim3(groups_of(n, threads), tokens), threads, 0, stream>>>(
+        picks, weights, n_used, shared, shared_gate, n, out);
     return hipGetLastError();
 }
