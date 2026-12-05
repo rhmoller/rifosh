@@ -3,6 +3,7 @@ add_library(rifosh_core STATIC
     rf_cursor.c
     rf_file.c
     rf_gguf.c
+    rf_http.c
     rf_json.c
     rf_moe.c
     rf_quant.c

@@ -1,0 +1,3 @@
+GET /v1/models?a=b HTTP/1.0
+Connection: Keep-Alive
+
