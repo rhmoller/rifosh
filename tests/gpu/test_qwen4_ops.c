@@ -8,6 +8,7 @@
 #include "rf_gpu.h"
 #include "rf_half.h"
 #include "rf_kernels.h"
+#include "rf_qwen4.h"
 #include "rf_qwen4_ops.h"
 #include "rf_test.h"
 
@@ -560,6 +561,99 @@ RF_TEST(prefill_attention_refuses_bad_arguments)
     a.tokens = 0;
     RF_CHECK(rf_qwen4_attention_prefill(&a, nullptr) == hipSuccess);
     release(buffer);
+}
+
+enum {
+    IX_HEADS = RF_QWEN4_INDEXER_HEADS,
+    IX_DIM = RF_QWEN4_PREFILL_INDEX_DIM
+};
+
+/* Token t's score of block b in doubles, sum over heads of max(q . key, 0) x weight; *size
+ * the sum of the products' magnitudes x weight. */
+static double index_reference(const float *q, const uint16_t *keys, uint32_t t, uint32_t b,
+                              float weight, double *size)
+{
+    double score = 0.0;
+    *size = 0.0;
+    for (uint32_t h = 0; h < IX_HEADS; h++) {
+        double dot = 0.0;
+        for (uint32_t d = 0; d < IX_DIM; d++) {
+            const double qd = (double)q[((size_t)t * IX_HEADS + h) * IX_DIM + d];
+            const double kd = (double)rf_half_to_float(keys[(size_t)b * IX_DIM + d]);
+            dot += qd * kd;
+            *size += fabs(qd * kd) * (double)weight;
+        }
+        score += (dot > 0.0 ? dot : 0.0) * (double)weight;
+    }
+    return score;
+}
+
+/* rf_qwen4_index_score_prefill against the definition in doubles (within q's rounding to
+ * f16), and the scores past each token's visible blocks untouched. */
+static void check_index_prefill(uint32_t pos, uint32_t tokens, uint64_t seed)
+{
+    enum {
+        HEADS = IX_HEADS,
+        DIM = IX_DIM
+    };
+    const uint32_t blocks = (pos + tokens) / RF_QWEN4_KPOOL;
+    const size_t stride = blocks + 5;
+    const size_t q_n = (size_t)tokens * HEADS * DIM;
+    uint64_t rng = seed;
+    float *q = zalloc(q_n * sizeof *q);
+    uint16_t *keys = zalloc((size_t)blocks * DIM * sizeof *keys);
+    float *score = zalloc(tokens * stride * sizeof *score);
+    for (size_t i = 0; i < q_n; i++) {
+        q[i] = random_float(&rng, 1.0f);
+    }
+    for (size_t i = 0; i < (size_t)blocks * DIM; i++) {
+        keys[i] = rf_float_to_half(random_float(&rng, 1.0f));
+    }
+    for (size_t i = 0; i < tokens * stride; i++) {
+        score[i] = -1.0f; /* left where a token sees no block */
+    }
+    float *d_q = upload(q, q_n * sizeof *q);
+    uint16_t *d_keys = upload(keys, (size_t)blocks * DIM * sizeof *keys);
+    float *d_score = upload(score, tokens * stride * sizeof *score);
+    const float weight = 1.0f / sqrtf((float)DIM);
+    const struct rf_qwen4_index_args args = {.q = d_q,
+                                             .keys = d_keys,
+                                             .heads = HEADS,
+                                             .dim = DIM,
+                                             .pos = pos,
+                                             .tokens = tokens,
+                                             .weight = weight,
+                                             .score = d_score,
+                                             .score_stride = stride};
+    size_t misses = 0;
+    if (RF_CHECK(RF_HIP_CHECK(rf_qwen4_index_score_prefill(&args, nullptr))) &&
+        download(score, d_score, tokens * stride * sizeof *score)) {
+        for (uint32_t t = 0; t < tokens; t++) {
+            const uint32_t n_vis = (pos + t + 1) / RF_QWEN4_KPOOL;
+            for (uint32_t b = 0; b < stride; b++) {
+                double size = 0.0;
+                const double want =
+                    b < n_vis ? index_reference(q, keys, t, b, weight, &size) : -1.0;
+                /* q to f16: 2^-11 of each product */
+                misses += !(fabs((double)score[t * stride + b] - want) <= 1e-3 * size + 1e-6);
+            }
+        }
+    }
+    RF_CHECK_UINT_EQ(misses, 0);
+    free(score);
+    free(keys);
+    free(q);
+    release(d_score);
+    release(d_keys);
+    release(d_q);
+}
+
+RF_TEST(prefill_index_scores_match_the_definition)
+{
+    require_gpu();
+    check_index_prefill(0, 9, 61);     /* the first tokens see no block */
+    check_index_prefill(37, 50, 62);   /* partial tiles of tokens and of blocks */
+    check_index_prefill(1500, 40, 63); /* past one workgroup's 256 blocks */
 }
 
 /* ------------------------------------------------ QSA's selection */

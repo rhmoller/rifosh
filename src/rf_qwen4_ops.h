@@ -334,6 +334,18 @@ struct rf_qwen4_index_args {
                                               hipStream_t stream);
 
 /*
+ * The same for a prefill pass, on the matrix instructions: q rounded to f16 into the products,
+ * the dots f32, the heads summed in another order (not rf_qwen4_index_score's bits). heads
+ * RF_QWEN4_INDEXER_HEADS, dim RF_QWEN4_PREFILL_INDEX_DIM.
+ */
+enum {
+    RF_QWEN4_PREFILL_INDEX_DIM = 128
+};
+
+[[nodiscard]] hipError_t rf_qwen4_index_score_prefill(const struct rf_qwen4_index_args *args,
+                                                      hipStream_t stream);
+
+/*
  * QSA's selection ("indexer_top_k"): for token t, of its n_vis = (pos + t + 1) /
  * RF_QWEN4_KPOOL scores (score + t * stride, each finite and not negative), pick[t * stride +
  * b] = 1 for the `top` largest, 0 for the rest. Equal scores at the cut go to the lower b

@@ -246,6 +246,66 @@ __launch_bounds__(threads) void attention_prefill_kernel(rf_qwen4_prefill_attent
     }
 }
 
+// --- QSA's indexer scores -------------------------------------------------------------------
+//
+// S^T = K Q^T with A 16 pooled keys (blocks) and B's 16 columns 4 tokens x 4 heads: lane l
+// holds column l % 16 (token (l % 16) / 4, head l % 4) of blocks 2 i + l / 16, so a block's
+// score for a token, sum over heads of max(dot, 0) x weight, takes two shuffles. A workgroup
+// takes 32 tokens (4 a wave) and 256 blocks; each wave reads the keys' fragments itself (the
+// 8 share them through the caches).
+
+constexpr unsigned idx_dim = RF_QWEN4_PREFILL_INDEX_DIM;
+constexpr unsigned idx_heads = 4;
+constexpr unsigned idx_wave_tokens = 16 / idx_heads;
+constexpr unsigned idx_waves = 8;
+constexpr unsigned idx_threads = idx_waves * wave;
+constexpr unsigned idx_tokens = idx_waves * idx_wave_tokens;
+constexpr unsigned idx_blocks = 256;
+
+__global__ __launch_bounds__(idx_threads) void index_score_prefill_kernel(rf_qwen4_index_args a)
+{
+    const unsigned w = threadIdx.x / wave;
+    const unsigned lane = threadIdx.x % wave;
+    const unsigned half = lane / 16;
+    const unsigned col = lane % 16;
+    const uint32_t t = blockIdx.y * idx_tokens + w * idx_wave_tokens + col / idx_heads;
+    const uint32_t n_last = (a.pos + a.tokens) / pool; // the blocks the last token sees
+    const uint32_t n_vis = (a.pos + t + 1) / pool;     // and this lane's
+    half16 q[idx_dim / 16];
+    {
+        const float *qp =
+            a.q +
+            (static_cast<size_t>(min(t, a.tokens - 1)) * idx_heads + col % idx_heads) * idx_dim;
+#pragma unroll
+        for (unsigned c = 0; c < idx_dim / 16; c++) {
+#pragma unroll
+            for (unsigned i = 0; i < 16; i++) {
+                q[c][i] = static_cast<_Float16>(qp[size_t{16} * c + i]);
+            }
+        }
+    }
+    const uint32_t first = blockIdx.x * idx_blocks;
+    for (uint32_t b0 = first; b0 < min(first + idx_blocks, n_last); b0 += 16) {
+        const uint16_t *key = a.keys + static_cast<size_t>(min(b0 + col, n_last - 1)) * idx_dim;
+        float8 s = {};
+#pragma unroll
+        for (unsigned c = 0; c < idx_dim / 16; c++) {
+            const half16 kf = *reinterpret_cast<const half16 *>(key + size_t{16} * c);
+            s = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(kf, q[c], s);
+        }
+#pragma unroll
+        for (unsigned i = 0; i < 8; i++) {
+            float score = fmaxf(s[i], 0.0f) * a.weight;
+            score += __shfl_xor(score, 1, wave);
+            score += __shfl_xor(score, 2, wave);
+            const uint32_t b = b0 + 2 * i + half;
+            if (col % idx_heads == 0 && t < a.tokens && b < n_vis) {
+                a.score[t * a.score_stride + b] = score;
+            }
+        }
+    }
+}
+
 } // namespace
 
 extern "C" hipError_t rf_qwen4_attention_prefill(const rf_qwen4_prefill_attention_args *args,
@@ -262,5 +322,23 @@ extern "C" hipError_t rf_qwen4_attention_prefill(const rf_qwen4_prefill_attentio
     }
     const dim3 grid(a.kv_heads, (a.tokens + tile_tokens - 1) / tile_tokens);
     attention_prefill_kernel<<<grid, threads, 0, stream>>>(a);
+    return hipGetLastError();
+}
+
+extern "C" hipError_t rf_qwen4_index_score_prefill(const rf_qwen4_index_args *args,
+                                                   hipStream_t stream)
+{
+    const rf_qwen4_index_args &a = *args;
+    if (a.q == nullptr || a.keys == nullptr || a.score == nullptr || a.heads != idx_heads ||
+        a.dim != idx_dim || a.score_stride < (static_cast<size_t>(a.pos) + a.tokens) / pool) {
+        return hipErrorInvalidValue;
+    }
+    const uint32_t n_last = (a.pos + a.tokens) / pool;
+    if (a.tokens == 0 || n_last == 0) {
+        return hipSuccess;
+    }
+    const dim3 grid((n_last + idx_blocks - 1) / idx_blocks,
+                    (a.tokens + idx_tokens - 1) / idx_tokens);
+    index_score_prefill_kernel<<<grid, idx_threads, 0, stream>>>(a);
     return hipGetLastError();
 }

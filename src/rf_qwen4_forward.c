@@ -610,30 +610,38 @@ static const uint8_t *index_select(struct rf_qwen4_forward *f, int il, uint32_t 
     return pick;
 }
 
-/* A prefill pass's attention on the matrix instructions: QSA's selection a tile at a time (the
- * tiles that keep everything first), then one launch for the pass. */
+/* A prefill pass's attention on the matrix instructions: QSA's scores and selection for the
+ * whole pass (a token that sees few enough blocks keeps them all), then the attention. */
 static void prefill_attention(struct rf_qwen4_forward *f, int il, bool selecting)
 {
     struct scratch *s = &f->s;
-    uint32_t pick_from = f->n;
-    for (uint32_t t0 = 0; selecting && t0 < f->n; t0 += BATCH) {
-        if (index_select(f, il, t0) != nullptr && pick_from == f->n) {
-            pick_from = t0;
-        }
+    if (selecting) {
+        const struct rf_qwen4_index_args index = {.q = s->idx_q,
+                                                  .keys = f->idx_pooled[il],
+                                                  .heads = RF_QWEN4_INDEXER_HEADS,
+                                                  .dim = IDX_DIM,
+                                                  .pos = f->pos,
+                                                  .tokens = f->n,
+                                                  .weight = 1.0f / sqrtf((float)IDX_DIM),
+                                                  .score = s->idx_score,
+                                                  .score_stride = f->pools};
+        LAUNCH(f, rf_qwen4_index_score_prefill(&index, f->stream));
+        LAUNCH(f, rf_qwen4_index_select(s->idx_score, f->pos, f->n, TOP_POOLS, f->pools, s->pick,
+                                        f->stream));
     }
-    const struct rf_qwen4_prefill_attention_args args = {
-        .q = s->q,
-        .k_cache = f->k_cache[il],
-        .v_cache = f->v_cache[il],
-        .heads = RF_QWEN4_HEADS,
-        .kv_heads = RF_QWEN4_KV_HEADS,
-        .pos = f->pos,
-        .tokens = f->n,
-        .scale = 1.0f / sqrtf((float)RF_QWEN4_HEAD_DIM),
-        .pick = pick_from < f->n ? s->pick : nullptr,
-        .pick_stride = f->pools,
-        .pick_from = pick_from,
-        .out = s->attn};
+    const struct rf_qwen4_prefill_attention_args args = {.q = s->q,
+                                                         .k_cache = f->k_cache[il],
+                                                         .v_cache = f->v_cache[il],
+                                                         .heads = RF_QWEN4_HEADS,
+                                                         .kv_heads = RF_QWEN4_KV_HEADS,
+                                                         .pos = f->pos,
+                                                         .tokens = f->n,
+                                                         .scale =
+                                                             1.0f / sqrtf((float)RF_QWEN4_HEAD_DIM),
+                                                         .pick = selecting ? s->pick : nullptr,
+                                                         .pick_stride = f->pools,
+                                                         .pick_from = 0,
+                                                         .out = s->attn};
     LAUNCH(f, rf_qwen4_attention_prefill(&args, f->stream));
 }
 
@@ -1031,7 +1039,7 @@ static void carve_scratch(struct rf_qwen4_forward *f, struct carver *c)
     s->idx_k = FLOATS(c, IDX_DIM * PREFILL);
     s->idx_q = FLOATS(c, IDX_Q * PREFILL);
     s->pooled = FLOATS(c, IDX_DIM * PREFILL);
-    s->idx_score = FLOATS(c, f->pools * BATCH);
+    s->idx_score = FLOATS(c, f->pools * PREFILL);
     s->pick = carve(c, f->pools * PREFILL);
     s->logits = FLOATS(c, RF_QWEN4_EXPERTS * PREFILL);
     s->probs = FLOATS(c, RF_QWEN4_EXPERTS * PREFILL);
