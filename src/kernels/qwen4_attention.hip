@@ -1,0 +1,266 @@
+// Qwen4's attention for a prefill pass on the 16x16x16 f16 matrix instructions
+// (rf_qwen4_attention_prefill): rf_qwen4_attention's result with q and the softmax weights
+// rounded to f16 on the way into the products (f32 sums). Inkling's prefill attention
+// (flash.hip) for head dim 256, 8 query heads a KV head, no sink or bias, and QSA's picks.
+//
+// A workgroup takes KV head g and 16 query tokens; wave w the 16 tokens of query head
+// 8 g + w / 2 and half of the head's dims, 128 (w % 2) .. 128 (w % 2) + 127. Q and O of 16
+// tokens and 256 dims in one wave would need 128 + 128 VGPRs (B fragments are held twice, once
+// in each half of the wave), so a wave holds its half of each: it computes S over its dims,
+// the pair exchange those through LDS and add them (lower dims first, so both get the same
+// sums), and each adds P V into its half of O. It walks the keys the tokens see in tiles of
+// 16, K into LDS as [key][dim] and V as [dim][key]; a tile no token of the workgroup sees
+// (QSA) is skipped. S^T = K Q^T (lane l: query l % 16, keys 2 v + l / 16), then O^T += V^T P^T:
+// a lane holds one query's scores, so the row max and sum take one shuffle with lane l ^ 16,
+// and P^T's B fragment another 8.
+
+#include "rf_qwen4_ops.h"
+
+#include <hip/hip_runtime.h>
+
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+
+namespace
+{
+
+using half16 = _Float16 __attribute__((ext_vector_type(16)));
+using float8 = float __attribute__((ext_vector_type(8)));
+
+constexpr unsigned wave = 32;
+constexpr unsigned dim = RF_QWEN4_PREFILL_HEAD_DIM;
+constexpr unsigned dim_blocks = dim / 16;
+constexpr unsigned group = RF_QWEN4_PREFILL_GROUP; // query heads per KV head
+constexpr unsigned halves = 2;                     // of the dims, a wave each
+constexpr unsigned half_blocks = dim_blocks / halves;
+constexpr unsigned tile_tokens = 16;
+constexpr unsigned waves = group * halves;
+constexpr unsigned threads = waves * wave;
+constexpr unsigned tile_keys = 16;
+constexpr unsigned k_row = dim + 8;       // halves; padding spreads LDS banks
+constexpr unsigned v_row = tile_keys + 8; // halves
+constexpr unsigned pool = RF_QWEN4_KPOOL;
+constexpr float no_max = -1e30f; // the running max before any key: finite, so exp(m - m) = 1
+
+// Whether token t (of the pass) sees key j: causal, and with QSA among its picks (the
+// positions of its incomplete block always).
+class visibility
+{
+  public:
+    __device__ explicit visibility(const rf_qwen4_prefill_attention_args &a)
+        : pick(a.pick), stride(a.pick_stride), pos(a.pos), tokens(a.tokens), pick_from(a.pick_from)
+    {
+    }
+
+    [[nodiscard]] __device__ uint32_t position(uint32_t t) const
+    {
+        return pos + t;
+    }
+
+    [[nodiscard]] __device__ bool sees(uint32_t t, uint32_t j) const
+    {
+        const uint32_t p = position(t);
+        if (t >= tokens || j > p) {
+            return false;
+        }
+        if (pick == nullptr || t < pick_from || j >= (p + 1) / pool * pool) {
+            return true;
+        }
+        return pick[t * stride + j / pool] != 0;
+    }
+
+    // Whether t sees any key of j0 .. j0 + n - 1 (n a multiple of the pool, j0 too).
+    [[nodiscard]] __device__ bool sees_any(uint32_t t, uint32_t j0, uint32_t n) const
+    {
+        bool any = false;
+        for (uint32_t j = j0; j < j0 + n; j += pool) {
+            any = any || sees(t, j);
+        }
+        return any;
+    }
+
+  private:
+    const uint8_t *pick;
+    size_t stride;
+    uint32_t pos;
+    uint32_t tokens;
+    uint32_t pick_from;
+};
+
+// K and V of keys first .. first + tile_keys - 1 (those up to last) into LDS.
+__device__ void load_tile(const rf_qwen4_prefill_attention_args &a, unsigned g, uint32_t first,
+                          uint32_t last, _Float16 (&k)[tile_keys][k_row], _Float16 (&v)[dim][v_row])
+{
+    constexpr unsigned pieces = dim / 8; // 16-byte pieces of a row
+    const size_t row_width = static_cast<size_t>(a.kv_heads) * dim;
+    for (unsigned i = threadIdx.x; i < tile_keys * pieces; i += threads) {
+        const unsigned r = i / pieces;
+        const unsigned c = i % pieces;
+        uint4 kp = {};
+        uint4 vp = {};
+        if (first + r <= last) {
+            const size_t at =
+                (first + r) * row_width + static_cast<size_t>(g) * dim + size_t{8} * c;
+            kp = *reinterpret_cast<const uint4 *>(a.k_cache + at);
+            vp = *reinterpret_cast<const uint4 *>(a.v_cache + at);
+        }
+        *reinterpret_cast<uint4 *>(&k[r][size_t{8} * c]) = kp;
+        const auto *vh = reinterpret_cast<const _Float16 *>(&vp);
+#pragma unroll
+        for (unsigned j = 0; j < 8; j++) {
+            v[8 * c + j][r] = vh[j];
+        }
+    }
+}
+
+// The online softmax of a lane's query over its keys, and its half of O^T (lane: dims
+// 16 (b0 + b) + 2 i + l / 16).
+class softmax_sum
+{
+  public:
+    // Keys j0 + 2 i + half (i = 0..7) with logits l; partner lane l ^ 16 has the others. V^T
+    // of the 16 keys from LDS, dims from 16 b0 on.
+    __device__ void add(const float (&l)[8], unsigned half, unsigned lane,
+                        const _Float16 (&v)[dim][v_row], unsigned b0)
+    {
+        float block_max = -INFINITY;
+#pragma unroll
+        for (unsigned i = 0; i < 8; i++) {
+            block_max = fmaxf(block_max, l[i]);
+        }
+        block_max = fmaxf(block_max, __shfl_xor(block_max, 16, wave));
+        const float m_new = fmaxf(m, block_max);
+        const float factor = expf(m - m_new);
+        m = m_new;
+        sum *= factor;
+#pragma unroll
+        for (unsigned b = 0; b < half_blocks; b++) {
+            acc[b] *= factor;
+        }
+        // P^T's B fragment: query lane % 16, keys 0..15 in order
+        half16 pf = {};
+#pragma unroll
+        for (unsigned i = 0; i < 8; i++) {
+            const float p = expf(l[i] - m); // 0 where masked
+            sum += p;
+            const float other = __shfl_xor(p, 16, wave);
+            pf[2 * i] = static_cast<_Float16>(half == 0 ? p : other);
+            pf[2 * i + 1] = static_cast<_Float16>(half == 0 ? other : p);
+        }
+#pragma unroll
+        for (unsigned b = 0; b < half_blocks; b++) {
+            const half16 vf =
+                *reinterpret_cast<const half16 *>(&v[size_t{16} * (b0 + b) + lane % 16][0]);
+            acc[b] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(vf, pf, acc[b]);
+        }
+    }
+
+    // out at (token, head) row `at`, dims from 16 b0 on.
+    __device__ void write(float *out, size_t at, unsigned half, unsigned b0) const
+    {
+        const float total = sum + __shfl_xor(sum, 16, wave);
+#pragma unroll
+        for (unsigned b = 0; b < half_blocks; b++) {
+#pragma unroll
+            for (unsigned i = 0; i < 8; i++) {
+                out[at * dim + size_t{16} * (b0 + b) + size_t{2} * i + half] = acc[b][i] / total;
+            }
+        }
+    }
+
+  private:
+    float8 acc[half_blocks] = {};
+    float m = no_max;
+    float sum = 0.0f;
+};
+
+__global__
+__launch_bounds__(threads) void attention_prefill_kernel(rf_qwen4_prefill_attention_args a)
+{
+    __shared__ _Float16 k[tile_keys][k_row];
+    __shared__ _Float16 v[dim][v_row];
+    __shared__ float8 part[waves][wave]; // each wave's S over its dims
+
+    const visibility vis(a);
+    const unsigned g = blockIdx.x;
+    const unsigned w = threadIdx.x / wave;
+    const unsigned lane = threadIdx.x % wave;
+    const unsigned half = lane / 16;
+    const unsigned head = g * group + w / halves;
+    const unsigned b0 = half_blocks * (w % halves); // the wave's dims from 16 b0 on
+    const uint32_t t0 = blockIdx.y * tile_tokens;
+    const uint32_t t = t0 + lane % 16; // the lane's query
+    const uint32_t last_t = min(t0 + tile_tokens, a.tokens) - 1;
+    const uint32_t last = vis.position(last_t); // the last key any query here sees
+
+    // Q^T's B fragments over the wave's dims: query lane % 16, dims 16 (b0 + c) + 0..15
+    half16 q[half_blocks];
+    {
+        const float *qp =
+            a.q + (static_cast<size_t>(min(t, last_t)) * a.heads + head) * dim + size_t{16} * b0;
+#pragma unroll
+        for (unsigned c = 0; c < half_blocks; c++) {
+#pragma unroll
+            for (unsigned i = 0; i < 16; i++) {
+                q[c][i] = static_cast<_Float16>(qp[size_t{16} * c + i]);
+            }
+        }
+    }
+    softmax_sum out;
+    for (uint32_t j0 = 0; j0 <= last; j0 += tile_keys) {
+        // thread: (token, block of the tile); is the tile seen at all?
+        constexpr unsigned blocks = tile_keys / pool;
+        const bool seen =
+            threadIdx.x < tile_tokens * blocks &&
+            vis.sees_any(t0 + threadIdx.x / blocks, j0 + pool * (threadIdx.x % blocks), pool);
+        // also: the last tile's K, V and S are read
+        if (__syncthreads_or(static_cast<int>(seen)) == 0) {
+            continue;
+        }
+        load_tile(a, g, j0, last, k, v);
+        __syncthreads();
+        // S^T = K Q^T over the wave's dims; lane: keys j0 + 2 i + half
+        float8 s = {};
+#pragma unroll
+        for (unsigned c = 0; c < half_blocks; c++) {
+            const half16 kf =
+                *reinterpret_cast<const half16 *>(&k[lane % 16][size_t{16} * (b0 + c)]);
+            s = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(kf, q[c], s);
+        }
+        part[w][lane] = s;
+        __syncthreads();
+        const size_t pair = size_t{w / halves} * halves; // the pair's first wave
+        const float8 lower = part[pair][lane];
+        const float8 upper = part[pair + 1][lane];
+        float l[8];
+#pragma unroll
+        for (unsigned i = 0; i < 8; i++) {
+            const uint32_t j = j0 + 2 * i + half;
+            l[i] = vis.sees(t, j) ? (lower[i] + upper[i]) * a.scale : -INFINITY;
+        }
+        out.add(l, half, lane, v, b0);
+    }
+    if (t < a.tokens) {
+        out.write(a.out, static_cast<size_t>(t) * a.heads + head, half, b0);
+    }
+}
+
+} // namespace
+
+extern "C" hipError_t rf_qwen4_attention_prefill(const rf_qwen4_prefill_attention_args *args,
+                                                 hipStream_t stream)
+{
+    const rf_qwen4_prefill_attention_args &a = *args;
+    if (a.q == nullptr || a.k_cache == nullptr || a.v_cache == nullptr || a.out == nullptr ||
+        a.kv_heads == 0 || a.heads != group * a.kv_heads ||
+        (a.pick != nullptr && a.pick_stride < (static_cast<size_t>(a.pos) + a.tokens) / pool)) {
+        return hipErrorInvalidValue;
+    }
+    if (a.tokens == 0) {
+        return hipSuccess;
+    }
+    const dim3 grid(a.kv_heads, (a.tokens + tile_tokens - 1) / tile_tokens);
+    attention_prefill_kernel<<<grid, threads, 0, stream>>>(a);
+    return hipGetLastError();
+}

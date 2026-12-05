@@ -6,6 +6,7 @@
  */
 
 #include "rf_gpu.h"
+#include "rf_half.h"
 #include "rf_kernels.h"
 #include "rf_qwen4_ops.h"
 #include "rf_test.h"
@@ -374,6 +375,191 @@ RF_TEST(delta_rule_has_the_same_bits_in_any_passes)
     free(state_one);
     free(start);
     free(in);
+}
+
+/* ------------------------------------------------ prefill attention */
+
+struct prefill_case {
+    uint32_t pos;       /* the pass's first position */
+    uint32_t tokens;    /* in the pass */
+    uint32_t pick_from; /* tokens from here have picks */
+    uint32_t pick_pct;  /* blocks picked (0: no picks) */
+};
+
+enum {
+    PF_DIM = RF_QWEN4_PREFILL_HEAD_DIM,
+    PF_KV = 2,
+    PF_HEADS = RF_QWEN4_PREFILL_GROUP * PF_KV
+};
+
+/* Whether token t sees position j (the kernel's rule, written again). */
+static bool pf_sees(const struct prefill_case *c, const uint8_t *pick, size_t stride, uint32_t t,
+                    uint32_t j)
+{
+    const uint32_t p = c->pos + t;
+    if (j > p) {
+        return false;
+    }
+    if (pick == nullptr || t < c->pick_from || j >= (p + 1) / RF_QWEN4_KPOOL * RF_QWEN4_KPOOL) {
+        return true;
+    }
+    return pick[t * stride + j / RF_QWEN4_KPOOL] != 0;
+}
+
+/* The caches of a prefill_case: keys x (PF_KV x PF_DIM) f16 values each. */
+struct prefill_inputs {
+    const float *q;
+    const uint16_t *k;
+    const uint16_t *v;
+    const uint8_t *pick;
+    size_t stride;
+    float scale;
+};
+
+/* Query (t, h) against the definition in doubles: its output values off by more than the f16
+ * rounding of q and the weights allows. weight: keys doubles of room. */
+static size_t prefill_misses(const struct prefill_case *c, const struct prefill_inputs *in,
+                             const float *out, uint32_t t, uint32_t h, double *weight)
+{
+    const uint32_t keys = c->pos + c->tokens;
+    const size_t width = (size_t)PF_KV * PF_DIM;
+    const float *qh = in->q + ((size_t)t * PF_HEADS + h) * PF_DIM;
+    const size_t kv_at = (size_t)(h / RF_QWEN4_PREFILL_GROUP) * PF_DIM;
+    double max = -(double)INFINITY;
+    for (uint32_t j = 0; j < keys; j++) {
+        weight[j] = -(double)INFINITY;
+        if (!pf_sees(c, in->pick, in->stride, t, j)) {
+            continue;
+        }
+        double dot = 0.0;
+        for (uint32_t d = 0; d < PF_DIM; d++) {
+            dot += (double)qh[d] * (double)rf_half_to_float(in->k[j * width + kv_at + d]);
+        }
+        weight[j] = dot * (double)in->scale;
+        max = weight[j] > max ? weight[j] : max;
+    }
+    double sum = 0.0;
+    for (uint32_t j = 0; j < keys; j++) {
+        weight[j] = exp(weight[j] - max);
+        sum += weight[j];
+    }
+    size_t misses = 0;
+    for (uint32_t d = 0; d < PF_DIM; d++) {
+        double want = 0.0;
+        for (uint32_t j = 0; j < keys; j++) {
+            want += weight[j] * (double)rf_half_to_float(in->v[j * width + kv_at + d]);
+        }
+        want /= sum;
+        const double got = (double)out[((size_t)t * PF_HEADS + h) * PF_DIM + d];
+        /* q and the weights to f16: ~1e-3 of a logit, 2^-11 of a weight */
+        misses += !(fabs(got - want) <= 4e-3);
+    }
+    return misses;
+}
+
+/* rf_qwen4_attention_prefill against the definition in doubles, on the f16 caches: within the
+ * rounding of q and the softmax weights to f16. */
+static void check_prefill_attention(struct prefill_case c, uint64_t seed)
+{
+    const uint32_t keys = c.pos + c.tokens;
+    const size_t width = (size_t)PF_KV * PF_DIM;
+    const size_t q_n = (size_t)c.tokens * PF_HEADS * PF_DIM;
+    const size_t stride = keys / RF_QWEN4_KPOOL + 3;
+    uint64_t rng = seed;
+    float *q = zalloc(q_n * sizeof *q);
+    uint16_t *kc = zalloc(keys * width * sizeof *kc);
+    uint16_t *vc = zalloc(keys * width * sizeof *vc);
+    uint8_t *pick = c.pick_pct > 0 ? zalloc(c.tokens * stride) : nullptr;
+    for (size_t i = 0; i < q_n; i++) {
+        q[i] = random_float(&rng, 2.0f);
+    }
+    for (size_t i = 0; i < keys * width; i++) {
+        kc[i] = rf_float_to_half(random_float(&rng, 1.0f));
+        vc[i] = rf_float_to_half(random_float(&rng, 1.0f));
+    }
+    for (size_t i = 0; pick != nullptr && i < c.tokens * stride; i++) {
+        /* block 0 always, so every token sees a key */
+        pick[i] = (uint8_t)(i % stride == 0 || splitmix64(&rng) % 100 < c.pick_pct);
+    }
+    float *d_q = upload(q, q_n * sizeof *q);
+    uint16_t *d_k = upload(kc, keys * width * sizeof *kc);
+    uint16_t *d_v = upload(vc, keys * width * sizeof *vc);
+    uint8_t *d_pick = pick != nullptr ? upload(pick, c.tokens * stride) : nullptr;
+    float *d_out = upload(nullptr, q_n * sizeof(float));
+    const float scale = 1.0f / sqrtf((float)PF_DIM);
+    const struct rf_qwen4_prefill_attention_args args = {.q = d_q,
+                                                         .k_cache = d_k,
+                                                         .v_cache = d_v,
+                                                         .heads = PF_HEADS,
+                                                         .kv_heads = PF_KV,
+                                                         .pos = c.pos,
+                                                         .tokens = c.tokens,
+                                                         .scale = scale,
+                                                         .pick = d_pick,
+                                                         .pick_stride = stride,
+                                                         .pick_from = c.pick_from,
+                                                         .out = d_out};
+    float *out = zalloc(q_n * sizeof *out);
+    double *weight = zalloc(keys * sizeof *weight);
+    size_t misses = 0;
+    if (RF_CHECK(RF_HIP_CHECK(rf_qwen4_attention_prefill(&args, nullptr))) &&
+        download(out, d_out, q_n * sizeof *out)) {
+        const struct prefill_inputs in = {
+            .q = q, .k = kc, .v = vc, .pick = pick, .stride = stride, .scale = scale};
+        for (uint32_t t = 0; t < c.tokens; t++) {
+            for (uint32_t h = 0; h < PF_HEADS; h++) {
+                misses += prefill_misses(&c, &in, out, t, h, weight);
+            }
+        }
+    }
+    RF_CHECK_UINT_EQ(misses, 0);
+    free(weight);
+    free(out);
+    free(pick);
+    free(vc);
+    free(kc);
+    free(q);
+    release(d_out);
+    release(d_pick);
+    release(d_v);
+    release(d_k);
+    release(d_q);
+}
+
+RF_TEST(prefill_attention_matches_the_definition)
+{
+    require_gpu();
+    check_prefill_attention((struct prefill_case){.pos = 0, .tokens = 16}, 51);
+    check_prefill_attention((struct prefill_case){.pos = 37, .tokens = 45}, 52);
+    /* QSA: picks from token 10, half the blocks; then few, so that whole tiles go unseen */
+    check_prefill_attention(
+        (struct prefill_case){.pos = 300, .tokens = 40, .pick_from = 10, .pick_pct = 50}, 53);
+    check_prefill_attention(
+        (struct prefill_case){.pos = 900, .tokens = 33, .pick_from = 0, .pick_pct = 2}, 54);
+}
+
+RF_TEST(prefill_attention_refuses_bad_arguments)
+{
+    require_gpu();
+    float *buffer = upload(nullptr, 64);
+    struct rf_qwen4_prefill_attention_args a = {.q = buffer,
+                                                .k_cache = (const uint16_t *)(const void *)buffer,
+                                                .v_cache = (const uint16_t *)(const void *)buffer,
+                                                .heads = PF_HEADS,
+                                                .kv_heads = PF_KV,
+                                                .pos = 100,
+                                                .tokens = 8,
+                                                .out = buffer};
+    a.heads = PF_HEADS + 1;
+    RF_CHECK(rf_qwen4_attention_prefill(&a, nullptr) == hipErrorInvalidValue);
+    a.heads = PF_HEADS;
+    a.pick = (const uint8_t *)(const void *)buffer;
+    a.pick_stride = 26; /* the last token sees 27 blocks */
+    RF_CHECK(rf_qwen4_attention_prefill(&a, nullptr) == hipErrorInvalidValue);
+    a.pick = nullptr;
+    a.tokens = 0;
+    RF_CHECK(rf_qwen4_attention_prefill(&a, nullptr) == hipSuccess);
+    release(buffer);
 }
 
 /* ------------------------------------------------ QSA's selection */

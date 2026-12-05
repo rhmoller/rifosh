@@ -266,6 +266,38 @@ struct rf_qwen4_attention_args {
 [[nodiscard]] hipError_t rf_qwen4_attention(const struct rf_qwen4_attention_args *args,
                                             hipStream_t stream);
 
+/*
+ * The same for a prefill pass, on the matrix instructions: q and the softmax weights rounded to
+ * f16 into the products, the sums f32 (not the bits of rf_qwen4_attention). Token t of the
+ * pass is at position pos + t and sees the cached positions up to it (the pass's keys and
+ * values already in the caches). With pick, token t >= pick_from sees of the complete blocks
+ * only those with pick[t * pick_stride + b] set (rows of the tokens before pick_from unread);
+ * the others see every position. head_dim RF_QWEN4_PREFILL_HEAD_DIM, heads
+ * RF_QWEN4_PREFILL_GROUP x kv_heads. out: tokens x heads x head_dim.
+ */
+enum {
+    RF_QWEN4_PREFILL_HEAD_DIM = 256,
+    RF_QWEN4_PREFILL_GROUP = 8
+};
+
+struct rf_qwen4_prefill_attention_args {
+    const float *q;
+    const uint16_t *k_cache;
+    const uint16_t *v_cache;
+    uint32_t heads;
+    uint32_t kv_heads;
+    uint32_t pos;
+    uint32_t tokens;
+    float scale;
+    const uint8_t *pick; /* may be null */
+    size_t pick_stride;
+    uint32_t pick_from;
+    float *out;
+};
+
+[[nodiscard]] hipError_t
+rf_qwen4_attention_prefill(const struct rf_qwen4_prefill_attention_args *args, hipStream_t stream);
+
 /* out[i] = x[i] as f16 bits (round to nearest even), n values. */
 [[nodiscard]] hipError_t rf_qwen4_to_f16(const float *x, uint32_t n, uint16_t *out,
                                          hipStream_t stream);

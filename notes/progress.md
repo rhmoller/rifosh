@@ -186,6 +186,9 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
   compiler) and branch-free; gate+up writes f16 for the down kernels, prefill attention its
   gated output as f16 for the output projection. Same sums. Kernels 1290 → ~1210 ms per 2048
   tokens: ~1740 tok/s. [Entry](2026-12-04-prefill.md#the-inputs-f16-a-block-ahead-2026-12-05).
+- **Qwen4, 7/9: prefill attention on the matrix instructions**: ~1020 → 1323 tok/s (2108
+  tokens); head dim 256 as a pair of waves a head, each half of Q and O, scores exchanged
+  through LDS; QSA's picks, unseen tiles skipped.
 - **Qwen4, 7/9: prompt on the matrix instructions**: 281 → ~1020 tok/s (2108 tokens): dense,
   BF16 (k split for few rows) and expert GEMMs as Inkling's (SwiGLU gate+up, Q4_K/Q6_K down),
   the delta rule's state in registers for long passes. KL 0.006 against batches of 8 on the
