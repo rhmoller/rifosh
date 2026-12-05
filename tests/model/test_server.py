@@ -10,6 +10,7 @@ drafter) and a GPU; exits 77 (skipped) without them. Labels: model, gpu.
 
 import json
 import os
+import re
 import signal
 import socket
 import subprocess
@@ -253,6 +254,17 @@ def main():
     check(code == 0 and "stopping" in log, "SIGTERM stops the server cleanly")
     if code != 0:
         print(f"the server exited with {code}:\n{log[-4000:]}")
+    lines = log.splitlines()
+    stamped = re.compile(r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{3} ")
+    unstamped = [line for line in lines if not stamped.match(line)]
+    check(lines and not unstamped, "every log line has a timestamp")
+    if unstamped:
+        print("  without one:", unstamped[:5])
+    check(any(" chat: " in line and "generated" in line for line in lines) and
+          any(" completion: " in line for line in lines), "chats and completions are logged")
+    check(any(" error 400 POST /v1/chat/completions: " in line for line in lines) and
+          any(" error 404 POST /v1/nope: " in line for line in lines),
+          "errors are logged with the request")
     print(f"{len(FAILURES)} failure(s)")
     return 1 if FAILURES else 0
 

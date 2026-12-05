@@ -111,7 +111,7 @@ if(RIFOSH_HIP)
             ${CMAKE_CURRENT_SOURCE_DIR}/model/test_server.py $<TARGET_FILE:rifosh>)
         set_tests_properties(test_server PROPERTIES LABELS "model;gpu" SKIP_RETURN_CODE 77
             TIMEOUT 600 ENVIRONMENT
-            "${RIFOSH_TEST_ENV};LSAN_OPTIONS=suppressions=${CMAKE_CURRENT_SOURCE_DIR}/lsan_rocm.supp")
+            "${RIFOSH_TEST_ENV};LSAN_OPTIONS=suppressions=${CMAKE_CURRENT_SOURCE_DIR}/lsan_rocm.supp:print_suppressions=0")
     endif()
 endif()
 

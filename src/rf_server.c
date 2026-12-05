@@ -17,6 +17,7 @@
 #include <errno.h>
 #include <netinet/in.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -51,6 +52,24 @@ static double now(void)
     return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
 }
 
+/* A line on stderr, after the local time: "2026-12-05 14:03:22.123 ". */
+[[gnu::format(printf, 1, 2)]] static void say(const char *format, ...)
+{
+    struct timespec t;
+    struct tm local;
+    char stamp[32] = "";
+    (void)clock_gettime(CLOCK_REALTIME, &t); // NOLINT(misc-include-cleaner)
+    if (localtime_r(&t.tv_sec, &local) != nullptr) {
+        (void)strftime(stamp, sizeof stamp, "%Y-%m-%d %H:%M:%S", &local);
+    }
+    (void)fprintf(stderr, "%s.%03ld ", stamp, t.tv_nsec / 1000000);
+    va_list args;
+    va_start(args, format);
+    (void)vfprintf(stderr, format, args);
+    va_end(args);
+    (void)fputc('\n', stderr);
+}
+
 /* ---------------------------------------------------------------- the server's state */
 
 struct server {
@@ -75,8 +94,9 @@ struct server {
 struct conn {
     double last; /* when it last sent something */
     struct rf_buf in;
-    int fd;    /* -1: a free slot */
-    bool gone; /* a write failed: the client left */
+    char what[96]; /* the request being answered, "POST /v1/completions", for the log */
+    int fd;        /* -1: a free slot */
+    bool gone;     /* a write failed: the client left */
 };
 
 static bool send_all(struct conn *c, const char *p, size_t n)
@@ -111,6 +131,7 @@ static void send_response(struct conn *c, int status, const char *type, const st
 /* {"error":{"message":..,"type":..,"code":status}} */
 static void send_error(struct conn *c, int status, const char *message, bool keep_alive)
 {
+    say("error %d%s%s: %s", status, c->what[0] != '\0' ? " " : "", c->what, message);
     struct rf_buf body = {0};
     rf_buf_append_str(&body, "{\"error\":{\"message\":");
     rf_json_write_string(&body, message, strlen(message));
@@ -237,7 +258,8 @@ struct generation {
     /* out */
     uint32_t n_generated;
     uint32_t n_reused;
-    bool length; /* ended by max_tokens or the context */
+    bool length;  /* ended by max_tokens or the context */
+    bool drafted; /* greedy with the drafter */
     double prompt_seconds;
     double generate_seconds;
 };
@@ -342,6 +364,7 @@ static bool generate(struct generation *g)
 {
     struct server *s = g->s;
     const bool drafting = s->d != nullptr && rf_sampler_greedy(&g->sampler);
+    g->drafted = drafting;
     const uint32_t from = reuse_or_reset(s, g->n_prompt, drafting);
     if (from == UINT32_MAX) {
         return false;
@@ -424,6 +447,22 @@ static const char *finish_reason(const struct generation *g, bool tool_calls)
         return "length";
     }
     return tool_calls ? "tool_calls" : "stop";
+}
+
+/* The log line of a chat or completion: what it took and how it ended. */
+static void log_generation(const char *kind, const struct generation *g, const char *finish,
+                           bool ok, const struct conn *c)
+{
+    const char *end = finish;
+    if (!ok) {
+        end = "the forward pass failed";
+    } else if (c->gone) {
+        end = "the client left";
+    }
+    say("%s: %u prompt tokens (%u reused) in %.2f s, %u generated in %.2f s at %.1f tok/s%s, %s",
+        kind, g->n_prompt, g->n_reused, g->prompt_seconds, g->n_generated, g->generate_seconds,
+        g->generate_seconds > 0 ? (double)g->n_generated / g->generate_seconds : 0.0,
+        g->drafted ? " (drafted)" : "", end);
 }
 
 /* Tokenizes text into s->seq; false with a message if it does not fit the context. */
@@ -619,13 +658,7 @@ static bool chat_run(struct chat *ch, uint32_t n_prompt, bool *keep_alive)
     } else if (ok) {
         chat_answer(ch, &g);
     }
-    (void)fprintf(stderr,
-                  "chat: %u prompt tokens (%u reused) in %.2f s, %u generated at %.1f tok/s%s\n",
-                  g.n_prompt, g.n_reused, g.prompt_seconds, g.n_generated,
-                  g.generate_seconds > 0 ? (double)g.n_generated / g.generate_seconds : 0.0,
-                  s->d != nullptr && rf_sampler_greedy(&(struct rf_sampler){.p = ch->p->sample})
-                      ? " (drafted)"
-                      : "");
+    log_generation("chat", &g, finish_reason(&g, ch->out.n_calls > 0), ok, ch->c);
     return ok;
 }
 
@@ -804,11 +837,13 @@ static void handle_completion(struct server *s, struct conn *c, const struct rf_
         stream_start(c);
         *keep_alive = false;
     }
-    if (generate(&g) || p.stream) {
+    const bool ok = generate(&g);
+    if (ok || p.stream) {
         completion_end(&k, &g);
     } else {
         send_error(c, 500, "the forward pass failed", *keep_alive);
     }
+    log_generation("completion", &g, finish_reason(&g, false), ok, c);
     rf_sampler_free(&g.sampler);
     rf_buf_free(&k.pending);
     rf_buf_free(&k.text);
@@ -861,6 +896,9 @@ static void route(struct server *s, struct conn *c, const struct rf_http_request
                   const char *body, bool *keep_alive)
 {
     s->requests++;
+    (void)snprintf(c->what, sizeof c->what, "%.*s %.*s",
+                   (int)(req->method.n < 16 ? req->method.n : 16), req->method.p,
+                   (int)(req->path.n < 64 ? req->path.n : 64), req->path.p);
     if (rf_http_span_is(req->method, "OPTIONS")) {
         send_response(c, 204, nullptr, nullptr, *keep_alive);
     } else if (rf_http_span_is(req->method, "GET") && (rf_http_span_is(req->path, "/health") ||
@@ -937,6 +975,7 @@ static bool answer_buffered(struct server *s, struct conn *c)
             return true; /* the rest is still coming */
         }
         if (r != RF_HTTP_OK) {
+            c->what[0] = '\0';
             send_error(c, status_of(r), "malformed request", false);
             return false;
         }
@@ -1015,15 +1054,15 @@ static bool start_engine(struct server *s)
     char error[256] = "";
     if (!rf_model_load(s->o->model, &s->m, error, sizeof error) ||
         !rf_tokenizer_load(&s->m->gguf, &s->t, error, sizeof error)) {
-        (void)fprintf(stderr, "rifosh: %s: %s\n", s->o->model, error);
+        say("rifosh: %s: %s", s->o->model, error);
         return false;
     }
     if (!load_specials(s)) {
-        (void)fputs("rifosh: the model's chat tokens are missing\n", stderr);
+        say("rifosh: the model's chat tokens are missing");
         return false;
     }
     if (s->o->draft != nullptr && !rf_draft_model_load(s->o->draft, &s->dm, error, sizeof error)) {
-        (void)fprintf(stderr, "rifosh: %s: %s\n", s->o->draft, error);
+        say("rifosh: %s: %s", s->o->draft, error);
         return false;
     }
     const struct rf_forward_options fo = {.max_context = s->o->context,
@@ -1035,7 +1074,7 @@ static bool start_engine(struct server *s)
     if (s->cached == nullptr || s->seq == nullptr || s->logits == nullptr ||
         !rf_forward_create(s->m, &fo, &s->f) ||
         (s->dm != nullptr && !rf_draft_create(s->dm, s->m, s->o->context, &s->d))) {
-        (void)fputs("rifosh: cannot set up the forward pass\n", stderr);
+        say("rifosh: cannot set up the forward pass");
         return false;
     }
     s->defaults = sampling_defaults(&s->m->gguf);
@@ -1155,15 +1194,13 @@ int rf_serve(const struct rf_serve_options *o)
     }
     const int fd = listen_on(o);
     if (fd < 0) {
-        (void)fprintf(stderr, "rifosh: cannot listen on %s:%u: %s\n", o->host, o->port,
-                      strerror(errno));
+        say("rifosh: cannot listen on %s:%u: %s", o->host, o->port, strerror(errno));
         stop_engine(&s);
         return EXIT_FAILURE;
     }
     on_signals();
-    (void)fprintf(stderr, "rifosh: %s ready in %.1f s on http://%s:%u (context %u%s)\n", s.id,
-                  now() - start, o->host, o->port, o->context,
-                  s.d != nullptr ? ", drafter on" : "");
+    say("rifosh: %s ready in %.1f s on http://%s:%u (context %u%s)", s.id, now() - start, o->host,
+        o->port, o->context, s.d != nullptr ? ", drafter on" : "");
     struct conn conns[MAX_CONNECTIONS];
     for (size_t i = 0; i < MAX_CONNECTIONS; i++) {
         conns[i] = (struct conn){.fd = -1};
@@ -1176,7 +1213,7 @@ int rf_serve(const struct rf_serve_options *o)
             drop(&conns[i]);
         }
     }
-    (void)fputs("rifosh: stopping\n", stderr);
+    say("rifosh: stopping");
     (void)close(fd);
     stop_engine(&s);
     return EXIT_SUCCESS;
