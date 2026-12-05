@@ -2783,7 +2783,7 @@ extern "C" hipError_t rf_attention(const rf_attention_args *args, hipStream_t st
         a.scratch == nullptr || a.counters == nullptr ||
         (a.scores != nullptr && (queries > RF_BATCH_MAX || a.threshold == nullptr ||
                                  a.scores_stride < a.n_keys + queries - 1)) ||
-        (a.tail != nullptr && a.scores == nullptr) ||
+        (a.tail != nullptr && a.scores == nullptr) || a.out == nullptr || a.gated16 != nullptr ||
         (a.ring > 0 && (a.window == 0 || a.ring < a.window + queries - 1))) {
         return hipErrorInvalidValue;
     }

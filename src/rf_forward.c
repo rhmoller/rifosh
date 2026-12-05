@@ -151,6 +151,32 @@ static struct view round_view(struct rf_forward *f, enum rf_qtype type, struct v
     return (struct view){.p = rounded, .stride = x.stride};
 }
 
+/* A prefill batch's inputs (k values a token) as f16, k apart, for the GEMMs: their products
+ * take them as f16 anyway, and half the bytes a block ahead fit in registers. */
+static const uint16_t *to_f16(struct rf_forward *f, struct view x, uint32_t k)
+{
+    uint16_t *y = (uint16_t *)(void *)scratch(f, ((size_t)f->n * k + 1) / 2);
+    LAUNCH(f, rf_to_f16(x.p, x.stride, f->n, k, y, k, f->stream));
+    return y;
+}
+
+/* Whether a prefill batch's y = W x runs on the matrix instructions, from f16 inputs. */
+static bool gemm_type(const struct rf_forward *f, const struct rf_weight *w)
+{
+    return f->n > RF_BATCH_MAX && (w->type == RF_Q4_K || w->type == RF_Q6_K);
+}
+
+/* y = W x for a prefill batch (gemm_type), x as f16 (k apart), y rows apart. */
+static void gemm(struct rf_forward *f, const struct rf_weight *w, const uint16_t *x16, float *y)
+{
+    const struct rf_q4_k_segment seg = {.weights = w->data, .x16 = x16, .y = y, .rows = w->rows};
+    if (w->type == RF_Q4_K) {
+        LAUNCH(f, rf_gemm_q4_k_segments(&seg, 1, w->k, f->n, f->stream));
+    } else {
+        LAUNCH(f, rf_gemm_q6_k(&seg, w->k, f->n, f->stream));
+    }
+}
+
 /* y = W x for each token of the batch (y rows apart), the input rounded as llama.cpp rounds
  * it if asked. */
 static void matvec(struct rf_forward *f, const struct rf_weight *w, struct view x, float *y)
@@ -159,14 +185,12 @@ static void matvec(struct rf_forward *f, const struct rf_weight *w, struct view 
     if (f->o.llama_rounding && w->type != RF_F32) {
         in = round_view(f, w->type, x, w->k);
     }
+    if (gemm_type(f, w)) {
+        gemm(f, w, to_f16(f, in, w->k), y);
+        return;
+    }
     switch (w->type) {
     case RF_Q4_K:
-        if (f->n > RF_BATCH_MAX) {
-            const struct rf_q4_k_segment seg = {
-                .weights = w->data, .x = in.p, .y = y, .rows = w->rows, .x_stride = in.stride};
-            LAUNCH(f, rf_gemm_q4_k_segments(&seg, 1, w->k, f->n, f->stream));
-            break;
-        }
         for (uint32_t t0 = 0; t0 < f->n; t0 += RF_BATCH_MAX) {
             const struct rf_q4_k_segment seg = {.weights = w->data,
                                                 .x = in.p + t0 * in.stride,
@@ -177,12 +201,6 @@ static void matvec(struct rf_forward *f, const struct rf_weight *w, struct view 
         }
         break;
     case RF_Q6_K:
-        if (f->n > RF_BATCH_MAX) {
-            const struct rf_q4_k_segment seg = {
-                .weights = w->data, .x = in.p, .y = y, .rows = w->rows, .x_stride = in.stride};
-            LAUNCH(f, rf_gemm_q6_k(&seg, w->k, f->n, f->stream));
-            break;
-        }
         for (uint32_t t0 = 0; t0 < f->n; t0 += RF_BATCH_MAX) {
             LAUNCH(f, rf_matvec_q6_k_tokens(w->data, w->rows, w->k, in.p + t0 * in.stride,
                                             in.stride, y + (size_t)t0 * w->rows, w->rows,
@@ -368,13 +386,35 @@ struct projections {
     const float *rounded_from[RF_Q4_K_MAX_SEGMENTS]; /* llama rounding: each input once */
     const float *rounded[RF_Q4_K_MAX_SEGMENTS];
     uint32_t n_rounded;
+    const float *f16_from[RF_Q4_K_MAX_SEGMENTS]; /* prefill: each input once as f16 */
+    const uint16_t *f16[RF_Q4_K_MAX_SEGMENTS];
+    uint32_t n_f16;
 };
+
+/* A prefill input (RF_HIDDEN wide) as f16, converted at its first use in p. */
+static const uint16_t *project_f16(struct rf_forward *f, struct projections *p, struct view x)
+{
+    uint32_t i = 0;
+    while (i < p->n_f16 && p->f16_from[i] != x.p) {
+        i++;
+    }
+    if (i == p->n_f16) {
+        p->f16_from[i] = x.p;
+        p->f16[i] = to_f16(f, x, RF_HIDDEN);
+        p->n_f16++;
+    }
+    return p->f16[i];
+}
 
 /* Queues y = W x for the batch: Q4_K joins the launch (x rounded as llama.cpp does if asked),
  * anything else runs now. */
 static void project(struct rf_forward *f, struct projections *p, const struct rf_weight *w,
                     struct view x, float *y)
 {
+    if (w->type == RF_Q6_K && w->k == RF_HIDDEN && gemm_type(f, w) && !f->o.llama_rounding) {
+        gemm(f, w, project_f16(f, p, x), y); /* the input converted once for all */
+        return;
+    }
     if (w->type != RF_Q4_K || w->k != RF_HIDDEN || p->count == RF_Q4_K_MAX_SEGMENTS) {
         matvec(f, w, x, y);
         return;
@@ -392,6 +432,11 @@ static void project(struct rf_forward *f, struct projections *p, const struct rf
         }
         in.p = p->rounded[r];
     }
+    if (f->n > RF_BATCH_MAX) {
+        p->q4_k[p->count++] = (struct rf_q4_k_segment){
+            .weights = w->data, .x16 = project_f16(f, p, in), .y = y, .rows = w->rows};
+        return;
+    }
     p->q4_k[p->count++] = (struct rf_q4_k_segment){
         .weights = w->data, .x = in.p, .y = y, .rows = w->rows, .x_stride = in.stride};
 }
@@ -401,6 +446,7 @@ static void project_run(struct rf_forward *f, struct projections *p)
     if (f->n > RF_BATCH_MAX) { /* prefill: matrix products */
         LAUNCH(f, rf_gemm_q4_k_segments(p->q4_k, p->count, RF_HIDDEN, f->n, f->stream));
         p->count = 0;
+        p->n_f16 = 0;
         return;
     }
     for (uint32_t t0 = 0; t0 < f->n; t0 += RF_BATCH_MAX) {
@@ -693,9 +739,18 @@ static float *attention(struct rf_forward *f, const struct rf_layer *layer, int 
     for (uint32_t t0 = 0; !whole && t0 < f->n; t0 += RF_BATCH_MAX) {
         attend(f, layer, slot, t0, tau, io, true);
     }
+    /* Untraced, the prefill kernel writes the gated output alone, as f16 for the output
+     * projection's matrix instructions. */
+    uint16_t *gated16 = nullptr;
     if (whole) {
         prep_whole(f, layer, slot, io);
-        const struct rf_attention_args args = attention_args(f, layer, slot, 0, f->n, io, false);
+        struct rf_attention_args args = attention_args(f, layer, slot, 0, f->n, io, false);
+        if (f->o.trace == nullptr && !f->o.llama_rounding && gemm_type(f, &layer->out)) {
+            gated16 = (uint16_t *)(void *)scratch(f, n * RF_Q_WIDTH / 2);
+            args.out = nullptr;
+            args.gated = nullptr;
+            args.gated16 = gated16;
+        }
         LAUNCH(f, rf_attention_prefill(&args, f->stream));
     }
     trace(f, "kqv_out", slot, kqv, RF_Q_WIDTH);
@@ -704,7 +759,11 @@ static float *attention(struct rf_forward *f, const struct rf_layer *layer, int 
     }
     /* The output projection; its convolution is the caller's, fused with the add after it. */
     float *out = scratch(f, n * RF_HIDDEN);
-    matvec(f, &layer->out, (struct view){.p = gate, .stride = RF_Q_WIDTH}, out);
+    if (gated16 != nullptr) {
+        gemm(f, &layer->out, gated16, out);
+    } else {
+        matvec(f, &layer->out, (struct view){.p = gate, .stride = RF_Q_WIDTH}, out);
+    }
     return out;
 }
 
@@ -867,20 +926,30 @@ static void experts_prefill(struct rf_forward *f, const struct rf_layer *layer, 
     if (f->o.llama_rounding) {
         in = round_view(f, RF_Q4_K, in, RF_HIDDEN);
     }
+    /* the GEMMs take their inputs as f16 (their products would round them to it anyway) */
+    const uint16_t *in16 = to_f16(f, in, RF_HIDDEN);
     const size_t situ_count = (size_t)picks * RF_EXPERT_FF;
-    float *s = scratch(f, situ_count);
-    LAUNCH(f, rf_moe_gemm_situ_q4_k(layer->gate_up.data, layer->gate_up_stride, RF_EXPERT_FF,
-                                    RF_HIDDEN, f->sorted, picks, RF_EXPERTS_USED, in.p, in.stride,
-                                    m->situ_beta, m->situ_linear_beta, s, f->stream));
+    uint16_t *s16 = (uint16_t *)(void *)scratch(f, situ_count / 2);
     if (f->o.llama_rounding) {
+        float *s = scratch(f, situ_count);
+        LAUNCH(f,
+               rf_moe_gemm_situ_q4_k(layer->gate_up.data, layer->gate_up_stride, RF_EXPERT_FF,
+                                     RF_HIDDEN, f->sorted, picks, RF_EXPERTS_USED, in16, RF_HIDDEN,
+                                     m->situ_beta, m->situ_linear_beta, s, nullptr, f->stream));
         float *rounded = scratch(f, situ_count);
         LAUNCH(f, rf_round_input(layer->down.type, s, (uint32_t)situ_count, rounded, f->stream));
-        s = rounded;
+        LAUNCH(f,
+               rf_to_f16(rounded, RF_EXPERT_FF, picks, RF_EXPERT_FF, s16, RF_EXPERT_FF, f->stream));
+    } else {
+        LAUNCH(f,
+               rf_moe_gemm_situ_q4_k(layer->gate_up.data, layer->gate_up_stride, RF_EXPERT_FF,
+                                     RF_HIDDEN, f->sorted, picks, RF_EXPERTS_USED, in16, RF_HIDDEN,
+                                     m->situ_beta, m->situ_linear_beta, nullptr, s16, f->stream));
     }
     float *picked = scratch(f, (size_t)picks * RF_HIDDEN);
     LAUNCH(f, (layer->down.type == RF_Q8_0 ? rf_moe_gemm_q8_0 : rf_moe_gemm_q5_0)(
                   layer->down.data, layer->down_stride, RF_HIDDEN, RF_EXPERT_FF, f->sorted, picks,
-                  s, picked, f->stream));
+                  s16, picked, f->stream));
     {
         LAUNCH(f, rf_moe_weighted_sum(picked, f->expert_weights, RF_EXPERTS_USED, RF_HIDDEN, n, out,
                                       f->stream));

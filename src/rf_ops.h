@@ -264,9 +264,10 @@ struct rf_attention_args {
     uint32_t extent;
     const float *sink; /* n_head */
     float scale;
-    float *out;        /* n_head x 128 */
+    float *out;        /* n_head x 128; rf_attention_prefill: null allowed, given gate */
     const float *gate; /* null, or n_head x 128: then also gated = out * sigmoid(gate) */
     float *gated;
+    uint16_t *gated16;  /* rf_attention_prefill: null, or gated as f16 here in place of gated */
     uint32_t n_queries; /* 0 or 1, or a batch: query t sees n_keys + t keys */
     uint32_t ring;      /* 0, or the rows of a ring cache */
     float *scratch;     /* rf_attention_scratch floats */

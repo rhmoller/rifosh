@@ -182,6 +182,10 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
   The Q5_0 down kernel likewise (146 → 132 ms; Q8_0 lost with it and is unchanged): 2048
   tokens ~1663 tok/s. Prefill attention's relative bias is ~44 of its 145 ms (VALU), not
   its loads. [Entry](2026-12-04-prefill.md#row-groups-for-the-expert-kernels-and-the-attention-bias-2026-12-05).
+- Prefill GEMM inputs as f16, loaded a block ahead into registers (pinned there against the
+  compiler) and branch-free; gate+up writes f16 for the down kernels, prefill attention its
+  gated output as f16 for the output projection. Same sums. Kernels 1290 → ~1210 ms per 2048
+  tokens: ~1740 tok/s. [Entry](2026-12-04-prefill.md#the-inputs-f16-a-block-ahead-2026-12-05).
 - **Drafter attention once per KV head**: a block of 7 drafts at 128K, 35.1 → 14.0 ms
   (1K: 9.9 → 8.9). [Entry](2026-12-04-long-context-attention.md#the-drafter-past-16k-keys).
   [Entry](2026-12-04-two-tier-kv.md).
@@ -194,9 +198,9 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
    [entry](2026-12-04-batch-segments.md#the-markov-pick-loads-up-front-2026-12-05)); ~2.5 ms
    of launch gaps. Then
    the remaining ~580 launches a token.
-2. Prefill (~1663 tok/s in batches of 2048; llama.cpp 936-971): the GEMMs at ~45-50% of the
-   measured WMMA peak are ~65% of its kernel time; their dequantization serializes with the
-   products, [entry](2026-12-04-prefill.md#next).
+2. Prefill (~1740 tok/s in batches of 2048; llama.cpp 936-971): the GEMMs at ~45-50% of the
+   measured WMMA peak are ~65% of its kernel time; dequantization was ~65 ms of gate+up's 372
+   before the f16 inputs; the attention inputs' f16 conversions are ~13, [entry](2026-12-04-prefill.md#next).
 3. Long context, the rest: the 8
    global visits read 32 KiB of K/V per key per step (42.0 ms a token at 128K, ~180 GB/s
    by a rough count).

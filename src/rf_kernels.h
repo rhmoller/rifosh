@@ -141,9 +141,10 @@ enum {
 struct rf_q4_k_segment {
     const uint8_t *weights;
     const float *x;
+    const uint16_t *x16; /* rf_gemm_*: the input as f16 (rf_to_f16) in place of x */
     float *y;
     uint32_t rows;
-    size_t x_stride; /* floats from one token's input to the next; 0: k (a multiple of 4) */
+    size_t x_stride; /* values from one token's input to the next; 0: k (a multiple of 4) */
     size_t y_stride; /* the same for outputs; 0: rows */
 };
 
@@ -161,8 +162,8 @@ struct rf_q4_k_segment {
 /*
  * rf_matvec_q4_k_segments for any number of tokens, for prefill: weights and inputs rounded to
  * f16, products summed in f32 by the matrix instructions (WMMA), so ~1e-3 relative from the
- * matrix-vector kernels. Same rules for the segments; x_stride at least k, y_stride at least
- * rows (or 0).
+ * matrix-vector kernels. Same rules for the segments, but the inputs are x16 (8-byte aligned,
+ * x unused); x_stride at least k, y_stride at least rows (or 0).
  */
 [[nodiscard]] hipError_t rf_gemm_q4_k_segments(const struct rf_q4_k_segment *segments,
                                                uint32_t count, uint32_t k, uint32_t tokens,
@@ -203,26 +204,38 @@ uint32_t rf_moe_max_tiles(uint32_t n_picks);
                                      struct rf_moe_sorted *sorted, hipStream_t stream);
 
 /*
- * s[p * ff + j] = situ(gate_j . x_p, up_j . x_p) for each sorted pick p, gate_j row j and up_j
- * row ff + j of its expert (Q4_K, expert_stride bytes apart, k a multiple of 256), x_p the
- * input of token p / n_used (x + token * x_stride). SITU as rf_moe_matvec_situ_q4_k_grouped.
+ * y[r * y_stride + c] = x[r * x_stride + c] rounded to f16 (its bits), for the GEMMs' inputs,
+ * which their products take as f16 anyway (n and the strides multiples of 4).
+ */
+[[nodiscard]] hipError_t rf_to_f16(const float *x, size_t x_stride, uint32_t rows, uint32_t n,
+                                   uint16_t *y, size_t y_stride, hipStream_t stream);
+
+/*
+ * situ(gate_j . x_p, up_j . x_p) for each sorted pick p, gate_j row j and up_j row ff + j of
+ * its expert (Q4_K, expert_stride bytes apart, k a multiple of 256), x_p the input of token
+ * p / n_used (x + token * x_stride, f16 as rf_to_f16's, x_stride a multiple of 4), into
+ * s[p * ff + j], or as f16 into s16[p * ff + j] (one of them). SITU as
+ * rf_moe_matvec_situ_q4_k_grouped.
  */
 [[nodiscard]] hipError_t rf_moe_gemm_situ_q4_k(const uint8_t *weights, size_t expert_stride,
                                                uint32_t ff, uint32_t k,
                                                const struct rf_moe_sorted *sorted, uint32_t n_picks,
-                                               uint32_t n_used, const float *x, size_t x_stride,
+                                               uint32_t n_used, const uint16_t *x, size_t x_stride,
                                                float beta, float linear_beta, float *s,
-                                               hipStream_t stream);
+                                               uint16_t *s16, hipStream_t stream);
 
-/* y[p * rows + r] = row r of pick p's expert (Q8_0 or Q5_0) . x + p * k (k a multiple of 128). */
+/*
+ * y[p * rows + r] = row r of pick p's expert (Q8_0 or Q5_0) . x + p * k (f16, k a multiple of
+ * 128).
+ */
 [[nodiscard]] hipError_t rf_moe_gemm_q8_0(const uint8_t *weights, size_t expert_stride,
                                           uint32_t rows, uint32_t k,
                                           const struct rf_moe_sorted *sorted, uint32_t n_picks,
-                                          const float *x, float *y, hipStream_t stream);
+                                          const uint16_t *x, float *y, hipStream_t stream);
 [[nodiscard]] hipError_t rf_moe_gemm_q5_0(const uint8_t *weights, size_t expert_stride,
                                           uint32_t rows, uint32_t k,
                                           const struct rf_moe_sorted *sorted, uint32_t n_picks,
-                                          const float *x, float *y, hipStream_t stream);
+                                          const uint16_t *x, float *y, hipStream_t stream);
 
 /*
  * Grouped experts for a batch (rifosh's MoE for 2 or more tokens): the batch's picks (token t's

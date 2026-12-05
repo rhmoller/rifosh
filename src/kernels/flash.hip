@@ -11,6 +11,7 @@
 // lane l ^ 16, and P^T's B fragment (lane l % 16: query l % 16, its 16 keys) another 8. The
 // running max starts at 0, the sink's zero logit, which the sum gets as exp(-m) at the end.
 
+#include "f32_rounded.h"
 #include "rf_ops.h"
 
 #include <hip/hip_runtime.h>
@@ -41,6 +42,12 @@ constexpr unsigned max_rel = 16;          // RF_REL
 __device__ float sigmoid(float x)
 {
     return 1.0f / (1.0f + expf(-x));
+}
+
+// out * sigmoid(gate), rounded to f32 (for gated16: f32_rounded.h)
+__device__ float gate_value(float out, float gate)
+{
+    return rf_round::f32_rounded(out * sigmoid(gate));
 }
 
 __device__ size_t key_row(const rf_attention_args &a, uint32_t pos)
@@ -187,9 +194,17 @@ class softmax_sum
             for (unsigned i = 0; i < 8; i++) {
                 const size_t at = q.at() * dim + size_t{16} * b + size_t{2} * i + half;
                 const float o = acc[b][i] / total;
-                a.out[at] = o;
-                if (a.gate != nullptr) {
-                    a.gated[at] = o * sigmoid(a.gate[at]);
+                if (a.out != nullptr) {
+                    a.out[at] = o;
+                }
+                if (a.gate == nullptr) {
+                    continue;
+                }
+                const float gated = gate_value(o, a.gate[at]);
+                if (a.gated16 != nullptr) {
+                    reinterpret_cast<_Float16 *>(a.gated16)[at] = static_cast<_Float16>(gated);
+                } else {
+                    a.gated[at] = gated;
                 }
             }
         }
@@ -262,6 +277,7 @@ extern "C" hipError_t rf_attention_prefill(const rf_attention_args *args, hipStr
     if (a.n_keys == 0 || queries > RF_TOKENS_MAX ||
         a.n_keys + queries - 1 > RF_ATTENTION_MAX_KEYS || a.n_head_kv == 0 ||
         a.n_head != group * a.n_head_kv || a.n_rel > max_rel || a.scores != nullptr ||
+        (a.out == nullptr && a.gate == nullptr) || (a.gated16 != nullptr && a.gate == nullptr) ||
         (a.ring > 0 && (a.window == 0 || a.ring < a.window + queries - 1))) {
         return hipErrorInvalidValue;
     }

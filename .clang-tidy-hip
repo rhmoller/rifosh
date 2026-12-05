@@ -25,7 +25,8 @@ Checks: >
   -readability-uppercase-literal-suffix,
   -misc-include-cleaner,
   -readability-static-accessed-through-instance,
-  -bugprone-dynamic-static-initializers
+  -bugprone-dynamic-static-initializers,
+  -portability-no-assembler
 
 # Reasons for the exclusions above:
 #   bugprone-easily-swappable-parameters   fires on any (rows, cols) or (src, dst) pair
@@ -42,6 +43,9 @@ Checks: >
 #   readability-static-accessed-through-instance   fires on threadIdx.x and friends
 #   bugprone-dynamic-static-initializers   fires on __shared__ variables in device headers, which
 #                                          have no initializer at all
+#   portability-no-assembler               an empty asm on a register is the one way to keep an
+#                                          f32 rounding before an f16 conversion
+#                                          (src/kernels/f32_rounded.h)
 
 WarningsAsErrors: '*'
 HeaderFilterRegex: '.*/(src|tests|fuzz)/.*'

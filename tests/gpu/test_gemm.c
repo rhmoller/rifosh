@@ -118,6 +118,12 @@ static void check_gemm(struct gemm_case c)
                    random_host(c.tokens * x_stride, 2, 3.0f)};
     float *dx[2] = {to_device(x[0], c.tokens * x_stride * sizeof(float)),
                     to_device(x[1], c.tokens * x_stride * sizeof(float))};
+    uint16_t *dx16[2];
+    for (size_t i = 0; i < 2; i++) {
+        dx16[i] = to_device(nullptr, c.tokens * x_stride * sizeof(uint16_t));
+        RF_CHECK(
+            RF_HIP_CHECK(rf_to_f16(dx[i], x_stride, c.tokens, c.k, dx16[i], x_stride, nullptr)));
+    }
     struct rf_q4_k_segment seg[3];
     uint8_t *w[3];
     uint8_t *dw[3];
@@ -129,7 +135,7 @@ static void check_gemm(struct gemm_case c)
         dy[s] = to_device(nullptr, c.tokens * y_stride[s] * sizeof(float));
         dw[s] = to_device(w[s], c.rows[s] * row_bytes);
         seg[s] = (struct rf_q4_k_segment){.weights = dw[s],
-                                          .x = dx[s == 2 ? 1 : 0],
+                                          .x16 = dx16[s == 2 ? 1 : 0],
                                           .y = dy[s],
                                           .rows = c.rows[s],
                                           .x_stride = x_stride,
@@ -166,6 +172,7 @@ static void check_gemm(struct gemm_case c)
         free(w[s]);
     }
     for (size_t i = 0; i < 2; i++) {
+        release(dx16[i]);
         release(dx[i]);
         free(x[i]);
     }
@@ -189,9 +196,11 @@ static void check_gemm_q6_k(size_t rows, size_t k, size_t tokens)
     float *x = random_host(tokens * k, 3, 2.0f);
     uint8_t *dw = to_device(w, rows * row_bytes + 2);
     float *dx = to_device(x, tokens * k * sizeof(float));
+    uint16_t *dx16 = to_device(nullptr, tokens * k * sizeof(uint16_t));
+    RF_CHECK(RF_HIP_CHECK(rf_to_f16(dx, k, (uint32_t)tokens, (uint32_t)k, dx16, k, nullptr)));
     float *dy = to_device(nullptr, tokens * rows * sizeof(float));
     const struct rf_q4_k_segment seg = {
-        .weights = dw + 2, .x = dx, .y = dy, .rows = (uint32_t)rows};
+        .weights = dw + 2, .x16 = dx16, .y = dy, .rows = (uint32_t)rows};
     RF_CHECK(RF_HIP_CHECK(rf_gemm_q6_k(&seg, (uint32_t)k, (uint32_t)tokens, nullptr)));
     float *y = host_alloc(tokens * rows * sizeof *y);
     from_device(y, dy, tokens * rows * sizeof *y);
@@ -216,6 +225,7 @@ static void check_gemm_q6_k(size_t rows, size_t k, size_t tokens)
     const hipError_t refused = rf_gemm_q6_k(&odd, (uint32_t)k, (uint32_t)tokens, nullptr);
     RF_CHECK_INT_EQ(refused, hipErrorInvalidValue);
     release(dw);
+    release(dx16);
     release(dx);
     release(dy);
     free(w);
@@ -244,7 +254,10 @@ RF_TEST(gemm_refuses_bad_arguments)
     require_gpu();
     uint8_t *w = to_device(nullptr, (size_t)RF_Q4_K_BLOCK_BYTES * 16);
     float *x = to_device(nullptr, 1024 * sizeof(float));
+    const uint16_t *x16 = (const uint16_t *)(const void *)x;
     struct rf_q4_k_segment seg = {.weights = w, .x = x, .y = x, .rows = 4};
+    RF_CHECK(rf_gemm_q4_k_segments(&seg, 1, 256, 1, nullptr) == hipErrorInvalidValue); /* no x16 */
+    seg.x16 = x16;
     RF_CHECK(rf_gemm_q4_k_segments(&seg, 1, 256, 0, nullptr) == hipErrorInvalidValue);
     RF_CHECK(rf_gemm_q4_k_segments(&seg, 1, 255, 1, nullptr) == hipErrorInvalidValue);
     RF_CHECK(rf_gemm_q4_k_segments(&seg, 0, 256, 1, nullptr) == hipErrorInvalidValue);
@@ -253,7 +266,7 @@ RF_TEST(gemm_refuses_bad_arguments)
     seg.x_stride = 100; /* below k */
     RF_CHECK(rf_gemm_q4_k_segments(&seg, 1, 256, 1, nullptr) == hipErrorInvalidValue);
     seg.x_stride = 0;
-    seg.x = x + 1; /* misaligned */
+    seg.x16 = x16 + 1; /* misaligned */
     RF_CHECK(rf_gemm_q4_k_segments(&seg, 1, 256, 1, nullptr) == hipErrorInvalidValue);
     release(x);
     release(w);
@@ -341,20 +354,41 @@ static void check_experts(uint32_t tokens, bool q8)
     uint8_t *d_gu = to_device(gate_up, EXPERTS * gu_stride);
     uint8_t *d_down = to_device(down, (size_t)EXPERTS * HIDDEN * down_row);
     float *d_x = to_device(x, tokens * x_stride * sizeof *x);
+    uint16_t *d_x16 = to_device(nullptr, (size_t)tokens * HIDDEN * sizeof(uint16_t));
     float *d_s = to_device(nullptr, (size_t)picks * FF * sizeof(float));
+    uint16_t *d_s16 = to_device(nullptr, (size_t)picks * FF * sizeof(uint16_t));
     float *d_y = to_device(nullptr, (size_t)picks * HIDDEN * sizeof(float));
     RF_CHECK(RF_HIP_CHECK(rf_moe_sort(d_ids, picks, EXPERTS, d_sorted, nullptr)));
+    RF_CHECK(RF_HIP_CHECK(rf_to_f16(d_x, x_stride, tokens, HIDDEN, d_x16, HIDDEN, nullptr)));
     RF_CHECK(RF_HIP_CHECK(rf_moe_gemm_situ_q4_k(d_gu, gu_stride, FF, HIDDEN, d_sorted, picks, USED,
-                                                d_x, x_stride, beta, linear_beta, d_s, nullptr)));
+                                                d_x16, HIDDEN, beta, linear_beta, d_s, nullptr,
+                                                nullptr)));
+    RF_CHECK(RF_HIP_CHECK(rf_moe_gemm_situ_q4_k(d_gu, gu_stride, FF, HIDDEN, d_sorted, picks, USED,
+                                                d_x16, HIDDEN, beta, linear_beta, nullptr, d_s16,
+                                                nullptr)));
     RF_CHECK(RF_HIP_CHECK((q8 ? rf_moe_gemm_q8_0 : rf_moe_gemm_q5_0)(
-        d_down, HIDDEN * down_row, HIDDEN, FF, d_sorted, picks, d_s, d_y, nullptr)));
+        d_down, HIDDEN * down_row, HIDDEN, FF, d_sorted, picks, d_s16, d_y, nullptr)));
     struct rf_moe_sorted *sorted = host_alloc(sizeof *sorted);
+    uint16_t *x16 = host_alloc((size_t)tokens * HIDDEN * sizeof *x16);
     float *s = host_alloc((size_t)picks * FF * sizeof *s);
+    uint16_t *s16 = host_alloc((size_t)picks * FF * sizeof *s16);
     float *y = host_alloc((size_t)picks * HIDDEN * sizeof *y);
     from_device(sorted, d_sorted, sizeof *sorted);
+    from_device(x16, d_x16, (size_t)tokens * HIDDEN * sizeof *x16);
     from_device(s, d_s, (size_t)picks * FF * sizeof *s);
+    from_device(s16, d_s16, (size_t)picks * FF * sizeof *s16);
     from_device(y, d_y, (size_t)picks * HIDDEN * sizeof *y);
     check_sorted(sorted, ids, picks);
+    size_t wrong = 0; /* f16 bits other than the host's rounding of x and of s */
+    for (uint32_t t = 0; t < tokens; t++) {
+        for (uint32_t i = 0; i < HIDDEN; i++) {
+            wrong += x16[(size_t)t * HIDDEN + i] != rf_float_to_half(x[t * x_stride + i]);
+        }
+    }
+    for (size_t i = 0; i < (size_t)picks * FF; i++) {
+        wrong += s16[i] != rf_float_to_half(s[i]);
+    }
+    RF_CHECK_UINT_EQ(wrong, 0);
 
     float *row = host_alloc((HIDDEN + FF) * sizeof *row); /* a gate or a down row */
     float *up_row = host_alloc(HIDDEN * sizeof *up_row);
@@ -397,10 +431,14 @@ static void check_experts(uint32_t tokens, bool q8)
     free(up_row);
     free(row);
     free(y);
+    free(s16);
     free(s);
+    free(x16);
     free(sorted);
     release(d_y);
+    release(d_s16);
     release(d_s);
+    release(d_x16);
     release(d_x);
     release(d_down);
     release(d_gu);
@@ -657,6 +695,23 @@ static void check_flash(struct flash_case c)
     float *gated = host_alloc(c.queries * q_n * sizeof(float));
     from_device(out, dout, c.queries * q_n * sizeof(float));
     from_device(gated, dgated, c.queries * q_n * sizeof(float));
+    if (c.gate) { /* gated as f16 alone: the same values, rounded */
+        uint16_t *dgated16 = to_device(nullptr, c.queries * q_n * sizeof(uint16_t));
+        struct rf_attention_args b = a;
+        b.out = nullptr;
+        b.gated = nullptr;
+        b.gated16 = dgated16;
+        RF_CHECK(RF_HIP_CHECK(rf_attention_prefill(&b, nullptr)));
+        uint16_t *gated16 = host_alloc(c.queries * q_n * sizeof(uint16_t));
+        from_device(gated16, dgated16, c.queries * q_n * sizeof(uint16_t));
+        size_t wrong = 0;
+        for (size_t i = 0; i < c.queries * q_n; i++) {
+            wrong += gated16[i] != rf_float_to_half(gated[i]);
+        }
+        RF_CHECK_UINT_EQ(wrong, 0);
+        free(gated16);
+        release(dgated16);
+    }
     const struct flash_inputs in = {
         .q = q, .k = k, .v = v, .rel_bias = rel_bias, .rel = rel, .sink = sink, .scale = scale};
     double worst = 0.0;
@@ -731,5 +786,11 @@ RF_TEST(prefill_attention_refuses_bad_arguments)
     expect_refused(rf_attention_prefill(&a, nullptr));
     a = ok;
     a.scores = &x; /* not two-tier */
+    expect_refused(rf_attention_prefill(&a, nullptr));
+    a = ok;
+    a.out = nullptr; /* no output at all */
+    expect_refused(rf_attention_prefill(&a, nullptr));
+    a = ok;
+    a.gated16 = &h; /* without a gate */
     expect_refused(rf_attention_prefill(&a, nullptr));
 }

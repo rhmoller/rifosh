@@ -12,6 +12,7 @@
 // matrix-vector kernels' (f32 throughout) by ~1e-3 relative: for prefill only, where batch
 // invariance with decode is not needed.
 
+#include "f32_rounded.h"
 #include "rf_kernels.h"
 
 #include <hip/hip_runtime.h>
@@ -23,6 +24,7 @@ namespace
 {
 
 using half16 = _Float16 __attribute__((ext_vector_type(16)));
+using half4 = _Float16 __attribute__((ext_vector_type(4)));
 using float8 = float __attribute__((ext_vector_type(8)));
 
 constexpr unsigned wave = 32;
@@ -62,25 +64,47 @@ __device__ void scale_min(unsigned j, const uint8_t *s, float &sc, float &m)
     }
 }
 
-// Tokens tok0.. of x, block b of k, into LDS as f16 (zeros past the batch).
-__device__ void load_x(const rf_q4_k_segment &s, uint32_t k, uint32_t tokens, uint32_t tok0,
-                       uint32_t b, _Float16 (&xs)[tile_tokens][x_row])
+// Tokens tok0.. of the input (x16), block b of k, a block ahead in registers (as
+// pick_prefetch): load() issues the loads (a token past the batch reads the last one's row),
+// store() puts them into LDS (zeros past the batch). Loads in between the barriers took the
+// 2048-token prefill's dense kernel 200 ms, 175 without them; f32 a block ahead 191 (and
+// pushed the Q6_K kernel into scratch).
+class x_prefetch
 {
-    const size_t stride = s.x_stride != 0 ? s.x_stride : k;
-    for (unsigned i = threadIdx.x; i < tile_tokens * block_weights / 4; i += threads) {
-        const unsigned t = i / (block_weights / 4);
-        const unsigned c = 4 * (i % (block_weights / 4));
-        float4 v = {0.0f, 0.0f, 0.0f, 0.0f};
-        if (tok0 + t < tokens) {
-            v = *reinterpret_cast<const float4 *>(s.x + (tok0 + t) * stride +
-                                                  static_cast<size_t>(b) * block_weights + c);
+  public:
+    static constexpr unsigned per_thread = tile_tokens * block_weights / 4 / threads;
+    static_assert(tile_tokens * block_weights / 4 % threads == 0);
+
+    __device__ void load(const rf_q4_k_segment &s, uint32_t k, uint32_t tokens, uint32_t tok0,
+                         uint32_t b)
+    {
+        const size_t stride = s.x_stride != 0 ? s.x_stride : k;
+#pragma unroll
+        for (unsigned i = 0; i < per_thread; i++) {
+            const unsigned at = threadIdx.x + i * threads;
+            const unsigned t = min(tok0 + at / (block_weights / 4), tokens - 1);
+            const unsigned c = 4 * (at % (block_weights / 4));
+            v[i] = *reinterpret_cast<const half4 *>(reinterpret_cast<const _Float16 *>(s.x16) +
+                                                    t * stride +
+                                                    static_cast<size_t>(b) * block_weights + c);
         }
-        xs[t][c] = static_cast<_Float16>(v.x);
-        xs[t][c + 1] = static_cast<_Float16>(v.y);
-        xs[t][c + 2] = static_cast<_Float16>(v.z);
-        xs[t][c + 3] = static_cast<_Float16>(v.w);
+        __atomic_signal_fence(__ATOMIC_SEQ_CST); // the loads stay here (pick_prefetch)
     }
-}
+
+    __device__ void store(uint32_t tokens, uint32_t tok0, _Float16 (&xs)[tile_tokens][x_row]) const
+    {
+#pragma unroll
+        for (unsigned i = 0; i < per_thread; i++) {
+            const unsigned at = threadIdx.x + i * threads;
+            const unsigned t = at / (block_weights / 4);
+            const unsigned c = 4 * (at % (block_weights / 4));
+            *reinterpret_cast<half4 *>(&xs[t][c]) = tok0 + t < tokens ? v[i] : half4{};
+        }
+    }
+
+  private:
+    half4 v[per_thread];
+};
 
 // The A fragments of one 32-weight sub-block pair: 16 bytes of nibbles give 16 weights of
 // sub-block 2g (low nibbles) and 16 of sub-block 2g + 1 (high).
@@ -354,7 +378,7 @@ constexpr unsigned dense_tile_rows = 16 * dense_groups * waves;
 template <typename Block>
 __global__ __launch_bounds__(threads) void gemm_kernel(segment_table table)
 {
-    __shared__ _Float16 xs[tile_tokens][x_row];
+    __shared__ __attribute__((aligned(16))) _Float16 xs[tile_tokens][x_row];
     unsigned si = 0;
     while (si + 1 < table.count && blockIdx.x >= table.first_tile[si + 1]) {
         si++;
@@ -370,10 +394,13 @@ __global__ __launch_bounds__(threads) void gemm_kernel(segment_table table)
     const uint8_t *w_a = s.weights + static_cast<size_t>(row_a) * blocks * Block::bytes;
     const uint8_t *w_b = s.weights + static_cast<size_t>(row_b) * blocks * Block::bytes;
     float8 acc[dense_groups][token_tiles] = {};
+    x_prefetch next;
+    next.load(s, table.k, table.tokens, tok0, 0);
     for (uint32_t b = 0; b < blocks; b++) {
         __syncthreads(); // the last block's x is read
-        load_x(s, table.k, table.tokens, tok0, b, xs);
+        next.store(table.tokens, tok0, xs);
         __syncthreads();
+        next.load(s, table.k, table.tokens, tok0, min(b + 1, blocks - 1));
         const Block block_a(w_a + static_cast<size_t>(b) * Block::bytes);
         const Block block_b(w_b + static_cast<size_t>(b) * Block::bytes);
         block_a.each2(block_b, [&](const half16 &a0, const half16 &a1, unsigned k0) {
@@ -511,26 +538,51 @@ __device__ float situ(float gate, float up, situ_params p)
     return act * u;
 }
 
-// The tile's picks' inputs, k values from k0 on (width of them), into LDS as f16: row t is
-// pick t of the tile (zeros past its count). A pick's input is row pick / per_row of x.
-template <unsigned width>
-__device__ void load_picks(const float *x, size_t x_stride, uint32_t per_row,
-                           const uint32_t (&pick)[RF_MOE_TILE], uint32_t count, uint32_t k0,
-                           _Float16 (&xs)[RF_MOE_TILE][width + 8])
+// A tile's picks' inputs (f16), `width` k values at a time, a block ahead in registers:
+// load() issues the loads of the k values from k0 on, store() puts them into LDS (row t: pick
+// t of the tile, zeros past its count). A pick's input is row pick / per_row of x. A pick past
+// the count is pick 0's row (tile_picks), so the loads need no branch; a load that only some
+// lanes made waited for each on its own. Issued after the barrier that follows store(), so
+// that the barrier's wait for the loads (workgroup scope in WGP mode) does not take them in:
+// they complete under the block's products. The gate+up kernel took 372 ms a 2048-token
+// prefill with f32 loads in between its barriers, 308 with no loads at all; 358 with f32
+// loads a block ahead, 333 with f16 (and Q5_0 / Q8_0 down 132 / 113 -> 123 / 98).
+
+template <unsigned width> class pick_prefetch
 {
-    for (unsigned i = threadIdx.x; i < RF_MOE_TILE * width / 4; i += threads) {
-        const unsigned t = i / (width / 4);
-        const unsigned c = 4 * (i % (width / 4));
-        float4 v = {0.0f, 0.0f, 0.0f, 0.0f};
-        if (t < count) {
-            v = *reinterpret_cast<const float4 *>(x + (pick[t] / per_row) * x_stride + k0 + c);
+  public:
+    static constexpr unsigned per_thread = RF_MOE_TILE * width / 4 / threads;
+    static_assert(RF_MOE_TILE * width / 4 % threads == 0);
+
+    __device__ void load(const _Float16 *x, size_t x_stride, uint32_t per_row,
+                         const uint32_t (&pick)[RF_MOE_TILE], uint32_t k0)
+    {
+#pragma unroll
+        for (unsigned i = 0; i < per_thread; i++) {
+            const unsigned at = threadIdx.x + i * threads;
+            const unsigned t = at / (width / 4);
+            const unsigned c = 4 * (at % (width / 4));
+            v[i] = *reinterpret_cast<const half4 *>(x + (pick[t] / per_row) * x_stride + k0 + c);
         }
-        xs[t][c] = static_cast<_Float16>(v.x);
-        xs[t][c + 1] = static_cast<_Float16>(v.y);
-        xs[t][c + 2] = static_cast<_Float16>(v.z);
-        xs[t][c + 3] = static_cast<_Float16>(v.w);
+        // the loads stay here: the compiler otherwise moved them past the products, to just
+        // before the barrier that waits for them (a compiler-only fence: no instruction)
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
     }
-}
+
+    __device__ void store(uint32_t count, _Float16 (&xs)[RF_MOE_TILE][width + 8]) const
+    {
+#pragma unroll
+        for (unsigned i = 0; i < per_thread; i++) {
+            const unsigned at = threadIdx.x + i * threads;
+            const unsigned t = at / (width / 4);
+            const unsigned c = 4 * (at % (width / 4));
+            *reinterpret_cast<half4 *>(&xs[t][c]) = t < count ? v[i] : half4{};
+        }
+    }
+
+  private:
+    half4 v[per_thread];
+};
 
 // The tile's picks and count, into LDS.
 __device__ uint32_t tile_picks(const rf_moe_sorted *sorted, unsigned tile,
@@ -546,13 +598,15 @@ __device__ uint32_t tile_picks(const rf_moe_sorted *sorted, unsigned tile,
 }
 
 // Workgroup (column tile, pick tile): gate rows j and up rows ff + j of the tile's expert for
-// 128 j, so each lane has gate and up of the same j: s[pick * ff + j] = situ(gate, up).
+// 128 j, so each lane has gate and up of the same j: s[pick * ff + j] = situ(gate, up), as
+// Out (float, or _Float16 for the down kernels).
+template <typename Out>
 __global__ __launch_bounds__(threads) void moe_gemm_situ_q4_k_kernel(
     const uint8_t *weights, size_t expert_stride, uint32_t ff, uint32_t k,
-    const rf_moe_sorted *sorted, uint32_t n_used, const float *x, size_t x_stride, situ_params sp,
-    float *s)
+    const rf_moe_sorted *sorted, uint32_t n_used, const _Float16 *x, size_t x_stride,
+    situ_params sp, Out *s)
 {
-    __shared__ _Float16 xs[RF_MOE_TILE][block_weights + 8];
+    __shared__ __attribute__((aligned(16))) _Float16 xs[RF_MOE_TILE][block_weights + 8];
     __shared__ uint32_t pick[RF_MOE_TILE];
     if (blockIdx.y >= sorted->n_tiles) {
         return;
@@ -567,10 +621,13 @@ __global__ __launch_bounds__(threads) void moe_gemm_situ_q4_k_kernel(
     const uint8_t *up_row = expert + static_cast<size_t>(ff + j) * blocks * q4_k_block::bytes;
     float8 gate[moe_tiles] = {};
     float8 up[moe_tiles] = {};
+    pick_prefetch<block_weights> next;
+    next.load(x, x_stride, n_used, pick, 0);
     for (uint32_t b = 0; b < blocks; b++) {
         __syncthreads();
-        load_picks<block_weights>(x, x_stride, n_used, pick, count, b * block_weights, xs);
+        next.store(count, xs);
         __syncthreads();
+        next.load(x, x_stride, n_used, pick, min(b + 1, blocks - 1) * block_weights);
         const q4_k_block g_block(gate_row + static_cast<size_t>(b) * q4_k_block::bytes);
         const q4_k_block u_block(up_row + static_cast<size_t>(b) * q4_k_block::bytes);
 #pragma unroll
@@ -604,7 +661,8 @@ __global__ __launch_bounds__(threads) void moe_gemm_situ_q4_k_kernel(
         for (unsigned v = 0; v < 8; v++) {
             const unsigned r = j0 + 2 * v + lane / 16;
             if (i < count && r < ff) {
-                s[static_cast<size_t>(pick[i]) * ff + r] = situ(gate[t][v], up[t][v], sp);
+                s[static_cast<size_t>(pick[i]) * ff + r] =
+                    static_cast<Out>(rf_round::f32_rounded(situ(gate[t][v], up[t][v], sp)));
             }
         }
     }
@@ -701,9 +759,9 @@ __global__ __launch_bounds__(threads) void moe_gemm_down_kernel(const uint8_t *w
                                                                 size_t expert_stride, uint32_t rows,
                                                                 uint32_t k,
                                                                 const rf_moe_sorted *sorted,
-                                                                const float *x, float *y)
+                                                                const _Float16 *x, float *y)
 {
-    __shared__ _Float16 xs[RF_MOE_TILE][down_width + 8];
+    __shared__ __attribute__((aligned(16))) _Float16 xs[RF_MOE_TILE][down_width + 8];
     __shared__ uint32_t pick[RF_MOE_TILE];
     if (blockIdx.y >= sorted->n_tiles) {
         return;
@@ -720,10 +778,13 @@ __global__ __launch_bounds__(threads) void moe_gemm_down_kernel(const uint8_t *w
                    static_cast<size_t>(r) * blocks * Format::bytes;
     }
     float8 acc[Groups][moe_tiles] = {};
+    pick_prefetch<down_width> next;
+    next.load(x, k, 1, pick, 0);
     for (uint32_t k0 = 0; k0 < k; k0 += down_width) {
         __syncthreads();
-        load_picks<down_width>(x, k, 1, pick, count, k0, xs);
+        next.store(count, xs);
         __syncthreads();
+        next.load(x, k, 1, pick, min(k0 + down_width, k - down_width));
 #pragma unroll
         for (unsigned c = 0; c < down_width / 16; c++) {
             half16 a[Groups];
@@ -754,13 +815,18 @@ bool aligned16(const void *p)
     return reinterpret_cast<uintptr_t>(p) % 16 == 0;
 }
 
+bool aligned8(const void *p)
+{
+    return reinterpret_cast<uintptr_t>(p) % 8 == 0;
+}
+
 template <typename Format>
 hipError_t launch_down(const uint8_t *weights, size_t expert_stride, uint32_t rows, uint32_t k,
-                       const rf_moe_sorted *sorted, uint32_t n_picks, const float *x, float *y,
+                       const rf_moe_sorted *sorted, uint32_t n_picks, const uint16_t *x, float *y,
                        hipStream_t stream)
 {
     if (weights == nullptr || sorted == nullptr || x == nullptr || y == nullptr ||
-        expert_stride % 2 != 0 || k == 0 || k % down_width != 0 || !aligned16(x) ||
+        expert_stride % 2 != 0 || k == 0 || k % down_width != 0 || !aligned8(x) ||
         n_picks > RF_MOE_SORT_MAX_PICKS) {
         return hipErrorInvalidValue;
     }
@@ -769,9 +835,23 @@ hipError_t launch_down(const uint8_t *weights, size_t expert_stride, uint32_t ro
     }
     const unsigned rows_a_tile = tile_rows * Format::groups;
     const dim3 grid((rows + rows_a_tile - 1) / rows_a_tile, rf_moe_max_tiles(n_picks));
-    moe_gemm_down_kernel<Format, Format::groups>
-        <<<grid, threads, 0, stream>>>(weights, expert_stride, rows, k, sorted, x, y);
+    moe_gemm_down_kernel<Format, Format::groups><<<grid, threads, 0, stream>>>(
+        weights, expert_stride, rows, k, sorted, reinterpret_cast<const _Float16 *>(x), y);
     return hipGetLastError();
+}
+
+// y[r * y_stride + c] = x[r * x_stride + c] as f16: a thread 4 of them.
+__global__ __launch_bounds__(threads) void to_f16_kernel(const float *x, size_t x_stride,
+                                                         uint32_t n, _Float16 *y, size_t y_stride)
+{
+    const unsigned c = 4 * (blockIdx.x * threads + threadIdx.x);
+    if (c >= n) {
+        return;
+    }
+    const float4 v = *reinterpret_cast<const float4 *>(x + blockIdx.y * x_stride + c);
+    *reinterpret_cast<half4 *>(y + blockIdx.y * y_stride + c) =
+        half4{static_cast<_Float16>(v.x), static_cast<_Float16>(v.y), static_cast<_Float16>(v.z),
+              static_cast<_Float16>(v.w)};
 }
 
 } // namespace
@@ -792,16 +872,32 @@ extern "C" hipError_t rf_moe_sort(const int32_t *ids, uint32_t n_picks, uint32_t
     return hipGetLastError();
 }
 
+extern "C" hipError_t rf_to_f16(const float *x, size_t x_stride, uint32_t rows, uint32_t n,
+                                uint16_t *y, size_t y_stride, hipStream_t stream)
+{
+    if (x == nullptr || y == nullptr || !aligned16(x) || !aligned8(y) || n % 4 != 0 ||
+        x_stride % 4 != 0 || x_stride < n || y_stride % 4 != 0 || y_stride < n || rows > 65535) {
+        return hipErrorInvalidValue;
+    }
+    if (rows == 0 || n == 0) {
+        return hipSuccess;
+    }
+    const dim3 grid((n / 4 + threads - 1) / threads, rows);
+    to_f16_kernel<<<grid, threads, 0, stream>>>(x, x_stride, n, reinterpret_cast<_Float16 *>(y),
+                                                y_stride);
+    return hipGetLastError();
+}
+
 extern "C" hipError_t rf_moe_gemm_situ_q4_k(const uint8_t *weights, size_t expert_stride,
                                             uint32_t ff, uint32_t k, const rf_moe_sorted *sorted,
-                                            uint32_t n_picks, uint32_t n_used, const float *x,
+                                            uint32_t n_picks, uint32_t n_used, const uint16_t *x,
                                             size_t x_stride, float beta, float linear_beta,
-                                            float *s, hipStream_t stream)
+                                            float *s, uint16_t *s16, hipStream_t stream)
 {
-    if (weights == nullptr || sorted == nullptr || x == nullptr || s == nullptr ||
-        !aligned16(weights) || expert_stride % 16 != 0 || k == 0 || k % block_weights != 0 ||
-        !aligned16(x) || x_stride % 4 != 0 || x_stride < k || n_used == 0 ||
-        n_picks > RF_MOE_SORT_MAX_PICKS || !(beta > 0.0f)) {
+    if (weights == nullptr || sorted == nullptr || x == nullptr ||
+        (s == nullptr) == (s16 == nullptr) || !aligned16(weights) || expert_stride % 16 != 0 ||
+        k == 0 || k % block_weights != 0 || !aligned8(x) || x_stride % 4 != 0 || x_stride < k ||
+        n_used == 0 || n_picks > RF_MOE_SORT_MAX_PICKS || !(beta > 0.0f)) {
         return hipErrorInvalidValue;
     }
     if (ff == 0 || n_picks == 0) {
@@ -810,21 +906,28 @@ extern "C" hipError_t rf_moe_gemm_situ_q4_k(const uint8_t *weights, size_t exper
     const situ_params sp = {beta, 1.0f / beta, linear_beta,
                             linear_beta > 0.0f ? 1.0f / linear_beta : 0.0f};
     const dim3 grid((ff + tile_rows - 1) / tile_rows, rf_moe_max_tiles(n_picks));
-    moe_gemm_situ_q4_k_kernel<<<grid, threads, 0, stream>>>(weights, expert_stride, ff, k, sorted,
-                                                            n_used, x, x_stride, sp, s);
+    const auto *x16 = reinterpret_cast<const _Float16 *>(x);
+    if (s16 != nullptr) {
+        moe_gemm_situ_q4_k_kernel<<<grid, threads, 0, stream>>>(weights, expert_stride, ff, k,
+                                                                sorted, n_used, x16, x_stride, sp,
+                                                                reinterpret_cast<_Float16 *>(s16));
+    } else {
+        moe_gemm_situ_q4_k_kernel<<<grid, threads, 0, stream>>>(
+            weights, expert_stride, ff, k, sorted, n_used, x16, x_stride, sp, s);
+    }
     return hipGetLastError();
 }
 
 extern "C" hipError_t rf_moe_gemm_q8_0(const uint8_t *weights, size_t expert_stride, uint32_t rows,
                                        uint32_t k, const rf_moe_sorted *sorted, uint32_t n_picks,
-                                       const float *x, float *y, hipStream_t stream)
+                                       const uint16_t *x, float *y, hipStream_t stream)
 {
     return launch_down<q8_0_format>(weights, expert_stride, rows, k, sorted, n_picks, x, y, stream);
 }
 
 extern "C" hipError_t rf_moe_gemm_q5_0(const uint8_t *weights, size_t expert_stride, uint32_t rows,
                                        uint32_t k, const rf_moe_sorted *sorted, uint32_t n_picks,
-                                       const float *x, float *y, hipStream_t stream)
+                                       const uint16_t *x, float *y, hipStream_t stream)
 {
     return launch_down<q5_0_format>(weights, expert_stride, rows, k, sorted, n_picks, x, y, stream);
 }
@@ -849,8 +952,8 @@ hipError_t launch_gemm(const rf_q4_k_segment *segments, uint32_t count, uint32_t
         const rf_q4_k_segment &s = segments[i];
         const bool weights_aligned =
             aligned_rows ? aligned16(s.weights) : reinterpret_cast<uintptr_t>(s.weights) % 2 == 0;
-        if (s.weights == nullptr || s.x == nullptr || s.y == nullptr || !weights_aligned ||
-            !aligned16(s.x) || s.x_stride % 4 != 0 || (s.x_stride != 0 && s.x_stride < k) ||
+        if (s.weights == nullptr || s.x16 == nullptr || s.y == nullptr || !weights_aligned ||
+            !aligned8(s.x16) || s.x_stride % 4 != 0 || (s.x_stride != 0 && s.x_stride < k) ||
             (s.y_stride != 0 && s.y_stride < s.rows)) {
             return hipErrorInvalidValue;
         }
