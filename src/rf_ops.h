@@ -65,11 +65,36 @@ enum {
     RF_MIX_MAX_N = 3072
 };
 
+struct rf_conv_args {
+    const float *x;
+    const float *weight;
+    const float *taps;
+    size_t taps_stride;
+    uint32_t heads;
+    float *history;
+    float *backup;
+    uint32_t channels;
+    float inv_scale;
+    float *y;
+    const float *base;
+    float *sum;
+    uint32_t tokens;
+    const float *picked;
+    const float *expert_weights;
+    uint32_t n_used;
+    uint32_t per_head; /* set by the launcher */
+};
+
 struct rf_mix_states {
     const float *state[RF_MIX_MAX_STATES];
     uint32_t count;
     uint32_t tokens; /* 0 or 1: one token; more: token t's states at state[i] + t * stride */
     size_t stride;   /* at least n */
+    /* Optional (weight non-null), for one token and one query: the last state is the output
+     * of this rf_short_conv (sum, or y without one), which the mix computes as it loads it,
+     * writing y, sum and the history as rf_short_conv would, with the same bits. channels n;
+     * no taps, backup or picked. One launch where there were two. */
+    struct rf_conv_args conv;
 };
 
 /*
@@ -183,25 +208,6 @@ enum {
  * channels) by expert_weights + t * n_used, with its bits. It is left in y before the
  * convolution overwrites it there, so y must not alias picked.
  */
-struct rf_conv_args {
-    const float *x;
-    const float *weight;
-    const float *taps;
-    size_t taps_stride;
-    uint32_t heads;
-    float *history;
-    float *backup;
-    uint32_t channels;
-    float inv_scale;
-    float *y;
-    const float *base;
-    float *sum;
-    uint32_t tokens;
-    const float *picked;
-    const float *expert_weights;
-    uint32_t n_used;
-    uint32_t per_head; /* set by the launcher */
-};
 
 [[nodiscard]] hipError_t rf_short_conv(const struct rf_conv_args *args, hipStream_t stream);
 

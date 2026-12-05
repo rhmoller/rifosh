@@ -54,6 +54,10 @@ struct rf_forward {
     uint32_t n;          /* tokens in the current batch */
     uint32_t last_batch; /* tokens of the last batch, for rf_forward_rewind */
     bool ok;             /* false after the first failure of the current batch */
+    /* A single token's convolution-and-add not yet launched (conv_add): the mix after it
+     * computes it (rf_mix_states.conv), or the next launch of anything else runs it first. */
+    struct rf_conv_args conv;
+    bool conv_pending;
 
     /* per visit slot: K then V, kv_rows[slot] rows of RF_KV_WIDTH f16 each, from row
      * kv_first[slot]: max_context rows for a global layer, a ring of RING_ROWS for a window */
@@ -113,7 +117,17 @@ static void launch(struct rf_forward *f, hipError_t err, const char *what)
     }
 }
 
-#define LAUNCH(f, expr) launch((f), (f)->ok ? (expr) : hipSuccess, #expr)
+/* A pending convolution (conv_add), launched. */
+static void flush_conv(struct rf_forward *f)
+{
+    if (f->conv_pending) {
+        f->conv_pending = false;
+        launch(f, f->ok ? rf_short_conv(&f->conv, f->stream) : hipSuccess, "rf_short_conv");
+    }
+}
+
+/* Every launch runs a pending convolution first, so that whatever it reads is written. */
+#define LAUNCH(f, expr) launch((f), (flush_conv(f), (f)->ok ? (expr) : hipSuccess), #expr)
 
 static float *scratch(struct rf_forward *f, size_t n)
 {
@@ -262,6 +276,12 @@ static float *mix_then(struct rf_forward *f, const struct blocks *blocks, const 
         states.state[states.count++] = blocks->b[i];
     }
     states.state[states.count++] = cur;
+    /* the convolution that made cur, in this launch (one token, one column) */
+    if (f->conv_pending && f->n == 1 && columns == 1 &&
+        cur == (f->conv.sum != nullptr ? f->conv.sum : f->conv.y)) {
+        states.conv = f->conv;
+        f->conv_pending = false;
+    }
     LAUNCH(f, weights == nullptr
                   ? rf_mix(states, query, columns, RF_HIDDEN, 1e-6f, scale, out, f->stream)
                   : rf_mix_norm(states, query, columns, RF_HIDDEN, 1e-6f, scale, &norm, out,
@@ -1036,6 +1056,13 @@ static float *conv_add(struct rf_forward *f, const float *weight, int slot, uint
         .expert_weights = f->expert_weights,
         .n_used = RF_EXPERTS_USED,
     };
+    /* One token, untraced, the experts already summed: left for the mix after it. */
+    if (f->n == 1 && picked == nullptr && f->o.trace == nullptr && f->ok) {
+        flush_conv(f);
+        f->conv = args;
+        f->conv_pending = true;
+        return y;
+    }
     LAUNCH(f, rf_short_conv(&args, f->stream));
     return y;
 }
@@ -1239,6 +1266,7 @@ static bool run(struct rf_forward *f, const int32_t *tokens, uint32_t n, uint32_
         return false;
     }
     f->ok = true;
+    f->conv_pending = false; /* (a failed pass may have left one) */
     f->n = n;
     f->arena_used = 0;
     const struct rf_model *m = f->m;

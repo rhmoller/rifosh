@@ -165,6 +165,89 @@ RF_TEST(mix_norm_is_mix_then_rms_norm)
     check_mix_norm(8, 4, 99);
 }
 
+/* The mix with its last state's convolution (rf_mix_states.conv) against rf_short_conv and
+ * then the mix: the same output, y, sum and history, bit for bit; with and without the add,
+ * normed and not. */
+static void check_mix_conv(uint32_t count, bool add, bool normed, uint64_t seed)
+{
+    float *states[RF_MIX_MAX_STATES] = {nullptr};
+    struct rf_mix_states s = {.count = count};
+    for (uint32_t i = 0; i + 1 < count; i++) {
+        states[i] = random_device(N, seed + i, ldexpf(1.0f, (int)(3 * i) - 4));
+        s.state[i] = states[i];
+    }
+    float *x = random_device(N, seed + 20, 1.0f);
+    float *weight = random_device((size_t)N * 4, seed + 21, 0.5f);
+    float *history = random_device((size_t)N * 3, seed + 22, 1.0f);
+    float *base = random_device(N, seed + 23, 4.0f);
+    float *query = random_device(N, seed + 24, 0.2f);
+    float *norm_weight = random_device(N, seed + 25, 2.0f);
+    float *x2 = clone(x, N * sizeof(float));
+    float *history2 = clone(history, (size_t)N * 3 * sizeof(float));
+    float *sum = random_device(N, 0, 0.0f);
+    float *sum2 = random_device(N, 0, 0.0f);
+    float *want = random_device(N, 0, 0.0f);
+    float *got = random_device(N, 0, 0.0f);
+    const struct rf_conv_args conv = {.x = x,
+                                      .weight = weight,
+                                      .history = history,
+                                      .channels = N,
+                                      .inv_scale = 1.0f / sqrtf(5.0f),
+                                      .y = x, /* in place, as the forward pass has it */
+                                      .base = add ? base : nullptr,
+                                      .sum = add ? sum : nullptr,
+                                      .tokens = 1};
+    struct rf_conv_args conv2 = conv;
+    conv2.x = x2;
+    conv2.y = x2;
+    conv2.history = history2;
+    conv2.sum = add ? sum2 : nullptr;
+    const struct rf_norm_after norm = {.weight = {norm_weight}, .eps = 1e-5f};
+    const float scale = 1.0f / sqrtf((float)N);
+    /* the reference: the convolution, then the mix of its output */
+    s.state[count - 1] = add ? sum : x;
+    bool ok = RF_CHECK(RF_HIP_CHECK(rf_short_conv(&conv, nullptr))) &&
+              RF_CHECK(RF_HIP_CHECK(
+                  normed ? rf_mix_norm(s, query, 1, N, 1e-6f, scale, &norm, want, nullptr)
+                         : rf_mix(s, query, 1, N, 1e-6f, scale, want, nullptr)));
+    s.state[count - 1] = add ? sum2 : x2;
+    s.conv = conv2;
+    ok = ok && RF_CHECK(RF_HIP_CHECK(
+                   normed ? rf_mix_norm(s, query, 1, N, 1e-6f, scale, &norm, got, nullptr)
+                          : rf_mix(s, query, 1, N, 1e-6f, scale, got, nullptr)));
+    if (ok) {
+        same_bits("mix with its convolution", got, want, N * sizeof(float));
+        same_bits("its y", x2, x, N * sizeof(float));
+        same_bits("its history", history2, history, (size_t)N * 3 * sizeof(float));
+        if (add) {
+            same_bits("its sum", sum2, sum, N * sizeof(float));
+        }
+    }
+    /* two columns, or two tokens, are refused */
+    RF_CHECK(rf_mix(s, query, 2, N, 1e-6f, scale, got, nullptr) == hipErrorInvalidValue);
+    s.tokens = 2;
+    s.stride = N;
+    RF_CHECK(rf_mix(s, query, 1, N, 1e-6f, scale, got, nullptr) == hipErrorInvalidValue);
+    void *all[] = {x,  weight,   history, base, query, norm_weight,
+                   x2, history2, sum,     sum2, want,  got};
+    for (size_t i = 0; i < sizeof all / sizeof all[0]; i++) {
+        release(all[i]);
+    }
+    for (uint32_t i = 0; i + 1 < count; i++) {
+        release(states[i]);
+    }
+}
+
+RF_TEST(mix_with_its_convolution_is_the_two_launches)
+{
+    require_gpu();
+    check_mix_conv(2, true, true, 300);
+    check_mix_conv(5, true, true, 310);
+    check_mix_conv(3, true, false, 320);
+    check_mix_conv(1, false, true, 330); /* the state is y itself */
+    check_mix_conv(4, false, false, 340);
+}
+
 /* --- attention inputs ------------------------------------------------------------------- */
 
 enum : size_t {

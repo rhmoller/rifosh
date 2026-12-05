@@ -589,6 +589,53 @@ __device__ void norm_registers(const float (&v)[norm_per_thread], bool weighted,
     }
 }
 
+__device__ float conv_window(float h0, float h1, float h2, float cur, const float *k,
+                             const float *tp, float inv_scale);
+
+// rf_mix_states.conv for one token: channel i's output as conv_tokens computes it (conv_window,
+// then the add with contraction off), y, sum and the history written; v[j] the state's value
+// (sum, or y). The loads all first and unconditional (index clamped), as the mix's.
+__device__ void conv_state(const rf_conv_args &c, uint32_t n, float (&v)[mix_per_thread])
+{
+    float h[mix_per_thread][3];
+    float xi[mix_per_thread];
+    float4 k[mix_per_thread];
+    float base[mix_per_thread];
+#pragma unroll
+    for (unsigned j = 0; j < mix_per_thread; j++) {
+        const unsigned i = threadIdx.x + j * threads;
+        const size_t ic = i < n ? i : 0;
+        h[j][0] = c.history[ic * 3];
+        h[j][1] = c.history[ic * 3 + 1];
+        h[j][2] = c.history[ic * 3 + 2];
+        xi[j] = c.x[ic];
+        k[j] = *reinterpret_cast<const float4 *>(c.weight + ic * 4);
+        base[j] = c.sum != nullptr ? c.base[ic] : 0.0f;
+    }
+#pragma unroll
+    for (unsigned j = 0; j < mix_per_thread; j++) {
+        const unsigned i = threadIdx.x + j * threads;
+        const float kk[4] = {k[j].x, k[j].y, k[j].z, k[j].w};
+        const float y = conv_window(h[j][0], h[j][1], h[j][2], xi[j], kk, nullptr, c.inv_scale);
+        float out = y;
+        if (c.sum != nullptr) {
+#pragma clang fp contract(off)
+            out = base[j] + y; // as conv_add_channel: the add not fused with the product
+        }
+        v[j] = i < n ? out : 0.0f;
+        if (i < n) {
+            c.y[i] = y;
+            if (c.sum != nullptr) {
+                c.sum[i] = out;
+            }
+            float *hi = c.history + static_cast<size_t>(i) * 3;
+            hi[0] = h[j][1];
+            hi[1] = h[j][2];
+            hi[2] = xi[j];
+        }
+    }
+}
+
 // The mix's softmax weights: the rms_norm factor of each state (norm) and its weight (score).
 template <unsigned S>
 __device__ void mix_weights(const float (&x)[S][mix_per_thread], const float (&qv)[mix_per_thread],
@@ -683,6 +730,9 @@ __global__ __launch_bounds__(threads) void mix_kernel(rf_mix_states states, cons
             x[s][j] = in ? v : 0.0f;
         }
         wv[j] = w != nullptr ? w[ic] : 1.0f;
+    }
+    if (states.conv.weight != nullptr) { // the last state from its convolution
+        conv_state(states.conv, n, x[S - 1]);
     }
     float norm[S];
     float score[S];
@@ -2475,9 +2525,15 @@ hipError_t launch_mix(const rf_mix_states &states, const float *query, uint32_t 
                       uint32_t n, float eps, float scale, const rf_norm_after &norm, float *out,
                       hipStream_t stream)
 {
+    const rf_conv_args &c = states.conv;
     if (states.count == 0 || states.count > RF_MIX_MAX_STATES || n > mix_per_thread * threads ||
         (normed && n_queries > RF_MIX_MAX_COLUMNS) || states.tokens > RF_TOKENS_MAX ||
-        (states.tokens > 1 && states.stride < n)) {
+        (states.tokens > 1 && states.stride < n) ||
+        (c.weight != nullptr &&
+         (states.tokens > 1 || n_queries != 1 || c.channels != n || c.tokens > 1 ||
+          c.taps != nullptr || c.backup != nullptr || c.picked != nullptr || c.x == nullptr ||
+          c.y == nullptr || c.history == nullptr || (c.sum != nullptr && c.base == nullptr) ||
+          !aligned16(c.weight)))) {
         return hipErrorInvalidValue;
     }
     if (n_queries == 0 || n == 0) {

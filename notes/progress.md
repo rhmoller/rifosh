@@ -186,6 +186,10 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
   compiler) and branch-free; gate+up writes f16 for the down kernels, prefill attention its
   gated output as f16 for the output projection. Same sums. Kernels 1290 → ~1210 ms per 2048
   tokens: ~1740 tok/s. [Entry](2026-12-04-prefill.md#the-inputs-f16-a-block-ahead-2026-12-05).
+- **Decode: the convolution in the mix after it**: for one token, the post-attention and
+  post-FFN convolution-and-add runs inside the next single-column mix, with the same bits.
+  580 -> 512 launches a token; 20.5 -> 19.9 ms a token at position 2000.
+  [Entry](2026-12-04-launch-fusion.md#the-convolution-in-the-mix-after-it-2026-12-05).
 - **Prefill: the norms write the f16 inputs** the GEMMs take, in place of a conversion
   after each (15 -> 0.2 ms a 2048-token prefill). Same logits; 1723 -> 1735 tok/s.
   [Entry](2026-12-04-prefill.md#the-norms-write-the-f16-inputs-2026-12-05).
@@ -211,7 +215,7 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
    (Markov pick 1.9, base logits 1.9, its Q8_0 layers 1.4; a 4-bit w2 costs acceptance,
    [entry](2026-12-04-batch-segments.md#the-markov-pick-loads-up-front-2026-12-05)); ~2.5 ms
    of launch gaps. Then
-   the remaining ~580 launches a token. Measured again: the verify batch's MoE and each
+   the remaining ~510 launches a token (580 before the convolutions went into the mixes). Measured again: the verify batch's MoE and each
    drafter part run at ~190-205 GB/s; what is left is fewer bytes or fewer launches
    ([entry](2026-12-04-batch-segments.md#next)).
 2. Prefill (~1740 tok/s in batches of 2048; llama.cpp 936-971): the GEMMs at ~45-50% of the

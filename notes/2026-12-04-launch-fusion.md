@@ -84,6 +84,38 @@ first. In the traced run, the add re-ran unfused, so the golden counts did not m
 rounding (mix softmax, the add here). It is worth making `-ffp-contract=on` the default
 (open question 2 of the [mix entry](2026-12-04-mix-kernel.md)).
 
+## The convolution in the mix after it (2026-12-05)
+
+At position 2000 a decode token was 580 launches, 18.98 ms busy and 20.50 wall: 1.5 ms of
+gaps. 88 of the launches were `short_conv_add_kernel` (2.0 us, then a 2.1 us gap), and each
+was followed by a `mix_kernel` whose last state (cur) is its output. Both are elementwise
+over the 2304 channels.
+
+Now for one token `conv_add` only records its arguments (`rf_forward.conv_pending`), and the
+next `mix_then` with one column whose cur is that output passes them to the mix
+(`rf_mix_states.conv`). The mix computes channel i's convolution as it loads cur
+(`conv_state`: `conv_window`, then the add with contraction off, as `conv_add_channel`
+does), and writes y, the sum and the history. Any other launch runs the pending convolution
+first: `LAUNCH` calls `flush_conv` before evaluating its expression, so nothing can read y,
+the sum or the history before they are written. Not for:
+
+- batches: a token's convolution needs the tokens before it in the batch, which the mix
+  workgroups of those tokens do not wait for;
+- mixes of several columns (the global layers' Q, K and V inputs): one workgroup would move
+  the history on while the others still read the old one (28 a token remain);
+- traced passes, and the experts' deferred sum (`picked`), which have their own kernel.
+
+Same bits: `test_forward_batch` compares batches against single tokens (which now take the
+fused path) bit for bit, `test_forward_golden` and `test_golden` pass, and the new
+`mix_with_its_convolution_is_the_two_launches` (`test_fused`) checks the output, y, sum and
+history against the two launches, with and without the add, normed or not.
+
+580 -> 512 launches a token. The mixes that took a convolution grew ~2 us (`mix_kernel<2u,
+true>` 4.9 -> 7.1). `bench_forward` at position 2000, one token, three runs: 20.46-20.54 ->
+19.87-19.93 ms. That is more than the 60 launches' kernels and gaps (~0.25 ms) would give.
+I don't know why; a guess is the gap after a long kernel (the next launch now has its mix's
+work to overlap).
+
 ## Next
 
 - What remains per token: MoE gate+up 5.1 ms and down 4.0 ms (ideal 4.8 + 3.6), dense Q4_K
