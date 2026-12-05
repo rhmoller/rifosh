@@ -211,7 +211,9 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
    (Markov pick 1.9, base logits 1.9, its Q8_0 layers 1.4; a 4-bit w2 costs acceptance,
    [entry](2026-12-04-batch-segments.md#the-markov-pick-loads-up-front-2026-12-05)); ~2.5 ms
    of launch gaps. Then
-   the remaining ~580 launches a token.
+   the remaining ~580 launches a token. Measured again: the verify batch's MoE and each
+   drafter part run at ~190-205 GB/s; what is left is fewer bytes or fewer launches
+   ([entry](2026-12-04-batch-segments.md#next)).
 2. Prefill (~1740 tok/s in batches of 2048; llama.cpp 936-971): the GEMMs at ~45-50% of the
    measured WMMA peak are ~65% of its kernel time; dequantization was ~65 ms of gate+up's 372
    before the f16 inputs; the loop controllers are ~85 ms (the down kernel resisted three

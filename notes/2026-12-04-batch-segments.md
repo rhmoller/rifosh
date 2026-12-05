@@ -558,3 +558,18 @@ tried.
 In the speculative profile, after these changes the target's grouped MoE kernels are still
 ~60% of a round. The rest of a round is the drafter (~3.5 ms busy, of it the Markov pick's 54 MB of
 Q8_0 a step) and ~3 ms of launch gaps.
+
+Measured again (2026-12-05, rocprofv3, position 2000):
+
+- The verify batch of 7: 50.3 ms wall, 47.9 busy, 677 launches. The grouped MoE is 30.7 ms
+  of it: gate+up 359 us a call, down Q8_0 351 / Q5_0 227. With ~44% of the 56 picks distinct
+  (the batched-forward note's table), ~25 experts a layer: 73 MB of gate+up in 359 us (~205
+  GB/s), the downs ~198 GB/s. At the bus already; the batch's attention 4.2 ms, the dense
+  segments 5.1, the controllers 2.7.
+- A block of 7 drafts, 6.39 ms: base logits 1.95 (the Q6_K output head, 378 MB: ~194 GB/s),
+  the Markov pick 7 x 278 us (54 MB a step: ~197 GB/s), the Q8_0 layers ~1.45 (~175-190
+  GB/s), the Markov step 0.35, attention 0.25. Each part near the bus; what is left is fewer
+  bytes, which the 4-bit w2 above showed costs accepted drafts. A lower-precision copy of
+  the output head would save at most ~0.6 ms of a ~44 ms round, with the same risk: not tried.
+- So a round is bytes and ~2.5 ms of gaps on the GPU (which HIP graphs do not remove,
+  launch-fusion note).
