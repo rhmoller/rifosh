@@ -1,3 +1,7 @@
+#include "rf_file.h"
+#include "rf_gguf.h"
+#include "rf_tokenizer.h"
+
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -5,20 +9,17 @@
 
 #ifdef RIFOSH_HAVE_GPU
 #include "rf_draft.h"
-#include "rf_file.h"
 #include "rf_forward.h"
-#include "rf_gguf.h"
 #include "rf_model.h"
 #include "rf_ops.h"
 #include "rf_spec.h"
-#include "rf_tokenizer.h"
 #include "rf_vocab.h"
 
 #include <errno.h>
 #include <time.h>
 
 enum {
-    MAX_PROMPT = 4096
+    MAX_PROMPT = RF_ATTENTION_MAX_KEYS /* generate_args is static: 4 MB of ids */
 };
 
 struct generate_args {
@@ -33,6 +34,8 @@ struct generate_args {
     const char *draft; /* the DSpark drafter's file, or null */
     uint32_t n_draft;
     float p_min;
+    uint32_t tier_top; /* 0: exact attention; else two-tier, this many keys a query */
+    bool tier_tail;
 };
 
 static bool parse_long(const char *text, long min, long max, long *out)
@@ -113,6 +116,12 @@ static bool parse_generate(int argc, char **argv, struct generate_args *a)
         } else if (strcmp(argv[i], "--draft-p-min") == 0 && i + 1 < argc &&
                    parse_probability(argv[i + 1], &a->p_min)) {
             i++;
+        } else if (strcmp(argv[i], "--tier-top") == 0 && i + 1 < argc &&
+                   parse_long(argv[i + 1], 1, RF_ATTENTION_MAX_KEYS, &value)) {
+            a->tier_top = (uint32_t)value;
+            i++;
+        } else if (strcmp(argv[i], "--tier-tail") == 0) {
+            a->tier_tail = true;
         } else if (strcmp(argv[i], "--context") == 0 && i + 1 < argc &&
                    parse_long(argv[i + 1], 1, RF_ATTENTION_MAX_KEYS, &value)) {
             a->context = (uint32_t)value;
@@ -121,7 +130,7 @@ static bool parse_generate(int argc, char **argv, struct generate_args *a)
             return false;
         }
     }
-    return true;
+    return a->tier_top > 0 || !a->tier_tail; /* the tail goes with the tier */
 }
 
 static double now(void)
@@ -163,6 +172,8 @@ static int run_speculative(const struct generate_args *a, const struct rf_model 
     }
     const struct rf_forward_options o = {.max_context = a->context,
                                          .llama_rounding = a->llama_rounding,
+                                         .tier_top = a->tier_top,
+                                         .tier_tail = a->tier_tail,
                                          .features = true,
                                          .feature_visits = {5, 23, 41, RF_VISITS}};
     struct rf_forward *f = nullptr;
@@ -215,7 +226,9 @@ static int run_generate(const struct generate_args *a, const struct rf_model *m,
     }
     struct rf_forward *f = nullptr;
     const struct rf_forward_options o = {.max_context = a->context,
-                                         .llama_rounding = a->llama_rounding};
+                                         .llama_rounding = a->llama_rounding,
+                                         .tier_top = a->tier_top,
+                                         .tier_tail = a->tier_tail};
     if (!rf_forward_create(m, &o, &f)) {
         (void)fputs("rifosh: cannot set up the forward pass\n", stderr);
         return EXIT_FAILURE;
@@ -309,16 +322,61 @@ static int generate(struct generate_args *a)
 }
 #endif
 
+/* FILE's text as token ids, comma-separated on one line (special tokens parsed, as
+ * llama-tokenize does): the TOKENS file of bench_tier and the like. Needs no GPU. */
+static int tokenize_file(const char *model, const char *path)
+{
+    struct rf_gguf gguf;
+    char error[256] = "";
+    if (!rf_gguf_open(model, &gguf, error, sizeof error)) {
+        (void)fprintf(stderr, "rifosh: %s: %s\n", model, error);
+        return EXIT_FAILURE;
+    }
+    struct rf_tokenizer t;
+    if (!rf_tokenizer_load(&gguf, &t, error, sizeof error)) {
+        (void)fprintf(stderr, "rifosh: %s\n", error);
+        rf_gguf_free(&gguf);
+        return EXIT_FAILURE;
+    }
+    uint8_t *data = nullptr;
+    size_t size = 0;
+    int32_t *ids = nullptr;
+    size_t n = SIZE_MAX;
+    if (!rf_read_file(path, &data, &size)) {
+        (void)fprintf(stderr, "rifosh: cannot read %s\n", path);
+    } else {
+        n = rf_tokenize(&t, (const char *)data, size, true, nullptr, 0);
+        ids = n != SIZE_MAX ? malloc((n > 0 ? n : 1) * sizeof *ids) : nullptr;
+        if (ids == nullptr || rf_tokenize(&t, (const char *)data, size, true, ids, n) != n) {
+            (void)fputs("rifosh: out of memory\n", stderr);
+            n = SIZE_MAX;
+        }
+    }
+    for (size_t i = 0; n != SIZE_MAX && i < n; i++) {
+        (void)printf(i + 1 < n ? "%d," : "%d\n", ids[i]);
+    }
+    free(ids);
+    free(data);
+    rf_tokenizer_free(&t);
+    rf_gguf_free(&gguf);
+    return n != SIZE_MAX ? EXIT_SUCCESS : EXIT_FAILURE;
+}
+
 static const char usage[] =
     "usage: rifosh --version\n"
+    "       rifosh tokenize MODEL FILE\n"
+    "         FILE's text as token ids, comma-separated, as llama.cpp tokenizes it\n"
 #ifdef RIFOSH_HAVE_GPU
     "       rifosh generate MODEL (TOKEN,TOKEN,... | -p TEXT | -f FILE) [-n STEPS] [--context N]\n"
     "                       [--llama-rounding] [--draft DRAFTER [--draft-n N] [--draft-p-min P]]\n"
+    "                       [--tier-top K [--tier-tail]]\n"
     "         greedy decoding from a prompt of token ids, or of text tokenized as\n"
     "         llama.cpp does (special tokens such as <|end_message|> included); with a\n"
     "         DSpark drafter, up to N tokens drafted at a time (default 7), stopping at one\n"
     "         the drafter gives less than P (default 0.8), and checked in one pass: the\n"
-    "         same text\n"
+    "         same text. --tier-top: global attention reads each query's K best keys by\n"
+    "         a 2-bit copy of the keys (and its newest 1024), not all of them; --tier-tail\n"
+    "         adds what the rest would give, from the copy. Faster past ~32K, not exact.\n"
 #endif
     ;
 
@@ -327,6 +385,9 @@ int main(int argc, char **argv)
     if (argc == 2 && strcmp(argv[1], "--version") == 0) {
         puts("rifosh " RIFOSH_VERSION);
         return EXIT_SUCCESS;
+    }
+    if (argc == 4 && strcmp(argv[1], "tokenize") == 0) {
+        return tokenize_file(argv[2], argv[3]);
     }
 #ifdef RIFOSH_HAVE_GPU
     if (argc >= 2 && strcmp(argv[1], "generate") == 0) {

@@ -131,6 +131,13 @@ set_tests_properties(cli.usage PROPERTIES
     ENVIRONMENT "${RIFOSH_TEST_ENV}"
     WILL_FAIL TRUE)
 
+# tokenize reads the GGUF's tokenizer: the small test model has none rifosh takes
+add_test(NAME cli.tokenize_refuses COMMAND rifosh tokenize
+    ${CMAKE_CURRENT_SOURCE_DIR}/data/small.gguf ${CMAKE_CURRENT_SOURCE_DIR}/CMakeLists.txt)
+set_tests_properties(cli.tokenize_refuses PROPERTIES
+    ENVIRONMENT "${RIFOSH_TEST_ENV}"
+    PASS_REGULAR_EXPRESSION "rifosh: tokenizer: ")
+
 # Sanitizer canaries: prove that each sanitizer in this build really reports its class of bug.
 if(RIFOSH_SANITIZE)
     find_package(Threads REQUIRED)

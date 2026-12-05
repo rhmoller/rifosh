@@ -199,6 +199,36 @@ top 1024 25.59 -> 24.18, with tail 27.43 -> 25.99 (exact 42.1-42.7). Fidelity ov
 steps the same to the printed digits. A mutation that picks the part by place in the list
 (`k % 4`) fails `test_batch` (tokens 1 and 3 differ).
 
+## A second text, the CLI, and prefill (2026-12-05)
+
+`rifosh tokenize MODEL FILE` prints a file's token ids, comma-separated (bench_tier's
+TOKENS). The second text is rifosh's own sources (src, kernels, tests, bench concatenated,
+1.1 MB, 437K tokens). `bench_tier`, 64 steps:
+
+| context | top | KLD mean | KLD max | top-1 | with tail: KLD mean | max | top-1 |
+|---|---|---|---|---|---|---|---|
+| 32K | 256 | 0.00009 | 0.0010 | 98.4% | 0.00006 | 0.0008 | 100% |
+| 32K | 1024 | 0.00007 | 0.0009 | 100% | 0.00004 | 0.0005 | 100% |
+| 32K | 4096 | 0.00002 | 0.0005 | 100% | 0.00002 | 0.0004 | 100% |
+| 128K | 256 | 0.0094 | 0.052 | 95.3% | 0.0034 | 0.024 | 98.4% |
+| 128K | 1024 | 0.0014 | 0.029 | 100% | 0.00065 | 0.014 | 100% |
+| 128K | 4096 | 0.0029 | 0.018 | 100% | 0.0014 | 0.014 | 100% |
+
+Code keeps closer to exact attention than the markdown at 32K; at 128K top 1024 + tail is
+100% on both texts' 64 steps (markdown 98.4% with one near tie). (128K top 4096 above top
+1024 in KLD: different positions per run, as in the table at the top; 64 steps.)
+
+`rifosh generate` takes `--tier-top K` and `--tier-tail`, and prompts up to
+RF_ATTENTION_MAX_KEYS tokens (was 4096). The first try showed what bench_tier hides (it
+fills the context exactly, then turns the tier on): with the tier from the start, prefill
+went tile by tile through scan, select and tail, 575 tok/s on a 37K-token prompt against 1390.
+Prefill batches (more than RF_BATCH_MAX tokens) now attend exactly with the tier on and
+fill it all the same; the tier is for decoding. On that prompt (the first 100 KB of the
+sources), 48 tokens: exact 26.24 ms a token, tier 1024 + tail 22.17, the same text. With the
+drafter: 13.85 -> 13.43 ms a token, the same text and drafts accepted (47 of 52).
+
+Still opt-in: two texts, 64 steps each, is a small sample for a default that changes output.
+
 ## Tests
 
 - `test_tier`: the rotation is orthonormal; codes and scales against the host (all but

@@ -196,6 +196,10 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
   (2048 a workgroup) and reads only those, in place of 257 chunk workgroups a head at 64K.
   The global visit's attention 246 -> 112 us; top 1024 23.32 -> 22.45 ms a token at 64K, 25.59 -> 24.18 at 128K.
   Batches keep each token's bits. [Entry](2026-12-04-two-tier-kv.md#the-old-keys-on-their-own-2026-12-05).
+- **Two-tier from the CLI**: `rifosh generate --tier-top K [--tier-tail]`, prompts up to 1M
+  tokens, `rifosh tokenize`; prefill attends exactly with the tier on (575 -> 1390 tok/s on
+  37K tokens). On a code text top 1024 + tail agrees with exact on every top-1 at 32K and
+  128K. [Entry](2026-12-04-two-tier-kv.md#a-second-text-the-cli-and-prefill-2026-12-05).
 
 ## Next
 

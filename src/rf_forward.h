@@ -61,7 +61,8 @@ struct rf_forward_options {
      * 0: exact attention only. Otherwise also keep the two-tier copy of the global keys and
      * values (rf_tier.h, 448 bytes a position for the 8 global visits), and let global
      * attention read only each query's tier_top best keys by it, and its newest
-     * RF_REL_EXTENT. rf_forward_set_tier_top changes how many (0: exact again).
+     * RF_REL_EXTENT. rf_forward_set_tier_top changes how many (0: exact again). Batches of
+     * more than RF_BATCH_MAX tokens (prefill) attend exactly, and fill the tier.
      */
     uint32_t tier_top;
     /*

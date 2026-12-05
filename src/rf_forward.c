@@ -733,9 +733,9 @@ static float *attention(struct rf_forward *f, const struct rf_layer *layer, int 
                                     .v_taps = v_taps,
                                     .kqv = kqv};
     /* A prefill batch's keys all go in first, then its queries in one call, on the matrix
-     * instructions; two-tier selects per tile. */
-    const bool whole =
-        f->n > RF_BATCH_MAX && !(layer->global && f->tier.keys != nullptr && f->tier_top > 0);
+     * instructions. Exact even with the tier (its rows stored all the same): tile by tile
+     * through the tier, a 37K-token prompt filled at 575 tok/s instead of 1390. */
+    const bool whole = f->n > RF_BATCH_MAX;
     for (uint32_t t0 = 0; !whole && t0 < f->n; t0 += RF_BATCH_MAX) {
         attend(f, layer, slot, t0, tau, io, true);
     }
