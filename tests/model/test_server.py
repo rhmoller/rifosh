@@ -140,9 +140,18 @@ def test_stream(s):
     check("bonjour" in content.lower(), "the streamed content: " + repr(content))
     check(len(usage) == 1 and chunks[-1]["choices"] == [] and usage[0]["completion_tokens"] > 0,
           "include_usage: one last chunk with no choices and the usage")
+    last = [c for c in chunks if c["choices"]][-1]
+    check(last.get("timings", {}).get("decode_tok_s", 0) > 0,
+          "the last choice chunk carries the timings, asked for or not")
     status, r = s.post("/v1/chat/completions", dict(body, stream=False))
     check(r["choices"][0]["message"]["content"] == content,
           "streamed and not streamed give the same content")
+    t = r["timings"]
+    check(t["prefill_tok_s"] > 0 and t["decode_tok_s"] > 0 and
+          t["prompt_n"] == r["usage"]["prompt_tokens"] -
+          r["usage"]["prompt_tokens_details"]["cached_tokens"],
+          f"timings: prefill {t['prefill_tok_s']:.0f} tok/s over {t['prompt_n']} new tokens, "
+          f"decode {t['decode_tok_s']:.0f} tok/s")
 
 
 def test_completions(s):

@@ -360,17 +360,35 @@ static bool generate(struct generation *g)
 
 /* ---------------------------------------------------------------- shared response parts */
 
+static double per_second(uint32_t n, double seconds)
+{
+    return seconds > 0 ? (double)n / seconds : 0.0;
+}
+
+/*
+ * usage, and timings: llama.cpp's names, and hipfire's prefill_tok_s and decode_tok_s (which
+ * botface reads). The prefill rate is over the tokens not taken from the cache.
+ */
+static void timings_json(struct rf_buf *b, const struct generation *g)
+{
+    const uint32_t fresh = g->n_prompt - g->n_reused;
+    const double prefill = per_second(fresh, g->prompt_seconds);
+    const double generating = per_second(g->n_generated, g->generate_seconds);
+    rf_buf_printf(b,
+                  "\"timings\":{\"prompt_n\":%u,\"prompt_ms\":%.3f,\"prompt_per_second\":%.3f,"
+                  "\"predicted_n\":%u,\"predicted_ms\":%.3f,\"predicted_per_second\":%.3f,"
+                  "\"prefill_tok_s\":%.3f,\"decode_tok_s\":%.3f}",
+                  fresh, g->prompt_seconds * 1e3, prefill, g->n_generated,
+                  g->generate_seconds * 1e3, generating, prefill, generating);
+}
+
 static void usage_json(struct rf_buf *b, const struct generation *g)
 {
     rf_buf_printf(b,
                   "\"usage\":{\"prompt_tokens\":%u,\"completion_tokens\":%u,\"total_tokens\":%u,"
-                  "\"prompt_tokens_details\":{\"cached_tokens\":%u}},"
-                  "\"timings\":{\"prompt_n\":%u,\"prompt_ms\":%.3f,\"predicted_n\":%u,"
-                  "\"predicted_ms\":%.3f,\"predicted_per_second\":%.3f}",
-                  g->n_prompt, g->n_generated, g->n_prompt + g->n_generated, g->n_reused,
-                  g->n_prompt - g->n_reused, g->prompt_seconds * 1e3, g->n_generated,
-                  g->generate_seconds * 1e3,
-                  g->generate_seconds > 0 ? (double)g->n_generated / g->generate_seconds : 0.0);
+                  "\"prompt_tokens_details\":{\"cached_tokens\":%u}},",
+                  g->n_prompt, g->n_generated, g->n_prompt + g->n_generated, g->n_reused);
+    timings_json(b, g);
 }
 
 /* "id":..,"object":..,"created":..,"model":.. */
@@ -545,8 +563,10 @@ static void chat_stream_end(struct chat *ch, const struct generation *g)
 {
     struct rf_buf b = {0};
     envelope(&b, ch->s, ch->id, "chat.completion.chunk");
-    rf_buf_printf(&b, ",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"%s\"}]}",
+    rf_buf_printf(&b, ",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"%s\"}],",
                   finish_reason(g, ch->out.n_calls > 0));
+    timings_json(&b, g); /* on the last chunk always, as llama.cpp does */
+    rf_buf_append_char(&b, '}');
     stream_event(ch->c, &b);
     if (ch->p->usage_in_stream) {
         rf_buf_truncate(&b, 0);
@@ -703,9 +723,11 @@ static void completion_end(struct completion *k, const struct generation *g)
     if (k->p->stream) {
         rf_buf_printf(&b, ",\"choices\":[{\"index\":0,\"text\":\"\",\"finish_reason\":\"%s\"}]",
                       finish_reason(g, false));
+        rf_buf_append_char(&b, ',');
         if (k->p->usage_in_stream) {
-            rf_buf_append_char(&b, ',');
             usage_json(&b, g);
+        } else {
+            timings_json(&b, g);
         }
         rf_buf_append_char(&b, '}');
         stream_event(k->c, &b);
