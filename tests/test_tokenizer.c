@@ -135,7 +135,7 @@ RF_TEST(loader_rejects_other_tokenizers_and_missing_parts)
     struct toy toy;
     char error[128];
     RF_CHECK(!toy_open(&toy, (struct toy_options){.model = "llama"}, error, sizeof error));
-    RF_CHECK(strstr(error, "GPT-4o") != nullptr);
+    RF_CHECK(strstr(error, "pre-tokenizer") != nullptr);
     toy_close(&toy);
     RF_CHECK(!toy_open(&toy, (struct toy_options){.pre = "qwen2"}, error, sizeof error));
     toy_close(&toy);

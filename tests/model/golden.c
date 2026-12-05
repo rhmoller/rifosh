@@ -185,14 +185,21 @@ const struct golden *require_golden(void)
 
 const struct rf_gguf *require_model(void)
 {
+    return require_model_from("RIFOSH_MODEL", "the stock Inkling-2-Mini-Q4_K_M.gguf");
+}
+
+const struct rf_gguf *require_model_from(const char *variable, const char *what)
+{
     static struct rf_gguf model;
     static bool loaded = false;
     if (loaded) {
         return &model;
     }
-    const char *path = getenv("RIFOSH_MODEL");
+    const char *path = getenv(variable);
     if (path == nullptr || *path == '\0') {
-        RF_SKIP("RIFOSH_MODEL is not set (the stock Inkling-2-Mini-Q4_K_M.gguf)");
+        static char reason[256];
+        (void)snprintf(reason, sizeof reason, "%s is not set (%s)", variable, what);
+        RF_SKIP(reason);
     }
     char error[1024];
     if (!rf_gguf_open(path, &model, error, sizeof error)) {

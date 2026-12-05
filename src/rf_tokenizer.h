@@ -2,8 +2,8 @@
 #define RF_TOKENIZER_H
 
 /*
- * Text to token ids, as llama.cpp's llama_tokenize gives them for Inkling 2 (byte-level BPE,
- * tokenizer.ggml.pre "inkling2", no BOS or EOS added). Step by step as llama.cpp
+ * Text to token ids, as llama.cpp's llama_tokenize gives them for Inkling 2 and Qwen4 (byte-level
+ * BPE, tokenizer.ggml.pre "inkling2" or "qwen4", no BOS or EOS added). Step by step as llama.cpp
  * (src/llama-vocab.cpp, src/unicode.cpp):
  *
  * 1. Special tokens (control, and user-defined or unknown ones if there are any) are found
@@ -12,7 +12,8 @@
  *    point from 0x80 up collapsed to its class (rf_unicode_classes.h, from llama.cpp's
  *    tables), then std::regex's ECMAScript matching, alternatives in order with
  *    backtracking. Here the regex is matched by hand. Invalid UTF-8 bytes become U+FFFD,
- *    one each.
+ *    one each. Qwen4 ("qwen4") uses Qwen3.5's regex, which llama.cpp does not run as a regex
+ *    but by its hand-written unicode_regex_split_custom_qwen35, ported here as it is.
  * 3. A word whose byte-level spelling is a token is that token (ignore_merges); otherwise
  *    BPE merges its bytes, lowest merge rank first, then leftmost.
  */
@@ -25,8 +26,15 @@
 
 struct rf_merge; /* rf_tokenizer.c */
 
+/* How text is split into words before BPE (tokenizer.ggml.pre). */
+enum rf_pre_tokenizer : uint8_t {
+    RF_PRE_GPT4O,  /* "inkling2", "gpt-4o": the GPT-4o regex, as std::regex runs it */
+    RF_PRE_QWEN35, /* "qwen4" (and "qwen35"): llama.cpp's unicode_regex_split_custom_qwen35 */
+};
+
 struct rf_tokenizer {
     struct rf_vocab vocab;
+    enum rf_pre_tokenizer pre;
     const uint8_t *types; /* tokenizer.ggml.token_type: int32 each, unaligned, in the image */
     /* token text -> id: open addressing, slots hold id + 1 (0: empty) */
     uint32_t *token_slots;
@@ -43,8 +51,8 @@ struct rf_tokenizer {
 
 /*
  * Reads the vocabulary, token types and merges from the model. False, with a message in
- * error, if the tokenizer is not byte-level BPE with the GPT-4o pre-tokenizer, or memory
- * runs out. The tokenizer points into the GGUF's file image, which must outlive it.
+ * error, if the tokenizer is not byte-level BPE with one of the pre-tokenizers above, or
+ * memory runs out. The tokenizer points into the GGUF's file image, which must outlive it.
  */
 [[nodiscard]] bool rf_tokenizer_load(const struct rf_gguf *gguf, struct rf_tokenizer *out,
                                      char *error, size_t error_size);

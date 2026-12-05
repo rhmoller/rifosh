@@ -6,6 +6,11 @@ as they are), with special tokens parsed, and for the texts that hold special to
 without. tests/model/test_tokenizer_llama.c checks that rf_tokenize gives the same ids.
 
     tools/tokenizer_fixture.py LLAMA_TOKENIZE MODEL.gguf > tests/data/tokenizer_llama.bin
+    tools/tokenizer_fixture.py LLAMA_TOKENIZE QWEN4.gguf qwen4 > tests/data/tokenizer_qwen4.bin
+
+The third argument picks the model's special tokens for the cases that use them (inkling, the
+default, or qwen4); the other texts are the same for both. Qwen4 needs a llama.cpp that knows
+its pre-tokenizer (upstream master from 2026-12, not the inkling2 branch).
 
 The texts: hand-written cases for the pre-tokenizer's corners (letter case, contractions,
 digits, whitespace runs, scripts, combining marks, emoji, invalid UTF-8, special tokens),
@@ -59,9 +64,8 @@ HAND = {
                      "\u222b\u221a \u20ac\u00a3\u00a5 \u00a9\u00ae\u2122 \u2026\u2014\u2013\n",
     "punctuation": "!!! ??? ... --- ''' \"\"\" ((())) [[]] {{}} <<>> /// \\\\ ||| @@@ ### "
                    "$$$ %%% ^^^ &&& *** ~~~ `` ;; ::\n/path/to/file\r\n//\n!/\n",
-    "special": "<|message_user|><|content_text|>Hi there<|end_message|><|message_model|>\n"
-               "<|end_message|> text<|content_thinking|>x",
-    "special_like": "<|not_a_token|> <|end_message <|end_message|",
+    "special": None,  # per model: SPECIAL
+    "special_like": None,
     "mixed_scripts": "abc\u0410\u0411\u0412abc \u4e2da\u6587b x\u65e5y 123\u4e2d \u4e2d123 "
                      "a\u0661b\n",
     "control_chars": "a\x01b\x02\x1fc\x7fd\x1ce\x1df\x0bg\x0ch\x00i\n",
@@ -73,16 +77,30 @@ HAND = {
                 "| a | b |\n|---|---|\n",
 }
 
+# The texts with special tokens, per model: (special, special_like, a token to insert).
+SPECIAL = {
+    "inkling": ("<|message_user|><|content_text|>Hi there<|end_message|><|message_model|>\n"
+                "<|end_message|> text<|content_thinking|>x",
+                "<|not_a_token|> <|end_message <|end_message|",
+                "<|end_message|>"),
+    "qwen4": ("<|im_start|>user\nHi there<|im_end|>\n<|im_start|>assistant\n<think>\nx\n</think>"
+              "\n\n<tool_call>\n{\"a\": 1}\n</tool_call><|im_end|><|endoftext|> text",
+              "<|not_a_token|> <|im_end <|im_end| <think <tool_call>>",
+              "<|im_end|>"),
+}
+
 INVALID = (b"ab\xffcd\xc3(\xe2\x82 x\xf0\x9f\x98 \xed\xa0\x80 \xc0\xaf \xf4\x90\x80\x80 "
            b"\x80\x80 end\xc3")
 
 
-def texts(llama_cpp):
+def texts(llama_cpp, flavor):
+    special, special_like, token = SPECIAL[flavor]
+    hand = dict(HAND, special=special, special_like=special_like)
     rng = random.Random(20261204)
-    cases = [(name, text.encode("utf-8")) for name, text in HAND.items()]
+    cases = [(name, text.encode("utf-8")) for name, text in hand.items()]
     cases.append(("invalid_utf8", INVALID))
-    lines = [line for text in HAND.values() for line in text.splitlines(True)]
-    inserts = ["'s", "'LL", " ", "\n\n", "  ", "\u00a0", "\u00e9", "1234", "\u0301", "<|end_message|>"]
+    lines = [line for text in hand.values() for line in text.splitlines(True)]
+    inserts = ["'s", "'LL", " ", "\n\n", "  ", "\u00a0", "\u00e9", "1234", "\u0301", token]
     for i in range(40):
         s = "".join(rng.choice(lines) for _ in range(rng.randint(1, 6)))
         k = rng.randint(0, len(s))
@@ -117,10 +135,12 @@ def tokenize(tool, model, text, special):
 
 def main():
     tool, model = sys.argv[1], sys.argv[2]
+    flavor = sys.argv[3] if len(sys.argv) > 3 else "inkling"
     llama_cpp = os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(tool))))
     records = []
-    for name, text in texts(llama_cpp):
-        for special in (True, False) if b"<|" in text else (True,):
+    for name, text in texts(llama_cpp, flavor):
+        has_special = b"<|" in text or b"<think>" in text or b"<tool_call>" in text
+        for special in (True, False) if has_special else (True,):
             records.append((special, text, tokenize(tool, model, text, special)))
     out = sys.stdout.buffer
     out.write(b"RFTK" + struct.pack("<I", len(records)))

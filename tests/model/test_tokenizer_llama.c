@@ -5,6 +5,9 @@
  * parsing, random mixes and bytes, and real prose and code. Every id must be the same.
  *
  * Needs RIFOSH_MODEL; without it the tests are skipped. Label: model.
+ *
+ * Built a second time as test_tokenizer_qwen4, with FIXTURE, MODEL_VARIABLE and CASES set
+ * for Qwen4 (tests/data/tokenizer_qwen4.bin, RIFOSH_QWEN4, 125 cases).
  */
 
 #include "golden.h"
@@ -19,6 +22,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#ifndef FIXTURE
+#define FIXTURE "tokenizer_llama.bin"
+#define MODEL_VARIABLE "RIFOSH_MODEL"
+#define MODEL_WHAT "the stock Inkling-2-Mini-Q4_K_M.gguf"
+#define CASES 120
+#endif
 
 struct fixture_case {
     bool special;
@@ -88,15 +98,15 @@ static void report(size_t index, const struct fixture_case *c, const int32_t *id
 
 static bool load(struct rf_tokenizer *t, uint8_t **data, size_t *size)
 {
-    const struct rf_gguf *m = require_model();
+    const struct rf_gguf *m = require_model_from(MODEL_VARIABLE, MODEL_WHAT);
     char error[256];
     if (m == nullptr || !rf_tokenizer_load(m, t, error, sizeof error)) {
         rf_test_fail(__FILE__, __LINE__, "no tokenizer: %s", m != nullptr ? error : "no model");
         return false;
     }
-    if (!rf_read_file(RIFOSH_TEST_DATA_DIR "/tokenizer_llama.bin", data, size) || *size < 8 ||
+    if (!rf_read_file(RIFOSH_TEST_DATA_DIR "/" FIXTURE, data, size) || *size < 8 ||
         memcmp(*data, "RFTK", 4) != 0) {
-        rf_test_fail(__FILE__, __LINE__, "cannot read tokenizer_llama.bin");
+        rf_test_fail(__FILE__, __LINE__, "cannot read " FIXTURE);
         rf_tokenizer_free(t);
         return false;
     }
@@ -132,7 +142,7 @@ RF_TEST(every_text_gives_llama_cpp_ids)
         checked++;
     }
     RF_CHECK_UINT_EQ(checked, count);
-    RF_CHECK_UINT_EQ(count, 120);
+    RF_CHECK_UINT_EQ(count, CASES);
     free(data);
     rf_tokenizer_free(&t);
 }

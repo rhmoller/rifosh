@@ -229,9 +229,10 @@ bool rf_tokenizer_load(const struct rf_gguf *gguf, struct rf_tokenizer *out, cha
     if (!rf_gguf_get_string(gguf, "tokenizer.ggml.model", &model) ||
         !rf_gguf_string_eq(model, "gpt2") ||
         !rf_gguf_get_string(gguf, "tokenizer.ggml.pre", &pre) ||
-        !(rf_gguf_string_eq(pre, "inkling2") || rf_gguf_string_eq(pre, "gpt-4o"))) {
+        !(rf_gguf_string_eq(pre, "inkling2") || rf_gguf_string_eq(pre, "gpt-4o") ||
+          rf_gguf_string_eq(pre, "qwen4"))) {
         return fail(error, error_size,
-                    "tokenizer: only byte-level BPE with the GPT-4o pre-tokenizer (inkling2)");
+                    "tokenizer: only byte-level BPE with the inkling2 or qwen4 pre-tokenizer");
     }
     const struct rf_gguf_array *types = array_of(gguf, "tokenizer.ggml.token_type", RF_GGUF_I32);
     const struct rf_gguf_array *merges = array_of(gguf, "tokenizer.ggml.merges", RF_GGUF_STRING);
@@ -242,6 +243,7 @@ bool rf_tokenizer_load(const struct rf_gguf *gguf, struct rf_tokenizer *out, cha
         return fail(error, error_size, "tokenizer: tokens, token types or merges unreadable");
     }
     t.types = types->data;
+    t.pre = rf_gguf_string_eq(pre, "qwen4") ? RF_PRE_QWEN35 : RF_PRE_GPT4O;
     if (!index_tokens(&t) || !index_merges(&t, merges) || !index_special(&t)) {
         rf_tokenizer_free(&t);
         return fail(error, error_size, "tokenizer: out of memory");
@@ -331,6 +333,7 @@ static constexpr unsigned flag_letter = 4U; /* \p{L}: A-Z, a-z, or a non-ASCII l
 static constexpr unsigned flag_digit = 8U;  /* \p{N}: 0-9, or a non-ASCII number */
 static constexpr unsigned flag_upper = 16U; /* (?=[\p{L}\p{M}])[^a-z]: A-Z, letter, mark */
 static constexpr unsigned flag_lower = 32U; /* (?=[\p{L}\p{M}])[^A-Z]: a-z, letter, mark */
+static constexpr unsigned flag_mark = 64U;  /* \p{M}: a non-ASCII combining mark */
 
 static enum rf_unicode_class class_of(uint32_t cp)
 {
@@ -370,7 +373,7 @@ static unsigned flags_of(uint32_t cp)
     case RF_UC_LETTER:
         return flag_letter | flag_upper | flag_lower;
     case RF_UC_MARK:
-        return flag_upper | flag_lower;
+        return flag_upper | flag_lower | flag_mark;
     case RF_UC_NUMBER:
         return flag_digit;
     default:
@@ -511,6 +514,79 @@ static size_t match_at(const struct piece *p, size_t i)
         return space_end - i; /* \s+(?!\S) whole at the end; else \s+ */
     }
     return space_end - 1 - i; /* \s+(?!\S): all but the last, which a non-space follows */
+}
+
+/*
+ * Qwen3.5's regex, as llama.cpp's unicode_regex_split_custom_qwen35 (src/unicode.cpp) matches
+ * it, branch for branch:
+ *   (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}|
+ *    ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
+ * The length of the word at i, at least 1: where nothing matches, one code point is a word
+ * of its own. The contraction's letters are compared after unicode_tolower; no non-ASCII code
+ * point lowercases to s, t, m, d, r, e, v or l, so ASCII case folding is the same.
+ */
+static unsigned ascii_lower(uint32_t cp)
+{
+    return cp >= 'A' && cp <= 'Z' ? cp - 'A' + 'a' : cp;
+}
+
+/* (?i:'s|'t|'re|'ve|'m|'ll|'d) at i: its length, or 0. */
+static size_t qwen35_contraction(const struct piece *p, size_t i)
+{
+    if (p->cp[i] != '\'' || i + 1 >= p->n) {
+        return 0;
+    }
+    const unsigned a = ascii_lower(p->cp[i + 1]);
+    if (a == 's' || a == 't' || a == 'm' || a == 'd') {
+        return 2;
+    }
+    const unsigned b = i + 2 < p->n ? ascii_lower(p->cp[i + 2]) : 0U;
+    if ((a == 'r' && b == 'e') || (a == 'v' && b == 'e') || (a == 'l' && b == 'l')) {
+        return 3;
+    }
+    return 0;
+}
+
+/* \s*[\r\n]+|\s+(?!\S)|\s+ at i, else one code point. */
+static size_t qwen35_spaces(const struct piece *p, size_t i)
+{
+    const size_t space_end = run(p, i, flag_space);
+    for (size_t j = space_end; j > i; j--) { /* \s*[\r\n]+: to the last \r or \n */
+        if (has(p, j - 1, flag_crlf)) {
+            return j - i;
+        }
+    }
+    if (space_end - i > 1 && space_end < p->n) {
+        return space_end - 1 - i; /* \s+(?!\S) */
+    }
+    return space_end > i ? space_end - i : 1;
+}
+
+static size_t match_qwen35(const struct piece *p, size_t i)
+{
+    const size_t contraction_size = qwen35_contraction(p, i);
+    if (contraction_size > 0) {
+        return contraction_size;
+    }
+    const unsigned word = flag_letter | flag_mark;
+    if (!has(p, i, flag_crlf | flag_digit) && (has(p, i, word) || has(p, i + 1, word))) {
+        return run(p, i + 1, word) - i;
+    }
+    if (has(p, i, flag_digit)) {
+        return 1;
+    }
+    /* llama.cpp tests the code point after a space even past the piece's end, where it has
+     * no flags: a lone space at the end takes this branch, a word of 1 all the same */
+    const unsigned other = flag_space | flag_letter | flag_mark | flag_digit;
+    const size_t start = p->cp[i] == ' ' ? i + 1 : i;
+    if (!has(p, start, other)) {
+        size_t e = start;
+        while (e < p->n && !has(p, e, other)) {
+            e++;
+        }
+        return run(p, e, flag_crlf) - i;
+    }
+    return qwen35_spaces(p, i);
 }
 
 /* ---------------------------------------------------------------- BPE */
@@ -759,7 +835,7 @@ static bool tokenize_piece(const struct rf_tokenizer *t, struct work *w, const c
     const struct piece p = {w->cp, w->f, n};
     size_t gap = 0; /* where the code points no match took start */
     for (size_t i = 0; i < n;) {
-        const size_t len = match_at(&p, i);
+        const size_t len = t->pre == RF_PRE_QWEN35 ? match_qwen35(&p, i) : match_at(&p, i);
         if (len == 0) {
             i++;
             continue;

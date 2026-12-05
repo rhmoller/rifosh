@@ -1,10 +1,10 @@
 /*
  * Tokenizes arbitrary bytes with the toy vocabulary (tests/toy_tokenizer.h), with special
- * tokens parsed and not. AddressSanitizer catches reads or writes outside the buffers (the
- * BPE scratch is sized from the word); the checks hold rf_tokenize to its contract:
- * the count does not depend on the capacity, every id is in the vocabulary, and decoding the
- * ids gives back the input, each invalid UTF-8 byte as U+FFFD (the toy vocabulary has a
- * token for every byte, so nothing is dropped).
+ * tokens parsed and not, through both pre-tokenizers (GPT-4o's regex and Qwen3.5's).
+ * AddressSanitizer catches reads or writes outside the buffers (the BPE scratch is sized from the
+ * word); the checks hold rf_tokenize to its contract: the count does not depend on the capacity,
+ * every id is in the vocabulary, and decoding the ids gives back the input, each invalid UTF-8 byte
+ * as U+FFFD (the toy vocabulary has a token for every byte, so nothing is dropped).
  */
 
 #include "fuzz_target.h"
@@ -66,20 +66,22 @@ static size_t expected_text(const uint8_t *s, size_t n, uint8_t *out)
     return w;
 }
 
-static const struct rf_tokenizer *toy(void)
+/* The toy tokenizer with pre-tokenizer `which`: 0 GPT-4o ("inkling2"), 1 Qwen3.5 ("qwen4"). */
+static const struct rf_tokenizer *toy(size_t which)
 {
-    static struct rf_tokenizer t;
-    static bool ready = false;
-    if (!ready) {
-        static struct toy_image image; /* the tokenizer points into both */
-        static struct rf_gguf gguf;
+    static struct rf_tokenizer t[2];
+    static bool ready[2] = {false, false};
+    if (!ready[which]) {
+        static struct toy_image image[2]; /* the tokenizer points into both */
+        static struct rf_gguf gguf[2];
         char error[128];
-        image = toy_build((struct toy_options){0});
-        FUZZ_ASSERT(rf_gguf_parse(image.bytes, image.size, &gguf, error, sizeof error));
-        FUZZ_ASSERT(rf_tokenizer_load(&gguf, &t, error, sizeof error));
-        ready = true; /* kept for the process's life, as libFuzzer runs many inputs */
+        image[which] = toy_build((struct toy_options){.pre = which == 0 ? nullptr : "qwen4"});
+        FUZZ_ASSERT(rf_gguf_parse(image[which].bytes, image[which].size, &gguf[which], error,
+                                  sizeof error));
+        FUZZ_ASSERT(rf_tokenizer_load(&gguf[which], &t[which], error, sizeof error));
+        ready[which] = true; /* kept for the process's life, as libFuzzer runs many inputs */
     }
-    return &t;
+    return &t[which];
 }
 
 static void check(const struct rf_tokenizer *t, const uint8_t *data, size_t size, bool special)
@@ -109,8 +111,10 @@ static void check(const struct rf_tokenizer *t, const uint8_t *data, size_t size
 
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 {
-    const struct rf_tokenizer *t = toy();
-    check(t, data, size, true);
-    check(t, data, size, false);
+    for (size_t which = 0; which < 2; which++) {
+        const struct rf_tokenizer *t = toy(which);
+        check(t, data, size, true);
+        check(t, data, size, false);
+    }
     return 0;
 }

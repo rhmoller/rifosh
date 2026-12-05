@@ -186,6 +186,10 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
   compiler) and branch-free; gate+up writes f16 for the down kernels, prefill attention its
   gated output as f16 for the output projection. Same sums. Kernels 1290 → ~1210 ms per 2048
   tokens: ~1740 tok/s. [Entry](2026-12-04-prefill.md#the-inputs-f16-a-block-ahead-2026-12-05).
+- **Qwen4, 1/9: tokenizer**: the `qwen4` pre-tokenizer (llama.cpp's hand-written Qwen3.5
+  splitter, ported), every id of 125 texts as llama.cpp master gives them. Reference: a
+  llama.cpp master worktree, as the inkling2 checkout cannot load Qwen4.
+  [Plan](2026-12-05-qwen4.md).
 - **Server, 5/5: `rifosh serve`**: the OpenAI API (chat completions with tools and
   reasoning, completions, models; streamed or not) over HTTP, in C with no new dependencies.
   Greedy requests use the drafter; a request that continues the cached conversation reuses it

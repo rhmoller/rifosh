@@ -66,6 +66,9 @@ const struct golden *require_golden(void);
  */
 const struct rf_gguf *require_model(void);
 
+/* The same for the model file another variable names (one model a process); what says which. */
+const struct rf_gguf *require_model_from(const char *variable, const char *what);
+
 /* The entry with this step and name, or null. */
 const struct entry *golden_find(const struct golden *g, int step, const char *name);
 
