@@ -501,6 +501,18 @@ GB/s), a block of 7 drafts 6.35 → 6.06 ms; same bits (`markov_pick_matches_ref
 `test_spec`). With the mix change of the same day (mix-kernel note), speculative tok/s: code
 95.1 → 95.8, C 80.3 → 81.3, JSON 118.1 → 120.8, prose 52.3 → 52.9, France 50.6 → 51.1.
 
+Four-bit w2 to halve the pick's 54 MB (tried by snapping w2 to a 4-bit grid in the load-time
+quantizer, then Q8_0 as before), drafts accepted on the five prompts:
+
+| w2 | code | C | JSON | prose | France (tokens a target pass) |
+|---|---|---|---|---|---|
+| Q8_0 | 4.10 | 3.05 | 7.11 | 1.31 | 1.13 |
+| 4-bit, amax / 7 | 4.10 | 2.98 | 7.11 | 1.30 | 1.13 |
+| 4-bit, ggml Q4_0's grid | 3.97 | 2.91 | 7.11 | 1.30 | 1.13 |
+
+Not kept: ~0.9 ms a block at best, and one extra target pass (~37 ms) eats ~40 blocks'
+saving.
+
 A scan of every kernel's ISA for `s_waitcnt vmcnt(0|1)` followed by more global loads finds
 the batch attention kernels (`attention_kernel<2..8>`, 18-79 such waits) and the llama-rounding
 kernels; not looked into yet.

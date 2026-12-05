@@ -179,6 +179,9 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
   The dense GEMM with two row groups a wave (each input fragment feeds both): 211 → 200 ms,
   same sums; 2048 tokens ~1638 tok/s, 512 1350, 4096 1603.
   [Entry](2026-12-04-prefill.md#two-row-groups-in-the-dense-kernel-2026-12-05).
+  The Q5_0 down kernel likewise (146 → 132 ms; Q8_0 lost with it and is unchanged): 2048
+  tokens ~1663 tok/s. Prefill attention's relative bias is ~44 of its 145 ms (VALU), not
+  its loads. [Entry](2026-12-04-prefill.md#row-groups-for-the-expert-kernels-and-the-attention-bias-2026-12-05).
 - **Drafter attention once per KV head**: a block of 7 drafts at 128K, 35.1 → 14.0 ms
   (1K: 9.9 → 8.9). [Entry](2026-12-04-long-context-attention.md#the-drafter-past-16k-keys).
   [Entry](2026-12-04-two-tier-kv.md).
@@ -187,9 +190,11 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
 
 1. Cheaper rounds: on the code prompt a round is ~44 ms for 4.1 tokens, the target's batch
    most of it (its grouped MoE reads each distinct expert near the bus); the drafter ~6 ms
-   (Markov pick 1.9, base logits 1.9, its Q8_0 layers 1.4); ~2.5 ms of launch gaps. Then
+   (Markov pick 1.9, base logits 1.9, its Q8_0 layers 1.4; a 4-bit w2 costs acceptance,
+   [entry](2026-12-04-batch-segments.md#the-markov-pick-loads-up-front-2026-12-05)); ~2.5 ms
+   of launch gaps. Then
    the remaining ~580 launches a token.
-2. Prefill (~1638 tok/s in batches of 2048; llama.cpp 936-971): the GEMMs at ~45-50% of the
+2. Prefill (~1663 tok/s in batches of 2048; llama.cpp 936-971): the GEMMs at ~45-50% of the
    measured WMMA peak are ~65% of its kernel time; their dequantization serializes with the
    products, [entry](2026-12-04-prefill.md#next).
 3. Long context, the rest: the 8

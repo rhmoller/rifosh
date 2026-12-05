@@ -613,8 +613,11 @@ __global__ __launch_bounds__(threads) void moe_gemm_situ_q4_k_kernel(
 // Q8_0: 34-byte blocks, d then 32 signed bytes. Q5_0: 22-byte blocks, d, 4 bytes of fifth
 // bits, 16 bytes of nibbles (weights i and i + 16 in byte i). A fragment: weights 16 h ..
 // 16 h + 15 of a block, from its 2-byte aligned bytes, joined from halves (b_joined).
+// groups: row groups of 16 a wave in moe_gemm_down_kernel (ms a 2048-token prefill, 1 / 2
+// groups: Q8_0 113 / 133, Q5_0 146 / 132)
 struct q8_0_format {
     static constexpr unsigned bytes = 34;
+    static constexpr unsigned groups = 1;
 
     __device__ static half16 fragment(const uint8_t *block, unsigned h)
     {
@@ -641,6 +644,7 @@ struct q8_0_format {
 
 struct q5_0_format {
     static constexpr unsigned bytes = 22;
+    static constexpr unsigned groups = 2;
 
     __device__ static half16 fragment(const uint8_t *block, unsigned h)
     {
@@ -671,9 +675,28 @@ struct q5_0_format {
 
 constexpr unsigned down_width = 128; // k per LDS fill: 4 blocks of 32
 
+// A row group's results: y[pick * rows + r] for rows r0 .. r0 + 15.
+__device__ void write_picks(const float8 (&acc)[moe_tiles], unsigned r0, uint32_t rows,
+                            const uint32_t *pick, uint32_t count, float *y)
+{
+    const unsigned lane = threadIdx.x % wave;
+#pragma unroll
+    for (unsigned t = 0; t < moe_tiles; t++) {
+        const unsigned i = 16 * t + lane % 16;
+#pragma unroll
+        for (unsigned v = 0; v < 8; v++) {
+            const unsigned out = r0 + 2 * v + lane / 16;
+            if (i < count && out < rows) {
+                y[static_cast<size_t>(pick[i]) * rows + out] = acc[t][v];
+            }
+        }
+    }
+}
+
 // Workgroup (row tile, pick tile): y[pick * rows + r] = row r of the tile's expert times the
-// pick's input (x + pick * k).
-template <typename Format>
+// pick's input (x + pick * k). A wave takes Groups groups of 16 rows, each input fragment
+// feeding all of them.
+template <typename Format, unsigned Groups>
 __global__ __launch_bounds__(threads) void moe_gemm_down_kernel(const uint8_t *weights,
                                                                 size_t expert_stride, uint32_t rows,
                                                                 uint32_t k,
@@ -687,37 +710,42 @@ __global__ __launch_bounds__(threads) void moe_gemm_down_kernel(const uint8_t *w
     }
     const uint32_t count = tile_picks(sorted, blockIdx.y, pick);
     const unsigned lane = threadIdx.x % wave;
-    const unsigned r0 = blockIdx.x * tile_rows + threadIdx.x / wave * 16;
-    const unsigned r = min(r0 + lane % 16, rows - 1);
+    const unsigned r0 = blockIdx.x * tile_rows * Groups + threadIdx.x / wave * 16 * Groups;
     const uint32_t blocks = k / 32;
-    const uint8_t *row = weights + sorted->tile_expert[blockIdx.y] * expert_stride +
-                         static_cast<size_t>(r) * blocks * Format::bytes;
-    float8 acc[moe_tiles] = {};
+    const uint8_t *row[Groups];
+#pragma unroll
+    for (unsigned grp = 0; grp < Groups; grp++) {
+        const unsigned r = min(r0 + 16 * grp + lane % 16, rows - 1);
+        row[grp] = weights + sorted->tile_expert[blockIdx.y] * expert_stride +
+                   static_cast<size_t>(r) * blocks * Format::bytes;
+    }
+    float8 acc[Groups][moe_tiles] = {};
     for (uint32_t k0 = 0; k0 < k; k0 += down_width) {
         __syncthreads();
         load_picks<down_width>(x, k, 1, pick, count, k0, xs);
         __syncthreads();
 #pragma unroll
         for (unsigned c = 0; c < down_width / 16; c++) {
-            const half16 a = Format::fragment(
-                row + static_cast<size_t>((k0 + 16 * c) / 32) * Format::bytes, c % 2);
+            half16 a[Groups];
+#pragma unroll
+            for (unsigned grp = 0; grp < Groups; grp++) {
+                a[grp] = Format::fragment(
+                    row[grp] + static_cast<size_t>((k0 + 16 * c) / 32) * Format::bytes, c % 2);
+            }
 #pragma unroll
             for (unsigned t = 0; t < moe_tiles; t++) {
-                acc[t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(
-                    a, b_joined(&xs[16 * t + lane % 16][size_t{16} * c]), acc[t]);
+                const half16 b = b_joined(&xs[16 * t + lane % 16][size_t{16} * c]);
+#pragma unroll
+                for (unsigned grp = 0; grp < Groups; grp++) {
+                    acc[grp][t] =
+                        __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a[grp], b, acc[grp][t]);
+                }
             }
         }
     }
 #pragma unroll
-    for (unsigned t = 0; t < moe_tiles; t++) {
-        const unsigned i = 16 * t + lane % 16;
-#pragma unroll
-        for (unsigned v = 0; v < 8; v++) {
-            const unsigned out = r0 + 2 * v + lane / 16;
-            if (i < count && out < rows) {
-                y[static_cast<size_t>(pick[i]) * rows + out] = acc[t][v];
-            }
-        }
+    for (unsigned grp = 0; grp < Groups; grp++) {
+        write_picks(acc[grp], r0 + 16 * grp, rows, pick, count, y);
     }
 }
 
@@ -739,8 +767,9 @@ hipError_t launch_down(const uint8_t *weights, size_t expert_stride, uint32_t ro
     if (rows == 0 || n_picks == 0) {
         return hipSuccess;
     }
-    const dim3 grid((rows + tile_rows - 1) / tile_rows, rf_moe_max_tiles(n_picks));
-    moe_gemm_down_kernel<Format>
+    const unsigned rows_a_tile = tile_rows * Format::groups;
+    const dim3 grid((rows + rows_a_tile - 1) / rows_a_tile, rf_moe_max_tiles(n_picks));
+    moe_gemm_down_kernel<Format, Format::groups>
         <<<grid, threads, 0, stream>>>(weights, expert_stride, rows, k, sorted, x, y);
     return hipGetLastError();
 }
