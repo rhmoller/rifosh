@@ -186,6 +186,9 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
   compiler) and branch-free; gate+up writes f16 for the down kernels, prefill attention its
   gated output as f16 for the output projection. Same sums. Kernels 1290 → ~1210 ms per 2048
   tokens: ~1740 tok/s. [Entry](2026-12-04-prefill.md#the-inputs-f16-a-block-ahead-2026-12-05).
+- **Server, 1/5: JSON** (`rf_json`, `rf_buf`): a strict parser and a writer that spells
+  values as Python's json.dumps does (the chat templates' tojson); tests against its output, a
+  fuzzer (11M runs clean). [Plan](2026-12-05-server.md).
 - **Cleanup: ops.hip split** into ops, mix, control and attention files with a shared header;
   every kernel's ISA identical. [Entry](2026-12-05-cleanup.md).
 - **Cleanup: rf_forward.c tidied** (shared builders for the router and attention-prep

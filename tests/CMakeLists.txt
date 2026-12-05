@@ -20,6 +20,7 @@ rifosh_add_test(test_quant test_quant.c)
 rifosh_add_test(test_gguf test_gguf.c)
 rifosh_add_test(test_vocab test_vocab.c)
 rifosh_add_test(test_tokenizer test_tokenizer.c)
+rifosh_add_test(test_json test_json.c)
 target_link_libraries(test_quant PRIVATE m)
 
 # GPU tests run on the real GPU in every preset built with RIFOSH_HIP, and report "Not Run"
