@@ -2,11 +2,15 @@
 #define RF_QWEN4_FORWARD_H
 
 /*
- * The Qwen4 forward pass on the GPU, one token at a time: token id in, logits out. It follows
+ * The Qwen4 forward pass on the GPU: token ids in, logits out. It follows
  * llama.cpp master's graph (src/models/qwen4exp.cpp, notes/2026-12-05-qwen4.md): the embedding
  * as 4 hyper-connection streams; 40 layers, each a token mixer (Gated DeltaNet, or attention
  * every 4th layer) and a mixture of experts, each behind a hyper-connection mixer; the PLE
  * n-gram embeddings before layer 1's mixer; the final mixer and the output.
+ *
+ * Tokens go in batches of up to RF_QWEN4_BATCH_MAX at consecutive positions, from 0. A
+ * batch gives each token the same bits as running its tokens one at a time: every kernel does
+ * each token's arithmetic as it would alone.
  *
  * Attention is dense: llama.cpp's sparse selection (QSA) picks every block up to 2048 + 3
  * positions, so the two agree there; past it they do not (milestone 6).
@@ -22,10 +26,15 @@
  * for those outside the layers; nth tells apart a name a layer repeats (0: the token mixer's
  * hyper-connection mixer, 1: the MoE's; "Kcur" 0 before rope, 1 after). After the stream has
  * been synchronized; data is a device pointer to count values: int32 for "ffn_moe_topk", float
- * otherwise. The callback may overwrite them; the pass goes on from what it leaves there.
+ * otherwise. For a batch of n tokens count is n times one token's, token after token. The
+ * callback may overwrite them; the pass goes on from what it leaves there.
  */
 typedef void (*rf_qwen4_trace_fn)(void *ctx, const char *name, int layer, int nth, void *data,
                                   size_t count);
+
+enum {
+    RF_QWEN4_BATCH_MAX = 8 /* tokens of rf_qwen4_forward_batch */
+};
 
 struct rf_qwen4_forward_options {
     uint32_t max_context; /* tokens */
@@ -52,10 +61,15 @@ void rf_qwen4_forward_free(struct rf_qwen4_forward *f);
 [[nodiscard]] uint32_t rf_qwen4_forward_position(const struct rf_qwen4_forward *f);
 
 /*
- * Runs one token at the next position. logits, if not null, receives RF_QWEN4_VOCAB floats;
- * argmax, if not null, the most likely next token (the first of equal logits). With both null
- * the output projection is skipped. False on a bad token, a HIP error or a full context.
+ * Runs n tokens (1 to RF_QWEN4_BATCH_MAX) at the next n positions. logits, if not null,
+ * receives n x RF_QWEN4_VOCAB floats; argmax, if not null, each token's most likely next token
+ * (the first of equal logits). With both null the output projection is skipped. False on a
+ * bad token or count, a HIP error or a full context.
  */
+[[nodiscard]] bool rf_qwen4_forward_batch(struct rf_qwen4_forward *f, const int32_t *tokens,
+                                          uint32_t n, float *logits, int32_t *argmax);
+
+/* rf_qwen4_forward_batch of one token. */
 [[nodiscard]] bool rf_qwen4_forward_token(struct rf_qwen4_forward *f, int32_t token, float *logits,
                                           int32_t *argmax);
 

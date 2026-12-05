@@ -4,9 +4,10 @@
  * compared with llama.cpp's of the same name, layer and occurrence, for that token, and each
  * step's greedy token must be llama.cpp's.
  *
- * Three runs: teacher-forced (each traced tensor replaced by llama.cpp's, so that every op is
- * checked on llama.cpp's inputs) with llama.cpp's input rounding; free-running with the
- * rounding; and free-running in f32, as rifosh runs by default.
+ * Teacher-forced runs (each traced tensor replaced by llama.cpp's, so that every op is checked
+ * on llama.cpp's inputs) with llama.cpp's input rounding, a token at a time and each step as one
+ * batch; free-running with the rounding and in f32, as rifosh runs by default. Then batches
+ * against single tokens: the same bits.
  *
  * Needs RIFOSH_QWEN4, RIFOSH_QWEN4_GOLDEN_DIR and a GPU. Labels: model, gpu.
  * RIFOSH_TRACE_VERBOSE=1 prints every comparison.
@@ -44,7 +45,8 @@ struct name_stats {
 struct run {
     const struct golden *g;
     int step;
-    size_t token;
+    size_t token; /* the batch's first token in the step */
+    size_t batch; /* and its tokens */
     bool force;
     float *host;
     struct name_stats names[MAX_NAMES];
@@ -96,18 +98,27 @@ static void compare(void *ctx, const char *name, int layer, int nth, void *data,
         return;
     }
     const size_t step_tokens = r->g->input_tokens[r->step];
-    const size_t columns = t.count / count;
-    if (t.count % count != 0 || (columns != step_tokens && columns != 1)) {
+    const size_t per_token = count / r->batch;
+    const size_t columns = t.count / per_token;
+    if (count % r->batch != 0 || t.count % per_token != 0 ||
+        (columns != step_tokens && columns != 1)) {
         rf_test_fail(__FILE__, __LINE__, "%s#%d: golden has %zu values, not %zu a token", full, nth,
-                     t.count, count);
+                     t.count, per_token);
         rf_tensor_free(&t);
         return;
     }
-    if (columns == 1 && r->token != step_tokens - 1) {
-        rf_tensor_free(&t); /* only the last token's was kept */
-        return;
+    /* llama.cpp kept only the step's last token of some: compare that one alone */
+    size_t first = r->token;
+    if (columns == 1) {
+        if (r->token + r->batch != step_tokens) {
+            rf_tensor_free(&t);
+            return;
+        }
+        first = step_tokens - 1;
+        data = (char *)data + (r->batch - 1) * per_token * sizeof(float);
+        count = per_token;
     }
-    const float *want = (const float *)t.data + (columns == 1 ? 0 : r->token) * count;
+    const float *want = (const float *)t.data + (columns == 1 ? 0 : first) * per_token;
     if (!RF_HIP_CHECK(hipMemcpy(r->host, data, count * sizeof(float), hipMemcpyDeviceToHost))) {
         rf_tensor_free(&t);
         return;
@@ -177,7 +188,8 @@ static struct rf_qwen4_model *model(void)
     return m;
 }
 
-/* The step's last token: its greedy token must be llama.cpp's; returns max |logit - golden|. */
+/* The step's last token: its greedy token must be llama.cpp's; returns max |logit - golden|.
+ * logits: that token's. */
 static double check_step(const struct golden *g, int step, int32_t next, const float *logits)
 {
     if (!RF_CHECK(next == g->next_token[step])) {
@@ -197,19 +209,25 @@ static double check_step(const struct golden *g, int step, int32_t next, const f
     return worst;
 }
 
+struct golden_run {
+    bool rounding;
+    bool traced;
+    bool batched; /* each step's tokens as one batch */
+};
+
 /* Feeds the dump's steps; checks every step's greedy token. Returns the worst max |logit
  * difference| of the steps' last tokens (infinite if the pass failed). */
-static double run_golden(const struct rf_qwen4_model *m, struct run *r, bool rounding, bool traced)
+static double run_golden(const struct rf_qwen4_model *m, struct run *r, struct golden_run how)
 {
     const struct golden *g = r->g;
     const struct rf_qwen4_forward_options o = {
         .max_context = 64,
-        .llama_rounding = rounding,
-        .trace = traced ? compare : nullptr,
+        .llama_rounding = how.rounding,
+        .trace = how.traced ? compare : nullptr,
         .trace_ctx = r,
     };
     struct rf_qwen4_forward *f = nullptr;
-    float *logits = malloc(RF_QWEN4_VOCAB * sizeof *logits);
+    float *logits = malloc((size_t)RF_QWEN4_BATCH_MAX * RF_QWEN4_VOCAB * sizeof *logits);
     if (logits == nullptr || !RF_CHECK(rf_qwen4_forward_create(m, &o, &f))) {
         free(logits);
         return (double)INFINITY;
@@ -218,14 +236,19 @@ static double run_golden(const struct rf_qwen4_model *m, struct run *r, bool rou
     bool ok = true;
     for (int step = 0; step < g->steps && ok; step++) {
         r->step = step;
-        for (size_t t = 0; t < g->input_tokens[step] && ok; t++) {
+        const size_t tokens = g->input_tokens[step];
+        const size_t batch = how.batched ? tokens : 1;
+        for (size_t t = 0; t < tokens && ok; t += batch) {
             r->token = t;
-            const bool last = t + 1 == g->input_tokens[step];
-            int32_t next = -1;
-            ok = RF_CHECK(rf_qwen4_forward_token(f, g->tokens[step][t], last ? logits : nullptr,
-                                                 last ? &next : nullptr));
+            r->batch = batch;
+            const bool last = t + batch == tokens;
+            int32_t next[RF_QWEN4_BATCH_MAX];
+            ok = RF_CHECK(batch <= RF_QWEN4_BATCH_MAX) &&
+                 RF_CHECK(rf_qwen4_forward_batch(f, g->tokens[step] + t, (uint32_t)batch,
+                                                 last ? logits : nullptr, last ? next : nullptr));
             if (ok && last) {
-                const double d = check_step(g, step, next, logits);
+                const size_t at = batch - 1;
+                const double d = check_step(g, step, next[at], logits + at * RF_QWEN4_VOCAB);
                 worst = d > worst ? d : worst;
             }
         }
@@ -241,7 +264,7 @@ static const struct golden *golden(void)
                                "tools/golden.sh with llama.cpp master and Qwen4");
 }
 
-RF_TEST(teacher_forced_ops_match_llama_cpp)
+static void teacher_forced(bool batched)
 {
     const struct rf_qwen4_model *m = model();
     const struct golden *g = golden();
@@ -255,10 +278,13 @@ RF_TEST(teacher_forced_ops_match_llama_cpp)
     }
     r->g = g;
     r->force = true;
-    r->host = malloc(RF_QWEN4_VOCAB * sizeof *r->host);
+    r->host = malloc((size_t)RF_QWEN4_BATCH_MAX * RF_QWEN4_VOCAB * sizeof *r->host);
     if (r->host != nullptr) {
-        const double logits = run_golden(m, r, true, true);
-        print_stats("teacher-forced, llama.cpp's rounding:", r);
+        const double logits = run_golden(
+            m, r, (struct golden_run){.rounding = true, .traced = true, .batched = batched});
+        print_stats(batched ? "teacher-forced, llama.cpp's rounding, a batch a step:"
+                            : "teacher-forced, llama.cpp's rounding:",
+                    r);
         printf("    logits: max |difference| %.3g\n", logits);
         for (size_t i = 0; i < r->n_names; i++) {
             const struct name_stats *s = &r->names[i];
@@ -274,6 +300,16 @@ RF_TEST(teacher_forced_ops_match_llama_cpp)
     free(r);
 }
 
+RF_TEST(teacher_forced_ops_match_llama_cpp)
+{
+    teacher_forced(false);
+}
+
+RF_TEST(teacher_forced_batches_match_llama_cpp)
+{
+    teacher_forced(true);
+}
+
 RF_TEST(free_running_picks_llama_cpp_tokens)
 {
     const struct rf_qwen4_model *m = model();
@@ -282,8 +318,110 @@ RF_TEST(free_running_picks_llama_cpp_tokens)
         return;
     }
     struct run r = {.g = g};
-    const double rounded = run_golden(m, &r, true, false);
-    const double f32 = run_golden(m, &r, false, false);
+    const double rounded = run_golden(m, &r, (struct golden_run){.rounding = true});
+    const double f32 = run_golden(m, &r, (struct golden_run){0});
     printf("  free-running: logits max |difference| %.3g with llama.cpp's rounding, %.3g in f32\n",
            rounded, f32);
+}
+
+enum {
+    SEQUENCE = 24 /* tokens of the batch test */
+};
+
+/* Greedy decoding from the dump's prompt, a token at a time: the tokens and each one's logits. */
+static bool run_single(const struct rf_qwen4_model *m, const struct golden *g, bool rounding,
+                       int32_t *tokens, float *logits)
+{
+    const struct rf_qwen4_forward_options o = {.max_context = SEQUENCE, .llama_rounding = rounding};
+    struct rf_qwen4_forward *f = nullptr;
+    if (!RF_CHECK(rf_qwen4_forward_create(m, &o, &f))) {
+        return false;
+    }
+    const size_t prompt = g->input_tokens[0];
+    bool ok = RF_CHECK(prompt < SEQUENCE);
+    for (size_t i = 0; i < prompt && ok; i++) {
+        tokens[i] = (int32_t)g->tokens[0][i];
+    }
+    for (size_t i = 0; i < SEQUENCE && ok; i++) {
+        int32_t next = 0;
+        ok = RF_CHECK(rf_qwen4_forward_token(f, tokens[i], logits + i * RF_QWEN4_VOCAB, &next));
+        if (i + 1 >= prompt && i + 1 < SEQUENCE) {
+            tokens[i + 1] = next;
+        }
+    }
+    rf_qwen4_forward_free(f);
+    return ok;
+}
+
+/* Whether a and b hold the same n floats, bit for bit. */
+static bool same_bits(const float *a, const float *b, size_t n)
+{
+    for (size_t i = 0; i < n; i++) {
+        uint32_t x = 0;
+        uint32_t y = 0;
+        memcpy(&x, a + i, sizeof x);
+        memcpy(&y, b + i, sizeof y);
+        if (x != y) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* The same tokens in batches of these sizes, over and over: each token's logits and greedy
+ * token must be the single run's, bit for bit. */
+static void check_batches(const struct rf_qwen4_model *m, bool rounding, const int32_t *tokens,
+                          const float *want, float *logits)
+{
+    static const uint32_t sizes[] = {8, 3, 1, 5, 2, 7, 4, 6};
+    const struct rf_qwen4_forward_options o = {.max_context = SEQUENCE, .llama_rounding = rounding};
+    struct rf_qwen4_forward *f = nullptr;
+    if (!RF_CHECK(rf_qwen4_forward_create(m, &o, &f))) {
+        return;
+    }
+    size_t differ = 0;
+    size_t at = 0;
+    for (size_t b = 0; at < SEQUENCE; b++) {
+        uint32_t n = sizes[b % (sizeof sizes / sizeof *sizes)];
+        n = n < SEQUENCE - at ? n : (uint32_t)(SEQUENCE - at);
+        int32_t next[RF_QWEN4_BATCH_MAX];
+        if (!RF_CHECK(rf_qwen4_forward_batch(f, tokens + at, n, logits, next))) {
+            break;
+        }
+        for (uint32_t t = 0; t < n; t++) {
+            const size_t i = at + t;
+            const float *w = want + i * RF_QWEN4_VOCAB;
+            if (!same_bits(logits + (size_t)t * RF_QWEN4_VOCAB, w, RF_QWEN4_VOCAB)) {
+                differ++;
+                printf("    position %zu (batch of %u): other logits\n", i, n);
+            }
+            if (i + 1 < SEQUENCE && i + 1 >= 5) {
+                RF_CHECK(next[t] == tokens[i + 1]);
+            }
+        }
+        at += n;
+    }
+    printf("  batches%s: %zu of %d positions with other logits\n",
+           rounding ? " with llama.cpp's rounding" : "", differ, SEQUENCE);
+    RF_CHECK(differ == 0);
+    rf_qwen4_forward_free(f);
+}
+
+RF_TEST(batches_give_single_token_bits)
+{
+    const struct rf_qwen4_model *m = model();
+    const struct golden *g = golden();
+    if (m == nullptr || g == nullptr) {
+        return;
+    }
+    int32_t tokens[SEQUENCE] = {0};
+    float *want = malloc((size_t)SEQUENCE * RF_QWEN4_VOCAB * sizeof *want);
+    float *logits = malloc((size_t)RF_QWEN4_BATCH_MAX * RF_QWEN4_VOCAB * sizeof *logits);
+    for (int rounding = 0; rounding < 2 && want != nullptr && logits != nullptr; rounding++) {
+        if (run_single(m, g, rounding != 0, tokens, want)) {
+            check_batches(m, rounding != 0, tokens, want, logits);
+        }
+    }
+    free(want);
+    free(logits);
 }

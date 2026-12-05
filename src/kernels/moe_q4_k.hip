@@ -332,6 +332,18 @@ extern "C" hipError_t rf_moe_matvec_situ_q4_k(const uint8_t *weights, size_t exp
     return launch<true>(weights, expert_stride, rows, k, ids, n_ids, x, x_stride, 1, sp, s, stream);
 }
 
+extern "C" hipError_t rf_moe_matvec_q4_k_tokens(const uint8_t *weights, size_t expert_stride,
+                                                uint32_t rows, uint32_t k, const int32_t *ids,
+                                                uint32_t n_ids, uint32_t tokens, const float *x,
+                                                size_t x_stride, float *y, hipStream_t stream)
+{
+    if (tokens == 0 || tokens > 64) {
+        return hipErrorInvalidValue;
+    }
+    return launch<false>(weights, expert_stride, rows, k, ids, n_ids * tokens, x, x_stride, n_ids,
+                         situ_params{}, y, stream);
+}
+
 extern "C" hipError_t rf_moe_matvec_situ_q4_k_tokens(const uint8_t *weights, size_t expert_stride,
                                                      uint32_t rows, uint32_t k, const int32_t *ids,
                                                      uint32_t n_ids, uint32_t tokens,

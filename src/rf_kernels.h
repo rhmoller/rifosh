@@ -68,6 +68,16 @@ extern "C" {
                                                  hipStream_t stream);
 
 /*
+ * rf_moe_matvec_q4_k for `tokens` tokens (1 to 64) of n_ids experts each: ids holds tokens *
+ * n_ids experts, token t's input is x + t * x_stride, and y gets tokens * n_ids rows of rows
+ * values. Each value is the one-token call's (x_stride 0), bit for bit.
+ */
+[[nodiscard]] hipError_t rf_moe_matvec_q4_k_tokens(const uint8_t *weights, size_t expert_stride,
+                                                   uint32_t rows, uint32_t k, const int32_t *ids,
+                                                   uint32_t n_ids, uint32_t tokens, const float *x,
+                                                   size_t x_stride, float *y, hipStream_t stream);
+
+/*
  * rf_moe_matvec_situ_q4_k for `tokens` tokens (1 to 64) of n_ids experts each: ids holds
  * tokens * n_ids experts, token t's input is x + t * x_stride, and s gets tokens * n_ids rows
  * of rows / 2 values. Each value is the one-token call's, bit for bit.

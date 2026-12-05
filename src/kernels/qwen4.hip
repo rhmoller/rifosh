@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <utility>
 
 namespace
 {
@@ -47,34 +48,32 @@ __device__ float half_at(const uint8_t *p)
 
 // --- Norm ------------------------------------------------------------------------------------
 
-__global__ __launch_bounds__(threads) void norm_kernel(const float *x, size_t x_stride,
-                                                       const float *weight, size_t w_stride,
-                                                       uint32_t n, float eps, float post, float *y,
-                                                       size_t y_stride)
+// Workgroup (row, token).
+__global__ __launch_bounds__(threads) void norm_kernel(rf_qwen4_norm_args a)
 {
-    const float *row = x + blockIdx.x * x_stride;
-    const float *w = weight != nullptr ? weight + blockIdx.x * w_stride : nullptr;
-    float *out = y + blockIdx.x * y_stride;
+    const float *row = a.x + blockIdx.y * a.x_token + blockIdx.x * a.x_stride;
+    const float *w = a.weight != nullptr ? a.weight + blockIdx.x * a.w_stride : nullptr;
+    float *out = a.y + blockIdx.y * a.y_token + blockIdx.x * a.y_stride;
     float v[norm_per_thread];
     pair_sum squares[1] = {};
 #pragma unroll
     for (unsigned j = 0; j < norm_per_thread; j++) {
         const unsigned i = threadIdx.x + j * threads;
-        v[j] = i < n ? row[i] : 0.0f;
+        v[j] = i < a.n ? row[i] : 0.0f;
         squares[0] = add_square(squares[0], v[j]);
     }
     group_sum_each(squares); // every thread has read its values: out may be row
-    const float scale = 1.0f / sqrtf(divide(squares[0], static_cast<float>(n)) + eps);
+    const float scale = 1.0f / sqrtf(divide(squares[0], static_cast<float>(a.n)) + a.eps);
 #pragma unroll
     for (unsigned j = 0; j < norm_per_thread; j++) {
         const unsigned i = threadIdx.x + j * threads;
-        if (i < n) {
+        if (i < a.n) {
             float r = v[j] * scale;
             if (w != nullptr) {
                 r = r * w[i];
             }
-            if (post != 1.0f) {
-                r = r * post;
+            if (a.post != 1.0f) {
+                r = r * a.post;
             }
             out[i] = r;
         }
@@ -83,7 +82,11 @@ __global__ __launch_bounds__(threads) void norm_kernel(const float *x, size_t x_
 
 // --- Products --------------------------------------------------------------------------------
 
-// One wave per row, 8 weights a lane at a time.
+constexpr unsigned tokens_max = RF_QWEN4_TOKENS_MAX;
+
+// One wave per row, 8 weights a lane at a time, each of the Tokens sums in its own register
+// (a template parameter: with a runtime count one token took 25 us a call, not 22).
+template <unsigned Tokens>
 __global__ __launch_bounds__(threads) void matvec_bf16_kernel(const uint16_t *weights,
                                                               uint32_t rows, uint32_t k,
                                                               const float *x, float *y)
@@ -94,28 +97,46 @@ __global__ __launch_bounds__(threads) void matvec_bf16_kernel(const uint16_t *we
         return;
     }
     const auto *w = reinterpret_cast<const uint4 *>(weights + static_cast<size_t>(row) * k);
-    float acc = 0.0f;
+    float acc[Tokens] = {};
     for (unsigned i = lane; i < k / 8; i += wave) {
         const uint4 p = w[i];
-        const float *in = x + static_cast<size_t>(i) * 8;
         const uint32_t words[4] = {p.x, p.y, p.z, p.w};
 #pragma unroll
-        for (size_t j = 0; j < 4; j++) {
-            acc += bf16_to_float(static_cast<uint16_t>(words[j] & 0xFFFFU)) * in[2 * j];
-            acc += bf16_to_float(static_cast<uint16_t>(words[j] >> 16)) * in[2 * j + 1];
+        for (size_t t = 0; t < Tokens; t++) {
+            const float *in = x + t * k + static_cast<size_t>(i) * 8;
+#pragma unroll
+            for (size_t j = 0; j < 4; j++) {
+                acc[t] += bf16_to_float(static_cast<uint16_t>(words[j] & 0xFFFFU)) * in[2 * j];
+                acc[t] += bf16_to_float(static_cast<uint16_t>(words[j] >> 16)) * in[2 * j + 1];
+            }
         }
     }
-    acc = wave_sum(acc);
-    if (lane == 0) {
-        y[row] = acc;
+#pragma unroll
+    for (size_t t = 0; t < Tokens; t++) {
+        const float sum = wave_sum(acc[t]);
+        if (lane == 0) {
+            y[t * rows + row] = sum;
+        }
     }
+}
+
+template <unsigned... Counts>
+void launch_matvec_bf16(std::integer_sequence<unsigned, Counts...> /*counts*/, unsigned tokens,
+                        dim3 grid, hipStream_t stream, const uint16_t *weights, uint32_t rows,
+                        uint32_t k, const float *x, float *y)
+{
+    // the kernel of tokens = Counts + 1
+    (void)((tokens == Counts + 1 &&
+            (matvec_bf16_kernel<Counts + 1><<<grid, threads, 0, stream>>>(weights, rows, k, x, y),
+             true)) ||
+           ...);
 }
 
 // One wave per (row, selected expert): lane l takes weights l, l + 32, l + 64, l + 96 of each
 // half block, as dequantize_row_q6_K lays them out.
 __global__ __launch_bounds__(threads) void moe_matvec_q6_k_kernel(
     const uint8_t *weights, size_t expert_stride, uint32_t rows, uint32_t k, const int32_t *ids,
-    const float *x, size_t x_stride, float *y)
+    uint32_t ids_per_x, const float *x, size_t x_stride, float *y)
 {
     const unsigned row = blockIdx.x * waves_per_group + threadIdx.x / wave;
     const unsigned lane = threadIdx.x % wave;
@@ -126,7 +147,7 @@ __global__ __launch_bounds__(threads) void moe_matvec_q6_k_kernel(
     const unsigned blocks = k / 256;
     const uint8_t *r = weights + static_cast<size_t>(ids[s]) * expert_stride +
                        static_cast<size_t>(row) * blocks * 210;
-    const float *in = x + s * x_stride;
+    const float *in = x + (s / ids_per_x) * x_stride;
     float acc = 0.0f;
     for (size_t b = 0; b < blocks; b++) {
         const uint8_t *block = r + b * 210;
@@ -166,14 +187,17 @@ __global__ void round_bf16_kernel(const float *x, uint32_t n, float *out)
 
 // --- Hyper-connections -----------------------------------------------------------------------
 
+// Grid (values, token) here and below where a kernel takes y as the token.
 __global__ void hc_low_kernel(const float *down, uint32_t rank, uint32_t n_inject, float inv_hc,
                               float *lo, float *inject)
 {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t t = blockIdx.y;
+    const float *d = down + t * (rank + n_inject);
     if (i < rank) {
-        lo[i] = silu(down[i] * inv_hc);
+        lo[t * rank + i] = silu(d[i] * inv_hc);
     } else if (i < rank + n_inject) {
-        inject[i - rank] = down[i] * inv_hc;
+        inject[t * n_inject + i - rank] = d[i] * inv_hc;
     }
 }
 
@@ -184,11 +208,13 @@ __global__ void hc_pre_kernel(const float *xn, const float *gate, uint32_t n, ui
     if (i >= n) {
         return;
     }
+    const size_t at = static_cast<size_t>(blockIdx.y) * hc * n;
     float sum = 0.0f;
     for (unsigned s = 0; s < hc; s++) {
-        sum += xn[s * n + i] * sigmoid(gate[s * n + i]);
+        const size_t here = at + static_cast<size_t>(s) * n + i;
+        sum += xn[here] * sigmoid(gate[here]);
     }
-    out[i] = scale * sum;
+    out[static_cast<size_t>(blockIdx.y) * n + i] = scale * sum;
 }
 
 __global__ void hc_post_kernel(const float *block, const float *inject, uint32_t n, uint32_t hc,
@@ -198,14 +224,16 @@ __global__ void hc_post_kernel(const float *block, const float *inject, uint32_t
     if (at >= n * hc) {
         return;
     }
-    const float w = sigmoid(inject[at / n]) * 2.0f;
-    res[at] = block[at % n] * w + res[at];
+    const size_t t = blockIdx.y;
+    const float w = sigmoid(inject[t * hc + at / n]) * 2.0f;
+    float *r = res + t * hc * n;
+    r[at] = block[t * n + at % n] * w + r[at];
 }
 
 // --- Gated DeltaNet --------------------------------------------------------------------------
 
-__global__ void ssm_conv_kernel(const float *x, const float *weight, float *history,
-                                uint32_t channels, float *out)
+__global__ void ssm_conv_kernel(const float *x, size_t x_token, const float *weight, float *history,
+                                uint32_t channels, uint32_t tokens, float *out)
 {
     const unsigned c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= channels) {
@@ -213,16 +241,22 @@ __global__ void ssm_conv_kernel(const float *x, const float *weight, float *hist
     }
     float *h = history + static_cast<size_t>(c) * 3;
     const float *w = weight + static_cast<size_t>(c) * 4;
-    const float window[4] = {h[0], h[1], h[2], x[c]};
-    float sum = 0.0f;
+    float window[4] = {h[0], h[1], h[2], 0.0f};
+    for (size_t t = 0; t < tokens; t++) {
+        window[3] = x[t * x_token + c];
+        float sum = 0.0f;
 #pragma unroll
-    for (unsigned j = 0; j < 4; j++) {
-        sum += window[j] * w[j];
+        for (unsigned j = 0; j < 4; j++) {
+            sum += window[j] * w[j];
+        }
+        out[t * channels + c] = silu(sum);
+        window[0] = window[1];
+        window[1] = window[2];
+        window[2] = window[3];
     }
-    out[c] = silu(sum);
-    h[0] = window[1];
-    h[1] = window[2];
-    h[2] = window[3];
+    h[0] = window[0];
+    h[1] = window[1];
+    h[2] = window[2];
 }
 
 __device__ float softplus(float x)
@@ -234,76 +268,82 @@ __global__ void ssm_gates_kernel(const float *ba, const float *dt, const float *
                                  float *beta, float *g)
 {
     const unsigned h = threadIdx.x;
+    const size_t t = blockIdx.x;
     if (h < heads) {
-        beta[h] = sigmoid(ba[h]);
-        g[h] = softplus(ba[heads + h] + dt[h]) * a[h];
+        beta[t * heads + h] = sigmoid(ba[t * 2 * heads + h]);
+        g[t * heads + h] = softplus(ba[t * 2 * heads + heads + h] + dt[h]) * a[h];
     }
 }
 
 constexpr unsigned delta_dim = 128;
 
 // One workgroup per value head, thread j owns column j of the state (S[i][j] for every i):
-// coalesced along j.
-__global__ __launch_bounds__(delta_dim) void delta_kernel(const float *q, const float *k,
-                                                          const float *v, const float *g,
-                                                          const float *beta, uint32_t k_heads,
-                                                          float *state, float *out)
+// coalesced along j. The state stays in memory between the passes: in registers from the
+// first token to the last it took 19.5 us a token, not 15.
+__global__ __launch_bounds__(delta_dim) void delta_kernel(rf_qwen4_delta_args a)
 {
     __shared__ float ks[delta_dim];
     __shared__ float qs[delta_dim];
-    const unsigned h = blockIdx.x;
-    const unsigned j = threadIdx.x;
-    const unsigned kh = h % k_heads;
-    ks[j] = k[kh * delta_dim + j];
-    qs[j] = q[kh * delta_dim + j];
-    __syncthreads();
-    float *s = state + static_cast<size_t>(h) * delta_dim * delta_dim + j;
-    const float decay = expf(g[h]);
-    float sk = 0.0f;
-    for (size_t i = 0; i < delta_dim; i++) {
-        const float e = s[i * delta_dim] * decay;
-        s[i * delta_dim] = e;
-        sk += e * ks[i];
+    const size_t h = blockIdx.x;
+    const size_t j = threadIdx.x;
+    const size_t kh = h % a.k_heads;
+    float *s = a.state + h * delta_dim * delta_dim + j;
+    for (size_t t = 0; t < a.tokens; t++) {
+        __syncthreads(); // the last token's ks and qs are read
+        ks[j] = a.k[t * a.qk_token + kh * delta_dim + j];
+        qs[j] = a.q[t * a.qk_token + kh * delta_dim + j];
+        __syncthreads();
+        const float decay = expf(a.g[t * a.v_heads + h]);
+        float sk = 0.0f;
+        for (size_t i = 0; i < delta_dim; i++) {
+            const float e = s[i * delta_dim] * decay;
+            s[i * delta_dim] = e;
+            sk += e * ks[i];
+        }
+        const float d = (a.v[t * a.v_token + h * delta_dim + j] - sk) * a.beta[t * a.v_heads + h];
+        float o = 0.0f;
+        for (size_t i = 0; i < delta_dim; i++) {
+            const float e = fmaf(ks[i], d, s[i * delta_dim]);
+            s[i * delta_dim] = e;
+            o += e * qs[i];
+        }
+        a.out[(t * a.v_heads + h) * delta_dim + j] =
+            o * (1.0f / sqrtf(static_cast<float>(delta_dim)));
     }
-    const float d = (v[h * delta_dim + j] - sk) * beta[h];
-    float o = 0.0f;
-    for (size_t i = 0; i < delta_dim; i++) {
-        const float e = fmaf(ks[i], d, s[i * delta_dim]);
-        s[i * delta_dim] = e;
-        o += e * qs[i];
-    }
-    out[h * delta_dim + j] = o * (1.0f / sqrtf(static_cast<float>(delta_dim)));
 }
 
 // --- Attention -------------------------------------------------------------------------------
 
 __global__ void mul_sigmoid_kernel(const float *a, const float *gate, size_t gate_stride,
-                                   uint32_t rows, uint32_t n, float *out)
+                                   size_t gate_token, uint32_t rows, uint32_t n, float *out)
 {
     const unsigned at = blockIdx.x * blockDim.x + threadIdx.x;
     if (at >= rows * n) {
         return;
     }
-    const unsigned r = at / n;
-    const unsigned i = at % n;
-    out[at] = a[at] * sigmoid(gate[r * gate_stride + i]);
+    const size_t t = blockIdx.y;
+    const size_t r = at / n;
+    const size_t i = at % n;
+    const size_t here = t * rows * n + at;
+    out[here] = a[here] * sigmoid(gate[t * gate_token + r * gate_stride + i]);
 }
 
-__global__ void rope_kernel(float *x, uint32_t head_dim, uint32_t dims, uint32_t pos,
-                            float theta_scale)
+// Workgroup (head, token).
+__global__ void rope_kernel(float *x, uint32_t heads, uint32_t head_dim, uint32_t dims,
+                            uint32_t pos, float theta_scale)
 {
     const unsigned i = threadIdx.x;
     const unsigned half = dims / 2;
     if (i >= half) {
         return;
     }
-    float theta = static_cast<float>(pos);
+    float theta = static_cast<float>(pos + blockIdx.y);
     for (unsigned t = 0; t < i; t++) {
         theta *= theta_scale;
     }
     const float c = cosf(theta);
     const float s = sinf(theta);
-    float *row = x + static_cast<size_t>(blockIdx.x) * head_dim;
+    float *row = x + (static_cast<size_t>(blockIdx.y) * heads + blockIdx.x) * head_dim;
     const float x0 = row[i];
     const float x1 = row[i + half];
     row[i] = x0 * c - x1 * s;
@@ -326,30 +366,30 @@ __device__ float group_max(float v)
     return m;
 }
 
-__global__ __launch_bounds__(threads) void attention_kernel(const float *q, const uint16_t *k_cache,
-                                                            const uint16_t *v_cache, uint32_t heads,
-                                                            uint32_t kv_heads, uint32_t head_dim,
-                                                            uint32_t n_kv, float scale,
-                                                            float *scores, float *out)
+// Workgroup (head, token).
+__global__ __launch_bounds__(threads) void attention_kernel(rf_qwen4_attention_args a)
 {
     __shared__ float qs[threads];
     const unsigned h = blockIdx.x;
-    const unsigned kvh = h / (heads / kv_heads);
-    const size_t width = static_cast<size_t>(kv_heads) * head_dim;
-    const size_t head_at = static_cast<size_t>(kvh) * head_dim;
-    if (threadIdx.x < head_dim) {
-        qs[threadIdx.x] = q[h * head_dim + threadIdx.x];
+    const size_t t = blockIdx.y;
+    const unsigned n_kv = a.n_kv + blockIdx.y;
+    const unsigned kvh = h / (a.heads / a.kv_heads);
+    const size_t width = static_cast<size_t>(a.kv_heads) * a.head_dim;
+    const size_t head_at = static_cast<size_t>(kvh) * a.head_dim;
+    const size_t q_at = (t * a.heads + h) * a.head_dim;
+    if (threadIdx.x < a.head_dim) {
+        qs[threadIdx.x] = a.q[q_at + threadIdx.x];
     }
     __syncthreads();
-    float *sc = scores + static_cast<size_t>(h) * n_kv;
+    float *sc = a.scores + (t * a.heads + h) * (a.n_kv + a.tokens - 1);
     float m = -INFINITY;
     for (unsigned p = threadIdx.x; p < n_kv; p += threads) {
-        const uint16_t *kp = k_cache + p * width + head_at;
+        const uint16_t *kp = a.k_cache + p * width + head_at;
         float dot = 0.0f;
-        for (unsigned d = 0; d < head_dim; d++) {
+        for (unsigned d = 0; d < a.head_dim; d++) {
             dot += qs[d] * half_bits_to_float(kp[d]);
         }
-        sc[p] = dot * scale;
+        sc[p] = dot * a.scale;
         m = fmaxf(m, sc[p]);
     }
     m = group_max(m);
@@ -359,31 +399,33 @@ __global__ __launch_bounds__(threads) void attention_kernel(const float *q, cons
         sum += sc[p];
     }
     sum = group_sum(sum); // its barriers also make every score visible
-    if (threadIdx.x < head_dim) {
+    if (threadIdx.x < a.head_dim) {
         float o = 0.0f;
         for (unsigned p = 0; p < n_kv; p++) {
-            o += sc[p] * half_bits_to_float(v_cache[p * width + head_at + threadIdx.x]);
+            o += sc[p] * half_bits_to_float(a.v_cache[p * width + head_at + threadIdx.x]);
         }
-        out[h * head_dim + threadIdx.x] = o / sum;
+        a.out[q_at + threadIdx.x] = o / sum;
     }
 }
 
 // --- MoE -------------------------------------------------------------------------------------
 
+// Workgroup per token.
 __global__ __launch_bounds__(threads) void route_kernel(const float *logits, uint32_t n_expert,
                                                         uint32_t n_used, float *probs, int32_t *ids,
                                                         float *weights)
 {
     __shared__ float p[threads];
+    const size_t t = blockIdx.x;
     const unsigned e = threadIdx.x;
-    const float x = e < n_expert ? logits[e] : -INFINITY;
+    const float x = e < n_expert ? logits[t * n_expert + e] : -INFINITY;
     const float m = group_max(x);
     const float ex = e < n_expert ? expf(x - m) : 0.0f;
     const double sum = group_sum(static_cast<double>(ex));
     const float inv = static_cast<float>(1.0 / sum);
     if (e < n_expert) {
         p[e] = ex * inv;
-        probs[e] = p[e];
+        probs[t * n_expert + e] = p[e];
     }
     __syncthreads();
     if (e != 0) {
@@ -398,14 +440,14 @@ __global__ __launch_bounds__(threads) void route_kernel(const float *logits, uin
                 best = i;
             }
         }
-        ids[u] = static_cast<int32_t>(best);
+        ids[t * n_used + u] = static_cast<int32_t>(best);
         picked[u] = p[best];
         total += static_cast<double>(p[best]);
         p[best] = -INFINITY;
     }
     const float clamped = fmaxf(static_cast<float>(total), 6.103515625e-5f);
     for (unsigned u = 0; u < n_used; u++) {
-        weights[u] = picked[u] / clamped;
+        weights[t * n_used + u] = picked[u] / clamped;
     }
 }
 
@@ -421,21 +463,24 @@ __global__ void ffn_out_kernel(const float *moe, const float *shared, const floa
                                uint32_t n, float *out)
 {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t at = static_cast<size_t>(blockIdx.y) * n + i;
     if (i < n) {
-        out[i] = moe[i] + shared[i] * sigmoid(shared_gate[0]);
+        out[at] = moe[at] + shared[at] * sigmoid(shared_gate[blockIdx.y]);
     }
 }
 
 // --- PLE -------------------------------------------------------------------------------------
 
-// One workgroup per stream.
+// Workgroup (stream, token).
 __global__ __launch_bounds__(threads) void ple_gate_kernel(const float *key, const float *query,
                                                            const float *value, uint32_t n,
                                                            float *gate, float *gated)
 {
     const unsigned s = blockIdx.x;
-    const float *kk = key + static_cast<size_t>(s) * n;
-    const float *qq = query + static_cast<size_t>(s) * n;
+    const size_t t = blockIdx.y;
+    const size_t at = (t * gridDim.x + s) * n;
+    const float *kk = key + at;
+    const float *qq = query + at;
     double partial = 0.0;
     for (unsigned i = threadIdx.x; i < n; i += threads) {
         const float prod = kk[i] * qq[i];
@@ -452,41 +497,55 @@ __global__ __launch_bounds__(threads) void ple_gate_kernel(const float *key, con
     const float mag = sqrtf(fmaxf(fabsf(score), 1e-6f));
     const float gs = sigmoid(sign * mag);
     if (threadIdx.x == 0) {
-        gate[s] = gs;
+        gate[t * gridDim.x + s] = gs;
     }
     for (unsigned i = threadIdx.x; i < n; i += threads) {
-        gated[static_cast<size_t>(s) * n + i] = value[i] * gs;
+        gated[at + i] = value[t * n + i] * gs;
     }
 }
 
-__global__ void ple_conv_kernel(const float *x, const uint16_t *weight, float *history,
-                                const float *gated, uint32_t channels, bool round_inputs,
-                                float *conv, float *res)
+__global__ void ple_conv_kernel(rf_qwen4_ple_conv_args a)
 {
     constexpr unsigned taps = RF_QWEN4_PLE_TAPS;
     constexpr unsigned hist = RF_QWEN4_PLE_HIST;
     constexpr unsigned dilation = hist / (taps - 1);
     const unsigned c = blockIdx.x * blockDim.x + threadIdx.x;
-    if (c >= channels) {
+    if (c >= a.channels) {
         return;
     }
-    float *h = history + static_cast<size_t>(c) * hist;
+    float *h = a.history + static_cast<size_t>(c) * hist;
+    float w[taps];
+#pragma unroll
+    for (unsigned k = 0; k < taps; k++) {
+        w[k] = bf16_to_float(a.weight[c * taps + k]);
+    }
     float window[hist + 1];
+#pragma unroll
     for (unsigned j = 0; j < hist; j++) {
         window[j] = h[j];
     }
-    window[hist] = x[c];
-    double sum = 0.0;
-    for (unsigned t = 0; t < taps; t++) {
-        const unsigned at = t * dilation;
-        const float in = round_inputs ? round_bf16(window[at]) : window[at];
-        sum += static_cast<double>(bf16_to_float(weight[c * taps + t]) * in);
+    for (size_t t = 0; t < a.tokens; t++) {
+        const size_t at = t * a.channels + c;
+        window[hist] = a.x[at];
+        double sum = 0.0;
+#pragma unroll
+        for (unsigned k = 0; k < taps; k++) {
+            const unsigned tap = k * dilation;
+            const float v = window[tap];
+            const float in = a.round_inputs ? round_bf16(v) : v;
+            sum += static_cast<double>(w[k] * in);
+        }
+        const float out = silu(static_cast<float>(sum));
+        a.conv[at] = out;
+        a.res[at] = a.res[at] + (a.gated[at] + out);
+#pragma unroll
+        for (unsigned j = 0; j < hist; j++) {
+            window[j] = window[j + 1];
+        }
     }
-    const float out = silu(static_cast<float>(sum));
-    conv[c] = out;
-    res[c] = res[c] + (gated[c] + out);
+#pragma unroll
     for (unsigned j = 0; j < hist; j++) {
-        h[j] = window[j + 1];
+        h[j] = window[j];
     }
 }
 
@@ -497,49 +556,47 @@ unsigned groups_of(size_t n, unsigned size)
 
 } // namespace
 
-extern "C" hipError_t rf_qwen4_norm(const float *x, size_t x_stride, const float *weight,
-                                    size_t w_stride, uint32_t rows, uint32_t n, float eps,
-                                    float post, float *y, size_t y_stride, hipStream_t stream)
+extern "C" hipError_t rf_qwen4_norm(const rf_qwen4_norm_args *args, hipStream_t stream)
 {
-    if (n > RF_QWEN4_NORM_MAX_N) {
+    if (args->n > RF_QWEN4_NORM_MAX_N || args->x == nullptr || args->y == nullptr) {
         return hipErrorInvalidValue;
     }
-    if (rows == 0 || n == 0) {
+    if (args->rows == 0 || args->tokens == 0 || args->n == 0) {
         return hipSuccess;
     }
-    norm_kernel<<<rows, threads, 0, stream>>>(x, x_stride, weight, w_stride, n, eps, post, y,
-                                              y_stride);
+    norm_kernel<<<dim3(args->rows, args->tokens), threads, 0, stream>>>(*args);
     return hipGetLastError();
 }
 
 extern "C" hipError_t rf_qwen4_matvec_bf16(const uint16_t *weights, uint32_t rows, uint32_t k,
-                                           const float *x, float *y, hipStream_t stream)
+                                           const float *x, float *y, uint32_t tokens,
+                                           hipStream_t stream)
 {
-    if (k % 8 != 0 || !aligned16(weights)) {
+    if (k % 8 != 0 || !aligned16(weights) || tokens > tokens_max) {
         return hipErrorInvalidValue;
     }
-    if (rows == 0) {
+    if (rows == 0 || tokens == 0) {
         return hipSuccess;
     }
-    matvec_bf16_kernel<<<groups_of(rows, waves_per_group), threads, 0, stream>>>(weights, rows, k,
-                                                                                 x, y);
+    launch_matvec_bf16(std::make_integer_sequence<unsigned, tokens_max>{}, tokens,
+                       dim3(groups_of(rows, waves_per_group)), stream, weights, rows, k, x, y);
     return hipGetLastError();
 }
 
 extern "C" hipError_t rf_qwen4_moe_matvec_q6_k(const uint8_t *weights, size_t expert_stride,
                                                uint32_t rows, uint32_t k, const int32_t *ids,
-                                               uint32_t n_ids, const float *x, size_t x_stride,
-                                               float *y, hipStream_t stream)
+                                               uint32_t n_ids, uint32_t ids_per_x, const float *x,
+                                               size_t x_stride, float *y, hipStream_t stream)
 {
-    if (k == 0 || k % 256 != 0) {
+    if (k == 0 || k % 256 != 0 || ids_per_x == 0) {
         return hipErrorInvalidValue;
     }
     if (rows == 0 || n_ids == 0) {
         return hipSuccess;
     }
     const dim3 grid(groups_of(rows, waves_per_group), n_ids);
-    moe_matvec_q6_k_kernel<<<grid, threads, 0, stream>>>(weights, expert_stride, rows, k, ids, x,
-                                                         x_stride, y);
+    moe_matvec_q6_k_kernel<<<grid, threads, 0, stream>>>(weights, expert_stride, rows, k, ids,
+                                                         ids_per_x, x, x_stride, y);
     return hipGetLastError();
 }
 
@@ -554,135 +611,138 @@ extern "C" hipError_t rf_qwen4_round_bf16(const float *x, uint32_t n, float *out
 }
 
 extern "C" hipError_t rf_qwen4_hc_low(const float *down, uint32_t rank, uint32_t n_inject,
-                                      uint32_t hc, float *lo, float *inject, hipStream_t stream)
+                                      uint32_t hc, uint32_t tokens, float *lo, float *inject,
+                                      hipStream_t stream)
 {
     if (hc == 0) {
         return hipErrorInvalidValue;
     }
     const uint32_t n = rank + n_inject;
-    if (n == 0) {
+    if (n == 0 || tokens == 0) {
         return hipSuccess;
     }
-    hc_low_kernel<<<groups_of(n, threads), threads, 0, stream>>>(
+    hc_low_kernel<<<dim3(groups_of(n, threads), tokens), threads, 0, stream>>>(
         down, rank, n_inject, 1.0f / static_cast<float>(hc), lo, inject);
     return hipGetLastError();
 }
 
 extern "C" hipError_t rf_qwen4_hc_pre(const float *xn, const float *gate, uint32_t n, uint32_t hc,
-                                      float *out, hipStream_t stream)
+                                      uint32_t tokens, float *out, hipStream_t stream)
 {
     if (hc == 0) {
         return hipErrorInvalidValue;
     }
-    if (n == 0) {
+    if (n == 0 || tokens == 0) {
         return hipSuccess;
     }
-    hc_pre_kernel<<<groups_of(n, threads), threads, 0, stream>>>(
+    hc_pre_kernel<<<dim3(groups_of(n, threads), tokens), threads, 0, stream>>>(
         xn, gate, n, hc, 1.0f / static_cast<float>(hc), out);
     return hipGetLastError();
 }
 
 extern "C" hipError_t rf_qwen4_hc_post(const float *block, const float *inject, uint32_t n,
-                                       uint32_t hc, float *res, hipStream_t stream)
+                                       uint32_t hc, uint32_t tokens, float *res, hipStream_t stream)
 {
-    if (n == 0 || hc == 0) {
+    if (n == 0 || hc == 0 || tokens == 0) {
         return hipSuccess;
     }
-    hc_post_kernel<<<groups_of(static_cast<size_t>(n) * hc, threads), threads, 0, stream>>>(
-        block, inject, n, hc, res);
+    const dim3 grid(groups_of(static_cast<size_t>(n) * hc, threads), tokens);
+    hc_post_kernel<<<grid, threads, 0, stream>>>(block, inject, n, hc, res);
     return hipGetLastError();
 }
 
-extern "C" hipError_t rf_qwen4_ssm_conv(const float *x, const float *weight, float *history,
-                                        uint32_t channels, float *out, hipStream_t stream)
+extern "C" hipError_t rf_qwen4_ssm_conv(const float *x, size_t x_token, const float *weight,
+                                        float *history, uint32_t channels, uint32_t tokens,
+                                        float *out, hipStream_t stream)
 {
-    if (channels == 0) {
+    if (channels == 0 || tokens == 0) {
         return hipSuccess;
     }
-    ssm_conv_kernel<<<groups_of(channels, threads), threads, 0, stream>>>(x, weight, history,
-                                                                          channels, out);
+    ssm_conv_kernel<<<groups_of(channels, threads), threads, 0, stream>>>(
+        x, x_token, weight, history, channels, tokens, out);
     return hipGetLastError();
 }
 
 extern "C" hipError_t rf_qwen4_ssm_gates(const float *ba, const float *dt, const float *a,
-                                         uint32_t heads, float *beta, float *g, hipStream_t stream)
+                                         uint32_t heads, uint32_t tokens, float *beta, float *g,
+                                         hipStream_t stream)
 {
     if (heads > threads) {
         return hipErrorInvalidValue;
     }
-    if (heads == 0) {
+    if (heads == 0 || tokens == 0) {
         return hipSuccess;
     }
-    ssm_gates_kernel<<<1, threads, 0, stream>>>(ba, dt, a, heads, beta, g);
+    ssm_gates_kernel<<<tokens, threads, 0, stream>>>(ba, dt, a, heads, beta, g);
     return hipGetLastError();
 }
 
-extern "C" hipError_t rf_qwen4_delta(const float *q, const float *k, const float *v, const float *g,
-                                     const float *beta, uint32_t k_heads, uint32_t v_heads,
-                                     float *state, float *out, hipStream_t stream)
+extern "C" hipError_t rf_qwen4_delta(const rf_qwen4_delta_args *args, hipStream_t stream)
 {
-    if (k_heads == 0) {
+    if (args->k_heads == 0) {
         return hipErrorInvalidValue;
     }
-    if (v_heads == 0) {
+    if (args->v_heads == 0 || args->tokens == 0) {
         return hipSuccess;
     }
-    delta_kernel<<<v_heads, delta_dim, 0, stream>>>(q, k, v, g, beta, k_heads, state, out);
+    delta_kernel<<<args->v_heads, delta_dim, 0, stream>>>(*args);
     return hipGetLastError();
 }
 
 extern "C" hipError_t rf_qwen4_mul_sigmoid(const float *a, const float *gate, size_t gate_stride,
-                                           uint32_t rows, uint32_t n, float *out,
-                                           hipStream_t stream)
+                                           size_t gate_token, uint32_t rows, uint32_t n,
+                                           uint32_t tokens, float *out, hipStream_t stream)
 {
     const size_t total = static_cast<size_t>(rows) * n;
-    if (total == 0) {
+    if (total == 0 || tokens == 0) {
         return hipSuccess;
     }
-    mul_sigmoid_kernel<<<groups_of(total, threads), threads, 0, stream>>>(a, gate, gate_stride,
-                                                                          rows, n, out);
+    mul_sigmoid_kernel<<<dim3(groups_of(total, threads), tokens), threads, 0, stream>>>(
+        a, gate, gate_stride, gate_token, rows, n, out);
     return hipGetLastError();
 }
 
 extern "C" hipError_t rf_qwen4_rope(float *x, uint32_t heads, uint32_t head_dim, uint32_t dims,
-                                    uint32_t pos, float base, hipStream_t stream)
+                                    uint32_t pos, uint32_t tokens, float base, hipStream_t stream)
 {
     if (dims % 2 != 0 || dims > head_dim || dims > 2 * threads) {
         return hipErrorInvalidValue;
     }
-    if (heads == 0 || dims == 0) {
+    if (heads == 0 || dims == 0 || tokens == 0) {
         return hipSuccess;
     }
     // on the host, as ggml computes it (powf, then the cache by repeated products)
     const float theta_scale = powf(base, -2.0f / static_cast<float>(dims));
-    rope_kernel<<<heads, threads, 0, stream>>>(x, head_dim, dims, pos, theta_scale);
+    rope_kernel<<<dim3(heads, tokens), threads, 0, stream>>>(x, heads, head_dim, dims, pos,
+                                                             theta_scale);
     return hipGetLastError();
 }
 
-extern "C" hipError_t rf_qwen4_attention(const float *q, const uint16_t *k_cache,
-                                         const uint16_t *v_cache, uint32_t heads, uint32_t kv_heads,
-                                         uint32_t head_dim, uint32_t n_kv, float scale,
-                                         float *scores, float *out, hipStream_t stream)
+extern "C" hipError_t rf_qwen4_attention(const rf_qwen4_attention_args *args, hipStream_t stream)
 {
-    if (head_dim > threads || kv_heads == 0 || heads % kv_heads != 0 || n_kv == 0) {
+    if (args->head_dim > threads || args->kv_heads == 0 || args->heads % args->kv_heads != 0 ||
+        args->n_kv == 0) {
         return hipErrorInvalidValue;
     }
-    if (heads == 0) {
+    if (args->heads == 0 || args->tokens == 0) {
         return hipSuccess;
     }
-    attention_kernel<<<heads, threads, 0, stream>>>(q, k_cache, v_cache, heads, kv_heads, head_dim,
-                                                    n_kv, scale, scores, out);
+    attention_kernel<<<dim3(args->heads, args->tokens), threads, 0, stream>>>(*args);
     return hipGetLastError();
 }
 
 extern "C" hipError_t rf_qwen4_route(const float *logits, uint32_t n_expert, uint32_t n_used,
-                                     float *probs, int32_t *ids, float *weights, hipStream_t stream)
+                                     uint32_t tokens, float *probs, int32_t *ids, float *weights,
+                                     hipStream_t stream)
 {
     if (n_expert == 0 || n_expert > threads || n_used == 0 || n_used > n_expert ||
         n_used > RF_QWEN4_ROUTE_MAX_USED) {
         return hipErrorInvalidValue;
     }
-    route_kernel<<<1, threads, 0, stream>>>(logits, n_expert, n_used, probs, ids, weights);
+    if (tokens == 0) {
+        return hipSuccess;
+    }
+    route_kernel<<<tokens, threads, 0, stream>>>(logits, n_expert, n_used, probs, ids, weights);
     return hipGetLastError();
 }
 
@@ -697,35 +757,33 @@ extern "C" hipError_t rf_qwen4_swiglu(const float *gate, const float *up, uint32
 }
 
 extern "C" hipError_t rf_qwen4_ffn_out(const float *moe, const float *shared,
-                                       const float *shared_gate, uint32_t n, float *out,
-                                       hipStream_t stream)
+                                       const float *shared_gate, uint32_t n, uint32_t tokens,
+                                       float *out, hipStream_t stream)
 {
-    if (n == 0) {
+    if (n == 0 || tokens == 0) {
         return hipSuccess;
     }
-    ffn_out_kernel<<<groups_of(n, threads), threads, 0, stream>>>(moe, shared, shared_gate, n, out);
+    ffn_out_kernel<<<dim3(groups_of(n, threads), tokens), threads, 0, stream>>>(
+        moe, shared, shared_gate, n, out);
     return hipGetLastError();
 }
 
 extern "C" hipError_t rf_qwen4_ple_gate(const float *key, const float *query, const float *value,
-                                        uint32_t n, uint32_t hc, float *gate, float *gated,
-                                        hipStream_t stream)
+                                        uint32_t n, uint32_t hc, uint32_t tokens, float *gate,
+                                        float *gated, hipStream_t stream)
 {
-    if (n == 0 || hc == 0) {
+    if (n == 0 || hc == 0 || tokens == 0) {
         return hipSuccess;
     }
-    ple_gate_kernel<<<hc, threads, 0, stream>>>(key, query, value, n, gate, gated);
+    ple_gate_kernel<<<dim3(hc, tokens), threads, 0, stream>>>(key, query, value, n, gate, gated);
     return hipGetLastError();
 }
 
-extern "C" hipError_t rf_qwen4_ple_conv(const float *x, const uint16_t *weight, float *history,
-                                        const float *gated, uint32_t channels, bool round_inputs,
-                                        float *conv, float *res, hipStream_t stream)
+extern "C" hipError_t rf_qwen4_ple_conv(const rf_qwen4_ple_conv_args *args, hipStream_t stream)
 {
-    if (channels == 0) {
+    if (args->channels == 0 || args->tokens == 0) {
         return hipSuccess;
     }
-    ple_conv_kernel<<<groups_of(channels, threads), threads, 0, stream>>>(
-        x, weight, history, gated, channels, round_inputs, conv, res);
+    ple_conv_kernel<<<groups_of(args->channels, threads), threads, 0, stream>>>(*args);
     return hipGetLastError();
 }
