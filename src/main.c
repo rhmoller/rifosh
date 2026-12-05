@@ -12,6 +12,7 @@
 #include "rf_forward.h"
 #include "rf_model.h"
 #include "rf_ops.h"
+#include "rf_server.h"
 #include "rf_spec.h"
 #include "rf_vocab.h"
 
@@ -154,10 +155,11 @@ struct printer {
 };
 
 // cppcheck-suppress constParameterCallback ; an rf_emit_fn
-static void print_emitted(void *ctx, int32_t token)
+static bool print_emitted(void *ctx, int32_t token)
 {
     const struct printer *p = ctx;
     print_token(p->vocab, token);
+    return true;
 }
 
 /* Greedy decoding with the drafter: the same text, more tokens per target pass. */
@@ -322,6 +324,47 @@ static int generate(struct generate_args *a)
 }
 #endif
 
+#ifdef RIFOSH_HAVE_GPU
+static bool parse_serve(int argc, char **argv, struct rf_serve_options *o)
+{
+    *o = (struct rf_serve_options){
+        .host = "127.0.0.1", .port = 8080, .context = 16384, .n_draft = 7, .p_min = 0.8f};
+    if (argc < 3) {
+        return false;
+    }
+    o->model = argv[2];
+    for (int i = 3; i < argc; i++) {
+        long value = 0;
+        const bool has_value = i + 1 < argc;
+        if (strcmp(argv[i], "--draft") == 0 && has_value) {
+            o->draft = argv[++i];
+        } else if (strcmp(argv[i], "--host") == 0 && has_value) {
+            o->host = argv[++i];
+        } else if (strcmp(argv[i], "--alias") == 0 && has_value) {
+            o->alias = argv[++i];
+        } else if (strcmp(argv[i], "--port") == 0 && has_value &&
+                   parse_long(argv[i + 1], 1, 65535, &value)) {
+            o->port = (uint16_t)value;
+            i++;
+        } else if (strcmp(argv[i], "--context") == 0 && has_value &&
+                   parse_long(argv[i + 1], 2, RF_ATTENTION_MAX_KEYS, &value)) {
+            o->context = (uint32_t)value;
+            i++;
+        } else if (strcmp(argv[i], "--draft-n") == 0 && has_value &&
+                   parse_long(argv[i + 1], 1, RF_DRAFT_BLOCK - 1, &value)) {
+            o->n_draft = (uint32_t)value;
+            i++;
+        } else if (strcmp(argv[i], "--draft-p-min") == 0 && has_value &&
+                   parse_probability(argv[i + 1], &o->p_min)) {
+            i++;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+#endif
+
 /* FILE's text as token ids, comma-separated on one line (special tokens parsed, as
  * llama-tokenize does): the TOKENS file of bench_tier and the like. Needs no GPU. */
 static int tokenize_file(const char *model, const char *path)
@@ -377,6 +420,11 @@ static const char usage[] =
     "         same text. --tier-top: global attention reads each query's K best keys by\n"
     "         a 2-bit copy of the keys (and its newest 1024), not all of them; --tier-tail\n"
     "         adds what the rest would give, from the copy. Faster past ~32K, not exact.\n"
+    "       rifosh serve MODEL [--host ADDR] [--port N] [--context N] [--alias NAME]\n"
+    "                    [--draft DRAFTER [--draft-n N] [--draft-p-min P]]\n"
+    "         the OpenAI API (/v1/chat/completions, /v1/completions, /v1/models) on\n"
+    "         http://ADDR:N (default 127.0.0.1:8080), context 16384 by default; greedy\n"
+    "         requests use the drafter if given\n"
 #endif
     ;
 
@@ -397,6 +445,14 @@ int main(int argc, char **argv)
             return EXIT_FAILURE;
         }
         return generate(&args);
+    }
+    if (argc >= 2 && strcmp(argv[1], "serve") == 0) {
+        struct rf_serve_options o;
+        if (!parse_serve(argc, argv, &o)) {
+            (void)fputs(usage, stderr);
+            return EXIT_FAILURE;
+        }
+        return rf_serve(&o);
     }
 #endif
     (void)fputs(usage, stderr);

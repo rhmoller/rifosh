@@ -1,0 +1,33 @@
+#ifndef RF_SERVER_H
+#define RF_SERVER_H
+
+/*
+ * `rifosh serve`: the OpenAI API over HTTP (notes/2026-12-05-server.md).
+ *
+ *   GET  /health, /v1/models
+ *   POST /v1/chat/completions   messages, tools, reasoning_effort; streamed or not
+ *   POST /v1/completions        a raw prompt (text or token ids)
+ *
+ * One request at a time: the others wait in the listen queue. A request whose prompt starts with
+ * all the tokens the cache holds continues from them; any other starts over. Greedy requests
+ * (temperature 0, no penalties) use the drafter if one is loaded.
+ */
+
+#include <stddef.h>
+#include <stdint.h>
+
+struct rf_serve_options {
+    const char *model;
+    const char *draft; /* or null */
+    const char *host;  /* an IPv4 address; default 127.0.0.1 */
+    uint16_t port;
+    uint32_t context;
+    const char *alias; /* the model's id in the API; default the file name without .gguf */
+    uint32_t n_draft;
+    float p_min;
+};
+
+/* Serves until SIGINT or SIGTERM. Returns the process exit status. */
+int rf_serve(const struct rf_serve_options *o);
+
+#endif

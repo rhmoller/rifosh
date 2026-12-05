@@ -51,4 +51,7 @@ CheckOptions:
   # Still flags signed operands that can be negative; `x >> 30` on a uint64_t is fine.
   bugprone-signed-bitwise.IgnorePositiveIntegerLiterals: true
   # The HIP runtime headers are an umbrella: symbols live in internal headers nobody includes.
-  misc-include-cleaner.IgnoreHeaders: 'hip/.*;amd_detail/.*'
+  # So are glibc's own internals: include-cleaner places EINTR in asm-generic/errno-base.h and
+  # struct timeval in bits/types/struct_timeval.h, not errno.h and sys/time.h (which it then
+  # calls unused: rf_server.c keeps it with an IWYU pragma).
+  misc-include-cleaner.IgnoreHeaders: 'hip/.*;amd_detail/.*;asm-generic/.*;bits/.*'

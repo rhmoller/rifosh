@@ -79,24 +79,29 @@ static bool draft(struct rf_draft *d, struct backoff *b, int32_t next, uint32_t 
 }
 
 /*
- * Runs batch = [next, k drafts] through the target, emits the drafts it agrees with, keeps
- * them (and next) in the target and the drafter, and sets next to the target's following
- * token. *a is the number of drafts kept.
+ * Runs batch = [next, k drafts] through the target and emits the drafts it agrees with, up to
+ * `left`; *a is the number emitted. Going on, it keeps them (and next) in the target and the
+ * drafter and sets next to the target's following token. At a stop (emit said so, or `left`
+ * ran out on a draft: *stop) it keeps all but the last one emitted, as a stop at next would.
  */
 static bool verify(struct rf_forward *f, struct rf_draft *d, const int32_t *batch, uint32_t k,
-                   rf_emit_fn emit, void *ctx, uint32_t *a, int32_t *next)
+                   uint32_t left, rf_emit_fn emit, void *ctx, uint32_t *a, int32_t *next,
+                   bool *stop)
 {
     int32_t ids[RF_BATCH_MAX];
     if (!rf_forward_batch(f, batch, k + 1, nullptr, ids)) {
         return false;
     }
     *a = 0;
-    while (*a < k && batch[*a + 1] == ids[*a]) {
-        emit(ctx, batch[*a + 1]);
+    *stop = false;
+    while (*a < k && batch[*a + 1] == ids[*a] && !*stop) {
+        *stop = !emit(ctx, batch[*a + 1]);
         (*a)++;
+        *stop = *stop || *a == left;
     }
-    if ((*a < k && !rf_forward_rewind(f, *a + 1)) ||
-        !rf_draft_inject(d, rf_forward_features(f), *a + 1)) {
+    const uint32_t keep = *stop ? *a : *a + 1;
+    if ((keep < k + 1 && !rf_forward_rewind(f, keep)) ||
+        !rf_draft_inject(d, rf_forward_features(f), keep)) {
         return false;
     }
     *next = ids[*a];
@@ -108,11 +113,15 @@ bool rf_spec_generate(struct rf_forward *f, struct rf_draft *d, const int32_t *p
                       rf_emit_fn emit, void *ctx, struct rf_spec_stats *stats)
 {
     *stats = (struct rf_spec_stats){0};
-    if (n_prompt == 0 || n_draft == 0 || n_draft >= RF_DRAFT_BLOCK || rf_forward_position(f) != 0 ||
+    if (n_prompt == 0 || n_draft == 0 || n_draft >= RF_DRAFT_BLOCK ||
         rf_forward_features(f) == nullptr) {
         return false;
     }
-    rf_draft_reset(d);
+    if (rf_forward_position(f) == 0) {
+        rf_draft_reset(d);
+    } else if (rf_draft_position(d) != rf_forward_position(f)) {
+        return false;
+    }
     const double start = now();
     int32_t next = 0;
     if (!prefill(f, d, prompt, n_prompt, &next)) {
@@ -122,9 +131,8 @@ bool rf_spec_generate(struct rf_forward *f, struct rf_draft *d, const int32_t *p
     struct backoff b = {0};
     uint32_t emitted = 0;
     while (emitted < steps) {
-        emit(ctx, next);
         emitted++;
-        if (emitted == steps) {
+        if (!emit(ctx, next) || emitted == steps) {
             break;
         }
         /* no drafts past the last token wanted (each round adds at least one) */
@@ -132,15 +140,19 @@ bool rf_spec_generate(struct rf_forward *f, struct rf_draft *d, const int32_t *p
         int32_t batch[RF_BATCH_MAX];
         uint32_t k = 0;
         uint32_t a = 0;
+        bool stop = false;
         batch[0] = next;
         if (!draft(d, &b, next, most, p_min, batch + 1, &k, stats) ||
-            !verify(f, d, batch, k, emit, ctx, &a, &next)) {
+            !verify(f, d, batch, k, steps - emitted, emit, ctx, &a, &next, &stop)) {
             return false;
         }
         emitted += a;
         stats->rounds++;
         stats->drafted += k;
         stats->accepted += a;
+        if (stop) {
+            break;
+        }
     }
     return true;
 }

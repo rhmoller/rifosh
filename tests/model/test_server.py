@@ -1,0 +1,228 @@
+#!/usr/bin/env python3
+"""
+`rifosh serve` end to end, over HTTP, with only the standard library: the endpoints, a tool call
+and its result sent back, streaming as OpenAI clients parse it, stop strings, the cache reused
+for a continued prompt (greedy: the same tokens as a cold start), errors, and a clean SIGTERM.
+
+Usage: test_server.py RIFOSH_BINARY. Needs RIFOSH_MODEL and RIFOSH_DRAFT (Inkling 2 Mini and its
+drafter) and a GPU; exits 77 (skipped) without them. Labels: model, gpu.
+"""
+
+import json
+import os
+import signal
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+FAILURES = []
+
+
+def check(ok, what):
+    print(("ok   " if ok else "FAIL ") + what, flush=True)
+    if not ok:
+        FAILURES.append(what)
+
+
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+class Server:
+    def __init__(self, binary, port):
+        self.base = f"http://127.0.0.1:{port}"
+        self.proc = subprocess.Popen(
+            [binary, "serve", os.environ["RIFOSH_MODEL"], "--draft", os.environ["RIFOSH_DRAFT"],
+             "--port", str(port), "--context", "4096"],
+            stderr=subprocess.PIPE, text=True)
+        deadline = time.time() + 120
+        while time.time() < deadline:
+            if self.proc.poll() is not None:
+                raise RuntimeError("the server exited: " + self.proc.stderr.read())
+            try:
+                if self.get("/health")["status"] == "ok":
+                    return
+            except OSError:
+                time.sleep(0.2)
+        raise RuntimeError("the server did not come up")
+
+    def request(self, method, path, body=None):
+        data = None if body is None else json.dumps(body).encode()
+        req = urllib.request.Request(self.base + path, data, {"content-type": "application/json"},
+                                     method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=300) as r:
+                return r.status, r.read().decode()
+        except urllib.error.HTTPError as e:
+            return e.code, e.read().decode()
+
+    def get(self, path):
+        return json.loads(self.request("GET", path)[1])
+
+    def post(self, path, body):
+        status, text = self.request("POST", path, body)
+        return status, json.loads(text)
+
+    def stream(self, path, body):
+        """The data of each server-sent event, as a client reads them."""
+        status, text = self.request("POST", path, dict(body, stream=True))
+        events = [e[len("data: "):] for e in text.split("\n\n") if e.startswith("data: ")]
+        return status, events
+
+    def stop(self):
+        self.proc.send_signal(signal.SIGTERM)
+        try:
+            code = self.proc.wait(timeout=120)  # a sanitizer's exit report takes a while
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            code = None
+        return code, self.proc.stderr.read()
+
+
+TOOLS = [{"type": "function", "function": {
+    "name": "get_weather", "description": "Current weather in a city",
+    "parameters": {"type": "object", "properties": {"city": {"type": "string"}},
+                   "required": ["city"]}}}]
+
+
+def test_endpoints(s):
+    models = s.get("/v1/models")
+    check(models["object"] == "list" and len(models["data"]) == 1, "/v1/models lists the model")
+    status, _ = s.request("OPTIONS", "/v1/chat/completions")
+    check(status == 204, "OPTIONS answers 204 (CORS preflight)")
+    status, body = s.post("/v1/nope", {})
+    check(status == 404 and "error" in body, "an unknown path is 404 with an error object")
+
+
+def test_chat_and_tools(s):
+    msgs = [{"role": "user", "content": "What is the weather in Oslo? Use the tool."}]
+    status, r = s.post("/v1/chat/completions",
+                       {"messages": msgs, "tools": TOOLS, "temperature": 0, "max_tokens": 512})
+    choice = r["choices"][0]
+    calls = choice["message"].get("tool_calls") or []
+    check(status == 200 and choice["finish_reason"] == "tool_calls" and len(calls) == 1 and
+          calls[0]["function"]["name"] == "get_weather" and
+          json.loads(calls[0]["function"]["arguments"]).get("city") == "Oslo",
+          "a tool call, with its arguments as a JSON string")
+    check(bool(choice["message"].get("reasoning_content")), "the reasoning comes apart")
+    if not calls:
+        return
+    msgs.append(choice["message"])
+    msgs.append({"role": "tool", "tool_call_id": calls[0]["id"],
+                 "content": json.dumps({"temp_c": 4, "sky": "rain"})})
+    status, r = s.post("/v1/chat/completions",
+                       {"messages": msgs, "tools": TOOLS, "temperature": 0, "max_tokens": 512})
+    content = r["choices"][0]["message"]["content"] or ""
+    check(status == 200 and r["choices"][0]["finish_reason"] == "stop" and "4" in content,
+          "the answer after the tool result uses it: " + repr(content))
+    check(r["usage"]["prompt_tokens_details"]["cached_tokens"] > 0,
+          "the follow-up reuses the cached conversation")
+
+
+def test_stream(s):
+    body = {"messages": [{"role": "user", "content": "Say hello in French."}],
+            "temperature": 0, "stream_options": {"include_usage": True}}
+    status, events = s.stream("/v1/chat/completions", body)
+    check(status == 200 and events and events[-1] == "[DONE]", "a stream ends with [DONE]")
+    chunks = [json.loads(e) for e in events[:-1]]
+    content = "".join(c["choices"][0]["delta"].get("content") or ""
+                      for c in chunks if c["choices"])
+    reasons = [c["choices"][0]["finish_reason"] for c in chunks if c["choices"]]
+    usage = [c["usage"] for c in chunks if c.get("usage")]
+    check(chunks[0]["choices"][0]["delta"].get("role") == "assistant", "the first chunk has the role")
+    check(reasons[-1] == "stop" and all(r is None for r in reasons[:-1]),
+          "only the last choice chunk has a finish_reason")
+    check("bonjour" in content.lower(), "the streamed content: " + repr(content))
+    check(len(usage) == 1 and chunks[-1]["choices"] == [] and usage[0]["completion_tokens"] > 0,
+          "include_usage: one last chunk with no choices and the usage")
+    status, r = s.post("/v1/chat/completions", dict(body, stream=False))
+    check(r["choices"][0]["message"]["content"] == content,
+          "streamed and not streamed give the same content")
+
+
+def test_completions(s):
+    status, r = s.post("/v1/completions", {"prompt": "def fib(n):\n", "max_tokens": 80,
+                                            "temperature": 0, "stop": ["\n\n", "return 1"]})
+    text = r["choices"][0]["text"]
+    check(status == 200 and r["choices"][0]["finish_reason"] == "stop" and "return 1" not in text
+          and "return" in text, "a stop string ends the text before it: " + repr(text))
+    status, r = s.post("/v1/completions", {"prompt": "Once upon a time", "max_tokens": 5,
+                                            "temperature": 0})
+    check(r["choices"][0]["finish_reason"] == "length" and r["usage"]["completion_tokens"] == 5,
+          "max_tokens ends with finish_reason length")
+    ids = r["usage"]["prompt_tokens"]
+    status, r2 = s.post("/v1/completions", {"prompt": [1, 2, 3], "max_tokens": 1, "temperature": 0})
+    check(status == 200 and r2["usage"]["prompt_tokens"] == 3 and ids > 0,
+          "a prompt of token ids")
+
+
+def test_reuse_is_exact(s):
+    """
+    A short run, then the same text continued from the cache, against one long run from cold.
+    (Not a continued prompt against the same prompt cold: a cold start runs the whole prompt
+    through prefill's f16 products, which round differently from the decode passes that made the
+    cache, so a near-tie can go the other way. Here the cache's tokens came from decode passes in
+    both runs, and the continuation feeds one token, which prefill runs as a batch: the same bits.)
+    """
+    base = "<|message_user|><|content_text|>Explain how a hash table works.<|end_message|>"
+    greedy = {"temperature": 0}
+    short = s.post("/v1/completions", dict(greedy, prompt=base, max_tokens=30))[1]
+    text = short["choices"][0]["text"]
+    warm = s.post("/v1/completions", dict(greedy, prompt=base + text, max_tokens=50))[1]
+    usage = warm["usage"]
+    check(usage["prompt_tokens_details"]["cached_tokens"] >= usage["prompt_tokens"] - 1,
+          f"the continued text reuses the cache ({usage['prompt_tokens_details']['cached_tokens']}"
+          f" of {usage['prompt_tokens']} tokens)")
+    s.post("/v1/completions", dict(greedy, prompt="unrelated", max_tokens=1))
+    cold = s.post("/v1/completions", dict(greedy, prompt=base, max_tokens=80))[1]
+    check(cold["usage"]["prompt_tokens_details"]["cached_tokens"] == 0,
+          "another prompt starts over")
+    check(text + warm["choices"][0]["text"] == cold["choices"][0]["text"],
+          "greedy, 30 tokens and 50 more from the cache are the 80 of one run")
+    sampled = {"temperature": 0.8, "top_k": 40, "seed": 11, "max_tokens": 60}
+    a = s.post("/v1/completions", dict(sampled, prompt="Tell me a story."))[1]
+    s.post("/v1/completions", dict(greedy, prompt="unrelated", max_tokens=1))
+    b = s.post("/v1/completions", dict(sampled, prompt="Tell me a story."))[1]
+    check(a["choices"][0]["text"] == b["choices"][0]["text"], "the same seed, the same sample")
+
+
+def test_errors(s):
+    for body, what in [({"messages": [{"role": "user", "content": "x"}], "temperature": -1},
+                        "a temperature out of range"),
+                       ({"messages": [{"role": "user", "content": "x"}], "n": 2}, "n = 2"),
+                       ({"messages": [{"role": "user", "content": [
+                           {"type": "image_url", "image_url": {"url": "x"}}]}]}, "an image"),
+                       ({"prompt": "x" * 40000}, "a prompt longer than the context")]:
+        path = "/v1/completions" if "prompt" in body else "/v1/chat/completions"
+        status, r = s.post(path, body)
+        check(status == 400 and isinstance(r.get("error", {}).get("message"), str),
+              what + " is refused with a message")
+    status, text = s.request("POST", "/v1/chat/completions", None)
+    check(status in (400, 411), "a POST without a body is refused")
+
+
+def main():
+    if len(sys.argv) != 2 or "RIFOSH_MODEL" not in os.environ or "RIFOSH_DRAFT" not in os.environ:
+        print("skipped: needs RIFOSH_MODEL and RIFOSH_DRAFT")
+        return 77
+    s = Server(sys.argv[1], free_port())
+    try:
+        for test in (test_endpoints, test_chat_and_tools, test_stream, test_completions,
+                     test_reuse_is_exact, test_errors):
+            test(s)
+    finally:
+        code, log = s.stop()
+    check(code == 0 and "stopping" in log, "SIGTERM stops the server cleanly")
+    if code != 0:
+        print(f"the server exited with {code}:\n{log[-4000:]}")
+    print(f"{len(FAILURES)} failure(s)")
+    return 1 if FAILURES else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

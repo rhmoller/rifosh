@@ -104,6 +104,15 @@ if(RIFOSH_HIP)
     rifosh_add_model_test(test_spec model/test_spec.c)
     target_link_libraries(test_spec PRIVATE rifosh_gpu)
     set_tests_properties(test_spec PROPERTIES LABELS "model;gpu")
+    # `rifosh serve` over HTTP, by a Python client (standard library only)
+    find_package(Python3 COMPONENTS Interpreter)
+    if(Python3_FOUND)
+        add_test(NAME test_server COMMAND Python3::Interpreter
+            ${CMAKE_CURRENT_SOURCE_DIR}/model/test_server.py $<TARGET_FILE:rifosh>)
+        set_tests_properties(test_server PROPERTIES LABELS "model;gpu" SKIP_RETURN_CODE 77
+            TIMEOUT 600 ENVIRONMENT
+            "${RIFOSH_TEST_ENV};LSAN_OPTIONS=suppressions=${CMAKE_CURRENT_SOURCE_DIR}/lsan_rocm.supp")
+    endif()
 endif()
 
 # The tests that take most of the suite's time (seconds in release, minutes in the Debug

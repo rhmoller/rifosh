@@ -115,13 +115,14 @@ struct collected {
     uint32_t n;
 };
 
-static void collect(void *ctx, int32_t token)
+static bool collect(void *ctx, int32_t token)
 {
     struct collected *c = ctx;
     if (c->n < STEPS) {
         c->tokens[c->n] = token;
     }
     c->n++;
+    return true;
 }
 
 static struct rf_spec_stats speculate(uint32_t n_draft, float p_min, struct collected *out)
@@ -172,6 +173,63 @@ RF_TEST(speculative_decoding_gives_the_greedy_tokens)
         } else if (p_min > 0.0f) {
             RF_CHECK(s.drafted < s.rounds * n_draft);
         }
+    }
+}
+
+/* Collects up to `stop_after` tokens, then asks to stop. */
+struct stopping {
+    int32_t tokens[STEPS];
+    uint32_t n;
+    uint32_t stop_after;
+};
+
+static bool collect_until(void *ctx, int32_t token)
+{
+    struct stopping *c = ctx;
+    c->tokens[c->n++] = token;
+    return c->n < c->stop_after;
+}
+
+/*
+ * What a server does across requests: generation stops early (a stop token, a stop string),
+ * and the next request continues from what the target and the drafter hold. Stopped anywhere,
+ * at a token of the target's own or at a draft inside a pass, the continuation gives the same
+ * tokens as one uninterrupted run.
+ */
+RF_TEST(stopping_and_going_on_gives_the_same_tokens)
+{
+    (void)drafter();
+    int32_t want[STEPS];
+    greedy(want);
+    static const uint32_t stops[] = {1, 2, 9, 17, 40};
+    for (size_t i = 0; i < sizeof stops / sizeof stops[0]; i++) {
+        struct rf_forward *f = create_target(true);
+        struct rf_draft *d = nullptr;
+        must(rf_draft_create(drafter(), target(), CONTEXT, &d), "rf_draft_create");
+        struct rf_spec_stats st;
+        struct stopping got = {.stop_after = stops[i]};
+        must(rf_spec_generate(f, d, prompt, PROMPT, STEPS, 7, 0.0f, collect_until, &got, &st),
+             "first part");
+        RF_CHECK_UINT_EQ(got.n, stops[i]);
+        /* the target and the drafter hold the prompt and all but the last emitted token */
+        RF_CHECK_UINT_EQ(rf_forward_position(f), PROMPT + got.n - 1);
+        RF_CHECK_UINT_EQ(rf_draft_position(d), rf_forward_position(f));
+        /* go on, with the last one as the prompt */
+        const uint32_t first = got.n;
+        got.stop_after = STEPS;
+        must(rf_spec_generate(f, d, got.tokens + first - 1, 1, STEPS - first, 7, 0.0f,
+                              collect_until, &got, &st),
+             "the rest");
+        RF_CHECK_UINT_EQ(got.n, STEPS);
+        for (uint32_t k = 0; k < got.n; k++) {
+            if (got.tokens[k] != want[k]) {
+                rf_test_fail(__FILE__, __LINE__, "stopped after %u: token %u is %d, want %d",
+                             stops[i], k, got.tokens[k], want[k]);
+                break;
+            }
+        }
+        rf_draft_free(d);
+        rf_forward_free(f);
     }
 }
 
@@ -238,7 +296,8 @@ RF_TEST(generate_checks_its_arguments)
     RF_CHECK(rf_spec_generate(f, d, prompt, PROMPT, 0, 3, 0.0f, collect, &got, &s));
     RF_CHECK_UINT_EQ(got.n, 0);
     RF_CHECK_UINT_EQ(rf_forward_position(f), PROMPT);
-    /* the target must start at position 0 */
+    /* going on from there is fine; not with the drafter somewhere else */
+    rf_draft_reset(d);
     RF_CHECK(!rf_spec_generate(f, d, prompt, PROMPT, 4, 3, 0.0f, collect, &got, &s));
     /* a bad p_min is the drafter's to refuse */
     rf_forward_free(f);

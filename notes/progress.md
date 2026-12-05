@@ -186,6 +186,11 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
   compiler) and branch-free; gate+up writes f16 for the down kernels, prefill attention its
   gated output as f16 for the output projection. Same sums. Kernels 1290 → ~1210 ms per 2048
   tokens: ~1740 tok/s. [Entry](2026-12-04-prefill.md#the-inputs-f16-a-block-ahead-2026-12-05).
+- **Server, 5/5: `rifosh serve`**: the OpenAI API (chat completions with tools and
+  reasoning, completions, models; streamed or not) over HTTP, in C with no new dependencies.
+  Greedy requests use the drafter; a request that continues the cached conversation reuses it
+  (exact: a run stopped and continued gives one run's tokens). Checked with the `openai`
+  client and by `test_server`. [Plan](2026-12-05-server.md).
 - **Server, 4/5: chat format** (`rf_chat`): Inkling's Jinja template written out in C, the
   same bytes as jinja2 renders the GGUF's template in all 31 fixture cases (8 of them refusals);
   a token-level parser of the output into reasoning, content and tool calls; stop strings;

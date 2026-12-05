@@ -24,6 +24,7 @@ if(RIFOSH_HIP)
         rf_forward.c
         rf_gpu.c
         rf_model.c
+        rf_server.c
         rf_spec.c
         kernels/draft.hip
         kernels/tier.hip
@@ -39,7 +40,8 @@ if(RIFOSH_HIP)
     target_include_directories(rifosh_gpu PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
     target_link_libraries(rifosh_gpu PUBLIC rifosh_core hip::host PRIVATE rifosh_options)
     # rf_spec.c times the prompt (clock_gettime).
-    set_source_files_properties(rf_spec.c PROPERTIES COMPILE_DEFINITIONS _POSIX_C_SOURCE=200809L)
+    set_source_files_properties(rf_spec.c rf_server.c PROPERTIES
+        COMPILE_DEFINITIONS _POSIX_C_SOURCE=200809L)
 endif()
 
 add_executable(rifosh main.c)

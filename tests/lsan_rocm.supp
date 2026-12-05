@@ -1,0 +1,3 @@
+# The ROCm runtime's own allocations, for a sanitized rifosh binary run by a test (test_server).
+# Test executables carry the same rule built in (__lsan_default_suppressions, tests/rf_test.c).
+leak:libhsa-runtime64.so

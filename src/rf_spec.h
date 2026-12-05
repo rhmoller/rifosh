@@ -16,7 +16,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
-typedef void (*rf_emit_fn)(void *ctx, int32_t token);
+/* Takes the next token; false to stop generating after it. */
+typedef bool (*rf_emit_fn)(void *ctx, int32_t token);
 
 enum {
     RF_SPEC_MAX_SKIP = 8 /* rounds without the drafter, at most, after it made nothing */
@@ -32,13 +33,21 @@ struct rf_spec_stats {
 
 /*
  * Feeds the prompt (at least one token) to the target, which must have been created with
- * features on (feature_visits 5, 23, 41, RF_VISITS) and be at position 0, and to the drafter,
- * then emits `steps` greedy tokens through emit, drafting up to n_draft (1 to
- * RF_DRAFT_BLOCK - 1) at a time and stopping a round's drafts at the first one the drafter
- * gives less than p_min (rf_draft_block). After a round in which the drafter made nothing,
- * the next rounds go without it (1, then doubling up to RF_SPEC_MAX_SKIP while it keeps
- * making nothing); their tokens still reach it. False on a HIP error or a full context; the tokens
- * emitted until then stand.
+ * features on (feature_visits 5, 23, 41, RF_VISITS), and to the drafter, then emits up to
+ * `steps` greedy tokens through emit, drafting up to n_draft (1 to RF_DRAFT_BLOCK - 1) at a
+ * time and stopping a round's drafts at the first one the drafter gives less than p_min
+ * (rf_draft_block). After a round in which the drafter made nothing, the next rounds go
+ * without it (1, then doubling up to RF_SPEC_MAX_SKIP while it keeps making nothing); their
+ * tokens still reach it.
+ *
+ * The target and the drafter must be at the same position: 0 (the drafter is reset), or where
+ * an earlier call left them, to go on from there (the prompt then continues what they hold).
+ * Generation ends after `steps` tokens or when emit returns false. Either way the target and the
+ * drafter then hold the prompt and every emitted token but the last (a stop at a draft inside a
+ * pass rewinds both to before it), so the next call goes on with that token as its prompt, or
+ * with it and more.
+ *
+ * False on a HIP error or a full context; the tokens emitted until then stand.
  */
 [[nodiscard]] bool rf_spec_generate(struct rf_forward *f, struct rf_draft *d, const int32_t *prompt,
                                     size_t n_prompt, uint32_t steps, uint32_t n_draft, float p_min,
