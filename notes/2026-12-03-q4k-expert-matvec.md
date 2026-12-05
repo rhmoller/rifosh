@@ -3,6 +3,9 @@
 Branch `expert-matvec`. Kernel `src/kernels/moe_q4k.hip`, launcher `rf_moe_matvec_q4k` in
 `src/rf_kernels.h`.
 
+(Since renamed: the kernel is `src/kernels/moe_q4_k.hip`, the launcher `rf_moe_matvec_q4_k`,
+the test in `tests/gpu/test_moe_matvec.c`, the fixtures from `tools/fixtures/make_quant_fixtures.py`.)
+
 > **Renamed since** ([down projection entry](2026-12-03-down-projection.md)): the kernel is
 > `src/kernels/moe_q4_k.hip` and the launcher `rf_moe_matvec_q4_k`; `rf_q4k_*` became
 > `rf_dequantize` / `rf_matvec_ref` in `src/rf_quant.h`; the test is

@@ -619,12 +619,65 @@ static void tail(struct rf_forward *f, struct rf_tier tier, uint32_t pos, uint32
     LAUNCH(f, rf_tier_tail(&args, f->stream));
 }
 
+/* rf_attention_prep's arguments for visit `slot` but those of its tokens (q, k, v, rel, the
+ * taps, the cache rows and position, tokens, tau and the in-place or out-of-place inputs). */
+static struct rf_attention_prep_args prep_args(const struct rf_forward *f,
+                                               const struct rf_layer *layer, int slot)
+{
+    return (struct rf_attention_prep_args){
+        .q_scale = layer->q_clip,
+        .k_conv = layer->k_conv,
+        .k_history = history(f, slot, CONV_K),
+        .v_conv = layer->v_conv,
+        .v_history = history(f, slot, CONV_V),
+        .rel_scale = layer->rel_clip,
+        .ring = f->kv_ring[slot],
+        .heads = RF_HEADS,
+        .heads_kv = RF_HEADS_KV,
+        .n_rel = RF_REL,
+        .qk_threshold = f->m->qk_clip,
+        .rel_threshold = f->m->rel_clip,
+        /* (x + conv) / sqrt(5), or / sqrt(9) = 3 with the dynamic taps */
+        .conv_scale = 1.0f / sqrtf(layer->global ? 9.0f : 5.0f),
+        .v_eps = f->m->rms_eps,
+    };
+}
+
+/* Scores every old key of the tile's n queries (from position pos) by the tier and keeps the
+ * top ones per query (rf_tier_scan, rf_tier_select), and the tail of the rest if on. */
+static void select_old_keys(struct rf_forward *f, struct rf_tier tier, const float *q, uint32_t pos,
+                            uint32_t n, const float *sink)
+{
+    const struct rf_tier_scan_args scan = {.q = q,
+                                           .tier = tier,
+                                           .rows = f->o.max_context,
+                                           .n_keys = pos + 1,
+                                           .n_head = RF_HEADS,
+                                           .n_head_kv = RF_HEADS_KV,
+                                           .n_queries = n,
+                                           .scale = 1.0f / sqrtf((float)RF_HEAD_SIZE),
+                                           .scores = f->tier_scores,
+                                           .stride = f->tier_stride};
+    const struct rf_tier_select_args select = {.scores = f->tier_scores,
+                                               .stride = f->tier_stride,
+                                               .n_keys = pos + 1,
+                                               .n_head = RF_HEADS,
+                                               .n_queries = n,
+                                               .recent = RF_REL_EXTENT,
+                                               .top = f->tier_top,
+                                               .threshold = f->tier_threshold};
+    LAUNCH(f, rf_tier_scan(&scan, f->stream));
+    LAUNCH(f, rf_tier_select(&select, f->stream));
+    if (f->tier_tail_on) {
+        tail(f, tier, pos, n, sink);
+    }
+}
+
 /* The tile from token t0: its keys and values into the caches (and the tier), then, if
  * `queries`, its queries over every key up to each. */
 static void attend(struct rf_forward *f, const struct rf_layer *layer, int slot, uint32_t t0,
                    const float *tau, struct attention_io io, bool queries)
 {
-    const struct rf_model *m = f->m;
     const uint32_t n = tile(f, t0);
     const uint32_t pos = f->pos + t0;
     float *q = io.q + (size_t)t0 * RF_Q_WIDTH;
@@ -633,36 +686,20 @@ static void attend(struct rf_forward *f, const struct rf_layer *layer, int slot,
     float *rel = io.rel + (size_t)t0 * RF_REL * RF_HEADS;
     const size_t taps = (size_t)t0 * RF_CONV * RF_HEADS_KV;
     const bool tracing = f->o.trace != nullptr;
-    struct rf_attention_prep_args prep = {
-        .q = q,
-        .q_scale = layer->q_clip,
-        .k = k,
-        .k_conv = layer->k_conv,
-        .k_taps = io.k_taps != nullptr ? io.k_taps + taps : nullptr,
-        .k_history = history(f, slot, CONV_K),
-        .v = v,
-        .v_conv = layer->v_conv,
-        .v_taps = io.v_taps != nullptr ? io.v_taps + taps : nullptr,
-        .v_history = history(f, slot, CONV_V),
-        .rel = rel,
-        .rel_scale = layer->rel_clip,
-        /* A trace may replace K and V: then they are stored after it, below. */
-        .k_cache = tracing ? nullptr : cache(f, slot, false),
-        .v_cache = tracing ? nullptr : cache(f, slot, true),
-        .cache_pos = pos,
-        .ring = f->kv_ring[slot],
-        .heads = RF_HEADS,
-        .heads_kv = RF_HEADS_KV,
-        .n_rel = RF_REL,
-        .qk_threshold = m->qk_clip,
-        .rel_threshold = m->rel_clip,
-        /* (x + conv) / sqrt(5), or / sqrt(9) = 3 with the dynamic taps */
-        .conv_scale = 1.0f / sqrtf(layer->global ? 9.0f : 5.0f),
-        .v_eps = m->rms_eps,
-        .tokens = n,
-        .k_backup = backup(f, slot, CONV_K),
-        .v_backup = backup(f, slot, CONV_V),
-    };
+    struct rf_attention_prep_args prep = prep_args(f, layer, slot);
+    prep.q = q;
+    prep.k = k;
+    prep.k_taps = io.k_taps != nullptr ? io.k_taps + taps : nullptr;
+    prep.v = v;
+    prep.v_taps = io.v_taps != nullptr ? io.v_taps + taps : nullptr;
+    prep.rel = rel;
+    /* A trace may replace K and V: then they are stored after it, below. */
+    prep.k_cache = tracing ? nullptr : cache(f, slot, false);
+    prep.v_cache = tracing ? nullptr : cache(f, slot, true);
+    prep.cache_pos = pos;
+    prep.tokens = n;
+    prep.k_backup = backup(f, slot, CONV_K);
+    prep.v_backup = backup(f, slot, CONV_V);
     for (uint32_t t = 0; t < n; t++) {
         prep.tau[t] = layer->global ? tau[t0 + t] : 1.0f;
     }
@@ -692,29 +729,7 @@ static void attend(struct rf_forward *f, const struct rf_layer *layer, int slot,
     const bool tiered =
         has_tier && f->tier_top > 0 && pos + n > (size_t)RF_REL_EXTENT + f->tier_top;
     if (tiered) {
-        const struct rf_tier_scan_args scan = {.q = q,
-                                               .tier = tier,
-                                               .rows = f->o.max_context,
-                                               .n_keys = pos + 1,
-                                               .n_head = RF_HEADS,
-                                               .n_head_kv = RF_HEADS_KV,
-                                               .n_queries = n,
-                                               .scale = 1.0f / sqrtf((float)RF_HEAD_SIZE),
-                                               .scores = f->tier_scores,
-                                               .stride = f->tier_stride};
-        const struct rf_tier_select_args select = {.scores = f->tier_scores,
-                                                   .stride = f->tier_stride,
-                                                   .n_keys = pos + 1,
-                                                   .n_head = RF_HEADS,
-                                                   .n_queries = n,
-                                                   .recent = RF_REL_EXTENT,
-                                                   .top = f->tier_top,
-                                                   .threshold = f->tier_threshold};
-        LAUNCH(f, rf_tier_scan(&scan, f->stream));
-        LAUNCH(f, rf_tier_select(&select, f->stream));
-        if (f->tier_tail_on) {
-            tail(f, tier, pos, n, io.sink + (size_t)t0 * RF_HEADS);
-        }
+        select_old_keys(f, tier, q, pos, n, io.sink + (size_t)t0 * RF_HEADS);
     }
 
     const struct rf_attention_args args = attention_args(f, layer, slot, t0, n, io, tiered);
@@ -726,37 +741,21 @@ static void attend(struct rf_forward *f, const struct rf_layer *layer, int slot,
 static void prep_whole(struct rf_forward *f, const struct rf_layer *layer, int slot,
                        struct attention_io io)
 {
-    const struct rf_model *m = f->m;
     const uint32_t n = f->n;
-    const struct rf_attention_prep_args prep = {
-        .q = io.q,
-        .q_scale = layer->q_clip,
-        .k = scratch(f, (size_t)n * RF_KV_WIDTH),
-        .k_conv = layer->k_conv,
-        .k_taps = io.k_taps,
-        .k_history = history(f, slot, CONV_K),
-        .v = scratch(f, (size_t)n * RF_KV_WIDTH),
-        .v_conv = layer->v_conv,
-        .v_taps = io.v_taps,
-        .v_history = history(f, slot, CONV_V),
-        .rel = io.rel,
-        .rel_scale = layer->rel_clip,
-        .k_cache = cache(f, slot, false),
-        .v_cache = cache(f, slot, true),
-        .cache_pos = f->pos,
-        .ring = f->kv_ring[slot],
-        .heads = RF_HEADS,
-        .heads_kv = RF_HEADS_KV,
-        .n_rel = RF_REL,
-        .qk_threshold = m->qk_clip,
-        .rel_threshold = m->rel_clip,
-        .conv_scale = 1.0f / sqrtf(layer->global ? 9.0f : 5.0f),
-        .v_eps = m->rms_eps,
-        .tokens = n,
-        .k_in = io.k,
-        .v_in = io.v,
-        .tau_tokens = layer->global ? f->tau_global : f->tau_window,
-    };
+    struct rf_attention_prep_args prep = prep_args(f, layer, slot);
+    prep.q = io.q;
+    prep.k = scratch(f, (size_t)n * RF_KV_WIDTH);
+    prep.k_taps = io.k_taps;
+    prep.v = scratch(f, (size_t)n * RF_KV_WIDTH);
+    prep.v_taps = io.v_taps;
+    prep.rel = io.rel;
+    prep.k_cache = cache(f, slot, false);
+    prep.v_cache = cache(f, slot, true);
+    prep.cache_pos = f->pos;
+    prep.tokens = n;
+    prep.k_in = io.k;
+    prep.v_in = io.v;
+    prep.tau_tokens = layer->global ? f->tau_global : f->tau_window;
     LAUNCH(f, rf_attention_prep(&prep, f->stream));
     if (layer->global && f->tier.keys != nullptr) {
         LAUNCH(f, rf_tier_store(cache(f, slot, false), cache(f, slot, true), RF_HEADS_KV,
@@ -837,10 +836,35 @@ static float *attention(struct rf_forward *f, const struct rf_layer *layer, int 
     return out;
 }
 
-/* The router and experts of the tile from token t0 (n tokens): x and out are the tile's. */
-/* One tile's experts into out; or, given *deferred and when the grouped kernels ran, their
- * outputs left in *deferred for the convolution to sum (rf_conv_args.picked) and out
- * unwritten. */
+/* rf_router_f32 over n tokens of x: logits and norm per token, the picks in f->ids and their
+ * weights in f->expert_weights; groups not null: the picks grouped by expert too. */
+static struct rf_router_f32_args router_args(const struct rf_forward *f,
+                                             const struct rf_layer *layer, const float *x,
+                                             uint32_t n, float *logits, float *norm,
+                                             struct rf_moe_groups *groups)
+{
+    return (struct rf_router_f32_args){
+        .weights = (const float *)(const void *)layer->router.data,
+        .x = x,
+        .k = RF_HIDDEN,
+        .bias = layer->router_bias,
+        .n_expert = RF_EXPERTS,
+        .n_used = RF_EXPERTS_USED,
+        .scale = f->m->expert_weights_scale,
+        .logits = logits,
+        .probs = nullptr,
+        .ids = f->ids,
+        .norm = norm,
+        .scaled = f->expert_weights,
+        .counter = f->counter,
+        .tokens = n,
+        .groups = groups,
+    };
+}
+
+/* One tile's experts (n tokens; x and out are the tile's) into out; or, given *deferred and
+ * when the grouped kernels ran, their outputs left in *deferred for the convolution to sum
+ * (rf_conv_args.picked) and out unwritten. */
 static void experts_tile(struct rf_forward *f, const struct rf_layer *layer, int slot,
                          const float *x, uint32_t n, float *out, const float **deferred)
 {
@@ -856,21 +880,7 @@ static void experts_tile(struct rf_forward *f, const struct rf_layer *layer, int
         (q8 || layer->down.type == RF_Q5_0)) {
         /* all in one launch, the same bits as the calls below (in batches that ran slower) */
         const struct rf_moe_decode_args args = {
-            .router =
-                {
-                    .weights = (const float *)(const void *)layer->router.data,
-                    .x = x,
-                    .k = RF_HIDDEN,
-                    .bias = layer->router_bias,
-                    .n_expert = RF_EXPERTS,
-                    .n_used = RF_EXPERTS_USED,
-                    .scale = m->expert_weights_scale,
-                    .logits = logits,
-                    .ids = f->ids,
-                    .norm = norm,
-                    .scaled = f->expert_weights,
-                    .counter = f->counter,
-                },
+            .router = router_args(f, layer, x, n, logits, norm, nullptr),
             .gate_up = layer->gate_up.data,
             .gate_up_stride = layer->gate_up_stride,
             .situ_beta = m->situ_beta,
@@ -889,23 +899,8 @@ static void experts_tile(struct rf_forward *f, const struct rf_layer *layer, int
         return;
     }
     if (f->o.trace == nullptr && layer->router.type == RF_F32) {
-        const struct rf_router_f32_args args = {
-            .weights = (const float *)(const void *)layer->router.data,
-            .x = x,
-            .k = RF_HIDDEN,
-            .bias = layer->router_bias,
-            .n_expert = RF_EXPERTS,
-            .n_used = RF_EXPERTS_USED,
-            .scale = m->expert_weights_scale,
-            .logits = logits,
-            .probs = nullptr,
-            .ids = f->ids,
-            .norm = norm,
-            .scaled = f->expert_weights,
-            .counter = f->counter,
-            .tokens = n,
-            .groups = n > 1 ? f->groups : nullptr,
-        };
+        const struct rf_router_f32_args args =
+            router_args(f, layer, x, n, logits, norm, n > 1 ? f->groups : nullptr);
         LAUNCH(f, rf_router_f32(&args, f->stream));
     } else {
         /* Traced: each step on its own, so that a trace can replace what the next one reads
@@ -972,23 +967,9 @@ static void experts_prefill(struct rf_forward *f, const struct rf_layer *layer, 
 {
     const struct rf_model *m = f->m;
     const uint32_t n = f->n;
-    const struct rf_router_f32_args args = {
-        .weights = (const float *)(const void *)layer->router.data,
-        .x = x,
-        .k = RF_HIDDEN,
-        .bias = layer->router_bias,
-        .n_expert = RF_EXPERTS,
-        .n_used = RF_EXPERTS_USED,
-        .scale = m->expert_weights_scale,
-        .logits = scratch(f, (size_t)n * RF_EXPERTS),
-        .probs = nullptr,
-        .ids = f->ids,
-        .norm = scratch(f, (size_t)n * RF_EXPERTS_USED),
-        .scaled = f->expert_weights,
-        .counter = f->counter,
-        .tokens = n,
-        .groups = nullptr,
-    };
+    float *logits = scratch(f, (size_t)n * RF_EXPERTS);
+    float *norm = scratch(f, (size_t)n * RF_EXPERTS_USED);
+    const struct rf_router_f32_args args = router_args(f, layer, x, n, logits, norm, nullptr);
     LAUNCH(f, rf_router_f32(&args, f->stream));
     const uint32_t picks = n * RF_EXPERTS_USED;
     LAUNCH(f, rf_moe_sort(f->ids, picks, RF_EXPERTS, f->sorted, f->stream));
@@ -1020,10 +1001,8 @@ static void experts_prefill(struct rf_forward *f, const struct rf_layer *layer, 
     LAUNCH(f, (layer->down.type == RF_Q8_0 ? rf_moe_gemm_q8_0 : rf_moe_gemm_q5_0)(
                   layer->down.data, layer->down_stride, RF_HIDDEN, RF_EXPERT_FF, f->sorted, picks,
                   s16, picked, f->stream));
-    {
-        LAUNCH(f, rf_moe_weighted_sum(picked, f->expert_weights, RF_EXPERTS_USED, RF_HIDDEN, n, out,
-                                      f->stream));
-    }
+    LAUNCH(f, rf_moe_weighted_sum(picked, f->expert_weights, RF_EXPERTS_USED, RF_HIDDEN, n, out,
+                                  f->stream));
 }
 
 /* The mixture of experts of a visit, from the normalized input to ffn_moe_out. *picked set:
@@ -1244,7 +1223,6 @@ static const float *layers(struct rf_forward *f, const float *x, struct blocks *
     return cur;
 }
 
-/* n tokens; the output (logits and argmax, either may be null) of the last n_out. */
 /* The arena for a prefill batch (4 GiB at 2048 tokens) only once one comes; nothing in it is
  * live between batches. */
 static bool arena_for(struct rf_forward *f, uint32_t n)
@@ -1264,6 +1242,7 @@ static bool arena_for(struct rf_forward *f, uint32_t n)
     return true;
 }
 
+/* n tokens; the output (logits and argmax, either may be null) of the last n_out. */
 static bool run(struct rf_forward *f, const int32_t *tokens, uint32_t n, uint32_t n_out,
                 float *logits, int32_t *argmax)
 {
@@ -1441,6 +1420,23 @@ static void plan_kv(struct rf_forward *f)
     f->kv_total = first;
 }
 
+/* Each global slot's place in the tier (tier_first), and the tier's size: keys, then values
+ * (rf_tier.h), of each global slot. *key_words: the keys' part. */
+static size_t plan_tier(struct rf_forward *f, size_t *key_words)
+{
+    size_t rows = 0;
+    size_t global_slots = 0;
+    for (int slot = 0; slot < RF_VISITS; slot++) {
+        if (f->m->layers[slot_layer(slot)].global) {
+            f->tier_first[slot] = rows * RF_HEADS_KV;
+            rows += f->o.max_context;
+            global_slots++;
+        }
+    }
+    *key_words = (size_t)RF_TIER_KEY_WORDS * rows * RF_HEADS_KV;
+    return *key_words + global_slots * rf_tier_value_words(RF_HEADS_KV, f->o.max_context);
+}
+
 static size_t kv_bytes(const struct rf_forward *f)
 {
     return f->kv_total * RF_KV_WIDTH * sizeof(uint16_t);
@@ -1508,19 +1504,8 @@ bool rf_forward_create(const struct rf_model *model, const struct rf_forward_opt
     void *tier_scores = nullptr;
     void *tier_threshold = nullptr;
     void *tier_tail = nullptr;
-    size_t tier_rows = 0;
-    size_t global_slots = 0;
-    for (int slot = 0; slot < RF_VISITS; slot++) {
-        if (model->layers[slot_layer(slot)].global) {
-            f->tier_first[slot] = tier_rows * RF_HEADS_KV;
-            tier_rows += options->max_context;
-            global_slots++;
-        }
-    }
-    /* keys, then values (rf_tier.h), of each global slot */
-    const size_t key_words = (size_t)RF_TIER_KEY_WORDS * tier_rows * RF_HEADS_KV;
-    const size_t tier_words =
-        key_words + global_slots * rf_tier_value_words(RF_HEADS_KV, options->max_context);
+    size_t key_words = 0;
+    const size_t tier_words = plan_tier(f, &key_words);
     f->tier_top = options->tier_top;
     f->tier_tail_on = options->tier_top > 0 && options->tier_tail;
     const size_t tail_floats =
@@ -1564,8 +1549,6 @@ bool rf_forward_create(const struct rf_model *model, const struct rf_forward_opt
     f->logits = logits;
     f->argmax = argmax;
     f->counter = counter;
-    f->moe_counters = f->counter + ROUTER_COUNTERS;
-    f->control_counters = f->moe_counters + RF_MOE_DECODE_COUNTERS;
     f->features = features;
     f->groups = groups;
     f->sorted = sorted;
@@ -1583,6 +1566,8 @@ bool rf_forward_create(const struct rf_model *model, const struct rf_forward_opt
         rf_forward_free(f);
         return false;
     }
+    f->moe_counters = f->counter + ROUTER_COUNTERS;
+    f->control_counters = f->moe_counters + RF_MOE_DECODE_COUNTERS;
     *out = f;
     return true;
 }
