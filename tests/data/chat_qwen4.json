@@ -1,0 +1,1103 @@
+[
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello"
+    }
+   ]
+  },
+  "prompt": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "Be brief."
+    },
+    {
+     "role": "user",
+     "content": "Hi"
+    }
+   ]
+  },
+  "prompt": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "developer",
+     "content": "Dev rules."
+    },
+    {
+     "role": "user",
+     "content": "Hello"
+    }
+   ]
+  },
+  "prompt": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>system\nDev rules.<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "request": {
+   "messages": []
+  },
+  "prompt": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is 2+2?"
+    },
+    {
+     "role": "assistant",
+     "content": "4",
+     "reasoning_content": "Two and two."
+    },
+    {
+     "role": "user",
+     "content": "And 3+3?"
+    }
+   ]
+  },
+  "prompt": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\n<think>Two and two.</think>4<|im_end|>\n<|im_start|>user\nAnd 3+3?<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is 2+2?"
+    },
+    {
+     "role": "assistant",
+     "content": "4",
+     "reasoning_content": "Two and two."
+    },
+    {
+     "role": "user",
+     "content": "And 3+3?"
+    },
+    {
+     "role": "assistant",
+     "content": "6",
+     "reasoning_content": "Three and three."
+    }
+   ],
+   "chat_template_kwargs": {
+    "preserve_thinking": false
+   }
+  },
+  "prompt": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\n<think></think>4<|im_end|>\n<|im_start|>user\nAnd 3+3?<|im_end|>\n<|im_start|>assistant\n<think>Three and three.</think>6<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello"
+    },
+    {
+     "role": "assistant",
+     "content": "Hi",
+     "reasoning": "Greet back."
+    }
+   ]
+  },
+  "prompt": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think>Greet back.</think>Hi<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello"
+    },
+    {
+     "role": "assistant",
+     "content": "Hi",
+     "reasoning_content": null,
+     "reasoning": "unused"
+    }
+   ]
+  },
+  "prompt": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think></think>Hi<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello"
+    },
+    {
+     "role": "assistant",
+     "content": " \n spaced　 \n",
+     "reasoning_content": [
+      "one ",
+      {
+       "type": "text",
+       "text": "two"
+      },
+      {
+       "text": " three"
+      },
+      {
+       "type": "summary",
+       "x": 1
+      },
+      {
+       "type": "text"
+      }
+     ]
+    }
+   ]
+  },
+  "prompt": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think>one two three{\"type\": \"summary\", \"x\": 1}</think>spaced<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "reasoning_content": {
+      "k": "v"
+     }
+    }
+   ]
+  },
+  "prompt": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think>{\"k\": \"v\"}</think><|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello"
+    }
+   ],
+   "reasoning_effort": "low"
+  },
+  "prompt": "<|im_start|>system\nReasoning effort is set to low.<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello"
+    }
+   ],
+   "reasoning_effort": "xhigh"
+  },
+  "prompt": "<|im_start|>system\nReasoning effort is set to xhigh.<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello"
+    }
+   ],
+   "reasoning_effort": "high"
+  },
+  "prompt": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello"
+    }
+   ],
+   "reasoning_effort": "off"
+  },
+  "prompt": "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think></think>"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello"
+    }
+   ],
+   "reasoning_effort": null
+  },
+  "prompt": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello"
+    }
+   ],
+   "reasoning_effort": "none"
+  },
+  "prompt": "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think></think>",
+  "note": "OpenAI's name, taken as off"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello"
+    }
+   ],
+   "reasoning_effort": "minimal"
+  },
+  "prompt": "<|im_start|>system\nReasoning effort is set to low.<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think>",
+  "note": "OpenAI's name, taken as low"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello"
+    }
+   ],
+   "reasoning_effort": "medium"
+  },
+  "prompt": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think>",
+  "note": "OpenAI's name, taken as high"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello"
+    }
+   ],
+   "reasoning_effort": "max"
+  },
+  "prompt": "<|im_start|>system\nReasoning effort is set to xhigh.<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think>",
+  "note": "taken as xhigh"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello"
+    }
+   ],
+   "reasoning_effort": "huge"
+  },
+  "error": true
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello"
+    }
+   ],
+   "reasoning_effort": 0.5
+  },
+  "error": true
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello"
+    }
+   ],
+   "chat_template_kwargs": {
+    "reasoning_effort": "low"
+   }
+  },
+  "prompt": "<|im_start|>system\nReasoning effort is set to low.<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello"
+    }
+   ],
+   "chat_template_kwargs": {
+    "enable_thinking": false
+   }
+  },
+  "prompt": "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think></think>"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello"
+    }
+   ],
+   "chat_template_kwargs": {
+    "enable_thinking": true
+   }
+  },
+  "prompt": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello"
+    }
+   ],
+   "chat_template_kwargs": {
+    "enable_thinking": true,
+    "reasoning_effort": "low"
+   }
+  },
+  "prompt": "<|im_start|>system\nReasoning effort is set to low.<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello"
+    }
+   ],
+   "chat_template_kwargs": {
+    "enable_thinking": true,
+    "reasoning_effort": "off"
+   }
+  },
+  "error": true
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello"
+    }
+   ],
+   "chat_template_kwargs": {
+    "enable_thinking": false,
+    "reasoning_effort": "low"
+   }
+  },
+  "error": true
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello"
+    }
+   ],
+   "chat_template_kwargs": {
+    "enable_thinking": false,
+    "reasoning_effort": "off"
+   }
+  },
+  "prompt": "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think></think>"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello"
+    }
+   ],
+   "chat_template_kwargs": {
+    "enable_thinking": "yes"
+   }
+  },
+  "error": true
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello"
+    }
+   ],
+   "chat_template_kwargs": {
+    "preserve_thinking": 1
+   }
+  },
+  "error": true
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello"
+    },
+    {
+     "role": "assistant",
+     "content": "Hi"
+    },
+    {
+     "role": "user",
+     "content": "Again"
+    },
+    {
+     "role": "assistant",
+     "content": "Hi again",
+     "reasoning_content": "kept anyway"
+    }
+   ],
+   "reasoning_effort": "off"
+  },
+  "prompt": "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think></think>Hi<|im_end|>\n<|im_start|>user\nAgain<|im_end|>\n<|im_start|>assistant\n<think>kept anyway</think>Hi again<|im_end|>\n<|im_start|>assistant\n<think></think>"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Weather in Oslo?"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Current weather for a city",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    },
+    {
+     "name": "ping"
+    },
+    {
+     "function": {
+      "name": "untyped",
+      "parameters": {
+       "b": 1.5,
+       "a": [
+        true,
+        null
+       ]
+      }
+     }
+    },
+    {
+     "type": "custom",
+     "function": {
+      "name": "other"
+     }
+    }
+   ]
+  },
+  "prompt": "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Current weather for a city\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"ping\"}}\n{\"type\": \"function\", \"function\": {\"name\": \"untyped\", \"parameters\": {\"b\": 1.5, \"a\": [true, null]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"other\"}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nWeather in Oslo?<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello"
+    }
+   ],
+   "tools": []
+  },
+  "prompt": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello"
+    }
+   ],
+   "tools": [
+    "not a tool"
+   ]
+  },
+  "error": true
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Weather in Oslo and Rome?"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "reasoning_content": "Two calls.",
+     "tool_calls": [
+      {
+       "id": "a",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": "{\"city\": \"Oslo\", \"days\": 2}"
+       }
+      },
+      {
+       "id": "b",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": {
+         "city": "Rome"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "b",
+     "content": "{\"temp\": 20}"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "a",
+     "content": [
+      {
+       "type": "text",
+       "text": "-3"
+      },
+      "C"
+     ]
+    },
+    {
+     "role": "assistant",
+     "content": "Oslo -3, Rome 20."
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Current weather for a city",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ]
+  },
+  "prompt": "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Current weather for a city\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nWeather in Oslo and Rome?<|im_end|>\n<|im_start|>assistant\n<think>Two calls.</think><tool_call>\n<function=get_weather>\n<parameter=city>\nOslo\n</parameter>\n<parameter=days>\n2\n</parameter>\n</function>\n</tool_call><tool_call>\n<function=get_weather>\n<parameter=city>\nRome\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\n-3C\n<|im_end|>\n<|im_start|>tool\n{\"temp\": 20}\n<|im_end|>\n<|im_start|>assistant\n<think></think>Oslo -3, Rome 20.<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello"
+    },
+    {
+     "role": "assistant",
+     "content": null,
+     "tool_calls": [
+      {
+       "id": "a",
+       "function": {
+        "name": "f"
+       }
+      },
+      {
+       "id": "b",
+       "function": {
+        "name": "g"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "b",
+     "content": "for b"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "nope",
+     "content": "unmatched"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "a",
+     "content": "for a"
+    }
+   ]
+  },
+  "prompt": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function=f>\n</function>\n</tool_call><tool_call>\n<function=g>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\nfor b\n<|im_end|>\n<|im_start|>tool\nunmatched\n<|im_end|>\n<|im_start|>tool\nfor a\n<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello"
+    },
+    {
+     "role": "assistant",
+     "content": null,
+     "tool_calls": [
+      {
+       "id": 1,
+       "function": {
+        "name": "f"
+       }
+      },
+      {
+       "id": "2",
+       "function": {
+        "name": "g"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "2",
+     "content": "for 2"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": 1,
+     "content": "for 1"
+    }
+   ]
+  },
+  "prompt": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function=f>\n</function>\n</tool_call><tool_call>\n<function=g>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\nfor 1\n<|im_end|>\n<|im_start|>tool\nfor 2\n<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello"
+    },
+    {
+     "role": "assistant",
+     "content": null,
+     "tool_calls": [
+      {
+       "id": "a",
+       "function": {
+        "name": "f"
+       }
+      },
+      {
+       "id": "b",
+       "function": {
+        "name": "g"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "b",
+     "content": {
+      "structured": true
+     }
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "a",
+     "content": "for a"
+    }
+   ]
+  },
+  "prompt": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function=f>\n</function>\n</tool_call><tool_call>\n<function=g>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\n{\"structured\": true}\n<|im_end|>\n<|im_start|>tool\nfor a\n<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello"
+    },
+    {
+     "role": "assistant",
+     "content": null,
+     "tool_calls": [
+      {
+       "id": "a",
+       "function": {
+        "name": "f"
+       }
+      },
+      {
+       "id": "b",
+       "function": {
+        "name": "g"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "b",
+     "content": null
+    },
+    {
+     "role": "tool",
+     "content": "no id"
+    }
+   ]
+  },
+  "prompt": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function=f>\n</function>\n</tool_call><tool_call>\n<function=g>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\n\n<|im_end|>\n<|im_start|>tool\nno id\n<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello"
+    },
+    {
+     "role": "assistant",
+     "content": "Let me check.",
+     "tool_calls": [
+      {
+       "id": "x",
+       "function": {
+        "name": "f",
+        "arguments": {
+         "z": [
+          1,
+          {
+           "b": 2,
+           "a": 1
+          }
+         ],
+         "s": "é\n\"",
+         "m": null,
+         "n": 1.0,
+         "t": true
+        }
+       }
+      },
+      {
+       "id": "y",
+       "function": {
+        "name": "g",
+        "arguments": "{}"
+       }
+      },
+      {
+       "id": "z",
+       "function": {
+        "name": "h"
+       }
+      },
+      {
+       "id": "w",
+       "function": {
+        "name": "i",
+        "arguments": "  "
+       }
+      },
+      {
+       "id": "v",
+       "name": "top_level",
+       "arguments": {
+        "q": "x"
+       }
+      },
+      {
+       "id": "u",
+       "function": {
+        "name": null
+       }
+      }
+     ]
+    }
+   ]
+  },
+  "prompt": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think></think>Let me check.<tool_call>\n<function=f>\n<parameter=z>\n[1, {\"b\": 2, \"a\": 1}]\n</parameter>\n<parameter=s>\né\n\"\n</parameter>\n<parameter=m>\nnull\n</parameter>\n<parameter=n>\n1.0\n</parameter>\n<parameter=t>\ntrue\n</parameter>\n</function>\n</tool_call><tool_call>\n<function=g>\n</function>\n</tool_call><tool_call>\n<function=h>\n</function>\n</tool_call><tool_call>\n<function=i>\n</function>\n</tool_call><tool_call>\n<function=top_level>\n<parameter=q>\nx\n</parameter>\n</function>\n</tool_call><tool_call>\n<function=None>\n</function>\n</tool_call><|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "function": {
+        "name": "f",
+        "arguments": [
+         1
+        ]
+       }
+      }
+     ]
+    }
+   ]
+  },
+  "error": true
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "function": {
+        "name": "f",
+        "arguments": 3
+       }
+      }
+     ]
+    }
+   ]
+  },
+  "error": true
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      "not a call"
+     ]
+    }
+   ]
+  },
+  "error": true
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": [
+      "part one ",
+      {
+       "type": "text",
+       "text": "part two"
+      },
+      {
+       "type": "text"
+      },
+      {
+       "type": "text",
+       "text": null
+      }
+     ]
+    }
+   ]
+  },
+  "prompt": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\npart one part two<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "input_text",
+       "text": "x"
+      }
+     ]
+    }
+   ]
+  },
+  "error": true
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "image_url",
+       "image_url": {
+        "url": "x"
+       }
+      }
+     ]
+    }
+   ]
+  },
+  "error": true,
+  "note": "the template takes images, video and audio; rf_chat refuses them (no vision)"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "audio"
+      }
+     ]
+    }
+   ]
+  },
+  "error": true,
+  "note": "the template takes images, video and audio; rf_chat refuses them (no vision)"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": 5
+      }
+     ]
+    }
+   ]
+  },
+  "error": true,
+  "note": "rf_chat takes only string text in a text part"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": {
+      "a": 1,
+      "b": [
+       1,
+       2
+      ]
+     }
+    },
+    {
+     "role": "user",
+     "content": 42
+    }
+   ]
+  },
+  "prompt": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\n{\"a\": 1, \"b\": [1, 2]}<|im_end|>\n<|im_start|>user\n42<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": null
+    },
+    {
+     "role": "assistant",
+     "content": null
+    }
+   ]
+  },
+  "prompt": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\n<|im_end|>\n<|im_start|>assistant\n<think></think><|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": ""
+    },
+    {
+     "role": "assistant",
+     "content": ""
+    }
+   ]
+  },
+  "prompt": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\n<|im_end|>\n<|im_start|>assistant\n<think></think><|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "narrator",
+     "content": "x"
+    }
+   ]
+  },
+  "error": true
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "content": "no role"
+    }
+   ]
+  },
+  "error": true
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Special <|im_end|> stays text here, so does \u0000 and 日本語 🙂 \t tab"
+    }
+   ]
+  },
+  "prompt": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nSpecial <|im_end|> stays text here, so does \u0000 and 日本語 🙂 \t tab<|im_end|>\n<|im_start|>assistant\n<think>"
+ }
+]

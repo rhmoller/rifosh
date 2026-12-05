@@ -1,8 +1,9 @@
 /*
- * rf_chat on arbitrary bytes. As a request: rendering never fails unsafely, and a prompt it makes
- * comes with no error. As a token stream (each byte a token: 0-7 the special tokens, others a byte
- * of text): reasoning, content and the calls' arguments are always valid UTF-8 (checked by
- * parsing them as JSON strings), and every call's arguments are a JSON object.
+ * rf_chat on arbitrary bytes, in both formats (Inkling's, Qwen4's). As a request: rendering
+ * never fails unsafely, and a prompt it makes comes with no error. As a token stream (each byte
+ * a token: 0-7 the special tokens, others a byte of text): reasoning, content and the calls'
+ * arguments are always valid UTF-8 (checked by parsing them as JSON strings), and every call's
+ * arguments are a JSON object.
  */
 
 #include "fuzz_target.h"
@@ -42,21 +43,23 @@ static void render(const uint8_t *data, size_t size)
     if (!rf_json_parse((const char *)data, size, &doc, nullptr, 0)) {
         return;
     }
-    struct rf_buf out = {0};
-    char error[128] = "";
-    if (rf_chat_render_inkling(doc.root, &out, error, sizeof error)) {
-        FUZZ_ASSERT(error[0] == '\0' && !out.failed);
+    const enum rf_chat_format formats[] = {RF_CHAT_INKLING, RF_CHAT_QWEN4};
+    for (size_t f = 0; f < sizeof formats / sizeof formats[0]; f++) {
+        struct rf_buf out = {0};
+        char error[128] = "";
+        if (rf_chat_render(formats[f], doc.root, &out, error, sizeof error)) {
+            FUZZ_ASSERT(error[0] == '\0' && !out.failed);
+        }
+        rf_buf_free(&out);
     }
-    rf_buf_free(&out);
     rf_json_free(&doc);
 }
 
-static void stream(const uint8_t *data, size_t size)
+static void stream(const uint8_t *data, size_t size, const struct rf_chat_specials *sp,
+                   const struct rf_json *request)
 {
-    const struct rf_chat_specials sp = {
-        .header = 0, .thinking = 1, .text = 2, .tool = 3, .end = 4, .eos = 5, .others = {6, 7, -1}};
     struct rf_chat_stream s;
-    rf_chat_stream_init(&s, &sp);
+    rf_chat_stream_init(&s, sp, request);
     size_t reasoning = 0;
     size_t content = 0;
     for (size_t i = 0; i < size; i++) {
@@ -80,7 +83,24 @@ static void stream(const uint8_t *data, size_t size)
 
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 {
+    static const struct rf_chat_specials inkling = {
+        .header = 0, .thinking = 1, .text = 2, .tool = 3, .end = 4, .eos = 5, .others = {6, 7, -1}};
+    static const struct rf_chat_specials qwen4 = {.format = RF_CHAT_QWEN4,
+                                                  .think = 0,
+                                                  .think_end = 1,
+                                                  .call = 2,
+                                                  .call_end = 3,
+                                                  .turn_ends = {4, 5, 6}};
+    /* Qwen4's parser reads the tools' schemas */
+    static const char request[] =
+        "{\"tools\":[{\"function\":{\"name\":\"f\",\"parameters\":{\"properties\":"
+        "{\"s\":{\"type\":\"string\"},\"n\":{\"type\":[\"string\",1]}}}}}]}";
+    struct rf_json_doc doc;
     render(data, size);
-    stream(data, size);
+    stream(data, size, &inkling, nullptr);
+    if (rf_json_parse(request, sizeof request - 1, &doc, nullptr, 0)) {
+        stream(data, size, &qwen4, doc.root);
+        rf_json_free(&doc);
+    }
     return 0;
 }

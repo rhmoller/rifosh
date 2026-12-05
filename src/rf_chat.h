@@ -4,6 +4,9 @@
 /*
  * Chat formats: an OpenAI chat request (messages, tools, reasoning_effort) to the prompt text the
  * model's template makes, and the model's tokens back to reasoning, content and tool calls.
+ * Two formats: Inkling-2's and Qwen4's.
+ *
+ * ---- Inkling-2
  *
  * Inkling-2 (tokenizer.chat_template, Jinja, rendered as transformers renders it) is written out
  * by hand; tests/data/chat_inkling.json, from tools/fixtures/make_chat_fixtures.py, holds the
@@ -19,18 +22,54 @@
  * and ends with <|content_model_end_sampling|>.
  */
 
+/*
+ * ---- Qwen4
+ *
+ * Qwen4-35B-A3B's tokenizer.chat_template (ChatML with <think>, and tool calls as XML), written
+ * out by hand as for Inkling; tests/data/chat_qwen4.json holds the template's own output.
+ * The request's reasoning_effort (or chat_template_kwargs' reasoning_effort, enable_thinking
+ * and preserve_thinking) sets the system line "Reasoning effort is set to E." and whether the
+ * prompt opens a thinking block. Deliberate differences, beyond those of Inkling (string
+ * arguments parsed; images, video and audio refused): OpenAI's effort names the template does
+ * not know are taken as its nearest ("none" as off, "minimal" as low, "medium" as high, "max"
+ * as xhigh), and a text part's text must be a string or null.
+ *
+ * The prompt ends "<|im_start|>assistant\n<think>" ("...<think></think>" with effort off). The
+ * model answers
+ *     REASONING</think>CONTENT<tool_call>\n<function=NAME>\n<parameter=P>\nVALUE\n</parameter>
+ *     \n</function>\n</tool_call>...<|im_end|>
+ * where <think>, </think>, <tool_call>, </tool_call> and <|im_end|> are single control tokens.
+ * A parameter's value is the argument as text: a string as it is, anything else as JSON. The
+ * parser turns it back by the tool's schema: a parameter the schema types "string" stays a
+ * string; another value is JSON if it parses as JSON, a string otherwise. Reasoning and content
+ * come out trimmed of whitespace at their ends, as the template trims them when it renders the
+ * turn again.
+ */
+
 #include "rf_buf.h"
 #include "rf_json.h"
 
 #include <stddef.h>
 #include <stdint.h>
 
+enum rf_chat_format {
+    RF_CHAT_INKLING,
+    RF_CHAT_QWEN4,
+};
+
 /* The prompt for request (a /v1/chat/completions body). False with a message for the client. */
 [[nodiscard]] bool rf_chat_render_inkling(const struct rf_json *request, struct rf_buf *out,
                                           char *error, size_t error_size);
+[[nodiscard]] bool rf_chat_render_qwen4(const struct rf_json *request, struct rf_buf *out,
+                                        char *error, size_t error_size);
+/* By format. */
+[[nodiscard]] bool rf_chat_render(enum rf_chat_format format, const struct rf_json *request,
+                                  struct rf_buf *out, char *error, size_t error_size);
 
 /* The token ids the output parser watches for. */
 struct rf_chat_specials {
+    enum rf_chat_format format;
+    /* Inkling */
     int32_t header;    /* <|message_model|> */
     int32_t thinking;  /* <|content_thinking|> */
     int32_t text;      /* <|content_text|> */
@@ -38,6 +77,12 @@ struct rf_chat_specials {
     int32_t end;       /* <|end_message|> */
     int32_t eos;       /* <|content_model_end_sampling|> */
     int32_t others[3]; /* the other roles' headers: the turn is over */
+    /* Qwen4 */
+    int32_t think;        /* <think> */
+    int32_t think_end;    /* </think> */
+    int32_t call;         /* <tool_call> */
+    int32_t call_end;     /* </tool_call> */
+    int32_t turn_ends[3]; /* <|im_end|>, <|endoftext|>, <|im_start|>: the turn is over */
 };
 
 struct rf_chat_tool_call {
@@ -58,9 +103,12 @@ enum {
 struct rf_chat_stream {
     struct rf_chat_specials sp;
     int state;
-    struct rf_buf name;    /* a header's name, being read */
-    struct rf_buf json;    /* a tool call's JSON, being read */
-    struct rf_buf pending; /* bytes of the current text block not yet complete UTF-8 */
+    const struct rf_json *tools; /* Qwen4: the request's, for the argument types; may be null */
+    bool started;                /* Qwen4: the current block has had text other than space */
+    struct rf_buf space;         /* Qwen4: whitespace held back at the block's end so far */
+    struct rf_buf name;          /* a header's name, being read */
+    struct rf_buf json;          /* a tool call's JSON (Qwen4: its XML), being read */
+    struct rf_buf pending;       /* bytes of the current text block not yet complete UTF-8 */
     struct rf_buf reasoning;
     struct rf_buf content;
     struct rf_chat_tool_call calls[RF_CHAT_MAX_TOOL_CALLS];
@@ -69,11 +117,19 @@ struct rf_chat_stream {
     bool done; /* the turn ended: stop generating */
 };
 
-void rf_chat_stream_init(struct rf_chat_stream *s, const struct rf_chat_specials *sp);
+/* For a request rf_chat_render took (Qwen4 reads its effort and tools, which must outlive the
+ * stream; Inkling, and tests, may pass null). */
+void rf_chat_stream_init(struct rf_chat_stream *s, const struct rf_chat_specials *sp,
+                         const struct rf_json *request);
 void rf_chat_stream_token(struct rf_chat_stream *s, int32_t id, const char *bytes, size_t n);
 /* At the end of generation: what is still held back (a block left open by max_tokens) out. */
 void rf_chat_stream_finish(struct rf_chat_stream *s);
 void rf_chat_stream_free(struct rf_chat_stream *s);
+
+/* Qwen4's part of rf_chat_stream_init, _token and _finish (rf_chat_qwen4.c). */
+void rf_chat_qwen4_begin(struct rf_chat_stream *s, const struct rf_json *request);
+void rf_chat_qwen4_token(struct rf_chat_stream *s, int32_t id, const char *bytes, size_t n);
+void rf_chat_qwen4_finish(struct rf_chat_stream *s);
 
 /*
  * Moves the complete UTF-8 at the front of *pending to out (invalid bytes as U+FFFD); with

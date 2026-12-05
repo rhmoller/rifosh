@@ -2,12 +2,10 @@
 
 #include "rf_buf.h"
 #include "rf_chat.h"
-#include "rf_draft.h"
-#include "rf_forward.h"
+#include "rf_engine.h"
 #include "rf_gguf.h"
 #include "rf_http.h"
 #include "rf_json.h"
-#include "rf_model.h"
 #include "rf_sample.h"
 #include "rf_spec.h"
 #include "rf_tokenizer.h"
@@ -74,13 +72,7 @@ static double now(void)
 
 struct server {
     const struct rf_serve_options *o;
-    struct rf_model *m;
-    struct rf_tokenizer t;
-    struct rf_chat_specials sp;
-    int32_t eos;
-    struct rf_forward *f;
-    struct rf_draft_model *dm;
-    struct rf_draft *d;
+    struct rf_engine e;
     int32_t *cached; /* the tokens the cache holds, n_cached of them */
     uint32_t n_cached;
     int32_t *seq; /* a request's prompt, then what it generates */
@@ -290,30 +282,13 @@ static uint32_t reuse_or_reset(struct server *s, uint32_t n_prompt, bool draftin
         same++;
     }
     const bool reuse = same == s->n_cached && same < n_prompt && same > 0 &&
-                       rf_forward_position(s->f) == same &&
-                       (!drafting || rf_draft_position(s->d) == same);
+                       rf_engine_position(&s->e) == same &&
+                       (!drafting || rf_engine_draft_in_step(&s->e));
     if (reuse) {
         return same;
     }
     s->n_cached = 0;
-    return rf_forward_reset(s->f) ? 0 : UINT32_MAX;
-}
-
-/* The prompt from `from` through the target; the last token's logits or argmax out. */
-static bool feed_prompt(struct server *s, uint32_t from, uint32_t n_prompt, float *logits,
-                        int32_t *argmax)
-{
-    for (uint32_t at = from; at < n_prompt;) {
-        const uint32_t left = n_prompt - at;
-        const uint32_t n = left < RF_PREFILL_MAX ? left : RF_PREFILL_MAX;
-        const bool last = n == left;
-        if (!rf_forward_prefill(s->f, s->seq + at, n, last ? logits : nullptr,
-                                last ? argmax : nullptr)) {
-            return false;
-        }
-        at += n;
-    }
-    return true;
+    return rf_engine_reset(&s->e) ? 0 : UINT32_MAX;
 }
 
 /* Plain decoding: the argmax, or a sample from the host logits, one token a pass. */
@@ -324,7 +299,8 @@ static bool decode(struct generation *g, uint32_t from)
     float *logits = greedy ? nullptr : s->logits;
     int32_t next = 0;
     const double start = now();
-    if (!feed_prompt(s, from, g->n_prompt, logits, greedy ? &next : nullptr)) {
+    if (!rf_engine_prefill(&s->e, s->seq + from, g->n_prompt - from, logits,
+                           greedy ? &next : nullptr)) {
         return false;
     }
     g->prompt_seconds = now() - start;
@@ -334,7 +310,7 @@ static bool decode(struct generation *g, uint32_t from)
         if (!emit(g, token)) {
             break;
         }
-        if (!rf_forward_batch(s->f, &token, 1, logits, greedy ? &next : nullptr)) {
+        if (!rf_engine_step(&s->e, token, logits, greedy ? &next : nullptr)) {
             return false;
         }
     }
@@ -349,8 +325,8 @@ static bool speculate(struct generation *g, uint32_t from)
     const uint32_t room = s->o->context - g->n_prompt;
     const uint32_t steps = g->max_tokens < room ? g->max_tokens : room;
     const double start = now();
-    const bool ok = rf_spec_generate(s->f, s->d, s->seq + from, g->n_prompt - from, steps,
-                                     s->o->n_draft, s->o->p_min, emit, g, &stats);
+    const bool ok =
+        rf_engine_speculate(&s->e, s->seq + from, g->n_prompt - from, steps, emit, g, &stats);
     g->prompt_seconds = stats.prompt_seconds;
     g->generate_seconds = now() - start - stats.prompt_seconds;
     if (ok && g->n_generated == steps && !g->length) {
@@ -363,7 +339,7 @@ static bool speculate(struct generation *g, uint32_t from)
 static bool generate(struct generation *g)
 {
     struct server *s = g->s;
-    const bool drafting = s->d != nullptr && rf_sampler_greedy(&g->sampler);
+    const bool drafting = s->e.drafter && rf_sampler_greedy(&g->sampler);
     g->drafted = drafting;
     const uint32_t from = reuse_or_reset(s, g->n_prompt, drafting);
     if (from == UINT32_MAX) {
@@ -374,7 +350,7 @@ static bool generate(struct generation *g)
         g->max_tokens = s->o->context - g->n_prompt;
     }
     const bool ok = drafting ? speculate(g, from) : decode(g, from);
-    const uint32_t pos = rf_forward_position(s->f);
+    const uint32_t pos = rf_engine_position(&s->e);
     if (!ok || pos > g->n_prompt + g->n_generated) {
         s->n_cached = 0; /* unknown: start over next time */
         return ok;
@@ -469,7 +445,7 @@ static void log_generation(const char *kind, const struct generation *g, const c
 static bool tokenize_prompt(struct server *s, const char *text, size_t n, uint32_t *count,
                             char *error, size_t error_size)
 {
-    const size_t k = rf_tokenize(&s->t, text, n, true, s->seq, s->o->context);
+    const size_t k = rf_tokenize(&s->e.tokenizer, text, n, true, s->seq, s->o->context);
     if (k == 0 || k >= s->o->context) {
         (void)snprintf(error, error_size, "the prompt is %zu tokens; the context holds %u",
                        k == SIZE_MAX ? (size_t)0 : k, s->o->context - 1);
@@ -561,7 +537,7 @@ static bool chat_token(void *ctx, int32_t token)
 {
     struct chat *ch = ctx;
     char bytes[512];
-    size_t n = rf_vocab_decode(&ch->s->t.vocab, token, bytes, sizeof bytes);
+    size_t n = rf_vocab_decode(&ch->s->e.tokenizer.vocab, token, bytes, sizeof bytes);
     n = n < sizeof bytes ? n : sizeof bytes;
     rf_chat_stream_token(&ch->out, token, bytes, n);
     flush_chat(ch);
@@ -642,7 +618,7 @@ static bool chat_run(struct chat *ch, uint32_t n_prompt, bool *keep_alive)
                            .max_tokens = ch->p->max_tokens,
                            .on_token = chat_token,
                            .ctx = ch};
-    if (!rf_sampler_init(&g.sampler, RF_VOCAB, ch->p->sample, ch->p->seed)) {
+    if (!rf_sampler_init(&g.sampler, s->e.vocab, ch->p->sample, ch->p->seed)) {
         return false;
     }
     if (ch->p->stream) {
@@ -674,7 +650,7 @@ static void handle_chat(struct server *s, struct conn *c, const struct rf_json *
         send_error(c, 400, error, *keep_alive);
         return;
     }
-    if (!rf_chat_render_inkling(req, &prompt, message, sizeof message) ||
+    if (!rf_chat_render(s->e.specials.format, req, &prompt, message, sizeof message) ||
         !tokenize_prompt(s, rf_buf_str(&prompt), prompt.length, &n_prompt, message,
                          sizeof message)) {
         send_error(c, 400, message, *keep_alive);
@@ -685,7 +661,7 @@ static void handle_chat(struct server *s, struct conn *c, const struct rf_json *
     struct chat ch = {.s = s, .c = c, .p = &p, .stop = {.words = p.stop, .n_words = p.n_stop}};
     (void)snprintf(ch.id, sizeof ch.id, "chatcmpl-%llx%llx", (unsigned long long)time(nullptr),
                    (unsigned long long)s->requests);
-    rf_chat_stream_init(&ch.out, &s->sp);
+    rf_chat_stream_init(&ch.out, &s->e.specials, req);
     if (!chat_run(&ch, n_prompt, keep_alive) && !p.stream) {
         send_error(c, 500, "the forward pass failed", *keep_alive);
     }
@@ -728,11 +704,11 @@ static void completion_text(struct completion *k, const struct rf_buf *text)
 static bool completion_token(void *ctx, int32_t token)
 {
     struct completion *k = ctx;
-    if (token == k->s->eos) {
+    if (token == k->s->e.eos) {
         return false;
     }
     char bytes[512];
-    size_t n = rf_vocab_decode(&k->s->t.vocab, token, bytes, sizeof bytes);
+    size_t n = rf_vocab_decode(&k->s->e.tokenizer.vocab, token, bytes, sizeof bytes);
     rf_buf_append(&k->pending, bytes, n < sizeof bytes ? n : sizeof bytes);
     struct rf_buf utf8 = {0};
     struct rf_buf out = {0};
@@ -796,8 +772,8 @@ static bool completion_prompt(struct server *s, const struct rf_json *prompt, ui
     uint32_t i = 0;
     for (const struct rf_json *t = prompt->first; t != nullptr; t = t->next) {
         if (t->type != RF_JSON_NUMBER || !t->integer || t->number < 0 ||
-            t->number >= (double)RF_VOCAB) {
-            (void)snprintf(error, error_size, "token ids must be integers below %d", RF_VOCAB);
+            t->number >= (double)s->e.vocab) {
+            (void)snprintf(error, error_size, "token ids must be integers below %u", s->e.vocab);
             return false;
         }
         s->seq[i++] = (int32_t)t->number;
@@ -829,7 +805,7 @@ static void handle_completion(struct server *s, struct conn *c, const struct rf_
                            .max_tokens = p.max_tokens > 0 ? p.max_tokens : 16,
                            .on_token = completion_token,
                            .ctx = &k};
-    if (!rf_sampler_init(&g.sampler, RF_VOCAB, p.sample, p.seed)) {
+    if (!rf_sampler_init(&g.sampler, s->e.vocab, p.sample, p.seed)) {
         send_error(c, 500, "out of memory", *keep_alive);
         return;
     }
@@ -860,7 +836,7 @@ static void handle_models(const struct server *s, struct conn *c, bool keep_aliv
     rf_buf_printf(&b,
                   ",\"object\":\"model\",\"created\":%lld,\"owned_by\":\"rifosh\","
                   "\"meta\":{\"n_ctx\":%u,\"drafter\":%s}}]}",
-                  (long long)time(nullptr), s->o->context, s->d != nullptr ? "true" : "false");
+                  (long long)time(nullptr), s->o->context, s->e.drafter ? "true" : "false");
     send_response(c, 200, "application/json", &b, keep_alive);
     rf_buf_free(&b);
 }
@@ -996,29 +972,6 @@ static bool answer_buffered(struct server *s, struct conn *c)
 
 /* ---------------------------------------------------------------- setup */
 
-static int find_special(const struct rf_tokenizer *t, const char *text)
-{
-    return rf_tokenizer_find(t, text, strlen(text));
-}
-
-static bool load_specials(struct server *s)
-{
-    s->sp = (struct rf_chat_specials){.header = find_special(&s->t, "<|message_model|>"),
-                                      .thinking = find_special(&s->t, "<|content_thinking|>"),
-                                      .text = find_special(&s->t, "<|content_text|>"),
-                                      .tool = find_special(&s->t, "<|content_invoke_tool_json|>"),
-                                      .end = find_special(&s->t, "<|end_message|>"),
-                                      .eos = find_special(&s->t, "<|content_model_end_sampling|>"),
-                                      .others = {find_special(&s->t, "<|message_user|>"),
-                                                 find_special(&s->t, "<|message_system|>"),
-                                                 find_special(&s->t, "<|message_tool|>")}};
-    uint64_t eos = 0;
-    s->eos = rf_gguf_get_uint(&s->m->gguf, "tokenizer.ggml.eos_token_id", &eos) ? (int32_t)eos
-                                                                                : s->sp.eos;
-    return s->sp.header >= 0 && s->sp.thinking >= 0 && s->sp.text >= 0 && s->sp.tool >= 0 &&
-           s->sp.end >= 0 && s->sp.eos >= 0;
-}
-
 /* The model's recommended sampling (general.sampling.*), else OpenAI's defaults. */
 static struct rf_sample_params sampling_defaults(const struct rf_gguf *gguf)
 {
@@ -1052,43 +1005,30 @@ static void model_id(struct server *s)
 static bool start_engine(struct server *s)
 {
     char error[256] = "";
-    if (!rf_model_load(s->o->model, &s->m, error, sizeof error) ||
-        !rf_tokenizer_load(&s->m->gguf, &s->t, error, sizeof error)) {
+    const struct rf_engine_options eo = {.model = s->o->model,
+                                         .draft = s->o->draft,
+                                         .context = s->o->context,
+                                         .n_draft = s->o->n_draft,
+                                         .p_min = s->o->p_min};
+    if (!rf_engine_open(&eo, &s->e, error, sizeof error)) {
         say("rifosh: %s: %s", s->o->model, error);
         return false;
     }
-    if (!load_specials(s)) {
-        say("rifosh: the model's chat tokens are missing");
-        return false;
-    }
-    if (s->o->draft != nullptr && !rf_draft_model_load(s->o->draft, &s->dm, error, sizeof error)) {
-        say("rifosh: %s: %s", s->o->draft, error);
-        return false;
-    }
-    const struct rf_forward_options fo = {.max_context = s->o->context,
-                                          .features = s->dm != nullptr,
-                                          .feature_visits = {5, 23, 41, RF_VISITS}};
     s->cached = malloc((size_t)s->o->context * sizeof *s->cached);
     s->seq = malloc((size_t)s->o->context * sizeof *s->seq);
-    s->logits = malloc((size_t)RF_VOCAB * sizeof *s->logits);
-    if (s->cached == nullptr || s->seq == nullptr || s->logits == nullptr ||
-        !rf_forward_create(s->m, &fo, &s->f) ||
-        (s->dm != nullptr && !rf_draft_create(s->dm, s->m, s->o->context, &s->d))) {
-        say("rifosh: cannot set up the forward pass");
+    s->logits = malloc((size_t)s->e.vocab * sizeof *s->logits);
+    if (s->cached == nullptr || s->seq == nullptr || s->logits == nullptr) {
+        say("rifosh: out of memory");
         return false;
     }
-    s->defaults = sampling_defaults(&s->m->gguf);
+    s->defaults = sampling_defaults(s->e.gguf);
     model_id(s);
     return true;
 }
 
 static void stop_engine(struct server *s)
 {
-    rf_draft_free(s->d);
-    rf_forward_free(s->f);
-    rf_draft_model_free(s->dm);
-    rf_tokenizer_free(&s->t);
-    rf_model_free(s->m);
+    rf_engine_close(&s->e);
     free(s->cached);
     free(s->seq);
     free(s->logits);
@@ -1200,7 +1140,7 @@ int rf_serve(const struct rf_serve_options *o)
     }
     on_signals();
     say("rifosh: %s ready in %.1f s on http://%s:%u (context %u%s)", s.id, now() - start, o->host,
-        o->port, o->context, s.d != nullptr ? ", drafter on" : "");
+        o->port, o->context, s.e.drafter ? ", drafter on" : "");
     struct conn conns[MAX_CONNECTIONS];
     for (size_t i = 0; i < MAX_CONNECTIONS; i++) {
         conns[i] = (struct conn){.fd = -1};

@@ -531,13 +531,27 @@ enum {
     TOOL,     /* in a tool call's JSON */
 };
 
-void rf_chat_stream_init(struct rf_chat_stream *s, const struct rf_chat_specials *sp)
+void rf_chat_stream_init(struct rf_chat_stream *s, const struct rf_chat_specials *sp,
+                         const struct rf_json *request)
 {
     *s = (struct rf_chat_stream){.sp = *sp, .state = OUTSIDE};
+    if (sp->format == RF_CHAT_QWEN4) {
+        rf_chat_qwen4_begin(s, request);
+    }
+}
+
+bool rf_chat_render(enum rf_chat_format format, const struct rf_json *request, struct rf_buf *out,
+                    char *error, size_t error_size)
+{
+    if (format == RF_CHAT_QWEN4) {
+        return rf_chat_render_qwen4(request, out, error, error_size);
+    }
+    return rf_chat_render_inkling(request, out, error, error_size);
 }
 
 void rf_chat_stream_free(struct rf_chat_stream *s)
 {
+    rf_buf_free(&s->space);
     rf_buf_free(&s->name);
     rf_buf_free(&s->json);
     rf_buf_free(&s->pending);
@@ -643,6 +657,10 @@ static bool special(struct rf_chat_stream *s, int32_t id)
 
 void rf_chat_stream_token(struct rf_chat_stream *s, int32_t id, const char *bytes, size_t n)
 {
+    if (s->sp.format == RF_CHAT_QWEN4) {
+        rf_chat_qwen4_token(s, id, bytes, n);
+        return;
+    }
     if (s->done || special(s, id)) {
         return;
     }
@@ -666,6 +684,10 @@ void rf_chat_stream_token(struct rf_chat_stream *s, int32_t id, const char *byte
 
 void rf_chat_stream_finish(struct rf_chat_stream *s)
 {
+    if (s->sp.format == RF_CHAT_QWEN4) {
+        rf_chat_qwen4_finish(s);
+        return;
+    }
     if (s->state == TOOL) {
         /* cut short: what there is, as content */
         rf_utf8_drain(&s->json, &s->content, true);

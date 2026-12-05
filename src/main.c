@@ -522,7 +522,7 @@ static const char usage[] =
     "                    [--draft DRAFTER [--draft-n N] [--draft-p-min P]]\n"
     "         the OpenAI API (/v1/chat/completions, /v1/completions, /v1/models) on\n"
     "         http://ADDR:N (default 127.0.0.1:8080), context 16384 by default; greedy\n"
-    "         requests use the drafter if given\n"
+    "         requests use the drafter if given (Inkling-2; Qwen4 runs without one)\n"
 #endif
     ;
 

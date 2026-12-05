@@ -2,7 +2,8 @@
 #define RF_SERVER_H
 
 /*
- * `rifosh serve`: the OpenAI API over HTTP (notes/2026-12-05-server.md).
+ * `rifosh serve`: the OpenAI API over HTTP (notes/2026-12-05-server.md), for an Inkling-2 or a
+ * Qwen4 model (rf_engine), in its own chat format (rf_chat).
  *
  *   GET  /health, /v1/models
  *   POST /v1/chat/completions   messages, tools, reasoning_effort; streamed or not

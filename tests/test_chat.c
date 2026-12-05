@@ -1,7 +1,8 @@
 /*
- * rf_chat: the Inkling prompt against the model's own template (tests/data/chat_inkling.json,
- * rendered by jinja2: tools/fixtures/make_chat_fixtures.py), the output stream's blocks, and
- * stop strings.
+ * rf_chat: the Inkling and Qwen4 prompts against the models' own templates
+ * (tests/data/chat_inkling.json and chat_qwen4.json, rendered by jinja2:
+ * tools/fixtures/make_chat_fixtures.py and make_chat_fixtures_qwen4.py), the output streams'
+ * blocks, and stop strings.
  */
 
 #include "rf_buf.h"
@@ -16,11 +17,13 @@
 #include <stdlib.h>
 #include <string.h>
 
-RF_TEST(prompts_match_the_template)
+/* Every case of a fixture file through rf_chat_render; how many cases and refusals. */
+static void match_fixtures(const char *path, enum rf_chat_format format, unsigned *n_cases,
+                           unsigned *n_errors)
 {
     uint8_t *data = nullptr;
     size_t size = 0;
-    RF_REQUIRE(rf_read_file(RIFOSH_TEST_DATA_DIR "/chat_inkling.json", &data, &size));
+    RF_REQUIRE(rf_read_file(path, &data, &size));
     struct rf_json_doc doc;
     char error[256] = "";
     if (!rf_json_parse((const char *)data, size, &doc, error, sizeof error)) {
@@ -35,7 +38,7 @@ RF_TEST(prompts_match_the_template)
         struct rf_buf got = {0};
         error[0] = '\0';
         const bool ok =
-            rf_chat_render_inkling(rf_json_get(c, "request"), &got, error, sizeof error);
+            rf_chat_render(format, rf_json_get(c, "request"), &got, error, sizeof error);
         if (want == nullptr) {
             errors++;
             if (!RF_CHECK(!ok)) {
@@ -49,10 +52,28 @@ RF_TEST(prompts_match_the_template)
         }
         rf_buf_free(&got);
     }
-    RF_CHECK(cases >= 30);
-    RF_CHECK(errors >= 5);
+    *n_cases = cases;
+    *n_errors = errors;
     rf_json_free(&doc);
     free(data);
+}
+
+RF_TEST(prompts_match_the_template)
+{
+    unsigned cases = 0;
+    unsigned errors = 0;
+    match_fixtures(RIFOSH_TEST_DATA_DIR "/chat_inkling.json", RF_CHAT_INKLING, &cases, &errors);
+    RF_CHECK(cases >= 30);
+    RF_CHECK(errors >= 5);
+}
+
+RF_TEST(qwen4_prompts_match_the_template)
+{
+    unsigned cases = 0;
+    unsigned errors = 0;
+    match_fixtures(RIFOSH_TEST_DATA_DIR "/chat_qwen4.json", RF_CHAT_QWEN4, &cases, &errors);
+    RF_CHECK(cases >= 50);
+    RF_CHECK(errors >= 10);
 }
 
 /* ------------------------------------------------ the output stream */
@@ -89,7 +110,7 @@ static void word(struct rf_chat_stream *s, const char *text)
 RF_TEST(blocks_split_into_reasoning_content_and_calls)
 {
     struct rf_chat_stream s;
-    rf_chat_stream_init(&s, &specials);
+    rf_chat_stream_init(&s, &specials, nullptr);
     special(&s, HEADER);
     special(&s, THINK);
     word(&s, "Need ");
@@ -122,7 +143,7 @@ RF_TEST(blocks_split_into_reasoning_content_and_calls)
 RF_TEST(utf8_split_across_tokens_waits)
 {
     struct rf_chat_stream s;
-    rf_chat_stream_init(&s, &specials);
+    rf_chat_stream_init(&s, &specials, nullptr);
     special(&s, HEADER);
     special(&s, TEXT);
     word(&s, "caf\xC3");
@@ -142,7 +163,7 @@ RF_TEST(utf8_split_across_tokens_waits)
 RF_TEST(odd_output_still_reaches_the_client)
 {
     struct rf_chat_stream s;
-    rf_chat_stream_init(&s, &specials);
+    rf_chat_stream_init(&s, &specials, nullptr);
     word(&s, "no header "); /* text outside any block is content */
     special(&s, HEADER);
     special(&s, TOOL);
@@ -156,13 +177,126 @@ RF_TEST(odd_output_still_reaches_the_client)
     RF_CHECK_UINT_EQ(s.n_calls, 0);
     rf_chat_stream_free(&s);
 
-    rf_chat_stream_init(&s, &specials);
+    rf_chat_stream_init(&s, &specials, nullptr);
     special(&s, HEADER);
     special(&s, TEXT);
     word(&s, "hi");
     special(&s, USER); /* the model starts the user's turn: its own is over */
     RF_CHECK(s.done);
     RF_CHECK_STR_EQ(rf_buf_str(&s.content), "hi");
+    rf_chat_stream_free(&s);
+}
+
+/* ------------------------------------------------ Qwen4's output stream */
+
+enum {
+    Q_THINK = 1,
+    Q_THINK_END = 2,
+    Q_CALL = 3,
+    Q_CALL_END = 4,
+    Q_IM_END = 5,
+    Q_EOT = 6,
+    Q_IM_START = 7
+};
+
+static const struct rf_chat_specials qwen4 = {.format = RF_CHAT_QWEN4,
+                                              .think = Q_THINK,
+                                              .think_end = Q_THINK_END,
+                                              .call = Q_CALL,
+                                              .call_end = Q_CALL_END,
+                                              .turn_ends = {Q_IM_END, Q_EOT, Q_IM_START}};
+
+/* A request for rf_chat_stream_init: its effort and tools. */
+static void qwen4_request(struct rf_json_doc *doc, const char *json)
+{
+    RF_REQUIRE(rf_json_parse(json, strlen(json), doc, nullptr, 0));
+}
+
+static const char weather_request[] =
+    "{\"messages\":[],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":"
+    "\"get_weather\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{"
+    "\"type\":\"string\"},\"days\":{\"type\":\"integer\"},\"note\":{\"type\":[\"string\","
+    "\"null\"]}}}}}]}";
+
+RF_TEST(qwen4_reasoning_content_and_calls)
+{
+    struct rf_json_doc req;
+    qwen4_request(&req, weather_request);
+    struct rf_chat_stream s;
+    rf_chat_stream_init(&s, &qwen4, req.root); /* the prompt opened <think> */
+    word(&s, "\nNeed ");
+    word(&s, "a tool. \n");
+    RF_CHECK_STR_EQ(rf_buf_str(&s.reasoning), "Need a tool.");
+    special(&s, Q_THINK_END);
+    word(&s, "\n\nChecking");
+    word(&s, ".\n");
+    special(&s, Q_CALL);
+    word(&s, "\n<function=get_weather>\n<parameter=city>\n");
+    word(&s, "123\n</parameter>\n<parameter=days>\n3\n</parameter>\n");
+    word(&s, "<parameter=note>\ntwo\nlines\n</parameter>\n</function>\n");
+    RF_CHECK_UINT_EQ(s.n_calls, 0);
+    special(&s, Q_CALL_END);
+    RF_REQUIRE(s.n_calls == 1);
+    RF_CHECK_STR_EQ(s.calls[0].name, "get_weather");
+    /* city a string by its schema although it parses as JSON; days by its JSON */
+    RF_CHECK_STR_EQ(s.calls[0].arguments, "{\"city\":\"123\",\"days\":3,\"note\":\"two\\nlines\"}");
+    word(&s, "\n");
+    special(&s, Q_CALL);
+    word(&s, "\n<function=unknown>\n<parameter=a>\n[1, {\"b\": true}]\n</parameter>\n");
+    word(&s, "<parameter=b>\nnot json\n</parameter>\n</function>\n");
+    special(&s, Q_CALL_END);
+    RF_REQUIRE(s.n_calls == 2);
+    RF_CHECK_STR_EQ(s.calls[1].arguments, "{\"a\":[1,{\"b\":true}],\"b\":\"not json\"}");
+    RF_CHECK(!s.done);
+    special(&s, Q_IM_END);
+    RF_CHECK(s.done);
+    word(&s, "after the end");
+    RF_CHECK_STR_EQ(rf_buf_str(&s.content), "Checking.");
+    RF_CHECK_STR_EQ(rf_buf_str(&s.reasoning), "Need a tool.");
+    rf_chat_stream_free(&s);
+    rf_json_free(&req);
+}
+
+RF_TEST(qwen4_spaces_inside_stay_and_effort_off_starts_in_content)
+{
+    struct rf_json_doc req;
+    qwen4_request(&req, "{\"messages\":[],\"reasoning_effort\":\"none\"}");
+    struct rf_chat_stream s;
+    rf_chat_stream_init(&s, &qwen4, req.root);
+    word(&s, "  a ");
+    RF_CHECK_STR_EQ(rf_buf_str(&s.content), "a");
+    word(&s, " \n");
+    word(&s, "b\u3000");
+    RF_CHECK_STR_EQ(rf_buf_str(&s.content), "a  \nb");
+    special(&s, Q_EOT);
+    RF_CHECK(s.done);
+    RF_CHECK_STR_EQ(rf_buf_str(&s.content), "a  \nb");
+    RF_CHECK_UINT_EQ(s.reasoning.length, 0);
+    rf_chat_stream_free(&s);
+    rf_json_free(&req);
+}
+
+RF_TEST(qwen4_odd_calls_reach_the_client_as_text)
+{
+    struct rf_chat_stream s;
+    rf_chat_stream_init(&s, &qwen4, nullptr);
+    special(&s, Q_THINK_END);
+    special(&s, Q_CALL);
+    word(&s, "{\"name\": \"json style\"}");
+    special(&s, Q_CALL_END);
+    special(&s, Q_CALL);
+    word(&s, "\n<function=f>\n<parameter=x>\nno end"); /* max_tokens */
+    rf_chat_stream_finish(&s);
+    RF_CHECK_UINT_EQ(s.n_calls, 0);
+    RF_CHECK_STR_EQ(rf_buf_str(&s.content), "<tool_call>{\"name\": \"json style\"}</tool_call>"
+                                            "<tool_call>\n<function=f>\n<parameter=x>\nno end");
+    rf_chat_stream_free(&s);
+
+    rf_chat_stream_init(&s, &qwen4, nullptr);
+    word(&s, "thinking, then the model starts a turn");
+    special(&s, Q_IM_START);
+    RF_CHECK(s.done);
+    RF_CHECK_STR_EQ(rf_buf_str(&s.reasoning), "thinking, then the model starts a turn");
     rf_chat_stream_free(&s);
 }
 

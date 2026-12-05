@@ -186,6 +186,9 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
   compiler) and branch-free; gate+up writes f16 for the down kernels, prefill attention its
   gated output as f16 for the output projection. Same sums. Kernels 1290 → ~1210 ms per 2048
   tokens: ~1740 tok/s. [Entry](2026-12-04-prefill.md#the-inputs-f16-a-block-ahead-2026-12-05).
+- **Qwen4, 8/9: serving** (before 7): `rifosh serve` runs Qwen4; rf_engine between the server
+  and the two forward passes; Qwen4's chat template by hand, byte for byte on 54 jinja2 cases;
+  its output parsed to reasoning, content and tool calls typed by the tools' schemas.
 - **Qwen4, 6/9: QSA**: the sparse attention past 2048 positions (pooled f16 indexer keys,
   lightning-indexer scores, top 512 blocks by radix select); on llama.cpp's inputs every op
   within 1e-6, the picks the same but for ties. Found: this model's numbers are chaotic over

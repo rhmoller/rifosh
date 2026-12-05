@@ -1,6 +1,7 @@
 add_library(rifosh_core STATIC
     rf_buf.c
     rf_chat.c
+    rf_chat_qwen4.c
     rf_cursor.c
     rf_file.c
     rf_gguf.c
@@ -21,6 +22,7 @@ if(RIFOSH_HIP)
     # Host C that talks to the HIP runtime, plus the kernels.
     add_library(rifosh_gpu STATIC
         rf_draft.c
+        rf_engine.c
         rf_forward.c
         rf_gpu.c
         rf_model.c
