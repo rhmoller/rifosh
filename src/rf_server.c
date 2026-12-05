@@ -22,6 +22,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/poll.h>
 #include <sys/socket.h>
 #include <sys/time.h> // IWYU pragma: keep (struct timeval)
 #include <sys/types.h>
@@ -31,6 +32,7 @@
 enum {
     MAX_BODY = 32 * 1024 * 1024,
     MAX_STOP = 16,
+    MAX_CONNECTIONS = 64,
     TIMEOUT_SECONDS = 120
 };
 
@@ -71,8 +73,9 @@ struct server {
 
 /* A connection, with what has been read from it but not yet handled. */
 struct conn {
-    int fd;
+    double last; /* when it last sent something */
     struct rf_buf in;
+    int fd;    /* -1: a free slot */
     bool gone; /* a write failed: the client left */
 };
 
@@ -890,57 +893,66 @@ static int status_of(enum rf_http_result r)
     }
 }
 
-/* Reads until c->in holds a whole request (head and body), or the client leaves. */
-static enum rf_http_result read_request(struct conn *c, struct rf_http_request *req)
+/*
+ * Connections. Clients keep connections open between requests (keep-alive) and open more for
+ * requests in parallel, so the server watches all of them (poll) and answers whichever has a
+ * whole request; one idle connection must not keep the others waiting. Requests still run one
+ * at a time: while one generates, the others' bytes wait in the kernel.
+ */
+
+static void drop(struct conn *c)
 {
-    for (;;) {
-        enum rf_http_result r = rf_http_parse(rf_buf_str(&c->in), c->in.length, req);
-        if (r == RF_HTTP_OK && req->content_length > MAX_BODY) {
-            return RF_HTTP_TOO_LARGE;
-        }
-        if (r == RF_HTTP_OK && c->in.length >= req->head_length + req->content_length) {
-            return r;
-        }
-        if (r != RF_HTTP_OK && r != RF_HTTP_INCOMPLETE) {
-            return r;
-        }
-        char piece[65536];
-        const ssize_t n = recv(c->fd, piece, sizeof piece, 0);
-        if (n < 0 && errno == EINTR && !g_stopping) {
-            continue;
-        }
-        if (n <= 0) {
-            c->gone = true;
-            return RF_HTTP_INCOMPLETE;
-        }
-        rf_buf_append(&c->in, piece, (size_t)n);
-    }
+    rf_buf_free(&c->in);
+    (void)close(c->fd);
+    *c = (struct conn){.fd = -1};
 }
 
-static void serve_connection(struct server *s, int fd)
+/* What the connection has for us (poll said it has something); false if it closed. */
+static bool take_in(struct conn *c)
 {
-    struct conn c = {.fd = fd};
-    bool keep_alive = true;
-    while (keep_alive && !c.gone && !g_stopping) {
+    char piece[65536];
+    const ssize_t n = recv(c->fd, piece, sizeof piece, MSG_DONTWAIT);
+    if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
+        return true;
+    }
+    if (n <= 0) {
+        return false;
+    }
+    rf_buf_append(&c->in, piece, (size_t)n);
+    c->last = now();
+    return true;
+}
+
+/* Answers the whole requests in c->in, in order. False when the connection is to close. */
+static bool answer_buffered(struct server *s, struct conn *c)
+{
+    while (!g_stopping) {
         struct rf_http_request req;
-        const enum rf_http_result r = read_request(&c, &req);
-        if (c.gone) {
-            break;
+        enum rf_http_result r = rf_http_parse(rf_buf_str(&c->in), c->in.length, &req);
+        if (r == RF_HTTP_OK && req.content_length > MAX_BODY) {
+            r = RF_HTTP_TOO_LARGE;
+        }
+        if (r == RF_HTTP_INCOMPLETE ||
+            (r == RF_HTTP_OK && c->in.length < req.head_length + req.content_length)) {
+            return true; /* the rest is still coming */
         }
         if (r != RF_HTTP_OK) {
-            send_error(&c, status_of(r), "malformed request", false);
-            break;
+            send_error(c, status_of(r), "malformed request", false);
+            return false;
         }
-        keep_alive = req.keep_alive;
-        route(s, &c, &req, rf_buf_str(&c.in) + req.head_length, &keep_alive);
+        bool keep_alive = req.keep_alive;
+        route(s, c, &req, rf_buf_str(&c->in) + req.head_length, &keep_alive);
         const size_t used = req.head_length + req.content_length;
-        if (c.in.data != nullptr && used < c.in.length) {
-            memmove(c.in.data, c.in.data + used, c.in.length - used);
+        if (c->in.data != nullptr && used < c->in.length) {
+            memmove(c->in.data, c->in.data + used, c->in.length - used);
         }
-        rf_buf_truncate(&c.in, c.in.length - used);
+        rf_buf_truncate(&c->in, c->in.length - used);
+        c->last = now();
+        if (!keep_alive || c->gone) {
+            return false;
+        }
     }
-    rf_buf_free(&c.in);
-    (void)close(fd);
+    return false;
 }
 
 /* ---------------------------------------------------------------- setup */
@@ -1070,11 +1082,67 @@ static void on_signals(void)
     (void)sigaction(SIGTERM, &sa, nullptr);
 }
 
-static void set_timeouts(int fd)
+/* A client that stops reading a response is dropped after TIMEOUT_SECONDS. */
+static void set_send_timeout(int fd)
 {
     const struct timeval t = {.tv_sec = TIMEOUT_SECONDS};
-    (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &t, sizeof t);
     (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &t, sizeof t);
+}
+
+/* A new connection into a free slot; with none free, the longest idle one makes room. */
+static void admit(struct conn *conns, int listener)
+{
+    const int fd = accept(listener, nullptr, nullptr);
+    if (fd < 0) {
+        return; /* EINTR at a signal, or a connection that went away */
+    }
+    size_t slot = 0;
+    for (size_t i = 0; i < MAX_CONNECTIONS; i++) {
+        if (conns[i].fd < 0) {
+            slot = i;
+            break;
+        }
+        if (conns[i].last < conns[slot].last) {
+            slot = i;
+        }
+    }
+    if (conns[slot].fd >= 0) {
+        drop(&conns[slot]);
+    }
+    set_send_timeout(fd);
+    conns[slot] = (struct conn){.fd = fd, .last = now()};
+}
+
+/* One round: waits up to a second for something to do, then does it. */
+static void serve_round(struct server *s, struct conn *conns, int listener)
+{
+    struct pollfd fds[MAX_CONNECTIONS + 1];
+    size_t index[MAX_CONNECTIONS + 1];
+    nfds_t n = 0;
+    fds[n++] = (struct pollfd){.fd = listener, .events = POLLIN};
+    for (size_t i = 0; i < MAX_CONNECTIONS; i++) {
+        if (conns[i].fd >= 0) {
+            index[n] = i;
+            fds[n++] = (struct pollfd){.fd = conns[i].fd, .events = POLLIN};
+        }
+    }
+    if (poll(fds, n, 1000) < 0) {
+        return; /* EINTR at a signal */
+    }
+    for (nfds_t k = 1; k < n; k++) {
+        struct conn *c = &conns[index[k]];
+        /* idle too long, or a request that never finished arriving */
+        bool keep = now() - c->last <= (double)TIMEOUT_SECONDS;
+        if (fds[k].revents != 0) {
+            keep = take_in(c) && answer_buffered(s, c);
+        }
+        if (!keep) {
+            drop(c);
+        }
+    }
+    if (fds[0].revents != 0) {
+        admit(conns, listener);
+    }
 }
 
 int rf_serve(const struct rf_serve_options *o)
@@ -1096,13 +1164,17 @@ int rf_serve(const struct rf_serve_options *o)
     (void)fprintf(stderr, "rifosh: %s ready in %.1f s on http://%s:%u (context %u%s)\n", s.id,
                   now() - start, o->host, o->port, o->context,
                   s.d != nullptr ? ", drafter on" : "");
+    struct conn conns[MAX_CONNECTIONS];
+    for (size_t i = 0; i < MAX_CONNECTIONS; i++) {
+        conns[i] = (struct conn){.fd = -1};
+    }
     while (!g_stopping) {
-        const int client = accept(fd, nullptr, nullptr);
-        if (client < 0) {
-            continue; /* EINTR at a signal, or a connection that went away */
+        serve_round(&s, conns, fd);
+    }
+    for (size_t i = 0; i < MAX_CONNECTIONS; i++) {
+        if (conns[i].fd >= 0) {
+            drop(&conns[i]);
         }
-        set_timeouts(client);
-        serve_connection(&s, client);
     }
     (void)fputs("rifosh: stopping\n", stderr);
     (void)close(fd);

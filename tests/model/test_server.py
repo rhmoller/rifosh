@@ -99,6 +99,30 @@ def test_endpoints(s):
     check(status == 404 and "error" in body, "an unknown path is 404 with an error object")
 
 
+def test_connections(s):
+    """An idle keep-alive connection must not hold up another (HTTP clients pool them)."""
+    port = int(s.base.rsplit(":", 1)[1])
+    idle = socket.create_connection(("127.0.0.1", port))
+    idle.sendall(b"GET /health HTTP/1.1\r\nHost: x\r\n\r\n")
+    first = idle.recv(4096)
+    start = time.time()
+    status, _ = s.request("GET", "/v1/models")
+    check(first.startswith(b"HTTP/1.1 200") and status == 200 and time.time() - start < 2,
+          f"a second connection is answered while the first idles ({time.time() - start:.2f} s)")
+    # two requests in one write, on the idle connection: both answered, in order
+    idle.sendall(b"GET /health HTTP/1.1\r\nHost: x\r\n\r\nGET /nope HTTP/1.1\r\nHost: x\r\n"
+                 b"Connection: close\r\n\r\n")
+    got = b""
+    while True:
+        piece = idle.recv(4096)
+        if not piece:
+            break
+        got += piece
+    idle.close()
+    check(got.count(b"HTTP/1.1 ") == 2 and got.index(b"200 OK") < got.index(b"404"),
+          "pipelined requests are answered in order, then the connection closes")
+
+
 def test_chat_and_tools(s):
     msgs = [{"role": "user", "content": "What is the weather in Oslo? Use the tool."}]
     status, r = s.post("/v1/chat/completions",
@@ -221,7 +245,7 @@ def main():
         return 77
     s = Server(sys.argv[1], free_port())
     try:
-        for test in (test_endpoints, test_chat_and_tools, test_stream, test_completions,
+        for test in (test_endpoints, test_connections, test_chat_and_tools, test_stream, test_completions,
                      test_reuse_is_exact, test_errors):
             test(s)
     finally:

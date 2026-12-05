@@ -8,7 +8,8 @@
  *   POST /v1/chat/completions   messages, tools, reasoning_effort; streamed or not
  *   POST /v1/completions        a raw prompt (text or token ids)
  *
- * One request at a time: the others wait in the listen queue. A request whose prompt starts with
+ * Up to 64 connections are open at once (keep-alive, idle ones closed after 120 s); requests run
+ * one at a time, the others waiting until it is done. A request whose prompt starts with
  * all the tokens the cache holds continues from them; any other starts over. Greedy requests
  * (temperature 0, no penalties) use the drafter if one is loaded.
  */
