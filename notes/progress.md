@@ -189,6 +189,9 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
 - **Drafter attention once per KV head**: a block of 7 drafts at 128K, 35.1 → 14.0 ms
   (1K: 9.9 → 8.9). [Entry](2026-12-04-long-context-attention.md#the-drafter-past-16k-keys).
   [Entry](2026-12-04-two-tier-kv.md).
+- **Two-tier scan by table lookup**: per token and query head, q's part for each 4-bit pair
+  of codes in LDS; a key's score is 64 lookups a head. 147 -> 108 us a call at 64K, top 1024
+  24.11 -> 23.80 ms a token. [Entry](2026-12-04-two-tier-kv.md#the-scan-by-table-lookup-2026-12-05).
 
 ## Next
 
@@ -204,8 +207,10 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
 3. Long context, the rest: the 8
    global visits read 32 KiB of K/V per key per step (42.0 ms a token at 128K, ~180 GB/s
    by a rough count).
-   Two-tier KV is in (opt-in), with the tail; next for it: a cheaper scan, and making it
-   the default past some context if its fidelity holds on more texts.
+   Two-tier KV is in (opt-in), with the tail; the scan is now by table
+   lookup (147 -> 108 us a call at 64K, [entry](2026-12-04-two-tier-kv.md#the-scan-by-table-lookup-2026-12-05));
+   next for it: the select's three passes and the tail, and making it the default past some
+   context if its fidelity holds on more texts.
 
 ## Open questions
 

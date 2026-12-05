@@ -69,8 +69,10 @@ Tuning:
   0.9816) and the least-squares scale for those codes; the value, its signs and mean
   magnitude. 56 bytes a key and head against 512.
 - **Scan**: workgroup (KV head, 256 keys), the batch's queries rotated in LDS; a thread per
-  key decodes its codes once for all of them. Scores go to a buffer, -inf where a token of
-  the batch does not see the key.
+  key holds its 8 code words in registers. Per token, the workgroup builds a table in LDS for
+  each of its 3 query heads: for each pair of dimensions, the 16 values of q's part of the
+  dot product, one per 4-bit pair of codes. A key's score is then 64 lookups a head. Scores go
+  to a buffer, -inf where a token of the batch does not see the key.
 - **Select**: a workgroup per query finds its top-k threshold in two 11-bit radix passes over
   an order-preserving key of the scores (LDS histograms, integer atomics: deterministic).
   Keys above the threshold are the top k, give or take ties in the top 22 bits.
@@ -137,6 +139,25 @@ any key taken, so all together < (keys / top) e^-16 of those, 1.4e-5 at 128K / 1
 text it removes almost nothing: 99% of tail keys are within 16 of the threshold. The tail
 is dense.
 
+## The scan by table lookup (2026-12-05)
+
+The scan was ~100 GB/s: per key and query head, 128 multiply-adds of a decoded level. Now the
+workgroup builds, per token and query head, a table in LDS: for each of the 64 pairs of
+dimensions, q's part of the dot product for each of the 16 values of the pair's 4-bit codes
+(16 floats a pair, so a wave's lookups of one pair fall on distinct banks). A key's score is
+then 64 lookups and adds a head instead of 128 multiply-adds. The code words are loaded once
+into registers for all tokens of the batch. The sum runs in another order (pairs first, then
+8 pairs a word, then the words), so the scores change by float rounding. The scan test
+(within 1e-6 of the host's double sum) still passes. Each token's tables are its own, so
+batches still give each token its own bits (`test_forward_batch`).
+
+`bench_tier`, 64K context, top 1024, rocprofv3 us a call: scan T = 1 146.6 -> 108.5, T = 2
+262.2 -> 196.3. ms a token: top 1024 24.11 -> 23.80, with tail 25.10 -> 24.74 (exact 31.5).
+Fidelity over the 2 steps unchanged (KLD mean 0.00172). 128K not measured this time.
+
+Also tried, not kept: the tail kernel's score, value-scale and sign loads made for every
+lane (in-range index, then a select) instead of under a branch: 129.8 -> 128.0 us, noise.
+
 ## Tests
 
 - `test_tier`: the rotation is orthonormal; codes and scales against the host (all but
@@ -158,8 +179,9 @@ is dense.
 
 ## Next
 
-- The scan at 128K is ~330 us a call (~100 GB/s), the select ~26-80 us: the scan's
-  per-key decode, not its 36 bytes, is the cost now.
+- The scan at 64K is ~108 us a call by table lookup (was ~147); the select ~50 us (one
+  workgroup a query head, three passes over its scores); the tail ~128 us, about twice its
+  bytes' time at the bus.
 - Scores in f16, or the select's first histogram fused into the scan, to cut the score
   traffic (written once, read by the select twice and by the tail).
 - More texts before making the tier a default past some context.

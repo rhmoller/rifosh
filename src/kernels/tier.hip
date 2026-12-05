@@ -183,12 +183,15 @@ __global__ __launch_bounds__(dim) void store_kernel(const uint16_t *k_cache,
     }
 }
 
-// --- scan: workgroup (g, chunk), thread per key ---------------------------------------------
+// --- scan: workgroup (g, chunk), thread per key; a table lookup a pair of codes -------------
 
 template <unsigned T> __global__ __launch_bounds__(scan_keys) void scan_kernel(rf_tier_scan_args a)
 {
     constexpr unsigned Q = group * T; // NOLINT(readability-identifier-naming)
     __shared__ float q[Q][dim];
+    // a token's tables: 16 floats a pair of dimensions, 16 banks, so that every lane's lookup
+    // of a pair is conflict-free (lanes with the same nibble read the same word)
+    __shared__ float table[group][dim / 2][16];
     const unsigned g = blockIdx.x;
     for (unsigned w = threadIdx.x; w < Q * dim; w += scan_keys) {
         const unsigned i = w / dim;
@@ -202,30 +205,47 @@ template <unsigned T> __global__ __launch_bounds__(scan_keys) void scan_kernel(r
 
     const uint32_t key = blockIdx.y * scan_keys + threadIdx.x;
     const uint32_t end = a.n_keys + T - 1;
-    if (key >= end) {
-        return;
-    }
+    const bool live = key < end; // the rest take part in the barriers
     const size_t count = static_cast<size_t>(a.n_head_kv) * a.rows;
-    const uint32_t *row = a.tier.keys + static_cast<size_t>(g) * a.rows + key;
-    float dot[Q] = {};
+    const uint32_t *row = a.tier.keys + static_cast<size_t>(g) * a.rows + (live ? key : 0);
+    uint32_t words[dim / 16];
+#pragma unroll
     for (unsigned w = 0; w < dim / 16; w++) {
-        const uint32_t word = row[w * count];
-#pragma unroll
-        for (unsigned e = 0; e < 16; e++) {
-            const float x = key_level((word >> (2 * e)) & 3U);
-#pragma unroll
-            for (unsigned i = 0; i < Q; i++) {
-                dot[i] += q[i][16 * w + e] * x;
-            }
-        }
+        words[w] = row[w * count];
     }
     const float scale = __builtin_bit_cast(float, row[(dim / 16) * count]) * a.scale;
+    for (unsigned t = 0; t < T; t++) {
+        // token t's tables: entry [i][p][n] is query i's part of dimensions 2p and 2p + 1 for
+        // the nibble n of their two codes
+        __syncthreads();
+        for (unsigned e = threadIdx.x; e < group * (dim / 2) * 16; e += scan_keys) {
+            const unsigned i = e / ((dim / 2) * 16);
+            const unsigned p = e / 16 % (dim / 2);
+            const unsigned n = e % 16;
+            const float (&qi)[dim] = q[group * t + i];
+            const unsigned d = 2 * p;
+            table[i][p][n] = qi[d] * key_level(n & 3U) + qi[d + 1] * key_level(n >> 2);
+        }
+        __syncthreads();
+        if (!live) {
+            continue;
+        }
 #pragma unroll
-    for (unsigned i = 0; i < Q; i++) {
-        const unsigned t = i / group;
-        const size_t head =
-            static_cast<size_t>(t) * a.n_head + static_cast<size_t>(g) * group + i % group;
-        a.scores[head * a.stride + key] = key < a.n_keys + t ? dot[i] * scale : -INFINITY;
+        for (unsigned i = 0; i < group; i++) {
+            float dot = 0.0f;
+#pragma unroll
+            for (unsigned w = 0; w < dim / 16; w++) {
+                float part = 0.0f;
+#pragma unroll
+                for (unsigned n = 0; n < 8; n++) {
+                    part += table[i][8 * w + n][(words[w] >> (4 * n)) & 15U];
+                }
+                dot += part;
+            }
+            const size_t head =
+                static_cast<size_t>(t) * a.n_head + static_cast<size_t>(g) * group + i;
+            a.scores[head * a.stride + key] = key < a.n_keys + t ? dot * scale : -INFINITY;
+        }
     }
 }
 
