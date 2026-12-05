@@ -26,7 +26,9 @@ Checks: >
   -misc-include-cleaner,
   -readability-static-accessed-through-instance,
   -bugprone-dynamic-static-initializers,
-  -portability-no-assembler
+  -portability-no-assembler,
+  -cert-dcl59-cpp,
+  -misc-anonymous-namespace-in-header
 
 # Reasons for the exclusions above:
 #   bugprone-easily-swappable-parameters   fires on any (rows, cols) or (src, dst) pair
@@ -38,6 +40,10 @@ Checks: >
 #   readability-magic-numbers              model constants are named where they matter
 #   readability-math-missing-parentheses   wants parentheses in `a + b * c`
 #   readability-trailing-comma             layout belongs to clang-format
+#   cert-dcl59-cpp, misc-anonymous-namespace-in-header
+#                                          kernels/ops_common.h keeps its helpers internal to
+#                                          each kernel file, as they were in one file: named,
+#                                          they would change what the compiler inlines
 #   readability-uppercase-literal-suffix   wants 1.0F; cert-dcl16-c still rejects a lowercase l
 #   misc-include-cleaner                   threadIdx, __shfl_down etc. come from the implicit HIP wrapper
 #   readability-static-accessed-through-instance   fires on threadIdx.x and friends

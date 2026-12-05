@@ -186,6 +186,8 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
   compiler) and branch-free; gate+up writes f16 for the down kernels, prefill attention its
   gated output as f16 for the output projection. Same sums. Kernels 1290 → ~1210 ms per 2048
   tokens: ~1740 tok/s. [Entry](2026-12-04-prefill.md#the-inputs-f16-a-block-ahead-2026-12-05).
+- **Cleanup: ops.hip split** into ops, mix, control and attention files with a shared header;
+  every kernel's ISA identical. [Entry](2026-12-05-cleanup.md).
 - **Decode: the convolution in the mix after it**: for one token, the post-attention and
   post-FFN convolution-and-add runs inside the next single-column mix, with the same bits.
   580 -> 512 launches a token; 20.5 -> 19.9 ms a token at position 2000.

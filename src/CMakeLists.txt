@@ -27,7 +27,10 @@ if(RIFOSH_HIP)
         kernels/moe_decode.hip
         kernels/moe_q4_k.hip
         kernels/moe_legacy.hip
-        kernels/ops.hip)
+        kernels/ops.hip
+        kernels/mix.hip
+        kernels/control.hip
+        kernels/attention.hip)
     target_include_directories(rifosh_gpu PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
     target_link_libraries(rifosh_gpu PUBLIC rifosh_core hip::host PRIVATE rifosh_options)
     # rf_spec.c times the prompt (clock_gettime).

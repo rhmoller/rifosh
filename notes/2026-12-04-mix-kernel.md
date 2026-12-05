@@ -1,7 +1,7 @@
 # 2026-12-04 — The depth-mix kernel: 3.4× faster, same bits
 
 Branch `expert-matvec`, after the whole-model entry. In the first decode profile the depth mix
-(`rf_mix`, `src/kernels/ops.hip`) took 2.03 ms per token for very little data: 120 calls,
+(`rf_mix`, then `src/kernels/ops.hip`, now `src/kernels/mix.hip`) took 2.03 ms per token for very little data: 120 calls,
 each reading 2–5 states of 2304 floats.
 
 ## The shapes
