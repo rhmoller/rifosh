@@ -214,7 +214,8 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
    the remaining ~580 launches a token.
 2. Prefill (~1740 tok/s in batches of 2048; llama.cpp 936-971): the GEMMs at ~45-50% of the
    measured WMMA peak are ~65% of its kernel time; dequantization was ~65 ms of gate+up's 372
-   before the f16 inputs; the loop controllers are ~88 ms, [entry](2026-12-04-prefill.md#next).
+   before the f16 inputs; the loop controllers are ~85 ms (the down kernel resisted three
+   layouts, [entry](2026-12-04-prefill.md#again-2026-12-05)).
 3. Long context, the rest: the 8
    global visits read 32 KiB of K/V per key per step (42.0 ms a token at 128K, ~180 GB/s
    by a rough count).

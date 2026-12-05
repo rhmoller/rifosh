@@ -2769,11 +2769,25 @@ __global__ __launch_bounds__(threads) void control_up_prefill_kernel(rf_loop_con
     const unsigned t0 = blockIdx.y * ctl_up_tokens;
     ctl_up_load(a.gain, control_rank, c0, a.n, gs);
     ctl_up_load(a.forget, control_rank, c0, a.n, fs);
-    ctl_up_load(a.low, a.rank, t0, a.tokens, ls);
-    __syncthreads();
     const unsigned c4 = 4 * (threadIdx.x % 16); // channels c4..
     const unsigned t4 = 4 * (threadIdx.x / 16); // tokens t4..
-    float dg[4][4] = {};                        // [token][channel]
+    // The update's inputs, a thread's 4 channels as float4s (n a multiple of 4: all 4 in or all
+    // out), loaded before the products so that the loads overlap them.
+    const unsigned channel = c0 + c4;
+    float4 cur[4];
+    float4 msg[4];
+#pragma unroll
+    for (unsigned j = 0; j < 4; j++) {
+        const size_t t = t0 + t4 + j;
+        const bool in = t < a.tokens && channel < a.n;
+        const size_t tc = in ? t : 0;
+        const unsigned cc = in ? channel : 0;
+        cur[j] = *reinterpret_cast<const float4 *>(a.cur + tc * a.cur_stride + cc);
+        msg[j] = *reinterpret_cast<const float4 *>(a.message + tc * a.message_stride + cc);
+    }
+    ctl_up_load(a.low, a.rank, t0, a.tokens, ls);
+    __syncthreads();
+    float dg[4][4] = {}; // [token][channel]
     float df[4][4] = {};
     // 8 at a time, then those sums (the batch kernel sums 4 a lane, then in a tree)
     for (unsigned k0 = 0; k0 < control_rank; k0 += 8) {
@@ -2808,15 +2822,12 @@ __global__ __launch_bounds__(threads) void control_up_prefill_kernel(rf_loop_con
 #pragma unroll
     for (unsigned j = 0; j < 4; j++) {
         const size_t t = t0 + t4 + j;
-#pragma unroll
-        for (unsigned u = 0; u < 4; u++) {
-            const unsigned channel = c0 + c4 + u;
-            if (t >= a.tokens || channel >= a.n) {
-                continue;
-            }
-            const float cur = a.cur[t * a.cur_stride + channel];
-            const float msg = a.message[t * a.message_stride + channel];
-            a.out[t * a.n + channel] = control_update(cur, msg, dg[j][u], df[j][u]);
+        if (t < a.tokens && channel < a.n) {
+            *reinterpret_cast<float4 *>(a.out + t * a.n + channel) =
+                float4{control_update(cur[j].x, msg[j].x, dg[j][0], df[j][0]),
+                       control_update(cur[j].y, msg[j].y, dg[j][1], df[j][1]),
+                       control_update(cur[j].z, msg[j].z, dg[j][2], df[j][2]),
+                       control_update(cur[j].w, msg[j].w, dg[j][3], df[j][3])};
         }
     }
 }
@@ -2833,7 +2844,8 @@ void control_launch(const rf_loop_controller_args &a, unsigned chunks, hipStream
                                                                                   up_groups);
         return;
     }
-    if (a.tiled && a.tokens > RF_BATCH_MAX && a.n % ctl_k == 0) { // counters or not
+    // counters or not; out 16-byte aligned for the up kernel's float4 stores
+    if (a.tiled && a.tokens > RF_BATCH_MAX && a.n % ctl_k == 0 && aligned16(a.out)) {
         control_down_prefill_kernel<<<groups_for(a.tokens, ctl_tokens), threads, 0, stream>>>(a);
         control_up_prefill_kernel<<<dim3(groups_for(a.n, ctl_up_channels),
                                          groups_for(a.tokens, ctl_up_tokens)),
