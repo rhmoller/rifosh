@@ -525,6 +525,29 @@ A scan of every kernel's ISA for `s_waitcnt vmcnt(0|1)` followed by more global 
 the batch attention kernels (`attention_kernel<2..8>`, 18-79 such waits) and the llama-rounding
 kernels; not looked into yet.
 
+## The batch attention kernels at position 2000 (2026-12-05): not changed
+
+At position 2000 (`bench_forward --position 2000`), `attention_kernel<T>` for the 1024-key
+windows (5 chunks) takes 60 us at T = 5 and 86 at T = 8, against 29 for one token, for the
+same bytes: ~3.2 ms of a 42 ms batch of 5, ~4.7 of 53 at 8. At 2 chunks T = 8 still takes 78
+us: a call is 8 heads x 2-5 chunks, ~one workgroup a CU, each doing all its tokens' work with
+nothing to hide its waits. Parts stubbed out at T = 8 (us of 86): the key dot products ~29,
+the bias ~15, the values ~14, the rest (setup, softmax, combine) ~28.
+
+Tried, none kept (each changes no bits):
+- the value loop 8 loads in flight instead of 4 for T >= 4 (16 spills): T = 5 60.0 -> 57.2,
+  T = 8 86.3 -> 84.1;
+- with it, the bias rows as float4s once per token (as the single-token Early path), not a
+  float at a time per query: 57.2 -> 55.5 and 84.1 -> 82.3, but /usr/bin/clang++ spills at
+  T = 4, 5;
+- every batch split into one token a workgroup (grid z, as for one chunk): ms a batch at
+  n = 3 / 5 / 8: 33.25 / 40.62 / 52.65 and 33.33 / 40.68 / 52.94, against 33.54 / 40.68 /
+  52.96 unsplit. Noise.
+
+Together ~0.2 ms of a 53 ms batch. The lever would be more workgroups without reading the
+keys again, e.g. splitting a chunk's queries across workgroups that share it in cache; not
+tried.
+
 ## Next
 
 In the speculative profile, after these changes the target's grouped MoE kernels are still
