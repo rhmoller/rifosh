@@ -519,6 +519,61 @@ constexpr unsigned delta_dim = 128;
 // One workgroup per value head, thread j owns column j of the state (S[i][j] for every i):
 // coalesced along j. The state stays in memory between the passes: in registers from the
 // first token to the last it took 19.5 us a token, not 15.
+// Thread j of head h's workgroup owns column j of the head's state. For a long pass it keeps
+// the column in registers, loaded once and stored once (in memory it is read and written twice
+// a token: 4.25 ms for 512 tokens, the state in L2); for a few tokens it works in memory (the
+// registers' load and store took one token 15.0 -> 19.8 us). The same operations in the same
+// order either way.
+constexpr uint32_t delta_register_tokens = 8; // more tokens than this: in registers
+
+template <bool Registers> class delta_column;
+
+template <> class delta_column<false>
+{
+  public:
+    __device__ explicit delta_column(float *at) : p(at)
+    {
+    }
+    __device__ float &operator[](size_t i) const
+    {
+        return p[i * delta_dim];
+    }
+    __device__ void store()
+    {
+    }
+
+  private:
+    float *p;
+};
+
+template <> class delta_column<true>
+{
+  public:
+    __device__ explicit delta_column(float *at) : p(at)
+    {
+#pragma unroll
+        for (size_t i = 0; i < delta_dim; i++) {
+            s[i] = p[i * delta_dim];
+        }
+    }
+    __device__ float &operator[](size_t i)
+    {
+        return s[i];
+    }
+    __device__ void store()
+    {
+#pragma unroll
+        for (size_t i = 0; i < delta_dim; i++) {
+            p[i * delta_dim] = s[i];
+        }
+    }
+
+  private:
+    float *p;
+    float s[delta_dim];
+};
+
+template <bool Registers>
 __global__ __launch_bounds__(delta_dim) void delta_kernel(rf_qwen4_delta_args a)
 {
     __shared__ float ks[delta_dim];
@@ -526,7 +581,10 @@ __global__ __launch_bounds__(delta_dim) void delta_kernel(rf_qwen4_delta_args a)
     const size_t h = blockIdx.x;
     const size_t j = threadIdx.x;
     const size_t kh = h % a.k_heads;
-    float *s = a.state + h * delta_dim * delta_dim + j;
+    delta_column<Registers> s(a.state + h * delta_dim * delta_dim + j);
+    // registers need constant indices; in memory 16 measured best (4: 22 us a call, 8: 15.5,
+    // 16: 14.6, 32: 14.8; 1: 62)
+    constexpr unsigned unroll = Registers ? delta_dim : 16;
     for (size_t t = 0; t < a.tokens; t++) {
         __syncthreads(); // the last token's ks and qs are read
         ks[j] = a.k[t * a.qk_token + kh * delta_dim + j];
@@ -534,21 +592,27 @@ __global__ __launch_bounds__(delta_dim) void delta_kernel(rf_qwen4_delta_args a)
         __syncthreads();
         const float decay = expf(a.g[t * a.v_heads + h]);
         float sk = 0.0f;
+#pragma unroll unroll
         for (size_t i = 0; i < delta_dim; i++) {
-            const float e = s[i * delta_dim] * decay;
-            s[i * delta_dim] = e;
+            const float e = s[i] * decay;
+            s[i] = e;
             sk += e * ks[i];
         }
         const float d = (a.v[t * a.v_token + h * delta_dim + j] - sk) * a.beta[t * a.v_heads + h];
+        // read ks again rather than keep the first loop's 128 values next to the column's 128
+        // registers (52 bytes of scratch with them kept)
+        asm volatile("" ::: "memory");
         float o = 0.0f;
+#pragma unroll unroll
         for (size_t i = 0; i < delta_dim; i++) {
-            const float e = fmaf(ks[i], d, s[i * delta_dim]);
-            s[i * delta_dim] = e;
+            const float e = fmaf(ks[i], d, s[i]);
+            s[i] = e;
             o += e * qs[i];
         }
         a.out[(t * a.v_heads + h) * delta_dim + j] =
             o * (1.0f / sqrtf(static_cast<float>(delta_dim)));
     }
+    s.store();
 }
 
 // --- Attention -------------------------------------------------------------------------------
@@ -1155,7 +1219,11 @@ extern "C" hipError_t rf_qwen4_delta(const rf_qwen4_delta_args *args, hipStream_
     if (args->v_heads == 0 || args->tokens == 0) {
         return hipSuccess;
     }
-    delta_kernel<<<args->v_heads, delta_dim, 0, stream>>>(*args);
+    if (args->tokens > delta_register_tokens) {
+        delta_kernel<true><<<args->v_heads, delta_dim, 0, stream>>>(*args);
+    } else {
+        delta_kernel<false><<<args->v_heads, delta_dim, 0, stream>>>(*args);
+    }
     return hipGetLastError();
 }
 

@@ -44,6 +44,8 @@ struct segment_table {
     uint32_t count;
     uint32_t k;
     uint32_t tokens;
+    uint32_t splits; // of k, for one segment: workgroup z sums its part into partial z
+    float *partial;  // splits x tokens x rows
 };
 
 __device__ float half_to_float(uint32_t bits)
@@ -305,7 +307,6 @@ class q6_k_block
 
     static constexpr unsigned bytes = 210;
 
-  private:
     // weights 16 j .. 16 j + 15
     [[nodiscard]] __device__ half16 fragment(unsigned j) const
     {
@@ -337,8 +338,47 @@ class q6_k_block
         return a;
     }
 
+  private:
     const uint16_t *p;
     float d;
+};
+
+// 256 BF16 weights of a row (Qwen4's mixers), as f16: exact within f16's normal range (BF16
+// keeps 8 bits of mantissa, f16 11), tiny weights rounded to f16's subnormals.
+class bf16_block
+{
+  public:
+    __device__ explicit bf16_block(const uint8_t *block) : p(reinterpret_cast<const uint4 *>(block))
+    {
+    }
+
+    template <typename F> __device__ void each2(const bf16_block &other, F f) const
+    {
+#pragma unroll
+        for (unsigned j = 0; j < 16; j++) {
+            f(fragment(j), other.fragment(j), 16 * j);
+        }
+    }
+
+    static constexpr unsigned bytes = 512;
+
+  private:
+    // weights 16 j .. 16 j + 15
+    [[nodiscard]] __device__ half16 fragment(unsigned j) const
+    {
+        const uint4 lo = p[size_t{2} * j];
+        const uint4 hi = p[size_t{2} * j + 1];
+        const uint32_t words[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
+        half16 a = {};
+#pragma unroll
+        for (unsigned i = 0; i < 8; i++) {
+            a[2 * i] = static_cast<_Float16>(__builtin_bit_cast(float, words[i] << 16));
+            a[2 * i + 1] = static_cast<_Float16>(__builtin_bit_cast(float, words[i] & 0xFFFF0000U));
+        }
+        return a;
+    }
+
+    const uint4 *p;
 };
 
 __device__ half16 b_fragment(const _Float16 *x)
@@ -391,16 +431,18 @@ __global__ __launch_bounds__(threads) void gemm_kernel(segment_table table)
     const unsigned row_b = min(row0 + 16 + lane % 16, s.rows - 1);
     const uint32_t tok0 = blockIdx.y * tile_tokens;
     const uint32_t blocks = table.k / block_weights;
+    const uint32_t b0 = blockIdx.z * (blocks / table.splits);
+    const uint32_t b1 = blockIdx.z + 1 == table.splits ? blocks : b0 + blocks / table.splits;
     const uint8_t *w_a = s.weights + static_cast<size_t>(row_a) * blocks * Block::bytes;
     const uint8_t *w_b = s.weights + static_cast<size_t>(row_b) * blocks * Block::bytes;
     float8 acc[dense_groups][token_tiles] = {};
     x_prefetch next;
-    next.load(s, table.k, table.tokens, tok0, 0);
-    for (uint32_t b = 0; b < blocks; b++) {
+    next.load(s, table.k, table.tokens, tok0, b0);
+    for (uint32_t b = b0; b < b1; b++) {
         __syncthreads(); // the last block's x is read
         next.store(table.tokens, tok0, xs);
         __syncthreads();
-        next.load(s, table.k, table.tokens, tok0, min(b + 1, blocks - 1));
+        next.load(s, table.k, table.tokens, tok0, min(b + 1, b1 - 1));
         const Block block_a(w_a + static_cast<size_t>(b) * Block::bytes);
         const Block block_b(w_b + static_cast<size_t>(b) * Block::bytes);
         block_a.each2(block_b, [&](const half16 &a0, const half16 &a1, unsigned k0) {
@@ -413,7 +455,10 @@ __global__ __launch_bounds__(threads) void gemm_kernel(segment_table table)
             }
         });
     }
-    const size_t y_stride = s.y_stride != 0 ? s.y_stride : s.rows;
+    const bool split = table.splits > 1;
+    float *y =
+        split ? table.partial + static_cast<size_t>(blockIdx.z) * table.tokens * s.rows : s.y;
+    const size_t y_stride = s.y_stride != 0 && !split ? s.y_stride : s.rows;
 #pragma unroll
     for (unsigned grp = 0; grp < dense_groups; grp++) {
 #pragma unroll
@@ -423,11 +468,28 @@ __global__ __launch_bounds__(threads) void gemm_kernel(segment_table table)
             for (unsigned v = 0; v < 8; v++) {
                 const unsigned r = row0 + 16 * grp + 2 * v + lane / 16;
                 if (token < table.tokens && r < s.rows) {
-                    s.y[token * y_stride + r] = acc[grp][t][v];
+                    y[token * y_stride + r] = acc[grp][t][v];
                 }
             }
         }
     }
+}
+
+// y[t * y_stride + r] = the sum over z of partial[z][t][r], z in order: thread a value.
+__global__ __launch_bounds__(threads) void sum_splits_kernel(const float *partial, uint32_t splits,
+                                                             uint32_t rows, uint32_t tokens,
+                                                             float *y, size_t y_stride)
+{
+    const size_t i = static_cast<size_t>(blockIdx.x) * threads + threadIdx.x;
+    const size_t n = static_cast<size_t>(rows) * tokens;
+    if (i >= n) {
+        return;
+    }
+    float sum = partial[i];
+    for (uint32_t z = 1; z < splits; z++) {
+        sum += partial[z * n + i];
+    }
+    y[(i / rows) * y_stride + i % rows] = sum;
 }
 
 // --- experts ----------------------------------------------------------------------------------
@@ -597,14 +659,39 @@ __device__ uint32_t tile_picks(const rf_moe_sorted *sorted, unsigned tile,
     return count;
 }
 
-// Workgroup (column tile, pick tile): gate rows j and up rows ff + j of the tile's expert for
-// 128 j, so each lane has gate and up of the same j: s[pick * ff + j] = situ(gate, up), as
-// Out (float, or _Float16 for the down kernels).
-template <typename Out>
+// The activations of gate and up.
+class situ_act
+{
+  public:
+    explicit situ_act(situ_params params) : sp(params)
+    {
+    }
+
+    __device__ float operator()(float gate, float up) const
+    {
+        return situ(gate, up, sp);
+    }
+
+  private:
+    situ_params sp;
+};
+
+struct swiglu_act {
+    __device__ float operator()(float gate, float up) const
+    {
+        return gate / (1.0f + expf(-gate)) * up;
+    }
+};
+
+// Workgroup (column tile, pick tile): gate row j of the tile's expert and the up row up_offset
+// bytes on (Inkling: row ff + j of the same matrix; Qwen4: row j of its own) for 128 j, so
+// each lane has gate and up of the same j: s[pick * ff + j] = act(gate, up), as Out (float, or
+// _Float16 for the down kernels).
+template <typename Out, typename Act>
 __global__ __launch_bounds__(threads) void moe_gemm_situ_q4_k_kernel(
-    const uint8_t *weights, size_t expert_stride, uint32_t ff, uint32_t k,
-    const rf_moe_sorted *sorted, uint32_t n_used, const _Float16 *x, size_t x_stride,
-    situ_params sp, Out *s)
+    const uint8_t *weights, ptrdiff_t up_offset, size_t expert_stride, uint32_t ff, uint32_t k,
+    const rf_moe_sorted *sorted, uint32_t n_used, const _Float16 *x, size_t x_stride, Act act,
+    Out *s)
 {
     __shared__ __attribute__((aligned(16))) _Float16 xs[RF_MOE_TILE][block_weights + 8];
     __shared__ uint32_t pick[RF_MOE_TILE];
@@ -618,7 +705,7 @@ __global__ __launch_bounds__(threads) void moe_gemm_situ_q4_k_kernel(
     const uint32_t blocks = k / block_weights;
     const uint8_t *expert = weights + sorted->tile_expert[blockIdx.y] * expert_stride;
     const uint8_t *gate_row = expert + static_cast<size_t>(j) * blocks * q4_k_block::bytes;
-    const uint8_t *up_row = expert + static_cast<size_t>(ff + j) * blocks * q4_k_block::bytes;
+    const uint8_t *up_row = gate_row + up_offset;
     float8 gate[moe_tiles] = {};
     float8 up[moe_tiles] = {};
     pick_prefetch<block_weights> next;
@@ -662,7 +749,7 @@ __global__ __launch_bounds__(threads) void moe_gemm_situ_q4_k_kernel(
             const unsigned r = j0 + 2 * v + lane / 16;
             if (i < count && r < ff) {
                 s[static_cast<size_t>(pick[i]) * ff + r] =
-                    static_cast<Out>(rf_round::f32_rounded(situ(gate[t][v], up[t][v], sp)));
+                    static_cast<Out>(rf_round::f32_rounded(act(gate[t][v], up[t][v])));
             }
         }
     }
@@ -675,7 +762,9 @@ __global__ __launch_bounds__(threads) void moe_gemm_situ_q4_k_kernel(
 // groups: Q8_0 113 / 133, Q5_0 146 / 132)
 struct q8_0_format {
     static constexpr unsigned bytes = 34;
+    static constexpr unsigned block_weights = 32;
     static constexpr unsigned groups = 1;
+    static constexpr bool joined = true;
 
     __device__ static half16 fragment(const uint8_t *block, unsigned h)
     {
@@ -698,11 +787,18 @@ struct q8_0_format {
         }
         return join(a);
     }
+
+    __device__ static half16 fragment_at(const uint8_t *row, unsigned m)
+    {
+        return fragment(row + static_cast<size_t>(m / 2) * bytes, m % 2);
+    }
 };
 
 struct q5_0_format {
     static constexpr unsigned bytes = 22;
+    static constexpr unsigned block_weights = 32;
     static constexpr unsigned groups = 2;
+    static constexpr bool joined = true;
 
     __device__ static half16 fragment(const uint8_t *block, unsigned h)
     {
@@ -728,6 +824,70 @@ struct q5_0_format {
             }
         }
         return join(a);
+    }
+
+    __device__ static half16 fragment_at(const uint8_t *row, unsigned m)
+    {
+        return fragment(row + static_cast<size_t>(m / 2) * bytes, m % 2);
+    }
+};
+
+// Q4_K for the down kernel: fragment m (weights 16 m .. 16 m + 15 of the row) of 256-weight
+// blocks, joined from halves. Weights 64 g + 0..31 are the low nibbles of bytes 32 g ..
+// 32 g + 31, 64 g + 32..63 the high ones; sub-block 2 g and 2 g + 1.
+struct q4_k_format {
+    static constexpr unsigned bytes = 144;
+    static constexpr unsigned block_weights = 256;
+    static constexpr unsigned groups = 1;
+    static constexpr bool joined = true;
+
+    __device__ static half16 fragment_at(const uint8_t *row, unsigned m)
+    {
+        const uint8_t *block = row + static_cast<size_t>(m / 16) * bytes;
+        const unsigned w = m % 16;
+        const unsigned g = w / 4;
+        const unsigned high = (w % 4) / 2;
+        const unsigned h = w % 2;
+        const uint4 header = *reinterpret_cast<const uint4 *>(block);
+        const uint32_t packed[3] = {header.y, header.z, header.w};
+        uint8_t scales[12];
+#pragma unroll
+        for (unsigned i = 0; i < 12; i++) {
+            scales[i] = static_cast<uint8_t>(packed[i / 4] >> (8 * (i % 4)));
+        }
+        float sc = 0.0f;
+        float mn = 0.0f;
+        scale_min(2 * g + high, scales, sc, mn);
+        const half2 scale = splat(half_to_float(header.x) * sc);
+        const half2 min = splat(half_to_float(header.x >> 16) * mn);
+        const uint2 q = *reinterpret_cast<const uint2 *>(block + 16 +
+                                                         size_t{32 * g + 16 * h + 8 * lane_half()});
+        const uint32_t words[2] = {q.x, q.y};
+        half8 a = {};
+#pragma unroll
+        for (unsigned j = 0; j < 2; j++) {
+            const uint32_t nibbles = (words[j] >> (4 * high)) & 0x0F0F0F0FU;
+#pragma unroll
+            for (unsigned pair = 0; pair < 2; pair++) {
+                const half2 v = scaled(plus_1024(nibbles, pair), scale, min);
+                a[4 * j + 2 * pair] = v.x;
+                a[4 * j + 2 * pair + 1] = v.y;
+            }
+        }
+        return join(a);
+    }
+};
+
+// Q6_K for the down kernel: fragment m whole (q6_k_block's), so with b_fragment's inputs.
+struct q6_k_format {
+    static constexpr unsigned bytes = 210;
+    static constexpr unsigned block_weights = 256;
+    static constexpr unsigned groups = 1;
+    static constexpr bool joined = false;
+
+    __device__ static half16 fragment_at(const uint8_t *row, unsigned m)
+    {
+        return q6_k_block(row + static_cast<size_t>(m / 16) * bytes).fragment(m % 16);
     }
 };
 
@@ -769,7 +929,7 @@ __global__ __launch_bounds__(threads) void moe_gemm_down_kernel(const uint8_t *w
     const uint32_t count = tile_picks(sorted, blockIdx.y, pick);
     const unsigned lane = threadIdx.x % wave;
     const unsigned r0 = blockIdx.x * tile_rows * Groups + threadIdx.x / wave * 16 * Groups;
-    const uint32_t blocks = k / 32;
+    const uint32_t blocks = k / Format::block_weights;
     const uint8_t *row[Groups];
 #pragma unroll
     for (unsigned grp = 0; grp < Groups; grp++) {
@@ -790,12 +950,12 @@ __global__ __launch_bounds__(threads) void moe_gemm_down_kernel(const uint8_t *w
             half16 a[Groups];
 #pragma unroll
             for (unsigned grp = 0; grp < Groups; grp++) {
-                a[grp] = Format::fragment(
-                    row[grp] + static_cast<size_t>((k0 + 16 * c) / 32) * Format::bytes, c % 2);
+                a[grp] = Format::fragment_at(row[grp], (k0 + 16 * c) / 16);
             }
 #pragma unroll
             for (unsigned t = 0; t < moe_tiles; t++) {
-                const half16 b = b_joined(&xs[16 * t + lane % 16][size_t{16} * c]);
+                const _Float16 *xt = &xs[16 * t + lane % 16][size_t{16} * c];
+                const half16 b = Format::joined ? b_joined(xt) : b_fragment(xt);
 #pragma unroll
                 for (unsigned grp = 0; grp < Groups; grp++) {
                     acc[grp][t] =
@@ -826,8 +986,9 @@ hipError_t launch_down(const uint8_t *weights, size_t expert_stride, uint32_t ro
                        hipStream_t stream)
 {
     if (weights == nullptr || sorted == nullptr || x == nullptr || y == nullptr ||
-        expert_stride % 2 != 0 || k == 0 || k % down_width != 0 || !aligned8(x) ||
-        n_picks > RF_MOE_SORT_MAX_PICKS) {
+        expert_stride % (Format::block_weights == 256 && Format::bytes % 16 == 0 ? 16 : 2) != 0 ||
+        (Format::bytes % 16 == 0 && !aligned16(weights)) || k == 0 || k % down_width != 0 ||
+        k % Format::block_weights != 0 || !aligned8(x) || n_picks > RF_MOE_SORT_MAX_PICKS) {
         return hipErrorInvalidValue;
     }
     if (rows == 0 || n_picks == 0) {
@@ -903,18 +1064,43 @@ extern "C" hipError_t rf_moe_gemm_situ_q4_k(const uint8_t *weights, size_t exper
     if (ff == 0 || n_picks == 0) {
         return hipSuccess;
     }
-    const situ_params sp = {beta, 1.0f / beta, linear_beta,
-                            linear_beta > 0.0f ? 1.0f / linear_beta : 0.0f};
+    const situ_act act(situ_params{beta, 1.0f / beta, linear_beta,
+                                   linear_beta > 0.0f ? 1.0f / linear_beta : 0.0f});
     const dim3 grid((ff + tile_rows - 1) / tile_rows, rf_moe_max_tiles(n_picks));
     const auto *x16 = reinterpret_cast<const _Float16 *>(x);
+    // up row j is row ff + j of the same matrix
+    const auto up_offset = static_cast<ptrdiff_t>(ff) * (k / block_weights) * q4_k_block::bytes;
     if (s16 != nullptr) {
-        moe_gemm_situ_q4_k_kernel<<<grid, threads, 0, stream>>>(weights, expert_stride, ff, k,
-                                                                sorted, n_used, x16, x_stride, sp,
-                                                                reinterpret_cast<_Float16 *>(s16));
+        moe_gemm_situ_q4_k_kernel<<<grid, threads, 0, stream>>>(
+            weights, up_offset, expert_stride, ff, k, sorted, n_used, x16, x_stride, act,
+            reinterpret_cast<_Float16 *>(s16));
     } else {
         moe_gemm_situ_q4_k_kernel<<<grid, threads, 0, stream>>>(
-            weights, expert_stride, ff, k, sorted, n_used, x16, x_stride, sp, s);
+            weights, up_offset, expert_stride, ff, k, sorted, n_used, x16, x_stride, act, s);
     }
+    return hipGetLastError();
+}
+
+extern "C" hipError_t rf_moe_gemm_swiglu_q4_k(const uint8_t *gate, const uint8_t *up,
+                                              size_t expert_stride, uint32_t ff, uint32_t k,
+                                              const rf_moe_sorted *sorted, uint32_t n_picks,
+                                              uint32_t n_used, const uint16_t *x, size_t x_stride,
+                                              uint16_t *s16, hipStream_t stream)
+{
+    if (gate == nullptr || up == nullptr || sorted == nullptr || x == nullptr || s16 == nullptr ||
+        !aligned16(gate) || !aligned16(up) || expert_stride % 16 != 0 || k == 0 ||
+        k % block_weights != 0 || !aligned8(x) || x_stride % 4 != 0 || x_stride < k ||
+        n_used == 0 || n_picks > RF_MOE_SORT_MAX_PICKS) {
+        return hipErrorInvalidValue;
+    }
+    if (ff == 0 || n_picks == 0) {
+        return hipSuccess;
+    }
+    const dim3 grid((ff + tile_rows - 1) / tile_rows, rf_moe_max_tiles(n_picks));
+    moe_gemm_situ_q4_k_kernel<<<grid, threads, 0, stream>>>(
+        gate, up - gate, expert_stride, ff, k, sorted, n_used,
+        reinterpret_cast<const _Float16 *>(x), x_stride, swiglu_act{},
+        reinterpret_cast<_Float16 *>(s16));
     return hipGetLastError();
 }
 
@@ -932,21 +1118,39 @@ extern "C" hipError_t rf_moe_gemm_q5_0(const uint8_t *weights, size_t expert_str
     return launch_down<q5_0_format>(weights, expert_stride, rows, k, sorted, n_picks, x, y, stream);
 }
 
+extern "C" hipError_t rf_moe_gemm_q4_k(const uint8_t *weights, size_t expert_stride, uint32_t rows,
+                                       uint32_t k, const rf_moe_sorted *sorted, uint32_t n_picks,
+                                       const uint16_t *x, float *y, hipStream_t stream)
+{
+    return launch_down<q4_k_format>(weights, expert_stride, rows, k, sorted, n_picks, x, y, stream);
+}
+
+extern "C" hipError_t rf_moe_gemm_q6_k(const uint8_t *weights, size_t expert_stride, uint32_t rows,
+                                       uint32_t k, const rf_moe_sorted *sorted, uint32_t n_picks,
+                                       const uint16_t *x, float *y, hipStream_t stream)
+{
+    return launch_down<q6_k_format>(weights, expert_stride, rows, k, sorted, n_picks, x, y, stream);
+}
+
 namespace
 {
 
 template <typename Block>
 hipError_t launch_gemm(const rf_q4_k_segment *segments, uint32_t count, uint32_t k, uint32_t tokens,
-                       bool aligned_rows, hipStream_t stream)
+                       bool aligned_rows, hipStream_t stream, uint32_t splits = 1,
+                       float *partial = nullptr)
 {
     if (segments == nullptr || count == 0 || count > RF_Q4_K_MAX_SEGMENTS || k == 0 ||
-        k % block_weights != 0 || tokens == 0) {
+        k % block_weights != 0 || tokens == 0 || splits == 0 || splits > k / block_weights ||
+        (splits > 1 && (count != 1 || partial == nullptr))) {
         return hipErrorInvalidValue;
     }
     segment_table table = {};
     table.count = count;
     table.k = k;
     table.tokens = tokens;
+    table.splits = splits;
+    table.partial = partial;
     uint32_t tiles = 0;
     for (uint32_t i = 0; i < count; i++) {
         const rf_q4_k_segment &s = segments[i];
@@ -965,8 +1169,15 @@ hipError_t launch_gemm(const rf_q4_k_segment *segments, uint32_t count, uint32_t
     if (tiles == 0) {
         return hipSuccess;
     }
-    const dim3 grid(tiles, (tokens + tile_tokens - 1) / tile_tokens);
+    const dim3 grid(tiles, (tokens + tile_tokens - 1) / tile_tokens, splits);
     gemm_kernel<Block><<<grid, threads, 0, stream>>>(table);
+    if (splits > 1) {
+        const rf_q4_k_segment &s = segments[0];
+        const size_t n = static_cast<size_t>(s.rows) * tokens;
+        sum_splits_kernel<<<static_cast<uint32_t>((n + threads - 1) / threads), threads, 0,
+                            stream>>>(partial, splits, s.rows, tokens, s.y,
+                                      s.y_stride != 0 ? s.y_stride : s.rows);
+    }
     return hipGetLastError();
 }
 
@@ -982,4 +1193,10 @@ extern "C" hipError_t rf_gemm_q6_k(const rf_q4_k_segment *segment, uint32_t k, u
                                    hipStream_t stream)
 {
     return launch_gemm<q6_k_block>(segment, 1, k, tokens, false, stream);
+}
+
+extern "C" hipError_t rf_gemm_bf16(const rf_q4_k_segment *segment, uint32_t k, uint32_t tokens,
+                                   uint32_t splits, float *partial, hipStream_t stream)
+{
+    return launch_gemm<bf16_block>(segment, 1, k, tokens, true, stream, splits, partial);
 }

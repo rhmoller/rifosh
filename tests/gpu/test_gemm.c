@@ -459,6 +459,195 @@ RF_TEST(expert_gemms_match_the_dequantized_products)
     check_experts(200, false);
 }
 
+/* Q6_K blocks of random quants and scales, d around a real one. */
+static uint8_t *random_q6_k(size_t blocks, uint64_t seed)
+{
+    const size_t bytes = blocks * RF_Q6_K_BLOCK_BYTES;
+    uint8_t *w = host_alloc(bytes);
+    uint64_t state = seed;
+    for (size_t at = 0; at + RF_Q6_K_BLOCK_BYTES <= bytes; at += RF_Q6_K_BLOCK_BYTES) {
+        for (size_t i = 0; i < RF_Q6_K_BLOCK_BYTES - 2; i++) {
+            w[at + i] = (uint8_t)splitmix64(&state);
+        }
+        const uint16_t d = rf_float_to_half(0.0005f + 0.0002f * uniform(&state, 1.0f));
+        memcpy(w + at + RF_Q6_K_BLOCK_BYTES - 2, &d, 2);
+    }
+    return w;
+}
+
+enum {
+    Q4_FF = 512 /* Qwen4's experts: gate and up of their own, down of k 512 in Q4_K or Q6_K */
+};
+
+/* Qwen4's experts: gate and up (Q4_K, separate) with SwiGLU, then down (Q4_K or Q6_K),
+ * against the dequantized weights in doubles. */
+static void check_qwen4_experts(uint32_t tokens, bool down_q6_k)
+{
+    const uint32_t picks = tokens * USED;
+    int32_t *ids = picks_for(tokens);
+    const size_t gu_row = (size_t)(HIDDEN / RF_Q4_K_BLOCK_WEIGHTS) * RF_Q4_K_BLOCK_BYTES;
+    const size_t gu_stride = (size_t)Q4_FF * gu_row;
+    uint8_t *gate = random_q4_k(EXPERTS * Q4_FF, HIDDEN, 17);
+    uint8_t *up = random_q4_k(EXPERTS * Q4_FF, HIDDEN, 18);
+    const enum rf_qtype down_type = down_q6_k ? RF_Q6_K : RF_Q4_K;
+    const size_t down_blocks = (size_t)EXPERTS * HIDDEN * (Q4_FF / 256);
+    uint8_t *down =
+        down_q6_k ? random_q6_k(down_blocks, 19) : random_q4_k(EXPERTS * HIDDEN, Q4_FF, 19);
+    const size_t down_row = rf_qtype_row_bytes(down_type, Q4_FF);
+    float *x = random_host((size_t)tokens * HIDDEN, 20, 1.0f);
+
+    int32_t *d_ids = to_device(ids, picks * sizeof *ids);
+    struct rf_moe_sorted *d_sorted = to_device(nullptr, sizeof *d_sorted);
+    uint8_t *d_gate = to_device(gate, EXPERTS * gu_stride);
+    uint8_t *d_up = to_device(up, EXPERTS * gu_stride);
+    uint8_t *d_down = to_device(down, (size_t)EXPERTS * HIDDEN * down_row);
+    float *d_x = to_device(x, (size_t)tokens * HIDDEN * sizeof *x);
+    uint16_t *d_x16 = to_device(nullptr, (size_t)tokens * HIDDEN * sizeof(uint16_t));
+    uint16_t *d_s16 = to_device(nullptr, (size_t)picks * Q4_FF * sizeof(uint16_t));
+    float *d_y = to_device(nullptr, (size_t)picks * HIDDEN * sizeof(float));
+    RF_CHECK(RF_HIP_CHECK(rf_moe_sort(d_ids, picks, EXPERTS, d_sorted, nullptr)));
+    RF_CHECK(RF_HIP_CHECK(rf_to_f16(d_x, HIDDEN, tokens, HIDDEN, d_x16, HIDDEN, nullptr)));
+    RF_CHECK(RF_HIP_CHECK(rf_moe_gemm_swiglu_q4_k(d_gate, d_up, gu_stride, Q4_FF, HIDDEN, d_sorted,
+                                                  picks, USED, d_x16, HIDDEN, d_s16, nullptr)));
+    RF_CHECK(RF_HIP_CHECK((down_q6_k ? rf_moe_gemm_q6_k : rf_moe_gemm_q4_k)(
+        d_down, HIDDEN * down_row, HIDDEN, Q4_FF, d_sorted, picks, d_s16, d_y, nullptr)));
+    uint16_t *s16 = host_alloc((size_t)picks * Q4_FF * sizeof *s16);
+    float *y = host_alloc((size_t)picks * HIDDEN * sizeof *y);
+    from_device(s16, d_s16, (size_t)picks * Q4_FF * sizeof *s16);
+    from_device(y, d_y, (size_t)picks * HIDDEN * sizeof *y);
+
+    float *row = host_alloc(Q4_FF * sizeof *row);
+    float *up_row = host_alloc(HIDDEN * sizeof *up_row);
+    float *s = host_alloc((size_t)picks * Q4_FF * sizeof *s); /* the device's, as floats */
+    size_t misses = 0;
+    for (uint32_t p = 0; p < picks; p++) {
+        const float *xp = x + (size_t)(p / USED) * HIDDEN;
+        for (uint32_t j = 0; j < Q4_FF; j++) {
+            const size_t at = (size_t)ids[p] * gu_stride + j * gu_row;
+            RF_CHECK(rf_dequantize(RF_Q4_K, gate + at, HIDDEN / 256, row));
+            RF_CHECK(rf_dequantize(RF_Q4_K, up + at, HIDDEN / 256, up_row));
+            double g = 0.0;
+            double u = 0.0;
+            double gs = 0.0;
+            double us = 0.0;
+            for (uint32_t i = 0; i < HIDDEN; i++) {
+                g += (double)row[i] * (double)xp[i];
+                u += (double)up_row[i] * (double)xp[i];
+                gs += fabs((double)row[i] * (double)xp[i]);
+                us += fabs((double)up_row[i] * (double)xp[i]);
+            }
+            const double want = g / (1.0 + exp(-g)) * u;
+            s[(size_t)p * Q4_FF + j] = rf_half_to_float(s16[(size_t)p * Q4_FF + j]);
+            /* silu's slope is at most ~1.1; then the f16 output */
+            const double bound = 2e-3 * (gs * fabs(u) + (fabs(g) + 1.0) * us) + 1e-3 * fabs(want);
+            misses += fabs((double)s[(size_t)p * Q4_FF + j] - want) > bound;
+        }
+    }
+    RF_CHECK_UINT_EQ(misses, 0);
+    for (uint32_t p = 0; p < picks; p++) {
+        const uint8_t *e = down + (size_t)ids[p] * HIDDEN * down_row;
+        for (uint32_t r = 0; r < HIDDEN; r++) {
+            RF_CHECK(rf_dequantize(down_type, e + r * down_row, Q4_FF / 256, row));
+            double want = 0.0;
+            double size = 0.0;
+            for (uint32_t i = 0; i < Q4_FF; i++) {
+                want += (double)row[i] * (double)s[(size_t)p * Q4_FF + i];
+                size += fabs((double)row[i] * (double)s[(size_t)p * Q4_FF + i]);
+            }
+            misses += fabs((double)y[(size_t)p * HIDDEN + r] - want) > 1e-3 * size;
+        }
+    }
+    RF_CHECK_UINT_EQ(misses, 0);
+    free(s);
+    free(up_row);
+    free(row);
+    free(y);
+    free(s16);
+    release(d_y);
+    release(d_s16);
+    release(d_x16);
+    release(d_x);
+    release(d_down);
+    release(d_up);
+    release(d_gate);
+    release(d_sorted);
+    release(d_ids);
+    free(x);
+    free(down);
+    free(up);
+    free(gate);
+    free(ids);
+}
+
+RF_TEST(qwen4_expert_gemms_match_the_dequantized_products)
+{
+    require_gpu();
+    check_qwen4_experts(1, false);
+    check_qwen4_experts(40, false); /* experts with more than a tile of picks */
+    check_qwen4_experts(40, true);
+    check_qwen4_experts(130, true);
+}
+
+/* BF16 rows x k (random values, as bf16 bits) times tokens inputs, in `splits` parts of k. */
+static void check_gemm_bf16(uint32_t rows, uint32_t k, uint32_t tokens, uint32_t splits)
+{
+    uint16_t *w = host_alloc((size_t)rows * k * sizeof *w);
+    uint64_t state = 31;
+    for (size_t i = 0; i < (size_t)rows * k; i++) {
+        const float v = uniform(&state, 0.5f);
+        uint32_t bits = 0;
+        memcpy(&bits, &v, sizeof bits);
+        w[i] = (uint16_t)(bits >> 16U);
+    }
+    float *x = random_host((size_t)tokens * k, 32, 2.0f);
+    uint16_t *dw = to_device(w, (size_t)rows * k * sizeof *w);
+    float *dx = to_device(x, (size_t)tokens * k * sizeof *x);
+    uint16_t *dx16 = to_device(nullptr, (size_t)tokens * k * sizeof(uint16_t));
+    float *dy = to_device(nullptr, (size_t)tokens * rows * sizeof(float));
+    float *partial = to_device(nullptr, (size_t)splits * tokens * rows * sizeof(float));
+    RF_CHECK(RF_HIP_CHECK(rf_to_f16(dx, k, tokens, k, dx16, k, nullptr)));
+    const struct rf_q4_k_segment seg = {
+        .weights = (const uint8_t *)(const void *)dw, .x16 = dx16, .y = dy, .rows = rows};
+    RF_CHECK(RF_HIP_CHECK(rf_gemm_bf16(&seg, k, tokens, splits, partial, nullptr)));
+    float *y = host_alloc((size_t)tokens * rows * sizeof *y);
+    from_device(y, dy, (size_t)tokens * rows * sizeof *y);
+    size_t misses = 0;
+    for (size_t r = 0; r < rows; r++) {
+        for (size_t t = 0; t < tokens; t++) {
+            double want = 0.0;
+            double size = 0.0;
+            for (size_t i = 0; i < k; i++) {
+                const uint32_t bits = (uint32_t)w[r * k + i] << 16U;
+                float wi = 0.0f;
+                memcpy(&wi, &bits, sizeof wi);
+                want += (double)wi * (double)x[t * k + i];
+                size += fabs((double)wi * (double)x[t * k + i]);
+            }
+            misses += fabs((double)y[t * rows + r] - want) > 1e-3 * size;
+        }
+    }
+    RF_CHECK_UINT_EQ(misses, 0);
+    RF_CHECK(rf_gemm_bf16(&seg, k, tokens, k / 256 + 1, partial, nullptr) ==
+             hipErrorInvalidValue); /* more parts than blocks */
+    RF_CHECK(rf_gemm_bf16(&seg, k, tokens, 2, nullptr, nullptr) == hipErrorInvalidValue);
+    release(partial);
+    release(dy);
+    release(dx16);
+    release(dx);
+    release(dw);
+    free(y);
+    free(x);
+    free(w);
+}
+
+RF_TEST(bf16_gemm_matches_the_product)
+{
+    require_gpu();
+    check_gemm_bf16(300, 256, 50, 1);
+    check_gemm_bf16(260, 2048, 70, 8); /* the mixers' down, cut */
+    check_gemm_bf16(30, 1536, 9, 5);   /* parts of unequal length */
+}
+
 /* rf_moe_sort against a host listing: picks expert by expert, each in pick order, cut into
  * tiles of RF_MOE_TILE; ids outside 0 .. n_experts - 1 dropped. */
 /* rf_moe_sort's result for ids, on the host; returns the picks listed. */

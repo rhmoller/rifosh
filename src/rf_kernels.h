@@ -187,6 +187,16 @@ struct rf_q4_k_segment {
                                       uint32_t tokens, hipStream_t stream);
 
 /*
+ * The same for one BF16 matrix (segment->weights: rows of k bf16 values, 16-byte aligned), the
+ * weights as f16 (exact in f16's normal range). With splits > 1 (up to k / 256), k is cut into
+ * that many parts, each summed by its own workgroups into partial (splits x tokens x rows
+ * floats), and the parts added in order: for few rows, which alone make few workgroups.
+ */
+[[nodiscard]] hipError_t rf_gemm_bf16(const struct rf_q4_k_segment *segment, uint32_t k,
+                                      uint32_t tokens, uint32_t splits, float *partial,
+                                      hipStream_t stream);
+
+/*
  * Experts for a prefill batch: the picks sorted by expert, each expert's list cut into tiles
  * of up to RF_MOE_TILE picks; each tile's inputs then go through its expert's rows on the
  * matrix instructions (f16 in, f32 sums, as rf_gemm_q4_k_segments).
@@ -235,14 +245,34 @@ uint32_t rf_moe_max_tiles(uint32_t n_picks);
                                                uint16_t *s16, hipStream_t stream);
 
 /*
- * y[p * rows + r] = row r of pick p's expert (Q8_0 or Q5_0) . x + p * k (f16, k a multiple of
- * 128).
+ * The same with SwiGLU, gate and up in matrices of their own (Qwen4): silu(gate_j . x_p) *
+ * (up_j . x_p), gate_j and up_j row j of the pick's expert in each (expert_stride apart in
+ * both), as f16 into s16[p * ff + j].
+ */
+[[nodiscard]] hipError_t rf_moe_gemm_swiglu_q4_k(const uint8_t *gate, const uint8_t *up,
+                                                 size_t expert_stride, uint32_t ff, uint32_t k,
+                                                 const struct rf_moe_sorted *sorted,
+                                                 uint32_t n_picks, uint32_t n_used,
+                                                 const uint16_t *x, size_t x_stride, uint16_t *s16,
+                                                 hipStream_t stream);
+
+/*
+ * y[p * rows + r] = row r of pick p's expert (Q8_0, Q5_0, Q4_K or Q6_K) . x + p * k (f16, k a
+ * multiple of 128, and of 256 for Q4_K and Q6_K; Q4_K weights and stride 16-byte aligned).
  */
 [[nodiscard]] hipError_t rf_moe_gemm_q8_0(const uint8_t *weights, size_t expert_stride,
                                           uint32_t rows, uint32_t k,
                                           const struct rf_moe_sorted *sorted, uint32_t n_picks,
                                           const uint16_t *x, float *y, hipStream_t stream);
 [[nodiscard]] hipError_t rf_moe_gemm_q5_0(const uint8_t *weights, size_t expert_stride,
+                                          uint32_t rows, uint32_t k,
+                                          const struct rf_moe_sorted *sorted, uint32_t n_picks,
+                                          const uint16_t *x, float *y, hipStream_t stream);
+[[nodiscard]] hipError_t rf_moe_gemm_q4_k(const uint8_t *weights, size_t expert_stride,
+                                          uint32_t rows, uint32_t k,
+                                          const struct rf_moe_sorted *sorted, uint32_t n_picks,
+                                          const uint16_t *x, float *y, hipStream_t stream);
+[[nodiscard]] hipError_t rf_moe_gemm_q6_k(const uint8_t *weights, size_t expert_stride,
                                           uint32_t rows, uint32_t k,
                                           const struct rf_moe_sorted *sorted, uint32_t n_picks,
                                           const uint16_t *x, float *y, hipStream_t stream);

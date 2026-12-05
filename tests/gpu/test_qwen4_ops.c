@@ -271,6 +271,111 @@ RF_TEST(f32_products)
     check_product(false, 33, 8, 23);
 }
 
+/* ------------------------------------------------ the delta rule */
+
+enum {
+    DELTA_DIM = 128,
+    DELTA_K_HEADS = 2,
+    DELTA_V_HEADS = 4,
+    DELTA_TOKENS = 30
+};
+
+/* The recurrence over DELTA_TOKENS tokens in passes of `pass` tokens (the last shorter) from
+ * the same start state; returns the outputs, the end state after them. */
+static float *delta_in_passes(const float *in, size_t in_n, const float *start, uint32_t pass,
+                              float *state)
+{
+    const size_t qk_token = (size_t)DELTA_K_HEADS * DELTA_DIM;
+    const size_t v_token = (size_t)DELTA_V_HEADS * DELTA_DIM;
+    const size_t state_n = (size_t)DELTA_V_HEADS * DELTA_DIM * DELTA_DIM;
+    const size_t out_n = (size_t)DELTA_TOKENS * v_token;
+    float *d_in = upload(in, in_n * sizeof *in);
+    float *d_state = upload(start, state_n * sizeof *start);
+    float *d_out = upload(nullptr, out_n * sizeof(float));
+    const float *q = d_in;
+    const float *k = q + DELTA_TOKENS * qk_token;
+    const float *v = k + DELTA_TOKENS * qk_token;
+    const float *g = v + DELTA_TOKENS * v_token;
+    const float *beta = g + (size_t)DELTA_TOKENS * DELTA_V_HEADS;
+    for (uint32_t t0 = 0; t0 < DELTA_TOKENS; t0 += pass) {
+        const struct rf_qwen4_delta_args args = {
+            .q = q + t0 * qk_token,
+            .k = k + t0 * qk_token,
+            .qk_token = qk_token,
+            .v = v + t0 * v_token,
+            .v_token = v_token,
+            .g = g + (size_t)t0 * DELTA_V_HEADS,
+            .beta = beta + (size_t)t0 * DELTA_V_HEADS,
+            .k_heads = DELTA_K_HEADS,
+            .v_heads = DELTA_V_HEADS,
+            .tokens = DELTA_TOKENS - t0 < pass ? DELTA_TOKENS - t0 : pass,
+            .state = d_state,
+            .out = d_out + t0 * v_token};
+        RF_CHECK(RF_HIP_CHECK(rf_qwen4_delta(&args, nullptr)));
+    }
+    float *out = zalloc(out_n * sizeof *out);
+    (void)download(out, d_out, out_n * sizeof *out);
+    (void)download(state, d_state, state_n * sizeof *state);
+    release(d_in);
+    release(d_state);
+    release(d_out);
+    return out;
+}
+
+/* The same bits (as words: floats compare by value). */
+static bool same_bits(const float *a, const float *b, size_t n)
+{
+    for (size_t i = 0; i < n; i++) {
+        uint32_t x = 0;
+        uint32_t y = 0;
+        memcpy(&x, a + i, sizeof x);
+        memcpy(&y, b + i, sizeof y);
+        if (x != y) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* A long pass keeps the state in registers, a short one in memory: the same bits. */
+RF_TEST(delta_rule_has_the_same_bits_in_any_passes)
+{
+    require_gpu();
+    const size_t qk_n = (size_t)DELTA_TOKENS * DELTA_K_HEADS * DELTA_DIM;
+    const size_t v_n = (size_t)DELTA_TOKENS * DELTA_V_HEADS * DELTA_DIM;
+    const size_t gb_n = (size_t)DELTA_TOKENS * DELTA_V_HEADS;
+    const size_t in_n = 2 * qk_n + v_n + 2 * gb_n;
+    const size_t state_n = (size_t)DELTA_V_HEADS * DELTA_DIM * DELTA_DIM;
+    float *in = zalloc(in_n * sizeof *in);
+    float *start = zalloc(state_n * sizeof *start);
+    uint64_t rng = 41;
+    for (size_t i = 0; i < in_n; i++) {
+        in[i] = random_float(&rng, 0.3f);
+    }
+    for (size_t i = 0; i < gb_n; i++) {
+        in[2 * qk_n + v_n + i] = -0.1f + random_float(&rng, 0.05f);      /* log decay */
+        in[2 * qk_n + v_n + gb_n + i] = 0.5f + random_float(&rng, 0.4f); /* beta */
+    }
+    for (size_t i = 0; i < state_n; i++) {
+        start[i] = random_float(&rng, 0.1f);
+    }
+    float *state_one = zalloc(state_n * sizeof *state_one);
+    float *one = delta_in_passes(in, in_n, start, 1, state_one);
+    const uint32_t passes[] = {3, 8, 9, DELTA_TOKENS};
+    for (size_t p = 0; p < sizeof passes / sizeof passes[0]; p++) {
+        float *state = zalloc(state_n * sizeof *state);
+        float *out = delta_in_passes(in, in_n, start, passes[p], state);
+        RF_CHECK(same_bits(out, one, v_n));
+        RF_CHECK(same_bits(state, state_one, state_n));
+        free(out);
+        free(state);
+    }
+    free(one);
+    free(state_one);
+    free(start);
+    free(in);
+}
+
 /* ------------------------------------------------ QSA's selection */
 
 /* One token's picks among its n_vis blocks: top of them (all if they fit), none left out

@@ -376,9 +376,35 @@ static bool prompt_logits(const struct rf_qwen4_model *m, const int32_t *tokens,
     return ok;
 }
 
+/* KL(p || q) of the softmaxes of logits p and q (n each), in doubles. */
+static double kl_divergence(const float *p, const float *q, size_t n)
+{
+    double max_p = (double)p[0];
+    double max_q = (double)q[0];
+    for (size_t i = 1; i < n; i++) {
+        max_p = (double)p[i] > max_p ? (double)p[i] : max_p;
+        max_q = (double)q[i] > max_q ? (double)q[i] : max_q;
+    }
+    double sum_p = exp((double)p[0] - max_p); /* each sum has a term of 1, the max's */
+    double sum_q = exp((double)q[0] - max_q);
+    for (size_t i = 1; i < n; i++) {
+        sum_p += exp((double)p[i] - max_p);
+        sum_q += exp((double)q[i] - max_q);
+    }
+    const double log_p = max_p + log(sum_p);
+    const double log_q = max_q + log(sum_q);
+    double kl = 0.0;
+    for (size_t i = 0; i < n; i++) {
+        const double lp = (double)p[i] - log_p;
+        kl += exp(lp) * (lp - ((double)q[i] - log_q));
+    }
+    return kl;
+}
+
 /*
  * A prompt in prefill passes against batches of RF_QWEN4_BATCH_MAX: the last token's argmax
- * the same, its logits within `bound` (prefill's products sum f16 products in another order).
+ * the same, its distribution within KL divergence `bound` (prefill's products take f16
+ * weights and inputs, and sum in another order).
  */
 static void check_prefill(const struct rf_qwen4_model *m, const int32_t *tokens, size_t n,
                           double bound)
@@ -392,8 +418,6 @@ static void check_prefill(const struct rf_qwen4_model *m, const int32_t *tokens,
     } else if (prompt_logits(m, tokens, n, false, want, &want_next) &&
                prompt_logits(m, tokens, n, true, got, &got_next)) {
         double worst = 0.0;
-        float lo = want[0];
-        float hi = want[0];
         bool same = true;
         for (size_t i = 0; i < RF_QWEN4_VOCAB; i++) {
             uint32_t a = 0;
@@ -403,14 +427,13 @@ static void check_prefill(const struct rf_qwen4_model *m, const int32_t *tokens,
             same = same && a == b;
             const double d = fabs((double)got[i] - (double)want[i]);
             worst = d > worst ? d : worst;
-            lo = want[i] < lo ? want[i] : lo;
-            hi = want[i] > hi ? want[i] : hi;
         }
-        printf("  prefill of %zu tokens against batches: logits max |difference| %.3g (range "
-               "%.3g)%s, next %d / %d\n",
-               n, worst, (double)(hi - lo), same ? ", the same bits" : "", got_next, want_next);
+        const double kl = kl_divergence(want, got, RF_QWEN4_VOCAB);
+        printf("  prefill of %zu tokens against batches: KL divergence %.3g, logits max "
+               "|difference| %.3g%s, next %d / %d\n",
+               n, kl, worst, same ? " (the same bits)" : "", got_next, want_next);
         RF_CHECK_INT_EQ(got_next, want_next);
-        RF_CHECK(worst <= bound);
+        RF_CHECK(kl <= bound);
     }
     free(want);
     free(got);
@@ -820,7 +843,10 @@ RF_TEST(qsa_prefill_matches_batches)
     if (m == nullptr || g == nullptr) {
         return;
     }
-    check_prefill(m, g->tokens[0], g->input_tokens[0], 1.0);
+    /* 0.006 seen (0.011 with the dense products alone on f16 GEMMs, the mixers' BF16 in f32);
+     * llama.cpp's input rounding alone, batches of 8 against batches of 8 in f32, moves this
+     * prompt's by 0.024 */
+    check_prefill(m, g->tokens[0], g->input_tokens[0], 0.02);
 }
 
 #else
@@ -1016,7 +1042,7 @@ RF_TEST(prefill_matches_batches)
     if (logits == nullptr) {
         rf_test_fail(__FILE__, __LINE__, "out of memory");
     } else if (run_single(m, g, false, tokens, logits)) {
-        check_prefill(m, tokens, SEQUENCE - 1, 1.0);
+        check_prefill(m, tokens, SEQUENCE - 1, 0.01); /* 0.0002 seen */
     }
     free(logits);
 }

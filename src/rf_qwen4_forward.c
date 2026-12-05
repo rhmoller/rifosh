@@ -45,6 +45,9 @@ enum {
     TOP_POOLS = RF_QWEN4_INDEXER_TOP_K / RF_QWEN4_KPOOL, /* blocks QSA keeps */
     /* the widest product input a token: the mixer's down (8192), 8 experts x 512 */
     ROUNDED_MAX = WIDTH * PREFILL,
+    /* a prefill BF16 product of up to SPLIT_ROWS rows cuts k into up to SPLITS parts */
+    SPLIT_ROWS = 512,
+    SPLITS = 16,
 };
 
 /* Device scratch for a pass: each buffer holds PREFILL tokens' values, token after token; the
@@ -52,7 +55,9 @@ enum {
  * BATCH at a time). */
 struct scratch {
     float *rounded;
-    float *res; /* the 4 residual streams */
+    uint16_t *x16;  /* a prefill product's input as f16 */
+    float *partial; /* and a split product's parts */
+    float *res;     /* the 4 residual streams */
     float *xn, *down, *lo, *inject_attn, *inject_ffn, *gate, *mixed, *block;
     /* DeltaNet */
     float *qkvz, *conv, *q_l2, *k_l2, *ba, *beta, *g, *delta, *normed, *gated;
@@ -65,6 +70,8 @@ struct scratch {
     float *logits, *probs, *weights, *e_gate, *e_up, *e_act, *e_down, *moe;
     float *s_gate, *s_up, *s_act, *s_down, *s_router;
     int32_t *ids;
+    struct rf_moe_sorted *sorted; /* a prefill pass's picks by expert */
+    uint16_t *e_act16;            /* and the experts' activations as f16 */
     /* PLE */
     float *ple_emb, *ple_key, *ple_value, *key_n, *query_n, *ple_gate, *ple_gated, *ple_normed,
         *ple_conv;
@@ -200,9 +207,47 @@ static void product_tile(struct rf_qwen4_forward *f, const struct rf_weight *w, 
     }
 }
 
+/* Whether a pass's product with w goes on the matrix instructions: a prefill pass (more than
+ * BATCH tokens), weights the GEMMs take. */
+static bool gemm_product(const struct rf_qwen4_forward *f, const struct rf_weight *w)
+{
+    return f->n > BATCH && (w->type == RF_Q4_K || w->type == RF_Q6_K || w->type == RF_BF16) &&
+           w->k % 256 == 0;
+}
+
+/* The parts a prefill BF16 product cuts k into: few rows make few workgroups (the mixers' down,
+ * 260 rows of 8192, took 700 us for 512 tokens on 22 of them). */
+static uint32_t splits(const struct rf_weight *w)
+{
+    if (w->rows > SPLIT_ROWS) {
+        return 1;
+    }
+    return w->k / 256 < SPLITS ? w->k / 256 : SPLITS;
+}
+
+/* y = W x on the matrix instructions (gemm_product), the inputs and weights as f16. */
+static void gemm(struct rf_qwen4_forward *f, const struct rf_weight *w, const float *x, float *y)
+{
+    uint16_t *x16 = f->s.x16;
+    LAUNCH(f, rf_to_f16(x, w->k, f->n, w->k, x16, w->k, f->stream));
+    const struct rf_q4_k_segment segment = {
+        .weights = w->data, .x16 = x16, .y = y, .rows = w->rows};
+    if (w->type == RF_Q4_K) {
+        LAUNCH(f, rf_gemm_q4_k_segments(&segment, 1, w->k, f->n, f->stream));
+    } else if (w->type == RF_Q6_K) {
+        LAUNCH(f, rf_gemm_q6_k(&segment, w->k, f->n, f->stream));
+    } else {
+        LAUNCH(f, rf_gemm_bf16(&segment, w->k, f->n, splits(w), f->s.partial, f->stream));
+    }
+}
+
 /* y = W x for a dense weight, each of the pass's inputs (w->k apart) to its output. */
 static void product(struct rf_qwen4_forward *f, const struct rf_weight *w, const float *x, float *y)
 {
+    if (gemm_product(f, w)) {
+        gemm(f, w, x, y);
+        return;
+    }
     const float *in = product_input(f, w->type, w->k, x, f->n);
     for (uint32_t t0 = 0; t0 < f->n; t0 += BATCH) {
         product_tile(f, w, in + (size_t)t0 * w->k, y + (size_t)t0 * w->rows, tile(f, t0));
@@ -660,7 +705,34 @@ static void moe_traced(struct rf_qwen4_forward *f, int il)
     trace(f, "ffn_out", il, 0, s->block, HIDDEN);
 }
 
-/* The MoE block: untraced, in 5 launches, with the traced pass's bits. */
+/* The experts of a prefill pass on the matrix instructions (after the router): the picks
+ * sorted by expert, gate+up and down a tile of picks at a time; the shared expert's products
+ * as dense GEMMs. */
+static void moe_prefill(struct rf_qwen4_forward *f, const struct rf_qwen4_layer *y)
+{
+    struct scratch *s = &f->s;
+    const uint32_t n = f->n;
+    const uint32_t picks = n * USED;
+    LAUNCH(f, rf_moe_sort(s->ids, picks, RF_QWEN4_EXPERTS, s->sorted, f->stream));
+    uint16_t *x16 = s->x16;
+    LAUNCH(f, rf_to_f16(s->mixed, HIDDEN, n, HIDDEN, x16, HIDDEN, f->stream));
+    const size_t gate_stride = (size_t)FF * rf_qtype_row_bytes(RF_Q4_K, HIDDEN);
+    LAUNCH(f, rf_moe_gemm_swiglu_q4_k(y->gate_exps.data, y->up_exps.data, gate_stride, FF, HIDDEN,
+                                      s->sorted, picks, USED, x16, HIDDEN, s->e_act16, f->stream));
+    const size_t down_stride = (size_t)HIDDEN * rf_qtype_row_bytes(y->down_exps.type, FF);
+    LAUNCH(f, (y->down_exps.type == RF_Q4_K ? rf_moe_gemm_q4_k : rf_moe_gemm_q6_k)(
+                  y->down_exps.data, down_stride, HIDDEN, FF, s->sorted, picks, s->e_act16,
+                  s->e_down, f->stream));
+    const struct rf_q4_k_segment shared[2] = {
+        {.weights = y->shared_gate.data, .x16 = x16, .y = s->s_gate, .rows = FF},
+        {.weights = y->shared_up.data, .x16 = x16, .y = s->s_up, .rows = FF}};
+    LAUNCH(f, rf_gemm_q4_k_segments(shared, 2, HIDDEN, n, f->stream));
+    LAUNCH(f, rf_qwen4_swiglu(s->s_gate, s->s_up, n * FF, s->s_act, f->stream));
+    product(f, &y->shared_down, s->s_act, s->s_down);
+}
+
+/* The MoE block: untraced, in 5 launches, with the traced pass's bits; a prefill pass on the
+ * matrix instructions. */
 static void moe(struct rf_qwen4_forward *f, int il)
 {
     const struct rf_qwen4_layer *y = &f->m->layers[il];
@@ -683,8 +755,13 @@ static void moe(struct rf_qwen4_forward *f, int il)
     }
     LAUNCH(f, rf_qwen4_route(s->logits, RF_QWEN4_EXPERTS, USED, f->n, s->probs, s->ids, s->weights,
                              f->stream));
-    gate_up(f, y);
-    down(f, y);
+    if (f->n > BATCH && gemm_product(f, &y->shared_down) && gemm_product(f, &y->shared_gate) &&
+        y->shared_up.rows == FF) {
+        moe_prefill(f, y);
+    } else {
+        gate_up(f, y);
+        down(f, y);
+    }
     LAUNCH(f, rf_qwen4_moe_out(s->e_down, s->weights, USED, s->s_down, s->s_router, HIDDEN, f->n,
                                s->block, f->stream));
 }
@@ -890,6 +967,8 @@ static void carve_scratch(struct rf_qwen4_forward *f, struct carver *c)
 {
     struct scratch *s = &f->s;
     s->rounded = FLOATS(c, ROUNDED_MAX);
+    s->x16 = carve(c, (size_t)ROUNDED_MAX * sizeof(uint16_t));
+    s->partial = FLOATS(c, (size_t)SPLITS * SPLIT_ROWS * PREFILL);
     s->res = FLOATS(c, WIDTH * PREFILL);
     s->xn = FLOATS(c, WIDTH * PREFILL);
     s->down = FLOATS(c, (RANK + HC) * PREFILL);
@@ -927,6 +1006,8 @@ static void carve_scratch(struct rf_qwen4_forward *f, struct carver *c)
     s->e_gate = FLOATS(c, USED * FF * PREFILL);
     s->e_up = FLOATS(c, USED * FF * PREFILL);
     s->e_act = FLOATS(c, USED * FF * PREFILL);
+    s->sorted = carve(c, sizeof(struct rf_moe_sorted));
+    s->e_act16 = carve(c, (size_t)USED * FF * PREFILL * sizeof(uint16_t));
     s->e_down = FLOATS(c, USED * HIDDEN * PREFILL);
     s->moe = FLOATS(c, HIDDEN * PREFILL);
     s->s_gate = FLOATS(c, RF_QWEN4_SHARED_FF * PREFILL);
