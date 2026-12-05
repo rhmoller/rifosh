@@ -734,6 +734,62 @@ RF_TEST(loop_controller_gives_each_token_its_own_bits)
     }
 }
 
+/* The f16 copies a prefill's GEMMs take (rf_norm_after.out16, normed16): the bits rf_to_f16
+ * gives from the f32 outputs, which it would otherwise be run on. */
+RF_TEST(f16_copies_are_the_outputs_rounded)
+{
+    require_gpu();
+    const uint32_t tokens = 40; /* past RF_BATCH_MAX: the tiled controller */
+    const uint32_t columns = 3;
+    float *states[2] = {random_device((size_t)tokens * N, 40, 4.0f),
+                        random_device((size_t)tokens * N, 41, 0.5f)};
+    float *query = random_device((size_t)columns * N, 42, 0.2f);
+    float *weights = random_device((size_t)columns * N, 43, 2.0f);
+    const size_t values = (size_t)tokens * columns * N;
+    float *out = device_alloc(values * sizeof(float));
+    uint16_t *out16 = device_alloc(values * sizeof(uint16_t));
+    uint16_t *want16 = device_alloc(values * sizeof(uint16_t));
+    const struct rf_mix_states batch = {
+        .count = 2, .tokens = tokens, .stride = N, .state = {states[0], states[1]}};
+    const struct rf_norm_after norm = {
+        .weight = {weights, weights + N, weights + 2 * N}, .eps = 1e-6f, .out16 = out16};
+    RF_CHECK(
+        RF_HIP_CHECK(rf_mix_norm(batch, query, columns, N, 1e-6f, 0.02f, &norm, out, nullptr)));
+    for (uint32_t j = 0; j < columns; j++) { /* column j's tokens together in out16 */
+        RF_CHECK(RF_HIP_CHECK(rf_to_f16(out + (size_t)j * N, (size_t)columns * N, tokens, N,
+                                        want16 + (size_t)j * tokens * N, N, nullptr)));
+    }
+    same_bits("mix + norm, f16", 0, out16, want16, values * sizeof(uint16_t));
+
+    const uint32_t rank = 64;
+    float *w = random_device((size_t)3 * rank * N, 44, 0.05f);
+    float *low = device_alloc((size_t)tokens * rank * sizeof(float));
+    float *normed = device_alloc((size_t)tokens * N * sizeof(float));
+    const struct rf_loop_controller_args a = {.cur = states[0],
+                                              .message = states[1],
+                                              .down = w,
+                                              .gain = w + (size_t)rank * N,
+                                              .forget = w + (size_t)2 * rank * N,
+                                              .n = N,
+                                              .rank = rank,
+                                              .eps = 1e-6f,
+                                              .low = low,
+                                              .out = out,
+                                              .tokens = tokens,
+                                              .norm_weight = weights,
+                                              .norm_eps = 1e-6f,
+                                              .normed = normed,
+                                              .normed16 = out16,
+                                              .tiled = true};
+    RF_CHECK(RF_HIP_CHECK(rf_loop_controller(&a, nullptr)));
+    RF_CHECK(RF_HIP_CHECK(rf_to_f16(normed, N, tokens, N, want16, N, nullptr)));
+    same_bits("controller + norm, f16", 0, out16, want16, (size_t)tokens * N * sizeof(uint16_t));
+    void *all[] = {states[0], states[1], query, weights, out, out16, want16, w, low, normed};
+    for (size_t i = 0; i < sizeof all / sizeof all[0]; i++) {
+        release(all[i]);
+    }
+}
+
 /* A batch of convolutions against one token at a time, then rollback to each prefix (with a
  * backup: up to RF_BATCH_MAX tokens). */
 static void check_conv(bool taps, bool add, uint32_t tokens)

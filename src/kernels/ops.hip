@@ -4,6 +4,7 @@
 //
 // Compiled for wave32 (gfx1151); every launch uses workgroups of whole waves.
 
+#include "f32_rounded.h"
 #include "phase_wait.h"
 #include "rf_ops.h"
 #include "rf_tier.h"
@@ -210,11 +211,18 @@ bool aligned16(const void *p)
 constexpr unsigned norm_per_thread = 12;
 static_assert(norm_per_thread * threads == RF_NORM_MAX_N);
 
+// x as f16 bits, rounded from x's f32 value (as rf_to_f16 rounds what was stored): the
+// compiler fused a product into the conversion, one rounding instead of two (f32_rounded.h).
+__device__ uint16_t half_bits_of(float x)
+{
+    return __builtin_bit_cast(uint16_t, static_cast<_Float16>(rf_round::f32_rounded(x)));
+}
+
 // rms_norm of one row by a whole workgroup (rms_norm_kernel, and the per-head V norm of
 // attention_prep_kernel). out may be row.
 template <bool weighted>
 __device__ void rms_norm_row(const float *row, const float *weight, uint32_t n, float eps,
-                             float *out)
+                             float *out, uint16_t *out16 = nullptr)
 {
     float v[norm_per_thread];
     float w[norm_per_thread];
@@ -237,17 +245,22 @@ __device__ void rms_norm_row(const float *row, const float *weight, uint32_t n, 
         const unsigned i = threadIdx.x + j * threads;
         if (i < n) {
             const float s = v[j] * scale;
-            out[i] = weighted ? s * w[j] : s;
+            const float r = weighted ? s * w[j] : s;
+            out[i] = r;
+            if (out16 != nullptr) {
+                out16[i] = half_bits_of(r);
+            }
         }
     }
 }
 
 template <bool weighted>
 __global__ __launch_bounds__(threads) void rms_norm_kernel(const float *x, const float *weight,
-                                                           uint32_t n, float eps, float *y)
+                                                           uint32_t n, float eps, float *y,
+                                                           uint16_t *y16)
 {
-    rms_norm_row<weighted>(x + static_cast<size_t>(blockIdx.x) * n, weight, n, eps,
-                           y + static_cast<size_t>(blockIdx.x) * n);
+    const size_t at = static_cast<size_t>(blockIdx.x) * n;
+    rms_norm_row<weighted>(x + at, weight, n, eps, y + at, y16 != nullptr ? y16 + at : nullptr);
 }
 
 // --- Dense matvecs ---------------------------------------------------------------------------
@@ -552,7 +565,8 @@ __device__ void store_registers(const float (&v)[norm_per_thread], uint32_t n, f
 // The same row through rms_norm_row's arithmetic (zeros past n), then stored; w holds the
 // thread's weights, loaded beforehand (weighted false: no weight).
 __device__ void norm_registers(const float (&v)[norm_per_thread], bool weighted,
-                               const float (&w)[norm_per_thread], uint32_t n, float eps, float *out)
+                               const float (&w)[norm_per_thread], uint32_t n, float eps, float *out,
+                               uint16_t *out16)
 {
     pair_sum squares[1] = {};
 #pragma unroll
@@ -566,7 +580,11 @@ __device__ void norm_registers(const float (&v)[norm_per_thread], bool weighted,
         const unsigned i = threadIdx.x + j * threads;
         if (i < n) {
             const float s = v[j] * scale;
-            out[i] = weighted ? s * w[j] : s;
+            const float r = weighted ? s * w[j] : s;
+            out[i] = r;
+            if (out16 != nullptr) {
+                out16[i] = half_bits_of(r);
+            }
         }
     }
 }
@@ -681,7 +699,12 @@ __global__ __launch_bounds__(threads) void mix_kernel(rf_mix_states states, cons
         mixed[j] = threadIdx.x + j * threads < n ? acc : 0.0f;
     }
     if constexpr (normed) {
-        norm_registers(mixed, w != nullptr, wv, n, norm_after.eps, o);
+        // the f16 copy: each column's tokens together, n apart
+        uint16_t *o16 =
+            norm_after.out16 != nullptr
+                ? norm_after.out16 + (blockIdx.x * static_cast<size_t>(gridDim.y) + t) * n
+                : nullptr;
+        norm_registers(mixed, w != nullptr, wv, n, norm_after.eps, o, o16);
     } else {
         store_registers(mixed, n, o);
     }
@@ -942,7 +965,8 @@ __global__ __launch_bounds__(threads) void control_fused_kernel(rf_loop_controll
     }
     const size_t t = b - up_groups;
     rf_wait::wait_for(finished, up_groups);
-    rms_norm_row<true>(a.out + t * a.n, a.norm_weight, a.n, a.norm_eps, a.normed + t * a.n);
+    rms_norm_row<true>(a.out + t * a.n, a.norm_weight, a.n, a.norm_eps, a.normed + t * a.n,
+                       a.normed16 != nullptr ? a.normed16 + t * a.n : nullptr);
     if (rf_wait::arrive(*normed) == a.tokens - 1 && threadIdx.x == 0) {
         // every workgroup is past its wait
         *done = 0;
@@ -2243,9 +2267,9 @@ extern "C" hipError_t rf_rms_norm(const float *x, const float *weight, uint32_t 
         return hipSuccess;
     }
     if (weight != nullptr) {
-        rms_norm_kernel<true><<<rows, threads, 0, stream>>>(x, weight, n, eps, y);
+        rms_norm_kernel<true><<<rows, threads, 0, stream>>>(x, weight, n, eps, y, nullptr);
     } else {
-        rms_norm_kernel<false><<<rows, threads, 0, stream>>>(x, weight, n, eps, y);
+        rms_norm_kernel<false><<<rows, threads, 0, stream>>>(x, weight, n, eps, y, nullptr);
     }
     return hipGetLastError();
 }
@@ -2823,8 +2847,8 @@ void control_launch(const rf_loop_controller_args &a, unsigned chunks, hipStream
             <<<dim3(groups_for(a.n, control_up_channels), chunks), threads, 0, stream>>>(a);
     }
     if (a.norm_weight != nullptr) {
-        rms_norm_kernel<true>
-            <<<a.tokens, threads, 0, stream>>>(a.out, a.norm_weight, a.n, a.norm_eps, a.normed);
+        rms_norm_kernel<true><<<a.tokens, threads, 0, stream>>>(a.out, a.norm_weight, a.n,
+                                                                a.norm_eps, a.normed, a.normed16);
     }
 }
 

@@ -97,6 +97,9 @@ enum {
 struct rf_norm_after {
     const float *weight[RF_MIX_MAX_COLUMNS];
     float eps;
+    /* null, or also each output as f16 (the f32 value rounded): column j of token t at
+     * out16 + (j * tokens + t) * n, each column's tokens n apart */
+    uint16_t *out16;
 };
 
 [[nodiscard]] hipError_t rf_mix_norm(struct rf_mix_states states, const float *query,
@@ -135,6 +138,7 @@ struct rf_loop_controller_args {
     const float *norm_weight;
     float norm_eps;
     float *normed;
+    uint16_t *normed16; /* with norm_weight: null, or normed also as f16 (its values rounded) */
     /* Optional, for more than RF_BATCH_MAX tokens (prefill): tiled matrix products, each
      * token's out within ~3e-6 (|cur| + |message|) of its bits alone rather than those bits.
      * Used when n is a multiple of 32. */

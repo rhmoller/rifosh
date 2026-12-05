@@ -38,6 +38,7 @@ struct blocks {
 struct view {
     const float *p;
     size_t stride;
+    const uint16_t *p16; /* prefill: null, or the same values as f16, RF_HIDDEN apart */
 };
 
 static struct view dense(const float *p)
@@ -166,6 +167,14 @@ static bool gemm_type(const struct rf_forward *f, const struct rf_weight *w)
     return f->n > RF_BATCH_MAX && (w->type == RF_Q4_K || w->type == RF_Q6_K);
 }
 
+/* Whether the kernels that normalize a prefill batch's GEMM inputs also write them as f16 (as
+ * to_f16 would, without its pass): untraced (a trace may replace the f32 values) and without
+ * llama.cpp's rounding (the GEMMs then take the rounded inputs). */
+static bool f16_inputs(const struct rf_forward *f)
+{
+    return f->n > RF_BATCH_MAX && f->o.trace == nullptr && !f->o.llama_rounding;
+}
+
 /* y = W x for a prefill batch (gemm_type), x as f16 (k apart), y rows apart. */
 static void gemm(struct rf_forward *f, const struct rf_weight *w, const uint16_t *x16, float *y)
 {
@@ -238,12 +247,12 @@ static float *rms_norm(struct rf_forward *f, struct view x, const float *weight)
  */
 static float *mix_then(struct rf_forward *f, const struct blocks *blocks, const float *cur,
                        const float *query, uint32_t columns, const float *const *weights,
-                       uint32_t n_weights)
+                       uint32_t n_weights, uint16_t *out16)
 {
     float *out = scratch(f, (size_t)f->n * columns * RF_HIDDEN);
     /* graph::mix: rms_norm with a fixed 1e-6, softmax scale 1/sqrt(n_embd) */
     const float scale = 1.0f / sqrtf((float)RF_HIDDEN);
-    struct rf_norm_after norm = {.eps = f->m->rms_eps};
+    struct rf_norm_after norm = {.eps = f->m->rms_eps, .out16 = out16};
     for (uint32_t j = 0;
          weights != nullptr && j < columns && j < n_weights && j < RF_MIX_MAX_COLUMNS; j++) {
         norm.weight[j] = weights[j];
@@ -268,16 +277,24 @@ static struct view column(const float *mixed, uint32_t columns, uint32_t j)
     return v;
 }
 
+/* Scratch for a prefill batch's `columns` normalized inputs as f16 (f16_inputs), or null. */
+static uint16_t *inputs16(struct rf_forward *f, uint32_t columns)
+{
+    return f16_inputs(f) ? (uint16_t *)(void *)scratch(f, (size_t)f->n * columns * RF_HIDDEN / 2)
+                         : nullptr;
+}
+
 static float *mix(struct rf_forward *f, const struct blocks *blocks, const float *cur,
                   const float *query, uint32_t columns)
 {
-    return mix_then(f, blocks, cur, query, columns, nullptr, 0);
+    return mix_then(f, blocks, cur, query, columns, nullptr, 0, nullptr);
 }
 
 /* Loop controller c of a core layer (graph::control), then rms_norm with norm_weight: in one
  * launch for a batch (the controller's counters). */
 static float *control_norm(struct rf_forward *f, const struct rf_layer *layer, int c,
-                           struct view cur, struct view message, const float *norm_weight)
+                           struct view cur, struct view message, const float *norm_weight,
+                           uint16_t *normed16)
 {
     float *out = scratch(f, (size_t)f->n * RF_HIDDEN);
     float *normed = scratch(f, (size_t)f->n * RF_HIDDEN);
@@ -299,6 +316,7 @@ static float *control_norm(struct rf_forward *f, const struct rf_layer *layer, i
         .norm_weight = norm_weight,
         .norm_eps = f->m->rms_eps,
         .normed = normed,
+        .normed16 = normed16,
         .tiled = f->n > RF_BATCH_MAX, /* prefill, not bit for bit anyway */
     };
     LAUNCH(f, rf_loop_controller(&args, f->stream));
@@ -331,6 +349,27 @@ static size_t cache_row(const struct rf_forward *f, int slot, uint32_t pos)
     return f->kv_ring[slot] > 0 ? pos % f->kv_ring[slot] : pos;
 }
 
+/* attention_inputs without messages: the mix and the norms after it in one launch. */
+static void mixed_inputs(struct rf_forward *f, const struct rf_layer *layer, const float *cur,
+                         const struct blocks *blocks, struct view normed[3])
+{
+    const uint32_t columns = layer->attn_res_columns;
+    const float *weights[3] = {layer->q_norm, layer->k_norm, layer->v_norm};
+    if (!layer->global) {
+        weights[0] = layer->attn_norm;
+    }
+    uint16_t *normed16 = inputs16(f, columns);
+    const float *normed_mix =
+        mix_then(f, blocks, cur, layer->attn_res_query, columns, weights, 3, normed16);
+    for (uint32_t j = 0; j < 3; j++) {
+        const uint32_t c = layer->global ? j : 0;
+        normed[j] = column(normed_mix, columns, c);
+        if (normed16 != nullptr) {
+            normed[j].p16 = normed16 + (size_t)c * f->n * RF_HIDDEN;
+        }
+    }
+}
+
 /* The three normalized attention inputs (Q, K, V) of a visit, steps 1 of LEARNINGS.md 2.4.
  * messages: column j of the loop messages is message j. */
 static void attention_inputs(struct rf_forward *f, const struct rf_layer *layer, const float *cur,
@@ -340,16 +379,7 @@ static void attention_inputs(struct rf_forward *f, const struct rf_layer *layer,
     struct view inputs[3] = {dense(cur), dense(cur), dense(cur)};
     const uint32_t columns = layer->attn_res_columns;
     if (layer->attn_res_query != nullptr && messages == nullptr) {
-        /* The mix and the norms after it in one launch. */
-        const float *weights[3] = {layer->q_norm, layer->k_norm, layer->v_norm};
-        if (!layer->global) {
-            weights[0] = layer->attn_norm;
-        }
-        const float *normed_mix =
-            mix_then(f, blocks, cur, layer->attn_res_query, columns, weights, 3);
-        for (uint32_t j = 0; j < 3; j++) {
-            normed[j] = column(normed_mix, columns, layer->global ? j : 0);
-        }
+        mixed_inputs(f, layer, cur, blocks, normed);
         return;
     }
     if (layer->attn_res_query != nullptr) {
@@ -363,8 +393,11 @@ static void attention_inputs(struct rf_forward *f, const struct rf_layer *layer,
         const float *global_norms[3] = {layer->q_norm, layer->k_norm, layer->v_norm};
         for (uint32_t j = 0; j < 3; j++) {
             const float *weight = layer->global ? global_norms[j] : layer->attn_norm;
-            normed[j] = dense(control_norm(f, layer, (int)j, inputs[j],
-                                           column(messages, RF_LOOP_CONTROLS, j), weight));
+            uint16_t *normed16 = inputs16(f, 1);
+            normed[j] =
+                dense(control_norm(f, layer, (int)j, inputs[j],
+                                   column(messages, RF_LOOP_CONTROLS, j), weight, normed16));
+            normed[j].p16 = normed16;
         }
         return;
     }
@@ -394,6 +427,9 @@ struct projections {
 /* A prefill input (RF_HIDDEN wide) as f16, converted at its first use in p. */
 static const uint16_t *project_f16(struct rf_forward *f, struct projections *p, struct view x)
 {
+    if (x.p16 != nullptr) {
+        return x.p16; /* written with the values (f16_inputs) */
+    }
     uint32_t i = 0;
     while (i < p->n_f16 && p->f16_from[i] != x.p) {
         i++;
@@ -898,7 +934,7 @@ static void experts_tile(struct rf_forward *f, const struct rf_layer *layer, int
 /* The experts of a prefill batch: routed, then the picks sorted by expert and each expert's
  * rows read once for all its picks. */
 static void experts_prefill(struct rf_forward *f, const struct rf_layer *layer, const float *x,
-                            float *out)
+                            const uint16_t *x16, float *out)
 {
     const struct rf_model *m = f->m;
     const uint32_t n = f->n;
@@ -927,7 +963,7 @@ static void experts_prefill(struct rf_forward *f, const struct rf_layer *layer, 
         in = round_view(f, RF_Q4_K, in, RF_HIDDEN);
     }
     /* the GEMMs take their inputs as f16 (their products would round them to it anyway) */
-    const uint16_t *in16 = to_f16(f, in, RF_HIDDEN);
+    const uint16_t *in16 = x16 != nullptr ? x16 : to_f16(f, in, RF_HIDDEN);
     const size_t situ_count = (size_t)picks * RF_EXPERT_FF;
     uint16_t *s16 = (uint16_t *)(void *)scratch(f, situ_count / 2);
     if (f->o.llama_rounding) {
@@ -959,12 +995,12 @@ static void experts_prefill(struct rf_forward *f, const struct rf_layer *layer, 
 /* The mixture of experts of a visit, from the normalized input to ffn_moe_out. *picked set:
  * the experts' outputs, still to be summed (experts_tile), and the result not yet written. */
 static float *experts(struct rf_forward *f, const struct rf_layer *layer, int slot, const float *x,
-                      const float **picked)
+                      const uint16_t *x16, const float **picked)
 {
     float *out = scratch(f, (size_t)f->n * RF_HIDDEN);
     *picked = nullptr;
     if (f->n > RF_BATCH_MAX && layer->router.type == RF_F32) {
-        experts_prefill(f, layer, x, out);
+        experts_prefill(f, layer, x, x16, out);
         return out;
     }
     /* one tile, untraced: the sum can go into the convolution after */
@@ -1047,15 +1083,16 @@ static void visit(struct rf_forward *f, int slot, int ip, const float *cur, stru
     trace(f, "ffn_inp", slot, ffn_inp, RF_HIDDEN);
 
     const float *x = nullptr;
+    uint16_t *x16 = inputs16(f, 1);
     if (messages == nullptr) {
-        x = mix_then(f, blocks, ffn_inp, layer->ffn_res_query, 1, &layer->ffn_norm, 1);
+        x = mix_then(f, blocks, ffn_inp, layer->ffn_res_query, 1, &layer->ffn_norm, 1, x16);
     } else {
         const float *h = mix(f, blocks, ffn_inp, layer->ffn_res_query, 1);
         x = control_norm(f, layer, 3, dense(h), column(messages, RF_LOOP_CONTROLS, 3),
-                         layer->ffn_norm);
+                         layer->ffn_norm, x16);
     }
     const float *picked = nullptr;
-    float *ffn = experts(f, layer, slot, x, &picked);
+    float *ffn = experts(f, layer, slot, x, x16, &picked);
     ffn = conv_add(f, layer->ffn_post_conv, slot, CONV_FFN, ffn, ffn_inp, out, picked);
     trace(f, "ffn_out", slot, ffn, RF_HIDDEN);
     if (f->o.trace != nullptr) { /* the trace may have replaced ffn_out */
@@ -1225,7 +1262,7 @@ static bool run(struct rf_forward *f, const int32_t *tokens, uint32_t n, uint32_
     struct blocks blocks = {0};
     const float *cur = layers(f, embed(f, tokens, n), &blocks, tau);
 
-    float *h = mix_then(f, &blocks, cur, m->output_res_query, 1, &m->output_norm, 1);
+    float *h = mix_then(f, &blocks, cur, m->output_res_query, 1, &m->output_norm, 1, nullptr);
     feature(f, RF_VISITS, h);
     trace(f, "result_norm", -1, h, RF_HIDDEN);
     if (logits != nullptr || argmax != nullptr) {

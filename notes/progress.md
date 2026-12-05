@@ -186,6 +186,9 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
   compiler) and branch-free; gate+up writes f16 for the down kernels, prefill attention its
   gated output as f16 for the output projection. Same sums. Kernels 1290 → ~1210 ms per 2048
   tokens: ~1740 tok/s. [Entry](2026-12-04-prefill.md#the-inputs-f16-a-block-ahead-2026-12-05).
+- **Prefill: the norms write the f16 inputs** the GEMMs take, in place of a conversion
+  after each (15 -> 0.2 ms a 2048-token prefill). Same logits; 1723 -> 1735 tok/s.
+  [Entry](2026-12-04-prefill.md#the-norms-write-the-f16-inputs-2026-12-05).
 - **Drafter attention once per KV head**: a block of 7 drafts at 128K, 35.1 → 14.0 ms
   (1K: 9.9 → 8.9). [Entry](2026-12-04-long-context-attention.md#the-drafter-past-16k-keys).
   [Entry](2026-12-04-two-tier-kv.md).
@@ -211,7 +214,7 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
    the remaining ~580 launches a token.
 2. Prefill (~1740 tok/s in batches of 2048; llama.cpp 936-971): the GEMMs at ~45-50% of the
    measured WMMA peak are ~65% of its kernel time; dequantization was ~65 ms of gate+up's 372
-   before the f16 inputs; the attention inputs' f16 conversions are ~13, [entry](2026-12-04-prefill.md#next).
+   before the f16 inputs; the loop controllers are ~88 ms, [entry](2026-12-04-prefill.md#next).
 3. Long context, the rest: the 8
    global visits read 32 KiB of K/V per key per step (42.0 ms a token at 128K, ~180 GB/s
    by a rough count).
