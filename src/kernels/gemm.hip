@@ -1,11 +1,12 @@
 // Matrix products for prefill batches (rf_kernels.h, rf_gemm_q4_k_segments): many tokens per
 // weight read, on the 16x16x16 f16 matrix instructions of gfx1151 (WMMA, f32 sums).
 //
-// A wave computes 16 weight rows for 64 tokens: lane l % 16 dequantizes row l % 16 of its
-// tile straight into the A fragment (16 weights of k), lanes 16-31 the same again, as the
-// instruction wants. The workgroup's 64 tokens of x go through LDS as f16 a Q4_K block (256
-// of k) at a time; B fragment j holds token l % 16 of tile j. Results: lane l holds rows
-// 2 v + l / 16 (v = 0..7) of token l % 16.
+// A wave computes 2 x 16 weight rows for 48 tokens: lane l % 16 dequantizes row l % 16 of a
+// group straight into the A fragment (16 weights of k), lanes 16-31 the same again, as the
+// instruction wants (the expert kernels instead decode half each and join). The
+// workgroup's 48 tokens of x go through LDS as f16 a Q4_K block (256 of k) at a time; B
+// fragment j holds token l % 16 of tile j. Results: lane l holds rows 2 v + l / 16
+// (v = 0..7) of token l % 16.
 //
 // Weights and inputs are rounded to f16 on the way in, so the results differ from the
 // matrix-vector kernels' (f32 throughout) by ~1e-3 relative: for prefill only, where batch
@@ -27,7 +28,7 @@ using float8 = float __attribute__((ext_vector_type(8)));
 constexpr unsigned wave = 32;
 constexpr unsigned threads = 256;
 constexpr unsigned waves = threads / wave;
-constexpr unsigned tile_rows = 16 * waves; // a workgroup's rows
+constexpr unsigned tile_rows = 16 * waves; // a workgroup's rows (experts)
 // 16 tokens each. 3 (25 KB of LDS for the inputs) beat 2, 4 and 6 at 2048 tokens: more reuse of
 // each dequantized fragment against fewer workgroups a WGP (notes/2026-12-04-prefill.md).
 constexpr unsigned token_tiles = 3;
@@ -112,7 +113,7 @@ __device__ half2 splat(float x)
 // (probed: garbage in lanes 16-31's A or B spoils only their outputs, and k permuted alike
 // in both is fine). So lane half hh dequantizes only weights 8 hh .. 8 hh + 7 of a fragment
 // and takes the other 8 from lane l ^ 16 (v_permlanex16): lanes 0-15 then hold k 0..15,
-// lanes 16-31 k 8..15, 0..7, and b_fragment reads their inputs in that order. Each weight
+// lanes 16-31 k 8..15, 0..7, and b_joined reads their inputs in that order. Each weight
 // is decoded once instead of twice.
 using half8 = _Float16 __attribute__((ext_vector_type(8)));
 
@@ -230,8 +231,8 @@ class q4_k_block
         hi = join(own_hi);
     }
 
-    // f(a, k0) for its 16 A fragments, a holding weights k0 .. k0 + 15
-    template <typename F> __device__ void each(F f) const
+    // f(a, b, k0) for its and other's 16 A fragments, holding weights k0 .. k0 + 15
+    template <typename F> __device__ void each2(const q4_k_block &other, F f) const
     {
 #pragma unroll
         for (unsigned g = 0; g < 4; g++) {
@@ -239,9 +240,12 @@ class q4_k_block
             for (unsigned h = 0; h < 2; h++) {
                 half16 lo;
                 half16 hi;
+                half16 lo2;
+                half16 hi2;
                 fragments(g, h, lo, hi);
-                f(lo, 64 * g + 16 * h);
-                f(hi, 64 * g + 16 * h + 32);
+                other.fragments(g, h, lo2, hi2);
+                f(lo, lo2, 64 * g + 16 * h);
+                f(hi, hi2, 64 * g + 16 * h + 32);
             }
         }
     }
@@ -267,11 +271,11 @@ class q6_k_block
     {
     }
 
-    template <typename F> __device__ void each(F f) const
+    template <typename F> __device__ void each2(const q6_k_block &other, F f) const
     {
 #pragma unroll
         for (unsigned j = 0; j < 16; j++) {
-            f(fragment(j), 16 * j);
+            f(fragment(j), other.fragment(j), 16 * j);
         }
     }
 
@@ -338,7 +342,15 @@ __device__ half16 b_joined(const _Float16 *x)
     return b;
 }
 
-// Workgroup (row tile, token tile): 128 rows of one segment for 64 tokens.
+// Workgroup (row tile, token tile): 256 rows of one segment for 48 tokens, two groups of 16
+// rows a wave, so that each input fragment feeds both groups' products: 211 -> 200 ms a
+// 2048-token prefill, each output's sum as before. Whole fragments, not joined: with one group
+// joining doubled the input reads from LDS (the halves no longer read the same addresses) and
+// lost, 212 -> 253 ms; with two it gained (193 ms) but moved the model against batches of 8
+// from KLD mean 0.00162 / max 0.00697 to 0.00269 / 0.0254 (top-1 100% -> 95%), for 0.5%.
+constexpr unsigned dense_groups = 2;
+constexpr unsigned dense_tile_rows = 16 * dense_groups * waves;
+
 template <typename Block>
 __global__ __launch_bounds__(threads) void gemm_kernel(segment_table table)
 {
@@ -349,34 +361,43 @@ __global__ __launch_bounds__(threads) void gemm_kernel(segment_table table)
     }
     const rf_q4_k_segment &s = table.seg[si];
     const unsigned lane = threadIdx.x % wave;
-    const unsigned row0 = (blockIdx.x - table.first_tile[si]) * tile_rows + threadIdx.x / wave * 16;
-    const unsigned row = min(row0 + lane % 16, s.rows - 1); // past the end: a copy, not written
+    const unsigned row0 = (blockIdx.x - table.first_tile[si]) * dense_tile_rows +
+                          threadIdx.x / wave * 16 * dense_groups;
+    const unsigned row_a = min(row0 + lane % 16, s.rows - 1); // past the end: a copy
+    const unsigned row_b = min(row0 + 16 + lane % 16, s.rows - 1);
     const uint32_t tok0 = blockIdx.y * tile_tokens;
     const uint32_t blocks = table.k / block_weights;
-    const uint8_t *w = s.weights + static_cast<size_t>(row) * blocks * Block::bytes;
-    float8 acc[token_tiles] = {};
+    const uint8_t *w_a = s.weights + static_cast<size_t>(row_a) * blocks * Block::bytes;
+    const uint8_t *w_b = s.weights + static_cast<size_t>(row_b) * blocks * Block::bytes;
+    float8 acc[dense_groups][token_tiles] = {};
     for (uint32_t b = 0; b < blocks; b++) {
         __syncthreads(); // the last block's x is read
         load_x(s, table.k, table.tokens, tok0, b, xs);
         __syncthreads();
-        const Block block(w + static_cast<size_t>(b) * Block::bytes);
-        block.each([&](const half16 &a, unsigned k0) {
+        const Block block_a(w_a + static_cast<size_t>(b) * Block::bytes);
+        const Block block_b(w_b + static_cast<size_t>(b) * Block::bytes);
+        block_a.each2(block_b, [&](const half16 &a0, const half16 &a1, unsigned k0) {
 #pragma unroll
             for (unsigned t = 0; t < token_tiles; t++) {
                 const _Float16 *x = &xs[16 * t + lane % 16][k0];
-                acc[t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b_fragment(x), acc[t]);
+                const half16 bf = b_fragment(x);
+                acc[0][t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, bf, acc[0][t]);
+                acc[1][t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, bf, acc[1][t]);
             }
         });
     }
     const size_t y_stride = s.y_stride != 0 ? s.y_stride : s.rows;
 #pragma unroll
-    for (unsigned t = 0; t < token_tiles; t++) {
-        const uint32_t token = tok0 + 16 * t + lane % 16;
+    for (unsigned grp = 0; grp < dense_groups; grp++) {
 #pragma unroll
-        for (unsigned v = 0; v < 8; v++) {
-            const unsigned r = row0 + 2 * v + lane / 16;
-            if (token < table.tokens && r < s.rows) {
-                s.y[token * y_stride + r] = acc[t][v];
+        for (unsigned t = 0; t < token_tiles; t++) {
+            const uint32_t token = tok0 + 16 * t + lane % 16;
+#pragma unroll
+            for (unsigned v = 0; v < 8; v++) {
+                const unsigned r = row0 + 16 * grp + 2 * v + lane / 16;
+                if (token < table.tokens && r < s.rows) {
+                    s.y[token * y_stride + r] = acc[grp][t][v];
+                }
             }
         }
     }
@@ -806,7 +827,7 @@ hipError_t launch_gemm(const rf_q4_k_segment *segments, uint32_t count, uint32_t
         }
         table.seg[i] = s;
         table.first_tile[i] = tiles;
-        tiles += (s.rows + tile_rows - 1) / tile_rows;
+        tiles += (s.rows + dense_tile_rows - 1) / dense_tile_rows;
     }
     table.first_tile[count] = tiles;
     if (tiles == 0) {
