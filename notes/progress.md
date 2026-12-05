@@ -186,6 +186,10 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
   compiler) and branch-free; gate+up writes f16 for the down kernels, prefill attention its
   gated output as f16 for the output projection. Same sums. Kernels 1290 → ~1210 ms per 2048
   tokens: ~1740 tok/s. [Entry](2026-12-04-prefill.md#the-inputs-f16-a-block-ahead-2026-12-05).
+- **Server, 4/5: chat format** (`rf_chat`): Inkling's Jinja template written out in C, the
+  same bytes as jinja2 renders the GGUF's template in all 31 fixture cases (8 of them refusals);
+  a token-level parser of the output into reasoning, content and tool calls; stop strings;
+  tests and a fuzzer. [Plan](2026-12-05-server.md).
 - **Server, 3/5: sampling** (`rf_sample`): penalties, top-k, top-p, min-p, temperature in
   llama.cpp's order, exact without sorting the vocabulary; draw for draw the same as a
   full-sort reference. 0.7 ms a token at 200K tokens with top-k, 1.5 ms without.

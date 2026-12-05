@@ -1,0 +1,1 @@
+{"messages": [{"role": "user", "content": "both"}, {"role": "assistant", "content": "Let me check.", "reasoning_content": "Need tools.", "tool_calls": [{"id": "a", "function": {"name": "f", "arguments": {"z": [1, {"b": 2, "a": 1}], "a": "é\n\"", "m": null}}}, {"id": "b", "function": {"name": "g", "arguments": "{}"}}, {"id": "c", "function": {"name": "h"}}]}]}

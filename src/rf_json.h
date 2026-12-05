@@ -75,6 +75,9 @@ struct rf_json_style {
  * \u00XX, everything else as is (s should be UTF-8). */
 void rf_json_write_string(struct rf_buf *b, const char *s, size_t length);
 
+/* Appends x as Python's repr (and str) of a float: "0.7", "1e-05", "100.0", "Infinity". */
+void rf_json_write_double(struct rf_buf *b, double x);
+
 /*
  * Appends v as json.dumps(json.loads(text_of_v), ensure_ascii=False, ...) would: an integer as
  * its digits (-0 as 0), any other number by Python's float repr, a duplicate key once, where it

@@ -1,5 +1,6 @@
 add_library(rifosh_core STATIC
     rf_buf.c
+    rf_chat.c
     rf_cursor.c
     rf_file.c
     rf_gguf.c

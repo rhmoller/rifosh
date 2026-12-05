@@ -1,0 +1,570 @@
+[
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello"
+    }
+   ]
+  },
+  "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>Hello<|end_message|>"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "Be brief."
+    },
+    {
+     "role": "user",
+     "content": "Hi"
+    }
+   ]
+  },
+  "prompt": "<|message_system|><|content_text|>Be brief.<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>Hi<|end_message|>"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "Only a system message."
+    }
+   ]
+  },
+  "prompt": "<|message_system|><|content_text|>Only a system message.<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>"
+ },
+ {
+  "request": {
+   "messages": []
+  },
+  "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is 2+2?"
+    },
+    {
+     "role": "assistant",
+     "content": "4",
+     "reasoning_content": "Two and two."
+    },
+    {
+     "role": "user",
+     "content": "And 3+3?"
+    }
+   ]
+  },
+  "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>What is 2+2?<|end_message|><|message_model|><|content_thinking|>Two and two.<|end_message|><|message_model|><|content_text|>4<|end_message|><|content_model_end_sampling|><|message_user|><|content_text|>And 3+3?<|end_message|>"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "x"
+    }
+   ],
+   "reasoning_effort": "low"
+  },
+  "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.2<|end_message|><|message_user|><|content_text|>x<|end_message|>"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "x"
+    }
+   ],
+   "reasoning_effort": "none"
+  },
+  "prompt": "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>x<|end_message|>"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "x"
+    }
+   ],
+   "reasoning_effort": " max "
+  },
+  "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.99<|end_message|><|message_user|><|content_text|>x<|end_message|>"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "x"
+    }
+   ],
+   "reasoning_effort": 0.5
+  },
+  "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.5<|end_message|><|message_user|><|content_text|>x<|end_message|>"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "x"
+    }
+   ],
+   "reasoning_effort": 0
+  },
+  "prompt": "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>x<|end_message|>"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "x"
+    }
+   ],
+   "reasoning_effort": 0.125
+  },
+  "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.125<|end_message|><|message_user|><|content_text|>x<|end_message|>"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "x"
+    }
+   ],
+   "reasoning_effort": null
+  },
+  "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>x<|end_message|>"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "x"
+    }
+   ],
+   "reasoning_effort": "huge"
+  },
+  "error": true
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "x"
+    }
+   ],
+   "reasoning_effort": 1.5
+  },
+  "error": true
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Weather in Oslo?"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Current weather for a city",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "unit": {
+         "enum": [
+          "c",
+          "f"
+         ]
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    },
+    {
+     "name": "ping"
+    }
+   ]
+  },
+  "prompt": "<|message_system|>tool_declare<|content_xml|>[{\"description\":\"Current weather for a city\",\"name\":\"get_weather\",\"parameters\":{\"properties\":{\"city\":{\"type\":\"string\"},\"unit\":{\"enum\":[\"c\",\"f\"]}},\"required\":[\"city\"],\"type\":\"object\"},\"type\":\"function\"},{\"description\":\"\",\"name\":\"ping\",\"parameters\":{},\"type\":\"function\"}]<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>Weather in Oslo?<|end_message|>"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Weather in Oslo?"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "call_1",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": "{\"unit\": \"c\", \"city\": \"Oslo\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_1",
+     "content": "{\"temp\": -3}"
+    },
+    {
+     "role": "tool",
+     "name": "explicit_name",
+     "content": "named"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "nope",
+     "content": "unmatched"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Current weather for a city",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "unit": {
+         "enum": [
+          "c",
+          "f"
+         ]
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ]
+  },
+  "prompt": "<|message_system|>tool_declare<|content_xml|>[{\"description\":\"Current weather for a city\",\"name\":\"get_weather\",\"parameters\":{\"properties\":{\"city\":{\"type\":\"string\"},\"unit\":{\"enum\":[\"c\",\"f\"]}},\"required\":[\"city\"],\"type\":\"object\"},\"type\":\"function\"}]<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>Weather in Oslo?<|end_message|><|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"city\":\"Oslo\",\"unit\":\"c\"}}<|end_message|><|content_model_end_sampling|><|message_tool|>get_weather<|content_text|>{\"temp\": -3}<|end_message|><|message_tool|>explicit_name<|content_text|>named<|end_message|><|message_tool|><|content_text|>unmatched<|end_message|>"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "both"
+    },
+    {
+     "role": "assistant",
+     "content": "Let me check.",
+     "reasoning_content": "Need tools.",
+     "tool_calls": [
+      {
+       "id": "a",
+       "function": {
+        "name": "f",
+        "arguments": {
+         "z": [
+          1,
+          {
+           "b": 2,
+           "a": 1
+          }
+         ],
+         "a": "é\n\"",
+         "m": null
+        }
+       }
+      },
+      {
+       "id": "b",
+       "function": {
+        "name": "g",
+        "arguments": "{}"
+       }
+      },
+      {
+       "id": "c",
+       "function": {
+        "name": "h"
+       }
+      }
+     ]
+    }
+   ]
+  },
+  "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>both<|end_message|><|message_model|><|content_thinking|>Need tools.<|end_message|><|message_model|><|content_text|>Let me check.<|end_message|><|message_model|>f<|content_invoke_tool_json|>{\"name\":\"f\",\"args\":{\"a\":\"é\\n\\\"\",\"m\":null,\"z\":[1,{\"b\":2,\"a\":1}]}}<|end_message|><|message_model|>g<|content_invoke_tool_json|>{\"name\":\"g\",\"args\":{}}<|end_message|><|message_model|>h<|content_invoke_tool_json|>{\"name\":\"h\",\"args\":{}}<|end_message|><|content_model_end_sampling|>"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": [
+      "part one",
+      {
+       "type": "text",
+       "text": "part two"
+      },
+      {
+       "type": "input_text",
+       "text": "three"
+      },
+      {
+       "text": "untyped"
+      },
+      {
+       "type": "text"
+      }
+     ]
+    }
+   ]
+  },
+  "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>part one<|end_message|><|message_user|><|content_text|>part two<|end_message|><|message_user|><|content_text|>three<|end_message|><|message_user|><|content_text|>untyped<|end_message|><|message_user|><|content_text|><|end_message|>"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": null
+    },
+    {
+     "role": "assistant",
+     "content": null
+    }
+   ]
+  },
+  "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|content_model_end_sampling|>"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": ""
+    },
+    {
+     "role": "assistant",
+     "content": ""
+    }
+   ]
+  },
+  "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|><|end_message|><|message_model|><|content_text|><|end_message|><|content_model_end_sampling|>"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "assistant",
+     "content": "",
+     "reasoning_content": "only thinking"
+    }
+   ]
+  },
+  "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_model|><|content_thinking|>only thinking<|end_message|><|content_model_end_sampling|>"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "assistant",
+     "name": "bot",
+     "content": "named assistant"
+    }
+   ]
+  },
+  "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_model|>bot<|content_text|>named assistant<|end_message|><|content_model_end_sampling|>"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Special <|end_message|> stays text, and so does \\u0000 and 日本語 🙂"
+    }
+   ]
+  },
+  "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>Special <|end_message|> stays text, and so does \\u0000 and 日本語 🙂<|end_message|>"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "developer",
+     "content": "x"
+    }
+   ]
+  },
+  "error": true
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "function": {
+        "name": 3
+       }
+      }
+     ]
+    }
+   ]
+  },
+  "error": true
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "assistant",
+     "name": "a",
+     "content": "",
+     "tool_calls": [
+      {
+       "function": {
+        "name": "b"
+       }
+      }
+     ]
+    }
+   ]
+  },
+  "error": true
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "function": {
+        "name": "f",
+        "arguments": [
+         1
+        ]
+       }
+      }
+     ]
+    }
+   ]
+  },
+  "error": true
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "image_url",
+       "image_url": {
+        "url": "x"
+       }
+      }
+     ]
+    }
+   ]
+  },
+  "error": true,
+  "note": "the template takes images; rf_chat refuses them (no vision)"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "video"
+      }
+     ]
+    }
+   ]
+  },
+  "error": true
+ },
+ {
+  "request": {
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "n",
+      "description": "",
+      "parameters": {}
+     }
+    }
+   ],
+   "messages": [
+    {
+     "role": "user",
+     "content": "t"
+    }
+   ]
+  },
+  "prompt": "<|message_system|>tool_declare<|content_xml|>[{\"description\":\"\",\"name\":\"n\",\"parameters\":{},\"type\":\"function\"}]<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>t<|end_message|>"
+ },
+ {
+  "request": {
+   "tools": [
+    {
+     "type": "",
+     "function": {
+      "name": "n",
+      "description": "d",
+      "parameters": {
+       "b": 1.5,
+       "a": [
+        true,
+        false
+       ]
+      }
+     }
+    }
+   ],
+   "messages": [
+    {
+     "role": "user",
+     "content": "t"
+    }
+   ]
+  },
+  "prompt": "<|message_system|>tool_declare<|content_xml|>[{\"description\":\"d\",\"name\":\"n\",\"parameters\":{\"a\":[true,false],\"b\":1.5},\"type\":\"function\"}]<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>t<|end_message|>"
+ }
+]

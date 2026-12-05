@@ -652,7 +652,7 @@ static void append_zeros(struct rf_buf *b, int count)
 }
 
 /* Python's repr of a double: fixed notation from 1e-4 up to below 1e16, else d.ddde+XX. */
-static void write_float(struct rf_buf *b, double x)
+void rf_json_write_double(struct rf_buf *b, double x)
 {
     if (isnan(x)) {
         rf_buf_append_str(b, "NaN");
@@ -708,7 +708,7 @@ static void write_scalar(struct rf_buf *b, const struct rf_json *v)
         break;
     case RF_JSON_NUMBER:
         if (!v->integer) {
-            write_float(b, v->number);
+            rf_json_write_double(b, v->number);
         } else if (v->length == 2 && v->text[0] == '-' && v->text[1] == '0') {
             rf_buf_append_char(b, '0');
         } else {
