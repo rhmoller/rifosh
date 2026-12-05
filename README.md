@@ -1,37 +1,82 @@
 # rifosh
 
-A from-scratch inference engine for Inkling 2 Mini on a Strix Halo box (Radeon 8060S, gfx1151):
-host code in C23, GPU kernels in HIP. What is known about the model and the machine is in
-[LEARNINGS.md](LEARNINGS.md); where the work stands is in [notes/progress.md](notes/progress.md).
+**Run Inference Fast On Strix Halo.** A from-scratch inference engine for mixture-of-experts
+models on one machine: a Strix Halo box (Ryzen AI Max+ 395, Radeon 8060S, gfx1151, 128 GB of
+unified memory). Host code in C23, GPU kernels in HIP, no dependencies beyond ROCm.
+
+The machine sets the rules. Every byte of weights a token needs comes over a ~240 GB/s memory
+bus (LEARNINGS.md 3.1), so decode speed is read bandwidth: each kernel is measured against the
+bytes it must read, and the model's numbers are checked against llama.cpp's, tensor by tensor.
+What is known about the models and the machine is in [LEARNINGS.md](LEARNINGS.md); where the
+work stands is in [notes/progress.md](notes/progress.md).
+
+## Models
+
+| Model | File | Speed (single stream) | Status |
+|---|---|---|---|
+| Inkling 2 Mini | `Inkling-2-Mini-Q4_K_M.gguf`, DSpark drafter `dspark-Inkling-2-Mini-Q8_0.gguf` | decode 51 tok/s, 55-116 with the drafter; prompt ~1380 tok/s | tuned |
+| Qwen4 35B-A3B | `Qwen4-35B-A3B-Q4_K_M.gguf` (MTP drafter `mtp-Qwen4-35B-A3B-Q4_K_M.gguf` to come) | decode ~48 tok/s; prompt ~195 tok/s | correct, not yet tuned ([notes](notes/2026-12-05-qwen4.md)) |
+
+Both are the stock GGUF files llama.cpp runs; rifosh picks the model by the file's
+`general.architecture`. Each forward pass is written for its model (Inkling's looped layers
+and tiered attention; Qwen4's Gated DeltaNet, hyper-connections, per-layer embeddings and
+sparse attention), and both give llama.cpp's greedy tokens. Text only: neither model's vision
+input is supported.
 
 ## Running
 
-The model runs from text (tokenized as llama.cpp tokenizes it) or token ids, greedy, printing
-text and timing:
+Build, then generate greedily from text (tokenized as llama.cpp tokenizes it) or token ids,
+printing the text and the timing:
 
 ```sh
 cmake --workflow --preset release
 build/release/src/rifosh generate path/to/Inkling-2-Mini-Q4_K_M.gguf -p "The capital of France is" -n 40
+build/release/src/rifosh generate path/to/Qwen4-35B-A3B-Q4_K_M.gguf -p "The capital of France is" -n 40
 build/release/src/rifosh generate path/to/Inkling-2-Mini-Q4_K_M.gguf 371,151451,149879,151194,149884 -n 40
 ```
 
 `-f FILE` reads the prompt from a file. Special tokens written in it are parsed, so a chat
-turn is `<|message_user|><|content_text|>...<|end_message|><|message_model|><|content_text|>`.
+turn is `<|message_user|><|content_text|>...<|end_message|><|message_model|><|content_text|>`
+for Inkling, `<|im_start|>user\n...<|im_end|>\n<|im_start|>assistant\n<think>` for Qwen4.
 
-`--llama-rounding` rounds every matmul input as llama.cpp's CPU backend does, for comparing
-with its golden dumps; `--context N` sets the KV cache length (default 4096).
+`--draft DRAFTER` decodes with Inkling's DSpark drafter (the same tokens, more of them per
+pass); `--context N` sets the KV cache length (default 4096); `--llama-rounding` rounds every
+matmul input as llama.cpp's CPU backend does, for comparing with its golden dumps.
+
+## Serving
+
+`rifosh serve` puts a model behind the OpenAI API, for any OpenAI-compatible client:
+
+```sh
+build/release/src/rifosh serve path/to/Qwen4-35B-A3B-Q4_K_M.gguf --port 8080
+build/release/src/rifosh serve path/to/Inkling-2-Mini-Q4_K_M.gguf --draft path/to/dspark-Inkling-2-Mini-Q8_0.gguf
+```
+
+- `POST /v1/chat/completions`: messages, tools, `reasoning_effort`, streamed or not. The
+  prompt is the model's own chat template, written out in C and checked byte for byte against
+  jinja2's rendering of it; the answer comes back split into `reasoning_content`, `content`
+  and `tool_calls`.
+- `POST /v1/completions`: a raw prompt, as text or token ids.
+- `GET /v1/models`, `GET /health`.
+
+Requests run one at a time. A request whose prompt continues what the cache holds (the next
+turn of a conversation) reuses it; greedy requests (temperature 0) use the drafter if one is
+loaded. Options: `--host`, `--port` (default 127.0.0.1:8080), `--context` (default 16384),
+`--alias` (the model's id in the API). The log, with timings for each request, goes to stderr.
+See [notes/2026-12-05-server.md](notes/2026-12-05-server.md).
 
 ## Requirements
 
 CMake 3.28+, Ninja, clang (with compiler-rt, clang-tidy, clang-format, llvm-cov), gcc, cppcheck,
-python3, jq, and ROCm in `/opt/rocm`. For golden dumps, a llama.cpp tree with Inkling 2 support
-built with HIP (default `~/code/3rdparty/llama.cpp/build-hip`).
+python3, jq, and ROCm in `/opt/rocm`. For golden dumps, a llama.cpp tree that runs the model,
+built with HIP (default `~/code/3rdparty/llama.cpp/build-hip`, with Inkling 2 support; for Qwen4,
+llama.cpp master through `LLAMA_CPP_DIR`).
 
 ## Layout
 
 | Path | What |
 |---|---|
-| `src/` | The engine. Host C23; kernels go in `.hip` files with small `extern "C"` launchers. |
+| `src/` | The engine. Host C23; kernels go in `.hip` files with small `extern "C"` launchers. Inkling's forward pass is `rf_forward`, Qwen4's `rf_qwen4_forward`; `rf_engine` puts either behind the server (`rf_server`, `rf_http`, `rf_chat`). |
 | `tests/` | Unit tests (`rf_test.h` harness); `tests/gpu/` GPU tests; `tests/model/` model tests. |
 | `fuzz/` | libFuzzer targets for everything that parses bytes, with seed corpora. |
 | `bench/` | Benchmarks, compared against `bench/baseline.json`. |
@@ -80,7 +125,7 @@ cmake --build --preset asan --target cppcheck       # C only
 |---|---|---|---|
 | Unit | none | every preset | nothing |
 | GPU | `gpu` | presets with GPU code | a visible GPU, else "Not Run" |
-| Model | `model` | every preset | `RIFOSH_GOLDEN_DIR` (a golden dump), and for the whole-model tests `RIFOSH_MODEL` (the GGUF) and `RIFOSH_GOLDEN_LONG_DIR` (the long dumps), else "Not Run" |
+| Model | `model` | every preset | Inkling: `RIFOSH_GOLDEN_DIR` (a golden dump), and for the whole-model tests `RIFOSH_MODEL` (the GGUF), `RIFOSH_DRAFT` (the drafter) and `RIFOSH_GOLDEN_LONG_DIR` (the long dumps). Qwen4: `RIFOSH_QWEN4` (the GGUF), `RIFOSH_QWEN4_GOLDEN_DIR` and `RIFOSH_QWEN4_QSA_GOLDEN_DIR` (a long-prompt dump). Else "Not Run" |
 | Benchmarks | none (not CTest) | `tools/bench.sh` | the GPU, a quiet machine |
 
 Select by label with CTest, e.g. `ctest --preset asan -L gpu` or `-LE model`. The few tests that
@@ -119,7 +164,7 @@ sanitizers.
 
 ## Golden references
 
-The engine's numbers are checked against llama.cpp running the same model. `tools/golden.sh`
+The engine's numbers are checked against llama.cpp running the same model, Inkling or Qwen4. `tools/golden.sh`
 builds a small dump tool against the llama.cpp tree and runs a prompt through the CPU backend,
 writing every named intermediate (per layer visit: Q, K, V, attention output, router logits and
 choices, expert output, residual stream; then the final norm and logits) as a tensor file:
@@ -135,7 +180,15 @@ Dumps stay outside the repository. Pass `--filter .` for every named tensor, `-n
 decode steps, `-p` for another prompt (`-f` for one from a file; special tokens such as
 `<|end_message|>` are parsed) and `--top K` to keep each step's K largest logits.
 
-`test_forward_long` checks rifosh past the window layers' 1024 keys against two long dumps
+For Qwen4, point the script at llama.cpp master and the model (`--ubatch N` sets how many tokens
+llama.cpp takes at a time, which changes its own numbers; notes/2026-12-05-qwen4.md):
+
+```sh
+LLAMA_CPP_DIR=~/code/3rdparty/llama.cpp-master GOLDEN_BUILD=build/golden-master \
+    RIFOSH_MODEL=$RIFOSH_QWEN4 tools/golden.sh ~/models/qwen4-35b-a3b/golden/cpu-france --filter .
+```
+
+`test_forward_long` checks rifosh past Inkling's window layers' 1024 keys against two long dumps
 without tensors (`RIFOSH_GOLDEN_LONG_DIR`; notes/2026-12-04-long-golden.md):
 
 ```sh

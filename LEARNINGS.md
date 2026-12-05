@@ -1,6 +1,6 @@
 # rifosh — what we know before writing any code
 
-rifosh is a from-scratch inference engine in C23 for exactly one model, Thinking Machines' Inkling 2 Mini, on exactly one machine, a Strix Halo box with a Radeon 8060S (gfx1151).
+rifosh (Run Inference Fast On Strix Halo) is a from-scratch inference engine in C23 for exactly one machine, a Strix Halo box with a Radeon 8060S (gfx1151). It began with one model, Thinking Machines' Inkling 2 Mini, which most of this file is about; Qwen4 35B-A3B followed (notes/2026-12-05-qwen4.md).
 
 This file collects what earlier work established: the llama.cpp HIP branches, the hipfire experiments, and what other people report for the same model and hardware. Every item says where it comes from. Items marked *(claim)* are other people's numbers that we have not reproduced.
 

@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.28)
 
 project(rifosh
     VERSION 0.1.0
-    DESCRIPTION "Inference engine for Inkling 2 Mini on Strix Halo"
+    DESCRIPTION "Run Inference Fast On Strix Halo: an inference engine for MoE models on gfx1151"
     LANGUAGES C)
 
 if(PROJECT_SOURCE_DIR STREQUAL PROJECT_BINARY_DIR)
