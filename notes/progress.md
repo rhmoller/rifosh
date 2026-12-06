@@ -196,6 +196,10 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
   always as release does, and so missed 17 kernels with scratch in the gcc preset and 32 in
   the Debug presets; now every preset checks its own (and the gcc preset's have none). The
   audit's findings are taken one by one in [its notes](2026-12-06-audit.md).
+- **Qwen4's routers read as BF16**: the file's F32 routers are BF16 values, so decode reads
+  them at half the bytes for the same bits: 16.77 → 16.59 ms a token. Q8_0 for the BF16
+  mixers was measured (KLD 1.3e-2, 4% of top picks change) and rejected.
+  [Notes](2026-12-06-audit.md#finding-2-fewer-bytes-for-qwen4s-mixers-and-routers).
 - **One speculative loop; Inkling drafts while sampling**: the loop was there twice, and
   Inkling's took no sampler. It is once now, over four functions of a model, tested without
   one; an Inkling server drafts sampled requests too, 1.02x (prose) to 1.44x (edits) the

@@ -37,6 +37,20 @@ static float random_float(uint64_t *state, float scale)
 }
 
 /* Zeroed host memory; a test cannot go on without it, so failure aborts. */
+static uint32_t float_bits(float x)
+{
+    uint32_t bits = 0;
+    memcpy(&bits, &x, sizeof bits);
+    return bits;
+}
+
+static float bits_float(uint32_t bits)
+{
+    float x = 0.0f;
+    memcpy(&x, &bits, sizeof x);
+    return x;
+}
+
 static void *zalloc(size_t bytes)
 {
     void *p = calloc(1, bytes > 0 ? bytes : 1);
@@ -982,6 +996,54 @@ RF_TEST(router_has_the_bits_of_two_products)
     }
     release(router);
     release(shared);
+    release(x);
+    release(want);
+    release(got);
+    release(want_s);
+    release(got_s);
+}
+
+/* BF16 weights give the bits their values give as F32: the kernel differs only in the load. */
+RF_TEST(router_bf16_has_the_f32_routers_bits)
+{
+    require_gpu();
+    enum {
+        ROWS = 100,
+        K = 264
+    };
+    uint64_t state = 43;
+    const size_t n = (size_t)(ROWS + 1) * K; /* the router's rows, then the shared row */
+    float *wide = zalloc(n * sizeof *wide);
+    uint16_t *narrow = zalloc(n * sizeof *narrow);
+    for (size_t i = 0; i < n; i++) {
+        const uint32_t bits = float_bits(random_float(&state, 1.0f)) & 0xFFFF0000U;
+        wide[i] = bits_float(bits);
+        narrow[i] = (uint16_t)(bits >> 16);
+    }
+    float *d_wide = upload(wide, n * sizeof *wide);
+    uint16_t *d_narrow = upload(narrow, n * sizeof *narrow);
+    float *x = random_device((size_t)K * RF_QWEN4_TOKENS_MAX, 1.0f, &state);
+    float *want = upload(nullptr, (size_t)ROWS * RF_QWEN4_TOKENS_MAX * sizeof(float));
+    float *got = upload(nullptr, (size_t)ROWS * RF_QWEN4_TOKENS_MAX * sizeof(float));
+    float *want_s = upload(nullptr, RF_QWEN4_TOKENS_MAX * sizeof(float));
+    float *got_s = upload(nullptr, RF_QWEN4_TOKENS_MAX * sizeof(float));
+    for (uint32_t tokens = 1; tokens <= RF_QWEN4_TOKENS_MAX; tokens += 3) {
+        RF_CHECK(RF_HIP_CHECK(rf_qwen4_router(d_wide, ROWS, d_wide + (size_t)ROWS * K, K, x, tokens,
+                                              want, want_s, nullptr)));
+        RF_CHECK(RF_HIP_CHECK(rf_qwen4_router_bf16(d_narrow, ROWS, d_narrow + (size_t)ROWS * K, K,
+                                                   x, tokens, got, got_s, nullptr)));
+        RF_CHECK(same_device_bits(got, want, (size_t)ROWS * tokens));
+        RF_CHECK(same_device_bits(got_s, want_s, tokens));
+    }
+    /* its arguments, as rf_qwen4_router's */
+    RF_CHECK(rf_qwen4_router_bf16(d_narrow, 0, d_narrow, K, x, 1, got, got_s, nullptr) ==
+             hipErrorInvalidValue);
+    RF_CHECK(rf_qwen4_router_bf16(d_narrow, ROWS, d_narrow, K + 4, x, 1, got, got_s, nullptr) ==
+             hipErrorInvalidValue);
+    free(wide);
+    free(narrow);
+    release(d_wide);
+    release(d_narrow);
     release(x);
     release(want);
     release(got);
@@ -1982,20 +2044,6 @@ RF_TEST(decode_attention_refuses_bad_arguments)
 }
 
 /* ------------------------------------------------ the small kernels, each by its definition */
-
-static uint32_t float_bits(float x)
-{
-    uint32_t bits = 0;
-    memcpy(&bits, &x, sizeof bits);
-    return bits;
-}
-
-static float bits_float(uint32_t bits)
-{
-    float x = 0.0f;
-    memcpy(&x, &bits, sizeof x);
-    return x;
-}
 
 /* ggml_compute_fp32_to_bf16 and back: to the nearest, ties to even; a NaN made quiet. */
 static uint32_t rounded_bf16_bits(uint32_t u)

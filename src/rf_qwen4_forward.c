@@ -738,11 +738,14 @@ static void moe(struct rf_qwen4_forward *f, int il)
                                           RF_QWEN4_EXPERTS, y->shared_router, HIDDEN, s->mixed,
                                           f->n, s->logits, s->s_router, f->stream));
     }
-    for (uint32_t t0 = 0; f->n <= BATCH && t0 < f->n; t0 += BATCH) {
+    if (f->n <= BATCH && y->router_bf16 != nullptr) { /* the same bits from half the bytes */
+        LAUNCH(f, rf_qwen4_router_bf16(y->router_bf16, RF_QWEN4_EXPERTS,
+                                       y->router_bf16 + (size_t)RF_QWEN4_EXPERTS * HIDDEN, HIDDEN,
+                                       s->mixed, f->n, s->logits, s->s_router, f->stream));
+    } else if (f->n <= BATCH) {
         LAUNCH(f, rf_qwen4_router((const float *)(const void *)y->router.data, RF_QWEN4_EXPERTS,
-                                  y->shared_router, HIDDEN, s->mixed + (size_t)t0 * HIDDEN,
-                                  tile(f, t0), s->logits + (size_t)t0 * RF_QWEN4_EXPERTS,
-                                  s->s_router + t0, f->stream));
+                                  y->shared_router, HIDDEN, s->mixed, f->n, s->logits, s->s_router,
+                                  f->stream));
     }
     LAUNCH(f, rf_qwen4_route(s->logits, RF_QWEN4_EXPERTS, USED, f->n, s->probs, s->ids, s->weights,
                              f->stream));

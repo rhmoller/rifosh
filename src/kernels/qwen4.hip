@@ -629,10 +629,14 @@ extern "C" hipError_t rf_qwen4_ple_conv(const rf_qwen4_ple_conv_args *args, hipS
     return hipGetLastError();
 }
 
-extern "C" hipError_t rf_qwen4_router(const float *router, uint32_t rows,
-                                      const float *shared_router, uint32_t k, const float *x,
-                                      uint32_t tokens, float *logits, float *shared_logit,
-                                      hipStream_t stream)
+namespace
+{
+
+// rf_qwen4_router for weights of either type: the same kernel but for how it loads them.
+template <typename W>
+hipError_t launch_router(const W *router, uint32_t rows, const W *shared_router, uint32_t k,
+                         const float *x, uint32_t tokens, float *logits, float *shared_logit,
+                         hipStream_t stream)
 {
     if (k % 8 != 0 || tokens > tokens_max || !aligned16(router) || !aligned16(shared_router) ||
         !aligned16(x) || rows == 0) {
@@ -644,6 +648,24 @@ extern "C" hipError_t rf_qwen4_router(const float *router, uint32_t rows,
     launch_matvec_split(std::make_integer_sequence<unsigned, tokens_max>{}, tokens, stream, router,
                         rows, k, x, logits, shared_router, shared_logit);
     return hipGetLastError();
+}
+
+} // namespace
+
+extern "C" hipError_t rf_qwen4_router(const float *router, uint32_t rows,
+                                      const float *shared_router, uint32_t k, const float *x,
+                                      uint32_t tokens, float *logits, float *shared_logit,
+                                      hipStream_t stream)
+{
+    return launch_router(router, rows, shared_router, k, x, tokens, logits, shared_logit, stream);
+}
+
+extern "C" hipError_t rf_qwen4_router_bf16(const uint16_t *router, uint32_t rows,
+                                           const uint16_t *shared_router, uint32_t k,
+                                           const float *x, uint32_t tokens, float *logits,
+                                           float *shared_logit, hipStream_t stream)
+{
+    return launch_router(router, rows, shared_router, k, x, tokens, logits, shared_logit, stream);
 }
 
 extern "C" hipError_t rf_qwen4_down_q6_k(const rf_qwen4_down_args *args, hipStream_t stream)

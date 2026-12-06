@@ -10,9 +10,10 @@
  *   hc            the 81 hyper-connection mixers of a token: the norm (rf_qwen4_hc_post_norm),
  *                 the BF16 down product (260 rows of 8192) and rf_qwen4_hc_up (8192 rows of
  *                 256), each mixer with its own weights: 653 MiB a token
- *   moe           the 40 MoE blocks of a token: the F32 router, the top 8 of 256 experts, their
+ *   moe           the 40 MoE blocks of a token: the router (BF16, as the model keeps the
+ *                 files' F32), the top 8 of 256 experts, their
  *                 and the shared expert's gate and up (Q4_K) and down (Q6_K on half the layers,
- *                 Q4_K on the rest), and the weighted sum: 734 MiB a token
+ *                 Q4_K on the rest), and the weighted sum: 694 MiB a token
  *   moe_batch4    the same for a pass of 4 tokens, as a round of 3 drafts is checked (each
  *                 token with its own experts: text shares more)
  *   prefill_hc_down  the mixers' down products of a 512-token pass, on the matrix
@@ -72,8 +73,8 @@ struct buffers {
     /* MoE */
     uint8_t *e_gate[POOL], *e_up[POOL], *e_down[POOL];
     uint8_t *s_gate[POOL], *s_up[POOL], *s_down[POOL];
-    float *router[POOL], *shared_router;
-    float *x; /* INPUTS token inputs of HIDDEN */
+    uint16_t *router[POOL]; /* EXPERTS rows, then the shared expert's gate row */
+    float *x;               /* INPUTS token inputs of HIDDEN */
     float *logits, *probs, *weights, *s_logit, *e_act, *s_act, *e_out, *s_out, *block;
     int32_t *ids;
     /* prefill */
@@ -110,6 +111,13 @@ static bool random_bytes(void **out, size_t bytes, uint64_t seed)
            RF_HIP_CHECK(rf_membench_launch_fill(*out, words, seed << 40, nullptr));
 }
 
+/* A float uniform in [-scale, scale). */
+static float uniform(float scale, uint64_t *state)
+{
+    const double unit = (double)(splitmix64(state) >> 11) / 9007199254740992.0;
+    return (float)((2.0 * unit - 1.0) * (double)scale);
+}
+
 /* Device memory of n floats: uniform in [-scale, scale), or zero for scale 0. */
 static bool floats(float **p, size_t n, float scale, uint64_t *state)
 {
@@ -118,8 +126,26 @@ static bool floats(float **p, size_t n, float scale, uint64_t *state)
         return false;
     }
     for (size_t i = 0; scale > 0.0f && i < n; i++) {
-        const double unit = (double)(splitmix64(state) >> 11) / 9007199254740992.0;
-        host[i] = (float)((2.0 * unit - 1.0) * (double)scale);
+        host[i] = uniform(scale, state);
+    }
+    const bool ok = RF_HIP_CHECK(hipMalloc((void **)p, n * sizeof *host)) &&
+                    RF_HIP_CHECK(hipMemcpy(*p, host, n * sizeof *host, hipMemcpyHostToDevice));
+    free(host);
+    return ok;
+}
+
+/* The same as BF16: each float's upper half. */
+static bool bf16s(uint16_t **p, size_t n, float scale, uint64_t *state)
+{
+    uint16_t *host = calloc(n > 0 ? n : 1, sizeof *host);
+    if (host == nullptr) {
+        return false;
+    }
+    for (size_t i = 0; i < n; i++) {
+        const float value = uniform(scale, state);
+        uint32_t bits;
+        memcpy(&bits, &value, sizeof bits);
+        host[i] = (uint16_t)(bits >> 16);
     }
     const bool ok = RF_HIP_CHECK(hipMalloc((void **)p, n * sizeof *host)) &&
                     RF_HIP_CHECK(hipMemcpy(*p, host, n * sizeof *host, hipMemcpyHostToDevice));
@@ -148,7 +174,7 @@ static bool setup(struct buffers *b)
              random_bytes((void **)&b->s_gate[l], gate_up, seed + 3) &&
              random_bytes((void **)&b->s_up[l], gate_up, seed + 4) &&
              random_bytes((void **)&b->s_down[l], down, seed + 5) &&
-             floats(&b->router[l], (size_t)EXPERTS * HIDDEN, 0.05f, &state);
+             bf16s(&b->router[l], (size_t)(EXPERTS + 1) * HIDDEN, 0.05f, &state);
     }
     for (int q = 0; ok && q < QKV_POOL; q++) {
         ok = random_bytes((void **)&b->qkv[q], quant_bytes(RF_Q4_K, QKV_ROWS, HIDDEN),
@@ -161,7 +187,6 @@ static bool setup(struct buffers *b)
            floats(&b->gate, (size_t)WIDTH * BATCH, 0.0f, &state) &&
            floats(&b->mixed, (size_t)HIDDEN * BATCH, 0.0f, &state) &&
            floats(&b->inject, (size_t)HC * BATCH, 0.0f, &state) &&
-           floats(&b->shared_router, HIDDEN, 0.05f, &state) &&
            floats(&b->x, (size_t)INPUTS * HIDDEN, 1.0f, &state) &&
            floats(&b->logits, (size_t)EXPERTS * BATCH, 0.0f, &state) &&
            floats(&b->probs, (size_t)EXPERTS * BATCH, 0.0f, &state) &&
@@ -248,8 +273,9 @@ static bool moe_token(const struct buffers *b, unsigned token, uint32_t tokens)
                                               .k = FF,
                                               .y = b->e_out,
                                               .shared_y = b->s_out};
-        if (!RF_HIP_CHECK(rf_qwen4_router(b->router[p], EXPERTS, b->shared_router, HIDDEN, x,
-                                          tokens, b->logits, b->s_logit, nullptr)) ||
+        if (!RF_HIP_CHECK(rf_qwen4_router_bf16(b->router[p], EXPERTS,
+                                               b->router[p] + (size_t)EXPERTS * HIDDEN, HIDDEN, x,
+                                               tokens, b->logits, b->s_logit, nullptr)) ||
             !RF_HIP_CHECK(rf_qwen4_route(b->logits, EXPERTS, USED, tokens, b->probs, b->ids,
                                          b->weights, nullptr)) ||
             !RF_HIP_CHECK(rf_qwen4_gate_up_q4_k(&gu, nullptr)) ||
@@ -363,7 +389,7 @@ int main(int argc, char **argv)
     for (int l = 0; l < LAYERS; l++) {
         moe_bytes += (size_t)2 * (USED + 1) * quant_bytes(RF_Q4_K, FF, HIDDEN) +
                      (size_t)(USED + 1) * quant_bytes(down_type(l % POOL), HIDDEN, FF) +
-                     (size_t)(EXPERTS + 1) * HIDDEN * sizeof(float);
+                     (size_t)(EXPERTS + 1) * HIDDEN * sizeof(uint16_t);
     }
     struct part parts[] = {
         {"hc", hc_token, (double)hc_bytes, "token", 0.0, 1, 1},

@@ -108,6 +108,50 @@ RF_TEST(device_copy_holds_every_tensor)
     RF_CHECK_UINT_EQ(checked, m->gguf.tensor_count - 2);
 }
 
+/* The file's routers are BF16 values kept as F32: every layer has them as BF16 on the device,
+ * each weight the upper half of the file's. */
+RF_TEST(routers_are_kept_as_bf16_too)
+{
+    const struct rf_qwen4_model *m = model();
+    if (m == nullptr) {
+        return;
+    }
+    enum {
+        WEIGHTS = (RF_QWEN4_EXPERTS + 1) * RF_QWEN4_HIDDEN
+    };
+    uint16_t *got = malloc(WEIGHTS * sizeof *got);
+    if (got == nullptr) {
+        rf_test_fail(__FILE__, __LINE__, "out of memory");
+        return;
+    }
+    for (uint32_t i = 0; i < RF_QWEN4_LAYERS; i++) {
+        char name[96];
+        (void)snprintf(name, sizeof name, "blk.%u.ffn_gate_inp.weight", i);
+        const struct rf_gguf_tensor *router = rf_gguf_find_tensor(&m->gguf, name);
+        (void)snprintf(name, sizeof name, "blk.%u.ffn_gate_inp_shexp.weight", i);
+        const struct rf_gguf_tensor *shared = rf_gguf_find_tensor(&m->gguf, name);
+        const uint16_t *narrow = m->layers[i].router_bf16;
+        if (!RF_CHECK(narrow != nullptr && router != nullptr && shared != nullptr) ||
+            !RF_CHECK(RF_HIP_CHECK(
+                hipMemcpy(got, narrow, WEIGHTS * sizeof *got, hipMemcpyDeviceToHost)))) {
+            continue;
+        }
+        size_t wrong = 0;
+        for (size_t w = 0; w < WEIGHTS; w++) {
+            const size_t in_router = (size_t)RF_QWEN4_EXPERTS * RF_QWEN4_HIDDEN;
+            const uint8_t *from = w < in_router ? router->data + w * sizeof(uint32_t)
+                                                : shared->data + (w - in_router) * sizeof(uint32_t);
+            uint32_t bits;
+            memcpy(&bits, from, sizeof bits);
+            wrong += bits != (uint32_t)got[w] << 16;
+        }
+        if (wrong != 0) {
+            rf_test_fail(__FILE__, __LINE__, "layer %u: %zu weights differ", i, wrong);
+        }
+    }
+    free(got);
+}
+
 RF_TEST(layers_and_pointers)
 {
     const struct rf_qwen4_model *m = model();

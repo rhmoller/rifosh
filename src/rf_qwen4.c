@@ -493,6 +493,70 @@ static bool upload(struct loader *l, size_t *size)
     return true;
 }
 
+enum {
+    ROUTER_ROWS = RF_QWEN4_EXPERTS + 1, /* and the shared expert's gate row */
+    ROUTER_WEIGHTS = ROUTER_ROWS * RF_QWEN4_HIDDEN
+};
+
+/* n F32 weights as BF16 into out; false if one of them is not a BF16 value. */
+static bool as_bf16(const uint8_t *f32, size_t n, uint16_t *out)
+{
+    bool exact = true;
+    for (size_t i = 0; i < n; i++) {
+        uint32_t bits;
+        memcpy(&bits, f32 + i * sizeof bits, sizeof bits);
+        exact = exact && (bits & 0xFFFFU) == 0;
+        out[i] = (uint16_t)(bits >> 16);
+    }
+    return exact;
+}
+
+/*
+ * The routers of `count` layers from `first`, and their shared experts' gate rows, as BF16 on
+ * the device (rf_qwen4_layer.router_bf16): a decoded token reads them in every layer, and the
+ * files' F32 are BF16 values. A layer with a weight that is not keeps its F32. *device is the
+ * allocation, null when no layer has one.
+ */
+static void narrow_routers(struct loader *l, uint32_t first, uint32_t count, uint16_t **device)
+{
+    const size_t layer_bytes = (size_t)ROUTER_WEIGHTS * sizeof(uint16_t);
+    uint16_t *host = malloc(count * layer_bytes);
+    if (host == nullptr) {
+        fail(l, "out of memory");
+        return;
+    }
+    uint32_t narrow = 0;
+    bool is_narrow[RF_QWEN4_LAYERS + 1] = {false};
+    for (uint32_t i = 0; i < count; i++) {
+        char name[96];
+        (void)snprintf(name, sizeof name, "blk.%u.ffn_gate_inp.weight", first + i);
+        const struct rf_gguf_tensor *router = rf_gguf_find_tensor(l->g, name);
+        (void)snprintf(name, sizeof name, "blk.%u.ffn_gate_inp_shexp.weight", first + i);
+        const struct rf_gguf_tensor *shared = rf_gguf_find_tensor(l->g, name);
+        uint16_t *to = host + (size_t)narrow * ROUTER_WEIGHTS;
+        const size_t router_weights = (size_t)RF_QWEN4_EXPERTS * RF_QWEN4_HIDDEN;
+        /* (found, F32 and of these sizes: load_ffn checked) */
+        is_narrow[i] = router != nullptr && shared != nullptr &&
+                       as_bf16(router->data, router_weights, to) &&
+                       as_bf16(shared->data, RF_QWEN4_HIDDEN, to + router_weights);
+        narrow += is_narrow[i] ? 1 : 0;
+    }
+    void *copy = nullptr;
+    if (narrow > 0 &&
+        (!RF_HIP_CHECK(hipMalloc(&copy, narrow * layer_bytes)) ||
+         !RF_HIP_CHECK(hipMemcpy(copy, host, narrow * layer_bytes, hipMemcpyHostToDevice)))) {
+        fail(l, "cannot copy the routers to the device");
+    }
+    *device = copy; /* (the model's, to free, also when the copy failed) */
+    for (uint32_t i = 0, at = 0; i < count && l->ok; i++) {
+        if (is_narrow[i]) {
+            l->m->layers[first + i].router_bf16 = *device + (size_t)at * ROUTER_WEIGHTS;
+            at++;
+        }
+    }
+    free(host);
+}
+
 bool rf_qwen4_load(const char *path, struct rf_qwen4_model **out, char *error, size_t error_size)
 {
     struct rf_qwen4_model *m = calloc(1, sizeof *m);
@@ -515,6 +579,9 @@ bool rf_qwen4_load(const char *path, struct rf_qwen4_model **out, char *error, s
         load_tensors(&l);
     }
     m->device = l.device;
+    if (l.ok) {
+        narrow_routers(&l, 0, RF_QWEN4_LAYERS, &m->routers_bf16);
+    }
     if (!l.ok) {
         rf_qwen4_free(m);
         return false;
@@ -599,6 +666,9 @@ static void free_mtp(struct rf_qwen4_model *m)
     if (m->mtp->device != nullptr) {
         (void)RF_HIP_CHECK(hipFree(m->mtp->device));
     }
+    if (m->mtp->router_bf16 != nullptr) {
+        (void)RF_HIP_CHECK(hipFree(m->mtp->router_bf16));
+    }
     rf_gguf_free(&m->mtp->gguf);
     free(m->mtp);
     m->mtp = nullptr;
@@ -631,6 +701,9 @@ bool rf_qwen4_load_mtp(struct rf_qwen4_model *m, const char *path, char *error, 
         load_mtp_tensors(&l);
     }
     m->mtp->device = l.device;
+    if (l.ok) {
+        narrow_routers(&l, RF_QWEN4_MTP_LAYER, 1, &m->mtp->router_bf16);
+    }
     if (!l.ok) {
         free_mtp(m);
         return false;
@@ -646,6 +719,9 @@ void rf_qwen4_free(struct rf_qwen4_model *model)
     free_mtp(model);
     if (model->device != nullptr) {
         (void)RF_HIP_CHECK(hipFree(model->device));
+    }
+    if (model->routers_bf16 != nullptr) {
+        (void)RF_HIP_CHECK(hipFree(model->routers_bf16));
     }
     rf_gguf_free(&model->gguf);
     free(model);

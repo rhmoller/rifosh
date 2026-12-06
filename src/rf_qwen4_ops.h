@@ -434,6 +434,12 @@ static inline size_t rf_qwen4_index_visible_stride(uint32_t top)
                                          uint32_t tokens, float *logits, float *shared_logit,
                                          hipStream_t stream);
 
+/* The same with both as BF16: for the same values, rf_qwen4_router's bits from half the bytes. */
+[[nodiscard]] hipError_t rf_qwen4_router_bf16(const uint16_t *router, uint32_t rows,
+                                              const uint16_t *shared_router, uint32_t k,
+                                              const float *x, uint32_t tokens, float *logits,
+                                              float *shared_logit, hipStream_t stream);
+
 /*
  * The same for a prefill pass: a tiled F32 product (the sums in another order: not
  * rf_qwen4_router's bits), any number of tokens. k a multiple of 16; router, shared_router

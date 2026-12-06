@@ -92,7 +92,11 @@ struct rf_qwen4_layer {
     const float *index_q_norm, *index_k_norm; /* 128 */
 
     /* MoE */
-    struct rf_weight router;      /* F32, 2048 -> 256 */
+    struct rf_weight router; /* F32, 2048 -> 256 */
+    /* The router's rows and then the shared expert's gate row (shared_router) as BF16, when
+     * every weight of both is a BF16 value, as the files' are: the same sums from half the
+     * bytes. Null otherwise. */
+    const uint16_t *router_bf16;
     struct rf_weight gate_exps;   /* Q4_K, per expert 2048 -> 512 */
     struct rf_weight up_exps;     /* Q4_K, per expert 2048 -> 512 */
     struct rf_weight down_exps;   /* Q6_K or Q4_K, per expert 512 -> 2048 */
@@ -120,6 +124,7 @@ struct rf_qwen4_mtp {
     struct rf_gguf gguf; /* the mapped file */
     uint8_t *device;     /* its block's tensors, on the device */
     size_t device_size;
+    uint16_t *router_bf16;      /* its layer's (rf_qwen4_layer), on the device; or null */
     const float *enorm;         /* RF_QWEN4_HIDDEN: the token's embedding's norm */
     const float *hnorm;         /* RF_QWEN4_HC_WIDTH: the residual's, one over the 4 streams */
     struct rf_weight eh_proj;   /* Q4_K, (embedding, a stream of the residual) 4096 -> 2048 */
@@ -130,6 +135,7 @@ struct rf_qwen4_model {
     struct rf_gguf gguf; /* the mapped file */
     uint8_t *device;     /* the tensors copied, on the device */
     size_t device_size;
+    uint16_t *routers_bf16; /* the layers' router_bf16, on the device; or null */
 
     float rms_eps;
     float rope_base;
