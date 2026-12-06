@@ -154,3 +154,29 @@ What did not work:
   smaller chunks, which change the bits and lengthen the combine at long context.
 - JetBrains' two-tier KV, to read ~1/8 of the 32 KiB per key per step.
 - Prefill is ~140 tok/s: a 128K prompt takes 15 minutes.
+
+## The kernels in named phases (2026-12-06)
+
+`attention_kernel` (216 lines) and `sparse_attention_kernel` (251) split into their phases:
+`batch_slice`, `load_inputs`, `load_early_values`, `chunk_logits` (with `seen_by`,
+`relative_bias`), `chunk_softmax`, `chunk_values`, `add_parts`, `last_of_head` and the combine's
+`combine_max`/`combine_out`; the two-tier kernel's `list_taken`, `entry_logits`, `range_max_of`.
+Shared: `query_head` (the index written out 8 times before), `partial_of`, `key_dots` (the f16
+key against every query, in both kernels) and `add_parts` (the (0 + 2) + (1 + 3) reduction, in
+both). The kernels are 69 and 134 lines. Under `-ffp-contract=on` a function boundary cannot
+change a rounding (the old note that the phases had to stay in one piece was from `fast`).
+
+What it cost to keep the speed, measured on the assembly and rocprofv3:
+- The register allocator is at its edge: batches of 3-5 tokens used 192-244 of 256 VGPRs, and
+  the first split spilled 12-88 bytes to scratch there (`kernels.no_scratch` forbids it).
+  Bisected: the query loads through `query_head` (the same arithmetic) or with the sinks first,
+  and the final add of the parts inside `add_parts`, each tipped it. `load_inputs` keeps the
+  index written out and the old order, and the parts' last add is made as the partial is
+  written. Every kernel now has its old VGPRs (one fewer in one), LDS, and no scratch.
+- The two-tier step 3 as a function (`add_round`) took ~5% longer (sparse<1> 65.1 -> 68.6 and
+  73.1 us at 32K, the old 65.1 and 65.3); force-inlining or passing its loop invariants in did
+  not help. It stays inline (65.5-66.0 us), under a complexity NOLINT.
+- Exact attention with the early value loads got faster (attention_kernel<1, true> at 64K
+  1675 -> 1508 us; one token 33.5-33.7 -> 32.3 ms). Batches at 32K the same within 1-2%; the
+  tier's fidelity the same to the printed digits. `test_batch`, `test_tier`, the golden tests
+  and `test_forward_long` pass.

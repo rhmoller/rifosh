@@ -164,7 +164,8 @@ __global__ __launch_bounds__(threads) void attention_prep_kernel(rf_attention_pr
 // max logit m, the sum l of exp(logit - m) and the sum of exp(logit - m) v in the scratch; the
 // last workgroup of head g to finish adds the chunks up in order, with the sink's zero logit.
 // Which keys a token sees, the chunks they fall in and the order of every sum do not depend on
-// the batch, so each token gets the bits it gets alone.
+// the batch, so each token gets the bits it gets alone. (The phases are functions of their own:
+// under -ffp-contract=on, a multiply fuses into an add only within one expression.)
 constexpr unsigned attention_chunk = RF_ATTENTION_CHUNK;
 constexpr unsigned attention_group = 3;
 constexpr unsigned attention_max_rel = 32;
@@ -187,6 +188,11 @@ constexpr unsigned unroll_for(unsigned batch, unsigned small)
 // the combine: thread (s, c) adds up dimensions 4c..4c+3 of the chunks whose index is s mod this
 constexpr unsigned combine_slices = threads / (RF_HEAD_DIM / 4);
 static_assert(combine_slices * (RF_HEAD_DIM / 4) == threads);
+// the values' sums: thread (part, pair) takes dimensions 2 pair and 2 pair + 1 of the keys
+// whose index is part mod value_parts
+constexpr unsigned value_pairs = RF_HEAD_DIM / 2;
+constexpr unsigned value_parts = threads / value_pairs;
+static_assert(value_parts == 4 && attention_chunk == 2 * RF_HEAD_DIM);
 
 struct attention_plan {
     uint32_t lo_chunk;
@@ -205,11 +211,159 @@ __device__ size_t key_row(const rf_attention_args &a, uint32_t pos)
     return a.ring > 0 ? pos % a.ring : pos;
 }
 
+// Query i of the workgroup's KV head g (blockIdx.x): token i / attention_group's query head
+// attention_group g + i % attention_group, as an index into the batch's heads.
+__device__ size_t query_head(const rf_attention_args &a, unsigned i)
+{
+    return static_cast<size_t>(i / attention_group) * a.n_head +
+           static_cast<size_t>(blockIdx.x) * attention_group + i % attention_group;
+}
+
+// Query i's partial for chunk c (of plan.chunks) in the scratch.
+__device__ float *partial_of(const rf_attention_args &a, const attention_plan &plan, unsigned i,
+                             uint32_t c)
+{
+    return a.scratch + (query_head(a, i) * plan.chunks + c) * attention_partial;
+}
+
+// A partial no key went into: the combine skips it.
+__device__ void empty_partial(float *partial)
+{
+    partial[RF_HEAD_DIM] = -INFINITY;
+    partial[RF_HEAD_DIM + 1] = 0.0f;
+}
+
+// The workgroup's queries into LDS: q, and each one's sink and (two-tier) threshold.
+template <unsigned Q>
+__device__ void load_queries(const rf_attention_args &a, float (&q)[Q][RF_HEAD_DIM],
+                             float (&sink)[Q], uint32_t (&threshold)[Q])
+{
+    constexpr unsigned dim = RF_HEAD_DIM;
+    for (unsigned i = threadIdx.x; i < Q * dim; i += threads) {
+        q[i / dim][i % dim] = a.q[query_head(a, i / dim) * dim + i % dim];
+    }
+    if (threadIdx.x < Q) {
+        const size_t head = query_head(a, threadIdx.x);
+        sink[threadIdx.x] = a.sink[head];
+        threshold[threadIdx.x] = a.scores != nullptr ? a.threshold[head] : 0;
+    }
+}
+
+// key (RF_HEAD_DIM halves) against every query: dot[i] += key . q[i], Unroll of the key's
+// 16-byte pieces in flight.
+template <unsigned Q, unsigned Unroll>
+__device__ void key_dots(const uint4 *key, const float (&q)[Q][RF_HEAD_DIM], float (&dot)[Q])
+{
+#pragma unroll Unroll
+    for (unsigned c = 0; c < RF_HEAD_DIM / 8; c++) {
+        const uint4 bits = key[c];
+        const uint32_t words[4] = {bits.x, bits.y, bits.z, bits.w};
+        float x[8];
+#pragma unroll
+        for (unsigned u = 0; u < 4; u++) {
+            x[u + u] = half_bits_to_float(static_cast<uint16_t>(words[u]));
+            x[u + u + 1] = half_bits_to_float(static_cast<uint16_t>(words[u] >> 16));
+        }
+#pragma unroll
+        for (unsigned i = 0; i < Q; i++) {
+#pragma unroll
+            for (unsigned e = 0; e < 8; e++) {
+                dot[i] += x[e] * q[i][8 * c + e];
+            }
+        }
+    }
+}
+
+// The values' sums of thread (part, pair) added up across the parts as (0 + 2) + (1 + 3),
+// through p (free by then): after, part 0's acc plus spilled(p)[i][0] is the total (added as
+// it is written: added here, the batches of 4 and 5 tokens took more registers).
+template <unsigned Q>
+__device__ float (&spilled(float (&p)[Q][attention_chunk])) [Q][2][RF_HEAD_DIM] {
+    static_assert(sizeof(float[Q][2][RF_HEAD_DIM]) == sizeof p);
+    return *reinterpret_cast<float (*)[Q][2][RF_HEAD_DIM]>(&p[0][0]);
+}
+
+template <unsigned Q>
+__device__
+    void add_parts(float2 (&acc)[Q], float (&p)[Q][attention_chunk], unsigned part, unsigned d0)
+{
+    float (&spill)[Q][2][RF_HEAD_DIM] = spilled<Q>(p);
+    if (part >= 2) {
+#pragma unroll
+        for (unsigned i = 0; i < Q; i++) {
+            spill[i][part & 1U][d0] = acc[i].x; // parts 2 and 3
+            spill[i][part & 1U][d0 + 1] = acc[i].y;
+        }
+    }
+    __syncthreads();
+    if (part < 2) {
+#pragma unroll
+        for (unsigned i = 0; i < Q; i++) {
+            acc[i].x += spill[i][part][d0];
+            acc[i].y += spill[i][part][d0 + 1];
+        }
+    }
+    __syncthreads();
+    if (part == 1) {
+#pragma unroll
+        for (unsigned i = 0; i < Q; i++) {
+            spill[i][0][d0] = acc[i].x;
+            spill[i][0][d0 + 1] = acc[i].y;
+        }
+    }
+    __syncthreads();
+}
+
+// Which queries see key pos: the batch's causal and window masks and, two-tier, a score at
+// the query's threshold or above (past its `recent` newest). Whether any does.
+template <unsigned Q>
+__device__ bool seen_by(const rf_attention_args &a, uint32_t pos, const uint32_t (&threshold)[Q],
+                        bool (&sees)[Q])
+{
+    bool used = false;
+#pragma unroll
+    for (unsigned i = 0; i < Q; i++) {
+        const uint32_t n = a.n_keys + i / attention_group;
+        sees[i] = pos < n && (a.window == 0 || n - 1 - pos < a.window);
+        if (a.scores != nullptr && sees[i] && n - 1 - pos >= a.recent) {
+            sees[i] = order_key(a.scores[query_head(a, i) * a.scores_stride + pos]) >= threshold[i];
+        }
+        used = used || sees[i];
+    }
+    return used;
+}
+
+// Query i's relative bias for distance d (d < a.extent): its weights rel[i] against the bias
+// table's row d, from rel_row (Early, the rows loaded up front: row t is token t's) or memory.
+template <unsigned Q, unsigned Rows>
+__device__ float relative_bias(const rf_attention_args &a, unsigned i, uint32_t d, bool rel_early,
+                               const float4 (&rel_row)[Rows][attention_max_rel / 4],
+                               const float (&rel)[Q][attention_max_rel])
+{
+    const unsigned t = i / attention_group;
+    float table = 0.0f;
+    if (rel_early) {
+        // past n_rel, rel[i][r] is 0 and the term adds an exact 0
+#pragma unroll
+        for (unsigned r4 = 0; r4 < attention_max_rel / 4; r4++) {
+            const float4 b = rel_row[t < Rows ? t : 0][r4];
+            table += b.x * rel[i][4 * r4];
+            table += b.y * rel[i][4 * r4 + 1];
+            table += b.z * rel[i][4 * r4 + 2];
+            table += b.w * rel[i][4 * r4 + 3];
+        }
+    } else {
+        const float *b = a.rel_bias + static_cast<size_t>(d) * a.n_rel;
+        for (unsigned r = 0; r < a.n_rel && r < attention_max_rel; r++) {
+            table += b[r] * rel[i][r];
+        }
+    }
+    return table;
+}
+
 // Thread j's key against every query: the logits, or -inf where a query does not see it (or,
-// two-tier, does not take it).
+// two-tier, does not take it). Whether any query sees it.
 template <unsigned T, unsigned Q, bool Early>
-// one piece, as attention_kernel
-// NOLINTBEGIN(readability-function-cognitive-complexity)
 __device__ bool chunk_logits(const rf_attention_args &a, uint32_t pos,
                              const float (&q)[Q][RF_HEAD_DIM],
                              const float (&rel)[Q][attention_max_rel], const float (&sink)[Q],
@@ -217,20 +371,7 @@ __device__ bool chunk_logits(const rf_attention_args &a, uint32_t pos,
 {
     constexpr unsigned dim = RF_HEAD_DIM;
     bool sees[Q];
-    bool used = false;
-#pragma unroll
-    for (unsigned i = 0; i < Q; i++) {
-        const unsigned t = i / attention_group;
-        const uint32_t n = a.n_keys + t;
-        sees[i] = pos < n && (a.window == 0 || n - 1 - pos < a.window);
-        if (a.scores != nullptr && sees[i] && n - 1 - pos >= a.recent) {
-            const size_t head = static_cast<size_t>(t) * a.n_head +
-                                static_cast<size_t>(blockIdx.x) * attention_group +
-                                i % attention_group;
-            sees[i] = order_key(a.scores[head * a.scores_stride + pos]) >= threshold[i];
-        }
-        used = used || sees[i];
-    }
+    const bool used = seen_by<Q>(a, pos, threshold, sees);
     // Early (attention_kernel): each token's bias row (n_rel a multiple of 4, rows 16-byte
     // aligned) is loaded before the key, so the two loads' latencies overlap; after the dot,
     // the loads waited for the key's. (Elsewhere its registers cost more than it saved.)
@@ -255,59 +396,21 @@ __device__ bool chunk_logits(const rf_attention_args &a, uint32_t pos,
         const size_t row_width = static_cast<size_t>(a.n_head_kv) * dim;
         const auto *k = reinterpret_cast<const uint4 *>(a.k_cache + key_row(a, pos) * row_width +
                                                         static_cast<size_t>(blockIdx.x) * dim);
-        constexpr unsigned unroll_k = unroll_for(T, dim / 8);
-#pragma unroll unroll_k
-        for (unsigned c = 0; c < dim / 8; c++) {
-            const uint4 bits = k[c];
-            const uint32_t words[4] = {bits.x, bits.y, bits.z, bits.w};
-            float x[8];
-#pragma unroll
-            for (unsigned u = 0; u < 4; u++) {
-                const unsigned e = u + u;
-                x[e] = half_bits_to_float(static_cast<uint16_t>(words[u]));
-                x[e + 1] = half_bits_to_float(static_cast<uint16_t>(words[u] >> 16));
-            }
-#pragma unroll
-            for (unsigned i = 0; i < Q; i++) {
-#pragma unroll
-                for (unsigned e = 0; e < 8; e++) {
-                    dot[i] += x[e] * q[i][8 * c + e];
-                }
-            }
-        }
+        key_dots<Q, unroll_for(T, dim / 8)>(k, q, dot);
     }
 #pragma unroll
     for (unsigned i = 0; i < Q; i++) {
-        const unsigned t = i / attention_group;
         logit[i] = -INFINITY;
         if (sees[i]) {
-            const uint32_t d = a.n_keys + t - 1 - pos;
-            float table = 0.0f;
-            if (d < a.extent) {
-                if (rel_early) {
-                    // past n_rel, rel[i][r] is 0 and the term adds an exact 0
-#pragma unroll
-                    for (unsigned r4 = 0; r4 < attention_max_rel / 4; r4++) {
-                        const float4 b = rel_row[t < rel_rows ? t : 0][r4];
-                        table += b.x * rel[i][4 * r4];
-                        table += b.y * rel[i][4 * r4 + 1];
-                        table += b.z * rel[i][4 * r4 + 2];
-                        table += b.w * rel[i][4 * r4 + 3];
-                    }
-                } else {
-                    const float *b = a.rel_bias + static_cast<size_t>(d) * a.n_rel;
-                    for (unsigned r = 0; r < a.n_rel && r < attention_max_rel; r++) {
-                        table += b[r] * rel[i][r];
-                    }
-                }
-            }
+            const uint32_t d = a.n_keys + i / attention_group - 1 - pos;
+            const float table =
+                d < a.extent ? relative_bias<Q, rel_rows>(a, i, d, rel_early, rel_row, rel) : 0.0f;
             const float bias = table - sink[i];
             logit[i] = dot[i] * a.scale + bias;
         }
     }
     return used;
 }
-// NOLINTEND(readability-function-cognitive-complexity)
 
 // The last workgroup of KV head g: each query's chunks added up. Slice s of the threads takes
 // the chunks whose absolute index (lo_chunk + c) is s mod combine_slices, in order; the slices
@@ -321,30 +424,18 @@ __device__ const float *tail_of(const rf_attention_args &a, unsigned i)
     if (a.tail == nullptr) {
         return nullptr;
     }
-    const size_t head_at = static_cast<size_t>(i / attention_group) * a.n_head +
-                           static_cast<size_t>(blockIdx.x) * attention_group + i % attention_group;
-    return a.tail + head_at * attention_partial;
+    return a.tail + query_head(a, i) * attention_partial;
 }
 
+// Each query's largest chunk max (a wave a query), or the sink's 0 (exact, so in any order).
 template <unsigned Q>
-// NOLINTNEXTLINE(readability-function-cognitive-complexity): one piece, as attention_kernel
-__device__ void combine_chunks(const rf_attention_args &a, const attention_plan &plan)
+__device__ void combine_max(const rf_attention_args &a, const attention_plan &plan,
+                            float (&max_of)[Q])
 {
     constexpr unsigned dim = RF_HEAD_DIM;
-    __shared__ float max_of[Q];
-    __shared__ float4 slice_acc[attention_group][combine_slices][dim / 4];
-    __shared__ float slice_sum[attention_group][combine_slices];
-    const auto partials = [&](unsigned i) {
-        const size_t head_at = static_cast<size_t>(i / attention_group) * a.n_head +
-                               static_cast<size_t>(blockIdx.x) * attention_group +
-                               i % attention_group;
-        return a.scratch + head_at * plan.chunks * attention_partial;
-    };
-
-    // a wave per query: the largest chunk max, or the sink's 0 (exact, so in any order)
     const unsigned lane = threadIdx.x % wave;
     for (unsigned i = threadIdx.x / wave; i < Q; i += waves_per_group) {
-        const float *chunk = partials(i);
+        const float *chunk = partial_of(a, plan, i, 0);
         float m = 0.0f;
         for (uint32_t c = lane; c < plan.chunks; c += wave) {
             const float *p = chunk + static_cast<size_t>(c) * attention_partial;
@@ -358,6 +449,50 @@ __device__ void combine_chunks(const rf_attention_args &a, const attention_plan 
             max_of[i] = tail != nullptr && tail[dim + 1] > 0.0f ? fmaxf(m, tail[dim]) : m;
         }
     }
+}
+
+// Token t's slices added up in order after the sink, with the tier's tail, into out (and
+// gated, with the gate).
+template <unsigned Q>
+__device__ void
+combine_out(const rf_attention_args &a, unsigned t, const float (&max_of)[Q],
+            const float4 (&slice_acc)[attention_group][combine_slices][RF_HEAD_DIM / 4],
+            const float (&slice_sum)[attention_group][combine_slices])
+{
+    constexpr unsigned dim = RF_HEAD_DIM;
+    for (unsigned w = threadIdx.x; w < attention_group * dim; w += threads) {
+        const unsigned h = w / dim;
+        const unsigned d = w % dim;
+        const float m_h = max_of[t * attention_group + h];
+        float total = expf(-m_h);
+        float o = 0.0f;
+        for (unsigned k = 0; k < combine_slices; k++) {
+            total += slice_sum[h][k];
+            o += reinterpret_cast<const float *>(slice_acc[h][k])[d];
+        }
+        const float *tail = tail_of(a, t * attention_group + h);
+        if (tail != nullptr && tail[dim + 1] > 0.0f) { // the keys the tier left out
+            const float scale = expf(tail[dim] - m_h);
+            total += scale * tail[dim + 1];
+            o += scale * tail[d];
+        }
+        o = o / total;
+        const size_t at = query_head(a, t * attention_group + h) * dim + d;
+        a.out[at] = o;
+        if (a.gate != nullptr) {
+            a.gated[at] = o * sigmoid(a.gate[at]); // as mul_sigmoid_kernel
+        }
+    }
+}
+
+template <unsigned Q>
+__device__ void combine_chunks(const rf_attention_args &a, const attention_plan &plan)
+{
+    constexpr unsigned dim = RF_HEAD_DIM;
+    __shared__ float max_of[Q];
+    __shared__ float4 slice_acc[attention_group][combine_slices][dim / 4];
+    __shared__ float slice_sum[attention_group][combine_slices];
+    combine_max<Q>(a, plan, max_of);
     __syncthreads();
 
     const unsigned s = threadIdx.x / (dim / 4);
@@ -370,7 +505,7 @@ __device__ void combine_chunks(const rf_attention_args &a, const attention_plan 
         float sum[attention_group];
 #pragma unroll
         for (unsigned h = 0; h < attention_group; h++) {
-            chunk[h] = partials(t * attention_group + h);
+            chunk[h] = partial_of(a, plan, t * attention_group + h, 0);
             m[h] = max_of[t * attention_group + h];
             acc[h] = float4{0.0f, 0.0f, 0.0f, 0.0f};
             sum[h] = 0.0f;
@@ -400,79 +535,79 @@ __device__ void combine_chunks(const rf_attention_args &a, const attention_plan 
             }
         }
         __syncthreads();
-        for (unsigned w = threadIdx.x; w < attention_group * dim; w += threads) {
-            const unsigned h = w / dim;
-            const unsigned d = w % dim;
-            const float m_h = max_of[t * attention_group + h];
-            float total = expf(-m_h);
-            float o = 0.0f;
-            for (unsigned k = 0; k < combine_slices; k++) {
-                total += slice_sum[h][k];
-                o += reinterpret_cast<const float *>(slice_acc[h][k])[d];
-            }
-            const float *tail = tail_of(a, t * attention_group + h);
-            if (tail != nullptr && tail[dim + 1] > 0.0f) { // the keys the tier left out
-                const float scale = expf(tail[dim] - m_h);
-                total += scale * tail[dim + 1];
-                o += scale * tail[d];
-            }
-            o = o / total;
-            const size_t at = (static_cast<size_t>(t) * a.n_head +
-                               static_cast<size_t>(blockIdx.x) * attention_group + h) *
-                                  dim +
-                              d;
-            a.out[at] = o;
-            if (a.gate != nullptr) {
-                a.gated[at] = o * sigmoid(a.gate[at]); // as mul_sigmoid_kernel
-            }
-        }
+        combine_out<Q>(a, t, max_of, slice_acc, slice_sum);
         __syncthreads();
     }
 }
 
-// The code shape matters: under -ffp-contract=fast it decides which multiplies fuse into
-// adds, and every batch must give each token the bits it gets alone (tests/gpu/test_batch.c),
-// so the phases stay in one piece.
-template <unsigned T, bool Early = false>
-// NOLINTNEXTLINE(readability-function-cognitive-complexity)
-__global__ __launch_bounds__(threads) void attention_kernel(rf_attention_args batch,
-                                                            attention_plan plan)
+// grid z > 1: workgroup z takes tokens z T .. z T + T - 1 of the batch, as if they came alone.
+template <unsigned T>
+__device__ rf_attention_args batch_slice(rf_attention_args a, const attention_plan &plan)
 {
-
-    // grid z > 1: workgroup z takes tokens z T.. z T + T - 1 of the batch, as if they came alone
-    rf_attention_args a = batch;
-    {
-        const uint32_t t0 = blockIdx.z * T;
-        const size_t heads = static_cast<size_t>(t0) * a.n_head;
-        a.n_keys += t0;
-        a.q += heads * RF_HEAD_DIM;
-        a.rel += heads * a.n_rel;
-        a.sink += heads;
-        a.out += heads * RF_HEAD_DIM;
-        if (a.gate != nullptr) {
-            a.gate += heads * RF_HEAD_DIM;
-            a.gated += heads * RF_HEAD_DIM;
-        }
-        a.scratch += heads * plan.chunks * attention_partial;
-        a.counters += static_cast<size_t>(blockIdx.z) * a.n_head_kv;
-        if (a.scores != nullptr) {
-            a.scores += heads * a.scores_stride;
-            a.threshold += heads;
-        }
+    const uint32_t t0 = blockIdx.z * T;
+    const size_t heads = static_cast<size_t>(t0) * a.n_head;
+    a.n_keys += t0;
+    a.q += heads * RF_HEAD_DIM;
+    a.rel += heads * a.n_rel;
+    a.sink += heads;
+    a.out += heads * RF_HEAD_DIM;
+    if (a.gate != nullptr) {
+        a.gate += heads * RF_HEAD_DIM;
+        a.gated += heads * RF_HEAD_DIM;
     }
-    constexpr unsigned Q = attention_group * T; // NOLINT(readability-identifier-naming)
-    constexpr unsigned dim = RF_HEAD_DIM;
-    __shared__ float q[Q][dim];
-    __shared__ float rel[Q][attention_max_rel];
-    __shared__ float sink[Q];
-    __shared__ uint32_t threshold[Q];
-    __shared__ float p[Q][attention_chunk];
-    __shared__ uint32_t used[attention_chunk];
-    __shared__ bool last;
+    a.scratch += heads * plan.chunks * attention_partial;
+    a.counters += static_cast<size_t>(blockIdx.z) * a.n_head_kv;
+    if (a.scores != nullptr) {
+        a.scores += heads * a.scores_stride;
+        a.threshold += heads;
+    }
+    return a;
+}
 
+// Early (up to 2 tokens, not two-tier, many workgroups): phase 3's values, loaded before the
+// keys so that their latency overlaps the keys' (after the barrier: vmcnt counts in order, and
+// the wait for q would wait for them too). Thread (part, pair) takes 4 bytes of keys
+// first + part + 4 k, or of the newest key for keys past it.
+template <unsigned T, unsigned Keys>
+__device__ void load_early_values(const rf_attention_args &a, uint32_t first,
+                                  uint32_t (&v_bits)[Keys])
+{
+    constexpr unsigned dim = RF_HEAD_DIM;
+    const uint32_t newest = a.n_keys + T - 2; // the last token's own key
+    const size_t row_width = static_cast<size_t>(a.n_head_kv) * dim;
+    const uint16_t *v_head = a.v_cache + static_cast<size_t>(blockIdx.x) * dim +
+                             2 * static_cast<size_t>(threadIdx.x % value_pairs);
+    const size_t newest_row = key_row(a, newest);
+    // a ring row steps by 1 a key and wraps at most once in a chunk, unless the ring is
+    // shorter than one (a division per key was ~40 instructions)
+    const uint32_t ring_first = a.ring > 0 ? first % a.ring : first;
+    const bool ring_steps = a.ring == 0 || a.ring >= attention_chunk;
+#pragma unroll
+    for (unsigned k = 0; k < Keys; k++) {
+        const uint32_t j = threadIdx.x / value_pairs + value_parts * k;
+        uint32_t r = ring_first + j;
+        if (!ring_steps) {
+            r = (first + j) % a.ring;
+        } else if (a.ring > 0 && r >= a.ring) {
+            r -= a.ring;
+        }
+        const size_t row = r;
+        v_bits[k] = *reinterpret_cast<const uint32_t *>(
+            v_head + (first + j <= newest ? row : newest_row) * row_width);
+    }
+}
+
+// The workgroup's queries into LDS: q, the relative-bias weights (0 past n_rel), and each
+// query's sink and (two-tier) threshold. Written out as it is: with the index through
+// query_head, or the sinks loaded first, the batches of 3 to 5 tokens ran out of registers
+// (the same arithmetic, optimized in another order).
+template <unsigned Q>
+__device__ void load_inputs(const rf_attention_args &a, float (&q)[Q][RF_HEAD_DIM],
+                            float (&rel)[Q][attention_max_rel], float (&sink)[Q],
+                            uint32_t (&threshold)[Q])
+{
+    constexpr unsigned dim = RF_HEAD_DIM;
     const unsigned g = blockIdx.x;
-    const uint32_t chunk = plan.first + blockIdx.y;
-    const uint32_t first = (plan.lo_chunk + chunk) * attention_chunk;
     for (unsigned i = threadIdx.x; i < Q * dim; i += threads) {
         const unsigned qi = i / dim;
         const size_t head_at = static_cast<size_t>(qi / attention_group) * a.n_head +
@@ -493,38 +628,122 @@ __global__ __launch_bounds__(threads) void attention_kernel(rf_attention_args ba
         sink[threadIdx.x] = a.sink[head];
         threshold[threadIdx.x] = a.scores != nullptr ? a.threshold[head] : 0;
     }
+}
+
+// 2. a wave per query: the chunk's max, and p = exp(logit - max) with its sum.
+template <unsigned Q>
+__device__ void chunk_softmax(float (&p)[Q][attention_chunk], float (&chunk_max)[Q],
+                              float (&chunk_sum)[Q])
+{
+    const unsigned lane = threadIdx.x % wave;
+    for (unsigned i = threadIdx.x / wave; i < Q; i += waves_per_group) {
+        float m = -INFINITY;
+        for (unsigned j = lane; j < attention_chunk; j += wave) {
+            m = fmaxf(m, p[i][j]);
+        }
+        m = wave_max(m);
+        float l = 0.0f;
+        for (unsigned j = lane; j < attention_chunk; j += wave) {
+            const float e = m == -INFINITY ? 0.0f : expf(p[i][j] - m);
+            p[i][j] = e;
+            l += e;
+        }
+        l = wave_sum(l);
+        if (lane == 0) {
+            chunk_max[i] = m;
+            chunk_sum[i] = l;
+        }
+    }
+}
+
+// 3. thread (part, pair): dimensions 2 pair and 2 pair + 1 of p v over the keys j = part mod
+//    4 (Early: v_bits are the first keys'). Keys no query uses read the last key written
+//    instead (its row exists) and count as zero.
+template <unsigned T, unsigned Q, bool Early, unsigned Keys>
+__device__ void chunk_values(const rf_attention_args &a, uint32_t first,
+                             const float (&p)[Q][attention_chunk],
+                             const uint32_t (&used)[attention_chunk],
+                             const uint32_t (&v_bits)[Keys], float2 (&acc)[Q])
+{
+    constexpr unsigned dim = RF_HEAD_DIM;
+    const unsigned pair = threadIdx.x % value_pairs;
+    const unsigned part = threadIdx.x / value_pairs;
+    const uint32_t newest = a.n_keys + T - 2; // the last token's own key
+#pragma unroll
+    for (unsigned i = 0; i < Q; i++) {
+        acc[i] = float2{0.0f, 0.0f};
+    }
+    const size_t row_width = static_cast<size_t>(a.n_head_kv) * dim;
+    const uint16_t *v_head = a.v_cache + static_cast<size_t>(blockIdx.x) * dim + pair + pair;
+    if constexpr (Early) {
+#pragma unroll
+        for (unsigned k = 0; k < Keys; k++) {
+            const unsigned j = part + value_parts * k;
+            const bool use = used[j] != 0;
+            const uint32_t bits = v_bits[k];
+            const float v0 = use ? half_bits_to_float(static_cast<uint16_t>(bits)) : 0.0f;
+            const float v1 = use ? half_bits_to_float(static_cast<uint16_t>(bits >> 16)) : 0.0f;
+#pragma unroll
+            for (unsigned i = 0; i < Q; i++) {
+                acc[i].x += p[i][j] * v0;
+                acc[i].y += p[i][j] * v1;
+            }
+        }
+    }
+    // fewer loads in flight for larger batches: their 2 Q sums take the registers
+    constexpr unsigned unroll_v = unroll_for(T, 16);
+#pragma unroll unroll_v
+    for (unsigned j = Early ? attention_chunk : part; j < attention_chunk; j += value_parts) {
+        const bool use = used[j] != 0;
+        const uint32_t pos = use ? first + j : newest;
+        const uint32_t bits =
+            *reinterpret_cast<const uint32_t *>(v_head + key_row(a, pos) * row_width);
+        const float v0 = use ? half_bits_to_float(static_cast<uint16_t>(bits)) : 0.0f;
+        const float v1 = use ? half_bits_to_float(static_cast<uint16_t>(bits >> 16)) : 0.0f;
+#pragma unroll
+        for (unsigned i = 0; i < Q; i++) {
+            acc[i].x += p[i][j] * v0;
+            acc[i].y += p[i][j] * v1;
+        }
+    }
+}
+
+// 4. whether this workgroup is the last of KV head g (blockIdx.x) to finish its chunk.
+__device__ bool last_of_head(const rf_attention_args &a)
+{
+    __shared__ bool last;
+    __threadfence();
     __syncthreads();
-    // Early (up to 2 tokens, not two-tier, many workgroups): phase 3's values loaded here,
-    // before the keys, so that their latency overlaps the keys' (after the barrier: vmcnt
-    // counts in order, and the wait for q would wait for them too). Thread (part, pair) takes
-    // 4 bytes of keys first + part + 4 k, or of the newest key for keys past it.
-    constexpr unsigned v_parts = threads / (dim / 2);
-    constexpr unsigned v_keys = Early ? attention_chunk / v_parts : 1;
+    if (threadIdx.x == 0) {
+        last = atomicAdd(&a.counters[blockIdx.x], 1U) == gridDim.y - 1;
+    }
+    __syncthreads();
+    return last;
+}
+
+template <unsigned T, bool Early = false>
+__global__ __launch_bounds__(threads) void attention_kernel(rf_attention_args batch,
+                                                            attention_plan plan)
+{
+    const rf_attention_args a = batch_slice<T>(batch, plan);
+    constexpr unsigned Q = attention_group * T; // NOLINT(readability-identifier-naming)
+    constexpr unsigned dim = RF_HEAD_DIM;
+    __shared__ float q[Q][dim];
+    __shared__ float rel[Q][attention_max_rel];
+    __shared__ float sink[Q];
+    __shared__ uint32_t threshold[Q];
+    __shared__ float p[Q][attention_chunk];
+    __shared__ uint32_t used[attention_chunk];
+
+    const uint32_t chunk = plan.first + blockIdx.y;
+    const uint32_t first = (plan.lo_chunk + chunk) * attention_chunk;
+    load_inputs<Q>(a, q, rel, sink, threshold);
+    __syncthreads();
+    constexpr unsigned v_keys = Early ? attention_chunk / value_parts : 1;
     static_assert(!Early || T == 1);
     uint32_t v_bits[v_keys];
     if constexpr (Early) {
-        const uint32_t newest = a.n_keys + T - 2; // the last token's own key
-        const size_t row_width = static_cast<size_t>(a.n_head_kv) * dim;
-        const uint16_t *v_head = a.v_cache + static_cast<size_t>(g) * dim +
-                                 2 * static_cast<size_t>(threadIdx.x % (dim / 2));
-        const size_t newest_row = key_row(a, newest);
-        // a ring row steps by 1 a key and wraps at most once in a chunk, unless the ring is
-        // shorter than one (a division per key was ~40 instructions)
-        const uint32_t ring_first = a.ring > 0 ? first % a.ring : first;
-        const bool ring_steps = a.ring == 0 || a.ring >= attention_chunk;
-#pragma unroll
-        for (unsigned k = 0; k < v_keys; k++) {
-            const uint32_t j = threadIdx.x / (dim / 2) + v_parts * k;
-            uint32_t r = ring_first + j;
-            if (!ring_steps) {
-                r = (first + j) % a.ring;
-            } else if (a.ring > 0 && r >= a.ring) {
-                r -= a.ring;
-            }
-            const size_t row = r;
-            v_bits[k] = *reinterpret_cast<const uint32_t *>(
-                v_head + (first + j <= newest ? row : newest_row) * row_width);
-        }
+        load_early_values<T, v_keys>(a, first, v_bits);
     }
 
     // 1. thread j: the logits of key first + j
@@ -542,123 +761,25 @@ __global__ __launch_bounds__(threads) void attention_kernel(rf_attention_args ba
     // and 3 would: the combine skips it.
     if (__syncthreads_or(static_cast<int>(used[threadIdx.x])) == 0) {
         if (threadIdx.x < Q) {
-            const size_t head_at = static_cast<size_t>(threadIdx.x / attention_group) * a.n_head +
-                                   static_cast<size_t>(g) * attention_group +
-                                   threadIdx.x % attention_group;
-            float *partial = a.scratch + (head_at * plan.chunks + chunk) * attention_partial;
-            partial[dim] = -INFINITY;
-            partial[dim + 1] = 0.0f;
+            empty_partial(partial_of(a, plan, threadIdx.x, chunk));
         }
     } else {
-
-        // 2. a wave per query: the chunk's max, and exp(logit - max)
-        const unsigned lane = threadIdx.x % wave;
         __shared__ float chunk_max[Q];
         __shared__ float chunk_sum[Q];
-        for (unsigned i = threadIdx.x / wave; i < Q; i += waves_per_group) {
-            float m = -INFINITY;
-            for (unsigned j = lane; j < attention_chunk; j += wave) {
-                m = fmaxf(m, p[i][j]);
-            }
-            m = wave_max(m);
-            float l = 0.0f;
-            for (unsigned j = lane; j < attention_chunk; j += wave) {
-                const float e = m == -INFINITY ? 0.0f : expf(p[i][j] - m);
-                p[i][j] = e;
-                l += e;
-            }
-            l = wave_sum(l);
-            if (lane == 0) {
-                chunk_max[i] = m;
-                chunk_sum[i] = l;
-            }
-        }
+        chunk_softmax<Q>(p, chunk_max, chunk_sum);
         __syncthreads();
-
-        // 3. thread (part, pair): dimensions 2 pair and 2 pair + 1 over the keys j = part mod 4,
-        //    then the parts added up as (0 + 2) + (1 + 3). Keys no query uses read the last key
-        //    written instead (its row exists) and count as zero.
-        constexpr unsigned pairs = dim / 2;
-        constexpr unsigned parts = threads / pairs;
-        static_assert(parts == 4);
-        const unsigned pair = threadIdx.x % pairs;
-        const unsigned part = threadIdx.x / pairs;
-        const uint32_t newest = a.n_keys + T - 2; // the last token's own key
         float2 acc[Q];
-#pragma unroll
-        for (unsigned i = 0; i < Q; i++) {
-            acc[i] = float2{0.0f, 0.0f};
-        }
-        const size_t row_width = static_cast<size_t>(a.n_head_kv) * dim;
-        const unsigned d0 = pair + pair; // this thread's dimensions: d0 and d0 + 1
-        const uint16_t *v_head = a.v_cache + static_cast<size_t>(g) * dim + d0;
-        if constexpr (Early) {
-            static_assert(v_parts == parts);
-#pragma unroll
-            for (unsigned k = 0; k < v_keys; k++) {
-                const unsigned j = part + parts * k;
-                const bool use = used[j] != 0;
-                const uint32_t bits = v_bits[k];
-                const float v0 = use ? half_bits_to_float(static_cast<uint16_t>(bits)) : 0.0f;
-                const float v1 = use ? half_bits_to_float(static_cast<uint16_t>(bits >> 16)) : 0.0f;
-#pragma unroll
-                for (unsigned i = 0; i < Q; i++) {
-                    acc[i].x += p[i][j] * v0;
-                    acc[i].y += p[i][j] * v1;
-                }
-            }
-        }
-        // fewer loads in flight for larger batches: their 2 Q sums take the registers
-        constexpr unsigned unroll_v = unroll_for(T, 16);
-#pragma unroll unroll_v
-        for (unsigned j = Early ? attention_chunk : part; j < attention_chunk; j += parts) {
-            const bool use = used[j] != 0;
-            const uint32_t pos = use ? first + j : newest;
-            const uint32_t bits =
-                *reinterpret_cast<const uint32_t *>(v_head + key_row(a, pos) * row_width);
-            const float v0 = use ? half_bits_to_float(static_cast<uint16_t>(bits)) : 0.0f;
-            const float v1 = use ? half_bits_to_float(static_cast<uint16_t>(bits >> 16)) : 0.0f;
-#pragma unroll
-            for (unsigned i = 0; i < Q; i++) {
-                acc[i].x += p[i][j] * v0;
-                acc[i].y += p[i][j] * v1;
-            }
-        }
+        chunk_values<T, Q, Early, v_keys>(a, first, p, used, v_bits, acc);
         __syncthreads(); // p is free: parts 2 and 3 leave their sums there
-
-        float (&spill)[Q][2][dim] = *reinterpret_cast<float (*)[Q][2][dim]>(&p[0][0]);
-        static_assert(sizeof spill == sizeof p);
-        if (part >= 2) {
-#pragma unroll
-            for (unsigned i = 0; i < Q; i++) {
-                spill[i][part & 1U][d0] = acc[i].x; // parts 2 and 3
-                spill[i][part & 1U][d0 + 1] = acc[i].y;
-            }
-        }
-        __syncthreads();
-        if (part < 2) {
-#pragma unroll
-            for (unsigned i = 0; i < Q; i++) {
-                acc[i].x += spill[i][part][d0];
-                acc[i].y += spill[i][part][d0 + 1];
-            }
-        }
-        __syncthreads();
-        if (part == 1) {
-#pragma unroll
-            for (unsigned i = 0; i < Q; i++) {
-                spill[i][0][d0] = acc[i].x;
-                spill[i][0][d0 + 1] = acc[i].y;
-            }
-        }
-        __syncthreads();
+        const unsigned pair = threadIdx.x % value_pairs;
+        const unsigned part = threadIdx.x / value_pairs;
+        const unsigned d0 = pair + pair;
+        add_parts<Q>(acc, p, part, d0);
         if (part == 0) {
+            const float (&spill)[Q][2][dim] = spilled<Q>(p);
 #pragma unroll
             for (unsigned i = 0; i < Q; i++) {
-                const size_t head_at = static_cast<size_t>(i / attention_group) * a.n_head +
-                                       static_cast<size_t>(g) * attention_group +
-                                       i % attention_group;
-                float *partial = a.scratch + (head_at * plan.chunks + chunk) * attention_partial;
+                float *partial = partial_of(a, plan, i, chunk);
                 partial[d0] = acc[i].x + spill[i][0][d0];
                 partial[d0 + 1] = acc[i].y + spill[i][0][d0 + 1];
                 if (pair == 0) {
@@ -670,19 +791,13 @@ __global__ __launch_bounds__(threads) void attention_kernel(rf_attention_args ba
     }
 
     // 4. the last chunk of head g to finish adds them up
-    __threadfence();
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        last = atomicAdd(&a.counters[g], 1U) == gridDim.y - 1;
-    }
-    __syncthreads();
-    if (!last) {
+    if (!last_of_head(a)) {
         return;
     }
     __threadfence();
     combine_chunks<Q>(a, plan);
     if (threadIdx.x == 0) {
-        a.counters[g] = 0;
+        a.counters[blockIdx.x] = 0;
     }
 }
 
@@ -700,53 +815,23 @@ __global__ __launch_bounds__(threads) void attention_kernel(rf_attention_args ba
 // changes no other term's order: each token gets the bits it gets alone.
 constexpr unsigned sparse_chunks = 8;
 constexpr unsigned sparse_keys = sparse_chunks * attention_chunk;
-constexpr unsigned sparse_batch = 4;
-// value loads in flight together a thread
+constexpr unsigned sparse_batch = 4; // value loads in flight together a thread
 
-template <unsigned T>
-// NOLINTNEXTLINE(readability-function-cognitive-complexity): one piece, as attention_kernel
-__global__ __launch_bounds__(threads) void sparse_attention_kernel(rf_attention_args a,
-                                                                   attention_plan plan,
-                                                                   uint32_t old_chunks)
+// The keys of a workgroup's range (positions base .. end - 1) that some query takes.
+struct sparse_list {
+    uint32_t list[sparse_keys];   // positions, in order
+    uint32_t takers[sparse_keys]; // bit i: query i takes it
+};
+
+// 1. which queries take key base + 256 r + thread, every r at once, and the list of the keys
+//    some query takes, in order. Its length.
+template <unsigned Q>
+__device__ uint32_t list_taken(const rf_attention_args &a, const uint32_t (&threshold)[Q],
+                               uint32_t base, uint32_t end, sparse_list &s)
 {
-    constexpr unsigned Q = attention_group * T; // NOLINT(readability-identifier-naming)
-    constexpr unsigned dim = RF_HEAD_DIM;
-    constexpr unsigned pairs = dim / 2;
-    constexpr unsigned parts = threads / pairs;
-    static_assert(parts == 4 && Q <= 32);
-    __shared__ float q[Q][dim];
-    __shared__ float sink[Q];
-    __shared__ uint32_t threshold[Q];
-    __shared__ uint32_t list[sparse_keys];   // positions, in order
-    __shared__ uint32_t takers[sparse_keys]; // bit i: query i takes it
     __shared__ uint32_t counts[sparse_chunks][waves_per_group];
-    __shared__ float p[Q][attention_chunk];
-    __shared__ uint32_t class_bits[parts][waves_per_group];
-    __shared__ float reduce[Q][waves_per_group];
-    __shared__ float range_max[Q];
-    __shared__ float part_sum[Q][parts];
-
-    const unsigned g = blockIdx.x;
     const unsigned lane = threadIdx.x % wave;
     const unsigned w = threadIdx.x / wave;
-    const uint32_t c0 = blockIdx.y * sparse_chunks;
-    const uint32_t c_end = min(c0 + sparse_chunks, old_chunks);
-    const uint32_t base = c0 * attention_chunk;
-    const uint32_t end = c_end * attention_chunk;
-    const auto head_of = [&](unsigned i) {
-        return static_cast<size_t>(i / attention_group) * a.n_head +
-               static_cast<size_t>(g) * attention_group + i % attention_group;
-    };
-    for (unsigned i = threadIdx.x; i < Q * dim; i += threads) {
-        q[i / dim][i % dim] = a.q[head_of(i / dim) * dim + i % dim];
-    }
-    if (threadIdx.x < Q) {
-        sink[threadIdx.x] = a.sink[head_of(threadIdx.x)];
-        threshold[threadIdx.x] = a.threshold[head_of(threadIdx.x)];
-    }
-    __syncthreads();
-
-    // 1. which queries take key base + 256 r + thread, every r at once
     uint32_t take[sparse_chunks];
 #pragma unroll
     for (unsigned r = 0; r < sparse_chunks; r++) {
@@ -756,7 +841,7 @@ __global__ __launch_bounds__(threads) void sparse_attention_kernel(rf_attention_
 #pragma unroll
             for (unsigned i = 0; i < Q; i++) {
                 const bool taken =
-                    order_key(a.scores[head_of(i) * a.scores_stride + pos]) >= threshold[i];
+                    order_key(a.scores[query_head(a, i) * a.scores_stride + pos]) >= threshold[i];
                 take[r] |= (taken ? 1U : 0U) << i;
             }
         }
@@ -786,67 +871,45 @@ __global__ __launch_bounds__(threads) void sparse_attention_kernel(rf_attention_
     for (unsigned r = 0; r < sparse_chunks; r++) {
         if (take[r] != 0) {
             const uint32_t k = offset[r] + static_cast<uint32_t>(__popc(ballots[r] & below));
-            list[k] = base + r * attention_chunk + threadIdx.x;
-            takers[k] = take[r];
+            s.list[k] = base + r * attention_chunk + threadIdx.x;
+            s.takers[k] = take[r];
         }
     }
-    __syncthreads();
+    return n;
+}
 
-    // 2. the logits of entry k, and each query's max over the range
+// 2. entry k's logits: -inf for the queries that do not take it.
+template <unsigned T, unsigned Q>
+__device__ void entry_logits(const rf_attention_args &a, const sparse_list &s, uint32_t k,
+                             const float (&q)[Q][RF_HEAD_DIM], const float (&sink)[Q],
+                             float (&logit)[Q])
+{
+    constexpr unsigned dim = RF_HEAD_DIM;
+    const uint32_t mask = s.takers[k];
     const size_t row_width = static_cast<size_t>(a.n_head_kv) * dim;
-    const auto logits = [&](uint32_t k, float (&logit)[Q]) {
-        const uint32_t mask = takers[k];
-        const auto *key = reinterpret_cast<const uint4 *>(
-            a.k_cache + static_cast<size_t>(list[k]) * row_width + static_cast<size_t>(g) * dim);
-        float dot[Q] = {};
-        // 16 (all of them) spilled
-        constexpr unsigned unroll_k = unroll_for(T, dim / 8) < 8 ? unroll_for(T, dim / 8) : 8U;
-#pragma unroll unroll_k
-        for (unsigned c = 0; c < dim / 8; c++) {
-            const uint4 bits = key[c];
-            const uint32_t words[4] = {bits.x, bits.y, bits.z, bits.w};
-            float x[8];
-#pragma unroll
-            for (unsigned u = 0; u < 4; u++) {
-                x[u + u] = half_bits_to_float(static_cast<uint16_t>(words[u]));
-                x[u + u + 1] = half_bits_to_float(static_cast<uint16_t>(words[u] >> 16));
-            }
-#pragma unroll
-            for (unsigned i = 0; i < Q; i++) {
-#pragma unroll
-                for (unsigned e = 0; e < 8; e++) {
-                    dot[i] += x[e] * q[i][8 * c + e];
-                }
-            }
-        }
-#pragma unroll
-        for (unsigned i = 0; i < Q; i++) {
-            logit[i] = ((mask >> i) & 1U) != 0 ? dot[i] * a.scale - sink[i] : -INFINITY;
-        }
-    };
-    float first_logit[Q]; // round 0's, kept for step 3
-    float m[Q];
+    const auto *key =
+        reinterpret_cast<const uint4 *>(a.k_cache + static_cast<size_t>(s.list[k]) * row_width +
+                                        static_cast<size_t>(blockIdx.x) * dim);
+    float dot[Q] = {};
+    // 16 (all of them) spilled
+    constexpr unsigned unroll_k = unroll_for(T, dim / 8) < 8 ? unroll_for(T, dim / 8) : 8U;
+    key_dots<Q, unroll_k>(key, q, dot);
 #pragma unroll
     for (unsigned i = 0; i < Q; i++) {
-        first_logit[i] = -INFINITY;
-        m[i] = -INFINITY;
+        logit[i] = ((mask >> i) & 1U) != 0 ? dot[i] * a.scale - sink[i] : -INFINITY;
     }
-    for (uint32_t k = threadIdx.x; k < n; k += threads) {
-        float logit[Q];
-        logits(k, logit);
-#pragma unroll
-        for (unsigned i = 0; i < Q; i++) {
-            m[i] = fmaxf(m[i], logit[i]);
-            if (k == threadIdx.x) {
-                first_logit[i] = logit[i];
-            }
-        }
-    }
+}
+
+// The workgroup's largest of each thread's m[i], into range_max[i].
+template <unsigned Q> __device__ void range_max_of(const float (&m)[Q], float (&range_max)[Q])
+{
+    __shared__ float reduce[Q][waves_per_group];
+    const unsigned lane = threadIdx.x % wave;
 #pragma unroll
     for (unsigned i = 0; i < Q; i++) {
         const float mw = wave_max(m[i]);
         if (lane == 0) {
-            reduce[i][w] = mw;
+            reduce[i][threadIdx.x / wave] = mw;
         }
     }
     __syncthreads();
@@ -857,12 +920,63 @@ __global__ __launch_bounds__(threads) void sparse_attention_kernel(rf_attention_
         }
         range_max[threadIdx.x] = mq;
     }
+}
+
+template <unsigned T>
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): step 3's rounds stay inline (~5%)
+__global__ __launch_bounds__(threads) void sparse_attention_kernel(rf_attention_args a,
+                                                                   attention_plan plan,
+                                                                   uint32_t old_chunks)
+{
+    constexpr unsigned Q = attention_group * T; // NOLINT(readability-identifier-naming)
+    constexpr unsigned dim = RF_HEAD_DIM;
+    static_assert(Q <= 32);
+    __shared__ float q[Q][dim];
+    __shared__ float sink[Q];
+    __shared__ uint32_t threshold[Q];
+    __shared__ sparse_list s;
+    __shared__ float p[Q][attention_chunk];
+    __shared__ uint32_t class_bits[value_parts][waves_per_group];
+    __shared__ float range_max[Q];
+    __shared__ float part_sum[Q][value_parts];
+
+    const unsigned lane = threadIdx.x % wave;
+    const uint32_t c0 = blockIdx.y * sparse_chunks;
+    const uint32_t c_end = min(c0 + sparse_chunks, old_chunks);
+    load_queries<Q>(a, q, sink, threshold);
+    __syncthreads();
+
+    // 1. the keys some query takes
+    const uint32_t n =
+        list_taken<Q>(a, threshold, c0 * attention_chunk, c_end * attention_chunk, s);
+    __syncthreads();
+
+    // 2. the logits of entry k, and each query's max over the range
+    float first_logit[Q]; // round 0's, kept for step 3
+    float m[Q];
+#pragma unroll
+    for (unsigned i = 0; i < Q; i++) {
+        first_logit[i] = -INFINITY;
+        m[i] = -INFINITY;
+    }
+    for (uint32_t k = threadIdx.x; k < n; k += threads) {
+        float logit[Q];
+        entry_logits<T, Q>(a, s, k, q, sink, logit);
+#pragma unroll
+        for (unsigned i = 0; i < Q; i++) {
+            m[i] = fmaxf(m[i], logit[i]);
+            if (k == threadIdx.x) {
+                first_logit[i] = logit[i];
+            }
+        }
+    }
+    range_max_of<Q>(m, range_max);
 
     // 3. rounds of 256 entries
-    const unsigned pair = threadIdx.x % pairs;
-    const unsigned part = threadIdx.x / pairs;
-    const unsigned d0 = pair + pair;
-    const uint16_t *v_head = a.v_cache + static_cast<size_t>(g) * dim + d0;
+    const unsigned pair = threadIdx.x % value_pairs;
+    const unsigned part = threadIdx.x / value_pairs;
+    const size_t row_width = static_cast<size_t>(a.n_head_kv) * dim;
+    const uint16_t *v_head = a.v_cache + static_cast<size_t>(blockIdx.x) * dim + pair + pair;
     float2 acc[Q];
     float l[Q];
 #pragma unroll
@@ -879,7 +993,7 @@ __global__ __launch_bounds__(threads) void sparse_attention_kernel(rf_attention_
             logit[i] = first_logit[i];
         }
         if (r0 > 0 && valid) {
-            logits(k, logit);
+            entry_logits<T, Q>(a, s, k, q, sink, logit);
         }
         __syncthreads(); // range_max written; the last round's p and class_bits read
 #pragma unroll
@@ -887,17 +1001,18 @@ __global__ __launch_bounds__(threads) void sparse_attention_kernel(rf_attention_
             p[i][threadIdx.x] =
                 valid && logit[i] != -INFINITY ? expf(logit[i] - range_max[i]) : 0.0f;
         }
-        const uint32_t cls = valid ? list[k] % parts : parts;
+        const uint32_t cls = valid ? s.list[k] % value_parts : value_parts;
 #pragma unroll
-        for (unsigned c = 0; c < parts; c++) {
+        for (unsigned c = 0; c < value_parts; c++) {
             const auto bits = static_cast<uint32_t>(__ballot(cls == c));
             if (lane == 0) {
-                class_bits[c][w] = bits;
+                class_bits[c][threadIdx.x / wave] = bits;
             }
         }
         __syncthreads();
-        // this part's entries in order, sparse_batch loads at a time; a slot past the last
-        // reads entry r0 and adds p * 0, an exact 0
+        // this part's entries in order (class_bits[part], wave by wave), sparse_batch loads at
+        // a time; a slot past the last reads entry r0 and adds p * 0, an exact 0. (Inline: as
+        // a function of its own, the kernel took ~5% longer.)
         unsigned v = 0;
         uint32_t bits = class_bits[part][0];
         for (;;) {
@@ -920,7 +1035,7 @@ __global__ __launch_bounds__(threads) void sparse_attention_kernel(rf_attention_
 #pragma unroll
             for (unsigned b = 0; b < sparse_batch; b++) {
                 vb[b] = *reinterpret_cast<const uint32_t *>(
-                    v_head + static_cast<size_t>(list[r0 + es[b]]) * row_width);
+                    v_head + static_cast<size_t>(s.list[r0 + es[b]]) * row_width);
             }
 #pragma unroll
             for (unsigned b = 0; b < sparse_batch; b++) {
@@ -940,42 +1055,19 @@ __global__ __launch_bounds__(threads) void sparse_attention_kernel(rf_attention_
     }
     __syncthreads(); // p is free: the parts' sums go there, added as (0 + 2) + (1 + 3)
 
-    float (&spill)[Q][2][dim] = *reinterpret_cast<float (*)[Q][2][dim]>(&p[0][0]);
-    static_assert(sizeof spill == sizeof p);
+    const unsigned d0 = pair + pair;
     if (pair == 0) {
 #pragma unroll
         for (unsigned i = 0; i < Q; i++) {
             part_sum[i][part] = l[i];
         }
     }
-    if (part >= 2) {
-#pragma unroll
-        for (unsigned i = 0; i < Q; i++) {
-            spill[i][part & 1U][d0] = acc[i].x;
-            spill[i][part & 1U][d0 + 1] = acc[i].y;
-        }
-    }
-    __syncthreads();
-    if (part < 2) {
-#pragma unroll
-        for (unsigned i = 0; i < Q; i++) {
-            acc[i].x += spill[i][part][d0];
-            acc[i].y += spill[i][part][d0 + 1];
-        }
-    }
-    __syncthreads();
-    if (part == 1) {
-#pragma unroll
-        for (unsigned i = 0; i < Q; i++) {
-            spill[i][0][d0] = acc[i].x;
-            spill[i][0][d0 + 1] = acc[i].y;
-        }
-    }
-    __syncthreads();
+    add_parts<Q>(acc, p, part, d0);
     if (part == 0) {
+        const float (&spill)[Q][2][dim] = spilled<Q>(p);
 #pragma unroll
         for (unsigned i = 0; i < Q; i++) {
-            float *partial = a.scratch + (head_of(i) * plan.chunks + c0) * attention_partial;
+            float *partial = partial_of(a, plan, i, c0);
             partial[d0] = acc[i].x + spill[i][0][d0];
             partial[d0 + 1] = acc[i].y + spill[i][0][d0 + 1];
             if (pair == 0) {
@@ -987,11 +1079,7 @@ __global__ __launch_bounds__(threads) void sparse_attention_kernel(rf_attention_
     }
     // the range's other chunks: empty
     for (unsigned e = threadIdx.x; e < Q * (c_end - c0 - 1); e += threads) {
-        const unsigned i = e % Q;
-        const uint32_t c = c0 + 1 + e / Q;
-        float *partial = a.scratch + (head_of(i) * plan.chunks + c) * attention_partial;
-        partial[dim] = -INFINITY;
-        partial[dim + 1] = 0.0f;
+        empty_partial(partial_of(a, plan, e % Q, c0 + 1 + e / Q));
     }
 }
 
