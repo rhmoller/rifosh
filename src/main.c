@@ -218,7 +218,7 @@ static int run_speculative(const struct generate_args *a, const struct rf_model 
     struct printer printer = {vocab};
     uint32_t n_draft = a->n_draft;
     float p_min = a->p_min;
-    rf_engine_draft_settings(false, &n_draft, &p_min);
+    rf_engine_draft_settings("inkling2_loop", &n_draft, &p_min);
     const bool ok = rf_spec_generate(f, d, a->prompt, a->prompt_count, (uint32_t)a->steps, n_draft,
                                      p_min, print_emitted, &printer, &s);
     const double end = now();
@@ -335,7 +335,7 @@ static int run_speculative_qwen4(const struct generate_args *a, const struct rf_
     struct printer printer = {vocab};
     uint32_t n_draft = a->n_draft;
     float p_min = a->p_min;
-    rf_engine_draft_settings(true, &n_draft, &p_min);
+    rf_engine_draft_settings("qwen4exp", &n_draft, &p_min);
     const bool ok = rf_qwen4_spec_generate(f, a->prompt, a->prompt_count, (uint32_t)a->steps,
                                            n_draft, p_min, print_emitted, &printer, &s);
     const double end = now();

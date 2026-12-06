@@ -23,6 +23,12 @@ and tiered attention; Qwen4's Gated DeltaNet, hyper-connections, per-layer embed
 sparse attention), and both give llama.cpp's greedy tokens. Text only: neither model's vision
 input is supported.
 
+The list is a curation of the best models for Strix Halo, and it grows slowly: a model is
+added once it earns its place, and none is dropped while it is still being evaluated against
+the others. Adding one is a forward pass of its own and one file behind the engine
+(`src/rf_engine_model.h`: its architecture, drafting defaults and calls; a line in
+`rf_engine.c`'s list); the server, chat API and caches are shared.
+
 ## Running
 
 Build, then generate greedily from text (tokenized as llama.cpp tokenizes it) or token ids,
@@ -78,7 +84,7 @@ llama.cpp master through `LLAMA_CPP_DIR`).
 
 | Path | What |
 |---|---|
-| `src/` | The engine. Host C23; kernels go in `.hip` files with small `extern "C"` launchers. Inkling's forward pass is `rf_forward`, Qwen4's `rf_qwen4_forward`; `rf_engine` puts either behind the server (`rf_server`, `rf_http`, `rf_chat`). |
+| `src/` | The engine. Host C23; kernels go in `.hip` files with small `extern "C"` launchers. Inkling's forward pass is `rf_forward`, Qwen4's `rf_qwen4_forward`; `rf_engine` puts either behind the server (`rf_server`, `rf_http`, `rf_chat`), through one `rf_engine_<model>.c` each. |
 | `tests/` | Unit tests (`rf_test.h` harness); `tests/gpu/` GPU tests; `tests/model/` model tests. |
 | `fuzz/` | libFuzzer targets for everything that parses bytes, with seed corpora. |
 | `bench/` | Benchmarks, compared against `bench/baseline.json`. |

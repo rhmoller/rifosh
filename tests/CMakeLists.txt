@@ -177,6 +177,16 @@ set_tests_properties(cli.tokenize_refuses PROPERTIES
     ENVIRONMENT "${RIFOSH_TEST_ENV}"
     PASS_REGULAR_EXPRESSION "rifosh: tokenizer: ")
 
+if(RIFOSH_HIP)
+    # The engine picks the model's family by general.architecture: the small test model's
+    # (rftest) is refused with the families rifosh runs, before any GPU or socket is touched.
+    add_test(NAME cli.serve_refuses_architecture COMMAND rifosh serve
+        ${CMAKE_CURRENT_SOURCE_DIR}/data/small.gguf)
+    set_tests_properties(cli.serve_refuses_architecture PROPERTIES
+        ENVIRONMENT "${RIFOSH_TEST_ENV}"
+        PASS_REGULAR_EXPRESSION "architecture rftest: rifosh runs inkling2_loop, qwen4exp\n")
+endif()
+
 # Sanitizer canaries: prove that each sanitizer in this build really reports its class of bug.
 if(RIFOSH_SANITIZE)
     find_package(Threads REQUIRED)

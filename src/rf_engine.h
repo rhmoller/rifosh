@@ -2,12 +2,13 @@
 #define RF_ENGINE_H
 
 /*
- * A model behind the server: Inkling-2 (rf_forward, with the DSpark drafter if one is given) or
- * Qwen4 (rf_qwen4_forward, with the MTP drafter if one is given), chosen by the file's
- * general.architecture. The engine holds the
- * model, its tokenizer, its chat format and one sequence: tokens go in at the next positions,
- * logits or the argmax come out. The sequence goes back only to a snapshot (Qwen4's) or to
- * the start: neither model's state can simply be cut back, for the recurrent layers.
+ * A model behind the server, of a family chosen by the file's general.architecture
+ * (rf_engine_model.h, one file each): Inkling-2 (rf_engine_inkling.c: rf_forward, with the
+ * DSpark drafter if one is given) or Qwen4 (rf_engine_qwen4.c: rf_qwen4_forward, with the MTP
+ * drafter if one is given). The engine holds the model, its tokenizer, its chat format and its
+ * sequences: tokens go in at the next positions, logits or the argmax come out. A sequence goes
+ * back only to a snapshot (where the family keeps them) or to the start: neither model's state
+ * can simply be cut back, for the recurrent layers.
  */
 
 #include "rf_chat.h"
@@ -30,6 +31,8 @@ struct rf_engine_options {
     uint32_t sequences;
 };
 
+struct rf_engine_model;
+
 struct rf_engine {
     /* read-only for the caller */
     uint32_t vocab; /* token ids are below it; logits hold this many */
@@ -43,20 +46,17 @@ struct rf_engine {
     int32_t reply_header; /* the token that opens the model's turn in a chat prompt */
     /* private */
     struct rf_engine_options o;
-    struct rf_model *m;
-    struct rf_forward *f;
-    struct rf_draft_model *dm;
-    struct rf_draft *d;
-    struct rf_qwen4_model *q;
-    struct rf_qwen4_forward *qf;
+    const struct rf_engine_model *model; /* the family */
+    void *impl;                          /* and its own state */
 };
 
 /*
- * The drafting settings for a model (qwen4, or Inkling): n_draft 0 and p_min below 0 become
- * the drafter's defaults, the best measured (Inkling's DSpark: 7 drafts, 0.8; Qwen4's MTP: 3,
- * 0.5); Qwen4 drafts at most RF_QWEN4_DRAFT_MAX, and its MTP head gets few right past 3.
+ * The drafting settings for the family of a general.architecture: n_draft 0 and p_min below 0
+ * become the drafter's defaults, the best measured (Inkling's DSpark: 7 drafts, 0.8; Qwen4's
+ * MTP: 3, 0.5), and n_draft is cut to the family's most (Qwen4's RF_QWEN4_DRAFT_MAX: its MTP
+ * head gets few right past 3). An architecture rifosh does not run leaves both as they are.
  */
-void rf_engine_draft_settings(bool qwen4, uint32_t *n_draft, float *p_min);
+void rf_engine_draft_settings(const char *architecture, uint32_t *n_draft, float *p_min);
 
 /* Loads the model (and the drafter) and sets up its forward pass. False with a message. */
 [[nodiscard]] bool rf_engine_open(const struct rf_engine_options *o, struct rf_engine *e,

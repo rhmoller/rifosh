@@ -23,6 +23,8 @@ if(RIFOSH_HIP)
     add_library(rifosh_gpu STATIC
         rf_draft.c
         rf_engine.c
+        rf_engine_inkling.c
+        rf_engine_qwen4.c
         rf_forward.c
         rf_gpu.c
         rf_model.c
