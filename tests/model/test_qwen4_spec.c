@@ -334,3 +334,61 @@ RF_TEST(a_snapshot_goes_back_exactly)
     RF_CHECK(!rf_qwen4_forward_save(f));
     rf_qwen4_forward_free(f);
 }
+
+/*
+ * Past QSA's 2048 positions, at a position inside a block of 4: other tokens go in after the
+ * snapshot (into the caches by position, the pooled keys, the drafter's cache), then back to
+ * it, and the first continuation gives the same logits and drafts as the first time.
+ */
+RF_TEST(a_snapshot_forgets_what_came_after_it)
+{
+    enum {
+        LONG = 2050, /* past QSA's 2048, and 2 into a block of 4 */
+        AFTER = RF_QWEN4_BATCH_MAX
+    };
+    static int32_t tokens[LONG + AFTER];
+    static int32_t others[2 * AFTER];
+    for (size_t i = 0; i < LONG + AFTER; i++) {
+        tokens[i] = prompt[(i * 7) % PROMPT];
+    }
+    for (size_t i = 0; i < (size_t)2 * AFTER; i++) {
+        others[i] = prompt[i % PROMPT] + 1;
+    }
+    const struct rf_qwen4_forward_options o = {
+        .max_context = 4096, .drafter = true, .rewind = true, .snapshot = true};
+    struct rf_qwen4_forward *f = nullptr;
+    must(rf_qwen4_forward_create(model(), &o, &f), "rf_qwen4_forward_create");
+    must(rf_qwen4_forward_prompt(f, tokens, LONG, nullptr, nullptr), "prompt");
+    must(rf_qwen4_forward_save(f), "save");
+    const size_t logit_n = (size_t)AFTER * RF_QWEN4_VOCAB;
+    float *want = malloc(logit_n * sizeof *want);
+    float *got = malloc(logit_n * sizeof *got);
+    if (want == nullptr || got == nullptr) {
+        fprintf(stderr, "out of memory\n");
+        exit(1);
+    }
+    int32_t want_drafts[3] = {0};
+    int32_t got_drafts[3] = {0};
+    uint32_t want_made = 0;
+    uint32_t got_made = 0;
+    must(rf_qwen4_forward_batch(f, tokens + LONG, AFTER, want, nullptr), "batch");
+    must(rf_qwen4_forward_draft(f, tokens[LONG], 3, 0.0f, want_drafts, &want_made), "draft");
+    /* other tokens over the same positions and past them, drafted from too */
+    must(rf_qwen4_forward_restore(f), "restore");
+    must(rf_qwen4_forward_batch(f, others, AFTER, nullptr, nullptr), "other batch");
+    must(rf_qwen4_forward_batch(f, others + AFTER, AFTER, nullptr, nullptr), "other batch");
+    uint32_t made = 0;
+    must(rf_qwen4_forward_draft(f, others[0], 3, 0.0f, got_drafts, &made), "other draft");
+    /* back, and the first continuation again */
+    must(rf_qwen4_forward_restore(f), "restore");
+    must(rf_qwen4_forward_batch(f, tokens + LONG, AFTER, got, nullptr), "batch again");
+    must(rf_qwen4_forward_draft(f, tokens[LONG], 3, 0.0f, got_drafts, &got_made), "draft again");
+    RF_CHECK(same_logits(want, got, logit_n));
+    RF_CHECK_UINT_EQ(got_made, want_made);
+    for (uint32_t i = 0; i < want_made && i < got_made; i++) {
+        RF_CHECK_INT_EQ(got_drafts[i], want_drafts[i]);
+    }
+    free(want);
+    free(got);
+    rf_qwen4_forward_free(f);
+}
