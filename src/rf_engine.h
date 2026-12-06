@@ -24,11 +24,19 @@ struct rf_engine_options {
     const char *draft; /* or null: Inkling's DSpark drafter or Qwen4's MTP drafter */
     uint32_t context;  /* tokens */
     /* drafts a round, at most, and the drafter's least probability for one: 0 and below 0
-     * for the drafter's defaults (rf_engine_draft_settings) */
+     * for the drafter's defaults, the best measured (Inkling's DSpark: 7 drafts, 0.8; Qwen4's
+     * MTP: 3, 0.5); n_draft is cut to the family's most (Qwen4's RF_QWEN4_DRAFT_MAX: its MTP
+     * head gets few right past 3) */
     uint32_t n_draft;
     float p_min;
     /* sequences held at once (rf_engine_use), 0 meaning 1; Inkling holds one whatever */
     uint32_t sequences;
+    /* For measuring (rifosh generate); a family without one refuses it. llama.cpp's rounding of
+     * the products' inputs (both); two-tier attention, this many keys a query, and its tail
+     * (Inkling's: rf_forward_options). */
+    bool llama_rounding;
+    uint32_t tier_top;
+    bool tier_tail;
 };
 
 struct rf_engine_model;
@@ -49,14 +57,6 @@ struct rf_engine {
     const struct rf_engine_model *model; /* the family */
     void *impl;                          /* and its own state */
 };
-
-/*
- * The drafting settings for the family of a general.architecture: n_draft 0 and p_min below 0
- * become the drafter's defaults, the best measured (Inkling's DSpark: 7 drafts, 0.8; Qwen4's
- * MTP: 3, 0.5), and n_draft is cut to the family's most (Qwen4's RF_QWEN4_DRAFT_MAX: its MTP
- * head gets few right past 3). An architecture rifosh does not run leaves both as they are.
- */
-void rf_engine_draft_settings(const char *architecture, uint32_t *n_draft, float *p_min);
 
 /* Loads the model (and the drafter) and sets up its forward pass. False with a message. */
 [[nodiscard]] bool rf_engine_open(const struct rf_engine_options *o, struct rf_engine *e,

@@ -60,6 +60,9 @@ static bool fail(char *error, size_t error_size, const char *message)
 
 static bool open_model(struct rf_engine *e, char *error, size_t error_size)
 {
+    if (e->o.tier_top != 0 || e->o.tier_tail) {
+        return fail(error, error_size, "Qwen4 runs without tiers");
+    }
     struct qwen4 *q = calloc(1, sizeof *q);
     if (q == nullptr) {
         return fail(error, error_size, "out of memory");
@@ -81,6 +84,7 @@ static bool open_model(struct rf_engine *e, char *error, size_t error_size)
     }
     const bool drafter = q->m->mtp != nullptr;
     const struct rf_qwen4_forward_options fo = {.max_context = e->o.context,
+                                                .llama_rounding = e->o.llama_rounding,
                                                 .drafter = drafter,
                                                 .rewind = drafter,
                                                 .snapshot = true,

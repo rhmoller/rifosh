@@ -85,6 +85,9 @@ static bool open_model(struct rf_engine *e, char *error, size_t error_size)
         return false;
     }
     const struct rf_forward_options fo = {.max_context = e->o.context,
+                                          .llama_rounding = e->o.llama_rounding,
+                                          .tier_top = e->o.tier_top,
+                                          .tier_tail = e->o.tier_tail,
                                           .features = k->dm != nullptr,
                                           .feature_visits = {5, 23, 41, RF_VISITS}};
     if (!rf_forward_create(k->m, &fo, &k->f) ||

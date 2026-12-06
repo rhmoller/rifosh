@@ -71,12 +71,9 @@ static const struct rf_engine_model *model_of(const char *path, char *error, siz
     return model;
 }
 
-void rf_engine_draft_settings(const char *architecture, uint32_t *n_draft, float *p_min)
+/* rf_engine_options' n_draft and p_min, the family's defaults in place of 0 and below 0. */
+static void draft_settings(const struct rf_engine_model *model, uint32_t *n_draft, float *p_min)
 {
-    const struct rf_engine_model *model = model_named(architecture, strlen(architecture));
-    if (model == nullptr) {
-        return;
-    }
     if (*n_draft == 0) {
         *n_draft = model->n_draft;
     }
@@ -96,7 +93,7 @@ bool rf_engine_open(const struct rf_engine_options *o, struct rf_engine *e, char
     if (e->model == nullptr) {
         return false;
     }
-    rf_engine_draft_settings(e->model->architecture, &e->o.n_draft, &e->o.p_min);
+    draft_settings(e->model, &e->o.n_draft, &e->o.p_min);
     if (!e->model->open(e, error, error_size)) {
         rf_engine_close(e);
         return false;

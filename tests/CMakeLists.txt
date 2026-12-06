@@ -185,6 +185,12 @@ if(RIFOSH_HIP)
     set_tests_properties(cli.serve_refuses_architecture PROPERTIES
         ENVIRONMENT "${RIFOSH_TEST_ENV}"
         PASS_REGULAR_EXPRESSION "architecture rftest: rifosh runs inkling2_loop, qwen4exp\n")
+    # generate loads its model the same way, behind the engine
+    add_test(NAME cli.generate_refuses_architecture COMMAND rifosh generate
+        ${CMAKE_CURRENT_SOURCE_DIR}/data/small.gguf 1,2 -n 1)
+    set_tests_properties(cli.generate_refuses_architecture PROPERTIES
+        ENVIRONMENT "${RIFOSH_TEST_ENV}"
+        PASS_REGULAR_EXPRESSION "architecture rftest: rifosh runs inkling2_loop, qwen4exp\n")
 endif()
 
 # Sanitizer canaries: prove that each sanitizer in this build really reports its class of bug.

@@ -16,7 +16,7 @@
 
 struct rf_engine_model {
     const char *architecture; /* the file's general.architecture */
-    /* The drafter's defaults (rf_engine_draft_settings): drafts a round and the least
+    /* The drafter's defaults (rf_engine_options): drafts a round and the least
      * probability for one, the best measured; and the most drafts a round, 0 for no limit. */
     uint32_t n_draft;
     float p_min;
