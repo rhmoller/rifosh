@@ -6,16 +6,17 @@
 #
 #   quick     format check, cppcheck, the release build and its tests without the slow ones.
 #             For iterating: about a minute.
-#   commit    format check and cppcheck. Then every preset is built, which includes gcc's
-#             -fanalyzer and clang-tidy. Then release's tests but the long one (label long:
-#             test_forward_long), asan's, msan's and tsan's but the model tests (label
-#             model: they run in release, and under a sanitizer took 6 of the gate's 12
+#   commit    (the default) format check and cppcheck. Then every preset is built, which
+#             includes gcc's -fanalyzer and clang-tidy. Then release's tests but the long one
+#             (label long: test_forward_long), asan's, msan's and tsan's but the model tests
+#             (label model: they run in release, and under a sanitizer took 6 of the gate's 12
 #             minutes), and the fuzz corpus replay; of those, only the tests whose inputs
-#             changed (--changed is its default). Before each commit: seconds to 5 minutes.
-#   full      (the default) commit with every test in every preset, plus gcc's tests, a short
-#             fuzz run per target, the coverage report and the benchmark comparison. Before
-#             merging, and for milestones.
-#
+#             changed (--changed is its default). Before each commit, and all a merge to main
+#             needs: seconds when no test's inputs changed, ~5 minutes at most.
+#   full      every preset's every test, plus gcc's tests, a short fuzz run per target, the
+#             coverage report and the benchmark comparison: 20 minutes and more, the model's
+#             tests holding the GPU (stop a running server first). At most once a week, or
+#             when asked for; never a condition for committing or merging.
 #   --changed     run only the tests whose inputs changed since they last passed in that
 #                 preset (tools/changed_tests.py). Builds and static checks still run in full.
 #                 The commit tier's default.
@@ -45,7 +46,7 @@ cd "$(dirname "$0")/.."
 # $EPOCHREALTIME uses the locale's decimal separator; the arithmetic below needs a point.
 export LC_NUMERIC=C
 
-tier=full
+tier=commit
 changed=-1 # unset: the tier's default
 keep_going=0
 snapshot=0
@@ -171,7 +172,9 @@ run_tests() {
             echo "No test's inputs changed since it last passed."
             return 0
         fi
-        select=(-R "$regex")
+        # the tier's labels may leave out every changed test (test_forward_long never passes in
+        # commit, which leaves it out): nothing to run is a pass then
+        select=(-R "$regex" --no-tests=ignore)
     fi
     rm -f "$junit"
     ctest --preset "$preset" --output-junit "$PWD/$junit" "${select[@]}" "$@"

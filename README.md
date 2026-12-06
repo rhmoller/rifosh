@@ -147,8 +147,8 @@ the time of each step.
 | Tier | What | When |
 |---|---|---|
 | `quick` | format check, cppcheck, the release build, its tests without `slow` | while iterating |
-| `commit` | format check, cppcheck, every preset built (so gcc `-fanalyzer` and clang-tidy too), then of the tests whose inputs changed (`--changed`, its default): release's but the long one (label `long`), asan's, msan's and tsan's but the model tests (label `model`, which release runs), and the fuzz corpus replay | before each commit |
-| `full` (default) | every preset's every test, plus gcc's tests, each fuzz target for 10 seconds (`RIFOSH_FUZZ_SECONDS`), the coverage report and the benchmark comparison (`RIFOSH_SKIP_BENCH=1` leaves it out) | before merging, and for milestones |
+| `commit` (default) | format check, cppcheck, every preset built (so gcc `-fanalyzer` and clang-tidy too), then of the tests whose inputs changed (`--changed`, its default): release's but the long one (label `long`), asan's, msan's and tsan's but the model tests (label `model`, which release runs), and the fuzz corpus replay | before each commit, and all a merge to `main` needs |
+| `full` | every preset's every test, plus gcc's tests, each fuzz target for 10 seconds (`RIFOSH_FUZZ_SECONDS`), the coverage report and the benchmark comparison (`RIFOSH_SKIP_BENCH=1` leaves it out); 20 minutes and more, with the GPU to itself | at most once a week, or when asked for; never a condition for committing or merging |
 
 The `tidy` preset is built but its tests are not run: they would repeat asan's without the
 sanitizers.

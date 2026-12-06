@@ -206,3 +206,13 @@ already runs under asan in test_forward_batch and test_spec's small cases; what 
 the GPU's numbers, which release checks. So commit now runs release without the label long
 (test_forward_long) and the sanitizers without the label model; full runs everything. Commit:
 **264 s** (release 163, asan 25, msan 10, tsan 11, fuzz corpus 28, tidy's build 25).
+
+## The rules (2026-12-06)
+
+- `tools/check.sh` (now the commit tier by default) before each commit: the changed tests only
+  (`--changed` is its default, `--all` runs every one). Seconds when no test's inputs changed,
+  ~5 minutes at most.
+- A merge to main needs the commit gate's pass on the branch head and nothing more.
+- `tools/check.sh full` at most once a week, or when asked for. It took 20 minutes and more,
+  and holds the GPU, so a running server has to stop. It is never a condition for committing
+  or merging.
