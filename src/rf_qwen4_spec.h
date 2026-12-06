@@ -2,7 +2,7 @@
 #define RF_QWEN4_SPEC_H
 
 /*
- * Greedy decoding of Qwen4 with its MTP drafter, as rf_spec does Inkling's: the drafter
+ * Decoding Qwen4 with its MTP drafter, greedy as rf_spec does Inkling's, or sampled: the drafter
  * proposes up to n_draft tokens after the last committed one (rf_qwen4_forward_draft), the
  * model checks them all in one batch, the longest prefix that matches its own greedy picks is
  * kept (the rest taken back: rf_qwen4_forward_rewind) and its pick after it comes free. A batch
@@ -41,5 +41,19 @@ enum {
                                           size_t n_prompt, uint32_t steps, uint32_t n_draft,
                                           float p_min, rf_emit_fn emit, void *ctx,
                                           struct rf_spec_stats *stats);
+
+/*
+ * The same with a sampler (logits: RF_QWEN4_BATCH_MAX x RF_QWEN4_VOCAB floats): the batch gives
+ * each of its tokens' logits, the sampler picks from the first, and while its pick is the next
+ * draft that draft is kept and the sampler picks from its row. The first pick that is not the
+ * draft is the next token, and the drafts from there are taken back. That is plain sampling,
+ * a pick a token from the logits it has alone: the tokens are exactly those of plain decoding
+ * with the sampler, and the drafter only changes how many come from a pass. A draft is kept as
+ * often as the sampler would have picked it.
+ */
+[[nodiscard]] bool rf_qwen4_spec_sample(struct rf_qwen4_forward *f, const int32_t *prompt,
+                                        size_t n_prompt, uint32_t steps, uint32_t n_draft,
+                                        float p_min, const struct rf_spec_sampler *sampler,
+                                        rf_emit_fn emit, void *ctx, struct rf_spec_stats *stats);
 
 #endif

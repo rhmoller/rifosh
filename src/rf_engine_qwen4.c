@@ -94,6 +94,7 @@ static bool open_model(struct rf_engine *e, char *error, size_t error_size)
     }
     e->eos = e->specials.turn_ends[0]; /* <|im_end|> */
     e->drafter = drafter;
+    e->sample_rows = drafter ? RF_QWEN4_BATCH_MAX : 0;
     e->snapshots = true;
     e->sequences = rf_qwen4_forward_sequences(q->f);
     e->reply_header = e->specials.turn_ends[2]; /* <|im_start|> */
@@ -138,6 +139,14 @@ static bool speculate(void *impl, const int32_t *prompt, size_t n_prompt, uint32
                                   stats);
 }
 
+static bool speculate_sampled(void *impl, const int32_t *prompt, size_t n_prompt, uint32_t steps,
+                              uint32_t n_draft, float p_min, const struct rf_spec_sampler *sampler,
+                              rf_emit_fn emit, void *ctx, struct rf_spec_stats *stats)
+{
+    return rf_qwen4_spec_sample(of(impl)->f, prompt, n_prompt, steps, n_draft, p_min, sampler, emit,
+                                ctx, stats);
+}
+
 static bool use(void *impl, uint32_t i)
 {
     return rf_qwen4_forward_use(of(impl)->f, i);
@@ -178,6 +187,7 @@ const struct rf_engine_model rf_engine_qwen4 = {
     .prefill = prefill,
     .step = step,
     .speculate = speculate,
+    .speculate_sampled = speculate_sampled,
     .use = use,
     .save = save,
     .restore = restore,

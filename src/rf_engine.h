@@ -48,7 +48,10 @@ struct rf_engine {
     const struct rf_gguf *gguf;
     struct rf_tokenizer tokenizer;
     struct rf_chat_specials specials;
-    bool drafter;         /* greedy generation may go through rf_engine_speculate */
+    bool drafter; /* greedy generation may go through rf_engine_speculate */
+    /* Sampled generation may go through rf_engine_speculate_sampled, whose scratch is this
+     * many rows of logits; 0 if it may not (no drafter, or Inkling's). */
+    uint32_t sample_rows;
     bool snapshots;       /* rf_engine_save keeps one (Qwen4) */
     uint32_t sequences;   /* held at once: rf_engine_use's choice */
     int32_t reply_header; /* the token that opens the model's turn in a chat prompt */
@@ -108,5 +111,12 @@ enum rf_engine_snapshot {
 [[nodiscard]] bool rf_engine_speculate(struct rf_engine *e, const int32_t *prompt, size_t n_prompt,
                                        uint32_t steps, rf_emit_fn emit, void *ctx,
                                        struct rf_spec_stats *stats);
+
+/* Sampled generation with the drafter (e->sample_rows > 0): rf_qwen4_spec_sample's contract. */
+[[nodiscard]] bool rf_engine_speculate_sampled(struct rf_engine *e, const int32_t *prompt,
+                                               size_t n_prompt, uint32_t steps,
+                                               const struct rf_spec_sampler *sampler,
+                                               rf_emit_fn emit, void *ctx,
+                                               struct rf_spec_stats *stats);
 
 #endif

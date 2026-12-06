@@ -41,6 +41,9 @@ struct rf_engine_model {
                       struct rf_spec_stats *stats);
 
     /* Optional, null when the family has no such thing. */
+    bool (*speculate_sampled)(void *impl, const int32_t *prompt, size_t n_prompt, uint32_t steps,
+                              uint32_t n_draft, float p_min, const struct rf_spec_sampler *sampler,
+                              rf_emit_fn emit, void *ctx, struct rf_spec_stats *stats);
     bool (*draft_in_step)(const void *impl);                 /* a drafter of its own position */
     bool (*use)(void *impl, uint32_t i);                     /* more than one sequence */
     bool (*save)(void *impl, enum rf_engine_snapshot which); /* and the three below */

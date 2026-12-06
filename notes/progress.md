@@ -189,6 +189,11 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
 - **Decode audit fixes**: the DeltaNet recurrence split over 4x the workgroups, decode
   attention in equal chunks of what QSA keeps, and QSA's scoring and selection without
   serialized loads: 25.5K-token decode 50.1 -> 55.9 tok/s.
+- **Qwen4 drafts while sampling**: the server used the drafter for greedy requests only, and
+  the model's own defaults sample (temperature 1, top-k 20, top-p 0.95). Now the sampler picks
+  each token from a round's rows and a draft is kept where it is the pick: the same tokens as
+  plain sampling by seed, 55-57 -> 64-75 tok/s (1.11-1.37x over 8 runs, 65-81% of drafts kept).
+  [Notes](2026-12-05-qwen4.md).
 - **Qwen4: prefill passes of 2048 tokens** (were 512): 2631 tokens 1403 -> 1618 tok/s, 7896
   tokens 1347 -> 1534; decode the same. The scratch 0.4 -> 1.7 GiB. Tried and reverted: the
   per-layer embeddings gathered before layer 0 (no gain for decode, prefill 1.5% slower).

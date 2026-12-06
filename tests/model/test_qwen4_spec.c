@@ -12,6 +12,7 @@
 #include "rf_qwen4_forward.h"
 #include "rf_qwen4_forward_internal.h" /* rf_qwen4_launch: a call the test fails */
 #include "rf_qwen4_spec.h"
+#include "rf_sample.h"
 #include "rf_spec.h"
 #include "rf_test.h"
 
@@ -196,6 +197,105 @@ RF_TEST(stopping_and_going_on_gives_the_same_tokens)
         (void)same_tokens(&got, want, STEPS, "stopped after", stops[i]);
         rf_qwen4_forward_free(f);
     }
+}
+
+/* The model's default sampling (its GGUF's general.sampling.*). */
+static const struct rf_sample_params sampling = {.temperature = 1.0f, .top_p = 0.95f, .top_k = 20};
+
+static int32_t pick(void *ctx, float *logits)
+{
+    struct rf_sampler *s = ctx;
+    const int32_t token = rf_sample(s, logits);
+    rf_sampler_accept(s, token);
+    return token;
+}
+
+static float *rows_of_logits(void)
+{
+    static float *rows = nullptr;
+    if (rows == nullptr) {
+        rows = malloc((size_t)RF_QWEN4_BATCH_MAX * RF_QWEN4_VOCAB * sizeof *rows);
+        must(rows != nullptr, "malloc");
+    }
+    return rows;
+}
+
+/* Plain sampled decoding, one token at a time. */
+static void sampled(uint64_t seed, int32_t *out)
+{
+    struct rf_qwen4_forward *f = create(false, CONTEXT);
+    struct rf_sampler s;
+    must(rf_sampler_init(&s, RF_QWEN4_VOCAB, sampling, seed), "rf_sampler_init");
+    float *logits = rows_of_logits();
+    must(rf_qwen4_forward_prompt(f, prompt, PROMPT, logits, nullptr), "prompt");
+    for (int i = 0; i < STEPS; i++) {
+        out[i] = pick(&s, logits);
+        must(rf_qwen4_forward_token(f, out[i], logits, nullptr), "decode");
+    }
+    rf_sampler_free(&s);
+    rf_qwen4_forward_free(f);
+}
+
+/*
+ * Drafting while sampling gives the tokens of plain sampling with the same seed: the sampler
+ * picks each token from the logits it has alone, and a draft is kept only where it is the pick.
+ * For every draft length, and stopped (at the model's token or at a draft) and gone on.
+ */
+RF_TEST(sampled_speculation_gives_the_sampled_tokens)
+{
+    static const uint32_t drafts[] = {1, 3, RF_QWEN4_DRAFT_MAX, 3, 3, 3};
+    static const uint32_t stops[] = {STEPS, STEPS, STEPS, 1, 9, 22};
+    uint32_t accepted = 0;
+    uint32_t refused = 0;
+    for (uint64_t seed = 1; seed <= 2; seed++) {
+        int32_t want[STEPS];
+        sampled(seed, want);
+        for (size_t run = 0; run < sizeof drafts / sizeof drafts[0]; run++) {
+            struct rf_qwen4_forward *f = create(true, CONTEXT);
+            struct rf_sampler s;
+            must(rf_sampler_init(&s, RF_QWEN4_VOCAB, sampling, seed), "rf_sampler_init");
+            const struct rf_spec_sampler sampler = {
+                .pick = pick, .ctx = &s, .logits = rows_of_logits()};
+            struct rf_spec_stats st;
+            struct collected got = {.stop_after = stops[run]};
+            must(rf_qwen4_spec_sample(f, prompt, PROMPT, STEPS, drafts[run], 0.0f, &sampler,
+                                      collect, &got, &st),
+                 "rf_qwen4_spec_sample");
+            RF_CHECK_UINT_EQ(got.n, stops[run]);
+            RF_CHECK_UINT_EQ(rf_qwen4_forward_position(f), PROMPT + got.n - 1);
+            accepted += st.accepted;
+            refused += st.drafted - st.accepted;
+            if (got.n < STEPS) { /* the rest, from what the model and the sampler hold */
+                const uint32_t first = got.n;
+                got.stop_after = STEPS;
+                must(rf_qwen4_spec_sample(f, got.tokens + first - 1, 1, STEPS - first, drafts[run],
+                                          0.0f, &sampler, collect, &got, &st),
+                     "the rest");
+            }
+            RF_CHECK_UINT_EQ(got.n, STEPS);
+            (void)same_tokens(&got, want, STEPS, "sampled, run", (uint32_t)run);
+            rf_sampler_free(&s);
+            rf_qwen4_forward_free(f);
+        }
+        int32_t greedy_tokens[STEPS];
+        greedy(greedy_tokens);
+        bool differs = false;
+        for (int i = 0; i < STEPS; i++) {
+            differs = differs || want[i] != greedy_tokens[i];
+        }
+        RF_CHECK(differs); /* (it is sampling) */
+    }
+    printf("sampled: %u drafts kept, %u taken back\n", accepted, refused);
+    RF_CHECK(accepted > 0 && refused > 0);
+    /* its arguments */
+    struct rf_qwen4_forward *f = create(true, CONTEXT);
+    struct rf_spec_stats st;
+    struct collected got = {.stop_after = STEPS};
+    const struct rf_spec_sampler none = {.pick = nullptr, .logits = rows_of_logits()};
+    RF_CHECK(!rf_qwen4_spec_sample(f, prompt, PROMPT, 4, 3, 0.0f, nullptr, collect, &got, &st));
+    RF_CHECK(!rf_qwen4_spec_sample(f, prompt, PROMPT, 4, 3, 0.0f, &none, collect, &got, &st));
+    RF_CHECK_UINT_EQ(rf_qwen4_forward_position(f), 0);
+    rf_qwen4_forward_free(f);
 }
 
 /* A context with room for exactly the tokens wanted: drafts near its end are cut so that their

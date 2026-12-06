@@ -409,8 +409,8 @@ static const char usage[] =
     "       rifosh serve MODEL [--host ADDR] [--port N] [--context N] [--slots N] [--alias NAME]\n"
     "                    [--draft DRAFTER [--draft-n N] [--draft-p-min P]]\n"
     "         the OpenAI API (/v1/chat/completions, /v1/completions, /v1/models) on\n"
-    "         http://ADDR:N (default 127.0.0.1:8080), context 16384 by default; greedy\n"
-    "         requests use the drafter if given\n"
+    "         http://ADDR:N (default 127.0.0.1:8080), context 16384 by default; with a\n"
+    "         drafter Qwen4 drafts for every request, Inkling for greedy ones\n"
 #endif
     ;
 

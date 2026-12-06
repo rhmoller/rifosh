@@ -544,15 +544,30 @@ static bool decode(struct generation *g, uint32_t from)
     return true;
 }
 
+/* The sampler's token from a row of logits, for a round of drafts: as decode() takes each. */
+static int32_t pick(void *ctx, float *logits)
+{
+    struct generation *g = ctx;
+    const int32_t token = rf_sample(&g->sampler, logits);
+    rf_sampler_accept(&g->sampler, token);
+    return token;
+}
+
+/* With the drafter: the tokens decode() would give, several a pass where its drafts are right. */
 static bool speculate(struct generation *g, uint32_t from)
 {
     struct server *s = g->s;
     struct rf_spec_stats stats;
     const uint32_t room = s->o->context - g->n_prompt;
     const uint32_t steps = g->max_tokens < room ? g->max_tokens : room;
+    const struct rf_spec_sampler sampler = {.pick = pick, .ctx = g, .logits = s->logits};
     const double start = now();
-    const bool ok =
-        rf_engine_speculate(&s->e, s->seq + from, g->n_prompt - from, steps, emit, g, &stats);
+    const int32_t *prompt = s->seq + from;
+    const size_t n_prompt = g->n_prompt - from;
+    const bool ok = rf_sampler_greedy(&g->sampler)
+                        ? rf_engine_speculate(&s->e, prompt, n_prompt, steps, emit, g, &stats)
+                        : rf_engine_speculate_sampled(&s->e, prompt, n_prompt, steps, &sampler,
+                                                      emit, g, &stats);
     g->prompt_seconds += stats.prompt_seconds;
     g->generate_seconds = now() - start - stats.prompt_seconds;
     if (ok && g->n_generated == steps && !g->length) {
@@ -565,7 +580,7 @@ static bool speculate(struct generation *g, uint32_t from)
 static bool generate(struct generation *g)
 {
     struct server *s = g->s;
-    const bool drafting = s->e.drafter && rf_sampler_greedy(&g->sampler);
+    const bool drafting = s->e.drafter && (rf_sampler_greedy(&g->sampler) || s->e.sample_rows > 0);
     g->drafted = drafting;
     const uint32_t reused = reuse_or_reset(s, g->n_prompt, drafting);
     const uint32_t from = reused != UINT32_MAX ? save_points(g, reused) : UINT32_MAX;
@@ -1306,7 +1321,9 @@ static bool start_engine(struct server *s)
         ok = s->caches[i].tokens != nullptr;
     }
     s->seq = malloc((size_t)s->o->context * sizeof *s->seq);
-    s->logits = malloc((size_t)s->e.vocab * sizeof *s->logits);
+    /* a token's, or a round of drafts' rows */
+    const size_t rows = s->e.sample_rows > 0 ? s->e.sample_rows : 1;
+    s->logits = malloc(rows * s->e.vocab * sizeof *s->logits);
     if (!ok || s->seq == nullptr || s->logits == nullptr) {
         say("rifosh: out of memory");
         return false;

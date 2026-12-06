@@ -19,6 +19,20 @@
 /* Takes the next token; false to stop generating after it. */
 typedef bool (*rf_emit_fn)(void *ctx, int32_t token);
 
+/* Chooses the token at a position from its logits (the vocabulary's, which it may change). */
+typedef int32_t (*rf_pick_fn)(void *ctx, float *logits);
+
+/*
+ * A sampler in the greedy pick's place, for drafting while sampling: `pick` is called once for
+ * each token emitted, in their order, as plain sampled decoding calls its sampler. logits is
+ * scratch for a round's rows: as many times the vocabulary as a batch has tokens.
+ */
+struct rf_spec_sampler {
+    rf_pick_fn pick;
+    void *ctx;
+    float *logits;
+};
+
 enum {
     RF_SPEC_MAX_SKIP = 8, /* rounds without the drafter, at most, after it made nothing */
     RF_SPEC_N_DRAFT = 7   /* drafts a round by default */

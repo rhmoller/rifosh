@@ -5,7 +5,7 @@ and its result sent back, streaming as OpenAI clients parse it, stop strings, th
 for a continued prompt (greedy: the same tokens as a cold start), errors, and a clean SIGTERM.
 
 Then Qwen4 with its MTP drafter: greedy text drafted, stopped and continued from the cache is
-the text of a server without the drafter.
+the text of a server without the drafter, and so is an answer sampled with a seed.
 
 Usage: test_server.py RIFOSH_BINARY. Needs a GPU, and RIFOSH_MODEL and RIFOSH_DRAFT (Inkling 2
 Mini and its drafter), or RIFOSH_QWEN4 and RIFOSH_QWEN4_MTP, or both; exits 77 (skipped) with
@@ -303,6 +303,15 @@ def qwen4_greedy(s):
             "follow_cached": follow["usage"]["prompt_tokens_details"]["cached_tokens"]}
 
 
+def qwen4_sampled(s):
+    """A chat answer sampled as the model's file says (no temperature in the request), by seed."""
+    msgs = [{"role": "user", "content": "Write a short poem about the sea, then explain it."}]
+    r = s.post("/v1/chat/completions", {"messages": msgs, "seed": 7, "max_tokens": 150})[1]
+    message = r["choices"][0]["message"]
+    return {"text": message.get("reasoning_content", "") + "|" + (message.get("content") or ""),
+            "tok_s": r.get("timings", {}).get("decode_tok_s", 0)}
+
+
 QWEN4_TALKS = {"a": ["Name three primary colors.", "Which of them is warmest?", "And coolest?"],
                "b": ["What is 2 + 2?", "And times 3?"],
                "c": ["Say hello in French."],
@@ -356,13 +365,15 @@ def test_qwen4(binary):
     try:
         check(s.get("/v1/models")["data"][0]["meta"]["drafter"], "Qwen4: the drafter is on")
         drafted = qwen4_greedy(s)
+        drafted_sample = qwen4_sampled(s)
         alone = qwen4_talks(s, "aaae")
     finally:
-        code, _ = s.stop()
+        code, drafter_log = s.stop()
     check(code == 0, "Qwen4 with the drafter stops cleanly")
     s = Server(binary, free_port(), model, None, slots=2)
     try:
         plain = qwen4_greedy(s)
+        plain_sample = qwen4_sampled(s)
         mixed = qwen4_talks(s, "abacabde")
     finally:
         code, log = s.stop()
@@ -384,8 +395,16 @@ def test_qwen4(binary):
           f"({plain['follow_cached']} of the first {plain['chat_prompt']} tokens reused)")
     check(drafted["follow"] == plain["follow"] and "Jupiter" in plain["follow"],
           "Qwen4: and the answer after it, drafted, is the plain one: " + repr(plain["follow"][:60]))
+    # sampling drafts too: the sampler picks every token, and a draft is kept where it is the pick
+    check(len(drafted_sample["text"]) > 100 and drafted_sample["text"] == plain_sample["text"],
+          "Qwen4: sampled with a seed, the drafted answer is the plain one: " +
+          repr(drafted_sample["text"][:60]))
+    generations = [line for line in drafter_log.splitlines() if " generated in " in line]
+    check(generations and all("(drafted)" in line for line in generations),
+          f"Qwen4: with the drafter every generation drafts, sampled or greedy ({len(generations)})")
     print(f"  Qwen4 decode: {drafted['timings'].get('decode_tok_s', 0):.0f} tok/s drafted, "
-          f"{plain['timings'].get('decode_tok_s', 0):.0f} plain")
+          f"{plain['timings'].get('decode_tok_s', 0):.0f} plain; sampled "
+          f"{drafted_sample['tok_s']:.0f} drafted, {plain_sample['tok_s']:.0f} plain")
 
 
 def test_failed_pass(binary, model):
