@@ -146,9 +146,9 @@ static void carve_scratch(struct rf_qwen4_forward *f, struct carver *c)
 
 bool rf_qwen4_forward_reset(struct rf_qwen4_forward *f)
 {
-    f->ok = f->ok &&
-            RF_HIP_CHECK(hipMemsetAsync(f->sq->state_block, 0, f->state_bytes, f->stream)) &&
-            RF_HIP_CHECK(hipStreamSynchronize(f->stream));
+    /* a sequence a call failed on starts again here: nothing of it is kept */
+    f->sq->ok = RF_HIP_CHECK(hipMemsetAsync(f->sq->state_block, 0, f->state_bytes, f->stream)) &&
+                RF_HIP_CHECK(hipStreamSynchronize(f->stream));
     f->sq->pos = 0;
     f->sq->mpos = 0;
     f->sq->slot = 0;
@@ -156,7 +156,7 @@ bool rf_qwen4_forward_reset(struct rf_qwen4_forward *f)
     for (int k = 0; k < RF_QWEN4_SNAPSHOTS; k++) {
         f->sq->snaps[k].pos = UINT32_MAX;
     }
-    return f->ok;
+    return f->sq->ok;
 }
 
 uint32_t rf_qwen4_forward_position(const struct rf_qwen4_forward *f)
@@ -196,7 +196,7 @@ static void copy_snapshot(struct rf_qwen4_forward *f, const struct snapshot *sn,
 
 bool rf_qwen4_forward_save(struct rf_qwen4_forward *f, uint32_t snapshot)
 {
-    if (!f->ok || !f->o.snapshot || snapshot >= RF_QWEN4_SNAPSHOTS) {
+    if (!f->sq->ok || !f->o.snapshot || snapshot >= RF_QWEN4_SNAPSHOTS) {
         return false;
     }
     struct snapshot *sn = &f->sq->snaps[snapshot];
@@ -205,15 +205,15 @@ bool rf_qwen4_forward_save(struct rf_qwen4_forward *f, uint32_t snapshot)
     sn->pos = f->sq->pos;
     sn->mpos = f->sq->mpos > f->sq->pos ? f->sq->pos : f->sq->mpos;
     copy_snapshot(f, sn, true);
-    if (!f->ok) {
+    if (!f->sq->ok) {
         sn->pos = UINT32_MAX;
     }
-    return f->ok;
+    return f->sq->ok;
 }
 
 bool rf_qwen4_forward_restore(struct rf_qwen4_forward *f, uint32_t snapshot)
 {
-    if (!f->ok || snapshot >= RF_QWEN4_SNAPSHOTS) {
+    if (!f->sq->ok || snapshot >= RF_QWEN4_SNAPSHOTS) {
         return false;
     }
     struct sequence *q = f->sq;
@@ -230,7 +230,7 @@ bool rf_qwen4_forward_restore(struct rf_qwen4_forward *f, uint32_t snapshot)
             q->snaps[k].pos = UINT32_MAX;
         }
     }
-    return f->ok;
+    return f->sq->ok;
 }
 
 uint32_t rf_qwen4_forward_saved(const struct rf_qwen4_forward *f, uint32_t snapshot)
@@ -240,7 +240,7 @@ uint32_t rf_qwen4_forward_saved(const struct rf_qwen4_forward *f, uint32_t snaps
 
 bool rf_qwen4_forward_clone(struct rf_qwen4_forward *f, uint32_t from)
 {
-    if (!f->ok || from >= f->n_seqs) {
+    if (from >= f->n_seqs || !f->seqs[from].ok) {
         return false;
     }
     struct sequence *src = &f->seqs[from];
@@ -248,6 +248,7 @@ bool rf_qwen4_forward_clone(struct rf_qwen4_forward *f, uint32_t from)
     if (src == dst) {
         return true;
     }
+    dst->ok = true; /* whatever a failed call left in it is written over */
     const hipMemcpyKind kind = hipMemcpyDeviceToDevice;
     LAUNCH(f, hipMemcpyAsync(dst->state_block, src->state_block, f->state_bytes, kind, f->stream));
     if (f->snap_bytes > 0) {
@@ -263,7 +264,7 @@ bool rf_qwen4_forward_clone(struct rf_qwen4_forward *f, uint32_t from)
         dst->snaps[k].pos = src->snaps[k].pos;
         dst->snaps[k].mpos = src->snaps[k].mpos;
     }
-    return f->ok;
+    return f->sq->ok;
 }
 
 bool rf_qwen4_forward_speculates(const struct rf_qwen4_forward *f)
@@ -304,7 +305,6 @@ bool rf_qwen4_forward_create(const struct rf_qwen4_model *model,
     }
     f->m = model;
     f->o = *options;
-    f->ok = true;
     f->pools = options->max_context / RF_QWEN4_KPOOL + 1;
     f->slots = options->rewind ? BATCH + 1 : 1;
     f->n_seqs = options->sequences > 0 ? options->sequences : 1;

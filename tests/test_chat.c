@@ -17,6 +17,27 @@
 #include <stdlib.h>
 #include <string.h>
 
+/*
+ * This executable's malloc (-Wl,--wrap=malloc in tests/CMakeLists.txt): the one `fail_at` calls
+ * from now returns null, if set; every other goes to the real one.
+ */
+static long fail_at = -1;
+static long mallocs;
+
+/* Under the names the linker's --wrap gives them: the real malloc, and the one every call to
+ * malloc in this executable reaches. */
+void *real_malloc(size_t size) __asm__("__real_malloc");
+// NOLINTBEGIN(misc-use-internal-linkage): the linker has to find it
+void *wrapped_malloc(size_t size) __asm__("__wrap_malloc");
+void *wrapped_malloc(size_t size)
+{
+    if (fail_at >= 0 && mallocs++ == fail_at) {
+        return nullptr;
+    }
+    return real_malloc(size);
+}
+// NOLINTEND(misc-use-internal-linkage)
+
 /* Every case of a fixture file through rf_chat_render; how many cases and refusals. */
 static void match_fixtures(const char *path, enum rf_chat_format format, unsigned *n_cases,
                            unsigned *n_errors)
@@ -138,6 +159,59 @@ RF_TEST(blocks_split_into_reasoning_content_and_calls)
     word(&s, "after the end");
     RF_CHECK_STR_EQ(rf_buf_str(&s.content), "Checking.");
     rf_chat_stream_free(&s);
+}
+
+/*
+ * A stream fed up to a tool call's last token (`open`), then that token with its k-th malloc
+ * failing, for every k it reaches: the call is there whole, or the stream has failed. Never a
+ * call with a part missing or changed, nor a call silently gone. Whether some k lost the call
+ * to memory.
+ */
+static bool call_survives_each_malloc(const struct rf_chat_specials *sp, const struct rf_json *req,
+                                      void (*open)(struct rf_chat_stream *), int32_t last,
+                                      const char *name, const char *arguments)
+{
+    bool lost = false;
+    for (long k = 0;; k++) {
+        struct rf_chat_stream s;
+        rf_chat_stream_init(&s, sp, req);
+        open(&s);
+        mallocs = 0;
+        fail_at = k;
+        special(&s, last);
+        fail_at = -1;
+        const bool reached = mallocs > k;
+        if (s.n_calls == 1) {
+            RF_CHECK(!s.failed);
+            RF_CHECK(s.calls[0].name != nullptr && s.calls[0].arguments != nullptr);
+            if (s.calls[0].name != nullptr && s.calls[0].arguments != nullptr) {
+                RF_CHECK_STR_EQ(s.calls[0].name, name);
+                RF_CHECK_STR_EQ(s.calls[0].arguments, arguments);
+            }
+        } else {
+            RF_CHECK_UINT_EQ(s.n_calls, 0);
+            RF_CHECK(reached && s.failed);
+            lost = true;
+        }
+        rf_chat_stream_free(&s);
+        if (!reached) {
+            return lost;
+        }
+    }
+}
+
+static void open_weather_call(struct rf_chat_stream *s)
+{
+    special(s, HEADER);
+    word(s, "get_weather");
+    special(s, TOOL);
+    word(s, "{\"name\":\"get_weather\",\"args\":{\"city\":\"Oslo\",\"n\":1.50}}");
+}
+
+RF_TEST(a_call_lost_to_memory_fails_the_stream)
+{
+    RF_CHECK(call_survives_each_malloc(&specials, nullptr, open_weather_call, END, "get_weather",
+                                       "{\"city\":\"Oslo\",\"n\":1.5}"));
 }
 
 RF_TEST(utf8_split_across_tokens_waits)
@@ -273,6 +347,23 @@ RF_TEST(qwen4_spaces_inside_stay_and_effort_off_starts_in_content)
     RF_CHECK_STR_EQ(rf_buf_str(&s.content), "a  \nb");
     RF_CHECK_UINT_EQ(s.reasoning.length, 0);
     rf_chat_stream_free(&s);
+    rf_json_free(&req);
+}
+
+static void open_qwen4_call(struct rf_chat_stream *s)
+{
+    special(s, Q_THINK_END);
+    special(s, Q_CALL);
+    word(s, "\n<function=get_weather>\n<parameter=city>\nOslo\n</parameter>\n");
+    word(s, "<parameter=days>\n3\n</parameter>\n</function>\n");
+}
+
+RF_TEST(qwen4_a_call_lost_to_memory_fails_the_stream)
+{
+    struct rf_json_doc req;
+    qwen4_request(&req, weather_request);
+    RF_CHECK(call_survives_each_malloc(&qwen4, req.root, open_qwen4_call, Q_CALL_END, "get_weather",
+                                       "{\"city\":\"Oslo\",\"days\":3}"));
     rf_json_free(&req);
 }
 

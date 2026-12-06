@@ -115,6 +115,9 @@ struct rf_chat_stream {
     uint32_t n_calls;
     uint32_t called;
     bool done; /* the turn ended: stop generating */
+    /* A tool call was lost to memory: what the stream holds is not the model's whole output,
+     * and must not pass for it. */
+    bool failed;
 };
 
 /* For a request rf_chat_render took (Qwen4 reads its effort and tools, which must outlive the
@@ -125,6 +128,14 @@ void rf_chat_stream_token(struct rf_chat_stream *s, int32_t id, const char *byte
 /* At the end of generation: what is still held back (a block left open by max_tokens) out. */
 void rf_chat_stream_finish(struct rf_chat_stream *s);
 void rf_chat_stream_free(struct rf_chat_stream *s);
+
+/*
+ * Adds a tool call the stream has read (there is room: n_calls < RF_CHAT_MAX_TOOL_CALLS), its
+ * arguments' JSON text in a buffer. If the buffer failed or there is no memory for the copies,
+ * no call is added and the stream fails.
+ */
+void rf_chat_stream_call(struct rf_chat_stream *s, const char *name, size_t name_length,
+                         const struct rf_buf *arguments);
 
 /* Qwen4's part of rf_chat_stream_init, _token and _finish (rf_chat_qwen4.c). */
 void rf_chat_qwen4_begin(struct rf_chat_stream *s, const struct rf_json *request);

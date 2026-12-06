@@ -78,7 +78,12 @@ void rf_qwen4_forward_free(struct rf_qwen4_forward *f);
 [[nodiscard]] bool rf_qwen4_forward_use(struct rf_qwen4_forward *f, uint32_t sequence);
 [[nodiscard]] uint32_t rf_qwen4_forward_sequences(const struct rf_qwen4_forward *f);
 
-/* Forgets the sequence: back to position 0, states and caches cleared. */
+/*
+ * Forgets the sequence: back to position 0, states and caches cleared. A call that fails on a
+ * HIP error leaves its sequence's states half written: every call about that sequence is
+ * refused from then on, until this one or rf_qwen4_forward_clone starts it again. The other
+ * sequences are not touched by it.
+ */
 [[nodiscard]] bool rf_qwen4_forward_reset(struct rf_qwen4_forward *f);
 
 /* The position the next token will take. */
@@ -136,8 +141,8 @@ enum {
 
 /*
  * Makes the current sequence a copy of sequence `from`: its tokens, states and snapshots (a
- * copy of ~its state on the device: ~10 ms at max_context 65536). False on a HIP error or for
- * no such sequence.
+ * copy of ~its state on the device: ~10 ms at max_context 65536). False on a HIP error, for
+ * no such sequence or for one a call failed on.
  */
 [[nodiscard]] bool rf_qwen4_forward_clone(struct rf_qwen4_forward *f, uint32_t from);
 

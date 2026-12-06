@@ -88,6 +88,9 @@ struct server {
     struct rf_sample_params defaults;
     char id[128];
     uint64_t requests;
+    /* For the server's tests (RIFOSH_FAIL_STEP=N in the environment): a generation's N-th
+     * single-token pass fails, as on a HIP error. 0: none does. */
+    uint32_t fail_step;
 };
 
 /* A connection, with what has been read from it but not yet handled. */
@@ -128,15 +131,20 @@ static void send_response(struct conn *c, int status, const char *type, const st
     rf_buf_free(&head);
 }
 
-/* {"error":{"message":..,"type":..,"code":status}} */
-static void send_error(struct conn *c, int status, const char *message, bool keep_alive)
+/* {"error":{"message":..,"type":..,"code":status}}, logged with the request. */
+static void error_json(struct rf_buf *body, const struct conn *c, int status, const char *message)
 {
     say("error %d%s%s: %s", status, c->what[0] != '\0' ? " " : "", c->what, message);
-    struct rf_buf body = {0};
-    rf_buf_append_str(&body, "{\"error\":{\"message\":");
-    rf_json_write_string(&body, message, strlen(message));
-    rf_buf_printf(&body, ",\"type\":\"%s\",\"code\":%d}}",
+    rf_buf_append_str(body, "{\"error\":{\"message\":");
+    rf_json_write_string(body, message, strlen(message));
+    rf_buf_printf(body, ",\"type\":\"%s\",\"code\":%d}}",
                   status < 500 ? "invalid_request_error" : "server_error", status);
+}
+
+static void send_error(struct conn *c, int status, const char *message, bool keep_alive)
+{
+    struct rf_buf body = {0};
+    error_json(&body, c, status, message);
     send_response(c, status, "application/json", &body, keep_alive);
     rf_buf_free(&body);
 }
@@ -469,13 +477,14 @@ static bool decode(struct generation *g, uint32_t from)
     }
     const double prompt = now() - start;
     g->prompt_seconds += prompt;
-    for (;;) {
+    for (uint32_t steps = 1;; steps++) {
         const int32_t token = greedy ? next : rf_sample(&g->sampler, logits);
         rf_sampler_accept(&g->sampler, token);
         if (!emit(g, token)) {
             break;
         }
-        if (!rf_engine_step(&s->e, token, logits, greedy ? &next : nullptr)) {
+        if (!rf_engine_step(&s->e, token, logits, greedy ? &next : nullptr) ||
+            steps == s->fail_step) {
             return false;
         }
     }
@@ -584,6 +593,19 @@ static void stream_event(struct conn *c, const struct rf_buf *json)
     rf_http_sse_event(&e, rf_buf_str(json), json->length);
     (void)send_all(c, rf_buf_str(&e), e.length);
     rf_buf_free(&e);
+}
+
+/*
+ * The end of a stream that failed (message: why): the error as its last event, which OpenAI
+ * clients raise, and neither a finish_reason nor [DONE] after it. The reply did not finish,
+ * and its status line said 200 long ago.
+ */
+static void stream_failed(struct conn *c, const char *message)
+{
+    struct rf_buf b = {0};
+    error_json(&b, c, 500, message);
+    stream_event(c, &b);
+    rf_buf_free(&b);
 }
 
 static const char *finish_reason(const struct generation *g, bool tool_calls)
@@ -781,8 +803,8 @@ static void chat_finish(struct chat *ch)
     rf_buf_free(&rest);
 }
 
-/* Runs a chat request whose prompt is in s->seq. False if the forward pass failed. */
-static bool chat_run(struct chat *ch, uint32_t n_prompt, bool *keep_alive)
+/* Runs a chat request whose prompt is in s->seq, and answers it: the reply, or an error. */
+static void chat_run(struct chat *ch, uint32_t n_prompt, bool *keep_alive)
 {
     struct server *s = ch->s;
     struct generation g = {.s = s,
@@ -791,7 +813,8 @@ static bool chat_run(struct chat *ch, uint32_t n_prompt, bool *keep_alive)
                            .on_token = chat_token,
                            .ctx = ch};
     if (!rf_sampler_init(&g.sampler, s->e.vocab, ch->p->sample, ch->p->seed)) {
-        return false;
+        send_error(ch->c, 500, "out of memory", *keep_alive);
+        return;
     }
     if (ch->p->stream) {
         stream_start(ch->c);
@@ -801,13 +824,22 @@ static bool chat_run(struct chat *ch, uint32_t n_prompt, bool *keep_alive)
     const bool ok = generate(&g);
     rf_sampler_free(&g.sampler);
     chat_finish(ch);
-    if (ch->p->stream) {
+    const char *failure = nullptr;
+    if (!ok) {
+        failure = "the forward pass failed";
+    } else if (ch->out.failed) { /* without a tool call the model made, it is no reply */
+        failure = "out of memory";
+    }
+    if (failure != nullptr && ch->p->stream) {
+        stream_failed(ch->c, failure);
+    } else if (failure != nullptr) {
+        send_error(ch->c, 500, failure, *keep_alive);
+    } else if (ch->p->stream) {
         chat_stream_end(ch, &g);
-    } else if (ok) {
+    } else {
         chat_answer(ch, &g);
     }
     log_generation("chat", &g, finish_reason(&g, ch->out.n_calls > 0), ok, ch->c);
-    return ok;
 }
 
 static void handle_chat(struct server *s, struct conn *c, const struct rf_json *req,
@@ -834,9 +866,7 @@ static void handle_chat(struct server *s, struct conn *c, const struct rf_json *
     (void)snprintf(ch.id, sizeof ch.id, "chatcmpl-%llx%llx", (unsigned long long)time(nullptr),
                    (unsigned long long)s->requests);
     rf_chat_stream_init(&ch.out, &s->e.specials, req);
-    if (!chat_run(&ch, n_prompt, keep_alive) && !p.stream) {
-        send_error(c, 500, "the forward pass failed", *keep_alive);
-    }
+    chat_run(&ch, n_prompt, keep_alive);
     rf_chat_stream_free(&ch.out);
     rf_stop_free(&ch.stop);
     rf_buf_free(&ch.content);
@@ -892,7 +922,8 @@ static bool completion_token(void *ctx, int32_t token)
     return !k->stop.hit && !k->c->gone;
 }
 
-static void completion_end(struct completion *k, const struct generation *g)
+/* The text generation left held back (a possible stop string, bytes of a character) out. */
+static void completion_flush(struct completion *k)
 {
     struct rf_buf utf8 = {0};
     struct rf_buf out = {0};
@@ -902,6 +933,10 @@ static void completion_end(struct completion *k, const struct generation *g)
     completion_text(k, &out);
     rf_buf_free(&utf8);
     rf_buf_free(&out);
+}
+
+static void completion_end(struct completion *k, const struct generation *g)
+{
     struct rf_buf b = {0};
     envelope(&b, k->s, k->id, "text_completion");
     if (k->p->stream) {
@@ -986,10 +1021,13 @@ static void handle_completion(struct server *s, struct conn *c, const struct rf_
         *keep_alive = false;
     }
     const bool ok = generate(&g);
-    if (ok || p.stream) {
-        completion_end(&k, &g);
-    } else {
+    completion_flush(&k);
+    if (!ok && p.stream) {
+        stream_failed(c, "the forward pass failed");
+    } else if (!ok) {
         send_error(c, 500, "the forward pass failed", *keep_alive);
+    } else {
+        completion_end(&k, &g);
     }
     log_generation("completion", &g, finish_reason(&g, false), ok, c);
     rf_sampler_free(&g.sampler);
@@ -1203,6 +1241,11 @@ static bool start_engine(struct server *s)
         s->o->context);
     s->defaults = sampling_defaults(s->e.gguf);
     model_id(s);
+    const char *fail_step = getenv("RIFOSH_FAIL_STEP");
+    if (fail_step != nullptr) {
+        s->fail_step = (uint32_t)strtoul(fail_step, nullptr, 10);
+        say("RIFOSH_FAIL_STEP: pass %u of every generation fails", s->fail_step);
+    }
     return true;
 }
 

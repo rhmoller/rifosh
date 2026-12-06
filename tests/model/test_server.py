@@ -39,14 +39,14 @@ def free_port():
 
 
 class Server:
-    def __init__(self, binary, port, model, draft, slots=None):
+    def __init__(self, binary, port, model, draft, slots=None, env=None):
         self.base = f"http://127.0.0.1:{port}"
         drafting = ["--draft", draft] if draft else []
         slotted = ["--slots", str(slots)] if slots else []
         self.proc = subprocess.Popen(
             [binary, "serve", model, *drafting, *slotted, "--port", str(port), "--context",
              "4096"],
-            stderr=subprocess.PIPE, text=True)
+            stderr=subprocess.PIPE, text=True, env=dict(os.environ, **(env or {})))
         deadline = time.time() + 120
         while time.time() < deadline:
             if self.proc.poll() is not None:
@@ -387,6 +387,42 @@ def test_qwen4(binary):
           f"{plain['timings'].get('decode_tok_s', 0):.0f} plain")
 
 
+def test_failed_pass(binary, model):
+    """
+    A forward pass that fails in the middle of a reply (RIFOSH_FAIL_STEP=3: the third
+    single-token pass of every generation): a stream ends with an error, not as a reply that
+    finished; a request that is not streamed gets a 500; a reply too short to get there, and
+    the server afterwards, are as ever.
+    """
+    s = Server(binary, free_port(), model, None, env={"RIFOSH_FAIL_STEP": "3"})
+    try:
+        chat = {"messages": [{"role": "user", "content": "Count from one to twenty."}],
+                "temperature": 0, "max_tokens": 40}
+        text = {"prompt": "Once upon a time", "temperature": 0, "max_tokens": 40}
+        for path, body in (("/v1/chat/completions", chat), ("/v1/completions", text)):
+            status, events = s.stream(path, body)
+            chunks = [json.loads(e) for e in events if e != "[DONE]"]
+            error = chunks[-1].get("error") if chunks else None
+            check(status == 200 and len(chunks) > 1 and isinstance(error, dict) and
+                  isinstance(error.get("message"), str) and error.get("type") == "server_error",
+                  f"{path}: a stream whose pass failed ends with an error: " + repr(events[-2:]))
+            check("[DONE]" not in events and
+                  all(c["choices"][0]["finish_reason"] is None for c in chunks if c.get("choices")),
+                  f"{path}: and neither a finish_reason nor [DONE] says it finished")
+            status, r = s.post(path, body)
+            check(status == 500 and r.get("error", {}).get("type") == "server_error",
+                  f"{path}: not streamed, it is a 500")
+        status, r = s.post("/v1/completions", dict(text, max_tokens=3))
+        check(status == 200 and r["choices"][0]["finish_reason"] == "length" and
+              r["usage"]["completion_tokens"] == 3,
+              "a reply that ends before the failing pass is whole")
+    finally:
+        code, log = s.stop()
+    check(code == 0, "the server stops cleanly after failed passes")
+    check(sum("the forward pass failed" in line for line in log.splitlines()) >= 4,
+          "each failed generation is logged")
+
+
 def main():
     inkling = "RIFOSH_MODEL" in os.environ and "RIFOSH_DRAFT" in os.environ
     qwen4 = "RIFOSH_QWEN4" in os.environ and "RIFOSH_QWEN4_MTP" in os.environ
@@ -397,6 +433,7 @@ def main():
         test_inkling(sys.argv[1])
     if qwen4:
         test_qwen4(sys.argv[1])
+    test_failed_pass(sys.argv[1], os.environ["RIFOSH_MODEL" if inkling else "RIFOSH_QWEN4"])
     print(f"{len(FAILURES)} failure(s)")
     return 1 if FAILURES else 0
 

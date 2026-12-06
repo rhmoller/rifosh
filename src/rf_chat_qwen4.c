@@ -760,16 +760,6 @@ static void feed_text(struct rf_chat_stream *s, const char *bytes, size_t n, boo
     rf_buf_free(&utf8);
 }
 
-static char *copy(const char *p, size_t n)
-{
-    char *c = malloc(n + 1);
-    if (c != nullptr) {
-        memcpy(c, p, n);
-        c[n] = '\0';
-    }
-    return c;
-}
-
 /* Whether a schema's "type" is "string", or a list holding it. */
 static bool string_type(const struct rf_json *type)
 {
@@ -819,14 +809,18 @@ static bool string_parameter(const struct rf_json *tools, const char *name, size
     return false;
 }
 
-/* An argument's value as JSON: a string if the schema says so or it is not JSON. */
+/* An argument's value as JSON: a string if the schema says so or it is not JSON. Without the
+ * memory to tell, out fails: a number must not turn into a string. */
 static void argument_json(struct rf_buf *out, const char *v, size_t n, bool string)
 {
-    struct rf_json_doc doc;
+    struct rf_json_doc doc = {0};
     if (!string && rf_json_parse(v, n, &doc, nullptr, 0)) {
         rf_json_write(out, doc.root, (struct rf_json_style){.compact = true});
         rf_json_free(&doc);
         return;
+    }
+    if (doc.out_of_memory) {
+        out->failed = true;
     }
     rf_json_write_string(out, v, n);
 }
@@ -901,10 +895,8 @@ static bool parse_call(struct rf_chat_stream *s, const char *t, size_t n)
                       string_parameter(s->tools, name, name_length, param, param_length));
     }
     rf_buf_append_char(&args, '}');
-    if (ok && !args.failed) {
-        struct rf_chat_tool_call *call = &s->calls[s->n_calls++];
-        call->name = copy(name, name_length);
-        call->arguments = copy(rf_buf_str(&args), args.length);
+    if (ok) {
+        rf_chat_stream_call(s, name, name_length, &args);
     }
     rf_buf_free(&args);
     return ok;

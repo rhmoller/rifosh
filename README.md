@@ -71,6 +71,8 @@ it, as does one that resends or edits its last reply, and a new one takes the sl
 longest ago. A Qwen4 slot at `--context 65536` takes ~2.2 GiB with the drafter. Greedy
 requests (temperature 0) use the drafter if one is loaded. Options: `--host`, `--port`
 (default 127.0.0.1:8080), `--context` (default 16384), `--alias` (the model's id in the API). The log, with timings for each request, goes to stderr.
+A reply that fails part way (a forward pass that fails, or no memory for a tool call) is a 500;
+streamed, it ends with an `{"error": ...}` event in place of a `finish_reason` and `[DONE]`.
 See [notes/2026-12-05-server.md](notes/2026-12-05-server.md).
 
 ## Requirements

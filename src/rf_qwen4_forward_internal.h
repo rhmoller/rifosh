@@ -94,6 +94,10 @@ struct snapshot {
  * recurrent states and the drafter's, all on the device but `tokens`.
  */
 struct sequence {
+    /* No call on it has failed since its last reset (or since it became a sound one's clone).
+     * A failed call leaves its states half written, so every later call is refused; the
+     * other sequences are as they were. */
+    bool ok;
     uint32_t pos; /* the batch's first position */
     /* The recurrent states (convolution histories, delta rule) are rings of f->slots (1, or
      * BATCH + 1 with o.rewind: rf_qwen4_ring); the sequence's are in slot `slot`. */
@@ -126,7 +130,6 @@ struct rf_qwen4_forward {
     struct rf_qwen4_forward_options o;
     hipStream_t stream;
     bool stream_made;
-    bool ok;
     uint32_t n;            /* the batch's tokens */
     uint32_t slots;        /* of each ring */
     size_t state_bytes;    /* a sequence's state_block */
@@ -147,9 +150,9 @@ struct rf_qwen4_forward {
     uint32_t rows[(size_t)RF_QWEN4_PLE_HEADS * PREFILL]; /* the gathers' rows */
 };
 
-/* Notes a failed call (what: its text) on stderr and fails f: every later LAUNCH is skipped,
- * and the call in progress returns false. */
+/* Notes a failed call (what: its text) on stderr and fails f's current sequence: every later
+ * LAUNCH is skipped, and the call in progress returns false. */
 void rf_qwen4_launch(struct rf_qwen4_forward *f, hipError_t err, const char *what);
-#define LAUNCH(f, expr) rf_qwen4_launch((f), (f)->ok ? (expr) : hipSuccess, #expr)
+#define LAUNCH(f, expr) rf_qwen4_launch((f), (f)->sq->ok ? (expr) : hipSuccess, #expr)
 
 #endif

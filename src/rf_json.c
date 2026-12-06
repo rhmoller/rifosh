@@ -61,6 +61,7 @@ struct parser {
     size_t i;
     struct rf_json_doc *doc;
     const char *error;
+    bool out_of_memory;
 };
 
 static bool fail(struct parser *p, const char *what)
@@ -69,6 +70,12 @@ static bool fail(struct parser *p, const char *what)
         p->error = what;
     }
     return false;
+}
+
+static bool fail_memory(struct parser *p)
+{
+    p->out_of_memory = true;
+    return fail(p, "out of memory");
 }
 
 static void skip_space(struct parser *p)
@@ -245,7 +252,7 @@ static bool string(struct parser *p, const char **out, size_t *out_length)
     }
     char *d = arena_alloc(p->doc, end - p->i + 1);
     if (d == nullptr) {
-        return fail(p, "out of memory");
+        return fail_memory(p);
     }
     size_t len = 0;
     while (p->i < end) {
@@ -349,7 +356,7 @@ static bool number(struct parser *p, struct rf_json *v)
     const size_t len = p->i - start;
     char *text = arena_alloc(p->doc, len + 1);
     if (text == nullptr) {
-        return fail(p, "out of memory");
+        return fail_memory(p);
     }
     memcpy(text, p->s + start, len);
     text[len] = '\0';
@@ -478,7 +485,7 @@ static bool parse(struct parser *p, struct rf_json **root)
         }
         struct rf_json *v = arena_alloc(p->doc, sizeof *v);
         if (v == nullptr) {
-            return fail(p, "out of memory");
+            return fail_memory(p);
         }
         *v = (struct rf_json){0};
         if (depth > 0 && stack[depth - 1].node->type == RF_JSON_OBJECT && !member_key(p, v)) {
@@ -541,6 +548,7 @@ bool rf_json_parse(const char *text, size_t length, struct rf_json_doc *doc, cha
     if (!ok) {
         report(error, error_size, p.error, p.i);
         rf_json_free(doc);
+        doc->out_of_memory = p.out_of_memory;
         return false;
     }
     doc->root = root;

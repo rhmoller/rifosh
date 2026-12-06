@@ -32,9 +32,9 @@ static_assert(RF_QWEN4_BATCH_MAX + 0 <= RF_QWEN4_TOKENS_MAX + 0 &&
 
 void rf_qwen4_launch(struct rf_qwen4_forward *f, hipError_t err, const char *what)
 {
-    if (f->ok && err != hipSuccess) {
+    if (f->sq->ok && err != hipSuccess) {
         (void)fprintf(stderr, "rifosh: %s failed: %s\n", what, hipGetErrorString(err));
-        f->ok = false;
+        f->sq->ok = false;
     }
 }
 
@@ -42,11 +42,11 @@ void rf_qwen4_launch(struct rf_qwen4_forward *f, hipError_t err, const char *wha
 static void trace(struct rf_qwen4_forward *f, const char *name, int layer, int nth, void *data,
                   size_t count)
 {
-    if (f->o.trace == nullptr || !f->ok) {
+    if (f->o.trace == nullptr || !f->sq->ok) {
         return;
     }
     LAUNCH(f, hipStreamSynchronize(f->stream));
-    if (f->ok) {
+    if (f->sq->ok) {
         f->o.trace(f->o.trace_ctx, name, layer, nth, data, count * f->n);
     }
 }
@@ -61,7 +61,7 @@ static const float *product_input(struct rf_qwen4_forward *f, enum rf_qtype type
     }
     const uint32_t n = k * inputs;
     if (n > ROUNDED_MAX) {
-        f->ok = false;
+        f->sq->ok = false;
         return x;
     }
     if (type == RF_BF16) {
@@ -120,7 +120,7 @@ static void product_tile(struct rf_qwen4_forward *f, const struct rf_weight *w, 
         }
         break;
     default:
-        f->ok = false;
+        f->sq->ok = false;
     }
 }
 
@@ -750,13 +750,13 @@ static void gather(struct rf_qwen4_forward *f, const uint8_t *table, enum rf_qty
 {
     float *host = f->host_rows;
     if ((size_t)count * n > sizeof f->host_rows / sizeof *host) {
-        f->ok = false;
+        f->sq->ok = false;
         return;
     }
     for (uint32_t r = 0; r < count; r++) {
         if (!rf_dequantize(type, table + (size_t)rows[r] * row_bytes,
                            n / rf_qtype_block_weights(type), host + (size_t)r * n)) {
-            f->ok = false;
+            f->sq->ok = false;
         }
     }
     /* synchronous: the staging rows are reused by the next gather */
@@ -850,7 +850,7 @@ static void keep_rows(struct rf_qwen4_forward *f)
     flush_post(f);
     const size_t row = f->sq->pos + 1 - f->sq->mpos;
     if (row + f->n > PREFILL + 1) {
-        f->ok = false;
+        f->sq->ok = false;
         return;
     }
     LAUNCH(f, hipMemcpyAsync(f->sq->h_rows + row * WIDTH, f->s.res,
@@ -951,7 +951,7 @@ static void mtp_pass(struct rf_qwen4_forward *f, const int32_t *tokens, uint32_t
 static void catch_up(struct rf_qwen4_forward *f)
 {
     const uint32_t total = f->sq->pos - f->sq->mpos;
-    for (uint32_t done = 0; done < total && f->ok;) {
+    for (uint32_t done = 0; done < total && f->sq->ok;) {
         const uint32_t n = total - done < MTP_CHUNK ? total - done : MTP_CHUNK;
         mtp_pass(f, f->sq->tokens + f->sq->mpos + done, n, f->sq->mpos + done,
                  f->sq->h_rows + (size_t)done * WIDTH, false);
@@ -966,7 +966,7 @@ static void catch_up(struct rf_qwen4_forward *f)
 static bool run(struct rf_qwen4_forward *f, const int32_t *tokens, uint32_t n, uint32_t most,
                 bool last, float *logits, int32_t *argmax)
 {
-    if (!f->ok || n == 0 || n > most || n > f->o.max_context - f->sq->pos) {
+    if (!f->sq->ok || n == 0 || n > most || n > f->o.max_context - f->sq->pos) {
         return false;
     }
     for (uint32_t t = 0; t < n; t++) {
@@ -986,7 +986,7 @@ static bool run(struct rf_qwen4_forward *f, const int32_t *tokens, uint32_t n, u
     f->n = n;
     f->post_inject = nullptr;
     embed(f, tokens);
-    for (int il = 0; il < RF_QWEN4_LAYERS && f->ok; il++) {
+    for (int il = 0; il < RF_QWEN4_LAYERS && f->sq->ok; il++) {
         if (il == RF_QWEN4_PLE_LAYER) {
             ple(f, il);
         }
@@ -1012,7 +1012,7 @@ static bool run(struct rf_qwen4_forward *f, const int32_t *tokens, uint32_t n, u
     }
     output(f, logits, argmax);
     LAUNCH(f, hipStreamSynchronize(f->stream));
-    if (f->ok) {
+    if (f->sq->ok) {
         f->sq->rewindable = n < f->slots;
         f->sq->last_pos = f->sq->pos;
         f->sq->last_slot = f->sq->slot;
@@ -1020,12 +1020,12 @@ static bool run(struct rf_qwen4_forward *f, const int32_t *tokens, uint32_t n, u
         f->sq->pos += n;
         f->sq->slot = (f->sq->slot + n) % f->slots;
     }
-    return f->ok;
+    return f->sq->ok;
 }
 
 bool rf_qwen4_forward_rewind(struct rf_qwen4_forward *f, uint32_t keep)
 {
-    if (!f->ok || !f->sq->rewindable || keep == 0 || keep > f->sq->last_n) {
+    if (!f->sq->ok || !f->sq->rewindable || keep == 0 || keep > f->sq->last_n) {
         return false;
     }
     f->sq->pos = f->sq->last_pos + keep;
@@ -1074,7 +1074,7 @@ bool rf_qwen4_forward_draft(struct rf_qwen4_forward *f, int32_t next, uint32_t n
                             int32_t *drafts, uint32_t *made)
 {
     *made = 0;
-    if (!f->o.drafter || !f->ok || n == 0 || n > RF_QWEN4_DRAFT_MAX || next < 0 ||
+    if (!f->o.drafter || !f->sq->ok || n == 0 || n > RF_QWEN4_DRAFT_MAX || next < 0 ||
         next >= RF_QWEN4_VOCAB || !(p_min >= 0.0f && p_min <= 1.0f) || f->sq->pos == 0) {
         return false;
     }
@@ -1086,7 +1086,7 @@ bool rf_qwen4_forward_draft(struct rf_qwen4_forward *f, int32_t next, uint32_t n
     const uint32_t room = f->sq->pos < f->o.max_context ? f->o.max_context - f->sq->pos - 1 : 0;
     const uint32_t most = n < room ? n : room;
     int32_t token = next;
-    for (uint32_t i = 0; i < most && f->ok; i++) {
+    for (uint32_t i = 0; i < most && f->sq->ok; i++) {
         mtp_pass(f, &token, 1, f->sq->pos + i, i == 0 ? f->sq->h_rows : f->h_draft, true);
         int32_t pick = -1;
         float p = 0.0f;
@@ -1094,7 +1094,7 @@ bool rf_qwen4_forward_draft(struct rf_qwen4_forward *f, int32_t next, uint32_t n
                hipMemcpyAsync(&pick, f->s.argmax, sizeof pick, hipMemcpyDeviceToHost, f->stream));
         LAUNCH(f, hipMemcpyAsync(&p, f->s.top_p, sizeof p, hipMemcpyDeviceToHost, f->stream));
         LAUNCH(f, hipStreamSynchronize(f->stream));
-        if (!f->ok || pick < 0 || p < p_min) {
+        if (!f->sq->ok || pick < 0 || p < p_min) {
             break;
         }
         drafts[i] = pick;
@@ -1106,5 +1106,5 @@ bool rf_qwen4_forward_draft(struct rf_qwen4_forward *f, int32_t next, uint32_t n
     if (most > 0) {
         f->sq->mpos = f->sq->pos + 1;
     }
-    return f->ok;
+    return f->sq->ok;
 }

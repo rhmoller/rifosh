@@ -24,6 +24,8 @@ rifosh_add_test(test_json test_json.c)
 rifosh_add_test(test_http test_http.c)
 rifosh_add_test(test_sample test_sample.c)
 rifosh_add_test(test_chat test_chat.c)
+# its own malloc in front of the real one, to fail the allocations of a tool call one by one
+target_link_options(test_chat PRIVATE -Wl,--wrap=malloc)
 target_link_libraries(test_quant PRIVATE m)
 
 # GPU tests run on the real GPU in every preset built with RIFOSH_HIP, and report "Not Run"

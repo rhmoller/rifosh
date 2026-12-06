@@ -51,10 +51,11 @@ struct rf_json_block;
 struct rf_json_doc {
     struct rf_json *root;
     struct rf_json_block *blocks;
+    bool out_of_memory; /* the parse failed for lack of memory, not for what the text says */
 };
 
-/* Parses all of text (whitespace around the value allowed). On failure the doc is empty and
- * error says where. */
+/* Parses all of text (whitespace around the value allowed). On failure the doc is empty but
+ * for out_of_memory, and error says where. */
 [[nodiscard]] bool rf_json_parse(const char *text, size_t length, struct rf_json_doc *doc,
                                  char *error, size_t error_size);
 void rf_json_free(struct rf_json_doc *doc);

@@ -10,6 +10,7 @@
 #include "rf_gpu.h"
 #include "rf_qwen4.h"
 #include "rf_qwen4_forward.h"
+#include "rf_qwen4_forward_internal.h" /* rf_qwen4_launch: a call the test fails */
 #include "rf_qwen4_spec.h"
 #include "rf_spec.h"
 #include "rf_test.h"
@@ -580,5 +581,86 @@ RF_TEST(a_clone_goes_back_to_the_head)
     RF_CHECK_UINT_EQ(rf_qwen4_forward_position(f), REPLY);
     rf_qwen4_forward_free(f);
     free(want);
+    free(got);
+}
+
+/* Fails the call in progress on the current sequence, as a HIP launch that failed does. */
+static void fail_a_launch(struct rf_qwen4_forward *f)
+{
+    rf_qwen4_launch(f, hipErrorInvalidValue, "a launch (failed by the test)");
+}
+
+/*
+ * A failed call costs its sequence, and only it: the other goes on with the bits it gives
+ * alone, and is not cloned from the failed one. The failed one refuses every call until a
+ * reset, then gives what a fresh one gives; a clone of a sound one brings it back too.
+ */
+RF_TEST(a_failed_call_costs_its_sequence_until_a_reset)
+{
+    enum {
+        N = RF_QWEN4_BATCH_MAX,
+        BOTH = 2 * N
+    };
+    static int32_t tokens[BOTH];
+    for (size_t i = 0; i < BOTH; i++) {
+        tokens[i] = prompt[(i * 5 + 2) % PROMPT];
+    }
+    const size_t logit_n = (size_t)N * RF_QWEN4_VOCAB;
+    float *first = malloc(logit_n * sizeof *first);
+    float *second = malloc(logit_n * sizeof *second);
+    float *got = malloc(logit_n * sizeof *got);
+    if (first == nullptr || second == nullptr || got == nullptr) {
+        fprintf(stderr, "out of memory\n");
+        exit(1);
+    }
+    const struct rf_qwen4_forward_options o = {
+        .max_context = CONTEXT, .drafter = true, .rewind = true, .snapshot = true, .sequences = 2};
+    struct rf_qwen4_forward *f = nullptr;
+    must(rf_qwen4_forward_create(model(), &o, &f), "rf_qwen4_forward_create");
+    /* what two batches give, on a sequence nothing went wrong with */
+    must(rf_qwen4_forward_batch(f, tokens, N, first, nullptr), "the first batch");
+    must(rf_qwen4_forward_batch(f, tokens + N, N, second, nullptr), "the second batch");
+    must(rf_qwen4_forward_reset(f), "reset");
+
+    must(rf_qwen4_forward_use(f, 1), "use");
+    must(rf_qwen4_forward_batch(f, tokens, N, got, nullptr), "sequence 1's first batch");
+    RF_CHECK(same_logits(first, got, logit_n));
+    must(rf_qwen4_forward_use(f, 0), "use");
+    must(rf_qwen4_forward_batch(f, tokens, N, nullptr, nullptr), "sequence 0's first batch");
+    must(rf_qwen4_forward_save(f, 0), "save");
+    fail_a_launch(f);
+    int32_t drafts[RF_QWEN4_DRAFT_MAX];
+    uint32_t made = 0;
+    RF_CHECK(!rf_qwen4_forward_batch(f, tokens + N, N, got, nullptr));
+    RF_CHECK(!rf_qwen4_forward_prompt(f, tokens + N, N, got, nullptr));
+    RF_CHECK(!rf_qwen4_forward_rewind(f, 1));
+    RF_CHECK(!rf_qwen4_forward_draft(f, tokens[0], 3, 0.0f, drafts, &made));
+    RF_CHECK(!rf_qwen4_forward_save(f, 1));
+    RF_CHECK(!rf_qwen4_forward_restore(f, 0));
+
+    /* sequence 1 goes on as if nothing happened, and takes nothing from sequence 0 */
+    must(rf_qwen4_forward_use(f, 1), "use");
+    RF_CHECK(!rf_qwen4_forward_clone(f, 0));
+    RF_CHECK_UINT_EQ(rf_qwen4_forward_position(f), N);
+    RF_CHECK(rf_qwen4_forward_batch(f, tokens + N, N, got, nullptr));
+    RF_CHECK(same_logits(second, got, logit_n));
+
+    /* sequence 0 is still failed after the other's calls; a reset starts it again */
+    must(rf_qwen4_forward_use(f, 0), "use");
+    RF_CHECK(!rf_qwen4_forward_batch(f, tokens + N, N, got, nullptr));
+    RF_CHECK(rf_qwen4_forward_reset(f));
+    RF_CHECK_UINT_EQ(rf_qwen4_forward_position(f), 0);
+    RF_CHECK(rf_qwen4_forward_batch(f, tokens, N, got, nullptr));
+    RF_CHECK(same_logits(first, got, logit_n));
+
+    /* and so does a clone of a sound sequence: it goes on where that one is */
+    fail_a_launch(f);
+    RF_CHECK(!rf_qwen4_forward_batch(f, tokens + N, N, got, nullptr));
+    RF_CHECK(rf_qwen4_forward_clone(f, 1));
+    RF_CHECK_UINT_EQ(rf_qwen4_forward_position(f), BOTH);
+    RF_CHECK(rf_qwen4_forward_batch(f, tokens, N, nullptr, nullptr));
+    rf_qwen4_forward_free(f);
+    free(first);
+    free(second);
     free(got);
 }

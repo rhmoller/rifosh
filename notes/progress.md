@@ -189,6 +189,11 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
 - **Decode audit fixes**: the DeltaNet recurrence split over 4x the workgroups, decode
   attention in equal chunks of what QSA keeps, and QSA's scoring and selection without
   serialized loads: 25.5K-token decode 50.1 -> 55.9 tok/s.
+- **Failures that passed for something else**: a failed Qwen4 call costs its sequence until a
+  reset, not every slot until a restart; a stream whose pass failed ends with an error, not
+  `finish_reason: "stop"`; a tool call there is no memory for fails the reply, where it was a
+  null the server read. Each from a test that failed first.
+  [Notes](2026-12-05-server.md).
 - **Several cached conversations**: `serve --slots N` (default 4) keeps N Qwen4 sequences
   (~2.2 GiB each at 65K): a turn goes on from its own conversation's cache whatever ran in
   between, and a new conversation starts from another's tools (botface: 3,468 tokens).

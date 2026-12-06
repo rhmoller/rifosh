@@ -574,8 +574,23 @@ static char *copy(const char *p, size_t n)
     return c;
 }
 
+void rf_chat_stream_call(struct rf_chat_stream *s, const char *name, size_t name_length,
+                         const struct rf_buf *arguments)
+{
+    char *its_name = arguments->failed ? nullptr : copy(name, name_length);
+    char *its_arguments =
+        its_name != nullptr ? copy(rf_buf_str(arguments), arguments->length) : nullptr;
+    if (its_arguments == nullptr) {
+        free(its_name);
+        s->failed = true;
+        return;
+    }
+    s->calls[s->n_calls++] =
+        (struct rf_chat_tool_call){.name = its_name, .arguments = its_arguments};
+}
+
 /* A finished tool call's JSON: {"name": NAME, "args": {...}} to a call; anything else is shown
- * as content, as it came. */
+ * as content, as it came. Without the memory to read it, the stream fails. */
 static void end_tool(struct rf_chat_stream *s)
 {
     struct rf_buf text = {0};
@@ -587,14 +602,14 @@ static void end_tool(struct rf_chat_stream *s)
     if (parsed) {
         name = rf_json_get(doc.root, "name");
         args = rf_json_get(doc.root, "args");
+    } else if (doc.out_of_memory) {
+        s->failed = true;
     }
     if (is_string(name) && args != nullptr && args->type == RF_JSON_OBJECT &&
         s->n_calls < RF_CHAT_MAX_TOOL_CALLS) {
         struct rf_buf a = {0};
         rf_json_write(&a, args, (struct rf_json_style){.compact = true});
-        struct rf_chat_tool_call *call = &s->calls[s->n_calls++];
-        call->name = copy(name->text, name->length);
-        call->arguments = copy(rf_buf_str(&a), a.length);
+        rf_chat_stream_call(s, name->text, name->length, &a);
         rf_buf_free(&a);
     } else {
         rf_buf_append(&s->content, rf_buf_str(&text), text.length);
