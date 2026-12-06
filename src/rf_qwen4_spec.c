@@ -14,21 +14,6 @@ static double now(void)
     return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
 }
 
-/* The prompt in prefill passes; next gets the model's pick after it. */
-static bool prefill(struct rf_qwen4_forward *f, const int32_t *prompt, size_t n_prompt,
-                    int32_t *next)
-{
-    for (size_t at = 0; at < n_prompt;) {
-        const size_t left = n_prompt - at;
-        const uint32_t n = left < RF_QWEN4_PREFILL_MAX ? (uint32_t)left : RF_QWEN4_PREFILL_MAX;
-        if (!rf_qwen4_forward_prefill(f, prompt + at, n, nullptr, n == left ? next : nullptr)) {
-            return false;
-        }
-        at += n;
-    }
-    return true;
-}
-
 /* A round's batch: next, then its drafts. */
 struct spec_round {
     int32_t batch[RF_QWEN4_BATCH_MAX];
@@ -77,7 +62,7 @@ bool rf_qwen4_spec_generate(struct rf_qwen4_forward *f, const int32_t *prompt, s
     }
     const double start = now();
     int32_t next = 0;
-    if (!prefill(f, prompt, n_prompt, &next)) {
+    if (!rf_qwen4_forward_prompt(f, prompt, n_prompt, nullptr, &next)) {
         return false;
     }
     stats->prompt_seconds = now() - start;

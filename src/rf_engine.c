@@ -193,15 +193,14 @@ bool rf_engine_reset(struct rf_engine *e)
 bool rf_engine_prefill(struct rf_engine *e, const int32_t *tokens, uint32_t n, float *logits,
                        int32_t *argmax)
 {
-    const uint32_t most = e->qf != nullptr ? RF_QWEN4_PREFILL_MAX : RF_PREFILL_MAX;
+    if (e->qf != nullptr) {
+        return n == 0 || rf_qwen4_forward_prompt(e->qf, tokens, n, logits, argmax);
+    }
     for (uint32_t at = 0; at < n;) {
-        const uint32_t k = n - at < most ? n - at : most;
+        const uint32_t k = n - at < RF_PREFILL_MAX ? n - at : RF_PREFILL_MAX;
         const bool last = at + k == n;
-        float *l = last ? logits : nullptr;
-        int32_t *a = last ? argmax : nullptr;
-        const bool ok = e->qf != nullptr ? rf_qwen4_forward_prefill(e->qf, tokens + at, k, l, a)
-                                         : rf_forward_prefill(e->f, tokens + at, k, l, a);
-        if (!ok) {
+        if (!rf_forward_prefill(e->f, tokens + at, k, last ? logits : nullptr,
+                                last ? argmax : nullptr)) {
             return false;
         }
         at += k;

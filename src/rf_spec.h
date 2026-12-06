@@ -27,6 +27,14 @@ enum {
 /* a draft's least probability by default */
 #define RF_SPEC_P_MIN 0.8f
 
+struct rf_spec_stats {
+    uint32_t rounds;   /* target passes after the prompt */
+    uint32_t skipped;  /* of them, without asking the drafter */
+    uint32_t drafted;  /* tokens proposed (up to n_draft a round, fewer under p_min) */
+    uint32_t accepted; /* of them, kept */
+    double prompt_seconds;
+};
+
 /*
  * When to leave the drafter out. After a round whose drafter made nothing, the next rounds do
  * not ask it (on prose such rounds come in runs, and a drafter costs a few ms a round even
@@ -38,21 +46,11 @@ struct rf_spec_backoff {
     uint32_t skip;
 };
 
-struct rf_spec_stats;
-
 /* Whether this round asks the drafter; a round that does not is counted as skipped. */
 [[nodiscard]] bool rf_spec_backoff_ask(struct rf_spec_backoff *b, struct rf_spec_stats *stats);
 
 /* What the drafter made when asked: how many drafts. */
 void rf_spec_backoff_made(struct rf_spec_backoff *b, uint32_t made);
-
-struct rf_spec_stats {
-    uint32_t rounds;   /* target passes after the prompt */
-    uint32_t skipped;  /* of them, without asking the drafter */
-    uint32_t drafted;  /* tokens proposed (up to n_draft a round, fewer under p_min) */
-    uint32_t accepted; /* of them, kept */
-    double prompt_seconds;
-};
 
 /*
  * Feeds the prompt (at least one token) to the target, which must have been created with

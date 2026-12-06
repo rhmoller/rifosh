@@ -109,14 +109,14 @@ struct rf_qwen4_forward {
 
     void *state_block; /* everything below, in one allocation */
     size_t state_bytes;
-    float *conv_history[RF_QWEN4_LAYERS]; /* DeltaNet: 8192 x 3, a slot */
-    float *ssm_state[RF_QWEN4_LAYERS];    /* DeltaNet: 32 x 128 x 128, a slot */
+    float *conv_history[RF_QWEN4_LAYERS]; /* DeltaNet: `slots` of 8192 x 3 */
+    float *ssm_state[RF_QWEN4_LAYERS];    /* DeltaNet: `slots` of 32 x 128 x 128 */
     /* attention (and the drafter's, at MTP): max_context x 512, f16 */
     uint16_t *k_cache[RF_QWEN4_LAYERS + 1];
     uint16_t *v_cache[RF_QWEN4_LAYERS + 1];
     uint16_t *idx_raw[RF_QWEN4_LAYERS + 1];    /* QSA: max_context x 128 raw indexer keys, f16 */
     uint16_t *idx_pooled[RF_QWEN4_LAYERS + 1]; /* and a pooled key a block of 4 */
-    float *ple_history;                        /* WIDTH x 9, a slot */
+    float *ple_history;                        /* `slots` of WIDTH x 9 */
     float *h_rows;                             /* the drafter's: (PREFILL + 1) x WIDTH */
     size_t pools;                              /* blocks of max_context */
 
@@ -1139,6 +1139,25 @@ bool rf_qwen4_forward_prefill(struct rf_qwen4_forward *f, const int32_t *tokens,
     return run(f, tokens, n, PREFILL, true, logits, argmax);
 }
 
+bool rf_qwen4_forward_prompt(struct rf_qwen4_forward *f, const int32_t *tokens, size_t n,
+                             float *logits, int32_t *argmax)
+{
+    if (n == 0) {
+        return false;
+    }
+    for (size_t at = 0; at < n;) {
+        const size_t left = n - at;
+        const uint32_t k = left < PREFILL ? (uint32_t)left : PREFILL;
+        const bool last = k == left;
+        if (!rf_qwen4_forward_prefill(f, tokens + at, k, last ? logits : nullptr,
+                                      last ? argmax : nullptr)) {
+            return false;
+        }
+        at += k;
+    }
+    return true;
+}
+
 bool rf_qwen4_forward_token(struct rf_qwen4_forward *f, int32_t token, float *logits,
                             int32_t *argmax)
 {
@@ -1176,9 +1195,11 @@ bool rf_qwen4_forward_draft(struct rf_qwen4_forward *f, int32_t next, uint32_t n
         (*made)++;
         token = pick;
     }
-    /* next's position is the drafter's now; the later ones are the drafts', which the next
-     * catch-up writes over */
-    f->mpos = f->pos + 1;
+    /* next's position is the drafter's now (if it drafted at all); the later ones are the
+     * drafts', which the next catch-up writes over */
+    if (most > 0) {
+        f->mpos = f->pos + 1;
+    }
     return f->ok;
 }
 

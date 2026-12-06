@@ -88,6 +88,11 @@ void rf_qwen4_forward_free(struct rf_qwen4_forward *f);
 [[nodiscard]] bool rf_qwen4_forward_prefill(struct rf_qwen4_forward *f, const int32_t *tokens,
                                             uint32_t n, float *logits, int32_t *argmax);
 
+/* A prompt of any length (at least 1 token) in passes of rf_qwen4_forward_prefill; logits and
+ * argmax for its last token, as there. */
+[[nodiscard]] bool rf_qwen4_forward_prompt(struct rf_qwen4_forward *f, const int32_t *tokens,
+                                           size_t n, float *logits, int32_t *argmax);
+
 /*
  * Takes back the end of the last pass (options.rewind): keeps its first `keep` tokens (1 to
  * the pass's n), as if it had been a pass of those alone; their logits stand. Only after a pass

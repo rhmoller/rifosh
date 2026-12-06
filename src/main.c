@@ -367,14 +367,8 @@ static int run_generate_qwen4(const struct generate_args *a, const struct rf_qwe
         print_token(vocab, a->prompt[i]);
     }
     const double start = now();
-    bool ok = true;
     int32_t next = 0;
-    for (size_t at = 0; at < a->prompt_count && ok;) {
-        const size_t left = a->prompt_count - at;
-        const uint32_t n = left < RF_QWEN4_PREFILL_MAX ? (uint32_t)left : RF_QWEN4_PREFILL_MAX;
-        ok = rf_qwen4_forward_prefill(f, a->prompt + at, n, nullptr, n == left ? &next : nullptr);
-        at += n;
-    }
+    bool ok = rf_qwen4_forward_prompt(f, a->prompt, a->prompt_count, nullptr, &next);
     const double prompt_done = now();
     long generated = 0;
     for (; generated < a->steps && ok; generated++) {

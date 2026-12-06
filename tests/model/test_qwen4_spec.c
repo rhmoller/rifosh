@@ -80,7 +80,8 @@ static void greedy(int32_t *out)
     if (!done) {
         struct rf_qwen4_forward *f = create(false, CONTEXT);
         int32_t next = 0;
-        must(rf_qwen4_forward_prefill(f, prompt, PROMPT, nullptr, &next), "prompt");
+        RF_CHECK(!rf_qwen4_forward_prompt(f, prompt, 0, nullptr, &next)); /* no prompt */
+        must(rf_qwen4_forward_prompt(f, prompt, PROMPT, nullptr, &next), "prompt");
         for (int i = 0; i < STEPS; i++) {
             tokens[i] = next;
             must(rf_qwen4_forward_token(f, next, nullptr, &next), "decode");
