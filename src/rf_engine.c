@@ -100,6 +100,7 @@ static bool open_inkling(struct rf_engine *e, char *error, size_t error_size)
     }
     e->drafter = e->d != nullptr;
     e->reply_header = e->specials.header;
+    e->sequences = 1;
     return true;
 }
 
@@ -120,13 +121,17 @@ static bool open_qwen4(struct rf_engine *e, char *error, size_t error_size)
         return fail(error, error_size, "the model's chat tokens are missing");
     }
     const bool drafter = e->q->mtp != nullptr;
-    const struct rf_qwen4_forward_options fo = {
-        .max_context = e->o.context, .drafter = drafter, .rewind = drafter, .snapshot = true};
+    const struct rf_qwen4_forward_options fo = {.max_context = e->o.context,
+                                                .drafter = drafter,
+                                                .rewind = drafter,
+                                                .snapshot = true,
+                                                .sequences = e->o.sequences};
     if (!rf_qwen4_forward_create(e->q, &fo, &e->qf)) {
         return fail(error, error_size, "cannot set up the forward pass");
     }
     e->drafter = drafter;
     e->snapshots = true;
+    e->sequences = rf_qwen4_forward_sequences(e->qf);
     e->reply_header = e->specials.turn_ends[2]; /* <|im_start|> */
     return true;
 }
@@ -183,6 +188,11 @@ uint32_t rf_engine_position(const struct rf_engine *e)
     return e->qf != nullptr ? rf_qwen4_forward_position(e->qf) : rf_forward_position(e->f);
 }
 
+bool rf_engine_use(struct rf_engine *e, uint32_t i)
+{
+    return e->qf != nullptr ? rf_qwen4_forward_use(e->qf, i) : i == 0;
+}
+
 bool rf_engine_draft_in_step(const struct rf_engine *e)
 {
     return e->d == nullptr || rf_draft_position(e->d) == rf_forward_position(e->f);
@@ -193,19 +203,27 @@ bool rf_engine_reset(struct rf_engine *e)
     return e->qf != nullptr ? rf_qwen4_forward_reset(e->qf) : rf_forward_reset(e->f);
 }
 
-bool rf_engine_save(struct rf_engine *e)
+static_assert((unsigned)RF_SNAPSHOT_HEAD < (unsigned)RF_QWEN4_SNAPSHOTS,
+              "a Qwen4 sequence keeps each kind");
+
+bool rf_engine_save(struct rf_engine *e, enum rf_engine_snapshot which)
 {
-    return e->qf != nullptr && rf_qwen4_forward_save(e->qf);
+    return e->qf != nullptr && rf_qwen4_forward_save(e->qf, (uint32_t)which);
 }
 
-bool rf_engine_restore(struct rf_engine *e)
+bool rf_engine_restore(struct rf_engine *e, enum rf_engine_snapshot which)
 {
-    return e->qf != nullptr && rf_qwen4_forward_restore(e->qf);
+    return e->qf != nullptr && rf_qwen4_forward_restore(e->qf, (uint32_t)which);
 }
 
-uint32_t rf_engine_saved(const struct rf_engine *e)
+uint32_t rf_engine_saved(const struct rf_engine *e, enum rf_engine_snapshot which)
 {
-    return e->qf != nullptr ? rf_qwen4_forward_saved(e->qf) : UINT32_MAX;
+    return e->qf != nullptr ? rf_qwen4_forward_saved(e->qf, (uint32_t)which) : UINT32_MAX;
+}
+
+bool rf_engine_clone(struct rf_engine *e, uint32_t from)
+{
+    return e->qf != nullptr && rf_qwen4_forward_clone(e->qf, from);
 }
 
 bool rf_engine_prefill(struct rf_engine *e, const int32_t *tokens, uint32_t n, float *logits,

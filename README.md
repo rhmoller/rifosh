@@ -59,10 +59,12 @@ build/release/src/rifosh serve path/to/Inkling-2-Mini-Q4_K_M.gguf --draft path/t
 - `POST /v1/completions`: a raw prompt, as text or token ids.
 - `GET /v1/models`, `GET /health`.
 
-Requests run one at a time. A request whose prompt continues what the cache holds (the next
-turn of a conversation) reuses it; greedy requests (temperature 0) use the drafter if one is
-loaded. Options: `--host`, `--port` (default 127.0.0.1:8080), `--context` (default 16384),
-`--alias` (the model's id in the API). The log, with timings for each request, goes to stderr.
+Requests run one at a time. The server keeps several conversations cached (`--slots`, default
+4; Qwen4 only, Inkling keeps one): a request that continues one of them (the next turn) reuses
+it, as does one that resends or edits its last reply, and a new one takes the slot used
+longest ago. A Qwen4 slot at `--context 65536` takes ~2.2 GiB with the drafter. Greedy
+requests (temperature 0) use the drafter if one is loaded. Options: `--host`, `--port`
+(default 127.0.0.1:8080), `--context` (default 16384), `--alias` (the model's id in the API). The log, with timings for each request, goes to stderr.
 See [notes/2026-12-05-server.md](notes/2026-12-05-server.md).
 
 ## Requirements

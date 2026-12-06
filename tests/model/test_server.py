@@ -39,11 +39,13 @@ def free_port():
 
 
 class Server:
-    def __init__(self, binary, port, model, draft):
+    def __init__(self, binary, port, model, draft, slots=None):
         self.base = f"http://127.0.0.1:{port}"
         drafting = ["--draft", draft] if draft else []
+        slotted = ["--slots", str(slots)] if slots else []
         self.proc = subprocess.Popen(
-            [binary, "serve", model, *drafting, "--port", str(port), "--context", "4096"],
+            [binary, "serve", model, *drafting, *slotted, "--port", str(port), "--context",
+             "4096"],
             stderr=subprocess.PIPE, text=True)
         deadline = time.time() + 120
         while time.time() < deadline:
@@ -300,21 +302,71 @@ def qwen4_greedy(s):
             "follow_cached": follow["usage"]["prompt_tokens_details"]["cached_tokens"]}
 
 
+QWEN4_TALKS = {"a": ["Name three primary colors.", "Which of them is warmest?", "And coolest?"],
+               "b": ["What is 2 + 2?", "And times 3?"],
+               "c": ["Say hello in French."],
+               "d": ["Name a fruit."],
+               "e": ["Name a vegetable."]}
+# d and e come with the same tools, as an agent's sessions do: Qwen4's first message holds them
+
+
+def qwen4_talks(s, order):
+    """Turns of three conversations in `order` (letters): each turn's answer and usage, by
+    conversation and turn."""
+    greedy = {"temperature": 0, "max_tokens": 40, "reasoning_effort": "none"}
+    msgs = {k: [] for k in QWEN4_TALKS}
+    got = {}
+    for k in order:
+        turn = sum(m["role"] == "user" for m in msgs[k])
+        msgs[k].append({"role": "user", "content": QWEN4_TALKS[k][turn]})
+        tools = {"tools": TOOLS} if k in "de" else {}
+        r = s.post("/v1/chat/completions", dict(greedy, messages=msgs[k], **tools))[1]
+        answer = r["choices"][0]["message"]["content"] or ""
+        msgs[k].append({"role": "assistant", "content": answer})
+        got[k + str(turn + 1)] = {"answer": answer, "prompt": r["usage"]["prompt_tokens"],
+                                  "cached": r["usage"]["prompt_tokens_details"]["cached_tokens"]}
+    return got
+
+
+def check_slots(alone, mixed, log):
+    """mixed: a, b, c interleaved on a server with 2 slots; alone: a's turns one after another."""
+    for t in ("a2", "a3"):
+        before = "a" + str(int(t[1]) - 1)
+        check(mixed[t]["cached"] >= mixed[before]["prompt"],
+              f"Qwen4, 2 slots: {t} goes on from its cache with other conversations between "
+              f"({mixed[t]['cached']} of {mixed[t]['prompt']} tokens reused)")
+        check(mixed[t]["answer"] == alone[t]["answer"],
+              f"Qwen4, 2 slots: and {t}'s answer is the one without them: "
+              + repr(mixed[t]["answer"][:50]))
+    check(mixed["b2"]["cached"] == 0,
+          "Qwen4, 2 slots: c took the slot b had (used longest ago), so b2 starts over")
+    check("cache 1, " in log and "cache 0, " in log, "Qwen4: the log names each request's slot")
+    e = mixed["e1"]
+    check(e["prompt"] - 30 <= e["cached"] < e["prompt"] and "first message" in log,
+          f"Qwen4, 2 slots: a new conversation goes on from another's first message (tools) "
+          f"({e['cached']} of {e['prompt']} tokens reused)")
+    check(e["answer"] == alone["e1"]["answer"] and alone["e1"]["cached"] == 0,
+          "Qwen4, 2 slots: and its answer is the one from scratch: " + repr(e["answer"][:40]))
+
+
 def test_qwen4(binary):
     model, mtp = os.environ["RIFOSH_QWEN4"], os.environ["RIFOSH_QWEN4_MTP"]
     s = Server(binary, free_port(), model, mtp)
     try:
         check(s.get("/v1/models")["data"][0]["meta"]["drafter"], "Qwen4: the drafter is on")
         drafted = qwen4_greedy(s)
+        alone = qwen4_talks(s, "aaae")
     finally:
         code, _ = s.stop()
     check(code == 0, "Qwen4 with the drafter stops cleanly")
-    s = Server(binary, free_port(), model, None)
+    s = Server(binary, free_port(), model, None, slots=2)
     try:
         plain = qwen4_greedy(s)
+        mixed = qwen4_talks(s, "abacabde")
     finally:
-        code, _ = s.stop()
+        code, log = s.stop()
     check(code == 0, "Qwen4 without the drafter stops cleanly")
+    check_slots(alone, mixed, log)
     check(drafted["cached"] >= drafted["prompt"] - 1,
           f"Qwen4: the continued text reuses the cache ({drafted['cached']} of "
           f"{drafted['prompt']} tokens)")

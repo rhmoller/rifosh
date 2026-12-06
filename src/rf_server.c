@@ -70,12 +70,20 @@ static double now(void)
 
 /* ---------------------------------------------------------------- the server's state */
 
+/* What an engine sequence holds: n tokens, and when a request last used it. */
+struct cache {
+    int32_t *tokens;
+    uint32_t n;
+    uint64_t used; /* 0: never */
+};
+
 struct server {
     const struct rf_serve_options *o;
     struct rf_engine e;
-    int32_t *cached; /* the tokens the cache holds, n_cached of them */
-    uint32_t n_cached;
-    int32_t *seq; /* a request's prompt, then what it generates */
+    struct cache *caches; /* one an engine sequence */
+    struct cache *cache;  /* the current request's: the engine's current sequence */
+    uint64_t clock;       /* requests that chose a cache */
+    int32_t *seq;         /* a request's prompt, then what it generates */
     float *logits;
     struct rf_sample_params defaults;
     char id[128];
@@ -275,61 +283,176 @@ static bool emit(void *ctx, int32_t token)
 }
 
 /*
- * The cache holds a prefix of the prompt (shorter than it): keep it. Or the prompt leaves it
- * after the snapshot (a client sent a reply back otherwise than the model wrote it): go back
- * to the snapshot. Otherwise start over. The position the prompt goes on from.
+ * Where cache i lets the prompt go on from (0: nowhere), its sequence made the engine's
+ * current one: the end of the cache if the prompt goes on past it (the next turn), or the
+ * snapshot if the prompt leaves the cache after it (a reply sent back otherwise than the model
+ * wrote it, or the same prompt again): *restore then.
  */
-static uint32_t reuse_or_reset(struct server *s, uint32_t n_prompt, bool drafting)
+static uint32_t usable(struct server *s, uint32_t i, uint32_t n_prompt, bool drafting,
+                       bool *restore)
 {
+    const struct cache *c = &s->caches[i];
+    *restore = false;
     uint32_t same = 0;
-    while (same < s->n_cached && same < n_prompt && s->cached[same] == s->seq[same]) {
+    while (same < c->n && same < n_prompt && c->tokens[same] == s->seq[same]) {
         same++;
     }
-    const bool in_step = !drafting || rf_engine_draft_in_step(&s->e);
-    const bool reuse = same == s->n_cached && same < n_prompt && same > 0 &&
-                       rf_engine_position(&s->e) == same && in_step;
-    if (reuse) {
+    if (same == 0 || !rf_engine_use(&s->e, i) || (drafting && !rf_engine_draft_in_step(&s->e))) {
+        return 0;
+    }
+    if (same == c->n && same < n_prompt && rf_engine_position(&s->e) == same) {
         return same;
     }
-    const uint32_t saved = rf_engine_saved(&s->e);
-    if (s->n_cached > 0) {
-        say("cache: the prompt leaves it at token %u of %u (snapshot at %d)", same, s->n_cached,
-            saved == UINT32_MAX ? -1 : (int)saved);
+    const uint32_t saved = rf_engine_saved(&s->e, RF_SNAPSHOT_REPLY);
+    *restore = saved != UINT32_MAX && saved > 0 && saved <= same && saved < n_prompt;
+    return *restore ? saved : 0;
+}
+
+enum {
+    /* a head shorter than this is prefilled again rather than copied from another cache (a
+     * sequence's state is ~2 GiB at a 65536-token context: ~10 ms to copy) */
+    HEAD_MIN = 64
+};
+
+/* Where cache i's head snapshot is, if the prompt starts with the tokens before it (a new
+ * conversation with the same first message: Qwen4's holds the tools); 0 otherwise. */
+static uint32_t head_of(struct server *s, uint32_t i, uint32_t n_prompt, bool drafting)
+{
+    const struct cache *c = &s->caches[i];
+    if (!rf_engine_use(&s->e, i) || (drafting && !rf_engine_draft_in_step(&s->e))) {
+        return 0;
     }
-    if (saved != UINT32_MAX && saved > 0 && saved <= same && saved < n_prompt && in_step &&
-        rf_engine_restore(&s->e)) {
-        s->n_cached = saved;
-        return saved;
+    const uint32_t head = rf_engine_saved(&s->e, RF_SNAPSHOT_HEAD);
+    if (head == UINT32_MAX || head < HEAD_MIN || head >= n_prompt || head > c->n) {
+        return 0;
     }
-    s->n_cached = 0;
+    return memcmp(c->tokens, s->seq, head * sizeof *s->seq) == 0 ? head : 0;
+}
+
+/*
+ * A new conversation into the cache used longest ago, `oldest`: from cache `donor`'s head
+ * snapshot at `head`, copied over, or else from nothing. The position it goes on from, or
+ * UINT32_MAX on an error.
+ */
+static uint32_t start_conversation(struct server *s, uint32_t oldest, uint32_t donor, uint32_t head)
+{
+    s->cache = &s->caches[oldest];
+    if (!rf_engine_use(&s->e, oldest)) {
+        return UINT32_MAX;
+    }
+    if (s->cache->n > 0) {
+        say("cache %u: starts over (it held %u tokens)", oldest, s->cache->n);
+    }
+    s->cache->n = 0;
+    if (head > 0 && rf_engine_clone(&s->e, donor) && rf_engine_restore(&s->e, RF_SNAPSHOT_HEAD)) {
+        say("cache %u: from cache %u's first message, %u tokens", oldest, donor, head);
+        memcpy(s->cache->tokens, s->seq, head * sizeof *s->seq);
+        s->cache->n = head;
+        return head;
+    }
     return rf_engine_reset(&s->e) ? 0 : UINT32_MAX;
 }
 
 /*
- * A snapshot where the model's turn starts (the prompt's last reply header, if it comes at or
- * after from), for the next request to go back to if it sends this turn back otherwise than
- * the model writes it. The prompt up to there goes in first. The position the rest goes on
- * from, or UINT32_MAX on an error.
+ * The cache the prompt goes on from furthest, or else the one used longest ago (an empty one
+ * first), which starts over: s->cache, and its sequence the engine's current one. The position
+ * the prompt goes on from, or UINT32_MAX on an error.
  */
-static uint32_t save_at_reply(struct generation *g, uint32_t from)
+static uint32_t reuse_or_reset(struct server *s, uint32_t n_prompt, bool drafting)
+{
+    uint32_t best = 0;
+    uint32_t from = 0;
+    bool restore = false;
+    uint32_t oldest = 0;
+    uint32_t donor = 0;
+    uint32_t head = 0;
+    for (uint32_t i = 0; i < s->e.sequences; i++) {
+        bool back = false;
+        const uint32_t here = usable(s, i, n_prompt, drafting, &back);
+        if (here > from) {
+            best = i;
+            from = here;
+            restore = back;
+        }
+        const uint32_t its_head = head_of(s, i, n_prompt, drafting);
+        if (its_head > head) {
+            donor = i;
+            head = its_head;
+        }
+        if (s->caches[i].used < s->caches[oldest].used) {
+            oldest = i;
+        }
+    }
+    s->caches[from > 0 ? best : oldest].used = ++s->clock;
+    if (from == 0) {
+        return start_conversation(s, oldest, donor, head);
+    }
+    s->cache = &s->caches[best];
+    if (!rf_engine_use(&s->e, best)) {
+        return UINT32_MAX;
+    }
+    if (!restore) {
+        return from;
+    }
+    say("cache %u: back to its snapshot at token %u of %u", best, from, s->cache->n);
+    if (rf_engine_restore(&s->e, RF_SNAPSHOT_REPLY)) {
+        s->cache->n = from;
+        return from;
+    }
+    s->cache->n = 0;
+    return rf_engine_reset(&s->e) ? 0 : UINT32_MAX;
+}
+
+/* The prompt from `from` to `to` into the sequence (to >= from), timed. False on an error. */
+static bool prefill_to(struct generation *g, uint32_t from, uint32_t to)
 {
     struct server *s = g->s;
-    uint32_t mark = g->n_prompt;
-    for (uint32_t i = g->n_prompt; s->e.snapshots && i-- > from;) {
-        if (s->seq[i] == s->e.reply_header) {
-            mark = i;
+    const double start = now();
+    if (to > from && !rf_engine_prefill(&s->e, s->seq + from, to - from, nullptr, nullptr)) {
+        return false;
+    }
+    g->prompt_seconds += now() - start;
+    return true;
+}
+
+/*
+ * Snapshots for the next requests to go back to, the prompt prefilled up to each (from
+ * `from`): where its first message ends (the system prompt and tools, which a new conversation
+ * may share), unless kept already, and where the model's turn starts (the prompt's last reply
+ * header), which a request sending this turn back otherwise than the model writes it, or the
+ * same prompt again, shares. The position the rest goes on from, or UINT32_MAX on an error.
+ */
+static uint32_t save_points(struct generation *g, uint32_t from)
+{
+    struct server *s = g->s;
+    const int32_t header = s->e.reply_header;
+    uint32_t head = 1;
+    while (head < g->n_prompt && s->seq[head] != header) {
+        head++;
+    }
+    uint32_t reply = g->n_prompt;
+    for (uint32_t i = g->n_prompt; i-- > from;) {
+        if (s->seq[i] == header) {
+            reply = i;
             break;
         }
     }
-    if (mark == g->n_prompt || mark == 0) {
+    if (!s->e.snapshots) {
         return from;
     }
-    const double start = now();
-    if (mark > from && !rf_engine_prefill(&s->e, s->seq + from, mark - from, nullptr, nullptr)) {
-        return UINT32_MAX;
+    if (head >= from && head < g->n_prompt && rf_engine_saved(&s->e, RF_SNAPSHOT_HEAD) != head) {
+        if (!prefill_to(g, from, head) || !rf_engine_save(&s->e, RF_SNAPSHOT_HEAD)) {
+            return UINT32_MAX;
+        }
+        from = head;
     }
-    g->prompt_seconds += now() - start;
-    return rf_engine_save(&s->e) ? mark : UINT32_MAX;
+    if (reply < g->n_prompt && reply > 0 && reply >= from) {
+        if (!prefill_to(g, from, reply) || !rf_engine_save(&s->e, RF_SNAPSHOT_REPLY)) {
+            return UINT32_MAX;
+        }
+        from = reply;
+    }
+    return from;
 }
 
 /* Plain decoding: the argmax, or a sample from the host logits, one token a pass. */
@@ -377,16 +500,18 @@ static bool speculate(struct generation *g, uint32_t from)
     return ok;
 }
 
-/* Generates after the prompt in s->seq; afterwards s->cached is what the cache holds. */
+/* Generates after the prompt in s->seq; afterwards s->cache holds what its sequence does. */
 static bool generate(struct generation *g)
 {
     struct server *s = g->s;
     const bool drafting = s->e.drafter && rf_sampler_greedy(&g->sampler);
     g->drafted = drafting;
     const uint32_t reused = reuse_or_reset(s, g->n_prompt, drafting);
-    const uint32_t from = reused != UINT32_MAX ? save_at_reply(g, reused) : UINT32_MAX;
+    const uint32_t from = reused != UINT32_MAX ? save_points(g, reused) : UINT32_MAX;
     if (from == UINT32_MAX) {
-        s->n_cached = 0;
+        if (s->cache != nullptr) {
+            s->cache->n = 0;
+        }
         return false;
     }
     g->n_reused = reused;
@@ -396,11 +521,11 @@ static bool generate(struct generation *g)
     const bool ok = drafting ? speculate(g, from) : decode(g, from);
     const uint32_t pos = rf_engine_position(&s->e);
     if (!ok || pos > g->n_prompt + g->n_generated) {
-        s->n_cached = 0; /* unknown: start over next time */
+        s->cache->n = 0; /* unknown: start over next time */
         return ok;
     }
-    memcpy(s->cached, s->seq, pos * sizeof *s->cached);
-    s->n_cached = pos;
+    memcpy(s->cache->tokens, s->seq, pos * sizeof *s->cache->tokens);
+    s->cache->n = pos;
     return true;
 }
 
@@ -479,8 +604,11 @@ static void log_generation(const char *kind, const struct generation *g, const c
     } else if (c->gone) {
         end = "the client left";
     }
-    say("%s: %u prompt tokens (%u reused) in %.2f s, %u generated in %.2f s at %.1f tok/s%s, %s",
-        kind, g->n_prompt, g->n_reused, g->prompt_seconds, g->n_generated, g->generate_seconds,
+    const long cache = g->s->cache != nullptr ? (long)(g->s->cache - g->s->caches) : -1;
+    say("%s: cache %ld, %u prompt tokens (%u reused) in %.2f s, %u generated in %.2f s at %.1f "
+        "tok/s%s, %s",
+        kind, cache, g->n_prompt, g->n_reused, g->prompt_seconds, g->n_generated,
+        g->generate_seconds,
         g->generate_seconds > 0 ? (double)g->n_generated / g->generate_seconds : 0.0,
         g->drafted ? " (drafted)" : "", end);
 }
@@ -1053,18 +1181,26 @@ static bool start_engine(struct server *s)
                                          .draft = s->o->draft,
                                          .context = s->o->context,
                                          .n_draft = s->o->n_draft,
-                                         .p_min = s->o->p_min};
+                                         .p_min = s->o->p_min,
+                                         .sequences = s->o->slots};
     if (!rf_engine_open(&eo, &s->e, error, sizeof error)) {
         say("rifosh: %s: %s", s->o->model, error);
         return false;
     }
-    s->cached = malloc((size_t)s->o->context * sizeof *s->cached);
+    s->caches = calloc(s->e.sequences, sizeof *s->caches);
+    bool ok = s->caches != nullptr;
+    for (uint32_t i = 0; ok && i < s->e.sequences; i++) {
+        s->caches[i].tokens = malloc((size_t)s->o->context * sizeof *s->caches[i].tokens);
+        ok = s->caches[i].tokens != nullptr;
+    }
     s->seq = malloc((size_t)s->o->context * sizeof *s->seq);
     s->logits = malloc((size_t)s->e.vocab * sizeof *s->logits);
-    if (s->cached == nullptr || s->seq == nullptr || s->logits == nullptr) {
+    if (!ok || s->seq == nullptr || s->logits == nullptr) {
         say("rifosh: out of memory");
         return false;
     }
+    say("%u cache slot%s of %u tokens", s->e.sequences, s->e.sequences == 1 ? "" : "s",
+        s->o->context);
     s->defaults = sampling_defaults(s->e.gguf);
     model_id(s);
     return true;
@@ -1072,8 +1208,11 @@ static bool start_engine(struct server *s)
 
 static void stop_engine(struct server *s)
 {
+    for (uint32_t i = 0; s->caches != nullptr && i < s->e.sequences; i++) {
+        free(s->caches[i].tokens);
+    }
+    free(s->caches);
     rf_engine_close(&s->e);
-    free(s->cached);
     free(s->seq);
     free(s->logits);
 }

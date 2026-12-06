@@ -186,6 +186,9 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
   compiler) and branch-free; gate+up writes f16 for the down kernels, prefill attention its
   gated output as f16 for the output projection. Same sums. Kernels 1290 → ~1210 ms per 2048
   tokens: ~1740 tok/s. [Entry](2026-12-04-prefill.md#the-inputs-f16-a-block-ahead-2026-12-05).
+- **Several cached conversations**: `serve --slots N` (default 4) keeps N Qwen4 sequences
+  (~2.2 GiB each at 65K): a turn goes on from its own conversation's cache whatever ran in
+  between, and a new conversation starts from another's tools (botface: 3,468 tokens).
 - **Sampled decode**: the drafter catches up when it drafts or its rows fill, not every token,
   and top-k sampling finds its candidates in one pass (0.85 → ~0.2 ms a token): Qwen4 at 29.2K
   tokens, sampled, 46.1 → 49.4 tok/s.

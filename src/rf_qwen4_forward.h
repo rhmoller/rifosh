@@ -53,6 +53,13 @@ struct rf_qwen4_forward_options {
     bool rewind;
     /* A snapshot of the sequence can be kept (rf_qwen4_forward_save): ~80 MiB. */
     bool snapshot;
+    /*
+     * Sequences held at once (0: 1), each with its own caches, recurrent states, drafter state
+     * and snapshot (at max_context 65536 with the drafter and rewinds ~2.2 GiB each); the
+     * weights, scratch and stream are shared. One is current (rf_qwen4_forward_use): every
+     * other call is about it.
+     */
+    uint32_t sequences;
 };
 
 struct rf_qwen4_forward;
@@ -63,6 +70,13 @@ struct rf_qwen4_forward;
                                            struct rf_qwen4_forward **out);
 
 void rf_qwen4_forward_free(struct rf_qwen4_forward *f);
+
+/*
+ * Makes sequence `sequence` (below options.sequences) the current one: the calls after are about
+ * it, and the others stay as they are. False if there is no such sequence.
+ */
+[[nodiscard]] bool rf_qwen4_forward_use(struct rf_qwen4_forward *f, uint32_t sequence);
+[[nodiscard]] uint32_t rf_qwen4_forward_sequences(const struct rf_qwen4_forward *f);
 
 /* Forgets the sequence: back to position 0, states and caches cleared. */
 [[nodiscard]] bool rf_qwen4_forward_reset(struct rf_qwen4_forward *f);
@@ -96,22 +110,36 @@ void rf_qwen4_forward_free(struct rf_qwen4_forward *f);
                                            size_t n, float *logits, int32_t *argmax);
 
 /*
- * Keeps a snapshot of the sequence at its position (options.snapshot), replacing any before:
- * the recurrent states and the drafter's. The caches are by position and need none. False
- * without the option or on a HIP error.
+ * Snapshots of a sequence (options.snapshot), each kept until it is replaced, the sequence
+ * resets, or it goes back to an earlier one: the recurrent states and the drafter's at a
+ * position (the caches are by position and need none). Two, for a caller's two kinds of place
+ * (rf_engine: where the model's reply starts, and where the prompt's first message ends).
  */
-[[nodiscard]] bool rf_qwen4_forward_save(struct rf_qwen4_forward *f);
+enum {
+    RF_QWEN4_SNAPSHOTS = 2
+};
+
+/* Keeps snapshot `snapshot` (below RF_QWEN4_SNAPSHOTS) at the position. False without the
+ * option, for no such snapshot, or on a HIP error. */
+[[nodiscard]] bool rf_qwen4_forward_save(struct rf_qwen4_forward *f, uint32_t snapshot);
 
 /*
- * Goes back to the snapshot: the position becomes its position, and the model goes on from
- * there as if nothing had run since. Only while the position is at or past it (nothing went
- * back below it) and there was no reset since; the tokens before it must be the sequence's,
- * which the caller knows. False otherwise, and nothing changes.
+ * Goes back to snapshot `snapshot`: the position becomes its position, and the model goes on
+ * from there as if nothing had run since; snapshots past it go. Only while the position is at
+ * or past it (nothing went back below it) and there was no reset since; the tokens before it
+ * must be the sequence's, which the caller knows. False otherwise, and nothing changes.
  */
-[[nodiscard]] bool rf_qwen4_forward_restore(struct rf_qwen4_forward *f);
+[[nodiscard]] bool rf_qwen4_forward_restore(struct rf_qwen4_forward *f, uint32_t snapshot);
 
-/* The snapshot's position, or UINT32_MAX for none. */
-[[nodiscard]] uint32_t rf_qwen4_forward_saved(const struct rf_qwen4_forward *f);
+/* Snapshot `snapshot`'s position, or UINT32_MAX for none. */
+[[nodiscard]] uint32_t rf_qwen4_forward_saved(const struct rf_qwen4_forward *f, uint32_t snapshot);
+
+/*
+ * Makes the current sequence a copy of sequence `from`: its tokens, states and snapshots (a
+ * copy of ~its state on the device: ~10 ms at max_context 65536). False on a HIP error or for
+ * no such sequence.
+ */
+[[nodiscard]] bool rf_qwen4_forward_clone(struct rf_qwen4_forward *f, uint32_t from);
 
 /*
  * Takes back the end of the last pass (options.rewind): keeps its first `keep` tokens (1 to

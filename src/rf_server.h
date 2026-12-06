@@ -10,8 +10,10 @@
  *   POST /v1/completions        a raw prompt (text or token ids)
  *
  * Up to 64 connections are open at once (keep-alive, idle ones closed after 120 s); requests run
- * one at a time, the others waiting until it is done. A request whose prompt starts with
- * all the tokens the cache holds continues from them; any other starts over. Greedy requests
+ * one at a time, the others waiting until it is done. The engine holds a few sequences
+ * (`slots`, Qwen4; Inkling one): a request goes on from the one whose tokens it starts with,
+ * or from the one's snapshot (rf_engine_save) its prompt leaves after; otherwise the one used
+ * longest ago starts over. Greedy requests
  * (temperature 0, no penalties) use the drafter if one is loaded.
  */
 
@@ -27,6 +29,7 @@ struct rf_serve_options {
     const char *alias; /* the model's id in the API; default the file name without .gguf */
     uint32_t n_draft;
     float p_min;
+    uint32_t slots; /* sequences the engine holds (rf_engine_options.sequences) */
 };
 
 /* Serves until SIGINT or SIGTERM. Returns the process exit status. */

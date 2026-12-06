@@ -472,7 +472,7 @@ static int generate(struct generate_args *a)
 static bool parse_serve(int argc, char **argv, struct rf_serve_options *o)
 {
     *o = (struct rf_serve_options){
-        .host = "127.0.0.1", .port = 8080, .context = 16384, .p_min = -1.0f};
+        .host = "127.0.0.1", .port = 8080, .context = 16384, .p_min = -1.0f, .slots = 4};
     if (argc < 3) {
         return false;
     }
@@ -493,6 +493,10 @@ static bool parse_serve(int argc, char **argv, struct rf_serve_options *o)
         } else if (strcmp(argv[i], "--context") == 0 && has_value &&
                    parse_long(argv[i + 1], 2, RF_ATTENTION_MAX_KEYS, &value)) {
             o->context = (uint32_t)value;
+            i++;
+        } else if (strcmp(argv[i], "--slots") == 0 && has_value &&
+                   parse_long(argv[i + 1], 1, 64, &value)) {
+            o->slots = (uint32_t)value;
             i++;
         } else if (strcmp(argv[i], "--draft-n") == 0 && has_value &&
                    parse_long(argv[i + 1], 1, RF_DRAFT_BLOCK - 1, &value)) {
@@ -565,7 +569,7 @@ static const char usage[] =
     "global attention reads each query's K best keys by\n"
     "         a 2-bit copy of the keys (and its newest 1024), not all of them; --tier-tail\n"
     "         adds what the rest would give, from the copy. Faster past ~32K, not exact.\n"
-    "       rifosh serve MODEL [--host ADDR] [--port N] [--context N] [--alias NAME]\n"
+    "       rifosh serve MODEL [--host ADDR] [--port N] [--context N] [--slots N] [--alias NAME]\n"
     "                    [--draft DRAFTER [--draft-n N] [--draft-p-min P]]\n"
     "         the OpenAI API (/v1/chat/completions, /v1/completions, /v1/models) on\n"
     "         http://ADDR:N (default 127.0.0.1:8080), context 16384 by default; greedy\n"

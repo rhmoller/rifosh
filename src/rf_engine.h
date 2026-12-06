@@ -26,6 +26,8 @@ struct rf_engine_options {
      * for the drafter's defaults (rf_engine_draft_settings) */
     uint32_t n_draft;
     float p_min;
+    /* sequences held at once (rf_engine_use), 0 meaning 1; Inkling holds one whatever */
+    uint32_t sequences;
 };
 
 struct rf_engine {
@@ -37,6 +39,7 @@ struct rf_engine {
     struct rf_chat_specials specials;
     bool drafter;         /* greedy generation may go through rf_engine_speculate */
     bool snapshots;       /* rf_engine_save keeps one (Qwen4) */
+    uint32_t sequences;   /* held at once: rf_engine_use's choice */
     int32_t reply_header; /* the token that opens the model's turn in a chat prompt */
     /* private */
     struct rf_engine_options o;
@@ -64,17 +67,32 @@ void rf_engine_close(struct rf_engine *e);
 [[nodiscard]] uint32_t rf_engine_position(const struct rf_engine *e);
 [[nodiscard]] bool rf_engine_draft_in_step(const struct rf_engine *e);
 
+/*
+ * Makes sequence i (below e->sequences) the current one: every call after is about it, and the
+ * others stay as they are. False if there is no such sequence.
+ */
+[[nodiscard]] bool rf_engine_use(struct rf_engine *e, uint32_t i);
+
 /* Back to position 0; the snapshot goes. */
 [[nodiscard]] bool rf_engine_reset(struct rf_engine *e);
 
+/* The snapshots a sequence keeps (e->snapshots), for the server's two kinds of place. */
+enum rf_engine_snapshot {
+    RF_SNAPSHOT_REPLY, /* where the model's reply starts */
+    RF_SNAPSHOT_HEAD   /* where the prompt's first message (system prompt and tools) ends */
+};
+
 /*
- * A snapshot of the sequence at its position (e->snapshots), replacing any before, and going
- * back to it: rf_qwen4_forward_save's and _restore's terms. rf_engine_saved: its position, or
- * UINT32_MAX for none.
+ * A snapshot of the current sequence at its position (e->snapshots), replacing that kind's
+ * before, and going back to it: rf_qwen4_forward_save's and _restore's terms. rf_engine_saved:
+ * its position, or UINT32_MAX for none.
  */
-[[nodiscard]] bool rf_engine_save(struct rf_engine *e);
-[[nodiscard]] bool rf_engine_restore(struct rf_engine *e);
-[[nodiscard]] uint32_t rf_engine_saved(const struct rf_engine *e);
+[[nodiscard]] bool rf_engine_save(struct rf_engine *e, enum rf_engine_snapshot which);
+[[nodiscard]] bool rf_engine_restore(struct rf_engine *e, enum rf_engine_snapshot which);
+[[nodiscard]] uint32_t rf_engine_saved(const struct rf_engine *e, enum rf_engine_snapshot which);
+
+/* Makes the current sequence a copy of sequence `from` (e->snapshots): rf_qwen4_forward_clone. */
+[[nodiscard]] bool rf_engine_clone(struct rf_engine *e, uint32_t from);
 
 /* n >= 1 tokens at the next positions, in as many passes as it takes; the last one's logits
  * (e->vocab floats) or argmax out, each if not null. */
