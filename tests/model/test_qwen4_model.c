@@ -98,6 +98,8 @@ RF_TEST(device_copy_holds_every_tensor)
         offset -= embd->offset < t->offset ? embd->size : 0;
         offset -= ple->offset < t->offset ? ple->size : 0;
         RF_REQUIRE(offset + t->size <= m->device_size);
+        /* as aligned on the device as in the file: the kernels read aligned weights */
+        RF_CHECK_UINT_EQ(offset % m->gguf.alignment, 0);
         if (!RF_CHECK(same_bytes(m, m->device + offset, t))) {
             printf("  %.*s differs\n", (int)t->name.size, t->name.data);
         }

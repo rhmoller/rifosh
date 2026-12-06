@@ -20,12 +20,14 @@ rifosh_add_test(test_quant test_quant.c)
 rifosh_add_test(test_gguf test_gguf.c)
 rifosh_add_test(test_vocab test_vocab.c)
 rifosh_add_test(test_tokenizer test_tokenizer.c)
+# its own malloc and realloc in front of the real ones, to add up what a long word asks for
+target_link_options(test_tokenizer PRIVATE -Wl,--wrap=malloc -Wl,--wrap=realloc)
 rifosh_add_test(test_json test_json.c)
 rifosh_add_test(test_http test_http.c)
 rifosh_add_test(test_sample test_sample.c)
 rifosh_add_test(test_chat test_chat.c)
-# its own malloc in front of the real one, to fail the allocations of a tool call one by one
-target_link_options(test_chat PRIVATE -Wl,--wrap=malloc)
+# its own malloc and realloc in front of the real ones, to fail a reply's allocations one by one
+target_link_options(test_chat PRIVATE -Wl,--wrap=malloc -Wl,--wrap=realloc)
 target_link_libraries(test_quant PRIVATE m)
 
 # GPU tests run on the real GPU in every preset built with RIFOSH_HIP, and report "Not Run"

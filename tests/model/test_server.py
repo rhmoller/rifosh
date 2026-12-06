@@ -19,6 +19,7 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -81,10 +82,10 @@ class Server:
         events = [e[len("data: "):] for e in text.split("\n\n") if e.startswith("data: ")]
         return status, events
 
-    def stop(self):
+    def stop(self, timeout=120):  # a sanitizer's exit report takes a while
         self.proc.send_signal(signal.SIGTERM)
         try:
-            code = self.proc.wait(timeout=120)  # a sanitizer's exit report takes a while
+            code = self.proc.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
             self.proc.kill()
             code = None
@@ -423,6 +424,117 @@ def test_failed_pass(binary, model):
           "each failed generation is logged")
 
 
+def exchange(sock, method, path, body=None):
+    """One request on an open connection: the status and the body, as JSON."""
+    data = b"" if body is None else json.dumps(body).encode()
+    sock.sendall(f"{method} {path} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
+                 f"Content-Length: {len(data)}\r\n\r\n".encode() + data)
+    got = b""
+    while b"\r\n\r\n" not in got:
+        piece = sock.recv(65536)
+        if not piece:
+            return 0, {}
+        got += piece
+    head, _, rest = got.partition(b"\r\n\r\n")
+    length = int(re.search(rb"(?i)content-length: *(\d+)", head).group(1))
+    while len(rest) < length:
+        piece = sock.recv(65536)
+        if not piece:
+            return 0, {}
+        rest += piece
+    return int(head.split()[1]), json.loads(rest)
+
+
+def test_request_during_a_generation(binary, model):
+    """
+    A request that arrives on an idle keep-alive connection while another connection's reply
+    is being generated is answered after it, however long its connection had idled by then
+    (here the limit is 3 s, RIFOSH_IDLE_SECONDS, and the reply takes longer): HTTP clients pool
+    their connections, and send the next request on one that has been waiting.
+    """
+    s = Server(binary, free_port(), model, None, env={"RIFOSH_IDLE_SECONDS": "3"})
+    try:
+        port = int(s.base.rsplit(":", 1)[1])
+        # two connections the server knows, the busy one first: it is served first in a round
+        busy = socket.create_connection(("127.0.0.1", port))
+        check(exchange(busy, "GET", "/health")[0] == 200, "the first connection is open")
+        waiting = socket.create_connection(("127.0.0.1", port))
+        check(exchange(waiting, "GET", "/health")[0] == 200, "and the second")
+        waiting.settimeout(60)
+        reply = {}
+
+        def generate():
+            reply["status"], reply["body"] = exchange(
+                busy, "POST", "/v1/completions",
+                {"prompt": "Chapter 1\n\nIt was a long", "max_tokens": 400, "temperature": 0})
+        long_one = threading.Thread(target=generate)
+        long_one.start()
+        time.sleep(1.5)
+        waiting.sendall(b"GET /health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        long_one.join()
+        t = reply["body"].get("timings", {})
+        took = (t.get("prompt_ms", 0) + t.get("predicted_ms", 0)) / 1000
+        check(reply["status"] == 200 and took > 3.5,
+              f"the reply took longer than a connection may idle ({took:.1f} s)")
+        try:
+            got = waiting.recv(4096)
+        except OSError as e:
+            got = repr(e).encode()
+        check(got.startswith(b"HTTP/1.1 200"),
+              "a request sent meanwhile on a waiting connection is answered: " + repr(got[:40]))
+        waiting.close()
+        busy.close()
+        idle = socket.create_connection(("127.0.0.1", port))
+        idle.settimeout(30)
+        start = time.time()
+        check(idle.recv(4096) == b"" and 2 < time.time() - start < 8,
+              f"a connection that sends nothing is still closed ({time.time() - start:.1f} s)")
+        idle.close()
+        # a client that takes nothing of its answers holds the others up that long, no longer
+        deaf = flood_without_reading(port)
+        time.sleep(1)
+        start = time.time()
+        status, _ = s.request("GET", "/v1/models")
+        check(status == 200 and time.time() - start < 10,
+              f"a client that stops reading is given up on ({time.time() - start:.1f} s)")
+        deaf.close()
+    finally:
+        code, _ = s.stop()
+    check(code == 0, "the server stops cleanly")
+
+
+def flood_without_reading(port):
+    """A connection with thousands of pipelined requests on it, whose answers nobody takes."""
+    deaf = socket.socket()
+    deaf.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+    deaf.connect(("127.0.0.1", port))
+    flood = b"GET /health HTTP/1.1\r\nHost: x\r\n\r\n" * 400000
+
+    def send():
+        try:
+            deaf.sendall(flood)
+        except OSError:
+            pass
+    threading.Thread(target=send, daemon=True).start()
+    return deaf
+
+
+def test_stops_while_a_client_does_not_read(binary, model):
+    """
+    SIGTERM stops the server at once though it is in the middle of writing to a client that
+    has stopped reading (thousands of pipelined requests whose answers nobody takes).
+    """
+    s = Server(binary, free_port(), model, None)
+    deaf = flood_without_reading(int(s.base.rsplit(":", 1)[1]))
+    time.sleep(3)
+    start = time.time()
+    code, _ = s.stop(timeout=20)
+    check(code == 0 and time.time() - start < 10,
+          f"SIGTERM stops a server blocked on a client that does not read "
+          f"({time.time() - start:.1f} s, exit {code})")
+    deaf.close()
+
+
 def main():
     inkling = "RIFOSH_MODEL" in os.environ and "RIFOSH_DRAFT" in os.environ
     qwen4 = "RIFOSH_QWEN4" in os.environ and "RIFOSH_QWEN4_MTP" in os.environ
@@ -433,7 +545,10 @@ def main():
         test_inkling(sys.argv[1])
     if qwen4:
         test_qwen4(sys.argv[1])
-    test_failed_pass(sys.argv[1], os.environ["RIFOSH_MODEL" if inkling else "RIFOSH_QWEN4"])
+    model = os.environ["RIFOSH_MODEL" if inkling else "RIFOSH_QWEN4"]
+    for test in (test_failed_pass, test_request_during_a_generation,
+                 test_stops_while_a_client_does_not_read):
+        test(sys.argv[1], model)
     print(f"{len(FAILURES)} failure(s)")
     return 1 if FAILURES else 0
 

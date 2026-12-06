@@ -18,8 +18,8 @@
 #include <string.h>
 
 /*
- * This executable's malloc (-Wl,--wrap=malloc in tests/CMakeLists.txt): the one `fail_at` calls
- * from now returns null, if set; every other goes to the real one.
+ * This executable's malloc and realloc (-Wl,--wrap in tests/CMakeLists.txt): the one `fail_at`
+ * calls from now returns null, if set; every other goes to the real one.
  */
 static long fail_at = -1;
 static long mallocs;
@@ -35,6 +35,16 @@ void *wrapped_malloc(size_t size)
         return nullptr;
     }
     return real_malloc(size);
+}
+
+void *real_realloc(void *p, size_t size) __asm__("__real_realloc");
+void *wrapped_realloc(void *p, size_t size) __asm__("__wrap_realloc");
+void *wrapped_realloc(void *p, size_t size)
+{
+    if (fail_at >= 0 && mallocs++ == fail_at) {
+        return nullptr;
+    }
+    return real_realloc(p, size);
 }
 // NOLINTEND(misc-use-internal-linkage)
 
@@ -162,10 +172,10 @@ RF_TEST(blocks_split_into_reasoning_content_and_calls)
 }
 
 /*
- * A stream fed up to a tool call's last token (`open`), then that token with its k-th malloc
- * failing, for every k it reaches: the call is there whole, or the stream has failed. Never a
- * call with a part missing or changed, nor a call silently gone. Whether some k lost the call
- * to memory.
+ * A stream fed up to a tool call's last token (`open`), then that token with its k-th
+ * allocation failing, for every k it reaches: the call is there whole, or the failure is known
+ * (the stream's, or a buffer's). Never a call with a part missing or changed, nor a call
+ * silently gone. Whether some k lost the call to memory.
  */
 static bool call_survives_each_malloc(const struct rf_chat_specials *sp, const struct rf_json *req,
                                       void (*open)(struct rf_chat_stream *), int32_t last,
@@ -176,11 +186,13 @@ static bool call_survives_each_malloc(const struct rf_chat_specials *sp, const s
         struct rf_chat_stream s;
         rf_chat_stream_init(&s, sp, req);
         open(&s);
+        const size_t before = rf_buf_failures();
         mallocs = 0;
         fail_at = k;
         special(&s, last);
         fail_at = -1;
         const bool reached = mallocs > k;
+        const bool failed = s.failed || rf_buf_failures() != before;
         if (s.n_calls == 1) {
             RF_CHECK(!s.failed);
             RF_CHECK(s.calls[0].name != nullptr && s.calls[0].arguments != nullptr);
@@ -190,7 +202,7 @@ static bool call_survives_each_malloc(const struct rf_chat_specials *sp, const s
             }
         } else {
             RF_CHECK_UINT_EQ(s.n_calls, 0);
-            RF_CHECK(reached && s.failed);
+            RF_CHECK(reached && failed);
             lost = true;
         }
         rf_chat_stream_free(&s);
@@ -212,6 +224,85 @@ RF_TEST(a_call_lost_to_memory_fails_the_stream)
 {
     RF_CHECK(call_survives_each_malloc(&specials, nullptr, open_weather_call, END, "get_weather",
                                        "{\"city\":\"Oslo\",\"n\":1.5}"));
+}
+
+/* What a caller takes from the stream after a token, as the server does: into `all`. */
+static void take(struct rf_chat_stream *s, char *all, size_t size)
+{
+    const size_t at = strlen(all);
+    (void)snprintf(all + at, size - at, "%s|%s", rf_buf_str(&s->reasoning),
+                   rf_buf_str(&s->content));
+    rf_buf_truncate(&s->reasoning, 0);
+    rf_buf_truncate(&s->content, 0);
+}
+
+/* A reply of every kind of block; what the caller took, token by token, into `all`. */
+static void whole_reply(struct rf_chat_stream *s, char *all, size_t size)
+{
+    static const struct {
+        int32_t id;
+        const char *text;
+    } tokens[] = {{HEADER, ""},
+                  {THINK, ""},
+                  {WORD, "Thinking it over, at some length, so that the buffer grows. "},
+                  {WORD, "And then some more of it, to grow it again and again."},
+                  {END, ""},
+                  {HEADER, ""},
+                  {TEXT, ""},
+                  {WORD, "Na\xc3"},
+                  {WORD, "\xafve, and long enough to need more room than the first piece."},
+                  {END, ""},
+                  {HEADER, ""},
+                  {WORD, "get_weather"},
+                  {TOOL, ""},
+                  {WORD, "{\"name\":\"get_weather\",\"args\":{\"city\":\"Oslo\"}}"},
+                  {END, ""},
+                  {EOS, ""}};
+    all[0] = '\0';
+    for (size_t i = 0; i < sizeof tokens / sizeof tokens[0]; i++) {
+        rf_chat_stream_token(s, tokens[i].id, tokens[i].text, strlen(tokens[i].text));
+        take(s, all, size);
+    }
+    rf_chat_stream_finish(s);
+    take(s, all, size);
+}
+
+/*
+ * A whole reply with each allocation failing in turn: what the caller took is the reply, or
+ * the failure is known (the stream's, or a buffer's: rf_buf_failures). No allocation can cut
+ * text out of a reply unnoticed.
+ */
+RF_TEST(a_reply_cut_short_by_memory_is_known)
+{
+    static char want[2048];
+    static char got[2048];
+    struct rf_chat_stream s;
+    rf_chat_stream_init(&s, &specials, nullptr);
+    whole_reply(&s, want, sizeof want);
+    const bool whole = s.n_calls == 1 && !s.failed && strstr(want, "\xc3\xafve") != nullptr;
+    rf_chat_stream_free(&s);
+    RF_REQUIRE(whole);
+    long noticed = 0;
+    for (long k = 0;; k++) {
+        const size_t before = rf_buf_failures();
+        rf_chat_stream_init(&s, &specials, nullptr);
+        mallocs = 0;
+        fail_at = k;
+        whole_reply(&s, got, sizeof got);
+        fail_at = -1;
+        const bool reached = mallocs > k;
+        if (s.failed || rf_buf_failures() != before) {
+            noticed++;
+        } else {
+            RF_CHECK_STR_EQ(got, want);
+            RF_CHECK_UINT_EQ(s.n_calls, 1);
+        }
+        rf_chat_stream_free(&s);
+        if (!reached) {
+            break;
+        }
+    }
+    RF_CHECK(noticed > 3);
 }
 
 RF_TEST(utf8_split_across_tokens_waits)

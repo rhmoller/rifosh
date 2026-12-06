@@ -655,7 +655,7 @@ static struct bigram heap_pop(struct heap *h)
 struct work {
     uint32_t *cp;
     uint8_t *f;
-    size_t capacity; /* code points of a word */
+    size_t capacity; /* UTF-8 bytes of a word */
     char *word;      /* a word's byte-level spelling */
     struct symbol *symbols;
     struct heap heap;
@@ -663,25 +663,30 @@ struct work {
 };
 
 /*
- * Room for a word of n code points. A code point is at most 4 bytes, each spelled in at
- * most 2 and one symbol; BPE queues at most 3 bigrams a symbol (one per neighbour pair at
- * the start, two per merge).
+ * Room for a word of n UTF-8 bytes. Each is spelled in at most 2 bytes and is one symbol; BPE
+ * queues at most 3 bigrams a symbol (one per neighbour pair at the start, two per merge).
+ * By the bytes and not the code points, which can be four bytes each and seldom are: the
+ * longest word a request can hold (32 MiB) takes a quarter of what it would by code points.
  */
 static bool reserve(struct work *w, size_t n)
 {
     if (n <= w->capacity) {
         return true;
     }
+    if (n > SIZE_MAX / (3 * sizeof(struct bigram))) {
+        return false;
+    }
+    /* doubling, for a text of ever longer words; exactly, for a word far longer than any */
     const size_t capacity = n > 2 * w->capacity ? n : 2 * w->capacity;
-    char *word = realloc(w->word, 8 * capacity);
+    char *word = realloc(w->word, 2 * capacity);
     if (word != nullptr) {
         w->word = word;
     }
-    struct symbol *symbols = realloc(w->symbols, 4 * capacity * sizeof *symbols);
+    struct symbol *symbols = realloc(w->symbols, capacity * sizeof *symbols);
     if (symbols != nullptr) {
         w->symbols = symbols;
     }
-    struct bigram *items = realloc(w->heap.items, 12 * capacity * sizeof *items);
+    struct bigram *items = realloc(w->heap.items, 3 * capacity * sizeof *items);
     if (items != nullptr) {
         w->heap.items = items;
     }
@@ -689,7 +694,7 @@ static bool reserve(struct work *w, size_t n)
         return false;
     }
     w->capacity = capacity;
-    w->heap_capacity = 12 * capacity;
+    w->heap_capacity = 3 * capacity;
     return true;
 }
 
@@ -739,31 +744,17 @@ static void emit_symbols(const struct rf_tokenizer *t, const struct work *w, str
     }
 }
 
-/* llama.cpp's llm_tokenizer_bpe_session on one word of size bytes in w->word. */
-static void bpe(const struct rf_tokenizer *t, struct work *w, size_t size, struct output *o)
+/*
+ * llama.cpp's llm_tokenizer_bpe_session on one word: size bytes in w->word, and its n
+ * byte-level characters, which llama.cpp splits it into, as w->symbols.
+ */
+static void bpe(const struct rf_tokenizer *t, struct work *w, size_t size, int32_t n,
+                struct output *o)
 {
     const int32_t whole = rf_tokenizer_find(t, w->word, size);
     if (whole >= 0) {
         emit(o, whole);
         return;
-    }
-    int32_t n = 0;
-    for (size_t at = 0; at < size; n++) { /* one symbol per byte-level character */
-        const unsigned c = (unsigned char)w->word[at];
-        size_t len = 1; /* llama.cpp's unicode_len_utf8: by the lead byte's top bits */
-        if (c >> 5 == 6) {
-            len = 2;
-        } else if (c >> 4 == 14) {
-            len = 3;
-        } else if (c >> 4 == 15) {
-            len = 4;
-        }
-        len = len < size - at ? len : size - at;
-        w->symbols[n] = (struct symbol){(uint32_t)at, (uint32_t)len, n - 1, -1};
-        at += len;
-        if (at < size) {
-            w->symbols[n].next = n + 1;
-        }
     }
     w->heap.count = 0;
     for (int32_t i = 1; i < n; i++) {
@@ -807,18 +798,27 @@ static size_t byte_level(unsigned char b, char *out)
 static bool word(const struct rf_tokenizer *t, struct work *w, size_t start, size_t end,
                  struct output *o)
 {
-    if (!reserve(w, end - start)) {
-        return false;
+    size_t utf8 = 0;
+    for (size_t k = start; k < end; k++) {
+        char bytes[4];
+        utf8 += utf8_encode(w->cp[k], bytes);
+    }
+    if (utf8 == 0 || utf8 > INT32_MAX || !reserve(w, utf8)) {
+        return utf8 == 0;
     }
     size_t size = 0;
+    int32_t n = 0; /* a symbol for each byte, as it is spelled */
     for (size_t k = start; k < end; k++) {
         char bytes[4];
         const size_t m = utf8_encode(w->cp[k], bytes);
-        for (size_t b = 0; b < m; b++) {
-            size += byte_level((unsigned char)bytes[b], w->word + size);
+        for (size_t b = 0; b < m; b++, n++) {
+            const size_t spelled = byte_level((unsigned char)bytes[b], w->word + size);
+            w->symbols[n] = (struct symbol){(uint32_t)size, (uint32_t)spelled, n - 1, n + 1};
+            size += spelled;
         }
     }
-    bpe(t, w, size, o);
+    w->symbols[n - 1].next = -1;
+    bpe(t, w, size, n, o);
     return true;
 }
 

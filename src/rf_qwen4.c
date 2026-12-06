@@ -68,8 +68,29 @@ static const struct rf_gguf_tensor *find(struct loader *l, const char *name, uin
     return t;
 }
 
+/* The bytes of the file's data section. */
+static size_t data_size(const struct rf_gguf *g)
+{
+    return g->file_size - (size_t)(g->data - g->file);
+}
+
+/*
+ * What host tensor i takes of the data section: its bytes and the padding after them, up to
+ * the alignment the next tensor starts at (or the end of the file). The device copy leaves all
+ * of it out, so that every other tensor keeps the file's alignment there whatever the host
+ * tensor's size: the kernels read 16-byte-aligned weights.
+ */
+static size_t host_extent(const struct loader *l, size_t i)
+{
+    const size_t alignment = l->g->alignment;
+    const size_t left = data_size(l->g) - l->host[i]->offset;
+    const size_t size = l->host[i]->size;
+    const size_t padded = size + (alignment - size % alignment) % alignment;
+    return padded < left ? padded : left;
+}
+
 /* The device copy skips the host tensors: a tensor's device offset is its file offset less
- * the bytes of the host tensors before it. Null until the copy exists (the checking pass). */
+ * what the host tensors before it take. Null until the copy exists (the checking pass). */
 static const void *device_data(const struct loader *l, const struct rf_gguf_tensor *t)
 {
     if (t == nullptr || l->device == nullptr) {
@@ -78,7 +99,7 @@ static const void *device_data(const struct loader *l, const struct rf_gguf_tens
     uint64_t offset = t->offset;
     for (size_t i = 0; i < HOST_TENSORS; i++) {
         if (l->host[i]->offset < t->offset) {
-            offset -= l->host[i]->size;
+            offset -= host_extent(l, i);
         }
     }
     return l->device + offset;
@@ -397,8 +418,13 @@ static void load_tensors(struct loader *l)
     m->token_embd = embd->data;
     m->ple_table = ple->data;
     m->ple_rows = ple->ne[1];
+    if (m->ple_rows > UINT32_MAX) { /* rf_qwen4_ple_rows gives rows as uint32_t */
+        fail(l, "per_layer_token_embd.weight has more rows than rifosh addresses");
+    }
     for (uint32_t h = 0; h < RF_QWEN4_PLE_HEADS; h++) {
-        if (m->ple_offsets[h] + m->ple_vocab[h] > m->ple_rows || m->ple_vocab[h] == 0) {
+        /* (the file's numbers: their sum may not fit) */
+        if (m->ple_vocab[h] == 0 || m->ple_vocab[h] > m->ple_rows ||
+            m->ple_offsets[h] > m->ple_rows - m->ple_vocab[h]) {
             fail(l, "PLE head %u reaches past the table", h);
         }
     }
@@ -429,10 +455,10 @@ static void load_tensors(struct loader *l)
 static bool upload(struct loader *l, size_t *size)
 {
     const struct rf_gguf *g = l->g;
-    const size_t total = g->file_size - (size_t)(g->data - g->file);
+    const size_t total = data_size(g);
     *size = total;
     for (size_t i = 0; i < HOST_TENSORS; i++) {
-        *size -= l->host[i]->size;
+        *size -= host_extent(l, i);
     }
     void *device = nullptr;
     if (!RF_HIP_CHECK(hipMalloc(&device, *size))) {
@@ -449,7 +475,7 @@ static bool upload(struct loader *l, size_t *size)
         for (size_t i = 0; i < HOST_TENSORS; i++) {
             if (l->host[i]->offset >= from && l->host[i]->offset < end) {
                 end = l->host[i]->offset;
-                skip = l->host[i]->size;
+                skip = host_extent(l, i);
             }
         }
         while (from < end) {

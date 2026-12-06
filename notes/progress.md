@@ -189,6 +189,13 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
 - **Decode audit fixes**: the DeltaNet recurrence split over 4x the workgroups, decode
   attention in equal chunks of what QSA keeps, and QSA's scoring and selection without
   serialized loads: 25.5K-token decode 50.1 -> 55.9 tok/s.
+- **The server under clients and memory that misbehave**: a request sent on a waiting
+  connection during another's long reply is answered, not dropped; SIGTERM stops a server
+  whose client does not read (0.2 s, not never); text cut short for want of memory is a 500 or
+  an error event, not a shorter reply; a 30 MiB request's buffer is freed; the tokenizer asks
+  a quarter of the memory for a long word; Qwen4's device copy keeps the file's alignment
+  whatever the host tables' sizes. Not done: a client that stops reading still holds the
+  others up to 120 s. [Notes](2026-12-05-server.md).
 - **Failures that passed for something else**: a failed Qwen4 call costs its sequence until a
   reset, not every slot until a restart; a stream whose pass failed ends with an error, not
   `finish_reason: "stop"`; a tool call there is no memory for fails the reply, where it was a

@@ -115,6 +115,91 @@ RF_TEST(invalid_utf8_bytes_become_replacement_characters)
     toy_close(&toy);
 }
 
+/*
+ * This executable's malloc and realloc (-Wl,--wrap in tests/CMakeLists.txt) add up the bytes
+ * asked of them while `counting`, then go to the real ones.
+ */
+static bool counting;
+static size_t asked;
+
+void *real_malloc(size_t size) __asm__("__real_malloc");
+void *real_realloc(void *p, size_t size) __asm__("__real_realloc");
+// NOLINTBEGIN(misc-use-internal-linkage): the linker has to find them
+void *wrapped_malloc(size_t size) __asm__("__wrap_malloc");
+void *wrapped_malloc(size_t size)
+{
+    asked += counting ? size : 0;
+    return real_malloc(size);
+}
+
+void *wrapped_realloc(void *p, size_t size) __asm__("__wrap_realloc");
+void *wrapped_realloc(void *p, size_t size)
+{
+    asked += counting ? size : 0;
+    return real_realloc(p, size);
+}
+// NOLINTEND(misc-use-internal-linkage)
+
+/* The bytes tokenizing n bytes of text asks of the allocator, and its tokens into ids. */
+static size_t memory_asked(const struct toy *toy, const char *text, size_t n, int32_t *ids,
+                           size_t *count)
+{
+    asked = 0;
+    counting = true;
+    *count = rf_tokenize(&toy->t, text, n, true, ids, n);
+    counting = false;
+    return asked;
+}
+
+/*
+ * One word as long as the largest request body would ask for gigabytes at 264 bytes a byte
+ * (what a word of 4-byte code points that all merge would need, taken for every word). It
+ * asks for what its own bytes can need: 66 a byte, and the code points of the piece.
+ */
+RF_TEST(a_long_word_takes_memory_by_its_bytes)
+{
+    enum {
+        N = 100000,
+        A_BYTE = 80
+    };
+    struct toy toy;
+    char error[128];
+    RF_REQUIRE(toy_open(&toy, (struct toy_options){0}, error, sizeof error));
+    char *text = malloc(N);
+    int32_t *ids = malloc(N * sizeof *ids);
+    if (text == nullptr || ids == nullptr) {
+        rf_test_fail(__FILE__, __LINE__, "no memory for the word");
+        free(text);
+        free(ids);
+        toy_close(&toy);
+        return;
+    }
+    size_t count = 0;
+
+    memset(text, 'l', N); /* every pair a merge: as many bigrams as a word queues */
+    RF_CHECK(memory_asked(&toy, text, N, ids, &count) < (size_t)A_BYTE * N);
+    bool as_expected = count == N / 2;
+    for (size_t i = 0; as_expected && i < count; i++) {
+        as_expected = ids[i] == TOY_LL;
+    }
+    RF_CHECK(as_expected);
+
+    /* 4-byte code points, each byte spelled in two: as many bytes and symbols as a word has */
+    static const char grin[4] = {'\xF0', '\x9F', '\x98', '\x80'};
+    for (size_t i = 0; i < N; i += sizeof grin) {
+        memcpy(text + i, grin, sizeof grin);
+    }
+    RF_CHECK(memory_asked(&toy, text, N, ids, &count) < (size_t)A_BYTE * N);
+    as_expected = count == N;
+    for (size_t i = 0; as_expected && i < count; i++) {
+        as_expected = ids[i] == (unsigned char)text[i];
+    }
+    RF_CHECK(as_expected);
+    free(ids);
+    free(text);
+    toy_close(&toy);
+}
+
 RF_TEST(output_holds_at_most_capacity_and_the_count_is_the_whole)
 {
     struct toy toy;

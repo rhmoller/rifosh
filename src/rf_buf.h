@@ -28,4 +28,14 @@ const char *rf_buf_str(const struct rf_buf *b);
 
 void rf_buf_free(struct rf_buf *b);
 
+/* Fails b, as an allocation failure does: for a writer that cannot write what it was given. */
+void rf_buf_fail(struct rf_buf *b);
+
+/*
+ * How many buffers have failed in this process so far. A caller that passes text through many
+ * buffers (some of them other modules') reads it before and after instead of checking each: if
+ * it moved, something was cut short.
+ */
+size_t rf_buf_failures(void);
+
 #endif

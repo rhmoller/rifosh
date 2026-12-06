@@ -820,7 +820,7 @@ static void argument_json(struct rf_buf *out, const char *v, size_t n, bool stri
         return;
     }
     if (doc.out_of_memory) {
-        out->failed = true;
+        rf_buf_fail(out);
     }
     rf_json_write_string(out, v, n);
 }

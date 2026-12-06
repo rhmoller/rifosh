@@ -23,7 +23,6 @@
 #include <string.h>
 #include <sys/poll.h>
 #include <sys/socket.h>
-#include <sys/time.h> // IWYU pragma: keep (struct timeval)
 #include <sys/types.h>
 #include <time.h>
 #include <unistd.h>
@@ -32,6 +31,7 @@ enum {
     MAX_BODY = 32 * 1024 * 1024,
     MAX_STOP = 16,
     MAX_CONNECTIONS = 64,
+    KEPT_BYTES = 1024 * 1024, /* of a connection's read buffer, between requests */
     TIMEOUT_SECONDS = 120
 };
 
@@ -91,32 +91,82 @@ struct server {
     /* For the server's tests (RIFOSH_FAIL_STEP=N in the environment): a generation's N-th
      * single-token pass fails, as on a HIP error. 0: none does. */
     uint32_t fail_step;
+    /* How long a connection may idle, and a client take nothing of a response:
+     * TIMEOUT_SECONDS, or for the server's tests RIFOSH_IDLE_SECONDS. */
+    double idle_seconds;
 };
 
 /* A connection, with what has been read from it but not yet handled. */
 struct conn {
     double last; /* when it last sent something */
     struct rf_buf in;
-    char what[96]; /* the request being answered, "POST /v1/completions", for the log */
-    int fd;        /* -1: a free slot */
-    bool gone;     /* a write failed: the client left */
+    char what[96];   /* the request being answered, "POST /v1/completions", for the log */
+    int fd;          /* -1: a free slot */
+    bool gone;       /* a write failed: the client left */
+    double patience; /* seconds it may take nothing of a response before it is dropped */
+    size_t failures; /* rf_buf_failures() when its request began: more now, and what was built
+                      * for the answer is cut short somewhere */
 };
 
+/*
+ * Sends all of it, waiting while the client's buffer is full. The client is gone (false) if a
+ * write fails, if it takes nothing for c->patience seconds, or if the server is told to stop
+ * while it waits: a client that does not read holds up neither the others for long nor the
+ * stop at all.
+ */
 static bool send_all(struct conn *c, const char *p, size_t n)
 {
+    double waiting_since = -1.0;
     while (n > 0 && !c->gone) {
-        const ssize_t k = send(c->fd, p, n, MSG_NOSIGNAL);
-        if (k < 0 && errno == EINTR) {
-            continue;
-        }
-        if (k <= 0) {
+        const ssize_t k = send(c->fd, p, n, MSG_NOSIGNAL | MSG_DONTWAIT);
+        if (k > 0) {
+            p += k;
+            n -= (size_t)k;
+            waiting_since = -1.0;
+        } else if (k < 0 && errno == EAGAIN) { /* (Linux: EWOULDBLOCK is the same number) */
+            if (waiting_since < 0.0) {
+                waiting_since = now();
+            }
+            if (g_stopping || now() - waiting_since > c->patience) {
+                c->gone = true;
+            } else {
+                struct pollfd room = {.fd = c->fd, .events = POLLOUT};
+                (void)poll(&room, 1, 100); /* or a signal: then g_stopping says so */
+            }
+        } else if (k >= 0 || errno != EINTR) {
             c->gone = true;
-            break;
         }
-        p += k;
-        n -= (size_t)k;
     }
     return !c->gone;
+}
+
+static const char out_of_memory[] =
+    "{\"error\":{\"message\":\"out of memory\",\"type\":\"server_error\",\"code\":500}}";
+
+/* Whether a buffer failed since c's request began; then the client is told so, in a response
+ * of its own or as a stream's last event, from memory that is already there, and is gone. */
+static bool cut_short(struct conn *c, bool streaming)
+{
+    if (rf_buf_failures() == c->failures) {
+        return false;
+    }
+    if (c->gone) {
+        return true;
+    }
+    say("error 500%s%s: out of memory", c->what[0] != '\0' ? " " : "", c->what);
+    char head[160];
+    const int n = streaming ? snprintf(head, sizeof head, "data: ")
+                            : snprintf(head, sizeof head,
+                                       "HTTP/1.1 500 Internal Server Error\r\n"
+                                       "Content-Type: application/json\r\n"
+                                       "Content-Length: %zu\r\nConnection: close\r\n\r\n",
+                                       sizeof out_of_memory - 1);
+    if (n > 0 && send_all(c, head, (size_t)n) &&
+        send_all(c, out_of_memory, sizeof out_of_memory - 1) && streaming) {
+        (void)send_all(c, "\n\n", 2);
+    }
+    c->gone = true;
+    return true;
 }
 
 static void send_response(struct conn *c, int status, const char *type, const struct rf_buf *body,
@@ -124,9 +174,11 @@ static void send_response(struct conn *c, int status, const char *type, const st
 {
     struct rf_buf head = {0};
     rf_http_response_head(&head, status, type, body != nullptr ? body->length : 0, keep_alive);
-    (void)send_all(c, rf_buf_str(&head), head.length);
-    if (body != nullptr) {
-        (void)send_all(c, rf_buf_str(body), body->length);
+    if (!cut_short(c, false)) {
+        (void)send_all(c, rf_buf_str(&head), head.length);
+        if (body != nullptr) {
+            (void)send_all(c, rf_buf_str(body), body->length);
+        }
     }
     rf_buf_free(&head);
 }
@@ -583,7 +635,9 @@ static void stream_start(struct conn *c)
 {
     struct rf_buf head = {0};
     rf_http_response_head(&head, 200, "text/event-stream", SIZE_MAX, false);
-    (void)send_all(c, rf_buf_str(&head), head.length);
+    if (!cut_short(c, false)) {
+        (void)send_all(c, rf_buf_str(&head), head.length);
+    }
     rf_buf_free(&head);
 }
 
@@ -591,7 +645,9 @@ static void stream_event(struct conn *c, const struct rf_buf *json)
 {
     struct rf_buf e = {0};
     rf_http_sse_event(&e, rf_buf_str(json), json->length);
-    (void)send_all(c, rf_buf_str(&e), e.length);
+    if (!cut_short(c, true)) {
+        (void)send_all(c, rf_buf_str(&e), e.length);
+    }
     rf_buf_free(&e);
 }
 
@@ -635,14 +691,23 @@ static void log_generation(const char *kind, const struct generation *g, const c
         g->drafted ? " (drafted)" : "", end);
 }
 
-/* Tokenizes text into s->seq; false with a message if it does not fit the context. */
+/*
+ * Tokenizes text into s->seq; false with a message and the status to answer with if it does
+ * not fit the context (the client's mistake) or the tokenizer had no memory for it (ours).
+ */
 static bool tokenize_prompt(struct server *s, const char *text, size_t n, uint32_t *count,
-                            char *error, size_t error_size)
+                            char *error, size_t error_size, int *status)
 {
     const size_t k = rf_tokenize(&s->e.tokenizer, text, n, true, s->seq, s->o->context);
+    if (k == SIZE_MAX) {
+        (void)snprintf(error, error_size, "out of memory");
+        *status = 500;
+        return false;
+    }
     if (k == 0 || k >= s->o->context) {
-        (void)snprintf(error, error_size, "the prompt is %zu tokens; the context holds %u",
-                       k == SIZE_MAX ? (size_t)0 : k, s->o->context - 1);
+        (void)snprintf(error, error_size, "the prompt is %zu tokens; the context holds %u", k,
+                       s->o->context - 1);
+        *status = 400;
         return false;
     }
     *count = (uint32_t)k;
@@ -854,10 +919,11 @@ static void handle_chat(struct server *s, struct conn *c, const struct rf_json *
         send_error(c, 400, error, *keep_alive);
         return;
     }
+    int status = 400;
     if (!rf_chat_render(s->e.specials.format, req, &prompt, message, sizeof message) ||
-        !tokenize_prompt(s, rf_buf_str(&prompt), prompt.length, &n_prompt, message,
-                         sizeof message)) {
-        send_error(c, 400, message, *keep_alive);
+        !tokenize_prompt(s, rf_buf_str(&prompt), prompt.length, &n_prompt, message, sizeof message,
+                         &status)) {
+        send_error(c, status, message, *keep_alive);
         rf_buf_free(&prompt);
         return;
     }
@@ -965,10 +1031,11 @@ static void completion_end(struct completion *k, const struct generation *g)
 
 /* The prompt as token ids (an array) or text, into s->seq. */
 static bool completion_prompt(struct server *s, const struct rf_json *prompt, uint32_t *n,
-                              char *error, size_t error_size)
+                              char *error, size_t error_size, int *status)
 {
+    *status = 400;
     if (prompt != nullptr && prompt->type == RF_JSON_STRING) {
-        return tokenize_prompt(s, prompt->text, prompt->length, n, error, error_size);
+        return tokenize_prompt(s, prompt->text, prompt->length, n, error, error_size, status);
     }
     if (prompt == nullptr || prompt->type != RF_JSON_ARRAY || prompt->count == 0 ||
         prompt->count >= s->o->context) {
@@ -1000,8 +1067,10 @@ static void handle_completion(struct server *s, struct conn *c, const struct rf_
         send_error(c, 400, error, *keep_alive);
         return;
     }
-    if (!completion_prompt(s, rf_json_get(req, "prompt"), &n_prompt, message, sizeof message)) {
-        send_error(c, 400, message, *keep_alive);
+    int status = 400;
+    if (!completion_prompt(s, rf_json_get(req, "prompt"), &n_prompt, message, sizeof message,
+                           &status)) {
+        send_error(c, status, message, *keep_alive);
         return;
     }
     struct completion k = {.s = s, .c = c, .p = &p, .stop = {.words = p.stop, .n_words = p.n_stop}};
@@ -1065,7 +1134,7 @@ static void handle_post(struct server *s, struct conn *c, const struct rf_http_r
     struct rf_json_doc doc;
     char error[128] = "";
     if (!rf_json_parse(body, req->content_length, &doc, error, sizeof error)) {
-        send_error(c, 400, error, *keep_alive);
+        send_error(c, doc.out_of_memory ? 500 : 400, error, *keep_alive);
         return;
     }
     if (doc.root->type != RF_JSON_OBJECT) {
@@ -1144,7 +1213,7 @@ static bool take_in(struct conn *c)
     }
     rf_buf_append(&c->in, piece, (size_t)n);
     c->last = now();
-    return true;
+    return !c->in.failed; /* no memory for the request: without its bytes it means nothing */
 }
 
 /* Answers the whole requests in c->in, in order. False when the connection is to close. */
@@ -1162,16 +1231,21 @@ static bool answer_buffered(struct server *s, struct conn *c)
         }
         if (r != RF_HTTP_OK) {
             c->what[0] = '\0';
+            c->failures = rf_buf_failures();
             send_error(c, status_of(r), "malformed request", false);
             return false;
         }
         bool keep_alive = req.keep_alive;
+        c->failures = rf_buf_failures();
         route(s, c, &req, rf_buf_str(&c->in) + req.head_length, &keep_alive);
         const size_t used = req.head_length + req.content_length;
         if (c->in.data != nullptr && used < c->in.length) {
             memmove(c->in.data, c->in.data + used, c->in.length - used);
         }
         rf_buf_truncate(&c->in, c->in.length - used);
+        if (c->in.length == 0 && c->in.capacity > KEPT_BYTES) {
+            rf_buf_free(&c->in); /* a large request's room is not kept while the client idles */
+        }
         c->last = now();
         if (!keep_alive || c->gone) {
             return false;
@@ -1246,6 +1320,12 @@ static bool start_engine(struct server *s)
         s->fail_step = (uint32_t)strtoul(fail_step, nullptr, 10);
         say("RIFOSH_FAIL_STEP: pass %u of every generation fails", s->fail_step);
     }
+    const char *idle = getenv("RIFOSH_IDLE_SECONDS");
+    s->idle_seconds = TIMEOUT_SECONDS;
+    if (idle != nullptr && strtod(idle, nullptr) > 0.0) {
+        s->idle_seconds = strtod(idle, nullptr);
+        say("RIFOSH_IDLE_SECONDS: a connection idles %.1f s at most", s->idle_seconds);
+    }
     return true;
 }
 
@@ -1262,7 +1342,8 @@ static void stop_engine(struct server *s)
 
 static int listen_on(const struct rf_serve_options *o)
 {
-    const int fd = socket(AF_INET, SOCK_STREAM, 0);
+    /* not blocking: a connection poll announced can be gone again by the time of accept */
+    const int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
     if (fd < 0) {
         return -1;
     }
@@ -1287,19 +1368,12 @@ static void on_signals(void)
     (void)sigaction(SIGTERM, &sa, nullptr);
 }
 
-/* A client that stops reading a response is dropped after TIMEOUT_SECONDS. */
-static void set_send_timeout(int fd)
-{
-    const struct timeval t = {.tv_sec = TIMEOUT_SECONDS};
-    (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &t, sizeof t);
-}
-
 /* A new connection into a free slot; with none free, the longest idle one makes room. */
-static void admit(struct conn *conns, int listener)
+static void admit(const struct server *s, struct conn *conns, int listener)
 {
     const int fd = accept(listener, nullptr, nullptr);
     if (fd < 0) {
-        return; /* EINTR at a signal, or a connection that went away */
+        return; /* a signal, or a connection that went away before it was taken */
     }
     size_t slot = 0;
     for (size_t i = 0; i < MAX_CONNECTIONS; i++) {
@@ -1314,8 +1388,7 @@ static void admit(struct conn *conns, int listener)
     if (conns[slot].fd >= 0) {
         drop(&conns[slot]);
     }
-    set_send_timeout(fd);
-    conns[slot] = (struct conn){.fd = fd, .last = now()};
+    conns[slot] = (struct conn){.fd = fd, .last = now(), .patience = s->idle_seconds};
 }
 
 /* One round: waits up to a second for something to do, then does it. */
@@ -1334,10 +1407,13 @@ static void serve_round(struct server *s, struct conn *conns, int listener)
     if (poll(fds, n, 1000) < 0) {
         return; /* EINTR at a signal */
     }
+    /* Idle as of now, not of when its turn comes: answering one before it can take minutes,
+     * and a request it sent meanwhile is in its socket, unseen by this poll. */
+    const double polled = now();
     for (nfds_t k = 1; k < n; k++) {
         struct conn *c = &conns[index[k]];
         /* idle too long, or a request that never finished arriving */
-        bool keep = now() - c->last <= (double)TIMEOUT_SECONDS;
+        bool keep = polled - c->last <= s->idle_seconds;
         if (fds[k].revents != 0) {
             keep = take_in(c) && answer_buffered(s, c);
         }
@@ -1346,7 +1422,7 @@ static void serve_round(struct server *s, struct conn *conns, int listener)
         }
     }
     if (fds[0].revents != 0) {
-        admit(conns, listener);
+        admit(s, conns, listener);
     }
 }
 

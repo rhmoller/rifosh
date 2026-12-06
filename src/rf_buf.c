@@ -1,10 +1,26 @@
 #include "rf_buf.h"
 
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+static atomic_size_t failures;
+
+void rf_buf_fail(struct rf_buf *b)
+{
+    if (!b->failed) {
+        b->failed = true;
+        (void)atomic_fetch_add(&failures, 1);
+    }
+}
+
+size_t rf_buf_failures(void)
+{
+    return atomic_load(&failures);
+}
 
 static bool reserve(struct rf_buf *b, size_t extra)
 {
@@ -12,7 +28,7 @@ static bool reserve(struct rf_buf *b, size_t extra)
         return false;
     }
     if (extra > SIZE_MAX - b->length - 1) {
-        b->failed = true;
+        rf_buf_fail(b);
         return false;
     }
     const size_t need = b->length + extra + 1;
@@ -25,7 +41,7 @@ static bool reserve(struct rf_buf *b, size_t extra)
     }
     char *grown = realloc(b->data, capacity);
     if (grown == nullptr) {
-        b->failed = true;
+        rf_buf_fail(b);
         return false;
     }
     b->data = grown;
@@ -64,7 +80,7 @@ void rf_buf_printf(struct rf_buf *b, const char *format, ...)
     const int n = vsnprintf(nullptr, 0, format, args);
     va_end(args);
     if (n < 0) {
-        b->failed = true;
+        rf_buf_fail(b);
     } else if (reserve(b, (size_t)n)) {
         (void)vsnprintf(b->data + b->length, (size_t)n + 1, format, again);
         b->length += (size_t)n;

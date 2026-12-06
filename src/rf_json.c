@@ -801,7 +801,7 @@ static void write_open(struct rf_buf *b, const struct rf_json *v, struct rf_json
         return;
     }
     if (*depth == RF_JSON_MAX_DEPTH + 1) {
-        b->failed = true; /* deeper than any parsed value */
+        rf_buf_fail(b); /* deeper than any parsed value */
         return;
     }
     rf_buf_append_char(b, v->type == RF_JSON_ARRAY ? '[' : '{');
@@ -809,7 +809,7 @@ static void write_open(struct rf_buf *b, const struct rf_json *v, struct rf_json
     *f = (struct write_frame){.node = v};
     f->members = members(v, style.sort_keys, &f->count);
     if (f->members == nullptr) {
-        b->failed = true;
+        rf_buf_fail(b);
     }
 }
 
