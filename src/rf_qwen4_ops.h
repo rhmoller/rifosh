@@ -258,9 +258,32 @@ struct rf_qwen4_delta_args {
  *   out = softmax(scale * q . k) v, in f32.
  * With pick (QSA), of the positions in complete blocks of RF_QWEN4_KPOOL token t sees only
  * those of the blocks b with pick[t * pick_stride + b] set; the incomplete block's always.
- * Without, every position. scores: tokens x heads x (n_kv + tokens - 1) floats of scratch.
- * head_dim up to 256.
+ * Without, every position.
+ *
+ * In spans of positions (a workgroup a span and kv head, its softmax kept as it goes), merged
+ * in order. A token's spans depend on its own position count only (rf_qwen4_attention_span),
+ * so a batch gives each token the bits it gets alone. partial: scratch of
+ * rf_qwen4_attention_partial_floats floats. head_dim even, up to 256; heads / kv_heads up to 8.
  */
+enum {
+    RF_QWEN4_ATTENTION_SHORT_SPAN = 64, /* for a token that sees up to SHORT_KV positions: */
+    RF_QWEN4_ATTENTION_SHORT_KV = 4096, /* more workgroups when there is little to read */
+    RF_QWEN4_ATTENTION_LONG_SPAN = 256  /* beyond: QSA keeps ~2048, fewer parts to merge */
+};
+
+/* The span length for a token that sees n_kv positions, and how many spans that makes. */
+static inline uint32_t rf_qwen4_attention_span(uint32_t n_kv)
+{
+    return n_kv <= RF_QWEN4_ATTENTION_SHORT_KV ? RF_QWEN4_ATTENTION_SHORT_SPAN
+                                               : RF_QWEN4_ATTENTION_LONG_SPAN;
+}
+
+static inline uint32_t rf_qwen4_attention_spans(uint32_t n_kv)
+{
+    const uint32_t span = rf_qwen4_attention_span(n_kv);
+    return n_kv / span + (n_kv % span != 0 ? 1U : 0U);
+}
+
 struct rf_qwen4_attention_args {
     const float *q;
     const uint16_t *k_cache;
@@ -273,9 +296,24 @@ struct rf_qwen4_attention_args {
     float scale;
     const uint8_t *pick; /* may be null */
     size_t pick_stride;
-    float *scores;
+    float *partial;
     float *out;
 };
+
+/* The scratch rf_qwen4_attention needs for a call that sees up to `keys` positions (n_kv +
+ * tokens - 1): a span's output and its softmax's max and sum, for each token, head and span. */
+static inline size_t rf_qwen4_attention_partial_floats(uint32_t heads, uint32_t head_dim,
+                                                       uint32_t tokens, uint32_t keys)
+{
+    /* the most spans of any count up to keys: short spans' most at SHORT_KV */
+    const uint32_t most = keys <= RF_QWEN4_ATTENTION_SHORT_KV
+                              ? rf_qwen4_attention_spans(keys)
+                              : rf_qwen4_attention_spans(RF_QWEN4_ATTENTION_SHORT_KV);
+    const uint32_t long_spans = rf_qwen4_attention_spans(keys);
+    const size_t spans = long_spans > most ? long_spans : most;
+    const size_t rows = tokens;
+    return rows * heads * spans * (head_dim + 2U);
+}
 
 [[nodiscard]] hipError_t rf_qwen4_attention(const struct rf_qwen4_attention_args *args,
                                             hipStream_t stream);

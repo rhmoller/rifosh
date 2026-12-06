@@ -753,8 +753,10 @@ static void check_attention(const struct golden *g, struct qsa_check *c)
         (void)RF_HIP_CHECK(hipMalloc((void **)&c->k16, k.count * sizeof(uint16_t)));
         (void)RF_HIP_CHECK(hipMalloc((void **)&c->v16, v.count * sizeof(uint16_t)));
         (void)RF_HIP_CHECK(hipMalloc((void **)&c->out, want.count * sizeof(float)));
-        (void)RF_HIP_CHECK(hipMalloc((void **)&c->scores,
-                                     (size_t)CHUNK * RF_QWEN4_HEADS * c->tokens * sizeof(float)));
+        (void)RF_HIP_CHECK(hipMalloc((void **)&c->scores, rf_qwen4_attention_partial_floats(
+                                                              RF_QWEN4_HEADS, RF_QWEN4_HEAD_DIM,
+                                                              CHUNK, (uint32_t)c->tokens) *
+                                                              sizeof(float)));
         bool ok = RF_HIP_CHECK(rf_qwen4_to_f16(k32, (uint32_t)k.count, c->k16, nullptr)) &&
                   RF_HIP_CHECK(rf_qwen4_to_f16(v32, (uint32_t)v.count, c->v16, nullptr));
         for (size_t t0 = 0; t0 < c->tokens && ok; t0 += CHUNK) {
@@ -770,7 +772,7 @@ static void check_attention(const struct golden *g, struct qsa_check *c)
                                                          .scale = 1.0f / sqrtf((float)dim),
                                                          .pick = c->pick + t0 * c->stride,
                                                          .pick_stride = c->stride,
-                                                         .scores = c->scores,
+                                                         .partial = c->scores,
                                                          .out = c->out + t0 * q_width};
             ok = RF_HIP_CHECK(rf_qwen4_attention(&args, nullptr));
         }

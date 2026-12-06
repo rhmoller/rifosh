@@ -1547,3 +1547,206 @@ RF_TEST(convolutions_keep_each_tokens_history_in_its_slot)
     check_conv_ring(false);
     check_conv_ring(true);
 }
+
+/* ------------------------------------------------ decode attention */
+
+enum {
+    DA_HEADS = 16,
+    DA_KV = 2,
+    DA_DIM = 256,
+    DA_TOKENS = 5
+};
+
+/* A decode case's inputs: n_kv + DA_TOKENS - 1 cached positions. */
+struct decode_case {
+    uint32_t n_kv;
+    uint32_t pick_pct; /* 0: no picks */
+    float *q;
+    uint16_t *k, *v;
+    uint8_t *pick;
+    size_t stride;
+};
+
+static void decode_inputs(struct decode_case *c, uint64_t seed)
+{
+    const uint32_t keys = c->n_kv + DA_TOKENS - 1;
+    const size_t width = (size_t)DA_KV * DA_DIM;
+    uint64_t rng = seed;
+    c->stride = keys / RF_QWEN4_KPOOL + 1;
+    c->q = zalloc((size_t)DA_TOKENS * DA_HEADS * DA_DIM * sizeof *c->q);
+    c->k = zalloc(keys * width * sizeof *c->k);
+    c->v = zalloc(keys * width * sizeof *c->v);
+    c->pick = c->pick_pct > 0 ? zalloc(DA_TOKENS * c->stride) : nullptr;
+    for (size_t i = 0; i < (size_t)DA_TOKENS * DA_HEADS * DA_DIM; i++) {
+        c->q[i] = random_float(&rng, 2.0f);
+    }
+    for (size_t i = 0; i < keys * width; i++) {
+        c->k[i] = rf_float_to_half(random_float(&rng, 1.0f));
+        c->v[i] = rf_float_to_half(random_float(&rng, 1.0f));
+    }
+    for (size_t i = 0; c->pick != nullptr && i < DA_TOKENS * c->stride; i++) {
+        c->pick[i] = (uint8_t)(splitmix64(&rng) % 100 < c->pick_pct);
+    }
+}
+
+static void decode_free(struct decode_case *c)
+{
+    free(c->q);
+    free(c->k);
+    free(c->v);
+    free(c->pick);
+}
+
+/* rf_qwen4_attention of tokens t0.. (n of them) on the case's caches: out, n x heads x dim. */
+static bool decode_run(const struct decode_case *c, uint32_t t0, uint32_t n, float *out)
+{
+    const uint32_t keys = c->n_kv + DA_TOKENS - 1;
+    const size_t width = (size_t)DA_KV * DA_DIM;
+    const size_t q_n = (size_t)n * DA_HEADS * DA_DIM;
+    float *d_q = upload(c->q + (size_t)t0 * DA_HEADS * DA_DIM, q_n * sizeof *c->q);
+    uint16_t *d_k = upload(c->k, keys * width * sizeof *c->k);
+    uint16_t *d_v = upload(c->v, keys * width * sizeof *c->v);
+    uint8_t *d_pick =
+        c->pick != nullptr ? upload(c->pick + t0 * c->stride, n * c->stride) : nullptr;
+    float *d_part = upload(
+        nullptr, rf_qwen4_attention_partial_floats(DA_HEADS, DA_DIM, n, c->n_kv + t0 + n - 1) *
+                     sizeof(float));
+    float *d_out = upload(nullptr, q_n * sizeof(float));
+    const struct rf_qwen4_attention_args a = {.q = d_q,
+                                              .k_cache = d_k,
+                                              .v_cache = d_v,
+                                              .heads = DA_HEADS,
+                                              .kv_heads = DA_KV,
+                                              .head_dim = DA_DIM,
+                                              .n_kv = c->n_kv + t0,
+                                              .tokens = n,
+                                              .scale = 1.0f / 16.0f,
+                                              .pick = d_pick,
+                                              .pick_stride = c->stride,
+                                              .partial = d_part,
+                                              .out = d_out};
+    const bool ok = RF_CHECK(RF_HIP_CHECK(rf_qwen4_attention(&a, nullptr))) &&
+                    download(out, d_out, q_n * sizeof *out);
+    release(d_q);
+    release(d_k);
+    release(d_v);
+    release(d_pick);
+    release(d_part);
+    release(d_out);
+    return ok;
+}
+
+/* Token t's head h against the definition in doubles: the outputs off by more than f32 sums
+ * allow. weight: n_kv + t doubles of room. */
+static size_t decode_misses(const struct decode_case *c, const float *out, uint32_t t, uint32_t h,
+                            double *weight)
+{
+    const uint32_t n_kv = c->n_kv + t;
+    const uint32_t blocked = n_kv / RF_QWEN4_KPOOL * RF_QWEN4_KPOOL;
+    const size_t width = (size_t)DA_KV * DA_DIM;
+    const size_t kv_at = (size_t)(h / (DA_HEADS / DA_KV)) * DA_DIM;
+    const float *qh = c->q + ((size_t)t * DA_HEADS + h) * DA_DIM;
+    double max = -(double)INFINITY;
+    for (uint32_t j = 0; j < n_kv; j++) {
+        weight[j] = -(double)INFINITY;
+        if (c->pick != nullptr && j < blocked && c->pick[t * c->stride + j / RF_QWEN4_KPOOL] == 0) {
+            continue;
+        }
+        double dot = 0.0;
+        for (uint32_t d = 0; d < DA_DIM; d++) {
+            dot += (double)qh[d] * (double)rf_half_to_float(c->k[j * width + kv_at + d]);
+        }
+        weight[j] = dot / 16.0;
+        max = weight[j] > max ? weight[j] : max;
+    }
+    double sum = 0.0;
+    for (uint32_t j = 0; j < n_kv; j++) {
+        weight[j] = exp(weight[j] - max);
+        sum += weight[j];
+    }
+    size_t misses = 0;
+    for (uint32_t d = 0; d < DA_DIM; d++) {
+        double want = 0.0;
+        for (uint32_t j = 0; j < n_kv; j++) {
+            want += weight[j] * (double)rf_half_to_float(c->v[j * width + kv_at + d]);
+        }
+        want /= sum;
+        misses += !(fabs((double)out[((size_t)t * DA_HEADS + h) * DA_DIM + d] - want) <= 2e-5);
+    }
+    return misses;
+}
+
+/* A batch of DA_TOKENS against the definition, and each token alone: the same bits. */
+static void check_decode_attention(uint32_t n_kv, uint32_t pick_pct, uint64_t seed)
+{
+    struct decode_case c = {.n_kv = n_kv, .pick_pct = pick_pct};
+    decode_inputs(&c, seed);
+    const size_t token_n = (size_t)DA_HEADS * DA_DIM;
+    float *out = zalloc(DA_TOKENS * token_n * sizeof *out);
+    float *alone = zalloc(token_n * sizeof *alone);
+    double *weight = zalloc((n_kv + DA_TOKENS) * sizeof *weight);
+    if (decode_run(&c, 0, DA_TOKENS, out)) {
+        size_t misses = 0;
+        for (uint32_t t = 0; t < DA_TOKENS; t++) {
+            for (uint32_t h = 0; h < DA_HEADS; h++) {
+                misses += decode_misses(&c, out, t, h, weight);
+            }
+        }
+        if (!RF_CHECK_UINT_EQ(misses, 0)) {
+            printf("  n_kv %u, picks %u%%\n", n_kv, pick_pct);
+        }
+        for (uint32_t t = 0; t < DA_TOKENS; t++) {
+            RF_CHECK(decode_run(&c, t, 1, alone) && same_bits(alone, out + t * token_n, token_n));
+        }
+    }
+    free(weight);
+    free(alone);
+    free(out);
+    decode_free(&c);
+}
+
+RF_TEST(decode_attention_matches_the_definition)
+{
+    require_gpu();
+    /* within a span, across one (255 + 5 keys), many; then QSA's picks, few and many */
+    check_decode_attention(1, 0, 61);
+    check_decode_attention(255, 0, 62);
+    check_decode_attention(1500, 0, 63);
+    check_decode_attention(3001, 10, 64);
+    check_decode_attention(3001, 60, 65);
+    /* the batch across the short spans' end: its tokens in spans of both lengths */
+    check_decode_attention(RF_QWEN4_ATTENTION_SHORT_KV - 2, 30, 66);
+    check_decode_attention(9000, 20, 67);
+}
+
+RF_TEST(decode_attention_refuses_bad_arguments)
+{
+    require_gpu();
+    float *buffer = upload(nullptr, 64);
+    struct rf_qwen4_attention_args a = {.q = buffer,
+                                        .k_cache = (const uint16_t *)(const void *)buffer,
+                                        .v_cache = (const uint16_t *)(const void *)buffer,
+                                        .heads = DA_HEADS,
+                                        .kv_heads = DA_KV,
+                                        .head_dim = DA_DIM,
+                                        .n_kv = 10,
+                                        .tokens = 1,
+                                        .partial = buffer,
+                                        .out = buffer};
+    a.head_dim = DA_DIM + 2;
+    RF_CHECK(rf_qwen4_attention(&a, nullptr) == hipErrorInvalidValue);
+    a.head_dim = DA_DIM - 1;
+    RF_CHECK(rf_qwen4_attention(&a, nullptr) == hipErrorInvalidValue);
+    a.head_dim = DA_DIM;
+    a.kv_heads = 1; /* a group of 16 */
+    RF_CHECK(rf_qwen4_attention(&a, nullptr) == hipErrorInvalidValue);
+    a.kv_heads = 3;
+    RF_CHECK(rf_qwen4_attention(&a, nullptr) == hipErrorInvalidValue);
+    a.kv_heads = DA_KV;
+    a.n_kv = 0;
+    RF_CHECK(rf_qwen4_attention(&a, nullptr) == hipErrorInvalidValue);
+    a.n_kv = 10;
+    a.partial = nullptr;
+    RF_CHECK(rf_qwen4_attention(&a, nullptr) == hipErrorInvalidValue);
+    release(buffer);
+}

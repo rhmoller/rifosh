@@ -54,7 +54,7 @@ enum {
 };
 
 /* Device scratch for a pass: each buffer holds PREFILL tokens' values, token after token; the
- * attention's scores and QSA's selection BATCH tokens' (a prefill goes through them a tile of
+ * attention's spans and QSA's selection BATCH tokens' (a prefill goes through them a tile of
  * BATCH at a time). */
 struct scratch {
     float *rounded;
@@ -65,7 +65,7 @@ struct scratch {
     /* DeltaNet */
     float *qkvz, *conv, *q_l2, *k_l2, *ba, *beta, *g, *delta, *normed, *gated;
     /* attention */
-    float *q_full, *q, *k, *v, *scores, *attn;
+    float *q_full, *q, *k, *v, *attn_spans, *attn;
     /* QSA's indexer */
     float *idx_k, *idx_q, *pooled, *idx_score;
     uint8_t *pick;
@@ -725,7 +725,7 @@ static void attention(struct rf_qwen4_forward *f, int il)
                                                      .scale = 1.0f / sqrtf((float)dim),
                                                      .pick = pick,
                                                      .pick_stride = f->pools,
-                                                     .scores = s->scores,
+                                                     .partial = s->attn_spans,
                                                      .out = s->attn + (size_t)t0 * Q_WIDTH};
         LAUNCH(f, rf_qwen4_attention(&args, f->stream));
     }
@@ -1270,7 +1270,8 @@ static void carve_scratch(struct rf_qwen4_forward *f, struct carver *c)
     s->q = FLOATS(c, Q_WIDTH * PREFILL);
     s->k = FLOATS(c, KV_WIDTH * PREFILL);
     s->v = FLOATS(c, KV_WIDTH * PREFILL);
-    s->scores = FLOATS(c, (size_t)RF_QWEN4_HEADS * BATCH * f->o.max_context);
+    s->attn_spans = FLOATS(c, rf_qwen4_attention_partial_floats(RF_QWEN4_HEADS, RF_QWEN4_HEAD_DIM,
+                                                                BATCH, f->o.max_context));
     s->attn = FLOATS(c, Q_WIDTH * PREFILL);
     s->idx_k = FLOATS(c, IDX_DIM * PREFILL);
     s->idx_q = FLOATS(c, IDX_Q * PREFILL);

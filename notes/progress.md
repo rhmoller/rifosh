@@ -186,6 +186,9 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
   compiler) and branch-free; gate+up writes f16 for the down kernels, prefill attention its
   gated output as f16 for the output projection. Same sums. Kernels 1290 → ~1210 ms per 2048
   tokens: ~1740 tok/s. [Entry](2026-12-04-prefill.md#the-inputs-f16-a-block-ahead-2026-12-05).
+- **Qwen4: decode attention in spans**: at 25.5K positions 85.7 → 19.8 ms a token (11.7 → 50
+  tok/s), short prompts 18.3 → 17.5 ms: workgroups per span and kv head reading only QSA's
+  picks, merged in order (a batch keeps single tokens' bits).
 - **Qwen4, 9/9: the MTP drafter**: `--draft mtp-Qwen4-35B-A3B-Q4_K_M.gguf` for generate and
   serve, the same tokens as plain greedy; 55 → 84 tok/s on code, 59 on prose (llama.cpp's
   draft-mtp 75 and 51, the same acceptance). The drafter matches llama.cpp's to 2e-7
