@@ -136,7 +136,7 @@ cmake --build --preset asan --target cppcheck       # C only
 |---|---|---|---|
 | Unit | none | every preset | nothing |
 | GPU | `gpu` | presets with GPU code | a visible GPU, else "Not Run" |
-| Model | `model` | every preset | Inkling: `RIFOSH_GOLDEN_DIR` (a golden dump), and for the whole-model tests `RIFOSH_MODEL` (the GGUF), `RIFOSH_DRAFT` (the drafter) and `RIFOSH_GOLDEN_LONG_DIR` (the long dumps). Qwen4: `RIFOSH_QWEN4` (the GGUF), `RIFOSH_QWEN4_MTP` (the drafter), `RIFOSH_QWEN4_GOLDEN_DIR`, `RIFOSH_QWEN4_QSA_GOLDEN_DIR` (a long-prompt dump) and `RIFOSH_QWEN4_MTP_GOLDEN_DIR` (the drafter's dump). Else "Not Run" |
+| Model | `model` | every preset | Inkling: `RIFOSH_GOLDEN_DIR` (a golden dump), and for the whole-model tests `RIFOSH_MODEL` (the GGUF), `RIFOSH_DRAFT` (the drafter) and `RIFOSH_GOLDEN_LONG_DIR` (the long dumps). Qwen4: `RIFOSH_QWEN4` (the GGUF), `RIFOSH_QWEN4_MTP` (the drafter), `RIFOSH_QWEN4_GOLDEN_DIR`, `RIFOSH_QWEN4_QSA_GOLDEN_DIR` (a long-prompt dump) and `RIFOSH_QWEN4_MTP_GOLDEN_DIR` (the drafter's dump). Else "Not Run"; the gate sets each that is unset to its default path if that exists (they are listed at the top of `tools/check.sh`) and names the ones still unset |
 | Benchmarks | none (not CTest) | `tools/bench.sh` | the GPU, a quiet machine |
 
 Select by label with CTest, e.g. `ctest --preset asan -L gpu` or `-LE model`. The few tests that

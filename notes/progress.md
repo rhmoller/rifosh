@@ -189,6 +189,10 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
 - **Decode audit fixes**: the DeltaNet recurrence split over 4x the workgroups, decode
   attention in equal chunks of what QSA keeps, and QSA's scoring and selection without
   serialized loads: 25.5K-token decode 50.1 -> 55.9 tok/s.
+- **The gate finds Qwen4's models**: `tools/check.sh` set only Inkling's four variables from
+  their default paths, so Qwen4's seven model tests reported "Not Run" unless five variables
+  were exported by hand. It sets all nine now and names the ones still unset in its summary.
+  `tools/check.sh quick` with none set: the seven run and pass.
 - **The server under clients and memory that misbehave**: a request sent on a waiting
   connection during another's long reply is answered, not dropped; SIGTERM stops a server
   whose client does not read (0.2 s, not never); text cut short for want of memory is a 500 or
