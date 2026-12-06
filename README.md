@@ -171,6 +171,10 @@ sanitizers.
   holding the current tree, uncommitted and untracked files included. You can go on editing
   while it runs. The worktree keeps its build directories, so later runs build incrementally.
 
+The summary also notes the kernels at 240 or more of the 256 VGPRs a wave has, which one small
+change or a new compiler can tip into spilling (`kernels.no_scratch` fails on any scratch), and
+names those new since the last run that checked the kernels: `build/release/kernel-registers.txt`.
+
 ## Golden references
 
 The engine's numbers are checked against llama.cpp running the same model, Inkling or Qwen4. `tools/golden.sh`

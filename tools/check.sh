@@ -112,6 +112,24 @@ fi
 results=()
 failed=0
 started=$EPOCHREALTIME
+# kernels near the register limit (tools/no_scratch.sh), as the last release run left them
+registers=build/release/kernel-registers.txt
+registers_before=$(cat "$registers" 2>/dev/null)
+
+# The summary's note on those kernels: how many, and which are new since the last run that
+# checked the kernels.
+registers_note() {
+    [[ -s $registers ]] || return 0
+    printf '  note: %s kernels at 240 or more of 256 VGPRs, near spilling (%s)\n' \
+        "$(wc -l <"$registers")" "$registers"
+    local line
+    while read -r line; do
+        local vgprs=${line%% *} kernel=${line#* }
+        if ! cut -d' ' -f2- <<<"$registers_before" | grep -qxF "$kernel"; then
+            printf '        new: %s (%s VGPRs)\n' "$kernel" "$vgprs"
+        fi
+    done <"$registers"
+}
 
 summary() {
     printf '\n\033[1mSummary (%s%s)\033[0m\n' "$tier" "$( ((changed)) && echo ", changed tests only")"
@@ -121,6 +139,7 @@ summary() {
         printf '  (some model tests did not run: set RIFOSH_GOLDEN_DIR, RIFOSH_GOLDEN_LONG_DIR,'
         printf ' RIFOSH_MODEL and RIFOSH_DRAFT)\n'
     fi
+    registers_note
     printf '  %s s in all\n' "$(seconds_since "$started")"
 }
 

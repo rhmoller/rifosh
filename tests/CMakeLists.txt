@@ -62,10 +62,12 @@ if(RIFOSH_HIP)
 endif()
 
 if(RIFOSH_HIP)
-    # No kernel may use scratch memory (tools/no_scratch.sh).
+    # No kernel may use scratch memory (tools/no_scratch.sh). The kernels near the register
+    # limit go to kernel-registers.txt, for tools/check.sh's summary.
     file(GLOB rifosh_kernel_sources CONFIGURE_DEPENDS "${PROJECT_SOURCE_DIR}/src/kernels/*.hip")
     add_test(NAME kernels.no_scratch
-             COMMAND "${PROJECT_SOURCE_DIR}/tools/no_scratch.sh" "${CMAKE_HIP_COMPILER}"
+             COMMAND "${PROJECT_SOURCE_DIR}/tools/no_scratch.sh"
+                     --report "${CMAKE_BINARY_DIR}/kernel-registers.txt" "${CMAKE_HIP_COMPILER}"
                      "${PROJECT_SOURCE_DIR}/src" "${CMAKE_HIP_ARCHITECTURES}"
                      ${rifosh_kernel_sources})
 endif()
