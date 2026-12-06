@@ -392,3 +392,41 @@ RF_TEST(a_snapshot_forgets_what_came_after_it)
     free(got);
     rf_qwen4_forward_free(f);
 }
+
+/*
+ * Without drafts the drafter catches up only when its rows fill. The same tokens one at a time
+ * and in batches of 8 (the same bits for the model) fill its rows differently but catch up at
+ * the same positions (512, past RF_QWEN4_PREFILL_MAX, then 40 more at the draft): the same
+ * drafts. (Not those of catching up a token at a time: a catch-up of more than 8 tokens runs on
+ * the matrix instructions, with other bits.)
+ */
+RF_TEST(the_drafter_catches_up_late)
+{
+    enum {
+        LATE = RF_QWEN4_PREFILL_MAX + 40
+    };
+    static_assert(LATE % RF_QWEN4_BATCH_MAX == 0);
+    static int32_t tokens[LATE];
+    for (size_t i = 0; i < LATE; i++) {
+        tokens[i] = prompt[(i * 5) % PROMPT];
+    }
+    const struct rf_qwen4_forward_options o = {
+        .max_context = 1024, .drafter = true, .rewind = true};
+    int32_t drafts[2][3] = {{0}};
+    uint32_t made[2] = {0};
+    for (uint32_t way = 0; way < 2; way++) {
+        const uint32_t step = way == 0 ? 1 : RF_QWEN4_BATCH_MAX;
+        struct rf_qwen4_forward *f = nullptr;
+        must(rf_qwen4_forward_create(model(), &o, &f), "rf_qwen4_forward_create");
+        for (uint32_t i = 0; i < LATE; i += step) {
+            must(rf_qwen4_forward_batch(f, tokens + i, step, nullptr, nullptr), "pass");
+        }
+        must(rf_qwen4_forward_draft(f, prompt[0], 3, 0.0f, drafts[way], &made[way]), "draft");
+        rf_qwen4_forward_free(f);
+    }
+    RF_CHECK(made[0] > 0);
+    RF_CHECK_UINT_EQ(made[0], made[1]);
+    for (uint32_t i = 0; i < made[0] && i < made[1]; i++) {
+        RF_CHECK_INT_EQ(drafts[0][i], drafts[1][i]);
+    }
+}

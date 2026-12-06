@@ -8,7 +8,12 @@
 
 enum {
     BUCKETS = 4096,
-    BUCKETS_PER_NAT = 64 /* the last bucket holds everything 64 nats or more below the max */
+    BUCKETS_PER_NAT = 64, /* the last bucket holds everything 64 nats or more below the max */
+    /* top-k looks for up to NEAR_MAX tokens this near the max first: 16 nats holds 20 to 4096 of
+     * them for 65-90% of Qwen4's tokens (8 nats: 7-44%, mostly fewer than 20) */
+    NEAR_BUCKET = 16 * BUCKETS_PER_NAT,
+    NEAR_MAX = 4096,
+    LANES = 16 /* argmax's running maxima */
 };
 
 struct rf_sample_params rf_sample_defaults(void)
@@ -103,15 +108,36 @@ static void penalize(const struct rf_sampler *s, float *logits)
     }
 }
 
+/*
+ * The first id of the largest logit (NaNs never are; all of them if logits[0] is one: 0). The
+ * largest value first, LANES running maxima side by side so that it vectorizes, then the first
+ * id that has it.
+ */
 static int32_t argmax(const float *logits, uint32_t n)
 {
-    uint32_t best = 0;
-    for (uint32_t i = 1; i < n; i++) {
-        if (logits[i] > logits[best]) {
-            best = i;
+    float lane[LANES];
+    for (uint32_t j = 0; j < LANES; j++) {
+        lane[j] = logits[0];
+    }
+    uint32_t i = 0;
+    for (; i + LANES <= n; i += LANES) {
+        for (uint32_t j = 0; j < LANES; j++) {
+            lane[j] = logits[i + j] > lane[j] ? logits[i + j] : lane[j];
         }
     }
-    return (int32_t)best;
+    float max = logits[0];
+    for (uint32_t j = 0; j < LANES; j++) {
+        max = lane[j] > max ? lane[j] : max;
+    }
+    for (; i < n; i++) {
+        max = logits[i] > max ? logits[i] : max;
+    }
+    for (uint32_t b = 0; b < n; b++) {
+        if (logits[b] == max) {
+            return (int32_t)b;
+        }
+    }
+    return 0;
 }
 
 static uint32_t bucket_of(float max, float logit)
@@ -139,6 +165,30 @@ static uint32_t gather(struct rf_sampler *s, const float *logits, float max, uin
         if (bucket_of(max, logits[i]) <= last) {
             s->cand[n++] = (struct rf_sample_candidate){.logit = logits[i], .id = (int32_t)i};
         }
+    }
+    qsort(s->cand, n, sizeof *s->cand, by_logit);
+    return n;
+}
+
+/*
+ * The tokens of buckets 0 .. NEAR_BUCKET into s->cand, sorted, if there are k to NEAR_MAX of
+ * them: how many; 0 otherwise. With k of them the k most probable are among them, so the cut
+ * after the sort keeps what counting every bucket would: one pass instead of two, and usually
+ * enough (the logits of a model's few likely tokens are bunched near the max).
+ */
+static uint32_t gather_near(struct rf_sampler *s, const float *logits, float max, uint32_t k)
+{
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < s->n_vocab; i++) {
+        if (bucket_of(max, logits[i]) <= NEAR_BUCKET) {
+            if (n == NEAR_MAX) {
+                return 0;
+            }
+            s->cand[n++] = (struct rf_sample_candidate){.logit = logits[i], .id = (int32_t)i};
+        }
+    }
+    if (n < k) {
+        return 0;
     }
     qsort(s->cand, n, sizeof *s->cand, by_logit);
     return n;
@@ -177,12 +227,20 @@ static uint32_t top_p_cut(const struct rf_sample_candidate *cand, uint32_t n, fl
 static uint32_t top_k(struct rf_sampler *s, const float *logits, float max)
 {
     const uint32_t k = s->p.top_k;
-    double running = 0.0;
-    uint32_t last = 0;
-    for (; last < BUCKETS - 1 && running + s->counts_per_bucket[last] < k; last++) {
-        running += s->counts_per_bucket[last];
+    uint32_t n = gather_near(s, logits, max, k);
+    if (n == 0) { /* count the buckets, and gather those that hold the k */
+        uint32_t *count = s->counts_per_bucket;
+        memset(count, 0, BUCKETS * sizeof *count);
+        for (uint32_t i = 0; i < s->n_vocab; i++) {
+            count[bucket_of(max, logits[i])]++;
+        }
+        double running = 0.0;
+        uint32_t last = 0;
+        for (; last < BUCKETS - 1 && running + count[last] < k; last++) {
+            running += count[last];
+        }
+        n = gather(s, logits, max, last);
     }
-    uint32_t n = gather(s, logits, max, last);
     n = n > k ? k : n;
     if (s->p.top_p >= 1.0f) {
         return n;
@@ -228,13 +286,8 @@ static uint32_t candidates(struct rf_sampler *s, const float *logits, float max)
         return n;
     }
     double *mass = s->mass_per_bucket;
-    uint32_t *count = s->counts_per_bucket;
     memset(mass, 0, BUCKETS * sizeof *mass);
-    memset(count, 0, BUCKETS * sizeof *count);
-    if (by_k) { /* counts alone: top-p then works on the k kept */
-        for (uint32_t i = 0; i < s->n_vocab; i++) {
-            count[bucket_of(max, logits[i])]++;
-        }
+    if (by_k) { /* top-p then works on the k kept */
         n = top_k(s, logits, max);
     } else {
         double total = 0.0;

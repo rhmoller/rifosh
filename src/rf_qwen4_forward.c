@@ -1082,7 +1082,10 @@ static bool run(struct rf_qwen4_forward *f, const int32_t *tokens, uint32_t n, u
     }
     const struct rf_qwen4_model *m = f->m;
     struct scratch *s = &f->s;
-    if (f->o.drafter && f->mpos < f->pos) {
+    /* the drafter catches up when it drafts, or when the pass's residuals would not fit in
+     * its rows: a stream of single tokens without drafts (sampling) pays for it once in a
+     * few hundred tokens, as a pass of them, not once a token */
+    if (f->o.drafter && f->mpos < f->pos && f->pos - f->mpos + n > PREFILL) {
         catch_up(f);
     }
     memcpy(f->tokens + f->pos, tokens, n * sizeof *tokens);

@@ -48,6 +48,17 @@ static const double four[4] = {0.5, 0.3, 0.15, 0.05};
 
 RF_TEST(greedy_is_the_argmax)
 {
+    /* the first of tied maxima, past the vectorized part (and a NaN never) */
+    float tied[40] = {0};
+    tied[3] = NAN;
+    tied[21] = 5.0f;
+    tied[37] = 5.0f;
+    struct rf_sampler g;
+    RF_REQUIRE(rf_sampler_init(&g, 40, (struct rf_sample_params){.top_p = 1.0f}, 1));
+    RF_CHECK_INT_EQ(rf_sample(&g, tied), 21);
+    tied[38] = 6.0f; /* in the tail after the last 16 */
+    RF_CHECK_INT_EQ(rf_sample(&g, tied), 38);
+    rf_sampler_free(&g);
     float logits[4];
     logits_of(four, 4, logits);
     uint32_t hits[4];
@@ -99,6 +110,40 @@ RF_TEST(top_p_after_top_k_is_of_what_top_k_kept)
               hits);
     RF_CHECK_UINT_EQ(hits[3], 0);
     RF_CHECK_NEAR((double)hits[2] / (double)DRAWS, 0.15 / 0.95, 0.015, 0.0);
+}
+
+/*
+ * Top-k cuts the raw logits, before the temperature: with only 3 tokens near the best and the
+ * rest 34 nats below, top-k of 10 keeps 7 of those (the first ids of the tie), and at temperature
+ * 10 each comes out about 1% of the time; no other does.
+ */
+RF_TEST(top_k_reaches_past_the_tokens_near_the_best)
+{
+    enum {
+        N = 1000
+    };
+    static float logits[N];
+    static uint32_t hits[N];
+    for (uint32_t i = 0; i < N; i++) {
+        logits[i] = -20.0f;
+    }
+    logits[500] = 14.0f;
+    logits[600] = 13.0f;
+    logits[700] = 12.0f;
+    histogram((struct rf_sample_params){.temperature = 10.0f, .top_p = 1.0f, .top_k = 10}, logits,
+              N, hits);
+    uint32_t tail = 0;
+    uint32_t others = 0;
+    for (uint32_t i = 0; i < N; i++) {
+        if (i < 7) {
+            RF_CHECK(hits[i] > 0);
+            tail += hits[i];
+        } else if (i != 500 && i != 600 && i != 700) {
+            others += hits[i];
+        }
+    }
+    RF_CHECK(tail > DRAWS / 20);
+    RF_CHECK_UINT_EQ(others, 0);
 }
 
 RF_TEST(min_p_is_relative_to_the_best)
@@ -238,12 +283,16 @@ static uint32_t draws_agreeing(struct rf_sample_params p, float *logits, float *
     };
     uint32_t same = 0;
     for (int round = 0; round < ROUNDS; round++) {
-        /* a peaked head over a long flat tail, as language models give */
+        /* a peaked head over a long flat tail, as language models give; every other round the
+         * tail deep below it, so that top-k finds k near the max in one pass (k 20 of the
+         * head's 30) or has to count (more than 30) */
+        const float tail = round % 2 == 0 ? 0.0f : -40.0f; /* the head at 8 to 14 */
         for (uint32_t i = 0; i < N; i++) {
-            logits[i] = (float)rf_sampler_uniform(noise) * 4.0f;
+            logits[i] = tail + (float)rf_sampler_uniform(noise) * 4.0f;
         }
         for (int h = 0; h < 30; h++) {
-            logits[(uint32_t)(rf_sampler_uniform(noise) * (double)N)] += 8.0f + (float)(h % 7);
+            const uint32_t at = (uint32_t)(rf_sampler_uniform(noise) * (double)N);
+            logits[at] = (round % 2 == 0 ? logits[at] : 0.0f) + 8.0f + (float)(h % 7);
         }
         memcpy(work, logits, N * sizeof *work);
         const int32_t got = rf_sample(s, work);
