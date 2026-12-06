@@ -196,6 +196,11 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
   always as release does, and so missed 17 kernels with scratch in the gcc preset and 32 in
   the Debug presets; now every preset checks its own (and the gcc preset's have none). The
   audit's findings are taken one by one in [its notes](2026-12-06-audit.md).
+- **A drafted round, part by part** (the audit's finding 1): the tokens that wait go through
+  the drafter with the first draft, the drafter's pick is 12 us instead of 91, and a batch's
+  post and norm are one launch: 13.39 → 13.17 ms a token drafted, prefill 1% faster. Grouping
+  a batch's picks by expert, the fused mixer for batches and the embedding table on the
+  device were measured and rejected. [Notes](2026-12-06-audit.md#finding-1-a-drafted-round-part-by-part).
 - **Qwen4 drafts while sampling**: the server used the drafter for greedy requests only, and
   the model's own defaults sample (temperature 1, top-k 20, top-p 0.95). Now the sampler picks
   each token from a round's rows and a draft is kept where it is the pick: the same tokens as

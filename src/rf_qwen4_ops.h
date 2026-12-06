@@ -518,10 +518,15 @@ struct rf_qwen4_ple_conv_args {
 /*
  * The drafter's pick: the largest of n logits (the first of equals; NaNs passed over) into
  * *pick and its softmax probability, 1 / sum_i exp(l_i - l_max), into *p (-1 and 0 when every
- * logit is NaN or n is 0). One workgroup.
+ * logit is NaN or n is 0). Two launches: workgroups that each take a stretch of the logits
+ * and leave their part in scratch (RF_QWEN4_TOP_PROB_SCRATCH floats), and one that merges them.
  */
-[[nodiscard]] hipError_t rf_qwen4_top_prob(const float *logits, uint32_t n, int32_t *pick, float *p,
-                                           hipStream_t stream);
+enum {
+    RF_QWEN4_TOP_PROB_SCRATCH = 3 * 64
+};
+
+[[nodiscard]] hipError_t rf_qwen4_top_prob(const float *logits, uint32_t n, float *scratch,
+                                           int32_t *pick, float *p, hipStream_t stream);
 
 #ifdef __cplusplus
 }

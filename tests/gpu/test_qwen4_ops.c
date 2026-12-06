@@ -1137,8 +1137,10 @@ RF_TEST(down_has_the_bits_of_expert_products)
     require_gpu();
     check_down(false, 100, 512, 1, 51);
     check_down(false, 37, 768, 4, 52);
+    check_down(false, 70, 512, 8, 55);
     check_down(true, 100, 512, 1, 53);
     check_down(true, 37, 768, 4, 54);
+    check_down(true, 70, 512, 8, 56);
 }
 
 /* The experts' and shared expert's gate, up and swiglu, fused, against the separate calls. */
@@ -1210,6 +1212,7 @@ RF_TEST(gate_up_has_the_bits_of_expert_products_and_swiglu)
     require_gpu();
     check_gate_up(100, 512, 1, 61);
     check_gate_up(37, 768, 5, 62);
+    check_gate_up(70, 512, 8, 63);
 }
 
 /* The mixer's post and norm, fused, against rf_qwen4_hc_post and the grouped rf_qwen4_norm. */
@@ -1434,12 +1437,13 @@ static void check_top(const float *l, uint32_t n)
     float *d_l = upload(l, (n > 0 ? n : 1) * sizeof *l);
     int32_t *d_pick = upload(nullptr, sizeof(int32_t));
     float *d_p = upload(nullptr, sizeof(float));
+    float *d_parts = upload(nullptr, RF_QWEN4_TOP_PROB_SCRATCH * sizeof(float));
     int32_t pick = 0;
     float p = 0.0f;
     int32_t want_pick = 0;
     double want_p = 0.0;
     top_reference(l, n, &want_pick, &want_p);
-    if (RF_CHECK(RF_HIP_CHECK(rf_qwen4_top_prob(d_l, n, d_pick, d_p, nullptr))) &&
+    if (RF_CHECK(RF_HIP_CHECK(rf_qwen4_top_prob(d_l, n, d_parts, d_pick, d_p, nullptr))) &&
         download(&pick, d_pick, sizeof pick) && download(&p, d_p, sizeof p)) {
         RF_CHECK_INT_EQ(pick, want_pick);
         if (!RF_CHECK(fabs((double)p - want_p) <= 1e-5 * want_p + 1e-12)) {
@@ -1449,6 +1453,7 @@ static void check_top(const float *l, uint32_t n)
     release(d_l);
     release(d_pick);
     release(d_p);
+    release(d_parts);
 }
 
 RF_TEST(top_prob_is_the_first_largest_and_its_softmax)
@@ -1471,8 +1476,14 @@ RF_TEST(top_prob_is_the_first_largest_and_its_softmax)
     /* one clear winner: p near 1 */
     l[123] = 60.0f;
     check_top(l, VOCAB);
-    /* few logits, fewer than the threads */
+    /* a tie between workgroups: the lower still */
+    l[123] = 30.0f;
+    l[247000] = 61.0f;
+    l[9] = 61.0f;
+    check_top(l, VOCAB);
+    /* few logits, fewer than the threads, and fewer than the workgroups */
     check_top(l + 1000, 7);
+    check_top(l + 1000, 300);
     for (uint32_t i = 0; i < 9; i++) {
         l[i] = NAN;
     }

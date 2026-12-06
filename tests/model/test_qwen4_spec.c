@@ -532,6 +532,70 @@ RF_TEST(the_drafter_catches_up_late)
     }
 }
 
+static void no_trace(void *ctx, const char *name, int layer, int nth, void *data, size_t count)
+{
+    (void)ctx;
+    (void)name;
+    (void)layer;
+    (void)nth;
+    (void)data;
+    (void)count;
+}
+
+/*
+ * A draft with a few tokens waiting (a round's: 1 to 7) takes them through the drafter's layer
+ * in its first pass, with the token it drafts from. The drafts are those of catching up first,
+ * as a traced pass still does, round after round.
+ */
+RF_TEST(a_round_is_caught_up_with_in_the_first_draft)
+{
+    enum {
+        ROUNDS = 12,
+        AGAIN = ROUNDS + 1, /* two more drafts; no pass before the second: nothing waits */
+        DRAFTS = 3
+    };
+    static_assert(PROMPT >= 2 * RF_QWEN4_BATCH_MAX);
+    int32_t drafts[2][AGAIN + 1][DRAFTS] = {{{0}}};
+    uint32_t made[2][AGAIN + 1] = {{0}};
+    for (uint32_t way = 0; way < 2; way++) {
+        const struct rf_qwen4_forward_options o = {
+            .max_context = 256, .drafter = true, .trace = way == 0 ? nullptr : no_trace};
+        struct rf_qwen4_forward *f = nullptr;
+        must(rf_qwen4_forward_create(model(), &o, &f), "rf_qwen4_forward_create");
+        for (uint32_t i = 0; i < 2; i++) {
+            must(rf_qwen4_forward_batch(f, prompt + (size_t)i * RF_QWEN4_BATCH_MAX,
+                                        RF_QWEN4_BATCH_MAX, nullptr, nullptr),
+                 "prompt");
+        }
+        uint32_t at = 0;
+        for (uint32_t r = 0; r < ROUNDS; r++) {
+            /* 1 to 7 tokens wait at each draft but the first, which has the prompt's 16 */
+            const uint32_t waiting = 1 + (r * 4) % (RF_QWEN4_BATCH_MAX - 1);
+            must(rf_qwen4_forward_draft(f, prompt[at % PROMPT], DRAFTS, 0.0f, drafts[way][r],
+                                        &made[way][r]),
+                 "draft");
+            for (uint32_t i = 0; i < waiting; i++, at++) {
+                must(rf_qwen4_forward_batch(f, &prompt[at % PROMPT], 1, nullptr, nullptr), "pass");
+            }
+        }
+        for (uint32_t r = ROUNDS; r <= AGAIN; r++) {
+            must(rf_qwen4_forward_draft(f, prompt[r], DRAFTS, 0.0f, drafts[way][r], &made[way][r]),
+                 "draft after a draft");
+        }
+        rf_qwen4_forward_free(f);
+    }
+    for (uint32_t r = 0; r <= AGAIN; r++) {
+        RF_CHECK_UINT_EQ(made[0][r], DRAFTS);
+        RF_CHECK_UINT_EQ(made[1][r], DRAFTS);
+        for (uint32_t i = 0; i < DRAFTS; i++) {
+            if (drafts[0][r][i] != drafts[1][r][i]) {
+                rf_test_fail(__FILE__, __LINE__, "round %u: draft %u is %d, want %d", r, i,
+                             drafts[0][r][i], drafts[1][r][i]);
+            }
+        }
+    }
+}
+
 /*
  * A prompt's pass can leave more tokens waiting for the drafter than a snapshot has rows for
  * (RF_QWEN4_CATCH_UP): the drafter catches up at the end of such a pass. A snapshot can be kept

@@ -5,6 +5,7 @@
 // described), shared with the fused decode kernel (moe_decode.hip). Each kernel's work is a
 // function of its workgroup's coordinates (bx, by), as in moe_q4_k.h.
 
+#include "moe_groups.h"
 #include "rf_kernels.h"
 
 #include <hip/hip_runtime.h>
@@ -244,20 +245,8 @@ __device__ void moe_matvec_sum_body(unsigned bx, unsigned by, const uint8_t *wei
 // of up to group_chunk, each pair loaded once per chunk and its dot product taken with each
 // pick's input; then one thread per (pick, row) adds the row's partials in order, as
 // moe_matvec_sum does. Dynamic LDS: group_chunk * tile_rows * pairs floats.
-constexpr unsigned group_chunk = 4;
-
-// The next up to group_chunk picks of a group (lowest first), taken out of `left`; their count.
-inline __device__ unsigned next_picks(uint64_t &left, unsigned (&pick)[group_chunk])
-{
-    unsigned m = 0;
-#pragma unroll
-    for (unsigned i = 0; i < group_chunk; i++) {
-        pick[i] = left != 0 ? static_cast<unsigned>(__builtin_ctzll(left)) : 0;
-        m += left != 0 ? 1 : 0;
-        left &= left - 1;
-    }
-    return m;
-}
+using rf_groups::group_chunk;
+using rf_groups::next_picks;
 
 // Every pair of a tile against each of m picks' inputs, into partial[c * count + i].
 template <typename Pair>

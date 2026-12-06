@@ -6,6 +6,7 @@
 // its workgroup's coordinates (bx, by), so that another kernel can run it as one of its
 // phases with the same bits.
 
+#include "moe_groups.h"
 #include "rf_kernels.h"
 
 #include <hip/hip_runtime.h>
@@ -249,20 +250,8 @@ __device__ void moe_matvec_q4_k_body(unsigned bx, unsigned by, const uint8_t *we
 // chunks of up to group_chunk: each lane loads its share of a block once and takes its dot
 // product with each pick's input, in the one-token order. Chunks after the first read the
 // rows again, from cache.
-constexpr unsigned group_chunk = 4;
-
-// The next up to group_chunk picks of a group (lowest first), taken out of `left`; their count.
-inline __device__ unsigned next_picks(uint64_t &left, unsigned (&pick)[group_chunk])
-{
-    unsigned m = 0;
-#pragma unroll
-    for (unsigned i = 0; i < group_chunk; i++) {
-        pick[i] = left != 0 ? static_cast<unsigned>(__builtin_ctzll(left)) : 0;
-        m += left != 0 ? 1 : 0;
-        left &= left - 1;
-    }
-    return m;
-}
+using rf_groups::group_chunk;
+using rf_groups::next_picks;
 
 // A row's blocks against each of m picks' inputs (pick / n_used is the pick's token).
 inline __device__ void chunk_dots(const uint8_t *row_weights, unsigned blocks, const float *x,

@@ -330,8 +330,10 @@ static void flush_post(struct rf_qwen4_forward *f)
     }
 }
 
-/* hc_mix in three launches: post (if waiting) and norm, down, and the rest. */
-static void hc_mix_fused(struct rf_qwen4_forward *f, const struct rf_qwen4_hc *hc, float *inject)
+/* hc_mix in three launches for a token (post, if waiting, and norm; down; the rest), five
+ * for more. */
+/* The waiting post (if any) and the mixer's norm, in one launch. */
+static void post_norm(struct rf_qwen4_forward *f, const struct rf_qwen4_hc *hc)
 {
     struct scratch *s = &f->s;
     const struct rf_qwen4_hc_post_norm_args pn = {.block = f->post_inject != nullptr ? s->block
@@ -346,6 +348,12 @@ static void hc_mix_fused(struct rf_qwen4_forward *f, const struct rf_qwen4_hc *h
                                                   .eps = f->m->rms_eps};
     f->post_inject = nullptr;
     LAUNCH(f, rf_qwen4_hc_post_norm(&pn, f->stream));
+}
+
+static void hc_mix_fused(struct rf_qwen4_forward *f, const struct rf_qwen4_hc *hc, float *inject)
+{
+    struct scratch *s = &f->s;
+    post_norm(f, hc);
     product(f, &hc->down, s->xn, s->down);
     const struct rf_qwen4_hc_up_args up = {.weights = (const uint16_t *)(const void *)hc->up.data,
                                            .down = s->down,
@@ -366,15 +374,21 @@ static void hc_mix(struct rf_qwen4_forward *f, const struct rf_qwen4_hc *hc, int
                    float *inject)
 {
     struct scratch *s = &f->s;
-    /* Fused for one token only: in a batch each workgroup of rf_qwen4_hc_up makes every
-     * token's lo, and the up product took 72 us for 8 tokens, the separate kernels 24. */
+    /* The up half is fused for one token only: in a batch each workgroup of rf_qwen4_hc_up
+     * makes every token's lo, and the up product took 72 us for 8 tokens, the separate kernels
+     * 24 (drafted decoding with it for 2, 3, 4 and 8 tokens: 13.38, 13.48, 13.57 and 13.57 ms
+     * a token against 13.37). */
     if (f->o.trace == nullptr && f->n == 1 && hc->up.type == RF_BF16 && hc->up.k == RANK &&
         hc->up.rows == WIDTH && !f->o.llama_rounding) {
         hc_mix_fused(f, hc, inject);
         return;
     }
-    flush_post(f);
-    grouped_norm(f, s->res, hc->norm, s->xn);
+    if (f->o.trace == nullptr) {
+        post_norm(f, hc); /* one launch for any number of tokens */
+    } else {
+        flush_post(f);
+        grouped_norm(f, s->res, hc->norm, s->xn);
+    }
     trace(f, "hc_norm", layer, nth, s->xn, WIDTH);
     product(f, &hc->down, s->xn, s->down);
     const uint32_t n_inject = inject != nullptr ? HC : 0;
@@ -941,7 +955,8 @@ static void mtp_pass(struct rf_qwen4_forward *f, const int32_t *tokens, uint32_t
         trace(f, "result_norm", -1, 0, s->mixed, HIDDEN);
         product(f, &f->m->output, s->mixed, s->out_logits);
         trace(f, "result_output", -1, 0, s->out_logits, RF_QWEN4_VOCAB);
-        LAUNCH(f, rf_qwen4_top_prob(s->out_logits, RF_QWEN4_VOCAB, s->argmax, s->top_p, f->stream));
+        LAUNCH(f, rf_qwen4_top_prob(s->out_logits, RF_QWEN4_VOCAB, s->top_parts, s->argmax,
+                                    s->top_p, f->stream));
     }
     f->sq->pos = model_pos;
 }
@@ -1086,16 +1101,34 @@ bool rf_qwen4_forward_draft(struct rf_qwen4_forward *f, int32_t next, uint32_t n
         next >= RF_QWEN4_VOCAB || !(p_min >= 0.0f && p_min <= 1.0f) || f->sq->pos == 0) {
         return false;
     }
-    if (f->sq->mpos < f->sq->pos) {
-        catch_up(f);
-    }
-    f->sq->rewindable = false; /* the drafter is past the model's last pass */
     /* next and the drafts must fit in the caches, in the batch that checks them */
     const uint32_t room = f->sq->pos < f->o.max_context ? f->o.max_context - f->sq->pos - 1 : 0;
     const uint32_t most = n < room ? n : room;
+    /* The drafter catches up first. A few tokens behind (a round's) go through its layer with
+     * next, in the first draft's pass: one pass instead of two, each token with the bits it
+     * gets alone. Traced, every pass is of the tokens llama.cpp's graph takes. (After a draft
+     * mpos is pos + 1 until the model's next pass: nothing waits.) */
+    const uint32_t behind = f->sq->mpos < f->sq->pos ? f->sq->pos - f->sq->mpos : 0;
+    const bool together = behind > 0 && behind < BATCH && most > 0 && f->o.trace == nullptr;
+    if (behind > 0 && !together) {
+        catch_up(f);
+    }
+    f->sq->rewindable = false; /* the drafter is past the model's last pass */
     int32_t token = next;
     for (uint32_t i = 0; i < most && f->sq->ok; i++) {
-        mtp_pass(f, &token, 1, f->sq->pos + i, i == 0 ? f->sq->h_rows : f->h_draft, true);
+        if (i == 0 && together) {
+            static_assert(BATCH + 0 <= MTP_CHUNK + 0);
+            int32_t tokens[BATCH];
+            memcpy(tokens, f->sq->tokens + f->sq->mpos, behind * sizeof *tokens);
+            tokens[behind] = next;
+            mtp_pass(f, tokens, behind + 1, f->sq->mpos, f->sq->h_rows, true);
+            /* as catch_up leaves the rows: the model's last residual is row 0, for a draft or
+             * a snapshot before the model's next pass */
+            LAUNCH(f, hipMemcpyAsync(f->sq->h_rows, f->sq->h_rows + (size_t)behind * WIDTH,
+                                     WIDTH * sizeof(float), hipMemcpyDeviceToDevice, f->stream));
+        } else {
+            mtp_pass(f, &token, 1, f->sq->pos + i, i == 0 ? f->sq->h_rows : f->h_draft, true);
+        }
         int32_t pick = -1;
         float p = 0.0f;
         LAUNCH(f,

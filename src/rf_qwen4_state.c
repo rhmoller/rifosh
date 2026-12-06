@@ -139,6 +139,7 @@ static void carve_scratch(struct rf_qwen4_forward *f, struct carver *c)
     s->out_logits = FLOATS(c, (size_t)RF_QWEN4_VOCAB * BATCH);
     s->argmax = (int32_t *)carve(c, BATCH * sizeof(int32_t));
     s->top_p = FLOATS(c, 1);
+    s->top_parts = FLOATS(c, RF_QWEN4_TOP_PROB_SCRATCH);
     if (f->o.drafter) {
         f->h_draft = FLOATS(c, WIDTH);
     }

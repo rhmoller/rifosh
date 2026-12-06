@@ -76,7 +76,8 @@ struct scratch {
     /* output */
     float *out_logits;
     int32_t *argmax;
-    float *top_p; /* the drafter's pick's probability */
+    float *top_p;     /* the drafter's pick's probability */
+    float *top_parts; /* rf_qwen4_top_prob's scratch */
 };
 
 /* A snapshot: its position (UINT32_MAX: none), the drafter's then, and a copy of the
