@@ -43,6 +43,9 @@ enum {
     IDX_DIM = RF_QWEN4_INDEXER_DIM,
     IDX_Q = RF_QWEN4_INDEXER_HEADS * RF_QWEN4_INDEXER_DIM,
     TOP_POOLS = RF_QWEN4_INDEXER_TOP_K / RF_QWEN4_KPOOL, /* blocks QSA keeps */
+    /* a token's list of positions to attend to: its count, then up to TOP_POOLS blocks' and an
+     * incomplete block's (rf_qwen4_index_visible_stride) */
+    VISIBLE = 1 + RF_QWEN4_KPOOL * TOP_POOLS + RF_QWEN4_KPOOL - 1,
     /* the widest product input a token: the mixer's down (8192), 8 experts x 512 */
     ROUNDED_MAX = WIDTH * PREFILL,
     /* the drafter's tokens a pass: its projection takes HC inputs of 2 x HIDDEN a token */
@@ -69,6 +72,7 @@ struct scratch {
     /* QSA's indexer */
     float *idx_k, *idx_q, *pooled, *idx_score;
     uint8_t *pick;
+    uint32_t *visible; /* a decode tile's positions to attend to (rf_qwen4_index_select) */
     /* MoE */
     float *logits, *probs, *weights, *e_gate, *e_up, *e_act, *e_down, *moe;
     float *s_gate, *s_up, *s_act, *s_down, *s_router;
@@ -633,8 +637,9 @@ static bool index_queries(struct rf_qwen4_forward *f, int il)
 }
 
 /* QSA's selection for the tile of tokens from t0 (with index_queries' queries), when a token of
- * it sees more blocks than it keeps: the picks, or null (every position). */
-static const uint8_t *index_select(struct rf_qwen4_forward *f, int il, uint32_t t0)
+ * it sees more blocks than it keeps: the positions each sees (VISIBLE apart), or null (every
+ * position). */
+static const uint32_t *index_select(struct rf_qwen4_forward *f, int il, uint32_t t0)
 {
     const uint32_t pos = f->sq->pos + t0;
     const uint32_t n = tile(f, t0);
@@ -653,13 +658,14 @@ static const uint8_t *index_select(struct rf_qwen4_forward *f, int il, uint32_t 
                                              .score = s->idx_score,
                                              .score_stride = f->pools};
     LAUNCH(f, rf_qwen4_index_score(&args, f->stream));
-    if (s->pick == nullptr) {
+    if (s->pick == nullptr || s->visible == nullptr) {
         return nullptr; /* not reached: scratch is carved before any pass */
     }
     uint8_t *pick = s->pick + (size_t)t0 * f->pools;
-    LAUNCH(f, rf_qwen4_index_select(s->idx_score, pos, n, TOP_POOLS, f->pools, pick, f->stream));
+    LAUNCH(f, rf_qwen4_index_select(s->idx_score, pos, n, TOP_POOLS, f->pools, pick, s->visible,
+                                    VISIBLE, f->stream));
     trace(f, "indexer_top_k", il, 0, pick, f->pools);
-    return pick;
+    return s->visible;
 }
 
 /* A prefill pass's attention on the matrix instructions: QSA's scores and selection for the
@@ -679,7 +685,7 @@ static void prefill_attention(struct rf_qwen4_forward *f, int il, bool selecting
                                                   .score_stride = f->pools};
         LAUNCH(f, rf_qwen4_index_score_prefill(&index, f->stream));
         LAUNCH(f, rf_qwen4_index_select(s->idx_score, f->sq->pos, f->n, TOP_POOLS, f->pools,
-                                        s->pick, f->stream));
+                                        s->pick, nullptr, 0, f->stream));
     }
     const struct rf_qwen4_prefill_attention_args args = {.q = s->q,
                                                          .k_cache = f->sq->k_cache[il],
@@ -738,7 +744,7 @@ static void attention(struct rf_qwen4_forward *f, int il)
     }
     /* the pass's keys are all in the caches: each tile's queries see theirs */
     for (uint32_t t0 = 0; f->n <= BATCH && t0 < f->n; t0 += BATCH) {
-        const uint8_t *pick = selecting ? index_select(f, il, t0) : nullptr;
+        const uint32_t *visible = selecting ? index_select(f, il, t0) : nullptr;
         const struct rf_qwen4_attention_args args = {.q = s->q + (size_t)t0 * Q_WIDTH,
                                                      .k_cache = f->sq->k_cache[il],
                                                      .v_cache = f->sq->v_cache[il],
@@ -748,8 +754,8 @@ static void attention(struct rf_qwen4_forward *f, int il)
                                                      .n_kv = f->sq->pos + t0 + 1,
                                                      .tokens = tile(f, t0),
                                                      .scale = 1.0f / sqrtf((float)dim),
-                                                     .pick = pick,
-                                                     .pick_stride = f->pools,
+                                                     .visible = visible,
+                                                     .visible_stride = VISIBLE,
                                                      .partial = s->attn_spans,
                                                      .out = s->attn + (size_t)t0 * Q_WIDTH};
         LAUNCH(f, rf_qwen4_attention(&args, f->stream));
@@ -1315,14 +1321,16 @@ static void carve_scratch(struct rf_qwen4_forward *f, struct carver *c)
     s->q = FLOATS(c, Q_WIDTH * PREFILL);
     s->k = FLOATS(c, KV_WIDTH * PREFILL);
     s->v = FLOATS(c, KV_WIDTH * PREFILL);
-    s->attn_spans = FLOATS(c, rf_qwen4_attention_partial_floats(RF_QWEN4_HEADS, RF_QWEN4_HEAD_DIM,
-                                                                BATCH, f->o.max_context));
+    /* a decode tile sees no more: QSA's picks and an incomplete block, or no more blocks */
+    s->attn_spans = FLOATS(
+        c, rf_qwen4_attention_partial_floats(RF_QWEN4_HEADS, RF_QWEN4_HEAD_DIM, BATCH, VISIBLE));
     s->attn = FLOATS(c, Q_WIDTH * PREFILL);
     s->idx_k = FLOATS(c, IDX_DIM * PREFILL);
     s->idx_q = FLOATS(c, IDX_Q * PREFILL);
     s->pooled = FLOATS(c, IDX_DIM * PREFILL);
     s->idx_score = FLOATS(c, f->pools * PREFILL);
     s->pick = carve(c, f->pools * PREFILL);
+    s->visible = (uint32_t *)carve(c, (size_t)VISIBLE * BATCH * sizeof(uint32_t));
     s->logits = FLOATS(c, RF_QWEN4_EXPERTS * PREFILL);
     s->probs = FLOATS(c, RF_QWEN4_EXPERTS * PREFILL);
     s->weights = FLOATS(c, USED * PREFILL);

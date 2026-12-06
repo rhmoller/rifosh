@@ -339,6 +339,99 @@ static bool same_bits(const float *a, const float *b, size_t n)
     return true;
 }
 
+/* The delta rule in doubles, head by head over DELTA_TOKENS tokens, in delta_in_passes's
+ * layout: the outputs, and the state after them in place of the start. */
+static void delta_reference(const float *in, double *state, double *out)
+{
+    const size_t qk_token = (size_t)DELTA_K_HEADS * DELTA_DIM;
+    const size_t v_token = (size_t)DELTA_V_HEADS * DELTA_DIM;
+    const float *q = in;
+    const float *k = q + DELTA_TOKENS * qk_token;
+    const float *v = k + DELTA_TOKENS * qk_token;
+    const float *g = v + DELTA_TOKENS * v_token;
+    const float *beta = g + (size_t)DELTA_TOKENS * DELTA_V_HEADS;
+    for (size_t t = 0; t < DELTA_TOKENS; t++) {
+        for (size_t h = 0; h < DELTA_V_HEADS; h++) {
+            double *st = state + h * DELTA_DIM * DELTA_DIM;
+            const float *kt = k + t * qk_token + (h % DELTA_K_HEADS) * DELTA_DIM;
+            const float *qt = q + t * qk_token + (h % DELTA_K_HEADS) * DELTA_DIM;
+            const double decay = exp((double)g[t * DELTA_V_HEADS + h]);
+            for (size_t j = 0; j < DELTA_DIM; j++) {
+                double sk = 0.0;
+                for (size_t i = 0; i < DELTA_DIM; i++) {
+                    st[i * DELTA_DIM + j] *= decay;
+                    sk += st[i * DELTA_DIM + j] * (double)kt[i];
+                }
+                const double d = ((double)v[t * v_token + h * DELTA_DIM + j] - sk) *
+                                 (double)beta[t * DELTA_V_HEADS + h];
+                double o = 0.0;
+                for (size_t i = 0; i < DELTA_DIM; i++) {
+                    st[i * DELTA_DIM + j] += (double)kt[i] * d;
+                    o += st[i * DELTA_DIM + j] * (double)qt[i];
+                }
+                out[t * v_token + h * DELTA_DIM + j] = o / sqrt((double)DELTA_DIM);
+            }
+        }
+    }
+}
+
+/* Within 1e-5 of the largest magnitude (float sums of 128 products against doubles); a NaN
+ * is not. */
+static bool near_doubles(const float *got, const double *want, size_t n)
+{
+    double scale = 0.0;
+    for (size_t i = 0; i < n; i++) {
+        scale = fmax(scale, fabs(want[i]));
+    }
+    for (size_t i = 0; i < n; i++) {
+        if (!(fabs((double)got[i] - want[i]) <= 1e-5 * scale)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* A token at a time (in memory) and in one pass (in registers): the recurrence. */
+RF_TEST(delta_rule_is_the_recurrence)
+{
+    require_gpu();
+    const size_t qk_n = (size_t)DELTA_TOKENS * DELTA_K_HEADS * DELTA_DIM;
+    const size_t v_n = (size_t)DELTA_TOKENS * DELTA_V_HEADS * DELTA_DIM;
+    const size_t gb_n = (size_t)DELTA_TOKENS * DELTA_V_HEADS;
+    const size_t in_n = 2 * qk_n + v_n + 2 * gb_n;
+    const size_t state_n = (size_t)DELTA_V_HEADS * DELTA_DIM * DELTA_DIM;
+    float *in = zalloc(in_n * sizeof *in);
+    float *start = zalloc(state_n * sizeof *start);
+    double *want_state = zalloc(state_n * sizeof *want_state);
+    double *want = zalloc(v_n * sizeof *want);
+    uint64_t rng = 47;
+    for (size_t i = 0; i < in_n; i++) {
+        in[i] = random_float(&rng, 0.3f);
+    }
+    for (size_t i = 0; i < gb_n; i++) {
+        in[2 * qk_n + v_n + i] = -0.1f + random_float(&rng, 0.05f);
+        in[2 * qk_n + v_n + gb_n + i] = 0.5f + random_float(&rng, 0.4f);
+    }
+    for (size_t i = 0; i < state_n; i++) {
+        start[i] = random_float(&rng, 0.1f);
+        want_state[i] = (double)start[i];
+    }
+    delta_reference(in, want_state, want);
+    const uint32_t passes[] = {1, DELTA_TOKENS};
+    for (size_t p = 0; p < sizeof passes / sizeof passes[0]; p++) {
+        float *state = zalloc(state_n * sizeof *state);
+        float *out = delta_in_passes(in, in_n, start, passes[p], state);
+        RF_CHECK(near_doubles(out, want, v_n));
+        RF_CHECK(near_doubles(state, want_state, state_n));
+        free(out);
+        free(state);
+    }
+    free(want);
+    free(want_state);
+    free(start);
+    free(in);
+}
+
 /* A long pass keeps the state in registers, a short one in memory: the same bits. */
 RF_TEST(delta_rule_has_the_same_bits_in_any_passes)
 {
@@ -588,9 +681,10 @@ static double index_reference(const float *q, const uint16_t *keys, uint32_t t, 
     return score;
 }
 
-/* rf_qwen4_index_score_prefill against the definition in doubles (within q's rounding to
- * f16), and the scores past each token's visible blocks untouched. */
-static void check_index_prefill(uint32_t pos, uint32_t tokens, uint64_t seed)
+/* rf_qwen4_index_score_prefill (prefill) or rf_qwen4_index_score against the definition in
+ * doubles (within q's rounding to f16, or f32 sums), and the scores past each token's visible
+ * blocks untouched. */
+static void check_index_scores(bool prefill, uint32_t pos, uint32_t tokens, uint64_t seed)
 {
     enum {
         HEADS = IX_HEADS,
@@ -626,7 +720,9 @@ static void check_index_prefill(uint32_t pos, uint32_t tokens, uint64_t seed)
                                              .score = d_score,
                                              .score_stride = stride};
     size_t misses = 0;
-    if (RF_CHECK(RF_HIP_CHECK(rf_qwen4_index_score_prefill(&args, nullptr))) &&
+    const double within = prefill ? 1e-3 : 2e-5; /* q to f16: 2^-11 of each product */
+    if (RF_CHECK(RF_HIP_CHECK(prefill ? rf_qwen4_index_score_prefill(&args, nullptr)
+                                      : rf_qwen4_index_score(&args, nullptr))) &&
         download(score, d_score, tokens * stride * sizeof *score)) {
         for (uint32_t t = 0; t < tokens; t++) {
             const uint32_t n_vis = (pos + t + 1) / RF_QWEN4_KPOOL;
@@ -634,8 +730,7 @@ static void check_index_prefill(uint32_t pos, uint32_t tokens, uint64_t seed)
                 double size = 0.0;
                 const double want =
                     b < n_vis ? index_reference(q, keys, t, b, weight, &size) : -1.0;
-                /* q to f16: 2^-11 of each product */
-                misses += !(fabs((double)score[t * stride + b] - want) <= 1e-3 * size + 1e-6);
+                misses += !(fabs((double)score[t * stride + b] - want) <= within * size + 1e-6);
             }
         }
     }
@@ -651,9 +746,35 @@ static void check_index_prefill(uint32_t pos, uint32_t tokens, uint64_t seed)
 RF_TEST(prefill_index_scores_match_the_definition)
 {
     require_gpu();
-    check_index_prefill(0, 9, 61);     /* the first tokens see no block */
-    check_index_prefill(37, 50, 62);   /* partial tiles of tokens and of blocks */
-    check_index_prefill(1500, 40, 63); /* past one workgroup's 256 blocks */
+    check_index_scores(true, 0, 9, 61);     /* the first tokens see no block */
+    check_index_scores(true, 37, 50, 62);   /* partial tiles of tokens and of blocks */
+    check_index_scores(true, 1500, 40, 63); /* past one workgroup's 256 blocks */
+}
+
+RF_TEST(index_scores_match_the_definition)
+{
+    require_gpu();
+    check_index_scores(false, 0, 9, 71);     /* the first tokens see no block */
+    check_index_scores(false, 37, 5, 72);    /* a partial workgroup of blocks */
+    check_index_scores(false, 25500, 8, 73); /* a decode batch deep in the context */
+}
+
+RF_TEST(index_scores_refuse_bad_arguments)
+{
+    require_gpu();
+    float *buffer = upload(nullptr, 64);
+    struct rf_qwen4_index_args a = {.q = buffer,
+                                    .keys = (const uint16_t *)(const void *)buffer,
+                                    .heads = IX_HEADS,
+                                    .dim = IX_DIM + 8,
+                                    .pos = 10,
+                                    .tokens = 1,
+                                    .score = buffer,
+                                    .score_stride = 4};
+    RF_CHECK(rf_qwen4_index_score(&a, nullptr) == hipErrorInvalidValue);
+    a.dim = IX_DIM - 4;
+    RF_CHECK(rf_qwen4_index_score(&a, nullptr) == hipErrorInvalidValue);
+    release(buffer);
 }
 
 /* ------------------------------------------------ QSA's selection */
@@ -681,25 +802,95 @@ static void check_picks(const float *s, const uint8_t *p, uint32_t n_vis, uint32
     RF_CHECK(first_out == n_vis || last_tie < first_out);
 }
 
-static void check_select(uint32_t pos, uint32_t tokens, uint32_t top, uint64_t seed)
+/* Token t's list of visible positions (n_kv of them seen): the picked blocks' positions, then
+ * the incomplete block's, ascending. */
+static void check_visible(const uint8_t *p, const uint32_t *vis, uint32_t n_kv)
+{
+    const uint32_t blocked = n_kv / RF_QWEN4_KPOOL * RF_QWEN4_KPOOL;
+    uint32_t listed = 0;
+    bool same = true;
+    for (uint32_t q = 0; q < n_kv; q++) {
+        if (q >= blocked || p[q / RF_QWEN4_KPOOL] != 0) {
+            same = same && listed < vis[0] && vis[1 + listed] == q;
+            listed++;
+        }
+    }
+    RF_CHECK_UINT_EQ(vis[0], listed);
+    RF_CHECK(same);
+}
+
+/* levels: how many distinct scores (few: ties at the cut), or 0 for scores of every size */
+static void check_select(uint32_t pos, uint32_t tokens, uint32_t top, uint32_t levels,
+                         uint64_t seed)
 {
     const size_t stride = (pos + tokens) / RF_QWEN4_KPOOL + 7;
+    const size_t vis_stride = rf_qwen4_index_visible_stride(top) + 3;
     float *score = zalloc(stride * tokens * sizeof *score);
     uint64_t state = seed;
     for (size_t i = 0; i < stride * tokens; i++) {
-        /* few distinct values (0 among them, as every head's dot negative gives): ties */
-        score[i] = (float)(splitmix64(&state) % 5) * 0.25f;
+        /* few distinct values (0 among them, as every head's dot negative gives): ties; or
+         * any, across exponents, so that each radix pass's digit is anywhere */
+        const uint64_t r = splitmix64(&state);
+        score[i] = levels > 0 ? (float)(r % levels) * 0.25f
+                              : ldexpf((float)(r % 1000000) * 1e-6f, (int)((r >> 32) % 40) - 20);
     }
     float *d_score = upload(score, stride * tokens * sizeof *score);
     uint8_t *d_pick = upload(nullptr, stride * tokens);
     uint8_t *pick = zalloc(stride * tokens);
-    if (RF_CHECK(RF_HIP_CHECK(
-            rf_qwen4_index_select(d_score, pos, tokens, top, stride, d_pick, nullptr))) &&
-        download(pick, d_pick, stride * tokens)) {
+    uint32_t *d_vis = upload(nullptr, vis_stride * tokens * sizeof(uint32_t));
+    uint32_t *vis = zalloc(vis_stride * tokens * sizeof *vis);
+    if (RF_CHECK(RF_HIP_CHECK(rf_qwen4_index_select(d_score, pos, tokens, top, stride, d_pick,
+                                                    d_vis, vis_stride, nullptr))) &&
+        download(pick, d_pick, stride * tokens) &&
+        download(vis, d_vis, vis_stride * tokens * sizeof *vis)) {
         for (uint32_t t = 0; t < tokens; t++) {
             check_picks(score + (size_t)t * stride, pick + (size_t)t * stride,
                         (pos + t + 1) / RF_QWEN4_KPOOL, top);
+            check_visible(pick + (size_t)t * stride, vis + (size_t)t * vis_stride, pos + t + 1);
         }
+    }
+    /* the same picks without the list; too little room for one refused */
+    uint8_t *alone = zalloc(stride * tokens);
+    if (RF_CHECK(RF_HIP_CHECK(rf_qwen4_index_select(d_score, pos, tokens, top, stride, d_pick,
+                                                    nullptr, 0, nullptr))) &&
+        download(alone, d_pick, stride * tokens)) {
+        RF_CHECK(memcmp(alone, pick, stride * tokens) == 0);
+    }
+    RF_CHECK(rf_qwen4_index_select(d_score, pos, tokens, top, stride, d_pick, d_vis,
+                                   rf_qwen4_index_visible_stride(top) - 1,
+                                   nullptr) == hipErrorInvalidValue);
+    free(alone);
+    free(score);
+    free(pick);
+    free(vis);
+    release(d_score);
+    release(d_pick);
+    release(d_vis);
+}
+
+/* Exactly top blocks score 1 (the odd ones) and the rest the float below it, in the next digit
+ * down: past the first pass the counts above that digit reach what is needed exactly, and a
+ * cut there (its lower bits set) would take them all. */
+static void check_select_exact(uint32_t top)
+{
+    const uint32_t n_vis = 2 * top;
+    const uint32_t pos = n_vis * RF_QWEN4_KPOOL - 1;
+    float *score = zalloc(n_vis * sizeof *score);
+    for (uint32_t b = 0; b < n_vis; b++) {
+        score[b] = b % 2 != 0 ? 1.0f : nextafterf(1.0f, 0.0f);
+    }
+    float *d_score = upload(score, n_vis * sizeof *score);
+    uint8_t *d_pick = upload(nullptr, n_vis);
+    uint8_t *pick = zalloc(n_vis);
+    if (RF_CHECK(RF_HIP_CHECK(
+            rf_qwen4_index_select(d_score, pos, 1, top, n_vis, d_pick, nullptr, 0, nullptr))) &&
+        download(pick, d_pick, n_vis)) {
+        uint32_t odd = 0;
+        for (uint32_t b = 0; b < n_vis; b++) {
+            odd += pick[b] != 0 && b % 2 != 0;
+        }
+        RF_CHECK_UINT_EQ(odd, top);
+        check_picks(score, pick, n_vis, top);
     }
     free(score);
     free(pick);
@@ -710,11 +901,15 @@ static void check_select(uint32_t pos, uint32_t tokens, uint32_t top, uint64_t s
 RF_TEST(qsa_selection_keeps_the_top_ties_to_the_lower_block)
 {
     require_gpu();
-    check_select(0, 8, 512, 31);      /* everything visible fits */
-    check_select(2045, 8, 512, 32);   /* past 2051 the selection starts */
-    check_select(4000, 3, 512, 33);   /* 1000 blocks, 512 kept */
-    check_select(100000, 2, 512, 34); /* many blocks, few distinct scores */
-    check_select(37, 5, 3, 35);       /* a small top */
+    check_select(0, 8, 512, 5, 31);      /* everything visible fits */
+    check_select(2045, 8, 512, 5, 32);   /* past 2051 the selection starts */
+    check_select(4000, 3, 512, 5, 33);   /* 1000 blocks, 512 kept */
+    check_select(100000, 2, 512, 5, 34); /* many blocks, few distinct scores */
+    check_select(37, 5, 3, 5, 35);       /* a small top */
+    check_select(25600, 4, 512, 0, 36);  /* deep, scores of every size */
+    check_select(4000, 3, 1, 0, 37);     /* only the largest */
+    check_select_exact(512);
+    check_select_exact(3);
 }
 
 /* ------------------------------------------------ fused kernels: the separate kernels' bits */
@@ -1597,6 +1792,25 @@ static void decode_free(struct decode_case *c)
     free(c->pick);
 }
 
+/* The case's picks as rf_qwen4_index_select lists them for tokens t0.. (n of them): stride
+ * apart, the count first. */
+static uint32_t *decode_visible(const struct decode_case *c, uint32_t t0, uint32_t n, size_t stride)
+{
+    uint32_t *vis = zalloc(n * stride * sizeof *vis);
+    for (uint32_t t = 0; t < n; t++) {
+        const uint32_t n_kv = c->n_kv + t0 + t;
+        const uint32_t blocked = n_kv / RF_QWEN4_KPOOL * RF_QWEN4_KPOOL;
+        const uint8_t *pick = c->pick + (size_t)(t0 + t) * c->stride;
+        uint32_t *row = vis + (size_t)t * stride;
+        for (uint32_t q = 0; q < n_kv; q++) {
+            if (q >= blocked || pick[q / RF_QWEN4_KPOOL] != 0) {
+                row[1 + row[0]++] = q;
+            }
+        }
+    }
+    return vis;
+}
+
 /* rf_qwen4_attention of tokens t0.. (n of them) on the case's caches: out, n x heads x dim. */
 static bool decode_run(const struct decode_case *c, uint32_t t0, uint32_t n, float *out)
 {
@@ -1606,31 +1820,34 @@ static bool decode_run(const struct decode_case *c, uint32_t t0, uint32_t n, flo
     float *d_q = upload(c->q + (size_t)t0 * DA_HEADS * DA_DIM, q_n * sizeof *c->q);
     uint16_t *d_k = upload(c->k, keys * width * sizeof *c->k);
     uint16_t *d_v = upload(c->v, keys * width * sizeof *c->v);
-    uint8_t *d_pick =
-        c->pick != nullptr ? upload(c->pick + t0 * c->stride, n * c->stride) : nullptr;
-    float *d_part = upload(
-        nullptr, rf_qwen4_attention_partial_floats(DA_HEADS, DA_DIM, n, c->n_kv + t0 + n - 1) *
-                     sizeof(float));
+    /* room for every position and one more: a stride other than the least */
+    const size_t vis_stride = (size_t)keys + 2;
+    uint32_t *vis = c->pick != nullptr ? decode_visible(c, t0, n, vis_stride) : nullptr;
+    uint32_t *d_vis = vis != nullptr ? upload(vis, n * vis_stride * sizeof *vis) : nullptr;
     float *d_out = upload(nullptr, q_n * sizeof(float));
-    const struct rf_qwen4_attention_args a = {.q = d_q,
-                                              .k_cache = d_k,
-                                              .v_cache = d_v,
-                                              .heads = DA_HEADS,
-                                              .kv_heads = DA_KV,
-                                              .head_dim = DA_DIM,
-                                              .n_kv = c->n_kv + t0,
-                                              .tokens = n,
-                                              .scale = 1.0f / 16.0f,
-                                              .pick = d_pick,
-                                              .pick_stride = c->stride,
-                                              .partial = d_part,
-                                              .out = d_out};
+    struct rf_qwen4_attention_args a = {.q = d_q,
+                                        .k_cache = d_k,
+                                        .v_cache = d_v,
+                                        .heads = DA_HEADS,
+                                        .kv_heads = DA_KV,
+                                        .head_dim = DA_DIM,
+                                        .n_kv = c->n_kv + t0,
+                                        .tokens = n,
+                                        .scale = 1.0f / 16.0f,
+                                        .visible = d_vis,
+                                        .visible_stride = vis_stride,
+                                        .out = d_out};
+    float *d_part = upload(nullptr, rf_qwen4_attention_partial_floats(DA_HEADS, DA_DIM, n,
+                                                                      rf_qwen4_attention_keys(&a)) *
+                                        sizeof(float));
+    a.partial = d_part;
     const bool ok = RF_CHECK(RF_HIP_CHECK(rf_qwen4_attention(&a, nullptr))) &&
                     download(out, d_out, q_n * sizeof *out);
+    free(vis);
     release(d_q);
     release(d_k);
     release(d_v);
-    release(d_pick);
+    release(d_vis);
     release(d_part);
     release(d_out);
     return ok;
@@ -1708,14 +1925,13 @@ static void check_decode_attention(uint32_t n_kv, uint32_t pick_pct, uint64_t se
 RF_TEST(decode_attention_matches_the_definition)
 {
     require_gpu();
-    /* within a span, across one (255 + 5 keys), many; then QSA's picks, few and many */
+    /* within a chunk, across one (the batch's tokens in 1 and 2), many; then QSA's picks, few
+     * and many */
     check_decode_attention(1, 0, 61);
-    check_decode_attention(255, 0, 62);
+    check_decode_attention(RF_QWEN4_ATTENTION_CHUNK - 2, 0, 62);
     check_decode_attention(1500, 0, 63);
     check_decode_attention(3001, 10, 64);
     check_decode_attention(3001, 60, 65);
-    /* the batch across the short spans' end: its tokens in spans of both lengths */
-    check_decode_attention(RF_QWEN4_ATTENTION_SHORT_KV - 2, 30, 66);
     check_decode_attention(9000, 20, 67);
 }
 
@@ -1747,6 +1963,9 @@ RF_TEST(decode_attention_refuses_bad_arguments)
     RF_CHECK(rf_qwen4_attention(&a, nullptr) == hipErrorInvalidValue);
     a.n_kv = 10;
     a.partial = nullptr;
+    RF_CHECK(rf_qwen4_attention(&a, nullptr) == hipErrorInvalidValue);
+    a.partial = buffer;
+    a.visible = (const uint32_t *)(const void *)buffer; /* a list with no room */
     RF_CHECK(rf_qwen4_attention(&a, nullptr) == hipErrorInvalidValue);
     release(buffer);
 }

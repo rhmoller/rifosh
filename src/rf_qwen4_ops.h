@@ -256,33 +256,21 @@ struct rf_qwen4_delta_args {
  * first n_kv + t (row p of the caches holds kv_heads x head_dim keys / values, f16 as
  * llama.cpp's cache keeps them; query head h reads kv head h / (heads / kv_heads)):
  *   out = softmax(scale * q . k) v, in f32.
- * With pick (QSA), of the positions in complete blocks of RF_QWEN4_KPOOL token t sees only
- * those of the blocks b with pick[t * pick_stride + b] set; the incomplete block's always.
- * Without, every position.
+ * With visible (QSA: from rf_qwen4_index_select), token t sees only the positions listed at
+ * visible + t * visible_stride: their count, then the positions, ascending. Without, the first
+ * n_kv + t.
  *
- * In spans of positions (a workgroup a span and kv head, its softmax kept as it goes), merged
- * in order. A token's spans depend on its own position count only (rf_qwen4_attention_span),
- * so a batch gives each token the bits it gets alone. partial: scratch of
- * rf_qwen4_attention_partial_floats floats. head_dim even, up to 256; heads / kv_heads up to 8.
+ * In chunks of RF_QWEN4_ATTENTION_CHUNK of the positions a token sees (a workgroup a chunk and
+ * kv head, its softmax kept as it goes), merged in order: as many workgroups for 2048 recent
+ * positions as for 2048 spread over 64K (spans of the positions themselves left most
+ * workgroups idle and a few with all of QSA's recent picks: 120-185 us a call for 4 MB). A
+ * token's chunks depend on its own positions only, so a batch gives each token the bits it
+ * gets alone. partial: scratch of rf_qwen4_attention_partial_floats floats. head_dim even, up
+ * to 256; heads / kv_heads up to 8.
  */
 enum {
-    RF_QWEN4_ATTENTION_SHORT_SPAN = 64, /* for a token that sees up to SHORT_KV positions: */
-    RF_QWEN4_ATTENTION_SHORT_KV = 4096, /* more workgroups when there is little to read */
-    RF_QWEN4_ATTENTION_LONG_SPAN = 256  /* beyond: QSA keeps ~2048, fewer parts to merge */
+    RF_QWEN4_ATTENTION_CHUNK = 64 /* positions a workgroup */
 };
-
-/* The span length for a token that sees n_kv positions, and how many spans that makes. */
-static inline uint32_t rf_qwen4_attention_span(uint32_t n_kv)
-{
-    return n_kv <= RF_QWEN4_ATTENTION_SHORT_KV ? RF_QWEN4_ATTENTION_SHORT_SPAN
-                                               : RF_QWEN4_ATTENTION_LONG_SPAN;
-}
-
-static inline uint32_t rf_qwen4_attention_spans(uint32_t n_kv)
-{
-    const uint32_t span = rf_qwen4_attention_span(n_kv);
-    return n_kv / span + (n_kv % span != 0 ? 1U : 0U);
-}
 
 struct rf_qwen4_attention_args {
     const float *q;
@@ -294,25 +282,29 @@ struct rf_qwen4_attention_args {
     uint32_t n_kv;
     uint32_t tokens;
     float scale;
-    const uint8_t *pick; /* may be null */
-    size_t pick_stride;
+    const uint32_t *visible; /* may be null */
+    size_t visible_stride;
     float *partial;
     float *out;
 };
 
-/* The scratch rf_qwen4_attention needs for a call that sees up to `keys` positions (n_kv +
- * tokens - 1): a span's output and its softmax's max and sum, for each token, head and span. */
-static inline size_t rf_qwen4_attention_partial_floats(uint32_t heads, uint32_t head_dim,
-                                                       uint32_t tokens, uint32_t keys)
+/* The most positions a call's token sees: visible_stride - 1 with visible, n_kv + tokens - 1
+ * without. */
+static inline size_t rf_qwen4_attention_keys(const struct rf_qwen4_attention_args *a)
 {
-    /* the most spans of any count up to keys: short spans' most at SHORT_KV */
-    const uint32_t most = keys <= RF_QWEN4_ATTENTION_SHORT_KV
-                              ? rf_qwen4_attention_spans(keys)
-                              : rf_qwen4_attention_spans(RF_QWEN4_ATTENTION_SHORT_KV);
-    const uint32_t long_spans = rf_qwen4_attention_spans(keys);
-    const size_t spans = long_spans > most ? long_spans : most;
+    const size_t seen = a->n_kv + a->tokens - 1U;
+    return a->visible != nullptr ? a->visible_stride - 1U : seen;
+}
+
+/* The scratch rf_qwen4_attention needs for a call whose tokens see up to `keys` positions
+ * (rf_qwen4_attention_keys): a chunk's output and its softmax's max and sum, for each token,
+ * head and chunk. */
+static inline size_t rf_qwen4_attention_partial_floats(uint32_t heads, uint32_t head_dim,
+                                                       uint32_t tokens, size_t keys)
+{
+    const size_t chunks = (keys + RF_QWEN4_ATTENTION_CHUNK - 1U) / RF_QWEN4_ATTENTION_CHUNK;
     const size_t rows = tokens;
-    return rows * heads * spans * (head_dim + 2U);
+    return rows * heads * chunks * (head_dim + 2U);
 }
 
 [[nodiscard]] hipError_t rf_qwen4_attention(const struct rf_qwen4_attention_args *args,
@@ -367,8 +359,8 @@ rf_qwen4_attention_prefill(const struct rf_qwen4_prefill_attention_args *args, h
  * QSA's lightning indexer ("indexer_score"): token t (at position pos + t) sees the blocks
  * complete by then, n_vis = (pos + t + 1) / RF_QWEN4_KPOOL, and scores each b < n_vis as
  *   sum over heads h of max(q[t][h] . key[b], 0) * weight
- * q: tokens x heads x dim; keys: f16 rows of dim. Into score[t * score_stride + b]. dim up to
- * 256, heads x dim up to 1024.
+ * q: tokens x heads x dim; keys: f16 rows of dim, 16-byte aligned. Into score[t *
+ * score_stride + b]. dim a multiple of 8 up to 128, heads x dim up to 1024.
  */
 struct rf_qwen4_index_args {
     const float *q;
@@ -402,10 +394,23 @@ enum {
  * RF_QWEN4_KPOOL scores (score + t * stride, each finite and not negative), pick[t * stride +
  * b] = 1 for the `top` largest, 0 for the rest. Equal scores at the cut go to the lower b
  * (llama.cpp's CPU top_k leaves the choice to std::partial_sort). All n_vis if n_vis <= top.
+ * With visible (may be null), also the positions token t sees, for rf_qwen4_attention: at
+ * visible + t * visible_stride their count, then those of the picked blocks and of the
+ * incomplete block after them (pos + t is the token's own), ascending. visible_stride at least
+ * rf_qwen4_index_visible_stride(top).
  */
 [[nodiscard]] hipError_t rf_qwen4_index_select(const float *score, uint32_t pos, uint32_t tokens,
                                                uint32_t top, size_t stride, uint8_t *pick,
+                                               uint32_t *visible, size_t visible_stride,
                                                hipStream_t stream);
+
+/* The room a token's list of visible positions takes: its count, top blocks' positions and an
+ * incomplete block's. */
+static inline size_t rf_qwen4_index_visible_stride(uint32_t top)
+{
+    const size_t pool = RF_QWEN4_KPOOL;
+    return 1U + pool * top + pool - 1U;
+}
 
 /*
  * The router: softmax of the n_expert logits ("ffn_moe_probs"), the n_used largest

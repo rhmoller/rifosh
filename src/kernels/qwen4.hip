@@ -546,19 +546,25 @@ __global__ void ssm_gates_kernel(const float *ba, const float *dt, const float *
 
 constexpr unsigned delta_dim = 128;
 
-// One workgroup per value head, thread j owns column j of the state (S[i][j] for every i):
-// coalesced along j. The state stays in memory between the passes: in registers from the
-// first token to the last it took 19.5 us a token, not 15.
-// Thread j of head h's workgroup owns column j of the head's state. For a long pass it keeps
-// the column in registers, loaded once and stored once (in memory it is read and written twice
-// a token: 4.25 ms for 512 tokens, the state in L2); for a few tokens it works in memory (the
-// registers' load and store took one token 15.0 -> 19.8 us). The same operations in the same
-// order either way.
+// Thread (p, c) of workgroup (head h, column group g) owns rows p * delta_rows to (p + 1) *
+// delta_rows of column g * delta_cols + c of the head's state (S[i][j]: a wave's lanes are
+// adjacent columns, coalesced). The columns are independent; a column's two dots over its rows
+// are a part's sums added in order of the part. Split so, 32 heads make 128 workgroups of 4
+// waves, not 32 of 4 waves over the full column: 42 -> 21 us a decode token (measured), the
+// state's 4.2 MB read and written at ~200 GB/s.
+// For a long pass a thread keeps its rows in registers, loaded once and stored once; for a few
+// tokens it works in memory, reading a token's slot and writing the next's. The same operations
+// in the same order either way.
+constexpr unsigned delta_cols = wave;                    // columns a workgroup
+constexpr unsigned delta_parts = 4;                      // parts a column
+constexpr unsigned delta_rows = delta_dim / delta_parts; // rows a part
+constexpr unsigned delta_threads = delta_parts * delta_cols;
+static_assert(delta_dim % delta_cols == 0 && delta_dim % delta_parts == 0);
 constexpr uint32_t delta_register_tokens = 8; // more tokens than this: in registers
 
 template <bool Registers> class delta_column;
 
-// In memory: token t reads its slot's column (previous) and writes the next slot's.
+// In memory: token t reads its slot's rows (previous) and writes the next slot's.
 template <> class delta_column<false>
 {
   public:
@@ -597,7 +603,7 @@ template <> class delta_column<true>
     {
         const float *p = ring_at(ring, ring.from, at);
 #pragma unroll
-        for (size_t i = 0; i < delta_dim; i++) {
+        for (size_t i = 0; i < delta_rows; i++) {
             s[i] = p[i * delta_dim];
         }
     }
@@ -616,7 +622,7 @@ template <> class delta_column<true>
     {
         float *p = ring_at(ring, ring.from + tokens, at);
 #pragma unroll
-        for (size_t i = 0; i < delta_dim; i++) {
+        for (size_t i = 0; i < delta_rows; i++) {
             p[i * delta_dim] = s[i];
         }
     }
@@ -624,38 +630,54 @@ template <> class delta_column<true>
   private:
     rf_qwen4_ring ring;
     size_t at;
-    float s[delta_dim];
+    float s[delta_rows];
 };
 
+// The parts' sums of each column, added in order of the part (every part gets the same).
+__device__ float delta_parts_sum(float (*sums)[delta_cols], float mine, unsigned p, unsigned c)
+{
+    sums[p][c] = mine;
+    __syncthreads();
+    float total = sums[0][c];
+#pragma unroll
+    for (unsigned q = 1; q < delta_parts; q++) {
+        total += sums[q][c];
+    }
+    return total;
+}
+
 template <bool Registers>
-__global__ __launch_bounds__(delta_dim) void delta_kernel(rf_qwen4_delta_args a)
+__global__ __launch_bounds__(delta_threads) void delta_kernel(rf_qwen4_delta_args a)
 {
     __shared__ float ks[delta_dim];
     __shared__ float qs[delta_dim];
+    __shared__ float sk_sums[delta_parts][delta_cols];
+    __shared__ float o_sums[delta_parts][delta_cols];
     const size_t h = blockIdx.x;
-    const size_t j = threadIdx.x;
+    const unsigned p = threadIdx.x / delta_cols;
+    const unsigned c = threadIdx.x % delta_cols;
+    const size_t j = static_cast<size_t>(blockIdx.y) * delta_cols + c; // the column
+    const size_t i0 = static_cast<size_t>(p) * delta_rows;             // the part's first row
     const size_t kh = h % a.k_heads;
-    delta_column<Registers> s(a.state, h * delta_dim * delta_dim + j);
-    // registers need constant indices; in memory 16 measured best (4: 22 us a call, 8: 15.5,
-    // 16: 14.6, 32: 14.8; 1: 62)
-    constexpr unsigned unroll = Registers ? delta_dim : 16;
+    delta_column<Registers> s(a.state, (h * delta_dim + i0) * delta_dim + j);
     // a token's inputs, loaded a token ahead: waiting for them took most of a long pass
     struct inputs {
         float k, q, v, g, beta;
     };
     const auto load = [&](size_t t) {
-        return inputs{a.k[t * a.qk_token + kh * delta_dim + j],
-                      a.q[t * a.qk_token + kh * delta_dim + j],
+        return inputs{a.k[t * a.qk_token + kh * delta_dim + i0 + c],
+                      a.q[t * a.qk_token + kh * delta_dim + i0 + c],
                       a.v[t * a.v_token + h * delta_dim + j], a.g[t * a.v_heads + h],
                       a.beta[t * a.v_heads + h]};
     };
+    static_assert(delta_rows == delta_cols, "a part's lanes load its rows' k and q");
     inputs next = load(0);
     for (size_t t = 0; t < a.tokens; t++) {
         const inputs in = next;
         s.token(t);
-        __syncthreads(); // the last token's ks and qs are read
-        ks[j] = in.k;
-        qs[j] = in.q;
+        __syncthreads(); // the last token's ks, qs and sums are read
+        ks[i0 + c] = in.k;
+        qs[i0 + c] = in.q;
         __syncthreads();
         // after the barriers, whose fences wait for every load
         if (t + 1 < a.tokens) {
@@ -664,25 +686,25 @@ __global__ __launch_bounds__(delta_dim) void delta_kernel(rf_qwen4_delta_args a)
         __atomic_signal_fence(__ATOMIC_SEQ_CST); // the loads stay here
         const float decay = expf(in.g);
         float sk = 0.0f;
-#pragma unroll unroll
-        for (size_t i = 0; i < delta_dim; i++) {
+#pragma unroll
+        for (size_t i = 0; i < delta_rows; i++) {
             const float e = s.previous(i) * decay;
             s[i] = e;
-            sk += e * ks[i];
+            sk += e * ks[i0 + i];
         }
-        const float d = (in.v - sk) * in.beta;
-        // read ks again rather than keep the first loop's 128 values next to the column's 128
-        // registers (52 bytes of scratch with them kept)
-        asm volatile("" ::: "memory");
+        const float d = (in.v - delta_parts_sum(sk_sums, sk, p, c)) * in.beta;
         float o = 0.0f;
-#pragma unroll unroll
-        for (size_t i = 0; i < delta_dim; i++) {
-            const float e = fmaf(ks[i], d, s[i]);
+#pragma unroll
+        for (size_t i = 0; i < delta_rows; i++) {
+            const float e = fmaf(ks[i0 + i], d, s[i]);
             s[i] = e;
-            o += e * qs[i];
+            o += e * qs[i0 + i];
         }
-        a.out[(t * a.v_heads + h) * delta_dim + j] =
-            o * (1.0f / sqrtf(static_cast<float>(delta_dim)));
+        o = delta_parts_sum(o_sums, o, p, c);
+        if (p == 0) {
+            a.out[(t * a.v_heads + h) * delta_dim + j] =
+                o * (1.0f / sqrtf(static_cast<float>(delta_dim)));
+        }
     }
     s.store(a.tokens);
 }
@@ -741,28 +763,28 @@ __device__ float group_max(float v)
     return m;
 }
 
-// Decode attention in spans: workgroup (kv head, span, token), a wave a query head of the kv
-// head's group; the span's visible positions in tiles of a wave's width, keys through LDS
-// (a lane a position), values from memory (a thread a dimension).
-constexpr unsigned attn_span = RF_QWEN4_ATTENTION_LONG_SPAN; // the longest
+// Decode attention in chunks of the positions a token sees: workgroup (kv head, chunk,
+// token), a wave a query head of the kv head's group; the chunk's positions in tiles of a
+// wave's width, keys through LDS (a lane a position), values from memory (a thread a
+// dimension).
+constexpr unsigned attn_chunk = RF_QWEN4_ATTENTION_CHUNK;
 constexpr unsigned attn_tile = wave;
 constexpr unsigned attn_group_max = waves_per_group;
 constexpr unsigned attn_dim_max = threads;
 constexpr unsigned attn_row_words = attn_dim_max / 2 + 1; // a key row in LDS, padded
-static_assert(attn_span == threads, "a thread a position when the span is listed");
-static_assert(RF_QWEN4_ATTENTION_SHORT_SPAN <= attn_span);
+static_assert(attn_chunk % attn_tile == 0 && attn_chunk <= threads);
+constexpr size_t grid_y_max = 65535; // a grid's second dimension
 
-// rf_qwen4_attention_span and _spans, on the device.
-__host__ __device__ uint32_t attn_span_of(uint32_t n_kv)
+// How many positions token t sees, and in how many chunks.
+__device__ uint32_t attn_seen(const rf_qwen4_attention_args &a, size_t t)
 {
-    return n_kv <= RF_QWEN4_ATTENTION_SHORT_KV ? RF_QWEN4_ATTENTION_SHORT_SPAN
-                                               : RF_QWEN4_ATTENTION_LONG_SPAN;
+    return a.visible != nullptr ? a.visible[t * a.visible_stride]
+                                : a.n_kv + static_cast<uint32_t>(t);
 }
 
-__host__ __device__ uint32_t attn_spans_of(uint32_t n_kv)
+__host__ __device__ uint32_t attn_chunks_of(uint32_t seen)
 {
-    const uint32_t span = attn_span_of(n_kv);
-    return n_kv / span + (n_kv % span != 0 ? 1U : 0U);
+    return seen / attn_chunk + (seen % attn_chunk != 0 ? 1U : 0U);
 }
 
 struct attn_shared {
@@ -770,41 +792,10 @@ struct attn_shared {
     uint32_t key[attn_tile][attn_row_words]; // f16 pairs
     float weight[attn_group_max][attn_tile];
     float rescale[attn_group_max];
-    uint32_t visible[attn_span];
-    uint32_t wave_count[waves_per_group];
-    uint32_t count;
+    uint32_t at[attn_chunk]; // the chunk's positions
 };
 
-// Lists the positions token t sees of the span of `length` from first, in order, into
-// sh.visible; their number in sh.count.
-__device__ void attn_list(uint32_t first, uint32_t length, uint32_t n_kv, const uint8_t *pick,
-                          attn_shared &sh)
-{
-    const unsigned lane = threadIdx.x % wave;
-    const unsigned w = threadIdx.x / wave;
-    const uint32_t p = first + threadIdx.x;
-    const uint32_t blocked = n_kv / RF_QWEN4_KPOOL * RF_QWEN4_KPOOL;
-    const bool sees = threadIdx.x < length && p < n_kv &&
-                      (pick == nullptr || p >= blocked || pick[p / RF_QWEN4_KPOOL] != 0);
-    const uint32_t mask = static_cast<uint32_t>(__ballot(sees));
-    if (lane == 0) {
-        sh.wave_count[w] = static_cast<uint32_t>(__popc(mask));
-    }
-    __syncthreads();
-    uint32_t before = 0;
-    for (unsigned i = 0; i < w; i++) {
-        before += sh.wave_count[i];
-    }
-    if (sees) {
-        sh.visible[before + static_cast<uint32_t>(__popc(mask & ((1U << lane) - 1U)))] = p;
-    }
-    if (threadIdx.x == threads - 1) {
-        sh.count = before + sh.wave_count[w];
-    }
-    __syncthreads();
-}
-
-// The keys of the tile's n positions from sh.visible[at] into LDS: every load issued before
+// The keys of the tile's n positions from sh.at[at] into LDS: every load issued before
 // the first store, so that they wait together.
 constexpr unsigned attn_key_loads = attn_tile * (attn_dim_max / 2) / threads;
 
@@ -818,8 +809,10 @@ __device__ void attn_load_keys(const rf_qwen4_attention_args &a, size_t width, s
         const unsigned i = threadIdx.x + k * threads;
         const unsigned j = i / words;
         const uint32_t *row = reinterpret_cast<const uint32_t *>(
-            a.k_cache + sh.visible[at + (j < n ? j : 0)] * width + head_at);
-        got[k] = j < n ? row[i % words] : 0U;
+            a.k_cache + sh.at[at + (j < n ? j : 0)] * width + head_at);
+        // unconditional (the row is one the tile has), so that the loads go out together
+        const uint32_t word = row[i % words];
+        got[k] = j < n ? word : 0U;
     }
 #pragma unroll
     for (unsigned k = 0; k < attn_key_loads; k++) {
@@ -831,18 +824,31 @@ __device__ void attn_load_keys(const rf_qwen4_attention_args &a, size_t width, s
     __syncthreads();
 }
 
-// The tile's values into o (a thread a dimension d, o[g] head g's): rescaled, then the tile's
-// weighted values added in position order; the values loaded first, all at once.
-__device__ void attn_add_values(const rf_qwen4_attention_args &a, size_t width, size_t head_at,
-                                uint32_t at, uint32_t n, unsigned group, const attn_shared &sh,
-                                float (&o)[attn_group_max])
+// The words holding dimension d (this thread's) of the tile's values, each its own register
+// and all loaded at once (f16 loads went two to a register, each waiting for the last: 32
+// round trips a tile, ~10 us); issued before the keys', so that the two wait together.
+__device__ void attn_load_values(const rf_qwen4_attention_args &a, size_t width, size_t head_at,
+                                 uint32_t at, uint32_t n, const attn_shared &sh,
+                                 uint32_t (&word)[attn_tile])
 {
-    const unsigned d = threadIdx.x;
+    const unsigned d = threadIdx.x < a.head_dim ? threadIdx.x : 0;
+#pragma unroll
+    for (unsigned j = 0; j < attn_tile; j++) {
+        const uint32_t p = sh.at[at + (j < n ? j : 0)];
+        word[j] = reinterpret_cast<const uint32_t *>(a.v_cache + p * width + head_at)[d / 2];
+    }
+}
+
+// The tile's values (attn_load_values' words) into o (a thread a dimension d, o[g] head g's):
+// rescaled, then the tile's weighted values added in position order.
+__device__ void attn_add_values(uint32_t n, unsigned group, const attn_shared &sh,
+                                const uint32_t (&word)[attn_tile], float (&o)[attn_group_max])
+{
+    const unsigned shift = (threadIdx.x % 2) * 16;
     float v[attn_tile];
 #pragma unroll
     for (unsigned j = 0; j < attn_tile; j++) {
-        const uint32_t p = sh.visible[at + (j < n ? j : 0)];
-        v[j] = j < n ? half_bits_to_float(a.v_cache[p * width + head_at + d]) : 0.0f;
+        v[j] = j < n ? half_bits_to_float(static_cast<uint16_t>(word[j] >> shift)) : 0.0f;
     }
 #pragma unroll
     for (unsigned g = 0; g < attn_group_max; g++) {
@@ -921,97 +927,114 @@ __device__ void attn_tile_weights(const rf_qwen4_attention_args &a, unsigned h, 
     }
 }
 
-// The span's part for each head g of the group, at part (rows of head_dim + 2 floats, a head's
-// spans_max apart): its max and sum (from the head's wave), then its unnormalized output.
-__device__ void attn_store(float *part, size_t spans_max, unsigned head_dim, unsigned group,
+// The chunk's part for each head g of the group, at part (rows of head_dim + 2 floats, a head's
+// chunks_max apart): its max and sum (from the head's wave), then its unnormalized output.
+__device__ void attn_store(float *part, size_t chunks_max, unsigned head_dim, unsigned group,
                            const attn_running &run, const float (&o)[attn_group_max])
 {
     const unsigned lane = threadIdx.x % wave;
     const unsigned h = threadIdx.x / wave;
     const size_t row = head_dim + 2;
     if (h < group && lane == 0) {
-        float *ms = part + h * spans_max * row;
+        float *ms = part + h * chunks_max * row;
         ms[0] = run.max;
         ms[1] = run.sum;
     }
 #pragma unroll
     for (unsigned g = 0; g < attn_group_max; g++) {
         if (g < group && threadIdx.x < head_dim) {
-            part[g * spans_max * row + 2 + threadIdx.x] = o[g];
+            part[g * chunks_max * row + 2 + threadIdx.x] = o[g];
         }
     }
 }
 
-__global__ __launch_bounds__(threads) void attention_span_kernel(rf_qwen4_attention_args a,
-                                                                 uint32_t spans_max)
+__global__ __launch_bounds__(threads) void attention_chunk_kernel(rf_qwen4_attention_args a,
+                                                                  uint32_t chunks_max)
 {
     __shared__ attn_shared sh;
     const unsigned kvh = blockIdx.x;
-    const unsigned span = blockIdx.y;
+    const unsigned chunk = blockIdx.y;
     const size_t t = blockIdx.z;
-    const uint32_t n_kv = a.n_kv + static_cast<uint32_t>(t);
-    const uint32_t length = attn_span_of(n_kv);
-    if (span >= attn_spans_of(n_kv)) {
+    const uint32_t seen = attn_seen(a, t);
+    const uint32_t first = chunk * attn_chunk;
+    if (first >= seen) {
         return;
     }
+    const uint32_t count = seen - first < attn_chunk ? seen - first : attn_chunk;
     const unsigned group = a.heads / a.kv_heads;
     const unsigned h = threadIdx.x / wave; // the wave's head in the group
     const size_t width = static_cast<size_t>(a.kv_heads) * a.head_dim;
     const size_t head_at = static_cast<size_t>(kvh) * a.head_dim;
     const size_t first_head = t * a.heads + static_cast<size_t>(kvh) * group;
     attn_load_queries(a.q + first_head * a.head_dim, group * a.head_dim, a.head_dim, sh);
-    const uint8_t *pick = a.pick != nullptr ? a.pick + t * a.pick_stride : nullptr;
-    attn_list(span * length, length, n_kv, pick, sh);
+    if (threadIdx.x < count) {
+        sh.at[threadIdx.x] = a.visible != nullptr
+                                 ? a.visible[t * a.visible_stride + 1 + first + threadIdx.x]
+                                 : first + threadIdx.x;
+    }
+    __syncthreads();
     attn_running run;
     float o[attn_group_max] = {};
-    for (uint32_t at = 0; at < sh.count; at += attn_tile) {
-        const uint32_t n = sh.count - at < attn_tile ? sh.count - at : attn_tile;
+    for (uint32_t at = 0; at < count; at += attn_tile) {
+        const uint32_t n = count - at < attn_tile ? count - at : attn_tile;
+        uint32_t values[attn_tile];
+        attn_load_values(a, width, head_at, at, n, sh, values);
         attn_load_keys(a, width, head_at, at, n, sh);
         if (h < group) {
             attn_tile_weights(a, h, n, run, sh);
         }
         __syncthreads();
         if (threadIdx.x < a.head_dim) {
-            attn_add_values(a, width, head_at, at, n, group, sh, o);
+            attn_add_values(n, group, sh, values, o);
         }
         __syncthreads();
     }
-    attn_store(a.partial + (first_head * spans_max + span) * (a.head_dim + 2), spans_max,
+    attn_store(a.partial + (first_head * chunks_max + chunk) * (a.head_dim + 2), chunks_max,
                a.head_dim, group, run, o);
 }
 
-// Workgroup (head, token), a thread a dimension: the spans' parts merged in order.
+// Workgroup (head, token), a thread a dimension: the chunks' parts merged in order. The
+// chunks' maxima by a thread each, then their weights through LDS a round of `threads` at a
+// time, so that the values' loads go out together (a chunk at a time they took 15 us for 65).
 __global__ __launch_bounds__(threads) void attention_combine_kernel(rf_qwen4_attention_args a,
-                                                                    uint32_t spans_max)
+                                                                    uint32_t chunks_max)
 {
+    __shared__ float weight[threads];   // a chunk's e
+    __shared__ float weighted[threads]; // and its sum times e
     const unsigned h = blockIdx.x;
     const size_t t = blockIdx.y;
-    const unsigned d = threadIdx.x;
-    if (d >= a.head_dim) {
-        return;
-    }
-    const uint32_t n_kv = a.n_kv + static_cast<uint32_t>(t);
-    const uint32_t spans = attn_spans_of(n_kv);
+    const unsigned d = threadIdx.x < a.head_dim ? threadIdx.x : 0;
+    const uint32_t chunks = attn_chunks_of(attn_seen(a, t));
     const size_t row = a.head_dim + 2;
-    const float *part = a.partial + (t * a.heads + h) * spans_max * row;
+    const float *part = a.partial + (t * a.heads + h) * chunks_max * row;
     float m = -INFINITY;
-    for (uint32_t s = 0; s < spans; s++) {
-        const float *ms = part + s * row;
-        if (ms[1] > 0.0f) {
-            m = fmaxf(m, ms[0]);
-        }
+    for (uint32_t c = threadIdx.x; c < chunks; c += threads) {
+        const float *ms = part + c * row;
+        m = ms[1] > 0.0f ? fmaxf(m, ms[0]) : m; // an empty part (sum 0) adds nothing
     }
+    m = group_max(m);
     float sum = 0.0f;
     float o = 0.0f;
-    for (uint32_t s = 0; s < spans; s++) {
-        const float *ms = part + s * row;
-        if (ms[1] > 0.0f) {
-            const float c = expf(ms[0] - m);
-            sum += ms[1] * c;
-            o += ms[2 + d] * c;
+    for (uint32_t base = 0; base < chunks; base += threads) {
+        const uint32_t c = base + threadIdx.x;
+        if (c < chunks) {
+            const float *ms = part + c * row;
+            const float e = ms[1] > 0.0f ? expf(ms[0] - m) : 0.0f;
+            weight[threadIdx.x] = e;
+            weighted[threadIdx.x] = ms[1] * e;
         }
+        __syncthreads();
+        const uint32_t n = chunks - base < threads ? chunks - base : threads;
+#pragma unroll 16
+        for (uint32_t k = 0; k < n; k++) {
+            sum += weighted[k];
+            o += part[(base + k) * row + 2 + d] * weight[k];
+        }
+        __syncthreads();
     }
-    a.out[(t * a.heads + h) * a.head_dim + d] = o / sum;
+    if (threadIdx.x < a.head_dim) {
+        a.out[(t * a.heads + h) * a.head_dim + d] = o / sum;
+    }
 }
 
 // --- QSA indexer -----------------------------------------------------------------------------
@@ -1042,29 +1065,46 @@ __global__ void pool_mean_kernel(const uint16_t *raw, uint32_t dim, uint32_t fir
 }
 
 constexpr unsigned index_q_max = 1024;
+constexpr unsigned index_dim_max = 128;
+constexpr unsigned index_words = index_dim_max / 8; // a key row's 16-byte words, at most
+constexpr unsigned index_threads = 64;              // 100 workgroups for 6400 blocks, not 25
 
-// Workgroup (blocks, token), thread per block.
-__global__ __launch_bounds__(threads) void index_score_kernel(rf_qwen4_index_args a)
+// Workgroup (blocks, token), thread per block: its key row loaded at once, in 16-byte words
+// (an f16 at a time, each load waited for the last: 43 us for 6400 blocks), then the dots
+// over it in order.
+__global__ __launch_bounds__(index_threads) void index_score_kernel(rf_qwen4_index_args a)
 {
     __shared__ float qs[index_q_max];
     const size_t t = blockIdx.y;
     const unsigned width = a.heads * a.dim;
-    for (unsigned i = threadIdx.x; i < width; i += threads) {
+    for (unsigned i = threadIdx.x; i < width; i += index_threads) {
         qs[i] = a.q[t * width + i];
     }
     __syncthreads();
     const size_t n_vis = (a.pos + t + 1) / RF_QWEN4_KPOOL;
-    const size_t b = static_cast<size_t>(blockIdx.x) * threads + threadIdx.x;
+    const size_t b = static_cast<size_t>(blockIdx.x) * index_threads + threadIdx.x;
     if (b >= n_vis) {
         return;
     }
-    const uint16_t *key = a.keys + b * a.dim;
+    const auto *row = reinterpret_cast<const uint4 *>(a.keys + b * a.dim);
+    const unsigned words = a.dim / 8;
+    uint4 raw[index_words];
+#pragma unroll
+    for (unsigned c = 0; c < index_words; c++) {
+        raw[c] = row[c < words ? c : 0]; // unconditional, so that the loads go out together
+    }
     float score = 0.0f;
     for (unsigned h = 0; h < a.heads; h++) {
         const float *qh = qs + static_cast<size_t>(h) * a.dim;
         float dot = 0.0f;
-        for (unsigned d = 0; d < a.dim; d++) {
-            dot += qh[d] * half_bits_to_float(key[d]);
+#pragma unroll
+        for (unsigned c = 0; c < index_words; c++) {
+            const uint32_t pairs[4] = {raw[c].x, raw[c].y, raw[c].z, raw[c].w};
+#pragma unroll
+            for (unsigned k = 0; c < words && k < 8; k++) {
+                const auto half = static_cast<uint16_t>(pairs[k / 2] >> (16 * (k % 2)));
+                dot += qh[c * 8 + k] * half_bits_to_float(half);
+            }
         }
         score += fmaxf(dot, 0.0f) * a.weight;
     }
@@ -1095,15 +1135,40 @@ __device__ unsigned rank_among(bool flag, unsigned &total)
     return before + __popcll(bits & ((1ULL << lane) - 1ULL));
 }
 
+constexpr unsigned radix_digits = 256;
+
+// The inclusive sum of count over the threads up to this one, for the first radix_digits
+// threads (the rest add nothing). Every thread calls it.
+__device__ unsigned digits_scan(unsigned count)
+{
+    __shared__ unsigned totals[radix_digits / wave];
+    const unsigned lane = threadIdx.x % wave;
+    const unsigned w = threadIdx.x / wave;
+    const bool digit = threadIdx.x < radix_digits;
+    unsigned v = digit ? count : 0U;
+    for (unsigned o = 1; o < wave; o *= 2) {
+        const unsigned u = __shfl_up(v, o, static_cast<int>(wave));
+        v += lane >= o ? u : 0U;
+    }
+    if (digit && lane == wave - 1) {
+        totals[w] = v;
+    }
+    __syncthreads();
+    for (unsigned i = 0; digit && i < w; i++) {
+        v += totals[i];
+    }
+    return v;
+}
+
 // One pass of the radix select over the n scores: of those whose bits match prefix under mask,
 // the 8-bit digit at shift that holds the need-th largest. Updates prefix (with that digit)
 // and need (how many of the new prefix are still to take).
 __device__ void radix_pass(const float *sc, unsigned n, unsigned shift, unsigned mask,
                            unsigned &prefix, unsigned &need)
 {
-    __shared__ unsigned hist[256];
+    __shared__ unsigned hist[radix_digits];
     __shared__ unsigned found[2];
-    for (unsigned i = threadIdx.x; i < 256; i += select_threads) {
+    for (unsigned i = threadIdx.x; i < radix_digits; i += select_threads) {
         hist[i] = 0;
     }
     __syncthreads();
@@ -1114,13 +1179,15 @@ __device__ void radix_pass(const float *sc, unsigned n, unsigned shift, unsigned
         }
     }
     __syncthreads();
-    if (threadIdx.x == 0) {
-        unsigned above = 0;
-        unsigned digit = 255;
-        while (digit > 0 && above + hist[digit] < need) {
-            above += hist[digit];
-            digit--;
-        }
+    // the highest digit whose count with those above it reaches need, else 0: thread i holds
+    // digit 255 - i, the counts from 255 down summed in parallel (a thread walking them took
+    // ~10 us a select)
+    const unsigned digit = radix_digits - 1 - (threadIdx.x % radix_digits);
+    const unsigned count = threadIdx.x < radix_digits ? hist[digit] : 0U;
+    const unsigned with = digits_scan(count);
+    const unsigned above = with - count;
+    if (threadIdx.x < radix_digits &&
+        ((with >= need && above < need) || (digit == 0 && with < need))) {
         found[0] = prefix | digit << shift;
         found[1] = need - above;
     }
@@ -1130,20 +1197,70 @@ __device__ void radix_pass(const float *sc, unsigned n, unsigned shift, unsigned
     __syncthreads(); // hist and found are read before the next pass writes them
 }
 
+// The positions of token t's incomplete block (n_kv of them seen, n complete blocks) after the
+// `listed` blocks' in its list of visible positions, and the list's count.
+__device__ void select_list_tail(uint32_t *vis, unsigned listed, unsigned n, unsigned n_kv)
+{
+    const unsigned blocked = n * RF_QWEN4_KPOOL;
+    for (unsigned i = threadIdx.x; i < n_kv - blocked; i += select_threads) {
+        vis[1 + listed * RF_QWEN4_KPOOL + i] = blocked + i;
+    }
+    if (threadIdx.x == 0) {
+        vis[0] = listed * RF_QWEN4_KPOOL + n_kv - blocked;
+    }
+}
+
+// Block b (one a thread) into the list of visible positions if picked, after the `listed`
+// picked before this round; returns how many this round picked. Every thread calls it.
+__device__ unsigned select_list(uint32_t *vis, unsigned listed, unsigned b, bool picked)
+{
+    unsigned total = 0;
+    const unsigned rank = rank_among(picked, total);
+    if (vis != nullptr && picked) {
+        uint32_t *at = vis + 1 + static_cast<size_t>(listed + rank) * RF_QWEN4_KPOOL;
+#pragma unroll
+        for (unsigned k = 0; k < RF_QWEN4_KPOOL; k++) {
+            at[k] = b * RF_QWEN4_KPOOL + k;
+        }
+    }
+    return total;
+}
+
+// When a token keeps every one of its n blocks: each picked, and with vis every one of its
+// n_kv positions listed.
+__device__ void select_all(uint8_t *pk, uint32_t *vis, unsigned n, unsigned n_kv)
+{
+    for (unsigned b = threadIdx.x; b < n; b += select_threads) {
+        pk[b] = 1;
+    }
+    if (vis == nullptr) {
+        return;
+    }
+    for (unsigned p = threadIdx.x; p < n_kv; p += select_threads) {
+        vis[1 + p] = p;
+    }
+    if (threadIdx.x == 0) {
+        vis[0] = n_kv;
+    }
+}
+
 // Workgroup per token: the top scores by a radix select on their bits (finite scores >= 0
 // order as their bits do), 8 bits a pass from the top; then the ties at the cut by index.
+// With vis, the picked blocks' positions and the incomplete block's in order.
 __global__ __launch_bounds__(select_threads) void index_select_kernel(const float *score,
                                                                       uint32_t pos, uint32_t top,
-                                                                      size_t stride, uint8_t *pick)
+                                                                      size_t stride, uint8_t *pick,
+                                                                      uint32_t *visible,
+                                                                      size_t visible_stride)
 {
     const size_t t = blockIdx.x;
-    const unsigned n = (pos + static_cast<unsigned>(t) + 1) / RF_QWEN4_KPOOL;
+    const unsigned n_kv = pos + static_cast<unsigned>(t) + 1;
+    const unsigned n = n_kv / RF_QWEN4_KPOOL;
     const float *sc = score + t * stride;
     uint8_t *pk = pick + t * stride;
+    uint32_t *vis = visible != nullptr ? visible + t * visible_stride : nullptr;
     if (n <= top) {
-        for (unsigned b = threadIdx.x; b < n; b += select_threads) {
-            pk[b] = 1;
-        }
+        select_all(pk, vis, n, n_kv);
         return;
     }
     unsigned prefix = 0;
@@ -1154,16 +1271,24 @@ __global__ __launch_bounds__(select_threads) void index_select_kernel(const floa
     }
     // prefix is the cut's score: take every score above it and the first `need` equal to it
     unsigned taken = 0;
+    unsigned listed = 0;
     for (unsigned base = 0; base < n; base += select_threads) {
         const unsigned b = base + threadIdx.x;
         const unsigned key = b < n ? __float_as_uint(sc[b]) : 0U;
         const bool tie = b < n && key == prefix;
         unsigned ties = 0;
         const unsigned rank = rank_among(tie, ties);
+        const bool picked = b < n && (key > prefix || (tie && taken + rank < need));
         if (b < n) {
-            pk[b] = key > prefix || (tie && taken + rank < need) ? 1 : 0;
+            pk[b] = picked ? 1 : 0;
         }
         taken += ties;
+        if (vis != nullptr) {
+            listed += select_list(vis, listed, b, picked);
+        }
+    }
+    if (vis != nullptr) {
+        select_list_tail(vis, listed, n, n_kv);
     }
 }
 
@@ -1578,10 +1703,11 @@ extern "C" hipError_t rf_qwen4_delta(const rf_qwen4_delta_args *args, hipStream_
     }
     // in memory every token's state goes to its slot, which needs more slots than tokens
     const uint32_t slots = args->state.slots > 0 ? args->state.slots : 1;
+    const dim3 grid(args->v_heads, delta_dim / delta_cols);
     if (args->tokens > delta_register_tokens || (slots > 1 && args->tokens >= slots)) {
-        delta_kernel<true><<<args->v_heads, delta_dim, 0, stream>>>(*args);
+        delta_kernel<true><<<grid, delta_threads, 0, stream>>>(*args);
     } else {
-        delta_kernel<false><<<args->v_heads, delta_dim, 0, stream>>>(*args);
+        delta_kernel<false><<<grid, delta_threads, 0, stream>>>(*args);
     }
     return hipGetLastError();
 }
@@ -1620,21 +1746,22 @@ extern "C" hipError_t rf_qwen4_attention(const rf_qwen4_attention_args *args, hi
 {
     if (args->head_dim > attn_dim_max || args->head_dim % 2 != 0 || args->kv_heads == 0 ||
         args->heads % args->kv_heads != 0 || args->heads / args->kv_heads > attn_group_max ||
-        args->n_kv == 0 || args->partial == nullptr) {
+        args->n_kv == 0 || args->partial == nullptr ||
+        (args->visible != nullptr && args->visible_stride == 0)) {
         return hipErrorInvalidValue;
     }
     if (args->heads == 0 || args->tokens == 0) {
         return hipSuccess;
     }
-    uint32_t spans_max = 0;
-    for (uint32_t t = 0; t < args->tokens; t++) {
-        const uint32_t spans = attn_spans_of(args->n_kv + t);
-        spans_max = spans > spans_max ? spans : spans_max;
+    const size_t chunks = (rf_qwen4_attention_keys(args) + attn_chunk - 1) / attn_chunk;
+    if (chunks > grid_y_max) {
+        return hipErrorInvalidValue;
     }
-    attention_span_kernel<<<dim3(args->kv_heads, spans_max, args->tokens), threads, 0, stream>>>(
-        *args, spans_max);
+    const auto chunks_max = static_cast<uint32_t>(chunks);
+    attention_chunk_kernel<<<dim3(args->kv_heads, chunks_max, args->tokens), threads, 0, stream>>>(
+        *args, chunks_max);
     attention_combine_kernel<<<dim3(args->heads, args->tokens), threads, 0, stream>>>(*args,
-                                                                                      spans_max);
+                                                                                      chunks_max);
     return hipGetLastError();
 }
 
@@ -1719,29 +1846,32 @@ extern "C" hipError_t rf_qwen4_pool_mean(const uint16_t *raw, uint32_t dim, uint
 
 extern "C" hipError_t rf_qwen4_index_score(const rf_qwen4_index_args *args, hipStream_t stream)
 {
-    if (args->dim > threads || static_cast<size_t>(args->heads) * args->dim > index_q_max) {
+    if (args->dim > index_dim_max || args->dim % 8 != 0 ||
+        static_cast<size_t>(args->heads) * args->dim > index_q_max) {
         return hipErrorInvalidValue;
     }
     const uint32_t n_vis = (args->pos + args->tokens) / RF_QWEN4_KPOOL; // the last token's
     if (args->tokens == 0 || n_vis == 0) {
         return hipSuccess;
     }
-    index_score_kernel<<<dim3(groups_of(n_vis, threads), args->tokens), threads, 0, stream>>>(
-        *args);
+    index_score_kernel<<<dim3(groups_of(n_vis, index_threads), args->tokens), index_threads, 0,
+                         stream>>>(*args);
     return hipGetLastError();
 }
 
 extern "C" hipError_t rf_qwen4_index_select(const float *score, uint32_t pos, uint32_t tokens,
                                             uint32_t top, size_t stride, uint8_t *pick,
+                                            uint32_t *visible, size_t visible_stride,
                                             hipStream_t stream)
 {
-    if (top == 0) {
+    if (top == 0 || (visible != nullptr && visible_stride < rf_qwen4_index_visible_stride(top))) {
         return hipErrorInvalidValue;
     }
     if (tokens == 0) {
         return hipSuccess;
     }
-    index_select_kernel<<<tokens, select_threads, 0, stream>>>(score, pos, top, stride, pick);
+    index_select_kernel<<<tokens, select_threads, 0, stream>>>(score, pos, top, stride, pick,
+                                                               visible, visible_stride);
     return hipGetLastError();
 }
 

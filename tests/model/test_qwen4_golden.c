@@ -484,7 +484,10 @@ struct qsa_check {
     uint16_t *raw16, *pooled16, *k16, *v16;
     float *pooled, *q_idx, *score, *q, *scores, *out;
     uint8_t *pick;
+    uint32_t *visible; /* the positions each token sees, VISIBLE_STRIDE apart */
 };
+
+#define VISIBLE_STRIDE rf_qwen4_index_visible_stride(RF_QWEN4_INDEXER_TOP_K / RF_QWEN4_KPOOL)
 
 /* The prompt step's `name`-layer tensor (occurrence nth), loaded; false if absent. */
 static bool load_layer(const struct golden *g, const char *name, int layer, int nth,
@@ -688,11 +691,13 @@ static void check_selection(const struct golden *g, struct qsa_check *c,
     uint8_t *picks = malloc(c->tokens * c->stride);
     float *scores = llama_scores->count != 0 ? upload(llama_scores, 0) : nullptr;
     (void)RF_HIP_CHECK(hipMalloc((void **)&c->pick, c->tokens * c->stride));
-    if (picks != nullptr && scores != nullptr && c->pick != nullptr &&
+    (void)RF_HIP_CHECK(
+        hipMalloc((void **)&c->visible, c->tokens * VISIBLE_STRIDE * sizeof *c->visible));
+    if (picks != nullptr && scores != nullptr && c->pick != nullptr && c->visible != nullptr &&
         load_layer(g, "indexer_top_k", c->layer, 0, &want) &&
         RF_CHECK(want.count == c->tokens * top) &&
         RF_HIP_CHECK(rf_qwen4_index_select(scores, 0, (uint32_t)c->tokens, (uint32_t)top, c->stride,
-                                           c->pick, nullptr)) &&
+                                           c->pick, c->visible, VISIBLE_STRIDE, nullptr)) &&
         RF_HIP_CHECK(hipMemcpy(picks, c->pick, c->tokens * c->stride, hipMemcpyDeviceToHost))) {
         size_t sparse = 0;
         size_t missed = 0;
@@ -742,7 +747,7 @@ static void check_attention(const struct golden *g, struct qsa_check *c)
     struct rf_tensor k = {0};
     struct rf_tensor v = {0};
     struct rf_tensor want = {0};
-    if (c->pick != nullptr && load_layer(g, "Qcur", c->layer, 0, &q) &&
+    if (c->pick != nullptr && c->visible != nullptr && load_layer(g, "Qcur", c->layer, 0, &q) &&
         load_layer(g, "Kcur", c->layer, 1, &k) && load_layer(g, "Vcur", c->layer, 0, &v) &&
         load_layer(g, "attn_pregate", c->layer, 0, &want) &&
         RF_CHECK(q.count == c->tokens * q_width && k.count == c->tokens * kv_width &&
@@ -753,10 +758,10 @@ static void check_attention(const struct golden *g, struct qsa_check *c)
         (void)RF_HIP_CHECK(hipMalloc((void **)&c->k16, k.count * sizeof(uint16_t)));
         (void)RF_HIP_CHECK(hipMalloc((void **)&c->v16, v.count * sizeof(uint16_t)));
         (void)RF_HIP_CHECK(hipMalloc((void **)&c->out, want.count * sizeof(float)));
-        (void)RF_HIP_CHECK(hipMalloc((void **)&c->scores, rf_qwen4_attention_partial_floats(
-                                                              RF_QWEN4_HEADS, RF_QWEN4_HEAD_DIM,
-                                                              CHUNK, (uint32_t)c->tokens) *
-                                                              sizeof(float)));
+        (void)RF_HIP_CHECK(hipMalloc(
+            (void **)&c->scores, rf_qwen4_attention_partial_floats(
+                                     RF_QWEN4_HEADS, RF_QWEN4_HEAD_DIM, CHUNK, VISIBLE_STRIDE - 1) *
+                                     sizeof(float)));
         bool ok = RF_HIP_CHECK(rf_qwen4_to_f16(k32, (uint32_t)k.count, c->k16, nullptr)) &&
                   RF_HIP_CHECK(rf_qwen4_to_f16(v32, (uint32_t)v.count, c->v16, nullptr));
         for (size_t t0 = 0; t0 < c->tokens && ok; t0 += CHUNK) {
@@ -770,8 +775,9 @@ static void check_attention(const struct golden *g, struct qsa_check *c)
                                                          .n_kv = (uint32_t)t0 + 1,
                                                          .tokens = (uint32_t)n,
                                                          .scale = 1.0f / sqrtf((float)dim),
-                                                         .pick = c->pick + t0 * c->stride,
-                                                         .pick_stride = c->stride,
+                                                         .visible =
+                                                             c->visible + t0 * VISIBLE_STRIDE,
+                                                         .visible_stride = VISIBLE_STRIDE,
                                                          .partial = c->scores,
                                                          .out = c->out + t0 * q_width};
             ok = RF_HIP_CHECK(rf_qwen4_attention(&args, nullptr));
@@ -796,7 +802,7 @@ static void check_attention(const struct golden *g, struct qsa_check *c)
 static void free_check(struct qsa_check *c)
 {
     void *const all[] = {c->raw16, c->pooled16, c->k16,    c->v16, c->pooled, c->q_idx,
-                         c->score, c->q,        c->scores, c->out, c->pick};
+                         c->score, c->q,        c->scores, c->out, c->pick,   c->visible};
     for (size_t i = 0; i < sizeof all / sizeof *all; i++) {
         if (all[i] != nullptr) {
             (void)RF_HIP_CHECK(hipFree(all[i]));
