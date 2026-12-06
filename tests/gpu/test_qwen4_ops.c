@@ -1969,3 +1969,374 @@ RF_TEST(decode_attention_refuses_bad_arguments)
     RF_CHECK(rf_qwen4_attention(&a, nullptr) == hipErrorInvalidValue);
     release(buffer);
 }
+
+/* ------------------------------------------------ the small kernels, each by its definition */
+
+static uint32_t float_bits(float x)
+{
+    uint32_t bits = 0;
+    memcpy(&bits, &x, sizeof bits);
+    return bits;
+}
+
+static float bits_float(uint32_t bits)
+{
+    float x = 0.0f;
+    memcpy(&x, &bits, sizeof x);
+    return x;
+}
+
+/* ggml_compute_fp32_to_bf16 and back: to the nearest, ties to even; a NaN made quiet. */
+static uint32_t rounded_bf16_bits(uint32_t u)
+{
+    if ((u & 0x7FFFFFFFU) > 0x7F800000U) {
+        return (u >> 16U | 64U) << 16U;
+    }
+    return (u + (0x7FFFU + ((u >> 16U) & 1U))) >> 16U << 16U;
+}
+
+/* Values that rounding has to get right, then random ones: n in all. */
+static float *awkward_floats(size_t n, uint64_t *state)
+{
+    static const uint32_t cases[] = {
+        0x00000000U, 0x80000000U, /* zeros */
+        0x3F808000U, 0x3F818000U, /* halfway, the kept bit even and odd */
+        0x3F807FFFU, 0x3F808001U, /* either side of halfway */
+        0x3F80FFFFU, 0x7F7FFFFFU, /* a carry into the kept bits, and out of the largest */
+        0xBF818000U, 0x7F800000U, 0xFF800000U,              /* negative, the infinities */
+        0x00000001U, 0x00008000U, 0x33000000U, 0x38800000U, /* tiny: f32 and f16 subnormals */
+        0x477FE000U, 0x477FF000U, 0x47800000U, /* the largest f16, the tie above it, past it */
+        0x33800000U, 0x33C00000U, 0x00018000U};
+    const size_t n_cases = sizeof cases / sizeof cases[0];
+    float *x = zalloc(n * sizeof *x);
+    for (size_t i = 0; i < n; i++) {
+        static const float scales[] = {1e-3f, 1.0f, 7e4f};
+        x[i] = i < n_cases ? bits_float(cases[i]) : random_float(state, scales[i % 3]);
+    }
+    return x;
+}
+
+RF_TEST(round_bf16_rounds_to_nearest_even)
+{
+    require_gpu();
+    enum {
+        N = 1003 /* not a multiple of a group */
+    };
+    uint64_t state = 81;
+    float *x = awkward_floats(N, &state);
+    x[N - 1] = bits_float(0x7FA00001U); /* a NaN */
+    float *dx = upload(x, N * sizeof *x);
+    float *dout = upload(nullptr, (N + 1) * sizeof *x);
+    float got[N + 1];
+    RF_CHECK(RF_HIP_CHECK(rf_qwen4_round_bf16(dx, N, dout, nullptr)));
+    if (download(got, dout, sizeof got)) {
+        uint32_t wrong = 0;
+        for (size_t i = 0; i < N; i++) {
+            wrong += float_bits(got[i]) != rounded_bf16_bits(float_bits(x[i]));
+        }
+        RF_CHECK_UINT_EQ(wrong, 0);
+        RF_CHECK_UINT_EQ(float_bits(got[2]), 0x3F800000U); /* a tie to the even side: down */
+        RF_CHECK_UINT_EQ(float_bits(got[3]), 0x3F820000U); /* and up */
+        RF_CHECK_UINT_EQ(float_bits(got[N]), 0);           /* nothing past n */
+    }
+    RF_CHECK(RF_HIP_CHECK(rf_qwen4_round_bf16(dx, 0, dout, nullptr)));
+    release(dx);
+    release(dout);
+    free(x);
+}
+
+RF_TEST(to_f16_rounds_to_nearest_even)
+{
+    require_gpu();
+    enum {
+        N = 1003
+    };
+    uint64_t state = 82;
+    float *x = awkward_floats(N, &state);
+    float *dx = upload(x, N * sizeof *x);
+    uint16_t *dout = upload(nullptr, (N + 1) * sizeof(uint16_t));
+    uint16_t got[N + 1];
+    RF_CHECK(RF_HIP_CHECK(rf_qwen4_to_f16(dx, N, dout, nullptr)));
+    if (download(got, dout, sizeof got)) {
+        uint32_t wrong = 0;
+        for (size_t i = 0; i < N; i++) {
+            wrong += got[i] != rf_float_to_half(x[i]);
+        }
+        RF_CHECK_UINT_EQ(wrong, 0);
+        RF_CHECK_UINT_EQ(got[15], 0x7BFF); /* the largest f16 */
+        RF_CHECK_UINT_EQ(got[16], 0x7C00); /* the tie above it: to even, infinity */
+        RF_CHECK_UINT_EQ(got[18], 0x0001); /* 2^-24: the smallest subnormal */
+        RF_CHECK_UINT_EQ(got[19], 0x0002); /* 1.5 x 2^-24: a tie, to even */
+        RF_CHECK_UINT_EQ(got[N], 0);
+    }
+    release(dx);
+    release(dout);
+    free(x);
+}
+
+RF_TEST(pool_mean_adds_a_blocks_keys_in_order)
+{
+    require_gpu();
+    enum {
+        DIM = 96,
+        BLOCKS = 7,
+        FIRST = 2,
+        TAKEN = 4
+    };
+    static_assert(RF_QWEN4_KPOOL == 4, "the sum below is of four");
+    uint64_t state = 83;
+    const size_t rows = (size_t)BLOCKS * RF_QWEN4_KPOOL;
+    uint16_t *raw = zalloc(rows * DIM * sizeof *raw);
+    for (size_t i = 0; i < rows * DIM; i++) {
+        /* magnitudes far apart, so that the order of the additions shows */
+        raw[i] = rf_float_to_half(random_float(&state, i % 5 == 0 ? 900.0f : 0.37f));
+    }
+    uint16_t *draw = upload(raw, rows * DIM * sizeof *raw);
+    float *dout = upload(nullptr, (size_t)(TAKEN + 1) * DIM * sizeof(float));
+    float got[(TAKEN + 1) * DIM];
+    RF_CHECK(RF_HIP_CHECK(rf_qwen4_pool_mean(draw, DIM, FIRST, TAKEN, dout, nullptr)));
+    if (download(got, dout, sizeof got)) {
+        uint32_t wrong = 0;
+        for (size_t b = 0; b < TAKEN; b++) {
+            for (size_t d = 0; d < DIM; d++) {
+                const uint16_t *r = raw + (FIRST + b) * RF_QWEN4_KPOOL * DIM + d;
+                float sum = rf_half_to_float(r[0]);
+                sum = sum + rf_half_to_float(r[DIM]);
+                sum = sum + rf_half_to_float(r[(size_t)2 * DIM]);
+                sum = sum + rf_half_to_float(r[(size_t)3 * DIM]);
+                wrong += float_bits(got[b * DIM + d]) != float_bits(sum * 0.25f);
+            }
+        }
+        RF_CHECK_UINT_EQ(wrong, 0);
+        RF_CHECK_UINT_EQ(float_bits(got[(size_t)TAKEN * DIM]),
+                         0); /* nothing past the blocks asked */
+    }
+    RF_CHECK(rf_qwen4_pool_mean(draw, 100000, 0, 1, dout, nullptr) == hipErrorInvalidValue);
+    release(draw);
+    release(dout);
+    free(raw);
+}
+
+RF_TEST(rope_turns_each_pair_by_its_angle)
+{
+    require_gpu();
+    enum {
+        HEADS = 3,
+        HEAD_DIM = 64,
+        DIMS = 40, /* the rest of a head stays */
+        TOKENS = 3,
+        POS = 777,
+        STEP = 5,
+        N = HEADS * HEAD_DIM * TOKENS
+    };
+    const float base = 10000.0f;
+    uint64_t state = 84;
+    float x[N];
+    for (size_t i = 0; i < N; i++) {
+        x[i] = random_float(&state, 2.0f);
+    }
+    float *dx = upload(x, sizeof x);
+    float got[N];
+    RF_CHECK(
+        RF_HIP_CHECK(rf_qwen4_rope(dx, HEADS, HEAD_DIM, DIMS, POS, STEP, TOKENS, base, nullptr)));
+    if (download(got, dx, sizeof got)) {
+        double want[N];
+        const float scale = powf(base, -2.0f / (float)DIMS);
+        uint32_t moved = 0;
+        for (size_t t = 0; t < TOKENS; t++) {
+            for (size_t h = 0; h < HEADS; h++) {
+                const size_t at = (t * HEADS + h) * HEAD_DIM;
+                float theta = (float)(POS + t * STEP); /* as ggml's cache: float products */
+                for (size_t i = 0; i < DIMS / 2; i++) {
+                    const double c = cos((double)theta);
+                    const double s = sin((double)theta);
+                    const double x0 = (double)x[at + i];
+                    const double x1 = (double)x[at + i + DIMS / 2];
+                    want[at + i] = x0 * c - x1 * s;
+                    want[at + i + DIMS / 2] = x0 * s + x1 * c;
+                    theta *= scale;
+                }
+                for (size_t i = DIMS; i < HEAD_DIM; i++) {
+                    want[at + i] = (double)x[at + i];
+                    moved += float_bits(got[at + i]) != float_bits(x[at + i]);
+                }
+            }
+        }
+        RF_CHECK(near_doubles(got, want, N));
+        RF_CHECK_UINT_EQ(moved, 0);
+    }
+    RF_CHECK(rf_qwen4_rope(dx, HEADS, HEAD_DIM, 7, 0, 1, 1, base, nullptr) == hipErrorInvalidValue);
+    RF_CHECK(rf_qwen4_rope(dx, HEADS, HEAD_DIM, HEAD_DIM + 2, 0, 1, 1, base, nullptr) ==
+             hipErrorInvalidValue);
+    release(dx);
+}
+
+RF_TEST(mul_sigmoid_gates_each_row_by_its_own)
+{
+    require_gpu();
+    enum {
+        ROWS = 3,
+        N = 50,
+        TOKENS = 2,
+        GATE_STRIDE = 64,                    /* a row of gates is wider than n */
+        GATE_TOKEN = ROWS * GATE_STRIDE + 7, /* and a token's gates than its rows */
+        TOTAL = ROWS * N * TOKENS,
+        GATES = GATE_TOKEN * TOKENS
+    };
+    uint64_t state = 85;
+    float a[TOTAL];
+    float gate[GATES];
+    for (size_t i = 0; i < TOTAL; i++) {
+        a[i] = random_float(&state, 3.0f);
+    }
+    for (size_t i = 0; i < GATES; i++) {
+        gate[i] = random_float(&state, 9.0f);
+    }
+    float *da = upload(a, sizeof a);
+    float *dg = upload(gate, sizeof gate);
+    float *dout = upload(nullptr, sizeof a);
+    float got[TOTAL];
+    RF_CHECK(RF_HIP_CHECK(
+        rf_qwen4_mul_sigmoid(da, dg, GATE_STRIDE, GATE_TOKEN, ROWS, N, TOKENS, dout, nullptr)));
+    if (download(got, dout, sizeof got)) {
+        double want[TOTAL];
+        for (size_t t = 0; t < TOKENS; t++) {
+            for (size_t r = 0; r < ROWS; r++) {
+                for (size_t i = 0; i < N; i++) {
+                    const double g = (double)gate[t * GATE_TOKEN + r * GATE_STRIDE + i];
+                    want[(t * ROWS + r) * N + i] =
+                        (double)a[(t * ROWS + r) * N + i] / (1.0 + exp(-g));
+                }
+            }
+        }
+        RF_CHECK(near_doubles(got, want, TOTAL));
+    }
+    release(da);
+    release(dg);
+    release(dout);
+}
+
+RF_TEST(ssm_gates_are_sigmoid_and_softplus)
+{
+    require_gpu();
+    enum {
+        HEADS = 6,
+        TOKENS = 3,
+        GATES = HEADS * TOKENS
+    };
+    uint64_t state = 86;
+    float ba[2 * GATES];
+    float dt[HEADS];
+    float a[HEADS];
+    for (size_t i = 0; i < (size_t)2 * GATES; i++) {
+        ba[i] = random_float(&state, 6.0f);
+    }
+    for (size_t h = 0; h < HEADS; h++) {
+        dt[h] = random_float(&state, 2.0f);
+        a[h] = -0.5f - random_float(&state, 0.4f);
+    }
+    ba[HEADS + 1] = 30.0f;  /* past where softplus is its argument */
+    ba[HEADS + 2] = -40.0f; /* and where it is almost nothing */
+    float *dba = upload(ba, sizeof ba);
+    float *ddt = upload(dt, sizeof dt);
+    float *da = upload(a, sizeof a);
+    float *dbeta = upload(nullptr, GATES * sizeof(float));
+    float *dg = upload(nullptr, GATES * sizeof(float));
+    float beta[GATES];
+    float g[GATES];
+    RF_CHECK(RF_HIP_CHECK(rf_qwen4_ssm_gates(dba, ddt, da, HEADS, TOKENS, dbeta, dg, nullptr)));
+    if (download(beta, dbeta, sizeof beta) && download(g, dg, sizeof g)) {
+        double want_beta[GATES];
+        double want_g[GATES];
+        for (size_t t = 0; t < TOKENS; t++) {
+            for (size_t h = 0; h < HEADS; h++) {
+                want_beta[t * HEADS + h] = 1.0 / (1.0 + exp(-(double)ba[t * 2 * HEADS + h]));
+                const double z = (double)(ba[t * 2 * HEADS + HEADS + h] + dt[h]);
+                want_g[t * HEADS + h] = (z > 20.0 ? z : log1p(exp(z))) * (double)a[h];
+            }
+        }
+        RF_CHECK(near_doubles(beta, want_beta, GATES));
+        RF_CHECK(near_doubles(g, want_g, GATES));
+        RF_CHECK(g[1] == (30.0f + dt[1]) * a[1]);
+    }
+    RF_CHECK(rf_qwen4_ssm_gates(dba, ddt, da, 100000, 1, dbeta, dg, nullptr) ==
+             hipErrorInvalidValue);
+    release(dba);
+    release(ddt);
+    release(da);
+    release(dbeta);
+    release(dg);
+}
+
+RF_TEST(ple_gate_scores_each_stream_and_gates_the_value)
+{
+    require_gpu();
+    enum {
+        N = 300, /* not a multiple of a group */
+        HC = 4,
+        TOKENS = 2,
+        STREAMS = HC * TOKENS,
+        NONE = N,               /* where stream 1 starts: no score, so half the value */
+        NEGATIVE = 2 * N,       /* stream 2: a negative score */
+        POSITIVE = (HC + 3) * N /* the last: a positive one */
+    };
+    uint64_t state = 87;
+    float *key = zalloc((size_t)STREAMS * N * sizeof *key);
+    float *query = zalloc((size_t)STREAMS * N * sizeof *query);
+    float value[N * TOKENS];
+    for (size_t i = 0; i < (size_t)STREAMS * N; i++) {
+        key[i] = random_float(&state, 1.5f);
+        query[i] = random_float(&state, 1.5f);
+    }
+    for (size_t i = 0; i < N; i++) {
+        key[NONE + i] = 0.0f;
+        key[NEGATIVE + i] = -query[NEGATIVE + i];
+        key[POSITIVE + i] = query[POSITIVE + i];
+    }
+    for (size_t i = 0; i < (size_t)N * TOKENS; i++) {
+        value[i] = random_float(&state, 2.0f);
+    }
+    float *dk = upload(key, (size_t)STREAMS * N * sizeof *key);
+    float *dq = upload(query, (size_t)STREAMS * N * sizeof *query);
+    float *dv = upload(value, sizeof value);
+    float *dgate = upload(nullptr, STREAMS * sizeof(float));
+    float *dgated = upload(nullptr, (size_t)STREAMS * N * sizeof(float));
+    float gate[STREAMS];
+    float *gated = zalloc((size_t)STREAMS * N * sizeof *gated);
+    RF_CHECK(RF_HIP_CHECK(rf_qwen4_ple_gate(dk, dq, dv, N, HC, TOKENS, dgate, dgated, nullptr)));
+    if (download(gate, dgate, sizeof gate) &&
+        download(gated, dgated, (size_t)STREAMS * N * sizeof *gated)) {
+        double want_gate[STREAMS];
+        double *want = zalloc((size_t)STREAMS * N * sizeof *want);
+        for (size_t s = 0; s < STREAMS; s++) {
+            double dot = 0.0;
+            for (size_t i = 0; i < N; i++) {
+                dot += (double)(key[s * N + i] * query[s * N + i]);
+            }
+            const double score = dot / sqrt((double)N);
+            double sign = 0.0;
+            if (score != 0.0) {
+                sign = score > 0.0 ? 1.0 : -1.0;
+            }
+            const double mag = sqrt(fmax(fabs(score), 1e-6));
+            want_gate[s] = 1.0 / (1.0 + exp(-sign * mag));
+            for (size_t i = 0; i < N; i++) {
+                /* the value is the token's, the gate the stream's as the kernel has it */
+                want[s * N + i] = (double)value[(s / HC) * N + i] * (double)gate[s];
+            }
+        }
+        RF_CHECK(near_doubles(gate, want_gate, STREAMS));
+        RF_CHECK(near_doubles(gated, want, (size_t)STREAMS * N));
+        RF_CHECK(gate[1] == 0.5f);
+        RF_CHECK(gate[2] < 0.1f && gate[HC + 3] > 0.9f);
+        free(want);
+    }
+    release(dk);
+    release(dq);
+    release(dv);
+    release(dgate);
+    release(dgated);
+    free(key);
+    free(query);
+    free(gated);
+}
