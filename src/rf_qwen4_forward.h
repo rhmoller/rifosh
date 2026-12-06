@@ -33,8 +33,13 @@ typedef void (*rf_qwen4_trace_fn)(void *ctx, const char *name, int layer, int nt
                                   size_t count);
 
 enum {
-    RF_QWEN4_BATCH_MAX = 8,                     /* tokens of rf_qwen4_forward_batch */
-    RF_QWEN4_PREFILL_MAX = 512,                 /* tokens of rf_qwen4_forward_prefill */
+    RF_QWEN4_BATCH_MAX = 8, /* tokens of rf_qwen4_forward_batch */
+    /* Tokens of rf_qwen4_forward_prefill. The scratch is sized for it (0.8 MiB a token at
+     * max_context 65536: 1.7 GiB), as Inkling's is; 512 took 0.4 GiB and 15% longer. */
+    RF_QWEN4_PREFILL_MAX = 2048,
+    /* The drafter catches up with the model once more tokens than this wait for it, as a pass
+     * of them: no more wait between calls, so a snapshot holds that many of its rows. */
+    RF_QWEN4_CATCH_UP = 512,
     RF_QWEN4_DRAFT_MAX = RF_QWEN4_BATCH_MAX - 1 /* drafts of rf_qwen4_forward_draft */
 };
 
@@ -55,7 +60,7 @@ struct rf_qwen4_forward_options {
     bool snapshot;
     /*
      * Sequences held at once (0: 1), each with its own caches, recurrent states, drafter state
-     * and snapshot (at max_context 65536 with the drafter and rewinds ~2.2 GiB each); the
+     * and snapshot (at max_context 65536 with the drafter and rewinds ~2.4 GiB each); the
      * weights, scratch and stream are shared. One is current (rf_qwen4_forward_use): every
      * other call is about it.
      */

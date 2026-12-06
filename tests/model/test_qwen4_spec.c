@@ -395,16 +395,16 @@ RF_TEST(a_snapshot_forgets_what_came_after_it)
 }
 
 /*
- * Without drafts the drafter catches up only when its rows fill. The same tokens one at a time
- * and in batches of 8 (the same bits for the model) fill its rows differently but catch up at
- * the same positions (512, past RF_QWEN4_PREFILL_MAX, then 40 more at the draft): the same
+ * Without drafts the drafter catches up only when enough tokens wait. The same tokens one at a
+ * time and in batches of 8 (the same bits for the model) fill its rows differently but catch up
+ * at the same positions (512, past RF_QWEN4_CATCH_UP, then 40 more at the draft): the same
  * drafts. (Not those of catching up a token at a time: a catch-up of more than 8 tokens runs on
  * the matrix instructions, with other bits.)
  */
 RF_TEST(the_drafter_catches_up_late)
 {
     enum {
-        LATE = RF_QWEN4_PREFILL_MAX + 40
+        LATE = RF_QWEN4_CATCH_UP + 40
     };
     static_assert(LATE % RF_QWEN4_BATCH_MAX == 0);
     static int32_t tokens[LATE];
@@ -421,6 +421,44 @@ RF_TEST(the_drafter_catches_up_late)
         must(rf_qwen4_forward_create(model(), &o, &f), "rf_qwen4_forward_create");
         for (uint32_t i = 0; i < LATE; i += step) {
             must(rf_qwen4_forward_batch(f, tokens + i, step, nullptr, nullptr), "pass");
+        }
+        must(rf_qwen4_forward_draft(f, prompt[0], 3, 0.0f, drafts[way], &made[way]), "draft");
+        rf_qwen4_forward_free(f);
+    }
+    RF_CHECK(made[0] > 0);
+    RF_CHECK_UINT_EQ(made[0], made[1]);
+    for (uint32_t i = 0; i < made[0] && i < made[1]; i++) {
+        RF_CHECK_INT_EQ(drafts[0][i], drafts[1][i]);
+    }
+}
+
+/*
+ * A prompt's pass can leave more tokens waiting for the drafter than a snapshot has rows for
+ * (RF_QWEN4_CATCH_UP): the drafter catches up at the end of such a pass. A snapshot can be kept
+ * there, and after going on and coming back to it the drafts are those made without it.
+ */
+RF_TEST(a_long_pass_is_caught_up_with_at_once)
+{
+    enum {
+        LONG = RF_QWEN4_CATCH_UP + 88
+    };
+    static_assert(RF_QWEN4_PREFILL_MAX - LONG >= 0); /* one pass */
+    static int32_t tokens[LONG];
+    for (size_t i = 0; i < LONG; i++) {
+        tokens[i] = prompt[(i * 5) % PROMPT];
+    }
+    const struct rf_qwen4_forward_options o = {
+        .max_context = 1024, .drafter = true, .rewind = true, .snapshot = true};
+    int32_t drafts[2][3] = {{0}};
+    uint32_t made[2] = {0};
+    for (uint32_t way = 0; way < 2; way++) {
+        struct rf_qwen4_forward *f = nullptr;
+        must(rf_qwen4_forward_create(model(), &o, &f), "rf_qwen4_forward_create");
+        must(rf_qwen4_forward_prefill(f, tokens, LONG, nullptr, nullptr), "prefill");
+        if (way == 1) {
+            must(rf_qwen4_forward_save(f, 0), "save after a long pass");
+            must(rf_qwen4_forward_batch(f, tokens, RF_QWEN4_BATCH_MAX, nullptr, nullptr), "pass");
+            must(rf_qwen4_forward_restore(f, 0), "restore");
         }
         must(rf_qwen4_forward_draft(f, prompt[0], 3, 0.0f, drafts[way], &made[way]), "draft");
         rf_qwen4_forward_free(f);

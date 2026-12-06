@@ -67,7 +67,7 @@ static void carve_snapshots(struct rf_qwen4_forward *f, struct carver *c)
         }
         sn->ple = FLOATS(c, (size_t)WIDTH * RF_QWEN4_PLE_HISTORY);
         if (f->o.drafter) {
-            sn->rows = FLOATS(c, (size_t)WIDTH * (PREFILL + 1));
+            sn->rows = FLOATS(c, (size_t)WIDTH * (RF_QWEN4_CATCH_UP + 1));
         }
     }
 }
@@ -204,6 +204,10 @@ bool rf_qwen4_forward_save(struct rf_qwen4_forward *f, uint32_t snapshot)
      * be the one that comes: it goes on from the position, whose row 0 it still has */
     sn->pos = f->sq->pos;
     sn->mpos = f->sq->mpos > f->sq->pos ? f->sq->pos : f->sq->mpos;
+    if (sn->pos - sn->mpos > RF_QWEN4_CATCH_UP) { /* (never: a pass leaves no more waiting) */
+        sn->pos = UINT32_MAX;
+        return false;
+    }
     copy_snapshot(f, sn, true);
     if (!f->sq->ok) {
         sn->pos = UINT32_MAX;

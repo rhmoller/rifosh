@@ -976,10 +976,11 @@ static bool run(struct rf_qwen4_forward *f, const int32_t *tokens, uint32_t n, u
     }
     const struct rf_qwen4_model *m = f->m;
     struct scratch *s = &f->s;
-    /* the drafter catches up when it drafts, or when the pass's residuals would not fit in
-     * its rows: a stream of single tokens without drafts (sampling) pays for it once in a
+    /* the drafter catches up when it drafts, or when more than RF_QWEN4_CATCH_UP tokens would
+     * wait for it: a stream of single tokens without drafts (sampling) pays for it once in a
      * few hundred tokens, as a pass of them, not once a token */
-    if (f->o.drafter && f->sq->mpos < f->sq->pos && f->sq->pos - f->sq->mpos + n > PREFILL) {
+    if (f->o.drafter && f->sq->mpos < f->sq->pos &&
+        f->sq->pos - f->sq->mpos + n > RF_QWEN4_CATCH_UP) {
         catch_up(f);
     }
     memcpy(f->sq->tokens + f->sq->pos, tokens, n * sizeof *tokens);
@@ -1019,6 +1020,13 @@ static bool run(struct rf_qwen4_forward *f, const int32_t *tokens, uint32_t n, u
         f->sq->last_n = n;
         f->sq->pos += n;
         f->sq->slot = (f->sq->slot + n) % f->slots;
+        /* a pass of more than may wait (a prompt's) is caught up with at once: it would be
+         * before the next pass or draft anyway */
+        if (f->o.drafter && f->sq->mpos < f->sq->pos &&
+            f->sq->pos - f->sq->mpos > RF_QWEN4_CATCH_UP) {
+            catch_up(f);
+            LAUNCH(f, hipStreamSynchronize(f->stream));
+        }
     }
     return f->sq->ok;
 }
