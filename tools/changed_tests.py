@@ -7,8 +7,8 @@
 A test is selected unless it passed before with the same command and every input to it is
 older than that pass. Its inputs are the files its command names: the test executable
 (which Ninja relinks whenever anything compiled into it changes) and any file or source
-directory among its arguments (kernel sources for kernels.no_scratch, the corpus for the
-fuzz replays). Not tracked: the environment (RIFOSH_MODEL and friends) and the files a test
+directory among its arguments (the kernels' objects for kernels.no_scratch, the corpus for
+the fuzz replays). Not tracked: the environment (RIFOSH_MODEL and friends) and the files a test
 opens by a compiled-in path (tests/data), so after changing those run without --changed.
 
 The state file is JSON: {test name: {"command": [...], "passed": unix time}}. "passed" is

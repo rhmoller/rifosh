@@ -189,6 +189,10 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
 - **Decode audit fixes**: the DeltaNet recurrence split over 4x the workgroups, decode
   attention in equal chunks of what QSA keeps, and QSA's scoring and selection without
   serialized loads: 25.5K-token decode 50.1 -> 55.9 tok/s.
+- **The scratch check reads the kernels the build links**: it compiled the sources again,
+  always as release does, and so missed 17 kernels with scratch in the gcc preset and 32 in
+  the Debug presets; now every preset checks its own (and the gcc preset's have none). The
+  audit's findings are taken one by one in [its notes](2026-12-06-audit.md).
 - **Qwen4 drafts while sampling**: the server used the drafter for greedy requests only, and
   the model's own defaults sample (temperature 1, top-k 20, top-p 0.95). Now the sampler picks
   each token from a round's rows and a draft is kept where it is the pick: the same tokens as

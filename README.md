@@ -175,8 +175,10 @@ sanitizers.
   holding the current tree, uncommitted and untracked files included. You can go on editing
   while it runs. The worktree keeps its build directories, so later runs build incrementally.
 
-The summary also notes the kernels at 240 or more of the 256 VGPRs a wave has, which one small
-change or a new compiler can tip into spilling (`kernels.no_scratch` fails on any scratch), and
+The summary also notes the kernels at 230 or more of the 256 VGPRs a wave has, which one small
+change or a new compiler can tip into spilling (`kernels.no_scratch` reads the kernels the
+build links and fails on any scratch; the Debug presets' kernels, from the system's clang, are
+listed only), and
 names those new since the last run that checked the kernels: `build/release/kernel-registers.txt`.
 
 ## Golden references

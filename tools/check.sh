@@ -136,7 +136,7 @@ registers_before=$(cat "$registers" 2>/dev/null)
 # checked the kernels.
 registers_note() {
     [[ -s $registers ]] || return 0
-    printf '  note: %s kernels at 240 or more of 256 VGPRs, near spilling (%s)\n' \
+    printf '  note: %s kernels at 230 or more of 256 VGPRs, near spilling (%s)\n' \
         "$(wc -l <"$registers")" "$registers"
     local line
     while read -r line; do

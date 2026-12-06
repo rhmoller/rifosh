@@ -66,14 +66,16 @@ if(RIFOSH_HIP)
 endif()
 
 if(RIFOSH_HIP)
-    # No kernel may use scratch memory (tools/no_scratch.sh). The kernels near the register
-    # limit go to kernel-registers.txt, for tools/check.sh's summary.
-    file(GLOB rifosh_kernel_sources CONFIGURE_DEPENDS "${PROJECT_SOURCE_DIR}/src/kernels/*.hip")
+    # No kernel may use scratch memory (tools/no_scratch.sh reads the built kernels). The
+    # kernels near the register limit go to kernel-registers.txt, for tools/check.sh's
+    # summary. Debug builds (the sanitizers', clang-tidy's) compile the kernels with the
+    # system's clang, whose device code spills where ROCm's does not: those are listed only.
     add_test(NAME kernels.no_scratch
              COMMAND "${PROJECT_SOURCE_DIR}/tools/no_scratch.sh"
-                     --report "${CMAKE_BINARY_DIR}/kernel-registers.txt" "${CMAKE_HIP_COMPILER}"
-                     "${PROJECT_SOURCE_DIR}/src" "${CMAKE_HIP_ARCHITECTURES}"
-                     ${rifosh_kernel_sources})
+                     --report "${CMAKE_BINARY_DIR}/kernel-registers.txt"
+                     "$<$<CONFIG:Debug>:--list-only>" "${CMAKE_HIP_COMPILER}"
+                     "$<TARGET_OBJECTS:rifosh_gpu>"
+             COMMAND_EXPAND_LISTS)
 endif()
 
 # Model tests read real model data (a golden dump, later the model file itself) named by
@@ -149,8 +151,11 @@ endif()
 # The tests that take most of the suite's time (seconds in release, minutes in the Debug
 # presets). Label: slow. `ctest -LE slow` leaves them out while iterating.
 if(RIFOSH_HIP)
-    set_property(TEST test_spec test_forward_batch test_golden_moe_gpu APPEND PROPERTY
-        LABELS slow)
+    set_property(TEST test_spec test_forward_batch test_golden_moe_gpu test_qwen4_qsa
+        test_qwen4_spec APPEND PROPERTY LABELS slow)
+    if(TEST test_server)
+        set_property(TEST test_server APPEND PROPERTY LABELS slow)
+    endif()
     if(NOT RIFOSH_SANITIZE)
         # long: two minutes of its own, left to the full gate (tools/check.sh)
         set_property(TEST test_forward_long APPEND PROPERTY LABELS slow long)

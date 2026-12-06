@@ -44,9 +44,10 @@ if(RIFOSH_HIP)
     # Debug builds keep host code unoptimised for the debugger and the sanitizers, but build
     # kernels at -O3 as release does. gfx1151 has no device-side sanitizers, so -O0 kernels
     # checked nothing more. They only made the model tests ~50x slower
-    # (notes/2026-12-04-test-overhead.md).
+    # (notes/2026-12-04-test-overhead.md). RelWithDebInfo's -O2 -g too: with it 17 of
+    # control.hip's kernels kept 8 bytes of scratch (tools/no_scratch.sh).
     target_compile_options(rifosh_options INTERFACE
-        "$<$<AND:$<COMPILE_LANGUAGE:HIP>,$<CONFIG:Debug>>:SHELL:-Xarch_device -O3>")
+        "$<$<AND:$<COMPILE_LANGUAGE:HIP>,$<NOT:$<CONFIG:Release>>>:SHELL:-Xarch_device -O3>")
 endif()
 
 # Multiply-add contraction within one expression only, never across statements, so that the
