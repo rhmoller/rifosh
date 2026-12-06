@@ -1,47 +1,14 @@
 #include "rf_spec.h"
 
-#include "rf_draft.h"
-#include "rf_forward.h"
-#include "rf_model.h"
-#include "rf_ops.h"
-
 #include <stddef.h>
 #include <stdint.h>
 #include <time.h>
-
-/* a round's batch is the last token and its drafts */
-static constexpr uint32_t round_most = RF_DRAFT_BLOCK;
-static constexpr uint32_t batch_most = RF_BATCH_MAX;
-static_assert(round_most <= batch_most, "a round must fit in one batch");
 
 static double now(void)
 {
     struct timespec t;
     (void)clock_gettime(CLOCK_MONOTONIC, &t); // NOLINT(misc-include-cleaner)
     return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
-}
-
-/* The prompt through the target (rf_forward_prefill), each batch's features into the drafter
- * RF_BATCH_MAX tokens at a time. */
-static bool prefill(struct rf_forward *f, struct rf_draft *d, const int32_t *prompt,
-                    size_t n_prompt, int32_t *next)
-{
-    for (size_t at = 0; at < n_prompt;) {
-        const size_t left = n_prompt - at;
-        const uint32_t n = left < RF_PREFILL_MAX ? (uint32_t)left : RF_PREFILL_MAX;
-        if (!rf_forward_prefill(f, prompt + at, n, nullptr, n == left ? next : nullptr)) {
-            return false;
-        }
-        for (uint32_t t0 = 0; t0 < n; t0 += RF_BATCH_MAX) {
-            const uint32_t tn = n - t0 < RF_BATCH_MAX ? n - t0 : RF_BATCH_MAX;
-            if (!rf_draft_inject(d, rf_forward_features(f) + (size_t)t0 * RF_FEATURES * RF_HIDDEN,
-                                 tn)) {
-                return false;
-            }
-        }
-        at += n;
-    }
-    return true;
 }
 
 bool rf_spec_backoff_ask(struct rf_spec_backoff *b, struct rf_spec_stats *stats)
@@ -65,68 +32,92 @@ void rf_spec_backoff_made(struct rf_spec_backoff *b, uint32_t made)
     b->skip = skip < RF_SPEC_MAX_SKIP ? skip : RF_SPEC_MAX_SKIP;
 }
 
-/* This round's drafts after `next` (none while backing off); false on an error. */
-static bool draft(struct rf_draft *d, struct rf_spec_backoff *b, int32_t next, uint32_t most,
-                  float p_min, int32_t *drafts, uint32_t *k, struct rf_spec_stats *stats)
+/* A round's batch: next, then its drafts. */
+struct spec_round {
+    int32_t batch[RF_SPEC_BATCH_MAX];
+    uint32_t drafts;
+    uint32_t accepted; /* drafts emitted */
+    bool stop;
+};
+
+/* What a run is given, for its rounds. */
+struct spec_run {
+    const struct rf_spec_model *m;
+    const struct rf_spec_sampler *sampler; /* null: greedy */
+    rf_emit_fn emit;
+    void *ctx;
+};
+
+/* The model's token after the batch's first `row + 1`: its greedy pick, or the sampler's. */
+static int32_t token_after(const struct spec_run *run, const int32_t *picks, uint32_t row)
 {
-    *k = 0;
-    if (!rf_spec_backoff_ask(b, stats)) {
-        return true;
-    }
-    if (!rf_draft_block(d, next, most, p_min, drafts, k)) {
-        return false;
-    }
-    rf_spec_backoff_made(b, *k);
-    return true;
+    const struct rf_spec_sampler *s = run->sampler;
+    return s == nullptr ? picks[row] : s->pick(s->ctx, s->logits + (size_t)row * run->m->vocab);
 }
 
 /*
- * Runs batch = [next, k drafts] through the target and emits the drafts it agrees with, up to
- * `left`; *a is the number emitted. Going on, it keeps them (and next) in the target and the
- * drafter and sets next to the target's following token. At a stop (emit said so, or `left`
- * ran out on a draft: *stop) it keeps all but the last one emitted, as a stop at next would.
+ * Runs the round's batch through the model and emits the drafts it agrees with, up to `left`.
+ * Going on, it keeps them and next and sets next to the model's following token; at a stop
+ * (emit said so, or `left` ran out on a draft) it keeps all but the last one emitted, as a stop
+ * at next would, and picks no further token.
  */
-static bool verify(struct rf_forward *f, struct rf_draft *d, const int32_t *batch, uint32_t k,
-                   uint32_t left, rf_emit_fn emit, void *ctx, uint32_t *a, int32_t *next,
-                   bool *stop)
+static bool verify(const struct spec_run *run, struct spec_round *r, uint32_t left, int32_t *next)
 {
-    int32_t ids[RF_BATCH_MAX];
-    if (!rf_forward_batch(f, batch, k + 1, nullptr, ids)) {
+    const struct rf_spec_model *m = run->m;
+    const bool sampled = run->sampler != nullptr;
+    int32_t picks[RF_SPEC_BATCH_MAX] = {0}; /* (not read when a sampler picks) */
+    const uint32_t n = r->drafts + 1;
+    if (!m->batch(m->ctx, r->batch, n, sampled ? run->sampler->logits : nullptr,
+                  sampled ? nullptr : picks)) {
         return false;
     }
-    *a = 0;
-    *stop = false;
-    while (*a < k && batch[*a + 1] == ids[*a] && !*stop) {
-        *stop = !emit(ctx, batch[*a + 1]);
-        (*a)++;
-        *stop = *stop || *a == left;
+    r->accepted = 0;
+    r->stop = false;
+    while (!r->stop) {
+        const int32_t token = token_after(run, picks, r->accepted);
+        if (r->accepted == r->drafts || token != r->batch[r->accepted + 1]) {
+            *next = token;
+            break;
+        }
+        r->stop = !run->emit(run->ctx, token);
+        r->accepted++;
+        r->stop = r->stop || r->accepted == left;
     }
-    const uint32_t keep = *stop ? *a : *a + 1;
-    if ((keep < k + 1 && !rf_forward_rewind(f, keep)) ||
-        !rf_draft_inject(d, rf_forward_features(f), keep)) {
+    return m->keep(m->ctx, r->stop ? r->accepted : r->accepted + 1, n);
+}
+
+/* The prompt in, and the first token out of it. */
+static bool first_token(const struct spec_run *run, const int32_t *prompt, size_t n_prompt,
+                        uint32_t steps, int32_t *next)
+{
+    const struct rf_spec_model *m = run->m;
+    if (run->sampler == nullptr) {
+        return m->prompt(m->ctx, prompt, n_prompt, nullptr, next);
+    }
+    if (!m->prompt(m->ctx, prompt, n_prompt, run->sampler->logits, nullptr)) {
         return false;
     }
-    *next = ids[*a];
+    if (steps > 0) { /* a pick is a token emitted: none for no steps */
+        *next = run->sampler->pick(run->sampler->ctx, run->sampler->logits);
+    }
     return true;
 }
 
-bool rf_spec_generate(struct rf_forward *f, struct rf_draft *d, const int32_t *prompt,
-                      size_t n_prompt, uint32_t steps, uint32_t n_draft, float p_min,
-                      rf_emit_fn emit, void *ctx, struct rf_spec_stats *stats)
+bool rf_spec_run(const struct rf_spec_model *m, const int32_t *prompt, size_t n_prompt,
+                 uint32_t steps, uint32_t n_draft, float p_min,
+                 const struct rf_spec_sampler *sampler, rf_emit_fn emit, void *ctx,
+                 struct rf_spec_stats *stats)
 {
     *stats = (struct rf_spec_stats){0};
-    if (n_prompt == 0 || n_draft == 0 || n_draft >= RF_DRAFT_BLOCK ||
-        rf_forward_features(f) == nullptr) {
+    if (n_prompt == 0 || n_draft == 0 || n_draft > m->n_draft_max || n_draft >= RF_SPEC_BATCH_MAX ||
+        !(p_min >= 0.0f && p_min <= 1.0f) ||
+        (sampler != nullptr && (sampler->pick == nullptr || sampler->logits == nullptr))) {
         return false;
     }
-    if (rf_forward_position(f) == 0) {
-        rf_draft_reset(d);
-    } else if (rf_draft_position(d) != rf_forward_position(f)) {
-        return false;
-    }
+    const struct spec_run run = {.m = m, .sampler = sampler, .emit = emit, .ctx = ctx};
     const double start = now();
     int32_t next = 0;
-    if (!prefill(f, d, prompt, n_prompt, &next)) {
+    if (!first_token(&run, prompt, n_prompt, steps, &next)) {
         return false;
     }
     stats->prompt_seconds = now() - start;
@@ -139,20 +130,21 @@ bool rf_spec_generate(struct rf_forward *f, struct rf_draft *d, const int32_t *p
         }
         /* no drafts past the last token wanted (each round adds at least one) */
         const uint32_t most = n_draft < steps - emitted ? n_draft : steps - emitted;
-        int32_t batch[RF_BATCH_MAX];
-        uint32_t k = 0;
-        uint32_t a = 0;
-        bool stop = false;
-        batch[0] = next;
-        if (!draft(d, &b, next, most, p_min, batch + 1, &k, stats) ||
-            !verify(f, d, batch, k, steps - emitted, emit, ctx, &a, &next, &stop)) {
+        struct spec_round r = {.batch = {next}};
+        if (rf_spec_backoff_ask(&b, stats)) {
+            if (!m->draft(m->ctx, next, most, p_min, r.batch + 1, &r.drafts) || r.drafts > most) {
+                return false;
+            }
+            rf_spec_backoff_made(&b, r.drafts);
+        }
+        if (!verify(&run, &r, steps - emitted, &next)) {
             return false;
         }
-        emitted += a;
+        emitted += r.accepted;
         stats->rounds++;
-        stats->drafted += k;
-        stats->accepted += a;
-        if (stop) {
+        stats->drafted += r.drafts;
+        stats->accepted += r.accepted;
+        if (r.stop) {
             break;
         }
     }

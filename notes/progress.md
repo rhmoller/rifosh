@@ -196,6 +196,10 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
   always as release does, and so missed 17 kernels with scratch in the gcc preset and 32 in
   the Debug presets; now every preset checks its own (and the gcc preset's have none). The
   audit's findings are taken one by one in [its notes](2026-12-06-audit.md).
+- **One speculative loop; Inkling drafts while sampling**: the loop was there twice, and
+  Inkling's took no sampler. It is once now, over four functions of a model, tested without
+  one; an Inkling server drafts sampled requests too, 1.02x (prose) to 1.44x (edits) the
+  plain speed with the same text. [Notes](2026-12-06-audit.md#findings-1-and-5-one-speculative-loop-and-inkling-drafts-while-sampling).
 - **A drafted round, part by part** (the audit's finding 1): the tokens that wait go through
   the drafter with the first draft, the drafter's pick is 12 us instead of 91, and a batch's
   post and norm are one launch: 13.39 → 13.17 ms a token drafted, prefill 1% faster. Grouping

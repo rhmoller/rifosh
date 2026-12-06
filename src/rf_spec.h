@@ -2,16 +2,15 @@
 #define RF_SPEC_H
 
 /*
- * Greedy decoding with DSpark drafts: the drafter proposes up to n_draft tokens after the
- * last committed one, the target model checks them all in one batch (rf_forward_batch), the
- * longest prefix that matches the target's own greedy picks is kept, and the target's pick
- * after it comes free. Because a batch gives each token the same bits as one at a time, the
- * tokens are exactly those of plain greedy decoding; the drafter only changes how many come
- * out of each target pass.
+ * Decoding with drafts, for any model with a drafter: the drafter proposes a few tokens after
+ * the last committed one, the model checks them all in one batch, the longest prefix that
+ * matches the model's own picks is kept, and the model's pick after it comes free. Because a
+ * batch gives each token the same bits as one at a time, the tokens are exactly those of plain
+ * decoding; the drafter only changes how many come out of each pass of the model.
+ *
+ * The loop is here once (rf_spec_run), over what it needs of a model (struct rf_spec_model):
+ * rf_inkling_spec.h and rf_qwen4_spec.h give it theirs.
  */
-
-#include "rf_draft.h"
-#include "rf_forward.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -34,15 +33,12 @@ struct rf_spec_sampler {
 };
 
 enum {
-    RF_SPEC_MAX_SKIP = 8, /* rounds without the drafter, at most, after it made nothing */
-    RF_SPEC_N_DRAFT = 7   /* drafts a round by default */
+    RF_SPEC_BATCH_MAX = 8, /* a round's batch: the last token and its drafts */
+    RF_SPEC_MAX_SKIP = 8   /* rounds without the drafter, at most, after it made nothing */
 };
 
-/* a draft's least probability by default */
-#define RF_SPEC_P_MIN 0.8f
-
 struct rf_spec_stats {
-    uint32_t rounds;   /* target passes after the prompt */
+    uint32_t rounds;   /* passes of the model after the prompt */
     uint32_t skipped;  /* of them, without asking the drafter */
     uint32_t drafted;  /* tokens proposed (up to n_draft a round, fewer under p_min) */
     uint32_t accepted; /* of them, kept */
@@ -67,25 +63,57 @@ struct rf_spec_backoff {
 void rf_spec_backoff_made(struct rf_spec_backoff *b, uint32_t made);
 
 /*
- * Feeds the prompt (at least one token) to the target, which must have been created with
- * features on (feature_visits 5, 23, 41, RF_VISITS), and to the drafter, then emits up to
- * `steps` greedy tokens through emit, drafting up to n_draft (1 to RF_DRAFT_BLOCK - 1) at a
- * time and stopping a round's drafts at the first one the drafter gives less than p_min
- * (rf_draft_block). After a round in which the drafter made nothing, the next rounds go
- * without it (1, then doubling up to RF_SPEC_MAX_SKIP while it keeps making nothing); their
- * tokens still reach it.
- *
- * The target and the drafter must be at the same position: 0 (the drafter is reset), or where
- * an earlier call left them, to go on from there (the prompt then continues what they hold).
- * Generation ends after `steps` tokens or when emit returns false. Either way the target and the
- * drafter then hold the prompt and every emitted token but the last (a stop at a draft inside a
- * pass rewinds both to before it), so the next call goes on with that token as its prompt, or
- * with it and more.
- *
- * False on a HIP error or a full context; the tokens emitted until then stand.
+ * What the loop needs of a model and its drafter. Each function is false on an error, which
+ * ends the run.
  */
-[[nodiscard]] bool rf_spec_generate(struct rf_forward *f, struct rf_draft *d, const int32_t *prompt,
-                                    size_t n_prompt, uint32_t steps, uint32_t n_draft, float p_min,
-                                    rf_emit_fn emit, void *ctx, struct rf_spec_stats *stats);
+struct rf_spec_model {
+    void *ctx;
+    size_t vocab;         /* floats in a token's logits */
+    uint32_t n_draft_max; /* drafts a round, at most (under RF_SPEC_BATCH_MAX) */
+
+    /* The prompt (at least one token) at the next positions, the drafter following; the last
+     * token's logits (vocab floats) or the most likely next token out, whichever is not null.
+     * False too when the model and the drafter are not set up to draft together. */
+    bool (*prompt)(void *ctx, const int32_t *tokens, size_t n, float *logits, int32_t *next);
+
+    /* Up to `most` drafts to follow `next`, the token at the next position, stopping before
+     * one the drafter gives less than p_min: *made of them (0 is fine). */
+    bool (*draft)(void *ctx, int32_t next, uint32_t most, float p_min, int32_t *drafts,
+                  uint32_t *made);
+
+    /* n tokens (1 to RF_SPEC_BATCH_MAX) at the next positions; each one's logits (n x vocab
+     * floats) or most likely next token out, whichever is not null. Each token must get the
+     * bits it gets in a batch of its own. */
+    bool (*batch)(void *ctx, const int32_t *tokens, uint32_t n, float *logits, int32_t *picks);
+
+    /* Of the last batch's n tokens the first `keep` (1 to n) stay, in the model and for the
+     * drafter; the others are taken back. */
+    bool (*keep)(void *ctx, uint32_t keep, uint32_t n);
+};
+
+/*
+ * Feeds the prompt (at least one token) to the model, then emits up to `steps` tokens through
+ * emit, drafting up to n_draft (1 to m->n_draft_max) at a time and stopping a round's drafts
+ * before one the drafter gives less than p_min (0 to 1). After a round in which the drafter
+ * made nothing, the next rounds go without it (rf_spec_backoff); their tokens still reach it.
+ *
+ * Without a sampler (null) the tokens are the model's greedy picks. With one (its logits:
+ * RF_SPEC_BATCH_MAX x m->vocab floats) the batch gives each of its tokens' logits, the sampler
+ * picks from the first, and while its pick is the next draft that draft is kept and the
+ * sampler picks from its row. The first pick that is not the draft is the next token, and the
+ * drafts from there are taken back. That is plain sampling, a pick a token from the logits it
+ * has alone: the tokens are exactly those of plain decoding with the sampler. A draft is kept
+ * as often as the sampler would have picked it.
+ *
+ * Generation ends after `steps` tokens or when emit returns false. Either way the model then
+ * holds the prompt and every emitted token but the last (a stop at a draft inside a pass takes
+ * the rest back), so the next call goes on with that token as its prompt, or with it and more.
+ *
+ * False on a bad argument or when the model fails; the tokens emitted until then stand.
+ */
+[[nodiscard]] bool rf_spec_run(const struct rf_spec_model *m, const int32_t *prompt,
+                               size_t n_prompt, uint32_t steps, uint32_t n_draft, float p_min,
+                               const struct rf_spec_sampler *sampler, rf_emit_fn emit, void *ctx,
+                               struct rf_spec_stats *stats);
 
 #endif

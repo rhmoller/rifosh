@@ -69,8 +69,8 @@ Requests run one at a time. The server keeps several conversations cached (`--sl
 4; Qwen4 only, Inkling keeps one): a request that continues one of them (the next turn) reuses
 it, as does one that resends or edits its last reply, and a new one takes the slot used
 longest ago. A Qwen4 slot at `--context 65536` takes ~2.4 GiB with the drafter, and the scratch they share 1.7 GiB. With a
-drafter loaded, Qwen4 drafts for every request, sampled ones too (the same tokens as without
-it, more of them a pass); Inkling for greedy ones (temperature 0). Options: `--host`, `--port`
+drafter loaded, every request drafts, sampled ones too (the same tokens as without it, more
+of them a pass). Options: `--host`, `--port`
 (default 127.0.0.1:8080), `--context` (default 16384), `--alias` (the model's id in the API). The log, with timings for each request, goes to stderr.
 A reply that fails part way (a forward pass that fails, or no memory for some of it) is a 500;
 streamed, it ends with an `{"error": ...}` event in place of a `finish_reason` and `[DONE]`.

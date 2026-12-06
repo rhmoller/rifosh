@@ -25,6 +25,7 @@ target_link_options(test_tokenizer PRIVATE -Wl,--wrap=malloc -Wl,--wrap=realloc)
 rifosh_add_test(test_json test_json.c)
 rifosh_add_test(test_http test_http.c)
 rifosh_add_test(test_sample test_sample.c)
+rifosh_add_test(test_spec_run test_spec_run.c)
 rifosh_add_test(test_chat test_chat.c)
 # its own malloc and realloc in front of the real ones, to fail a reply's allocations one by one
 target_link_options(test_chat PRIVATE -Wl,--wrap=malloc -Wl,--wrap=realloc)

@@ -10,6 +10,7 @@ add_library(rifosh_core STATIC
     rf_moe.c
     rf_quant.c
     rf_sample.c
+    rf_spec.c
     rf_tensor_file.c
     rf_vocab.c
     rf_tokenizer.c)
@@ -27,13 +28,13 @@ if(RIFOSH_HIP)
         rf_engine_qwen4.c
         rf_forward.c
         rf_gpu.c
+        rf_inkling_spec.c
         rf_model.c
         rf_qwen4.c
         rf_qwen4_forward.c
         rf_qwen4_state.c
         rf_qwen4_spec.c
         rf_server.c
-        rf_spec.c
         kernels/draft.hip
         kernels/tier.hip
         kernels/gemm.hip
@@ -52,8 +53,8 @@ if(RIFOSH_HIP)
         kernels/qwen4_prefill.hip)
     target_include_directories(rifosh_gpu PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
     target_link_libraries(rifosh_gpu PUBLIC rifosh_core hip::host PRIVATE rifosh_options)
-    # rf_spec.c and rf_qwen4_spec.c time the prompt (clock_gettime).
-    set_source_files_properties(rf_spec.c rf_qwen4_spec.c rf_server.c PROPERTIES
+    # rf_server.c times requests (clock_gettime); so does rf_spec.c, in the core.
+    set_source_files_properties(rf_server.c PROPERTIES
         COMPILE_DEFINITIONS _POSIX_C_SOURCE=200809L)
 endif()
 

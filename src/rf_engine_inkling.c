@@ -11,6 +11,7 @@
 #include "rf_chat.h"
 #include "rf_draft.h"
 #include "rf_forward.h"
+#include "rf_inkling_spec.h"
 #include "rf_model.h"
 #include "rf_spec.h"
 #include "rf_tokenizer.h"
@@ -96,6 +97,7 @@ static bool open_model(struct rf_engine *e, char *error, size_t error_size)
     }
     e->eos = e->specials.eos;
     e->drafter = k->d != nullptr;
+    e->sample_rows = e->drafter ? RF_SPEC_BATCH_MAX : 0;
     e->reply_header = e->specials.header;
     e->sequences = 1;
     return true;
@@ -150,17 +152,20 @@ static bool step(void *impl, int32_t token, float *logits, int32_t *argmax)
 }
 
 static bool speculate(void *impl, const int32_t *prompt, size_t n_prompt, uint32_t steps,
-                      uint32_t n_draft, float p_min, rf_emit_fn emit, void *ctx,
-                      struct rf_spec_stats *stats)
+                      uint32_t n_draft, float p_min, const struct rf_spec_sampler *sampler,
+                      rf_emit_fn emit, void *ctx, struct rf_spec_stats *stats)
 {
-    return rf_spec_generate(of(impl)->f, of(impl)->d, prompt, n_prompt, steps, n_draft, p_min, emit,
-                            ctx, stats);
+    const struct inkling *k = of(impl);
+    return sampler == nullptr ? rf_inkling_spec_generate(k->f, k->d, prompt, n_prompt, steps,
+                                                         n_draft, p_min, emit, ctx, stats)
+                              : rf_inkling_spec_sample(k->f, k->d, prompt, n_prompt, steps, n_draft,
+                                                       p_min, sampler, emit, ctx, stats);
 }
 
 const struct rf_engine_model rf_engine_inkling = {
     .architecture = "inkling2_loop",
-    .n_draft = RF_SPEC_N_DRAFT,
-    .p_min = RF_SPEC_P_MIN,
+    .n_draft = RF_INKLING_SPEC_N_DRAFT,
+    .p_min = RF_INKLING_SPEC_P_MIN,
     .open = open_model,
     .close = close_model,
     .position = position,

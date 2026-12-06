@@ -4,8 +4,9 @@
 and its result sent back, streaming as OpenAI clients parse it, stop strings, the cache reused
 for a continued prompt (greedy: the same tokens as a cold start), errors, and a clean SIGTERM.
 
-Then Qwen4 with its MTP drafter: greedy text drafted, stopped and continued from the cache is
-the text of a server without the drafter, and so is an answer sampled with a seed.
+With the drafter an answer sampled with a seed is the one of a server without it. Then Qwen4
+with its MTP drafter: greedy text drafted, stopped and continued from the cache is the text of
+a server without the drafter, and so is an answer sampled with a seed.
 
 Usage: test_server.py RIFOSH_BINARY. Needs a GPU, and RIFOSH_MODEL and RIFOSH_DRAFT (Inkling 2
 Mini and its drafter), or RIFOSH_QWEN4 and RIFOSH_QWEN4_MTP, or both; exits 77 (skipped) with
@@ -247,15 +248,40 @@ def test_errors(s):
     check(status in (400, 411), "a POST without a body is refused")
 
 
+def inkling_sampled(s):
+    """A completion sampled by seed, after the same request before it (the same cache)."""
+    s.post("/v1/completions", {"temperature": 0, "prompt": "unrelated", "max_tokens": 1})
+    prompt = "<|message_user|><|content_text|>Write a limerick about a compiler.<|end_message|>"
+    r = s.post("/v1/completions", {"prompt": prompt, "temperature": 0.8, "top_k": 40, "seed": 5,
+                                   "max_tokens": 120})[1]
+    return {"text": r["choices"][0]["text"], "tok_s": r.get("timings", {}).get("decode_tok_s", 0)}
+
+
 def test_inkling(binary):
     s = Server(binary, free_port(), os.environ["RIFOSH_MODEL"], os.environ["RIFOSH_DRAFT"])
     try:
         for test in (test_endpoints, test_connections, test_chat_and_tools, test_stream, test_completions,
                      test_reuse_is_exact, test_errors):
             test(s)
+        drafted_sample = inkling_sampled(s)
     finally:
         code, log = s.stop()
     check(code == 0 and "stopping" in log, "SIGTERM stops the server cleanly")
+    plain = Server(binary, free_port(), os.environ["RIFOSH_MODEL"], None)
+    try:
+        plain_sample = inkling_sampled(plain)
+    finally:
+        plain_code, _ = plain.stop()
+    # sampling drafts too: the sampler picks every token, and a draft is kept where it is the pick
+    check(plain_code == 0 and len(drafted_sample["text"]) > 100 and
+          drafted_sample["text"] == plain_sample["text"],
+          "sampled with a seed, the drafted answer is the plain one: " +
+          repr(drafted_sample["text"][:60]))
+    generations = [line for line in log.splitlines() if " generated in " in line]
+    check(generations and all("(drafted)" in line for line in generations),
+          f"with the drafter every generation drafts, sampled or greedy ({len(generations)})")
+    print(f"  Inkling sampled: {drafted_sample['tok_s']:.0f} tok/s drafted, "
+          f"{plain_sample['tok_s']:.0f} plain")
     if code != 0:
         print(f"the server exited with {code}:\n{log[-4000:]}")
     lines = log.splitlines()

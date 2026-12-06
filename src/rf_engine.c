@@ -169,14 +169,14 @@ bool rf_engine_speculate(struct rf_engine *e, const int32_t *prompt, size_t n_pr
                          uint32_t steps, rf_emit_fn emit, void *ctx, struct rf_spec_stats *stats)
 {
     return e->drafter && e->model->speculate(e->impl, prompt, n_prompt, steps, e->o.n_draft,
-                                             e->o.p_min, emit, ctx, stats);
+                                             e->o.p_min, nullptr, emit, ctx, stats);
 }
 
 bool rf_engine_speculate_sampled(struct rf_engine *e, const int32_t *prompt, size_t n_prompt,
                                  uint32_t steps, const struct rf_spec_sampler *sampler,
                                  rf_emit_fn emit, void *ctx, struct rf_spec_stats *stats)
 {
-    return e->sample_rows > 0 &&
-           e->model->speculate_sampled(e->impl, prompt, n_prompt, steps, e->o.n_draft, e->o.p_min,
-                                       sampler, emit, ctx, stats);
+    return e->sample_rows > 0 && sampler != nullptr &&
+           e->model->speculate(e->impl, prompt, n_prompt, steps, e->o.n_draft, e->o.p_min, sampler,
+                               emit, ctx, stats);
 }

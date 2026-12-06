@@ -106,13 +106,12 @@ enum rf_engine_snapshot {
 [[nodiscard]] bool rf_engine_step(struct rf_engine *e, int32_t token, float *logits,
                                   int32_t *argmax);
 
-/* Greedy generation with the drafter (e->drafter): rf_spec_generate's contract (Qwen4:
- * rf_qwen4_spec_generate's, the same). */
+/* Greedy generation with the drafter (e->drafter): rf_spec_run's contract. */
 [[nodiscard]] bool rf_engine_speculate(struct rf_engine *e, const int32_t *prompt, size_t n_prompt,
                                        uint32_t steps, rf_emit_fn emit, void *ctx,
                                        struct rf_spec_stats *stats);
 
-/* Sampled generation with the drafter (e->sample_rows > 0): rf_qwen4_spec_sample's contract. */
+/* Sampled generation with the drafter (e->sample_rows > 0): rf_spec_run's, with a sampler. */
 [[nodiscard]] bool rf_engine_speculate_sampled(struct rf_engine *e, const int32_t *prompt,
                                                size_t n_prompt, uint32_t steps,
                                                const struct rf_spec_sampler *sampler,

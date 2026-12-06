@@ -24,16 +24,12 @@ enum {
 #define RF_QWEN4_SPEC_P_MIN 0.5f
 
 /*
- * Feeds the prompt (at least one token) to the model, whose forward pass must have the drafter
- * and rewinds on (options drafter and rewind), then emits up to `steps` greedy tokens through
- * emit, drafting up to n_draft (1 to RF_QWEN4_DRAFT_MAX) at a time and stopping a round's
- * drafts before one the drafter gives less than p_min; rounds back off from a drafter that
- * made nothing as rf_spec's do.
+ * rf_spec_run for the model, whose forward pass must have the drafter and rewinds on (options
+ * drafter and rewind): up to `steps` greedy tokens through emit, drafting up to n_draft (1 to
+ * RF_QWEN4_DRAFT_MAX) at a time.
  *
- * The model goes on from where it is (position 0 or where an earlier call left it). Generation
- * ends after `steps` tokens or when emit returns false; either way the model then holds the
- * prompt and every emitted token but the last, so the next call goes on with that token as its
- * prompt, or with it and more.
+ * The model goes on from where it is (position 0 or where an earlier call left it), and then
+ * holds the prompt and every emitted token but the last.
  *
  * False on a bad argument, a HIP error or a full context; the tokens emitted until then stand.
  */
@@ -43,13 +39,8 @@ enum {
                                           struct rf_spec_stats *stats);
 
 /*
- * The same with a sampler (logits: RF_QWEN4_BATCH_MAX x RF_QWEN4_VOCAB floats): the batch gives
- * each of its tokens' logits, the sampler picks from the first, and while its pick is the next
- * draft that draft is kept and the sampler picks from its row. The first pick that is not the
- * draft is the next token, and the drafts from there are taken back. That is plain sampling,
- * a pick a token from the logits it has alone: the tokens are exactly those of plain decoding
- * with the sampler, and the drafter only changes how many come from a pass. A draft is kept as
- * often as the sampler would have picked it.
+ * The same with a sampler (logits: RF_QWEN4_BATCH_MAX x RF_QWEN4_VOCAB floats): the tokens of
+ * plain decoding with it.
  */
 [[nodiscard]] bool rf_qwen4_spec_sample(struct rf_qwen4_forward *f, const int32_t *prompt,
                                         size_t n_prompt, uint32_t steps, uint32_t n_draft,
