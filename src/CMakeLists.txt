@@ -28,6 +28,7 @@ if(RIFOSH_HIP)
         rf_model.c
         rf_qwen4.c
         rf_qwen4_forward.c
+        rf_qwen4_state.c
         rf_qwen4_spec.c
         rf_server.c
         rf_spec.c
@@ -43,6 +44,9 @@ if(RIFOSH_HIP)
         kernels/control.hip
         kernels/attention.hip
         kernels/qwen4.hip
+        kernels/qwen4_hc.hip
+        kernels/qwen4_deltanet.hip
+        kernels/qwen4_attention.hip
         kernels/qwen4_prefill.hip)
     target_include_directories(rifosh_gpu PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
     target_link_libraries(rifosh_gpu PUBLIC rifosh_core hip::host PRIVATE rifosh_options)

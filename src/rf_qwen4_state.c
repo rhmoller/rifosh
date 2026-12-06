@@ -1,0 +1,384 @@
+/*
+ * The forward pass's setup and states (rf_qwen4_forward.h): its device memory carved into a
+ * sequence's state, the snapshots and the scratch; creating and freeing it; switching, saving,
+ * restoring and cloning sequences. The pass itself is rf_qwen4_forward.c.
+ */
+#include "rf_qwen4_forward.h"
+#include "rf_qwen4_forward_internal.h"
+
+#include "rf_gpu.h"
+#include "rf_kernels.h"
+#include "rf_qwen4.h"
+#include "rf_qwen4_ops.h"
+
+#include <hip/hip_runtime_api.h>
+
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* Hands out 256-byte aligned pieces of a block, or counts them (base null). */
+struct carver {
+    uint8_t *base;
+    size_t used;
+};
+
+static void *carve(struct carver *c, size_t bytes)
+{
+    void *p = c->base != nullptr ? c->base + c->used : nullptr;
+    c->used += (bytes + 255) & ~(size_t)255;
+    return p;
+}
+
+#define FLOATS(c, n) ((float *)carve((c), (size_t)(n) * sizeof(float)))
+
+static void carve_state(struct rf_qwen4_forward *f, struct carver *c)
+{
+    const size_t kv = (size_t)f->o.max_context * KV_WIDTH;
+    const int layers = f->o.drafter ? RF_QWEN4_LAYERS + 1 : RF_QWEN4_LAYERS;
+    for (int il = 0; il < layers; il++) {
+        if (f->m->layers[il].attention) {
+            f->sq->k_cache[il] = carve(c, kv * sizeof(uint16_t));
+            f->sq->v_cache[il] = carve(c, kv * sizeof(uint16_t));
+            f->sq->idx_raw[il] = carve(c, (size_t)f->o.max_context * IDX_DIM * sizeof(uint16_t));
+            f->sq->idx_pooled[il] = carve(c, f->pools * IDX_DIM * sizeof(uint16_t));
+        } else {
+            f->sq->conv_history[il] = FLOATS(c, (size_t)CONV_STATE * f->slots);
+            f->sq->ssm_state[il] = FLOATS(c, (size_t)SSM_STATE * f->slots);
+        }
+    }
+    f->sq->ple_history = FLOATS(c, (size_t)WIDTH * RF_QWEN4_PLE_HISTORY * f->slots);
+    if (f->o.drafter) {
+        f->sq->h_rows = FLOATS(c, (size_t)WIDTH * (PREFILL + 1));
+    }
+}
+
+static void carve_snapshots(struct rf_qwen4_forward *f, struct carver *c)
+{
+    for (int k = 0; k < RF_QWEN4_SNAPSHOTS; k++) {
+        struct snapshot *sn = &f->sq->snaps[k];
+        for (int il = 0; il < RF_QWEN4_LAYERS; il++) {
+            if (!f->m->layers[il].attention) {
+                sn->conv[il] = FLOATS(c, CONV_STATE);
+                sn->ssm[il] = FLOATS(c, SSM_STATE);
+            }
+        }
+        sn->ple = FLOATS(c, (size_t)WIDTH * RF_QWEN4_PLE_HISTORY);
+        if (f->o.drafter) {
+            sn->rows = FLOATS(c, (size_t)WIDTH * (PREFILL + 1));
+        }
+    }
+}
+
+static void carve_scratch(struct rf_qwen4_forward *f, struct carver *c)
+{
+    struct scratch *s = &f->s;
+    s->rounded = FLOATS(c, ROUNDED_MAX);
+    s->x16 = carve(c, (size_t)ROUNDED_MAX * sizeof(uint16_t));
+    s->partial = FLOATS(c, (size_t)SPLITS * SPLIT_ROWS * PREFILL);
+    s->res = FLOATS(c, WIDTH * PREFILL);
+    s->xn = FLOATS(c, WIDTH * PREFILL);
+    s->down = FLOATS(c, (RANK + HC) * PREFILL);
+    s->lo = FLOATS(c, RANK * PREFILL);
+    s->inject_attn = FLOATS(c, HC * PREFILL);
+    s->inject_ffn = FLOATS(c, HC * PREFILL);
+    s->gate = FLOATS(c, WIDTH * PREFILL);
+    s->mixed = FLOATS(c, HIDDEN * PREFILL);
+    s->block = FLOATS(c, HIDDEN * PREFILL);
+    s->qkvz = FLOATS(c, SSM_QKVZ * PREFILL);
+    s->conv = FLOATS(c, RF_QWEN4_SSM_QKV * PREFILL);
+    s->q_l2 = FLOATS(c, SSM_HALF * PREFILL);
+    s->k_l2 = FLOATS(c, SSM_HALF * PREFILL);
+    s->ba = FLOATS(c, 2 * RF_QWEN4_SSM_V_HEADS * PREFILL);
+    s->beta = FLOATS(c, RF_QWEN4_SSM_V_HEADS * PREFILL);
+    s->g = FLOATS(c, RF_QWEN4_SSM_V_HEADS * PREFILL);
+    s->delta = FLOATS(c, RF_QWEN4_SSM_INNER * PREFILL);
+    s->normed = FLOATS(c, RF_QWEN4_SSM_INNER * PREFILL);
+    s->gated = FLOATS(c, RF_QWEN4_SSM_INNER * PREFILL);
+    s->q_full = FLOATS(c, 2 * Q_WIDTH * PREFILL);
+    s->q = FLOATS(c, Q_WIDTH * PREFILL);
+    s->k = FLOATS(c, KV_WIDTH * PREFILL);
+    s->v = FLOATS(c, KV_WIDTH * PREFILL);
+    /* a decode tile sees no more: QSA's picks and an incomplete block, or no more blocks */
+    s->attn_spans = FLOATS(
+        c, rf_qwen4_attention_partial_floats(RF_QWEN4_HEADS, RF_QWEN4_HEAD_DIM, BATCH, VISIBLE));
+    s->attn = FLOATS(c, Q_WIDTH * PREFILL);
+    s->idx_k = FLOATS(c, IDX_DIM * PREFILL);
+    s->idx_q = FLOATS(c, IDX_Q * PREFILL);
+    s->pooled = FLOATS(c, IDX_DIM * PREFILL);
+    s->idx_score = FLOATS(c, f->pools * PREFILL);
+    s->pick = carve(c, f->pools * PREFILL);
+    s->visible = (uint32_t *)carve(c, (size_t)VISIBLE * BATCH * sizeof(uint32_t));
+    s->logits = FLOATS(c, RF_QWEN4_EXPERTS * PREFILL);
+    s->probs = FLOATS(c, RF_QWEN4_EXPERTS * PREFILL);
+    s->weights = FLOATS(c, USED * PREFILL);
+    s->ids = (int32_t *)carve(c, (size_t)USED * PREFILL * sizeof(int32_t));
+    s->e_gate = FLOATS(c, USED * FF * PREFILL);
+    s->e_up = FLOATS(c, USED * FF * PREFILL);
+    s->e_act = FLOATS(c, USED * FF * PREFILL);
+    s->sorted = carve(c, sizeof(struct rf_moe_sorted));
+    s->e_act16 = carve(c, (size_t)USED * FF * PREFILL * sizeof(uint16_t));
+    s->e_down = FLOATS(c, USED * HIDDEN * PREFILL);
+    s->moe = FLOATS(c, HIDDEN * PREFILL);
+    s->s_gate = FLOATS(c, RF_QWEN4_SHARED_FF * PREFILL);
+    s->s_up = FLOATS(c, RF_QWEN4_SHARED_FF * PREFILL);
+    s->s_act = FLOATS(c, RF_QWEN4_SHARED_FF * PREFILL);
+    s->s_down = FLOATS(c, HIDDEN * PREFILL);
+    s->s_router = FLOATS(c, PREFILL);
+    s->ple_emb = FLOATS(c, HIDDEN * PREFILL);
+    s->ple_key = FLOATS(c, WIDTH * PREFILL);
+    s->ple_value = FLOATS(c, HIDDEN * PREFILL);
+    s->key_n = FLOATS(c, WIDTH * PREFILL);
+    s->query_n = FLOATS(c, WIDTH * PREFILL);
+    s->ple_gate = FLOATS(c, HC * PREFILL);
+    s->ple_gated = FLOATS(c, WIDTH * PREFILL);
+    s->ple_normed = FLOATS(c, WIDTH * PREFILL);
+    s->ple_conv = FLOATS(c, WIDTH * PREFILL);
+    s->out_logits = FLOATS(c, (size_t)RF_QWEN4_VOCAB * BATCH);
+    s->argmax = (int32_t *)carve(c, BATCH * sizeof(int32_t));
+    s->top_p = FLOATS(c, 1);
+    if (f->o.drafter) {
+        f->h_draft = FLOATS(c, WIDTH);
+    }
+}
+
+bool rf_qwen4_forward_reset(struct rf_qwen4_forward *f)
+{
+    f->ok = f->ok &&
+            RF_HIP_CHECK(hipMemsetAsync(f->sq->state_block, 0, f->state_bytes, f->stream)) &&
+            RF_HIP_CHECK(hipStreamSynchronize(f->stream));
+    f->sq->pos = 0;
+    f->sq->mpos = 0;
+    f->sq->slot = 0;
+    f->sq->rewindable = false;
+    for (int k = 0; k < RF_QWEN4_SNAPSHOTS; k++) {
+        f->sq->snaps[k].pos = UINT32_MAX;
+    }
+    return f->ok;
+}
+
+uint32_t rf_qwen4_forward_position(const struct rf_qwen4_forward *f)
+{
+    return f->sq->pos;
+}
+
+/* The recurrent states of the sequence's slot to snapshot sn (to_snapshot) or back. */
+static void copy_snapshot(struct rf_qwen4_forward *f, const struct snapshot *sn, bool to_snapshot)
+{
+    const hipMemcpyKind kind = hipMemcpyDeviceToDevice;
+    struct sequence *q = f->sq;
+    for (int il = 0; il < RF_QWEN4_LAYERS; il++) {
+        if (f->m->layers[il].attention) {
+            continue;
+        }
+        float *conv = q->conv_history[il] + (size_t)q->slot * CONV_STATE;
+        float *ssm = q->ssm_state[il] + (size_t)q->slot * SSM_STATE;
+        LAUNCH(f,
+               hipMemcpyAsync(to_snapshot ? sn->conv[il] : conv, to_snapshot ? conv : sn->conv[il],
+                              CONV_STATE * sizeof(float), kind, f->stream));
+        LAUNCH(f, hipMemcpyAsync(to_snapshot ? sn->ssm[il] : ssm, to_snapshot ? ssm : sn->ssm[il],
+                                 SSM_STATE * sizeof(float), kind, f->stream));
+    }
+    const size_t history_floats = (size_t)WIDTH * RF_QWEN4_PLE_HISTORY;
+    float *history = q->ple_history + q->slot * history_floats;
+    LAUNCH(f, hipMemcpyAsync(to_snapshot ? sn->ple : history, to_snapshot ? history : sn->ple,
+                             history_floats * sizeof(float), kind, f->stream));
+    if (f->o.drafter) { /* its rows from mpos - 1 to the position */
+        const size_t rows = (size_t)(sn->pos - sn->mpos) + 1;
+        LAUNCH(f, hipMemcpyAsync(to_snapshot ? sn->rows : q->h_rows,
+                                 to_snapshot ? q->h_rows : sn->rows, rows * WIDTH * sizeof(float),
+                                 kind, f->stream));
+    }
+    LAUNCH(f, hipStreamSynchronize(f->stream));
+}
+
+bool rf_qwen4_forward_save(struct rf_qwen4_forward *f, uint32_t snapshot)
+{
+    if (!f->ok || !f->o.snapshot || snapshot >= RF_QWEN4_SNAPSHOTS) {
+        return false;
+    }
+    struct snapshot *sn = &f->sq->snaps[snapshot];
+    /* just after a draft the drafter holds the next position too, with a token that may not
+     * be the one that comes: it goes on from the position, whose row 0 it still has */
+    sn->pos = f->sq->pos;
+    sn->mpos = f->sq->mpos > f->sq->pos ? f->sq->pos : f->sq->mpos;
+    copy_snapshot(f, sn, true);
+    if (!f->ok) {
+        sn->pos = UINT32_MAX;
+    }
+    return f->ok;
+}
+
+bool rf_qwen4_forward_restore(struct rf_qwen4_forward *f, uint32_t snapshot)
+{
+    if (!f->ok || snapshot >= RF_QWEN4_SNAPSHOTS) {
+        return false;
+    }
+    struct sequence *q = f->sq;
+    const struct snapshot *sn = &q->snaps[snapshot];
+    if (sn->pos == UINT32_MAX || sn->pos > q->pos) {
+        return false;
+    }
+    copy_snapshot(f, sn, false);
+    q->pos = sn->pos;
+    q->mpos = sn->mpos;
+    q->rewindable = false;
+    for (int k = 0; k < RF_QWEN4_SNAPSHOTS; k++) { /* those after it are of what went */
+        if (q->snaps[k].pos != UINT32_MAX && q->snaps[k].pos > q->pos) {
+            q->snaps[k].pos = UINT32_MAX;
+        }
+    }
+    return f->ok;
+}
+
+uint32_t rf_qwen4_forward_saved(const struct rf_qwen4_forward *f, uint32_t snapshot)
+{
+    return snapshot < RF_QWEN4_SNAPSHOTS ? f->sq->snaps[snapshot].pos : UINT32_MAX;
+}
+
+bool rf_qwen4_forward_clone(struct rf_qwen4_forward *f, uint32_t from)
+{
+    if (!f->ok || from >= f->n_seqs) {
+        return false;
+    }
+    struct sequence *src = &f->seqs[from];
+    struct sequence *dst = f->sq;
+    if (src == dst) {
+        return true;
+    }
+    const hipMemcpyKind kind = hipMemcpyDeviceToDevice;
+    LAUNCH(f, hipMemcpyAsync(dst->state_block, src->state_block, f->state_bytes, kind, f->stream));
+    if (f->snap_bytes > 0) {
+        LAUNCH(f, hipMemcpyAsync(dst->snap_block, src->snap_block, f->snap_bytes, kind, f->stream));
+    }
+    LAUNCH(f, hipStreamSynchronize(f->stream));
+    memcpy(dst->tokens, src->tokens, (size_t)src->pos * sizeof *dst->tokens);
+    dst->pos = src->pos;
+    dst->slot = src->slot;
+    dst->mpos = src->mpos;
+    dst->rewindable = false;
+    for (int k = 0; k < RF_QWEN4_SNAPSHOTS; k++) {
+        dst->snaps[k].pos = src->snaps[k].pos;
+        dst->snaps[k].mpos = src->snaps[k].mpos;
+    }
+    return f->ok;
+}
+
+bool rf_qwen4_forward_speculates(const struct rf_qwen4_forward *f)
+{
+    return f->o.drafter && f->o.rewind;
+}
+
+/* The current sequence's allocations, its pointers carved; false on an error. */
+static bool make_sequence(struct rf_qwen4_forward *f)
+{
+    struct sequence *q = f->sq;
+    q->tokens = calloc(f->o.max_context, sizeof *q->tokens);
+    if (q->tokens == nullptr || !RF_HIP_CHECK(hipMalloc(&q->state_block, f->state_bytes))) {
+        return false;
+    }
+    struct carver state = {.base = q->state_block};
+    carve_state(f, &state);
+    if (f->o.snapshot) {
+        if (!RF_HIP_CHECK(hipMalloc(&q->snap_block, f->snap_bytes))) {
+            return false;
+        }
+        struct carver snap = {.base = q->snap_block};
+        carve_snapshots(f, &snap);
+    }
+    return rf_qwen4_forward_reset(f);
+}
+
+bool rf_qwen4_forward_create(const struct rf_qwen4_model *model,
+                             const struct rf_qwen4_forward_options *options,
+                             struct rf_qwen4_forward **out)
+{
+    if (options->max_context == 0 || (options->drafter && model->mtp == nullptr)) {
+        return false;
+    }
+    struct rf_qwen4_forward *f = calloc(1, sizeof *f);
+    if (f == nullptr) {
+        return false;
+    }
+    f->m = model;
+    f->o = *options;
+    f->ok = true;
+    f->pools = options->max_context / RF_QWEN4_KPOOL + 1;
+    f->slots = options->rewind ? BATCH + 1 : 1;
+    f->n_seqs = options->sequences > 0 ? options->sequences : 1;
+    f->seqs = calloc(f->n_seqs, sizeof *f->seqs);
+    if (f->seqs == nullptr) {
+        free(f);
+        return false;
+    }
+    f->sq = &f->seqs[0];
+    struct carver state = {0};
+    carve_state(f, &state);
+    f->state_bytes = state.used;
+    if (options->snapshot) {
+        struct carver snap = {0};
+        carve_snapshots(f, &snap);
+        f->snap_bytes = snap.used;
+    }
+    struct carver scratch = {0};
+    carve_scratch(f, &scratch);
+    bool ok = RF_HIP_CHECK(hipStreamCreate(&f->stream));
+    f->stream_made = ok;
+    ok = ok && RF_HIP_CHECK(hipMalloc(&f->scratch_block, scratch.used));
+    if (ok) {
+        scratch = (struct carver){.base = f->scratch_block};
+        carve_scratch(f, &scratch);
+    }
+    for (uint32_t i = 0; i < f->n_seqs && ok; i++) {
+        f->sq = &f->seqs[i];
+        ok = make_sequence(f);
+    }
+    f->sq = &f->seqs[0];
+    if (!ok) {
+        rf_qwen4_forward_free(f);
+        return false;
+    }
+    *out = f;
+    return true;
+}
+
+void rf_qwen4_forward_free(struct rf_qwen4_forward *f)
+{
+    if (f == nullptr) {
+        return;
+    }
+    for (uint32_t i = 0; i < f->n_seqs; i++) {
+        struct sequence *q = &f->seqs[i];
+        if (q->state_block != nullptr) {
+            (void)RF_HIP_CHECK(hipFree(q->state_block));
+        }
+        if (q->snap_block != nullptr) {
+            (void)RF_HIP_CHECK(hipFree(q->snap_block));
+        }
+        free(q->tokens);
+    }
+    if (f->scratch_block != nullptr) {
+        (void)RF_HIP_CHECK(hipFree(f->scratch_block));
+    }
+    if (f->stream_made) {
+        (void)RF_HIP_CHECK(hipStreamDestroy(f->stream));
+    }
+    free(f->seqs);
+    free(f);
+}
+
+bool rf_qwen4_forward_use(struct rf_qwen4_forward *f, uint32_t sequence)
+{
+    if (sequence >= f->n_seqs) {
+        return false;
+    }
+    f->sq = &f->seqs[sequence];
+    return true;
+}
+
+uint32_t rf_qwen4_forward_sequences(const struct rf_qwen4_forward *f)
+{
+    return f->n_seqs;
+}
