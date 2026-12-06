@@ -138,7 +138,7 @@ at a time, alongside CPU tests.
 ## The gate
 
 ```sh
-tools/check.sh [quick|commit|full] [--changed] [--keep-going] [--snapshot]
+tools/check.sh [quick|commit|full] [--changed|--all] [--keep-going] [--snapshot]
 ```
 
 runs the checks cheapest first, stops at the first failure, and ends with a pass/fail line and
@@ -147,8 +147,8 @@ the time of each step.
 | Tier | What | When |
 |---|---|---|
 | `quick` | format check, cppcheck, the release build, its tests without `slow` | while iterating |
-| `commit` | format check, cppcheck, every preset built (so gcc `-fanalyzer` and clang-tidy too), then the tests of release, asan, msan and tsan and the fuzz corpus replay | before each commit |
-| `full` (default) | `commit`, plus gcc's tests, each fuzz target for 10 seconds (`RIFOSH_FUZZ_SECONDS`), the coverage report and the benchmark comparison (`RIFOSH_SKIP_BENCH=1` leaves it out) | before merging, and for milestones |
+| `commit` | format check, cppcheck, every preset built (so gcc `-fanalyzer` and clang-tidy too), then of the tests whose inputs changed (`--changed`, its default): release's but the long one (label `long`), asan's, msan's and tsan's but the model tests (label `model`, which release runs), and the fuzz corpus replay | before each commit |
+| `full` (default) | every preset's every test, plus gcc's tests, each fuzz target for 10 seconds (`RIFOSH_FUZZ_SECONDS`), the coverage report and the benchmark comparison (`RIFOSH_SKIP_BENCH=1` leaves it out) | before merging, and for milestones |
 
 The `tidy` preset is built but its tests are not run: they would repeat asan's without the
 sanitizers.
@@ -158,7 +158,8 @@ sanitizers.
   sources or corpus named on its command line (`tools/changed_tests.py`). A documentation-only
   change runs no tests; a kernel change runs no msan or tsan tests, as those builds have no GPU
   code. It does not track the environment (`RIFOSH_MODEL` and the like) or `tests/data`. After
-  changing those, run without it.
+  changing those, run with `--all`. The commit tier's default; `--all` runs every test of the
+  tier.
 - `--keep-going` runs every step after a failure.
 - `--snapshot` runs the gate in a second worktree (`../rifosh-gate`, or `RIFOSH_GATE_TREE`)
   holding the current tree, uncommitted and untracked files included. You can go on editing

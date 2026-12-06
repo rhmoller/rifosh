@@ -2,7 +2,7 @@
 # The local gate, in three tiers. Cheap checks come first, and the gate stops at the first
 # failure unless --keep-going is given.
 #
-#   tools/check.sh [quick|commit|full] [--changed] [--keep-going] [--snapshot]
+#   tools/check.sh [quick|commit|full] [--changed|--all] [--keep-going] [--snapshot]
 #
 #   quick     format check, cppcheck, the release build and its tests without the slow ones.
 #             For iterating: about a minute.
@@ -10,13 +10,17 @@
 #             -fanalyzer and clang-tidy. Then release's tests but the long one (label long:
 #             test_forward_long), asan's, msan's and tsan's but the model tests (label
 #             model: they run in release, and under a sanitizer took 6 of the gate's 12
-#             minutes), and the fuzz corpus replay. Before each commit: about 5 minutes.
+#             minutes), and the fuzz corpus replay; of those, only the tests whose inputs
+#             changed (--changed is its default). Before each commit: seconds to 5 minutes.
 #   full      (the default) commit with every test in every preset, plus gcc's tests, a short
 #             fuzz run per target, the coverage report and the benchmark comparison. Before
 #             merging, and for milestones.
 #
 #   --changed     run only the tests whose inputs changed since they last passed in that
 #                 preset (tools/changed_tests.py). Builds and static checks still run in full.
+#                 The commit tier's default.
+#   --all         run every test of the tier, also in commit: after changing what --changed
+#                 does not see (the environment's models, tests/data).
 #   --keep-going  run every step even after a failure, then report them all.
 #   --snapshot    run the gate in a separate worktree (RIFOSH_GATE_TREE, default
 #                 ../<repo>-gate) holding the current tree, including uncommitted and
@@ -42,13 +46,14 @@ cd "$(dirname "$0")/.."
 export LC_NUMERIC=C
 
 tier=full
-changed=0
+changed=-1 # unset: the tier's default
 keep_going=0
 snapshot=0
 for arg in "$@"; do
     case $arg in
     quick | commit | full) tier=$arg ;;
     --changed) changed=1 ;;
+    --all) changed=0 ;;
     --keep-going) keep_going=1 ;;
     --snapshot) snapshot=1 ;;
     *)
@@ -57,6 +62,10 @@ for arg in "$@"; do
         ;;
     esac
 done
+
+if ((changed < 0)); then
+    changed=$([[ $tier == commit ]] && echo 1 || echo 0)
+fi
 
 if ((snapshot)); then
     repo=$PWD
