@@ -146,7 +146,8 @@ if(RIFOSH_HIP)
     set_property(TEST test_spec test_forward_batch test_golden_moe_gpu APPEND PROPERTY
         LABELS slow)
     if(NOT RIFOSH_SANITIZE)
-        set_property(TEST test_forward_long APPEND PROPERTY LABELS slow)
+        # long: two minutes of its own, left to the full gate (tools/check.sh)
+        set_property(TEST test_forward_long APPEND PROPERTY LABELS slow long)
     endif()
 endif()
 

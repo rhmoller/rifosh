@@ -7,10 +7,13 @@
 #   quick     format check, cppcheck, the release build and its tests without the slow ones.
 #             For iterating: about a minute.
 #   commit    format check and cppcheck. Then every preset is built, which includes gcc's
-#             -fanalyzer and clang-tidy. Then the tests of release, asan, msan and tsan, and
-#             the fuzz corpus replay. Before each commit.
-#   full      (the default) commit, plus gcc's tests, a short fuzz run per target, the
-#             coverage report and the benchmark comparison. Before merging, and for milestones.
+#             -fanalyzer and clang-tidy. Then release's tests but the long one (label long:
+#             test_forward_long), asan's, msan's and tsan's but the model tests (label
+#             model: they run in release, and under a sanitizer took 6 of the gate's 12
+#             minutes), and the fuzz corpus replay. Before each commit: about 5 minutes.
+#   full      (the default) commit with every test in every preset, plus gcc's tests, a short
+#             fuzz run per target, the coverage report and the benchmark comparison. Before
+#             merging, and for milestones.
 #
 #   --changed     run only the tests whose inputs changed since they last passed in that
 #                 preset (tools/changed_tests.py). Builds and static checks still run in full.
@@ -186,6 +189,12 @@ done
 # 3. Tests, fastest feedback first. tidy's build is its check: its tests would repeat asan's.
 if [[ $tier == quick ]]; then
     step "release: test (not slow)" run_tests release -LE slow
+elif [[ $tier == commit ]]; then
+    step "release: test (not long)" run_tests release -LE long
+    step "asan: test (not model)" run_tests asan -LE model
+    step "msan: test (not model)" run_tests msan -LE model
+    step "tsan: test (not model)" run_tests tsan -LE model
+    step "fuzz: corpus" run_tests fuzz
 else
     step "release: test" run_tests release
     step "asan: test" run_tests asan

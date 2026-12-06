@@ -196,3 +196,13 @@ tab held ~30% CPU throughout.
   compiles the kernels itself, and the release and gcc presets both use ROCm's clang.
 - Does the `no_scratch` difference between system clang and ROCm clang mean the gate should
   check both compilers for scratch, as it now does by accident through the asan preset?
+
+## The commit tier again (2026-12-06)
+
+The Qwen4 model tests took `check.sh commit` from 155 s to 731 s: release's tests 277 s (114 of
+them test_forward_long), asan's 353 s (347 of them the model tests: test_qwen4_qsa alone 121
+s), msan's and tsan's 40 s, the fuzz corpus 28 s. The model tests' host code is little and
+already runs under asan in test_forward_batch and test_spec's small cases; what they check is
+the GPU's numbers, which release checks. So commit now runs release without the label long
+(test_forward_long) and the sanitizers without the label model; full runs everything. Commit:
+**264 s** (release 163, asan 25, msan 10, tsan 11, fuzz corpus 28, tidy's build 25).
