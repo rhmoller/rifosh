@@ -12,7 +12,9 @@
  *   rms_norm  394 norms: 192 of one 2304 row without a weight (the loop controllers before
  *             they were fused), 154 with one, and 48 of 8 rows of 128 (the per-head V norm)
  *   control   the 96 loop controllers, each with its own 2.36 MB of F32 weights (226 MB a
- *             token, the size the model reads)
+ *             token, the size the model reads), in two launches each
+ *   control_fused  the same with counters and the norm after them, one launch each: what
+ *             decoding runs
  */
 
 #include "rf_gpu.h"
@@ -40,6 +42,8 @@ struct buffers {
     hipStream_t stream; /* null: the default stream */
     float *controllers; /* CONTROLLERS sets of down, gain, forget: ~226 MB, more than any cache */
     float *low;
+    uint32_t *counters; /* RF_CONTROL_COUNTERS zeros */
+    float *normed;
 };
 
 /* The 96 loop controllers of a token (4 per core visit on passes 1 and 2), each with its own
@@ -107,7 +111,7 @@ static unsigned norm_token(const struct buffers *b)
     return calls;
 }
 
-static unsigned controller_token(const struct buffers *b)
+static unsigned controllers(const struct buffers *b, bool fused)
 {
     for (unsigned c = 0; c < CONTROLLERS; c++) {
         const float *w = b->controllers + (size_t)c * CONTROLLER_FLOATS;
@@ -122,12 +126,27 @@ static unsigned controller_token(const struct buffers *b)
             .eps = 1e-6f,
             .low = b->low,
             .out = b->out,
+            .tokens = 1,
+            .counters = fused ? b->counters : nullptr,
+            .norm_weight = fused ? b->weight : nullptr,
+            .norm_eps = 1e-6f,
+            .normed = fused ? b->normed : nullptr,
         };
         if (!RF_HIP_CHECK(rf_loop_controller(&args, b->stream))) {
             return 0;
         }
     }
     return CONTROLLERS;
+}
+
+static unsigned controller_token(const struct buffers *b)
+{
+    return controllers(b, false);
+}
+
+static unsigned fused_controller_token(const struct buffers *b)
+{
+    return controllers(b, true);
 }
 
 /* Times `tokens` tokens of one part and prints the result. */
@@ -165,7 +184,7 @@ static bool time_part(const char *name, unsigned (*token)(const struct buffers *
                "\"better\": \"lower\"}\n",
                name, us_per_token);
     } else {
-        printf("%-9s %u calls per token, %7.1f us per token, %.2f us per call (gaps included)\n",
+        printf("%-13s %u calls per token, %7.1f us per token, %.2f us per call (gaps included)\n",
                name, calls, us_per_token, us_per_token / (double)calls);
     }
     return true;
@@ -222,22 +241,32 @@ int main(int argc, char **argv)
     b.weight = device + (size_t)(RF_MIX_MAX_STATES + 2 * MAX_COLUMNS) * HIDDEN;
 
     const size_t controller_bytes = (size_t)CONTROLLERS * CONTROLLER_FLOATS * sizeof(float);
-    void *controllers = nullptr;
+    void *weights = nullptr;
     void *low = nullptr;
-    if (!RF_HIP_CHECK(hipMalloc(&controllers, controller_bytes)) ||
-        !RF_HIP_CHECK(hipMemset(controllers, 0, controller_bytes)) ||
-        !RF_HIP_CHECK(hipMalloc(&low, RANK * sizeof(float)))) {
+    void *counters = nullptr;
+    void *normed = nullptr;
+    if (!RF_HIP_CHECK(hipMalloc(&weights, controller_bytes)) ||
+        !RF_HIP_CHECK(hipMemset(weights, 0, controller_bytes)) ||
+        !RF_HIP_CHECK(hipMalloc(&low, RANK * sizeof(float))) ||
+        !RF_HIP_CHECK(hipMalloc(&counters, RF_CONTROL_COUNTERS * sizeof(uint32_t))) ||
+        !RF_HIP_CHECK(hipMemset(counters, 0, RF_CONTROL_COUNTERS * sizeof(uint32_t))) ||
+        !RF_HIP_CHECK(hipMalloc(&normed, HIDDEN * sizeof(float)))) {
         return 1;
     }
-    b.controllers = controllers;
+    b.controllers = weights;
     b.low = low;
+    b.counters = counters;
+    b.normed = normed;
     const bool ok =
         RF_HIP_CHECK(hipMemcpy(device, host, floats * sizeof *host, hipMemcpyHostToDevice)) &&
         time_part("control", controller_token, &b, tokens, json) &&
+        time_part("control_fused", fused_controller_token, &b, tokens, json) &&
         time_part("mix", mix_token, &b, tokens, json) &&
         time_part("rms_norm", norm_token, &b, tokens, json);
+    (void)RF_HIP_CHECK(hipFree(normed));
+    (void)RF_HIP_CHECK(hipFree(counters));
     (void)RF_HIP_CHECK(hipFree(low));
-    (void)RF_HIP_CHECK(hipFree(controllers));
+    (void)RF_HIP_CHECK(hipFree(weights));
     (void)RF_HIP_CHECK(hipFree(device));
     free(host);
     return ok ? 0 : 1;

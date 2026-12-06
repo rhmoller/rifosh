@@ -238,7 +238,9 @@ also fails. The baseline belongs to this machine; update it deliberately, in the
 as the change that moved it.
 
 `bench_bandwidth` measures GPU read bandwidth on each kind of memory; run it by hand with
-`--verbose` to see every grid size.
+`--verbose` to see every grid size. `bench_moe` and `bench_ops` replay a decoded Inkling
+token's expert products and small kernels, `bench_qwen4` a Qwen4 token's mixers and MoE blocks
+and a prefill pass's largest products, each on weights of the model's sizes.
 
 ## Writing tests
 

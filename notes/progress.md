@@ -189,6 +189,9 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
 - **Decode audit fixes**: the DeltaNet recurrence split over 4x the workgroups, decode
   attention in equal chunks of what QSA keeps, and QSA's scoring and selection without
   serialized loads: 25.5K-token decode 50.1 -> 55.9 tok/s.
+- **Benchmarks for Qwen4 and the fused kernels** (`bench_qwen4`; `decode` in `bench_moe`,
+  `control_fused` in `bench_ops`): the baseline had 24 metrics, all of Inkling's unfused
+  kernels, and has 34. Seven Qwen4 kernels got tests of their own.
 - **The scratch check reads the kernels the build links**: it compiled the sources again,
   always as release does, and so missed 17 kernels with scratch in the gcc preset and 32 in
   the Debug presets; now every preset checks its own (and the gcc preset's have none). The

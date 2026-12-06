@@ -17,6 +17,8 @@
  *            SITU(gate, up) instead of gate and up
  *   down_sum the down weights through rf_moe_matvec_sum_*, which adds the 8 experts' outputs
  *            weighted by the router instead of writing them
+ *   decode   the whole block in one launch (rf_moe_decode), as decoding runs it: the F32
+ *            router (128 x 2304, its own picks), SITU of gate and up, the weighted down sum
  *
  * Each part is timed on its own, and down and down_sum also per format. Reports effective read
  * bandwidth and time per token; the ceiling is the ~240 GB/s of bench_bandwidth.
@@ -28,6 +30,7 @@
 #include "membench_kernels.h"
 #include "rf_gpu.h"
 #include "rf_kernels.h"
+#include "rf_ops.h"
 #include "rf_quant.h"
 
 #include <hip/hip_runtime_api.h>
@@ -103,6 +106,11 @@ struct buffers {
     float *y;              /* EXPERTS_USED outputs of HIDDEN floats */
     float *expert_weights; /* EXPERTS_USED router weights */
     int32_t *ids;
+    /* rf_moe_decode's: every layer's router, a bias, its outputs and its counters */
+    float *router, *bias, *logits, *norm, *scaled, *situ;
+    int32_t *picked;
+    uint32_t *counters; /* RF_MOE_DECODE_COUNTERS, then the router's one */
+    uint32_t *launch;   /* the host's count of rf_moe_decode launches */
     hipEvent_t start;
     hipEvent_t stop;
 };
@@ -128,6 +136,33 @@ static bool setup(struct buffers *b, unsigned tokens)
     static float x[(size_t)EXPERTS_USED * HIDDEN];
     for (size_t i = 0; i < (size_t)EXPERTS_USED * HIDDEN; i++) {
         x[i] = (float)((int)(i % 17) - 8) / 8.0f;
+    }
+    const size_t router_floats = (size_t)LAYERS * EXPERTS * HIDDEN;
+    float *router = malloc(router_floats * sizeof *router);
+    if (router == nullptr) {
+        return false;
+    }
+    uint64_t state = 0x70a7;
+    for (size_t i = 0; i < router_floats; i++) { /* small, so that the picks are real ones */
+        router[i] = (float)((int)(splitmix64(&state) % 2001) - 1000) * 1e-4f;
+    }
+    const size_t counter_bytes = (RF_MOE_DECODE_COUNTERS + 1) * sizeof(uint32_t);
+    const bool decode_ok =
+        RF_HIP_CHECK(hipMalloc((void **)&b->router, router_floats * sizeof *router)) &&
+        RF_HIP_CHECK(
+            hipMemcpy(b->router, router, router_floats * sizeof *router, hipMemcpyHostToDevice)) &&
+        RF_HIP_CHECK(hipMalloc((void **)&b->bias, EXPERTS * sizeof(float))) &&
+        RF_HIP_CHECK(hipMemset(b->bias, 0, EXPERTS * sizeof(float))) &&
+        RF_HIP_CHECK(hipMalloc((void **)&b->logits, EXPERTS * sizeof(float))) &&
+        RF_HIP_CHECK(hipMalloc((void **)&b->norm, EXPERTS_USED * sizeof(float))) &&
+        RF_HIP_CHECK(hipMalloc((void **)&b->scaled, EXPERTS_USED * sizeof(float))) &&
+        RF_HIP_CHECK(hipMalloc((void **)&b->situ, (size_t)EXPERTS_USED * FFN * sizeof(float))) &&
+        RF_HIP_CHECK(hipMalloc((void **)&b->picked, EXPERTS_USED * sizeof(int32_t))) &&
+        RF_HIP_CHECK(hipMalloc((void **)&b->counters, counter_bytes)) &&
+        RF_HIP_CHECK(hipMemset(b->counters, 0, counter_bytes));
+    free(router);
+    if (!decode_ok) {
+        return false;
     }
     const size_t id_count = (size_t)tokens * VISITS * EXPERTS_USED;
     int32_t *ids = malloc(id_count * sizeof *ids);
@@ -158,6 +193,14 @@ static void teardown(struct buffers *b)
     if (b->start != nullptr) {
         (void)RF_HIP_CHECK(hipEventDestroy(b->start));
     }
+    (void)RF_HIP_CHECK(hipFree(b->counters));
+    (void)RF_HIP_CHECK(hipFree(b->picked));
+    (void)RF_HIP_CHECK(hipFree(b->situ));
+    (void)RF_HIP_CHECK(hipFree(b->scaled));
+    (void)RF_HIP_CHECK(hipFree(b->norm));
+    (void)RF_HIP_CHECK(hipFree(b->logits));
+    (void)RF_HIP_CHECK(hipFree(b->bias));
+    (void)RF_HIP_CHECK(hipFree(b->router));
     (void)RF_HIP_CHECK(hipFree(b->expert_weights));
     (void)RF_HIP_CHECK(hipFree(b->ids));
     (void)RF_HIP_CHECK(hipFree(b->y));
@@ -178,6 +221,7 @@ enum part {
     SUM, /* the down projection with the weighted sum, every visit */
     SUM_Q8_0,
     SUM_Q5_0,
+    DECODE, /* the router, gate and up, and the down sum in one launch */
 };
 
 /* Whether a part launches anything for a visit whose down weights are of this type. */
@@ -195,6 +239,36 @@ static bool part_covers(enum part part, enum rf_qtype type)
 static bool launch_visit(const struct buffers *b, enum part part, const int32_t *ids, int visit)
 {
     const int layer = visit_layer(visit);
+    if (part == DECODE) {
+        const struct rf_moe_decode_args args = {
+            .router = {.weights = b->router + (size_t)layer * EXPERTS * HIDDEN,
+                       .x = b->x,
+                       .k = HIDDEN,
+                       .bias = b->bias,
+                       .n_expert = EXPERTS,
+                       .n_used = EXPERTS_USED,
+                       .scale = 1.0f,
+                       .logits = b->logits,
+                       .ids = b->picked,
+                       .norm = b->norm,
+                       .scaled = b->scaled,
+                       .counter = b->counters + RF_MOE_DECODE_COUNTERS,
+                       .tokens = 1},
+            .gate_up = b->gate_up[layer],
+            .gate_up_stride = expert_bytes(RF_Q4_K, HIDDEN, HIDDEN),
+            .situ_beta = 4.0f,
+            .situ_linear_beta = 25.0f,
+            .down = b->down[layer],
+            .down_stride = expert_bytes(down_type(layer), HIDDEN, FFN),
+            .down_type = down_type(layer),
+            .ff = FFN,
+            .s = b->situ,
+            .out = b->y,
+            .counters = b->counters,
+            .launch = ++*b->launch,
+        };
+        return RF_HIP_CHECK(rf_moe_decode(&args, nullptr));
+    }
     if (part == GATE_UP) {
         return RF_HIP_CHECK(rf_moe_matvec_q4_k(b->gate_up[layer],
                                                expert_bytes(RF_Q4_K, HIDDEN, HIDDEN), HIDDEN,
@@ -254,7 +328,10 @@ static double part_bytes(enum part part)
     for (int v = 0; v < VISITS; v++) {
         const enum rf_qtype type = down_type(visit_layer(v));
         size_t expert = 0;
-        if (part == GATE_UP || part == GATE_UP_SITU) {
+        if (part == DECODE) {
+            expert = expert_bytes(RF_Q4_K, HIDDEN, HIDDEN) + expert_bytes(type, HIDDEN, FFN);
+            bytes += (double)((size_t)EXPERTS * HIDDEN * sizeof(float)); /* the router */
+        } else if (part == GATE_UP || part == GATE_UP_SITU) {
             expert = expert_bytes(RF_Q4_K, HIDDEN, HIDDEN);
         } else if (part_covers(part, type)) {
             expert = expert_bytes(type, HIDDEN, FFN);
@@ -312,9 +389,11 @@ int main(int argc, char **argv)
         {"down_sum", SUM, 0.0, 0.0},
         {"down_sum_q8_0", SUM_Q8_0, 0.0, 0.0},
         {"down_sum_q5_0", SUM_Q5_0, 0.0, 0.0},
+        {"decode", DECODE, 0.0, 0.0},
     };
     const unsigned warmup = 3;
-    struct buffers b = {0};
+    uint32_t launches = 0;
+    struct buffers b = {.launch = &launches};
     bool ok = setup(&b, warmup + tokens);
     for (size_t i = 0; ok && i < sizeof results / sizeof results[0]; i++) {
         struct result *r = &results[i];
