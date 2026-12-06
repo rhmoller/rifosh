@@ -51,6 +51,8 @@ struct rf_qwen4_forward_options {
     /* Passes can be taken back (rf_qwen4_forward_rewind): the recurrent states are kept as
      * they were after each token of a pass (RF_QWEN4_BATCH_MAX + 1 copies of each, 0.6 GiB). */
     bool rewind;
+    /* A snapshot of the sequence can be kept (rf_qwen4_forward_save): ~80 MiB. */
+    bool snapshot;
 };
 
 struct rf_qwen4_forward;
@@ -92,6 +94,24 @@ void rf_qwen4_forward_free(struct rf_qwen4_forward *f);
  * argmax for its last token, as there. */
 [[nodiscard]] bool rf_qwen4_forward_prompt(struct rf_qwen4_forward *f, const int32_t *tokens,
                                            size_t n, float *logits, int32_t *argmax);
+
+/*
+ * Keeps a snapshot of the sequence at its position (options.snapshot), replacing any before:
+ * the recurrent states and the drafter's. The caches are by position and need none. False
+ * without the option or on a HIP error.
+ */
+[[nodiscard]] bool rf_qwen4_forward_save(struct rf_qwen4_forward *f);
+
+/*
+ * Goes back to the snapshot: the position becomes its position, and the model goes on from
+ * there as if nothing had run since. Only while the position is at or past it (nothing went
+ * back below it) and there was no reset since; the tokens before it must be the sequence's,
+ * which the caller knows. False otherwise, and nothing changes.
+ */
+[[nodiscard]] bool rf_qwen4_forward_restore(struct rf_qwen4_forward *f);
+
+/* The snapshot's position, or UINT32_MAX for none. */
+[[nodiscard]] uint32_t rf_qwen4_forward_saved(const struct rf_qwen4_forward *f);
 
 /*
  * Takes back the end of the last pass (options.rewind): keeps its first `keep` tokens (1 to

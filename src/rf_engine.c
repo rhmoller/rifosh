@@ -99,6 +99,7 @@ static bool open_inkling(struct rf_engine *e, char *error, size_t error_size)
         return fail(error, error_size, "cannot set up the forward pass");
     }
     e->drafter = e->d != nullptr;
+    e->reply_header = e->specials.header;
     return true;
 }
 
@@ -120,11 +121,13 @@ static bool open_qwen4(struct rf_engine *e, char *error, size_t error_size)
     }
     const bool drafter = e->q->mtp != nullptr;
     const struct rf_qwen4_forward_options fo = {
-        .max_context = e->o.context, .drafter = drafter, .rewind = drafter};
+        .max_context = e->o.context, .drafter = drafter, .rewind = drafter, .snapshot = true};
     if (!rf_qwen4_forward_create(e->q, &fo, &e->qf)) {
         return fail(error, error_size, "cannot set up the forward pass");
     }
     e->drafter = drafter;
+    e->snapshots = true;
+    e->reply_header = e->specials.turn_ends[2]; /* <|im_start|> */
     return true;
 }
 
@@ -188,6 +191,21 @@ bool rf_engine_draft_in_step(const struct rf_engine *e)
 bool rf_engine_reset(struct rf_engine *e)
 {
     return e->qf != nullptr ? rf_qwen4_forward_reset(e->qf) : rf_forward_reset(e->f);
+}
+
+bool rf_engine_save(struct rf_engine *e)
+{
+    return e->qf != nullptr && rf_qwen4_forward_save(e->qf);
+}
+
+bool rf_engine_restore(struct rf_engine *e)
+{
+    return e->qf != nullptr && rf_qwen4_forward_restore(e->qf);
+}
+
+uint32_t rf_engine_saved(const struct rf_engine *e)
+{
+    return e->qf != nullptr ? rf_qwen4_forward_saved(e->qf) : UINT32_MAX;
 }
 
 bool rf_engine_prefill(struct rf_engine *e, const int32_t *tokens, uint32_t n, float *logits,

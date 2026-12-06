@@ -274,21 +274,62 @@ static bool emit(void *ctx, int32_t token)
     return more;
 }
 
-/* The cache holds a prefix of the prompt (shorter than it): keep it. Otherwise start over. */
+/*
+ * The cache holds a prefix of the prompt (shorter than it): keep it. Or the prompt leaves it
+ * after the snapshot (a client sent a reply back otherwise than the model wrote it): go back
+ * to the snapshot. Otherwise start over. The position the prompt goes on from.
+ */
 static uint32_t reuse_or_reset(struct server *s, uint32_t n_prompt, bool drafting)
 {
     uint32_t same = 0;
     while (same < s->n_cached && same < n_prompt && s->cached[same] == s->seq[same]) {
         same++;
     }
+    const bool in_step = !drafting || rf_engine_draft_in_step(&s->e);
     const bool reuse = same == s->n_cached && same < n_prompt && same > 0 &&
-                       rf_engine_position(&s->e) == same &&
-                       (!drafting || rf_engine_draft_in_step(&s->e));
+                       rf_engine_position(&s->e) == same && in_step;
     if (reuse) {
         return same;
     }
+    const uint32_t saved = rf_engine_saved(&s->e);
+    if (s->n_cached > 0) {
+        say("cache: the prompt leaves it at token %u of %u (snapshot at %d)", same, s->n_cached,
+            saved == UINT32_MAX ? -1 : (int)saved);
+    }
+    if (saved != UINT32_MAX && saved > 0 && saved <= same && saved < n_prompt && in_step &&
+        rf_engine_restore(&s->e)) {
+        s->n_cached = saved;
+        return saved;
+    }
     s->n_cached = 0;
     return rf_engine_reset(&s->e) ? 0 : UINT32_MAX;
+}
+
+/*
+ * A snapshot where the model's turn starts (the prompt's last reply header, if it comes at or
+ * after from), for the next request to go back to if it sends this turn back otherwise than
+ * the model writes it. The prompt up to there goes in first. The position the rest goes on
+ * from, or UINT32_MAX on an error.
+ */
+static uint32_t save_at_reply(struct generation *g, uint32_t from)
+{
+    struct server *s = g->s;
+    uint32_t mark = g->n_prompt;
+    for (uint32_t i = g->n_prompt; s->e.snapshots && i-- > from;) {
+        if (s->seq[i] == s->e.reply_header) {
+            mark = i;
+            break;
+        }
+    }
+    if (mark == g->n_prompt || mark == 0) {
+        return from;
+    }
+    const double start = now();
+    if (mark > from && !rf_engine_prefill(&s->e, s->seq + from, mark - from, nullptr, nullptr)) {
+        return UINT32_MAX;
+    }
+    g->prompt_seconds += now() - start;
+    return rf_engine_save(&s->e) ? mark : UINT32_MAX;
 }
 
 /* Plain decoding: the argmax, or a sample from the host logits, one token a pass. */
@@ -303,7 +344,8 @@ static bool decode(struct generation *g, uint32_t from)
                            greedy ? &next : nullptr)) {
         return false;
     }
-    g->prompt_seconds = now() - start;
+    const double prompt = now() - start;
+    g->prompt_seconds += prompt;
     for (;;) {
         const int32_t token = greedy ? next : rf_sample(&g->sampler, logits);
         rf_sampler_accept(&g->sampler, token);
@@ -314,7 +356,7 @@ static bool decode(struct generation *g, uint32_t from)
             return false;
         }
     }
-    g->generate_seconds = now() - start - g->prompt_seconds;
+    g->generate_seconds = now() - start - prompt;
     return true;
 }
 
@@ -327,7 +369,7 @@ static bool speculate(struct generation *g, uint32_t from)
     const double start = now();
     const bool ok =
         rf_engine_speculate(&s->e, s->seq + from, g->n_prompt - from, steps, emit, g, &stats);
-    g->prompt_seconds = stats.prompt_seconds;
+    g->prompt_seconds += stats.prompt_seconds;
     g->generate_seconds = now() - start - stats.prompt_seconds;
     if (ok && g->n_generated == steps && !g->length) {
         g->length = true;
@@ -341,11 +383,13 @@ static bool generate(struct generation *g)
     struct server *s = g->s;
     const bool drafting = s->e.drafter && rf_sampler_greedy(&g->sampler);
     g->drafted = drafting;
-    const uint32_t from = reuse_or_reset(s, g->n_prompt, drafting);
+    const uint32_t reused = reuse_or_reset(s, g->n_prompt, drafting);
+    const uint32_t from = reused != UINT32_MAX ? save_at_reply(g, reused) : UINT32_MAX;
     if (from == UINT32_MAX) {
+        s->n_cached = 0;
         return false;
     }
-    g->n_reused = from;
+    g->n_reused = reused;
     if (g->max_tokens == 0 || g->max_tokens > s->o->context - g->n_prompt) {
         g->max_tokens = s->o->context - g->n_prompt;
     }

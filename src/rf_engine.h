@@ -6,8 +6,8 @@
  * Qwen4 (rf_qwen4_forward, with the MTP drafter if one is given), chosen by the file's
  * general.architecture. The engine holds the
  * model, its tokenizer, its chat format and one sequence: tokens go in at the next positions,
- * logits or the argmax come out, and the sequence can only start over (neither model's state
- * goes back: Qwen4's recurrent layers cannot, and the server does not need Inkling's rewind).
+ * logits or the argmax come out. The sequence goes back only to a snapshot (Qwen4's) or to
+ * the start: neither model's state can simply be cut back, for the recurrent layers.
  */
 
 #include "rf_chat.h"
@@ -35,7 +35,9 @@ struct rf_engine {
     const struct rf_gguf *gguf;
     struct rf_tokenizer tokenizer;
     struct rf_chat_specials specials;
-    bool drafter; /* greedy generation may go through rf_engine_speculate */
+    bool drafter;         /* greedy generation may go through rf_engine_speculate */
+    bool snapshots;       /* rf_engine_save keeps one (Qwen4) */
+    int32_t reply_header; /* the token that opens the model's turn in a chat prompt */
     /* private */
     struct rf_engine_options o;
     struct rf_model *m;
@@ -62,8 +64,17 @@ void rf_engine_close(struct rf_engine *e);
 [[nodiscard]] uint32_t rf_engine_position(const struct rf_engine *e);
 [[nodiscard]] bool rf_engine_draft_in_step(const struct rf_engine *e);
 
-/* Back to position 0. */
+/* Back to position 0; the snapshot goes. */
 [[nodiscard]] bool rf_engine_reset(struct rf_engine *e);
+
+/*
+ * A snapshot of the sequence at its position (e->snapshots), replacing any before, and going
+ * back to it: rf_qwen4_forward_save's and _restore's terms. rf_engine_saved: its position, or
+ * UINT32_MAX for none.
+ */
+[[nodiscard]] bool rf_engine_save(struct rf_engine *e);
+[[nodiscard]] bool rf_engine_restore(struct rf_engine *e);
+[[nodiscard]] uint32_t rf_engine_saved(const struct rf_engine *e);
 
 /* n >= 1 tokens at the next positions, in as many passes as it takes; the last one's logits
  * (e->vocab floats) or argmax out, each if not null. */

@@ -120,6 +120,15 @@ struct rf_qwen4_forward {
     float *h_rows;                             /* the drafter's: (PREFILL + 1) x WIDTH */
     size_t pools;                              /* blocks of max_context */
 
+    /* The snapshot (o.snapshot): its position (UINT32_MAX: none), the drafter's then, and a
+     * copy of the sequence's slot of each recurrent state and the drafter's rows. */
+    uint32_t snap_pos, snap_mpos;
+    void *snap_block;
+    float *snap_conv[RF_QWEN4_LAYERS];
+    float *snap_ssm[RF_QWEN4_LAYERS];
+    float *snap_ple;
+    float *snap_rows;
+
     void *scratch_block;
     struct scratch s;
     float *h_draft; /* the drafter's last residual: its next step's input */
@@ -1241,6 +1250,20 @@ static void carve_state(struct rf_qwen4_forward *f, struct carver *c)
     }
 }
 
+static void carve_snapshot(struct rf_qwen4_forward *f, struct carver *c)
+{
+    for (int il = 0; il < RF_QWEN4_LAYERS; il++) {
+        if (!f->m->layers[il].attention) {
+            f->snap_conv[il] = FLOATS(c, CONV_STATE);
+            f->snap_ssm[il] = FLOATS(c, SSM_STATE);
+        }
+    }
+    f->snap_ple = FLOATS(c, (size_t)WIDTH * RF_QWEN4_PLE_HISTORY);
+    if (f->o.drafter) {
+        f->snap_rows = FLOATS(c, (size_t)WIDTH * (PREFILL + 1));
+    }
+}
+
 static void carve_scratch(struct rf_qwen4_forward *f, struct carver *c)
 {
     struct scratch *s = &f->s;
@@ -1319,12 +1342,77 @@ bool rf_qwen4_forward_reset(struct rf_qwen4_forward *f)
     f->mpos = 0;
     f->slot = 0;
     f->rewindable = false;
+    f->snap_pos = UINT32_MAX;
     return f->ok;
 }
 
 uint32_t rf_qwen4_forward_position(const struct rf_qwen4_forward *f)
 {
     return f->pos;
+}
+
+/* The recurrent states of the sequence's slot to the snapshot (to_snapshot) or back. */
+static void copy_snapshot(struct rf_qwen4_forward *f, bool to_snapshot)
+{
+    const hipMemcpyKind kind = hipMemcpyDeviceToDevice;
+    for (int il = 0; il < RF_QWEN4_LAYERS; il++) {
+        if (f->m->layers[il].attention) {
+            continue;
+        }
+        float *conv = f->conv_history[il] + (size_t)f->slot * CONV_STATE;
+        float *ssm = f->ssm_state[il] + (size_t)f->slot * SSM_STATE;
+        float *dst = to_snapshot ? f->snap_conv[il] : conv;
+        LAUNCH(f, hipMemcpyAsync(dst, to_snapshot ? conv : f->snap_conv[il],
+                                 CONV_STATE * sizeof(float), kind, f->stream));
+        dst = to_snapshot ? f->snap_ssm[il] : ssm;
+        LAUNCH(f, hipMemcpyAsync(dst, to_snapshot ? ssm : f->snap_ssm[il],
+                                 SSM_STATE * sizeof(float), kind, f->stream));
+    }
+    const size_t history_floats = (size_t)WIDTH * RF_QWEN4_PLE_HISTORY;
+    float *history = f->ple_history + f->slot * history_floats;
+    LAUNCH(f,
+           hipMemcpyAsync(to_snapshot ? f->snap_ple : history, to_snapshot ? history : f->snap_ple,
+                          history_floats * sizeof(float), kind, f->stream));
+    if (f->o.drafter) { /* its rows from mpos - 1 to the position */
+        const size_t rows = (size_t)(f->snap_pos - f->snap_mpos) + 1;
+        LAUNCH(f, hipMemcpyAsync(to_snapshot ? f->snap_rows : f->h_rows,
+                                 to_snapshot ? f->h_rows : f->snap_rows,
+                                 rows * WIDTH * sizeof(float), kind, f->stream));
+    }
+    LAUNCH(f, hipStreamSynchronize(f->stream));
+}
+
+bool rf_qwen4_forward_save(struct rf_qwen4_forward *f)
+{
+    if (!f->ok || !f->o.snapshot) {
+        return false;
+    }
+    /* just after a draft the drafter holds the next position too, with a token that may not
+     * be the one that comes: it goes on from the position, whose row 0 it still has */
+    f->snap_pos = f->pos;
+    f->snap_mpos = f->mpos > f->pos ? f->pos : f->mpos;
+    copy_snapshot(f, true);
+    if (!f->ok) {
+        f->snap_pos = UINT32_MAX;
+    }
+    return f->ok;
+}
+
+bool rf_qwen4_forward_restore(struct rf_qwen4_forward *f)
+{
+    if (!f->ok || f->snap_pos == UINT32_MAX || f->snap_pos > f->pos) {
+        return false;
+    }
+    copy_snapshot(f, false);
+    f->pos = f->snap_pos;
+    f->mpos = f->snap_mpos;
+    f->rewindable = false;
+    return f->ok;
+}
+
+uint32_t rf_qwen4_forward_saved(const struct rf_qwen4_forward *f)
+{
+    return f->snap_pos;
 }
 
 bool rf_qwen4_forward_speculates(const struct rf_qwen4_forward *f)
@@ -1366,7 +1454,14 @@ bool rf_qwen4_forward_create(const struct rf_qwen4_model *model,
     carve_state(f, &state);
     scratch = (struct carver){.base = f->scratch_block};
     carve_scratch(f, &scratch);
-    if (!rf_qwen4_forward_reset(f)) {
+    if (options->snapshot) {
+        struct carver snap = {0};
+        carve_snapshot(f, &snap);
+        ok = RF_HIP_CHECK(hipMalloc(&f->snap_block, snap.used));
+        snap = (struct carver){.base = f->snap_block};
+        carve_snapshot(f, &snap);
+    }
+    if (!ok || !rf_qwen4_forward_reset(f)) {
         rf_qwen4_forward_free(f);
         return false;
     }
@@ -1384,6 +1479,9 @@ void rf_qwen4_forward_free(struct rf_qwen4_forward *f)
     }
     if (f->scratch_block != nullptr) {
         (void)RF_HIP_CHECK(hipFree(f->scratch_block));
+    }
+    if (f->snap_block != nullptr) {
+        (void)RF_HIP_CHECK(hipFree(f->snap_block));
     }
     if (f->stream_made) {
         (void)RF_HIP_CHECK(hipStreamDestroy(f->stream));

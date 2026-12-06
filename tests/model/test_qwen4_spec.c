@@ -245,3 +245,92 @@ RF_TEST(generate_checks_its_arguments)
     RF_CHECK_UINT_EQ(rf_qwen4_forward_position(f), PROMPT);
     rf_qwen4_forward_free(f);
 }
+
+static bool same_logits(const float *a, const float *b, size_t n)
+{
+    for (size_t i = 0; i < n; i++) {
+        if (!rf_test_same_float(a[i], b[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/*
+ * A snapshot taken partway into the prompt: speculating from it, from it again after more
+ * went in, and after a draft went in, gives the same tokens each time (the state went back
+ * exactly, the drafter's too).
+ */
+RF_TEST(a_snapshot_goes_back_exactly)
+{
+    enum {
+        AT = 12, /* the snapshot's position */
+        RUN = 24
+    };
+    const struct rf_qwen4_forward_options o = {
+        .max_context = CONTEXT, .drafter = true, .rewind = true, .snapshot = true};
+    struct rf_qwen4_forward *f = nullptr;
+    must(rf_qwen4_forward_create(model(), &o, &f), "rf_qwen4_forward_create");
+    RF_CHECK(!rf_qwen4_forward_restore(f)); /* none yet */
+    RF_CHECK_UINT_EQ(rf_qwen4_forward_saved(f), UINT32_MAX);
+    must(rf_qwen4_forward_prompt(f, prompt, AT, nullptr, nullptr), "prompt");
+    must(rf_qwen4_forward_save(f), "save");
+    RF_CHECK_UINT_EQ(rf_qwen4_forward_saved(f), AT);
+    /* a batch's logits, then the same batch from the snapshot: the same bits */
+    const size_t logit_n = (size_t)RF_QWEN4_BATCH_MAX * RF_QWEN4_VOCAB;
+    float *want = malloc(logit_n * sizeof *want);
+    float *got = malloc(logit_n * sizeof *got);
+    if (want == nullptr || got == nullptr) {
+        fprintf(stderr, "out of memory\n");
+        exit(1);
+    }
+    must(rf_qwen4_forward_batch(f, prompt + AT, RF_QWEN4_BATCH_MAX, want, nullptr), "batch");
+    must(rf_qwen4_forward_restore(f), "restore");
+    must(rf_qwen4_forward_batch(f, prompt + AT, RF_QWEN4_BATCH_MAX, got, nullptr), "batch again");
+    RF_CHECK(same_logits(want, got, logit_n));
+    must(rf_qwen4_forward_restore(f), "restore");
+    struct rf_spec_stats st;
+    struct collected first = {.stop_after = RUN};
+    must(rf_qwen4_spec_generate(f, prompt + AT, PROMPT - AT, RUN, 3, 0.0f, collect, &first, &st),
+         "first run");
+    /* again from the snapshot */
+    RF_CHECK(rf_qwen4_forward_restore(f));
+    RF_CHECK_UINT_EQ(rf_qwen4_forward_position(f), AT);
+    struct collected again = {.stop_after = RUN};
+    must(rf_qwen4_spec_generate(f, prompt + AT, PROMPT - AT, RUN, 3, 0.0f, collect, &again, &st),
+         "second run");
+    RF_CHECK_UINT_EQ(again.n, first.n);
+    (void)same_tokens(&again, first.tokens, RUN, "again, run", RUN);
+    /* a snapshot just after a draft: the drafter's next position is the draft's, not the
+     * prompt's next token, which must not stay */
+    must(rf_qwen4_forward_restore(f), "restore");
+    int32_t drafts[3];
+    uint32_t made = 0;
+    must(rf_qwen4_forward_draft(f, 1000, 3, 0.0f, drafts, &made), "draft");
+    must(rf_qwen4_forward_save(f), "save after a draft");
+    must(rf_qwen4_forward_batch(f, prompt + AT, RF_QWEN4_BATCH_MAX, got, nullptr), "batch");
+    RF_CHECK(same_logits(want, got, logit_n));
+    must(rf_qwen4_forward_restore(f), "restore");
+    struct collected after = {.stop_after = RUN};
+    must(rf_qwen4_spec_generate(f, prompt + AT, PROMPT - AT, RUN, 3, 0.0f, collect, &after, &st),
+         "after a draft");
+    (void)same_tokens(&after, first.tokens, RUN, "after a draft, run", RUN);
+    RF_CHECK(rf_qwen4_forward_restore(f));
+    struct collected restored = {.stop_after = RUN};
+    must(rf_qwen4_spec_generate(f, prompt + AT, PROMPT - AT, RUN, 3, 0.0f, collect, &restored, &st),
+         "restored after a draft");
+    (void)same_tokens(&restored, first.tokens, RUN, "restored after a draft, run", RUN);
+    /* not below the snapshot, not after a reset */
+    RF_CHECK(rf_qwen4_forward_reset(f));
+    RF_CHECK(!rf_qwen4_forward_restore(f));
+    RF_CHECK_UINT_EQ(rf_qwen4_forward_saved(f), UINT32_MAX);
+    rf_qwen4_forward_free(f);
+    free(want);
+    free(got);
+    /* nor without the option */
+    must(
+        rf_qwen4_forward_create(model(), &(struct rf_qwen4_forward_options){.max_context = 64}, &f),
+        "rf_qwen4_forward_create");
+    RF_CHECK(!rf_qwen4_forward_save(f));
+    rf_qwen4_forward_free(f);
+}

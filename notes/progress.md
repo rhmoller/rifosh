@@ -186,6 +186,9 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
   compiler) and branch-free; gate+up writes f16 for the down kernels, prefill attention its
   gated output as f16 for the output projection. Same sums. Kernels 1290 → ~1210 ms per 2048
   tokens: ~1740 tok/s. [Entry](2026-12-04-prefill.md#the-inputs-f16-a-block-ahead-2026-12-05).
+- **Qwen4: a snapshot at the reply header** in the server: a regenerated or edited reply, or
+  the same prompt again, goes back to it instead of prefilling everything (29.2K tokens: 4
+  tokens, not 25 s).
 - **Qwen4: decode attention in spans**: at 25.5K positions 85.7 → 19.8 ms a token (11.7 → 50
   tok/s), short prompts 18.3 → 17.5 ms: workgroups per span and kv head reading only QSA's
   picks, merged in order (a batch keeps single tokens' bits).

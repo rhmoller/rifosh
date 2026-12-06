@@ -284,10 +284,20 @@ def qwen4_greedy(s):
     msgs = [{"role": "user", "content": "List the planets of the solar system, one a line."}]
     chat = s.post("/v1/chat/completions", dict(greedy, messages=msgs, max_tokens=200,
                                                reasoning_effort="none"))[1]
+    answer = chat["choices"][0]["message"]["content"]
+    # the reply sent back otherwise than the model wrote it (a client that edits or
+    # re-renders it): the snapshot at its header still holds the prompt before it
+    edited = msgs + [{"role": "assistant", "content": "In order: " + answer},
+                     {"role": "user", "content": "Which of them is the largest?"}]
+    follow = s.post("/v1/chat/completions", dict(greedy, messages=edited, max_tokens=60,
+                                                 reasoning_effort="none"))[1]
     return {"whole": whole["choices"][0]["text"], "parts": text + rest["choices"][0]["text"],
             "cached": rest["usage"]["prompt_tokens_details"]["cached_tokens"],
             "prompt": rest["usage"]["prompt_tokens"],
-            "chat": chat["choices"][0]["message"]["content"], "timings": chat.get("timings", {})}
+            "chat": answer, "timings": chat.get("timings", {}),
+            "chat_prompt": chat["usage"]["prompt_tokens"],
+            "follow": follow["choices"][0]["message"]["content"],
+            "follow_cached": follow["usage"]["prompt_tokens_details"]["cached_tokens"]}
 
 
 def test_qwen4(binary):
@@ -314,6 +324,13 @@ def test_qwen4(binary):
           "Qwen4: drafted, 30 tokens and 60 more from the cache are the 90 of one plain run")
     check(drafted["chat"] == plain["chat"] and "Neptune" in drafted["chat"],
           "Qwen4: a drafted chat answer is the plain one: " + repr(drafted["chat"][:80]))
+    # the snapshot is at the reply's header: the prompt but its last few tokens
+    check(plain["chat_prompt"] - 10 <= plain["follow_cached"] < plain["chat_prompt"] and
+          drafted["follow_cached"] == plain["follow_cached"],
+          f"Qwen4: a reply sent back edited goes back to the snapshot "
+          f"({plain['follow_cached']} of the first {plain['chat_prompt']} tokens reused)")
+    check(drafted["follow"] == plain["follow"] and "Jupiter" in plain["follow"],
+          "Qwen4: and the answer after it, drafted, is the plain one: " + repr(plain["follow"][:60]))
     print(f"  Qwen4 decode: {drafted['timings'].get('decode_tok_s', 0):.0f} tok/s drafted, "
           f"{plain['timings'].get('decode_tok_s', 0):.0f} plain")
 
