@@ -229,6 +229,8 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
   The delta rule (341 ms) is bound by its arithmetic: without barriers (a wave a column
   group, built and measured) and with cached inputs it took the same time. A chunked form
   is not built ([why](2026-12-06-audit.md#rejected-the-delta-rule-without-barriers-or-in-chunks)).
+- **Qwen4: a pass's scratch 1545 → 811 MiB.** The DeltaNet's, attention's, the experts' and
+  the PLE's own buffers share one region: each is written and read within its block.
 - **One speculative loop; Inkling drafts while sampling**: the loop was there twice, and
   Inkling's took no sampler. It is once now, over four functions of a model, tested without
   one; an Inkling server drafts sampled requests too, 1.02x (prose) to 1.44x (edits) the

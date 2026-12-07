@@ -72,22 +72,10 @@ static void carve_snapshots(struct rf_qwen4_forward *f, struct carver *c)
     }
 }
 
-static void carve_scratch(struct rf_qwen4_forward *f, struct carver *c)
+/* A DeltaNet block's own buffers (deltanet). */
+static void carve_deltanet(struct rf_qwen4_forward *f, struct carver *c)
 {
     struct scratch *s = &f->s;
-    s->rounded = FLOATS(c, ROUNDED_MAX);
-    s->x16 = carve(c, (size_t)ROUNDED_MAX * sizeof(uint16_t));
-    s->hc_scale = FLOATS(c, HC * PREFILL);
-    s->partial = FLOATS(c, (size_t)SPLITS * SPLIT_ROWS * PREFILL);
-    s->res = FLOATS(c, WIDTH * PREFILL);
-    s->xn = FLOATS(c, WIDTH * PREFILL);
-    s->down = FLOATS(c, (RANK + HC) * PREFILL);
-    s->lo = FLOATS(c, RANK * PREFILL);
-    s->inject_attn = FLOATS(c, HC * PREFILL);
-    s->inject_ffn = FLOATS(c, HC * PREFILL);
-    s->gate = FLOATS(c, WIDTH * PREFILL);
-    s->mixed = FLOATS(c, HIDDEN * PREFILL);
-    s->block = FLOATS(c, HIDDEN * PREFILL);
     s->qkvz = FLOATS(c, SSM_QKVZ * PREFILL);
     s->conv = FLOATS(c, RF_QWEN4_SSM_QKV * PREFILL);
     /* q's rows and then k's (traced), or a token's q and k together (delta_rule) */
@@ -99,6 +87,12 @@ static void carve_scratch(struct rf_qwen4_forward *f, struct carver *c)
     s->delta = FLOATS(c, RF_QWEN4_SSM_INNER * PREFILL);
     s->normed = FLOATS(c, RF_QWEN4_SSM_INNER * PREFILL);
     s->gated = FLOATS(c, RF_QWEN4_SSM_INNER * PREFILL);
+}
+
+/* An attention block's own (attention; the drafter's input borrows q_full). */
+static void carve_attention(struct rf_qwen4_forward *f, struct carver *c)
+{
+    struct scratch *s = &f->s;
     s->q_full = FLOATS(c, 2 * Q_WIDTH * PREFILL);
     s->q = FLOATS(c, Q_WIDTH * PREFILL);
     s->k = FLOATS(c, KV_WIDTH * PREFILL);
@@ -113,6 +107,12 @@ static void carve_scratch(struct rf_qwen4_forward *f, struct carver *c)
     s->idx_score = FLOATS(c, f->pools * PREFILL);
     s->pick = carve(c, f->pools * PREFILL);
     s->visible = (uint32_t *)carve(c, (size_t)VISIBLE * BATCH * sizeof(uint32_t));
+}
+
+/* The experts' own (moe). */
+static void carve_moe(struct rf_qwen4_forward *f, struct carver *c)
+{
+    struct scratch *s = &f->s;
     s->logits = FLOATS(c, RF_QWEN4_EXPERTS * PREFILL);
     s->probs = FLOATS(c, RF_QWEN4_EXPERTS * PREFILL);
     s->weights = FLOATS(c, USED * PREFILL);
@@ -129,6 +129,12 @@ static void carve_scratch(struct rf_qwen4_forward *f, struct carver *c)
     s->s_act = FLOATS(c, RF_QWEN4_SHARED_FF * PREFILL);
     s->s_down = FLOATS(c, HIDDEN * PREFILL);
     s->s_router = FLOATS(c, PREFILL);
+}
+
+/* The PLE's own (ple). */
+static void carve_ple(struct rf_qwen4_forward *f, struct carver *c)
+{
+    struct scratch *s = &f->s;
     s->ple_emb = FLOATS(c, HIDDEN * PREFILL);
     s->ple_key = FLOATS(c, WIDTH * PREFILL);
     s->ple_value = FLOATS(c, HIDDEN * PREFILL);
@@ -138,6 +144,39 @@ static void carve_scratch(struct rf_qwen4_forward *f, struct carver *c)
     s->ple_gated = FLOATS(c, WIDTH * PREFILL);
     s->ple_normed = FLOATS(c, WIDTH * PREFILL);
     s->ple_conv = FLOATS(c, WIDTH * PREFILL);
+}
+
+static void carve_scratch(struct rf_qwen4_forward *f, struct carver *c)
+{
+    struct scratch *s = &f->s;
+    s->rounded = FLOATS(c, ROUNDED_MAX);
+    s->x16 = carve(c, (size_t)ROUNDED_MAX * sizeof(uint16_t));
+    s->hc_scale = FLOATS(c, HC * PREFILL);
+    s->partial = FLOATS(c, (size_t)SPLITS * SPLIT_ROWS * PREFILL);
+    s->res = FLOATS(c, WIDTH * PREFILL);
+    s->xn = FLOATS(c, WIDTH * PREFILL);
+    s->down = FLOATS(c, (RANK + HC) * PREFILL);
+    s->lo = FLOATS(c, RANK * PREFILL);
+    s->inject_attn = FLOATS(c, HC * PREFILL);
+    s->inject_ffn = FLOATS(c, HC * PREFILL);
+    s->gate = FLOATS(c, WIDTH * PREFILL);
+    s->mixed = FLOATS(c, HIDDEN * PREFILL);
+    s->block = FLOATS(c, HIDDEN * PREFILL);
+    /*
+     * What a block computes for itself is written and read within its function, and the
+     * pass runs them one after another: the four kinds share one region, as large as the
+     * largest (the PLE's). Apart they were 1.1 GiB of a pass's scratch at 2048 tokens.
+     */
+    static void (*const kinds[])(struct rf_qwen4_forward *, struct carver *) = {
+        carve_deltanet, carve_attention, carve_moe, carve_ple};
+    const size_t shared = c->used;
+    size_t end = shared;
+    for (size_t i = 0; i < sizeof kinds / sizeof kinds[0]; i++) {
+        c->used = shared;
+        kinds[i](f, c);
+        end = c->used > end ? c->used : end;
+    }
+    c->used = end;
     s->out_logits = FLOATS(c, (size_t)RF_QWEN4_VOCAB * BATCH);
     s->argmax = (int32_t *)carve(c, BATCH * sizeof(int32_t));
     s->top_p = FLOATS(c, 1);
