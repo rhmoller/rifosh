@@ -149,19 +149,45 @@ struct rf_qwen4_gate_up_args {
  * Fused for decode, with the bits of the separate kernels: rf_qwen4_hc_post on res (if block
  * is not null), then the grouped RMS norm of each of the hc streams of res (n each, by its
  * part of weight) into xn: "hc_combine" then "hc_norm". n up to 3072.
+ *
+ * For a prefill, xn16 and scales in place of xn: the norm as f16 (as rf_to_f16 rounds xn),
+ * the GEMMs' input, and each stream's 1 / sqrt(mean(x^2) + eps), from which
+ * rf_qwen4_hc_up_gemm has xn again as (res * scale) * weight.
  */
 struct rf_qwen4_hc_post_norm_args {
     const float *block;  /* n a token, or null: only the norm */
     const float *inject; /* hc a token */
     float *res;          /* hc x n a token */
     const float *weight; /* hc x n */
-    float *xn;           /* hc x n a token */
+    float *xn;           /* hc x n a token, or null with xn16 and scales */
+    uint16_t *xn16;      /* hc x n a token */
+    float *scales;       /* hc a token */
     uint32_t n, hc, tokens;
     float eps;
 };
 
 [[nodiscard]] hipError_t rf_qwen4_hc_post_norm(const struct rf_qwen4_hc_post_norm_args *args,
                                                hipStream_t stream);
+
+/*
+ * For a prefill, on the matrix instructions: the mixer's up product (BF16, 4 x n rows of
+ * 256, of lo as f16, each sum as rf_gemm_bf16 computes it) and rf_qwen4_hc_pre of it and the
+ * normed streams, in one launch with their bits. The gates are not stored, and the normed
+ * streams are computed again from res, scales and the norm's weight (rf_qwen4_hc_post_norm
+ * with xn16). 4 streams, rank 256.
+ */
+struct rf_qwen4_hc_up_gemm_args {
+    const uint16_t *weights; /* 4 x n rows of 256, 16-byte aligned */
+    const uint16_t *lo16;    /* 256 a token, 8-byte aligned */
+    const float *res;        /* 4 x n a token */
+    const float *scales;     /* 4 a token */
+    const float *norm;       /* 4 x n */
+    float *mixed;            /* n a token */
+    uint32_t n, tokens;
+};
+
+[[nodiscard]] hipError_t rf_qwen4_hc_up_gemm(const struct rf_qwen4_hc_up_gemm_args *args,
+                                             hipStream_t stream);
 
 /*
  * Fused for decode, with the bits of the separate kernels: rf_qwen4_hc_low of down, the

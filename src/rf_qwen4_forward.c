@@ -149,11 +149,10 @@ static uint32_t splits(const struct rf_qwen4_forward *f, const struct rf_weight 
     return w->k / 256 < most ? w->k / 256 : most;
 }
 
-/* y = W x on the matrix instructions (gemm_product), the inputs and weights as f16. */
-static void gemm(struct rf_qwen4_forward *f, const struct rf_weight *w, const float *x, float *y)
+/* y = W x on the matrix instructions (gemm_product), the weights as f16, of inputs that are. */
+static void gemm16(struct rf_qwen4_forward *f, const struct rf_weight *w, const uint16_t *x16,
+                   float *y)
 {
-    uint16_t *x16 = f->s.x16;
-    LAUNCH(f, rf_to_f16(x, w->k, f->n, w->k, x16, w->k, f->stream));
     const struct rf_q4_k_segment segment = {
         .weights = w->data, .x16 = x16, .y = y, .rows = w->rows};
     if (w->type == RF_Q4_K) {
@@ -163,6 +162,13 @@ static void gemm(struct rf_qwen4_forward *f, const struct rf_weight *w, const fl
     } else {
         LAUNCH(f, rf_gemm_bf16(&segment, w->k, f->n, splits(f, w), f->s.partial, f->stream));
     }
+}
+
+/* The same of float inputs, rounded to f16 first. */
+static void gemm(struct rf_qwen4_forward *f, const struct rf_weight *w, const float *x, float *y)
+{
+    LAUNCH(f, rf_to_f16(x, w->k, f->n, w->k, f->s.x16, w->k, f->stream));
+    gemm16(f, w, f->s.x16, y);
 }
 
 /* y = W x for a dense weight, each of the pass's inputs (w->k apart) to its output. */
@@ -339,7 +345,7 @@ static void flush_post(struct rf_qwen4_forward *f)
 /* hc_mix in three launches for a token (post, if waiting, and norm; down; the rest), five
  * for more. */
 /* The waiting post (if any) and the mixer's norm, in one launch. */
-static void post_norm(struct rf_qwen4_forward *f, const struct rf_qwen4_hc *hc)
+static void post_norm(struct rf_qwen4_forward *f, const struct rf_qwen4_hc *hc, bool halves)
 {
     struct scratch *s = &f->s;
     const struct rf_qwen4_hc_post_norm_args pn = {.block = f->post_inject != nullptr ? s->block
@@ -347,7 +353,9 @@ static void post_norm(struct rf_qwen4_forward *f, const struct rf_qwen4_hc *hc)
                                                   .inject = f->post_inject,
                                                   .res = s->res,
                                                   .weight = hc->norm,
-                                                  .xn = s->xn,
+                                                  .xn = halves ? nullptr : s->xn,
+                                                  .xn16 = halves ? s->x16 : nullptr,
+                                                  .scales = halves ? s->hc_scale : nullptr,
                                                   .n = HIDDEN,
                                                   .hc = HC,
                                                   .tokens = f->n,
@@ -359,7 +367,7 @@ static void post_norm(struct rf_qwen4_forward *f, const struct rf_qwen4_hc *hc)
 static void hc_mix_fused(struct rf_qwen4_forward *f, const struct rf_qwen4_hc *hc, float *inject)
 {
     struct scratch *s = &f->s;
-    post_norm(f, hc);
+    post_norm(f, hc, false);
     product(f, &hc->down, s->xn, s->down);
     const struct rf_qwen4_hc_up_args up = {.weights = (const uint16_t *)(const void *)hc->up.data,
                                            .down = s->down,
@@ -376,6 +384,41 @@ static void hc_mix_fused(struct rf_qwen4_forward *f, const struct rf_qwen4_hc *h
 }
 
 /* A hyper-connection mixer of the residual: into s.mixed, and inject (if not null). */
+/* Whether a mixer of this pass is hc_mix_prefill's: the GEMMs' shapes, and nothing traced. */
+static bool prefill_mixer(const struct rf_qwen4_forward *f, const struct rf_qwen4_hc *hc)
+{
+    static_assert(HC == 4 && RANK == 256, "rf_qwen4_hc_up_gemm's streams and rank");
+    return f->o.trace == nullptr && gemm_product(f, &hc->down) && gemm_product(f, &hc->up) &&
+           hc->down.k == WIDTH && hc->up.type == RF_BF16 && hc->up.k == RANK &&
+           hc->up.rows == WIDTH;
+}
+
+/*
+ * A prefill's mixer, moving 256 MB less a pass of 2048 tokens than the separate kernels (of
+ * ~610; the kernels are at the bus): the norm is stored as f16 only, what the down product
+ * reads, and the up product mixes in its launch, the normed streams from res again
+ * (rf_qwen4_hc_up_gemm), so the gates are not stored. The bits of hc_mix's other path.
+ */
+static void hc_mix_prefill(struct rf_qwen4_forward *f, const struct rf_qwen4_hc *hc, float *inject)
+{
+    struct scratch *s = &f->s;
+    post_norm(f, hc, true);
+    gemm16(f, &hc->down, s->x16, s->down);
+    const uint32_t n_inject = inject != nullptr ? HC : 0;
+    LAUNCH(f, rf_qwen4_hc_low(s->down, RANK, n_inject, HC, f->n, s->lo, inject, f->stream));
+    LAUNCH(f, rf_to_f16(s->lo, RANK, f->n, RANK, s->x16, RANK, f->stream));
+    const struct rf_qwen4_hc_up_gemm_args up = {.weights =
+                                                    (const uint16_t *)(const void *)hc->up.data,
+                                                .lo16 = s->x16,
+                                                .res = s->res,
+                                                .scales = s->hc_scale,
+                                                .norm = hc->norm,
+                                                .mixed = s->mixed,
+                                                .n = HIDDEN,
+                                                .tokens = f->n};
+    LAUNCH(f, rf_qwen4_hc_up_gemm(&up, f->stream));
+}
+
 static void hc_mix(struct rf_qwen4_forward *f, const struct rf_qwen4_hc *hc, int layer, int nth,
                    float *inject)
 {
@@ -389,8 +432,12 @@ static void hc_mix(struct rf_qwen4_forward *f, const struct rf_qwen4_hc *hc, int
         hc_mix_fused(f, hc, inject);
         return;
     }
+    if (prefill_mixer(f, hc)) {
+        hc_mix_prefill(f, hc, inject);
+        return;
+    }
     if (f->o.trace == nullptr) {
-        post_norm(f, hc); /* one launch for any number of tokens */
+        post_norm(f, hc, false); /* one launch for any number of tokens */
     } else {
         flush_post(f);
         grouped_norm(f, s->res, hc->norm, s->xn);

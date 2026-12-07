@@ -100,11 +100,11 @@ static_assert(norm_wide_per_thread * threads == RF_QWEN4_NORM_MAX_N);
 
 // Workgroup (row, token).
 // The RMS norm of one row's values, v[j] = row[threadIdx.x + j * threads] (0 past n), the
-// workgroup's, into out (the same positions); w (n) may be null. With gate (n) each value
+// workgroup's, into out (the same positions); w (n) may be null. norm_scale: what each value
+// is multiplied by first. With gate (n) each value
 // is multiplied by its gate's sigmoid, as mul_sigmoid_kernel multiplies the stored norm.
 template <unsigned PerThread = norm_per_thread>
-__device__ void norm_values(const float (&v)[PerThread], uint32_t n, const float *w, float eps,
-                            float post, float *out, const float *gate = nullptr)
+__device__ float norm_scale(const float (&v)[PerThread], uint32_t n, float eps)
 {
     pair_sum squares[1] = {};
 #pragma unroll
@@ -112,7 +112,14 @@ __device__ void norm_values(const float (&v)[PerThread], uint32_t n, const float
         squares[0] = add_square(squares[0], v[j]);
     }
     group_sum_each(squares); // every thread has read its values: out may be row
-    const float scale = 1.0f / sqrtf(divide(squares[0], static_cast<float>(n)) + eps);
+    return 1.0f / sqrtf(divide(squares[0], static_cast<float>(n)) + eps);
+}
+
+template <unsigned PerThread = norm_per_thread>
+__device__ void norm_values(const float (&v)[PerThread], uint32_t n, const float *w, float eps,
+                            float post, float *out, const float *gate = nullptr)
+{
+    const float scale = norm_scale<PerThread>(v, n, eps);
 #pragma unroll
     for (unsigned j = 0; j < PerThread; j++) {
         const unsigned i = threadIdx.x + j * threads;

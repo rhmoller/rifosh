@@ -55,9 +55,10 @@ enum {
  * BATCH at a time). */
 struct scratch {
     float *rounded;
-    uint16_t *x16;  /* a prefill product's input as f16 */
-    float *partial; /* and a split product's parts */
-    float *res;     /* the 4 residual streams */
+    uint16_t *x16;   /* a prefill product's input as f16 */
+    float *hc_scale; /* a prefill mixer's streams' norm scales (rf_qwen4_hc_post_norm) */
+    float *partial;  /* and a split product's parts */
+    float *res;      /* the 4 residual streams */
     float *xn, *down, *lo, *inject_attn, *inject_ffn, *gate, *mixed, *block;
     /* DeltaNet */
     float *qkvz, *conv, *q_l2, *k_l2, *ba, *beta, *g, *delta, *normed, *gated;

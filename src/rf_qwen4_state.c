@@ -77,6 +77,7 @@ static void carve_scratch(struct rf_qwen4_forward *f, struct carver *c)
     struct scratch *s = &f->s;
     s->rounded = FLOATS(c, ROUNDED_MAX);
     s->x16 = carve(c, (size_t)ROUNDED_MAX * sizeof(uint16_t));
+    s->hc_scale = FLOATS(c, HC * PREFILL);
     s->partial = FLOATS(c, (size_t)SPLITS * SPLIT_ROWS * PREFILL);
     s->res = FLOATS(c, WIDTH * PREFILL);
     s->xn = FLOATS(c, WIDTH * PREFILL);

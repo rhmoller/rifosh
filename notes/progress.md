@@ -220,6 +220,10 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
 - **Qwen4 prefill: the heads' norms a wave a row.** 65536 rows of 128 were as many
   workgroups, 1 ms of starting them; 8 rows a workgroup with the same bits: ~310 us a call,
   7896 tokens 4.63 → 4.51 s (1752 tok/s).
+- **Qwen4 prefill: the mixer moves 256 MB less a pass.** The norm is stored as f16 only (no
+  float copy, no `to_f16`), and the up product mixes in its own launch on the matrix
+  instructions, so the gates are never stored (`rf_qwen4_hc_up_gemm`). The same bits. A
+  mixer 4.0 → 3.0 ms a pass of 2048 tokens; 7896 tokens 4.51 → 4.18 s (1891 tok/s).
 - **One speculative loop; Inkling drafts while sampling**: the loop was there twice, and
   Inkling's took no sampler. It is once now, over four functions of a model, tested without
   one; an Inkling server drafts sampled requests too, 1.02x (prose) to 1.44x (edits) the

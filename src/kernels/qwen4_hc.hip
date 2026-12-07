@@ -61,7 +61,9 @@ __global__ void hc_post_kernel(const float *block, const float *inject, uint32_t
 }
 
 // Workgroup (stream, token): hc_post_kernel's update of the stream's part of res, then
-// norm_kernel's norm of it, each value as those kernels compute it.
+// norm_kernel's norm of it, each value as those kernels compute it. Halves: the norm as f16
+// (as to_f16_kernel rounds it) and the stream's scale, not the norm itself.
+template <bool Halves>
 __global__ __launch_bounds__(threads) void hc_post_norm_kernel(rf_qwen4_hc_post_norm_args a)
 {
     const unsigned s = blockIdx.x;
@@ -80,8 +82,23 @@ __global__ __launch_bounds__(threads) void hc_post_norm_kernel(rf_qwen4_hc_post_
             v[j] = r[i];
         }
     }
-    norm_values(v, a.n, a.weight + static_cast<size_t>(s) * a.n, a.eps, 1.0f,
-                a.xn + (t * a.hc + s) * a.n);
+    const float *weight = a.weight + static_cast<size_t>(s) * a.n;
+    if (!Halves) {
+        norm_values(v, a.n, weight, a.eps, 1.0f, a.xn + (t * a.hc + s) * a.n);
+        return;
+    }
+    const float scale = norm_scale(v, a.n, a.eps);
+    if (threadIdx.x == 0) {
+        a.scales[t * a.hc + s] = scale;
+    }
+    auto *out = reinterpret_cast<_Float16 *>(a.xn16) + (t * a.hc + s) * a.n;
+#pragma unroll
+    for (unsigned j = 0; j < norm_per_thread; j++) {
+        const unsigned i = threadIdx.x + j * threads;
+        if (i < a.n) {
+            out[i] = static_cast<_Float16>(norm_value(v[j], scale, weight, 1.0f, nullptr, i));
+        }
+    }
 }
 
 // Workgroup per 2 columns c of the mixer's up product, a wave per (column, stream) row
@@ -181,13 +198,19 @@ extern "C" hipError_t rf_qwen4_hc_post_norm(const rf_qwen4_hc_post_norm_args *ar
                                             hipStream_t stream)
 {
     const rf_qwen4_hc_post_norm_args &a = *args;
-    if (a.hc == 0 || a.n > norm_narrow_n) {
+    const bool halves = a.xn16 != nullptr;
+    if (a.hc == 0 || a.n > norm_narrow_n || (a.xn != nullptr) == halves ||
+        (halves && a.scales == nullptr)) {
         return hipErrorInvalidValue;
     }
     if (a.n == 0 || a.tokens == 0) {
         return hipSuccess;
     }
-    hc_post_norm_kernel<<<dim3(a.hc, a.tokens), threads, 0, stream>>>(a);
+    if (halves) {
+        hc_post_norm_kernel<true><<<dim3(a.hc, a.tokens), threads, 0, stream>>>(a);
+    } else {
+        hc_post_norm_kernel<false><<<dim3(a.hc, a.tokens), threads, 0, stream>>>(a);
+    }
     return hipGetLastError();
 }
 

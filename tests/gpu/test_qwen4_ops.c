@@ -973,6 +973,18 @@ static bool same_device_bits(const float *a, const float *b, size_t n)
     return same;
 }
 
+/* Whether n halves at two device addresses hold the same bits. */
+static bool same_device_halves(const uint16_t *a, const uint16_t *b, size_t n)
+{
+    uint16_t *ha = zalloc(n * sizeof *ha);
+    uint16_t *hb = zalloc(n * sizeof *hb);
+    const bool same = download(ha, a, n * sizeof *ha) && download(hb, b, n * sizeof *hb) &&
+                      memcmp(ha, hb, n * sizeof *ha) == 0;
+    free(ha);
+    free(hb);
+    return same;
+}
+
 RF_TEST(router_has_the_bits_of_two_products)
 {
     require_gpu();
@@ -1336,6 +1348,121 @@ RF_TEST(hc_post_norm_has_the_bits_of_post_and_norm)
     check_post_norm(true, 2048, 1, 71);
     check_post_norm(true, 300, 5, 72);
     check_post_norm(false, 1000, 2, 73);
+}
+
+/* A prefill's post and norm, which stores the norm as f16 and the streams' scales, against the
+ * one that stores floats and rf_to_f16. */
+static void check_post_norm_halves(bool post, uint32_t n, uint32_t tokens, uint64_t seed)
+{
+    uint64_t state = seed;
+    const uint32_t hc = 4;
+    const size_t width = (size_t)hc * n;
+    const size_t count = width * tokens;
+    float *block = random_device((size_t)n * tokens, 1.0f, &state);
+    float *inject = random_device((size_t)hc * tokens, 2.0f, &state);
+    float *weight = random_device(width, 1.0f, &state);
+    float *res = random_device(count, 1.0f, &state);
+    float *res2 = upload(nullptr, count * sizeof(float));
+    RF_CHECK(RF_HIP_CHECK(hipMemcpy(res2, res, count * sizeof(float), hipMemcpyDeviceToDevice)));
+    float *xn = upload(nullptr, count * sizeof(float));
+    uint16_t *want = upload(nullptr, count * sizeof(uint16_t));
+    uint16_t *got = upload(nullptr, count * sizeof(uint16_t));
+    float *scales = upload(nullptr, (size_t)hc * tokens * sizeof(float));
+    struct rf_qwen4_hc_post_norm_args a = {.block = post ? block : nullptr,
+                                           .inject = inject,
+                                           .res = res,
+                                           .weight = weight,
+                                           .xn = xn,
+                                           .n = n,
+                                           .hc = hc,
+                                           .tokens = tokens,
+                                           .eps = 1e-6f};
+    RF_CHECK(RF_HIP_CHECK(rf_qwen4_hc_post_norm(&a, nullptr)));
+    RF_CHECK(RF_HIP_CHECK(rf_to_f16(xn, width, tokens, (uint32_t)width, want, width, nullptr)));
+    a.xn16 = got; /* both outputs, or halves without scales: refused */
+    RF_CHECK(rf_qwen4_hc_post_norm(&a, nullptr) == hipErrorInvalidValue);
+    a.xn = nullptr;
+    RF_CHECK(rf_qwen4_hc_post_norm(&a, nullptr) == hipErrorInvalidValue);
+    a.res = res2;
+    a.scales = scales;
+    RF_CHECK(RF_HIP_CHECK(rf_qwen4_hc_post_norm(&a, nullptr)));
+    RF_CHECK(same_device_bits(res2, res, count));
+    RF_CHECK(same_device_halves(got, want, count));
+    void *all[] = {block, inject, weight, res, res2, xn, want, got, scales};
+    for (size_t i = 0; i < sizeof all / sizeof all[0]; i++) {
+        release(all[i]);
+    }
+}
+
+RF_TEST(hc_post_norm_as_f16_has_the_bits_of_the_norm_rounded)
+{
+    require_gpu();
+    check_post_norm_halves(true, 2048, 3, 61);
+    check_post_norm_halves(true, 300, 5, 62);
+    check_post_norm_halves(false, 1000, 2, 63);
+}
+
+/* A prefill's up product that mixes, from the f16 post and norm's scales, against rf_gemm_bf16
+ * and rf_qwen4_hc_pre of the float norm. */
+static void check_hc_up_gemm(uint32_t n, uint32_t tokens, uint64_t seed)
+{
+    uint64_t state = seed;
+    enum {
+        HC = 4,
+        RANK = 256
+    };
+    const size_t width = (size_t)HC * n;
+    const size_t count = width * tokens;
+    uint16_t *w16 = zalloc(width * RANK * sizeof *w16);
+    for (size_t i = 0; i < width * RANK; i++) {
+        w16[i] = bf16_bits(random_float(&state, 0.5f));
+    }
+    uint8_t *weights = upload(w16, width * RANK * sizeof *w16);
+    float *norm = random_device(width, 1.0f, &state);
+    float *res = random_device(count, 1.0f, &state);
+    float *lo = random_device((size_t)RANK * tokens, 1.0f, &state);
+    uint16_t *lo16 = upload(nullptr, (size_t)RANK * tokens * sizeof(uint16_t));
+    float *xn = upload(nullptr, count * sizeof(float));
+    uint16_t *xn16 = upload(nullptr, count * sizeof(uint16_t));
+    float *scales = upload(nullptr, (size_t)HC * tokens * sizeof(float));
+    float *gate = upload(nullptr, count * sizeof(float));
+    float *want = upload(nullptr, (size_t)n * tokens * sizeof(float));
+    float *got = upload(nullptr, (size_t)n * tokens * sizeof(float));
+    struct rf_qwen4_hc_post_norm_args pn = {
+        .res = res, .weight = norm, .xn = xn, .n = n, .hc = HC, .tokens = tokens, .eps = 1e-6f};
+    RF_CHECK(RF_HIP_CHECK(rf_qwen4_hc_post_norm(&pn, nullptr)));
+    pn.xn = nullptr;
+    pn.xn16 = xn16;
+    pn.scales = scales;
+    RF_CHECK(RF_HIP_CHECK(rf_qwen4_hc_post_norm(&pn, nullptr)));
+    RF_CHECK(RF_HIP_CHECK(rf_to_f16(lo, RANK, tokens, RANK, lo16, RANK, nullptr)));
+    const struct rf_q4_k_segment up = {
+        .weights = weights, .x16 = lo16, .y = gate, .rows = (uint32_t)width};
+    RF_CHECK(RF_HIP_CHECK(rf_gemm_bf16(&up, RANK, tokens, 1, nullptr, nullptr)));
+    RF_CHECK(RF_HIP_CHECK(rf_qwen4_hc_pre(xn, gate, n, HC, tokens, want, nullptr)));
+    const struct rf_qwen4_hc_up_gemm_args a = {.weights = (const uint16_t *)(const void *)weights,
+                                               .lo16 = lo16,
+                                               .res = res,
+                                               .scales = scales,
+                                               .norm = norm,
+                                               .mixed = got,
+                                               .n = n,
+                                               .tokens = tokens};
+    RF_CHECK(RF_HIP_CHECK(rf_qwen4_hc_up_gemm(&a, nullptr)));
+    RF_CHECK(same_device_bits(got, want, (size_t)n * tokens));
+    void *all[] = {weights, norm, res, lo, lo16, xn, xn16, scales, gate, want, got};
+    for (size_t i = 0; i < sizeof all / sizeof all[0]; i++) {
+        release(all[i]);
+    }
+    free(w16);
+}
+
+RF_TEST(hc_up_gemm_has_the_bits_of_the_product_and_the_mix)
+{
+    require_gpu();
+    check_hc_up_gemm(128, 100, 64); /* two column tiles, three of tokens with the last in part */
+    check_hc_up_gemm(200, 48, 65);  /* a last column tile of 8 */
+    check_hc_up_gemm(70, 17, 66);   /* a wave's columns in part */
 }
 
 /* The mixer's up half, fused, against rf_qwen4_hc_low, the BF16 product and rf_qwen4_hc_pre.
@@ -2240,18 +2367,6 @@ RF_TEST(gated_attention_has_the_bits_of_attention_and_mul_sigmoid)
     check_gated_attention(40, 0, 91);
     check_gated_attention(1500, 0, 92);
     check_gated_attention(3001, 20, 93);
-}
-
-/* Whether n halves at two device addresses hold the same bits. */
-static bool same_device_halves(const uint16_t *a, const uint16_t *b, size_t n)
-{
-    uint16_t *ha = zalloc(n * sizeof *ha);
-    uint16_t *hb = zalloc(n * sizeof *hb);
-    const bool same = download(ha, a, n * sizeof *ha) && download(hb, b, n * sizeof *hb) &&
-                      memcmp(ha, hb, n * sizeof *ha) == 0;
-    free(ha);
-    free(hb);
-    return same;
 }
 
 /* rf_qwen4_attention_prep against the calls it stands for: the norms, the turns and the
