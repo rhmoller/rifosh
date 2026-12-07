@@ -10,6 +10,7 @@
 
 #include "rf_gguf.h"
 #include "rf_quant.h"
+#include "rf_weight.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -39,14 +40,6 @@ enum {
     RF_LOOP_CONTROLS = 4, /* q, k, v, ffn */
     RF_VOCAB_PADDED = 201024,
     RF_VOCAB = 200058,
-};
-
-/* A weight matrix of `rows` rows of k, on the device. */
-struct rf_weight {
-    const uint8_t *data;
-    enum rf_qtype type;
-    uint32_t rows;
-    uint32_t k;
 };
 
 enum {

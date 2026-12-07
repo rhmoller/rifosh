@@ -9,6 +9,7 @@
 #include "rf_model.h"
 #include "rf_ops.h"
 #include "rf_quant.h"
+#include "rf_weight.h"
 
 #include <hip/hip_runtime_api.h>
 
@@ -53,98 +54,38 @@ struct rf_draft_model {
     struct draft_layer layers[RF_DRAFT_LAYERS];
 };
 
-struct loader {
-    struct rf_draft_model *m;
-    char *error;
-    size_t error_size;
-    bool ok;
-};
-
-[[gnu::format(printf, 2, 3)]] static void fail(struct loader *l, const char *format, ...)
+static const uint16_t *bf16(struct rf_loader *l, const char *name, uint64_t ne0, uint64_t ne1)
 {
-    if (!l->ok) {
-        return;
-    }
-    l->ok = false;
-    if (l->error != nullptr && l->error_size > 0) {
-        va_list args;
-        va_start(args, format);
-        (void)vsnprintf(l->error, l->error_size, format, args);
-        va_end(args);
-    }
+    return rf_loader_tensor(l, name, RF_BF16, ne0, ne1, false);
 }
 
-/* The named tensor of type `type` and dimensions ne[0], ne[1] (ne1 1: a vector). */
-static const struct rf_gguf_tensor *tensor(struct loader *l, const char *name, enum rf_qtype type,
-                                           uint64_t ne0, uint64_t ne1)
+static bool is_q8_0(enum rf_qtype type)
 {
-    const struct rf_gguf_tensor *t = rf_gguf_find_tensor(&l->m->gguf, name);
-    if (t == nullptr) {
-        fail(l, "tensor %s is missing", name);
-        return nullptr;
-    }
-    if (t->type != type || t->ne[0] != ne0 || t->ne[1] != ne1 || t->ne[2] != 1 || t->ne[3] != 1) {
-        fail(l, "tensor %s is not %s [%llu, %llu]", name, rf_qtype_name(type),
-             (unsigned long long)ne0, (unsigned long long)ne1);
-        return nullptr;
-    }
-    return t;
+    return type == RF_Q8_0;
 }
 
-static const void *device_of(const struct loader *l, const struct rf_gguf_tensor *t)
+static struct rf_weight q8(struct rf_loader *l, const char *name, uint64_t k, uint64_t rows)
 {
-    return t != nullptr && l->m->device != nullptr ? l->m->device + t->offset : nullptr;
-}
-
-static const float *vec(struct loader *l, const char *name, uint64_t ne0, uint64_t ne1)
-{
-    return device_of(l, tensor(l, name, RF_F32, ne0, ne1));
-}
-
-static const uint16_t *bf16(struct loader *l, const char *name, uint64_t ne0, uint64_t ne1)
-{
-    return device_of(l, tensor(l, name, RF_BF16, ne0, ne1));
-}
-
-static struct rf_weight q8(struct loader *l, const char *name, uint64_t k, uint64_t rows)
-{
-    const struct rf_gguf_tensor *t = tensor(l, name, RF_Q8_0, k, rows);
-    return (struct rf_weight){
-        .data = device_of(l, t), .type = RF_Q8_0, .rows = (uint32_t)rows, .k = (uint32_t)k};
+    return rf_loader_matrix(l, name, k, rows, 1, is_q8_0);
 }
 
 /* An F32 vector of RF_FEATURES read on the host, from the mapping. */
-static void host_mix(struct loader *l, const char *name, float *out)
+static void host_mix(struct rf_loader *l, const char *name, float *out)
 {
-    const struct rf_gguf_tensor *t = tensor(l, name, RF_F32, RF_FEATURES, 1);
-    if (t != nullptr) {
+    const uint64_t ne[1] = {RF_FEATURES};
+    const struct rf_gguf_tensor *t = rf_loader_find(l, name, 1, ne, false);
+    if (t != nullptr && t->type != RF_F32) {
+        rf_loader_fail(l, "tensor %s is not f32", name);
+    } else if (t != nullptr) {
         memcpy(out, t->data, RF_FEATURES * sizeof(float));
     }
 }
 
-static uint64_t key_uint(struct loader *l, const char *key)
-{
-    uint64_t v = 0;
-    if (!rf_gguf_get_uint(&l->m->gguf, key, &v)) {
-        fail(l, "key %s is missing", key);
-    }
-    return v;
-}
-
-static float key_float(struct loader *l, const char *key)
-{
-    double v = 0.0;
-    if (!rf_gguf_get_float(&l->m->gguf, key, &v)) {
-        fail(l, "key %s is missing", key);
-    }
-    return (float)v;
-}
-
 /* key holds the given array of n integers (I32) or booleans. */
-static void expect_array(struct loader *l, const char *key, enum rf_gguf_value_type type,
+static void expect_array(struct rf_loader *l, const char *key, enum rf_gguf_value_type type,
                          const int32_t *want, uint64_t n)
 {
-    const struct rf_gguf_kv *kv = rf_gguf_find_kv(&l->m->gguf, key);
+    const struct rf_gguf_kv *kv = rf_gguf_find_kv(l->g, key);
     bool ok = kv != nullptr && kv->type == RF_GGUF_ARRAY && kv->value.array.type == type &&
               kv->value.array.count == n;
     for (uint64_t i = 0; ok && i < n; i++) {
@@ -157,37 +98,33 @@ static void expect_array(struct loader *l, const char *key, enum rf_gguf_value_t
         ok = v == want[i];
     }
     if (!ok) {
-        fail(l, "key %s is not what rifosh expects", key);
+        rf_loader_fail(l, "key %s is not what rifosh expects", key);
     }
 }
 
-static void check_header(struct loader *l)
+static void check_header(struct rf_loader *l, struct rf_draft_model *m)
 {
-    struct rf_gguf_string arch = {0};
-    if (!rf_gguf_get_string(&l->m->gguf, "general.architecture", &arch) ||
-        !rf_gguf_string_eq(arch, "dflash")) {
-        fail(l, "not a dflash model");
+    rf_loader_check_architecture(l);
+    if (!l->ok) {
         return;
     }
     static const struct {
         const char *key;
         uint64_t want;
     } uints[] = {
-        {"dflash.block_count", RF_DRAFT_LAYERS},
-        {"dflash.embedding_length", RF_HIDDEN},
-        {"dflash.feed_forward_length", RF_DRAFT_FF},
-        {"dflash.attention.head_count", RF_HEADS},
-        {"dflash.attention.head_count_kv", RF_HEADS_KV},
-        {"dflash.attention.key_length", RF_DRAFT_HEAD},
-        {"dflash.attention.value_length", RF_DRAFT_HEAD},
-        {"dflash.rope.dimension_count", RF_DRAFT_HEAD},
-        {"dflash.attention.sliding_window", RF_DRAFT_WINDOW},
-        {"dflash.block_size", RF_DRAFT_BLOCK},
+        {"block_count", RF_DRAFT_LAYERS},
+        {"embedding_length", RF_HIDDEN},
+        {"feed_forward_length", RF_DRAFT_FF},
+        {"attention.head_count", RF_HEADS},
+        {"attention.head_count_kv", RF_HEADS_KV},
+        {"attention.key_length", RF_DRAFT_HEAD},
+        {"attention.value_length", RF_DRAFT_HEAD},
+        {"rope.dimension_count", RF_DRAFT_HEAD},
+        {"attention.sliding_window", RF_DRAFT_WINDOW},
+        {"block_size", RF_DRAFT_BLOCK},
     };
     for (size_t i = 0; i < sizeof uints / sizeof uints[0]; i++) {
-        if (key_uint(l, uints[i].key) != uints[i].want) {
-            fail(l, "key %s is not %llu", uints[i].key, (unsigned long long)uints[i].want);
-        }
+        rf_loader_expect_uint(l, uints[i].key, uints[i].want);
     }
     static const int32_t layers[RF_FEATURES] = {5, 23, 41, 48};
     expect_array(l, "dflash.target_layers", RF_GGUF_I32, layers, RF_FEATURES);
@@ -202,40 +139,41 @@ static void check_header(struct loader *l)
                  {"dflash.has_confidence_head", 0},
                  {"dflash.has_markov_context", 1}};
     for (size_t i = 0; i < sizeof flags / sizeof flags[0]; i++) {
-        const struct rf_gguf_kv *kv = rf_gguf_find_kv(&l->m->gguf, flags[i].key);
+        const struct rf_gguf_kv *kv = rf_gguf_find_kv(l->g, flags[i].key);
         if (kv == nullptr || kv->type != RF_GGUF_BOOL || kv->value.u != flags[i].want) {
-            fail(l, "key %s is not %s", flags[i].key, flags[i].want != 0 ? "true" : "false");
+            rf_loader_fail(l, "key %s is not %s", flags[i].key,
+                           flags[i].want != 0 ? "true" : "false");
         }
     }
-    l->m->rms_eps = key_float(l, "dflash.attention.layer_norm_rms_epsilon");
-    l->m->rope_base = key_float(l, "dflash.rope.freq_base");
+    m->rms_eps = rf_loader_float(l, "attention.layer_norm_rms_epsilon");
+    m->rope_base = rf_loader_float(l, "rope.freq_base");
 }
 
-static void load_tensors(struct loader *l)
+static void load_tensors(struct rf_loader *l, struct rf_draft_model *m)
 {
-    struct rf_draft_model *m = l->m;
     const uint64_t joint_width = 2 * (uint64_t)RF_DRAFT_RANK + 2 * (uint64_t)RF_HIDDEN;
-    m->token_embd_norm = vec(l, "token_embd_norm.weight", RF_HIDDEN, 1);
-    m->output_norm = vec(l, "output_norm.weight", RF_HIDDEN, 1);
-    m->mask_embd = vec(l, "mask_embd.weight", RF_HIDDEN, RF_DRAFT_BLOCK - 1);
-    m->markov_ctx_norm = vec(l, "markov_ctx_norm.weight", RF_HIDDEN, 1);
+    m->token_embd_norm = rf_loader_vector(l, "token_embd_norm.weight", RF_HIDDEN, 1, false);
+    m->output_norm = rf_loader_vector(l, "output_norm.weight", RF_HIDDEN, 1, false);
+    m->mask_embd = rf_loader_vector(l, "mask_embd.weight", RF_HIDDEN, RF_DRAFT_BLOCK - 1, false);
+    m->markov_ctx_norm = rf_loader_vector(l, "markov_ctx_norm.weight", RF_HIDDEN, 1, false);
     host_mix(l, "markov_ctx_mix.weight", m->markov_ctx_mix);
     m->markov_w1 = bf16(l, "markov_w1.weight", RF_DRAFT_RANK, RF_VOCAB);
     m->markov_w2 = bf16(l, "markov_w2.weight", RF_DRAFT_RANK, RF_VOCAB);
-    m->markov_w2_bias = vec(l, "markov_w2.bias", RF_VOCAB, 1);
+    m->markov_w2_bias = rf_loader_vector(l, "markov_w2.bias", RF_VOCAB, 1, false);
     m->joint = bf16(l, "joint_proj.weight", joint_width, 3 * (uint64_t)RF_DRAFT_RANK);
-    m->joint_bias = vec(l, "joint_proj.bias", 3 * (uint64_t)RF_DRAFT_RANK, 1);
+    m->joint_bias = rf_loader_vector(l, "joint_proj.bias", 3 * (uint64_t)RF_DRAFT_RANK, 1, false);
     for (int i = 0; i < RF_DRAFT_LAYERS && l->ok; i++) {
         struct draft_layer *y = &m->layers[i];
         char name[96];
 #define NAME(what) ((void)snprintf(name, sizeof name, "blk.%d.%s", i, what), name)
         y->swa = i != 1;
-        y->attn_norm = vec(l, NAME("attn_norm.weight"), RF_HIDDEN, 1);
-        y->q_norm = vec(l, NAME("attn_q_norm.weight"), RF_DRAFT_HEAD, 1);
-        y->k_norm = vec(l, NAME("attn_k_norm.weight"), RF_DRAFT_HEAD, 1);
-        y->k_ctx_norm = vec(l, NAME("attn_k_ctx_norm.weight"), RF_DRAFT_HEAD, 1);
-        y->ctx_norm = vec(l, NAME("ctx_norm.weight"), RF_HIDDEN, 1);
-        y->ffn_norm = vec(l, NAME("ffn_norm.weight"), RF_HIDDEN, 1);
+        y->attn_norm = rf_loader_vector(l, NAME("attn_norm.weight"), RF_HIDDEN, 1, false);
+        y->q_norm = rf_loader_vector(l, NAME("attn_q_norm.weight"), RF_DRAFT_HEAD, 1, false);
+        y->k_norm = rf_loader_vector(l, NAME("attn_k_norm.weight"), RF_DRAFT_HEAD, 1, false);
+        y->k_ctx_norm =
+            rf_loader_vector(l, NAME("attn_k_ctx_norm.weight"), RF_DRAFT_HEAD, 1, false);
+        y->ctx_norm = rf_loader_vector(l, NAME("ctx_norm.weight"), RF_HIDDEN, 1, false);
+        y->ffn_norm = rf_loader_vector(l, NAME("ffn_norm.weight"), RF_HIDDEN, 1, false);
         host_mix(l, NAME("ctx_mix.weight"), y->ctx_mix);
         y->q = q8(l, NAME("attn_q.weight"), RF_HIDDEN, RF_Q_WIDTH);
         y->k = q8(l, NAME("attn_k.weight"), RF_HIDDEN, RF_KV_WIDTH);
@@ -250,35 +188,17 @@ static void load_tensors(struct loader *l)
     }
 }
 
-static bool upload(struct loader *l)
-{
-    struct rf_draft_model *m = l->m;
-    m->device_size = m->gguf.file_size - (size_t)(m->gguf.data - m->gguf.file);
-    void *device = nullptr;
-    if (!RF_HIP_CHECK(hipMalloc(&device, m->device_size))) {
-        fail(l, "cannot allocate %zu bytes of device memory", m->device_size);
-        return false;
-    }
-    m->device = device;
-    if (!rf_loader_upload(&m->gguf, m->gguf.data, m->device_size, m->device)) {
-        fail(l, "copying the drafter to the device failed");
-        return false;
-    }
-    return true;
-}
-
 /* The Markov head's w2 as Q8_0 (rf_markov_w2_quantize), which rf_markov_pick reads in half
  * the bytes (notes/2026-12-04-batch-segments.md). */
-static void quantize_w2(struct loader *l)
+static void quantize_w2(struct rf_loader *l, struct rf_draft_model *m)
 {
-    struct rf_draft_model *m = l->m;
     void *q = nullptr;
     void *d = nullptr;
     const size_t values = (size_t)RF_VOCAB * RF_DRAFT_RANK;
     if (!RF_HIP_CHECK(hipMalloc(&q, values)) ||
         !RF_HIP_CHECK(hipMalloc(&d, values / 32 * sizeof(uint16_t)))) {
         (void)RF_HIP_CHECK(hipFree(q));
-        fail(l, "cannot allocate the quantized Markov head");
+        rf_loader_fail(l, "cannot allocate the quantized Markov head");
         return;
     }
     m->markov_w2_q = q;
@@ -286,7 +206,7 @@ static void quantize_w2(struct loader *l)
     if (!RF_HIP_CHECK(rf_markov_w2_quantize(m->markov_w2, RF_VOCAB, m->markov_w2_q, m->markov_w2_d,
                                             nullptr)) ||
         !RF_HIP_CHECK(hipDeviceSynchronize())) {
-        fail(l, "quantizing the Markov head failed");
+        rf_loader_fail(l, "quantizing the Markov head failed");
     }
 }
 
@@ -298,20 +218,23 @@ bool rf_draft_model_load(const char *path, struct rf_draft_model **out, char *er
         (void)snprintf(error, error_size, "out of memory");
         return false;
     }
-    struct loader l = {.m = m, .error = error, .error_size = error_size, .ok = true};
+    struct rf_loader l = {
+        .g = &m->gguf, .arch = "dflash", .error = error, .error_size = error_size, .ok = true};
     if (!rf_gguf_open(path, &m->gguf, error, error_size)) {
         free(m);
         return false;
     }
-    check_header(&l);
+    check_header(&l, m);
     if (l.ok) {
-        load_tensors(&l); /* checks shapes before the copy */
+        load_tensors(&l, m); /* checks shapes before the copy */
     }
-    if (l.ok && upload(&l)) {
-        load_tensors(&l);
+    const bool copied = l.ok && rf_loader_copy(&l, &m->device_size);
+    m->device = l.device;
+    if (copied) {
+        load_tensors(&l, m);
     }
     if (l.ok) {
-        quantize_w2(&l);
+        quantize_w2(&l, m);
     }
     if (!l.ok) {
         rf_draft_model_free(m);

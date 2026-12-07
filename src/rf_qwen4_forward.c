@@ -7,11 +7,11 @@
 #include "rf_qwen4_forward_internal.h"
 
 #include "rf_kernels.h"
-#include "rf_model.h"
 #include "rf_ops.h"
 #include "rf_quant.h"
 #include "rf_qwen4.h"
 #include "rf_qwen4_ops.h"
+#include "rf_weight.h"
 
 #include <hip/hip_runtime_api.h>
 

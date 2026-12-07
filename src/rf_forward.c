@@ -6,6 +6,7 @@
 #include "rf_ops.h"
 #include "rf_quant.h"
 #include "rf_tier.h"
+#include "rf_weight.h"
 
 #include <hip/hip_runtime_api.h>
 

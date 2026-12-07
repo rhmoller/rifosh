@@ -9,7 +9,7 @@
  */
 
 #include "rf_gguf.h"
-#include "rf_model.h" /* struct rf_weight */
+#include "rf_weight.h"
 
 #include <stddef.h>
 #include <stdint.h>

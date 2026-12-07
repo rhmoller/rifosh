@@ -242,6 +242,10 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
   `test_out_of_memory`). Writes queued for each connection are not built: the kernel takes
   2.7 MB for a client that reads nothing, 13000 tokens of a stream
   ([why](2026-12-06-audit.md#finding-4-a-client-that-stops-reading)).
+- **One loader for the three kinds of file** (`rf_loader.h`): the checks of keys and tensors
+  and the device copy were there three times. `struct rf_weight` has a header of its own, and
+  Qwen4's files no longer include Inkling's model; `test_loader` tests the copy on a file made
+  in the test ([notes](2026-12-06-audit.md#finding-5-one-loader-for-the-three-kinds-of-file)).
 - **One speculative loop; Inkling drafts while sampling**: the loop was there twice, and
   Inkling's took no sampler. It is once now, over four functions of a model, tested without
   one; an Inkling server drafts sampled requests too, 1.02x (prose) to 1.44x (edits) the
