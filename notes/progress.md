@@ -263,6 +263,11 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
   including Inkling's headers: `kernels/inkling_common.h` has Inkling's part of
   `ops_common.h`, every kernel's code the same. The second made three exports file-local
   and moved the golden dumps' reader to `tests/`.
+- **Property tests and mutation testing** ([notes](2026-12-07-checks.md)): `RF_PROPERTY` in
+  the harness, with round trips and models for the cursor, JSON, HTTP heads, the tokenizer
+  and the byte-level table; `tools/mutate.py` mutates host C by its syntax tree and runs each
+  file's tests. 3217 mutants of 12 modules: 711 survived before, 538 now, held as a baseline
+  by the full gate (`tests/surviving_mutants.txt`, 535 not yet triaged).
 - **One speculative loop; Inkling drafts while sampling**: the loop was there twice, and
   Inkling's took no sampler. It is once now, over four functions of a model, tested without
   one; an Inkling server drafts sampled requests too, 1.02x (prose) to 1.44x (edits) the

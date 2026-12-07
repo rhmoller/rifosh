@@ -158,7 +158,7 @@ the time of each step.
 |---|---|---|
 | `quick` | format check, cppcheck, module boundaries, the release build and its unused exports, its tests without `slow` | while iterating |
 | `commit` (default) | format check, cppcheck, module boundaries, every preset built (so gcc `-fanalyzer` and clang-tidy too) and release's unused exports, then of the tests whose inputs changed (`--changed`, its default): release's but the long one (label `long`), asan's, msan's and tsan's but the model tests (label `model`, which release runs), and the fuzz corpus replay | before each commit, and all a merge to `main` needs |
-| `full` | every preset's every test, plus gcc's tests, each fuzz target for 10 seconds (`RIFOSH_FUZZ_SECONDS`), the coverage report and the benchmark comparison (`RIFOSH_SKIP_BENCH=1` leaves it out); 20 minutes and more, with the GPU to itself | at most once a week, or when asked for; never a condition for committing or merging |
+| `full` | every preset's every test, plus gcc's tests, each fuzz target for 10 seconds (`RIFOSH_FUZZ_SECONDS`), the coverage report, the surviving mutants against their baseline and the benchmark comparison (`RIFOSH_SKIP_BENCH=1` leaves it out); 20 minutes and more, with the GPU to itself | at most once a week, or when asked for; never a condition for committing or merging |
 
 The `tidy` preset is built but its tests are not run: they would repeat asan's without the
 sanitizers.
@@ -331,6 +331,28 @@ tools/coverage.sh 90            # also fail below 90% line coverage
 ```
 
 Coverage is of host C only.
+
+## Mutation testing
+
+Coverage says a line ran; mutation testing says whether the tests would notice it going wrong.
+
+```sh
+tools/mutate.py src/rf_json.c            # every mutant of one file
+tools/mutate.py --function rf_http_parse src/rf_http.c
+tools/mutate.py --baseline               # every module listed in it, as the full gate runs it
+```
+
+It walks a file's syntax tree (libclang) for the places a small bug could go: a relational
+operator turned into its neighbour or its negation, `+` into `-`, `&&` into `||`, a compound
+assignment reversed, a `!` dropped, `++` into `--`, `true` into `false`. Each mutant is built
+in a copy of the tree (`build/mutate/w<i>/`, the `mutate` preset: host only, ASan and UBSan,
+no `-Werror`) and the tests of that file run (`TESTS` in the script). The working tree is
+never written. A survivor is a bug the tests would miss, or a change that changes nothing (an
+equivalent mutant): those stay listed in `tests/surviving_mutants.txt`, each with why, and
+`--baseline` fails on a survivor not listed there and on a listed one that now dies. The
+first run builds the copies (a minute each, 8 at a time by default); after that, a mutant
+takes about a second. Host C only: the kernels are held to their CPU references and the
+golden dumps instead.
 
 ## Toolchain notes
 

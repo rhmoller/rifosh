@@ -131,6 +131,15 @@
                 "RIFOSH_FUZZ": "ON",
                 "RIFOSH_SANITIZE": "address;undefined"
             }
+        },
+        {
+            "name": "mutate",
+            "displayName": "clang, AddressSanitizer + UBSan without -Werror, host code only, for tools/mutate.py",
+            "inherits": "sanitizer",
+            "cacheVariables": {
+                "RIFOSH_SANITIZE": "address;undefined",
+                "RIFOSH_WERROR": "OFF"
+            }
         }
     ],
     "buildPresets": [
@@ -165,6 +174,10 @@
         {
             "name": "fuzz",
             "configurePreset": "fuzz"
+        },
+        {
+            "name": "mutate",
+            "configurePreset": "mutate"
         }
     ],
     "testPresets": [
@@ -218,6 +231,11 @@
             "name": "fuzz",
             "inherits": "base",
             "configurePreset": "fuzz"
+        },
+        {
+            "name": "mutate",
+            "inherits": "base",
+            "configurePreset": "mutate"
         }
     ],
     "workflowPresets": [

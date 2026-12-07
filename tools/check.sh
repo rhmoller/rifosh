@@ -16,7 +16,8 @@
 #             changed (--changed is its default). Before each commit, and all a merge to main
 #             needs: seconds when no test's inputs changed, ~5 minutes at most.
 #   full      every preset's every test, plus gcc's tests, a short fuzz run per target, the
-#             coverage report and the benchmark comparison: 20 minutes and more, the model's
+#             coverage report, the mutants that survive the tests against their baseline
+#             (tools/mutate.py) and the benchmark comparison: 20 minutes and more, the model's
 #             tests holding the GPU (stop a running server first). At most once a week, or
 #             when asked for; never a condition for committing or merging.
 #   --changed     run only the tests whose inputs changed since they last passed in that
@@ -268,6 +269,7 @@ if [[ $tier == full ]]; then
         step "fuzz: $target for ${fuzz_seconds}s" tools/fuzz.sh "$target" "$fuzz_seconds"
     done
     step "coverage" tools/coverage.sh
+    step "mutants" tools/mutate.py --baseline
     if [[ -z ${RIFOSH_SKIP_BENCH:-} ]]; then
         step "bench vs baseline" tools/bench.sh
     fi

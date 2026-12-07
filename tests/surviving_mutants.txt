@@ -1,0 +1,551 @@
+# Mutants the tests do not kill (tools/mutate.py --baseline; the full gate runs it).
+#
+# One line a mutant: FILE: FUNCTION: OLD -> NEW: the source line. `  # why` after a line says
+# why it stays: an equivalent mutant (the change changes no output), or a test not worth its
+# cost. --baseline fails on a survivor not listed here, and on a line here that now dies.
+#
+# The lines under "Not triaged" were the survivors when the baseline was made (2026-12-07,
+# 538 of 3217 mutants): each is a missing test or an equivalent mutant, not yet told apart.
+# Taking one means a test that kills it (and its line goes) or a reason beside it.
+
+# Triaged
+src/rf_http.c: request_line: < -> <=: while (i < line.n && is_tchar((unsigned char)line.p[i])) {  # reads the line end, never a tchar
+src/rf_http.c: request_line: >= -> >: if (i == 0 || i >= line.n || line.p[i] != ' ') {  # at i == line.n it reads the line end, never ' ': BAD either way
+src/rf_http.c: request_line: >= -> >: if (i == target || i >= line.n || line.p[i] != ' ') {  # at i == line.n it reads the line end, never ' ': BAD either way
+
+# Not triaged
+src/rf_buf.c: reserve: > -> <=: capacity = capacity > SIZE_MAX / 2 ? need : capacity * 2;
+src/rf_buf.c: reserve: <= -> <: if (need <= b->capacity) {
+src/rf_buf.c: reserve: false #2 -> true: return false;
+src/rf_buf.c: reserve: > -> >=: if (extra > SIZE_MAX - b->length - 1) {
+src/rf_buf.c: reserve: < -> <=: while (capacity < need) {
+src/rf_buf.c: reserve: > -> >=: capacity = capacity > SIZE_MAX / 2 ? need : capacity * 2;
+src/rf_buf.c: rf_buf_append: > -> >=: if (n > 0) {
+src/rf_buf.c: rf_buf_printf: < -> <=: if (n < 0) {
+src/rf_chat.c: same_value: || -> &&: if (a == nullptr || b == nullptr || a->type != b->type) {
+src/rf_chat.c: same_value: || #2 -> &&: if (a == nullptr || b == nullptr || a->type != b->type) {
+src/rf_chat.c: same_value: false -> true: return false;
+src/rf_chat.c: same_value: == -> !=: return a->type == RF_JSON_NUMBER && a->number == b->number;
+src/rf_chat.c: same_value: && -> ||: return a->type == RF_JSON_NUMBER && a->number == b->number;
+src/rf_chat.c: same_value: == #2 -> !=: return a->type == RF_JSON_NUMBER && a->number == b->number;
+src/rf_chat.c: is_python_space: || #2 -> &&: return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
+src/rf_chat.c: is_python_space: || #3 -> &&: return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
+src/rf_chat.c: is_python_space: || #4 -> &&: return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
+src/rf_chat.c: is_python_space: || #5 -> &&: return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
+src/rf_chat.c: effort_message: < -> <=: while (start < end && is_python_space(eff->text[start])) {
+src/rf_chat.c: effort_message: > -> >=: while (end > start && is_python_space(eff->text[end - 1])) {
+src/rf_buf.c: rf_buf_truncate: <= -> <: if (b->data != nullptr && length <= b->length) {
+src/rf_chat.c: key_order: < -> <=: const size_t n = a->key_length < b->key_length ? a->key_length : b->key_length;
+src/rf_chat.c: key_order: < -> >=: const size_t n = a->key_length < b->key_length ? a->key_length : b->key_length;
+src/rf_chat.c: key_order: > -> <=: return (a->key_length > b->key_length) - (a->key_length < b->key_length);
+src/rf_chat.c: key_order: > -> >=: return (a->key_length > b->key_length) - (a->key_length < b->key_length);
+src/rf_chat.c: key_order: - -> +: return (a->key_length > b->key_length) - (a->key_length < b->key_length);
+src/rf_chat.c: key_order: < -> >=: return (a->key_length > b->key_length) - (a->key_length < b->key_length);
+src/rf_chat.c: key_order: < -> <=: return (a->key_length > b->key_length) - (a->key_length < b->key_length);
+src/rf_chat.c: sorted_args: > -> >=: (const struct rf_json **)malloc((args->count > 0 ? args->count : 1) * sizeof *m);
+src/rf_chat.c: sorted_args: false -> true: return false;
+src/rf_chat.c: sorted_args: && -> ||: for (const struct rf_json *c = args->first; c != nullptr && n < args->count; c = c->next) {
+src/rf_chat.c: sorted_args: < -> <=: for (const struct rf_json *c = args->first; c != nullptr && n < args->count; c = c->next) {
+src/rf_chat.c: tool_call: > -> >=: if (is_string(args) && args->length > 0) {
+src/rf_chat.c: header: || -> &&: if (!string_is(role, "tool") || !truthy(id)) {
+src/rf_chat.c: header: || #2 -> &&: if (!string_is(rf_json_get(prev, "role"), "assistant") || !truthy(calls) ||
+src/rf_chat.c: header: || -> &&: if (!string_is(rf_json_get(prev, "role"), "assistant") || !truthy(calls) ||
+src/rf_chat.c: content_part: || -> &&: if (string_is(type, "image") || string_is(type, "input_image") ||
+src/rf_chat.c: content_part: || #2 -> &&: if (string_is(type, "image") || string_is(type, "input_image") ||
+src/rf_chat.c: content_part: || -> &&: if (string_is(type, "audio") || string_is(type, "input_audio") ||
+src/rf_chat.c: content_part: || #2 -> &&: if (string_is(type, "audio") || string_is(type, "input_audio") ||
+src/rf_chat.c: render_inkling: || -> &&: if (messages == nullptr || messages->type != RF_JSON_ARRAY) {
+src/rf_chat.c: render_inkling: false -> true: return false;
+src/rf_chat.c: render_inkling: || -> &&: const bool failed = head.failed || out->failed;
+src/rf_chat.c: sequence: < -> <=: if (c < 0x80) {
+src/rf_chat.c: sequence: & -> |: cp = c & 0x1Fu;
+src/rf_chat.c: sequence: & -> |: cp = c & 0x0Fu;
+src/rf_chat.c: sequence: & -> |: cp = (cp << 6) | (s[k] & 0x3Fu);
+src/rf_chat.c: sequence: < -> <=: if (cp < min || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
+src/rf_chat.c: sequence: || -> &&: if (cp < min || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
+src/rf_chat.c: sequence: > -> >=: if (cp < min || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
+src/rf_chat.c: sequence: || #2 -> &&: if (cp < min || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
+src/rf_chat.c: sequence: >= -> >: if (cp < min || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
+src/rf_chat.c: sequence: <= -> <: if (cp < min || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
+src/rf_chat.c: rf_chat_stream_free: < -> <=: for (uint32_t i = 0; i < s->n_calls; i++) {
+src/rf_chat.c: end_tool: true -> false: rf_utf8_drain(&s->json, &text, true);
+src/rf_chat.c: end_tool: && -> ||: if (is_string(name) && args != nullptr && args->type == RF_JSON_OBJECT &&
+src/rf_chat.c: end_tool: < -> <=: s->n_calls < RF_CHAT_MAX_TOOL_CALLS) {
+src/rf_chat.c: flush_block: true -> false: rf_utf8_drain(&s->pending, &s->reasoning, true);
+src/rf_chat.c: is_other_role: ++ -> --: for (size_t i = 0; i < sizeof s->sp.others / sizeof s->sp.others[0]; i++) {
+src/rf_chat.c: special: true -> false: return true;
+src/rf_chat.c: rf_chat_stream_token: false -> true: rf_utf8_drain(&s->pending, &s->reasoning, false);
+src/rf_chat.c: rf_chat_stream_finish: == -> !=: if (s->state == TOOL) {
+src/rf_chat.c: rf_chat_stream_finish: true -> false: rf_utf8_drain(&s->json, &s->content, true);
+src/rf_chat.c: partial_suffix: > -> >=: for (size_t k = len > 0 ? len - 1 : 0; k > best; k--) {
+src/rf_chat.c: partial_suffix: - -> +: for (size_t k = len > 0 ? len - 1 : 0; k > best; k--) {
+src/rf_chat.c: partial_suffix: > #2 -> >=: for (size_t k = len > 0 ? len - 1 : 0; k > best; k--) {
+src/rf_chat.c: rf_stop_feed: > -> >=: for (size_t i = 0; len > 0 && i + len <= st->held.length && i < first; i++) {
+src/rf_chat.c: rf_stop_feed: < -> <=: for (size_t i = 0; len > 0 && i + len <= st->held.length && i < first; i++) {
+src/rf_chat.c: rf_stop_feed: ++ -> --: for (size_t i = 0; len > 0 && i + len <= st->held.length && i < first; i++) {
+src/rf_chat_qwen4.c: starts: >= -> >: return (size_t)(end - p) >= n && memcmp(p, prefix, n) == 0;
+src/rf_chat_qwen4.c: code_point: >= -> >: if (c >= 0xF0) {
+src/rf_chat_qwen4.c: code_point: & -> |: cp = c & 0x07U;
+src/rf_chat_qwen4.c: code_point: >= -> >: } else if (c >= 0xE0) {
+src/rf_chat_qwen4.c: code_point: >= -> >: } else if (c >= 0xC0) {
+src/rf_chat_qwen4.c: code_point: & -> |: cp = c & 0x1FU;
+src/rf_chat_qwen4.c: python_space: >= -> >: return (cp >= 0x09 && cp <= 0x0D) || (cp >= 0x1C && cp <= 0x20) || cp == 0x85 || cp == 0xA0 ||
+src/rf_chat_qwen4.c: python_space: <= -> <: return (cp >= 0x09 && cp <= 0x0D) || (cp >= 0x1C && cp <= 0x20) || cp == 0x85 || cp == 0xA0 ||
+src/rf_chat_qwen4.c: python_space: >= #2 -> >: return (cp >= 0x09 && cp <= 0x0D) || (cp >= 0x1C && cp <= 0x20) || cp == 0x85 || cp == 0xA0 ||
+src/rf_chat_qwen4.c: python_space: || #3 -> &&: return (cp >= 0x09 && cp <= 0x0D) || (cp >= 0x1C && cp <= 0x20) || cp == 0x85 || cp == 0xA0 ||
+src/rf_chat_qwen4.c: python_space: || #4 -> &&: return (cp >= 0x09 && cp <= 0x0D) || (cp >= 0x1C && cp <= 0x20) || cp == 0x85 || cp == 0xA0 ||
+src/rf_chat_qwen4.c: python_space: || -> &&: cp == 0x1680 || (cp >= 0x2000 && cp <= 0x200A) || cp == 0x2028 || cp == 0x2029 ||
+src/rf_chat_qwen4.c: python_space: >= -> >: cp == 0x1680 || (cp >= 0x2000 && cp <= 0x200A) || cp == 0x2028 || cp == 0x2029 ||
+src/rf_chat_qwen4.c: python_space: <= -> <: cp == 0x1680 || (cp >= 0x2000 && cp <= 0x200A) || cp == 0x2028 || cp == 0x2029 ||
+src/rf_chat_qwen4.c: python_space: <= -> >: cp == 0x1680 || (cp >= 0x2000 && cp <= 0x200A) || cp == 0x2028 || cp == 0x2029 ||
+src/rf_chat_qwen4.c: python_space: || #2 -> &&: cp == 0x1680 || (cp >= 0x2000 && cp <= 0x200A) || cp == 0x2028 || cp == 0x2029 ||
+src/rf_chat_qwen4.c: python_space: || #3 -> &&: cp == 0x1680 || (cp >= 0x2000 && cp <= 0x200A) || cp == 0x2028 || cp == 0x2029 ||
+src/rf_chat_qwen4.c: python_space: || #4 -> &&: cp == 0x1680 || (cp >= 0x2000 && cp <= 0x200A) || cp == 0x2028 || cp == 0x2029 ||
+src/rf_chat_qwen4.c: python_space: || -> &&: cp == 0x202F || cp == 0x205F || cp == 0x3000;
+src/rf_chat_qwen4.c: space_before: < -> <=: while (i < n) {
+src/rf_chat_qwen4.c: space_before: - -> +: if (!python_space(code_point((const unsigned char *)s + i, n - i, &len))) {
+src/rf_chat_qwen4.c: space_after: - -> +: const bool space = python_space(code_point((const unsigned char *)s + i, n - i, &len));
+src/rf_chat_qwen4.c: trim_from: || -> &&: if (s == nullptr || n == 0) {
+src/rf_chat_qwen4.c: trim_from: - -> +: memmove(s, s + lead, end - lead);
+src/rf_chat_qwen4.c: render_content: < -> >=: for (size_t i = 0; i < sizeof media / sizeof media[0]; i++) {
+src/rf_chat_qwen4.c: render_content: ++ -> --: for (size_t i = 0; i < sizeof media / sizeof media[0]; i++) {
+src/rf_chat_qwen4.c: render_reasoning: false -> true: return false;
+src/rf_chat_qwen4.c: render_tools: != -> ==: if (string_is(rf_json_get(tool, "type"), "function") && fn != nullptr) {
+src/rf_chat_qwen4.c: same_key: == -> !=: return a->key_length == b->key_length && memcmp(a->key, b->key, a->key_length) == 0;
+src/rf_chat_qwen4.c: render_arguments: ! -> (nothing): for (const struct rf_json *b = args->first; b != a && !earlier; b = b->next) {
+src/rf_chat_qwen4.c: render_tool_calls: && -> ||: } else if (name != nullptr && name->type == RF_JSON_NULL) {
+src/rf_chat_qwen4.c: render_tool_calls: != -> ==: } else if (name != nullptr) {
+src/rf_chat_qwen4.c: id_text: false -> true: return false;
+src/rf_chat_qwen4.c: call_position: || -> &&: if (calls == nullptr || calls->type != RF_JSON_ARRAY || !id_text(cid, &want, &want_length)) {
+src/rf_chat_qwen4.c: call_position: - -> (nothing): return -1;
+src/rf_chat_qwen4.c: call_position: || -> &&: if (!is_object(call) || is_none(id)) {
+src/rf_chat_qwen4.c: media_result: != -> ==: for (const struct rf_json *part = content->first; part != nullptr; part = part->next) {
+src/rf_chat_qwen4.c: media_result: && -> ||: !(is_object(part) && string_is(rf_json_get(part, "type"), "text"))) {
+src/rf_chat_qwen4.c: media_result: true #2 -> false: return true;
+src/rf_chat_qwen4.c: sort_run: ++ -> --: for (size_t i = 1; i < n; i++) {
+src/rf_chat_qwen4.c: sort_run: > #2 -> >=: for (; j > 0 && run[j - 1].position > p.position; j--) {
+src/rf_chat_qwen4.c: order_messages: false -> true: bool unresolved = false;
+src/rf_chat_qwen4.c: order_messages: + -> -: if (m != nullptr && n + n_run == room) {
+src/rf_chat_qwen4.c: render_assistant: false -> true: return false;
+src/rf_chat_qwen4.c: render_assistant: false #2 -> true: return false;
+src/rf_chat_qwen4.c: render_messages: > -> >=: const size_t count = messages->count > 0 ? messages->count : 1;
+src/rf_chat_qwen4.c: render_messages: && -> ||: bool ok = order != nullptr && run != nullptr;
+src/rf_chat_qwen4.c: render_messages: false -> true: bool any_user = false;
+src/rf_chat_qwen4.c: render_messages: || -> &&: const bool keep = preserve_thinking || !any_user || i >= last_user;
+src/rf_chat_qwen4.c: render_messages: >= -> >: const bool keep = preserve_thinking || !any_user || i >= last_user;
+src/rf_chat_qwen4.c: rf_chat_render_qwen4: || -> &&: if (messages == nullptr || messages->type != RF_JSON_ARRAY) {
+src/rf_chat_qwen4.c: string_type: == -> !=: if (type == nullptr || type->type != RF_JSON_ARRAY) {
+src/rf_chat_qwen4.c: string_type: != -> ==: if (type == nullptr || type->type != RF_JSON_ARRAY) {
+src/rf_chat_qwen4.c: string_type: || -> &&: if (type == nullptr || type->type != RF_JSON_ARRAY) {
+src/rf_chat_qwen4.c: string_type: != -> ==: for (const struct rf_json *t = type->first; t != nullptr; t = t->next) {
+src/rf_chat_qwen4.c: string_type: true #2 -> false: return true;
+src/rf_chat_qwen4.c: string_type: false #2 -> true: return false;
+src/rf_chat_qwen4.c: find_tool: || -> &&: if (tools == nullptr || tools->type != RF_JSON_ARRAY) {
+src/rf_chat_qwen4.c: find_tool: && -> ||: if (is_string(n) && n->length == length && memcmp(n->text, name, length) == 0) {
+src/rf_chat_qwen4.c: find_tool: && #2 -> ||: if (is_string(n) && n->length == length && memcmp(n->text, name, length) == 0) {
+src/rf_chat_qwen4.c: until: >= -> >: for (const char *q = *p; (size_t)(end - q) >= k; q++) {
+src/rf_chat_qwen4.c: until: false -> true: return false;
+src/rf_chat_qwen4.c: parse_call: || -> &&: if (!until(&p, end, ">", &name, &name_length) || s->n_calls == RF_CHAT_MAX_TOOL_CALLS) {
+src/rf_chat_qwen4.c: parse_call: false #2 -> true: return false;
+src/rf_chat_qwen4.c: parse_call: && -> ||: p += p < end && *p == '\n';
+src/rf_chat_qwen4.c: parse_call: < -> <=: p += p < end && *p == '\n';
+src/rf_chat_qwen4.c: parse_call: && -> ||: value_length -= value_length > 0 && value[value_length - 1] == '\n';
+src/rf_chat_qwen4.c: parse_call: > -> >=: value_length -= value_length > 0 && value[value_length - 1] == '\n';
+src/rf_chat_qwen4.c: end_block: true -> false: feed_text(s, "", 0, true);
+src/rf_chat_qwen4.c: end_call: true -> false: rf_utf8_drain(&s->json, &text, true);
+src/rf_chat_qwen4.c: rf_chat_qwen4_token: false -> true: end_block(s, false);
+src/rf_chat_qwen4.c: rf_chat_qwen4_token: false #2 -> true: end_block(s, false);
+src/rf_chat_qwen4.c: rf_chat_qwen4_token: false -> true: feed_text(s, bytes, n, false);
+src/rf_gguf.c: fail: > -> >=: if (error != nullptr && error_size > 0) {
+src/rf_gguf.c: fail: && -> ||: if (error != nullptr && error_size > 0) {
+src/rf_gguf.c: read_string: || -> &&: if (!rf_cursor_read_u64(c, &size) || size > rf_cursor_remaining(c) ||
+src/rf_gguf.c: read_string: > -> >=: if (!rf_cursor_read_u64(c, &size) || size > rf_cursor_remaining(c) ||
+src/rf_gguf.c: read_scalar: false #3 -> true: return false;
+src/rf_gguf.c: read_array: false -> true: return false;
+src/rf_gguf.c: read_array: false #2 -> true: return false;
+src/rf_gguf.c: read_array: > -> >=: if (n == 0 || count > rf_cursor_remaining(c) / n ||
+src/rf_gguf.c: read_array: / -> *: if (n == 0 || count > rf_cursor_remaining(c) / n ||
+src/rf_gguf.c: read_array: < #2 -> >=: for (uint64_t i = 0; i < count; i++) {
+src/rf_gguf.c: read_array: ++ #2 -> --: for (uint64_t i = 0; i < count; i++) {
+src/rf_gguf.c: read_array: false #3 -> true: return false;
+src/rf_gguf.c: parse_kv: ++ -> --: for (size_t j = 0; j < i; j++) {
+src/rf_gguf.c: parse_kv: > -> >=: (int)(kv->key.size > 200 ? 200 : kv->key.size), kv->key.data);
+src/rf_gguf.c: parse_kv: > -> <=: (int)(kv->key.size > 200 ? 200 : kv->key.size), kv->key.data);
+src/rf_gguf.c: parse_kv: > -> <=: (int)(kv->key.size > 200 ? 200 : kv->key.size), kv->key.data, type);
+src/rf_gguf.c: parse_kv: > -> >=: (int)(kv->key.size > 200 ? 200 : kv->key.size), kv->key.data, type);
+src/rf_gguf.c: parse_kv: false -> true: bool ok = false;
+src/rf_gguf.c: element_count: >= -> >: if (t->ne[d] >= (uint64_t)INT64_MAX) {
+src/rf_gguf.c: element_count: / -> *: if (t->ne[d] != 0 && n > ((uint64_t)INT64_MAX - 1) / t->ne[d]) {
+src/rf_gguf.c: element_count: false -> true: return false;
+src/rf_gguf.c: element_count: > -> >=: if (t->ne[d] != 0 && n > ((uint64_t)INT64_MAX - 1) / t->ne[d]) {
+src/rf_gguf.c: element_count: - -> +: if (t->ne[d] != 0 && n > ((uint64_t)INT64_MAX - 1) / t->ne[d]) {
+src/rf_gguf.c: size_tensor: > -> >=: if (blocks > SIZE_MAX / block_bytes) {
+src/rf_gguf.c: read_tensor_name: > -> <=: if (t->name.size > 0 && memchr(t->name.data, '\0', t->name.size) != nullptr) {
+src/rf_gguf.c: read_tensor_name: > -> >=: if (t->name.size > 0 && memchr(t->name.data, '\0', t->name.size) != nullptr) {
+src/rf_gguf.c: read_tensor_name: ++ -> --: for (size_t j = 0; j < i; j++) {
+src/rf_gguf.c: parse_tensor_info: > -> >=: if (t->ndim < 1 || t->ndim > RF_GGUF_MAX_DIMS) {
+src/rf_gguf.c: align_up: > -> >=: if (n > SIZE_MAX - (a - 1)) {
+src/rf_gguf.c: align_up: - -> +: if (n > SIZE_MAX - (a - 1)) {
+src/rf_gguf.c: align_up: false -> true: return false;
+src/rf_gguf.c: place_tensors: > -> >=: if (expected > data_size || t->size > data_size - expected) {
+src/rf_gguf.c: rf_gguf_parse: > -> <=: if (error != nullptr && error_size > 0) {
+src/rf_gguf.c: rf_gguf_parse: && -> ||: if (error != nullptr && error_size > 0) {
+src/rf_gguf.c: rf_gguf_parse: != -> ==: if (error != nullptr && error_size > 0) {
+src/rf_gguf.c: rf_gguf_parse: > -> >=: if (error != nullptr && error_size > 0) {
+src/rf_gguf.c: rf_gguf_parse: / -> *: if (kv_count > rf_cursor_remaining(&c) / 13 || tensor_count > rf_cursor_remaining(&c) / 24) {
+src/rf_gguf.c: rf_gguf_parse: / #2 -> *: if (kv_count > rf_cursor_remaining(&c) / 13 || tensor_count > rf_cursor_remaining(&c) / 24) {
+src/rf_gguf.c: rf_gguf_parse: > -> >=: g.tensors = calloc(g.tensor_count > 0 ? g.tensor_count : 1, sizeof *g.tensors);
+src/rf_gguf.c: rf_gguf_parse: && -> ||: bool ok = g.kv != nullptr && g.tensors != nullptr;
+src/rf_gguf.c: rf_gguf_parse: > -> >=: g.kv = calloc(g.kv_count > 0 ? g.kv_count : 1, sizeof *g.kv);
+src/rf_gguf.c: rf_gguf_parse: ! -> (nothing): if (!ok) {
+src/rf_gguf.c: rf_gguf_open: < -> <=: if (fd < 0) {
+src/rf_gguf.c: rf_gguf_open: <= -> <: if (st.st_size <= 0 || (uint64_t)st.st_size > SIZE_MAX) {
+src/rf_gguf.c: rf_gguf_open: || -> &&: if (st.st_size <= 0 || (uint64_t)st.st_size > SIZE_MAX) {
+src/rf_gguf.c: rf_gguf_open: > -> >=: if (st.st_size <= 0 || (uint64_t)st.st_size > SIZE_MAX) {
+src/rf_gguf.c: rf_gguf_release: || -> &&: if (gguf->mapping == nullptr || size <= 0 || at > gguf->file_size || n > gguf->file_size - at) {
+src/rf_gguf.c: rf_gguf_release: <= -> <: if (gguf->mapping == nullptr || size <= 0 || at > gguf->file_size || n > gguf->file_size - at) {
+src/rf_gguf.c: rf_gguf_release: || #2 -> &&: if (gguf->mapping == nullptr || size <= 0 || at > gguf->file_size || n > gguf->file_size - at) {
+src/rf_gguf.c: rf_gguf_release: > -> >=: if (gguf->mapping == nullptr || size <= 0 || at > gguf->file_size || n > gguf->file_size - at) {
+src/rf_gguf.c: rf_gguf_release: - -> +: const size_t lo = (at + page - 1) / page * page; /* the mapping is page aligned */
+src/rf_gguf.c: rf_gguf_release: * -> /: const size_t lo = (at + page - 1) / page * page; /* the mapping is page aligned */
+src/rf_gguf.c: rf_gguf_release: > -> >=: if (hi > lo) {
+src/rf_gguf.c: rf_gguf_free: != -> ==: if (gguf->mapping != nullptr) {
+src/rf_gguf.c: rf_gguf_release: + -> -: (void)madvise((uint8_t *)gguf->mapping + lo, hi - lo, MADV_DONTNEED);
+src/rf_gguf.c: rf_gguf_release: - -> +: (void)madvise((uint8_t *)gguf->mapping + lo, hi - lo, MADV_DONTNEED);
+src/rf_gguf.c: rf_gguf_get_uint: < -> <=: if (kv->value.i < 0) {
+src/rf_gguf.c: rf_gguf_get_uint: false #3 -> true: return false;
+src/rf_gguf.c: rf_gguf_get_float: false -> true: return false;
+src/rf_gguf.c: rf_gguf_get_uint: true #2 -> false: return true;
+src/rf_gguf.c: rf_gguf_get_float: || -> &&: if (kv == nullptr || (kv->type != RF_GGUF_F32 && kv->type != RF_GGUF_F64)) {
+src/rf_http.c: lower: <= -> <: return c >= 'A' && c <= 'Z' ? (char)(c - 'A' + 'a') : c;
+src/rf_http.c: equals_ignoring_case: ++ -> --: for (size_t i = 0; i < n; i++) {
+src/rf_http.c: rf_http_span_is: && -> ||: return s.n == strlen(text) && memcmp(s.p, text, s.n) == 0;
+src/rf_http.c: next_line: > -> >=: if (stop > *at && buf[stop - 1] == '\r') {
+src/rf_http.c: request_line: || -> &&: if (i == 0 || i >= line.n || line.p[i] != ' ') {
+src/rf_http.c: request_line: < -> <=: while (i < line.n && line.p[i] > ' ' && line.p[i] < 0x7F) {
+src/rf_http.c: request_line: || #2 -> &&: if (i == 0 || i >= line.n || line.p[i] != ' ') {
+src/rf_http.c: request_line: || -> &&: if (i == target || i >= line.n || line.p[i] != ' ') {
+src/rf_http.c: request_line: < #2 -> <=: while (i < line.n && line.p[i] > ' ' && line.p[i] < 0x7F) {
+src/rf_http.c: request_line: || #2 -> &&: if (i == target || i >= line.n || line.p[i] != ' ') {
+src/rf_http.c: header_line: < -> <=: while (i < line.n && is_tchar((unsigned char)line.p[i])) {
+src/rf_http.c: header_line: >= -> >: if (i == 0 || i >= line.n || line.p[i] != ':') {
+src/rf_http.c: header_line: < -> <=: while (start < end && (line.p[start] == ' ' || line.p[start] == '\t')) {
+src/rf_http.c: header_line: ++ -> --: for (size_t k = start; k < end; k++) {
+src/rf_http.c: parse_length: > #2 -> >=: if (v.p[i] < '0' || v.p[i] > '9' || n > (SIZE_MAX - 9) / 10) {
+src/rf_http.c: list_has: < -> <=: while (i < v.n && (v.p[i] == ' ' || v.p[i] == '\t' || v.p[i] == ',')) {
+src/rf_http.c: list_has: > -> >=: if (i > start &&
+src/rf_http.c: framing: < -> <=: for (size_t i = 0; i < req->n_headers; i++) {
+src/rf_http.c: rf_http_parse: < -> <=: const size_t scan = length < RF_HTTP_MAX_HEAD ? length : RF_HTTP_MAX_HEAD;
+src/rf_http.c: rf_http_header: < -> <=: for (size_t i = 0; i < req->n_headers; i++) {
+src/rf_json.c: arena_alloc: - -> +: n = (n + alignof(max_align_t) - 1) & ~(alignof(max_align_t) - 1);
+src/rf_json.c: arena_alloc: < -> <=: if (b == nullptr || b->size - b->used < n) {
+src/rf_json.c: arena_alloc: > -> >=: const size_t size = n > BLOCK_BYTES ? n : BLOCK_BYTES;
+src/rf_json.c: fail: == -> !=: if (p->error == nullptr) {
+src/rf_json.c: literal: - -> +: if (p->n - p->i < len || memcmp(p->s + p->i, word, len) != 0) {
+src/rf_json.c: literal: || -> &&: if (p->n - p->i < len || memcmp(p->s + p->i, word, len) != 0) {
+src/rf_json.c: utf8_length: < -> <=: if (c < 0x80) {
+src/rf_json.c: utf8_length: < -> <=: if (cp < min || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
+src/rf_json.c: utf8_length: > -> >=: if (cp < min || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
+src/rf_json.c: utf8_length: <= -> <: if (cp < min || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
+src/rf_json.c: put_utf8: < -> <=: if (cp < 0x80) {
+src/rf_json.c: put_utf8: < -> <=: if (cp < 0x800) {
+src/rf_json.c: put_utf8: < -> <=: if (cp < 0x10000) {
+src/rf_json.c: hex4: < -> <=: if (p->n - p->i < 4) {
+src/rf_json.c: hex4: - -> +: if (p->n - p->i < 4) {
+src/rf_json.c: hex4: && -> ||: } else if (c >= 'A' && c <= 'F') {
+src/rf_json.c: unicode_escape: <= -> <: if (hi >= 0xDC00 && hi <= 0xDFFF) {
+src/rf_json.c: unicode_escape: > -> >=: if (hi < 0xD800 || hi > 0xDBFF) {
+src/rf_json.c: unicode_escape: - -> +: if (p->n - p->i < 2 || p->s[p->i] != '\\' || p->s[p->i + 1] != 'u') {
+src/rf_json.c: unicode_escape: || -> &&: if (p->n - p->i < 2 || p->s[p->i] != '\\' || p->s[p->i + 1] != 'u') {
+src/rf_json.c: unicode_escape: < -> <=: if (p->n - p->i < 2 || p->s[p->i] != '\\' || p->s[p->i + 1] != 'u') {
+src/rf_json.c: unicode_escape: || #2 -> &&: if (p->n - p->i < 2 || p->s[p->i] != '\\' || p->s[p->i + 1] != 'u') {
+src/rf_json.c: unicode_escape: false #2 -> true: return false;
+src/rf_json.c: unicode_escape: < -> <=: if (lo < 0xDC00 || lo > 0xDFFF) {
+src/rf_json.c: unicode_escape: > -> >=: if (lo < 0xDC00 || lo > 0xDFFF) {
+src/rf_json.c: unicode_escape: - -> +: *cp = 0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00);
+src/rf_json.c: string: < -> <=: while (end < p->n && p->s[end] != '"') {
+src/rf_json.c: string: >= -> >: if (end >= p->n) {
+src/rf_json.c: string: < -> <=: end += p->s[end] == '\\' && end + 1 < p->n ? 2 : 1;
+src/rf_json.c: string: + -> -: end += p->s[end] == '\\' && end + 1 < p->n ? 2 : 1;
+src/rf_json.c: string: - -> +: char *d = arena_alloc(p->doc, end - p->i + 1);
+src/rf_json.c: string: - -> +: const size_t k = utf8_length((const unsigned char *)p->s + p->i, end - p->i);
+src/rf_json.c: string: false -> true: return false;
+src/rf_json.c: digit_run: >= -> >: if (p->i >= p->n || !is_digit(p->s[p->i])) {
+src/rf_json.c: integer_part: < -> <=: if (p->i < p->n && p->s[p->i] == '-') {
+src/rf_json.c: digit_run: < -> <=: while (p->i < p->n && is_digit(p->s[p->i])) {
+src/rf_json.c: integer_part: < -> <=: if (p->i < p->n && p->s[p->i] == '0') {
+src/rf_json.c: fraction_and_exponent: < -> <=: if (p->i < p->n && p->s[p->i] == '.') {
+src/rf_json.c: fraction_and_exponent: < -> <=: if (p->i < p->n && (p->s[p->i] == 'e' || p->s[p->i] == 'E')) {
+src/rf_json.c: fraction_and_exponent: < -> <=: if (p->i < p->n && (p->s[p->i] == '+' || p->s[p->i] == '-')) {
+src/rf_json.c: number: true -> false: bool integer = true;
+src/rf_json.c: after_value: >= -> >: if (p->i >= p->n) {
+src/rf_json.c: member_key: >= -> >: if (p->i >= p->n || p->s[p->i] != ':') {
+src/rf_json.c: member_key: || -> &&: if (p->i >= p->n || p->s[p->i] != ':') {
+src/rf_json.c: member_key: >= -> >: if (p->i >= p->n) {
+src/rf_json.c: open_container: < -> <=: *empty = p->i < p->n && p->s[p->i] == (c == '[' ? ']' : '}');
+src/rf_json.c: parse: false -> true: bool empty = false;
+src/rf_json.c: parse: false #2 -> true: return false;
+src/rf_json.c: parse: false -> true: bool more = false;
+src/rf_json.c: parse: false -> true: return false;
+src/rf_json.c: parse: false #3 -> true: return false;
+src/rf_json.c: parse: false #5 -> true: return false;
+src/rf_json.c: report: - #2 -> +: const size_t n = b.length < error_size - 1 ? b.length : error_size - 1;
+src/rf_json.c: report: < -> <=: const size_t n = b.length < error_size - 1 ? b.length : error_size - 1;
+src/rf_json.c: report: - -> +: const size_t n = b.length < error_size - 1 ? b.length : error_size - 1;
+src/rf_json.c: report: || -> &&: if (error == nullptr || error_size == 0) {
+src/rf_json.c: shortest_digits: < -> <=: for (int precision = 0; precision < 17; precision++) {
+src/rf_json.c: shortest_digits: - -> +: while (n > 1 && digits[n - 1] == '0') {
+src/rf_json.c: shortest_digits: -- -> ++: n--;
+src/rf_json.c: shortest_digits: > -> >=: while (n > 1 && digits[n - 1] == '0') {
+src/rf_json.c: rf_json_write_double: < -> <=: rf_buf_append_str(b, x < 0 ? "-Infinity" : "Infinity");
+src/rf_json.c: rf_json_write_double: < -> <=: rf_buf_printf(b, "e%c%02d", exp10 < 0 ? '-' : '+', abs(exp10));
+src/rf_json.c: key_order: < -> <=: const size_t n = a->key_length < b->key_length ? a->key_length : b->key_length;
+src/rf_json.c: key_order: > -> >=: return (a->key_length > b->key_length) - (a->key_length < b->key_length);
+src/rf_json.c: key_order: < -> >=: const size_t n = a->key_length < b->key_length ? a->key_length : b->key_length;
+src/rf_json.c: members: > -> >=: const uint32_t capacity = v->count > 0 ? v->count : 1;
+src/rf_json.c: key_order: < -> >=: return (a->key_length > b->key_length) - (a->key_length < b->key_length);
+src/rf_json.c: key_order: > -> <=: return (a->key_length > b->key_length) - (a->key_length < b->key_length);
+src/rf_json.c: key_order: < -> <=: return (a->key_length > b->key_length) - (a->key_length < b->key_length);
+src/rf_json.c: key_order: - -> +: return (a->key_length > b->key_length) - (a->key_length < b->key_length);
+src/rf_json.c: members: < -> <=: } else if (n < capacity) { /* always: count is the number of members */
+src/rf_quant.c: rf_qtype_row_bytes: > -> >=: if (blocks > SIZE_MAX / t->block_bytes) {
+src/rf_quant.c: round_q8_k: ++ -> --: for (size_t j = 0; j < 256; j++) {
+src/rf_quant.c: round_q8_k: > -> >=: if (fabsf(x[j]) > amax) {
+src/rf_quant.c: round_q8_k: - -> (nothing): const float iscale = -127.0f / max;
+src/rf_quant.c: round_q8_0: ++ -> --: for (size_t j = 0; j < 32; j++) {
+src/rf_sample.c: splitmix64: += -> -=: uint64_t z = (*x += 0x9E3779B97F4A7C15ull);
+src/rf_sample.c: splitmix64: * -> /: z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+src/rf_sample.c: splitmix64: >> -> <<: return z ^ (z >> 31);
+src/rf_sample.c: splitmix64: >> -> <<: z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+src/rf_sample.c: splitmix64: >> -> <<: z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+src/rf_sample.c: splitmix64: * -> /: z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+src/rf_sample.c: next: * -> /: const uint64_t result = rotl(s[1] * 5, 7) * 9;
+src/rf_sample.c: next: << -> >>: const uint64_t t = s[1] << 17;
+src/rf_sample.c: rf_sampler_init: || -> &&: if (n_vocab == 0 || s->counts == nullptr || s->touched == nullptr || s->cand == nullptr ||
+src/rf_sample.c: rf_sampler_init: || #2 -> &&: if (n_vocab == 0 || s->counts == nullptr || s->touched == nullptr || s->cand == nullptr ||
+src/rf_sample.c: rf_sampler_init: || #3 -> &&: if (n_vocab == 0 || s->counts == nullptr || s->touched == nullptr || s->cand == nullptr ||
+src/rf_sample.c: rf_sampler_init: || #4 -> &&: if (n_vocab == 0 || s->counts == nullptr || s->touched == nullptr || s->cand == nullptr ||
+src/rf_sample.c: rf_sampler_init: || -> &&: s->weights == nullptr || s->counts_per_bucket == nullptr || s->mass_per_bucket == nullptr) {
+src/rf_sample.c: rf_sampler_init: || #2 -> &&: s->weights == nullptr || s->counts_per_bucket == nullptr || s->mass_per_bucket == nullptr) {
+src/rf_sample.c: rf_sampler_init: false -> true: return false;
+src/rf_sample.c: rf_sampler_greedy: && #2 -> ||: return s->p.temperature <= 0.0f && s->p.presence_penalty == 0.0f &&
+src/rf_sample.c: rf_sampler_accept: >= -> >: if (token < 0 || (uint32_t)token >= s->n_vocab) {
+src/rf_sample.c: argmax: + -> -: for (; i + LANES <= n; i += LANES) {
+src/rf_sample.c: argmax: <= -> <: for (; i + LANES <= n; i += LANES) {
+src/rf_sample.c: argmax: > -> >=: lane[j] = logits[i + j] > lane[j] ? logits[i + j] : lane[j];
+src/rf_sample.c: argmax: > -> >=: max = lane[j] > max ? lane[j] : max;
+src/rf_sample.c: argmax: < -> <=: for (uint32_t b = 0; b < n; b++) {
+src/rf_sample.c: argmax: > -> >=: max = logits[i] > max ? logits[i] : max;
+src/rf_sample.c: bucket_of: - -> +: return d < (float)(BUCKETS - 1) ? (uint32_t)d : BUCKETS - 1;
+src/rf_sample.c: bucket_of: < -> <=: return d < (float)(BUCKETS - 1) ? (uint32_t)d : BUCKETS - 1;
+src/rf_sample.c: bucket_of: - #2 -> +: return d < (float)(BUCKETS - 1) ? (uint32_t)d : BUCKETS - 1;
+src/rf_sample.c: by_logit: < -> <=: return a->logit < b->logit ? 1 : -1;
+src/rf_sample.c: by_logit: > -> <=: return (a->id > b->id) - (a->id < b->id);
+src/rf_sample.c: by_logit: > -> >=: return (a->id > b->id) - (a->id < b->id);
+src/rf_sample.c: by_logit: < -> <=: return (a->id > b->id) - (a->id < b->id);
+src/rf_sample.c: bucket_of: * -> /: const float d = (max - logit) * (float)BUCKETS_PER_NAT;
+src/rf_sample.c: by_logit: < -> >=: return (a->id > b->id) - (a->id < b->id);
+src/rf_sample.c: bucket_of: < -> >=: return d < (float)(BUCKETS - 1) ? (uint32_t)d : BUCKETS - 1;
+src/rf_sample.c: gather_near: ++ -> --: for (uint32_t i = 0; i < s->n_vocab; i++) {
+src/rf_sample.c: gather_near: <= -> <: if (bucket_of(max, logits[i]) <= NEAR_BUCKET) {
+src/rf_sample.c: gather_near: < -> >=: for (uint32_t i = 0; i < s->n_vocab; i++) {
+src/rf_sample.c: gather_near: == -> !=: if (n == NEAR_MAX) {
+src/rf_sample.c: gather_near: < -> <=: if (n < k) {
+src/rf_sample.c: bucket_reaching: - -> +: for (; b < BUCKETS - 1; b++) {
+src/rf_sample.c: bucket_reaching: < -> <=: for (; b < BUCKETS - 1; b++) {
+src/rf_sample.c: bucket_reaching: >= -> >: if (cum >= target) {
+src/rf_sample.c: bucket_reaching: < -> <=: return b < BUCKETS - 1 ? b + 1 : b;
+src/rf_sample.c: bucket_reaching: ++ -> --: for (; b < BUCKETS - 1; b++) {
+src/rf_sample.c: bucket_reaching: += -> -=: cum += per_bucket[b];
+src/rf_sample.c: bucket_reaching: < -> >=: return b < BUCKETS - 1 ? b + 1 : b;
+src/rf_sample.c: bucket_reaching: - -> +: return b < BUCKETS - 1 ? b + 1 : b;
+src/rf_sample.c: top_p_cut: < -> <=: for (uint32_t i = 0; i < n; i++) {
+src/rf_sample.c: top_p_cut: >= -> >: if (cum >= (double)top_p) {
+src/rf_sample.c: top_k: < -> <=: for (; last < BUCKETS - 1 && running + count[last] < k; last++) {
+src/rf_sample.c: top_k: - -> +: for (; last < BUCKETS - 1 && running + count[last] < k; last++) {
+src/rf_sample.c: top_k: + -> -: for (; last < BUCKETS - 1 && running + count[last] < k; last++) {
+src/rf_sample.c: top_k: < -> >=: for (uint32_t i = 0; i < s->n_vocab; i++) {
+src/rf_sample.c: top_k: ++ -> --: for (uint32_t i = 0; i < s->n_vocab; i++) {
+src/rf_sample.c: top_k: < #2 -> <=: for (; last < BUCKETS - 1 && running + count[last] < k; last++) {
+src/rf_sample.c: top_k: += -> -=: running += count[last];
+src/rf_sample.c: top_k: > -> >=: n = n > k ? k : n;
+src/rf_sample.c: top_k: && -> ||: for (; last < BUCKETS - 1 && running + count[last] < k; last++) {
+src/rf_sample.c: top_k: >= -> >: if (s->p.top_p >= 1.0f) {
+src/rf_sample.c: top_k: ++ -> --: for (; last < BUCKETS - 1 && running + count[last] < k; last++) {
+src/rf_sample.c: min_p_cut: < -> <=: while (keep < n && cand[keep].logit >= floor) {
+src/rf_sample.c: min_p_cut: >= -> >: while (keep < n && cand[keep].logit >= floor) {
+src/rf_sample.c: min_p_cut: < -> <=: return keep < n ? keep : n;
+src/rf_sample.c: candidates: < -> <=: const bool by_k = s->p.top_k > 0 && s->p.top_k < s->n_vocab;
+src/rf_sample.c: candidates: > -> >=: const float floor = s->p.min_p > 0.0f ? max + logf(s->p.min_p) : -INFINITY;
+src/rf_sample.c: candidates: >= -> >: if (logits[i] >= floor) {
+src/rf_sample.c: candidates: += -> -=: mass[bucket_of(max, logits[i])] += w;
+src/rf_sample.c: candidates: > -> >=: return s->p.min_p > 0.0f ? min_p_cut(s->cand, n, max, s->p.min_p) : n;
+src/rf_sample.c: rf_sample: <= -> <: if (n <= 1) {
+src/rf_sample.c: rf_sample: == -> !=: return n == 1 ? s->cand[0].id : best;
+src/rf_spec.c: now: + -> -: return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
+src/rf_spec.c: now: * -> /: return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
+src/rf_spec.c: rf_spec_backoff_made: < -> <=: } else if (b->misses < 8) {
+src/rf_spec.c: rf_spec_backoff_made: < -> <=: b->skip = skip < RF_SPEC_MAX_SKIP ? skip : RF_SPEC_MAX_SKIP;
+src/rf_sample.c: rf_sample: - -> +: const double w = exp((double)(s->cand[i].logit - max) / t);
+src/rf_spec.c: first_token: false -> true: return false;
+src/rf_spec.c: rf_spec_run: >= -> >: if (n_prompt == 0 || n_draft == 0 || n_draft > m->n_draft_max || n_draft >= RF_SPEC_BATCH_MAX ||
+src/rf_spec.c: rf_spec_run: <= -> <: !(p_min >= 0.0f && p_min <= 1.0f) ||
+src/rf_spec.c: rf_spec_run: - -> +: stats->prompt_seconds = now() - start;
+src/rf_spec.c: rf_spec_run: < -> <=: const uint32_t most = n_draft < steps - emitted ? n_draft : steps - emitted;
+src/rf_sample.c: rf_sample: < #2 -> <=: for (uint32_t i = 0; i < n; i++) {
+src/rf_tokenizer.c: table_size: < -> <=: while (size < 2 * n) {
+src/rf_tokenizer.c: hash_pair: + -> -: return hash_bytes(h * 0x9E3779B97F4A7C15ULL + left_size, right, right_size);
+src/rf_sample.c: rf_sample: < -> <=: if (u < cum) {
+src/rf_sample.c: rf_sample: - -> +: return s->cand[n - 1].id;
+src/rf_tokenizer.c: merge_rank: - -> +: return (int32_t)(slot - 1);
+src/rf_tokenizer.c: fail: > -> >=: if (size > 0) {
+src/rf_tokenizer.c: fail: - -> +: const size_t n = strnlen(message, size - 1);
+src/rf_tokenizer.c: index_tokens: false -> true: return false;
+src/rf_tokenizer.c: index_tokens: - -> +: while (t->token_slots[i] != 0 && !token_is(t, t->token_slots[i] - 1, s.data, s.size)) {
+src/rf_tokenizer.c: index_merges: false -> true: return false;
+src/rf_tokenizer.c: index_merges: || -> &&: if (t->merges == nullptr || t->merge_slots == nullptr) {
+src/rf_tokenizer.c: index_merges: < -> <=: for (size_t r = 0; r < a->count; r++) {
+src/rf_tokenizer.c: index_merges: > -> >=: const char *space = length > 1 ? memchr(text + 1, ' ', (size_t)length - 1) : nullptr;
+src/rf_tokenizer.c: index_merges: > -> >=: if (space == nullptr || length > UINT32_MAX) {
+src/rf_tokenizer.c: index_merges: || -> &&: if (space == nullptr || length > UINT32_MAX) {
+src/rf_tokenizer.c: index_merges: == -> !=: seen = m->left_size == left && m->right_size == right &&
+src/rf_tokenizer.c: index_merges: == #2 -> !=: seen = m->left_size == left && m->right_size == right &&
+src/rf_tokenizer.c: sort_special: ++ -> --: for (size_t i = 1; i < n; i++) {
+src/rf_tokenizer.c: sort_special: < -> <=: while (j > 0 && tokens[ids[j - 1]].size < tokens[id].size) {
+src/rf_tokenizer.c: index_special: < -> <=: for (size_t id = 0; id < t->vocab.count; id++) {
+src/rf_tokenizer.c: index_special: && -> ||: n += special_type(type_of(t, id)) && t->vocab.tokens[id].size > 0;
+src/rf_tokenizer.c: index_special: > -> >=: n += special_type(type_of(t, id)) && t->vocab.tokens[id].size > 0;
+src/rf_tokenizer.c: index_special: > -> >=: int32_t *ids = calloc(n > 0 ? n : 1, sizeof *ids);
+src/rf_tokenizer.c: index_special: false -> true: return false;
+src/rf_tokenizer.c: index_special: < -> <=: for (size_t id = 0; id < t->vocab.count && count < n; id++) {
+src/rf_tokenizer.c: index_special: && -> ||: for (size_t id = 0; id < t->vocab.count && count < n; id++) {
+src/rf_tokenizer.c: index_special: < #2 -> <=: for (size_t id = 0; id < t->vocab.count && count < n; id++) {
+src/rf_tokenizer.c: index_special: > -> >=: if (special_type(type_of(t, id)) && t->vocab.tokens[id].size > 0) {
+src/rf_tokenizer.c: array_of: || #2 -> &&: if (kv == nullptr || kv->type != RF_GGUF_ARRAY || kv->value.array.type != type) {
+src/rf_tokenizer.c: rf_tokenizer_load: || -> &&: if (!rf_vocab_load(gguf, &t.vocab) || types == nullptr || merges == nullptr ||
+src/rf_tokenizer.c: rf_tokenizer_load: > -> >=: types->count != t.vocab.count || merges->count > UINT32_MAX - 1) {
+src/rf_tokenizer.c: utf8_decode: > -> >=: if (!ok || value < min_value[len] || value > 0x10FFFF) {
+src/rf_tokenizer.c: utf8_encode: < -> <=: if (cp < 0x80) {
+src/rf_tokenizer.c: utf8_encode: < -> <=: if (cp < 0x10000) {
+src/rf_tokenizer.c: class_of: > -> >=: if (cp > 0x10FFFF) {
+src/rf_tokenizer.c: flags_of: < -> <=: if (cp < 0x80) {
+src/rf_tokenizer.c: prefix_char: < -> <=: return i < p->n && ((unsigned)p->f[i] & (flag_crlf | flag_letter | flag_digit)) == 0U;
+src/rf_tokenizer.c: prefix_char: | -> &: return i < p->n && ((unsigned)p->f[i] & (flag_crlf | flag_letter | flag_digit)) == 0U;
+src/rf_tokenizer.c: prefix_char: && -> ||: return i < p->n && ((unsigned)p->f[i] & (flag_crlf | flag_letter | flag_digit)) == 0U;
+src/rf_tokenizer.c: prefix_char: | #2 -> &: return i < p->n && ((unsigned)p->f[i] & (flag_crlf | flag_letter | flag_digit)) == 0U;
+src/rf_tokenizer.c: ascii_is: < -> <=: return i < p->n && (p->cp[i] == (uint32_t)lower || p->cp[i] == (uint32_t)(lower - 'a' + 'A'));
+src/rf_tokenizer.c: contraction: >= -> >: if (i >= p->n || p->cp[i] != '\'') {
+src/rf_tokenizer.c: contraction: + -> -: if ((ascii_is(p, i + 1, 'r') || ascii_is(p, i + 1, 'v')) && ascii_is(p, i + 2, 'e')) {
+src/rf_tokenizer.c: contraction: || -> &&: if ((ascii_is(p, i + 1, 'r') || ascii_is(p, i + 1, 'v')) && ascii_is(p, i + 2, 'e')) {
+src/rf_tokenizer.c: contraction: + #2 -> -: if ((ascii_is(p, i + 1, 'r') || ascii_is(p, i + 1, 'v')) && ascii_is(p, i + 2, 'e')) {
+src/rf_tokenizer.c: contraction: + #3 -> -: if ((ascii_is(p, i + 1, 'r') || ascii_is(p, i + 1, 'v')) && ascii_is(p, i + 2, 'e')) {
+src/rf_tokenizer.c: contraction: + -> -: if (ascii_is(p, i + 1, 'm')) {
+src/rf_tokenizer.c: contraction: + #2 -> -: if (ascii_is(p, i + 1, 'l') && ascii_is(p, i + 2, 'l')) {
+src/rf_tokenizer.c: contraction: + -> -: return ascii_is(p, i + 1, 'd') ? i + 2 : i;
+src/rf_tokenizer.c: match_at: < -> <=: while (e < p->n && (p->cp[e] == '\r' || p->cp[e] == '\n' || p->cp[e] == '/')) {
+src/rf_tokenizer.c: match_at: < -> >=: while (e < p->n && (p->cp[e] == '\r' || p->cp[e] == '\n' || p->cp[e] == '/')) {
+src/rf_tokenizer.c: match_at: || -> &&: while (e < p->n && (p->cp[e] == '\r' || p->cp[e] == '\n' || p->cp[e] == '/')) {
+src/rf_tokenizer.c: match_at: - -> +: if (space_end == p->n || space_end - i < 2) {
+src/rf_tokenizer.c: ascii_lower: >= -> <: return cp >= 'A' && cp <= 'Z' ? cp - 'A' + 'a' : cp;
+src/rf_tokenizer.c: ascii_lower: >= -> >: return cp >= 'A' && cp <= 'Z' ? cp - 'A' + 'a' : cp;
+src/rf_tokenizer.c: ascii_lower: <= -> <: return cp >= 'A' && cp <= 'Z' ? cp - 'A' + 'a' : cp;
+src/rf_tokenizer.c: ascii_lower: && -> ||: return cp >= 'A' && cp <= 'Z' ? cp - 'A' + 'a' : cp;
+src/rf_tokenizer.c: ascii_lower: <= -> >: return cp >= 'A' && cp <= 'Z' ? cp - 'A' + 'a' : cp;
+src/rf_tokenizer.c: ascii_lower: - -> +: return cp >= 'A' && cp <= 'Z' ? cp - 'A' + 'a' : cp;
+src/rf_tokenizer.c: ascii_lower: + -> -: return cp >= 'A' && cp <= 'Z' ? cp - 'A' + 'a' : cp;
+src/rf_tokenizer.c: qwen35_contraction: + -> -: if (p->cp[i] != '\'' || i + 1 >= p->n) {
+src/rf_tokenizer.c: qwen35_contraction: >= -> >: if (p->cp[i] != '\'' || i + 1 >= p->n) {
+src/rf_tokenizer.c: qwen35_contraction: >= -> <: if (p->cp[i] != '\'' || i + 1 >= p->n) {
+src/rf_tokenizer.c: qwen35_contraction: || -> &&: if (a == 's' || a == 't' || a == 'm' || a == 'd') {
+src/rf_tokenizer.c: qwen35_contraction: || #2 -> &&: if (a == 's' || a == 't' || a == 'm' || a == 'd') {
+src/rf_tokenizer.c: qwen35_contraction: || #3 -> &&: if (a == 's' || a == 't' || a == 'm' || a == 'd') {
+src/rf_tokenizer.c: qwen35_contraction: + -> -: const unsigned b = i + 2 < p->n ? ascii_lower(p->cp[i + 2]) : 0U;
+src/rf_tokenizer.c: qwen35_contraction: < -> <=: const unsigned b = i + 2 < p->n ? ascii_lower(p->cp[i + 2]) : 0U;
+src/rf_tokenizer.c: qwen35_contraction: < -> >=: const unsigned b = i + 2 < p->n ? ascii_lower(p->cp[i + 2]) : 0U;
+src/rf_tokenizer.c: qwen35_contraction: || -> &&: if ((a == 'r' && b == 'e') || (a == 'v' && b == 'e') || (a == 'l' && b == 'l')) {
+src/rf_tokenizer.c: qwen35_contraction: == #4 -> !=: if ((a == 'r' && b == 'e') || (a == 'v' && b == 'e') || (a == 'l' && b == 'l')) {
+src/rf_tokenizer.c: qwen35_contraction: || #2 -> &&: if ((a == 'r' && b == 'e') || (a == 'v' && b == 'e') || (a == 'l' && b == 'l')) {
+src/rf_tokenizer.c: qwen35_contraction: == #6 -> !=: if ((a == 'r' && b == 'e') || (a == 'v' && b == 'e') || (a == 'l' && b == 'l')) {
+src/rf_tokenizer.c: qwen35_spaces: - -> +: if (space_end - i > 1 && space_end < p->n) {
+src/rf_tokenizer.c: qwen35_spaces: > -> >=: if (space_end - i > 1 && space_end < p->n) {
+src/rf_tokenizer.c: qwen35_spaces: > -> >=: return space_end > i ? space_end - i : 1;
+src/rf_tokenizer.c: match_qwen35: | -> &: if (!has(p, i, flag_crlf | flag_digit) && (has(p, i, word) || has(p, i + 1, word))) {
+src/rf_tokenizer.c: before: < #2 -> <=: return a->rank < b->rank || (a->rank == b->rank && a->left < b->left);
+src/rf_tokenizer.c: heap_pop: >= -> >: if (c >= h->count) {
+src/rf_tokenizer.c: heap_pop: + -> -: if (c + 1 < h->count && before(&h->items[c + 1], &h->items[c])) {
+src/rf_tokenizer.c: heap_pop: < -> <=: if (c + 1 < h->count && before(&h->items[c + 1], &h->items[c])) {
+src/rf_tokenizer.c: heap_pop: > -> >=: if (h->count > 0) {
+src/rf_tokenizer.c: reserve: <= -> <: if (n <= w->capacity) {
+src/rf_tokenizer.c: reserve: > -> >=: if (n > SIZE_MAX / (3 * sizeof(struct bigram))) {
+src/rf_tokenizer.c: reserve: false -> true: return false;
+src/rf_tokenizer.c: reserve: > -> >=: const size_t capacity = n > 2 * w->capacity ? n : 2 * w->capacity;
+src/rf_tokenizer.c: reserve: || -> &&: if (word == nullptr || symbols == nullptr || items == nullptr) {
+src/rf_tokenizer.c: reserve: false #2 -> true: return false;
+src/rf_tokenizer.c: reserve: || #2 -> &&: if (word == nullptr || symbols == nullptr || items == nullptr) {
+src/rf_tokenizer.c: add_bigram: < #2 -> <=: if (left < 0 || right < 0) {
+src/rf_tokenizer.c: add_bigram: < -> <=: if (rank >= 0 && w->heap.count < w->heap_capacity) {
+src/rf_tokenizer.c: emit_symbols: ++ -> --: for (uint32_t b = 0; b < s->size; b++) {
+src/rf_tokenizer.c: emit_symbols: < -> >=: for (uint32_t b = 0; b < s->size; b++) {
+src/rf_tokenizer.c: emit_symbols: + -> -: const int32_t byte = rf_tokenizer_find(t, w->word + s->start + b, 1);
+src/rf_tokenizer.c: emit_symbols: < -> <=: for (uint32_t b = 0; b < s->size; b++) {
+src/rf_tokenizer.c: emit_symbols: >= -> <: if (byte >= 0) {
+src/rf_tokenizer.c: emit_symbols: + #2 -> -: const int32_t byte = rf_tokenizer_find(t, w->word + s->start + b, 1);
+src/rf_tokenizer.c: emit_symbols: >= -> >: if (byte >= 0) {
+src/rf_tokenizer.c: bpe: >= -> >: if (whole >= 0) {
+src/rf_tokenizer.c: bpe: >= -> >: if (r->next >= 0) {
+src/rf_tokenizer.c: word: < -> <=: for (size_t k = start; k < end; k++) {
+src/rf_tokenizer.c: word: || -> &&: if (utf8 == 0 || utf8 > INT32_MAX || !reserve(w, utf8)) {
+src/rf_tokenizer.c: word: > -> >=: if (utf8 == 0 || utf8 > INT32_MAX || !reserve(w, utf8)) {
+src/rf_tokenizer.c: word: == -> !=: return utf8 == 0;
+src/rf_tokenizer.c: tokenize_piece: ++ -> --: i++;
+src/rf_tokenizer.c: tokenize_piece: < -> <=: if ((gap < i && !word(t, w, gap, i, o)) || !word(t, w, i, i + len, o)) {
+src/rf_tokenizer.c: tokenize_piece: < -> >=: if ((gap < i && !word(t, w, gap, i, o)) || !word(t, w, i, i + len, o)) {
+src/rf_tokenizer.c: tokenize_piece: && -> ||: if ((gap < i && !word(t, w, gap, i, o)) || !word(t, w, i, i + len, o)) {
+src/rf_tokenizer.c: tokenize_piece: ! -> (nothing): if ((gap < i && !word(t, w, gap, i, o)) || !word(t, w, i, i + len, o)) {
+src/rf_tokenizer.c: tokenize_piece: false -> true: return false;
+src/rf_tokenizer.c: tokenize_piece: == -> !=: return gap == n || word(t, w, gap, n, o);
+src/rf_tokenizer.c: push: * -> /: const size_t capacity = f->capacity > 0 ? 2 * f->capacity : 16;
+src/rf_tokenizer.c: tokenize_piece: || -> &&: return gap == n || word(t, w, gap, n, o);
+src/rf_tokenizer.c: push: false -> true: return false;
+src/rf_tokenizer.c: find_bytes: || -> &&: if (needle_size == 0 || needle_size > hay_size) {
+src/rf_tokenizer.c: find_bytes: + -> -: for (const char *c = hay; c + needle_size <= hay + hay_size; c++) {
+src/rf_tokenizer.c: split_at: >= -> >: if (f.id >= 0) {
+src/rf_tokenizer.c: split_at: false -> true: return false;
+src/rf_tokenizer.c: split_at: > -> >=: if ((before_size > 0 && !push(out, (struct fragment){f.start, before_size, -1})) ||
+src/rf_tokenizer.c: split_at: false #2 -> true: return false;
+src/rf_tokenizer.c: split_at: > -> >=: if (f.size > 0 && !push(out, f)) {
+src/rf_tokenizer.c: split_at: false #3 -> true: return false;
+src/rf_tokenizer.c: rf_tokenize: > -> >=: longest = f.items[i].size > longest ? f.items[i].size : longest;
+src/rf_tokenizer.c: rf_tokenize: && -> ||: bool ok = w.cp != nullptr && w.f != nullptr;
+src/rf_tokenizer.c: rf_tokenize: >= -> >: if (f.items[i].id >= 0) {
+src/rf_vocab.c: rf_vocab_load: || #2 -> &&: if (kv == nullptr || kv->type != RF_GGUF_ARRAY || kv->value.array.type != RF_GGUF_STRING ||
+src/rf_vocab.c: rf_vocab_load: > -> >=: kv->value.array.count == 0 || kv->value.array.count > INT32_MAX) {
+src/rf_vocab.c: rf_vocab_load: - -> +: if (a->size - at < sizeof length) {
+src/rf_vocab.c: rf_vocab_load: < -> <=: if (a->size - at < sizeof length) {
+src/rf_vocab.c: rf_vocab_load: false #2 -> true: return false;
+src/rf_vocab.c: rf_vocab_load: false #3 -> true: return false;
+src/rf_vocab.c: rf_vocab_load: false #4 -> true: return false;
+src/rf_vocab.c: rf_vocab_load: - -> +: if (length > a->size - at) {
+src/rf_vocab.c: byte_of: || -> &&: if (cp < 0x100 || cp >= 0x100 + 68) {
+src/rf_vocab.c: byte_of: >= -> >: if (cp < 0x100 || cp >= 0x100 + 68) {
+src/rf_vocab.c: byte_of: < -> <=: for (uint32_t b = 0; b < 0x100; b++) {
+src/rf_vocab.c: byte_of: - #2 -> (nothing): return -1;
+src/rf_vocab.c: utf8_next: && -> ||: if (c >= 0xC0 && c < 0xE0) {
+src/rf_vocab.c: utf8_next: < -> <=: if (c >= 0xC0 && c < 0xE0) {
+src/rf_vocab.c: utf8_next: >= -> >: if (c >= 0xC0 && c < 0xE0) {
+src/rf_vocab.c: utf8_next: >= -> >: } else if (c >= 0xE0 && c < 0xF0) {
+src/rf_vocab.c: utf8_next: && -> ||: } else if (c >= 0xE0 && c < 0xF0) {
+src/rf_vocab.c: utf8_next: >= -> <: } else if (c >= 0xE0 && c < 0xF0) {
+src/rf_vocab.c: utf8_next: < -> <=: } else if (c >= 0xE0 && c < 0xF0) {
+src/rf_vocab.c: utf8_next: < -> >=: } else if (c >= 0xE0 && c < 0xF0) {
+src/rf_vocab.c: utf8_next: & -> |: value = c & 0x0FU;
+src/rf_vocab.c: utf8_next: >= -> <: } else if (c >= 0xF0 && c < 0xF8) {
+src/rf_vocab.c: utf8_next: && -> ||: } else if (c >= 0xF0 && c < 0xF8) {
+src/rf_vocab.c: utf8_next: < -> <=: } else if (c >= 0xF0 && c < 0xF8) {
+src/rf_vocab.c: utf8_next: >= -> >: } else if (c >= 0xF0 && c < 0xF8) {
+src/rf_vocab.c: utf8_next: < -> >=: } else if (c >= 0xF0 && c < 0xF8) {
+src/rf_vocab.c: utf8_next: & -> |: value = c & 0x07U;
+src/rf_vocab.c: utf8_next: >= -> <: *cp = len == 1 && c >= 0x80 ? UINT32_MAX : value;
+src/rf_vocab.c: utf8_next: >= -> >: *cp = len == 1 && c >= 0x80 ? UINT32_MAX : value;
+src/rf_vocab.c: rf_byte_level_decode: - -> +: const size_t len = utf8_next(s + i, length - i, &cp);
+src/rf_vocab.c: rf_byte_level_decode: < #2 -> <=: if (written < size) {
