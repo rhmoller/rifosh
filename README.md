@@ -280,6 +280,27 @@ For numeric code, `RF_CHECK_NEAR` and `RF_CHECK_F32_ARRAY_NEAR` compare with an 
 a relative tolerance and treat any NaN or stray infinity as a failure. `RF_SKIP` marks a test
 executable "Not Run" when what it needs is missing.
 
+A property is a case that holds for every input of a kind, checked on generated ones:
+
+```c
+RF_PROPERTY(strings_parse_back_to_their_bytes, 500)
+{
+    char s[48];
+    const size_t n = rf_gen_utf8(gen, s, sizeof s);
+    /* write s as JSON, parse it, compare */
+}
+```
+
+The body runs 500 times, each with `gen` seeded from the case's name and the run's index, so
+the inputs are the same on every run of the suite. `gen->size` grows from 0 to 100 over the
+runs and bounds the lengths `rf_gen_length`, `rf_gen_utf8` and the rest pick, so the first
+failing run is usually a small input (there is no other shrinking). A failure names its seed
+and run: `RIFOSH_SEED=SEED:RUN` runs that input alone, `RIFOSH_SEED=random` searches from a new
+seed, and `RIFOSH_RUNS=K` runs every property K times as often. The properties so far are
+round trips and models: JSON strings, doubles and documents (`test_json`), request heads and
+their prefixes (`test_http`), the cursor against a position in a buffer (`test_cursor`), and
+tokenizing then decoding (`test_tokenizer`).
+
 Every GPU kernel gets a test in `tests/gpu/` that checks its output against a CPU reference
 on awkward sizes and grids. Sanitizers do not reach into kernels (gfx1151 has no xnack, so no
 device-side AddressSanitizer), so these tests and the golden comparisons are what catch kernel

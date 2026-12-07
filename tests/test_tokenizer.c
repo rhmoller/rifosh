@@ -7,6 +7,7 @@
 #include "rf_gguf.h"
 #include "rf_test.h"
 #include "rf_tokenizer.h"
+#include "rf_vocab.h"
 #include "toy_tokenizer.h"
 
 #include <stddef.h>
@@ -227,5 +228,50 @@ RF_TEST(loader_rejects_other_tokenizers_and_missing_parts)
     RF_CHECK(!toy_open(&toy, (struct toy_options){.no_merges = true}, error, sizeof error));
     toy_close(&toy);
     RF_CHECK(!toy_open(&toy, (struct toy_options){.short_types = true}, error, sizeof error));
+    toy_close(&toy);
+}
+
+/*
+ * Any text, its pieces drawn from UTF-8 and from the toy's own words and special tokens so
+ * that merges and splits happen, tokenizes to ids that decode back to that text, with or
+ * without parse_special; and without it, no control token comes out.
+ */
+RF_PROPERTY(tokens_decode_back_to_the_text, 400)
+{
+    struct toy toy;
+    char error[128];
+    RF_REQUIRE(toy_open(&toy, (struct toy_options){0}, error, sizeof error));
+    static const char *const pieces[] = {"he",    "ll",     "hello",    " w",  "wow", "el", " ",
+                                         "<|a|>", "<|a|>!", "<|user|>", "<|a", "|>",  "!"};
+    char text[96] = "";
+    size_t n = 0;
+    const size_t parts = rf_gen_length(gen, 12);
+    for (size_t p = 0; p < parts; p++) {
+        if (rf_gen_chance(gen, 50)) {
+            const char *s = pieces[rf_gen_below(gen, sizeof pieces / sizeof *pieces)];
+            const size_t len = strlen(s);
+            if (n + len < sizeof text) {
+                memcpy(text + n, s, len + 1);
+                n += len;
+            }
+        } else {
+            n += rf_gen_utf8(gen, text + n, sizeof text - n < 9 ? sizeof text - n : 9);
+        }
+    }
+    const bool special = rf_gen_chance(gen, 50);
+    int32_t ids[96];
+    const size_t count = rf_tokenize(&toy.t, text, n, special, ids, 96);
+    RF_REQUIRE(count <= 96);
+    char back[sizeof text * 2];
+    size_t m = 0;
+    for (size_t i = 0; i < count; i++) {
+        RF_CHECK(special || (ids[i] != TOY_SPECIAL_A && ids[i] != TOY_SPECIAL_A_BANG));
+        m += rf_vocab_decode(&toy.t.vocab, ids[i], back + m, sizeof back - m);
+        RF_REQUIRE(m < sizeof back);
+    }
+    RF_CHECK_UINT_EQ(m, n);
+    if (m == n) {
+        RF_CHECK_MEM_EQ(back, text, n);
+    }
     toy_close(&toy);
 }

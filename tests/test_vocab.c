@@ -169,3 +169,40 @@ RF_TEST(vocabulary_needs_a_nonempty_string_array)
     RF_CHECK(!load(&m, &vocab));
     RF_CHECK(vocab.tokens == nullptr);
 }
+
+/* GPT-2's bytes_to_unicode: the code point that spells byte b in a byte-level vocabulary.
+ * The printable bytes are themselves; the other 68, in order, are U+0100 onwards. */
+static uint32_t byte_level_code_point(uint8_t b)
+{
+    const bool printable = (b >= '!' && b <= '~') || (b >= 0xA1 && b <= 0xAC) || b >= 0xAE;
+    if (printable) {
+        return b;
+    }
+    uint32_t n = 0;
+    for (unsigned c = 0; c < b; c++) {
+        n += !((c >= '!' && c <= '~') || (c >= 0xA1 && c <= 0xAC) || c >= 0xAE);
+    }
+    return 0x100 + n;
+}
+
+/* Any bytes, spelled as a byte-level vocabulary spells them, decode back to those bytes. */
+RF_PROPERTY(byte_level_text_decodes_to_its_bytes, 400)
+{
+    uint8_t bytes[32];
+    const size_t n = rf_gen_length(gen, sizeof bytes);
+    rf_gen_bytes(gen, bytes, n);
+    char text[sizeof bytes * 2] = "";
+    size_t m = 0;
+    for (size_t i = 0; i < n; i++) {
+        const uint32_t cp = byte_level_code_point(bytes[i]);
+        if (cp < 0x80) {
+            text[m++] = (char)cp;
+        } else {
+            text[m++] = (char)(0xC0 | cp >> 6);
+            text[m++] = (char)(0x80 | (cp & 0x3F));
+        }
+    }
+    char out[sizeof bytes];
+    RF_REQUIRE(rf_byte_level_decode(text, m, out, sizeof out) == n);
+    RF_CHECK_MEM_EQ(out, bytes, n);
+}

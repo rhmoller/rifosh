@@ -18,6 +18,7 @@
  */
 
 #include <stddef.h>
+#include <stdint.h>
 
 struct rf_test_case {
     const char *name;
@@ -36,6 +37,56 @@ void rf_test_register(struct rf_test_case *test_case);
         rf_test_register(&test_case);                                                              \
     }                                                                                              \
     static void rf_test_body_##test_name(void)
+
+/*
+ * Property tests: a case that holds for every input of a kind, checked on generated inputs.
+ *
+ *     RF_PROPERTY(escaped_strings_parse_back, 500)
+ *     {
+ *         char s[64];
+ *         const size_t n = rf_gen_utf8(gen, s, sizeof s);
+ *         ...checks on s...
+ *     }
+ *
+ * The body runs `runs` times with gen, a generator seeded from the case's name (the same
+ * inputs every time, as tests must be) and the run's index. gen->size grows from 0 to 100
+ * over the runs and bounds the lengths the rf_gen_* functions pick, so the first failing run
+ * is usually one of the smallest failing inputs; there is no other shrinking. At the first
+ * failing run the case stops and names it: RIFOSH_SEED=SEED:RUN runs that one input again,
+ * RIFOSH_SEED=SEED every run from another seed, RIFOSH_SEED=random from a new one each time
+ * (printed), and RIFOSH_RUNS=K multiplies every case's runs by K for a longer search.
+ */
+struct rf_gen {
+    uint64_t state;
+    unsigned size; /* 0 to 100 */
+};
+
+#define RF_PROPERTY(test_name, runs)                                                               \
+    static void rf_property_##test_name(struct rf_gen *gen);                                       \
+    RF_TEST(test_name)                                                                             \
+    {                                                                                              \
+        rf_test_property(#test_name, (runs), rf_property_##test_name);                             \
+    }                                                                                              \
+    static void rf_property_##test_name(struct rf_gen *gen)
+
+void rf_test_property(const char *name, unsigned runs, void (*body)(struct rf_gen *gen));
+
+/* 64 random bits. */
+uint64_t rf_gen_u64(struct rf_gen *g);
+/* Uniform in 0 .. n - 1 (n > 0). */
+uint64_t rf_gen_below(struct rf_gen *g, uint64_t n);
+/* True percent times in 100. */
+bool rf_gen_chance(struct rf_gen *g, unsigned percent);
+/* A length in 0 .. max, up to max * size / 100 (at least 1 when max is). */
+size_t rf_gen_length(struct rf_gen *g, size_t max);
+/* n random bytes. */
+void rf_gen_bytes(struct rf_gen *g, void *out, size_t n);
+/*
+ * Valid UTF-8 of at most capacity - 1 bytes, NUL-terminated (it may hold NULs too): mostly
+ * ASCII, with control characters, quotes and backslashes, and two-, three- and four-byte
+ * characters (no surrogates). Returns its length.
+ */
+size_t rf_gen_utf8(struct rf_gen *g, char *out, size_t capacity);
 
 /*
  * Ends the whole test executable as skipped (exit status 77, which CTest reports as "Not Run"),

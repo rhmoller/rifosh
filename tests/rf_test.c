@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 /*
  * Sanitizer hooks: the runtime looks these functions up by name, so they need these reserved
@@ -197,6 +198,157 @@ bool rf_test_check_f32_array(const char *file, int line, const float *actual, co
                  (double)actual[first], (double)expected[first], worst, (double)actual[worst],
                  (double)expected[worst]);
     return false;
+}
+
+/* --- Property tests ------------------------------------------------------------------------ */
+
+/* SplitMix64: a 64-bit state stepped by a constant and mixed; small, fast and good enough. */
+static uint64_t splitmix(uint64_t *state)
+{
+    uint64_t z = (*state += 0x9E3779B97F4A7C15U);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9U;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBU;
+    return z ^ (z >> 31);
+}
+
+uint64_t rf_gen_u64(struct rf_gen *g)
+{
+    return splitmix(&g->state);
+}
+
+uint64_t rf_gen_below(struct rf_gen *g, uint64_t n)
+{
+    /* below 2^64 mod n the values would be one more likely than the rest: drawn again */
+    const uint64_t skip = (0 - n) % n;
+    uint64_t x = rf_gen_u64(g);
+    while (x < skip) {
+        x = rf_gen_u64(g);
+    }
+    return x % n;
+}
+
+bool rf_gen_chance(struct rf_gen *g, unsigned percent)
+{
+    return rf_gen_below(g, 100) < percent;
+}
+
+size_t rf_gen_length(struct rf_gen *g, size_t max)
+{
+    size_t bound = max / 100 * g->size + max % 100 * g->size / 100;
+    if (bound == 0 && max > 0) {
+        bound = 1;
+    }
+    return (size_t)rf_gen_below(g, (uint64_t)bound + 1);
+}
+
+void rf_gen_bytes(struct rf_gen *g, void *out, size_t n)
+{
+    unsigned char *p = out;
+    for (size_t i = 0; i < n; i += 8) {
+        const uint64_t x = rf_gen_u64(g);
+        memcpy(p + i, &x, n - i < 8 ? n - i : 8);
+    }
+}
+
+/* One code point of the mix rf_gen_utf8 describes. */
+static uint32_t gen_code_point(struct rf_gen *g)
+{
+    const uint64_t kind = rf_gen_below(g, 20);
+    if (kind < 10) {
+        return 0x20 + (uint32_t)rf_gen_below(g, 0x7F - 0x20);
+    }
+    if (kind < 12) {
+        return rf_gen_chance(g, 10) ? 0x7F : (uint32_t)rf_gen_below(g, 0x20);
+    }
+    if (kind < 13) {
+        return (uint32_t)"\"\\/"[rf_gen_below(g, 3)];
+    }
+    if (kind < 16) {
+        return 0x80 + (uint32_t)rf_gen_below(g, 0x800 - 0x80);
+    }
+    if (kind < 19) {
+        const uint32_t c = 0x800 + (uint32_t)rf_gen_below(g, 0x10000 - 0x800 - 0x800);
+        return c < 0xD800 ? c : c + 0x800; /* past the surrogates */
+    }
+    return 0x10000 + (uint32_t)rf_gen_below(g, 0x110000 - 0x10000);
+}
+
+size_t rf_gen_utf8(struct rf_gen *g, char *out, size_t capacity)
+{
+    const size_t target = rf_gen_length(g, capacity - 1);
+    size_t n = 0;
+    while (n < target) {
+        const uint32_t c = gen_code_point(g);
+        unsigned char u[4];
+        size_t len = 0;
+        if (c < 0x80) {
+            u[len++] = (unsigned char)c;
+        } else if (c < 0x800) {
+            u[len++] = (unsigned char)(0xC0 | c >> 6);
+            u[len++] = (unsigned char)(0x80 | (c & 0x3F));
+        } else if (c < 0x10000) {
+            u[len++] = (unsigned char)(0xE0 | c >> 12);
+            u[len++] = (unsigned char)(0x80 | (c >> 6 & 0x3F));
+            u[len++] = (unsigned char)(0x80 | (c & 0x3F));
+        } else {
+            u[len++] = (unsigned char)(0xF0 | c >> 18);
+            u[len++] = (unsigned char)(0x80 | (c >> 12 & 0x3F));
+            u[len++] = (unsigned char)(0x80 | (c >> 6 & 0x3F));
+            u[len++] = (unsigned char)(0x80 | (c & 0x3F));
+        }
+        if (n + len > capacity - 1) {
+            break;
+        }
+        memcpy(out + n, u, len);
+        n += len;
+    }
+    out[n] = '\0';
+    return n;
+}
+
+void rf_test_property(const char *name, unsigned runs, void (*body)(struct rf_gen *gen))
+{
+    uint64_t seed = 0xCBF29CE484222325U; /* FNV-1a of the name */
+    for (const char *c = name; *c != '\0'; c++) {
+        seed = (seed ^ (unsigned char)*c) * 0x100000001B3U;
+    }
+    long long only = -1;
+    const char *env = getenv("RIFOSH_SEED");
+    if (env != nullptr && strcmp(env, "random") == 0) {
+        struct timespec now;
+        (void)timespec_get(&now, TIME_UTC);
+        uint64_t mix = (uint64_t)now.tv_sec * 1000000000U + (uint64_t)now.tv_nsec;
+        seed ^= splitmix(&mix);
+        printf("%s: RIFOSH_SEED=%llu\n", name, (unsigned long long)seed);
+    } else if (env != nullptr && *env != '\0') {
+        char *end = nullptr;
+        seed = strtoull(env, &end, 0);
+        if (*end == ':') {
+            only = strtoll(end + 1, nullptr, 0);
+        }
+    }
+    const char *scale = getenv("RIFOSH_RUNS");
+    const unsigned long times = scale != nullptr ? strtoul(scale, nullptr, 0) : 1;
+    runs *= times > 0 ? (unsigned)times : 1U;
+
+    for (unsigned run = 0; run < runs; run++) {
+        if (only >= 0 && run != (unsigned long long)only) {
+            continue;
+        }
+        uint64_t state = seed ^ (run * 0xD1B54A32D192ED03U);
+        struct rf_gen gen = {.state = splitmix(&state),
+                             .size = runs > 1 ? run * 100 / (runs - 1) : 100};
+        const unsigned before = failed_checks;
+        body(&gen);
+        /* body changes failed_checks through rf_test_fail; cppcheck cannot see that */
+        // cppcheck-suppress knownConditionTrueFalse
+        if (failed_checks > before) {
+            printf("%s: failed at run %u of %u (size %u); RIFOSH_SEED=%llu:%u%s runs it alone\n",
+                   name, run, runs, gen.size, (unsigned long long)seed, run,
+                   times > 1 ? " with the same RIFOSH_RUNS" : "");
+            return;
+        }
+    }
 }
 
 void rf_test_skip(const char *file, int line, const char *reason)

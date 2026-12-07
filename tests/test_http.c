@@ -8,6 +8,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 
 static enum rf_http_result parse(const char *s, struct rf_http_request *req)
@@ -95,6 +96,32 @@ RF_TEST(malformed_heads_are_bad_requests)
              RF_HTTP_OK);
 }
 
+/* A version is HTTP/ digit . digit: anything else is malformed (400); other digits than 1.0
+ * and 1.1 are a version we do not speak (505). Each digit's bounds both ways. */
+RF_TEST(versions_are_two_digits_and_only_1_0_and_1_1_are_spoken)
+{
+    struct rf_http_request req;
+    static const char *const malformed[] = {"HTTP//.1", "HTTP/:.1", "HTTP/1./",  "HTTP/1.:",
+                                            "HTTP/1x1", "HTTPS1.1", "HTTP/1.1 ", "HTTP/11"};
+    for (size_t i = 0; i < sizeof malformed / sizeof *malformed; i++) {
+        char head[64];
+        (void)snprintf(head, sizeof head, "GET / %s\r\n\r\n", malformed[i]);
+        if (!RF_CHECK(parse(head, &req) == RF_HTTP_BAD)) {
+            (void)fprintf(stderr, "  %s\n", malformed[i]);
+        }
+    }
+    static const char *const unspoken[] = {"HTTP/0.9", "HTTP/9.1", "HTTP/1.9", "HTTP/0.0"};
+    for (size_t i = 0; i < sizeof unspoken / sizeof *unspoken; i++) {
+        char head[64];
+        (void)snprintf(head, sizeof head, "GET / %s\r\n\r\n", unspoken[i]);
+        if (!RF_CHECK(parse(head, &req) == RF_HTTP_BAD_VERSION)) {
+            (void)fprintf(stderr, "  %s\n", unspoken[i]);
+        }
+    }
+    RF_REQUIRE(parse("GET / HTTP/1.0\r\n\r\n", &req) == RF_HTTP_OK);
+    RF_CHECK_INT_EQ(req.minor_version, 0);
+}
+
 RF_TEST(other_refusals_have_their_own_status)
 {
     struct rf_http_request req;
@@ -145,4 +172,139 @@ RF_TEST(response_heads)
     rf_buf_free(&b);
     RF_CHECK_STR_EQ(rf_http_reason(404), "Not Found");
     RF_CHECK_STR_EQ(rf_http_reason(299), "");
+}
+
+/* --- Properties ---------------------------------------------------------------------------- */
+
+struct gen_header {
+    char name[16];
+    char value[24];
+};
+
+/* n characters of set, NUL-terminated. */
+static void gen_chars(struct rf_gen *gen, char *out, size_t n, const char *set)
+{
+    const size_t k = strlen(set);
+    for (size_t i = 0; i < n; i++) {
+        out[i] = set[rf_gen_below(gen, k)];
+    }
+    out[n] = '\0';
+}
+
+static void gen_line_end(struct rf_gen *gen, struct rf_buf *b)
+{
+    rf_buf_append_str(b, rf_gen_chance(gen, 70) ? "\r\n" : "\n");
+}
+
+static void gen_ows(struct rf_gen *gen, struct rf_buf *b)
+{
+    while (rf_gen_chance(gen, 25)) {
+        rf_buf_append_char(b, rf_gen_chance(gen, 50) ? ' ' : '\t');
+    }
+}
+
+static bool span_equals(struct rf_http_span s, const char *text)
+{
+    return s.n == strlen(text) && (s.n == 0 || memcmp(s.p, text, s.n) == 0);
+}
+
+/*
+ * A request head built from random parts (methods, targets, versions, headers with whitespace
+ * around their values, either line end, a Content-Length, a Connection) parses back into
+ * those parts; and every shorter prefix of it is only incomplete, never an error.
+ */
+RF_PROPERTY(generated_heads_parse_into_their_parts, 400)
+{
+    static const char tchar[] = "abcxyzABCXYZ019!#$%&'*+-.^_`|~";
+    static const char pchar[] = "abcXYZ0123456789-._~!$&'()*+,;=:@%/";
+    static const char vchar[] = "abc XYZ09!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~";
+    struct rf_buf b = {0};
+
+    char method[12];
+    gen_chars(gen, method, 1 + rf_gen_length(gen, 10), "GETPOSDLUAC");
+    char path[24] = "/";
+    gen_chars(gen, path + 1, rf_gen_length(gen, 20), pchar);
+    char query[24] = "";
+    const bool has_query = rf_gen_chance(gen, 30);
+    if (has_query) {
+        gen_chars(gen, query, rf_gen_length(gen, 20), "abc=&%+/?:@");
+    }
+    const int minor = (int)rf_gen_below(gen, 2);
+    rf_buf_printf(&b, "%s %s%s%s HTTP/1.%d", method, path, has_query ? "?" : "", query, minor);
+    gen_line_end(gen, &b);
+
+    struct gen_header headers[RF_HTTP_MAX_HEADERS];
+    const size_t n_headers = rf_gen_length(gen, 12);
+    const bool has_length = rf_gen_chance(gen, 50);
+    const size_t length_at = has_length ? (size_t)rf_gen_below(gen, n_headers + 1) : SIZE_MAX;
+    const size_t content_length = (size_t)rf_gen_below(gen, 100000);
+    const uint64_t connection = rf_gen_below(gen, 3); /* none, close, keep-alive */
+    size_t n = 0;
+    for (; n < n_headers; n++) {
+        struct gen_header *h = &headers[n];
+        h->name[0] = 'X';
+        h->name[1] = '-';
+        gen_chars(gen, h->name + 2, 1 + rf_gen_length(gen, 12), tchar);
+        gen_chars(gen, h->value, rf_gen_length(gen, 22), vchar);
+        /* the value as the parser keeps it: no whitespace at either end */
+        size_t end = strlen(h->value);
+        while (end > 0 && h->value[end - 1] == ' ') {
+            h->value[--end] = '\0';
+        }
+        const size_t start = strspn(h->value, " ");
+        memmove(h->value, h->value + start, end - start + 1);
+    }
+    if (has_length) {
+        memmove(&headers[length_at + 1], &headers[length_at], (n - length_at) * sizeof *headers);
+        (void)snprintf(headers[length_at].name, sizeof headers->name, "Content-Length");
+        (void)snprintf(headers[length_at].value, sizeof headers->value, "%zu", content_length);
+        n++;
+    }
+    if (connection != 0) {
+        (void)snprintf(headers[n].name, sizeof headers->name, "Connection");
+        (void)snprintf(headers[n].value, sizeof headers->value,
+                       connection == 1 ? "close" : "keep-alive");
+        n++;
+    }
+    for (size_t i = 0; i < n; i++) {
+        rf_buf_printf(&b, "%s:", headers[i].name);
+        gen_ows(gen, &b);
+        rf_buf_append_str(&b, headers[i].value);
+        gen_ows(gen, &b);
+        gen_line_end(gen, &b);
+    }
+    gen_line_end(gen, &b);
+    const size_t head = b.length;
+    rf_buf_append_str(&b, "body bytes, not looked at");
+
+    struct rf_http_request req;
+    const enum rf_http_result result = rf_http_parse(b.data, b.length, &req);
+    if (!RF_CHECK(result == RF_HTTP_OK)) {
+        (void)fprintf(stderr, "  %.*s\n", (int)head, b.data);
+        rf_buf_free(&b);
+        return;
+    }
+    RF_CHECK(span_equals(req.method, method));
+    RF_CHECK(span_equals(req.path, path));
+    RF_CHECK(span_equals(req.query, query));
+    RF_CHECK_INT_EQ(req.minor_version, minor);
+    RF_CHECK_UINT_EQ(req.head_length, head);
+    RF_CHECK_UINT_EQ(req.content_length, has_length ? content_length : 0);
+    if (!RF_CHECK_INT_EQ(req.keep_alive, connection == 0 ? minor == 1 : connection == 2)) {
+        (void)fprintf(stderr, "  %.*s\n", (int)head, b.data);
+    }
+    RF_REQUIRE(req.n_headers == n);
+    for (size_t i = 0; i < n; i++) {
+        RF_CHECK(span_equals(req.headers[i].name, headers[i].name));
+        RF_CHECK(span_equals(req.headers[i].value, headers[i].value));
+        const struct rf_http_span *found = rf_http_header(&req, headers[i].name);
+        RF_CHECK(found != nullptr);
+    }
+    for (size_t k = 0; k < head; k++) {
+        if (!RF_CHECK(rf_http_parse(b.data, k, &req) == RF_HTTP_INCOMPLETE)) {
+            (void)fprintf(stderr, "  the first %zu bytes of: %.*s\n", k, (int)head, b.data);
+            break;
+        }
+    }
+    rf_buf_free(&b);
 }
