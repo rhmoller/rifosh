@@ -46,7 +46,8 @@ enum {
  * its output y + t * y_token + i * y_stride.
  *   y = ((x * (1 / sqrt(mean(x^2) + eps))) * weight) * post
  * The squares are summed as exactly as ggml's double sum. n up to RF_QWEN4_NORM_MAX_N. y may
- * be x.
+ * be x. Many rows of up to 256 values take a wave each rather than a workgroup, with the same
+ * bits.
  */
 struct rf_qwen4_norm_args {
     const float *x;

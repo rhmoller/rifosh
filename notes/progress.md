@@ -217,6 +217,9 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
   it wrote 34 MB of partial sums at 2048 tokens; now 16 parts up to 512 tokens, 8 up to 1024,
   4 beyond, and waves past the product's 260 rows skip their work. 7896 tokens 5.04 → 4.81 s
   (1640 tok/s). [Entry](2026-12-06-audit.md#finding-3-qwen4s-prefill-kernel-by-kernel).
+- **Qwen4 prefill: the heads' norms a wave a row.** 65536 rows of 128 were as many
+  workgroups, 1 ms of starting them; 8 rows a workgroup with the same bits: ~310 us a call,
+  7896 tokens 4.63 → 4.51 s (1752 tok/s).
 - **One speculative loop; Inkling drafts while sampling**: the loop was there twice, and
   Inkling's took no sampler. It is once now, over four functions of a model, tested without
   one; an Inkling server drafts sampled requests too, 1.02x (prose) to 1.44x (edits) the

@@ -1591,6 +1591,77 @@ RF_TEST(norm_takes_rows_up_to_a_whole_residual)
     release(d);
 }
 
+enum {
+    NR_ROWS = 5,
+    NR_TOKENS = 20 /* 100 rows: a wave each */
+};
+
+/* Many rows of up to 256 values take a wave each: the bits each has in a call of its own, a
+ * workgroup's. Rows and tokens apart by more than their values; in_place: y is x. */
+static void check_norm_rows(uint32_t n, bool gated, bool in_place, uint64_t seed)
+{
+    uint64_t state = seed;
+    const size_t stride = (size_t)n + 3;
+    const size_t token = NR_ROWS * stride + 7;
+    const size_t count = token * NR_TOKENS;
+    float *h = zalloc(count * sizeof *h);
+    for (size_t i = 0; i < count; i++) {
+        h[i] = random_float(&state, 3.0f);
+    }
+    float *x = upload(h, count * sizeof *h);
+    float *want = upload(h, count * sizeof *h);
+    float *got = in_place ? x : upload(h, count * sizeof *h);
+    float *w = random_device((size_t)NR_ROWS * n, 2.0f, &state);
+    float *gate = random_device(count, 4.0f, &state);
+    struct rf_qwen4_norm_args a = {.x = x,
+                                   .x_stride = stride,
+                                   .x_token = token,
+                                   .weight = w,
+                                   .w_stride = n,
+                                   .y = got,
+                                   .y_stride = stride,
+                                   .y_token = token,
+                                   .rows = NR_ROWS,
+                                   .tokens = NR_TOKENS,
+                                   .n = n,
+                                   .eps = 1e-6f,
+                                   .post = gated ? 1.0f : 0.25f,
+                                   .gate = gated ? gate : nullptr,
+                                   .gate_stride = stride,
+                                   .gate_token = token};
+    for (size_t r = 0; r < (size_t)NR_ROWS * NR_TOKENS; r++) {
+        const size_t at = r / NR_ROWS * token + r % NR_ROWS * stride;
+        struct rf_qwen4_norm_args one = a;
+        one.x = x + at;
+        one.weight = w + r % NR_ROWS * n;
+        one.y = want + at;
+        one.gate = gated ? gate + at : nullptr;
+        one.rows = 1;
+        one.tokens = 1;
+        RF_CHECK(RF_HIP_CHECK(rf_qwen4_norm(&one, nullptr)));
+    }
+    RF_CHECK(RF_HIP_CHECK(rf_qwen4_norm(&a, nullptr)));
+    RF_CHECK(same_device_bits(got, want, count));
+    release(x);
+    release(want);
+    if (!in_place) {
+        release(got);
+    }
+    release(w);
+    release(gate);
+    free(h);
+}
+
+RF_TEST(norm_of_many_rows_has_the_bits_of_each_row_alone)
+{
+    require_gpu();
+    check_norm_rows(128, false, false, 91); /* the delta rule's heads */
+    check_norm_rows(128, true, false, 92);  /* its output's, gated */
+    check_norm_rows(256, false, true, 93);  /* attention's, in place */
+    check_norm_rows(100, true, true, 94);   /* a last wave in part */
+    check_norm_rows(31, false, false, 95);  /* less than a wave */
+}
+
 /* The pick and its probability, on the host in doubles: the first of the largest (NaNs
  * passed over). */
 static void top_reference(const float *l, uint32_t n, int32_t *pick, double *p)

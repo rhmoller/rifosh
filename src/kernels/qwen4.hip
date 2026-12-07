@@ -501,6 +501,11 @@ extern "C" hipError_t rf_qwen4_norm(const rf_qwen4_norm_args *args, hipStream_t 
     if (args->rows == 0 || args->tokens == 0 || args->n == 0) {
         return hipSuccess;
     }
+    const size_t rows = static_cast<size_t>(args->rows) * args->tokens;
+    if (args->n <= threads && rows >= norm_rows_from) {
+        norm_rows_kernel<<<groups_of(rows, waves_per_group), threads, 0, stream>>>(*args);
+        return hipGetLastError();
+    }
     const dim3 grid(args->rows, args->tokens);
     if (args->n > norm_narrow_n) {
         norm_kernel<norm_wide_per_thread><<<grid, threads, 0, stream>>>(*args);

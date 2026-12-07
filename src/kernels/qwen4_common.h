@@ -30,6 +30,9 @@ constexpr unsigned tokens_max = RF_QWEN4_TOKENS_MAX;
 // Rows up to norm_per_thread * threads (the streams' norms and the heads'); the drafter's norm of
 // a whole residual, up to RF_QWEN4_NORM_MAX_N, holds more a thread.
 constexpr unsigned norm_narrow_n = norm_per_thread * threads;
+// From this many rows of up to `threads` values a wave takes a row (norm_rows_kernel): more
+// than a decoded token has, so decoding one token keeps its kernel.
+constexpr unsigned norm_rows_from = 64;
 constexpr unsigned norm_wide_per_thread = 32;
 static_assert(norm_wide_per_thread * threads == RF_QWEN4_NORM_MAX_N);
 
@@ -77,6 +80,24 @@ static_assert(norm_wide_per_thread * threads == RF_QWEN4_NORM_MAX_N);
 
 // --- Norm ------------------------------------------------------------------------------------
 
+// Value i of a normed row: v by the row's scale, its weight (w may be null), post unless it
+// is 1, and its gate's sigmoid (gate may be null).
+[[maybe_unused]] __device__ float norm_value(float v, float scale, const float *w, float post,
+                                             const float *gate, unsigned i)
+{
+    float r = v * scale;
+    if (w != nullptr) {
+        r = r * w[i];
+    }
+    if (post != 1.0f) {
+        r = r * post;
+    }
+    if (gate != nullptr) {
+        r = r * sigmoid(gate[i]);
+    }
+    return r;
+}
+
 // Workgroup (row, token).
 // The RMS norm of one row's values, v[j] = row[threadIdx.x + j * threads] (0 past n), the
 // workgroup's, into out (the same positions); w (n) may be null. With gate (n) each value
@@ -96,17 +117,7 @@ __device__ void norm_values(const float (&v)[PerThread], uint32_t n, const float
     for (unsigned j = 0; j < PerThread; j++) {
         const unsigned i = threadIdx.x + j * threads;
         if (i < n) {
-            float r = v[j] * scale;
-            if (w != nullptr) {
-                r = r * w[i];
-            }
-            if (post != 1.0f) {
-                r = r * post;
-            }
-            if (gate != nullptr) {
-                r = r * sigmoid(gate[i]);
-            }
-            out[i] = r;
+            out[i] = norm_value(v[j], scale, w, post, gate, i);
         }
     }
 }
@@ -127,6 +138,47 @@ __global__ __launch_bounds__(threads) void norm_kernel(rf_qwen4_norm_args a)
         v[j] = i < a.n ? row[i] : 0.0f;
     }
     norm_values<PerThread>(v, a.n, w, a.eps, a.post, out, gate);
+}
+
+// A wave a row, 8 rows a workgroup, for many rows of up to `threads` values (a prefill's
+// heads: 65536 rows of 128 were as many workgroups of norm_kernel, 1 ms of starting them).
+// Lane l holds the values norm_kernel's threads l, l + 32, ... hold, and adds their squares
+// as its waves and then its workgroup do: norm_kernel's bits.
+[[maybe_unused]] __global__ __launch_bounds__(threads) void norm_rows_kernel(rf_qwen4_norm_args a)
+{
+    const size_t at = static_cast<size_t>(blockIdx.x) * waves_per_group + threadIdx.x / wave;
+    const unsigned lane = threadIdx.x % wave;
+    if (at >= static_cast<size_t>(a.rows) * a.tokens) {
+        return;
+    }
+    const size_t t = at / a.rows;
+    const size_t r = at % a.rows;
+    const float *row = a.x + t * a.x_token + r * a.x_stride;
+    const float *w = a.weight != nullptr ? a.weight + r * a.w_stride : nullptr;
+    float *out = a.y + t * a.y_token + r * a.y_stride;
+    const float *gate = a.gate != nullptr ? a.gate + t * a.gate_token + r * a.gate_stride : nullptr;
+    float v[waves_per_group];
+    pair_sum squares[waves_per_group];
+#pragma unroll
+    for (unsigned j = 0; j < waves_per_group; j++) {
+        const unsigned i = lane + j * wave;
+        v[j] = i < a.n ? row[i] : 0.0f;
+        squares[j] = add_square(pair_sum{}, v[j]);
+    }
+    wave_sum_each(squares); // every lane has read its values: out may be row
+    pair_sum total{};
+#pragma unroll
+    for (unsigned j = 0; j < waves_per_group; j++) {
+        total = total + squares[j];
+    }
+    const float scale = 1.0f / sqrtf(divide(total, static_cast<float>(a.n)) + a.eps);
+#pragma unroll
+    for (unsigned j = 0; j < waves_per_group; j++) {
+        const unsigned i = lane + j * wave;
+        if (i < a.n) {
+            out[i] = norm_value(v[j], scale, w, a.post, gate, i);
+        }
+    }
 }
 
 // --- Reductions ------------------------------------------------------------------------------
