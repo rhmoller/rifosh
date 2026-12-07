@@ -13,8 +13,9 @@
  *             they were fused), 154 with one, and 48 of 8 rows of 128 (the per-head V norm)
  *   control   the 96 loop controllers, each with its own 2.36 MB of F32 weights (226 MB a
  *             token, the size the model reads), in two launches each
- *   control_fused  the same with counters and the norm after them, one launch each: what
- *             decoding runs
+ *   control_fused  the same with counters and the norm after them, one launch each
+ *   control_decode  what decoding runs: q, k and v in one launch on BF16 weights, then ffn
+ *             alone on F32, both fused (141 MB a token)
  */
 
 #include "rf_gpu.h"
@@ -50,6 +51,7 @@ struct buffers {
  * weights as in the model. */
 enum {
     CONTROLLERS = 96,
+    SET = 3, /* q, k and v share a launch */
     RANK = 64,
     CONTROLLER_FLOATS = 2 * HIDDEN * RANK + 2 * HIDDEN * RANK
 };
@@ -111,32 +113,60 @@ static unsigned norm_token(const struct buffers *b)
     return calls;
 }
 
+/* Controller c's arguments: in two launches, or fused (counters and the norm after it) on F32
+ * or BF16 weights, the BF16 being the first half of its F32. */
+static struct rf_loop_controller_args controller(const struct buffers *b, unsigned c, bool fused,
+                                                 bool bf16, unsigned slot)
+{
+    const size_t weight = bf16 ? sizeof(uint16_t) : sizeof(float);
+    const uint8_t *w =
+        (const uint8_t *)b->controllers + (size_t)c * CONTROLLER_FLOATS * sizeof(float);
+    return (struct rf_loop_controller_args){
+        .cur = b->states.state[0],
+        .message = b->states.state[1],
+        .down = w,
+        .gain = w + (size_t)2 * HIDDEN * RANK * weight,
+        .forget = w + (size_t)3 * HIDDEN * RANK * weight,
+        .bf16 = bf16,
+        .n = HIDDEN,
+        .rank = RANK,
+        .eps = 1e-6f,
+        .low = b->low + (size_t)slot * RANK,
+        .out = b->out + (size_t)slot * HIDDEN,
+        .tokens = 1,
+        .counters = fused ? b->counters + (size_t)slot * RF_CONTROL_COUNTERS : nullptr,
+        .norm_weight = fused ? b->weight : nullptr,
+        .norm_eps = 1e-6f,
+        .normed = fused ? b->normed + (size_t)slot * HIDDEN : nullptr,
+    };
+}
+
 static unsigned controllers(const struct buffers *b, bool fused)
 {
     for (unsigned c = 0; c < CONTROLLERS; c++) {
-        const float *w = b->controllers + (size_t)c * CONTROLLER_FLOATS;
-        const struct rf_loop_controller_args args = {
-            .cur = b->states.state[0],
-            .message = b->states.state[1],
-            .down = w,
-            .gain = w + (size_t)2 * HIDDEN * RANK,
-            .forget = w + (size_t)3 * HIDDEN * RANK,
-            .n = HIDDEN,
-            .rank = RANK,
-            .eps = 1e-6f,
-            .low = b->low,
-            .out = b->out,
-            .tokens = 1,
-            .counters = fused ? b->counters : nullptr,
-            .norm_weight = fused ? b->weight : nullptr,
-            .norm_eps = 1e-6f,
-            .normed = fused ? b->normed : nullptr,
-        };
+        const struct rf_loop_controller_args args = controller(b, c, fused, false, 0);
         if (!RF_HIP_CHECK(rf_loop_controller(&args, b->stream))) {
             return 0;
         }
     }
     return CONTROLLERS;
+}
+
+/* As a decoded token runs them: at each core visit q, k and v in one launch on BF16 weights,
+ * then ffn alone on F32. */
+static unsigned controller_sets(const struct buffers *b)
+{
+    for (unsigned c = 0; c + 4 <= CONTROLLERS; c += 4) {
+        const struct rf_loop_controller_args set[3] = {controller(b, c, true, true, 0),
+                                                       controller(b, c + 1, true, true, 1),
+                                                       controller(b, c + 2, true, true, 2)};
+        const struct rf_loop_controller_args one = controller(b, c + 3, true, false, 0);
+        if (!RF_HIP_CHECK(rf_loop_controllers(set, 3, b->stream)) ||
+            !RF_HIP_CHECK(rf_loop_controller(&one, b->stream))) {
+            return 0;
+        }
+    }
+    return CONTROLLERS / 2;
 }
 
 static unsigned controller_token(const struct buffers *b)
@@ -147,6 +177,11 @@ static unsigned controller_token(const struct buffers *b)
 static unsigned fused_controller_token(const struct buffers *b)
 {
     return controllers(b, true);
+}
+
+static unsigned decode_controller_token(const struct buffers *b)
+{
+    return controller_sets(b);
 }
 
 /* Times `tokens` tokens of one part and prints the result. */
@@ -247,10 +282,11 @@ int main(int argc, char **argv)
     void *normed = nullptr;
     if (!RF_HIP_CHECK(hipMalloc(&weights, controller_bytes)) ||
         !RF_HIP_CHECK(hipMemset(weights, 0, controller_bytes)) ||
-        !RF_HIP_CHECK(hipMalloc(&low, RANK * sizeof(float))) ||
-        !RF_HIP_CHECK(hipMalloc(&counters, RF_CONTROL_COUNTERS * sizeof(uint32_t))) ||
-        !RF_HIP_CHECK(hipMemset(counters, 0, RF_CONTROL_COUNTERS * sizeof(uint32_t))) ||
-        !RF_HIP_CHECK(hipMalloc(&normed, HIDDEN * sizeof(float)))) {
+        !RF_HIP_CHECK(hipMalloc(&low, (size_t)SET * RANK * sizeof(float))) ||
+        !RF_HIP_CHECK(hipMalloc(&counters, (size_t)SET * RF_CONTROL_COUNTERS * sizeof(uint32_t))) ||
+        !RF_HIP_CHECK(
+            hipMemset(counters, 0, (size_t)SET * RF_CONTROL_COUNTERS * sizeof(uint32_t))) ||
+        !RF_HIP_CHECK(hipMalloc(&normed, (size_t)SET * HIDDEN * sizeof(float)))) {
         return 1;
     }
     b.controllers = weights;
@@ -261,6 +297,7 @@ int main(int argc, char **argv)
         RF_HIP_CHECK(hipMemcpy(device, host, floats * sizeof *host, hipMemcpyHostToDevice)) &&
         time_part("control", controller_token, &b, tokens, json) &&
         time_part("control_fused", fused_controller_token, &b, tokens, json) &&
+        time_part("control_decode", decode_controller_token, &b, tokens, json) &&
         time_part("mix", mix_token, &b, tokens, json) &&
         time_part("rms_norm", norm_token, &b, tokens, json);
     (void)RF_HIP_CHECK(hipFree(normed));

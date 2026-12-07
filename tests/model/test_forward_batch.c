@@ -8,6 +8,7 @@
  */
 
 #include "rf_forward.h"
+#include "rf_gguf.h"
 #include "rf_gpu.h"
 #include "rf_model.h"
 #include "rf_ops.h"
@@ -137,6 +138,74 @@ static void check_batches(bool llama_rounding)
     }
     free(got);
     free(want);
+}
+
+/* How many of the n BF16 weights are not the upper halves of the file's F32 tensor `name`
+ * (all of them if it is not there, or not n weights). */
+static size_t not_upper_halves(const struct rf_model *m, const char *name, const uint16_t *got,
+                               size_t n)
+{
+    const struct rf_gguf_tensor *t = rf_gguf_find_tensor(&m->gguf, name);
+    if (t == nullptr || t->size != n * sizeof(uint32_t)) {
+        return n;
+    }
+    size_t wrong = 0;
+    for (size_t w = 0; w < n; w++) {
+        uint32_t whole;
+        memcpy(&whole, t->data + w * sizeof whole, sizeof whole);
+        wrong += whole != (uint32_t)got[w] << 16;
+    }
+    return wrong;
+}
+
+/* Layer i's BF16 copy of controller c against the file's three tensors; got is scratch. */
+static void check_narrow_controller(const struct rf_model *m, int i, int c, uint16_t *got)
+{
+    static const char *const names[RF_CTRL_NARROW] = {"q", "k", "v"};
+    static const char *const parts[3] = {"down", "gain", "forget"};
+    static const size_t at[4] = {0, RF_CTRL_GAIN_AT, RF_CTRL_FORGET_AT, RF_CTRL_WEIGHTS};
+    const uint16_t *narrow = m->layers[i].ctrl_bf16[c];
+    if (!RF_CHECK(narrow != nullptr) ||
+        !RF_CHECK(RF_HIP_CHECK(hipMemcpy(got, narrow, (size_t)RF_CTRL_WEIGHTS * sizeof *got,
+                                         hipMemcpyDeviceToHost)))) {
+        return;
+    }
+    for (size_t p = 0; p < 3; p++) {
+        char name[96];
+        (void)snprintf(name, sizeof name, "blk.%d.loop_%s_ctrl_%s.weight", i, names[c], parts[p]);
+        const size_t wrong = not_upper_halves(m, name, got + at[p], at[p + 1] - at[p]);
+        if (wrong != 0) {
+            rf_test_fail(__FILE__, __LINE__, "%s: %zu weights differ", name, wrong);
+        }
+    }
+}
+
+/* The loader's BF16 copies of q's, k's and v's loop controllers hold the file's F32 weights:
+ * each one's upper half, the lower being zero. */
+RF_TEST(loop_controllers_are_kept_as_bf16_too)
+{
+    const struct rf_model *m = load_model();
+    if (m == nullptr) {
+        return;
+    }
+    uint16_t *got = malloc((size_t)RF_CTRL_WEIGHTS * sizeof *got);
+    if (got == nullptr) {
+        rf_test_fail(__FILE__, __LINE__, "out of memory");
+        return;
+    }
+    unsigned controllers = 0;
+    for (int i = 0; i < RF_LAYERS; i++) {
+        for (int c = 0; c < RF_CTRL_NARROW; c++) {
+            if (m->layers[i].msg_query == nullptr) {
+                RF_CHECK(m->layers[i].ctrl_bf16[c] == nullptr); /* not a core layer */
+                continue;
+            }
+            check_narrow_controller(m, i, c, got);
+            controllers++;
+        }
+    }
+    RF_CHECK_UINT_EQ(controllers, 12 * RF_CTRL_NARROW);
+    free(got);
 }
 
 RF_TEST(a_batch_gives_the_same_bits_as_one_token_at_a_time)

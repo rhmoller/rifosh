@@ -137,16 +137,17 @@ struct rf_norm_after {
  *   low    = down [rms_norm(cur); rms_norm(message)]       (rank values; eps, no weight)
  *   out    = (cur - tanh(forget low) * cur) + tanh(gain low) * message
  * down is rank x 2n, gain and forget n x rank, all F32. rank must be 64; n at most
- * RF_NORM_MAX_N. low (rank floats a token) is scratch. low, gain and forget must be 16-byte
- * aligned. Up to RF_TOKENS_MAX tokens, each with the bits it gets alone (unless tiled). Two
- * launches, or one with counters (below).
+ * RF_NORM_MAX_N. low
+ * (rank floats a token) is scratch. low, gain and forget must be 16-byte aligned. Up to
+ * RF_TOKENS_MAX tokens, each with the bits it gets alone (unless tiled). Two launches, or one with
+ * counters (below).
  */
 struct rf_loop_controller_args {
     const float *cur;
     const float *message;
-    const float *down;
-    const float *gain;
-    const float *forget;
+    const void *down; /* these three: float; uint16_t with bf16 (rf_loop_controllers) */
+    const void *gain;
+    const void *forget;
     float *low;            /* tokens x rank */
     float *out;            /* tokens x n */
     size_t cur_stride;     /* floats from one token's cur to the next; 0: n */
@@ -168,6 +169,7 @@ struct rf_loop_controller_args {
      * token's out within ~3e-6 (|cur| + |message|) of its bits alone rather than those bits.
      * Used when n is a multiple of 32. */
     bool tiled;
+    bool bf16;
 };
 
 enum {
@@ -182,6 +184,10 @@ enum {
  * Up to RF_CONTROLLERS_MAX independent controllers, each as rf_loop_controller runs it (the
  * same bits). With counters (each its own) and the same n, tokens (at most RF_BATCH_MAX) and
  * norm or not, they share one launch; otherwise they run one after another.
+ *
+ * Those that share a launch may all have their weights as BF16 (bf16): for the same values the
+ * same bits, from half the bytes, and three in a launch wait for memory. One alone would be
+ * slower for it and is refused, as rf_loop_controller refuses it.
  */
 [[nodiscard]] hipError_t rf_loop_controllers(const struct rf_loop_controller_args *args,
                                              uint32_t count, hipStream_t stream);

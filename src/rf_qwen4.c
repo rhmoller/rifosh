@@ -498,19 +498,6 @@ enum {
     ROUTER_WEIGHTS = ROUTER_ROWS * RF_QWEN4_HIDDEN
 };
 
-/* n F32 weights as BF16 into out; false if one of them is not a BF16 value. */
-static bool as_bf16(const uint8_t *f32, size_t n, uint16_t *out)
-{
-    bool exact = true;
-    for (size_t i = 0; i < n; i++) {
-        uint32_t bits;
-        memcpy(&bits, f32 + i * sizeof bits, sizeof bits);
-        exact = exact && (bits & 0xFFFFU) == 0;
-        out[i] = (uint16_t)(bits >> 16);
-    }
-    return exact;
-}
-
 /*
  * The routers of `count` layers from `first`, and their shared experts' gate rows, as BF16 on
  * the device (rf_qwen4_layer.router_bf16): a decoded token reads them in every layer, and the
@@ -537,8 +524,8 @@ static void narrow_routers(struct loader *l, uint32_t first, uint32_t count, uin
         const size_t router_weights = (size_t)RF_QWEN4_EXPERTS * RF_QWEN4_HIDDEN;
         /* (found, F32 and of these sizes: load_ffn checked) */
         is_narrow[i] = router != nullptr && shared != nullptr &&
-                       as_bf16(router->data, router_weights, to) &&
-                       as_bf16(shared->data, RF_QWEN4_HIDDEN, to + router_weights);
+                       rf_f32_as_bf16(router->data, router_weights, to) &&
+                       rf_f32_as_bf16(shared->data, RF_QWEN4_HIDDEN, to + router_weights);
         narrow += is_narrow[i] ? 1 : 0;
     }
     void *copy = nullptr;

@@ -790,6 +790,150 @@ RF_TEST(f16_copies_are_the_outputs_rounded)
     }
 }
 
+/* n weights that are BF16 values, on the device as F32 (*wide) and as BF16 (*narrow). */
+static void bf16_weights(size_t n, uint64_t seed, float scale, float **wide, uint16_t **narrow)
+{
+    float *host = calloc(n, sizeof *host);
+    uint16_t *half = calloc(n, sizeof *half);
+    if (host == nullptr || half == nullptr) {
+        abort();
+    }
+    uint64_t state = seed;
+    for (size_t i = 0; i < n; i++) {
+        const double unit = (double)(splitmix64(&state) >> 11) / 9007199254740992.0;
+        const float value = (float)((2.0 * unit - 1.0) * (double)scale);
+        uint32_t bits = 0;
+        memcpy(&bits, &value, sizeof bits);
+        bits &= 0xFFFF0000U;
+        memcpy(&host[i], &bits, sizeof bits);
+        half[i] = (uint16_t)(bits >> 16);
+    }
+    *wide = device_alloc(n * sizeof *host);
+    *narrow = device_alloc(n * sizeof *half);
+    upload_to(*wide, host, n * sizeof *host);
+    upload_to(*narrow, half, n * sizeof *half);
+    free(host);
+    free(half);
+}
+
+enum {
+    BF16_RANK = 64,
+    BF16_CONTROLLERS = 3
+};
+
+/* What check_bf16_controllers runs its controllers on. */
+struct bf16_case {
+    uint32_t tokens;
+    const float *wide; /* each controller's down (RANK x 2N), gain and forget (N x RANK) */
+    const uint16_t *narrow;
+    const float *cur;
+    const float *message;
+    const float *norm_weight; /* or null: no norm after them */
+    uint32_t *counters;
+};
+
+/* Controller c on the F32 weights or the BF16 ones, into buf (out, normed, low). */
+static struct rf_loop_controller_args bf16_case_args(const struct bf16_case *k, size_t c, bool bf16,
+                                                     float *const buf[3])
+{
+    const size_t per = (size_t)3 * BF16_RANK * N;
+    const void *w = bf16 ? (const void *)(k->narrow + c * per) : (const void *)(k->wide + c * per);
+    const size_t weight = bf16 ? sizeof(uint16_t) : sizeof(float);
+    const bool norm = k->norm_weight != nullptr;
+    return (struct rf_loop_controller_args){
+        .cur = k->cur + c * N,
+        .message = k->message + c * N,
+        .down = w,
+        .gain = (const uint8_t *)w + (size_t)BF16_RANK * 2 * N * weight,
+        .forget = (const uint8_t *)w + (size_t)BF16_RANK * 3 * N * weight,
+        .bf16 = bf16,
+        .n = N,
+        .rank = BF16_RANK,
+        .eps = 1e-6f,
+        .low = buf[2],
+        .out = buf[0],
+        .tokens = k->tokens,
+        .cur_stride = (size_t)3 * N,
+        .message_stride = (size_t)4 * N,
+        .counters = k->counters + c * RF_CONTROL_COUNTERS,
+        .norm_weight = norm ? k->norm_weight + c * N : nullptr,
+        .norm_eps = 1e-6f,
+        .normed = norm ? buf[1] : nullptr};
+}
+
+/*
+ * Controllers that share a launch, with BF16 weights, give the bits each gives alone on the
+ * same values as F32: out, low and normed.
+ */
+static void check_bf16_controllers(uint32_t tokens, bool norm)
+{
+    float *wide = nullptr;
+    uint16_t *narrow = nullptr;
+    bf16_weights((size_t)BF16_CONTROLLERS * 3 * BF16_RANK * N, 300 + tokens, 0.05f, &wide, &narrow);
+    float *cur = random_device((size_t)tokens * 3 * N, 310 + tokens, 4.0f);
+    float *message = random_device((size_t)tokens * 4 * N, 320 + tokens, 1.0f);
+    float *norm_weight = random_device((size_t)BF16_CONTROLLERS * N, 330, 2.0f);
+    uint32_t *counters =
+        device_alloc((size_t)RF_CONTROLLERS_MAX * RF_CONTROL_COUNTERS * sizeof(uint32_t));
+    const struct bf16_case k = {.tokens = tokens,
+                                .wide = wide,
+                                .narrow = narrow,
+                                .cur = cur,
+                                .message = message,
+                                .norm_weight = norm ? norm_weight : nullptr,
+                                .counters = counters};
+    const size_t outs = (size_t)tokens * N * sizeof(float);
+    const size_t lows = (size_t)tokens * BF16_RANK * sizeof(float);
+    float *buf[2][BF16_CONTROLLERS][3]; /* [F32, BF16][controller][out, normed, low] */
+    struct rf_loop_controller_args args[2][BF16_CONTROLLERS];
+    for (int half = 0; half < 2; half++) {
+        for (size_t c = 0; c < BF16_CONTROLLERS; c++) {
+            buf[half][c][0] = device_alloc(outs);
+            buf[half][c][1] = device_alloc(outs);
+            buf[half][c][2] = device_alloc(lows);
+            args[half][c] = bf16_case_args(&k, c, half == 1, buf[half][c]);
+        }
+    }
+    RF_CHECK(RF_HIP_CHECK(rf_loop_controllers(args[1], BF16_CONTROLLERS, nullptr)));
+    for (unsigned c = 0; c < BF16_CONTROLLERS; c++) {
+        RF_CHECK(RF_HIP_CHECK(rf_loop_controller(&args[0][c], nullptr)));
+        same_bits("bf16 controller: out", c, buf[1][c][0], buf[0][c][0], outs);
+        same_bits("bf16 controller: low", c, buf[1][c][2], buf[0][c][2], lows);
+        if (norm) {
+            same_bits("bf16 controller: normed", c, buf[1][c][1], buf[0][c][1], outs);
+        }
+    }
+    /* BF16 only where they share a launch: not one alone, not with F32 ones, not without
+     * counters */
+    expect_invalid(rf_loop_controller(&args[1][0], nullptr));
+    expect_invalid(rf_loop_controllers(args[1], 1, nullptr));
+    args[1][1] = args[0][1];
+    expect_invalid(rf_loop_controllers(args[1], BF16_CONTROLLERS, nullptr));
+    args[1][1] = bf16_case_args(&k, 1, true, buf[1][1]);
+    args[1][2].counters = nullptr;
+    expect_invalid(rf_loop_controllers(args[1], BF16_CONTROLLERS, nullptr));
+    for (int half = 0; half < 2; half++) {
+        for (size_t c = 0; c < BF16_CONTROLLERS; c++) {
+            for (int b = 0; b < 3; b++) {
+                release(buf[half][c][b]);
+            }
+        }
+    }
+    void *all[] = {wide, narrow, cur, message, norm_weight, counters};
+    for (size_t i = 0; i < sizeof all / sizeof all[0]; i++) {
+        release(all[i]);
+    }
+}
+
+RF_TEST(bf16_controllers_give_the_f32_ones_bits)
+{
+    require_gpu();
+    check_bf16_controllers(1, true);
+    check_bf16_controllers(5, true);
+    check_bf16_controllers(7, false);
+    check_bf16_controllers(8, true);
+}
+
 /* Three controllers in one launch (rf_loop_controllers) against each alone: the same out,
  * normed and low, twice in a row on the same counters (which it must leave at 0). */
 static void check_controllers(uint32_t tokens, bool norm)

@@ -312,19 +312,31 @@ static float *mix(struct rf_forward *f, const struct blocks *blocks, const float
 }
 
 /* The arguments of loop controller c of a core layer (graph::control), then rms_norm with
- * norm_weight into fresh scratch (args.normed), on counter set `set`. */
-static struct rf_loop_controller_args
-control_args(struct rf_forward *f, const struct rf_layer *layer, int c, struct view cur,
-             struct view message, const float *norm_weight, uint16_t *normed16, uint32_t set)
+ * norm_weight into fresh scratch (args.normed), on counter set `set`. `shared`: it shares its
+ * launch with others. */
+static struct rf_loop_controller_args control_args(struct rf_forward *f,
+                                                   const struct rf_layer *layer, int c,
+                                                   struct view cur, struct view message,
+                                                   const float *norm_weight, uint16_t *normed16,
+                                                   uint32_t set, bool shared)
 {
     float *out = scratch(f, (size_t)f->n * RF_HIDDEN);
     float *normed = scratch(f, (size_t)f->n * RF_HIDDEN);
+    /* As BF16 if the model has them so (the same bits from half the bytes) where that is faster:
+     * three in one launch wait for memory (25.2 against 27.8 us for q, k, v and then ffn), one
+     * alone for its arithmetic, which BF16 adds to (18.3 against 16.6 us). A prefill pass's tiled
+     * products read F32. */
+    const uint16_t *narrow =
+        shared && c < RF_CTRL_NARROW && f->n <= RF_BATCH_MAX ? layer->ctrl_bf16[c] : nullptr;
     const struct rf_loop_controller_args args = {
         .cur = cur.p,
         .message = message.p,
-        .down = (const float *)(const void *)layer->ctrl_down[c].data,
-        .gain = (const float *)(const void *)layer->ctrl_gain[c].data,
-        .forget = (const float *)(const void *)layer->ctrl_forget[c].data,
+        .down = narrow != nullptr ? (const void *)narrow : layer->ctrl_down[c].data,
+        .gain =
+            narrow != nullptr ? (const void *)(narrow + RF_CTRL_GAIN_AT) : layer->ctrl_gain[c].data,
+        .forget = narrow != nullptr ? (const void *)(narrow + RF_CTRL_FORGET_AT)
+                                    : layer->ctrl_forget[c].data,
+        .bf16 = narrow != nullptr,
         .n = RF_HIDDEN,
         .rank = RF_LOOP_RANK,
         .eps = 1e-6f,
@@ -350,7 +362,7 @@ static float *control_norm(struct rf_forward *f, const struct rf_layer *layer, i
                            uint16_t *normed16)
 {
     const struct rf_loop_controller_args args =
-        control_args(f, layer, c, cur, message, norm_weight, normed16, 0);
+        control_args(f, layer, c, cur, message, norm_weight, normed16, 0, false);
     LAUNCH(f, rf_loop_controller(&args, f->stream));
     return args.normed;
 }
@@ -427,8 +439,9 @@ static void attention_inputs(struct rf_forward *f, const struct rf_layer *layer,
         for (uint32_t j = 0; j < 3; j++) {
             const float *weight = layer->global ? global_norms[j] : layer->attn_norm;
             uint16_t *normed16 = inputs16(f, 1);
-            args[j] = control_args(f, layer, (int)j, inputs[j],
-                                   column(messages, RF_LOOP_CONTROLS, j), weight, normed16, j);
+            args[j] =
+                control_args(f, layer, (int)j, inputs[j], column(messages, RF_LOOP_CONTROLS, j),
+                             weight, normed16, j, true);
             normed[j] = dense(args[j].normed);
             normed[j].p16 = normed16;
         }

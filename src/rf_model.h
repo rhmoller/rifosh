@@ -49,6 +49,13 @@ struct rf_weight {
     uint32_t k;
 };
 
+enum {
+    RF_CTRL_NARROW = 3, /* q, k, v */
+    RF_CTRL_GAIN_AT = RF_LOOP_RANK * 2 * RF_HIDDEN,
+    RF_CTRL_FORGET_AT = RF_CTRL_GAIN_AT + RF_HIDDEN * RF_LOOP_RANK,
+    RF_CTRL_WEIGHTS = RF_CTRL_FORGET_AT + RF_HIDDEN * RF_LOOP_RANK
+};
+
 /* One physical layer. Float vectors are device pointers. */
 struct rf_layer {
     bool global; /* full attention (layers 5, 11, 17, 23), else a 1024-token window */
@@ -82,12 +89,18 @@ struct rf_layer {
     struct rf_weight ctrl_down[RF_LOOP_CONTROLS];   /* F32, 64 x 4608 */
     struct rf_weight ctrl_gain[RF_LOOP_CONTROLS];   /* F32, 2304 x 64 */
     struct rf_weight ctrl_forget[RF_LOOP_CONTROLS]; /* F32, 2304 x 64 */
+    /* The down, gain and forget of q's, k's and v's controllers (which share a launch, and
+     * wait for memory there) as BF16, one after another (RF_CTRL_GAIN_AT, RF_CTRL_FORGET_AT),
+     * when every weight of the three controllers is a BF16 value, as the files' are: the same
+     * sums from half the bytes. All three, or all null. */
+    const uint16_t *ctrl_bf16[RF_CTRL_NARROW];
 };
 
 struct rf_model {
     struct rf_gguf gguf; /* the mapped file */
     uint8_t *device;     /* the data section, on the device */
     size_t device_size;
+    uint16_t *narrow; /* the layers' BF16 copies (ctrl_bf16), on the device; or null */
 
     float rms_eps;
     float qk_clip;

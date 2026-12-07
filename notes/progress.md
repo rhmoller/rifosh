@@ -200,6 +200,12 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
   them at half the bytes for the same bits: 16.77 → 16.59 ms a token. Q8_0 for the BF16
   mixers was measured (KLD 1.3e-2, 4% of top picks change) and rejected.
   [Notes](2026-12-06-audit.md#finding-2-fewer-bytes-for-qwen4s-mixers-and-routers).
+- **Inkling's q, k and v controllers read as BF16**: their F32 weights are BF16 values too.
+  Three controllers in one launch wait for memory, so half the bytes pays there (plain
+  decoding 19.09 → 18.86 ms a token, drafted 12.19 → 11.88, same bits); one alone, the
+  router, and prefill's tiled controllers got slower on BF16 and keep F32. Prefill's controllers on WMMA were rejected:
+  their products are 16 us of a 458 us call.
+  [Notes](2026-12-06-audit.md#finding-2-inklings-loop-controllers-as-bf16-where-three-share-a-launch).
 - **One speculative loop; Inkling drafts while sampling**: the loop was there twice, and
   Inkling's took no sampler. It is once now, over four functions of a model, tested without
   one; an Inkling server drafts sampled requests too, 1.02x (prose) to 1.44x (edits) the

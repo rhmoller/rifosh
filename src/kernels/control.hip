@@ -46,21 +46,21 @@ __device__ void control_inputs(const float *cur, const float *message, unsigned 
 }
 
 // The thread's float4s of rows first.. of the down projection (zeros past rank).
-__device__ void control_rows(const float *w, unsigned first, uint32_t rank, uint32_t n,
+__device__ void control_rows(const void *w, bool bf16, unsigned first, uint32_t rank, uint32_t n,
                              float4 (&wv)[control_down_rows][2][control_quads])
 {
     const unsigned quads = n / 4;
 #pragma unroll
     for (unsigned r = 0; r < control_down_rows; r++) {
         const bool row_in = first + r < rank;
-        const auto *row =
-            reinterpret_cast<const float4 *>(w + static_cast<size_t>(first + r) * 2 * n);
+        const size_t row = static_cast<size_t>(first + r) * 2 * quads;
+        const size_t halves[2] = {row, row + quads};
 #pragma unroll
         for (unsigned h = 0; h < 2; h++) {
 #pragma unroll
             for (unsigned j = 0; j < control_quads; j++) {
                 const unsigned q = threadIdx.x + j * threads;
-                wv[r][h][j] = row_in && q < quads ? row[h * quads + q] : float4{};
+                wv[r][h][j] = row_in && q < quads ? weights4(w, bf16, halves[h] + q) : float4{};
             }
         }
     }
@@ -120,12 +120,15 @@ __device__ void control_down_token(const rf_loop_controller_args &a, unsigned t,
 // token a row, the rows of the other tokens' workgroups coming from the cache: 16 workgroups
 // walking 8 tokens took 27.9 us at T = 8, 16 x 8 one token each 13.1. Prefill keeps 8 a row
 // (one a row: 1356 -> 1336 tok/s at 2048 tokens).
+// Narrow: the weights are BF16 (a kernel of its own: as a choice at run time it cost the
+// set kernels of 7 and 8 tokens their last registers).
+template <bool Narrow>
 __device__ void control_down_body(const rf_loop_controller_args &a, unsigned bx, unsigned by,
                                   unsigned per_row)
 {
     const unsigned first = bx * control_down_rows;
     float4 wv[control_down_rows][2][control_quads];
-    control_rows(a.down, first, a.rank, a.n, wv);
+    control_rows(a.down, Narrow, first, a.rank, a.n, wv);
     const unsigned end = min(a.tokens, (by + 1) * per_row);
     for (unsigned t = by * per_row; t < end; t++) {
         control_down_token(a, t, first, wv);
@@ -135,7 +138,7 @@ __device__ void control_down_body(const rf_loop_controller_args &a, unsigned bx,
 __global__ __launch_bounds__(threads) void control_down_kernel(rf_loop_controller_args a,
                                                                unsigned per_row)
 {
-    control_down_body(a, blockIdx.x, blockIdx.y, per_row);
+    control_down_body<false>(a, blockIdx.x, blockIdx.y, per_row);
 }
 
 // Up and update: gain = W_gain low and forget = W_forget low (n x 64 each), then
@@ -170,7 +173,7 @@ __device__ void control_up_inputs(const rf_loop_controller_args &a, unsigned t0,
 // Workgroup (bx, by): channels control_up_channels bx.., tokens RF_BATCH_MAX by.. (T: their
 // count, or more). ready() is called after the weights and inputs are loaded and before low
 // is read: the fused kernel waits there for the down projection.
-template <unsigned T, typename Ready>
+template <unsigned T, bool Narrow, typename Ready>
 __device__ void control_up_body(const rf_loop_controller_args &a, unsigned bx, unsigned by,
                                 Ready ready)
 {
@@ -186,8 +189,8 @@ __device__ void control_up_body(const rf_loop_controller_args &a, unsigned bx, u
         channel[u] = bx * control_up_channels + u * (threads / 16) + half_wave;
         const bool in = channel[u] < a.n;
         const size_t at = static_cast<size_t>(channel[u]) * (control_rank / 4) + lane;
-        g[u] = in ? reinterpret_cast<const float4 *>(a.gain)[at] : float4{};
-        f[u] = in ? reinterpret_cast<const float4 *>(a.forget)[at] : float4{};
+        g[u] = in ? weights4(a.gain, Narrow, at) : float4{};
+        f[u] = in ? weights4(a.forget, Narrow, at) : float4{};
     }
     float c[T][control_up_steps];
     float m[T][control_up_steps];
@@ -230,7 +233,7 @@ struct control_no_wait {
 template <unsigned T>
 __global__ __launch_bounds__(threads) void control_up_kernel(rf_loop_controller_args a)
 {
-    control_up_body<T>(a, blockIdx.x, blockIdx.y, control_no_wait{});
+    control_up_body<T, false>(a, blockIdx.x, blockIdx.y, control_no_wait{});
 }
 
 // Both in one launch, for up to RF_BATCH_MAX tokens: workgroups 0 .. down_x * tokens - 1 are
@@ -243,7 +246,7 @@ __global__ __launch_bounds__(threads) void control_up_kernel(rf_loop_controller_
 constexpr unsigned control_line = 32;
 static_assert(3 * control_line <= RF_CONTROL_COUNTERS);
 
-template <unsigned T>
+template <unsigned T, bool Narrow>
 __device__ void control_fused_body(const rf_loop_controller_args &a, unsigned block,
                                    unsigned down_x, unsigned up_groups)
 {
@@ -253,13 +256,13 @@ __device__ void control_fused_body(const rf_loop_controller_args &a, unsigned bl
     const unsigned down_groups = down_x * a.tokens;
     const bool norm_after = a.norm_weight != nullptr;
     if (block < down_groups) {
-        control_down_body(a, block % down_x, block / down_x, 1);
+        control_down_body<Narrow>(a, block % down_x, block / down_x, 1);
         (void)rf_wait::arrive(*done);
         return;
     }
     const unsigned b = block - down_groups;
     if (b < up_groups) {
-        control_up_body<T>(a, b, 0, [&] { rf_wait::wait_for(done, down_groups); });
+        control_up_body<T, Narrow>(a, b, 0, [&] { rf_wait::wait_for(done, down_groups); });
         if (rf_wait::arrive(*finished) == up_groups - 1 && !norm_after && threadIdx.x == 0) {
             // every up workgroup is past its wait
             *done = 0;
@@ -286,17 +289,18 @@ template <unsigned T>
 __global__ __launch_bounds__(threads) void control_fused_kernel(rf_loop_controller_args a,
                                                                 unsigned down_x, unsigned up_groups)
 {
-    control_fused_body<T>(a, blockIdx.x, down_x, up_groups);
+    control_fused_body<T, false>(a, blockIdx.x, down_x, up_groups);
 }
 
 // rf_loop_controllers: up to RF_CONTROLLERS_MAX controllers of the same shape in one launch,
 // each on its own counters. Every controller's down workgroups come first, then the up ones,
 // then the norms, so that the workgroups each phase waits for are dispatched before it.
+// Narrow: all their weights are BF16.
 struct control_set {
     rf_loop_controller_args a[RF_CONTROLLERS_MAX];
 };
 
-template <unsigned T>
+template <unsigned T, bool Narrow>
 __global__ __launch_bounds__(threads) void control_set_kernel(control_set s, unsigned count,
                                                               unsigned down_x, unsigned up_groups,
                                                               unsigned norm_groups)
@@ -321,13 +325,13 @@ __global__ __launch_bounds__(threads) void control_set_kernel(control_set s, uns
     static_assert(RF_CONTROLLERS_MAX == 3);
     switch (c) {
     case 0:
-        control_fused_body<T>(s.a[0], block, down_x, up_groups);
+        control_fused_body<T, Narrow>(s.a[0], block, down_x, up_groups);
         break;
     case 1:
-        control_fused_body<T>(s.a[1], block, down_x, up_groups);
+        control_fused_body<T, Narrow>(s.a[1], block, down_x, up_groups);
         break;
     default:
-        control_fused_body<T>(s.a[2], block, down_x, up_groups);
+        control_fused_body<T, Narrow>(s.a[2], block, down_x, up_groups);
         break;
     }
 }
@@ -398,7 +402,8 @@ __device__ ctl_tile ctl_fetch(const rf_loop_controller_args &a, unsigned t0, uns
 #pragma unroll
     for (unsigned j = 0; j < ctl_w_loads; j++) {
         const unsigned row = first + j * ctl_x_step;
-        t.w[j] = *reinterpret_cast<const float4 *>(a.down + static_cast<size_t>(row) * 2 * a.n +
+        t.w[j] = *reinterpret_cast<const float4 *>(static_cast<const float *>(a.down) +
+                                                   static_cast<size_t>(row) * 2 * a.n +
                                                    static_cast<size_t>(h) * a.n + k);
     }
     return t;
@@ -573,8 +578,8 @@ __global__ __launch_bounds__(threads) void control_up_prefill_kernel(rf_loop_con
     __shared__ __attribute__((aligned(16))) float ls[control_rank][ctl_up_row];
     const unsigned c0 = blockIdx.x * ctl_up_channels;
     const unsigned t0 = blockIdx.y * ctl_up_tokens;
-    ctl_up_load(a.gain, control_rank, c0, a.n, gs);
-    ctl_up_load(a.forget, control_rank, c0, a.n, fs);
+    ctl_up_load(static_cast<const float *>(a.gain), control_rank, c0, a.n, gs);
+    ctl_up_load(static_cast<const float *>(a.forget), control_rank, c0, a.n, fs);
     const unsigned c4 = 4 * (threadIdx.x % 16); // channels c4..
     const unsigned t4 = 4 * (threadIdx.x / 16); // tokens t4..
     // The update's inputs, a thread's 4 channels as float4s (n a multiple of 4: all 4 in or all
@@ -696,9 +701,14 @@ void control_set_launch(const control_set &s, unsigned count, hipStream_t stream
     const unsigned down_x = groups_for(a.rank, control_down_rows);
     const unsigned up_groups = groups_for(a.n, control_up_channels);
     const unsigned norm_groups = a.norm_weight != nullptr ? a.tokens : 0;
-    control_set_kernel<T>
-        <<<count *(down_x * a.tokens + up_groups + norm_groups), threads, 0, stream>>>(
-            s, count, down_x, up_groups, norm_groups);
+    const unsigned groups = count * (down_x * a.tokens + up_groups + norm_groups);
+    if (a.bf16) {
+        control_set_kernel<T, true>
+            <<<groups, threads, 0, stream>>>(s, count, down_x, up_groups, norm_groups);
+    } else {
+        control_set_kernel<T, false>
+            <<<groups, threads, 0, stream>>>(s, count, down_x, up_groups, norm_groups);
+    }
 }
 
 } // namespace
@@ -711,19 +721,24 @@ extern "C" hipError_t rf_loop_controllers(const struct rf_loop_controller_args *
     }
     control_set s{};
     bool together = count > 1;
+    bool narrow = false;
     for (uint32_t c = 0; c < count; c++) {
         if (!control_args(args[c], s.a[c])) {
             return hipErrorInvalidValue;
         }
         const rf_loop_controller_args &a = s.a[c];
         const rf_loop_controller_args &a0 = s.a[0];
+        narrow = narrow || a.bf16;
         // one launch: counters each, one shape, the same phases
         together = together && a.counters != nullptr && a.tokens <= RF_BATCH_MAX &&
-                   a.tokens == a0.tokens && a.n == a0.n &&
+                   a.tokens == a0.tokens && a.n == a0.n && a.bf16 == a0.bf16 &&
                    (a.norm_weight != nullptr) == (a0.norm_weight != nullptr);
         for (uint32_t e = 0; e < c; e++) {
             together = together && a.counters != s.a[e].counters;
         }
+    }
+    if (!together && narrow) {
+        return hipErrorInvalidValue; // BF16 weights: only in a launch they all share
     }
     if (!together) {
         for (uint32_t c = 0; c < count; c++) {
@@ -768,7 +783,7 @@ extern "C" hipError_t rf_loop_controller(const struct rf_loop_controller_args *a
                                          hipStream_t stream)
 {
     rf_loop_controller_args a{};
-    if (!control_args(*args, a)) {
+    if (!control_args(*args, a) || a.bf16) { // BF16: only together, in rf_loop_controllers
         return hipErrorInvalidValue;
     }
     // workgroup row y takes tokens 8 y .. 8 y + 7, as a batch of its own would

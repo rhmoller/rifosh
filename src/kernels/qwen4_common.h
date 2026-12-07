@@ -38,11 +38,6 @@ static_assert(norm_wide_per_thread * threads == RF_QWEN4_NORM_MAX_N);
     return x / (1.0f + expf(-x));
 }
 
-[[maybe_unused]] __device__ float bf16_to_float(uint16_t b)
-{
-    return __builtin_bit_cast(float, static_cast<uint32_t>(b) << 16);
-}
-
 // ggml_compute_fp32_to_bf16, back to f32.
 [[maybe_unused]] __device__ float round_bf16(float x)
 {

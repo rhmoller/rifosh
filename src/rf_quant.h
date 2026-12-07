@@ -100,6 +100,13 @@ enum rf_qtype : uint32_t { // NOLINT(performance-enum-size): GGUF stores it as u
 [[nodiscard]] float rf_round_bf16(float x);
 
 /*
+ * n F32 weights (little-endian bytes, as a file holds them) as BF16 into out: each one's upper
+ * half. True if every weight is a BF16 value (its lower half zero), so that out holds the
+ * same numbers; false otherwise (out is then the weights truncated, of no use).
+ */
+[[nodiscard]] bool rf_f32_as_bf16(const uint8_t *f32, size_t n, uint16_t *out);
+
+/*
  * Dequantizes `blocks` consecutive blocks into blocks * block_weights floats. Returns false,
  * writing nothing, for a type it does not support.
  */

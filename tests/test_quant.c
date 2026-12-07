@@ -362,6 +362,34 @@ RF_TEST(ggml_round_input_q8_0)
     RF_CHECK(!rf_ggml_round_input(RF_F32, x, 64, out));
 }
 
+RF_TEST(f32_weights_that_are_bf16_values_narrow_without_loss)
+{
+    /* little-endian F32: 1.0, -2.5, 0.0 and the smallest step above 1 that BF16 holds */
+    const uint8_t exact[] = {0, 0, 0x80, 0x3F, 0, 0, 0x20, 0xC0, 0, 0, 0, 0, 0, 0, 0x81, 0x3F};
+    uint16_t out[4] = {0};
+    RF_CHECK(rf_f32_as_bf16(exact, 4, out));
+    RF_CHECK_UINT_EQ(out[0], 0x3F80);
+    RF_CHECK_UINT_EQ(out[1], 0xC020);
+    RF_CHECK_UINT_EQ(out[2], 0);
+    RF_CHECK_UINT_EQ(out[3], 0x3F81);
+    const float want[4] = {1.0f, -2.5f, 0.0f, 1.0f + 0x1p-7f};
+    float back[4] = {0};
+    RF_REQUIRE(rf_dequantize(RF_BF16, (const uint8_t *)out, 4, back));
+    for (size_t i = 0; i < 4; i++) {
+        RF_CHECK(back[i] == want[i]);
+    }
+    /* a bit in either of the lower bytes, of any weight, is a loss */
+    for (size_t at = 0; at < sizeof exact; at += 4) {
+        for (size_t byte = 0; byte < 2; byte++) {
+            uint8_t lossy[sizeof exact];
+            memcpy(lossy, exact, sizeof lossy);
+            lossy[at + byte] = 1;
+            RF_CHECK(!rf_f32_as_bf16(lossy, 4, out));
+        }
+    }
+    RF_CHECK(rf_f32_as_bf16(exact, 0, out));
+}
+
 RF_TEST(bf16_dequantize_and_round)
 {
     /* 1.0, -2.5, the bf16 just above 1 (1 + 2^-7), and a NaN */

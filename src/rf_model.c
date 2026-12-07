@@ -299,6 +299,72 @@ static bool upload(struct loader *l)
     return true;
 }
 
+/* The F32 tensor of n weights as BF16 into out, if it is all BF16 values. */
+static bool narrowed(const struct loader *l, const char *name, size_t n, uint16_t *out)
+{
+    const struct rf_gguf_tensor *t = rf_gguf_find_tensor(&l->m->gguf, name);
+    return t != nullptr && t->type == RF_F32 && t->size == n * sizeof(float) &&
+           rf_f32_as_bf16(t->data, n, out);
+}
+
+/* Layer i's controller `name` (q, k or v) as BF16 into to (RF_CTRL_WEIGHTS), if it is all
+ * BF16 values. */
+static bool narrowed_controller(const struct loader *l, int i, const char *which, uint16_t *to)
+{
+    static const char *const parts[3] = {"down", "gain", "forget"};
+    static const size_t at[4] = {0, RF_CTRL_GAIN_AT, RF_CTRL_FORGET_AT, RF_CTRL_WEIGHTS};
+    for (size_t p = 0; p < 3; p++) {
+        char name[96];
+        (void)snprintf(name, sizeof name, "blk.%d.loop_%s_ctrl_%s.weight", i, which, parts[p]);
+        if (!narrowed(l, name, at[p + 1] - at[p], to + at[p])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/*
+ * The loop controllers of q, k and v as BF16 on the device too (rf_layer.ctrl_bf16): a decoded
+ * token reads them whole at every visit of a core layer, and the files' F32 are BF16 values.
+ * A layer with a weight that is not keeps only its F32.
+ */
+static void narrow_controls(struct loader *l)
+{
+    static const char *const names[RF_CTRL_NARROW] = {"q", "k", "v"};
+    struct rf_model *m = l->m;
+    const size_t layer_weights = (size_t)RF_CTRL_NARROW * RF_CTRL_WEIGHTS;
+    uint16_t *host = malloc((size_t)RF_LAYERS * layer_weights * sizeof *host);
+    if (host == nullptr) {
+        fail(l, "out of memory");
+        return;
+    }
+    struct rf_layer *made[RF_LAYERS];
+    size_t count = 0;
+    for (int i = 0; i < RF_LAYERS; i++) {
+        bool exact = m->layers[i].msg_query != nullptr; /* a core layer */
+        for (size_t c = 0; c < RF_CTRL_NARROW && exact; c++) {
+            exact = narrowed_controller(l, i, names[c],
+                                        host + count * layer_weights + c * RF_CTRL_WEIGHTS);
+        }
+        if (exact) {
+            made[count++] = &m->layers[i];
+        }
+    }
+    const size_t bytes = count * layer_weights * sizeof *host;
+    void *device = nullptr;
+    if (count > 0 && (!RF_HIP_CHECK(hipMalloc(&device, bytes)) ||
+                      !RF_HIP_CHECK(hipMemcpy(device, host, bytes, hipMemcpyHostToDevice)))) {
+        fail(l, "cannot copy the loop controllers to the device");
+    }
+    m->narrow = device; /* (the model's, to free, also when the copy failed) */
+    for (size_t k = 0; k < count && l->ok; k++) {
+        for (size_t c = 0; c < RF_CTRL_NARROW; c++) {
+            made[k]->ctrl_bf16[c] = m->narrow + k * layer_weights + c * RF_CTRL_WEIGHTS;
+        }
+    }
+    free(host);
+}
+
 bool rf_model_load(const char *path, struct rf_model **out, char *error, size_t error_size)
 {
     struct rf_model *m = calloc(1, sizeof *m);
@@ -319,6 +385,9 @@ bool rf_model_load(const char *path, struct rf_model **out, char *error, size_t 
     }
     if (l.ok && upload(&l)) {
         load_tensors(&l);
+        if (l.ok) {
+            narrow_controls(&l);
+        }
     }
     if (!l.ok) {
         rf_model_free(m);
@@ -335,6 +404,9 @@ void rf_model_free(struct rf_model *model)
     }
     if (model->device != nullptr) {
         (void)RF_HIP_CHECK(hipFree(model->device));
+    }
+    if (model->narrow != nullptr) {
+        (void)RF_HIP_CHECK(hipFree(model->narrow));
     }
     rf_gguf_free(&model->gguf);
     free(model);

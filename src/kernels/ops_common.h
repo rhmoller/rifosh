@@ -29,6 +29,24 @@ using rf_routing::matvec_f32_row;
 using rf_routing::sigmoid;
 using rf_routing::wave_sum;
 
+[[maybe_unused]] __device__ float bf16_to_float(uint16_t b)
+{
+    return __builtin_bit_cast(float, static_cast<uint32_t>(b) << 16);
+}
+
+// Weights 4 q .. 4 q + 3 of w: F32, or (bf16) BF16, each the upper half of its F32.
+[[maybe_unused]] __device__ float4 weights4(const void *w, bool bf16, size_t q)
+{
+    if (!bf16) {
+        return static_cast<const float4 *>(w)[q];
+    }
+    const uint2 p = static_cast<const uint2 *>(w)[q];
+    return float4{bf16_to_float(static_cast<uint16_t>(p.x & 0xFFFFU)),
+                  bf16_to_float(static_cast<uint16_t>(p.x >> 16)),
+                  bf16_to_float(static_cast<uint16_t>(p.y & 0xFFFFU)),
+                  bf16_to_float(static_cast<uint16_t>(p.y >> 16))};
+}
+
 [[maybe_unused]] __device__ double wave_sum(double v)
 {
     for (unsigned offset = wave / 2; offset > 0; offset /= 2) {

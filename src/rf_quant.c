@@ -168,6 +168,17 @@ static void dequantize_bf16(const uint8_t *block, float *out)
     memcpy(out, &bits, sizeof *out);
 }
 
+bool rf_f32_as_bf16(const uint8_t *f32, size_t n, uint16_t *out)
+{
+    bool exact = true;
+    for (size_t i = 0; i < n; i++) {
+        const uint8_t *b = f32 + i * 4;
+        exact = exact && b[0] == 0 && b[1] == 0;
+        out[i] = (uint16_t)(b[2] | (uint16_t)(b[3] << 8));
+    }
+    return exact;
+}
+
 float rf_round_bf16(float x)
 {
     uint32_t u = 0;
