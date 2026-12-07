@@ -3,7 +3,7 @@
 // rounding, elementwise ops, the clip, the short convolution, the router and the argmax.
 // Written for correctness and for llama.cpp's rounding order first.
 
-#include "ops_common.h"
+#include "inkling_common.h"
 #include "rf_inkling_ops.h"
 #include "rf_ops.h"
 #include "router.h"

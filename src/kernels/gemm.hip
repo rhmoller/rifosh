@@ -27,6 +27,12 @@
 namespace
 {
 
+// The most tiles n_picks picks can make.
+uint32_t moe_max_tiles(uint32_t n_picks)
+{
+    return (n_picks + RF_MOE_TILE - 1) / RF_MOE_TILE + RF_EXPERTS_SORT_MAX;
+}
+
 using half16 = _Float16 __attribute__((ext_vector_type(16)));
 using half4 = _Float16 __attribute__((ext_vector_type(4)));
 using float8 = float __attribute__((ext_vector_type(8)));
@@ -1086,7 +1092,7 @@ hipError_t launch_down(const uint8_t *weights, size_t expert_stride, uint32_t ro
         return hipSuccess;
     }
     const unsigned rows_a_tile = tile_rows * Format::groups;
-    const dim3 grid((rows + rows_a_tile - 1) / rows_a_tile, rf_moe_max_tiles(n_picks));
+    const dim3 grid((rows + rows_a_tile - 1) / rows_a_tile, moe_max_tiles(n_picks));
     moe_gemm_down_kernel<Format, Format::groups><<<grid, threads, 0, stream>>>(
         weights, expert_stride, rows, k, sorted, reinterpret_cast<const _Float16 *>(x), y);
     return hipGetLastError();
@@ -1107,11 +1113,6 @@ __global__ __launch_bounds__(threads) void to_f16_kernel(const float *x, size_t 
 }
 
 } // namespace
-
-extern "C" uint32_t rf_moe_max_tiles(uint32_t n_picks)
-{
-    return (n_picks + RF_MOE_TILE - 1) / RF_MOE_TILE + RF_EXPERTS_SORT_MAX;
-}
 
 extern "C" hipError_t rf_moe_sort(const int32_t *ids, uint32_t n_picks, uint32_t n_experts,
                                   rf_moe_sorted *sorted, hipStream_t stream)
@@ -1157,7 +1158,7 @@ extern "C" hipError_t rf_moe_gemm_situ_q4_k(const uint8_t *weights, size_t exper
     }
     const situ_act act(situ_params{beta, 1.0f / beta, linear_beta,
                                    linear_beta > 0.0f ? 1.0f / linear_beta : 0.0f});
-    const dim3 grid((ff + tile_rows - 1) / tile_rows, rf_moe_max_tiles(n_picks));
+    const dim3 grid((ff + tile_rows - 1) / tile_rows, moe_max_tiles(n_picks));
     const auto *x16 = reinterpret_cast<const _Float16 *>(x);
     // up row j is row ff + j of the same matrix
     const auto up_offset = static_cast<ptrdiff_t>(ff) * (k / block_weights) * q4_k_block::bytes;
@@ -1187,7 +1188,7 @@ extern "C" hipError_t rf_moe_gemm_swiglu_q4_k(const uint8_t *gate, const uint8_t
     if (ff == 0 || n_picks == 0) {
         return hipSuccess;
     }
-    const dim3 grid((ff + tile_rows - 1) / tile_rows, rf_moe_max_tiles(n_picks));
+    const dim3 grid((ff + tile_rows - 1) / tile_rows, moe_max_tiles(n_picks));
     moe_gemm_situ_q4_k_kernel<<<grid, threads, 0, stream>>>(
         gate, up - gate, expert_stride, ff, k, sorted, n_used,
         reinterpret_cast<const _Float16 *>(x), x_stride, swiglu_act{},

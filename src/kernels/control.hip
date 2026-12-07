@@ -1,7 +1,7 @@
 // The loop controllers (rf_loop_controller, rf_loop_controllers): llama.cpp's graph::control,
 // for a batch in one launch with phase waits, and for a prefill as tiled matrix products.
 
-#include "ops_common.h"
+#include "inkling_common.h"
 #include "phase_wait.h"
 #include "rf_inkling_ops.h"
 #include "rf_ops.h"

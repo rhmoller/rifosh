@@ -1,7 +1,7 @@
 // The depth mix (rf_mix, rf_mix_norm): llama.cpp's inkling2 graph::mix, with the rms_norm after
 // it and, for one token, the short convolution that made its last state.
 
-#include "ops_common.h"
+#include "inkling_common.h"
 #include "rf_inkling_ops.h"
 #include "rf_ops.h"
 

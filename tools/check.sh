@@ -4,10 +4,12 @@
 #
 #   tools/check.sh [quick|commit|full] [--changed|--all] [--keep-going] [--snapshot]
 #
-#   quick     format check, cppcheck, the release build and its tests without the slow ones.
-#             For iterating: about a minute.
-#   commit    (the default) format check and cppcheck. Then every preset is built, which
-#             includes gcc's -fanalyzer and clang-tidy. Then release's tests but the long one
+#   quick     format check, cppcheck, the module boundaries (tools/layers.py), the release
+#             build, its unused exports (tools/exports.py) and its tests without the slow
+#             ones. For iterating: about a minute.
+#   commit    (the default) format check, cppcheck and the module boundaries. Then every
+#             preset is built, which includes gcc's -fanalyzer and clang-tidy, and release's
+#             unused exports are checked. Then release's tests but the long one
 #             (label long: test_forward_long), asan's, msan's and tsan's but the model tests
 #             (label model: they run in release, and under a sanitizer took 6 of the gate's 12
 #             minutes), and the fuzz corpus replay; of those, only the tests whose inputs
@@ -221,10 +223,11 @@ run_tests() {
     return $rc
 }
 
-# 1. Seconds: formatting and cppcheck.
+# 1. Seconds: formatting, cppcheck and which file of src/ may include which.
 step "configure" cmake --preset asan
 step "format-check" cmake --build --preset asan --target format-check
 step "cppcheck" cmake --build --preset asan --target cppcheck
+step "layers" tools/layers.py
 
 # 2. Builds: compile errors, warnings, gcc -fanalyzer and clang-tidy, before any test.
 if [[ $tier == quick ]]; then
@@ -234,6 +237,9 @@ else
 fi
 for preset in "${presets[@]}"; do
     step "$preset: build" build "$preset"
+    if [[ $preset == release ]]; then
+        step "release: exports" tools/exports.py build/release
+    fi
 done
 
 # 3. Tests, fastest feedback first. tidy's build is its check: its tests would repeat asan's.

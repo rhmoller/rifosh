@@ -156,12 +156,26 @@ the time of each step.
 
 | Tier | What | When |
 |---|---|---|
-| `quick` | format check, cppcheck, the release build, its tests without `slow` | while iterating |
-| `commit` (default) | format check, cppcheck, every preset built (so gcc `-fanalyzer` and clang-tidy too), then of the tests whose inputs changed (`--changed`, its default): release's but the long one (label `long`), asan's, msan's and tsan's but the model tests (label `model`, which release runs), and the fuzz corpus replay | before each commit, and all a merge to `main` needs |
+| `quick` | format check, cppcheck, module boundaries, the release build and its unused exports, its tests without `slow` | while iterating |
+| `commit` (default) | format check, cppcheck, module boundaries, every preset built (so gcc `-fanalyzer` and clang-tidy too) and release's unused exports, then of the tests whose inputs changed (`--changed`, its default): release's but the long one (label `long`), asan's, msan's and tsan's but the model tests (label `model`, which release runs), and the fuzz corpus replay | before each commit, and all a merge to `main` needs |
 | `full` | every preset's every test, plus gcc's tests, each fuzz target for 10 seconds (`RIFOSH_FUZZ_SECONDS`), the coverage report and the benchmark comparison (`RIFOSH_SKIP_BENCH=1` leaves it out); 20 minutes and more, with the GPU to itself | at most once a week, or when asked for; never a condition for committing or merging |
 
 The `tidy` preset is built but its tests are not run: they would repeat asan's without the
 sanitizers.
+
+Two checks keep the shape of `src/`, each a ratchet: what is there now passes, and a known
+exception is a line with its reason, which fails once it is no longer needed.
+
+- **Module boundaries** (`tools/layers.py`, no build needed). Every file of `src/` is in one
+  module, and a module includes only what its rules allow: the two models know nothing of
+  each other, shared code knows neither (a model meets the engine only in its
+  `rf_engine_<model>.c`), the server and `main.c` reach a model only through the engine, and
+  each model's kernels include only shared kernel headers and their own. No include cycles.
+  A new file needs a module there; `--graph` prints the module graph.
+- **Unused exports** (`tools/exports.py`, on the release build's objects). An external symbol
+  of `src/` that no other file of `src/` uses must be made static, deleted, or listed in
+  `KEPT` with why: a reference kernel the fused ones are tested against, a seam for fuzzing,
+  one module's interface its unit test calls.
 
 - `--changed` runs only the tests whose inputs changed since they last passed in that preset:
   the test executable, which Ninja relinks when anything compiled into it changes, and the

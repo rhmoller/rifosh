@@ -186,9 +186,6 @@ struct rf_moe_sorted {
     uint32_t pick[RF_MOE_SORT_MAX_PICKS]; /* expert by expert, each in order */
 };
 
-/* The most tiles n_picks picks can make. */
-uint32_t rf_moe_max_tiles(uint32_t n_picks);
-
 /* Sorts picks ids[0 .. n_picks - 1] (experts below n_experts, at most RF_EXPERTS_SORT_MAX). */
 [[nodiscard]] hipError_t rf_moe_sort(const int32_t *ids, uint32_t n_picks, uint32_t n_experts,
                                      struct rf_moe_sorted *sorted, hipStream_t stream);

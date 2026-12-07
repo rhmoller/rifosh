@@ -57,12 +57,10 @@ enum rf_chat_format {
     RF_CHAT_QWEN4,
 };
 
-/* The prompt for request (a /v1/chat/completions body). False with a message for the client. */
-[[nodiscard]] bool rf_chat_render_inkling(const struct rf_json *request, struct rf_buf *out,
-                                          char *error, size_t error_size);
-[[nodiscard]] bool rf_chat_render_qwen4(const struct rf_json *request, struct rf_buf *out,
-                                        char *error, size_t error_size);
-/* By format. */
+/*
+ * The prompt for request (a /v1/chat/completions body), in format's template. False with a
+ * message for the client.
+ */
 [[nodiscard]] bool rf_chat_render(enum rf_chat_format format, const struct rf_json *request,
                                   struct rf_buf *out, char *error, size_t error_size);
 

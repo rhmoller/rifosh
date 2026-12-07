@@ -375,8 +375,8 @@ static const struct rf_json *effort_of(const struct rf_json *request)
     return eff;
 }
 
-bool rf_chat_render_inkling(const struct rf_json *request, struct rf_buf *out, char *error,
-                            size_t error_size)
+static bool render_inkling(const struct rf_json *request, struct rf_buf *out, char *error,
+                           size_t error_size)
 {
     const struct rf_json *messages = rf_json_get(request, "messages");
     if (messages == nullptr || messages->type != RF_JSON_ARRAY) {
@@ -506,7 +506,7 @@ bool rf_chat_render(enum rf_chat_format format, const struct rf_json *request, s
     if (format == RF_CHAT_QWEN4) {
         return rf_chat_render_qwen4(request, out, error, error_size);
     }
-    return rf_chat_render_inkling(request, out, error, error_size);
+    return render_inkling(request, out, error, error_size);
 }
 
 void rf_chat_stream_free(struct rf_chat_stream *s)

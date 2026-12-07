@@ -71,23 +71,10 @@ size_t rf_loader_data_size(const struct rf_gguf *g);
 
 /*
  * Allocates device memory for the data section without l->host's tensors, *size bytes, and
- * copies it there (rf_loader_upload): l->device, which the caller frees with hipFree, also
- * after a failure. A host tensor is left out with the padding after it, so that every other
- * tensor is as aligned on the device as in the file: the kernels read 16-byte-aligned weights.
+ * copies it there: l->device, which the caller frees with hipFree, also after a failure. A
+ * host tensor is left out with the padding after it, so that every other tensor is as aligned
+ * on the device as in the file: the kernels read 16-byte-aligned weights.
  */
 [[nodiscard]] bool rf_loader_copy(struct rf_loader *l, size_t *size);
-
-/*
- * Copies n bytes of the mapped file g at `from`, a pointer into it, to device memory at `to`,
- * and lets go of the file's pages as it goes (rf_gguf_release). False on a HIP error, which is
- * printed.
- *
- * Not hipMemcpy from the mapping: the runtime pins what it copies from, past 1 MiB, and keeps
- * it (ROCm 7.2.4). The file's pages then stay resident for as long as the process lives, and
- * the kernel cannot take them back: the model is in memory twice. This copies through pinned
- * memory of its own, which costs a second copy on the host (notes/2026-12-06-audit.md).
- */
-[[nodiscard]] bool rf_loader_upload(const struct rf_gguf *g, const uint8_t *from, size_t n,
-                                    uint8_t *to);
 
 #endif

@@ -163,6 +163,36 @@ struct rf_weight rf_loader_matrix(struct rf_loader *l, const char *name, uint64_
         .data = rf_loader_device(l, t), .type = t->type, .rows = (uint32_t)rows, .k = (uint32_t)k};
 }
 
+enum : size_t {
+    PIECE = (size_t)16 << 20 /* stays in the CPU's cache between the two copies */
+};
+
+/*
+ * Copies n bytes of the mapped file g at `from`, a pointer into it, to device memory at `to`,
+ * and lets go of the file's pages as it goes (rf_gguf_release). False on a HIP error, which is
+ * printed.
+ *
+ * Not hipMemcpy from the mapping: the runtime pins what it copies from, past 1 MiB, and keeps
+ * it (ROCm 7.2.4). The file's pages then stay resident for as long as the process lives, and
+ * the kernel cannot take them back: the model is in memory twice. This copies through pinned
+ * memory of its own, which costs a second copy on the host (notes/2026-12-06-audit.md).
+ */
+static bool upload(const struct rf_gguf *g, const uint8_t *from, size_t n, uint8_t *to)
+{
+    void *pinned = nullptr;
+    if (n == 0 || !RF_HIP_CHECK(hipHostMalloc(&pinned, PIECE, hipHostMallocDefault))) {
+        return n == 0;
+    }
+    bool ok = true;
+    for (size_t done = 0; done < n && ok; done += PIECE) {
+        const size_t piece = n - done < PIECE ? n - done : PIECE;
+        memcpy(pinned, from + done, piece);
+        ok = RF_HIP_CHECK(hipMemcpy(to + done, pinned, piece, hipMemcpyHostToDevice));
+        rf_gguf_release(g, (size_t)(from - g->file) + done, piece);
+    }
+    return RF_HIP_CHECK(hipHostFree(pinned)) && ok;
+}
+
 bool rf_loader_copy(struct rf_loader *l, size_t *size)
 {
     const struct rf_gguf *g = l->g;
@@ -188,7 +218,7 @@ bool rf_loader_copy(struct rf_loader *l, size_t *size)
                 skip = host_extent(l, i);
             }
         }
-        if (!rf_loader_upload(g, g->data + from, end - from, l->device + to)) {
+        if (!upload(g, g->data + from, end - from, l->device + to)) {
             rf_loader_fail(l, "copying the weights to the device failed");
             return false;
         }
@@ -196,24 +226,4 @@ bool rf_loader_copy(struct rf_loader *l, size_t *size)
         from = end + skip;
     }
     return true;
-}
-
-enum : size_t {
-    PIECE = (size_t)16 << 20 /* stays in the CPU's cache between the two copies */
-};
-
-bool rf_loader_upload(const struct rf_gguf *g, const uint8_t *from, size_t n, uint8_t *to)
-{
-    void *pinned = nullptr;
-    if (n == 0 || !RF_HIP_CHECK(hipHostMalloc(&pinned, PIECE, hipHostMallocDefault))) {
-        return n == 0;
-    }
-    bool ok = true;
-    for (size_t done = 0; done < n && ok; done += PIECE) {
-        const size_t piece = n - done < PIECE ? n - done : PIECE;
-        memcpy(pinned, from + done, piece);
-        ok = RF_HIP_CHECK(hipMemcpy(to + done, pinned, piece, hipMemcpyHostToDevice));
-        rf_gguf_release(g, (size_t)(from - g->file) + done, piece);
-    }
-    return RF_HIP_CHECK(hipHostFree(pinned)) && ok;
 }

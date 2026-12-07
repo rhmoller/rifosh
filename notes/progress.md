@@ -257,6 +257,12 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
 - **Only Inkling's files include Inkling's headers.** `rf_ops.h` keeps the ten launchers every
   model uses; the rest is `rf_inkling_ops.h`. `main.c` reads its limits from `rf_engine.h`
   ([notes](2026-12-06-audit.md#finding-5-what-still-tied-the-rest-to-inkling)).
+- **The code's shape is checked** ([notes](2026-12-07-checks.md)): `tools/layers.py` (which
+  module of `src/` may include which, no cycles) and `tools/exports.py` (an export of `src/`
+  that only tests or its own file use needs a reason). The first found Qwen4's kernels
+  including Inkling's headers: `kernels/inkling_common.h` has Inkling's part of
+  `ops_common.h`, every kernel's code the same. The second made three exports file-local
+  and moved the golden dumps' reader to `tests/`.
 - **One speculative loop; Inkling drafts while sampling**: the loop was there twice, and
   Inkling's took no sampler. It is once now, over four functions of a model, tested without
   one; an Inkling server drafts sampled requests too, 1.02x (prose) to 1.44x (edits) the
