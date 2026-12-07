@@ -247,6 +247,38 @@ RF_TEST(the_drafter_is_usually_right)
     RF_CHECK(s.drafted > 0 && (double)s.accepted / s.drafted >= 0.5);
 }
 
+/* A prefill pass's features injected at once (one wait) and 8 at a time: the same drafts. */
+RF_TEST(a_pass_injected_at_once_drafts_as_eight_at_a_time)
+{
+    enum {
+        PASS = 20
+    };
+    static_assert((size_t)PASS <= (size_t)PROMPT && (size_t)PASS % RF_DRAFT_BLOCK != 0);
+    struct rf_forward *f = create_target(true);
+    must(rf_forward_prefill(f, prompt, PASS, nullptr, nullptr), "prefill");
+    const float *features = rf_forward_features(f);
+    int32_t drafts[2][RF_DRAFT_BLOCK] = {0};
+    uint32_t made[2] = {0};
+    for (int once = 0; once < 2; once++) {
+        struct rf_draft *d = nullptr;
+        must(rf_draft_create(drafter(), target(), CONTEXT, &d), "rf_draft_create");
+        const uint32_t step = once != 0 ? PASS : RF_DRAFT_BLOCK;
+        for (uint32_t t0 = 0; t0 < PASS; t0 += step) {
+            const uint32_t n = PASS - t0 < step ? PASS - t0 : step;
+            RF_CHECK(rf_draft_inject(d, features + (size_t)t0 * RF_FEATURES * RF_HIDDEN, n));
+        }
+        RF_CHECK_UINT_EQ(rf_draft_position(d), PASS);
+        RF_CHECK(
+            rf_draft_block(d, prompt[PASS], RF_DRAFT_BLOCK - 1, 0.0f, drafts[once], &made[once]));
+        rf_draft_free(d);
+    }
+    RF_CHECK_UINT_EQ(made[1], made[0]);
+    for (uint32_t i = 0; i < made[0] && i < made[1]; i++) {
+        RF_CHECK_UINT_EQ((uint32_t)drafts[1][i], (uint32_t)drafts[0][i]);
+    }
+    rf_forward_free(f);
+}
+
 RF_TEST(the_drafter_refuses_bad_calls)
 {
     struct rf_draft *d = nullptr;
@@ -266,7 +298,7 @@ RF_TEST(the_drafter_refuses_bad_calls)
     RF_CHECK(!rf_draft_block(d, 1000, 3, 1.5f, drafts, &made));
     RF_CHECK(!rf_draft_block(d, 1000, 3, 0.0f, drafts, nullptr));
     RF_CHECK(!rf_draft_inject(d, rf_forward_features(f), 0));
-    RF_CHECK(!rf_draft_inject(d, rf_forward_features(f), RF_DRAFT_BLOCK + 1));
+    RF_CHECK(!rf_draft_inject(d, rf_forward_features(f), CONTEXT - 4)); /* one too many */
     RF_CHECK(rf_draft_block(d, 1000, 3, 0.0f, drafts, &made));
     RF_CHECK_UINT_EQ(made, 3);
     for (int i = 0; i < 3; i++) {

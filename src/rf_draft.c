@@ -506,12 +506,9 @@ static void store_kv(struct rf_draft *d, int i, const float *k_norm, uint32_t po
     LAUNCH(d, rf_draft_heads(&v, d->stream));
 }
 
-bool rf_draft_inject(struct rf_draft *d, const float *features, uint32_t n)
+/* Up to T tokens' K and V into every layer's cache from position pos. */
+static void inject_kv(struct rf_draft *d, const float *features, uint32_t pos, uint32_t n)
 {
-    if (features == nullptr || n == 0 || n > T || n > d->max_context - d->pos) {
-        return false;
-    }
-    d->ok = true;
     const struct rf_draft_model *m = d->m;
     for (int i = 0; i < RF_DRAFT_LAYERS; i++) {
         const struct draft_layer *y = &m->layers[i];
@@ -519,7 +516,22 @@ bool rf_draft_inject(struct rf_draft *d, const float *features, uint32_t n)
         LAUNCH(d, rf_rms_norm(d->h, y->ctx_norm, n, RF_HIDDEN, m->rms_eps, d->h, d->stream));
         q8_matvec(d, &y->k_ctx, d->h, d->k, n);
         q8_matvec(d, &y->v_ctx, d->h, d->v, n);
-        store_kv(d, i, y->k_ctx_norm, d->pos, n);
+        store_kv(d, i, y->k_ctx_norm, pos, n);
+    }
+}
+
+bool rf_draft_inject(struct rf_draft *d, const float *features, uint32_t n)
+{
+    if (features == nullptr || n == 0 || n > d->max_context - d->pos) {
+        return false;
+    }
+    d->ok = true;
+    const struct rf_draft_model *m = d->m;
+    /* T tokens a launch, as the kernels take them; one wait for all (a prefill's pass waited
+     * 256 times for 2048 tokens) */
+    for (uint32_t t0 = 0; t0 < n; t0 += T) {
+        inject_kv(d, features + (size_t)t0 * RF_FEATURES * RF_HIDDEN, d->pos + t0,
+                  n - t0 < T ? n - t0 : T);
     }
     /* f_rnn of the last token only: a block reads that of the position before its anchor */
     const float *last = features + (size_t)(n - 1) * RF_FEATURES * RF_HIDDEN;

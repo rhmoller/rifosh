@@ -18,8 +18,7 @@ struct inkling {
     struct rf_draft *d;
 };
 
-/* The prompt through the target (rf_forward_prefill), each pass's features into the drafter
- * RF_BATCH_MAX tokens at a time. */
+/* The prompt through the target (rf_forward_prefill), each pass's features into the drafter. */
 static bool feed(void *ctx, const int32_t *tokens, size_t n_tokens, float *logits, int32_t *next)
 {
     const struct inkling *k = ctx;
@@ -36,12 +35,8 @@ static bool feed(void *ctx, const int32_t *tokens, size_t n_tokens, float *logit
                                 last ? next : nullptr)) {
             return false;
         }
-        for (uint32_t t0 = 0; t0 < n; t0 += RF_BATCH_MAX) {
-            const uint32_t tn = n - t0 < RF_BATCH_MAX ? n - t0 : RF_BATCH_MAX;
-            if (!rf_draft_inject(
-                    k->d, rf_forward_features(k->f) + (size_t)t0 * RF_FEATURES * RF_HIDDEN, tn)) {
-                return false;
-            }
+        if (!rf_draft_inject(k->d, rf_forward_features(k->f), n)) {
+            return false;
         }
         at += n;
     }

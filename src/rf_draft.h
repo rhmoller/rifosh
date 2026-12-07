@@ -62,8 +62,9 @@ void rf_draft_reset(struct rf_draft *d);
 
 /*
  * Injects n target tokens' features (device, n x RF_FEATURES x RF_HIDDEN, as
- * rf_forward_features gives them) at the next n positions. Waits for the work to finish, so
- * the features may be overwritten after it returns. False on a HIP error or a full context.
+ * rf_forward_features gives them) at the next n positions: any number, a whole prefill pass
+ * at once. Waits for the work to finish, so the features may be overwritten after it returns.
+ * False on a HIP error or a full context.
  */
 [[nodiscard]] bool rf_draft_inject(struct rf_draft *d, const float *features, uint32_t n);
 
