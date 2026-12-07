@@ -1402,6 +1402,123 @@ RF_TEST(hc_up_has_the_bits_of_low_product_and_pre)
     check_hc_up(256, 256, true, RF_QWEN4_TOKENS_MAX, 83);
 }
 
+/* A norm with a gate against rf_qwen4_norm and then rf_qwen4_mul_sigmoid: rows of n with a
+ * weight, the gates wider apart than the rows, and a token's than its rows. */
+static void check_gated_norm(uint32_t n, uint32_t rows, uint32_t tokens, bool weighted,
+                             uint64_t seed)
+{
+    uint64_t state = seed;
+    const size_t token = (size_t)rows * n;
+    const size_t gate_stride = n + 5;
+    const size_t gate_token = rows * gate_stride + 3;
+    float *x = random_device(token * tokens, 3.0f, &state);
+    float *weight = random_device(n, 2.0f, &state);
+    float *gate = random_device(gate_token * tokens, 9.0f, &state);
+    float *normed = upload(nullptr, token * tokens * sizeof(float));
+    float *want = upload(nullptr, token * tokens * sizeof(float));
+    float *got = upload(nullptr, token * tokens * sizeof(float));
+    struct rf_qwen4_norm_args a = {.x = x,
+                                   .x_stride = n,
+                                   .x_token = token,
+                                   .weight = weighted ? weight : nullptr,
+                                   .y = normed,
+                                   .y_stride = n,
+                                   .y_token = token,
+                                   .rows = rows,
+                                   .tokens = tokens,
+                                   .n = n,
+                                   .eps = 1e-6f,
+                                   .post = weighted ? 1.0f : 0.25f};
+    RF_CHECK(RF_HIP_CHECK(rf_qwen4_norm(&a, nullptr)));
+    RF_CHECK(RF_HIP_CHECK(rf_qwen4_mul_sigmoid(normed, gate, gate_stride, gate_token, rows, n,
+                                               tokens, want, nullptr)));
+    a.y = got;
+    a.gate = gate;
+    a.gate_stride = gate_stride;
+    a.gate_token = gate_token;
+    RF_CHECK(RF_HIP_CHECK(rf_qwen4_norm(&a, nullptr)));
+    RF_CHECK(same_device_bits(got, want, token * tokens));
+    RF_CHECK(!same_device_bits(got, normed, token * tokens)); /* (the gates did something) */
+    void *all[] = {x, weight, gate, normed, want, got};
+    for (size_t i = 0; i < sizeof all / sizeof all[0]; i++) {
+        release(all[i]);
+    }
+}
+
+RF_TEST(gated_norm_has_the_bits_of_norm_and_mul_sigmoid)
+{
+    require_gpu();
+    check_gated_norm(128, 32, 1, true, 71); /* the DeltaNet's heads */
+    check_gated_norm(128, 32, 5, true, 72);
+    check_gated_norm(50, 3, 2, false, 73);
+    check_gated_norm(4000, 2, 2, true, 74); /* the wide kernel */
+}
+
+/* The delta rule computing its gates against rf_qwen4_ssm_gates and then the rule: outputs
+ * and state, in passes of `pass` tokens (few: in memory; many: in registers). */
+static void check_delta_gates(uint32_t pass, uint64_t seed)
+{
+    uint64_t state = seed;
+    const size_t qk_token = (size_t)DELTA_K_HEADS * DELTA_DIM;
+    const size_t v_token = (size_t)DELTA_V_HEADS * DELTA_DIM;
+    const size_t state_n = (size_t)DELTA_V_HEADS * DELTA_DIM * DELTA_DIM;
+    float *q = random_device(DELTA_TOKENS * qk_token, 0.1f, &state);
+    float *k = random_device(DELTA_TOKENS * qk_token, 0.1f, &state);
+    float *v = random_device(DELTA_TOKENS * v_token, 1.0f, &state);
+    float *ba = random_device((size_t)DELTA_TOKENS * 2 * DELTA_V_HEADS, 3.0f, &state);
+    float *dt = random_device(DELTA_V_HEADS, 1.0f, &state);
+    float neg[DELTA_V_HEADS];
+    for (size_t h = 0; h < DELTA_V_HEADS; h++) {
+        neg[h] = -0.2f - 0.1f * (float)h; /* a decay: exp(g) below 1 */
+    }
+    float *a = upload(neg, sizeof neg);
+    float *g = upload(nullptr, (size_t)DELTA_TOKENS * DELTA_V_HEADS * sizeof(float));
+    float *beta = upload(nullptr, (size_t)DELTA_TOKENS * DELTA_V_HEADS * sizeof(float));
+    float *states[2] = {random_device(state_n, 0.5f, &state), nullptr};
+    states[1] = upload(nullptr, state_n * sizeof(float));
+    RF_CHECK(RF_HIP_CHECK(
+        hipMemcpy(states[1], states[0], state_n * sizeof(float), hipMemcpyDeviceToDevice)));
+    float *out[2] = {upload(nullptr, DELTA_TOKENS * v_token * sizeof(float)),
+                     upload(nullptr, DELTA_TOKENS * v_token * sizeof(float))};
+    RF_CHECK(
+        RF_HIP_CHECK(rf_qwen4_ssm_gates(ba, dt, a, DELTA_V_HEADS, DELTA_TOKENS, beta, g, nullptr)));
+    for (int inside = 0; inside < 2; inside++) {
+        for (uint32_t t0 = 0; t0 < DELTA_TOKENS; t0 += pass) {
+            const struct rf_qwen4_delta_args args = {
+                .q = q + t0 * qk_token,
+                .k = k + t0 * qk_token,
+                .qk_token = qk_token,
+                .v = v + t0 * v_token,
+                .v_token = v_token,
+                .g = inside ? nullptr : g + (size_t)t0 * DELTA_V_HEADS,
+                .beta = inside ? nullptr : beta + (size_t)t0 * DELTA_V_HEADS,
+                .ba = inside ? ba + (size_t)t0 * 2 * DELTA_V_HEADS : nullptr,
+                .dt = dt,
+                .a = a,
+                .k_heads = DELTA_K_HEADS,
+                .v_heads = DELTA_V_HEADS,
+                .tokens = DELTA_TOKENS - t0 < pass ? DELTA_TOKENS - t0 : pass,
+                .state = {.base = states[inside]},
+                .out = out[inside] + t0 * v_token};
+            RF_CHECK(RF_HIP_CHECK(rf_qwen4_delta(&args, nullptr)));
+        }
+    }
+    RF_CHECK(same_device_bits(out[1], out[0], DELTA_TOKENS * v_token));
+    RF_CHECK(same_device_bits(states[1], states[0], state_n));
+    void *all[] = {q, k, v, ba, dt, a, g, beta, states[0], states[1], out[0], out[1]};
+    for (size_t i = 0; i < sizeof all / sizeof all[0]; i++) {
+        release(all[i]);
+    }
+}
+
+RF_TEST(delta_rule_computes_its_gates_as_ssm_gates_does)
+{
+    require_gpu();
+    check_delta_gates(1, 75);
+    check_delta_gates(7, 76);
+    check_delta_gates(DELTA_TOKENS, 77); /* in registers */
+}
+
 /* ------------------------------------------------ the drafter's norm and pick */
 
 /* RMS norm of rows of n (both kernels: up to 3072 a thread holds 12 values, above 32), against
@@ -1822,7 +1939,9 @@ enum {
     DA_HEADS = 16,
     DA_KV = 2,
     DA_DIM = 256,
-    DA_TOKENS = 5
+    DA_TOKENS = 5,
+    DA_GATE_STRIDE = DA_DIM + 8, /* a head's gates lie wider apart than its outputs */
+    DA_GATE_TOKEN = DA_HEADS * DA_GATE_STRIDE + 3
 };
 
 /* A decode case's inputs: n_kv + DA_TOKENS - 1 cached positions. */
@@ -1833,6 +1952,7 @@ struct decode_case {
     uint16_t *k, *v;
     uint8_t *pick;
     size_t stride;
+    const float *gate; /* null, or DA_TOKENS x DA_GATE_TOKEN gates for the output */
 };
 
 static void decode_inputs(struct decode_case *c, uint64_t seed)
@@ -1910,6 +2030,14 @@ static bool decode_run(const struct decode_case *c, uint32_t t0, uint32_t n, flo
                                         .visible = d_vis,
                                         .visible_stride = vis_stride,
                                         .out = d_out};
+    float *d_gate = nullptr;
+    if (c->gate != nullptr) {
+        d_gate =
+            upload(c->gate + (size_t)t0 * DA_GATE_TOKEN, (size_t)n * DA_GATE_TOKEN * sizeof(float));
+        a.gate = d_gate;
+        a.gate_stride = DA_GATE_STRIDE;
+        a.gate_token = DA_GATE_TOKEN;
+    }
     float *d_part = upload(nullptr, rf_qwen4_attention_partial_floats(DA_HEADS, DA_DIM, n,
                                                                       rf_qwen4_attention_keys(&a)) *
                                         sizeof(float));
@@ -1923,6 +2051,7 @@ static bool decode_run(const struct decode_case *c, uint32_t t0, uint32_t n, flo
     release(d_vis);
     release(d_part);
     release(d_out);
+    release(d_gate);
     return ok;
 }
 
@@ -1993,6 +2122,173 @@ static void check_decode_attention(uint32_t n_kv, uint32_t pick_pct, uint64_t se
     free(alone);
     free(out);
     decode_free(&c);
+}
+
+/* Attention with its output gate against attention and then rf_qwen4_mul_sigmoid: a batch, and
+ * a token of it alone. */
+static void check_gated_attention(uint32_t n_kv, uint32_t pick_pct, uint64_t seed)
+{
+    struct decode_case c = {.n_kv = n_kv, .pick_pct = pick_pct};
+    decode_inputs(&c, seed);
+    uint64_t state = seed + 1000;
+    const size_t token_n = (size_t)DA_HEADS * DA_DIM;
+    const size_t out_n = DA_TOKENS * token_n;
+    const size_t gate_n = (size_t)DA_TOKENS * DA_GATE_TOKEN;
+    float *gate = zalloc(gate_n * sizeof *gate);
+    for (size_t i = 0; i < gate_n; i++) {
+        gate[i] = random_float(&state, 6.0f);
+    }
+    float *plain = zalloc(out_n * sizeof *plain);
+    float *want = zalloc(out_n * sizeof *want);
+    float *got = zalloc(out_n * sizeof *got);
+    if (decode_run(&c, 0, DA_TOKENS, plain)) {
+        float *d_plain = upload(plain, out_n * sizeof *plain);
+        float *d_gate = upload(gate, gate_n * sizeof *gate);
+        float *d_want = upload(nullptr, out_n * sizeof *want);
+        RF_CHECK(RF_HIP_CHECK(rf_qwen4_mul_sigmoid(d_plain, d_gate, DA_GATE_STRIDE, DA_GATE_TOKEN,
+                                                   DA_HEADS, DA_DIM, DA_TOKENS, d_want, nullptr)));
+        RF_CHECK(download(want, d_want, out_n * sizeof *want));
+        c.gate = gate;
+        RF_CHECK(decode_run(&c, 0, DA_TOKENS, got) && same_bits(got, want, out_n));
+        RF_CHECK(!same_bits(got, plain, out_n)); /* (the gates did something) */
+        RF_CHECK(decode_run(&c, 3, 1, got) && same_bits(got, want + 3 * token_n, token_n));
+        release(d_plain);
+        release(d_gate);
+        release(d_want);
+    }
+    free(gate);
+    free(plain);
+    free(want);
+    free(got);
+    decode_free(&c);
+}
+
+RF_TEST(gated_attention_has_the_bits_of_attention_and_mul_sigmoid)
+{
+    require_gpu();
+    check_gated_attention(40, 0, 91);
+    check_gated_attention(1500, 0, 92);
+    check_gated_attention(3001, 20, 93);
+}
+
+/* Whether n halves at two device addresses hold the same bits. */
+static bool same_device_halves(const uint16_t *a, const uint16_t *b, size_t n)
+{
+    uint16_t *ha = zalloc(n * sizeof *ha);
+    uint16_t *hb = zalloc(n * sizeof *hb);
+    const bool same = download(ha, a, n * sizeof *ha) && download(hb, b, n * sizeof *hb) &&
+                      memcmp(ha, hb, n * sizeof *ha) == 0;
+    free(ha);
+    free(hb);
+    return same;
+}
+
+/* rf_qwen4_attention_prep against the calls it stands for: the norms, the turns and the
+ * caches' f16, for `tokens` tokens from position pos. */
+static void check_attention_prep(uint32_t tokens, uint32_t pos, uint64_t seed)
+{
+    enum {
+        HEADS = 16,
+        KV = 2,
+        DIM = 256,
+        ROPE = 64,
+        Q_STRIDE = 2 * DIM, /* a head's query, then its gate */
+        Q_TOKEN = HEADS * Q_STRIDE,
+        Q_N = HEADS * DIM,
+        KV_N = KV * DIM
+    };
+    uint64_t state = seed;
+    float *q_full = random_device((size_t)tokens * Q_TOKEN, 2.0f, &state);
+    float *q_norm = random_device(DIM, 1.5f, &state);
+    float *k_norm = random_device(DIM, 1.5f, &state);
+    float *v = random_device((size_t)tokens * KV_N, 2.0f, &state);
+    float *k[2] = {random_device((size_t)tokens * KV_N, 2.0f, &state), nullptr};
+    k[1] = upload(nullptr, (size_t)tokens * KV_N * sizeof(float));
+    RF_CHECK(RF_HIP_CHECK(
+        hipMemcpy(k[1], k[0], (size_t)tokens * KV_N * sizeof(float), hipMemcpyDeviceToDevice)));
+    float *q[2];
+    uint16_t *k16[2];
+    uint16_t *v16[2];
+    for (int i = 0; i < 2; i++) {
+        q[i] = upload(nullptr, (size_t)tokens * Q_N * sizeof(float));
+        k16[i] = upload(nullptr, (size_t)tokens * KV_N * sizeof(uint16_t));
+        v16[i] = upload(nullptr, (size_t)tokens * KV_N * sizeof(uint16_t));
+    }
+    const float eps = 1e-6f;
+    const float base = 10000.0f;
+    /* the separate calls */
+    const struct rf_qwen4_norm_args q_args = {.x = q_full,
+                                              .x_stride = Q_STRIDE,
+                                              .x_token = Q_TOKEN,
+                                              .weight = q_norm,
+                                              .y = q[0],
+                                              .y_stride = DIM,
+                                              .y_token = Q_N,
+                                              .rows = HEADS,
+                                              .tokens = tokens,
+                                              .n = DIM,
+                                              .eps = eps,
+                                              .post = 1.0f};
+    const struct rf_qwen4_norm_args k_args = {.x = k[0],
+                                              .x_stride = DIM,
+                                              .x_token = KV_N,
+                                              .weight = k_norm,
+                                              .y = k[0],
+                                              .y_stride = DIM,
+                                              .y_token = KV_N,
+                                              .rows = KV,
+                                              .tokens = tokens,
+                                              .n = DIM,
+                                              .eps = eps,
+                                              .post = 1.0f};
+    RF_CHECK(RF_HIP_CHECK(rf_qwen4_norm(&q_args, nullptr)));
+    RF_CHECK(RF_HIP_CHECK(rf_qwen4_norm(&k_args, nullptr)));
+    RF_CHECK(RF_HIP_CHECK(rf_qwen4_rope(q[0], HEADS, DIM, ROPE, pos, 1, tokens, base, nullptr)));
+    RF_CHECK(RF_HIP_CHECK(rf_qwen4_rope(k[0], KV, DIM, ROPE, pos, 1, tokens, base, nullptr)));
+    RF_CHECK(RF_HIP_CHECK(rf_qwen4_to_f16(k[0], tokens * KV_N, k16[0], nullptr)));
+    RF_CHECK(RF_HIP_CHECK(rf_qwen4_to_f16(v, tokens * KV_N, v16[0], nullptr)));
+    /* and the one */
+    struct rf_qwen4_attention_prep_args prep = {.q_full = q_full,
+                                                .q_stride = Q_STRIDE,
+                                                .q_token = Q_TOKEN,
+                                                .q_norm = q_norm,
+                                                .q = q[1],
+                                                .k = k[1],
+                                                .k_norm = k_norm,
+                                                .v = v,
+                                                .k_cache = k16[1],
+                                                .v_cache = v16[1],
+                                                .heads = HEADS,
+                                                .kv_heads = KV,
+                                                .dim = DIM,
+                                                .rope_dims = ROPE,
+                                                .pos = pos,
+                                                .tokens = tokens,
+                                                .eps = eps,
+                                                .rope_base = base};
+    RF_CHECK(RF_HIP_CHECK(rf_qwen4_attention_prep(&prep, nullptr)));
+    RF_CHECK(same_device_bits(q[1], q[0], (size_t)tokens * Q_N));
+    RF_CHECK(same_device_bits(k[1], k[0], (size_t)tokens * KV_N));
+    RF_CHECK(same_device_halves(k16[1], k16[0], (size_t)tokens * KV_N));
+    RF_CHECK(same_device_halves(v16[1], v16[0], (size_t)tokens * KV_N));
+    prep.dim = 512; /* more than a thread a dimension */
+    RF_CHECK(rf_qwen4_attention_prep(&prep, nullptr) == hipErrorInvalidValue);
+    prep.dim = DIM;
+    prep.rope_dims = ROPE + 1;
+    RF_CHECK(rf_qwen4_attention_prep(&prep, nullptr) == hipErrorInvalidValue);
+    void *all[] = {q_full, q_norm, k_norm, v,      k[0],   k[1],
+                   q[0],   q[1],   k16[0], k16[1], v16[0], v16[1]};
+    for (size_t i = 0; i < sizeof all / sizeof all[0]; i++) {
+        release(all[i]);
+    }
+}
+
+RF_TEST(attention_prep_has_the_bits_of_norms_ropes_and_f16)
+{
+    require_gpu();
+    check_attention_prep(1, 0, 94);
+    check_attention_prep(1, 4321, 95);
+    check_attention_prep(5, 77, 96);
 }
 
 RF_TEST(decode_attention_matches_the_definition)

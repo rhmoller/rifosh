@@ -32,26 +32,72 @@ __global__ void mul_sigmoid_kernel(const float *a, const float *gate, size_t gat
     out[here] = a[here] * sigmoid(gate[t * gate_token + r * gate_stride + i]);
 }
 
-// Workgroup (head, token).
-__global__ void rope_kernel(float *x, uint32_t heads, uint32_t head_dim, uint32_t dims,
-                            uint32_t pos, uint32_t pos_step, float theta_scale)
+// A head's row at position pos turned in place, by the workgroup's first dims / 2 threads.
+__device__ void rope_row(float *row, uint32_t dims, uint32_t pos, float theta_scale)
 {
     const unsigned i = threadIdx.x;
     const unsigned half = dims / 2;
     if (i >= half) {
         return;
     }
-    float theta = static_cast<float>(pos + blockIdx.y * pos_step);
+    float theta = static_cast<float>(pos);
     for (unsigned t = 0; t < i; t++) {
         theta *= theta_scale;
     }
     const float c = cosf(theta);
     const float s = sinf(theta);
-    float *row = x + (static_cast<size_t>(blockIdx.y) * heads + blockIdx.x) * head_dim;
     const float x0 = row[i];
     const float x1 = row[i + half];
     row[i] = x0 * c - x1 * s;
     row[i + half] = x0 * s + x1 * c;
+}
+
+// Workgroup (head, token).
+__global__ void rope_kernel(float *x, uint32_t heads, uint32_t head_dim, uint32_t dims,
+                            uint32_t pos, uint32_t pos_step, float theta_scale)
+{
+    rope_row(x + (static_cast<size_t>(blockIdx.y) * heads + blockIdx.x) * head_dim, dims,
+             pos + blockIdx.y * pos_step, theta_scale);
+}
+
+// rf_qwen4_attention_prep. Workgroup (row, token), a thread a dimension: the query heads, then
+// the key heads, then the value heads. A head's norm, its turn and its f16 one after another,
+// each as its own kernel computes it, from memory after a barrier.
+__global__ __launch_bounds__(threads) void attention_prep_kernel(rf_qwen4_attention_prep_args a,
+                                                                 float theta_scale)
+{
+    const size_t t = blockIdx.y;
+    const unsigned b = blockIdx.x;
+    const unsigned i = threadIdx.x;
+    const size_t kv_token = static_cast<size_t>(a.kv_heads) * a.dim;
+    if (b >= a.heads + a.kv_heads) {
+        const size_t at = t * kv_token + static_cast<size_t>(b - a.heads - a.kv_heads) * a.dim + i;
+        if (i < a.dim) {
+            a.v_cache[at] = float_to_half_bits(a.v[at]);
+        }
+        return;
+    }
+    const bool key = b >= a.heads;
+    const size_t h = key ? b - a.heads : b;
+    const float *row =
+        key ? a.k + t * kv_token + h * a.dim : a.q_full + t * a.q_token + h * a.q_stride;
+    float *out = key ? a.k + t * kv_token + h * a.dim : a.q + (t * a.heads + h) * a.dim;
+    float v[norm_per_thread];
+#pragma unroll
+    for (unsigned j = 0; j < norm_per_thread; j++) {
+        const unsigned at = i + j * threads;
+        v[j] = at < a.dim ? row[at] : 0.0f;
+    }
+    norm_values(v, a.dim, key ? a.k_norm : a.q_norm, a.eps, 1.0f, out);
+    __syncthreads();
+    rope_row(out, a.rope_dims, a.pos + static_cast<uint32_t>(t), theta_scale);
+    if (!key) {
+        return;
+    }
+    __syncthreads();
+    if (i < a.dim) {
+        a.k_cache[t * kv_token + h * a.dim + i] = float_to_half_bits(out[i]);
+    }
 }
 
 // Decode attention in chunks of the positions a token sees: workgroup (kv head, chunk,
@@ -324,7 +370,11 @@ __global__ __launch_bounds__(threads) void attention_combine_kernel(rf_qwen4_att
         __syncthreads();
     }
     if (threadIdx.x < a.head_dim) {
-        a.out[(t * a.heads + h) * a.head_dim + d] = o / sum;
+        float r = o / sum;
+        if (a.gate != nullptr) { // as mul_sigmoid_kernel
+            r = r * sigmoid(a.gate[t * a.gate_token + h * a.gate_stride + d]);
+        }
+        a.out[(t * a.heads + h) * a.head_dim + d] = r;
     }
 }
 
@@ -635,6 +685,25 @@ extern "C" hipError_t rf_qwen4_attention(const rf_qwen4_attention_args *args, hi
         *args, chunks_max);
     attention_combine_kernel<<<dim3(args->heads, args->tokens), threads, 0, stream>>>(*args,
                                                                                       chunks_max);
+    return hipGetLastError();
+}
+
+extern "C" hipError_t rf_qwen4_attention_prep(const rf_qwen4_attention_prep_args *args,
+                                              hipStream_t stream)
+{
+    const rf_qwen4_attention_prep_args &a = *args;
+    if (a.dim == 0 || a.dim > threads || a.rope_dims % 2 != 0 || a.rope_dims > a.dim ||
+        a.heads == 0 || a.kv_heads == 0 || a.q_full == nullptr || a.q == nullptr ||
+        a.k == nullptr || a.v == nullptr || a.k_cache == nullptr || a.v_cache == nullptr) {
+        return hipErrorInvalidValue;
+    }
+    if (a.tokens == 0) {
+        return hipSuccess;
+    }
+    // as rf_qwen4_rope
+    const float theta_scale = powf(a.rope_base, -2.0f / static_cast<float>(a.rope_dims));
+    attention_prep_kernel<<<dim3(a.heads + 2 * a.kv_heads, a.tokens), threads, 0, stream>>>(
+        a, theta_scale);
     return hipGetLastError();
 }
 

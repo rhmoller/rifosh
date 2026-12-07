@@ -89,8 +89,9 @@ static void carve_scratch(struct rf_qwen4_forward *f, struct carver *c)
     s->block = FLOATS(c, HIDDEN * PREFILL);
     s->qkvz = FLOATS(c, SSM_QKVZ * PREFILL);
     s->conv = FLOATS(c, RF_QWEN4_SSM_QKV * PREFILL);
-    s->q_l2 = FLOATS(c, SSM_HALF * PREFILL);
-    s->k_l2 = FLOATS(c, SSM_HALF * PREFILL);
+    /* q's rows and then k's (traced), or a token's q and k together (delta_rule) */
+    s->q_l2 = FLOATS(c, 2 * SSM_HALF * PREFILL);
+    s->k_l2 = s->q_l2 + (size_t)SSM_HALF * PREFILL;
     s->ba = FLOATS(c, 2 * RF_QWEN4_SSM_V_HEADS * PREFILL);
     s->beta = FLOATS(c, RF_QWEN4_SSM_V_HEADS * PREFILL);
     s->g = FLOATS(c, RF_QWEN4_SSM_V_HEADS * PREFILL);

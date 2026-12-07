@@ -79,10 +79,11 @@ static_assert(norm_wide_per_thread * threads == RF_QWEN4_NORM_MAX_N);
 
 // Workgroup (row, token).
 // The RMS norm of one row's values, v[j] = row[threadIdx.x + j * threads] (0 past n), the
-// workgroup's, into out (the same positions); w (n) may be null.
+// workgroup's, into out (the same positions); w (n) may be null. With gate (n) each value
+// is multiplied by its gate's sigmoid, as mul_sigmoid_kernel multiplies the stored norm.
 template <unsigned PerThread = norm_per_thread>
 __device__ void norm_values(const float (&v)[PerThread], uint32_t n, const float *w, float eps,
-                            float post, float *out)
+                            float post, float *out, const float *gate = nullptr)
 {
     pair_sum squares[1] = {};
 #pragma unroll
@@ -102,6 +103,9 @@ __device__ void norm_values(const float (&v)[PerThread], uint32_t n, const float
             if (post != 1.0f) {
                 r = r * post;
             }
+            if (gate != nullptr) {
+                r = r * sigmoid(gate[i]);
+            }
             out[i] = r;
         }
     }
@@ -113,13 +117,16 @@ __global__ __launch_bounds__(threads) void norm_kernel(rf_qwen4_norm_args a)
     const float *row = a.x + blockIdx.y * a.x_token + blockIdx.x * a.x_stride;
     const float *w = a.weight != nullptr ? a.weight + blockIdx.x * a.w_stride : nullptr;
     float *out = a.y + blockIdx.y * a.y_token + blockIdx.x * a.y_stride;
+    const float *gate = a.gate != nullptr
+                            ? a.gate + blockIdx.y * a.gate_token + blockIdx.x * a.gate_stride
+                            : nullptr;
     float v[PerThread];
 #pragma unroll
     for (unsigned j = 0; j < PerThread; j++) {
         const unsigned i = threadIdx.x + j * threads;
         v[j] = i < a.n ? row[i] : 0.0f;
     }
-    norm_values<PerThread>(v, a.n, w, a.eps, a.post, out);
+    norm_values<PerThread>(v, a.n, w, a.eps, a.post, out, gate);
 }
 
 // --- Reductions ------------------------------------------------------------------------------

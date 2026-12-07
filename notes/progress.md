@@ -206,6 +206,11 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
   router, and prefill's tiled controllers got slower on BF16 and keep F32. Prefill's controllers on WMMA were rejected:
   their products are 16 us of a 458 us call.
   [Notes](2026-12-06-audit.md#finding-2-inklings-loop-controllers-as-bf16-where-three-share-a-launch).
+- **Qwen4: 150 launches fewer a token** (921 → 771): the DeltaNet's two l2 norms in one,
+  its gates in the delta rule's kernel, the heads' norm with the output gate; attention's
+  norms, turns and cache stores in one (`rf_qwen4_attention_prep`) and its gate in its last
+  kernel. The same bits; plain decoding 16.73 → 16.38 ms a token, drafted 13.18 → 12.97.
+  [Notes](2026-12-06-audit.md#finding-2-qwen4s-launches-921-a-token).
 - **One speculative loop; Inkling drafts while sampling**: the loop was there twice, and
   Inkling's took no sampler. It is once now, over four functions of a model, tested without
   one; an Inkling server drafts sampled requests too, 1.02x (prose) to 1.44x (edits) the

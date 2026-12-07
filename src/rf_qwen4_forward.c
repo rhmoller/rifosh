@@ -429,17 +429,13 @@ static void l2_norm(struct rf_qwen4_forward *f, const float *x, float *y)
                                         .post = 1.0f / sqrtf((float)dim)});
 }
 
-static void deltanet(struct rf_qwen4_forward *f, int il)
+/* The delta rule of layer il on the convolution's output, into s->gated; traced: every step
+ * alone. */
+static void delta_rule_traced(struct rf_qwen4_forward *f, int il)
 {
     const struct rf_qwen4_layer *y = &f->m->layers[il];
     struct scratch *s = &f->s;
     const uint32_t dim = RF_QWEN4_SSM_DIM;
-    product(f, &y->qkv_gate, s->mixed, s->qkvz);
-    trace(f, "linear_attn_qkvz", il, 0, s->qkvz, SSM_QKVZ);
-    LAUNCH(f, rf_qwen4_ssm_conv(s->qkvz, SSM_QKVZ, y->ssm_conv,
-                                ring(f, f->sq->conv_history[il], CONV_STATE), RF_QWEN4_SSM_QKV,
-                                f->n, s->conv, f->stream));
-    trace(f, "conv_output_silu", il, 0, s->conv, RF_QWEN4_SSM_QKV);
     l2_norm(f, s->conv, s->q_l2);
     l2_norm(f, s->conv + SSM_HALF, s->k_l2);
     trace(f, "q_conv_predelta", il, 0, s->q_l2, SSM_HALF);
@@ -468,6 +464,84 @@ static void deltanet(struct rf_qwen4_forward *f, int il)
     LAUNCH(f, rf_qwen4_mul_sigmoid(s->normed, s->qkvz + RF_QWEN4_SSM_QKV, dim, SSM_QKVZ,
                                    RF_QWEN4_SSM_V_HEADS, dim, f->n, s->gated, f->stream));
     trace(f, "final_output", il, 0, s->gated, RF_QWEN4_SSM_INNER);
+}
+
+/*
+ * The same in three launches fewer, with the same bits: q's and k's norms in one (a token's
+ * q and k then lie together, in q_l2), the gates in the rule's kernel (but for prefill), and
+ * the heads' norm with the output gate.
+ */
+static void delta_rule(struct rf_qwen4_forward *f, int il)
+{
+    const struct rf_qwen4_layer *y = &f->m->layers[il];
+    struct scratch *s = &f->s;
+    const uint32_t dim = RF_QWEN4_SSM_DIM;
+    static_assert(SSM_HALF == RF_QWEN4_SSM_K_HEADS * RF_QWEN4_SSM_DIM);
+    norm(f, (struct rf_qwen4_norm_args){.x = s->conv, /* q's heads, then k's */
+                                        .x_stride = dim,
+                                        .x_token = RF_QWEN4_SSM_QKV,
+                                        .y = s->q_l2,
+                                        .y_stride = dim,
+                                        .y_token = (size_t)2 * SSM_HALF,
+                                        .rows = 2 * RF_QWEN4_SSM_K_HEADS,
+                                        .n = dim,
+                                        .eps = f->m->rms_eps / (float)dim,
+                                        .post = 1.0f / sqrtf((float)dim)});
+    product(f, &y->beta_alpha, s->mixed, s->ba);
+    /* a prefill pass keeps the gates' launch: computed in the rule's loop over its tokens they
+     * cost it 1.4% (7896 tokens in 5.08 s against 5.01) */
+    const bool gates_inside = f->n <= BATCH;
+    if (!gates_inside) {
+        LAUNCH(f, rf_qwen4_ssm_gates(s->ba, y->ssm_dt, y->ssm_a, RF_QWEN4_SSM_V_HEADS, f->n,
+                                     s->beta, s->g, f->stream));
+    }
+    const struct rf_qwen4_delta_args delta = {.q = s->q_l2,
+                                              .k = s->q_l2 + SSM_HALF,
+                                              .qk_token = (size_t)2 * SSM_HALF,
+                                              .v = s->conv + (size_t)2 * SSM_HALF,
+                                              .v_token = RF_QWEN4_SSM_QKV,
+                                              .g = s->g,
+                                              .beta = s->beta,
+                                              .ba = gates_inside ? s->ba : nullptr,
+                                              .dt = y->ssm_dt,
+                                              .a = y->ssm_a,
+                                              .k_heads = RF_QWEN4_SSM_K_HEADS,
+                                              .v_heads = RF_QWEN4_SSM_V_HEADS,
+                                              .tokens = f->n,
+                                              .state = ring(f, f->sq->ssm_state[il], SSM_STATE),
+                                              .out = s->delta};
+    LAUNCH(f, rf_qwen4_delta(&delta, f->stream));
+    norm(f, (struct rf_qwen4_norm_args){.x = s->delta,
+                                        .x_stride = dim,
+                                        .x_token = RF_QWEN4_SSM_INNER,
+                                        .weight = y->ssm_norm,
+                                        .y = s->gated,
+                                        .y_stride = dim,
+                                        .y_token = RF_QWEN4_SSM_INNER,
+                                        .rows = RF_QWEN4_SSM_V_HEADS,
+                                        .n = dim,
+                                        .eps = f->m->rms_eps,
+                                        .post = 1.0f,
+                                        .gate = s->qkvz + RF_QWEN4_SSM_QKV,
+                                        .gate_stride = dim,
+                                        .gate_token = SSM_QKVZ});
+}
+
+static void deltanet(struct rf_qwen4_forward *f, int il)
+{
+    const struct rf_qwen4_layer *y = &f->m->layers[il];
+    struct scratch *s = &f->s;
+    product(f, &y->qkv_gate, s->mixed, s->qkvz);
+    trace(f, "linear_attn_qkvz", il, 0, s->qkvz, SSM_QKVZ);
+    LAUNCH(f, rf_qwen4_ssm_conv(s->qkvz, SSM_QKVZ, y->ssm_conv,
+                                ring(f, f->sq->conv_history[il], CONV_STATE), RF_QWEN4_SSM_QKV,
+                                f->n, s->conv, f->stream));
+    trace(f, "conv_output_silu", il, 0, s->conv, RF_QWEN4_SSM_QKV);
+    if (f->o.trace != nullptr) {
+        delta_rule_traced(f, il);
+    } else {
+        delta_rule(f, il);
+    }
     product(f, &y->ssm_out, s->gated, s->block);
     trace(f, "linear_attn_out", il, 0, s->block, HIDDEN);
 }
@@ -589,13 +663,13 @@ static void prefill_attention(struct rf_qwen4_forward *f, int il, bool selecting
     LAUNCH(f, rf_qwen4_attention_prefill(&args, f->stream));
 }
 
-static void attention(struct rf_qwen4_forward *f, int il)
+/* Layer il's queries (s->q), and the pass's keys and values into the caches; traced: every
+ * step alone. */
+static void attention_inputs_traced(struct rf_qwen4_forward *f, int il)
 {
     const struct rf_qwen4_layer *y = &f->m->layers[il];
     struct scratch *s = &f->s;
     const uint32_t dim = RF_QWEN4_HEAD_DIM;
-    index_keys(f, il);
-    const bool selecting = index_queries(f, il);
     product(f, &y->q, s->mixed, s->q_full);
     trace(f, "Qcur_full", il, 0, s->q_full, (size_t)2 * Q_WIDTH);
     norm(f, (struct rf_qwen4_norm_args){.x = s->q_full,
@@ -625,30 +699,85 @@ static void attention(struct rf_qwen4_forward *f, int il)
     const size_t row = (size_t)f->sq->pos * KV_WIDTH;
     LAUNCH(f, rf_qwen4_to_f16(s->k, f->n * KV_WIDTH, f->sq->k_cache[il] + row, f->stream));
     LAUNCH(f, rf_qwen4_to_f16(s->v, f->n * KV_WIDTH, f->sq->v_cache[il] + row, f->stream));
+}
+
+/* The same with the norms, the turns and the caches' f16 in one launch (five fewer). */
+static void attention_inputs(struct rf_qwen4_forward *f, int il)
+{
+    const struct rf_qwen4_layer *y = &f->m->layers[il];
+    struct scratch *s = &f->s;
+    const uint32_t dim = RF_QWEN4_HEAD_DIM;
+    product(f, &y->q, s->mixed, s->q_full);
+    product(f, &y->k, s->mixed, s->k);
+    product(f, &y->v, s->mixed, s->v);
+    const size_t row = (size_t)f->sq->pos * KV_WIDTH;
+    const struct rf_qwen4_attention_prep_args prep = {.q_full = s->q_full,
+                                                      .q_stride = (size_t)2 * dim,
+                                                      .q_token = (size_t)2 * Q_WIDTH,
+                                                      .q_norm = y->q_norm,
+                                                      .q = s->q,
+                                                      .k = s->k,
+                                                      .k_norm = y->k_norm,
+                                                      .v = s->v,
+                                                      .k_cache = f->sq->k_cache[il] + row,
+                                                      .v_cache = f->sq->v_cache[il] + row,
+                                                      .heads = RF_QWEN4_HEADS,
+                                                      .kv_heads = RF_QWEN4_KV_HEADS,
+                                                      .dim = dim,
+                                                      .rope_dims = RF_QWEN4_ROPE_DIMS,
+                                                      .pos = f->sq->pos,
+                                                      .tokens = f->n,
+                                                      .eps = f->m->rms_eps,
+                                                      .rope_base = f->m->rope_base};
+    LAUNCH(f, rf_qwen4_attention_prep(&prep, f->stream));
+}
+
+static void attention(struct rf_qwen4_forward *f, int il)
+{
+    const struct rf_qwen4_layer *y = &f->m->layers[il];
+    struct scratch *s = &f->s;
+    const uint32_t dim = RF_QWEN4_HEAD_DIM;
+    index_keys(f, il);
+    const bool selecting = index_queries(f, il);
+    const bool traced = f->o.trace != nullptr;
+    if (traced) {
+        attention_inputs_traced(f, il);
+    } else {
+        attention_inputs(f, il);
+    }
     if (f->n > BATCH) {
         prefill_attention(f, il, selecting);
     }
+    /* the output gate with the attention's last launch, but when traced or in prefill */
+    const bool gate_inside = !traced && f->n <= BATCH;
     /* the pass's keys are all in the caches: each tile's queries see theirs */
     for (uint32_t t0 = 0; f->n <= BATCH && t0 < f->n; t0 += BATCH) {
         const uint32_t *visible = selecting ? index_select(f, il, t0) : nullptr;
-        const struct rf_qwen4_attention_args args = {.q = s->q + (size_t)t0 * Q_WIDTH,
-                                                     .k_cache = f->sq->k_cache[il],
-                                                     .v_cache = f->sq->v_cache[il],
-                                                     .heads = RF_QWEN4_HEADS,
-                                                     .kv_heads = RF_QWEN4_KV_HEADS,
-                                                     .head_dim = dim,
-                                                     .n_kv = f->sq->pos + t0 + 1,
-                                                     .tokens = tile(f, t0),
-                                                     .scale = 1.0f / sqrtf((float)dim),
-                                                     .visible = visible,
-                                                     .visible_stride = VISIBLE,
-                                                     .partial = s->attn_spans,
-                                                     .out = s->attn + (size_t)t0 * Q_WIDTH};
+        const struct rf_qwen4_attention_args args = {
+            .q = s->q + (size_t)t0 * Q_WIDTH,
+            .k_cache = f->sq->k_cache[il],
+            .v_cache = f->sq->v_cache[il],
+            .heads = RF_QWEN4_HEADS,
+            .kv_heads = RF_QWEN4_KV_HEADS,
+            .head_dim = dim,
+            .n_kv = f->sq->pos + t0 + 1,
+            .tokens = tile(f, t0),
+            .scale = 1.0f / sqrtf((float)dim),
+            .visible = visible,
+            .visible_stride = VISIBLE,
+            .partial = s->attn_spans,
+            .out = s->attn + (size_t)t0 * Q_WIDTH,
+            .gate = gate_inside ? s->q_full + (size_t)t0 * 2 * Q_WIDTH + dim : nullptr,
+            .gate_stride = (size_t)2 * dim,
+            .gate_token = (size_t)2 * Q_WIDTH};
         LAUNCH(f, rf_qwen4_attention(&args, f->stream));
     }
     trace(f, "attn_pregate", il, 0, s->attn, Q_WIDTH);
-    LAUNCH(f, rf_qwen4_mul_sigmoid(s->attn, s->q_full + dim, (size_t)2 * dim, (size_t)2 * Q_WIDTH,
-                                   RF_QWEN4_HEADS, dim, f->n, s->attn, f->stream));
+    if (!gate_inside) {
+        LAUNCH(f,
+               rf_qwen4_mul_sigmoid(s->attn, s->q_full + dim, (size_t)2 * dim, (size_t)2 * Q_WIDTH,
+                                    RF_QWEN4_HEADS, dim, f->n, s->attn, f->stream));
+    }
     trace(f, "attn_gated", il, 0, s->attn, Q_WIDTH);
     product(f, &y->o, s->attn, s->block);
     trace(f, "attn_output", il, 0, s->block, HIDDEN);

@@ -167,7 +167,8 @@ __device__ float delta_parts_sum(float (*sums)[delta_cols], float mine, unsigned
     return total;
 }
 
-template <bool Registers>
+// Gates: g and beta are ssm_gates_kernel's of a.ba, computed here (a launch less a layer).
+template <bool Registers, bool Gates>
 __global__ __launch_bounds__(delta_threads) void delta_kernel(rf_qwen4_delta_args a)
 {
     __shared__ float ks[delta_dim];
@@ -186,10 +187,18 @@ __global__ __launch_bounds__(delta_threads) void delta_kernel(rf_qwen4_delta_arg
         float k, q, v, g, beta;
     };
     const auto load = [&](size_t t) {
+        float g = 0.0f;
+        float beta = 0.0f;
+        if (Gates) { // as ssm_gates_kernel
+            beta = sigmoid(a.ba[t * 2 * a.v_heads + h]);
+            g = softplus(a.ba[t * 2 * a.v_heads + a.v_heads + h] + a.dt[h]) * a.a[h];
+        } else {
+            g = a.g[t * a.v_heads + h];
+            beta = a.beta[t * a.v_heads + h];
+        }
         return inputs{a.k[t * a.qk_token + kh * delta_dim + i0 + c],
                       a.q[t * a.qk_token + kh * delta_dim + i0 + c],
-                      a.v[t * a.v_token + h * delta_dim + j], a.g[t * a.v_heads + h],
-                      a.beta[t * a.v_heads + h]};
+                      a.v[t * a.v_token + h * delta_dim + j], g, beta};
     };
     static_assert(delta_rows == delta_cols, "a part's lanes load its rows' k and q");
     inputs next = load(0);
@@ -269,10 +278,17 @@ extern "C" hipError_t rf_qwen4_delta(const rf_qwen4_delta_args *args, hipStream_
     // in memory every token's state goes to its slot, which needs more slots than tokens
     const uint32_t slots = args->state.slots > 0 ? args->state.slots : 1;
     const dim3 grid(args->v_heads, delta_dim / delta_cols);
-    if (args->tokens > delta_register_tokens || (slots > 1 && args->tokens >= slots)) {
-        delta_kernel<true><<<grid, delta_threads, 0, stream>>>(*args);
+    const bool registers =
+        args->tokens > delta_register_tokens || (slots > 1 && args->tokens >= slots);
+    const bool gates = args->ba != nullptr;
+    if (registers && gates) {
+        delta_kernel<true, true><<<grid, delta_threads, 0, stream>>>(*args);
+    } else if (registers) {
+        delta_kernel<true, false><<<grid, delta_threads, 0, stream>>>(*args);
+    } else if (gates) {
+        delta_kernel<false, true><<<grid, delta_threads, 0, stream>>>(*args);
     } else {
-        delta_kernel<false><<<grid, delta_threads, 0, stream>>>(*args);
+        delta_kernel<false, false><<<grid, delta_threads, 0, stream>>>(*args);
     }
     return hipGetLastError();
 }

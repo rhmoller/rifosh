@@ -62,6 +62,11 @@ struct rf_qwen4_norm_args {
     uint32_t n;
     float eps;
     float post;
+    /* null, or each value is then multiplied by its gate's sigmoid, as rf_qwen4_mul_sigmoid
+     * multiplies the norm: row r of token t reads gate + t * gate_token + r * gate_stride */
+    const float *gate;
+    size_t gate_stride;
+    size_t gate_token;
 };
 
 [[nodiscard]] hipError_t rf_qwen4_norm(const struct rf_qwen4_norm_args *args, hipStream_t stream);
@@ -216,6 +221,9 @@ struct rf_qwen4_ring {
  *   out[j] = (sum_i S[i][j] q[i]) / sqrt(128)
  * Token t's q and k are qk_token floats on, its v v_token; g and beta v_heads, out v_heads x
  * 128.
+ *
+ * With ba (a token's 2 x v_heads, as rf_qwen4_ssm_gates takes them, with its dt and a) g and
+ * beta are not read: the kernel computes that function's of ba, the same bits.
  */
 struct rf_qwen4_delta_args {
     const float *q;
@@ -225,6 +233,9 @@ struct rf_qwen4_delta_args {
     size_t v_token;
     const float *g;
     const float *beta;
+    const float *ba; /* null: g and beta are given */
+    const float *dt;
+    const float *a;
     uint32_t k_heads;
     uint32_t v_heads;
     uint32_t tokens;
@@ -252,6 +263,40 @@ struct rf_qwen4_delta_args {
                                        hipStream_t stream);
 
 /*
+ * What a pass's attention needs of its projections, in one launch, with the bits of the calls
+ * it stands for. For token t, at position pos + t:
+ *   q = rope(norm(q_full's heads, q_norm))     rf_qwen4_norm, rf_qwen4_rope
+ *   k = rope(norm(k, k_norm)), in place        the same
+ *   k_cache, v_cache = k, v as f16             rf_qwen4_to_f16
+ * q_full: heads rows of dim, q_stride apart, a token's q_token on; q: heads x dim a token; k
+ * and v: kv_heads x dim a token, as a cache's row. The norms have one weight (dim) for every
+ * head and no post factor. dim at most 256.
+ */
+struct rf_qwen4_attention_prep_args {
+    const float *q_full;
+    size_t q_stride;
+    size_t q_token;
+    const float *q_norm;
+    float *q;
+    float *k;
+    const float *k_norm;
+    const float *v;
+    uint16_t *k_cache; /* the row of the first token */
+    uint16_t *v_cache;
+    uint32_t heads;
+    uint32_t kv_heads;
+    uint32_t dim;
+    uint32_t rope_dims;
+    uint32_t pos;
+    uint32_t tokens;
+    float eps;
+    float rope_base;
+};
+
+[[nodiscard]] hipError_t rf_qwen4_attention_prep(const struct rf_qwen4_attention_prep_args *args,
+                                                 hipStream_t stream);
+
+/*
  * Attention of queries (heads x head_dim a token) over cached positions: token t sees the
  * first n_kv + t (row p of the caches holds kv_heads x head_dim keys / values, f16 as
  * llama.cpp's cache keeps them; query head h reads kv head h / (heads / kv_heads)):
@@ -267,6 +312,9 @@ struct rf_qwen4_delta_args {
  * token's chunks depend on its own positions only, so a batch gives each token the bits it
  * gets alone. partial: scratch of rf_qwen4_attention_partial_floats floats. head_dim even, up
  * to 256; heads / kv_heads up to 8.
+ *
+ * With gate, out is then multiplied by the gates' sigmoid as rf_qwen4_mul_sigmoid multiplies
+ * it: head h of token t by gate + t * gate_token + h * gate_stride.
  */
 enum {
     RF_QWEN4_ATTENTION_CHUNK = 64 /* positions a workgroup */
@@ -286,6 +334,9 @@ struct rf_qwen4_attention_args {
     size_t visible_stride;
     float *partial;
     float *out;
+    const float *gate; /* may be null */
+    size_t gate_stride;
+    size_t gate_token;
 };
 
 /* The most positions a call's token sees: visible_stride - 1 with visible, n_kv + tokens - 1
