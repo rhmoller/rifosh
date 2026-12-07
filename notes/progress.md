@@ -238,6 +238,10 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
   pinned memory of its own now and lets go of the file: resident 20.8 GiB → 309 MiB (Qwen4),
   16.8 → 0.3 (Inkling); loading 0.7 → 1.5 s
   ([notes](2026-12-06-audit.md#finding-4-a-loaded-model-was-in-memory-twice)).
+- **Server: a reply cut short for want of memory is tested** (`RIFOSH_FAIL_BUFFER`,
+  `test_out_of_memory`). Writes queued for each connection are not built: the kernel takes
+  2.7 MB for a client that reads nothing, 13000 tokens of a stream
+  ([why](2026-12-06-audit.md#finding-4-a-client-that-stops-reading)).
 - **One speculative loop; Inkling drafts while sampling**: the loop was there twice, and
   Inkling's took no sampler. It is once now, over four functions of a model, tested without
   one; an Inkling server drafts sampled requests too, 1.02x (prose) to 1.44x (edits) the

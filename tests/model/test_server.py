@@ -469,6 +469,54 @@ def test_failed_pass(binary, model):
           "each failed generation is logged")
 
 
+OUT_OF_MEMORY = {"error": {"message": "out of memory", "type": "server_error", "code": 500}}
+
+
+def test_out_of_memory(binary, model):
+    """
+    A buffer that cannot grow in the middle of a reply (RIFOSH_FAIL_BUFFER=3: one fails at the
+    third token of every generation, as without memory): what was built for the client is cut
+    short somewhere, so it is not sent. A stream ends with the error as its last event and
+    nothing after it; a request that is not streamed gets a 500; either way the connection is
+    closed. A reply too short to get there, and the server afterwards, are as ever.
+    """
+    s = Server(binary, free_port(), model, None, env={"RIFOSH_FAIL_BUFFER": "3"})
+    try:
+        chat = {"messages": [{"role": "user", "content": "Count from one to twenty."}],
+                "temperature": 0, "max_tokens": 40}
+        text = {"prompt": "Once upon a time", "temperature": 0, "max_tokens": 40}
+        for path, body in (("/v1/chat/completions", chat), ("/v1/completions", text)):
+            status, sent = s.request("POST", path, dict(body, stream=True))
+            events = [e[len("data: "):] for e in sent.split("\n\n") if e.startswith("data: ")]
+            chunks = [json.loads(e) for e in events if e != "[DONE]"]
+            check(status == 200 and len(chunks) > 1 and chunks[-1] == OUT_OF_MEMORY and
+                  sent.endswith("}\n\n"),
+                  f"{path}: a stream that ran out of memory ends with the error, a whole event: " +
+                  repr(sent[-90:]))
+            check("[DONE]" not in events and len(chunks) <= 4 and
+                  all(c["choices"][0]["finish_reason"] is None for c in chunks if c.get("choices")),
+                  f"{path}: and nothing after it, neither a finish_reason nor [DONE] "
+                  f"({len(chunks)} events)")
+            status, r = s.post(path, body)
+            check(status == 500 and r == OUT_OF_MEMORY, f"{path}: not streamed, it is a 500")
+        port = int(s.base.rsplit(":", 1)[1])
+        sock = socket.create_connection(("127.0.0.1", port))
+        sock.settimeout(60)
+        status, r = exchange(sock, "POST", "/v1/completions", text)
+        check(status == 500 and r == OUT_OF_MEMORY and sock.recv(4096) == b"",
+              "and the connection is closed, though the client asked to keep it")
+        sock.close()
+        status, r = s.post("/v1/completions", dict(text, max_tokens=2))
+        check(status == 200 and r["choices"][0]["finish_reason"] == "length" and
+              r["usage"]["completion_tokens"] == 2,
+              "a reply that ends before the buffer fails is whole")
+    finally:
+        code, log = s.stop()
+    check(code == 0, "the server stops cleanly after running out of memory")
+    check(sum("out of memory" in line for line in log.splitlines()) >= 5,
+          "each reply cut short is logged")
+
+
 def exchange(sock, method, path, body=None):
     """One request on an open connection: the status and the body, as JSON."""
     data = b"" if body is None else json.dumps(body).encode()
@@ -591,7 +639,7 @@ def main():
     if qwen4:
         test_qwen4(sys.argv[1])
     model = os.environ["RIFOSH_MODEL" if inkling else "RIFOSH_QWEN4"]
-    for test in (test_failed_pass, test_request_during_a_generation,
+    for test in (test_failed_pass, test_out_of_memory, test_request_during_a_generation,
                  test_stops_while_a_client_does_not_read):
         test(sys.argv[1], model)
     print(f"{len(FAILURES)} failure(s)")

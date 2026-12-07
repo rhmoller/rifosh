@@ -91,6 +91,9 @@ struct server {
     /* For the server's tests (RIFOSH_FAIL_STEP=N in the environment): a generation's N-th
      * single-token pass fails, as on a HIP error. 0: none does. */
     uint32_t fail_step;
+    /* And RIFOSH_FAIL_BUFFER=N: at a generation's N-th token a buffer fails, as without
+     * memory. 0: none does. */
+    uint32_t fail_buffer;
     /* How long a connection may idle, and a client take nothing of a response:
      * TIMEOUT_SECONDS, or for the server's tests RIFOSH_IDLE_SECONDS. */
     double idle_seconds;
@@ -332,6 +335,10 @@ static bool emit(void *ctx, int32_t token)
     s->seq[g->n_prompt + g->n_generated++] = token;
     if (g_stopping) {
         return false;
+    }
+    if (s->fail_buffer != 0 && g->n_generated == s->fail_buffer) {
+        struct rf_buf lost = {0};
+        rf_buf_fail(&lost);
     }
     const bool more = g->on_token(g->ctx, token);
     if (more &&
@@ -1336,6 +1343,11 @@ static bool start_engine(struct server *s)
     if (fail_step != nullptr) {
         s->fail_step = (uint32_t)strtoul(fail_step, nullptr, 10);
         say("RIFOSH_FAIL_STEP: pass %u of every generation fails", s->fail_step);
+    }
+    const char *fail_buffer = getenv("RIFOSH_FAIL_BUFFER");
+    if (fail_buffer != nullptr) {
+        s->fail_buffer = (uint32_t)strtoul(fail_buffer, nullptr, 10);
+        say("RIFOSH_FAIL_BUFFER: a buffer fails at token %u of every generation", s->fail_buffer);
     }
     const char *idle = getenv("RIFOSH_IDLE_SECONDS");
     s->idle_seconds = TIMEOUT_SECONDS;
