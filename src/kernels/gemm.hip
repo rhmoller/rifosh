@@ -277,6 +277,7 @@ class q4_k_block
     }
 
     static constexpr unsigned bytes = 144;
+    static constexpr bool ragged = false; // see bf16_block
 
   private:
     const uint8_t *p;
@@ -306,6 +307,7 @@ class q6_k_block
     }
 
     static constexpr unsigned bytes = 210;
+    static constexpr bool ragged = false;
 
     // weights 16 j .. 16 j + 15
     [[nodiscard]] __device__ half16 fragment(unsigned j) const
@@ -361,6 +363,10 @@ class bf16_block
     }
 
     static constexpr unsigned bytes = 512;
+    // Qwen4's mixers' down has 260 rows, 4 in its second tile: waves past the rows skip their
+    // products. Not for the other formats, whose rows fill their tiles (and with the branch
+    // the Q6_K kernel spilled 320 bytes to scratch).
+    static constexpr bool ragged = true;
 
   private:
     // weights 16 j .. 16 j + 15
@@ -443,6 +449,9 @@ __global__ __launch_bounds__(threads) void gemm_kernel(segment_table table)
         next.store(table.tokens, tok0, xs);
         __syncthreads();
         next.load(s, table.k, table.tokens, tok0, min(b + 1, b1 - 1));
+        if (Block::ragged && row0 >= s.rows) {
+            continue; // a wave past the segment's rows only moves x
+        }
         const Block block_a(w_a + static_cast<size_t>(b) * Block::bytes);
         const Block block_b(w_b + static_cast<size_t>(b) * Block::bytes);
         block_a.each2(block_b, [&](const half16 &a0, const half16 &a1, unsigned k0) {

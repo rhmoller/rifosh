@@ -133,14 +133,20 @@ static bool gemm_product(const struct rf_qwen4_forward *f, const struct rf_weigh
            w->k % 256 == 0 && !f->o.llama_rounding;
 }
 
-/* The parts a prefill BF16 product cuts k into: few rows make few workgroups (the mixers' down,
- * 260 rows of 8192, took 700 us for 512 tokens on 22 of them). */
-static uint32_t splits(const struct rf_weight *w)
+/* The parts a prefill BF16 product cuts k into. Few rows make few workgroups, each as long as
+ * its part of k: the mixers' down, 260 rows of 8192, took 690 us for 479 tokens in one part and
+ * 300 in 16. But every part writes its sums for every token, to be added: for 2048 tokens 16
+ * parts took 1290 us and 120 to add, 4 took 930 and 23. */
+static uint32_t splits(const struct rf_qwen4_forward *f, const struct rf_weight *w)
 {
     if (w->rows > SPLIT_ROWS) {
         return 1;
     }
-    return w->k / 256 < SPLITS ? w->k / 256 : SPLITS;
+    uint32_t most = SPLITS;
+    if (f->n > SPLITS_8_FROM) {
+        most = f->n > SPLITS_4_FROM ? 4 : 8;
+    }
+    return w->k / 256 < most ? w->k / 256 : most;
 }
 
 /* y = W x on the matrix instructions (gemm_product), the inputs and weights as f16. */
@@ -155,7 +161,7 @@ static void gemm(struct rf_qwen4_forward *f, const struct rf_weight *w, const fl
     } else if (w->type == RF_Q6_K) {
         LAUNCH(f, rf_gemm_q6_k(&segment, w->k, f->n, f->stream));
     } else {
-        LAUNCH(f, rf_gemm_bf16(&segment, w->k, f->n, splits(w), f->s.partial, f->stream));
+        LAUNCH(f, rf_gemm_bf16(&segment, w->k, f->n, splits(f, w), f->s.partial, f->stream));
     }
 }
 

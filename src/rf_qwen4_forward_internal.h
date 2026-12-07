@@ -42,9 +42,12 @@ enum {
     /* the drafter's tokens a pass: its projection takes HC inputs of 2 x HIDDEN a token */
     MTP_CHUNK = ROUNDED_MAX / (HC * 2 * HIDDEN),
     MTP = RF_QWEN4_MTP_LAYER,
-    /* a prefill BF16 product of up to SPLIT_ROWS rows cuts k into up to SPLITS parts */
+    /* a prefill BF16 product of up to SPLIT_ROWS rows cuts k into up to SPLITS parts, into 8
+     * for more than SPLITS_8_FROM tokens and 4 for more than SPLITS_4_FROM (splits) */
     SPLIT_ROWS = 512,
     SPLITS = 16,
+    SPLITS_8_FROM = 512,
+    SPLITS_4_FROM = 1024,
 };
 
 /* Device scratch for a pass: each buffer holds PREFILL tokens' values, token after token; the

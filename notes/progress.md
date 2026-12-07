@@ -213,6 +213,10 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
   The MoE block in one launch was measured in two pieces and rejected (0.4% for one, the
   other slower: every workgroup counting itself in costs more than a launch).
   [Notes](2026-12-06-audit.md#finding-2-qwen4s-launches-921-a-token).
+- **Qwen4 prefill: the mixers' down product in fewer parts.** Cut into 16 parts for any pass
+  it wrote 34 MB of partial sums at 2048 tokens; now 16 parts up to 512 tokens, 8 up to 1024,
+  4 beyond, and waves past the product's 260 rows skip their work. 7896 tokens 5.04 → 4.81 s
+  (1640 tok/s). [Entry](2026-12-06-audit.md#finding-3-qwen4s-prefill-kernel-by-kernel).
 - **One speculative loop; Inkling drafts while sampling**: the loop was there twice, and
   Inkling's took no sampler. It is once now, over four functions of a model, tested without
   one; an Inkling server drafts sampled requests too, 1.02x (prose) to 1.44x (edits) the
