@@ -254,6 +254,9 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
   Three `_tokens` exports that only a test called are gone; the other test-only exports are
   what fused kernels are tested against
   ([notes](2026-12-06-audit.md#finding-5-the-kernels-small-device-functions)).
+- **Only Inkling's files include Inkling's headers.** `rf_ops.h` keeps the ten launchers every
+  model uses; the rest is `rf_inkling_ops.h`. `main.c` reads its limits from `rf_engine.h`
+  ([notes](2026-12-06-audit.md#finding-5-what-still-tied-the-rest-to-inkling)).
 - **One speculative loop; Inkling drafts while sampling**: the loop was there twice, and
   Inkling's took no sampler. It is once now, over four functions of a model, tested without
   one; an Inkling server drafts sampled requests too, 1.02x (prose) to 1.44x (edits) the

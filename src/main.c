@@ -8,9 +8,7 @@
 #include <string.h>
 
 #ifdef RIFOSH_HAVE_GPU
-#include "rf_draft.h"
 #include "rf_engine.h"
-#include "rf_ops.h"
 #include "rf_server.h"
 #include "rf_spec.h"
 #include "rf_vocab.h"
@@ -19,7 +17,7 @@
 #include <time.h>
 
 enum {
-    MAX_PROMPT = RF_ATTENTION_MAX_KEYS /* generate_args is static: 4 MB of ids */
+    MAX_PROMPT = RF_ENGINE_CONTEXT_MAX /* generate_args is static: 4 MB of ids */
 };
 
 struct generate_args {
@@ -111,20 +109,20 @@ static bool parse_generate(int argc, char **argv, struct generate_args *a)
         } else if (strcmp(argv[i], "--draft") == 0 && i + 1 < argc) {
             a->draft = argv[++i];
         } else if (strcmp(argv[i], "--draft-n") == 0 && i + 1 < argc &&
-                   parse_long(argv[i + 1], 1, RF_DRAFT_BLOCK - 1, &value)) {
+                   parse_long(argv[i + 1], 1, RF_ENGINE_DRAFT_MAX, &value)) {
             a->n_draft = (uint32_t)value;
             i++;
         } else if (strcmp(argv[i], "--draft-p-min") == 0 && i + 1 < argc &&
                    parse_probability(argv[i + 1], &a->p_min)) {
             i++;
         } else if (strcmp(argv[i], "--tier-top") == 0 && i + 1 < argc &&
-                   parse_long(argv[i + 1], 1, RF_ATTENTION_MAX_KEYS, &value)) {
+                   parse_long(argv[i + 1], 1, RF_ENGINE_CONTEXT_MAX, &value)) {
             a->tier_top = (uint32_t)value;
             i++;
         } else if (strcmp(argv[i], "--tier-tail") == 0) {
             a->tier_tail = true;
         } else if (strcmp(argv[i], "--context") == 0 && i + 1 < argc &&
-                   parse_long(argv[i + 1], 1, RF_ATTENTION_MAX_KEYS, &value)) {
+                   parse_long(argv[i + 1], 1, RF_ENGINE_CONTEXT_MAX, &value)) {
             a->context = (uint32_t)value;
             i++;
         } else {
@@ -328,7 +326,7 @@ static bool parse_serve(int argc, char **argv, struct rf_serve_options *o)
             o->port = (uint16_t)value;
             i++;
         } else if (strcmp(argv[i], "--context") == 0 && has_value &&
-                   parse_long(argv[i + 1], 2, RF_ATTENTION_MAX_KEYS, &value)) {
+                   parse_long(argv[i + 1], 2, RF_ENGINE_CONTEXT_MAX, &value)) {
             o->context = (uint32_t)value;
             i++;
         } else if (strcmp(argv[i], "--slots") == 0 && has_value &&
@@ -336,7 +334,7 @@ static bool parse_serve(int argc, char **argv, struct rf_serve_options *o)
             o->slots = (uint32_t)value;
             i++;
         } else if (strcmp(argv[i], "--draft-n") == 0 && has_value &&
-                   parse_long(argv[i + 1], 1, RF_DRAFT_BLOCK - 1, &value)) {
+                   parse_long(argv[i + 1], 1, RF_ENGINE_DRAFT_MAX, &value)) {
             o->n_draft = (uint32_t)value;
             i++;
         } else if (strcmp(argv[i], "--draft-p-min") == 0 && has_value &&

@@ -28,7 +28,7 @@
 #include "moe_pairs.h"
 #include "moe_q4_k.h"
 #include "phase_wait.h"
-#include "rf_ops.h"
+#include "rf_inkling_ops.h"
 #include "rf_quant.h"
 #include "router.h"
 

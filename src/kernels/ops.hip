@@ -4,6 +4,7 @@
 // Written for correctness and for llama.cpp's rounding order first.
 
 #include "ops_common.h"
+#include "rf_inkling_ops.h"
 #include "rf_ops.h"
 #include "router.h"
 #include "weighted_sum.h"

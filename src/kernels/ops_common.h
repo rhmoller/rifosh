@@ -11,6 +11,7 @@
 
 #include "device.h"
 #include "f32_rounded.h"
+#include "rf_inkling_ops.h"
 #include "rf_ops.h"
 #include "router.h"
 

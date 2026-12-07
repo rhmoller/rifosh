@@ -170,6 +170,9 @@ static bool clone(void *impl, uint32_t from)
     return rf_qwen4_forward_clone(of(impl)->f, from);
 }
 
+/* the command line's limit (rf_engine.h) */
+static_assert((uint32_t)RF_QWEN4_DRAFT_MAX <= (uint32_t)RF_ENGINE_DRAFT_MAX);
+
 const struct rf_engine_model rf_engine_qwen4 = {
     .architecture = "qwen4exp",
     .n_draft = RF_QWEN4_SPEC_N_DRAFT,

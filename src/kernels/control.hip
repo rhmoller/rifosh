@@ -3,6 +3,7 @@
 
 #include "ops_common.h"
 #include "phase_wait.h"
+#include "rf_inkling_ops.h"
 #include "rf_ops.h"
 
 #include <hip/hip_runtime.h>

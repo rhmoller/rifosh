@@ -3,6 +3,7 @@
 // kernel that reads only the old keys a query takes.
 
 #include "ops_common.h"
+#include "rf_inkling_ops.h"
 #include "rf_ops.h"
 #include "rf_tier.h"
 

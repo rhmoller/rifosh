@@ -19,6 +19,13 @@
 #include <stddef.h>
 #include <stdint.h>
 
+/* The most a command line may ask of any family. A family refuses a context past what it
+ * holds, and n_draft is cut to its own most. */
+enum {
+    RF_ENGINE_CONTEXT_MAX = 1 << 20, /* tokens */
+    RF_ENGINE_DRAFT_MAX = 7          /* drafts a round */
+};
+
 struct rf_engine_options {
     const char *model;
     const char *draft; /* or null: Inkling's DSpark drafter or Qwen4's MTP drafter */

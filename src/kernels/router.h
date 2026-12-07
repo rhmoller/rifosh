@@ -5,6 +5,7 @@
 // with the fused decode kernel (moe_decode.hip).
 
 #include "device.h"
+#include "rf_inkling_ops.h"
 #include "rf_kernels.h"
 #include "rf_ops.h"
 

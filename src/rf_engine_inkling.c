@@ -11,6 +11,7 @@
 #include "rf_chat.h"
 #include "rf_draft.h"
 #include "rf_forward.h"
+#include "rf_inkling_ops.h"
 #include "rf_inkling_spec.h"
 #include "rf_model.h"
 #include "rf_spec.h"
@@ -161,6 +162,10 @@ static bool speculate(void *impl, const int32_t *prompt, size_t n_prompt, uint32
                               : rf_inkling_spec_sample(k->f, k->d, prompt, n_prompt, steps, n_draft,
                                                        p_min, sampler, emit, ctx, stats);
 }
+
+/* the command line's limits (rf_engine.h) are this family's */
+static_assert((uint32_t)RF_ENGINE_CONTEXT_MAX == (uint32_t)RF_ATTENTION_MAX_KEYS);
+static_assert((uint32_t)RF_ENGINE_DRAFT_MAX == (uint32_t)RF_DRAFT_BLOCK - 1);
 
 const struct rf_engine_model rf_engine_inkling = {
     .architecture = "inkling2_loop",

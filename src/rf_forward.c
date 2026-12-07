@@ -1,6 +1,7 @@
 #include "rf_forward.h"
 
 #include "rf_gpu.h"
+#include "rf_inkling_ops.h"
 #include "rf_kernels.h"
 #include "rf_model.h"
 #include "rf_ops.h"
