@@ -447,6 +447,80 @@ RF_TEST(file_written_by_gguf_py)
     rf_gguf_free(&g);
 }
 
+/* The sum of n bytes: reads every page. */
+static uint64_t sum_of(const uint8_t *p, size_t n)
+{
+    uint64_t sum = 0;
+    for (size_t i = 0; i < n; i++) {
+        sum += p[i];
+    }
+    return sum;
+}
+
+/* A file of one large tensor: what was read of it is resident, and released it is not, and
+ * reads the same again. */
+RF_TEST(released_pages_leave_the_process_and_read_the_same)
+{
+    enum : size_t {
+        FLOATS = (size_t)8 << 20,
+        BYTES = FLOATS * sizeof(float), /* 32 MiB: far above what the counter is off by */
+        MOST = BYTES / 4 * 3
+    };
+    static const char path[] = "test_gguf_release.tmp";
+    struct writer w;
+    one_tensor(&w, "big", 1, (const uint64_t[]){FLOATS}, RF_F32, 0, 0);
+    FILE *f = fopen(path, "wb");
+    if (f == nullptr) {
+        rf_test_fail(__FILE__, __LINE__, "cannot write %s", path);
+        return;
+    }
+    bool written = fwrite(w.bytes, 1, w.size, f) == w.size;
+    uint8_t block[4096];
+    for (size_t at = 0; at < BYTES && written; at += sizeof block) {
+        for (size_t i = 0; i < sizeof block; i++) {
+            block[i] = (uint8_t)((at + i) * 2654435761U >> 24);
+        }
+        written = fwrite(block, 1, sizeof block, f) == sizeof block;
+    }
+    written = fclose(f) == 0 && written;
+    struct rf_gguf g;
+    char error[256];
+    if (!written || !rf_gguf_open(path, &g, error, sizeof error)) {
+        rf_test_fail(__FILE__, __LINE__, "%s", written ? error : "cannot write the file");
+        (void)remove(path);
+        return;
+    }
+    const size_t before = rf_test_resident_file_bytes();
+    const uint64_t sum = sum_of(g.data, BYTES);
+    const size_t read = rf_test_resident_file_bytes();
+    if (read == 0) {
+        printf("  no RssFile in /proc/self/status: only the bytes are checked\n");
+    } else {
+        RF_CHECK(read >= before + MOST);
+    }
+    /* bytes the file does not have, from past its end or more than are left: nothing happens */
+    const size_t data = (size_t)(g.data - g.file);
+    rf_gguf_release(&g, g.file_size + 4096, 4096);
+    rf_gguf_release(&g, data, BYTES + 1);
+    rf_gguf_release(&g, data + BYTES / 2, BYTES);
+    RF_CHECK(read == 0 || rf_test_resident_file_bytes() >= before + MOST);
+
+    rf_gguf_release(&g, data + 1, BYTES - 1); /* not from a page's first byte */
+    RF_CHECK(read == 0 || rf_test_resident_file_bytes() <= read - MOST);
+    RF_CHECK_UINT_EQ(sum_of(g.data, BYTES), sum);
+    rf_gguf_free(&g);
+    (void)remove(path);
+
+    /* a parsed image has no mapping to let go of */
+    uint8_t *copy = nullptr;
+    one_tensor(&w, "small", 1, (const uint64_t[]){4}, RF_F32, 0, 16);
+    RF_REQUIRE(parse_copy(&w, w.size, &g, error, sizeof error, &copy));
+    rf_gguf_release(&g, 0, w.size);
+    RF_CHECK_MEM_EQ(g.file, w.bytes, w.size);
+    rf_gguf_free(&g);
+    free(copy);
+}
+
 RF_TEST(open_reports_a_missing_file)
 {
     struct rf_gguf g;

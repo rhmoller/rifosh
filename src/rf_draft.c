@@ -5,6 +5,7 @@
 #include "rf_gguf.h"
 #include "rf_gpu.h"
 #include "rf_kernels.h"
+#include "rf_loader.h"
 #include "rf_model.h"
 #include "rf_ops.h"
 #include "rf_quant.h"
@@ -259,7 +260,7 @@ static bool upload(struct loader *l)
         return false;
     }
     m->device = device;
-    if (!RF_HIP_CHECK(hipMemcpy(m->device, m->gguf.data, m->device_size, hipMemcpyHostToDevice))) {
+    if (!rf_loader_upload(&m->gguf, m->gguf.data, m->device_size, m->device)) {
         fail(l, "copying the drafter to the device failed");
         return false;
     }

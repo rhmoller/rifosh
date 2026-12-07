@@ -237,6 +237,17 @@ RF_TEST(stopping_and_going_on_gives_the_same_tokens)
     }
 }
 
+/* Both models are on the device and not also resident from their files: the kernel could not
+ * take them back when the runtime had pinned the mappings to copy from them. */
+RF_TEST(the_files_are_not_resident_after_the_copy)
+{
+    (void)drafter();
+    const size_t resident = rf_test_resident_file_bytes();
+    printf("  %zu MiB of files resident, %zu MiB on the device\n", resident >> 20,
+           target()->device_size >> 20);
+    RF_CHECK(resident < target()->device_size / 8);
+}
+
 RF_TEST(the_drafter_is_usually_right)
 {
     (void)drafter();

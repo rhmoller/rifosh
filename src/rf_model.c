@@ -2,6 +2,7 @@
 
 #include "rf_gguf.h"
 #include "rf_gpu.h"
+#include "rf_loader.h"
 #include "rf_quant.h"
 
 #include <hip/hip_runtime_api.h>
@@ -276,7 +277,7 @@ static void load_tensors(struct loader *l)
     }
 }
 
-/* Copies the data section to the device in pieces, from the mapping. */
+/* Copies the data section to the device, from the mapping. */
 static bool upload(struct loader *l)
 {
     struct rf_model *m = l->m;
@@ -287,14 +288,9 @@ static bool upload(struct loader *l)
         return false;
     }
     m->device = device;
-    const size_t piece = (size_t)256 << 20;
-    for (size_t done = 0; done < m->device_size; done += piece) {
-        const size_t n = m->device_size - done < piece ? m->device_size - done : piece;
-        if (!RF_HIP_CHECK(
-                hipMemcpy(m->device + done, m->gguf.data + done, n, hipMemcpyHostToDevice))) {
-            fail(l, "copying the weights to the device failed");
-            return false;
-        }
+    if (!rf_loader_upload(&m->gguf, m->gguf.data, m->device_size, m->device)) {
+        fail(l, "copying the weights to the device failed");
+        return false;
     }
     return true;
 }

@@ -2,6 +2,7 @@
 
 #include "rf_gguf.h"
 #include "rf_gpu.h"
+#include "rf_loader.h"
 #include "rf_model.h"
 #include "rf_quant.h"
 
@@ -466,7 +467,6 @@ static bool upload(struct loader *l, size_t *size)
         return false;
     }
     l->device = device;
-    const size_t piece = (size_t)256 << 20;
     size_t to = 0;
     for (size_t from = 0; from < total;) {
         /* the next host tensor at or after `from`, if any: copy up to it, then jump over it */
@@ -478,17 +478,12 @@ static bool upload(struct loader *l, size_t *size)
                 skip = host_extent(l, i);
             }
         }
-        while (from < end) {
-            const size_t n = end - from < piece ? end - from : piece;
-            if (!RF_HIP_CHECK(
-                    hipMemcpy(l->device + to, g->data + from, n, hipMemcpyHostToDevice))) {
-                fail(l, "copying the weights to the device failed");
-                return false;
-            }
-            from += n;
-            to += n;
+        if (!rf_loader_upload(g, g->data + from, end - from, l->device + to)) {
+            fail(l, "copying the weights to the device failed");
+            return false;
         }
-        from += skip;
+        to += end - from;
+        from = end + skip;
     }
     return true;
 }

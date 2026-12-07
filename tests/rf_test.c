@@ -54,6 +54,25 @@ void rf_test_fail(const char *file, int line, const char *format, ...)
     putchar('\n');
 }
 
+size_t rf_test_resident_file_bytes(void)
+{
+    FILE *f = fopen("/proc/self/status", "r");
+    if (f == nullptr) {
+        return 0;
+    }
+    static const char key[] = "RssFile:";
+    char line[256];
+    unsigned long long kb = 0;
+    while (fgets(line, sizeof line, f) != nullptr) {
+        if (strncmp(line, key, sizeof key - 1) == 0) {
+            kb = strtoull(line + sizeof key - 1, nullptr, 10); /* 0 if it is no number */
+            break;
+        }
+    }
+    (void)fclose(f);
+    return (size_t)kb * 1024;
+}
+
 bool rf_test_same_float(float a, float b)
 {
     uint32_t x = 0;

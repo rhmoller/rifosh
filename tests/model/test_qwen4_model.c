@@ -73,6 +73,20 @@ static bool same_bytes(const struct rf_qwen4_model *m, const void *at,
     return memcmp(got, t->data + t->size - n, n) == 0;
 }
 
+/* The weights are on the device and not also resident from the file: the kernel could not
+ * take them back when the runtime had pinned the mapping to copy from it. */
+RF_TEST(the_file_is_not_resident_after_the_copy)
+{
+    const struct rf_qwen4_model *m = model();
+    if (m == nullptr) {
+        return;
+    }
+    const size_t resident = rf_test_resident_file_bytes();
+    printf("  %zu MiB of files resident, %zu MiB on the device\n", resident >> 20,
+           m->device_size >> 20);
+    RF_CHECK(resident < m->device_size / 8);
+}
+
 RF_TEST(device_copy_holds_every_tensor)
 {
     const struct rf_qwen4_model *m = model();

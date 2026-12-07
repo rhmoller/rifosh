@@ -118,6 +118,14 @@ struct rf_gguf {
 
 void rf_gguf_free(struct rf_gguf *gguf);
 
+/*
+ * Lets go of the mapping's whole pages inside the n bytes from byte `at` of the file, for what
+ * has been copied elsewhere: they leave the process's resident memory and stay in the page
+ * cache, and a later read brings them back. Does nothing without a mapping (rf_gguf_parse) or
+ * for bytes the file does not have.
+ */
+void rf_gguf_release(const struct rf_gguf *gguf, size_t at, size_t n);
+
 /* Whether s holds exactly the C string text. */
 [[nodiscard]] bool rf_gguf_string_eq(struct rf_gguf_string s, const char *text);
 

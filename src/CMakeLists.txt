@@ -16,8 +16,9 @@ add_library(rifosh_core STATIC
     rf_tokenizer.c)
 target_include_directories(rifosh_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(rifosh_core PUBLIC m PRIVATE rifosh_options)
-# rf_gguf.c maps files (mmap, fstat).
-target_compile_definitions(rifosh_core PRIVATE _POSIX_C_SOURCE=200809L)
+# rf_gguf.c maps files (mmap, fstat) and lets go of their pages: madvise is not POSIX, and
+# glibc's posix_madvise(POSIX_MADV_DONTNEED) does nothing.
+target_compile_definitions(rifosh_core PRIVATE _POSIX_C_SOURCE=200809L _DEFAULT_SOURCE)
 
 if(RIFOSH_HIP)
     # Host C that talks to the HIP runtime, plus the kernels.
@@ -29,6 +30,7 @@ if(RIFOSH_HIP)
         rf_forward.c
         rf_gpu.c
         rf_inkling_spec.c
+        rf_loader.c
         rf_model.c
         rf_qwen4.c
         rf_qwen4_forward.c

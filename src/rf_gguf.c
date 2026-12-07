@@ -469,6 +469,21 @@ bool rf_gguf_open(const char *path, struct rf_gguf *out, char *error, size_t err
     return true;
 }
 
+void rf_gguf_release(const struct rf_gguf *gguf, size_t at, size_t n)
+{
+    const long size = sysconf(_SC_PAGESIZE);
+    if (gguf->mapping == nullptr || size <= 0 || at > gguf->file_size || n > gguf->file_size - at) {
+        return;
+    }
+    const size_t page = (size_t)size;
+    const size_t lo = (at + page - 1) / page * page; /* the mapping is page aligned */
+    const size_t hi = (at + n) / page * page;
+    if (hi > lo) {
+        /* advice: refused, the pages stay where they were */
+        (void)madvise((uint8_t *)gguf->mapping + lo, hi - lo, MADV_DONTNEED);
+    }
+}
+
 void rf_gguf_free(struct rf_gguf *gguf)
 {
     free(gguf->kv);

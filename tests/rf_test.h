@@ -87,6 +87,10 @@ bool rf_test_near(double actual, double expected, double abs_tol, double rel_tol
 /* Whether two floats have the same bits: exact equality that also tells -0 from 0. */
 bool rf_test_same_float(float a, float b);
 
+/* The file pages resident in this process, in bytes (RssFile of /proc/self/status): what it
+ * has mapped and read of its files. 0 if the kernel does not say. */
+size_t rf_test_resident_file_bytes(void);
+
 [[gnu::format(printf, 3, 4)]] void rf_test_fail(const char *file, int line, const char *format,
                                                 ...);
 

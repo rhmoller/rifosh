@@ -233,6 +233,11 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
   the PLE's own buffers share one region: each is written and read within its block.
 - **Inkling `--draft`: a prefill pass's features into the drafter in one call**, with one
   wait (it waited every 8 tokens): 7998 tokens 5.040 → 5.014 s.
+- **A loaded model is in memory once**: `hipMemcpy` from the mapped file pinned it for the
+  life of the process, and the kernel could not take the pages back. The upload goes through
+  pinned memory of its own now and lets go of the file: resident 20.8 GiB → 309 MiB (Qwen4),
+  16.8 → 0.3 (Inkling); loading 0.7 → 1.5 s
+  ([notes](2026-12-06-audit.md#finding-4-a-loaded-model-was-in-memory-twice)).
 - **One speculative loop; Inkling drafts while sampling**: the loop was there twice, and
   Inkling's took no sampler. It is once now, over four functions of a model, tested without
   one; an Inkling server drafts sampled requests too, 1.02x (prose) to 1.44x (edits) the
