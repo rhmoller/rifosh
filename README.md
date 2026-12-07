@@ -89,7 +89,7 @@ llama.cpp master through `LLAMA_CPP_DIR`).
 | Path | What |
 |---|---|
 | `src/` | The engine. Host C23; kernels go in `.hip` files with small `extern "C"` launchers. Inkling's forward pass is `rf_forward`, Qwen4's `rf_qwen4_forward`; `rf_engine` puts either behind the server (`rf_server`, `rf_http`, `rf_chat`), through one `rf_engine_<model>.c` each. |
-| `tests/` | Unit tests (`rf_test.h` harness); `tests/gpu/` GPU tests; `tests/model/` model tests. |
+| `tests/` | Unit tests (`rf_test.h` harness) and the golden dumps' reader (`rf_tensor_file.h`); `tests/gpu/` GPU tests; `tests/model/` model tests. |
 | `fuzz/` | libFuzzer targets for everything that parses bytes, with seed corpora. |
 | `bench/` | Benchmarks, compared against `bench/baseline.json`. |
 | `tools/` | The gate (`check.sh`), fuzzing, coverage, benchmarks, and the golden-dump tool. |
@@ -193,7 +193,7 @@ tools/golden.sh ~/models/inkling2/golden/q4km-cpu-france
 RIFOSH_GOLDEN_DIR=~/models/inkling2/golden/q4km-cpu-france ctest --preset asan -L model
 ```
 
-The file format is specified in `src/rf_tensor_file.h`. Each dump has `index.tsv` (every tensor
+The file format is specified in `tests/rf_tensor_file.h`. Each dump has `index.tsv` (every tensor
 in evaluation order with its shape) and `meta.tsv` (model, llama.cpp commit, tokens per step).
 Dumps stay outside the repository. Pass `--filter .` for every named tensor, `-n` for more
 decode steps, `-p` for another prompt (`-f` for one from a file; special tokens such as

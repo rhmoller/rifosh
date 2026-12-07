@@ -1,4 +1,5 @@
-# rifosh_add_fuzzer(<name>) expects fuzz_<name>.c and the seed corpus in corpus/<name>/.
+# rifosh_add_fuzzer(<name> [<library>...]) expects fuzz_<name>.c and the seed corpus in
+# corpus/<name>/; it links the engine's core and any libraries named.
 #
 # With RIFOSH_FUZZ it builds the libFuzzer binary fuzz_<name>. In every other build it
 # builds fuzz_<name>_replay, which runs the corpus through the same target as a plain
@@ -8,14 +9,14 @@ function(rifosh_add_fuzzer name)
 
     if(RIFOSH_FUZZ)
         add_executable(fuzz_${name} fuzz_${name}.c)
-        target_link_libraries(fuzz_${name} PRIVATE rifosh_core rifosh_options)
+        target_link_libraries(fuzz_${name} PRIVATE rifosh_core ${ARGN} rifosh_options)
         target_link_options(fuzz_${name} PRIVATE -fsanitize=fuzzer)
         target_include_directories(fuzz_${name} PRIVATE "${PROJECT_SOURCE_DIR}/tests")
         add_test(NAME fuzz_corpus.${name} COMMAND fuzz_${name} -runs=0 "${corpus}")
     else()
         add_executable(fuzz_${name}_replay fuzz_${name}.c standalone_main.c)
         target_compile_definitions(fuzz_${name}_replay PRIVATE _POSIX_C_SOURCE=200809L)
-        target_link_libraries(fuzz_${name}_replay PRIVATE rifosh_core rifosh_options)
+        target_link_libraries(fuzz_${name}_replay PRIVATE rifosh_core ${ARGN} rifosh_options)
         target_include_directories(fuzz_${name}_replay PRIVATE "${PROJECT_SOURCE_DIR}/tests")
         add_test(NAME fuzz_corpus.${name} COMMAND fuzz_${name}_replay "${corpus}")
         set_property(GLOBAL APPEND PROPERTY RIFOSH_COVERAGE_BINARIES
@@ -28,7 +29,7 @@ function(rifosh_add_fuzzer name)
 endfunction()
 
 rifosh_add_fuzzer(cursor)
-rifosh_add_fuzzer(tensor_file)
+rifosh_add_fuzzer(tensor_file rf_tensor_file)
 rifosh_add_fuzzer(gguf)
 rifosh_add_fuzzer(tokenize)
 rifosh_add_fuzzer(json)

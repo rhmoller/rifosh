@@ -11,7 +11,6 @@ add_library(rifosh_core STATIC
     rf_quant.c
     rf_sample.c
     rf_spec.c
-    rf_tensor_file.c
     rf_vocab.c
     rf_tokenizer.c)
 target_include_directories(rifosh_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")

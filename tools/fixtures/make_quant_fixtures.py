@@ -8,7 +8,7 @@ numpy dequantizer, written independently of ggml's C code, so rifosh's dequantiz
 against a second implementation rather than against a reading of the first.
 
 For each type, tests/data/<type>_blocks.bin holds the raw blocks and <type>_dequant.rft their
-values (f32, shape block_weights x blocks, in the format of src/rf_tensor_file.h):
+values (f32, shape block_weights x blocks, in the format of tests/rf_tensor_file.h):
 
   q4_k  64 blocks: 27 real (three rows of ffn_gate_up_exps from different layers, experts and
         rows, including the last row of a tensor), 5 edge cases, 32 random

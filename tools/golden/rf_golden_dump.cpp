@@ -1,5 +1,5 @@
 // Runs Inkling 2 in llama.cpp and writes its named intermediate tensors as golden references
-// for rifosh, in the format of src/rf_tensor_file.h.
+// for rifosh, in the format of tests/rf_tensor_file.h.
 //
 //   rf_golden_dump -m MODEL.gguf -o OUT_DIR [-p PROMPT | -f PROMPT_FILE] [-n DECODE_STEPS]
 //                  [-t THREADS] [--ngl N] [--filter REGEX] [--top K] [--ubatch N]

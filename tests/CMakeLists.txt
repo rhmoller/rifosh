@@ -2,10 +2,16 @@ add_library(rf_test STATIC rf_test.c)
 target_include_directories(rf_test PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(rf_test PRIVATE rifosh_options m)
 
+# The golden dumps' tensor files (tools/golden writes them): only tests and fuzz_tensor_file
+# read them, so the reader lives here and not in the engine.
+add_library(rf_tensor_file STATIC rf_tensor_file.c)
+target_include_directories(rf_tensor_file PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(rf_tensor_file PUBLIC rifosh_core PRIVATE rifosh_options)
+
 # rifosh_add_test(<name> <source>...) builds one test executable and registers it with CTest.
 function(rifosh_add_test name)
     add_executable(${name} ${ARGN})
-    target_link_libraries(${name} PRIVATE rifosh_core rf_test rifosh_options)
+    target_link_libraries(${name} PRIVATE rifosh_core rf_test rf_tensor_file rifosh_options)
     target_compile_definitions(${name} PRIVATE
         RIFOSH_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data")
     add_test(NAME ${name} COMMAND ${name})
@@ -86,7 +92,7 @@ endif()
 # environment variables, and report "Not Run" without it. Label: model.
 add_library(rf_golden STATIC model/golden.c)
 target_include_directories(rf_golden PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/model")
-target_link_libraries(rf_golden PRIVATE rifosh_core rf_test rifosh_options)
+target_link_libraries(rf_golden PUBLIC rf_tensor_file PRIVATE rifosh_core rf_test rifosh_options)
 
 # rifosh_add_model_test(<name> <source>) registers a model-tier test.
 function(rifosh_add_model_test name source)
