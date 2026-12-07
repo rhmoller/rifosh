@@ -210,6 +210,8 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
   its gates in the delta rule's kernel, the heads' norm with the output gate; attention's
   norms, turns and cache stores in one (`rf_qwen4_attention_prep`) and its gate in its last
   kernel. The same bits; plain decoding 16.73 → 16.38 ms a token, drafted 13.18 → 12.97.
+  The MoE block in one launch was measured in two pieces and rejected (0.4% for one, the
+  other slower: every workgroup counting itself in costs more than a launch).
   [Notes](2026-12-06-audit.md#finding-2-qwen4s-launches-921-a-token).
 - **One speculative loop; Inkling drafts while sampling**: the loop was there twice, and
   Inkling's took no sampler. It is once now, over four functions of a model, tested without
