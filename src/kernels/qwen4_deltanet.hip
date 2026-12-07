@@ -17,6 +17,12 @@ namespace
 
 // --- Gated DeltaNet --------------------------------------------------------------------------
 
+// Workgroup (256 channels, ssm_chunk tokens): a token's output takes the three inputs before
+// it and no output, so a pass's chunks run side by side, each from the inputs before its
+// first token (the history's before the pass). One chunk went through 2048 tokens in 32
+// workgroups, 1040 us.
+constexpr unsigned ssm_chunk = 64;
+
 __global__ void ssm_conv_kernel(const float *x, size_t x_token, const float *weight,
                                 rf_qwen4_ring history, uint32_t channels, uint32_t tokens,
                                 float *out)
@@ -28,8 +34,15 @@ __global__ void ssm_conv_kernel(const float *x, size_t x_token, const float *wei
     const size_t at = static_cast<size_t>(c) * 3;
     const float *h = ring_at(history, history.from, at);
     const float *w = weight + static_cast<size_t>(c) * 4;
-    float window[4] = {h[0], h[1], h[2], 0.0f};
-    for (size_t t = 0; t < tokens; t++) {
+    const size_t t0 = static_cast<size_t>(blockIdx.y) * ssm_chunk;
+    const size_t t1 = min(t0 + ssm_chunk, static_cast<size_t>(tokens));
+    float window[4] = {};
+#pragma unroll
+    for (size_t j = 0; j < 3; j++) { // input t0 - 3 + j: the first chunk's are the history
+        static_assert(ssm_chunk >= 3);
+        window[j] = t0 > 0 ? x[(t0 + j - 3) * x_token + c] : h[j];
+    }
+    for (size_t t = t0; t < t1; t++) {
         window[3] = x[t * x_token + c];
         float sum = 0.0f;
 #pragma unroll
@@ -248,8 +261,9 @@ extern "C" hipError_t rf_qwen4_ssm_conv(const float *x, size_t x_token, const fl
     if (channels == 0 || tokens == 0) {
         return hipSuccess;
     }
-    ssm_conv_kernel<<<groups_of(channels, threads), threads, 0, stream>>>(
-        x, x_token, weight, history, channels, tokens, out);
+    const dim3 grid(groups_of(channels, threads), groups_of(tokens, ssm_chunk));
+    ssm_conv_kernel<<<grid, threads, 0, stream>>>(x, x_token, weight, history, channels, tokens,
+                                                  out);
     return hipGetLastError();
 }
 

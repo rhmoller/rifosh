@@ -224,6 +224,8 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
   float copy, no `to_f16`), and the up product mixes in its own launch on the matrix
   instructions, so the gates are never stored (`rf_qwen4_hc_up_gemm`). The same bits. A
   mixer 4.0 → 3.0 ms a pass of 2048 tokens; 7896 tokens 4.51 → 4.18 s (1891 tok/s).
+- **Qwen4 prefill: the DeltaNet's convolution in chunks of 64 tokens side by side** (it
+  went through a pass in order on 32 workgroups): 675 → 419 us a call, 4.18 → 4.15 s.
 - **One speculative loop; Inkling drafts while sampling**: the loop was there twice, and
   Inkling's took no sampler. It is once now, over four functions of a model, tested without
   one; an Inkling server drafts sampled requests too, 1.02x (prose) to 1.44x (edits) the

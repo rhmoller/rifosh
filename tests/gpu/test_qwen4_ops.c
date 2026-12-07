@@ -2124,6 +2124,38 @@ static void check_conv_ring(bool ple)
     free(out);
 }
 
+/* A pass of more than a chunk of the DeltaNet's convolution (64 tokens, the chunks side by
+ * side) against a token at a time: the outputs and the history left. */
+RF_TEST(ssm_conv_in_chunks_has_the_bits_of_a_token_at_a_time)
+{
+    require_gpu();
+    enum {
+        CHANNELS = 300,
+        TOKENS = 150
+    };
+    uint64_t state = 49;
+    const size_t n = (size_t)CHANNELS * 3;
+    const size_t x_n = (size_t)TOKENS * CHANNELS;
+    float *x = random_device(x_n, 1.0f, &state);
+    float *w = random_device((size_t)CHANNELS * 4, 0.5f, &state);
+    float *history = random_device(n, 1.0f, &state);
+    float *history2 = upload(nullptr, n * sizeof(float));
+    RF_CHECK(
+        RF_HIP_CHECK(hipMemcpy(history2, history, n * sizeof(float), hipMemcpyDeviceToDevice)));
+    float *want = upload(nullptr, x_n * sizeof(float));
+    float *got = upload(nullptr, x_n * sizeof(float));
+    for (uint32_t t = 0; t < TOKENS; t++) {
+        conv_ring_pass(false, x, w, history, 0, 0, t, 1, CHANNELS, want, nullptr);
+    }
+    conv_ring_pass(false, x, w, history2, 0, 0, 0, TOKENS, CHANNELS, got, nullptr);
+    RF_CHECK(same_device_bits(got, want, x_n));
+    RF_CHECK(same_device_bits(history2, history, n));
+    void *all[] = {x, w, history, history2, want, got};
+    for (size_t i = 0; i < sizeof all / sizeof all[0]; i++) {
+        release(all[i]);
+    }
+}
+
 RF_TEST(convolutions_keep_each_tokens_history_in_its_slot)
 {
     require_gpu();
