@@ -4,6 +4,7 @@
  */
 #include "rf_buf.h"
 #include "rf_chat.h"
+#include "rf_chat_internal.h"
 #include "rf_json.h"
 
 #include <stddef.h>
@@ -12,42 +13,6 @@
 #include <string.h>
 
 /* ---------------------------------------------------------------- helpers */
-
-static bool fail(char *error, size_t error_size, const char *message)
-{
-    if (error != nullptr && error_size > 0) {
-        const size_t n = strlen(message) < error_size - 1 ? strlen(message) : error_size - 1;
-        memcpy(error, message, n);
-        error[n] = '\0';
-    }
-    return false;
-}
-
-/* Python's truth of a JSON value; a missing one (null pointer) is false too. */
-static bool truthy(const struct rf_json *v)
-{
-    if (v == nullptr) {
-        return false;
-    }
-    switch (v->type) {
-    case RF_JSON_NULL:
-    case RF_JSON_FALSE:
-        return false;
-    case RF_JSON_TRUE:
-        return true;
-    case RF_JSON_NUMBER:
-        return v->number != 0.0;
-    case RF_JSON_STRING:
-        return v->length > 0;
-    default:
-        return v->count > 0;
-    }
-}
-
-static bool is_string(const struct rf_json *v)
-{
-    return v != nullptr && v->type == RF_JSON_STRING;
-}
 
 static bool is_object(const struct rf_json *v)
 {
@@ -58,11 +23,6 @@ static bool is_object(const struct rf_json *v)
 static bool is_none(const struct rf_json *v)
 {
     return v == nullptr || v->type == RF_JSON_NULL;
-}
-
-static bool string_is(const struct rf_json *v, const char *text)
-{
-    return is_string(v) && v->length == strlen(text) && memcmp(v->text, text, v->length) == 0;
 }
 
 static bool starts(const char *p, const char *end, const char *prefix)

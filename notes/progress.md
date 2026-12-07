@@ -246,6 +246,8 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
   and the device copy were there three times. `struct rf_weight` has a header of its own, and
   Qwen4's files no longer include Inkling's model; `test_loader` tests the copy on a file made
   in the test ([notes](2026-12-06-audit.md#finding-5-one-loader-for-the-three-kinds-of-file)).
+- **The chat templates' four common helpers are in `rf_chat_internal.h`**; their UTF-8 was
+  shared already.
 - **One speculative loop; Inkling drafts while sampling**: the loop was there twice, and
   Inkling's took no sampler. It is once now, over four functions of a model, tested without
   one; an Inkling server drafts sampled requests too, 1.02x (prose) to 1.44x (edits) the
