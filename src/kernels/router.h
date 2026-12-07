@@ -4,6 +4,7 @@
 // The router's device code (rf_router, rf_router_f32 and rf_moe_group in ops.hip), shared
 // with the fused decode kernel (moe_decode.hip).
 
+#include "device.h"
 #include "rf_kernels.h"
 #include "rf_ops.h"
 
@@ -15,20 +16,9 @@
 namespace rf_routing
 {
 
-constexpr unsigned wave = 32;
-
-inline __device__ float wave_sum(float v)
-{
-    for (unsigned offset = wave / 2; offset > 0; offset /= 2) {
-        v += __shfl_xor(v, static_cast<int>(offset), static_cast<int>(wave));
-    }
-    return v;
-}
-
-inline __device__ float sigmoid(float x)
-{
-    return 1.0f / (1.0f + expf(-x));
-}
+using rf_device::sigmoid;
+using rf_device::wave;
+using rf_device::wave_sum;
 
 // One row of an F32 matvec by one wave; lane 0 gets the sum.
 inline __device__ float matvec_f32_row(const float *weights, uint32_t k, const float *x,

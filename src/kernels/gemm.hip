@@ -12,7 +12,9 @@
 // matrix-vector kernels' (f32 throughout) by ~1e-3 relative: for prefill only, where batch
 // invariance with decode is not needed.
 
+#include "device.h"
 #include "f32_rounded.h"
+#include "moe_q4_k.h"
 #include "rf_kernels.h"
 #include "rf_qwen4_ops.h"
 #include "router.h"
@@ -29,7 +31,11 @@ using half16 = _Float16 __attribute__((ext_vector_type(16)));
 using half4 = _Float16 __attribute__((ext_vector_type(4)));
 using float8 = float __attribute__((ext_vector_type(8)));
 
-constexpr unsigned wave = 32;
+using rf_device::half_to_float;
+using rf_device::wave;
+using rf_q4k::situ; // rf_situ, in the float operations and order of moe_q4_k.hip's
+using rf_q4k::situ_params;
+
 constexpr unsigned threads = 256;
 constexpr unsigned waves = threads / wave;
 constexpr unsigned tile_rows = 16 * waves; // a workgroup's rows (experts)
@@ -49,11 +55,6 @@ struct segment_table {
     uint32_t splits; // of k, for one segment: workgroup z sums its part into partial z
     float *partial;  // splits x tokens x rows
 };
-
-__device__ float half_to_float(uint32_t bits)
-{
-    return static_cast<float>(__builtin_bit_cast(_Float16, static_cast<uint16_t>(bits)));
-}
 
 // Scale and min of sub-block j (0..7) from the 12 packed bytes (rf_quant.h).
 __device__ void scale_min(unsigned j, const uint8_t *s, float &sc, float &m)
@@ -690,21 +691,6 @@ __global__ __launch_bounds__(sort_threads) void moe_sort_kernel(const int32_t *i
 }
 
 // SITU constants; the reciprocals rounded to float on the host, as ggml_scale's are.
-struct situ_params {
-    float beta;
-    float inv_beta;
-    float linear_beta;
-    float inv_linear_beta;
-};
-
-// rf_situ (rf_moe.h), in the same float operations and order as moe_q4_k.hip's.
-__device__ float situ(float gate, float up, situ_params p)
-{
-    const float act = tanhf(gate * p.inv_beta) * p.beta * (1.0f / (1.0f + expf(-gate)));
-    const float u = p.linear_beta > 0.0f ? tanhf(up * p.inv_linear_beta) * p.linear_beta : up;
-    return act * u;
-}
-
 // A tile's picks' inputs (f16), `width` k values at a time, a block ahead in registers:
 // load() issues the loads of the k values from k0 on, store() puts them into LDS (row t: pick
 // t of the tile, zeros past its count). A pick's input is row pick / per_row of x. A pick past

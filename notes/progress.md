@@ -248,6 +248,12 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
   in the test ([notes](2026-12-06-audit.md#finding-5-one-loader-for-the-three-kinds-of-file)).
 - **The chat templates' four common helpers are in `rf_chat_internal.h`**; their UTF-8 was
   shared already.
+- **The kernels' smallest device functions are in `src/kernels/device.h`** (wave sum and max,
+  sigmoid, halves, the order key): they were in up to three files each. Every kernel's code
+  is what it was, by `tools/kernel_code.sh`, which hashes each kernel of the linked objects.
+  Three `_tokens` exports that only a test called are gone; the other test-only exports are
+  what fused kernels are tested against
+  ([notes](2026-12-06-audit.md#finding-5-the-kernels-small-device-functions)).
 - **One speculative loop; Inkling drafts while sampling**: the loop was there twice, and
   Inkling's took no sampler. It is once now, over four functions of a model, tested without
   one; an Inkling server drafts sampled requests too, 1.02x (prose) to 1.44x (edits) the

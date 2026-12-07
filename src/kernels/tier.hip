@@ -1,5 +1,6 @@
 // The two-tier keys and values of global attention (rf_tier.h).
 
+#include "device.h"
 #include "rf_ops.h"
 #include "rf_tier.h"
 
@@ -12,7 +13,11 @@
 namespace
 {
 
-constexpr unsigned wave = 32;
+using rf_device::half_bits_to_float;
+using rf_device::order_key;
+using rf_device::wave;
+using rf_device::wave_sum;
+
 constexpr unsigned dim = RF_TIER_DIM;
 constexpr unsigned group = 3; // query heads per KV head, as rf_attention
 constexpr unsigned scan_keys = 256;
@@ -30,17 +35,6 @@ constexpr uint32_t host_sign_bits[dim / 32] = {0x9E3779B9U, 0x7F4A7C15U, 0x85EBC
 __device__ uint32_t sign_bit(uint32_t k) // rf_tier_sign_bit
 {
     return 8 * (k / 16) + 16 * (k % 2) + (k % 16) / 2;
-}
-
-__device__ float half_bits_to_float(uint16_t bits)
-{
-    return static_cast<float>(__builtin_bit_cast(_Float16, bits));
-}
-
-__device__ uint32_t order_key(float score)
-{
-    const uint32_t u = __builtin_bit_cast(uint32_t, score);
-    return (u >> 31) != 0 ? ~u : u | 0x80000000U;
 }
 
 __device__ float sign_of(unsigned d)
@@ -62,14 +56,6 @@ __device__ float key_level(uint32_t code)
     // codes 1 and 2 are the inner levels, 0 and 3 the outer
     const float magnitude = ((code ^ (code >> 1)) & 1U) != 0 ? level_inner : level_outer;
     return code < 2U ? -magnitude : magnitude;
-}
-
-__device__ float wave_sum(float v)
-{
-    for (unsigned offset = wave / 2; offset > 0; offset /= 2) {
-        v += __shfl_xor(v, static_cast<int>(offset), static_cast<int>(wave));
-    }
-    return v;
 }
 
 // rows of x[rows][dim] in LDS, signed already: the Walsh-Hadamard transform of each, with

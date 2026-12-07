@@ -3,6 +3,7 @@
 //
 // Compiled for wave32 (gfx1151); every launch uses workgroups of whole waves.
 
+#include "device.h"
 #include "rf_draft_ops.h"
 
 #include <hip/hip_runtime.h>
@@ -14,25 +15,15 @@
 namespace
 {
 
-constexpr unsigned wave = 32;
+using rf_device::float_to_half_bits;
+using rf_device::half_bits_to_float;
+using rf_device::sigmoid;
+using rf_device::wave;
+using rf_device::wave_max;
+using rf_device::wave_sum;
+
 constexpr unsigned threads = 256;
 constexpr unsigned waves_per_group = threads / wave;
-
-__device__ float wave_sum(float v)
-{
-    for (unsigned offset = wave / 2; offset > 0; offset /= 2) {
-        v += __shfl_xor(v, static_cast<int>(offset), static_cast<int>(wave));
-    }
-    return v;
-}
-
-__device__ float wave_max(float v)
-{
-    for (unsigned offset = wave / 2; offset > 0; offset /= 2) {
-        v = fmaxf(v, __shfl_xor(v, static_cast<int>(offset), static_cast<int>(wave)));
-    }
-    return v;
-}
 
 // Sum (or max) over the workgroup; every thread gets the result. `slots` is LDS of one float
 // per wave; the call ends with a barrier, so slots can be reused right after.
@@ -52,21 +43,6 @@ template <bool is_max> __device__ float group_reduce(float v, float *slots)
     }
     __syncthreads();
     return r;
-}
-
-__device__ float sigmoid(float x)
-{
-    return 1.0f / (1.0f + expf(-x));
-}
-
-__device__ float half_bits_to_float(uint16_t bits)
-{
-    return static_cast<float>(__builtin_bit_cast(_Float16, bits));
-}
-
-__device__ uint16_t float_to_half_bits(float x)
-{
-    return __builtin_bit_cast(uint16_t, static_cast<_Float16>(x));
 }
 
 __device__ float bf16_to_float(uint32_t bits)

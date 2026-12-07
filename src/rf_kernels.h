@@ -78,17 +78,6 @@ extern "C" {
                                                    size_t x_stride, float *y, hipStream_t stream);
 
 /*
- * rf_moe_matvec_situ_q4_k for `tokens` tokens (1 to 64) of n_ids experts each: ids holds
- * tokens * n_ids experts, token t's input is x + t * x_stride, and s gets tokens * n_ids rows
- * of rows / 2 values. Each value is the one-token call's, bit for bit.
- */
-[[nodiscard]] hipError_t
-rf_moe_matvec_situ_q4_k_tokens(const uint8_t *weights, size_t expert_stride, uint32_t rows,
-                               uint32_t k, const int32_t *ids, uint32_t n_ids, uint32_t tokens,
-                               const float *x, size_t x_stride, float beta, float linear_beta,
-                               float *s, hipStream_t stream);
-
-/*
  * The down product with the router-weighted sum of the selected experts on its output, for
  * one token:
  *
@@ -115,25 +104,6 @@ rf_moe_matvec_situ_q4_k_tokens(const uint8_t *weights, size_t expert_stride, uin
                                                 uint32_t rows, uint32_t k, const int32_t *ids,
                                                 const float *expert_weights, uint32_t n_ids,
                                                 const float *x, float *y, hipStream_t stream);
-
-/*
- * The two above for `tokens` tokens (1 to 64) in one launch, each with n_ids experts: token
- * t's ids and expert_weights at t * n_ids, its inputs at x + t * n_ids * k, its output at
- * y + t * rows. Each token's output is the one-token call's, bit for bit.
- */
-[[nodiscard]] hipError_t rf_moe_matvec_sum_q8_0_tokens(const uint8_t *weights, size_t expert_stride,
-                                                       uint32_t rows, uint32_t k,
-                                                       const int32_t *ids,
-                                                       const float *expert_weights, uint32_t n_ids,
-                                                       uint32_t tokens, const float *x, float *y,
-                                                       hipStream_t stream);
-
-[[nodiscard]] hipError_t rf_moe_matvec_sum_q5_0_tokens(const uint8_t *weights, size_t expert_stride,
-                                                       uint32_t rows, uint32_t k,
-                                                       const int32_t *ids,
-                                                       const float *expert_weights, uint32_t n_ids,
-                                                       uint32_t tokens, const float *x, float *y,
-                                                       hipStream_t stream);
 
 /*
  * Several dense Q4_K matrix-vector products in one launch (one row per output, no experts):
@@ -301,9 +271,9 @@ struct rf_moe_groups {
                                       struct rf_moe_groups *groups, hipStream_t stream);
 
 /*
- * rf_moe_matvec_situ_q4_k_tokens over grouped picks: pick p's input is x + (p / n_used) *
- * x_stride, its rows / 2 values go to s + p * rows / 2, and each equals the one-token
- * kernel's, bit for bit.
+ * rf_moe_matvec_situ_q4_k for the grouped picks of several tokens, n_used a token: pick p's
+ * input is x + (p / n_used) * x_stride, its rows / 2 values go to s + p * rows / 2, and each
+ * equals the one-token kernel's, bit for bit.
  */
 [[nodiscard]] hipError_t
 rf_moe_matvec_situ_q4_k_grouped(const uint8_t *weights, size_t expert_stride, uint32_t rows,

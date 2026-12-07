@@ -11,6 +11,7 @@
 // lane l ^ 16, and P^T's B fragment (lane l % 16: query l % 16, its 16 keys) another 8. The
 // running max starts at 0, the sink's zero logit, which the sum gets as exp(-m) at the end.
 
+#include "device.h"
 #include "f32_rounded.h"
 #include "rf_ops.h"
 
@@ -26,7 +27,9 @@ namespace
 using half16 = _Float16 __attribute__((ext_vector_type(16)));
 using float8 = float __attribute__((ext_vector_type(8)));
 
-constexpr unsigned wave = 32;
+using rf_device::sigmoid;
+using rf_device::wave;
+
 constexpr unsigned dim = RF_HEAD_DIM;
 constexpr unsigned group = 3; // query heads per KV head
 constexpr unsigned tile_tokens = 32;
@@ -38,11 +41,6 @@ constexpr unsigned key_blocks = tile_keys / 16;
 constexpr unsigned k_row = dim + 8;       // halves; padding spreads LDS banks
 constexpr unsigned v_row = tile_keys + 8; // halves
 constexpr unsigned max_rel = 16;          // RF_REL
-
-__device__ float sigmoid(float x)
-{
-    return 1.0f / (1.0f + expf(-x));
-}
 
 // out * sigmoid(gate), rounded to f32 (for gated16: f32_rounded.h)
 __device__ float gate_value(float out, float gate)

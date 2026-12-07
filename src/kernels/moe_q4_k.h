@@ -6,6 +6,7 @@
 // its workgroup's coordinates (bx, by), so that another kernel can run it as one of its
 // phases with the same bits.
 
+#include "device.h"
 #include "moe_groups.h"
 #include "rf_kernels.h"
 
@@ -20,14 +21,11 @@ namespace rf_q4k
 constexpr unsigned block_bytes = 144;
 constexpr unsigned block_weights = 256;
 constexpr unsigned threads = 256;
-constexpr unsigned wave_size = 32;
+constexpr unsigned wave_size = rf_device::wave;
 constexpr unsigned lanes_per_row = 8;
 constexpr unsigned rows_per_workgroup = threads / lanes_per_row;
 
-inline __device__ float half_to_float(uint32_t bits)
-{
-    return static_cast<float>(__builtin_bit_cast(_Float16, static_cast<uint16_t>(bits)));
-}
+using rf_device::half_to_float;
 
 // The 6-bit scale and min of sub-block j (0..7) from the 12 packed bytes s0..s2 (rf_quant.h).
 inline __device__ void scale_min(unsigned j, uint32_t s0, uint32_t s1, uint32_t s2, unsigned &sc,

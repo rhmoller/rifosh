@@ -331,18 +331,7 @@ static void check_grouped(const struct moe_weights *w, uint32_t k, uint32_t toke
         same_bits("grouped down + weighted sum", t, out + (size_t)t * N, out_one,
                   N * sizeof(float));
     }
-    /* the token kernels: the same again */
-    float *s_tokens = device_alloc((size_t)picks * FF * sizeof(float));
-    float *out_tokens = device_alloc((size_t)tokens * N * sizeof(float));
-    RF_CHECK(RF_HIP_CHECK(rf_moe_matvec_situ_q4_k_tokens(w->gate_up, w->gate_up_stride, 2 * FF, k,
-                                                         ids, USED, tokens, x, stride, 1.5f, 6.0f,
-                                                         s_tokens, nullptr)));
-    RF_CHECK(RF_HIP_CHECK((q8 ? rf_moe_matvec_sum_q8_0_tokens : rf_moe_matvec_sum_q5_0_tokens)(
-        w->down, w->down_stride, N, FF, ids, weights, USED, tokens, s, out_tokens, nullptr)));
-    same_bits("situ tokens", 0, s_tokens, s, (size_t)picks * FF * sizeof(float));
-    same_bits("sum tokens", 0, out_tokens, out, (size_t)tokens * N * sizeof(float));
-
-    void *all[] = {ids, groups, x, s, picked, weights, out, s_one, out_one, s_tokens, out_tokens};
+    void *all[] = {ids, groups, x, s, picked, weights, out, s_one, out_one};
     for (size_t i = 0; i < sizeof all / sizeof all[0]; i++) {
         release(all[i]);
     }
@@ -433,9 +422,6 @@ RF_TEST(grouped_experts_reject_bad_arguments)
         rf_moe_matvec_q5_0_grouped(w, 0, 2, 64, groups, RF_MOE_MAX_PICKS + 1, f, f, nullptr));
     expect_invalid(rf_moe_weighted_sum(f, f, 0, 4, 1, f, nullptr));
     expect_invalid(rf_moe_weighted_sum(f, f, 8, 4, RF_TOKENS_MAX + 1, f, nullptr));
-    expect_invalid(rf_moe_matvec_sum_q8_0_tokens(w, 0, 2, 64, ids, f, 1, 0, f, f, nullptr));
-    expect_invalid(
-        rf_moe_matvec_situ_q4_k_tokens(w, 0, 2, 256, ids, 1, 0, f, 0, 1.0f, 0.0f, f, nullptr));
     release(ids);
     release(w);
     release(f);

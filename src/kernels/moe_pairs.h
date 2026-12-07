@@ -5,6 +5,7 @@
 // described), shared with the fused decode kernel (moe_decode.hip). Each kernel's work is a
 // function of its workgroup's coordinates (bx, by), as in moe_q4_k.h.
 
+#include "device.h"
 #include "moe_groups.h"
 #include "rf_kernels.h"
 
@@ -26,10 +27,7 @@ constexpr size_t tile_rows_wanted = 16;
 // (bench_moe down_sum, 2026-12-04); 32 was ahead in both runs.
 constexpr size_t sum_tile_rows_wanted = 32;
 
-inline __device__ float half_to_float(uint32_t bits)
-{
-    return static_cast<float>(__builtin_bit_cast(_Float16, static_cast<uint16_t>(bits)));
-}
+using rf_device::half_to_float;
 
 // The 4 bytes that start 2 bytes into lo: the high half of lo, then the low half of hi.
 inline __device__ uint32_t shift16(uint32_t lo, uint32_t hi)

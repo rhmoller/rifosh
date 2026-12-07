@@ -200,12 +200,6 @@ struct attention_plan {
     uint32_t first = 0; // the workgroups' first chunk (two-tier: the old keys' kernel did those)
 };
 
-__device__ uint32_t order_key(float score) // rf_tier_order
-{
-    const uint32_t u = __builtin_bit_cast(uint32_t, score);
-    return (u >> 31) != 0 ? ~u : u | 0x80000000U;
-}
-
 __device__ size_t key_row(const rf_attention_args &a, uint32_t pos)
 {
     return a.ring > 0 ? pos % a.ring : pos;

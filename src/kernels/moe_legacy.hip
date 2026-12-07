@@ -116,7 +116,7 @@ hipError_t launch(const uint8_t *weights, size_t expert_stride, uint32_t rows, u
 template <typename Pair>
 hipError_t launch_sum(const uint8_t *weights, size_t expert_stride, uint32_t rows, uint32_t k,
                       const int32_t *ids, const float *expert_weights, uint32_t n_ids,
-                      uint32_t tokens, const float *x, float *y, hipStream_t stream)
+                      const float *x, float *y, hipStream_t stream)
 {
     if (k == 0 || k % pair_weights != 0 || !aligned(weights, 4) || expert_stride % 4 != 0 ||
         !aligned(x, 16) || !aligned(expert_weights, 4)) {
@@ -127,15 +127,12 @@ hipError_t launch_sum(const uint8_t *weights, size_t expert_stride, uint32_t row
     if (per_row > max_partials) {
         return hipErrorInvalidValue;
     }
-    if (tokens == 0 || tokens > 64) {
-        return hipErrorInvalidValue;
-    }
     if (rows == 0 || n_ids == 0) {
         return hipSuccess;
     }
     const auto tile_rows =
         static_cast<uint32_t>(std::min(sum_tile_rows_wanted, max_partials / per_row));
-    const dim3 grid((rows + tile_rows - 1) / tile_rows, tokens);
+    const dim3 grid((rows + tile_rows - 1) / tile_rows, 1); // y: the token, here the only one
     const size_t lds = tile_rows * per_row * sizeof(float);
 
     if (pairs == 18) { // k = 1152, the model's expert feed-forward width
@@ -230,18 +227,8 @@ extern "C" hipError_t rf_moe_matvec_sum_q8_0(const uint8_t *weights, size_t expe
                                              const float *expert_weights, uint32_t n_ids,
                                              const float *x, float *y, hipStream_t stream)
 {
-    return launch_sum<q8_0_pair>(weights, expert_stride, rows, k, ids, expert_weights, n_ids, 1, x,
-                                 y, stream);
-}
-
-extern "C" hipError_t rf_moe_matvec_sum_q8_0_tokens(const uint8_t *weights, size_t expert_stride,
-                                                    uint32_t rows, uint32_t k, const int32_t *ids,
-                                                    const float *expert_weights, uint32_t n_ids,
-                                                    uint32_t tokens, const float *x, float *y,
-                                                    hipStream_t stream)
-{
-    return launch_sum<q8_0_pair>(weights, expert_stride, rows, k, ids, expert_weights, n_ids,
-                                 tokens, x, y, stream);
+    return launch_sum<q8_0_pair>(weights, expert_stride, rows, k, ids, expert_weights, n_ids, x, y,
+                                 stream);
 }
 
 extern "C" hipError_t rf_moe_matvec_sum_q5_0(const uint8_t *weights, size_t expert_stride,
@@ -249,18 +236,8 @@ extern "C" hipError_t rf_moe_matvec_sum_q5_0(const uint8_t *weights, size_t expe
                                              const float *expert_weights, uint32_t n_ids,
                                              const float *x, float *y, hipStream_t stream)
 {
-    return launch_sum<q5_0_pair>(weights, expert_stride, rows, k, ids, expert_weights, n_ids, 1, x,
-                                 y, stream);
-}
-
-extern "C" hipError_t rf_moe_matvec_sum_q5_0_tokens(const uint8_t *weights, size_t expert_stride,
-                                                    uint32_t rows, uint32_t k, const int32_t *ids,
-                                                    const float *expert_weights, uint32_t n_ids,
-                                                    uint32_t tokens, const float *x, float *y,
-                                                    hipStream_t stream)
-{
-    return launch_sum<q5_0_pair>(weights, expert_stride, rows, k, ids, expert_weights, n_ids,
-                                 tokens, x, y, stream);
+    return launch_sum<q5_0_pair>(weights, expert_stride, rows, k, ids, expert_weights, n_ids, x, y,
+                                 stream);
 }
 
 extern "C" hipError_t rf_moe_matvec_q8_0(const uint8_t *weights, size_t expert_stride,

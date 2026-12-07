@@ -9,6 +9,7 @@
 //
 // Compiled for wave32 (gfx1151); every launch uses workgroups of whole waves.
 
+#include "device.h"
 #include "f32_rounded.h"
 #include "rf_ops.h"
 #include "router.h"
@@ -21,13 +22,17 @@
 namespace
 {
 
-constexpr unsigned wave = 32;
+using rf_device::wave;
 constexpr unsigned threads = 256;
 constexpr unsigned waves_per_group = threads / wave;
 
+using rf_device::float_to_half_bits;
+using rf_device::half_bits_to_float;
+using rf_device::order_key;
+using rf_device::sigmoid;
+using rf_device::wave_max;
+using rf_device::wave_sum;
 using rf_routing::matvec_f32_row;
-using rf_routing::sigmoid;
-using rf_routing::wave_sum;
 
 [[maybe_unused]] __device__ float bf16_to_float(uint16_t b)
 {
@@ -51,14 +56,6 @@ using rf_routing::wave_sum;
 {
     for (unsigned offset = wave / 2; offset > 0; offset /= 2) {
         v += __shfl_xor(v, static_cast<int>(offset), static_cast<int>(wave));
-    }
-    return v;
-}
-
-[[maybe_unused]] __device__ float wave_max(float v)
-{
-    for (unsigned offset = wave / 2; offset > 0; offset /= 2) {
-        v = fmaxf(v, __shfl_xor(v, static_cast<int>(offset), static_cast<int>(wave)));
     }
     return v;
 }
@@ -190,16 +187,6 @@ template <unsigned S, typename T> __device__ void group_sum_each(T (&v)[S])
         v[s] = total;
     }
     __syncthreads();
-}
-
-[[maybe_unused]] __device__ float half_bits_to_float(uint16_t bits)
-{
-    return static_cast<float>(__builtin_bit_cast(_Float16, bits));
-}
-
-[[maybe_unused]] __device__ uint16_t float_to_half_bits(float x)
-{
-    return __builtin_bit_cast(uint16_t, static_cast<_Float16>(x));
 }
 
 [[maybe_unused]] unsigned groups_for(size_t n, unsigned per_group)

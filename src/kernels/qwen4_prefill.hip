@@ -18,6 +18,7 @@
 // a lane holds one query's scores, so the row max and sum take one shuffle with lane l ^ 16,
 // and P^T's B fragment another 8.
 
+#include "device.h"
 #include "rf_qwen4_ops.h"
 
 #include <hip/hip_runtime.h>
@@ -32,7 +33,8 @@ namespace
 using half16 = _Float16 __attribute__((ext_vector_type(16)));
 using float8 = float __attribute__((ext_vector_type(8)));
 
-constexpr unsigned wave = 32;
+using rf_device::wave;
+
 constexpr unsigned dim = RF_QWEN4_PREFILL_HEAD_DIM;
 constexpr unsigned dim_blocks = dim / 16;
 constexpr unsigned group = RF_QWEN4_PREFILL_GROUP; // query heads per KV head
