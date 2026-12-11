@@ -1,5 +1,5 @@
-#ifndef RF_TIER_H
-#define RF_TIER_H
+#ifndef RF_INKLING_TIER_H
+#define RF_INKLING_TIER_H
 
 /*
  * A second, small copy of the keys and values of global attention, for approximate attention

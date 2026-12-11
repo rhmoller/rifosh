@@ -31,8 +31,7 @@ SRC = ROOT / "src"
 # (module, file patterns relative to src/). Order matters: the first match wins.
 MODULES = [
     # Inkling 2: the model, its forward pass, the DSpark drafter, tiered attention.
-    ("inkling", ["rf_model.[ch]", "rf_forward.[ch]", "rf_draft.[ch]", "rf_draft_ops.h",
-                 "rf_inkling_*", "rf_tier.h"]),
+    ("inkling", ["rf_inkling*"]),
     # Qwen4: the model, its forward pass and state, the MTP drafter.
     ("qwen4", ["rf_qwen4*"]),
     # Each model behind the engine: the one place a model meets the shared code above it.
@@ -46,10 +45,7 @@ MODULES = [
     ("app", ["main.c", "rf_families.[ch]"]),
     # Kernels. Those of one model; then those shared by weight format (gemm, the MoE
     # products), which launch for either model and know neither.
-    ("kernels_inkling", ["kernels/attention.hip", "kernels/control.hip", "kernels/draft.hip",
-                         "kernels/flash.hip", "kernels/mix.hip", "kernels/moe_decode.hip",
-                         "kernels/inkling_*", "kernels/router.h",
-                         "kernels/tier.hip"]),
+    ("kernels_inkling", ["kernels/inkling*"]),
     ("kernels_qwen4", ["kernels/qwen4*"]),
     ("kernels", ["kernels/*"]),
     # Everything no one model owns: files, GGUF, quant formats, tokenizer, JSON, HTTP,

@@ -18,19 +18,20 @@
 // index: when a workgroup waits, the ones it waits for have started, and they wait only for
 // earlier ones.
 //
-// Each phase runs the device code of the separate kernel (moe_q4_k.h, moe_pairs.h, router.h)
-// with the coordinates its workgroup would have had there, so the results are the same bits.
+// Each phase runs the device code of the separate kernel (moe_q4_k.h, moe_pairs.h,
+// inkling_router.h) with the coordinates its workgroup would have had there, so the results are the
+// same bits.
 //
 // Batches (rf_moe_matvec_situ_q4_k_grouped etc.) stay separate kernels: fused the same way
 // they ran 1-3% slower, even split in two launches so that down's registers did not cost
 // gate+up waves (notes/2026-12-04-moe-decode-launches.md).
 
+#include "inkling_router.h"
 #include "moe_pairs.h"
 #include "moe_q4_k.h"
 #include "phase_wait.h"
 #include "rf_inkling_ops.h"
 #include "rf_quant.h"
-#include "router.h"
 
 #include <hip/hip_runtime.h>
 

@@ -11,7 +11,7 @@
 #include "rf_engine_model.h"
 #include "rf_gguf.h"
 #include "rf_gpu.h"
-#include "rf_model.h"
+#include "rf_inkling_model.h"
 #include "rf_quant.h"
 #include "rf_test.h"
 

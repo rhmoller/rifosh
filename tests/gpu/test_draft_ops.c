@@ -1,11 +1,11 @@
 /*
- * The drafter's kernels (rf_draft_ops.h) against double-precision CPU references. The
+ * The drafter's kernels (rf_inkling_draft_ops.h) against double-precision CPU references. The
  * drafter need not match llama.cpp bit for bit (the target checks every draft), so these
  * check the arithmetic to float accuracy, relative to the size of the terms summed.
  */
 
-#include "rf_draft_ops.h"
 #include "rf_gpu.h"
+#include "rf_inkling_draft_ops.h"
 #include "rf_ops.h"
 #include "rf_quant.h"
 #include "rf_test.h"

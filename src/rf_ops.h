@@ -4,7 +4,7 @@
 /*
  * Launchers for the GPU kernels that are no one model's: norms, dense products, sums and the
  * argmax, which Inkling's and Qwen4's forward passes and the drafter all launch. A model's
- * own are in rf_inkling_ops.h, rf_qwen4_ops.h and rf_draft_ops.h; the products over
+ * own are in rf_inkling_ops.h, rf_qwen4_ops.h and rf_inkling_draft_ops.h; the products over
  * quantized expert weights in rf_kernels.h. Every pointer is a device pointer; every function
  * only enqueues work on `stream` and returns the launch's error.
  *

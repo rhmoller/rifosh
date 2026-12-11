@@ -83,3 +83,25 @@ cannot tell that from a change; the two were read line by line.
 they compute (`rf_qwen4_rope`, `rf_qwen4_top_k`, `rf_qwen4_top_prob`, `rf_qwen4_route`,
 `rf_qwen4_window_visible`), and the drafter's `rf_feature_mix`. A second model calling one
 is the reason to move it; phase 2 ports three of them and moves them then.
+
+## 4. Inkling's files carry its name
+
+Qwen4's files were all `rf_qwen4*` and `kernels/qwen4*`; Inkling's had the plain names, and
+`tools/layers.py` listed them, 16 names in two lists.
+
+| Was | Is |
+|---|---|
+| `rf_model.[ch]` | `rf_inkling_model.[ch]` |
+| `rf_forward.[ch]` | `rf_inkling_forward.[ch]` |
+| `rf_draft.[ch]`, `rf_draft_ops.h` | `rf_inkling_draft.[ch]`, `rf_inkling_draft_ops.h` |
+| `rf_tier.h` | `rf_inkling_tier.h` |
+| `kernels/{attention,control,draft,flash,mix,moe_decode,tier}.hip` | `kernels/inkling_<the same>.hip` |
+| `kernels/router.h` | `kernels/inkling_router.h` |
+
+The includes, the header guards, the build files and `tests/system_compiler_spills.txt`
+follow. `tools/layers.py`: Inkling is `rf_inkling*` and `kernels/inkling*`, one pattern each.
+The notes before this one keep the old names.
+
+**Measured:** the 266 kernels of step 3, each the same (`tools/kernel_code.sh`, by kernel
+name). `tools/check.sh` (commit): passes, 408 s. It notes five kernels near spilling as
+new: their file's name is, their register counts are what they were.

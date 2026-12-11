@@ -452,6 +452,9 @@ are not measured again.
 - **Phase 1, step 3: shared launchers in shared files.** `rf_moe_group` and the Q8_0 dense
   product left the models' kernel files and headers.
   [Entry](2026-12-11-phase1-boundaries.md#3-a-shared-launcher-is-declared-and-built-in-shared-files).
+- **Phase 1, step 4: Inkling's files carry its name** (`rf_inkling_*`, `kernels/inkling_*`),
+  as Qwen4's do. `tools/layers.py` has a pattern where it had 16 names.
+  [Entry](2026-12-11-phase1-boundaries.md#4-inklings-files-carry-its-name).
 
 ## Next
 

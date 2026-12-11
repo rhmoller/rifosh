@@ -2,7 +2,7 @@
 #define RF_KERNELS_MOE_PAIRS_H
 
 // The device code of the Q8_0 and Q5_0 expert products (moe_legacy.hip, where the layout is
-// described), shared with the fused decode kernel (moe_decode.hip). Each kernel's work is a
+// described), shared with the fused decode kernel (inkling_moe_decode.hip). Each kernel's work is a
 // function of its workgroup's coordinates (bx, by), as in moe_q4_k.h.
 
 #include "device.h"

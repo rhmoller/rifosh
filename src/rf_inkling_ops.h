@@ -263,8 +263,8 @@ struct rf_attention_args {
     size_t scratch_floats;
     uint32_t *counters; /* RF_BATCH_MAX or RF_ATTENTION_GROUPS x n_head_kv (above) */
     /*
-     * Two-tier (rf_tier.h): null, or query i = t * n_head + h reads key j only if j is among
-     * its newest `recent` keys or rf_tier_order(scores[i * scores_stride + j]) is at least
+     * Two-tier (rf_inkling_tier.h): null, or query i = t * n_head + h reads key j only if j is
+     * among its newest `recent` keys or rf_tier_order(scores[i * scores_stride + j]) is at least
      * threshold[i]; it leaves the other keys out.
      */
     const float *scores;
@@ -282,8 +282,8 @@ struct rf_attention_args {
 [[nodiscard]] hipError_t rf_attention(const struct rf_attention_args *args, hipStream_t stream);
 
 /*
- * rf_attention for a prefill batch, on the f16 matrix instructions (kernels/flash.hip): q and
- * the softmax weights are rounded to f16 on the way into the products (f32 sums), so results
+ * rf_attention for a prefill batch, on the f16 matrix instructions (kernels/inkling_flash.hip): q
+ * and the softmax weights are rounded to f16 on the way into the products (f32 sums), so results
  * differ from rf_attention's by ~1e-3 and depend on the batch. Each key is read once per 32
  * queries. Up to RF_TOKENS_MAX queries; n_rel at most 16; not two-tier (scores null);
  * scratch and counters unused.

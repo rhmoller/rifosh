@@ -1,5 +1,5 @@
-#ifndef RF_FORWARD_H
-#define RF_FORWARD_H
+#ifndef RF_INKLING_FORWARD_H
+#define RF_INKLING_FORWARD_H
 
 /*
  * The Inkling 2 forward pass on the GPU, one token at a time: token id in, logits out. It
@@ -15,7 +15,7 @@
  * (rf_forward_rewind).
  */
 
-#include "rf_model.h"
+#include "rf_inkling_model.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -59,7 +59,7 @@ struct rf_forward_options {
     bool full_window_caches;
     /*
      * 0: exact attention only. Otherwise also keep the two-tier copy of the global keys and
-     * values (rf_tier.h, 448 bytes a position for the 8 global visits), and let global
+     * values (rf_inkling_tier.h, 448 bytes a position for the 8 global visits), and let global
      * attention read only each query's tier_top best keys by it, and its newest
      * RF_REL_EXTENT. rf_forward_set_tier_top changes how many (0: exact again). Batches of
      * more than RF_BATCH_MAX tokens (prefill) attend exactly, and fill the tier.

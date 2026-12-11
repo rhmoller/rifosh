@@ -1,8 +1,8 @@
-#ifndef RF_DRAFT_OPS_H
-#define RF_DRAFT_OPS_H
+#ifndef RF_INKLING_DRAFT_OPS_H
+#define RF_INKLING_DRAFT_OPS_H
 
 /*
- * The GPU kernels of the DSpark drafter (rf_draft.h) that the target model has no use for:
+ * The GPU kernels of the DSpark drafter (rf_inkling_draft.h) that the target model has no use for:
  * dense Q8_0 and BF16 matvecs, per-head RMS norm with NeoX RoPE, a non-causal attention over
  * a key range, and the Markov head's recurrent step. Like rf_ops.h, every function only
  * enqueues work on `stream` and checks its arguments first (hipErrorInvalidValue, nothing

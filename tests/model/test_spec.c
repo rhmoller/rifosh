@@ -7,11 +7,11 @@
  * Needs RIFOSH_MODEL, RIFOSH_DRAFT (the dspark GGUF) and a GPU. Labels: model, gpu.
  */
 
-#include "rf_draft.h"
-#include "rf_forward.h"
 #include "rf_gpu.h"
+#include "rf_inkling_draft.h"
+#include "rf_inkling_forward.h"
+#include "rf_inkling_model.h"
 #include "rf_inkling_spec.h"
-#include "rf_model.h"
 #include "rf_ops.h"
 #include "rf_sample.h"
 #include "rf_spec.h"

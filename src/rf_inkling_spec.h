@@ -3,11 +3,12 @@
 
 /*
  * Inkling's decoding with DSpark drafts: rf_spec.h's loop over the target's forward pass
- * (rf_forward.h) and the drafter (rf_draft.h), which follows the target through its features.
+ * (rf_inkling_forward.h) and the drafter (rf_inkling_draft.h), which follows the target through its
+ * features.
  */
 
-#include "rf_draft.h"
-#include "rf_forward.h"
+#include "rf_inkling_draft.h"
+#include "rf_inkling_forward.h"
 #include "rf_spec.h"
 
 #include <stddef.h>

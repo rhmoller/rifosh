@@ -1,10 +1,10 @@
-// The DSpark drafter's own kernels (rf_draft_ops.h). First versions: correct and simple, with
-// the weight reads laid out for bandwidth (whole rows per wave) but nothing tuned yet.
+// The DSpark drafter's own kernels (rf_inkling_draft_ops.h). First versions: correct and simple,
+// with the weight reads laid out for bandwidth (whole rows per wave) but nothing tuned yet.
 //
 // Compiled for wave32 (gfx1151); every launch uses workgroups of whole waves.
 
 #include "device.h"
-#include "rf_draft_ops.h"
+#include "rf_inkling_draft_ops.h"
 
 #include <hip/hip_runtime.h>
 

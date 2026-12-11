@@ -1,9 +1,9 @@
-// The two-tier keys and values of global attention (rf_tier.h).
+// The two-tier keys and values of global attention (rf_inkling_tier.h).
 
 #include "device.h"
 #include "rf_inkling_ops.h"
+#include "rf_inkling_tier.h"
 #include "rf_ops.h"
-#include "rf_tier.h"
 
 #include <hip/hip_runtime.h>
 

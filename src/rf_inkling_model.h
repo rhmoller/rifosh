@@ -1,5 +1,5 @@
-#ifndef RF_MODEL_H
-#define RF_MODEL_H
+#ifndef RF_INKLING_MODEL_H
+#define RF_INKLING_MODEL_H
 
 /*
  * Inkling 2 Mini, loaded for the GPU: the GGUF file mapped on the host, its whole data section

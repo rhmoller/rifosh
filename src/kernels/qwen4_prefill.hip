@@ -5,7 +5,7 @@
 //
 // rf_qwen4_attention_prefill: rf_qwen4_attention's result with q and the softmax weights
 // rounded to f16 on the way into the products (f32 sums). Inkling's prefill attention
-// (flash.hip) for head dim 256, 8 query heads a KV head, no sink or bias, and QSA's picks.
+// (inkling_flash.hip) for head dim 256, 8 query heads a KV head, no sink or bias, and QSA's picks.
 //
 // A workgroup takes KV head g and 16 query tokens; wave w the 16 tokens of query head
 // 8 g + w / 2 and half of the head's dims, 128 (w % 2) .. 128 (w % 2) + 127. Q and O of 16

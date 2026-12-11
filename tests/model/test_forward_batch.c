@@ -7,10 +7,10 @@
  * Needs RIFOSH_MODEL and a GPU. Labels: model, gpu.
  */
 
-#include "rf_forward.h"
 #include "rf_gguf.h"
 #include "rf_gpu.h"
-#include "rf_model.h"
+#include "rf_inkling_forward.h"
+#include "rf_inkling_model.h"
 #include "rf_ops.h"
 #include "rf_test.h"
 
@@ -496,8 +496,8 @@ static bool any_bits_differ(const float *a, const float *b)
     return false;
 }
 
-/* Two-tier attention (rf_tier.h) past the bias extent: each query takes its own top keys, so a
- * batch still gives each token the bits it gets alone; and the tier does change the logits.
+/* Two-tier attention (rf_inkling_tier.h) past the bias extent: each query takes its own top keys,
+ * so a batch still gives each token the bits it gets alone; and the tier does change the logits.
  * The same with the tail (rf_tier_tail), which changes them again. */
 RF_TEST(two_tier_batches_give_the_bits_of_single_tokens)
 {

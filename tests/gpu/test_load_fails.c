@@ -5,7 +5,7 @@
  * here: the linker wraps calloc for this test (-Wl,--wrap=calloc), and the wrapper refuses
  * when told. Needs no model and no GPU: that allocation comes before the file is opened.
  */
-#include "rf_model.h"
+#include "rf_inkling_model.h"
 #include "rf_qwen4.h"
 #include "rf_test.h"
 

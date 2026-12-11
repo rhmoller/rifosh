@@ -4,8 +4,8 @@
 
 #include "inkling_common.h"
 #include "rf_inkling_ops.h"
+#include "rf_inkling_tier.h"
 #include "rf_ops.h"
-#include "rf_tier.h"
 
 #include <hip/hip_runtime.h>
 
@@ -413,7 +413,7 @@ __device__ bool chunk_logits(const rf_attention_args &a, uint32_t pos,
 // keys, not on the batch, and chunks a query does not see (l = 0) are left out. A token's
 // attention_group heads go together.
 // Query i's (token i / attention_group, head of the workgroup's group i % attention_group)
-// tier tail (rf_tier.h), or null.
+// tier tail (rf_inkling_tier.h), or null.
 __device__ const float *tail_of(const rf_attention_args &a, unsigned i)
 {
     if (a.tail == nullptr) {

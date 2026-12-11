@@ -24,9 +24,9 @@
  */
 
 #include "rf_file.h"
-#include "rf_forward.h"
 #include "rf_gpu.h"
-#include "rf_model.h"
+#include "rf_inkling_forward.h"
+#include "rf_inkling_model.h"
 #include "rf_test.h"
 
 #include <math.h>

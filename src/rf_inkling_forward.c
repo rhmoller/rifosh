@@ -1,12 +1,12 @@
-#include "rf_forward.h"
+#include "rf_inkling_forward.h"
 
 #include "rf_gpu.h"
+#include "rf_inkling_model.h"
 #include "rf_inkling_ops.h"
+#include "rf_inkling_tier.h"
 #include "rf_kernels.h"
-#include "rf_model.h"
 #include "rf_ops.h"
 #include "rf_quant.h"
-#include "rf_tier.h"
 #include "rf_weight.h"
 
 #include <hip/hip_runtime_api.h>
@@ -1435,7 +1435,7 @@ static void plan_kv(struct rf_forward *f)
 }
 
 /* Each global slot's place in the tier (tier_first), and the tier's size: keys, then values
- * (rf_tier.h), of each global slot. *key_words: the keys' part. */
+ * (rf_inkling_tier.h), of each global slot. *key_words: the keys' part. */
 static size_t plan_tier(struct rf_forward *f, size_t *key_words)
 {
     size_t rows = 0;

@@ -26,32 +26,32 @@ target_compile_definitions(rifosh_core PRIVATE _POSIX_C_SOURCE=200809L _DEFAULT_
 if(RIFOSH_HIP)
     # Host C that talks to the HIP runtime, plus the kernels.
     add_library(rifosh_gpu STATIC
-        rf_draft.c
+        rf_inkling_draft.c
         rf_engine_inkling.c
         rf_engine_qwen4.c
-        rf_forward.c
+        rf_inkling_forward.c
         rf_gpu.c
         rf_inkling_spec.c
         rf_loader.c
-        rf_model.c
+        rf_inkling_model.c
         rf_qwen4.c
         rf_qwen4_dflash.c
         rf_qwen4_forward.c
         rf_qwen4_forward_dflash.c
         rf_qwen4_state.c
         rf_qwen4_spec.c
-        kernels/draft.hip
-        kernels/tier.hip
+        kernels/inkling_draft.hip
+        kernels/inkling_tier.hip
         kernels/gemm.hip
-        kernels/flash.hip
-        kernels/moe_decode.hip
+        kernels/inkling_flash.hip
+        kernels/inkling_moe_decode.hip
         kernels/moe_q4_k.hip
         kernels/moe_legacy.hip
         kernels/ops.hip
         kernels/inkling_ops.hip
-        kernels/mix.hip
-        kernels/control.hip
-        kernels/attention.hip
+        kernels/inkling_mix.hip
+        kernels/inkling_control.hip
+        kernels/inkling_attention.hip
         kernels/qwen4.hip
         kernels/qwen4_hc.hip
         kernels/qwen4_hc_gemm.hip

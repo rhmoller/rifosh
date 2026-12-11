@@ -1,5 +1,5 @@
-#ifndef RF_DRAFT_H
-#define RF_DRAFT_H
+#ifndef RF_INKLING_DRAFT_H
+#define RF_INKLING_DRAFT_H
 
 /*
  * The DSpark drafter of Inkling 2 Mini (dspark-Inkling-2-Mini-Q8_0.gguf, architecture dflash;
@@ -23,7 +23,7 @@
  * Token embeddings and the output projection are the target's.
  */
 
-#include "rf_model.h"
+#include "rf_inkling_model.h"
 
 #include <stddef.h>
 #include <stdint.h>

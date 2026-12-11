@@ -12,9 +12,9 @@
  * tools/bench.sh: it needs the model file.
  */
 
-#include "rf_forward.h"
+#include "rf_inkling_forward.h"
+#include "rf_inkling_model.h"
 #include "rf_inkling_ops.h"
-#include "rf_model.h"
 #include "rf_ops.h"
 
 #include <math.h>

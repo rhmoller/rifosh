@@ -2,7 +2,7 @@
 #define RF_KERNELS_MOE_Q4_K_H
 
 // The device code of the Q4_K expert products (moe_q4_k.hip, where the layout is described),
-// shared with the fused decode kernel (moe_decode.hip). Each kernel's work is a function of
+// shared with the fused decode kernel (inkling_moe_decode.hip). Each kernel's work is a function of
 // its workgroup's coordinates (bx, by), so that another kernel can run it as one of its
 // phases with the same bits.
 

@@ -1,9 +1,9 @@
 // cppcheck-suppress-file constParameterCallback
 #include "rf_inkling_spec.h"
 
-#include "rf_draft.h"
-#include "rf_forward.h"
-#include "rf_model.h"
+#include "rf_inkling_draft.h"
+#include "rf_inkling_forward.h"
+#include "rf_inkling_model.h"
 #include "rf_ops.h"
 #include "rf_spec.h"
 

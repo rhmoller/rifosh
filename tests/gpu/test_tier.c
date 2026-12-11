@@ -1,13 +1,13 @@
 /*
- * GPU tier: the two-tier keys and values (rf_tier.h) against CPU references: the rotation,
+ * GPU tier: the two-tier keys and values (rf_inkling_tier.h) against CPU references: the rotation,
  * the codes and scales, the approximate logits and the top-k thresholds.
  */
 
 #include "rf_gpu.h"
 #include "rf_half.h"
+#include "rf_inkling_tier.h"
 #include "rf_ops.h"
 #include "rf_test.h"
-#include "rf_tier.h"
 
 #include <hip/hip_runtime_api.h>
 

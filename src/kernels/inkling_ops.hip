@@ -1,12 +1,12 @@
-// Inkling's small kernels of a layer visit (rf_inkling_ops.h) that are not the mix (mix.hip),
-// the loop controllers (control.hip) or attention (attention.hip): the clip, the short
-// convolution, the key and value store and the router. Written for correctness and for
-// llama.cpp's rounding order first.
+// Inkling's small kernels of a layer visit (rf_inkling_ops.h) that are not the mix
+// (inkling_mix.hip), the loop controllers (inkling_control.hip) or attention
+// (inkling_attention.hip): the clip, the short convolution, the key and value store and the router.
+// Written for correctness and for llama.cpp's rounding order first.
 
 #include "inkling_common.h"
+#include "inkling_router.h"
 #include "rf_inkling_ops.h"
 #include "rf_ops.h"
-#include "router.h"
 #include "weighted_sum.h"
 
 #include <hip/hip_runtime.h>

@@ -1,5 +1,5 @@
 /*
- * Two-tier attention (rf_tier.h) against exact attention on real text:
+ * Two-tier attention (rf_inkling_tier.h) against exact attention on real text:
  *
  *   bench_tier MODEL TOKENS [--context C] [--steps N] [--top K[,K...]] [--reps R]
  *
@@ -13,9 +13,9 @@
  * tools/bench.sh: it needs the model file.
  */
 
-#include "rf_forward.h"
+#include "rf_inkling_forward.h"
+#include "rf_inkling_model.h"
 #include "rf_inkling_ops.h"
-#include "rf_model.h"
 #include "rf_ops.h"
 
 #include <math.h>
