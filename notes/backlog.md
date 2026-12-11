@@ -166,6 +166,12 @@ All but the last from [DFlash2](2026-12-10-dflash2.md#open-questions-and-next-st
 - **Inkling's DSpark keeps few sampled tokens**: 56-66 tok/s on code at temperature 1, 49
   without it, where greedy gives 122. The `-w2q8` drafter and `--draft-p-min` not tried.
   ([serve by name](2026-12-11-serve-by-name.md#open))
+- **Inkling has no snapshot at the reply**: its render puts the point at the end of the
+  prompt, where the server keeps none. A reply that comes back as other tokens than the model
+  wrote, or the same prompt again, is prefilled from the tools on: 30 s at 37K tokens, three
+  requests in a row in one pi session. Why they came back different is not known; the server
+  does not log where a prompt leaves its cache.
+  ([entry](2026-12-11-draft-partials.md#also-seen-inkling-has-no-snapshot-at-the-reply))
 - **A buffer that fails in a request answered during a reply** counts against the reply too
   (`rf_buf_failures` is one count), which then ends as out of memory. Not tested.
 

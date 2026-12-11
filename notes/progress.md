@@ -527,6 +527,11 @@ launches a token), is kept in [the entry](2026-12-11-architecture-leftovers.md#4
   used longest ago. Both together take 63.4 GiB; Inkling loads in 1.9 s from the page cache,
   6.9 s from disk, and switching between loaded models costs nothing.
   [Entry](2026-12-11-serve-several.md).
+- **Inkling's drafter at every length of a long context**: a reply failed ("the forward pass
+  failed", from pi) when it reached token 39681 of a 131072-token context. The drafter's
+  attention splits its keys into up to 32 slices, and its scratch was sized for the slices of
+  the whole context, 31, though 27% of the shorter lengths take 32. Sized for the most now;
+  no kernel changed. [Entry](2026-12-11-draft-partials.md).
 
 ## Next
 
