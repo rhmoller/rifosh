@@ -41,18 +41,6 @@ static_assert(norm_wide_per_thread * threads == RF_QWEN4_NORM_MAX_N);
     return x / (1.0f + expf(-x));
 }
 
-// ggml_compute_fp32_to_bf16, back to f32.
-[[maybe_unused]] __device__ float round_bf16(float x)
-{
-    uint32_t u = __builtin_bit_cast(uint32_t, x);
-    if ((u & 0x7FFFFFFFU) > 0x7F800000U) {
-        u = (u >> 16 | 64U) << 16;
-    } else {
-        u = (u + (0x7FFFU + ((u >> 16) & 1U))) >> 16 << 16;
-    }
-    return __builtin_bit_cast(float, u);
-}
-
 [[maybe_unused]] __device__ float half_at(const uint8_t *p)
 {
     return half_bits_to_float(

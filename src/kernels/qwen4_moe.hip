@@ -58,7 +58,7 @@ __global__ __launch_bounds__(threads) void qwen4_gate_up(rf_qwen4_gate_up_args a
     if (j < a.ff && sub == 0 && !up) {
         float *out = shared ? a.s_act + static_cast<size_t>(y - a.n_ids) * a.ff
                             : a.e_act + static_cast<size_t>(y) * a.ff;
-        out[j] = acc / (1.0f + expf(-acc)) * u; // rf_qwen4_swiglu's silu(gate) * up
+        out[j] = acc / (1.0f + expf(-acc)) * u; // rf_silu_mul's silu(gate) * up
     }
 }
 

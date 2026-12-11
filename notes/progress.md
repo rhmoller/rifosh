@@ -445,6 +445,10 @@ are not measured again.
   `gemm.hip` and `moe_q4_k.hip`, the matrix instruction's blocks got a header, and
   `tools/layers.py` lets shared kernels include only shared code. No kernel's code changed.
   [Entry](2026-12-11-phase1-boundaries.md).
+- **Phase 1, step 2: the plain operations are shared.** `ops.hip` is a shared file
+  (Inkling's part is `inkling_ops.hip`), and two kernels that were there twice are there
+  once: `rf_silu_mul` for both models, BF16 rounding in `rf_round_input`.
+  [Entry](2026-12-11-phase1-boundaries.md#2-the-plain-operations-are-shared-and-two-duplicates-go).
 
 ## Next
 

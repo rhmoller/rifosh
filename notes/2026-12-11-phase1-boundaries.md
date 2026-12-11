@@ -39,3 +39,25 @@ its sigmoid from Inkling's router (it is `rf_device::sigmoid`, by another name).
 
 **Dead end:** `device_wave_size` as an `inline` function of `device.h` gave an external
 symbol that `tools/exports.py` refused (used by one file of `src/` only, as it counts).
+
+## 2. The plain operations are shared, and two duplicates go
+
+`ops.hip` was in Inkling's module, though it holds every launcher of `rf_ops.h`.
+
+- `kernels/inkling_ops.hip` (new): Inkling's part of it, with the launchers of
+  `rf_inkling_ops.h` (the clip, the short convolution and its rollback, the key and value
+  store, the router and the expert groups). `ops.hip` keeps the rest and is a shared file;
+  `matvec_f32_row` went from `router.h` to `device.h` for it. 267 kernels, the same code.
+- `rf_silu_mul` (the drafter's) and `rf_qwen4_swiglu` were one kernel twice: the same 67
+  lines of instructions (disassembled, the names apart). `rf_silu_mul` is in `rf_ops.h` and
+  `ops.hip` now, for both; `rf_qwen4_swiglu` is gone.
+- `rf_qwen4_round_bf16` is `rf_round_input` with `RF_BF16` now: the kernel moved to `ops.hip`
+  as it was, `round_bf16` to `ops_common.h`.
+
+**Measured:** 266 kernels, each with the code it had (`swiglu_kernel` is the one gone).
+`test_qwen4_ops` (40 tests), `test_draft_ops` (8) and `test_ops` (16) pass.
+`tools/check.sh` (commit): passes, 366 s; the models' golden tests among its 36 release tests.
+
+**Not done here:** `rf_qwen4_to_f16`. It is not `rf_to_f16` twice: that one converts four
+values a thread and asks for aligned rows of a multiple of 4. Putting it in Qwen4's decode
+changes what runs there, so it goes with the ports of phase 2, with its measurement.

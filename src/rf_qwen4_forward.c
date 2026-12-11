@@ -64,11 +64,7 @@ static const float *product_input(struct rf_qwen4_forward *f, enum rf_qtype type
         f->sq->ok = false;
         return x;
     }
-    if (type == RF_BF16) {
-        LAUNCH(f, rf_qwen4_round_bf16(x, n, f->s.rounded, f->stream));
-    } else {
-        LAUNCH(f, rf_round_input(type, x, n, f->s.rounded, f->stream));
-    }
+    LAUNCH(f, rf_round_input(type, x, n, f->s.rounded, f->stream));
     return f->s.rounded;
 }
 
@@ -853,7 +849,7 @@ static void moe_traced(struct rf_qwen4_forward *f, int il)
     trace(f, "ffn_moe_gate", il, 0, s->e_gate, (size_t)USED * FF);
     experts(f, &y->up_exps, s->mixed, true, s->e_up);
     trace(f, "ffn_moe_up", il, 0, s->e_up, (size_t)USED * FF);
-    LAUNCH(f, rf_qwen4_swiglu(s->e_gate, s->e_up, n * USED * FF, s->e_act, f->stream));
+    LAUNCH(f, rf_silu_mul(s->e_gate, s->e_up, n * USED * FF, s->e_act, f->stream));
     trace(f, "ffn_moe_swiglu", il, 0, s->e_act, (size_t)USED * FF);
     experts(f, &y->down_exps, s->e_act, false, s->e_down);
     trace(f, "ffn_moe_down", il, 0, s->e_down, (size_t)USED * HIDDEN);
@@ -863,7 +859,7 @@ static void moe_traced(struct rf_qwen4_forward *f, int il)
     trace(f, "ffn_gate", il, 0, s->s_gate, RF_QWEN4_SHARED_FF);
     shared_product(f, &y->shared_up, s->mixed, s->s_up);
     trace(f, "ffn_up", il, 0, s->s_up, RF_QWEN4_SHARED_FF);
-    LAUNCH(f, rf_qwen4_swiglu(s->s_gate, s->s_up, n * RF_QWEN4_SHARED_FF, s->s_act, f->stream));
+    LAUNCH(f, rf_silu_mul(s->s_gate, s->s_up, n * RF_QWEN4_SHARED_FF, s->s_act, f->stream));
     trace(f, "ffn_swiglu", il, 0, s->s_act, RF_QWEN4_SHARED_FF);
     shared_product(f, &y->shared_down, s->s_act, s->s_down);
     trace(f, "ffn_shexp", il, 0, s->s_down, HIDDEN);
@@ -895,7 +891,7 @@ static void moe_prefill(struct rf_qwen4_forward *f, const struct rf_qwen4_layer 
         {.weights = y->shared_gate.data, .x16 = x16, .y = s->s_gate, .rows = FF},
         {.weights = y->shared_up.data, .x16 = x16, .y = s->s_up, .rows = FF}};
     LAUNCH(f, rf_gemm_q4_k_segments(shared, 2, HIDDEN, n, f->stream));
-    LAUNCH(f, rf_qwen4_swiglu(s->s_gate, s->s_up, n * FF, s->s_act, f->stream));
+    LAUNCH(f, rf_silu_mul(s->s_gate, s->s_up, n * FF, s->s_act, f->stream));
     product(f, &y->shared_down, s->s_act, s->s_down);
 }
 

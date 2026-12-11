@@ -239,14 +239,6 @@ __global__ void moe_out_kernel(const float *picks, const float *weights, uint32_
     }
 }
 
-__global__ void round_bf16_kernel(const float *x, uint32_t n, float *out)
-{
-    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) {
-        out[i] = round_bf16(x[i]);
-    }
-}
-
 // --- MoE -------------------------------------------------------------------------------------
 
 // Workgroup per token.
@@ -310,14 +302,6 @@ __global__ __launch_bounds__(threads) void route_kernel(const float *logits, uin
             w = u == e ? picked[u] : w;
         }
         weights[t * n_used + e] = w / clamped;
-    }
-}
-
-__global__ void swiglu_kernel(const float *gate, const float *up, uint32_t n, float *out)
-{
-    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) {
-        out[i] = silu(gate[i]) * up[i];
     }
 }
 
@@ -567,16 +551,6 @@ extern "C" hipError_t rf_qwen4_moe_matvec_q6_k(const uint8_t *weights, size_t ex
     return hipGetLastError();
 }
 
-extern "C" hipError_t rf_qwen4_round_bf16(const float *x, uint32_t n, float *out,
-                                          hipStream_t stream)
-{
-    if (n == 0) {
-        return hipSuccess;
-    }
-    round_bf16_kernel<<<groups_of(n, threads), threads, 0, stream>>>(x, n, out);
-    return hipGetLastError();
-}
-
 extern "C" hipError_t rf_qwen4_route(const float *logits, uint32_t n_expert, uint32_t n_used,
                                      uint32_t tokens, float *probs, int32_t *ids, float *weights,
                                      hipStream_t stream)
@@ -589,16 +563,6 @@ extern "C" hipError_t rf_qwen4_route(const float *logits, uint32_t n_expert, uin
         return hipSuccess;
     }
     route_kernel<<<tokens, threads, 0, stream>>>(logits, n_expert, n_used, probs, ids, weights);
-    return hipGetLastError();
-}
-
-extern "C" hipError_t rf_qwen4_swiglu(const float *gate, const float *up, uint32_t n, float *out,
-                                      hipStream_t stream)
-{
-    if (n == 0) {
-        return hipSuccess;
-    }
-    swiglu_kernel<<<groups_of(n, threads), threads, 0, stream>>>(gate, up, n, out);
     return hipGetLastError();
 }
 

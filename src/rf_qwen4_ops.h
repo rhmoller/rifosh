@@ -98,10 +98,6 @@ struct rf_qwen4_norm_args {
                                                   const float *x, size_t x_stride, float *y,
                                                   hipStream_t stream);
 
-/* out = x rounded to bf16, as llama.cpp rounds the input of a BF16 product. */
-[[nodiscard]] hipError_t rf_qwen4_round_bf16(const float *x, uint32_t n, float *out,
-                                             hipStream_t stream);
-
 /*
  * The hyper-connection mixer's low rank: from the down product's rank + n_inject values,
  *   lo[i]     = silu(down[i] * 1/hc)           i < rank  ("hc_gate"'s input)
@@ -123,7 +119,7 @@ struct rf_qwen4_norm_args {
 
 /*
  * Q4_K gate and up products of the picked experts and the shared expert, with silu(gate) * up
- * (rf_qwen4_swiglu) on them, in one launch: for each of the n_ids picks i (token i / ids_per_x)
+ * (rf_silu_mul) on them, in one launch: for each of the n_ids picks i (token i / ids_per_x)
  *   e_act[i * ff + j] = silu(gate[ids[i]] row j . x) * (up[ids[i]] row j . x)
  * and, if shared_gate is not null, for each of the tokens t the same of the shared expert into
  * s_act[t * ff + j]. Each product as rf_moe_matvec_q4_k_tokens computes it (the shared expert's
@@ -498,10 +494,6 @@ static inline size_t rf_qwen4_index_visible_stride(uint32_t top)
 [[nodiscard]] hipError_t rf_qwen4_route(const float *logits, uint32_t n_expert, uint32_t n_used,
                                         uint32_t tokens, float *probs, int32_t *ids, float *weights,
                                         hipStream_t stream);
-
-/* out[i] = silu(gate[i]) * up[i] ("ffn_moe_swiglu"), n values. */
-[[nodiscard]] hipError_t rf_qwen4_swiglu(const float *gate, const float *up, uint32_t n, float *out,
-                                         hipStream_t stream);
 
 /*
  * Fused for decode, with the bits of the separate kernels: the router's logits (rows of k,

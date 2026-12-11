@@ -48,6 +48,7 @@ if(RIFOSH_HIP)
         kernels/moe_q4_k.hip
         kernels/moe_legacy.hip
         kernels/ops.hip
+        kernels/inkling_ops.hip
         kernels/mix.hip
         kernels/control.hip
         kernels/attention.hip

@@ -8,6 +8,8 @@
 #include "rf_gpu.h"
 #include "rf_half.h"
 #include "rf_kernels.h"
+#include "rf_ops.h"
+#include "rf_quant.h"
 #include "rf_qwen4.h"
 #include "rf_qwen4_ops.h"
 #include "rf_test.h"
@@ -1251,7 +1253,7 @@ static void check_gate_up(uint32_t ff, uint32_t k, uint32_t tokens, uint64_t see
         rf_moe_matvec_q4_k_tokens(s_gate, 0, ff, k, d_ids, 1, tokens, x, k, s_g, nullptr)));
     RF_CHECK(RF_HIP_CHECK(
         rf_moe_matvec_q4_k_tokens(s_up, 0, ff, k, d_ids, 1, tokens, x, k, s_u, nullptr)));
-    RF_CHECK(RF_HIP_CHECK(rf_qwen4_swiglu(g, u, (uint32_t)n, want, nullptr)));
+    RF_CHECK(RF_HIP_CHECK(rf_silu_mul(g, u, (uint32_t)n, want, nullptr)));
     const struct rf_qwen4_gate_up_args a = {.gate = gate,
                                             .up = up,
                                             .expert_stride = stride,
@@ -2601,7 +2603,7 @@ RF_TEST(round_bf16_rounds_to_nearest_even)
     float *dx = upload(x, N * sizeof *x);
     float *dout = upload(nullptr, (N + 1) * sizeof *x);
     float got[N + 1];
-    RF_CHECK(RF_HIP_CHECK(rf_qwen4_round_bf16(dx, N, dout, nullptr)));
+    RF_CHECK(RF_HIP_CHECK(rf_round_input(RF_BF16, dx, N, dout, nullptr)));
     if (download(got, dout, sizeof got)) {
         uint32_t wrong = 0;
         for (size_t i = 0; i < N; i++) {
@@ -2612,7 +2614,7 @@ RF_TEST(round_bf16_rounds_to_nearest_even)
         RF_CHECK_UINT_EQ(float_bits(got[3]), 0x3F820000U); /* and up */
         RF_CHECK_UINT_EQ(float_bits(got[N]), 0);           /* nothing past n */
     }
-    RF_CHECK(RF_HIP_CHECK(rf_qwen4_round_bf16(dx, 0, dout, nullptr)));
+    RF_CHECK(RF_HIP_CHECK(rf_round_input(RF_BF16, dx, 0, dout, nullptr)));
     release(dx);
     release(dout);
     free(x);

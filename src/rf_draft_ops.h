@@ -95,10 +95,6 @@ size_t rf_draft_attention_partials(uint32_t heads, uint32_t tokens, uint32_t key
 [[nodiscard]] hipError_t rf_draft_attention(const struct rf_draft_attention_args *args,
                                             hipStream_t stream);
 
-/* out = silu(gate) * up, n floats (several tokens' rows end to end). */
-[[nodiscard]] hipError_t rf_silu_mul(const float *gate, const float *up, uint32_t n, float *out,
-                                     hipStream_t stream);
-
 /*
  * out[t * n + e] = sum over i < count of mix[i] * x[(t * count + i) * n + e]: one weighted sum
  * of each token's `count` feature rows (count at most 8; mix on the host).

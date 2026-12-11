@@ -217,7 +217,7 @@ static void block_layer(struct rf_qwen4_forward *f, int il, uint32_t pos, const 
     trace(f, "dflash_ffn_conv_in", il, s->conv, HIDDEN);
     product(f, &y->gate, s->conv, s->gate);
     product(f, &y->up, s->conv, s->up);
-    LAUNCH(f, rf_qwen4_swiglu(s->gate, s->up, f->n * D_FF, s->act, f->stream));
+    LAUNCH(f, rf_silu_mul(s->gate, s->up, f->n * D_FF, s->act, f->stream));
     product(f, &y->down, s->act, s->out);
     trace(f, "dflash_ffn_out", il, s->out, HIDDEN);
     conv(f, s->out, y->ffn_conv_base, 1, s->conv);

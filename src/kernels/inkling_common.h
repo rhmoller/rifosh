@@ -1,7 +1,7 @@
 #ifndef RF_KERNELS_INKLING_COMMON_H
 #define RF_KERNELS_INKLING_COMMON_H
 
-// What Inkling's small kernels share beyond ops_common.h (ops.hip, mix.hip, attention.hip,
+// What Inkling's small kernels share beyond ops_common.h (inkling_ops.hip, mix.hip, attention.hip,
 // control.hip): the router's row product, graph::clip of a row and the short convolution. In
 // an anonymous namespace, as ops_common.h is.
 

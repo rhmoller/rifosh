@@ -54,10 +54,16 @@ enum {
 /*
  * The input as llama.cpp's CPU backend rounds it for weights of `weight_type`
  * (rf_ggml_round_input, rf_quant.h): Q8_K per 256 for Q4_K and Q6_K, Q8_0 per 32 for Q8_0
- * and Q5_0. k a multiple of the block. hipErrorInvalidValue for other types.
+ * and Q5_0, each value to bf16 for BF16. k a multiple of the block (BF16: any).
+ * hipErrorInvalidValue for other types.
  */
 [[nodiscard]] hipError_t rf_round_input(enum rf_qtype weight_type, const float *x, uint32_t k,
                                         float *out, hipStream_t stream);
+
+/* out[i] = silu(gate[i]) * up[i], silu(g) = g / (1 + exp(-g)): n floats (several tokens' rows
+ * end to end). out may be gate. */
+[[nodiscard]] hipError_t rf_silu_mul(const float *gate, const float *up, uint32_t n, float *out,
+                                     hipStream_t stream);
 
 /* out = a * sigmoid(gate), sigmoid(g) = 1 / (1 + exp(-g)). out may be a. */
 [[nodiscard]] hipError_t rf_mul_sigmoid(const float *a, const float *gate, uint32_t n, float *out,

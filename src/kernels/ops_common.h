@@ -197,6 +197,18 @@ template <unsigned S, typename T> __device__ void group_sum_each(T (&v)[S])
     return reinterpret_cast<uintptr_t>(p) % 16 == 0;
 }
 
+// ggml_compute_fp32_to_bf16, back to f32.
+[[maybe_unused]] __device__ float round_bf16(float x)
+{
+    uint32_t u = __builtin_bit_cast(uint32_t, x);
+    if ((u & 0x7FFFFFFFU) > 0x7F800000U) {
+        u = (u >> 16 | 64U) << 16;
+    } else {
+        u = (u + (0x7FFFU + ((u >> 16) & 1U))) >> 16 << 16;
+    }
+    return __builtin_bit_cast(float, u);
+}
+
 // --- RMS norm --------------------------------------------------------------------------------
 
 // The 1 / sqrt(mean(x^2) + eps) of one row, as ggml_rms_norm computes it: float squares summed

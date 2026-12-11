@@ -458,15 +458,6 @@ __global__ __launch_bounds__(head) void draft_attention_combine_kernel(rf_draft_
 
 // --- small elementwise ------------------------------------------------------------------------
 
-__global__ void silu_mul_kernel(const float *gate, const float *up, uint32_t n, float *out)
-{
-    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) {
-        const float g = gate[i];
-        out[i] = g / (1.0f + expf(-g)) * up[i];
-    }
-}
-
 constexpr unsigned max_mix = 8;
 
 struct mix_weights {
@@ -910,19 +901,6 @@ extern "C" size_t rf_draft_attention_partials(uint32_t heads, uint32_t tokens, u
 {
     const size_t splits = attention_splits(keys);
     return splits * tokens * heads * attention_partial;
-}
-
-extern "C" hipError_t rf_silu_mul(const float *gate, const float *up, uint32_t n, float *out,
-                                  hipStream_t stream)
-{
-    if (n == 0) {
-        return hipSuccess;
-    }
-    if (gate == nullptr || up == nullptr || out == nullptr) {
-        return hipErrorInvalidValue;
-    }
-    silu_mul_kernel<<<groups_for(n, threads), threads, 0, stream>>>(gate, up, n, out);
-    return hipGetLastError();
 }
 
 extern "C" hipError_t rf_feature_mix(const float *x, uint32_t count, const float *mix, uint32_t n,

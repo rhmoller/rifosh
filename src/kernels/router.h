@@ -1,7 +1,7 @@
 #ifndef RF_KERNELS_ROUTER_H
 #define RF_KERNELS_ROUTER_H
 
-// The router's device code (rf_router, rf_router_f32 and rf_moe_group in ops.hip), shared
+// The router's device code (rf_router, rf_router_f32 and rf_moe_group in inkling_ops.hip), shared
 // with the fused decode kernel (moe_decode.hip).
 
 #include "device.h"
@@ -17,26 +17,10 @@
 namespace rf_routing
 {
 
+using rf_device::matvec_f32_row;
 using rf_device::sigmoid;
 using rf_device::wave;
 using rf_device::wave_sum;
-
-// One row of an F32 matvec by one wave; lane 0 gets the sum.
-inline __device__ float matvec_f32_row(const float *weights, uint32_t k, const float *x,
-                                       unsigned row, unsigned lane)
-{
-    const auto *w = reinterpret_cast<const float4 *>(weights + static_cast<size_t>(row) * k);
-    const auto *in = reinterpret_cast<const float4 *>(x);
-    float acc = 0.0f;
-    // Unrolled so that several loads are in flight; the sum keeps its order.
-#pragma unroll 6
-    for (unsigned i = lane; i < k / 4; i += wave) {
-        const float4 a = w[i];
-        const float4 b = in[i];
-        acc += a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
-    }
-    return wave_sum(acc);
-}
 
 // The row for T inputs (x + t * x_stride) by one wave, each weight loaded once: each token's
 // sum in matvec_f32_row's order, so that each gets the bits it gets alone. Lane 0 gets the

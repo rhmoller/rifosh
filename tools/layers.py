@@ -48,7 +48,7 @@ MODULES = [
     # products), which launch for either model and know neither.
     ("kernels_inkling", ["kernels/attention.hip", "kernels/control.hip", "kernels/draft.hip",
                          "kernels/flash.hip", "kernels/mix.hip", "kernels/moe_decode.hip",
-                         "kernels/inkling_common.h", "kernels/ops.hip", "kernels/router.h",
+                         "kernels/inkling_*", "kernels/router.h",
                          "kernels/tier.hip"]),
     ("kernels_qwen4", ["kernels/qwen4*"]),
     ("kernels", ["kernels/*"]),

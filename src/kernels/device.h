@@ -61,6 +61,23 @@ inline __device__ uint32_t order_key(float score)
     return (u >> 31) != 0 ? ~u : u | 0x80000000U;
 }
 
+// One row of an F32 matvec by one wave; lane 0 gets the sum.
+inline __device__ float matvec_f32_row(const float *weights, uint32_t k, const float *x,
+                                       unsigned row, unsigned lane)
+{
+    const auto *w = reinterpret_cast<const float4 *>(weights + static_cast<size_t>(row) * k);
+    const auto *in = reinterpret_cast<const float4 *>(x);
+    float acc = 0.0f;
+    // Unrolled so that several loads are in flight; the sum keeps its order.
+#pragma unroll 6
+    for (unsigned i = lane; i < k / 4; i += wave) {
+        const float4 a = w[i];
+        const float4 b = in[i];
+        acc += a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+    }
+    return wave_sum(acc);
+}
+
 } // namespace rf_device
 
 #endif
