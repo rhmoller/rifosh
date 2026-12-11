@@ -64,11 +64,13 @@ build/release/src/rifosh serve path/to/Inkling-2-Mini-Q4_K_M.gguf --draft path/t
 - `POST /v1/chat/completions`: messages, tools, `reasoning_effort`, streamed or not. The
   prompt is the model's own chat template, written out in C and checked byte for byte against
   jinja2's rendering of it; the answer comes back split into `reasoning_content`, `content`
-  and `tool_calls`.
+  and `tool_calls`. `tool_choice` `"auto"` or `"none"` (no tools offered); other values,
+  `response_format` other than text, `logprobs` and `n` above 1 are refused with a 400.
 - `POST /v1/completions`: a raw prompt, as text or token ids.
-- `GET /v1/models`, `GET /health`.
+- `GET /v1/models`, `GET /health`: answered during a reply too.
 
-Requests run one at a time. The server keeps several conversations cached (`--slots`, default
+Requests run one at a time; between the tokens of one the server answers the others' `GET`s,
+and stops the reply if its client has left. The server keeps several conversations cached (`--slots`, default
 4): a request that continues one of them (the next turn) reuses
 it, as does one that resends or edits its last reply, and a new one takes the slot used
 longest ago. A Qwen4 slot at `--context 65536` takes ~2.4 GiB with the drafter, and the scratch they share 1.7 GiB; an Inkling slot 3.55 GiB with its drafter. With a

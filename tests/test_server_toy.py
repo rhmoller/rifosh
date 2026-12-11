@@ -108,6 +108,40 @@ def test_chat(s):
           "text of several bytes a character comes out whole")
 
 
+def test_tool_choice(s):
+    """tool_choice "auto" is what it was; "none" offers no tools (the prompt is the one without
+    them); anything else, and a response_format but text, is refused rather than ignored."""
+    msgs = [user(say("Fine."))]
+    plain = chat(s, msgs)["usage"]["prompt_tokens"]
+    tools = chat(s, msgs, tools=TOOLS)["usage"]["prompt_tokens"]
+    auto = chat(s, msgs, tools=TOOLS, tool_choice="auto")["usage"]["prompt_tokens"]
+    none = chat(s, msgs, tools=TOOLS, tool_choice="none")
+    check(tools > plain and auto == tools and none["usage"]["prompt_tokens"] == plain and
+          message_of(none).get("content") == "Fine.",
+          f"tool_choice auto offers the tools, none does not ({plain}, {tools}, {auto}, "
+          f"{none['usage']['prompt_tokens']} prompt tokens)")
+    body = json.dumps(dict(GREEDY, messages=msgs, tools=TOOLS, tool_choice="none"))
+    status, text = s.request_raw(CHAT, body[:-1] + ', "tools": ' + json.dumps(TOOLS) + "}")
+    check(status == 200 and json.loads(text)["usage"]["prompt_tokens"] == plain,
+          "none drops the tools a body names twice too")
+    for more, what in (({"tool_choice": "required"}, "required"),
+                       ({"tool_choice": {"type": "function", "function": {"name": "f"}}},
+                        "a named function"),
+                       ({"tool_choice": 1}, "a number")):
+        r = chat(s, msgs, tools=TOOLS, **more)
+        check(r.get("status") == 400 and
+              r["error"]["message"] == 'tool_choice must be "auto" or "none"',
+              f"tool_choice {what} is refused: {r.get('status')}")
+    for fmt in ({"type": "json_object"}, {"type": "json_schema", "json_schema": {}}, "text"):
+        r = chat(s, msgs, response_format=fmt)
+        check(r.get("status") == 400 and
+              r["error"]["message"] == 'response_format must be {"type": "text"}',
+              f"response_format {fmt} is refused: {r.get('status')}")
+    for fmt in ({"type": "text"}, None):
+        check(message_of(chat(s, msgs, response_format=fmt)).get("content") == "Fine.",
+              f"response_format {fmt} is answered")
+
+
 def test_tools(s):
     call = ("<tool_call>\n<function=get_weather>\n<parameter=city>\nOslo\n</parameter>\n"
             "</function>\n</tool_call>")
@@ -261,6 +295,13 @@ def test_parameters(s):
     check(r["usage"]["completion_tokens"] == len("alpha beta gamma") and
           r["choices"][0]["finish_reason"] == "stop",
           f"a stop string ends the generating too ({r['usage']['completion_tokens']} tokens)")
+    for more, what in (({"logprobs": True}, "logprobs"), ({"logprobs": 2}, "a number of them"),
+                       ({"top_logprobs": 3}, "top_logprobs")):
+        status, r = ask(**more)
+        check(status == 400 and r["error"]["message"] == "logprobs are not supported",
+              f"{what} are refused, not ignored: {status}")
+    for more in ({"logprobs": False}, {"logprobs": None}, {"top_logprobs": None}):
+        check(ask(**more)[0] == 200, f"{more} asks for nothing and is answered")
     for stop, what in ((many + ["a", "b"], "seventeen stop strings"), (5, "a number"),
                        (["a", 5], "a number among them"), ({"a": 1}, "an object")):
         status, r = ask(stop=stop)
@@ -379,6 +420,10 @@ def test_reuse_is_exact(s):
     check(cached(warm) == usage["prompt_tokens"] - 1,
           f"the continued text reuses all the cache holds: all but the last token it gave "
           f"({cached(warm)} of {usage['prompt_tokens']})")
+    t = warm["timings"]
+    check(t["cache_n"] == cached(warm) and t["prompt_n"] == usage["prompt_tokens"] - cached(warm),
+          f"timings say what came from the cache, as llama.cpp's do ({t['cache_n']}, "
+          f"{t['prompt_n']})")
     for i in range(8):  # every slot takes another text
         s.post(TEXT, dict(GREEDY, prompt=f"unrelated {i}", max_tokens=1))
     cold = s.post(TEXT, dict(GREEDY, prompt=base, max_tokens=80))[1]
@@ -551,11 +596,21 @@ def test_limits(binary, model, draft):
         check(status == 200 and r["usage"]["completion_tokens"] == 1 and
               r["choices"][0]["finish_reason"] == "length",
               f"{how}: a prompt one short of the context gets one token")
-        for prompt in ("x" * 128, "x" * 5000):
-            status, r = s.post(TEXT, dict(GREEDY, prompt=prompt))
-            check(status == 400 and r["error"]["message"] ==
-                  f"the prompt is {len(prompt)} tokens; the context holds 127",
-                  f"{how}: a prompt of {len(prompt)} tokens does not fit 128: "
+        status, r = s.post(TEXT, dict(GREEDY, prompt="x" * 128))
+        check(status == 400 and
+              r["error"]["message"] == "the prompt is 128 tokens; the context holds 127",
+              f"{how}: a prompt of 128 tokens does not fit 128: " + r["error"]["message"])
+        # one of more bytes than the context holds tokens of the longest is refused by its
+        # size, before it is tokenized: 20 MiB of one word took seconds to tokenize
+        for size in (5000, 20 << 20):
+            started = time.time()
+            status, r = s.post(TEXT, dict(GREEDY, prompt="x" * size))
+            took = time.time() - started
+            least = re.fullmatch(r"the prompt is at least (\d+) tokens; the context holds 127",
+                                 r["error"]["message"])
+            check(status == 400 and least is not None and 128 <= int(least.group(1)) <= size
+                  and took < 3,
+                  f"{how}: a prompt of {size} bytes is refused by its size ({took:.1f} s): "
                   + r["error"]["message"])
         status, r = s.post(CHAT, dict(GREEDY, messages=[user("x" * 200)]))
         check(status == 400 and "the context holds 127" in r["error"]["message"],
@@ -637,7 +692,8 @@ def answers(binary, model, draft):
     got = {}
     try:
         if draft:
-            for test in (test_endpoints, test_connections, test_chat, test_tools, test_stream,
+            for test in (test_endpoints, test_connections, test_chat, test_tools,
+                         test_tool_choice, test_stream,
                          test_completions, test_parameters, test_keep_alive,
                          test_client_tokens_are_text, test_reuse_is_exact, test_sampling,
                          test_errors):
@@ -855,7 +911,7 @@ def test_failures(binary, model):
 def test_request_during_a_generation(binary, model):
     """
     A request that arrives on an idle keep-alive connection while another connection's reply
-    is being generated is answered after it, however long its connection had idled by then
+    is being generated is answered, however long its connection had idled by then
     (here the limit is 2 s, RIFOSH_IDLE_SECONDS, and the reply takes longer: 10 ms a pass,
     TOY_PASS_MS): HTTP clients pool their connections, and send the next request on one that
     has been waiting.
@@ -1002,6 +1058,70 @@ def test_a_client_that_leaves(binary, model):
           f"after a client left in mid-stream the next is answered soon ({took:.1f} s)")
     check(len(lines) == 1 and lines[0].endswith(", the client left"),
           "and the log says why the reply ended: " + repr(lines[0][-40:] if lines else None))
+
+
+def test_between_tokens(binary, model):
+    """
+    Between the tokens of a reply (10 ms a pass, TOY_PASS_MS) the server looks at the other
+    connections: a GET and an OPTIONS are answered at once, a POST after the reply, in order
+    behind the GET on its connection; a new connection is taken. And a client that leaves a
+    reply that is not streamed ends it, as one that leaves a stream does.
+    """
+    s = Server(binary, free_port(), model, None, env={"TOY_PASS_MS": "10"})
+    try:
+        busy = socket.create_connection(("127.0.0.1", s.port))
+        body = json.dumps(dict(GREEDY, prompt="ramble: long", max_tokens=300)).encode()
+        busy.sendall(b"POST /v1/completions HTTP/1.1\r\nHost: x\r\nContent-Length: "
+                     + str(len(body)).encode() + b"\r\n\r\n" + body)
+        time.sleep(0.5)
+        other = socket.create_connection(("127.0.0.1", s.port))
+        other.settimeout(30)
+        short = json.dumps(dict(GREEDY, prompt=raw("ok"), max_tokens=2)).encode()
+        started = time.time()
+        other.sendall(b"GET /health HTTP/1.1\r\nHost: x\r\n\r\n"
+                      b"OPTIONS /v1/models HTTP/1.1\r\nHost: x\r\n\r\n"
+                      b"POST /v1/completions HTTP/1.1\r\nHost: x\r\nConnection: close\r\n"
+                      b"Content-Length: " + str(len(short)).encode() + b"\r\n\r\n" + short)
+        got = b""
+        while got.count(b"HTTP/1.1 ") < 2:
+            got += other.recv(4096)
+        light = time.time() - started
+        busy.settimeout(30)
+        reply = b""
+        while b"\"finish_reason\"" not in reply:
+            piece = busy.recv(65536)
+            if not piece:
+                break
+            reply += piece
+        while True:
+            piece = other.recv(65536)
+            if not piece:
+                break
+            got += piece
+        other.close()
+        busy.close()
+        check(light < 1.0 and got.startswith(b"HTTP/1.1 200") and b"HTTP/1.1 204" in got,
+              f"a GET and an OPTIONS are answered during a reply ({light:.2f} s)")
+        check(b"\"finish_reason\":\"length\"" in reply and got.count(b"HTTP/1.1 200") == 2,
+              "the reply is whole, and the POST behind them is answered after it")
+        # a client that leaves a reply that is not streamed
+        gone = socket.create_connection(("127.0.0.1", s.port))
+        gone.sendall(b"POST /v1/completions HTTP/1.1\r\nHost: x\r\nContent-Length: "
+                     + str(len(body)).encode() + b"\r\n\r\n" + body)
+        time.sleep(0.5)
+        gone.close()
+        left = time.time()
+        status, _ = s.request("GET", "/health")
+        took = time.time() - left
+    finally:
+        code, log = s.stop(timeout=30)
+    lines = [line for line in log.splitlines() if " generated in " in line]
+    made = re.search(r", (\d+) generated in ", lines[-1]) if lines else None
+    check(status == 200 and took < 1.0 and made is not None and int(made.group(1)) < 100 and
+          lines[-1].endswith(", the client left"),
+          f"a client that leaves a reply not streamed ends it ({took:.2f} s): "
+          + repr(lines[-1][-60:] if lines else None))
+    check(code == 0, "the server stops cleanly")
 
 
 def test_a_request_behind_a_large_one(binary, model):
@@ -1163,6 +1283,7 @@ def test_connections_under_load(binary, model):
     test_stops_while_a_client_does_not_read(binary, model)
     test_a_slow_reader_gets_everything(binary, model)
     test_a_client_that_leaves(binary, model)
+    test_between_tokens(binary, model)
     test_a_request_behind_a_large_one(binary, model)
     test_stops_with_a_request_half_sent(binary, model)
     test_many_connections(binary, model)

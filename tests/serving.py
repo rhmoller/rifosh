@@ -69,6 +69,16 @@ class Server:
         except urllib.error.HTTPError as e:
             return e.code, e.read().decode()
 
+    def request_raw(self, path, text):
+        """POSTs text as it is: a body the json module would not write."""
+        req = urllib.request.Request(self.base + path, text.encode(),
+                                     {"content-type": "application/json"}, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=300) as r:
+                return r.status, r.read().decode()
+        except urllib.error.HTTPError as e:
+            return e.code, e.read().decode()
+
     def get(self, path):
         return json.loads(self.request("GET", path)[1])
 

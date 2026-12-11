@@ -81,13 +81,16 @@ struct cache {
     uint64_t used; /* 0: never */
 };
 
+struct conn;
+
 struct server {
     const struct rf_serve_options *o;
     struct rf_engine e;
-    struct cache *caches; /* one an engine sequence */
-    struct cache *cache;  /* the current request's: the engine's current sequence */
-    uint64_t clock;       /* requests that chose a cache */
-    int32_t *seq;         /* a request's prompt, then what it generates */
+    struct cache *caches;  /* one an engine sequence */
+    int32_t *cache_tokens; /* theirs, context each, in one allocation */
+    struct cache *cache;   /* the current request's: the engine's current sequence */
+    uint64_t clock;        /* requests that chose a cache */
+    int32_t *seq;          /* a request's prompt, then what it generates */
     float *logits;
     struct rf_sample_params defaults;
     char id[128];
@@ -95,18 +98,25 @@ struct server {
     /* How long a connection may idle, and a client take nothing of a response:
      * TIMEOUT_SECONDS, or for the server's tests RIFOSH_IDLE_SECONDS. */
     double idle_seconds;
+    /* rf_serve's connections (MAX_CONNECTIONS) and listening socket, for what is answered
+     * between the tokens of a reply (between_tokens); null and -1 for rf_serve_connection's */
+    struct conn *conns;
+    int listener;
+    struct conn *busy; /* the connection whose POST is being answered, or null */
+    double checked;    /* when between_tokens last looked */
 };
 
 /* A connection, with what has been read from it but not yet handled. */
 struct conn {
-    double last; /* when it last sent something */
-    struct rf_buf in;
-    char what[96];   /* the request being answered, "POST /v1/completions", for the log */
-    int fd;          /* -1: a free slot */
-    bool gone;       /* a write failed: the client left */
+    double last;     /* when it last sent something */
     double patience; /* seconds it may take nothing of a response before it is dropped */
     size_t failures; /* rf_buf_failures() when its request began: more now, and what was built
                       * for the answer is cut short somewhere */
+    struct rf_buf in;
+    int fd;        /* -1: a free slot */
+    bool gone;     /* a write failed, or between tokens its end read as closed: it left */
+    bool held;     /* a POST is in `in` whole, read during another's reply, to answer after */
+    char what[96]; /* the request being answered, "POST /v1/completions", for the log */
 };
 
 /*
@@ -260,6 +270,12 @@ static bool stop_param(const struct rf_json *req, struct params *p)
 }
 
 /* The sampling and length parameters both endpoints take. False with a message. */
+/* Whether v is absent, null or false: what a parameter the server does not do may be. */
+static bool unasked(const struct rf_json *v)
+{
+    return v == nullptr || v->type == RF_JSON_NULL || v->type == RF_JSON_FALSE;
+}
+
 static bool read_params(const struct server *s, const struct rf_json *req, struct params *p,
                         const char **error)
 {
@@ -283,6 +299,9 @@ static bool read_params(const struct server *s, const struct rf_json *req, struc
     } else if (n != nullptr && n->type != RF_JSON_NULL &&
                !(n->type == RF_JSON_NUMBER && n->number == 1)) {
         *error = "only n = 1 is supported";
+    } else if (!unasked(rf_json_get(req, "logprobs")) ||
+               !unasked(rf_json_get(req, "top_logprobs"))) {
+        *error = "logprobs are not supported";
     } else if (!number_in(seed_v, -9.2e18, 9.2e18, &seed)) {
         *error = "seed must be an integer";
     } else if (!stop_param(req, p)) {
@@ -327,13 +346,17 @@ struct generation {
     double generate_seconds;
 };
 
+static bool between_tokens(struct server *s);
+
+static const double between_seconds = 0.05; /* between_tokens looks this often, at most */
+
 /* rf_emit_fn: records the token, passes it on, and stops at the limits. */
 static bool emit(void *ctx, int32_t token)
 {
     struct generation *g = ctx;
     struct server *s = g->s;
     s->seq[g->n_prompt + g->n_generated++] = token;
-    if (g_stopping) {
+    if (g_stopping || !between_tokens(s)) {
         return false;
     }
     const bool more = g->on_token(g->ctx, token);
@@ -612,7 +635,8 @@ static double per_second(uint32_t n, double seconds)
 
 /*
  * usage, and timings: llama.cpp's names, and hipfire's prefill_tok_s and decode_tok_s (which
- * botface reads). The prefill rate is over the tokens not taken from the cache.
+ * botface reads). The prefill rate is over the tokens not taken from the cache, as llama.cpp's
+ * is; cache_n is those taken.
  */
 static void timings_json(struct rf_buf *b, const struct generation *g)
 {
@@ -620,10 +644,11 @@ static void timings_json(struct rf_buf *b, const struct generation *g)
     const double prefill = per_second(fresh, g->prompt_seconds);
     const double generating = per_second(g->n_generated, g->generate_seconds);
     rf_buf_printf(b,
-                  "\"timings\":{\"prompt_n\":%u,\"prompt_ms\":%.3f,\"prompt_per_second\":%.3f,"
+                  "\"timings\":{\"cache_n\":%u,\"prompt_n\":%u,\"prompt_ms\":%.3f,"
+                  "\"prompt_per_second\":%.3f,"
                   "\"predicted_n\":%u,\"predicted_ms\":%.3f,\"predicted_per_second\":%.3f,"
                   "\"prefill_tok_s\":%.3f,\"decode_tok_s\":%.3f}",
-                  fresh, g->prompt_seconds * 1e3, prefill, g->n_generated,
+                  g->n_reused, fresh, g->prompt_seconds * 1e3, prefill, g->n_generated,
                   g->generate_seconds * 1e3, generating, prefill, generating);
 }
 
@@ -763,6 +788,16 @@ static bool tokenize_prompt(struct server *s, const char *text, size_t n,
                             uint32_t *marks, uint32_t *count, char *error, size_t error_size,
                             int *status)
 {
+    /* refused by its bytes first, when no tokenizing could make it fit: a long word costs ~0.4
+     * s a MiB to tokenize, and nothing else is served meanwhile */
+    const size_t longest = s->e.tokenizer.longest > 0 ? s->e.tokenizer.longest : 1;
+    const size_t least = n / longest + (n % longest != 0 ? 1 : 0);
+    if (least >= s->o->context) {
+        (void)snprintf(error, error_size, "the prompt is at least %zu tokens; the context holds %u",
+                       least, s->o->context - 1);
+        *status = 400;
+        return false;
+    }
     const size_t k = cuts == nullptr ? rf_tokenize_marked(&s->e.tokenizer, text, n, plain, n_plain,
                                                           s->seq, s->o->context)
                                      : tokenize_cut(s, text, n, plain, n_plain, cuts, marks);
@@ -1205,6 +1240,41 @@ static void handle_models(const struct server *s, struct conn *c, bool keep_aliv
     rf_buf_free(&b);
 }
 
+/*
+ * A chat's tool_choice and response_format: what is not done is refused (the error, or null),
+ * not answered otherwise. tool_choice "none" offers no tools: they leave the request.
+ */
+static bool text_is(const struct rf_json *v, const char *text)
+{
+    return v != nullptr && v->type == RF_JSON_STRING && v->length == strlen(text) &&
+           memcmp(v->text, text, v->length) == 0;
+}
+
+static const char *chat_options(struct rf_json *req)
+{
+    const struct rf_json *choice = rf_json_get(req, "tool_choice");
+    const struct rf_json *format = rf_json_get(req, "response_format");
+    if (choice != nullptr && choice->type != RF_JSON_NULL && !text_is(choice, "auto") &&
+        !text_is(choice, "none")) {
+        return "tool_choice must be \"auto\" or \"none\"";
+    }
+    if (format != nullptr && format->type != RF_JSON_NULL &&
+        !text_is(rf_json_get(format, "type"), "text")) {
+        return "response_format must be {\"type\": \"text\"}";
+    }
+    if (text_is(choice, "none")) { /* every "tools" key: the last is the one read */
+        for (struct rf_json **at = &req->first; *at != nullptr;) {
+            if ((*at)->key_length == 5 && memcmp((*at)->key, "tools", 5) == 0) {
+                *at = (*at)->next;
+                req->count--;
+            } else {
+                at = &(*at)->next;
+            }
+        }
+    }
+    return nullptr;
+}
+
 static void handle_post(struct server *s, struct conn *c, const struct rf_http_request *req,
                         const char *body, bool *keep_alive)
 {
@@ -1222,8 +1292,14 @@ static void handle_post(struct server *s, struct conn *c, const struct rf_http_r
         send_error(c, doc.out_of_memory ? 500 : 400, error, *keep_alive);
         return;
     }
+    const char *refused = nullptr;
     if (doc.root->type != RF_JSON_OBJECT) {
-        send_error(c, 400, "the body must be a JSON object", *keep_alive);
+        refused = "the body must be a JSON object";
+    } else if (chat) {
+        refused = chat_options(doc.root);
+    }
+    if (refused != nullptr) {
+        send_error(c, 400, refused, *keep_alive);
     } else if (chat) {
         handle_chat(s, c, doc.root, keep_alive);
     } else {
@@ -1232,29 +1308,48 @@ static void handle_post(struct server *s, struct conn *c, const struct rf_http_r
     rf_json_free(&doc);
 }
 
-static void route(struct server *s, struct conn *c, const struct rf_http_request *req,
-                  const char *body, bool *keep_alive)
+/* Counts the request and names it for the log. */
+static void name_request(struct server *s, struct conn *c, const struct rf_http_request *req)
 {
     s->requests++;
     (void)snprintf(c->what, sizeof c->what, "%.*s %.*s",
                    (int)(req->method.n < 16 ? req->method.n : 16), req->method.p,
                    (int)(req->path.n < 64 ? req->path.n : 64), req->path.p);
+}
+
+/* What needs no model: everything but a POST, which may be answered during another's reply. */
+static void route_light(struct server *s, struct conn *c, const struct rf_http_request *req,
+                        bool keep_alive)
+{
+    name_request(s, c, req);
     if (rf_http_span_is(req->method, "OPTIONS")) {
-        send_response(c, 204, nullptr, nullptr, *keep_alive);
+        send_response(c, 204, nullptr, nullptr, keep_alive);
     } else if (rf_http_span_is(req->method, "GET") && (rf_http_span_is(req->path, "/health") ||
                                                        rf_http_span_is(req->path, "/v1/health"))) {
         struct rf_buf b = {0};
         rf_buf_append_str(&b, "{\"status\":\"ok\"}");
-        send_response(c, 200, "application/json", &b, *keep_alive);
+        send_response(c, 200, "application/json", &b, keep_alive);
         rf_buf_free(&b);
     } else if (rf_http_span_is(req->method, "GET") && (rf_http_span_is(req->path, "/v1/models") ||
                                                        rf_http_span_is(req->path, "/models"))) {
-        handle_models(s, c, *keep_alive);
-    } else if (rf_http_span_is(req->method, "POST")) {
-        handle_post(s, c, req, body, keep_alive);
+        handle_models(s, c, keep_alive);
     } else {
-        send_error(c, 404, "no such endpoint", *keep_alive);
+        send_error(c, 404, "no such endpoint", keep_alive);
     }
+}
+
+static void route(struct server *s, struct conn *c, const struct rf_http_request *req,
+                  const char *body, bool *keep_alive)
+{
+    if (!rf_http_span_is(req->method, "POST")) {
+        route_light(s, c, req, *keep_alive);
+        return;
+    }
+    name_request(s, c, req);
+    s->busy = c;
+    s->checked = now();
+    handle_post(s, c, req, body, keep_alive);
+    s->busy = nullptr;
 }
 
 static int status_of(enum rf_http_result r)
@@ -1301,41 +1396,86 @@ static bool take_in(struct conn *c)
     return !c->in.failed; /* no memory for the request: without its bytes it means nothing */
 }
 
+enum next {
+    NEXT_WAIT,
+    NEXT_CLOSE,
+    NEXT_READY
+};
+
+/* The first request in c->in: whole (NEXT_READY), still coming, or refused and answered
+ * (NEXT_CLOSE). */
+static enum next next_request(struct conn *c, struct rf_http_request *req)
+{
+    const enum rf_http_result r = rf_http_parse(rf_buf_str(&c->in), c->in.length, req);
+    /* refused by the length it announces, before it comes */
+    const bool too_large = r == RF_HTTP_OK && req->content_length > MAX_BODY;
+    if (r == RF_HTTP_INCOMPLETE ||
+        (r == RF_HTTP_OK && !too_large && c->in.length < req->head_length + req->content_length)) {
+        return NEXT_WAIT;
+    }
+    if (r == RF_HTTP_OK && !too_large) {
+        c->failures = rf_buf_failures();
+        return NEXT_READY;
+    }
+    c->what[0] = '\0';
+    c->failures = rf_buf_failures();
+    if (too_large) {
+        send_error(c, 413, "the body is larger than 32 MiB", false);
+    } else {
+        send_error(c, status_of(r), "malformed request", false);
+    }
+    return NEXT_CLOSE;
+}
+
+/* After an answer: the request leaves c->in. Whether the connection stays. */
+static bool request_done(struct conn *c, const struct rf_http_request *req, bool keep_alive)
+{
+    const size_t used = req->head_length + req->content_length;
+    if (c->in.data != nullptr && used < c->in.length) {
+        memmove(c->in.data, c->in.data + used, c->in.length - used);
+    }
+    rf_buf_truncate(&c->in, c->in.length - used);
+    if (c->in.length == 0 && c->in.capacity > KEPT_BYTES) {
+        rf_buf_free(&c->in); /* a large request's room is not kept while the client idles */
+    }
+    c->last = now();
+    return keep_alive && !c->gone;
+}
+
 /* Answers the whole requests in c->in, in order. False when the connection is to close. */
 static bool answer_buffered(struct server *s, struct conn *c)
 {
     while (!g_stopping) {
         struct rf_http_request req;
-        const enum rf_http_result r = rf_http_parse(rf_buf_str(&c->in), c->in.length, &req);
-        /* refused by the length it announces, before it comes */
-        const bool too_large = r == RF_HTTP_OK && req.content_length > MAX_BODY;
-        if (r == RF_HTTP_INCOMPLETE || (r == RF_HTTP_OK && !too_large &&
-                                        c->in.length < req.head_length + req.content_length)) {
-            return true; /* the rest is still coming */
-        }
-        if (r != RF_HTTP_OK || too_large) {
-            c->what[0] = '\0';
-            c->failures = rf_buf_failures();
-            if (too_large) {
-                send_error(c, 413, "the body is larger than 32 MiB", false);
-            } else {
-                send_error(c, status_of(r), "malformed request", false);
-            }
-            return false;
+        const enum next n = next_request(c, &req);
+        if (n != NEXT_READY) {
+            return n == NEXT_WAIT;
         }
         bool keep_alive = req.keep_alive;
-        c->failures = rf_buf_failures();
         route(s, c, &req, rf_buf_str(&c->in) + req.head_length, &keep_alive);
-        const size_t used = req.head_length + req.content_length;
-        if (c->in.data != nullptr && used < c->in.length) {
-            memmove(c->in.data, c->in.data + used, c->in.length - used);
+        if (!request_done(c, &req, keep_alive)) {
+            return false;
         }
-        rf_buf_truncate(&c->in, c->in.length - used);
-        if (c->in.length == 0 && c->in.capacity > KEPT_BYTES) {
-            rf_buf_free(&c->in); /* a large request's room is not kept while the client idles */
+    }
+    return false;
+}
+
+/* answer_buffered during another's reply: up to the first POST, which is held (c->held) for
+ * after it. */
+static bool answer_light(struct server *s, struct conn *c)
+{
+    while (!g_stopping) {
+        struct rf_http_request req;
+        const enum next n = next_request(c, &req);
+        if (n != NEXT_READY) {
+            return n == NEXT_WAIT;
         }
-        c->last = now();
-        if (!keep_alive || c->gone) {
+        if (rf_http_span_is(req.method, "POST")) {
+            c->held = true;
+            return true;
+        }
+        route_light(s, c, &req, req.keep_alive);
+        if (!request_done(c, &req, req.keep_alive)) {
             return false;
         }
     }
@@ -1389,10 +1529,10 @@ static bool start_engine(struct server *s)
         return false;
     }
     s->caches = calloc(s->e.sequences, sizeof *s->caches);
-    bool ok = s->caches != nullptr;
+    s->cache_tokens = malloc((size_t)s->e.sequences * s->o->context * sizeof *s->cache_tokens);
+    const bool ok = s->caches != nullptr && s->cache_tokens != nullptr;
     for (uint32_t i = 0; ok && i < s->e.sequences; i++) {
-        s->caches[i].tokens = malloc((size_t)s->o->context * sizeof *s->caches[i].tokens);
-        ok = s->caches[i].tokens != nullptr;
+        s->caches[i].tokens = s->cache_tokens + (size_t)i * s->o->context;
     }
     s->seq = malloc((size_t)s->o->context * sizeof *s->seq);
     /* a token's, or a round of drafts' rows */
@@ -1417,9 +1557,7 @@ static bool start_engine(struct server *s)
 
 static void stop_engine(struct server *s)
 {
-    for (uint32_t i = 0; s->caches != nullptr && i < s->e.sequences; i++) {
-        free(s->caches[i].tokens);
-    }
+    free(s->cache_tokens);
     free(s->caches);
     rf_engine_close(&s->e);
     free(s->seq);
@@ -1461,8 +1599,12 @@ static void admit(const struct server *s, struct conn *conns, int listener)
     if (fd < 0) {
         return; /* a signal, or a connection that went away before it was taken */
     }
-    size_t slot = 0;
+    /* a free slot, or the one idle longest; never the one whose reply is generating */
+    size_t slot = &conns[0] == s->busy ? 1 : 0;
     for (size_t i = 0; i < MAX_CONNECTIONS; i++) {
+        if (&conns[i] == s->busy) {
+            continue;
+        }
         if (conns[i].fd < 0) {
             slot = i;
             break;
@@ -1486,26 +1628,98 @@ static void admit(const struct server *s, struct conn *conns, int listener)
  */
 static bool attend(struct server *s, struct conn *c, bool readable, double polled)
 {
-    if (readable) {
-        return take_in(c) && answer_buffered(s, c);
+    if (readable || c->held) {
+        c->held = false;
+        return (!readable || take_in(c)) && answer_buffered(s, c);
     }
     return polled - c->last <= s->idle_seconds;
 }
 
-/* One round: waits up to a second for something to do, then does it. */
+/*
+ * Whether the client of the reply being generated has left: its end is closed (a read would
+ * give nothing) or its socket failed. A reply not streamed writes nothing until its end, so
+ * this is the only way to know before it. A client that closes only its own side after its
+ * request looks the same; cpp-httplib, under llama.cpp's server, takes it so too.
+ */
+static bool client_left(const struct conn *c)
+{
+    struct pollfd p = {.fd = c->fd, .events = POLLIN};
+    if (poll(&p, 1, 0) <= 0) {
+        return false;
+    }
+    if (((unsigned)p.revents & (unsigned)(POLLERR | POLLHUP | POLLNVAL)) != 0) {
+        return true;
+    }
+    char byte = 0;
+    const ssize_t n = recv(c->fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT);
+    return n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR);
+}
+
+/* During a reply: what the other connections sent, answered up to their first POST, and new
+ * connections taken. Nothing waits. */
+static void serve_others(struct server *s)
+{
+    if (s->conns == nullptr) {
+        return;
+    }
+    struct pollfd fds[MAX_CONNECTIONS + 1];
+    size_t index[MAX_CONNECTIONS + 1];
+    nfds_t n = 0;
+    fds[n++] = (struct pollfd){.fd = s->listener, .events = POLLIN};
+    for (size_t i = 0; i < MAX_CONNECTIONS; i++) {
+        const struct conn *c = &s->conns[i];
+        if (c->fd >= 0 && c != s->busy && !c->held) {
+            index[n] = i;
+            fds[n++] = (struct pollfd){.fd = c->fd, .events = POLLIN};
+        }
+    }
+    if (poll(fds, n, 0) <= 0) {
+        return;
+    }
+    for (nfds_t k = 1; k < n; k++) {
+        struct conn *c = &s->conns[index[k]];
+        if (fds[k].revents != 0 && !(take_in(c) && answer_light(s, c))) {
+            drop(c);
+        }
+    }
+    if (fds[0].revents != 0) {
+        admit(s, s->conns, s->listener);
+    }
+}
+
+/* Between two tokens of a reply, every between_seconds at most: whether its client left, and the
+ * others' requests that need no model. False when the client has left. */
+static bool between_tokens(struct server *s)
+{
+    struct conn *c = s->busy;
+    const double t = now();
+    if (t - s->checked >= between_seconds) {
+        s->checked = t;
+        if (c != nullptr && !c->gone && client_left(c)) {
+            c->gone = true;
+        }
+        serve_others(s);
+    }
+    return c == nullptr || !c->gone;
+}
+
+/* One round: waits up to a second for something to do (no wait if a request is held), then
+ * does it. */
 static void serve_round(struct server *s, struct conn *conns, int listener)
 {
     struct pollfd fds[MAX_CONNECTIONS + 1];
     size_t index[MAX_CONNECTIONS + 1];
     nfds_t n = 0;
+    bool held = false;
     fds[n++] = (struct pollfd){.fd = listener, .events = POLLIN};
     for (size_t i = 0; i < MAX_CONNECTIONS; i++) {
         if (conns[i].fd >= 0) {
             index[n] = i;
             fds[n++] = (struct pollfd){.fd = conns[i].fd, .events = POLLIN};
+            held = held || conns[i].held;
         }
     }
-    if (poll(fds, n, 1000) < 0) {
+    if (poll(fds, n, held ? 0 : 1000) < 0) {
         return; /* EINTR at a signal */
     }
     const double polled = now();
@@ -1522,7 +1736,7 @@ static void serve_round(struct server *s, struct conn *conns, int listener)
 
 int rf_serve(const struct rf_serve_options *o)
 {
-    struct server s = {.o = o};
+    struct server s = {.o = o, .listener = -1};
     const double start = now();
     if (!start_engine(&s)) {
         stop_engine(&s);
@@ -1541,6 +1755,8 @@ int rf_serve(const struct rf_serve_options *o)
     for (size_t i = 0; i < MAX_CONNECTIONS; i++) {
         conns[i] = (struct conn){.fd = -1};
     }
+    s.conns = conns;
+    s.listener = fd;
     while (!g_stopping) {
         serve_round(&s, conns, fd);
     }
@@ -1557,7 +1773,7 @@ int rf_serve(const struct rf_serve_options *o)
 
 bool rf_serve_connection(const struct rf_serve_options *o, int fd)
 {
-    struct server s = {.o = o};
+    struct server s = {.o = o, .listener = -1};
     const bool started = start_engine(&s);
     struct conn c = {.fd = fd, .last = now(), .patience = s.idle_seconds};
     for (bool keep = started; keep && !g_stopping;) {
