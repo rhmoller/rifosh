@@ -203,7 +203,7 @@ All but the last from [DFlash2](2026-12-10-dflash2.md#open-questions-and-next-st
 ## Architecture
 
 All from the [architecture review](2026-12-11-architecture-review.md), which has the design
-(2.1) and the order (5). The bugs, phase 0, phase 1 and the move that begins phase 2 are done; its ports are next.
+(2.1) and the order (5). The bugs and the four phases are done; what they left is below.
 
 - **The loop controllers' refusal is tested, but not that it comes before the copy.** The
   test sees the message, which the code before the fix gave too, later. A way to see whether
@@ -230,7 +230,15 @@ All from the [architecture review](2026-12-11-architecture-review.md), which has
   select and the pair sums measured at nothing. The rest are **not tried**, most for want of
   a benchmark that times them (the attention templates, Qwen4's wins for Inkling).
   ([entry](2026-12-11-phase2-ports.md#not-tried-and-why))
-- ~~**Host building blocks** (phase 3)~~: done, [entry](2026-12-11-phase3-host-blocks.md); what it left out is there. **The whole family contract** (phase 4).
+- **Left of phase 3**: Qwen4's scratch grown on its first prefill, as Inkling's arena is; one
+  trace helper for both models (their callbacks differ); Qwen4 on Inkling's projection batch,
+  for want of a Qwen4 prefill benchmark. **Not tried.**
+  ([entry](2026-12-11-phase3-host-blocks.md))
+- **Left of phase 4**: run-time shapes (`rf_hparams`) and Inkling's failed passes (Server,
+  above); a tagged union for the chat specials and the stream's state (47 uses, no change in
+  behaviour); the two tokenizers' matchers kept apart (two regexes that match differently);
+  `bench_forward` and `bench_prefill` still Inkling's, beside `bench_engine`.
+  ([entry](2026-12-11-phase4-contract.md))
 
 ## The machine and the toolchain
 
