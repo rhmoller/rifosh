@@ -126,3 +126,48 @@ with the architecture items, not the server's.
 
 Not proposed: `logprobs` and JSON output (wanted by a client first), batching (the review's
 question), a reply queue (the audit's numbers).
+
+## Built (2026-12-11, the same day)
+
+All five, in `rf_server.c` and `rf_tokenizer.c`:
+
+1. **A prompt refused by its bytes.** The tokenizer keeps its longest token's bytes
+   (`rf_tokenizer.longest`, from the vocabulary at load). A prompt of more bytes than the
+   context holds tokens of that length is refused before any BPE: "the prompt is at least N
+   tokens". `test_tokenizer`'s new property checks that no text of n bytes is fewer than
+   n / longest tokens, with control tokens and invalid UTF-8 in it. The toy server refuses 20
+   MiB of one word in under 3 s (`test_limits`; it took seconds to tokenize before).
+2. **Between tokens** (`between_tokens`, from `emit`, every 50 ms at most): whether the
+   client's socket reads as closed (`poll`, then a peeked `recv` of nothing), and if so the
+   reply stops as when a stream's write fails.
+3. **Refused, not ignored:** `logprobs` (true or a number), `top_logprobs`, `tool_choice`
+   other than `"auto"` and `"none"`, `response_format` other than `{"type": "text"}`.
+   `"none"` takes every `tools` key out of the parsed request before the render.
+4. **`cache_n`** in `timings`.
+5. **The others answered during a reply**, from the same check: the listener and the other
+   connections, polled without waiting; what they sent is answered up to their first POST,
+   which is held (`conn.held`) and answered when the reply ends (the next round then polls
+   without waiting). A new connection never takes the busy one's slot.
+
+Measured again with the script of the top (release, toy, 20 ms a pass):
+
+| | Before | After |
+|---|---|---|
+| A not-streamed reply whose client left at 0.5 s | 300 tokens, 6.05 s | 27 tokens, 0.55 s |
+| `/health` 0.3 s into a reply | answered after 2.74 s | after 0.06 s |
+| A stream whose client left at 0.5 s | 0.51 s | 0.51 s |
+
+Tests (`test_server_toy.py`): `test_between_tokens` (a GET and an OPTIONS answered during a
+reply in under a second, the POST pipelined behind them answered after it, a client that
+leaves a not-streamed reply ends it with fewer than 100 of 300 tokens), `test_tool_choice`,
+the refusals in `test_parameters`, `cache_n` in `test_reuse_is_exact`.
+
+On the way: gcc's analyzer took the cache slots' token arrays, freed one by one, for a leak
+once `struct server` grew. They are one allocation now. Tidy took `emit` → `between_tokens` →
+`answer_buffered` → `route` → `emit` for recursion; the light path has its own loop
+(`answer_light`, `route_light`) that cannot reach a POST, so there is no such chain.
+
+What is left: a POST that arrives during a reply still waits for it (one model, one request);
+a buffer that fails in a request answered during a reply also counts against the reply's
+(`rf_buf_failures` is one count), which then ends as out of memory; a prefill of several passes
+does not look between them.
