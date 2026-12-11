@@ -229,7 +229,7 @@ All from the [architecture review](2026-12-11-architecture-review.md), which has
   select and the pair sums measured at nothing. The rest are **not tried**, most for want of
   a benchmark that times them (the attention templates, Qwen4's wins for Inkling).
   ([entry](2026-12-11-phase2-ports.md#not-tried-and-why))
-- **Host building blocks** (phase 3) and **the whole family contract** (phase 4).
+- ~~**Host building blocks** (phase 3)~~: done, [entry](2026-12-11-phase3-host-blocks.md); what it left out is there. **The whole family contract** (phase 4).
 
 ## The machine and the toolchain
 

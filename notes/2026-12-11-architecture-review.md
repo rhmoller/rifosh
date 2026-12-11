@@ -408,7 +408,10 @@ the later phases are checked and measured with. Each step is small enough for
      `top_k`/`top_prob`/`route`, `pair_sum` on `route`/`ple`/`clip`, `q4_k_format` header hoist
      + `q6_k` matvec sharing, the `address_space(1)` audit, Qwen4 `row_blocks` unroll & `R>1`
      matvecs. The attention templates last (2.1, risks).
-3. **Phase 3 — Extract the host building blocks:**
+3. **Phase 3 — Extract the host building blocks:** *Done 2026-12-11:
+   [phase 3](2026-12-11-phase3-host-blocks.md): the carver, `rf_linear`, the latch, one row
+   dequantizer, one device copy. Left out, with why: Qwen4's lazy scratch, one trace helper,
+   Qwen4 on the projection batch.*
    - Extract `rf_carver` (with lazy prefill growth), `rf_exec` (`LAUNCH`/trace/features),
      `rf_embed_gather`, `rf_narrow_bf16`, and `rf_linear` (`struct rf_proj_batch`).
    - Migrate Inkling, Qwen4, and DSpark onto them.

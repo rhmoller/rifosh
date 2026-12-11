@@ -471,6 +471,10 @@ are not measured again.
   `bench_qwen4`'s new `dense_q4_k` (2174 -> 1974 us a token), +11.4% for 4 tokens. The router's
   selects and the pair sums measured at nothing and were reverted.
   [Entry](2026-12-11-phase2-ports.md#4-qwen4s-dense-q4_k-rows-8-blocks-at-compile-time-round-2).
+- **Phase 3, the host building blocks**: `rf_carver.h` (Inkling's pass and the DSpark drafter
+  one allocation each), `rf_linear` (both models' Q4_K and Q6_K products), `rf_hip_latch`,
+  `rf_dequantize_row`, `rf_loader_device_copy`. No kernel changed; both models' golden tests
+  pass. [Entry](2026-12-11-phase3-host-blocks.md).
 
 ## Next
 
