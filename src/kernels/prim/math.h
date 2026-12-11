@@ -43,7 +43,7 @@ inline __device__ uint16_t float_to_half_bits(float x)
     return __builtin_bit_cast(uint16_t, static_cast<_Float16>(x));
 }
 
-// A float's bits as an unsigned that orders as the float does (rf_tier_order).
+// A float's bits as an unsigned that orders as the float does (for a top-k by score).
 inline __device__ uint32_t order_key(float score)
 {
     const uint32_t u = __builtin_bit_cast(uint32_t, score);

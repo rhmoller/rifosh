@@ -69,7 +69,7 @@ struct rf_inkling_forward_options {
     uint32_t tier_top;
     /*
      * With tier_top: also add what the keys global attention leaves out would give, from the
-     * tier alone (rf_tier_tail: their approximate logits, values as scaled signs).
+     * tier alone (rf_inkling_tier_tail: their approximate logits, values as scaled signs).
      * rf_inkling_forward_set_tier_tail turns it on and off.
      */
     bool tier_tail;

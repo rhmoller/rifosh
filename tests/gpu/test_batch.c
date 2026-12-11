@@ -474,11 +474,11 @@ static void decode_out_release(struct decode_out *o)
     }
 }
 
-static struct rf_router_f32_args router_args(const struct decode_case *c, const float *w,
-                                             const float *bias, const float *x,
-                                             const struct decode_out *o)
+static struct rf_inkling_router_f32_args router_args(const struct decode_case *c, const float *w,
+                                                     const float *bias, const float *x,
+                                                     const struct decode_out *o)
 {
-    const struct rf_router_f32_args a = {
+    const struct rf_inkling_router_f32_args a = {
         .weights = w,
         .x = x,
         .k = c->k,
@@ -495,8 +495,9 @@ static struct rf_router_f32_args router_args(const struct decode_case *c, const 
     return a;
 }
 
-/* rf_moe_decode against rf_router_f32, rf_moe_matvec_situ_q4_k and rf_moe_matvec_sum_*, for
- * several inputs through the same counters, which must come back as they were. */
+/* rf_inkling_moe_decode against rf_inkling_router_f32, rf_moe_matvec_situ_q4_k and
+ * rf_moe_matvec_sum_*, for several inputs through the same counters, which must come back as they
+ * were. */
 static void check_decode(const struct decode_case *c, uint64_t seed)
 {
     const size_t gate_up_stride = (size_t)2 * c->ff * rf_qtype_row_bytes(RF_Q4_K, c->k);
@@ -511,15 +512,15 @@ static void check_decode(const struct decode_case *c, uint64_t seed)
     const bool q8 = c->down_type == RF_Q8_0;
     for (uint32_t launch = 1; launch <= 4; launch++) {
         float *x = random_device(c->k, seed + 10 + launch, 1.0f);
-        const struct rf_router_f32_args ref = router_args(c, w, bias, x, &want);
-        RF_CHECK(RF_HIP_CHECK(rf_router_f32(&ref, nullptr)));
+        const struct rf_inkling_router_f32_args ref = router_args(c, w, bias, x, &want);
+        RF_CHECK(RF_HIP_CHECK(rf_inkling_router_f32(&ref, nullptr)));
         RF_CHECK(
             RF_HIP_CHECK(rf_moe_matvec_situ_q4_k(gate_up, gate_up_stride, 2 * c->ff, c->k, want.ids,
                                                  c->used, x, 0, 1.5f, 6.0f, want.s, nullptr)));
         RF_CHECK(RF_HIP_CHECK((q8 ? rf_moe_matvec_sum_q8_0 : rf_moe_matvec_sum_q5_0)(
             down, down_stride, c->k, c->ff, want.ids, want.scaled, c->used, want.s, want.out,
             nullptr)));
-        const struct rf_moe_decode_args args = {
+        const struct rf_inkling_moe_decode_args args = {
             .router = router_args(c, w, bias, x, &got),
             .gate_up = gate_up,
             .gate_up_stride = gate_up_stride,
@@ -534,7 +535,7 @@ static void check_decode(const struct decode_case *c, uint64_t seed)
             .counters = counters,
             .launch = launch,
         };
-        RF_CHECK(RF_HIP_CHECK(rf_moe_decode(&args, nullptr)));
+        RF_CHECK(RF_HIP_CHECK(rf_inkling_moe_decode(&args, nullptr)));
         same_bits("decode ids", launch, got.ids, want.ids, c->used * sizeof(int32_t));
         same_bits("decode weights", launch, got.scaled, want.scaled, c->used * sizeof(float));
         same_bits("decode situ", launch, got.s, want.s, (size_t)c->used * c->ff * sizeof(float));
@@ -581,7 +582,7 @@ RF_TEST(moe_decode_rejects_bad_arguments)
     require_gpu();
     float *f = device_alloc(4096);
     uint32_t *counters = device_alloc(RF_INKLING_MOE_DECODE_COUNTERS * sizeof(uint32_t));
-    const struct rf_moe_decode_args good = {
+    const struct rf_inkling_moe_decode_args good = {
         .router = {.weights = f,
                    .x = f,
                    .k = 256,
@@ -602,27 +603,27 @@ RF_TEST(moe_decode_rejects_bad_arguments)
         .counters = counters,
         .launch = 1,
     };
-    struct rf_moe_decode_args a = good;
+    struct rf_inkling_moe_decode_args a = good;
     a.launch = 0;
-    expect_invalid(rf_moe_decode(&a, nullptr));
+    expect_invalid(rf_inkling_moe_decode(&a, nullptr));
     a = good;
     a.router.tokens = 2; /* one token only */
-    expect_invalid(rf_moe_decode(&a, nullptr));
+    expect_invalid(rf_inkling_moe_decode(&a, nullptr));
     a = good;
     a.down_type = RF_Q4_K;
-    expect_invalid(rf_moe_decode(&a, nullptr));
+    expect_invalid(rf_inkling_moe_decode(&a, nullptr));
     a = good;
     a.ff = 96;
-    expect_invalid(rf_moe_decode(&a, nullptr));
+    expect_invalid(rf_inkling_moe_decode(&a, nullptr));
     a = good;
     a.router.k = 300;
-    expect_invalid(rf_moe_decode(&a, nullptr));
+    expect_invalid(rf_inkling_moe_decode(&a, nullptr));
     a = good;
     a.counters = nullptr;
-    expect_invalid(rf_moe_decode(&a, nullptr));
+    expect_invalid(rf_inkling_moe_decode(&a, nullptr));
     a = good;
     a.situ_beta = 0.0f;
-    expect_invalid(rf_moe_decode(&a, nullptr));
+    expect_invalid(rf_inkling_moe_decode(&a, nullptr));
     release(counters);
     release(f);
 }
@@ -636,39 +637,40 @@ RF_TEST(mix_gives_each_token_its_own_bits)
     const uint32_t count = 3;
     const uint32_t columns = 3;
     float *states[3];
-    struct rf_mix_states batch = {.count = count, .tokens = tokens, .stride = N};
+    struct rf_inkling_mix_states batch = {.count = count, .tokens = tokens, .stride = N};
     for (uint32_t i = 0; i < count; i++) {
         states[i] = random_device(tokens * N, 20 + i, ldexpf(1.0f, (int)(3 * i) - 4));
         batch.state[i] = states[i];
     }
     float *query = random_device((size_t)columns * N, 30, 0.2f);
     float *weights = random_device((size_t)columns * N, 31, 2.0f);
-    const struct rf_norm_after norm = {.weight = {weights, weights + N, weights + 2 * N},
-                                       .eps = 1e-6f};
+    const struct rf_inkling_norm_after norm = {.weight = {weights, weights + N, weights + 2 * N},
+                                               .eps = 1e-6f};
     float *out = device_alloc((size_t)tokens * columns * N * sizeof(float));
     float *normed = device_alloc((size_t)tokens * columns * N * sizeof(float));
     float *one = device_alloc((size_t)columns * N * sizeof(float));
     const float scale = 1.0f / sqrtf((float)N);
-    RF_CHECK(RF_HIP_CHECK(rf_mix(batch, query, columns, N, 1e-6f, scale, out, nullptr)));
-    RF_CHECK(
-        RF_HIP_CHECK(rf_mix_norm(batch, query, columns, N, 1e-6f, scale, &norm, normed, nullptr)));
+    RF_CHECK(RF_HIP_CHECK(rf_inkling_mix(batch, query, columns, N, 1e-6f, scale, out, nullptr)));
+    RF_CHECK(RF_HIP_CHECK(
+        rf_inkling_mix_norm(batch, query, columns, N, 1e-6f, scale, &norm, normed, nullptr)));
     for (uint32_t t = 0; t < tokens; t++) {
-        struct rf_mix_states alone = {.count = count};
+        struct rf_inkling_mix_states alone = {.count = count};
         for (uint32_t i = 0; i < count; i++) {
             alone.state[i] = states[i] + (size_t)t * N;
         }
         const size_t at = (size_t)t * columns * N;
-        RF_CHECK(RF_HIP_CHECK(rf_mix(alone, query, columns, N, 1e-6f, scale, one, nullptr)));
-        same_bits("mix", t, out + at, one, (size_t)columns * N * sizeof(float));
         RF_CHECK(
-            RF_HIP_CHECK(rf_mix_norm(alone, query, columns, N, 1e-6f, scale, &norm, one, nullptr)));
+            RF_HIP_CHECK(rf_inkling_mix(alone, query, columns, N, 1e-6f, scale, one, nullptr)));
+        same_bits("mix", t, out + at, one, (size_t)columns * N * sizeof(float));
+        RF_CHECK(RF_HIP_CHECK(
+            rf_inkling_mix_norm(alone, query, columns, N, 1e-6f, scale, &norm, one, nullptr)));
         same_bits("mix + norm", t, normed + at, one, (size_t)columns * N * sizeof(float));
     }
     batch.tokens = RF_TOKENS_MAX + 1;
-    expect_invalid(rf_mix(batch, query, 1, N, 1e-6f, scale, out, nullptr));
+    expect_invalid(rf_inkling_mix(batch, query, 1, N, 1e-6f, scale, out, nullptr));
     batch.tokens = 2;
     batch.stride = N - 4;
-    expect_invalid(rf_mix(batch, query, 1, N, 1e-6f, scale, out, nullptr));
+    expect_invalid(rf_inkling_mix(batch, query, 1, N, 1e-6f, scale, out, nullptr));
     void *all[] = {states[0], states[1], states[2], query, weights, out, normed, one};
     for (size_t i = 0; i < sizeof all / sizeof all[0]; i++) {
         release(all[i]);
@@ -687,43 +689,43 @@ RF_TEST(loop_controller_gives_each_token_its_own_bits)
     float *low = device_alloc((size_t)tokens * rank * sizeof(float));
     float *out = device_alloc((size_t)tokens * N * sizeof(float));
     float *one = device_alloc(N * sizeof(float));
-    struct rf_loop_controller_args a = {.cur = cur,
-                                        .message = message + N,
-                                        .down = w,
-                                        .gain = w + (size_t)rank * N,
-                                        .forget = w + (size_t)2 * rank * N,
-                                        .n = N,
-                                        .rank = rank,
-                                        .eps = 1e-6f,
-                                        .low = low,
-                                        .out = out,
-                                        .tokens = tokens,
-                                        .cur_stride = cur_stride,
-                                        .message_stride = 4 * N};
-    RF_CHECK(RF_HIP_CHECK(rf_loop_controller(&a, nullptr)));
+    struct rf_inkling_loop_controller_args a = {.cur = cur,
+                                                .message = message + N,
+                                                .down = w,
+                                                .gain = w + (size_t)rank * N,
+                                                .forget = w + (size_t)2 * rank * N,
+                                                .n = N,
+                                                .rank = rank,
+                                                .eps = 1e-6f,
+                                                .low = low,
+                                                .out = out,
+                                                .tokens = tokens,
+                                                .cur_stride = cur_stride,
+                                                .message_stride = 4 * N};
+    RF_CHECK(RF_HIP_CHECK(rf_inkling_loop_controller(&a, nullptr)));
     for (uint32_t t = 0; t < tokens; t++) {
-        struct rf_loop_controller_args alone = a;
+        struct rf_inkling_loop_controller_args alone = a;
         alone.cur = cur + t * cur_stride;
         alone.message = message + N + (size_t)t * 4 * N;
         alone.out = one;
         alone.tokens = 1;
         alone.cur_stride = 0;
         alone.message_stride = 0;
-        RF_CHECK(RF_HIP_CHECK(rf_loop_controller(&alone, nullptr)));
+        RF_CHECK(RF_HIP_CHECK(rf_inkling_loop_controller(&alone, nullptr)));
         same_bits("controller", t, out + (size_t)t * N, one, N * sizeof(float));
     }
     a.cur_stride = N + 2; /* not a whole number of float4s */
-    expect_invalid(rf_loop_controller(&a, nullptr));
+    expect_invalid(rf_inkling_loop_controller(&a, nullptr));
     a.cur_stride = N;
     a.tokens = RF_TOKENS_MAX + 1;
-    expect_invalid(rf_loop_controller(&a, nullptr));
+    expect_invalid(rf_inkling_loop_controller(&a, nullptr));
     void *all[] = {cur, message, w, low, out, one};
     for (size_t i = 0; i < sizeof all / sizeof all[0]; i++) {
         release(all[i]);
     }
 }
 
-/* The f16 copies a prefill's GEMMs take (rf_norm_after.out16, normed16): the bits rf_to_f16
+/* The f16 copies a prefill's GEMMs take (rf_inkling_norm_after.out16, normed16): the bits rf_to_f16
  * gives from the f32 outputs, which it would otherwise be run on. */
 RF_TEST(f16_copies_are_the_outputs_rounded)
 {
@@ -738,12 +740,12 @@ RF_TEST(f16_copies_are_the_outputs_rounded)
     float *out = device_alloc(values * sizeof(float));
     uint16_t *out16 = device_alloc(values * sizeof(uint16_t));
     uint16_t *want16 = device_alloc(values * sizeof(uint16_t));
-    const struct rf_mix_states batch = {
+    const struct rf_inkling_mix_states batch = {
         .count = 2, .tokens = tokens, .stride = N, .state = {states[0], states[1]}};
-    const struct rf_norm_after norm = {
+    const struct rf_inkling_norm_after norm = {
         .weight = {weights, weights + N, weights + 2 * N}, .eps = 1e-6f, .out16 = out16};
-    RF_CHECK(
-        RF_HIP_CHECK(rf_mix_norm(batch, query, columns, N, 1e-6f, 0.02f, &norm, out, nullptr)));
+    RF_CHECK(RF_HIP_CHECK(
+        rf_inkling_mix_norm(batch, query, columns, N, 1e-6f, 0.02f, &norm, out, nullptr)));
     for (uint32_t j = 0; j < columns; j++) { /* column j's tokens together in out16 */
         RF_CHECK(RF_HIP_CHECK(rf_to_f16(out + (size_t)j * N, (size_t)columns * N, tokens, N,
                                         want16 + (size_t)j * tokens * N, N, nullptr)));
@@ -754,23 +756,23 @@ RF_TEST(f16_copies_are_the_outputs_rounded)
     float *w = random_device((size_t)3 * rank * N, 44, 0.05f);
     float *low = device_alloc((size_t)tokens * rank * sizeof(float));
     float *normed = device_alloc((size_t)tokens * N * sizeof(float));
-    const struct rf_loop_controller_args a = {.cur = states[0],
-                                              .message = states[1],
-                                              .down = w,
-                                              .gain = w + (size_t)rank * N,
-                                              .forget = w + (size_t)2 * rank * N,
-                                              .n = N,
-                                              .rank = rank,
-                                              .eps = 1e-6f,
-                                              .low = low,
-                                              .out = out,
-                                              .tokens = tokens,
-                                              .norm_weight = weights,
-                                              .norm_eps = 1e-6f,
-                                              .normed = normed,
-                                              .normed16 = out16,
-                                              .tiled = true};
-    RF_CHECK(RF_HIP_CHECK(rf_loop_controller(&a, nullptr)));
+    const struct rf_inkling_loop_controller_args a = {.cur = states[0],
+                                                      .message = states[1],
+                                                      .down = w,
+                                                      .gain = w + (size_t)rank * N,
+                                                      .forget = w + (size_t)2 * rank * N,
+                                                      .n = N,
+                                                      .rank = rank,
+                                                      .eps = 1e-6f,
+                                                      .low = low,
+                                                      .out = out,
+                                                      .tokens = tokens,
+                                                      .norm_weight = weights,
+                                                      .norm_eps = 1e-6f,
+                                                      .normed = normed,
+                                                      .normed16 = out16,
+                                                      .tiled = true};
+    RF_CHECK(RF_HIP_CHECK(rf_inkling_loop_controller(&a, nullptr)));
     RF_CHECK(RF_HIP_CHECK(rf_to_f16(normed, N, tokens, N, want16, N, nullptr)));
     same_bits("controller + norm, f16", 0, out16, want16, (size_t)tokens * N * sizeof(uint16_t));
     void *all[] = {states[0], states[1], query, weights, out, out16, want16, w, low, normed};
@@ -822,14 +824,14 @@ struct bf16_case {
 };
 
 /* Controller c on the F32 weights or the BF16 ones, into buf (out, normed, low). */
-static struct rf_loop_controller_args bf16_case_args(const struct bf16_case *k, size_t c, bool bf16,
-                                                     float *const buf[3])
+static struct rf_inkling_loop_controller_args bf16_case_args(const struct bf16_case *k, size_t c,
+                                                             bool bf16, float *const buf[3])
 {
     const size_t per = (size_t)3 * BF16_RANK * N;
     const void *w = bf16 ? (const void *)(k->narrow + c * per) : (const void *)(k->wide + c * per);
     const size_t weight = bf16 ? sizeof(uint16_t) : sizeof(float);
     const bool norm = k->norm_weight != nullptr;
-    return (struct rf_loop_controller_args){
+    return (struct rf_inkling_loop_controller_args){
         .cur = k->cur + c * N,
         .message = k->message + c * N,
         .down = w,
@@ -874,7 +876,7 @@ static void check_bf16_controllers(uint32_t tokens, bool norm)
     const size_t outs = (size_t)tokens * N * sizeof(float);
     const size_t lows = (size_t)tokens * BF16_RANK * sizeof(float);
     float *buf[2][BF16_CONTROLLERS][3]; /* [F32, BF16][controller][out, normed, low] */
-    struct rf_loop_controller_args args[2][BF16_CONTROLLERS];
+    struct rf_inkling_loop_controller_args args[2][BF16_CONTROLLERS];
     for (int half = 0; half < 2; half++) {
         for (size_t c = 0; c < BF16_CONTROLLERS; c++) {
             buf[half][c][0] = device_alloc(outs);
@@ -883,9 +885,9 @@ static void check_bf16_controllers(uint32_t tokens, bool norm)
             args[half][c] = bf16_case_args(&k, c, half == 1, buf[half][c]);
         }
     }
-    RF_CHECK(RF_HIP_CHECK(rf_loop_controllers(args[1], BF16_CONTROLLERS, nullptr)));
+    RF_CHECK(RF_HIP_CHECK(rf_inkling_loop_controllers(args[1], BF16_CONTROLLERS, nullptr)));
     for (unsigned c = 0; c < BF16_CONTROLLERS; c++) {
-        RF_CHECK(RF_HIP_CHECK(rf_loop_controller(&args[0][c], nullptr)));
+        RF_CHECK(RF_HIP_CHECK(rf_inkling_loop_controller(&args[0][c], nullptr)));
         same_bits("bf16 controller: out", c, buf[1][c][0], buf[0][c][0], outs);
         same_bits("bf16 controller: low", c, buf[1][c][2], buf[0][c][2], lows);
         if (norm) {
@@ -894,13 +896,13 @@ static void check_bf16_controllers(uint32_t tokens, bool norm)
     }
     /* BF16 only where they share a launch: not one alone, not with F32 ones, not without
      * counters */
-    expect_invalid(rf_loop_controller(&args[1][0], nullptr));
-    expect_invalid(rf_loop_controllers(args[1], 1, nullptr));
+    expect_invalid(rf_inkling_loop_controller(&args[1][0], nullptr));
+    expect_invalid(rf_inkling_loop_controllers(args[1], 1, nullptr));
     args[1][1] = args[0][1];
-    expect_invalid(rf_loop_controllers(args[1], BF16_CONTROLLERS, nullptr));
+    expect_invalid(rf_inkling_loop_controllers(args[1], BF16_CONTROLLERS, nullptr));
     args[1][1] = bf16_case_args(&k, 1, true, buf[1][1]);
     args[1][2].counters = nullptr;
-    expect_invalid(rf_loop_controllers(args[1], BF16_CONTROLLERS, nullptr));
+    expect_invalid(rf_inkling_loop_controllers(args[1], BF16_CONTROLLERS, nullptr));
     for (int half = 0; half < 2; half++) {
         for (size_t c = 0; c < BF16_CONTROLLERS; c++) {
             for (int b = 0; b < 3; b++) {
@@ -923,7 +925,7 @@ RF_TEST(bf16_controllers_give_the_f32_ones_bits)
     check_bf16_controllers(8, true);
 }
 
-/* Three controllers in one launch (rf_loop_controllers) against each alone: the same out,
+/* Three controllers in one launch (rf_inkling_loop_controllers) against each alone: the same out,
  * normed and low, twice in a row on the same counters (which it must leave at 0). */
 static void check_controllers(uint32_t tokens, bool norm)
 {
@@ -940,14 +942,14 @@ static void check_controllers(uint32_t tokens, bool norm)
                                               RF_INKLING_CONTROL_COUNTERS * sizeof(uint32_t))));
     const size_t outs = (size_t)tokens * N;
     float *buf[2][3][3]; /* [run: together, alone][controller][out, normed, low] */
-    struct rf_loop_controller_args args[2][3];
+    struct rf_inkling_loop_controller_args args[2][3];
     for (uint32_t r = 0; r < 2; r++) {
         for (uint32_t c = 0; c < 3; c++) {
             const float *wc = w + (size_t)c * 3 * rank * N;
             buf[r][c][0] = device_alloc(outs * sizeof(float));
             buf[r][c][1] = device_alloc(outs * sizeof(float));
             buf[r][c][2] = device_alloc((size_t)tokens * rank * sizeof(float));
-            args[r][c] = (struct rf_loop_controller_args){
+            args[r][c] = (struct rf_inkling_loop_controller_args){
                 .cur = cur + (size_t)c * N,
                 .message = message + (size_t)c * N,
                 .down = wc,
@@ -968,9 +970,9 @@ static void check_controllers(uint32_t tokens, bool norm)
         }
     }
     for (int twice = 0; twice < 2; twice++) {
-        RF_CHECK(RF_HIP_CHECK(rf_loop_controllers(args[0], 3, nullptr)));
+        RF_CHECK(RF_HIP_CHECK(rf_inkling_loop_controllers(args[0], 3, nullptr)));
         for (uint32_t c = 0; c < 3; c++) {
-            RF_CHECK(RF_HIP_CHECK(rf_loop_controller(&args[1][c], nullptr)));
+            RF_CHECK(RF_HIP_CHECK(rf_inkling_loop_controller(&args[1][c], nullptr)));
             same_bits("controllers: out", c, buf[0][c][0], buf[1][c][0], outs * sizeof(float));
             same_bits("controllers: low", c, buf[0][c][2], buf[1][c][2],
                       (size_t)tokens * rank * sizeof(float));
@@ -981,8 +983,8 @@ static void check_controllers(uint32_t tokens, bool norm)
         }
     }
     args[0][1].counters = args[0][0].counters; /* shared counters: one after another, still */
-    RF_CHECK(RF_HIP_CHECK(rf_loop_controllers(args[0], 3, nullptr)));
-    expect_invalid(rf_loop_controllers(args[0], RF_INKLING_CONTROLLERS_MAX + 1, nullptr));
+    RF_CHECK(RF_HIP_CHECK(rf_inkling_loop_controllers(args[0], 3, nullptr)));
+    expect_invalid(rf_inkling_loop_controllers(args[0], RF_INKLING_CONTROLLERS_MAX + 1, nullptr));
     for (uint32_t r = 0; r < 2; r++) {
         for (uint32_t c = 0; c < 3; c++) {
             for (uint32_t k = 0; k < 3; k++) {
@@ -1022,19 +1024,19 @@ static void check_conv(bool taps, bool add, uint32_t tokens)
     float *backup = device_alloc((size_t)channels * RF_INKLING_CONV_BACKUP * sizeof(float));
     float *y = device_alloc((size_t)tokens * channels * sizeof(float));
     float *sum = device_alloc((size_t)tokens * channels * sizeof(float));
-    const struct rf_conv_args batch = {.x = x,
-                                       .weight = weight,
-                                       .taps = tap,
-                                       .heads = heads,
-                                       .history = history,
-                                       .backup = keep ? backup : nullptr,
-                                       .channels = channels,
-                                       .inv_scale = 1.0f / 3.0f,
-                                       .y = y,
-                                       .base = add ? base : nullptr,
-                                       .sum = add ? sum : nullptr,
-                                       .tokens = tokens};
-    RF_CHECK(RF_HIP_CHECK(rf_short_conv(&batch, nullptr)));
+    const struct rf_inkling_conv_args batch = {.x = x,
+                                               .weight = weight,
+                                               .taps = tap,
+                                               .heads = heads,
+                                               .history = history,
+                                               .backup = keep ? backup : nullptr,
+                                               .channels = channels,
+                                               .inv_scale = 1.0f / 3.0f,
+                                               .y = y,
+                                               .base = add ? base : nullptr,
+                                               .sum = add ? sum : nullptr,
+                                               .tokens = tokens};
+    RF_CHECK(RF_HIP_CHECK(rf_inkling_short_conv(&batch, nullptr)));
 
     /* one at a time, from the same start; the history after each token kept */
     float *h = device_alloc((size_t)channels * 3 * sizeof(float));
@@ -1045,17 +1047,18 @@ static void check_conv(bool taps, bool add, uint32_t tokens)
     RF_CHECK(RF_HIP_CHECK(hipMemcpy(h, start, h_bytes, hipMemcpyDeviceToDevice)));
     RF_CHECK(RF_HIP_CHECK(hipMemcpy(after, start, h_bytes, hipMemcpyDeviceToDevice)));
     for (uint32_t t = 0; t < tokens; t++) {
-        const struct rf_conv_args one = {.x = x + (size_t)t * channels,
-                                         .weight = weight,
-                                         .taps = taps ? tap + (size_t)t * heads * 4 : nullptr,
-                                         .heads = heads,
-                                         .history = h,
-                                         .channels = channels,
-                                         .inv_scale = 1.0f / 3.0f,
-                                         .y = y1,
-                                         .base = add ? base + (size_t)t * channels : nullptr,
-                                         .sum = add ? sum1 : nullptr};
-        RF_CHECK(RF_HIP_CHECK(rf_short_conv(&one, nullptr)));
+        const struct rf_inkling_conv_args one = {
+            .x = x + (size_t)t * channels,
+            .weight = weight,
+            .taps = taps ? tap + (size_t)t * heads * 4 : nullptr,
+            .heads = heads,
+            .history = h,
+            .channels = channels,
+            .inv_scale = 1.0f / 3.0f,
+            .y = y1,
+            .base = add ? base + (size_t)t * channels : nullptr,
+            .sum = add ? sum1 : nullptr};
+        RF_CHECK(RF_HIP_CHECK(rf_inkling_short_conv(&one, nullptr)));
         same_bits("conv", t, y + (size_t)t * channels, y1, channels * sizeof(float));
         if (add) {
             same_bits("conv + add", t, sum + (size_t)t * channels, sum1, channels * sizeof(float));
@@ -1065,18 +1068,19 @@ static void check_conv(bool taps, bool add, uint32_t tokens)
     }
     same_bits("history after the batch", tokens, history, h, h_bytes);
     for (uint32_t accepted = 0; keep && accepted <= tokens; accepted++) {
-        RF_CHECK(RF_HIP_CHECK(rf_conv_rollback(history, backup, channels, accepted, nullptr)));
+        RF_CHECK(
+            RF_HIP_CHECK(rf_inkling_conv_rollback(history, backup, channels, accepted, nullptr)));
         same_bits("rolled back history", accepted, history, after + (size_t)accepted * channels * 3,
                   h_bytes);
     }
     if (keep) { /* a backup holds at most a batch */
-        struct rf_conv_args more = batch;
+        struct rf_inkling_conv_args more = batch;
         more.tokens = RF_BATCH_MAX + 1;
-        expect_invalid(rf_short_conv(&more, nullptr));
+        expect_invalid(rf_inkling_short_conv(&more, nullptr));
     } else { /* more than a batch goes in parallel: not in place */
-        struct rf_conv_args in_place = batch;
+        struct rf_inkling_conv_args in_place = batch;
         in_place.y = x;
-        expect_invalid(rf_short_conv(&in_place, nullptr));
+        expect_invalid(rf_inkling_short_conv(&in_place, nullptr));
     }
     void *all[] = {x, weight, tap, base, history, start, backup, y, sum, h, after, y1, sum1};
     for (size_t i = 0; i < sizeof all / sizeof all[0]; i++) {
@@ -1150,19 +1154,19 @@ static void check_prep(uint32_t tokens, bool out_of_place)
         RF_CHECK(RF_HIP_CHECK(
             hipMemcpy(copies[i].to, copies[i].from, copies[i].bytes, hipMemcpyDeviceToDevice)));
     }
-    struct rf_attention_prep_args a = {.q_scale = q_scale,
-                                       .k_conv = k_conv,
-                                       .v_conv = v_conv,
-                                       .rel_scale = rel_scale,
-                                       .heads = HEADS,
-                                       .heads_kv = HEADS_KV,
-                                       .n_rel = REL,
-                                       .qk_threshold = 3.5f,
-                                       .rel_threshold = 2.0f,
-                                       .conv_scale = 1.0f / 3.0f,
-                                       .v_eps = 1e-6f};
+    struct rf_inkling_attention_prep_args a = {.q_scale = q_scale,
+                                               .k_conv = k_conv,
+                                               .v_conv = v_conv,
+                                               .rel_scale = rel_scale,
+                                               .heads = HEADS,
+                                               .heads_kv = HEADS_KV,
+                                               .n_rel = REL,
+                                               .qk_threshold = 3.5f,
+                                               .rel_threshold = 2.0f,
+                                               .conv_scale = 1.0f / 3.0f,
+                                               .v_eps = 1e-6f};
     for (uint32_t t = 0; t < tokens; t++) {
-        struct rf_attention_prep_args one = a;
+        struct rf_inkling_attention_prep_args one = a;
         one.q = q1 + t * q_n;
         one.k = k1 + t * kv_n;
         one.v = v1 + t * kv_n;
@@ -1174,7 +1178,7 @@ static void check_prep(uint32_t tokens, bool out_of_place)
         one.k_cache = k_cache1 + t * kv_n;
         one.v_cache = v_cache1 + t * kv_n;
         one.tau[0] = host_tau[t];
-        RF_CHECK(RF_HIP_CHECK(rf_attention_prep(&one, nullptr)));
+        RF_CHECK(RF_HIP_CHECK(rf_inkling_attention_prep(&one, nullptr)));
     }
     for (uint32_t t = 0; t < tokens && t < RF_BATCH_MAX; t++) {
         a.tau[t] = host_tau[t];
@@ -1193,7 +1197,7 @@ static void check_prep(uint32_t tokens, bool out_of_place)
     a.k_cache = k_cache;
     a.v_cache = v_cache;
     a.tokens = tokens;
-    RF_CHECK(RF_HIP_CHECK(rf_attention_prep(&a, nullptr)));
+    RF_CHECK(RF_HIP_CHECK(rf_inkling_attention_prep(&a, nullptr)));
     same_bits("prep q", tokens, q, q1, tokens * q_n * sizeof(float));
     same_bits("prep k", tokens, a.k, k1, tokens * kv_n * sizeof(float));
     same_bits("prep v", tokens, a.v, v1, tokens * kv_n * sizeof(float));
@@ -1202,21 +1206,21 @@ static void check_prep(uint32_t tokens, bool out_of_place)
     same_bits("prep v history", tokens, v_hist, v_hist1, kv_n * 3 * sizeof(float));
     same_bits("prep k cache", tokens, k_cache, k_cache1, tokens * kv_n * sizeof(uint16_t));
     same_bits("prep v cache", tokens, v_cache, v_cache1, tokens * kv_n * sizeof(uint16_t));
-    struct rf_attention_prep_args bad = a;
+    struct rf_inkling_attention_prep_args bad = a;
     bad.tokens = (out_of_place ? RF_TOKENS_MAX : RF_BATCH_MAX) + 1;
-    expect_invalid(rf_attention_prep(&bad, nullptr));
+    expect_invalid(rf_inkling_attention_prep(&bad, nullptr));
     if (out_of_place) {
         bad = a;
         bad.v_in = nullptr; /* both or neither */
-        expect_invalid(rf_attention_prep(&bad, nullptr));
+        expect_invalid(rf_inkling_attention_prep(&bad, nullptr));
         bad = a;
         bad.k_backup = k_out; /* no rollback out of place */
-        expect_invalid(rf_attention_prep(&bad, nullptr));
+        expect_invalid(rf_inkling_attention_prep(&bad, nullptr));
     }
     if (tokens > RF_BATCH_MAX) {
         bad = a;
         bad.tau_tokens = nullptr; /* more than a batch needs tau per token */
-        expect_invalid(rf_attention_prep(&bad, nullptr));
+        expect_invalid(rf_inkling_attention_prep(&bad, nullptr));
     }
     void *all[] = {q,         k,      v,      rel,     k_taps,  v_taps,   k_hist,  v_hist, q_scale,
                    rel_scale, k_conv, v_conv, k_cache, v_cache, k_out,    v_out,   tau,    q1,
@@ -1235,7 +1239,7 @@ RF_TEST(attention_prep_gives_each_token_its_own_bits)
     check_prep(4 * RF_BATCH_MAX + 3, true); /* chunks side by side */
 }
 
-/* rf_attention's scratch and counters, for up to `keys` keys and a batch. */
+/* rf_inkling_attention's scratch and counters, for up to `keys` keys and a batch. */
 struct attention_scratch {
     float *floats;
     size_t n;
@@ -1245,7 +1249,7 @@ struct attention_scratch {
 static struct attention_scratch attention_scratch(uint32_t n_head, uint32_t n_head_kv,
                                                   uint32_t keys, uint32_t queries)
 {
-    struct attention_scratch s = {.n = rf_attention_scratch(n_head, keys, queries)};
+    struct attention_scratch s = {.n = rf_inkling_attention_scratch(n_head, keys, queries)};
     void *floats = nullptr;
     void *counters = nullptr;
     const size_t n_counters = (size_t)RF_INKLING_ATTENTION_GROUPS * n_head_kv;
@@ -1283,7 +1287,7 @@ static uint32_t *tier_thresholds(size_t heads)
         abort();
     }
     for (size_t i = 0; i < heads; i++) {
-        host[i] = i % 4 == 0 ? 0U : rf_tier_order(levels[i % 4]);
+        host[i] = i % 4 == 0 ? 0U : rf_inkling_tier_order(levels[i % 4]);
     }
     uint32_t *threshold = device_alloc(heads * sizeof *threshold);
     upload_to(threshold, host, heads * sizeof *host);
@@ -1343,34 +1347,34 @@ static void check_attention(struct attention_case c)
     const size_t heads = (size_t)queries * HEADS;
     float *scores = c.tier ? random_device(heads * stride, 6, 1.0f) : nullptr;
     uint32_t *threshold = c.tier ? tier_thresholds(heads) : nullptr;
-    struct rf_attention_args a = {.q = q,
-                                  .k_cache = k_cache,
-                                  .v_cache = v_cache,
-                                  .n_keys = keys,
-                                  .n_head = HEADS,
-                                  .n_head_kv = HEADS_KV,
-                                  .window = window,
-                                  .rel_bias = rel_bias,
-                                  .rel = rel,
-                                  .n_rel = REL,
-                                  .extent = 8,
-                                  .sink = sink,
-                                  .scale = 0.088f,
-                                  .out = out,
-                                  .gate = with_gate ? gate : nullptr,
-                                  .gated = with_gate ? gated : nullptr,
-                                  .n_queries = queries,
-                                  .ring = ring ? rows : 0,
-                                  .scratch = scratch.floats,
-                                  .scratch_floats = scratch.n,
-                                  .counters = scratch.counters,
-                                  .scores = scores,
-                                  .scores_stride = stride,
-                                  .threshold = threshold,
-                                  .recent = c.tier ? 64 : 0};
-    RF_CHECK(RF_HIP_CHECK(rf_attention(&a, nullptr)));
+    struct rf_inkling_attention_args a = {.q = q,
+                                          .k_cache = k_cache,
+                                          .v_cache = v_cache,
+                                          .n_keys = keys,
+                                          .n_head = HEADS,
+                                          .n_head_kv = HEADS_KV,
+                                          .window = window,
+                                          .rel_bias = rel_bias,
+                                          .rel = rel,
+                                          .n_rel = REL,
+                                          .extent = 8,
+                                          .sink = sink,
+                                          .scale = 0.088f,
+                                          .out = out,
+                                          .gate = with_gate ? gate : nullptr,
+                                          .gated = with_gate ? gated : nullptr,
+                                          .n_queries = queries,
+                                          .ring = ring ? rows : 0,
+                                          .scratch = scratch.floats,
+                                          .scratch_floats = scratch.n,
+                                          .counters = scratch.counters,
+                                          .scores = scores,
+                                          .scores_stride = stride,
+                                          .threshold = threshold,
+                                          .recent = c.tier ? 64 : 0};
+    RF_CHECK(RF_HIP_CHECK(rf_inkling_attention(&a, nullptr)));
     for (uint32_t t = 0; t < queries; t++) {
-        struct rf_attention_args alone = a;
+        struct rf_inkling_attention_args alone = a;
         alone.q = q + t * q_n;
         alone.rel = rel + (size_t)t * HEADS * REL;
         alone.sink = sink + (size_t)t * HEADS;
@@ -1383,7 +1387,7 @@ static void check_attention(struct attention_case c)
             alone.scores = scores + (size_t)t * HEADS * stride;
             alone.threshold = threshold + (size_t)t * HEADS;
         }
-        RF_CHECK(RF_HIP_CHECK(rf_attention(&alone, nullptr)));
+        RF_CHECK(RF_HIP_CHECK(rf_inkling_attention(&alone, nullptr)));
         same_bits("attention", t, out + t * q_n, one, q_n * sizeof(float));
         if (with_gate) {
             same_bits("gated attention", t, gated + t * q_n, gated1, q_n * sizeof(float));
@@ -1395,13 +1399,13 @@ static void check_attention(struct attention_case c)
     }
     if (ring) { /* one more query would overwrite a key the first still needs */
         a.n_queries = queries + 1;
-        expect_invalid(rf_attention(&a, nullptr));
+        expect_invalid(rf_inkling_attention(&a, nullptr));
     }
     a.n_queries = RF_TOKENS_MAX + 1;
-    expect_invalid(rf_attention(&a, nullptr));
+    expect_invalid(rf_inkling_attention(&a, nullptr));
     a.n_queries = 2;
     a.n_keys = RF_INKLING_ATTENTION_MAX_KEYS;
-    expect_invalid(rf_attention(&a, nullptr));
+    expect_invalid(rf_inkling_attention(&a, nullptr));
     free(host_cache[0]);
     free(host_cache[1]);
     void *all[] = {k_cache, v_cache, q, rel, rel_bias, sink, gate, out, gated, one, gated1};
@@ -1467,27 +1471,28 @@ RF_TEST(router_gives_each_token_its_own_bits_and_groups_the_picks)
     uint32_t *counter = device_alloc(sizeof(uint32_t));
     struct rf_moe_groups *groups = device_alloc(sizeof *groups);
     struct rf_moe_groups *groups1 = device_alloc(sizeof *groups1);
-    const struct rf_router_f32_args a = {.weights = w,
-                                         .x = x,
-                                         .k = K,
-                                         .bias = bias,
-                                         .n_expert = E,
-                                         .n_used = used,
-                                         .scale = 2.5f,
-                                         .logits = logits,
-                                         .probs = probs,
-                                         .ids = ids,
-                                         .norm = norm,
-                                         .scaled = scaled,
-                                         .counter = counter,
-                                         .tokens = TOKENS,
-                                         .x_stride = stride,
-                                         .groups = groups};
-    RF_CHECK(RF_HIP_CHECK(rf_router_f32(&a, nullptr)));
+    const struct rf_inkling_router_f32_args a = {.weights = w,
+                                                 .x = x,
+                                                 .k = K,
+                                                 .bias = bias,
+                                                 .n_expert = E,
+                                                 .n_used = used,
+                                                 .scale = 2.5f,
+                                                 .logits = logits,
+                                                 .probs = probs,
+                                                 .ids = ids,
+                                                 .norm = norm,
+                                                 .scaled = scaled,
+                                                 .counter = counter,
+                                                 .tokens = TOKENS,
+                                                 .x_stride = stride,
+                                                 .groups = groups};
+    RF_CHECK(RF_HIP_CHECK(rf_inkling_router_f32(&a, nullptr)));
     /* the separate router over the batch's logits, and the grouping on its own */
     int32_t *ids1 = device_alloc((size_t)TOKENS * used * sizeof(int32_t));
     float *norm1 = device_alloc((size_t)TOKENS * used * sizeof(float));
-    RF_CHECK(RF_HIP_CHECK(rf_router(logits, bias, E, used, TOKENS, nullptr, ids1, norm1, nullptr)));
+    RF_CHECK(RF_HIP_CHECK(
+        rf_inkling_router(logits, bias, E, used, TOKENS, nullptr, ids1, norm1, nullptr)));
     RF_CHECK(RF_HIP_CHECK(rf_moe_group(ids, TOKENS * used, groups1, nullptr)));
     same_bits("router ids", 0, ids1, ids, (size_t)TOKENS * used * sizeof(int32_t));
     same_bits("router norm", 0, norm1, norm, (size_t)TOKENS * used * sizeof(float));
@@ -1495,7 +1500,7 @@ RF_TEST(router_gives_each_token_its_own_bits_and_groups_the_picks)
     float *one = device_alloc((size_t)E * sizeof(float));
     float *scaled1 = device_alloc(used * sizeof(float));
     for (uint32_t t = 0; t < TOKENS; t++) {
-        struct rf_router_f32_args alone = a;
+        struct rf_inkling_router_f32_args alone = a;
         alone.x = x + t * stride;
         alone.tokens = 1;
         alone.x_stride = 0;
@@ -1505,7 +1510,7 @@ RF_TEST(router_gives_each_token_its_own_bits_and_groups_the_picks)
         alone.norm = norm1;
         alone.scaled = scaled1;
         alone.groups = nullptr;
-        RF_CHECK(RF_HIP_CHECK(rf_router_f32(&alone, nullptr)));
+        RF_CHECK(RF_HIP_CHECK(rf_inkling_router_f32(&alone, nullptr)));
         same_bits("router logits", t, logits + (size_t)t * E, one, E * sizeof(float));
         same_bits("router ids", t, ids + (size_t)t * used, ids1, used * sizeof(int32_t));
         same_bits("router scaled", t, scaled + (size_t)t * used, scaled1, used * sizeof(float));
@@ -1513,9 +1518,9 @@ RF_TEST(router_gives_each_token_its_own_bits_and_groups_the_picks)
     uint32_t left = 1;
     RF_CHECK(RF_HIP_CHECK(hipMemcpy(&left, counter, sizeof left, hipMemcpyDeviceToHost)));
     RF_CHECK_UINT_EQ(left, 0);
-    struct rf_router_f32_args too_many = a;
+    struct rf_inkling_router_f32_args too_many = a;
     too_many.tokens = RF_BATCH_MAX + 1;
-    expect_invalid(rf_router_f32(&too_many, nullptr));
+    expect_invalid(rf_inkling_router_f32(&too_many, nullptr));
     void *all[] = {w,       bias,   x,       logits, probs, ids, norm,   scaled,
                    counter, groups, groups1, ids1,   norm1, one, scaled1};
     for (size_t i = 0; i < sizeof all / sizeof all[0]; i++) {
@@ -1547,29 +1552,29 @@ RF_TEST(router_breaks_ties_in_a_batch_as_alone)
     float *scaled = device_alloc((size_t)TOKENS * PICKED * sizeof(float));
     uint32_t *counter = device_alloc(sizeof(uint32_t));
     int32_t *ids1 = device_alloc(PICKED * sizeof(int32_t));
-    const struct rf_router_f32_args a = {.weights = w,
-                                         .x = x,
-                                         .k = K,
-                                         .n_expert = E,
-                                         .n_used = PICKED,
-                                         .scale = 1.0f,
-                                         .logits = logits,
-                                         .ids = ids,
-                                         .norm = norm,
-                                         .scaled = scaled,
-                                         .counter = counter,
-                                         .tokens = TOKENS};
-    RF_CHECK(RF_HIP_CHECK(rf_router_f32(&a, nullptr)));
+    const struct rf_inkling_router_f32_args a = {.weights = w,
+                                                 .x = x,
+                                                 .k = K,
+                                                 .n_expert = E,
+                                                 .n_used = PICKED,
+                                                 .scale = 1.0f,
+                                                 .logits = logits,
+                                                 .ids = ids,
+                                                 .norm = norm,
+                                                 .scaled = scaled,
+                                                 .counter = counter,
+                                                 .tokens = TOKENS};
+    RF_CHECK(RF_HIP_CHECK(rf_inkling_router_f32(&a, nullptr)));
     int32_t host[TOKENS * PICKED];
     RF_CHECK(RF_HIP_CHECK(hipMemcpy(host, ids, sizeof host, hipMemcpyDeviceToHost)));
     for (uint32_t t = 0; t < TOKENS; t++) {
         const int32_t *mine = host + (size_t)t * PICKED; /* the best pair first */
         RF_CHECK(mine[0] % 2 == 0 && mine[1] == mine[0] + 1);
-        struct rf_router_f32_args alone = a;
+        struct rf_inkling_router_f32_args alone = a;
         alone.x = x + (size_t)t * K;
         alone.tokens = 1;
         alone.ids = ids1;
-        RF_CHECK(RF_HIP_CHECK(rf_router_f32(&alone, nullptr)));
+        RF_CHECK(RF_HIP_CHECK(rf_inkling_router_f32(&alone, nullptr)));
         same_bits("tied router ids", t, ids + (size_t)t * PICKED, ids1, PICKED * sizeof(int32_t));
     }
     void *all[] = {w, x, logits, ids, norm, scaled, counter, ids1};
@@ -1597,33 +1602,33 @@ RF_TEST(router_takes_any_number_of_tokens_without_groups)
     float *norm = device_alloc((size_t)TOKENS * PICKED * sizeof(float));
     float *scaled = device_alloc((size_t)TOKENS * PICKED * sizeof(float));
     uint32_t *counter = device_alloc(CHUNKS * sizeof(uint32_t));
-    const struct rf_router_f32_args a = {.weights = w,
-                                         .x = x,
-                                         .k = K,
-                                         .bias = bias,
-                                         .n_expert = E,
-                                         .n_used = PICKED,
-                                         .scale = 2.5f,
-                                         .logits = logits,
-                                         .ids = ids,
-                                         .norm = norm,
-                                         .scaled = scaled,
-                                         .counter = counter,
-                                         .tokens = TOKENS};
-    RF_CHECK(RF_HIP_CHECK(rf_router_f32(&a, nullptr)));
+    const struct rf_inkling_router_f32_args a = {.weights = w,
+                                                 .x = x,
+                                                 .k = K,
+                                                 .bias = bias,
+                                                 .n_expert = E,
+                                                 .n_used = PICKED,
+                                                 .scale = 2.5f,
+                                                 .logits = logits,
+                                                 .ids = ids,
+                                                 .norm = norm,
+                                                 .scaled = scaled,
+                                                 .counter = counter,
+                                                 .tokens = TOKENS};
+    RF_CHECK(RF_HIP_CHECK(rf_inkling_router_f32(&a, nullptr)));
     float *one = device_alloc((size_t)E * sizeof(float));
     int32_t *ids1 = device_alloc(PICKED * sizeof(int32_t));
     float *norm1 = device_alloc(PICKED * sizeof(float));
     float *scaled1 = device_alloc(PICKED * sizeof(float));
     for (uint32_t t = 0; t < TOKENS; t++) {
-        struct rf_router_f32_args alone = a;
+        struct rf_inkling_router_f32_args alone = a;
         alone.x = x + (size_t)t * K;
         alone.tokens = 1;
         alone.logits = one;
         alone.ids = ids1;
         alone.norm = norm1;
         alone.scaled = scaled1;
-        RF_CHECK(RF_HIP_CHECK(rf_router_f32(&alone, nullptr)));
+        RF_CHECK(RF_HIP_CHECK(rf_inkling_router_f32(&alone, nullptr)));
         same_bits("router logits", t, logits + (size_t)t * E, one, E * sizeof(float));
         same_bits("router ids", t, ids + (size_t)t * PICKED, ids1, PICKED * sizeof(int32_t));
         same_bits("router scaled", t, scaled + (size_t)t * PICKED, scaled1, PICKED * sizeof(float));
@@ -1633,9 +1638,9 @@ RF_TEST(router_takes_any_number_of_tokens_without_groups)
     for (uint32_t c = 0; c < CHUNKS; c++) {
         RF_CHECK_UINT_EQ(left[c], 0);
     }
-    struct rf_router_f32_args too_many = a;
+    struct rf_inkling_router_f32_args too_many = a;
     too_many.tokens = RF_TOKENS_MAX + 1;
-    expect_invalid(rf_router_f32(&too_many, nullptr));
+    expect_invalid(rf_inkling_router_f32(&too_many, nullptr));
     void *all[] = {w, bias, x, logits, ids, norm, scaled, counter, one, ids1, norm1, scaled1};
     for (size_t i = 0; i < sizeof all / sizeof all[0]; i++) {
         release(all[i]);

@@ -1,5 +1,5 @@
-// One token's experts in one launch (rf_moe_decode, rf_ops.h): the router, gate+up with SITU,
-// and down with the router-weighted sum, which otherwise take three launches. Between
+// One token's experts in one launch (rf_inkling_moe_decode, rf_ops.h): the router, gate+up with
+// SITU, and down with the router-weighted sum, which otherwise take three launches. Between
 // dependent kernels the GPU idles ~2-7 us (the same from a HIP graph), and the last
 // workgroups of each kernel leave most of it idle; here the next phase fills that time.
 // 20.0 -> 19.65 ms a token (48 visits).
@@ -53,7 +53,7 @@ static_assert((first_gated + rf_routing::router_max_used) * line <= RF_INKLING_M
 
 // The work of one launch, and its grid.
 struct decode_plan {
-    rf_moe_decode_args a;
+    rf_inkling_moe_decode_args a;
     rf_q4k::situ_params sp;
     uint32_t row_blocks; // k / 256
     uint32_t pairs;      // ff / 64
@@ -80,7 +80,7 @@ __device__ uint32_t arrive(const decode_plan &p, unsigned i)
 
 template <bool fixed> __device__ void gate_up_phase(const decode_plan &p, unsigned b)
 {
-    const rf_moe_decode_args &a = p.a;
+    const rf_inkling_moe_decode_args &a = p.a;
     const unsigned e = b / p.gate_x;
     rf_q4k::moe_matvec_q4_k_body<fixed ? 9 : 0, true>(
         b - e * p.gate_x, e, a.gate_up, a.gate_up_stride, 2 * a.ff, p.row_blocks, a.router.ids,
@@ -90,7 +90,7 @@ template <bool fixed> __device__ void gate_up_phase(const decode_plan &p, unsign
 
 template <typename Pair, bool fixed> __device__ void down_phase(const decode_plan &p, unsigned b)
 {
-    const rf_moe_decode_args &a = p.a;
+    const rf_inkling_moe_decode_args &a = p.a;
     __shared__ unsigned waited;
     if (threadIdx.x == 0) {
         waited = 0;
@@ -160,9 +160,9 @@ void launch(const decode_plan &p, bool fixed, size_t lds, hipStream_t stream)
     }
 }
 
-bool valid(const rf_moe_decode_args &a)
+bool valid(const rf_inkling_moe_decode_args &a)
 {
-    const rf_router_f32_args &r = a.router;
+    const rf_inkling_router_f32_args &r = a.router;
     const bool router_ok = r.n_expert > 0 && r.n_expert <= rf_routing::router_max_experts &&
                            r.n_used > 0 && r.n_used <= rf_routing::router_max_used &&
                            r.n_used <= r.n_expert && r.k > 0 && r.k % rf_q4k::block_weights == 0 &&
@@ -179,11 +179,12 @@ bool valid(const rf_moe_decode_args &a)
 
 } // namespace
 
-extern "C" hipError_t rf_moe_decode(const struct rf_moe_decode_args *args, hipStream_t stream)
+extern "C" hipError_t rf_inkling_moe_decode(const struct rf_inkling_moe_decode_args *args,
+                                            hipStream_t stream)
 {
     decode_plan p = {};
     p.a = *args;
-    rf_moe_decode_args &a = p.a;
+    rf_inkling_moe_decode_args &a = p.a;
     if (a.router.tokens > 1) {
         return hipErrorInvalidValue; // one token
     }

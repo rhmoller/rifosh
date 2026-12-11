@@ -38,7 +38,7 @@ __global__ __launch_bounds__(threads) void clip_kernel(float *x, const float *sc
 constexpr uint32_t conv_tokens_per_group = 8;
 
 // grid (channels, chunks of conv_tokens_per_group tokens)
-__global__ void short_conv_parallel_kernel(rf_conv_args a)
+__global__ void short_conv_parallel_kernel(rf_inkling_conv_args a)
 {
     const unsigned c = blockIdx.x * blockDim.x + threadIdx.x;
     const uint32_t first = blockIdx.y * conv_tokens_per_group;
@@ -57,7 +57,7 @@ __global__ void short_conv_parallel_kernel(rf_conv_args a)
     }
 }
 
-__global__ void short_conv_kernel(rf_conv_args a)
+__global__ void short_conv_kernel(rf_inkling_conv_args a)
 {
     const unsigned c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c < a.channels) {
@@ -67,7 +67,7 @@ __global__ void short_conv_kernel(rf_conv_args a)
 }
 
 // Channel c's convolution of a.x (or what is already in a.y, x == a.y) and the add.
-__device__ void conv_add_channel(const rf_conv_args &a, const float *x, unsigned c)
+__device__ void conv_add_channel(const rf_inkling_conv_args &a, const float *x, unsigned c)
 {
     conv_tokens(x, a.channels, a.weight, nullptr, 0, 1, a.history, a.backup, c, a.inv_scale,
                 a.tokens, a.y);
@@ -80,7 +80,7 @@ __device__ void conv_add_channel(const rf_conv_args &a, const float *x, unsigned
     }
 }
 
-__global__ void short_conv_add_kernel(rf_conv_args a)
+__global__ void short_conv_add_kernel(rf_inkling_conv_args a)
 {
     const unsigned c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c < a.channels) {
@@ -94,7 +94,7 @@ __global__ void short_conv_add_kernel(rf_conv_args a)
 // token after another, in 9 workgroups.
 static_assert(threads / wave == RF_BATCH_MAX);
 
-__global__ __launch_bounds__(threads) void short_conv_experts_kernel(rf_conv_args a)
+__global__ __launch_bounds__(threads) void short_conv_experts_kernel(rf_inkling_conv_args a)
 {
     const unsigned t = threadIdx.x / wave;
     const unsigned c = blockIdx.x * wave + threadIdx.x % wave;
@@ -109,7 +109,7 @@ __global__ __launch_bounds__(threads) void short_conv_experts_kernel(rf_conv_arg
     }
 }
 
-// Back to the history after `accepted` of a batch's tokens (rf_conv_rollback).
+// Back to the history after `accepted` of a batch's tokens (rf_inkling_conv_rollback).
 __global__ void conv_rollback_kernel(float *history, const float *backup, size_t channels,
                                      uint32_t accepted)
 {
@@ -154,15 +154,16 @@ __global__ __launch_bounds__(router_max_experts) void router_kernel(const float 
           1.0f, nullptr);
 }
 
-__global__ __launch_bounds__(router_max_experts) void router_f32_kernel(rf_router_f32_args a)
+__global__
+__launch_bounds__(router_max_experts) void router_f32_kernel(rf_inkling_router_f32_args a)
 {
     (void)rf_routing::router_f32_block<RF_BATCH_MAX>(a, blockIdx.x, blockIdx.y, gridDim.x);
 }
 
 } // namespace
 
-extern "C" hipError_t rf_clip(float *x, const float *scale, uint32_t heads, uint32_t dim,
-                              float threshold, float tau, hipStream_t stream)
+extern "C" hipError_t rf_inkling_clip(float *x, const float *scale, uint32_t heads, uint32_t dim,
+                                      float threshold, float tau, hipStream_t stream)
 {
     if (!(threshold > 0.0f)) {
         return hipErrorInvalidValue;
@@ -175,9 +176,9 @@ extern "C" hipError_t rf_clip(float *x, const float *scale, uint32_t heads, uint
     return hipGetLastError();
 }
 
-extern "C" hipError_t rf_short_conv(const rf_conv_args *args, hipStream_t stream)
+extern "C" hipError_t rf_inkling_short_conv(const rf_inkling_conv_args *args, hipStream_t stream)
 {
-    rf_conv_args a = *args;
+    rf_inkling_conv_args a = *args;
     a.tokens = a.tokens > 0 ? a.tokens : 1;
     const bool parallel = a.tokens > RF_BATCH_MAX;
     if ((a.taps != nullptr && (a.heads == 0 || a.channels % a.heads != 0)) ||
@@ -215,8 +216,8 @@ extern "C" hipError_t rf_short_conv(const rf_conv_args *args, hipStream_t stream
     return hipGetLastError();
 }
 
-extern "C" hipError_t rf_conv_rollback(float *history, const float *backup, size_t channels,
-                                       uint32_t accepted, hipStream_t stream)
+extern "C" hipError_t rf_inkling_conv_rollback(float *history, const float *backup, size_t channels,
+                                               uint32_t accepted, hipStream_t stream)
 {
     if (accepted > RF_BATCH_MAX) {
         return hipErrorInvalidValue;
@@ -229,8 +230,9 @@ extern "C" hipError_t rf_conv_rollback(float *history, const float *backup, size
     return hipGetLastError();
 }
 
-extern "C" hipError_t rf_store_kv(const float *k, const float *v, uint32_t width, uint16_t *k_cache,
-                                  uint16_t *v_cache, uint32_t pos, hipStream_t stream)
+extern "C" hipError_t rf_inkling_store_kv(const float *k, const float *v, uint32_t width,
+                                          uint16_t *k_cache, uint16_t *v_cache, uint32_t pos,
+                                          hipStream_t stream)
 {
     if (width == 0) {
         return hipSuccess;
@@ -241,9 +243,9 @@ extern "C" hipError_t rf_store_kv(const float *k, const float *v, uint32_t width
     return hipGetLastError();
 }
 
-extern "C" hipError_t rf_router(const float *logits, const float *bias, uint32_t n_expert,
-                                uint32_t n_used, uint32_t tokens, float *probs, int32_t *ids,
-                                float *norm, hipStream_t stream)
+extern "C" hipError_t rf_inkling_router(const float *logits, const float *bias, uint32_t n_expert,
+                                        uint32_t n_used, uint32_t tokens, float *probs,
+                                        int32_t *ids, float *norm, hipStream_t stream)
 {
     if (n_expert == 0 || n_expert > router_max_experts || n_used == 0 || n_used > router_max_used ||
         n_used > n_expert || tokens == 0 || tokens > RF_BATCH_MAX) {
@@ -254,9 +256,10 @@ extern "C" hipError_t rf_router(const float *logits, const float *bias, uint32_t
     return hipGetLastError();
 }
 
-extern "C" hipError_t rf_router_f32(const rf_router_f32_args *args, hipStream_t stream)
+extern "C" hipError_t rf_inkling_router_f32(const rf_inkling_router_f32_args *args,
+                                            hipStream_t stream)
 {
-    rf_router_f32_args a = *args;
+    rf_inkling_router_f32_args a = *args;
     a.tokens = a.tokens > 0 ? a.tokens : 1;
     a.x_stride = a.x_stride > 0 ? a.x_stride : a.k;
     if (a.n_expert == 0 || a.n_expert > router_max_experts || a.n_used == 0 ||

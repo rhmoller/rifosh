@@ -1,7 +1,7 @@
 #ifndef RF_KERNELS_INKLING_ROUTER_H
 #define RF_KERNELS_INKLING_ROUTER_H
 
-// The router's device code (rf_router and rf_router_f32 in inkling_ops.hip), shared
+// The router's device code (rf_inkling_router and rf_inkling_router_f32 in inkling_ops.hip), shared
 // with the fused decode kernel (inkling_moe_decode.hip).
 
 #include "moe_groups.h"
@@ -96,14 +96,14 @@ inline __device__ void route(const float *logits, const float *bias, uint32_t n_
     }
 }
 
-// rf_router_f32: the logits as matvec_f32_kernel computes them (a wave per row), then the
+// rf_inkling_router_f32: the logits as matvec_f32_kernel computes them (a wave per row), then the
 // last workgroup to finish runs the router. router_waves rows per workgroup spread the
 // 1.2 MB of weights over more CUs than matvec_f32_kernel's 8.
 constexpr unsigned router_waves = 4;
 
-// Tokens first .. first + T - 1 of an rf_router_f32 call: their logits of `row`.
+// Tokens first .. first + T - 1 of an rf_inkling_router_f32 call: their logits of `row`.
 template <unsigned T>
-__device__ void router_logits(const rf_router_f32_args &a, uint32_t first, unsigned row,
+__device__ void router_logits(const rf_inkling_router_f32_args &a, uint32_t first, unsigned row,
                               unsigned lane)
 {
     float sum[T];
@@ -199,7 +199,7 @@ inline __device__ void select_top(const float (&sel)[router_max_experts], unsign
 
 // The same for `count` tokens by counting ranks: a thread per (token, expert).
 template <unsigned max_tokens>
-__device__ void rank_tokens(const rf_router_f32_args &a, uint32_t first, uint32_t count,
+__device__ void rank_tokens(const rf_inkling_router_f32_args &a, uint32_t first, uint32_t count,
                             const float (&selection)[max_tokens][router_max_experts],
                             float (&chosen)[max_tokens][router_max_used])
 {
@@ -223,7 +223,7 @@ __device__ void rank_tokens(const rf_router_f32_args &a, uint32_t first, uint32_
 // router_max_experts threads: each token's arithmetic is route()'s, the tokens' work spread
 // over the threads (one after another, the routing was ~3.3 us a token).
 template <unsigned max_tokens>
-__device__ void route_tokens(const rf_router_f32_args &a, uint32_t first, uint32_t count)
+__device__ void route_tokens(const rf_inkling_router_f32_args &a, uint32_t first, uint32_t count)
 {
     __shared__ float selection[max_tokens][router_max_experts];
     __shared__ float chosen[max_tokens][router_max_used];
@@ -275,7 +275,7 @@ __device__ void route_tokens(const rf_router_f32_args &a, uint32_t first, uint32
 // last of a row to finish, which ran the router for that row's tokens. max_tokens bounds the
 // tokens a row (RF_BATCH_MAX; 1 keeps a one-token caller's LDS small).
 template <unsigned max_tokens>
-__device__ bool router_f32_block(const rf_router_f32_args &a, unsigned bx, unsigned by,
+__device__ bool router_f32_block(const rf_inkling_router_f32_args &a, unsigned bx, unsigned by,
                                  unsigned workgroups)
 {
     static_assert(max_tokens == 1 || max_tokens == RF_BATCH_MAX);

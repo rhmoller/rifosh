@@ -1,5 +1,6 @@
-// The loop controllers (rf_loop_controller, rf_loop_controllers): llama.cpp's graph::control,
-// for a batch in one launch with phase waits, and for a prefill as tiled matrix products.
+// The loop controllers (rf_inkling_loop_controller, rf_inkling_loop_controllers): llama.cpp's
+// graph::control, for a batch in one launch with phase waits, and for a prefill as tiled matrix
+// products.
 
 #include "inkling_common.h"
 #include "phase_wait.h"
@@ -85,7 +86,8 @@ __device__ void control_normalize(float4 (&x)[2][control_quads], const pair_sum 
 }
 
 // Token t of the down projection, with the workgroup's rows already in wv.
-__device__ void control_down_token(const rf_loop_controller_args &a, unsigned t, unsigned first,
+__device__ void control_down_token(const rf_inkling_loop_controller_args &a, unsigned t,
+                                   unsigned first,
                                    const float4 (&wv)[control_down_rows][2][control_quads])
 {
     float4 x[2][control_quads];
@@ -124,8 +126,8 @@ __device__ void control_down_token(const rf_loop_controller_args &a, unsigned t,
 // Narrow: the weights are BF16 (a kernel of its own: as a choice at run time it cost the
 // set kernels of 7 and 8 tokens their last registers).
 template <bool Narrow>
-__device__ void control_down_body(const rf_loop_controller_args &a, unsigned bx, unsigned by,
-                                  unsigned per_row)
+__device__ void control_down_body(const rf_inkling_loop_controller_args &a, unsigned bx,
+                                  unsigned by, unsigned per_row)
 {
     const unsigned first = bx * control_down_rows;
     float4 wv[control_down_rows][2][control_quads];
@@ -136,7 +138,7 @@ __device__ void control_down_body(const rf_loop_controller_args &a, unsigned bx,
     }
 }
 
-__global__ __launch_bounds__(threads) void control_down_kernel(rf_loop_controller_args a,
+__global__ __launch_bounds__(threads) void control_down_kernel(rf_inkling_loop_controller_args a,
                                                                unsigned per_row)
 {
     control_down_body<false>(a, blockIdx.x, blockIdx.y, per_row);
@@ -155,8 +157,9 @@ constexpr unsigned control_up_channels = threads / 16 * control_up_steps; // per
 // Tokens t0 .. t0 + count - 1 (zeros past count): in lane 0, cur and message at the thread's
 // channels.
 template <unsigned T>
-__device__ void control_up_inputs(const rf_loop_controller_args &a, unsigned t0, unsigned count,
-                                  unsigned lane, const unsigned (&channel)[control_up_steps],
+__device__ void control_up_inputs(const rf_inkling_loop_controller_args &a, unsigned t0,
+                                  unsigned count, unsigned lane,
+                                  const unsigned (&channel)[control_up_steps],
                                   float (&c)[T][control_up_steps], float (&m)[T][control_up_steps])
 {
 #pragma unroll
@@ -175,7 +178,7 @@ __device__ void control_up_inputs(const rf_loop_controller_args &a, unsigned t0,
 // count, or more). ready() is called after the weights and inputs are loaded and before low
 // is read: the fused kernel waits there for the down projection.
 template <unsigned T, bool Narrow, typename Ready>
-__device__ void control_up_body(const rf_loop_controller_args &a, unsigned bx, unsigned by,
+__device__ void control_up_body(const rf_inkling_loop_controller_args &a, unsigned bx, unsigned by,
                                 Ready ready)
 {
     const unsigned lane = threadIdx.x % 16;
@@ -232,7 +235,7 @@ struct control_no_wait {
 };
 
 template <unsigned T>
-__global__ __launch_bounds__(threads) void control_up_kernel(rf_loop_controller_args a)
+__global__ __launch_bounds__(threads) void control_up_kernel(rf_inkling_loop_controller_args a)
 {
     control_up_body<T, false>(a, blockIdx.x, blockIdx.y, control_no_wait{});
 }
@@ -248,7 +251,7 @@ constexpr unsigned control_line = 32;
 static_assert(3 * control_line <= RF_INKLING_CONTROL_COUNTERS);
 
 template <unsigned T, bool Narrow>
-__device__ void control_fused_body(const rf_loop_controller_args &a, unsigned block,
+__device__ void control_fused_body(const rf_inkling_loop_controller_args &a, unsigned block,
                                    unsigned down_x, unsigned up_groups)
 {
     uint32_t *done = a.counters;
@@ -287,18 +290,18 @@ __device__ void control_fused_body(const rf_loop_controller_args &a, unsigned bl
 }
 
 template <unsigned T>
-__global__ __launch_bounds__(threads) void control_fused_kernel(rf_loop_controller_args a,
+__global__ __launch_bounds__(threads) void control_fused_kernel(rf_inkling_loop_controller_args a,
                                                                 unsigned down_x, unsigned up_groups)
 {
     control_fused_body<T, false>(a, blockIdx.x, down_x, up_groups);
 }
 
-// rf_loop_controllers: up to RF_INKLING_CONTROLLERS_MAX controllers of the same shape in one
-// launch, each on its own counters. Every controller's down workgroups come first, then the up
+// rf_inkling_loop_controllers: up to RF_INKLING_CONTROLLERS_MAX controllers of the same shape in
+// one launch, each on its own counters. Every controller's down workgroups come first, then the up
 // ones, then the norms, so that the workgroups each phase waits for are dispatched before it.
 // Narrow: all their weights are BF16.
 struct control_set {
-    rf_loop_controller_args a[RF_INKLING_CONTROLLERS_MAX];
+    rf_inkling_loop_controller_args a[RF_INKLING_CONTROLLERS_MAX];
 };
 
 template <unsigned T, bool Narrow>
@@ -385,7 +388,7 @@ struct ctl_tile {
 };
 
 // Tile `tile` of both halves in turn: half tile / tiles, columns (tile % tiles) * ctl_k..
-__device__ ctl_tile ctl_fetch(const rf_loop_controller_args &a, unsigned t0, unsigned tile,
+__device__ ctl_tile ctl_fetch(const rf_inkling_loop_controller_args &a, unsigned t0, unsigned tile,
                               unsigned tiles)
 {
     const unsigned h = tile / tiles;
@@ -481,7 +484,8 @@ __device__ void ctl_products(const float (*xs)[ctl_xs_row], const float (*ws)[ct
 }
 
 // Thread (row group rx = i % 16, token group ty = i / 16): rows 4 rx.., tokens 4 ty..
-__global__ __launch_bounds__(threads) void control_down_prefill_kernel(rf_loop_controller_args a)
+__global__
+__launch_bounds__(threads) void control_down_prefill_kernel(rf_inkling_loop_controller_args a)
 {
     __shared__ __attribute__((aligned(16))) float xs[ctl_k][ctl_xs_row];
     __shared__ __attribute__((aligned(16))) float ws[ctl_k][ctl_ws_row];
@@ -572,7 +576,8 @@ __device__ void ctl_up_load(const float *src, size_t stride, unsigned r0, size_t
     }
 }
 
-__global__ __launch_bounds__(threads) void control_up_prefill_kernel(rf_loop_controller_args a)
+__global__
+__launch_bounds__(threads) void control_up_prefill_kernel(rf_inkling_loop_controller_args a)
 {
     __shared__ __attribute__((aligned(16))) float gs[control_rank][ctl_up_row];
     __shared__ __attribute__((aligned(16))) float fs[control_rank][ctl_up_row];
@@ -645,7 +650,7 @@ __global__ __launch_bounds__(threads) void control_up_prefill_kernel(rf_loop_con
 }
 
 template <unsigned T>
-void control_launch(const rf_loop_controller_args &a, unsigned chunks, hipStream_t stream)
+void control_launch(const rf_inkling_loop_controller_args &a, unsigned chunks, hipStream_t stream)
 {
     const unsigned down_x = groups_for(a.rank, control_down_rows);
     if (a.counters != nullptr && a.tokens <= RF_BATCH_MAX) {
@@ -682,7 +687,7 @@ namespace
 {
 
 // The arguments with their defaults filled in, and whether they are valid.
-bool control_args(const rf_loop_controller_args &args, rf_loop_controller_args &a)
+bool control_args(const rf_inkling_loop_controller_args &args, rf_inkling_loop_controller_args &a)
 {
     a = args;
     a.tokens = a.tokens > 0 ? a.tokens : 1;
@@ -698,7 +703,7 @@ bool control_args(const rf_loop_controller_args &args, rf_loop_controller_args &
 template <unsigned T>
 void control_set_launch(const control_set &s, unsigned count, hipStream_t stream)
 {
-    const rf_loop_controller_args &a = s.a[0];
+    const rf_inkling_loop_controller_args &a = s.a[0];
     const unsigned down_x = groups_for(a.rank, control_down_rows);
     const unsigned up_groups = groups_for(a.n, control_up_channels);
     const unsigned norm_groups = a.norm_weight != nullptr ? a.tokens : 0;
@@ -714,8 +719,9 @@ void control_set_launch(const control_set &s, unsigned count, hipStream_t stream
 
 } // namespace
 
-extern "C" hipError_t rf_loop_controllers(const struct rf_loop_controller_args *args,
-                                          uint32_t count, hipStream_t stream)
+extern "C" hipError_t
+rf_inkling_loop_controllers(const struct rf_inkling_loop_controller_args *args, uint32_t count,
+                            hipStream_t stream)
 {
     if (count > RF_INKLING_CONTROLLERS_MAX) {
         return hipErrorInvalidValue;
@@ -727,8 +733,8 @@ extern "C" hipError_t rf_loop_controllers(const struct rf_loop_controller_args *
         if (!control_args(args[c], s.a[c])) {
             return hipErrorInvalidValue;
         }
-        const rf_loop_controller_args &a = s.a[c];
-        const rf_loop_controller_args &a0 = s.a[0];
+        const rf_inkling_loop_controller_args &a = s.a[c];
+        const rf_inkling_loop_controller_args &a0 = s.a[0];
         narrow = narrow || a.bf16;
         // one launch: counters each, one shape, the same phases
         together = together && a.counters != nullptr && a.tokens <= RF_BATCH_MAX &&
@@ -743,7 +749,7 @@ extern "C" hipError_t rf_loop_controllers(const struct rf_loop_controller_args *
     }
     if (!together) {
         for (uint32_t c = 0; c < count; c++) {
-            const hipError_t err = rf_loop_controller(&args[c], stream);
+            const hipError_t err = rf_inkling_loop_controller(&args[c], stream);
             if (err != hipSuccess) {
                 return err;
             }
@@ -780,11 +786,11 @@ extern "C" hipError_t rf_loop_controllers(const struct rf_loop_controller_args *
     return hipGetLastError();
 }
 
-extern "C" hipError_t rf_loop_controller(const struct rf_loop_controller_args *args,
-                                         hipStream_t stream)
+extern "C" hipError_t rf_inkling_loop_controller(const struct rf_inkling_loop_controller_args *args,
+                                                 hipStream_t stream)
 {
-    rf_loop_controller_args a{};
-    if (!control_args(*args, a) || a.bf16) { // BF16: only together, in rf_loop_controllers
+    rf_inkling_loop_controller_args a{};
+    if (!control_args(*args, a) || a.bf16) { // BF16: only together, in rf_inkling_loop_controllers
         return hipErrorInvalidValue;
     }
     // workgroup row y takes tokens 8 y .. 8 y + 7, as a batch of its own would

@@ -1,5 +1,5 @@
-// The depth mix (rf_mix, rf_mix_norm): llama.cpp's inkling2 graph::mix, with the rms_norm after
-// it and, for one token, the short convolution that made its last state.
+// The depth mix (rf_inkling_mix, rf_inkling_mix_norm): llama.cpp's inkling2 graph::mix, with the
+// rms_norm after it and, for one token, the short convolution that made its last state.
 
 #include "inkling_common.h"
 #include "rf_inkling_ops.h"
@@ -67,10 +67,10 @@ __device__ void norm_registers(const float (&v)[norm_per_thread], bool weighted,
     }
 }
 
-// rf_mix_states.conv for one token: channel i's output as conv_tokens computes it (conv_window,
-// then the add with contraction off), y, sum and the history written; v[j] the state's value
-// (sum, or y). The loads all first and unconditional (index clamped), as the mix's.
-__device__ void conv_state(const rf_conv_args &c, uint32_t n, float (&v)[mix_per_thread])
+// rf_inkling_mix_states.conv for one token: channel i's output as conv_tokens computes it
+// (conv_window, then the add with contraction off), y, sum and the history written; v[j] the
+// state's value (sum, or y). The loads all first and unconditional (index clamped), as the mix's.
+__device__ void conv_state(const rf_inkling_conv_args &c, uint32_t n, float (&v)[mix_per_thread])
 {
     float h[mix_per_thread][3];
     float xi[mix_per_thread];
@@ -170,9 +170,10 @@ __device__ void mix_weights(const float (&x)[S][mix_per_thread], const float (&q
 // With normed, each output column then goes through rms_norm_row's arithmetic with weight
 // norm.weight[column], as a separate rf_rms_norm would (the same element-to-thread mapping).
 template <unsigned S, bool normed>
-__global__ __launch_bounds__(threads) void mix_kernel(rf_mix_states states, const float *query,
-                                                      uint32_t n, float eps, float scale,
-                                                      rf_norm_after norm_after, float *out)
+__global__ __launch_bounds__(threads) void mix_kernel(rf_inkling_mix_states states,
+                                                      const float *query, uint32_t n, float eps,
+                                                      float scale, rf_inkling_norm_after norm_after,
+                                                      float *out)
 {
     const float *q = query + static_cast<size_t>(blockIdx.x) * n;
     // token blockIdx.y: its states at + t * stride, its columns after the previous token's
@@ -241,19 +242,20 @@ namespace
 {
 
 template <unsigned S, bool normed>
-void mix_launch(const rf_mix_states &states, const float *query, uint32_t n_queries, uint32_t n,
-                float eps, float scale, const rf_norm_after &norm, float *out, hipStream_t stream)
+void mix_launch(const rf_inkling_mix_states &states, const float *query, uint32_t n_queries,
+                uint32_t n, float eps, float scale, const rf_inkling_norm_after &norm, float *out,
+                hipStream_t stream)
 {
     const dim3 grid(n_queries, states.tokens > 0 ? states.tokens : 1);
     mix_kernel<S, normed><<<grid, threads, 0, stream>>>(states, query, n, eps, scale, norm, out);
 }
 
 template <bool normed>
-hipError_t launch_mix(const rf_mix_states &states, const float *query, uint32_t n_queries,
-                      uint32_t n, float eps, float scale, const rf_norm_after &norm, float *out,
-                      hipStream_t stream)
+hipError_t launch_mix(const rf_inkling_mix_states &states, const float *query, uint32_t n_queries,
+                      uint32_t n, float eps, float scale, const rf_inkling_norm_after &norm,
+                      float *out, hipStream_t stream)
 {
-    const rf_conv_args &c = states.conv;
+    const rf_inkling_conv_args &c = states.conv;
     if (states.count == 0 || states.count > RF_INKLING_MIX_MAX_STATES ||
         n > mix_per_thread * threads || (normed && n_queries > RF_INKLING_MIX_MAX_COLUMNS) ||
         states.tokens > RF_TOKENS_MAX || (states.tokens > 1 && states.stride < n) ||
@@ -299,15 +301,18 @@ hipError_t launch_mix(const rf_mix_states &states, const float *query, uint32_t 
 
 } // namespace
 
-extern "C" hipError_t rf_mix(rf_mix_states states, const float *query, uint32_t n_queries,
-                             uint32_t n, float eps, float scale, float *out, hipStream_t stream)
+extern "C" hipError_t rf_inkling_mix(rf_inkling_mix_states states, const float *query,
+                                     uint32_t n_queries, uint32_t n, float eps, float scale,
+                                     float *out, hipStream_t stream)
 {
-    return launch_mix<false>(states, query, n_queries, n, eps, scale, rf_norm_after{}, out, stream);
+    return launch_mix<false>(states, query, n_queries, n, eps, scale, rf_inkling_norm_after{}, out,
+                             stream);
 }
 
-extern "C" hipError_t rf_mix_norm(rf_mix_states states, const float *query, uint32_t n_queries,
-                                  uint32_t n, float eps, float scale, const rf_norm_after *norm,
-                                  float *out, hipStream_t stream)
+extern "C" hipError_t rf_inkling_mix_norm(rf_inkling_mix_states states, const float *query,
+                                          uint32_t n_queries, uint32_t n, float eps, float scale,
+                                          const rf_inkling_norm_after *norm, float *out,
+                                          hipStream_t stream)
 {
     return launch_mix<true>(states, query, n_queries, n, eps, scale, *norm, out, stream);
 }

@@ -452,7 +452,7 @@ RF_TEST(silu_mul_and_feature_mix_match_reference)
     const float mix[4] = {0.5f, -1.25f, 2.0f, 0.125f};
     float *dx = to_device(x, (size_t)tokens * count * n * sizeof(float));
     float *dout = to_device(nullptr, (size_t)tokens * n * sizeof(float));
-    RF_CHECK(RF_HIP_CHECK(rf_feature_mix(dx, count, mix, n, tokens, dout, nullptr)));
+    RF_CHECK(RF_HIP_CHECK(rf_inkling_feature_mix(dx, count, mix, n, tokens, dout, nullptr)));
     from_device(got, dout, (size_t)tokens * n * sizeof(float));
     struct errors m = {"feature_mix", 0};
     for (uint32_t t = 0; t < tokens; t++) {
@@ -466,7 +466,7 @@ RF_TEST(silu_mul_and_feature_mix_match_reference)
             near(&m, i, got[t * n + i], want, scale, 1e-6);
         }
     }
-    RF_CHECK(rf_feature_mix(dx, 9, mix, n, 1, dout, nullptr) == hipErrorInvalidValue);
+    RF_CHECK(rf_inkling_feature_mix(dx, 9, mix, n, 1, dout, nullptr) == hipErrorInvalidValue);
     RF_CHECK(rf_silu_mul(dg, nullptr, n, dg, nullptr) == hipErrorInvalidValue);
     RF_CHECK(rf_silu_mul(nullptr, nullptr, 0, nullptr, nullptr) == hipSuccess);
     release(dout);
@@ -535,18 +535,18 @@ RF_TEST(markov_step_matches_reference)
     float *got_markov = host_alloc(R * sizeof(float));
     double *x = host_alloc(WIDTH * sizeof(double));
     for (int c = 0; c < 2; c++) {
-        const struct rf_markov_step_args a = {.w1 = dw1,
-                                              .vocab = VOCAB,
-                                              .prev = dprev + c,
-                                              .state_in = dstate,
-                                              .hidden = dhidden,
-                                              .f_rnn = df_rnn,
-                                              .n = N,
-                                              .joint = djoint,
-                                              .joint_bias = dbias,
-                                              .state_out = dout,
-                                              .markov = dmarkov};
-        RF_CHECK(RF_HIP_CHECK(rf_markov_step(&a, nullptr)));
+        const struct rf_inkling_markov_step_args a = {.w1 = dw1,
+                                                      .vocab = VOCAB,
+                                                      .prev = dprev + c,
+                                                      .state_in = dstate,
+                                                      .hidden = dhidden,
+                                                      .f_rnn = df_rnn,
+                                                      .n = N,
+                                                      .joint = djoint,
+                                                      .joint_bias = dbias,
+                                                      .state_out = dout,
+                                                      .markov = dmarkov};
+        RF_CHECK(RF_HIP_CHECK(rf_inkling_markov_step(&a, nullptr)));
         from_device(got_state, dout, R * sizeof(float));
         from_device(got_markov, dmarkov, R * sizeof(float));
         const int32_t p = prev[c] < (int32_t)VOCAB ? prev[c] : (int32_t)VOCAB - 1;
@@ -570,18 +570,18 @@ RF_TEST(markov_step_matches_reference)
             near(&em, r, got_markov[r], tanh(j[2]), 1.0 + scale, 2e-6);
         }
     }
-    struct rf_markov_step_args bad = {.w1 = dw1,
-                                      .vocab = VOCAB,
-                                      .prev = dprev,
-                                      .state_in = dstate,
-                                      .hidden = dhidden,
-                                      .f_rnn = df_rnn,
-                                      .n = N,
-                                      .joint = djoint,
-                                      .joint_bias = dbias,
-                                      .state_out = dstate,
-                                      .markov = dmarkov};
-    RF_CHECK(rf_markov_step(&bad, nullptr) == hipErrorInvalidValue); /* in place */
+    struct rf_inkling_markov_step_args bad = {.w1 = dw1,
+                                              .vocab = VOCAB,
+                                              .prev = dprev,
+                                              .state_in = dstate,
+                                              .hidden = dhidden,
+                                              .f_rnn = df_rnn,
+                                              .n = N,
+                                              .joint = djoint,
+                                              .joint_bias = dbias,
+                                              .state_out = dstate,
+                                              .markov = dmarkov};
+    RF_CHECK(rf_inkling_markov_step(&bad, nullptr) == hipErrorInvalidValue); /* in place */
     void *device[] = {dw1, djoint, dbias, dstate, dhidden, df_rnn, dprev, dout, dmarkov};
     for (size_t i = 0; i < sizeof device / sizeof device[0]; i++) {
         release(device[i]);
@@ -597,7 +597,7 @@ RF_TEST(markov_step_matches_reference)
     free(w1);
 }
 
-/* rf_markov_w2_quantize on the host: ggml's quantize_row_q8_0 per 32 values. */
+/* rf_inkling_markov_w2_quantize on the host: ggml's quantize_row_q8_0 per 32 values. */
 static void host_quantize_w2(const uint16_t *w2, size_t blocks, int8_t *q, uint16_t *d)
 {
     for (size_t b = 0; b < blocks; b++) {
@@ -621,7 +621,7 @@ struct pick_case {
     uint32_t rows;
     float softcap;
     bool tie;       /* rows 100 and rows - 2 identical and far above the rest */
-    bool quantized; /* w2 as rf_markov_w2_quantize gives it */
+    bool quantized; /* w2 as rf_inkling_markov_w2_quantize gives it */
 };
 
 /* w: rows x RF_INKLING_DRAFT_RANK, the weights the pick should see */
@@ -670,7 +670,7 @@ struct pick_device {
 /* The weights a pick sees, on the host (BF16 or its Q8_0, dequantized), and on the device in
  * a's w2 or w2_q and w2_d. */
 static double *pick_weights(const uint16_t *w2, uint32_t rows, bool quantized,
-                            struct pick_device *dev, struct rf_markov_pick_args *a)
+                            struct pick_device *dev, struct rf_inkling_markov_pick_args *a)
 {
     const size_t values = (size_t)rows * RF_INKLING_DRAFT_RANK;
     double *w = host_alloc(values * sizeof *w);
@@ -713,7 +713,8 @@ static void check_pick(struct pick_case c)
         base[twin] = 60.0f;
     }
     struct pick_device dev = {0};
-    struct rf_markov_pick_args a = {.rows = rows, .softcap = c.softcap, .step = 3, .p_min = 0.0f};
+    struct rf_inkling_markov_pick_args a = {
+        .rows = rows, .softcap = c.softcap, .step = 3, .p_min = 0.0f};
     double *w = pick_weights(w2, rows, c.quantized, &dev, &a);
     uint32_t want = 0;
     double want_p = 0.0;
@@ -723,7 +724,7 @@ static void check_pick(struct pick_case c)
     dev.floats[0] = to_device(bias, rows * sizeof(float));
     dev.floats[1] = to_device(markov, RF_INKLING_DRAFT_RANK * sizeof(float));
     dev.floats[2] = to_device(base, rows * sizeof(float));
-    dev.floats[3] = to_device(nullptr, rf_markov_pick_partials(rows) * sizeof(float));
+    dev.floats[3] = to_device(nullptr, rf_inkling_markov_pick_partials(rows) * sizeof(float));
     dev.floats[4] = to_device(nullptr, sizeof(float));
     dev.ints = to_device(start, sizeof start);
     a.bias = dev.floats[0];
@@ -733,7 +734,7 @@ static void check_pick(struct pick_case c)
     a.p = dev.floats[4];
     a.pick = dev.ints;
     a.stop = dev.ints + 1;
-    RF_CHECK(RF_HIP_CHECK(rf_markov_pick(&a, nullptr)));
+    RF_CHECK(RF_HIP_CHECK(rf_inkling_markov_pick(&a, nullptr)));
     int32_t got[2];
     from_device(got, dev.ints, sizeof got);
     float got_p = 0.0f;
@@ -747,12 +748,12 @@ static void check_pick(struct pick_case c)
     RF_CHECK_INT_EQ(got[1], 0); /* p_min 0 never stops */
     /* p_min above p stops at this step; a set stop leaves the pick alone */
     a.p_min = 1.0f;
-    RF_CHECK(RF_HIP_CHECK(rf_markov_pick(&a, nullptr)));
+    RF_CHECK(RF_HIP_CHECK(rf_inkling_markov_pick(&a, nullptr)));
     from_device(got, dev.ints, sizeof got);
     RF_CHECK_INT_EQ(got[1], 3);
     RF_CHECK(RF_HIP_CHECK(hipMemcpy(dev.ints, start, sizeof(int32_t), hipMemcpyHostToDevice)));
     a.step = 4;
-    RF_CHECK(RF_HIP_CHECK(rf_markov_pick(&a, nullptr)));
+    RF_CHECK(RF_HIP_CHECK(rf_inkling_markov_pick(&a, nullptr)));
     from_device(got, dev.ints, sizeof got);
     RF_CHECK_INT_EQ(got[0], -7);
     RF_CHECK_INT_EQ(got[1], 3);
@@ -784,7 +785,7 @@ RF_TEST(markov_pick_matches_reference)
     }
 }
 
-/* rf_markov_w2_quantize gives ggml's Q8_0 bits, an all-zero block included. */
+/* rf_inkling_markov_w2_quantize gives ggml's Q8_0 bits, an all-zero block included. */
 RF_TEST(markov_w2_quantize_matches_ggml)
 {
     require_gpu();
@@ -799,7 +800,7 @@ RF_TEST(markov_w2_quantize_matches_ggml)
     uint16_t *dw2 = to_device(w2, values * sizeof *w2);
     int8_t *dq = to_device(nullptr, values);
     uint16_t *dd = to_device(nullptr, values / 32 * sizeof *dd);
-    RF_CHECK(RF_HIP_CHECK(rf_markov_w2_quantize(dw2, rows, dq, dd, nullptr)));
+    RF_CHECK(RF_HIP_CHECK(rf_inkling_markov_w2_quantize(dw2, rows, dq, dd, nullptr)));
     int8_t *got_q = host_alloc(values);
     uint16_t *got_d = host_alloc(values / 32 * sizeof *got_d);
     from_device(got_q, dq, values);
@@ -807,8 +808,8 @@ RF_TEST(markov_w2_quantize_matches_ggml)
     RF_CHECK(memcmp(got_q, want_q, values) == 0);
     RF_CHECK(memcmp(got_d, want_d, values / 32 * sizeof *got_d) == 0);
     RF_CHECK_INT_EQ(want_q[5 * 32 + 7], -127);
-    RF_CHECK(rf_markov_w2_quantize(dw2, 0, dq, dd, nullptr) == hipErrorInvalidValue);
-    RF_CHECK(rf_markov_w2_quantize(nullptr, rows, dq, dd, nullptr) == hipErrorInvalidValue);
+    RF_CHECK(rf_inkling_markov_w2_quantize(dw2, 0, dq, dd, nullptr) == hipErrorInvalidValue);
+    RF_CHECK(rf_inkling_markov_w2_quantize(nullptr, rows, dq, dd, nullptr) == hipErrorInvalidValue);
     release(dd);
     release(dq);
     release(dw2);
@@ -825,44 +826,44 @@ RF_TEST(markov_pick_refuses_bad_arguments)
     uint16_t *dw2 = to_device(nullptr, (size_t)64 * RF_INKLING_DRAFT_RANK * 2);
     float *dfloats = to_device(nullptr, 1024 * sizeof(float));
     int32_t *dints = to_device(nullptr, 4 * sizeof(int32_t));
-    const struct rf_markov_pick_args good = {.w2 = dw2,
-                                             .bias = dfloats,
-                                             .markov = dfloats,
-                                             .base = dfloats,
-                                             .rows = 64,
-                                             .partials = dfloats,
-                                             .pick = dints,
-                                             .p = dfloats,
-                                             .stop = dints + 1,
-                                             .step = 1};
-    RF_CHECK(RF_HIP_CHECK(rf_markov_pick(&good, nullptr)));
-    struct rf_markov_pick_args a = good;
+    const struct rf_inkling_markov_pick_args good = {.w2 = dw2,
+                                                     .bias = dfloats,
+                                                     .markov = dfloats,
+                                                     .base = dfloats,
+                                                     .rows = 64,
+                                                     .partials = dfloats,
+                                                     .pick = dints,
+                                                     .p = dfloats,
+                                                     .stop = dints + 1,
+                                                     .step = 1};
+    RF_CHECK(RF_HIP_CHECK(rf_inkling_markov_pick(&good, nullptr)));
+    struct rf_inkling_markov_pick_args a = good;
     a.w2 = dw2 + 1;
-    RF_CHECK(rf_markov_pick(&a, nullptr) == hipErrorInvalidValue);
+    RF_CHECK(rf_inkling_markov_pick(&a, nullptr) == hipErrorInvalidValue);
     /* quantized: both parts, the quants 16-byte aligned */
     a = good;
     a.w2 = nullptr;
     a.w2_q = (const int8_t *)dw2;
     a.w2_d = dw2;
-    RF_CHECK(RF_HIP_CHECK(rf_markov_pick(&a, nullptr)));
+    RF_CHECK(RF_HIP_CHECK(rf_inkling_markov_pick(&a, nullptr)));
     a.w2_q = (const int8_t *)dw2 + 8;
-    RF_CHECK(rf_markov_pick(&a, nullptr) == hipErrorInvalidValue);
+    RF_CHECK(rf_inkling_markov_pick(&a, nullptr) == hipErrorInvalidValue);
     a.w2_q = (const int8_t *)dw2;
     a.w2_d = nullptr;
-    RF_CHECK(rf_markov_pick(&a, nullptr) == hipErrorInvalidValue);
+    RF_CHECK(rf_inkling_markov_pick(&a, nullptr) == hipErrorInvalidValue);
     a.w2_d = dw2;
     a.w2_q = nullptr;
-    RF_CHECK(rf_markov_pick(&a, nullptr) == hipErrorInvalidValue);
+    RF_CHECK(rf_inkling_markov_pick(&a, nullptr) == hipErrorInvalidValue);
     a = good;
     a.rows = 0;
-    RF_CHECK(rf_markov_pick(&a, nullptr) == hipErrorInvalidValue);
+    RF_CHECK(rf_inkling_markov_pick(&a, nullptr) == hipErrorInvalidValue);
     a = good;
     a.step = 0;
-    RF_CHECK(rf_markov_pick(&a, nullptr) == hipErrorInvalidValue);
+    RF_CHECK(rf_inkling_markov_pick(&a, nullptr) == hipErrorInvalidValue);
     a = good;
     a.partials = nullptr;
-    RF_CHECK(rf_markov_pick(&a, nullptr) == hipErrorInvalidValue);
-    RF_CHECK(rf_markov_pick(nullptr, nullptr) == hipErrorInvalidValue);
+    RF_CHECK(rf_inkling_markov_pick(&a, nullptr) == hipErrorInvalidValue);
+    RF_CHECK(rf_inkling_markov_pick(nullptr, nullptr) == hipErrorInvalidValue);
     RF_CHECK(RF_HIP_CHECK(hipDeviceSynchronize()));
     release(dints);
     release(dfloats);

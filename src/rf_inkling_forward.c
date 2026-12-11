@@ -76,8 +76,9 @@ struct rf_inkling_forward {
     uint32_t last_batch; /* tokens of the last batch, for rf_inkling_forward_rewind */
     bool ok;             /* false after the first failure of the current batch */
     /* A single token's convolution-and-add not yet launched (conv_add): the mix after it
-     * computes it (rf_mix_states.conv), or the next launch of anything else runs it first. */
-    struct rf_conv_args conv;
+     * computes it (rf_inkling_mix_states.conv), or the next launch of anything else runs it first.
+     */
+    struct rf_inkling_conv_args conv;
     bool conv_pending;
 
     /* per visit slot: K then V, kv_rows[slot] rows of RF_INKLING_KV_WIDTH f16 each, from row
@@ -93,38 +94,38 @@ struct rf_inkling_forward {
     void *seq_block; /* every sequence's buffers, seq_bytes each, one after the other */
     size_t seq_bytes;
     size_t tier_key_words;
-    float *attn_scratch; /* rf_attention's */
+    float *attn_scratch; /* rf_inkling_attention's */
     size_t attn_scratch_floats;
     uint32_t *attn_counters;
     float *history; /* per visit slot: RF_INKLING_CONV_CHANNELS x 3 */
     float *backup;  /* per visit slot: RF_INKLING_CONV_CHANNELS x RF_INKLING_CONV_BACKUP
-                       (rf_conv_rollback) */
+                       (rf_inkling_conv_rollback) */
     float *arena;   /* per-batch scratch, ARENA_FLOATS * arena_tokens */
     size_t arena_used;
     uint32_t arena_tokens; /* RF_BATCH_MAX, grown to RF_INKLING_PREFILL_MAX by the first prefill */
     int32_t
         *ids; /* the current visit's experts, RF_INKLING_PREFILL_MAX x RF_INKLING_EXPERTS_USED */
     float *expert_weights;
-    float *logits;   /* RF_BATCH_MAX x RF_INKLING_VOCAB_PADDED */
-    int32_t *argmax; /* RF_BATCH_MAX */
-    uint32_t
-        *counter; /* rf_router_f32's, RF_INKLING_PREFILL_MAX / RF_BATCH_MAX, 0 between launches */
-    uint32_t *moe_counters;       /* rf_moe_decode's, after the router's in the same allocation */
-    uint32_t moe_launch;          /* the last rf_moe_decode launch's number */
-    uint32_t *control_counters;   /* rf_loop_controller's, after rf_moe_decode's */
+    float *logits;     /* RF_BATCH_MAX x RF_INKLING_VOCAB_PADDED */
+    int32_t *argmax;   /* RF_BATCH_MAX */
+    uint32_t *counter; /* rf_inkling_router_f32's, RF_INKLING_PREFILL_MAX / RF_BATCH_MAX, 0 between
+                          launches */
+    uint32_t *moe_counters; /* rf_inkling_moe_decode's, after the router's in the same allocation */
+    uint32_t moe_launch;    /* the last rf_inkling_moe_decode launch's number */
+    uint32_t *control_counters;   /* rf_inkling_loop_controller's, after rf_inkling_moe_decode's */
     struct rf_moe_groups *groups; /* the current visit's experts, grouped (batches) */
     struct rf_moe_sorted *sorted; /* the same sorted, for a prefill batch */
     float *features; /* null, or RF_INKLING_PREFILL_MAX x RF_INKLING_FEATURES x RF_INKLING_HIDDEN */
     /* two-tier keys and values (o.tier_top > 0): per global slot, max_context x RF_INKLING_HEADS_KV
      * rows from tier_first[slot] on */
-    struct rf_tier tier; /* keys, then values, in one allocation (keys null: no tier) */
+    struct rf_inkling_tier tier; /* keys, then values, in one allocation (keys null: no tier) */
     size_t tier_first[RF_INKLING_VISITS];
     uint32_t tier_top;   /* keys taken by the tier now; 0: exact attention */
     uint32_t ring_slots; /* the slots with a ring: the first, K and V of each, RING_ROWS apart */
     float *tier_scores;  /* RF_BATCH_MAX x RF_INKLING_HEADS x tier_stride */
     size_t tier_stride;
     uint32_t *tier_threshold; /* RF_BATCH_MAX x RF_INKLING_HEADS */
-    bool tier_tail_on;        /* add the left-out keys from the tier (rf_tier_tail) */
+    bool tier_tail_on;        /* add the left-out keys from the tier (rf_inkling_tier_tail) */
     float
         *tier_tail; /* RF_BATCH_MAX x RF_INKLING_HEADS x RF_INKLING_TIER_TAIL, then the partials */
     float (*embd)[RF_INKLING_HIDDEN]; /* host, RF_INKLING_PREFILL_MAX rows */
@@ -150,7 +151,8 @@ static void flush_conv(struct rf_inkling_forward *f)
 {
     if (f->conv_pending) {
         f->conv_pending = false;
-        launch(f, f->ok ? rf_short_conv(&f->conv, f->stream) : hipSuccess, "rf_short_conv");
+        launch(f, f->ok ? rf_inkling_short_conv(&f->conv, f->stream) : hipSuccess,
+               "rf_inkling_short_conv");
     }
 }
 
@@ -279,13 +281,13 @@ static float *mix_then(struct rf_inkling_forward *f, const struct blocks *blocks
     float *out = scratch(f, (size_t)f->n * columns * RF_INKLING_HIDDEN);
     /* graph::mix: rms_norm with a fixed 1e-6, softmax scale 1/sqrt(n_embd) */
     const float scale = 1.0f / sqrtf((float)RF_INKLING_HIDDEN);
-    struct rf_norm_after norm = {.eps = f->m->rms_eps, .out16 = out16};
+    struct rf_inkling_norm_after norm = {.eps = f->m->rms_eps, .out16 = out16};
     for (uint32_t j = 0;
          weights != nullptr && j < columns && j < n_weights && j < RF_INKLING_MIX_MAX_COLUMNS;
          j++) {
         norm.weight[j] = weights[j];
     }
-    struct rf_mix_states states = {.tokens = f->n, .stride = RF_INKLING_HIDDEN};
+    struct rf_inkling_mix_states states = {.tokens = f->n, .stride = RF_INKLING_HIDDEN};
     for (uint32_t i = blocks->n; i-- > 0;) {
         states.state[states.count++] = blocks->b[i];
     }
@@ -296,10 +298,10 @@ static float *mix_then(struct rf_inkling_forward *f, const struct blocks *blocks
         states.conv = f->conv;
         f->conv_pending = false;
     }
-    LAUNCH(f, weights == nullptr
-                  ? rf_mix(states, query, columns, RF_INKLING_HIDDEN, 1e-6f, scale, out, f->stream)
-                  : rf_mix_norm(states, query, columns, RF_INKLING_HIDDEN, 1e-6f, scale, &norm, out,
-                                f->stream));
+    LAUNCH(f, weights == nullptr ? rf_inkling_mix(states, query, columns, RF_INKLING_HIDDEN, 1e-6f,
+                                                  scale, out, f->stream)
+                                 : rf_inkling_mix_norm(states, query, columns, RF_INKLING_HIDDEN,
+                                                       1e-6f, scale, &norm, out, f->stream));
     return out;
 }
 
@@ -328,11 +330,10 @@ static float *mix(struct rf_inkling_forward *f, const struct blocks *blocks, con
 /* The arguments of loop controller c of a core layer (graph::control), then rms_norm with
  * norm_weight into fresh scratch (args.normed), on counter set `set`. `shared`: it shares its
  * launch with others. */
-static struct rf_loop_controller_args control_args(struct rf_inkling_forward *f,
-                                                   const struct rf_inkling_layer *layer, int c,
-                                                   struct view cur, struct view message,
-                                                   const float *norm_weight, uint16_t *normed16,
-                                                   uint32_t set, bool shared)
+static struct rf_inkling_loop_controller_args
+control_args(struct rf_inkling_forward *f, const struct rf_inkling_layer *layer, int c,
+             struct view cur, struct view message, const float *norm_weight, uint16_t *normed16,
+             uint32_t set, bool shared)
 {
     float *out = scratch(f, (size_t)f->n * RF_INKLING_HIDDEN);
     float *normed = scratch(f, (size_t)f->n * RF_INKLING_HIDDEN);
@@ -343,7 +344,7 @@ static struct rf_loop_controller_args control_args(struct rf_inkling_forward *f,
     const uint16_t *narrow = shared && c < RF_INKLING_CTRL_NARROW && f->n <= RF_BATCH_MAX
                                  ? layer->ctrl_bf16[c]
                                  : nullptr;
-    const struct rf_loop_controller_args args = {
+    const struct rf_inkling_loop_controller_args args = {
         .cur = cur.p,
         .message = message.p,
         .down = narrow != nullptr ? (const void *)narrow : layer->ctrl_down[c].data,
@@ -376,9 +377,9 @@ static float *control_norm(struct rf_inkling_forward *f, const struct rf_inkling
                            int c, struct view cur, struct view message, const float *norm_weight,
                            uint16_t *normed16)
 {
-    const struct rf_loop_controller_args args =
+    const struct rf_inkling_loop_controller_args args =
         control_args(f, layer, c, cur, message, norm_weight, normed16, 0, false);
-    LAUNCH(f, rf_loop_controller(&args, f->stream));
+    LAUNCH(f, rf_inkling_loop_controller(&args, f->stream));
     return args.normed;
 }
 
@@ -450,7 +451,7 @@ static void attention_inputs(struct rf_inkling_forward *f, const struct rf_inkli
     if (messages != nullptr) {
         /* each controller with the norm after it, the three in one launch */
         const float *global_norms[3] = {layer->q_norm, layer->k_norm, layer->v_norm};
-        struct rf_loop_controller_args args[3];
+        struct rf_inkling_loop_controller_args args[3];
         for (uint32_t j = 0; j < 3; j++) {
             const float *weight = layer->global ? global_norms[j] : layer->attn_norm;
             uint16_t *normed16 = inputs16(f, 1);
@@ -460,7 +461,7 @@ static void attention_inputs(struct rf_inkling_forward *f, const struct rf_inkli
             normed[j] = dense(args[j].normed);
             normed[j].p16 = normed16;
         }
-        LAUNCH(f, rf_loop_controllers(args, 3, f->stream));
+        LAUNCH(f, rf_inkling_loop_controllers(args, 3, f->stream));
         return;
     }
     if (layer->global) {
@@ -575,14 +576,14 @@ struct attention_io {
     float *kqv;
 };
 
-/* rf_attention's arguments for tokens t0 .. t0 + n - 1 of the batch. */
-static struct rf_attention_args attention_args(const struct rf_inkling_forward *f,
-                                               const struct rf_inkling_layer *layer, int slot,
-                                               uint32_t t0, uint32_t n, struct attention_io io,
-                                               bool tiered)
+/* rf_inkling_attention's arguments for tokens t0 .. t0 + n - 1 of the batch. */
+static struct rf_inkling_attention_args attention_args(const struct rf_inkling_forward *f,
+                                                       const struct rf_inkling_layer *layer,
+                                                       int slot, uint32_t t0, uint32_t n,
+                                                       struct attention_io io, bool tiered)
 {
     float *gate = io.gate + (size_t)t0 * RF_INKLING_Q_WIDTH;
-    return (struct rf_attention_args){
+    return (struct rf_inkling_attention_args){
         .q = io.q + (size_t)t0 * RF_INKLING_Q_WIDTH,
         .k_cache = cache(f, slot, false),
         .v_cache = cache(f, slot, true),
@@ -619,45 +620,45 @@ enum {
 };
 
 /* The tier of a global slot (keys null if f keeps none). */
-static struct rf_tier slot_tier(const struct rf_inkling_forward *f, int slot)
+static struct rf_inkling_tier slot_tier(const struct rf_inkling_forward *f, int slot)
 {
     if (f->tier.keys == nullptr) {
         return f->tier;
     }
     /* the global slots before this one */
     const size_t before = f->tier_first[slot] / ((size_t)RF_INKLING_HEADS_KV * f->o.max_context);
-    return (struct rf_tier){
+    return (struct rf_inkling_tier){
         .keys = f->tier.keys + RF_INKLING_TIER_KEY_WORDS * f->tier_first[slot],
-        .values =
-            f->tier.values + before * rf_tier_value_words(RF_INKLING_HEADS_KV, f->o.max_context)};
+        .values = f->tier.values +
+                  before * rf_inkling_tier_value_words(RF_INKLING_HEADS_KV, f->o.max_context)};
 }
 
-/* What the keys the select left out would add, from the tier alone (rf_tier_tail). */
-static void tail(struct rf_inkling_forward *f, struct rf_tier tier, uint32_t pos, uint32_t n,
-                 const float *sink)
+/* What the keys the select left out would add, from the tier alone (rf_inkling_tier_tail). */
+static void tail(struct rf_inkling_forward *f, struct rf_inkling_tier tier, uint32_t pos,
+                 uint32_t n, const float *sink)
 {
-    const struct rf_tier_tail_args args = {.scores = f->tier_scores,
-                                           .stride = f->tier_stride,
-                                           .threshold = f->tier_threshold,
-                                           .tier = tier,
-                                           .rows = f->o.max_context,
-                                           .sink = sink,
-                                           .n_keys = pos + 1,
-                                           .n_head = RF_INKLING_HEADS,
-                                           .n_head_kv = RF_INKLING_HEADS_KV,
-                                           .n_queries = n,
-                                           .recent = RF_INKLING_REL_EXTENT,
-                                           .partials = f->tier_tail + TIER_TAIL_FLOATS,
-                                           .tail = f->tier_tail};
-    LAUNCH(f, rf_tier_tail(&args, f->stream));
+    const struct rf_inkling_tier_tail_args args = {.scores = f->tier_scores,
+                                                   .stride = f->tier_stride,
+                                                   .threshold = f->tier_threshold,
+                                                   .tier = tier,
+                                                   .rows = f->o.max_context,
+                                                   .sink = sink,
+                                                   .n_keys = pos + 1,
+                                                   .n_head = RF_INKLING_HEADS,
+                                                   .n_head_kv = RF_INKLING_HEADS_KV,
+                                                   .n_queries = n,
+                                                   .recent = RF_INKLING_REL_EXTENT,
+                                                   .partials = f->tier_tail + TIER_TAIL_FLOATS,
+                                                   .tail = f->tier_tail};
+    LAUNCH(f, rf_inkling_tier_tail(&args, f->stream));
 }
 
-/* rf_attention_prep's arguments for visit `slot` but those of its tokens (q, k, v, rel, the
+/* rf_inkling_attention_prep's arguments for visit `slot` but those of its tokens (q, k, v, rel, the
  * taps, the cache rows and position, tokens, tau and the in-place or out-of-place inputs). */
-static struct rf_attention_prep_args prep_args(const struct rf_inkling_forward *f,
-                                               const struct rf_inkling_layer *layer, int slot)
+static struct rf_inkling_attention_prep_args
+prep_args(const struct rf_inkling_forward *f, const struct rf_inkling_layer *layer, int slot)
 {
-    return (struct rf_attention_prep_args){
+    return (struct rf_inkling_attention_prep_args){
         .q_scale = layer->q_clip,
         .k_conv = layer->k_conv,
         .k_history = history(f, slot, CONV_K),
@@ -677,30 +678,32 @@ static struct rf_attention_prep_args prep_args(const struct rf_inkling_forward *
 }
 
 /* Scores every old key of the tile's n queries (from position pos) by the tier and keeps the
- * top ones per query (rf_tier_scan, rf_tier_select), and the tail of the rest if on. */
-static void select_old_keys(struct rf_inkling_forward *f, struct rf_tier tier, const float *q,
-                            uint32_t pos, uint32_t n, const float *sink)
+ * top ones per query (rf_inkling_tier_scan, rf_inkling_tier_select), and the tail of the rest if
+ * on. */
+static void select_old_keys(struct rf_inkling_forward *f, struct rf_inkling_tier tier,
+                            const float *q, uint32_t pos, uint32_t n, const float *sink)
 {
-    const struct rf_tier_scan_args scan = {.q = q,
-                                           .tier = tier,
-                                           .rows = f->o.max_context,
-                                           .n_keys = pos + 1,
-                                           .n_head = RF_INKLING_HEADS,
-                                           .n_head_kv = RF_INKLING_HEADS_KV,
-                                           .n_queries = n,
-                                           .scale = 1.0f / sqrtf((float)RF_INKLING_HEAD_SIZE),
-                                           .scores = f->tier_scores,
-                                           .stride = f->tier_stride};
-    const struct rf_tier_select_args select = {.scores = f->tier_scores,
-                                               .stride = f->tier_stride,
-                                               .n_keys = pos + 1,
-                                               .n_head = RF_INKLING_HEADS,
-                                               .n_queries = n,
-                                               .recent = RF_INKLING_REL_EXTENT,
-                                               .top = f->tier_top,
-                                               .threshold = f->tier_threshold};
-    LAUNCH(f, rf_tier_scan(&scan, f->stream));
-    LAUNCH(f, rf_tier_select(&select, f->stream));
+    const struct rf_inkling_tier_scan_args scan = {.q = q,
+                                                   .tier = tier,
+                                                   .rows = f->o.max_context,
+                                                   .n_keys = pos + 1,
+                                                   .n_head = RF_INKLING_HEADS,
+                                                   .n_head_kv = RF_INKLING_HEADS_KV,
+                                                   .n_queries = n,
+                                                   .scale =
+                                                       1.0f / sqrtf((float)RF_INKLING_HEAD_SIZE),
+                                                   .scores = f->tier_scores,
+                                                   .stride = f->tier_stride};
+    const struct rf_inkling_tier_select_args select = {.scores = f->tier_scores,
+                                                       .stride = f->tier_stride,
+                                                       .n_keys = pos + 1,
+                                                       .n_head = RF_INKLING_HEADS,
+                                                       .n_queries = n,
+                                                       .recent = RF_INKLING_REL_EXTENT,
+                                                       .top = f->tier_top,
+                                                       .threshold = f->tier_threshold};
+    LAUNCH(f, rf_inkling_tier_scan(&scan, f->stream));
+    LAUNCH(f, rf_inkling_tier_select(&select, f->stream));
     if (f->tier_tail_on) {
         tail(f, tier, pos, n, sink);
     }
@@ -719,7 +722,7 @@ static void attend(struct rf_inkling_forward *f, const struct rf_inkling_layer *
     float *rel = io.rel + (size_t)t0 * RF_INKLING_REL * RF_INKLING_HEADS;
     const size_t taps = (size_t)t0 * RF_INKLING_CONV * RF_INKLING_HEADS_KV;
     const bool tracing = f->o.trace != nullptr;
-    struct rf_attention_prep_args prep = prep_args(f, layer, slot);
+    struct rf_inkling_attention_prep_args prep = prep_args(f, layer, slot);
     prep.q = q;
     prep.k = k;
     prep.k_taps = io.k_taps != nullptr ? io.k_taps + taps : nullptr;
@@ -736,25 +739,26 @@ static void attend(struct rf_inkling_forward *f, const struct rf_inkling_layer *
     for (uint32_t t = 0; t < n; t++) {
         prep.tau[t] = layer->global ? tau[t0 + t] : 1.0f;
     }
-    LAUNCH(f, rf_attention_prep(&prep, f->stream));
+    LAUNCH(f, rf_inkling_attention_prep(&prep, f->stream));
     trace(f, "Qcur", slot, q, RF_INKLING_Q_WIDTH);
     trace(f, "Kcur", slot, k, RF_INKLING_KV_WIDTH);
     trace(f, "Vcur", slot, v, RF_INKLING_KV_WIDTH);
     trace(f, "Rcur", slot, rel, (size_t)RF_INKLING_REL * RF_INKLING_HEADS);
     for (uint32_t t = 0; tracing && t < n; t++) {
         const size_t row = cache_row(f, slot, pos + t) * RF_INKLING_KV_WIDTH;
-        LAUNCH(f,
-               rf_store_kv(k + (size_t)t * RF_INKLING_KV_WIDTH, v + (size_t)t * RF_INKLING_KV_WIDTH,
-                           RF_INKLING_KV_WIDTH, cache(f, slot, false) + row,
-                           cache(f, slot, true) + row, 0, f->stream));
+        LAUNCH(f, rf_inkling_store_kv(k + (size_t)t * RF_INKLING_KV_WIDTH,
+                                      v + (size_t)t * RF_INKLING_KV_WIDTH, RF_INKLING_KV_WIDTH,
+                                      cache(f, slot, false) + row, cache(f, slot, true) + row, 0,
+                                      f->stream));
     }
 
     /* the tier follows the f16 rows; global attention may read by it */
     const bool has_tier = layer->global && f->tier.keys != nullptr;
-    const struct rf_tier tier = slot_tier(f, slot);
+    const struct rf_inkling_tier tier = slot_tier(f, slot);
     if (has_tier) {
-        LAUNCH(f, rf_tier_store(cache(f, slot, false), cache(f, slot, true), RF_INKLING_HEADS_KV,
-                                f->o.max_context, pos, n, tier, f->stream));
+        LAUNCH(f, rf_inkling_tier_store(cache(f, slot, false), cache(f, slot, true),
+                                        RF_INKLING_HEADS_KV, f->o.max_context, pos, n, tier,
+                                        f->stream));
     }
     if (!queries) {
         return;
@@ -766,17 +770,17 @@ static void attend(struct rf_inkling_forward *f, const struct rf_inkling_layer *
         select_old_keys(f, tier, q, pos, n, io.sink + (size_t)t0 * RF_INKLING_HEADS);
     }
 
-    const struct rf_attention_args args = attention_args(f, layer, slot, t0, n, io, tiered);
-    LAUNCH(f, rf_attention(&args, f->stream));
+    const struct rf_inkling_attention_args args = attention_args(f, layer, slot, t0, n, io, tiered);
+    LAUNCH(f, rf_inkling_attention(&args, f->stream));
 }
 
 /* The keys and values of a whole prefill batch into the caches (and the tier), its queries
- * prepared: rf_attention_prep out of place, its tokens in parallel. */
+ * prepared: rf_inkling_attention_prep out of place, its tokens in parallel. */
 static void prep_whole(struct rf_inkling_forward *f, const struct rf_inkling_layer *layer, int slot,
                        struct attention_io io)
 {
     const uint32_t n = f->n;
-    struct rf_attention_prep_args prep = prep_args(f, layer, slot);
+    struct rf_inkling_attention_prep_args prep = prep_args(f, layer, slot);
     prep.q = io.q;
     prep.k = scratch(f, (size_t)n * RF_INKLING_KV_WIDTH);
     prep.k_taps = io.k_taps;
@@ -790,10 +794,11 @@ static void prep_whole(struct rf_inkling_forward *f, const struct rf_inkling_lay
     prep.k_in = io.k;
     prep.v_in = io.v;
     prep.tau_tokens = layer->global ? f->tau_global : f->tau_window;
-    LAUNCH(f, rf_attention_prep(&prep, f->stream));
+    LAUNCH(f, rf_inkling_attention_prep(&prep, f->stream));
     if (layer->global && f->tier.keys != nullptr) {
-        LAUNCH(f, rf_tier_store(cache(f, slot, false), cache(f, slot, true), RF_INKLING_HEADS_KV,
-                                f->o.max_context, f->pos, n, slot_tier(f, slot), f->stream));
+        LAUNCH(f, rf_inkling_tier_store(cache(f, slot, false), cache(f, slot, true),
+                                        RF_INKLING_HEADS_KV, f->o.max_context, f->pos, n,
+                                        slot_tier(f, slot), f->stream));
     }
 }
 
@@ -847,14 +852,14 @@ static float *attention(struct rf_inkling_forward *f, const struct rf_inkling_la
     uint16_t *gated16 = nullptr;
     if (whole) {
         prep_whole(f, layer, slot, io);
-        struct rf_attention_args args = attention_args(f, layer, slot, 0, f->n, io, false);
+        struct rf_inkling_attention_args args = attention_args(f, layer, slot, 0, f->n, io, false);
         if (f->o.trace == nullptr && !f->o.llama_rounding && gemm_type(f, &layer->out)) {
             gated16 = (uint16_t *)(void *)scratch(f, n * RF_INKLING_Q_WIDTH / 2);
             args.out = nullptr;
             args.gated = nullptr;
             args.gated16 = gated16;
         }
-        LAUNCH(f, rf_attention_prefill(&args, f->stream));
+        LAUNCH(f, rf_inkling_attention_prefill(&args, f->stream));
     }
     trace(f, "kqv_out", slot, kqv, RF_INKLING_Q_WIDTH);
     if (f->o.trace != nullptr) {
@@ -870,14 +875,14 @@ static float *attention(struct rf_inkling_forward *f, const struct rf_inkling_la
     return out;
 }
 
-/* rf_router_f32 over n tokens of x: logits and norm per token, the picks in f->ids and their
- * weights in f->expert_weights; groups not null: the picks grouped by expert too. */
-static struct rf_router_f32_args router_args(const struct rf_inkling_forward *f,
-                                             const struct rf_inkling_layer *layer, const float *x,
-                                             uint32_t n, float *logits, float *norm,
-                                             struct rf_moe_groups *groups)
+/* rf_inkling_router_f32 over n tokens of x: logits and norm per token, the picks in f->ids and
+ * their weights in f->expert_weights; groups not null: the picks grouped by expert too. */
+static struct rf_inkling_router_f32_args router_args(const struct rf_inkling_forward *f,
+                                                     const struct rf_inkling_layer *layer,
+                                                     const float *x, uint32_t n, float *logits,
+                                                     float *norm, struct rf_moe_groups *groups)
 {
-    return (struct rf_router_f32_args){
+    return (struct rf_inkling_router_f32_args){
         .weights = (const float *)(const void *)layer->router.data,
         .x = x,
         .k = RF_INKLING_HIDDEN,
@@ -898,7 +903,7 @@ static struct rf_router_f32_args router_args(const struct rf_inkling_forward *f,
 
 /* One tile's experts (n tokens; x and out are the tile's) into out; or, given *deferred and
  * when the grouped kernels ran, their outputs left in *deferred for the convolution to sum
- * (rf_conv_args.picked) and out unwritten. */
+ * (rf_inkling_conv_args.picked) and out unwritten. */
 static void experts_tile(struct rf_inkling_forward *f, const struct rf_inkling_layer *layer,
                          int slot, const float *x, uint32_t n, float *out, const float **deferred)
 {
@@ -913,7 +918,7 @@ static void experts_tile(struct rf_inkling_forward *f, const struct rf_inkling_l
     if (n == 1 && f->o.trace == nullptr && layer->router.type == RF_F32 && !f->o.llama_rounding &&
         (q8 || layer->down.type == RF_Q5_0)) {
         /* all in one launch, the same bits as the calls below (in batches that ran slower) */
-        const struct rf_moe_decode_args args = {
+        const struct rf_inkling_moe_decode_args args = {
             .router = router_args(f, layer, x, n, logits, norm, nullptr),
             .gate_up = layer->gate_up.data,
             .gate_up_stride = layer->gate_up_stride,
@@ -929,20 +934,20 @@ static void experts_tile(struct rf_inkling_forward *f, const struct rf_inkling_l
             .launch = f->moe_launch == UINT32_MAX ? 1 : f->moe_launch + 1,
         };
         f->moe_launch = args.launch;
-        LAUNCH(f, rf_moe_decode(&args, f->stream));
+        LAUNCH(f, rf_inkling_moe_decode(&args, f->stream));
         return;
     }
     if (f->o.trace == nullptr && layer->router.type == RF_F32) {
-        const struct rf_router_f32_args args =
+        const struct rf_inkling_router_f32_args args =
             router_args(f, layer, x, n, logits, norm, n > 1 ? f->groups : nullptr);
-        LAUNCH(f, rf_router_f32(&args, f->stream));
+        LAUNCH(f, rf_inkling_router_f32(&args, f->stream));
     } else {
         /* Traced: each step on its own, so that a trace can replace what the next one reads
          * (a traced batch is one tile). */
         matvec(f, &layer->router, dense(x), logits);
         trace(f, "ffn_moe_logits", slot, logits, RF_INKLING_EXPERTS);
-        LAUNCH(f, rf_router(logits, layer->router_bias, RF_INKLING_EXPERTS, RF_INKLING_EXPERTS_USED,
-                            n, probs, f->ids, norm, f->stream));
+        LAUNCH(f, rf_inkling_router(logits, layer->router_bias, RF_INKLING_EXPERTS,
+                                    RF_INKLING_EXPERTS_USED, n, probs, f->ids, norm, f->stream));
         trace(f, "ffn_moe_probs", slot, probs, RF_INKLING_EXPERTS);
         trace(f, "ffn_moe_topk", slot, f->ids, RF_INKLING_EXPERTS_USED);
         trace(f, "ffn_moe_weights_norm", slot, norm, RF_INKLING_EXPERTS_USED);
@@ -1003,8 +1008,9 @@ static void experts_prefill(struct rf_inkling_forward *f, const struct rf_inklin
     const uint32_t n = f->n;
     float *logits = scratch(f, (size_t)n * RF_INKLING_EXPERTS);
     float *norm = scratch(f, (size_t)n * RF_INKLING_EXPERTS_USED);
-    const struct rf_router_f32_args args = router_args(f, layer, x, n, logits, norm, nullptr);
-    LAUNCH(f, rf_router_f32(&args, f->stream));
+    const struct rf_inkling_router_f32_args args =
+        router_args(f, layer, x, n, logits, norm, nullptr);
+    LAUNCH(f, rf_inkling_router_f32(&args, f->stream));
     const uint32_t picks = n * RF_INKLING_EXPERTS_USED;
     LAUNCH(f, rf_moe_sort(f->ids, picks, RF_INKLING_EXPERTS, f->sorted, f->stream));
     struct view in = dense(x);
@@ -1070,7 +1076,7 @@ static float *conv_add(struct rf_inkling_forward *f, const float *weight, int sl
 {
     /* in place, or for a prefill batch apart, so that its tokens go in parallel */
     float *y = f->n > RF_BATCH_MAX ? scratch(f, (size_t)f->n * RF_INKLING_HIDDEN) : x;
-    const struct rf_conv_args args = {
+    const struct rf_inkling_conv_args args = {
         .x = x,
         .weight = weight,
         .history = history(f, slot, channel),
@@ -1092,7 +1098,7 @@ static float *conv_add(struct rf_inkling_forward *f, const float *weight, int sl
         f->conv_pending = true;
         return y;
     }
-    LAUNCH(f, rf_short_conv(&args, f->stream));
+    LAUNCH(f, rf_inkling_short_conv(&args, f->stream));
     return y;
 }
 
@@ -1388,7 +1394,7 @@ bool rf_inkling_forward_rewind(struct rf_inkling_forward *f, uint32_t keep)
     }
     const size_t channels = (size_t)RF_INKLING_VISITS * RF_INKLING_CONV_CHANNELS;
     const bool ok =
-        RF_HIP_CHECK(rf_conv_rollback(f->history, f->backup, channels, keep, f->stream)) &&
+        RF_HIP_CHECK(rf_inkling_conv_rollback(f->history, f->backup, channels, keep, f->stream)) &&
         RF_HIP_CHECK(hipStreamSynchronize(f->stream));
     if (ok) {
         f->pos -= f->last_batch - keep;
@@ -1490,7 +1496,8 @@ static size_t plan_tier(struct rf_inkling_forward *f, size_t *key_words)
         }
     }
     *key_words = (size_t)RF_INKLING_TIER_KEY_WORDS * rows * RF_INKLING_HEADS_KV;
-    return *key_words + global_slots * rf_tier_value_words(RF_INKLING_HEADS_KV, f->o.max_context);
+    return *key_words +
+           global_slots * rf_inkling_tier_value_words(RF_INKLING_HEADS_KV, f->o.max_context);
 }
 
 static size_t kv_bytes(const struct rf_inkling_forward *f)
@@ -1760,13 +1767,13 @@ bool rf_inkling_forward_create(const struct rf_inkling_model *model,
     plan_kv(f);
     /* a batch at any position (prefill attention takes none) */
     f->attn_scratch_floats =
-        rf_attention_scratch(RF_INKLING_HEADS, options->max_context, RF_BATCH_MAX);
+        rf_inkling_attention_scratch(RF_INKLING_HEADS, options->max_context, RF_BATCH_MAX);
     size_t key_words = 0;
     const struct sizes z = {
         .tier_words = plan_tier(f, &key_words),
         .key_words = key_words,
-        .tail_floats = TIER_TAIL_FLOATS +
-                       rf_tier_tail_partials(RF_INKLING_HEADS, options->max_context, RF_BATCH_MAX),
+        .tail_floats = TIER_TAIL_FLOATS + rf_inkling_tier_tail_partials(
+                                              RF_INKLING_HEADS, options->max_context, RF_BATCH_MAX),
         .features = options->features,
         .tiers = options->tier_top > 0};
     f->tier_key_words = key_words;

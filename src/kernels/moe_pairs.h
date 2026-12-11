@@ -85,8 +85,9 @@ __device__ void moe_matvec_pairs_body(unsigned bx, unsigned by, const uint8_t *w
 //   3. one thread per row adds the n_ids weighted values in order of expert, as llama.cpp
 //      adds its ffn_moe_weighted views.
 // Dynamic LDS: n_ids * tile_rows * (pairs + 1) floats. Before each step of step 1 the whole
-// workgroup calls ready(e) with the last expert the step reads (rf_moe_decode waits there
-// for that expert's inputs); in steps of the workgroup's size, so that it calls together.
+// workgroup calls ready(e) with the last expert the step reads (a launch that makes the inputs
+// in an earlier phase waits there for that expert's); in steps of the workgroup's size, so that
+// it calls together.
 struct always_ready {
     __device__ void operator()(unsigned /*expert*/) const
     {

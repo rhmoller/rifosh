@@ -112,19 +112,19 @@ static void check_close(const char *what, const float *got, const double *want, 
     }
 }
 
-/* rf_short_conv for one token, in the arguments it used to take. */
+/* rf_inkling_short_conv for one token, in the arguments it used to take. */
 static hipError_t short_conv(const float *x, const float *weight, const float *taps, uint32_t heads,
                              float *history, uint32_t channels, float inv_scale, float *y)
 {
-    const struct rf_conv_args args = {.x = x,
-                                      .weight = weight,
-                                      .taps = taps,
-                                      .heads = heads,
-                                      .history = history,
-                                      .channels = channels,
-                                      .inv_scale = inv_scale,
-                                      .y = y};
-    return rf_short_conv(&args, nullptr);
+    const struct rf_inkling_conv_args args = {.x = x,
+                                              .weight = weight,
+                                              .taps = taps,
+                                              .heads = heads,
+                                              .history = history,
+                                              .channels = channels,
+                                              .inv_scale = inv_scale,
+                                              .y = y};
+    return rf_inkling_short_conv(&args, nullptr);
 }
 
 /* --- rms norm ------------------------------------------------------------------------------ */
@@ -372,7 +372,7 @@ RF_TEST(mix_matches_reference)
         }
     }
 
-    struct rf_mix_states st = {.count = STATES};
+    struct rf_inkling_mix_states st = {.count = STATES};
     float *d_states[STATES] = {nullptr};
     bool ok = true;
     for (size_t s = 0; s < STATES; s++) {
@@ -383,7 +383,8 @@ RF_TEST(mix_matches_reference)
     float *d_query = upload(query, sizeof query);
     float *d_out = upload(got, sizeof got);
     if (ok && d_query != nullptr && d_out != nullptr &&
-        RF_CHECK(RF_HIP_CHECK(rf_mix(st, d_query, QUERIES, N, 1e-6f, scale, d_out, nullptr))) &&
+        RF_CHECK(
+            RF_HIP_CHECK(rf_inkling_mix(st, d_query, QUERIES, N, 1e-6f, scale, d_out, nullptr))) &&
         download(got, d_out, sizeof got)) {
         /* normalized values are O(1); float scores and products: a few 1e-6 */
         check_close("mix", got, want, QUERIES * N, 2e-5);
@@ -429,10 +430,11 @@ static void mix_trial_fill(struct mix_trial *t, uint32_t count, float magnitude,
     }
 }
 
-/* Runs rf_mix on the trial with one query column, through device buffers of the same layout. */
+/* Runs rf_inkling_mix on the trial with one query column, through device buffers of the same
+ * layout. */
 static bool mix_trial_run(struct mix_trial *t, struct mix_trial *device)
 {
-    struct rf_mix_states st = {.count = t->count};
+    struct rf_inkling_mix_states st = {.count = t->count};
     for (size_t k = 0; k < t->count; k++) {
         st.state[k] = device->states[k];
     }
@@ -440,7 +442,7 @@ static bool mix_trial_run(struct mix_trial *t, struct mix_trial *device)
     return RF_CHECK(RF_HIP_CHECK(
                hipMemcpy(device, t, offsetof(struct mix_trial, got), hipMemcpyHostToDevice))) &&
            RF_CHECK(RF_HIP_CHECK(
-               rf_mix(st, device->query, 1, MIX_N, 1e-6f, scale, device->got, nullptr))) &&
+               rf_inkling_mix(st, device->query, 1, MIX_N, 1e-6f, scale, device->got, nullptr))) &&
            download(t->got, device->got, sizeof t->got);
 }
 
@@ -626,7 +628,7 @@ RF_TEST(elementwise_ops_match_reference)
 /* --- loop controller ---------------------------------------------------------------------- */
 
 /*
- * rf_loop_controller against a CPU reference in ggml's order: both norms as rms_norm rounds
+ * rf_inkling_loop_controller against a CPU reference in ggml's order: both norms as rms_norm rounds
  * them (bit-exact, tested above), the three matvecs in double, then the update with every op
  * rounded to float. The matvecs' float sums run in another order, so the output is checked
  * to a tolerance: |got - want| <= 2e-6 * (|cur| + |message|), the size of a few roundings of
@@ -715,7 +717,7 @@ static void check_loop_controller(size_t n, uint64_t seed)
     float *d_forget = upload(forget, n * RANK * sizeof *forget);
     float *d_low = upload(low, sizeof low);
     float *d_out = upload(got, n * sizeof *got);
-    const struct rf_loop_controller_args args = {
+    const struct rf_inkling_loop_controller_args args = {
         .cur = d_cur,
         .message = d_msg,
         .down = d_down,
@@ -728,7 +730,7 @@ static void check_loop_controller(size_t n, uint64_t seed)
         .out = d_out,
     };
     float got_low[RANK];
-    if (RF_CHECK(RF_HIP_CHECK(rf_loop_controller(&args, nullptr))) &&
+    if (RF_CHECK(RF_HIP_CHECK(rf_inkling_loop_controller(&args, nullptr))) &&
         download(got, d_out, n * sizeof *got) && download(got_low, d_low, sizeof got_low)) {
         RF_CHECK_UINT_EQ(
             controller_errors(cur, msg, n, low, want, got_low, got, 2e-6f, "one token"), 0);
@@ -768,7 +770,7 @@ static void check_loop_controller_prefill(size_t n, uint32_t tokens, uint64_t se
     float *d_forget = upload(forget, n * RANK * sizeof *forget);
     float *d_low = upload(got_low, (size_t)tokens * RANK * sizeof *got_low);
     float *d_out = upload(got, tokens * n * sizeof *got);
-    const struct rf_loop_controller_args args = {
+    const struct rf_inkling_loop_controller_args args = {
         .cur = d_cur,
         .message = d_msg,
         .down = d_down,
@@ -784,7 +786,7 @@ static void check_loop_controller_prefill(size_t n, uint32_t tokens, uint64_t se
         .message_stride = stride,
         .tiled = true,
     };
-    if (RF_CHECK(RF_HIP_CHECK(rf_loop_controller(&args, nullptr))) &&
+    if (RF_CHECK(RF_HIP_CHECK(rf_inkling_loop_controller(&args, nullptr))) &&
         download(got, d_out, tokens * n * sizeof *got) &&
         download(got_low, d_low, (size_t)tokens * RANK * sizeof *got_low)) {
         size_t bad = 0;
@@ -838,8 +840,8 @@ struct fused_buffers {
 
 /* One controller call into b (low and normed NaN first: a phase that read them before they
  * were written shows); out and, with a norm, normed downloaded into got. */
-static bool run_controller(struct rf_loop_controller_args args, const struct fused_buffers *b,
-                           size_t n, float *got, float *got_normed)
+static bool run_controller(struct rf_inkling_loop_controller_args args,
+                           const struct fused_buffers *b, size_t n, float *got, float *got_normed)
 {
     const size_t bytes = args.tokens * n * sizeof(float);
     args.low = b->low;
@@ -848,7 +850,7 @@ static bool run_controller(struct rf_loop_controller_args args, const struct fus
     return RF_CHECK(RF_HIP_CHECK(hipMemset(b->low, 0xff, RF_BATCH_MAX * RANK * sizeof(float)))) &&
            RF_CHECK(RF_HIP_CHECK(hipMemset(b->normed, 0xff, bytes))) &&
            RF_CHECK(RF_HIP_CHECK(hipMemset(b->out, 0, bytes))) &&
-           RF_CHECK(RF_HIP_CHECK(rf_loop_controller(&args, nullptr))) &&
+           RF_CHECK(RF_HIP_CHECK(rf_inkling_loop_controller(&args, nullptr))) &&
            download(got, b->out, bytes) &&
            (args.norm_weight == nullptr || download(got_normed, b->normed, bytes));
 }
@@ -887,7 +889,7 @@ static void check_loop_controller_fused(size_t n, uint64_t seed)
                                     .normed = upload(want, outputs * sizeof *want)};
     uint32_t *d_counts = upload(counts, RF_INKLING_CONTROL_COUNTERS * sizeof *counts);
     for (uint32_t tokens = 1; tokens <= RF_BATCH_MAX; tokens++) {
-        const struct rf_loop_controller_args two = {
+        const struct rf_inkling_loop_controller_args two = {
             .cur = d_cur,
             .message = d_msg,
             .down = d_down,
@@ -910,7 +912,7 @@ static void check_loop_controller_fused(size_t n, uint64_t seed)
         }
         for (int variant = 0; variant < 5; variant++) {
             /* one launch twice, one launch with the norm twice, two launches with the norm */
-            struct rf_loop_controller_args args = two;
+            struct rf_inkling_loop_controller_args args = two;
             args.counters = variant < 4 ? d_counts : nullptr;
             const bool norm = variant >= 2;
             args.norm_weight = norm ? d_weight : nullptr;
@@ -976,8 +978,8 @@ static void check_clip(size_t heads, size_t dim, bool scaled, float threshold, f
     float *d_x = upload(x, heads * dim * sizeof *x);
     float *d_s = upload(s, heads * dim * sizeof *s);
     if (d_x != nullptr && d_s != nullptr &&
-        RF_CHECK(RF_HIP_CHECK(rf_clip(d_x, scaled ? d_s : nullptr, (uint32_t)heads, (uint32_t)dim,
-                                      threshold, tau, nullptr))) &&
+        RF_CHECK(RF_HIP_CHECK(rf_inkling_clip(d_x, scaled ? d_s : nullptr, (uint32_t)heads,
+                                              (uint32_t)dim, threshold, tau, nullptr))) &&
         download(got, d_x, heads * dim * sizeof *got)) {
         check_close("clip", got, want, heads * dim, 1e-5 * (double)threshold * (double)tau);
     }
@@ -1075,7 +1077,7 @@ RF_TEST(short_conv_matches_reference_and_keeps_history)
 
 /* --- attention ----------------------------------------------------------------------------- */
 
-/* rf_attention's scratch and counters, for up to `keys` keys and a batch. */
+/* rf_inkling_attention's scratch and counters, for up to `keys` keys and a batch. */
 struct attention_scratch {
     float *floats;
     size_t n;
@@ -1085,7 +1087,7 @@ struct attention_scratch {
 static struct attention_scratch attention_scratch(uint32_t n_head, uint32_t n_head_kv,
                                                   uint32_t keys)
 {
-    struct attention_scratch s = {.n = rf_attention_scratch(n_head, keys, RF_BATCH_MAX)};
+    struct attention_scratch s = {.n = rf_inkling_attention_scratch(n_head, keys, RF_BATCH_MAX)};
     void *floats = nullptr;
     void *counters = nullptr;
     const size_t n_counters = (size_t)RF_BATCH_MAX * n_head_kv;
@@ -1108,7 +1110,7 @@ struct attention_case {
     uint32_t window;
     uint32_t ring; /* 0, or the cache is a ring of this many rows */
     uint32_t top;  /* 0, or two-tier: each head takes its top keys by random scores */
-    bool tail;     /* two-tier with a random tail (rf_tier_tail's output) */
+    bool tail;     /* two-tier with a random tail (rf_inkling_tier_tail's output) */
 };
 
 enum {
@@ -1132,7 +1134,8 @@ static bool left_out(uint32_t d, uint32_t window, const float *scores, const uin
     if (window > 0 && d >= window) {
         return true;
     }
-    return scores != nullptr && d >= TIER_RECENT && rf_tier_order(scores[at]) < threshold[h];
+    return scores != nullptr && d >= TIER_RECENT &&
+           rf_inkling_tier_order(scores[at]) < threshold[h];
 }
 
 struct tier_ref {
@@ -1224,7 +1227,7 @@ static float *tier_scores(struct attention_case c, uint32_t *threshold)
     const uint32_t old = c.n_keys - TIER_RECENT;
     for (size_t h = 0; h < HEADS; h++) {
         for (uint32_t j = 0; j < old; j++) {
-            order[j] = rf_tier_order(scores[h * rows + j]);
+            order[j] = rf_inkling_tier_order(scores[h * rows + j]);
         }
         qsort(order, old, sizeof *order, compare_desc);
         threshold[h] = order[c.top - 1];
@@ -1283,7 +1286,8 @@ static void check_attention(struct attention_case c)
     float *d_q = upload(q, HEADS * D * sizeof *q);
     float *d_kf = upload(kf, rows * WIDTH * sizeof *kf);
     float *d_vf = upload(vf, rows * WIDTH * sizeof *vf);
-    uint16_t *d_k = upload(k, cache_rows * WIDTH * sizeof *k); /* overwritten by rf_store_kv */
+    uint16_t *d_k =
+        upload(k, cache_rows * WIDTH * sizeof *k); /* overwritten by rf_inkling_store_kv */
     uint16_t *d_v = upload(v, cache_rows * WIDTH * sizeof *v);
     struct attention_scratch scratch = attention_scratch(HEADS, KV, c.n_keys);
     float *d_rb = upload(rel_bias, EXTENT * REL * sizeof *rel_bias);
@@ -1299,14 +1303,14 @@ static void check_attention(struct attention_case c)
     for (uint32_t pos = 0; pos < c.n_keys && ok; pos++) {
         const uint32_t row = c.ring > 0 ? pos % c.ring : pos;
         ok = RF_CHECK(
-            RF_HIP_CHECK(rf_store_kv(d_kf + (size_t)pos * WIDTH, d_vf + (size_t)pos * WIDTH, WIDTH,
-                                     d_k, d_v, row, nullptr)));
+            RF_HIP_CHECK(rf_inkling_store_kv(d_kf + (size_t)pos * WIDTH, d_vf + (size_t)pos * WIDTH,
+                                             WIDTH, d_k, d_v, row, nullptr)));
     }
     if (ok && c.n_keys == 1) {
         uint16_t row[WIDTH];
         RF_CHECK(download(row, d_k, sizeof row) && memcmp(row, k, sizeof row) == 0);
     }
-    const struct rf_attention_args args = {
+    const struct rf_inkling_attention_args args = {
         .q = d_q,
         .k_cache = d_k,
         .v_cache = d_v,
@@ -1333,7 +1337,7 @@ static void check_attention(struct attention_case c)
     };
     /* twice: the counters must be back at zero after a launch */
     for (int run = 0; run < 2 && ok; run++) {
-        if (RF_CHECK(RF_HIP_CHECK(rf_attention(&args, nullptr))) &&
+        if (RF_CHECK(RF_HIP_CHECK(rf_inkling_attention(&args, nullptr))) &&
             download(got, d_out, sizeof got)) {
             char what[128];
             (void)snprintf(what, sizeof what,
@@ -1442,7 +1446,7 @@ static void check_router(const float *logits, const float *bias)
     if (d_logits != nullptr && d_bias != nullptr && d_probs != nullptr && d_ids != nullptr &&
         d_norm != nullptr &&
         RF_CHECK(RF_HIP_CHECK(
-            rf_router(d_logits, d_bias, E, USED, 1, d_probs, d_ids, d_norm, nullptr))) &&
+            rf_inkling_router(d_logits, d_bias, E, USED, 1, d_probs, d_ids, d_norm, nullptr))) &&
         download(ids, d_ids, sizeof ids) && download(norm, d_norm, sizeof norm)) {
         RF_CHECK_MEM_EQ(ids, want_ids, sizeof ids);
         check_close("router norm", norm, want_norm, USED, 1e-6);
@@ -1495,109 +1499,109 @@ RF_TEST(bad_arguments_are_rejected)
     expect_invalid(rf_round_input(RF_F32, f, 256, f, nullptr));
     expect_invalid(rf_round_input(RF_Q4_K, f, 128, f, nullptr));
     expect_invalid(rf_round_input(RF_Q8_0, f, 48, f, nullptr));
-    struct rf_mix_states none = {.count = 0};
-    expect_invalid(rf_mix(none, f, 1, 16, 1e-6f, 1.0f, f, nullptr));
+    struct rf_inkling_mix_states none = {.count = 0};
+    expect_invalid(rf_inkling_mix(none, f, 1, 16, 1e-6f, 1.0f, f, nullptr));
     expect_invalid(rf_rms_norm(f, nullptr, 1, RF_NORM_MAX_N + 1, 1e-6f, f, nullptr));
-    struct rf_loop_controller_args ctrl = {.cur = f,
-                                           .message = f,
-                                           .down = f,
-                                           .gain = f,
-                                           .forget = f,
-                                           .n = 2304,
-                                           .rank = 32,
-                                           .eps = 1e-6f,
-                                           .low = f,
-                                           .out = f};
-    expect_invalid(rf_loop_controller(&ctrl, nullptr)); /* rank */
+    struct rf_inkling_loop_controller_args ctrl = {.cur = f,
+                                                   .message = f,
+                                                   .down = f,
+                                                   .gain = f,
+                                                   .forget = f,
+                                                   .n = 2304,
+                                                   .rank = 32,
+                                                   .eps = 1e-6f,
+                                                   .low = f,
+                                                   .out = f};
+    expect_invalid(rf_inkling_loop_controller(&ctrl, nullptr)); /* rank */
     ctrl.rank = 64;
     ctrl.low = f + 1;
-    expect_invalid(rf_loop_controller(&ctrl, nullptr)); /* alignment */
+    expect_invalid(rf_inkling_loop_controller(&ctrl, nullptr)); /* alignment */
     ctrl.low = f;
     ctrl.n = RF_NORM_MAX_N + 1;
-    expect_invalid(rf_loop_controller(&ctrl, nullptr));
-    struct rf_mix_states one = {.count = 1, .state = {f}};
-    expect_invalid(rf_mix(one, f, 1, RF_INKLING_MIX_MAX_N + 1, 1e-6f, 1.0f, f, nullptr));
-    struct rf_mix_states many = {.count = RF_INKLING_MIX_MAX_STATES + 1};
-    expect_invalid(rf_mix(many, f, 1, 16, 1e-6f, 1.0f, f, nullptr));
-    expect_invalid(rf_clip(f, nullptr, 2, 16, 0.0f, 1.0f, nullptr));
+    expect_invalid(rf_inkling_loop_controller(&ctrl, nullptr));
+    struct rf_inkling_mix_states one = {.count = 1, .state = {f}};
+    expect_invalid(rf_inkling_mix(one, f, 1, RF_INKLING_MIX_MAX_N + 1, 1e-6f, 1.0f, f, nullptr));
+    struct rf_inkling_mix_states many = {.count = RF_INKLING_MIX_MAX_STATES + 1};
+    expect_invalid(rf_inkling_mix(many, f, 1, 16, 1e-6f, 1.0f, f, nullptr));
+    expect_invalid(rf_inkling_clip(f, nullptr, 2, 16, 0.0f, 1.0f, nullptr));
     expect_invalid(short_conv(f, f, f, 3, f, 16, 1.0f, f));
     /* a backup holds a batch; without one, up to RF_TOKENS_MAX */
-    const struct rf_conv_args too_many = {.x = f,
-                                          .weight = f,
-                                          .history = f,
-                                          .backup = f,
-                                          .channels = 16,
-                                          .y = f,
-                                          .tokens = RF_BATCH_MAX + 1};
-    expect_invalid(rf_short_conv(&too_many, nullptr));
-    struct rf_conv_args far_too_many = too_many;
+    const struct rf_inkling_conv_args too_many = {.x = f,
+                                                  .weight = f,
+                                                  .history = f,
+                                                  .backup = f,
+                                                  .channels = 16,
+                                                  .y = f,
+                                                  .tokens = RF_BATCH_MAX + 1};
+    expect_invalid(rf_inkling_short_conv(&too_many, nullptr));
+    struct rf_inkling_conv_args far_too_many = too_many;
     far_too_many.backup = nullptr;
     far_too_many.tokens = RF_TOKENS_MAX + 1;
-    expect_invalid(rf_short_conv(&far_too_many, nullptr));
-    const struct rf_conv_args sum_with_taps = {.x = f,
-                                               .weight = f,
-                                               .taps = f,
-                                               .heads = 1,
-                                               .history = f,
-                                               .channels = 16,
-                                               .y = f,
-                                               .base = f,
-                                               .sum = f};
-    expect_invalid(rf_short_conv(&sum_with_taps, nullptr));
-    expect_invalid(rf_conv_rollback(f, f, 16, RF_BATCH_MAX + 1, nullptr));
-    expect_invalid(rf_router(f, f, 128, 8, 0, f, mem, f, nullptr));
-    expect_invalid(rf_router(f, f, 128, 8, RF_BATCH_MAX + 1, f, mem, f, nullptr));
+    expect_invalid(rf_inkling_short_conv(&far_too_many, nullptr));
+    const struct rf_inkling_conv_args sum_with_taps = {.x = f,
+                                                       .weight = f,
+                                                       .taps = f,
+                                                       .heads = 1,
+                                                       .history = f,
+                                                       .channels = 16,
+                                                       .y = f,
+                                                       .base = f,
+                                                       .sum = f};
+    expect_invalid(rf_inkling_short_conv(&sum_with_taps, nullptr));
+    expect_invalid(rf_inkling_conv_rollback(f, f, 16, RF_BATCH_MAX + 1, nullptr));
+    expect_invalid(rf_inkling_router(f, f, 128, 8, 0, f, mem, f, nullptr));
+    expect_invalid(rf_inkling_router(f, f, 128, 8, RF_BATCH_MAX + 1, f, mem, f, nullptr));
     expect_invalid(rf_argmax_rows(f, 1, 16, 8, mem, nullptr));
     expect_invalid(rf_matvec_q6_k_tokens(nullptr, 1, 256, f, 256, f, 1, 0, nullptr));
     expect_invalid(rf_matvec_q6_k_tokens(nullptr, 1, 100, f, 256, f, 1, 1, nullptr));
     expect_invalid(rf_softcap(f, 16, 0.0f, nullptr));
-    expect_invalid(rf_router(f, f, 300, 8, 1, f, mem, f, nullptr));
-    expect_invalid(rf_router(f, f, 128, 33, 1, f, mem, f, nullptr));
-    expect_invalid(rf_router(f, f, 4, 8, 1, f, mem, f, nullptr));
+    expect_invalid(rf_inkling_router(f, f, 300, 8, 1, f, mem, f, nullptr));
+    expect_invalid(rf_inkling_router(f, f, 128, 33, 1, f, mem, f, nullptr));
+    expect_invalid(rf_inkling_router(f, f, 4, 8, 1, f, mem, f, nullptr));
     struct attention_scratch scratch = attention_scratch(24, 8, 64);
-    struct rf_attention_args a = {.q = f,
-                                  .k_cache = mem,
-                                  .v_cache = mem,
-                                  .n_keys = 0,
-                                  .n_head = 24,
-                                  .n_head_kv = 8,
-                                  .n_rel = 16,
-                                  .rel_bias = f,
-                                  .rel = f,
-                                  .sink = f,
-                                  .scale = 1.0f,
-                                  .out = f,
-                                  .scratch = scratch.floats,
-                                  .scratch_floats = scratch.n,
-                                  .counters = scratch.counters};
-    expect_invalid(rf_attention(&a, nullptr));
+    struct rf_inkling_attention_args a = {.q = f,
+                                          .k_cache = mem,
+                                          .v_cache = mem,
+                                          .n_keys = 0,
+                                          .n_head = 24,
+                                          .n_head_kv = 8,
+                                          .n_rel = 16,
+                                          .rel_bias = f,
+                                          .rel = f,
+                                          .sink = f,
+                                          .scale = 1.0f,
+                                          .out = f,
+                                          .scratch = scratch.floats,
+                                          .scratch_floats = scratch.n,
+                                          .counters = scratch.counters};
+    expect_invalid(rf_inkling_attention(&a, nullptr));
     a.n_keys = 10000; /* more keys than the scratch has room for */
-    expect_invalid(rf_attention(&a, nullptr));
+    expect_invalid(rf_inkling_attention(&a, nullptr));
     a.n_keys = 1;
     a.counters = nullptr;
-    expect_invalid(rf_attention(&a, nullptr));
+    expect_invalid(rf_inkling_attention(&a, nullptr));
     a.counters = scratch.counters;
     a.scratch = nullptr;
-    expect_invalid(rf_attention(&a, nullptr));
+    expect_invalid(rf_inkling_attention(&a, nullptr));
     a.scratch = scratch.floats;
     a.ring = 16; /* a ring needs a window */
-    expect_invalid(rf_attention(&a, nullptr));
+    expect_invalid(rf_inkling_attention(&a, nullptr));
     a.window = 16;
     a.n_queries = 2; /* and room for it and the batch */
-    expect_invalid(rf_attention(&a, nullptr));
+    expect_invalid(rf_inkling_attention(&a, nullptr));
     a.ring = 0;
     a.window = 0;
     a.n_queries = 0;
     a.n_keys = RF_INKLING_ATTENTION_MAX_KEYS + 1;
-    expect_invalid(rf_attention(&a, nullptr));
+    expect_invalid(rf_inkling_attention(&a, nullptr));
     a.n_keys = 1;
     a.n_head_kv = 7;
-    expect_invalid(rf_attention(&a, nullptr));
+    expect_invalid(rf_inkling_attention(&a, nullptr));
     a.n_head_kv = 12; /* 24 / 12: two query heads a KV head, where Inkling has 3 */
-    expect_invalid(rf_attention(&a, nullptr));
+    expect_invalid(rf_inkling_attention(&a, nullptr));
     a.n_head_kv = 8;
     a.n_rel = 33;
-    expect_invalid(rf_attention(&a, nullptr));
+    expect_invalid(rf_inkling_attention(&a, nullptr));
     RF_CHECK(RF_HIP_CHECK(hipDeviceSynchronize()));
     attention_scratch_free(&scratch);
     (void)RF_HIP_CHECK(hipFree(mem));

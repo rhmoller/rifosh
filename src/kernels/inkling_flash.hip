@@ -1,7 +1,7 @@
 // Attention of a prefill batch on the 16x16x16 f16 matrix instructions (rf_ops.h,
-// rf_attention_prefill): rf_attention's result with q and the softmax weights rounded to f16
-// on the way into the products (f32 sums), ~1e-3 relative. For prefill only: it is not batch
-// invariant.
+// rf_inkling_attention_prefill): rf_inkling_attention's result with q and the softmax weights
+// rounded to f16 on the way into the products (f32 sums), ~1e-3 relative. For prefill only: it is
+// not batch invariant.
 //
 // A workgroup takes KV head g and `tile_tokens` query tokens: wave w the tokens
 // 16 (w / 3) .. 16 (w / 3) + 15 of query head 3 g + w % 3. It walks the keys those tokens see
@@ -48,14 +48,14 @@ __device__ float gate_value(float out, float gate)
     return rf_round::f32_rounded(out * sigmoid(gate));
 }
 
-__device__ size_t key_row(const rf_attention_args &a, uint32_t pos)
+__device__ size_t key_row(const rf_inkling_attention_args &a, uint32_t pos)
 {
     return a.ring > 0 ? pos % a.ring : pos;
 }
 
 // K and V of keys first .. first + tile_keys - 1 (those up to last) into LDS.
-__device__ void load_tile(const rf_attention_args &a, unsigned g, uint32_t first, uint32_t last,
-                          _Float16 (&k)[tile_keys][k_row], _Float16 (&v)[dim][v_row])
+__device__ void load_tile(const rf_inkling_attention_args &a, unsigned g, uint32_t first,
+                          uint32_t last, _Float16 (&k)[tile_keys][k_row], _Float16 (&v)[dim][v_row])
 {
     constexpr unsigned pieces = dim / 8; // 16-byte pieces of a row
     const size_t row_width = static_cast<size_t>(a.n_head_kv) * dim;
@@ -83,7 +83,8 @@ __device__ void load_tile(const rf_attention_args &a, unsigned g, uint32_t first
 class lane_query
 {
   public:
-    __device__ lane_query(const rf_attention_args &a, uint32_t t, uint32_t queries, unsigned head)
+    __device__ lane_query(const rf_inkling_attention_args &a, uint32_t t, uint32_t queries,
+                          unsigned head)
         : q{}, at_(static_cast<size_t>(t < queries ? t : 0) * a.n_head + head),
           pos(a.n_keys - 1 + t), sink(a.sink[at_]), rel{}, live_(t < queries)
     {
@@ -102,7 +103,7 @@ class lane_query
     }
 
     // The logit of key j from its score q.k, or -inf where the query does not see it.
-    __device__ float logit(const rf_attention_args &a, uint32_t j, float score) const
+    __device__ float logit(const rf_inkling_attention_args &a, uint32_t j, float score) const
     {
         const uint32_t d = pos - j;
         const bool seen = live_ && j <= pos && (a.window == 0 || d < a.window);
@@ -180,7 +181,8 @@ class softmax_sum
         }
     }
 
-    __device__ void write(const rf_attention_args &a, const lane_query &q, unsigned half) const
+    __device__ void write(const rf_inkling_attention_args &a, const lane_query &q,
+                          unsigned half) const
     {
         const float total = sum + __shfl_xor(sum, 16, wave) + expf(-m);
         if (!q.live()) {
@@ -215,12 +217,12 @@ class softmax_sum
 };
 
 // The oldest key token t sees.
-__device__ uint32_t oldest_key(const rf_attention_args &a, uint32_t t)
+__device__ uint32_t oldest_key(const rf_inkling_attention_args &a, uint32_t t)
 {
     return a.window > 0 && a.n_keys - 1 + t >= a.window ? a.n_keys + t - a.window : 0;
 }
 
-__global__ __launch_bounds__(threads) void attention_prefill_kernel(rf_attention_args a,
+__global__ __launch_bounds__(threads) void attention_prefill_kernel(rf_inkling_attention_args a,
                                                                     uint32_t queries)
 {
     __shared__ _Float16 k[tile_keys][k_row];
@@ -268,9 +270,10 @@ __global__ __launch_bounds__(threads) void attention_prefill_kernel(rf_attention
 
 } // namespace
 
-extern "C" hipError_t rf_attention_prefill(const rf_attention_args *args, hipStream_t stream)
+extern "C" hipError_t rf_inkling_attention_prefill(const rf_inkling_attention_args *args,
+                                                   hipStream_t stream)
 {
-    const rf_attention_args &a = *args;
+    const rf_inkling_attention_args &a = *args;
     const uint32_t queries = a.n_queries > 0 ? a.n_queries : 1;
     if (a.n_keys == 0 || queries > RF_TOKENS_MAX ||
         a.n_keys + queries - 1 > RF_INKLING_ATTENTION_MAX_KEYS || a.n_head_kv == 0 ||

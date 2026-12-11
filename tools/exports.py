@@ -33,8 +33,8 @@ CODEC = ("the block codec rf_dequantize_row and rf_matvec_ref are built on, and 
 UNIT = "part of a small module's interface that its unit test calls directly"
 KEPT = {
     "rf_dequantize": CODEC,
-    "rf_clip": REFERENCE,
-    "rf_tier_rotate": REFERENCE,
+    "rf_inkling_clip": REFERENCE,
+    "rf_inkling_tier_rotate": REFERENCE,
     "rf_situ": REFERENCE,
     "rf_ggml_round_input": REFERENCE,
     "rf_moe_matvec_sum_ref": REFERENCE,

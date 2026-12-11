@@ -6,7 +6,7 @@
  * TOKENS is a file of comma-separated token ids (llama-tokenize --ids, brackets removed). The
  * first C tokens go in as a prompt (rf_inkling_forward_prefill; the tier is kept all the same).
  * Then, for each of N steps, the same two tokens run with the tier, with the tier and its tail
- * (rf_tier_tail), and exactly, from the same caches, and the first one's logits are
+ * (rf_inkling_tier_tail), and exactly, from the same caches, and the first one's logits are
  * compared: top-1 agreement, KL divergence of each tier's distribution from the exact one,
  * and how often exact attention predicts the text. Then R single-token steps at position C
  * time all three. Up to 4 values of K, compared and timed in turn. Not part of

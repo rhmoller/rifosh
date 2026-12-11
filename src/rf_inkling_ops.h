@@ -30,7 +30,7 @@ enum {
     RF_INKLING_MIX_MAX_N = 3072
 };
 
-struct rf_conv_args {
+struct rf_inkling_conv_args {
     const float *x;
     const float *weight;
     const float *taps;
@@ -50,16 +50,16 @@ struct rf_conv_args {
     uint32_t per_head; /* set by the launcher */
 };
 
-struct rf_mix_states {
+struct rf_inkling_mix_states {
     const float *state[RF_INKLING_MIX_MAX_STATES];
     uint32_t count;
     uint32_t tokens; /* 0 or 1: one token; more: token t's states at state[i] + t * stride */
     size_t stride;   /* at least n */
     /* Optional (weight non-null), for one token and one query: the last state is the output
-     * of this rf_short_conv (sum, or y without one), which the mix computes as it loads it,
-     * writing y, sum and the history as rf_short_conv would, with the same bits. channels n;
-     * no taps, backup or picked. One launch where there were two. */
-    struct rf_conv_args conv;
+     * of this rf_inkling_short_conv (sum, or y without one), which the mix computes as it loads it,
+     * writing y, sum and the history as rf_inkling_short_conv would, with the same bits. channels
+     * n; no taps, backup or picked. One launch where there were two. */
+    struct rf_inkling_conv_args conv;
 };
 
 /*
@@ -72,11 +72,12 @@ struct rf_mix_states {
  */
 /* Invalid value for no states, more than RF_INKLING_MIX_MAX_STATES, or n over RF_INKLING_MIX_MAX_N.
  * Up to RF_TOKENS_MAX tokens. */
-[[nodiscard]] hipError_t rf_mix(struct rf_mix_states states, const float *query, uint32_t n_queries,
-                                uint32_t n, float eps, float scale, float *out, hipStream_t stream);
+[[nodiscard]] hipError_t rf_inkling_mix(struct rf_inkling_mix_states states, const float *query,
+                                        uint32_t n_queries, uint32_t n, float eps, float scale,
+                                        float *out, hipStream_t stream);
 
 /*
- * rf_mix, then each output column through rms_norm (rf_rms_norm's arithmetic, so the same
+ * rf_inkling_mix, then each output column through rms_norm (rf_rms_norm's arithmetic, so the same
  * bits): column j by norm->weight[j] (null: no weight) with norm->eps. At most
  * RF_INKLING_MIX_MAX_COLUMNS columns.
  */
@@ -84,7 +85,7 @@ enum {
     RF_INKLING_MIX_MAX_COLUMNS = 4
 };
 
-struct rf_norm_after {
+struct rf_inkling_norm_after {
     const float *weight[RF_INKLING_MIX_MAX_COLUMNS];
     float eps;
     /* null, or also each output as f16 (the f32 value rounded): column j of token t at
@@ -92,10 +93,11 @@ struct rf_norm_after {
     uint16_t *out16;
 };
 
-[[nodiscard]] hipError_t rf_mix_norm(struct rf_mix_states states, const float *query,
-                                     uint32_t n_queries, uint32_t n, float eps, float scale,
-                                     const struct rf_norm_after *norm, float *out,
-                                     hipStream_t stream);
+[[nodiscard]] hipError_t rf_inkling_mix_norm(struct rf_inkling_mix_states states,
+                                             const float *query, uint32_t n_queries, uint32_t n,
+                                             float eps, float scale,
+                                             const struct rf_inkling_norm_after *norm, float *out,
+                                             hipStream_t stream);
 
 /*
  * Loop controller c of a core layer (llama.cpp's graph::control), whole:
@@ -107,10 +109,10 @@ struct rf_norm_after {
  * RF_TOKENS_MAX tokens, each with the bits it gets alone (unless tiled). Two launches, or one with
  * counters (below).
  */
-struct rf_loop_controller_args {
+struct rf_inkling_loop_controller_args {
     const float *cur;
     const float *message;
-    const void *down; /* these three: float; uint16_t with bf16 (rf_loop_controllers) */
+    const void *down; /* these three: float; uint16_t with bf16 (rf_inkling_loop_controllers) */
     const void *gain;
     const void *forget;
     float *low;            /* tokens x rank */
@@ -142,20 +144,21 @@ enum {
     RF_INKLING_CONTROLLERS_MAX = 3
 };
 
-[[nodiscard]] hipError_t rf_loop_controller(const struct rf_loop_controller_args *args,
-                                            hipStream_t stream);
+[[nodiscard]] hipError_t
+rf_inkling_loop_controller(const struct rf_inkling_loop_controller_args *args, hipStream_t stream);
 
 /*
- * Up to RF_INKLING_CONTROLLERS_MAX independent controllers, each as rf_loop_controller runs it (the
- * same bits). With counters (each its own) and the same n, tokens (at most RF_BATCH_MAX) and
- * norm or not, they share one launch; otherwise they run one after another.
+ * Up to RF_INKLING_CONTROLLERS_MAX independent controllers, each as rf_inkling_loop_controller runs
+ * it (the same bits). With counters (each its own) and the same n, tokens (at most RF_BATCH_MAX)
+ * and norm or not, they share one launch; otherwise they run one after another.
  *
  * Those that share a launch may all have their weights as BF16 (bf16): for the same values the
  * same bits, from half the bytes, and three in a launch wait for memory. One alone would be
- * slower for it and is refused, as rf_loop_controller refuses it.
+ * slower for it and is refused, as rf_inkling_loop_controller refuses it.
  */
-[[nodiscard]] hipError_t rf_loop_controllers(const struct rf_loop_controller_args *args,
-                                             uint32_t count, hipStream_t stream);
+[[nodiscard]] hipError_t
+rf_inkling_loop_controllers(const struct rf_inkling_loop_controller_args *args, uint32_t count,
+                            hipStream_t stream);
 
 /*
  * In place, for each of `heads` rows of dim floats (llama.cpp's graph::clip, then the global
@@ -164,8 +167,8 @@ enum {
  *   x = (x * (1 / max(|x|, threshold))) * threshold
  *   x = x * tau                            if tau != 1
  */
-[[nodiscard]] hipError_t rf_clip(float *x, const float *scale, uint32_t heads, uint32_t dim,
-                                 float threshold, float tau, hipStream_t stream);
+[[nodiscard]] hipError_t rf_inkling_clip(float *x, const float *scale, uint32_t heads, uint32_t dim,
+                                         float threshold, float tau, hipStream_t stream);
 
 /*
  * Causal short convolution (llama.cpp's graph::convolve) over `channels` channels, with 3
@@ -179,7 +182,7 @@ enum {
  * and the history becomes [h1, h2, x]. Token t's x, y, base and sum start at t * channels;
  * its taps at taps + t * taps_stride (0: heads * 4). y may be x.
  * With backup (channels * RF_INKLING_CONV_BACKUP floats), the old history and the inputs are kept
- * there, so that rf_conv_rollback can undo tokens of the batch; then at most RF_BATCH_MAX
+ * there, so that rf_inkling_conv_rollback can undo tokens of the batch; then at most RF_BATCH_MAX
  * tokens. Without, up to RF_TOKENS_MAX; more than RF_BATCH_MAX need y apart from x (then the
  * tokens go in parallel: each output reads only inputs). Every token gets the bits it gets
  * alone.
@@ -189,20 +192,22 @@ enum {
  * convolution overwrites it there, so y must not alias picked.
  */
 
-[[nodiscard]] hipError_t rf_short_conv(const struct rf_conv_args *args, hipStream_t stream);
+[[nodiscard]] hipError_t rf_inkling_short_conv(const struct rf_inkling_conv_args *args,
+                                               hipStream_t stream);
 
 /*
  * Sets each of `channels` histories to what it was after the first `accepted` tokens of the
  * batch that filled backup (accepted at most RF_BATCH_MAX; 0 restores the old history).
- * history and backup are laid out as rf_short_conv's, over all the channels at once.
+ * history and backup are laid out as rf_inkling_short_conv's, over all the channels at once.
  */
-[[nodiscard]] hipError_t rf_conv_rollback(float *history, const float *backup, size_t channels,
-                                          uint32_t accepted, hipStream_t stream);
+[[nodiscard]] hipError_t rf_inkling_conv_rollback(float *history, const float *backup,
+                                                  size_t channels, uint32_t accepted,
+                                                  hipStream_t stream);
 
 /* Stores one token's key and value, rounded to f16, at row `pos` of the caches. */
-[[nodiscard]] hipError_t rf_store_kv(const float *k, const float *v, uint32_t width,
-                                     uint16_t *k_cache, uint16_t *v_cache, uint32_t pos,
-                                     hipStream_t stream);
+[[nodiscard]] hipError_t rf_inkling_store_kv(const float *k, const float *v, uint32_t width,
+                                             uint16_t *k_cache, uint16_t *v_cache, uint32_t pos,
+                                             hipStream_t stream);
 
 /*
  * Attention of one query token at position n_keys - 1 over the cached keys 0 .. n_keys - 1
@@ -228,7 +233,7 @@ enum {
  * Up to RF_BATCH_MAX queries take RF_BATCH_MAX x n_head_kv counters. More (up to
  * RF_TOKENS_MAX, not two-tier) go as groups of RF_BATCH_MAX side by side, each as a batch of
  * its own, as many to a launch as fit in the scratch: RF_INKLING_ATTENTION_GROUPS x n_head_kv
- * counters, and at least rf_attention_scratch(n_head, keys, RF_BATCH_MAX) floats.
+ * counters, and at least rf_inkling_attention_scratch(n_head, keys, RF_BATCH_MAX) floats.
  */
 enum {
     RF_INKLING_ATTENTION_MAX_KEYS = 1 << 20,
@@ -237,10 +242,10 @@ enum {
     RF_INKLING_HEAD_DIM = 128
 };
 
-/* Floats of scratch for rf_attention with up to max_keys + queries - 1 keys. */
-size_t rf_attention_scratch(uint32_t n_head, uint32_t max_keys, uint32_t queries);
+/* Floats of scratch for rf_inkling_attention with up to max_keys + queries - 1 keys. */
+size_t rf_inkling_attention_scratch(uint32_t n_head, uint32_t max_keys, uint32_t queries);
 
-struct rf_attention_args {
+struct rf_inkling_attention_args {
     const float *q;
     const uint16_t *k_cache;
     const uint16_t *v_cache;
@@ -254,58 +259,60 @@ struct rf_attention_args {
     uint32_t extent;
     const float *sink; /* n_head */
     float scale;
-    float *out;        /* n_head x 128; rf_attention_prefill: null allowed, given gate */
+    float *out;        /* n_head x 128; rf_inkling_attention_prefill: null allowed, given gate */
     const float *gate; /* null, or n_head x 128: then also gated = out * sigmoid(gate) */
     float *gated;
-    uint16_t *gated16;  /* rf_attention_prefill: null, or gated as f16 here in place of gated */
+    uint16_t
+        *gated16; /* rf_inkling_attention_prefill: null, or gated as f16 here in place of gated */
     uint32_t n_queries; /* 0 or 1, or a batch: query t sees n_keys + t keys */
     uint32_t ring;      /* 0, or the rows of a ring cache */
-    float *scratch;     /* rf_attention_scratch floats */
+    float *scratch;     /* rf_inkling_attention_scratch floats */
     size_t scratch_floats;
     uint32_t *counters; /* RF_BATCH_MAX or RF_INKLING_ATTENTION_GROUPS x n_head_kv (above) */
     /*
      * Two-tier (rf_inkling_tier.h): null, or query i = t * n_head + h reads key j only if j is
-     * among its newest `recent` keys or rf_tier_order(scores[i * scores_stride + j]) is at least
-     * threshold[i]; it leaves the other keys out.
+     * among its newest `recent` keys or rf_inkling_tier_order(scores[i * scores_stride + j]) is at
+     * least threshold[i]; it leaves the other keys out.
      */
     const float *scores;
     size_t scores_stride;
     const uint32_t *threshold;
     uint32_t recent;
     /*
-     * With scores: null, or what the left-out keys would add, from the tier (rf_tier_tail,
+     * With scores: null, or what the left-out keys would add, from the tier (rf_inkling_tier_tail,
      * RF_INKLING_TIER_TAIL floats a query i, the layout of a chunk's partial): added in after the
      * keys read exactly.
      */
     const float *tail;
 };
 
-[[nodiscard]] hipError_t rf_attention(const struct rf_attention_args *args, hipStream_t stream);
+[[nodiscard]] hipError_t rf_inkling_attention(const struct rf_inkling_attention_args *args,
+                                              hipStream_t stream);
 
 /*
- * rf_attention for a prefill batch, on the f16 matrix instructions (kernels/inkling_flash.hip): q
- * and the softmax weights are rounded to f16 on the way into the products (f32 sums), so results
- * differ from rf_attention's by ~1e-3 and depend on the batch. Each key is read once per 32
- * queries. Up to RF_TOKENS_MAX queries; n_rel at most 16; not two-tier (scores null);
- * scratch and counters unused.
+ * rf_inkling_attention for a prefill batch, on the f16 matrix instructions
+ * (kernels/inkling_flash.hip): q and the softmax weights are rounded to f16 on the way into the
+ * products (f32 sums), so results differ from rf_inkling_attention's by ~1e-3 and depend on the
+ * batch. Each key is read once per 32 queries. Up to RF_TOKENS_MAX queries; n_rel at most 16; not
+ * two-tier (scores null); scratch and counters unused.
  */
-[[nodiscard]] hipError_t rf_attention_prefill(const struct rf_attention_args *args,
-                                              hipStream_t stream);
+[[nodiscard]] hipError_t rf_inkling_attention_prefill(const struct rf_inkling_attention_args *args,
+                                                      hipStream_t stream);
 
 /*
  * A visit's attention inputs after their projections, in place, in one launch: the same
  * results as
- *   rf_clip(q, q_scale, heads, 128, qk_threshold, tau)
- *   rf_short_conv(k, k_conv, k_taps, heads_kv, k_history, heads_kv * 128, conv_scale, k)
- *   rf_clip(k, nullptr, heads_kv, 128, qk_threshold, 1)
- *   rf_short_conv(v, v_conv, v_taps, heads_kv, v_history, heads_kv * 128, conv_scale, v)
+ *   rf_inkling_clip(q, q_scale, heads, 128, qk_threshold, tau)
+ *   rf_inkling_short_conv(k, k_conv, k_taps, heads_kv, k_history, heads_kv * 128, conv_scale, k)
+ *   rf_inkling_clip(k, nullptr, heads_kv, 128, qk_threshold, 1)
+ *   rf_inkling_short_conv(v, v_conv, v_taps, heads_kv, v_history, heads_kv * 128, conv_scale, v)
  *   rf_rms_norm(v, nullptr, heads_kv, 128, v_eps, v)
- *   rf_clip(rel, rel_scale, heads, n_rel, rel_threshold, tau)
- *   rf_store_kv(k, v, heads_kv * 128, k_cache, v_cache, 0)    unless k_cache is null
+ *   rf_inkling_clip(rel, rel_scale, heads, n_rel, rel_threshold, tau)
+ *   rf_inkling_store_kv(k, v, heads_kv * 128, k_cache, v_cache, 0)    unless k_cache is null
  * Token t's K and V go to row cache_pos + t of k_cache and v_cache, or (cache_pos + t) % ring
  * when ring > 0. Taps may be null. n_rel at most 128.
  */
-struct rf_attention_prep_args {
+struct rf_inkling_attention_prep_args {
     float *q;
     const float *q_scale;
     float *k;
@@ -331,7 +338,7 @@ struct rf_attention_prep_args {
     float conv_scale;
     float v_eps;
     uint32_t tokens;
-    float *k_backup; /* null, or rf_short_conv's backup for the K and V channels */
+    float *k_backup; /* null, or rf_inkling_short_conv's backup for the K and V channels */
     float *v_backup;
     /*
      * Out of place (both or neither): K and V are read from k_in and v_in and the results
@@ -344,8 +351,8 @@ struct rf_attention_prep_args {
     const float *tau_tokens;
 };
 
-[[nodiscard]] hipError_t rf_attention_prep(const struct rf_attention_prep_args *args,
-                                           hipStream_t stream);
+[[nodiscard]] hipError_t
+rf_inkling_attention_prep(const struct rf_inkling_attention_prep_args *args, hipStream_t stream);
 
 /*
  * Router (llama.cpp's build_moe_ffn, sigmoid gating with a selection bias, normalized):
@@ -356,18 +363,19 @@ struct rf_attention_prep_args {
  * 256, n_used at most 32. For `tokens` tokens (1 to RF_BATCH_MAX), each with its own logits,
  * probs, ids and norm.
  */
-[[nodiscard]] hipError_t rf_router(const float *logits, const float *bias, uint32_t n_expert,
-                                   uint32_t n_used, uint32_t tokens, float *probs, int32_t *ids,
-                                   float *norm, hipStream_t stream);
+[[nodiscard]] hipError_t rf_inkling_router(const float *logits, const float *bias,
+                                           uint32_t n_expert, uint32_t n_used, uint32_t tokens,
+                                           float *probs, int32_t *ids, float *norm,
+                                           hipStream_t stream);
 
 /*
- * The router's logits = weights x (rf_matvec_f32: F32 weights, n_expert x k), then rf_router,
- * then scaled = norm * scale (rf_scale), in one launch: the same bits as the three calls.
- * Up to RF_TOKENS_MAX tokens (RF_BATCH_MAX with groups). counter points at one device uint32
- * per RF_BATCH_MAX tokens, all 0; the kernel leaves them 0. One launch at a time per
+ * The router's logits = weights x (rf_matvec_f32: F32 weights, n_expert x k), then
+ * rf_inkling_router, then scaled = norm * scale (rf_scale), in one launch: the same bits as the
+ * three calls. Up to RF_TOKENS_MAX tokens (RF_BATCH_MAX with groups). counter points at one device
+ * uint32 per RF_BATCH_MAX tokens, all 0; the kernel leaves them 0. One launch at a time per
  * counter.
  */
-struct rf_router_f32_args {
+struct rf_inkling_router_f32_args {
     const float *weights;
     const float *x;
     uint32_t k;
@@ -386,11 +394,12 @@ struct rf_router_f32_args {
     struct rf_moe_groups *groups; /* null, or also rf_moe_group of the ids (rf_kernels.h) */
 };
 
-[[nodiscard]] hipError_t rf_router_f32(const struct rf_router_f32_args *args, hipStream_t stream);
+[[nodiscard]] hipError_t rf_inkling_router_f32(const struct rf_inkling_router_f32_args *args,
+                                               hipStream_t stream);
 
 /*
  * One token's experts in one launch, with the bits of the separate calls:
- *   rf_router_f32 (`router`: one token, no groups; logits are scratch),
+ *   rf_inkling_router_f32 (`router`: one token, no groups; logits are scratch),
  *   s = SITU(gate, up) as rf_moe_matvec_situ_q4_k (the input router.x; gate_up Q4_K, 2 ff
  *       rows of router.k a expert),
  *   out = down with the router-weighted sum as rf_moe_matvec_sum_* (down Q8_0 or Q5_0,
@@ -404,8 +413,8 @@ enum {
     RF_INKLING_MOE_DECODE_COUNTERS = 2048
 };
 
-struct rf_moe_decode_args {
-    struct rf_router_f32_args router;
+struct rf_inkling_moe_decode_args {
+    struct rf_inkling_router_f32_args router;
     const uint8_t *gate_up;
     size_t gate_up_stride;
     float situ_beta;
@@ -420,7 +429,8 @@ struct rf_moe_decode_args {
     uint32_t launch;
 };
 
-[[nodiscard]] hipError_t rf_moe_decode(const struct rf_moe_decode_args *args, hipStream_t stream);
+[[nodiscard]] hipError_t rf_inkling_moe_decode(const struct rf_inkling_moe_decode_args *args,
+                                               hipStream_t stream);
 
 #ifdef __cplusplus
 }

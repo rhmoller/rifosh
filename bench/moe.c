@@ -17,7 +17,7 @@
  *            SITU(gate, up) instead of gate and up
  *   down_sum the down weights through rf_moe_matvec_sum_*, which adds the 8 experts' outputs
  *            weighted by the router instead of writing them
- *   decode   the whole block in one launch (rf_moe_decode), as decoding runs it: the F32
+ *   decode   the whole block in one launch (rf_inkling_moe_decode), as decoding runs it: the F32
  *            router (128 x 2304, its own picks), SITU of gate and up, the weighted down sum
  *
  * Each part is timed on its own, and down and down_sum also per format. Reports effective read
@@ -106,11 +106,11 @@ struct buffers {
     float *y;              /* EXPERTS_USED outputs of HIDDEN floats */
     float *expert_weights; /* EXPERTS_USED router weights */
     int32_t *ids;
-    /* rf_moe_decode's: every layer's router, a bias, its outputs and its counters */
+    /* rf_inkling_moe_decode's: every layer's router, a bias, its outputs and its counters */
     float *router, *bias, *logits, *norm, *scaled, *situ;
     int32_t *picked;
     uint32_t *counters; /* RF_INKLING_MOE_DECODE_COUNTERS, then the router's one */
-    uint32_t *launch;   /* the host's count of rf_moe_decode launches */
+    uint32_t *launch;   /* the host's count of rf_inkling_moe_decode launches */
     hipEvent_t start;
     hipEvent_t stop;
 };
@@ -240,7 +240,7 @@ static bool launch_visit(const struct buffers *b, enum part part, const int32_t 
 {
     const int layer = visit_layer(visit);
     if (part == DECODE) {
-        const struct rf_moe_decode_args args = {
+        const struct rf_inkling_moe_decode_args args = {
             .router = {.weights = b->router + (size_t)layer * EXPERTS * HIDDEN,
                        .x = b->x,
                        .k = HIDDEN,
@@ -267,7 +267,7 @@ static bool launch_visit(const struct buffers *b, enum part part, const int32_t 
             .counters = b->counters,
             .launch = ++*b->launch,
         };
-        return RF_HIP_CHECK(rf_moe_decode(&args, nullptr));
+        return RF_HIP_CHECK(rf_inkling_moe_decode(&args, nullptr));
     }
     if (part == GATE_UP) {
         return RF_HIP_CHECK(rf_moe_matvec_q4_k(b->gate_up[layer],

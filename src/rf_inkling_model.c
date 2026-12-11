@@ -73,8 +73,8 @@ static void load_loop_controls(struct rf_loader *l, int i, struct rf_inkling_lay
         layer->ctrl_gain[c] = matrix(l, name, RF_INKLING_LOOP_RANK, RF_INKLING_HIDDEN, 1);
         (void)snprintf(name, sizeof name, "blk.%d.loop_%s_ctrl_forget.weight", i, names[c]);
         layer->ctrl_forget[c] = matrix(l, name, RF_INKLING_LOOP_RANK, RF_INKLING_HIDDEN, 1);
-        /* rf_loop_controller reads them as F32, as the stock files store them (checked in the
-         * checking pass too, where nothing is on the device yet) */
+        /* rf_inkling_loop_controller reads them as F32, as the stock files store them (checked in
+         * the checking pass too, where nothing is on the device yet) */
         const struct rf_weight *w[3] = {&layer->ctrl_down[c], &layer->ctrl_gain[c],
                                         &layer->ctrl_forget[c]};
         for (size_t j = 0; j < 3; j++) {

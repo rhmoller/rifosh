@@ -770,7 +770,7 @@ static double reference_logit(const struct flash_inputs *in, size_t qh, size_t g
     return dot * (double)in->scale + bias - (double)in->sink[qh];
 }
 
-/* rf_attention's definition (rf_ops.h) in doubles, for query t and head h. */
+/* rf_inkling_attention's definition (rf_ops.h) in doubles, for query t and head h. */
 static void attention_reference(const struct flash_case *c, const struct flash_inputs *in,
                                 uint32_t t, uint32_t h, double *out)
 {
@@ -861,36 +861,36 @@ static void check_flash(struct flash_case c)
     float *dgate = to_device(gate, c.queries * q_n * sizeof(float));
     float *dout = to_device(nullptr, c.queries * q_n * sizeof(float));
     float *dgated = to_device(nullptr, c.queries * q_n * sizeof(float));
-    const struct rf_attention_args a = {.q = dq,
-                                        .k_cache = dk,
-                                        .v_cache = dv,
-                                        .n_keys = c.keys,
-                                        .n_head = F_HEADS,
-                                        .n_head_kv = F_KV,
-                                        .window = c.window,
-                                        .rel_bias = dbias,
-                                        .rel = drel,
-                                        .n_rel = F_REL,
-                                        .extent = F_EXTENT,
-                                        .sink = dsink,
-                                        .scale = scale,
-                                        .out = dout,
-                                        .gate = c.gate ? dgate : nullptr,
-                                        .gated = c.gate ? dgated : nullptr,
-                                        .n_queries = c.queries,
-                                        .ring = c.ring ? rows : 0};
-    RF_CHECK(RF_HIP_CHECK(rf_attention_prefill(&a, nullptr)));
+    const struct rf_inkling_attention_args a = {.q = dq,
+                                                .k_cache = dk,
+                                                .v_cache = dv,
+                                                .n_keys = c.keys,
+                                                .n_head = F_HEADS,
+                                                .n_head_kv = F_KV,
+                                                .window = c.window,
+                                                .rel_bias = dbias,
+                                                .rel = drel,
+                                                .n_rel = F_REL,
+                                                .extent = F_EXTENT,
+                                                .sink = dsink,
+                                                .scale = scale,
+                                                .out = dout,
+                                                .gate = c.gate ? dgate : nullptr,
+                                                .gated = c.gate ? dgated : nullptr,
+                                                .n_queries = c.queries,
+                                                .ring = c.ring ? rows : 0};
+    RF_CHECK(RF_HIP_CHECK(rf_inkling_attention_prefill(&a, nullptr)));
     float *out = host_alloc(c.queries * q_n * sizeof(float));
     float *gated = host_alloc(c.queries * q_n * sizeof(float));
     from_device(out, dout, c.queries * q_n * sizeof(float));
     from_device(gated, dgated, c.queries * q_n * sizeof(float));
     if (c.gate) { /* gated as f16 alone: the same values, rounded */
         uint16_t *dgated16 = to_device(nullptr, c.queries * q_n * sizeof(uint16_t));
-        struct rf_attention_args b = a;
+        struct rf_inkling_attention_args b = a;
         b.out = nullptr;
         b.gated = nullptr;
         b.gated16 = dgated16;
-        RF_CHECK(RF_HIP_CHECK(rf_attention_prefill(&b, nullptr)));
+        RF_CHECK(RF_HIP_CHECK(rf_inkling_attention_prefill(&b, nullptr)));
         uint16_t *gated16 = host_alloc(c.queries * q_n * sizeof(uint16_t));
         from_device(gated16, dgated16, c.queries * q_n * sizeof(uint16_t));
         size_t wrong = 0;
@@ -948,38 +948,38 @@ RF_TEST(prefill_attention_refuses_bad_arguments)
     require_gpu();
     float x = 0.0f;
     uint16_t h = 0;
-    const struct rf_attention_args ok = {.q = &x,
-                                         .k_cache = &h,
-                                         .v_cache = &h,
-                                         .n_keys = 10,
-                                         .n_head = F_HEADS,
-                                         .n_head_kv = F_KV,
-                                         .rel_bias = &x,
-                                         .rel = &x,
-                                         .n_rel = F_REL,
-                                         .sink = &x,
-                                         .out = &x,
-                                         .n_queries = 40};
-    struct rf_attention_args a = ok;
+    const struct rf_inkling_attention_args ok = {.q = &x,
+                                                 .k_cache = &h,
+                                                 .v_cache = &h,
+                                                 .n_keys = 10,
+                                                 .n_head = F_HEADS,
+                                                 .n_head_kv = F_KV,
+                                                 .rel_bias = &x,
+                                                 .rel = &x,
+                                                 .n_rel = F_REL,
+                                                 .sink = &x,
+                                                 .out = &x,
+                                                 .n_queries = 40};
+    struct rf_inkling_attention_args a = ok;
     a.n_head = F_HEADS + 1; /* not 3 query heads a KV head */
-    expect_refused(rf_attention_prefill(&a, nullptr));
+    expect_refused(rf_inkling_attention_prefill(&a, nullptr));
     a = ok;
     a.n_rel = F_REL + 1;
-    expect_refused(rf_attention_prefill(&a, nullptr));
+    expect_refused(rf_inkling_attention_prefill(&a, nullptr));
     a = ok;
     a.window = 16;
     a.ring = 16 + 38; /* holds 39 queries */
-    expect_refused(rf_attention_prefill(&a, nullptr));
+    expect_refused(rf_inkling_attention_prefill(&a, nullptr));
     a = ok;
     a.n_keys = 0;
-    expect_refused(rf_attention_prefill(&a, nullptr));
+    expect_refused(rf_inkling_attention_prefill(&a, nullptr));
     a = ok;
     a.scores = &x; /* not two-tier */
-    expect_refused(rf_attention_prefill(&a, nullptr));
+    expect_refused(rf_inkling_attention_prefill(&a, nullptr));
     a = ok;
     a.out = nullptr; /* no output at all */
-    expect_refused(rf_attention_prefill(&a, nullptr));
+    expect_refused(rf_inkling_attention_prefill(&a, nullptr));
     a = ok;
     a.gated16 = &h; /* without a gate */
-    expect_refused(rf_attention_prefill(&a, nullptr));
+    expect_refused(rf_inkling_attention_prefill(&a, nullptr));
 }

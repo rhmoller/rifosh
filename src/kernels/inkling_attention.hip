@@ -1,6 +1,6 @@
-// Decode and batch attention (rf_attention_prep, rf_attention): the attention inputs (norms,
-// rope, the cache rows), attention over the cache in chunks with a combine, and the two-tier
-// kernel that reads only the old keys a query takes.
+// Decode and batch attention (rf_inkling_attention_prep, rf_inkling_attention): the attention
+// inputs (norms, rope, the cache rows), attention over the cache in chunks with a combine, and the
+// two-tier kernel that reads only the old keys a query takes.
 
 #include "inkling_common.h"
 #include "rf_inkling_ops.h"
@@ -18,12 +18,12 @@ namespace
 
 // --- Attention inputs ------------------------------------------------------------------------
 
-// rf_attention_prep: one workgroup per head of each part, in the order q, k, v, rel. Each part
-// runs the same device code as its own kernel did, so the results are the same bits.
-// K or V head h of rf_attention_prep for every token: convolution, then clip (K) or rms_norm
-// (V), then the f16 store.
-// NOLINTNEXTLINE(readability-function-cognitive-complexity): one piece, as the kernels it was
-__device__ void prep_kv_head(const rf_attention_prep_args &a, bool value, unsigned h)
+// rf_inkling_attention_prep: one workgroup per head of each part, in the order q, k, v, rel.
+// Each part runs the same device code as its own kernel did, so the results are the same bits.
+// K or V head h of rf_inkling_attention_prep for every token: convolution, then clip (K) or
+// rms_norm (V), then the f16 store. One piece, as the kernels it was:
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
+__device__ void prep_kv_head(const rf_inkling_attention_prep_args &a, bool value, unsigned h)
 {
     constexpr uint32_t dim = RF_INKLING_HEAD_DIM;
     const size_t width = static_cast<size_t>(a.heads_kv) * dim;
@@ -59,12 +59,12 @@ __device__ void prep_kv_head(const rf_attention_prep_args &a, bool value, unsign
     }
 }
 
-// rf_attention_prep: one workgroup per head of each part, in the order q, k, v, rel. Each part
-// runs the same device code as its own kernel did, so the results are the same bits.
-// tau[t] with constant indices only: indexing the by-value argument with a variable puts the
-// whole argument struct in scratch memory (200 bytes a thread, written to DRAM on every launch;
-// it cost ~1 ms a token).
-__device__ float tau_of(const rf_attention_prep_args &a, unsigned t)
+// rf_inkling_attention_prep: one workgroup per head of each part, in the order q, k, v, rel. Each
+// part runs the same device code as its own kernel did, so the results are the same bits. tau[t]
+// with constant indices only: indexing the by-value argument with a variable puts the whole
+// argument struct in scratch memory (200 bytes a thread, written to DRAM on every launch; it cost
+// ~1 ms a token).
+__device__ float tau_of(const rf_inkling_attention_prep_args &a, unsigned t)
 {
     float tau = 1.0f;
 #pragma unroll
@@ -74,10 +74,10 @@ __device__ float tau_of(const rf_attention_prep_args &a, unsigned t)
     return tau;
 }
 
-// Out of place, tokens first .. end - 1 (rf_attention_prep's k_in, v_in): the convolution
+// Out of place, tokens first .. end - 1 (rf_inkling_attention_prep's k_in, v_in): the convolution
 // from the inputs, then prep_kv_head's clip or rms_norm and store, token by token.
 // The f16 cache rows of tokens first .. end - 1, channel c, after the workgroup's prep.
-__device__ void store_kv_chunk(const rf_attention_prep_args &a, bool value, unsigned c,
+__device__ void store_kv_chunk(const rf_inkling_attention_prep_args &a, bool value, unsigned c,
                                uint32_t first, uint32_t end)
 {
     constexpr uint32_t dim = RF_INKLING_HEAD_DIM;
@@ -96,7 +96,7 @@ __device__ void store_kv_chunk(const rf_attention_prep_args &a, bool value, unsi
     }
 }
 
-__device__ void prep_kv_head_out(const rf_attention_prep_args &a, bool value, unsigned h,
+__device__ void prep_kv_head_out(const rf_inkling_attention_prep_args &a, bool value, unsigned h,
                                  uint32_t first, uint32_t end)
 {
     constexpr uint32_t dim = RF_INKLING_HEAD_DIM;
@@ -124,7 +124,7 @@ __device__ void prep_kv_head_out(const rf_attention_prep_args &a, bool value, un
 }
 
 // grid (parts, chunks of RF_BATCH_MAX tokens: more than one only out of place)
-__global__ __launch_bounds__(threads) void attention_prep_kernel(rf_attention_prep_args a)
+__global__ __launch_bounds__(threads) void attention_prep_kernel(rf_inkling_attention_prep_args a)
 {
     const unsigned lane = threadIdx.x % wave;
     const unsigned b = blockIdx.x;
@@ -201,22 +201,22 @@ struct attention_plan {
     uint32_t first = 0; // the workgroups' first chunk (two-tier: the old keys' kernel did those)
 };
 
-__device__ size_t key_row(const rf_attention_args &a, uint32_t pos)
+__device__ size_t key_row(const rf_inkling_attention_args &a, uint32_t pos)
 {
     return a.ring > 0 ? pos % a.ring : pos;
 }
 
 // Query i of the workgroup's KV head g (blockIdx.x): token i / attention_group's query head
 // attention_group g + i % attention_group, as an index into the batch's heads.
-__device__ size_t query_head(const rf_attention_args &a, unsigned i)
+__device__ size_t query_head(const rf_inkling_attention_args &a, unsigned i)
 {
     return static_cast<size_t>(i / attention_group) * a.n_head +
            static_cast<size_t>(blockIdx.x) * attention_group + i % attention_group;
 }
 
 // Query i's partial for chunk c (of plan.chunks) in the scratch.
-__device__ float *partial_of(const rf_attention_args &a, const attention_plan &plan, unsigned i,
-                             uint32_t c)
+__device__ float *partial_of(const rf_inkling_attention_args &a, const attention_plan &plan,
+                             unsigned i, uint32_t c)
 {
     return a.scratch + (query_head(a, i) * plan.chunks + c) * attention_partial;
 }
@@ -230,7 +230,7 @@ __device__ void empty_partial(float *partial)
 
 // The workgroup's queries into LDS: q, and each one's sink and (two-tier) threshold.
 template <unsigned Q>
-__device__ void load_queries(const rf_attention_args &a, float (&q)[Q][RF_INKLING_HEAD_DIM],
+__device__ void load_queries(const rf_inkling_attention_args &a, float (&q)[Q][RF_INKLING_HEAD_DIM],
                              float (&sink)[Q], uint32_t (&threshold)[Q])
 {
     constexpr unsigned dim = RF_INKLING_HEAD_DIM;
@@ -313,8 +313,8 @@ __device__
 // Which queries see key pos: the batch's causal and window masks and, two-tier, a score at
 // the query's threshold or above (past its `recent` newest). Whether any does.
 template <unsigned Q>
-__device__ bool seen_by(const rf_attention_args &a, uint32_t pos, const uint32_t (&threshold)[Q],
-                        bool (&sees)[Q])
+__device__ bool seen_by(const rf_inkling_attention_args &a, uint32_t pos,
+                        const uint32_t (&threshold)[Q], bool (&sees)[Q])
 {
     bool used = false;
 #pragma unroll
@@ -332,8 +332,8 @@ __device__ bool seen_by(const rf_attention_args &a, uint32_t pos, const uint32_t
 // Query i's relative bias for distance d (d < a.extent): its weights rel[i] against the bias
 // table's row d, from rel_row (Early, the rows loaded up front: row t is token t's) or memory.
 template <unsigned Q, unsigned Rows>
-__device__ float relative_bias(const rf_attention_args &a, unsigned i, uint32_t d, bool rel_early,
-                               const float4 (&rel_row)[Rows][attention_max_rel / 4],
+__device__ float relative_bias(const rf_inkling_attention_args &a, unsigned i, uint32_t d,
+                               bool rel_early, const float4 (&rel_row)[Rows][attention_max_rel / 4],
                                const float (&rel)[Q][attention_max_rel])
 {
     const unsigned t = i / attention_group;
@@ -360,7 +360,7 @@ __device__ float relative_bias(const rf_attention_args &a, unsigned i, uint32_t 
 // Thread j's key against every query: the logits, or -inf where a query does not see it (or,
 // two-tier, does not take it). Whether any query sees it.
 template <unsigned T, unsigned Q, bool Early>
-__device__ bool chunk_logits(const rf_attention_args &a, uint32_t pos,
+__device__ bool chunk_logits(const rf_inkling_attention_args &a, uint32_t pos,
                              const float (&q)[Q][RF_INKLING_HEAD_DIM],
                              const float (&rel)[Q][attention_max_rel], const float (&sink)[Q],
                              const uint32_t (&threshold)[Q], float (&logit)[Q])
@@ -415,7 +415,7 @@ __device__ bool chunk_logits(const rf_attention_args &a, uint32_t pos,
 // attention_group heads go together.
 // Query i's (token i / attention_group, head of the workgroup's group i % attention_group)
 // tier tail (rf_inkling_tier.h), or null.
-__device__ const float *tail_of(const rf_attention_args &a, unsigned i)
+__device__ const float *tail_of(const rf_inkling_attention_args &a, unsigned i)
 {
     if (a.tail == nullptr) {
         return nullptr;
@@ -425,7 +425,7 @@ __device__ const float *tail_of(const rf_attention_args &a, unsigned i)
 
 // Each query's largest chunk max (a wave a query), or the sink's 0 (exact, so in any order).
 template <unsigned Q>
-__device__ void combine_max(const rf_attention_args &a, const attention_plan &plan,
+__device__ void combine_max(const rf_inkling_attention_args &a, const attention_plan &plan,
                             float (&max_of)[Q])
 {
     constexpr unsigned dim = RF_INKLING_HEAD_DIM;
@@ -451,7 +451,7 @@ __device__ void combine_max(const rf_attention_args &a, const attention_plan &pl
 // gated, with the gate).
 template <unsigned Q>
 __device__ void
-combine_out(const rf_attention_args &a, unsigned t, const float (&max_of)[Q],
+combine_out(const rf_inkling_attention_args &a, unsigned t, const float (&max_of)[Q],
             const float4 (&slice_acc)[attention_group][combine_slices][RF_INKLING_HEAD_DIM / 4],
             const float (&slice_sum)[attention_group][combine_slices])
 {
@@ -482,7 +482,7 @@ combine_out(const rf_attention_args &a, unsigned t, const float (&max_of)[Q],
 }
 
 template <unsigned Q>
-__device__ void combine_chunks(const rf_attention_args &a, const attention_plan &plan)
+__device__ void combine_chunks(const rf_inkling_attention_args &a, const attention_plan &plan)
 {
     constexpr unsigned dim = RF_INKLING_HEAD_DIM;
     __shared__ float max_of[Q];
@@ -538,7 +538,8 @@ __device__ void combine_chunks(const rf_attention_args &a, const attention_plan 
 
 // grid z > 1: workgroup z takes tokens z T .. z T + T - 1 of the batch, as if they came alone.
 template <unsigned T>
-__device__ rf_attention_args batch_slice(rf_attention_args a, const attention_plan &plan)
+__device__ rf_inkling_attention_args batch_slice(rf_inkling_attention_args a,
+                                                 const attention_plan &plan)
 {
     const uint32_t t0 = blockIdx.z * T;
     const size_t heads = static_cast<size_t>(t0) * a.n_head;
@@ -565,7 +566,7 @@ __device__ rf_attention_args batch_slice(rf_attention_args a, const attention_pl
 // the wait for q would wait for them too). Thread (part, pair) takes 4 bytes of keys
 // first + part + 4 k, or of the newest key for keys past it.
 template <unsigned T, unsigned Keys>
-__device__ void load_early_values(const rf_attention_args &a, uint32_t first,
+__device__ void load_early_values(const rf_inkling_attention_args &a, uint32_t first,
                                   uint32_t (&v_bits)[Keys])
 {
     constexpr unsigned dim = RF_INKLING_HEAD_DIM;
@@ -598,7 +599,7 @@ __device__ void load_early_values(const rf_attention_args &a, uint32_t first,
 // query_head, or the sinks loaded first, the batches of 3 to 5 tokens ran out of registers
 // (the same arithmetic, optimized in another order).
 template <unsigned Q>
-__device__ void load_inputs(const rf_attention_args &a, float (&q)[Q][RF_INKLING_HEAD_DIM],
+__device__ void load_inputs(const rf_inkling_attention_args &a, float (&q)[Q][RF_INKLING_HEAD_DIM],
                             float (&rel)[Q][attention_max_rel], float (&sink)[Q],
                             uint32_t (&threshold)[Q])
 {
@@ -656,7 +657,7 @@ __device__ void chunk_softmax(float (&p)[Q][attention_chunk], float (&chunk_max)
 //    4 (Early: v_bits are the first keys'). Keys no query uses read the last key written
 //    instead (its row exists) and count as zero.
 template <unsigned T, unsigned Q, bool Early, unsigned Keys>
-__device__ void chunk_values(const rf_attention_args &a, uint32_t first,
+__device__ void chunk_values(const rf_inkling_attention_args &a, uint32_t first,
                              const float (&p)[Q][attention_chunk],
                              const uint32_t (&used)[attention_chunk],
                              const uint32_t (&v_bits)[Keys], float2 (&acc)[Q])
@@ -705,7 +706,7 @@ __device__ void chunk_values(const rf_attention_args &a, uint32_t first,
 }
 
 // 4. whether this workgroup is the last of KV head g (blockIdx.x) to finish its chunk.
-__device__ bool last_of_head(const rf_attention_args &a)
+__device__ bool last_of_head(const rf_inkling_attention_args &a)
 {
     __shared__ bool last;
     __threadfence();
@@ -718,10 +719,10 @@ __device__ bool last_of_head(const rf_attention_args &a)
 }
 
 template <unsigned T, bool Early = false>
-__global__ __launch_bounds__(threads) void attention_kernel(rf_attention_args batch,
+__global__ __launch_bounds__(threads) void attention_kernel(rf_inkling_attention_args batch,
                                                             attention_plan plan)
 {
-    const rf_attention_args a = batch_slice<T>(batch, plan);
+    const rf_inkling_attention_args a = batch_slice<T>(batch, plan);
     constexpr unsigned Q = attention_group * T; // NOLINT(readability-identifier-naming)
     constexpr unsigned dim = RF_INKLING_HEAD_DIM;
     __shared__ float q[Q][dim];
@@ -822,7 +823,7 @@ struct sparse_list {
 // 1. which queries take key base + 256 r + thread, every r at once, and the list of the keys
 //    some query takes, in order. Its length.
 template <unsigned Q>
-__device__ uint32_t list_taken(const rf_attention_args &a, const uint32_t (&threshold)[Q],
+__device__ uint32_t list_taken(const rf_inkling_attention_args &a, const uint32_t (&threshold)[Q],
                                uint32_t base, uint32_t end, sparse_list &s)
 {
     __shared__ uint32_t counts[sparse_chunks][waves_per_group];
@@ -876,7 +877,7 @@ __device__ uint32_t list_taken(const rf_attention_args &a, const uint32_t (&thre
 
 // 2. entry k's logits: -inf for the queries that do not take it.
 template <unsigned T, unsigned Q>
-__device__ void entry_logits(const rf_attention_args &a, const sparse_list &s, uint32_t k,
+__device__ void entry_logits(const rf_inkling_attention_args &a, const sparse_list &s, uint32_t k,
                              const float (&q)[Q][RF_INKLING_HEAD_DIM], const float (&sink)[Q],
                              float (&logit)[Q])
 {
@@ -920,7 +921,7 @@ template <unsigned Q> __device__ void range_max_of(const float (&m)[Q], float (&
 
 template <unsigned T>
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): step 3's rounds stay inline (~5%)
-__global__ __launch_bounds__(threads) void sparse_attention_kernel(rf_attention_args a,
+__global__ __launch_bounds__(threads) void sparse_attention_kernel(rf_inkling_attention_args a,
                                                                    attention_plan plan,
                                                                    uint32_t old_chunks)
 {
@@ -1081,9 +1082,10 @@ __global__ __launch_bounds__(threads) void sparse_attention_kernel(rf_attention_
 
 } // namespace
 
-extern "C" hipError_t rf_attention_prep(const rf_attention_prep_args *args, hipStream_t stream)
+extern "C" hipError_t rf_inkling_attention_prep(const rf_inkling_attention_prep_args *args,
+                                                hipStream_t stream)
 {
-    rf_attention_prep_args a = *args;
+    rf_inkling_attention_prep_args a = *args;
     a.tokens = a.tokens > 0 ? a.tokens : 1;
     const bool out_of_place = a.k_in != nullptr;
     if (!(a.qk_threshold > 0.0f) || !(a.rel_threshold > 0.0f) || a.n_rel > RF_INKLING_HEAD_DIM ||
@@ -1110,7 +1112,7 @@ uint32_t attention_chunks(uint32_t keys)
 
 } // namespace
 
-extern "C" size_t rf_attention_scratch(uint32_t n_head, uint32_t max_keys, uint32_t queries)
+extern "C" size_t rf_inkling_attention_scratch(uint32_t n_head, uint32_t max_keys, uint32_t queries)
 {
     const uint32_t q = queries > 0 ? queries : 1;
     return static_cast<size_t>(q) * n_head * (attention_chunks(max_keys + q - 1) + 1) *
@@ -1121,9 +1123,9 @@ namespace
 {
 
 // Query t0 on of a, as the first of its own batch.
-rf_attention_args attention_from(const rf_attention_args &a, uint32_t t0)
+rf_inkling_attention_args attention_from(const rf_inkling_attention_args &a, uint32_t t0)
 {
-    rf_attention_args b = a;
+    rf_inkling_attention_args b = a;
     const size_t heads = static_cast<size_t>(t0) * a.n_head;
     b.n_keys += t0;
     b.q += heads * RF_INKLING_HEAD_DIM;
@@ -1138,14 +1140,14 @@ rf_attention_args attention_from(const rf_attention_args &a, uint32_t t0)
 }
 
 // The chunks from the first query's oldest key to the newest key of query `queries` - 1.
-attention_plan plan_for(const rf_attention_args &a, uint32_t queries)
+attention_plan plan_for(const rf_inkling_attention_args &a, uint32_t queries)
 {
     const uint32_t lo = a.window > 0 && a.n_keys > a.window ? a.n_keys - a.window : 0;
     const uint32_t hi = a.n_keys + queries - 1;
     return {lo / attention_chunk, (hi - 1) / attention_chunk - lo / attention_chunk + 1};
 }
 
-bool plan_fits(const rf_attention_args &a, uint32_t queries, const attention_plan &plan)
+bool plan_fits(const rf_inkling_attention_args &a, uint32_t queries, const attention_plan &plan)
 {
     return static_cast<size_t>(queries) * a.n_head * plan.chunks * attention_partial <=
            a.scratch_floats;
@@ -1154,7 +1156,7 @@ bool plan_fits(const rf_attention_args &a, uint32_t queries, const attention_pla
 constexpr unsigned early_groups = 128; // 3 per CU on gfx1151: a loss at 88, a gain from 128
 
 // Up to RF_BATCH_MAX queries.
-hipError_t attention_batch(const rf_attention_args &a, uint32_t queries, hipStream_t stream)
+hipError_t attention_batch(const rf_inkling_attention_args &a, uint32_t queries, hipStream_t stream)
 {
     attention_plan plan = plan_for(a, queries);
     if (!plan_fits(a, queries, plan)) {
@@ -1244,9 +1246,10 @@ hipError_t attention_batch(const rf_attention_args &a, uint32_t queries, hipStre
 
 } // namespace
 
-extern "C" hipError_t rf_attention(const rf_attention_args *args, hipStream_t stream)
+extern "C" hipError_t rf_inkling_attention(const rf_inkling_attention_args *args,
+                                           hipStream_t stream)
 {
-    const rf_attention_args &a = *args;
+    const rf_inkling_attention_args &a = *args;
     const uint32_t queries = a.n_queries > 0 ? a.n_queries : 1;
     if (a.n_keys == 0 || queries > RF_TOKENS_MAX ||
         a.n_keys + queries - 1 > RF_INKLING_ATTENTION_MAX_KEYS || a.n_head_kv == 0 ||
@@ -1265,7 +1268,7 @@ extern "C" hipError_t rf_attention(const rf_attention_args *args, hipStream_t st
     // launch as the counters and scratch hold. Then the rest as a batch.
     const uint32_t full = queries / RF_BATCH_MAX * RF_BATCH_MAX;
     for (uint32_t t0 = 0; t0 < full;) {
-        const rf_attention_args b = attention_from(a, t0);
+        const rf_inkling_attention_args b = attention_from(a, t0);
         uint32_t groups = (full - t0) / RF_BATCH_MAX;
         groups =
             groups < RF_INKLING_ATTENTION_GROUPS ? groups : uint32_t{RF_INKLING_ATTENTION_GROUPS};

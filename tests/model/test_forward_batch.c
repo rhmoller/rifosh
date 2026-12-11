@@ -603,7 +603,7 @@ static bool any_bits_differ(const float *a, const float *b)
 
 /* Two-tier attention (rf_inkling_tier.h) past the bias extent: each query takes its own top keys,
  * so a batch still gives each token the bits it gets alone; and the tier does change the logits.
- * The same with the tail (rf_tier_tail), which changes them again. */
+ * The same with the tail (rf_inkling_tier_tail), which changes them again. */
 RF_TEST(two_tier_batches_give_the_bits_of_single_tokens)
 {
     int32_t seq[TIER_LONG];

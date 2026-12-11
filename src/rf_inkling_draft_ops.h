@@ -93,9 +93,9 @@ rf_inkling_draft_attention(const struct rf_inkling_draft_attention_args *args, h
  * out[t * n + e] = sum over i < count of mix[i] * x[(t * count + i) * n + e]: one weighted sum
  * of each token's `count` feature rows (count at most 8; mix on the host).
  */
-[[nodiscard]] hipError_t rf_feature_mix(const float *x, uint32_t count, const float *mix,
-                                        uint32_t n, uint32_t tokens, float *out,
-                                        hipStream_t stream);
+[[nodiscard]] hipError_t rf_inkling_feature_mix(const float *x, uint32_t count, const float *mix,
+                                                uint32_t n, uint32_t tokens, float *out,
+                                                hipStream_t stream);
 
 /*
  * One step of the Markov head's recurrent state (llama.cpp build_dspark_markov_head):
@@ -104,7 +104,7 @@ rf_inkling_draft_attention(const struct rf_inkling_draft_attention_args *args, h
  * markov = tanh(j2) w1 and joint_proj are BF16; hidden and f_rnn have n floats; *prev is read on
  * the device (clamped to the vocabulary). state_out must not be state_in.
  */
-struct rf_markov_step_args {
+struct rf_inkling_markov_step_args {
     const uint16_t *w1; /* vocab x RF_INKLING_DRAFT_RANK */
     uint32_t vocab;
     const int32_t *prev;
@@ -119,7 +119,8 @@ struct rf_markov_step_args {
     const int32_t *stop; /* or null: when *stop is nonzero, the step does nothing */
 };
 
-[[nodiscard]] hipError_t rf_markov_step(const struct rf_markov_step_args *args, hipStream_t stream);
+[[nodiscard]] hipError_t rf_inkling_markov_step(const struct rf_inkling_markov_step_args *args,
+                                                hipStream_t stream);
 
 /*
  * One greedy draft of the Markov head. Over r < rows the logit is
@@ -127,11 +128,11 @@ struct rf_markov_step_args {
  * (no soft-cap when softcap <= 0); w2 is BF16, rows of RF_INKLING_DRAFT_RANK. Writes the argmax
  * (the lowest r on ties) to *pick and its softmax probability to *p, without writing the logits.
  * With stop: does nothing when *stop is nonzero on entry, and sets *stop = step when
- * *p < p_min. partials is device scratch of rf_markov_pick_partials(rows) floats.
+ * *p < p_min. partials is device scratch of rf_inkling_markov_pick_partials(rows) floats.
  */
-struct rf_markov_pick_args {
+struct rf_inkling_markov_pick_args {
     /* BF16, rows x RF_INKLING_DRAFT_RANK (llama.cpp's picks); or null, and the Q8_0 of it from
-     * rf_markov_w2_quantize in w2_q (16-byte aligned) and w2_d */
+     * rf_inkling_markov_w2_quantize in w2_q (16-byte aligned) and w2_d */
     const uint16_t *w2;
     const int8_t *w2_q;
     const uint16_t *w2_d;
@@ -148,18 +149,19 @@ struct rf_markov_pick_args {
     float p_min;
 };
 
-size_t rf_markov_pick_partials(uint32_t rows);
+size_t rf_inkling_markov_pick_partials(uint32_t rows);
 
 /*
  * The Markov head's w2 (BF16, rows x RF_INKLING_DRAFT_RANK) as Q8_0 is quantized (ggml's
  * quantize_row_q8_0: per 32 values d = max |x| / 127, q = round(x / d), d stored as F16),
- * repacked for rf_markov_pick: q (rows x RF_INKLING_DRAFT_RANK int8, row-major) and d (rows x
- * RF_INKLING_DRAFT_RANK / 32 F16 bits). 272 bytes a row instead of 512.
+ * repacked for rf_inkling_markov_pick: q (rows x RF_INKLING_DRAFT_RANK int8, row-major) and d (rows
+ * x RF_INKLING_DRAFT_RANK / 32 F16 bits). 272 bytes a row instead of 512.
  */
-[[nodiscard]] hipError_t rf_markov_w2_quantize(const uint16_t *w2, uint32_t rows, int8_t *q,
-                                               uint16_t *d, hipStream_t stream);
+[[nodiscard]] hipError_t rf_inkling_markov_w2_quantize(const uint16_t *w2, uint32_t rows, int8_t *q,
+                                                       uint16_t *d, hipStream_t stream);
 
-[[nodiscard]] hipError_t rf_markov_pick(const struct rf_markov_pick_args *args, hipStream_t stream);
+[[nodiscard]] hipError_t rf_inkling_markov_pick(const struct rf_inkling_markov_pick_args *args,
+                                                hipStream_t stream);
 
 #ifdef __cplusplus
 }

@@ -390,7 +390,7 @@ constexpr unsigned rank = RF_INKLING_DRAFT_RANK;
 
 // Workgroup r computes rows r, rank + r and 2 rank + r of the joint projection, then channel
 // r of the state. Thread i takes the input pairs 2i, 2i + 512, ...
-__global__ __launch_bounds__(threads) void markov_step_kernel(rf_markov_step_args a)
+__global__ __launch_bounds__(threads) void markov_step_kernel(rf_inkling_markov_step_args a)
 {
     __shared__ float slots[waves_per_group];
     if (a.stop != nullptr && *a.stop != 0) {
@@ -512,7 +512,7 @@ __device__ summary group_combine(summary v, summary *slots)
 
 // Each wave takes logits_rows_per_wave rows: all their loads first (one 16-byte load per lane
 // per row), then the dot products; lane j keeps row j's logit. One summary per workgroup.
-__global__ __launch_bounds__(threads) void markov_pick_kernel(rf_markov_pick_args a)
+__global__ __launch_bounds__(threads) void markov_pick_kernel(rf_inkling_markov_pick_args a)
 {
     __shared__ summary slots[waves_per_group];
     if (a.stop != nullptr && *a.stop != 0) {
@@ -570,14 +570,14 @@ __global__ __launch_bounds__(threads) void markov_pick_kernel(rf_markov_pick_arg
     }
 }
 
-// markov_pick_kernel on rf_markov_w2_quantize's rows (272 bytes each): a wave takes
+// markov_pick_kernel on rf_inkling_markov_w2_quantize's rows (272 bytes each): a wave takes
 // q8_rows_per_wave rows, two to a 16-byte load (lanes 0-15 the even row, 16-31 the odd one;
 // lane l of a half the 16 quants from 16 (l % 16), in block (l % 16) / 2). An 8-byte load per
 // lane and row, as BF16's layout would give, ran at 133 GB/s (408 us a step).
 constexpr unsigned q8_rows_per_wave = 32;
 constexpr unsigned q8_pick_group_rows = waves_per_group * q8_rows_per_wave;
 
-__global__ __launch_bounds__(threads) void markov_pick_q8_kernel(rf_markov_pick_args a)
+__global__ __launch_bounds__(threads) void markov_pick_q8_kernel(rf_inkling_markov_pick_args a)
 {
     __shared__ summary slots[waves_per_group];
     if (a.stop != nullptr && *a.stop != 0) {
@@ -657,7 +657,7 @@ __global__ __launch_bounds__(threads) void markov_pick_q8_kernel(rf_markov_pick_
     }
 }
 
-// One thread per Q8_0 block of 32 (rf_markov_w2_quantize).
+// One thread per Q8_0 block of 32 (rf_inkling_markov_w2_quantize).
 __global__ void markov_w2_quantize_kernel(const uint16_t *w2, uint32_t blocks, int8_t *q,
                                           uint16_t *d)
 {
@@ -682,7 +682,7 @@ __global__ void markov_w2_quantize_kernel(const uint16_t *w2, uint32_t blocks, i
 }
 
 __global__
-__launch_bounds__(pick_final_threads) void markov_pick_final_kernel(rf_markov_pick_args a,
+__launch_bounds__(pick_final_threads) void markov_pick_final_kernel(rf_inkling_markov_pick_args a,
                                                                     uint32_t groups)
 {
     __shared__ summary slots[pick_final_threads / wave];
@@ -769,8 +769,9 @@ extern "C" size_t rf_inkling_draft_attention_partials(uint32_t heads, uint32_t t
     return splits * tokens * heads * attention_partial;
 }
 
-extern "C" hipError_t rf_feature_mix(const float *x, uint32_t count, const float *mix, uint32_t n,
-                                     uint32_t tokens, float *out, hipStream_t stream)
+extern "C" hipError_t rf_inkling_feature_mix(const float *x, uint32_t count, const float *mix,
+                                             uint32_t n, uint32_t tokens, float *out,
+                                             hipStream_t stream)
 {
     if (x == nullptr || mix == nullptr || out == nullptr || count == 0 || count > max_mix ||
         n == 0 || tokens == 0 || tokens > RF_BATCH_MAX) {
@@ -785,7 +786,8 @@ extern "C" hipError_t rf_feature_mix(const float *x, uint32_t count, const float
     return hipGetLastError();
 }
 
-extern "C" hipError_t rf_markov_step(const rf_markov_step_args *args, hipStream_t stream)
+extern "C" hipError_t rf_inkling_markov_step(const rf_inkling_markov_step_args *args,
+                                             hipStream_t stream)
 {
     if (args == nullptr || args->w1 == nullptr || args->vocab == 0 || args->prev == nullptr ||
         args->state_in == nullptr || args->hidden == nullptr || args->f_rnn == nullptr ||
@@ -798,8 +800,8 @@ extern "C" hipError_t rf_markov_step(const rf_markov_step_args *args, hipStream_
     return hipGetLastError();
 }
 
-extern "C" hipError_t rf_markov_w2_quantize(const uint16_t *w2, uint32_t rows, int8_t *q,
-                                            uint16_t *d, hipStream_t stream)
+extern "C" hipError_t rf_inkling_markov_w2_quantize(const uint16_t *w2, uint32_t rows, int8_t *q,
+                                                    uint16_t *d, hipStream_t stream)
 {
     if (w2 == nullptr || q == nullptr || d == nullptr || rows == 0) {
         return hipErrorInvalidValue;
@@ -810,12 +812,13 @@ extern "C" hipError_t rf_markov_w2_quantize(const uint16_t *w2, uint32_t rows, i
     return hipGetLastError();
 }
 
-extern "C" size_t rf_markov_pick_partials(uint32_t rows)
+extern "C" size_t rf_inkling_markov_pick_partials(uint32_t rows)
 {
     return 3 * static_cast<size_t>(groups_for(rows, std::min(pick_group_rows, q8_pick_group_rows)));
 }
 
-extern "C" hipError_t rf_markov_pick(const rf_markov_pick_args *args, hipStream_t stream)
+extern "C" hipError_t rf_inkling_markov_pick(const rf_inkling_markov_pick_args *args,
+                                             hipStream_t stream)
 {
     const bool quantized = args != nullptr && args->w2 == nullptr && args->w2_q != nullptr &&
                            args->w2_d != nullptr && aligned16(args->w2_q);

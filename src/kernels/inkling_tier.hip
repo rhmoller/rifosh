@@ -21,7 +21,7 @@ using rf_device::wave;
 using rf_device::wave_sum;
 
 constexpr unsigned dim = RF_INKLING_TIER_DIM;
-constexpr unsigned group = 3; // query heads per KV head, as rf_attention
+constexpr unsigned group = 3; // query heads per KV head, as rf_inkling_attention
 constexpr unsigned scan_keys = 256;
 constexpr unsigned select_threads = 1024;
 constexpr unsigned select_batch = 8; // score loads in flight a thread
@@ -34,7 +34,7 @@ constexpr float level_edge = 0.9816f; // between them, in units of the RMS
 __constant__ uint32_t sign_bits[dim / 32] = {0x9E3779B9U, 0x7F4A7C15U, 0x85EBCA6BU, 0xC2B2AE35U};
 constexpr uint32_t host_sign_bits[dim / 32] = {0x9E3779B9U, 0x7F4A7C15U, 0x85EBCA6BU, 0xC2B2AE35U};
 
-__device__ uint32_t sign_bit(uint32_t k) // rf_tier_sign_bit
+__device__ uint32_t sign_bit(uint32_t k) // rf_inkling_tier_sign_bit
 {
     return 8 * (k / 16) + 16 * (k % 2) + (k % 16) / 2;
 }
@@ -61,7 +61,8 @@ __device__ float key_level(uint32_t code)
 }
 
 // rows of x[rows][dim] in LDS, signed already: the Walsh-Hadamard transform of each, with
-// `count` threads, then / sqrt(dim). The butterflies go in the same order as rf_tier_rotate's.
+// `count` threads, then / sqrt(dim). The butterflies go in the same order as
+// rf_inkling_tier_rotate's.
 template <unsigned rows> __device__ void hadamard(float (&x)[rows][dim], unsigned count)
 {
     for (unsigned len = 1; len < dim; len *= 2) {
@@ -87,7 +88,7 @@ template <unsigned rows> __device__ void hadamard(float (&x)[rows][dim], unsigne
 
 __global__ __launch_bounds__(dim) void store_kernel(const uint16_t *k_cache,
                                                     const uint16_t *v_cache, uint32_t rows,
-                                                    uint32_t first_row, rf_tier tier)
+                                                    uint32_t first_row, rf_inkling_tier tier)
 {
     __shared__ float x[2][dim];
     __shared__ float sums[2][dim / wave];
@@ -175,7 +176,8 @@ __global__ __launch_bounds__(dim) void store_kernel(const uint16_t *k_cache,
 
 // --- scan: workgroup (g, chunk), thread per key; a table lookup a pair of codes -------------
 
-template <unsigned T> __global__ __launch_bounds__(scan_keys) void scan_kernel(rf_tier_scan_args a)
+template <unsigned T>
+__global__ __launch_bounds__(scan_keys) void scan_kernel(rf_inkling_tier_scan_args a)
 {
     constexpr unsigned Q = group * T; // NOLINT(readability-identifier-naming)
     __shared__ float q[Q][dim];
@@ -369,7 +371,7 @@ __device__ void key_range(const float *scores, uint32_t candidates, uint32_t *hi
 
 // Two radix passes of 11 bits from the highest bit in which the candidates differ (all of
 // them share the bits above it), so the histograms spread out whatever the scores' range.
-__global__ __launch_bounds__(select_threads) void select_kernel(rf_tier_select_args a)
+__global__ __launch_bounds__(select_threads) void select_kernel(rf_inkling_tier_select_args a)
 {
     __shared__ uint32_t hist[bins];
     const unsigned query = blockIdx.x;
@@ -486,7 +488,7 @@ template <bool max> __device__ void group_reduce(float (&v)[group], float (&lds)
 // 3. wave w: dimensions 32 (w % 4) .. + 31 of sum_j weight_j sign_j over half w / 4 of the
 //    keys, a pair of keys at a time (v_dot2_f32_f16, a head each); then the halves added.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): the three steps share registers
-__global__ __launch_bounds__(tail_threads) void tail_chunk_kernel(rf_tier_tail_args a,
+__global__ __launch_bounds__(tail_threads) void tail_chunk_kernel(rf_inkling_tier_tail_args a,
                                                                   uint32_t chunks)
 {
     __shared__ _Float16 weight[group][tail_keys]; // exp(l - m) * v_scale
@@ -651,7 +653,8 @@ template <bool max> __device__ float combine_reduce(float v, float (&lds)[dim / 
 
 // grid (n_head, queries), dim threads: the chunks' scales against the largest max (a thread
 // per chunk), then the sums added up in chunk order, then rotated back.
-__global__ __launch_bounds__(dim) void tail_combine_kernel(rf_tier_tail_args a, uint32_t chunks)
+__global__ __launch_bounds__(dim) void tail_combine_kernel(rf_inkling_tier_tail_args a,
+                                                           uint32_t chunks)
 {
     __shared__ float x[1][dim];
     __shared__ float scale[tail_max_chunks];
@@ -694,7 +697,7 @@ __global__ __launch_bounds__(dim) void tail_combine_kernel(rf_tier_tail_args a, 
 
 } // namespace
 
-extern "C" void rf_tier_rotate(float *x)
+extern "C" void rf_inkling_tier_rotate(float *x)
 {
     for (unsigned d = 0; d < dim; d++) {
         if (((host_sign_bits[d / 32] >> (d % 32)) & 1U) != 0) {
@@ -716,9 +719,10 @@ extern "C" void rf_tier_rotate(float *x)
     }
 }
 
-extern "C" hipError_t rf_tier_store(const uint16_t *k_cache, const uint16_t *v_cache,
-                                    uint32_t n_head_kv, uint32_t rows, uint32_t first_row,
-                                    uint32_t tokens, rf_tier tier, hipStream_t stream)
+extern "C" hipError_t rf_inkling_tier_store(const uint16_t *k_cache, const uint16_t *v_cache,
+                                            uint32_t n_head_kv, uint32_t rows, uint32_t first_row,
+                                            uint32_t tokens, rf_inkling_tier tier,
+                                            hipStream_t stream)
 {
     if (k_cache == nullptr || v_cache == nullptr || tier.keys == nullptr ||
         tier.values == nullptr || n_head_kv == 0 || tokens == 0 || tokens > RF_TOKENS_MAX ||
@@ -730,9 +734,10 @@ extern "C" hipError_t rf_tier_store(const uint16_t *k_cache, const uint16_t *v_c
     return hipGetLastError();
 }
 
-extern "C" hipError_t rf_tier_scan(const rf_tier_scan_args *args, hipStream_t stream)
+extern "C" hipError_t rf_inkling_tier_scan(const rf_inkling_tier_scan_args *args,
+                                           hipStream_t stream)
 {
-    const rf_tier_scan_args &a = *args;
+    const rf_inkling_tier_scan_args &a = *args;
     const uint32_t queries = a.n_queries > 0 ? a.n_queries : 1;
     if (a.q == nullptr || a.tier.keys == nullptr || a.scores == nullptr || a.n_keys == 0 ||
         queries > RF_BATCH_MAX || a.n_head_kv == 0 || a.n_head != group * a.n_head_kv ||
@@ -771,15 +776,17 @@ extern "C" hipError_t rf_tier_scan(const rf_tier_scan_args *args, hipStream_t st
     return hipGetLastError();
 }
 
-extern "C" size_t rf_tier_tail_partials(uint32_t n_head, uint32_t max_keys, uint32_t queries)
+extern "C" size_t rf_inkling_tier_tail_partials(uint32_t n_head, uint32_t max_keys,
+                                                uint32_t queries)
 {
     const uint32_t q = queries > 0 ? queries : 1;
     return static_cast<size_t>(q) * n_head * tail_chunks(max_keys + q - 1) * RF_INKLING_TIER_TAIL;
 }
 
-extern "C" hipError_t rf_tier_tail(const rf_tier_tail_args *args, hipStream_t stream)
+extern "C" hipError_t rf_inkling_tier_tail(const rf_inkling_tier_tail_args *args,
+                                           hipStream_t stream)
 {
-    rf_tier_tail_args a = *args;
+    rf_inkling_tier_tail_args a = *args;
     a.n_queries = a.n_queries > 0 ? a.n_queries : 1;
     const uint32_t end = a.n_keys + a.n_queries - 1;
     if (a.scores == nullptr || a.threshold == nullptr || a.tier.values == nullptr ||
@@ -795,9 +802,10 @@ extern "C" hipError_t rf_tier_tail(const rf_tier_tail_args *args, hipStream_t st
     return hipGetLastError();
 }
 
-extern "C" hipError_t rf_tier_select(const rf_tier_select_args *args, hipStream_t stream)
+extern "C" hipError_t rf_inkling_tier_select(const rf_inkling_tier_select_args *args,
+                                             hipStream_t stream)
 {
-    const rf_tier_select_args &a = *args;
+    const rf_inkling_tier_select_args &a = *args;
     const uint32_t queries = a.n_queries > 0 ? a.n_queries : 1;
     if (a.scores == nullptr || a.threshold == nullptr || a.n_keys == 0 || a.n_head == 0 ||
         queries > RF_BATCH_MAX || a.top == 0 ||

@@ -107,44 +107,44 @@ static uint16_t *random_cache(size_t rows, uint64_t seed)
 }
 
 /* A tier of KV heads x rows. */
-static struct rf_tier device_tier(size_t rows)
+static struct rf_inkling_tier device_tier(size_t rows)
 {
-    const size_t value_words = rf_tier_value_words(KV, (uint32_t)rows);
-    return (struct rf_tier){
+    const size_t value_words = rf_inkling_tier_value_words(KV, (uint32_t)rows);
+    return (struct rf_inkling_tier){
         .keys = to_device(nullptr, KV * rows * RF_INKLING_TIER_KEY_WORDS * sizeof(uint32_t)),
         .values = to_device(nullptr, value_words * sizeof(uint32_t))};
 }
 
 /* The tier's rows put together: row r of head g at [g * rows + r]. */
-static struct rf_tier_key *download_keys(struct rf_tier t, size_t rows)
+static struct rf_inkling_tier_key *download_keys(struct rf_inkling_tier t, size_t rows)
 {
     const size_t count = KV * rows;
     uint32_t *words = host_alloc(count * RF_INKLING_TIER_KEY_WORDS * sizeof *words);
-    struct rf_tier_key *out = host_alloc(count * sizeof *out);
+    struct rf_inkling_tier_key *out = host_alloc(count * sizeof *out);
     from_device(words, t.keys, count * RF_INKLING_TIER_KEY_WORDS * sizeof *words);
     for (size_t i = 0; i < count; i++) {
-        out[i] = rf_tier_key_at(words, count, i);
+        out[i] = rf_inkling_tier_key_at(words, count, i);
     }
     free(words);
     return out;
 }
 
-static struct rf_tier_value *download_values(struct rf_tier t, size_t rows)
+static struct rf_inkling_tier_value *download_values(struct rf_inkling_tier t, size_t rows)
 {
-    const size_t n = rf_tier_value_words(KV, (uint32_t)rows);
+    const size_t n = rf_inkling_tier_value_words(KV, (uint32_t)rows);
     uint32_t *words = host_alloc(n * sizeof *words);
-    struct rf_tier_value *out = host_alloc(KV * rows * sizeof *out);
+    struct rf_inkling_tier_value *out = host_alloc(KV * rows * sizeof *out);
     from_device(words, t.values, n * sizeof *words);
     for (uint32_t g = 0; g < KV; g++) {
         for (uint32_t r = 0; r < (uint32_t)rows; r++) {
-            out[g * rows + r] = rf_tier_value_at(words, KV, (uint32_t)rows, g, r);
+            out[g * rows + r] = rf_inkling_tier_value_at(words, KV, (uint32_t)rows, g, r);
         }
     }
     free(words);
     return out;
 }
 
-static void release_tier(struct rf_tier t)
+static void release_tier(struct rf_inkling_tier t)
 {
     release(t.values);
     release(t.keys);
@@ -160,8 +160,8 @@ RF_TEST(rotation_is_orthonormal)
         dot += (double)x[i] * (double)y[i];
         norm += (double)x[i] * (double)x[i];
     }
-    rf_tier_rotate(x);
-    rf_tier_rotate(y);
+    rf_inkling_tier_rotate(x);
+    rf_inkling_tier_rotate(y);
     double rdot = 0.0;
     double rnorm = 0.0;
     for (size_t i = 0; i < D; i++) {
@@ -180,7 +180,7 @@ static void host_rotated(const uint16_t *cache, size_t r, size_t g, float *x)
     for (size_t d = 0; d < D; d++) {
         x[d] = rf_half_to_float(cache[r * WIDTH + g * D + d]);
     }
-    rf_tier_rotate(x);
+    rf_inkling_tier_rotate(x);
 }
 
 static uint32_t host_code(double x, double edge)
@@ -198,8 +198,8 @@ struct key_stats {
 };
 
 /* Row r, head g of the tier against the host: the key's codes and scale. */
-static void check_key_row(const uint16_t *k, size_t r, size_t g, const struct rf_tier_key *t,
-                          struct key_stats *stats)
+static void check_key_row(const uint16_t *k, size_t r, size_t g,
+                          const struct rf_inkling_tier_key *t, struct key_stats *stats)
 {
     float x[D];
     host_rotated(k, r, g, x);
@@ -226,7 +226,8 @@ static void check_key_row(const uint16_t *k, size_t r, size_t g, const struct rf
 }
 
 /* The value's signs and scale. */
-static void check_value_row(const uint16_t *v, size_t r, size_t g, const struct rf_tier_value *t)
+static void check_value_row(const uint16_t *v, size_t r, size_t g,
+                            const struct rf_inkling_tier_value *t)
 {
     float x[D];
     host_rotated(v, r, g, x);
@@ -251,15 +252,15 @@ RF_TEST(store_codes_and_scales_match_the_host)
     uint16_t *v = random_cache(ROWS, 12);
     uint16_t *dk = to_device(k, ROWS * WIDTH * sizeof *k);
     uint16_t *dv = to_device(v, ROWS * WIDTH * sizeof *v);
-    const struct rf_tier dt = device_tier(ROWS);
-    RF_CHECK(RF_HIP_CHECK(rf_tier_store(dk, dv, KV, ROWS, FIRST, TOKENS, dt, nullptr)));
-    struct rf_tier_key *keys = download_keys(dt, ROWS);
-    struct rf_tier_value *values = download_values(dt, ROWS);
+    const struct rf_inkling_tier dt = device_tier(ROWS);
+    RF_CHECK(RF_HIP_CHECK(rf_inkling_tier_store(dk, dv, KV, ROWS, FIRST, TOKENS, dt, nullptr)));
+    struct rf_inkling_tier_key *keys = download_keys(dt, ROWS);
+    struct rf_inkling_tier_value *values = download_values(dt, ROWS);
     struct key_stats stats = {0};
     for (size_t r = 0; r < ROWS; r++) {
         for (size_t g = 0; g < KV; g++) {
-            const struct rf_tier_key *key = &keys[g * ROWS + r];
-            const struct rf_tier_value *value = &values[g * ROWS + r];
+            const struct rf_inkling_tier_key *key = &keys[g * ROWS + r];
+            const struct rf_inkling_tier_value *value = &values[g * ROWS + r];
             if (r < FIRST || r >= FIRST + TOKENS) {
                 RF_CHECK(key->k_scale == 0.0f && value->v_scale == 0.0f); /* rows not stored */
                 continue;
@@ -283,11 +284,12 @@ RF_TEST(store_codes_and_scales_match_the_host)
 
 /* The scan's logit of one key for one query, from its tier row, in double; *size gets the
  * sum of the terms' magnitudes, which float rounding is relative to. */
-static double host_score(const float *q, const struct rf_tier_key *row, double scale, double *size)
+static double host_score(const float *q, const struct rf_inkling_tier_key *row, double scale,
+                         double *size)
 {
     float x[D];
     memcpy(x, q, sizeof x);
-    rf_tier_rotate(x);
+    rf_inkling_tier_rotate(x);
     double dot = 0.0;
     double sum = 0.0;
     for (size_t d = 0; d < D; d++) {
@@ -307,26 +309,26 @@ static void check_scan(uint32_t n_keys, uint32_t queries)
     uint16_t *k = random_cache(end, 21);
     float *q = random_host((size_t)queries * HEADS * D, 22, 1.0f);
     uint16_t *dk = to_device(k, (size_t)end * WIDTH * sizeof *k);
-    const struct rf_tier dt = device_tier(end);
+    const struct rf_inkling_tier dt = device_tier(end);
     float *dq = to_device(q, (size_t)queries * HEADS * D * sizeof *q);
     float *ds = to_device(nullptr, queries * HEADS * stride * sizeof(float));
     for (uint32_t r = 0; r < end; r += RF_BATCH_MAX) {
         const uint32_t n = end - r < RF_BATCH_MAX ? end - r : RF_BATCH_MAX;
-        RF_CHECK(RF_HIP_CHECK(rf_tier_store(dk, dk, KV, end, r, n, dt, nullptr)));
+        RF_CHECK(RF_HIP_CHECK(rf_inkling_tier_store(dk, dk, KV, end, r, n, dt, nullptr)));
     }
     const float scale = 0.0883883f;
-    const struct rf_tier_scan_args a = {.q = dq,
-                                        .tier = dt,
-                                        .rows = end,
-                                        .n_keys = n_keys,
-                                        .n_head = HEADS,
-                                        .n_head_kv = KV,
-                                        .n_queries = queries,
-                                        .scale = scale,
-                                        .scores = ds,
-                                        .stride = stride};
-    RF_CHECK(RF_HIP_CHECK(rf_tier_scan(&a, nullptr)));
-    struct rf_tier_key *rows = download_keys(dt, end);
+    const struct rf_inkling_tier_scan_args a = {.q = dq,
+                                                .tier = dt,
+                                                .rows = end,
+                                                .n_keys = n_keys,
+                                                .n_head = HEADS,
+                                                .n_head_kv = KV,
+                                                .n_queries = queries,
+                                                .scale = scale,
+                                                .scores = ds,
+                                                .stride = stride};
+    RF_CHECK(RF_HIP_CHECK(rf_inkling_tier_scan(&a, nullptr)));
+    struct rf_inkling_tier_key *rows = download_keys(dt, end);
     float *got = host_alloc(queries * HEADS * stride * sizeof *got);
     from_device(got, ds, queries * HEADS * stride * sizeof *got);
     size_t bad = 0;
@@ -372,7 +374,7 @@ static void check_threshold(const float *s, uint32_t candidates, uint32_t top, u
     uint32_t hi = 0;
     uint32_t lo = 0xFFFFFFFFU;
     for (uint32_t j = 0; j < candidates; j++) {
-        const uint32_t key = rf_tier_order(s[j]);
+        const uint32_t key = rf_inkling_tier_order(s[j]);
         hi = key > hi ? key : hi;
         lo = key < lo ? key : lo;
     }
@@ -384,7 +386,7 @@ static void check_threshold(const float *s, uint32_t candidates, uint32_t top, u
     uint32_t taken = 0;
     uint32_t above = 0;
     for (uint32_t j = 0; j < candidates; j++) {
-        const uint32_t key = rf_tier_order(s[j]);
+        const uint32_t key = rf_inkling_tier_order(s[j]);
         taken += key >= thr;
         above += (key >> shift) > (thr >> shift);
     }
@@ -407,15 +409,15 @@ static void check_select(uint32_t n_keys, uint32_t queries, uint32_t recent, uin
     }
     float *ds = to_device(s, queries * HEADS * stride * sizeof *s);
     uint32_t *dthr = to_device(nullptr, queries * HEADS * sizeof(uint32_t));
-    const struct rf_tier_select_args a = {.scores = ds,
-                                          .stride = stride,
-                                          .n_keys = n_keys,
-                                          .n_head = HEADS,
-                                          .n_queries = queries,
-                                          .recent = recent,
-                                          .top = top,
-                                          .threshold = dthr};
-    RF_CHECK(RF_HIP_CHECK(rf_tier_select(&a, nullptr)));
+    const struct rf_inkling_tier_select_args a = {.scores = ds,
+                                                  .stride = stride,
+                                                  .n_keys = n_keys,
+                                                  .n_head = HEADS,
+                                                  .n_queries = queries,
+                                                  .recent = recent,
+                                                  .top = top,
+                                                  .threshold = dthr};
+    RF_CHECK(RF_HIP_CHECK(rf_inkling_tier_select(&a, nullptr)));
     uint32_t *thr = host_alloc(queries * HEADS * sizeof *thr);
     from_device(thr, dthr, queries * HEADS * sizeof *thr);
     for (uint32_t t = 0; t < queries; t++) {
@@ -445,21 +447,21 @@ RF_TEST(select_finds_the_top_keys)
     check_select(2050, 8, 1024, 1024, 34); /* the later tokens have more */
 }
 
-/* rotation[d * D + i]: row i of the rotation's column d, from rf_tier_rotate of e_d; the
+/* rotation[d * D + i]: row i of the rotation's column d, from rf_inkling_tier_rotate of e_d; the
  * rotation is orthonormal, so x_d = sum_i rotation[d * D + i] y_i undoes it. */
 static void host_rotation(double *rotation)
 {
     for (size_t d = 0; d < D; d++) {
         float e[D] = {0};
         e[d] = 1.0f;
-        rf_tier_rotate(e);
+        rf_inkling_tier_rotate(e);
         for (size_t i = 0; i < D; i++) {
             rotation[d * D + i] = (double)e[i];
         }
     }
 }
 
-/* The score of an order key (rf_tier_order's inverse); NaN for 0. */
+/* The score of an order key (rf_inkling_tier_order's inverse); NaN for 0. */
 static double score_of_order(uint32_t key)
 {
     const uint32_t u = (key >> 31) != 0 ? key & 0x7FFFFFFFU : ~key;
@@ -477,8 +479,8 @@ struct tail_case {
 /* The tail of query (t, h) in double, against the device's max m: sums and the size of the
  * terms (for the tolerance). */
 static void host_tail(const struct tail_case *c, const float *s, uint32_t thr, float sink,
-                      const struct rf_tier_value *rows, double m, double *want, double *size,
-                      double *l_sum, double *m_want)
+                      const struct rf_inkling_tier_value *rows, double m, double *want,
+                      double *size, double *l_sum, double *m_want)
 {
     const uint32_t seen = c->n_keys;
     const uint32_t end = seen > c->recent ? seen - c->recent : 0;
@@ -489,7 +491,7 @@ static void host_tail(const struct tail_case *c, const float *s, uint32_t thr, f
     const double gap = RF_INKLING_TIER_TAIL_CUTOFF;
     const double cutoff = score_of_order(thr) - gap;
     for (uint32_t j = 0; j < end; j++) {
-        if (rf_tier_order(s[j]) >= thr || !((double)s[j] >= cutoff)) {
+        if (rf_inkling_tier_order(s[j]) >= thr || !((double)s[j] >= cutoff)) {
             continue;
         }
         const double l = (double)s[j] - (double)sink;
@@ -528,35 +530,35 @@ static void check_tail(struct tail_case c)
     /* each head's threshold: the order key of a score from all to none of its keys taken */
     uint32_t *thr = host_alloc(heads * sizeof *thr);
     for (size_t i = 0; i < heads; i++) {
-        thr[i] = i % 5 == 0 ? 0 : rf_tier_order(-6.0f + (float)(i % 7) * 2.0f);
+        thr[i] = i % 5 == 0 ? 0 : rf_inkling_tier_order(-6.0f + (float)(i % 7) * 2.0f);
     }
     uint16_t *dv = to_device(v, (size_t)end * WIDTH * sizeof *v);
-    const struct rf_tier dt = device_tier(end);
+    const struct rf_inkling_tier dt = device_tier(end);
     for (uint32_t r = 0; r < end; r += RF_BATCH_MAX) {
         const uint32_t n = end - r < RF_BATCH_MAX ? end - r : RF_BATCH_MAX;
-        RF_CHECK(RF_HIP_CHECK(rf_tier_store(dv, dv, KV, end, r, n, dt, nullptr)));
+        RF_CHECK(RF_HIP_CHECK(rf_inkling_tier_store(dv, dv, KV, end, r, n, dt, nullptr)));
     }
     float *ds = to_device(s, heads * stride * sizeof *s);
     float *dsink = to_device(sink, heads * sizeof *sink);
     uint32_t *dthr = to_device(thr, heads * sizeof *thr);
-    const size_t partials = rf_tier_tail_partials(HEADS, c.n_keys, c.queries);
+    const size_t partials = rf_inkling_tier_tail_partials(HEADS, c.n_keys, c.queries);
     float *dp = to_device(nullptr, partials * sizeof(float));
     float *dtail = to_device(nullptr, heads * RF_INKLING_TIER_TAIL * sizeof(float));
-    const struct rf_tier_tail_args a = {.scores = ds,
-                                        .stride = stride,
-                                        .threshold = dthr,
-                                        .tier = dt,
-                                        .rows = end,
-                                        .sink = dsink,
-                                        .n_keys = c.n_keys,
-                                        .n_head = HEADS,
-                                        .n_head_kv = KV,
-                                        .n_queries = c.queries,
-                                        .recent = c.recent,
-                                        .partials = dp,
-                                        .tail = dtail};
-    RF_CHECK(RF_HIP_CHECK(rf_tier_tail(&a, nullptr)));
-    struct rf_tier_value *rows = download_values(dt, end);
+    const struct rf_inkling_tier_tail_args a = {.scores = ds,
+                                                .stride = stride,
+                                                .threshold = dthr,
+                                                .tier = dt,
+                                                .rows = end,
+                                                .sink = dsink,
+                                                .n_keys = c.n_keys,
+                                                .n_head = HEADS,
+                                                .n_head_kv = KV,
+                                                .n_queries = c.queries,
+                                                .recent = c.recent,
+                                                .partials = dp,
+                                                .tail = dtail};
+    RF_CHECK(RF_HIP_CHECK(rf_inkling_tier_tail(&a, nullptr)));
+    struct rf_inkling_tier_value *rows = download_values(dt, end);
     float *got = host_alloc(heads * RF_INKLING_TIER_TAIL * sizeof *got);
     from_device(got, dtail, heads * RF_INKLING_TIER_TAIL * sizeof *got);
     size_t bad = 0;
@@ -612,66 +614,68 @@ RF_TEST(bad_arguments_are_rejected)
 {
     require_gpu();
     float *f = to_device(nullptr, 4096);
-    const struct rf_tier t = device_tier(16);
+    const struct rf_inkling_tier t = device_tier(16);
     uint16_t *c = to_device(nullptr, 4096);
     uint32_t *thr = to_device(nullptr, 4096);
-    RF_CHECK(rf_tier_store(nullptr, c, KV, 4, 0, 1, t, nullptr) == hipErrorInvalidValue);
-    RF_CHECK(rf_tier_store(c, c, KV, 4, 0, 0, t, nullptr) == hipErrorInvalidValue);
-    RF_CHECK(rf_tier_store(c, c, KV, 16, 0, 17, t, nullptr) == hipErrorInvalidValue); /* rows */
-    RF_CHECK(rf_tier_store(c, c, KV, RF_TOKENS_MAX + 2, 0, RF_TOKENS_MAX + 1, t, nullptr) ==
+    RF_CHECK(rf_inkling_tier_store(nullptr, c, KV, 4, 0, 1, t, nullptr) == hipErrorInvalidValue);
+    RF_CHECK(rf_inkling_tier_store(c, c, KV, 4, 0, 0, t, nullptr) == hipErrorInvalidValue);
+    RF_CHECK(rf_inkling_tier_store(c, c, KV, 16, 0, 17, t, nullptr) ==
+             hipErrorInvalidValue); /* rows */
+    RF_CHECK(rf_inkling_tier_store(c, c, KV, RF_TOKENS_MAX + 2, 0, RF_TOKENS_MAX + 1, t, nullptr) ==
              hipErrorInvalidValue);
-    RF_CHECK(rf_tier_store(c, c, KV, 4, 3, 2, t, nullptr) == hipErrorInvalidValue); /* past rows */
-    struct rf_tier_scan_args s = {.q = f,
-                                  .tier = t,
-                                  .rows = 5,
-                                  .n_keys = 4,
-                                  .n_head = HEADS,
-                                  .n_head_kv = KV,
-                                  .n_queries = 2,
-                                  .scale = 1.0f,
-                                  .scores = f,
-                                  .stride = 4};
-    RF_CHECK(rf_tier_scan(&s, nullptr) == hipErrorInvalidValue); /* stride below 5 keys */
+    RF_CHECK(rf_inkling_tier_store(c, c, KV, 4, 3, 2, t, nullptr) ==
+             hipErrorInvalidValue); /* past rows */
+    struct rf_inkling_tier_scan_args s = {.q = f,
+                                          .tier = t,
+                                          .rows = 5,
+                                          .n_keys = 4,
+                                          .n_head = HEADS,
+                                          .n_head_kv = KV,
+                                          .n_queries = 2,
+                                          .scale = 1.0f,
+                                          .scores = f,
+                                          .stride = 4};
+    RF_CHECK(rf_inkling_tier_scan(&s, nullptr) == hipErrorInvalidValue); /* stride below 5 keys */
     s.stride = 5;
     s.n_head = 16;
-    RF_CHECK(rf_tier_scan(&s, nullptr) == hipErrorInvalidValue);
-    struct rf_tier_select_args a = {.scores = f,
-                                    .stride = 5,
-                                    .n_keys = 4,
-                                    .n_head = HEADS,
-                                    .n_queries = 2,
-                                    .recent = 1,
-                                    .top = 0,
-                                    .threshold = thr};
-    RF_CHECK(rf_tier_select(&a, nullptr) == hipErrorInvalidValue);
+    RF_CHECK(rf_inkling_tier_scan(&s, nullptr) == hipErrorInvalidValue);
+    struct rf_inkling_tier_select_args a = {.scores = f,
+                                            .stride = 5,
+                                            .n_keys = 4,
+                                            .n_head = HEADS,
+                                            .n_queries = 2,
+                                            .recent = 1,
+                                            .top = 0,
+                                            .threshold = thr};
+    RF_CHECK(rf_inkling_tier_select(&a, nullptr) == hipErrorInvalidValue);
     a.top = 1;
     a.n_queries = RF_BATCH_MAX + 1;
-    RF_CHECK(rf_tier_select(&a, nullptr) == hipErrorInvalidValue);
-    const struct rf_tier_tail_args tail_ok = {.scores = f,
-                                              .stride = 5,
-                                              .threshold = thr,
-                                              .tier = t,
-                                              .rows = 5,
-                                              .sink = f,
-                                              .n_keys = 4,
-                                              .n_head = HEADS,
-                                              .n_head_kv = KV,
-                                              .n_queries = 2,
-                                              .recent = 1,
-                                              .partials = f,
-                                              .tail = f};
-    struct rf_tier_tail_args tail = tail_ok;
+    RF_CHECK(rf_inkling_tier_select(&a, nullptr) == hipErrorInvalidValue);
+    const struct rf_inkling_tier_tail_args tail_ok = {.scores = f,
+                                                      .stride = 5,
+                                                      .threshold = thr,
+                                                      .tier = t,
+                                                      .rows = 5,
+                                                      .sink = f,
+                                                      .n_keys = 4,
+                                                      .n_head = HEADS,
+                                                      .n_head_kv = KV,
+                                                      .n_queries = 2,
+                                                      .recent = 1,
+                                                      .partials = f,
+                                                      .tail = f};
+    struct rf_inkling_tier_tail_args tail = tail_ok;
     tail.stride = 4; /* below 5 keys */
-    RF_CHECK(rf_tier_tail(&tail, nullptr) == hipErrorInvalidValue);
+    RF_CHECK(rf_inkling_tier_tail(&tail, nullptr) == hipErrorInvalidValue);
     tail = tail_ok;
     tail.rows = 4;
-    RF_CHECK(rf_tier_tail(&tail, nullptr) == hipErrorInvalidValue);
+    RF_CHECK(rf_inkling_tier_tail(&tail, nullptr) == hipErrorInvalidValue);
     tail = tail_ok;
     tail.n_queries = RF_BATCH_MAX + 1;
-    RF_CHECK(rf_tier_tail(&tail, nullptr) == hipErrorInvalidValue);
+    RF_CHECK(rf_inkling_tier_tail(&tail, nullptr) == hipErrorInvalidValue);
     tail = tail_ok;
     tail.partials = nullptr;
-    RF_CHECK(rf_tier_tail(&tail, nullptr) == hipErrorInvalidValue);
+    RF_CHECK(rf_inkling_tier_tail(&tail, nullptr) == hipErrorInvalidValue);
     RF_CHECK(RF_HIP_CHECK(hipDeviceSynchronize()));
     release(thr);
     release(c);

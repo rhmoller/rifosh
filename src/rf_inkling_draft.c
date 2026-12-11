@@ -46,8 +46,8 @@ struct rf_inkling_draft_model {
     const float *markov_ctx_norm;
     float markov_ctx_mix[RF_INKLING_FEATURES]; /* host */
     const uint16_t *markov_w1;                 /* BF16, RF_INKLING_VOCAB x RF_INKLING_DRAFT_RANK */
-    int8_t *markov_w2_q;                       /* rf_markov_w2_quantize of markov_w2 (device) */
-    uint16_t *markov_w2_d;                     /* and its scales */
+    int8_t *markov_w2_q;   /* rf_inkling_markov_w2_quantize of markov_w2 (device) */
+    uint16_t *markov_w2_d; /* and its scales */
     const float *markov_w2_bias;
     const uint16_t *joint; /* BF16, 3 rank x (2 rank + 2 hidden) */
     const float *joint_bias;
@@ -199,9 +199,9 @@ static void load_tensors(struct rf_loader *l, struct rf_inkling_draft_model *m)
     }
 }
 
-/* The Markov head's w2 as Q8_0 (rf_markov_w2_quantize), which rf_markov_pick reads in half
- * the bytes (notes/2026-12-04-batch-segments.md). The file's BF16 (the loader's host tensor)
- * is on the device only for this. */
+/* The Markov head's w2 as Q8_0 (rf_inkling_markov_w2_quantize), which rf_inkling_markov_pick reads
+ * in half the bytes (notes/2026-12-04-batch-segments.md). The file's BF16 (the loader's host
+ * tensor) is on the device only for this. */
 static void quantize_w2(struct rf_loader *l, struct rf_inkling_draft_model *m)
 {
     void *q = nullptr;
@@ -220,8 +220,8 @@ static void quantize_w2(struct rf_loader *l, struct rf_inkling_draft_model *m)
     m->markov_w2_d = d;
     /* (not hipMemcpy from the mapping, which the runtime would pin: rf_loader_upload) */
     if (rf_loader_upload(l, l->host[0], w2) &&
-        (!RF_HIP_CHECK(rf_markov_w2_quantize(w2, RF_INKLING_VOCAB, m->markov_w2_q, m->markov_w2_d,
-                                             nullptr)) ||
+        (!RF_HIP_CHECK(rf_inkling_markov_w2_quantize(w2, RF_INKLING_VOCAB, m->markov_w2_q,
+                                                     m->markov_w2_d, nullptr)) ||
          !RF_HIP_CHECK(hipDeviceSynchronize()))) {
         rf_loader_fail(l, "quantizing the Markov head failed");
     }
@@ -334,7 +334,7 @@ static void carve_buffers(struct rf_inkling_draft *d, struct rf_carver *c)
     d->gate = rf_carve(c, T * RF_INKLING_DRAFT_FF * sizeof(float));
     d->up = rf_carve(c, T * RF_INKLING_DRAFT_FF * sizeof(float));
     d->base = rf_carve(c, (T - 1) * (size_t)RF_INKLING_VOCAB_PADDED * sizeof(float));
-    d->partials = rf_carve(c, rf_markov_pick_partials(RF_INKLING_VOCAB) * sizeof(float));
+    d->partials = rf_carve(c, rf_inkling_markov_pick_partials(RF_INKLING_VOCAB) * sizeof(float));
     d->p = rf_carve(c, T * sizeof(float));
     d->attn_partials = rf_carve(c, d->attn_partial_floats * sizeof(float));
     d->state[0] = rf_carve(c, RF_INKLING_DRAFT_RANK * sizeof(float));
@@ -516,8 +516,8 @@ static void inject_kv(struct rf_inkling_draft *d, const float *features, uint32_
     const struct rf_inkling_draft_model *m = d->m;
     for (int i = 0; i < RF_INKLING_DRAFT_LAYERS; i++) {
         const struct draft_layer *y = &m->layers[i];
-        LAUNCH(d, rf_feature_mix(features, RF_INKLING_FEATURES, y->ctx_mix, RF_INKLING_HIDDEN, n,
-                                 d->h, d->stream));
+        LAUNCH(d, rf_inkling_feature_mix(features, RF_INKLING_FEATURES, y->ctx_mix,
+                                         RF_INKLING_HIDDEN, n, d->h, d->stream));
         LAUNCH(d,
                rf_rms_norm(d->h, y->ctx_norm, n, RF_INKLING_HIDDEN, m->rms_eps, d->h, d->stream));
         q8_matvec(d, &y->k_ctx, d->h, d->k, n);
@@ -541,8 +541,8 @@ bool rf_inkling_draft_inject(struct rf_inkling_draft *d, const float *features, 
     }
     /* f_rnn of the last token only: a block reads that of the position before its anchor */
     const float *last = features + (size_t)(n - 1) * RF_INKLING_FEATURES * RF_INKLING_HIDDEN;
-    LAUNCH(d, rf_feature_mix(last, RF_INKLING_FEATURES, m->markov_ctx_mix, RF_INKLING_HIDDEN, 1,
-                             d->f_rnn, d->stream));
+    LAUNCH(d, rf_inkling_feature_mix(last, RF_INKLING_FEATURES, m->markov_ctx_mix,
+                                     RF_INKLING_HIDDEN, 1, d->f_rnn, d->stream));
     LAUNCH(d, rf_rms_norm(d->f_rnn, m->markov_ctx_norm, 1, RF_INKLING_HIDDEN, m->rms_eps, d->f_rnn,
                           d->stream));
     LAUNCH(d, hipStreamSynchronize(d->stream));
@@ -650,34 +650,35 @@ bool rf_inkling_draft_block(struct rf_inkling_draft *d, int32_t anchor, uint32_t
     LAUNCH(d, hipMemsetAsync(d->prev + T, 0, sizeof(int32_t), d->stream));
     int32_t *stop = p_min > 0.0f ? d->prev + T : nullptr;
     for (uint32_t i = 1; i <= n; i++) {
-        const struct rf_markov_step_args s = {.w1 = m->markov_w1,
-                                              .vocab = RF_INKLING_VOCAB,
-                                              .prev = d->prev + (i - 1),
-                                              .state_in = d->state[(i - 1) % 2],
-                                              .hidden = d->h + (size_t)i * RF_INKLING_HIDDEN,
-                                              .f_rnn = d->f_rnn,
-                                              .n = RF_INKLING_HIDDEN,
-                                              .joint = m->joint,
-                                              .joint_bias = m->joint_bias,
-                                              .state_out = d->state[i % 2],
-                                              .markov = d->markov,
-                                              .stop = stop};
-        LAUNCH(d, rf_markov_step(&s, d->stream));
-        const struct rf_markov_pick_args p = {.w2_q = m->markov_w2_q,
-                                              .w2_d = m->markov_w2_d,
-                                              .bias = m->markov_w2_bias,
-                                              .markov = d->markov,
-                                              .base = d->base +
-                                                      (size_t)(i - 1) * RF_INKLING_VOCAB_PADDED,
-                                              .rows = RF_INKLING_VOCAB,
-                                              .softcap = d->target->logit_softcap,
-                                              .partials = d->partials,
-                                              .pick = d->prev + i,
-                                              .p = d->p + i,
-                                              .stop = stop,
-                                              .step = (int32_t)i,
-                                              .p_min = p_min};
-        LAUNCH(d, rf_markov_pick(&p, d->stream));
+        const struct rf_inkling_markov_step_args s = {.w1 = m->markov_w1,
+                                                      .vocab = RF_INKLING_VOCAB,
+                                                      .prev = d->prev + (i - 1),
+                                                      .state_in = d->state[(i - 1) % 2],
+                                                      .hidden =
+                                                          d->h + (size_t)i * RF_INKLING_HIDDEN,
+                                                      .f_rnn = d->f_rnn,
+                                                      .n = RF_INKLING_HIDDEN,
+                                                      .joint = m->joint,
+                                                      .joint_bias = m->joint_bias,
+                                                      .state_out = d->state[i % 2],
+                                                      .markov = d->markov,
+                                                      .stop = stop};
+        LAUNCH(d, rf_inkling_markov_step(&s, d->stream));
+        const struct rf_inkling_markov_pick_args p = {.w2_q = m->markov_w2_q,
+                                                      .w2_d = m->markov_w2_d,
+                                                      .bias = m->markov_w2_bias,
+                                                      .markov = d->markov,
+                                                      .base = d->base + (size_t)(i - 1) *
+                                                                            RF_INKLING_VOCAB_PADDED,
+                                                      .rows = RF_INKLING_VOCAB,
+                                                      .softcap = d->target->logit_softcap,
+                                                      .partials = d->partials,
+                                                      .pick = d->prev + i,
+                                                      .p = d->p + i,
+                                                      .stop = stop,
+                                                      .step = (int32_t)i,
+                                                      .p_min = p_min};
+        LAUNCH(d, rf_inkling_markov_pick(&p, d->stream));
     }
     int32_t picked[T + 1];
     LAUNCH(d, hipMemcpyAsync(picked, d->prev, sizeof picked, hipMemcpyDeviceToHost, d->stream));

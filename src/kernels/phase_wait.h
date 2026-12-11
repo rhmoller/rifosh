@@ -1,8 +1,8 @@
 #ifndef RF_KERNELS_PHASE_WAIT_H
 #define RF_KERNELS_PHASE_WAIT_H
 
-// Waiting between the phases of one launch, through counters in global memory
-// (rf_moe_decode, the fused loop controller). Waiting cannot deadlock where a workgroup waits
+// Waiting between the phases of one launch, through counters in global memory (a whole MoE
+// block in one launch, a fused loop controller). Waiting cannot deadlock where a workgroup waits
 // only for workgroups of lower index: AMD GPUs start a kernel's workgroups in order of their
 // index. Each counter should have a 128-byte line of its own: atomics on one address are
 // serialized.

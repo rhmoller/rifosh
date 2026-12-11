@@ -37,7 +37,7 @@ enum {
 
 /* Device buffers: states, query columns, an output and a weight, filled with small values. */
 struct buffers {
-    struct rf_mix_states states; /* all RF_INKLING_MIX_MAX_STATES */
+    struct rf_inkling_mix_states states; /* all RF_INKLING_MIX_MAX_STATES */
     const float *query;
     const float *weight;
     float *out;
@@ -86,11 +86,11 @@ static unsigned mix_token(const struct buffers *b)
 {
     unsigned calls = 0;
     for (size_t s = 0; s < sizeof mix_shapes / sizeof mix_shapes[0]; s++) {
-        struct rf_mix_states st = b->states;
+        struct rf_inkling_mix_states st = b->states;
         st.count = mix_shapes[s].states;
         for (uint32_t c = 0; c < mix_shapes[s].calls; c++, calls++) {
-            if (!RF_HIP_CHECK(rf_mix(st, b->query, mix_shapes[s].columns, HIDDEN, 1e-6f,
-                                     0.020833334f, b->out, b->stream))) {
+            if (!RF_HIP_CHECK(rf_inkling_mix(st, b->query, mix_shapes[s].columns, HIDDEN, 1e-6f,
+                                             0.020833334f, b->out, b->stream))) {
                 return 0;
             }
         }
@@ -116,13 +116,13 @@ static unsigned norm_token(const struct buffers *b)
 
 /* Controller c's arguments: in two launches, or fused (counters and the norm after it) on F32
  * or BF16 weights, the BF16 being the first half of its F32. */
-static struct rf_loop_controller_args controller(const struct buffers *b, unsigned c, bool fused,
-                                                 bool bf16, unsigned slot)
+static struct rf_inkling_loop_controller_args controller(const struct buffers *b, unsigned c,
+                                                         bool fused, bool bf16, unsigned slot)
 {
     const size_t weight = bf16 ? sizeof(uint16_t) : sizeof(float);
     const uint8_t *w =
         (const uint8_t *)b->controllers + (size_t)c * CONTROLLER_FLOATS * sizeof(float);
-    return (struct rf_loop_controller_args){
+    return (struct rf_inkling_loop_controller_args){
         .cur = b->states.state[0],
         .message = b->states.state[1],
         .down = w,
@@ -145,8 +145,8 @@ static struct rf_loop_controller_args controller(const struct buffers *b, unsign
 static unsigned controllers(const struct buffers *b, bool fused)
 {
     for (unsigned c = 0; c < CONTROLLERS; c++) {
-        const struct rf_loop_controller_args args = controller(b, c, fused, false, 0);
-        if (!RF_HIP_CHECK(rf_loop_controller(&args, b->stream))) {
+        const struct rf_inkling_loop_controller_args args = controller(b, c, fused, false, 0);
+        if (!RF_HIP_CHECK(rf_inkling_loop_controller(&args, b->stream))) {
             return 0;
         }
     }
@@ -158,12 +158,12 @@ static unsigned controllers(const struct buffers *b, bool fused)
 static unsigned controller_sets(const struct buffers *b)
 {
     for (unsigned c = 0; c + 4 <= CONTROLLERS; c += 4) {
-        const struct rf_loop_controller_args set[3] = {controller(b, c, true, true, 0),
-                                                       controller(b, c + 1, true, true, 1),
-                                                       controller(b, c + 2, true, true, 2)};
-        const struct rf_loop_controller_args one = controller(b, c + 3, true, false, 0);
-        if (!RF_HIP_CHECK(rf_loop_controllers(set, 3, b->stream)) ||
-            !RF_HIP_CHECK(rf_loop_controller(&one, b->stream))) {
+        const struct rf_inkling_loop_controller_args set[3] = {controller(b, c, true, true, 0),
+                                                               controller(b, c + 1, true, true, 1),
+                                                               controller(b, c + 2, true, true, 2)};
+        const struct rf_inkling_loop_controller_args one = controller(b, c + 3, true, false, 0);
+        if (!RF_HIP_CHECK(rf_inkling_loop_controllers(set, 3, b->stream)) ||
+            !RF_HIP_CHECK(rf_inkling_loop_controller(&one, b->stream))) {
             return 0;
         }
     }
