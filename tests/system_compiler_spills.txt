@@ -35,6 +35,14 @@ moe_q4_k.hip: segments_q4_k<0u, 5u>
 moe_q4_k.hip: segments_q4_k<0u, 6u>
 moe_q4_k.hip: segments_q4_k<0u, 7u>
 moe_q4_k.hip: segments_q4_k<0u, 8u>
+moe_q4_k.hip: segments_q4_k<8u, 1u>
+moe_q4_k.hip: segments_q4_k<8u, 2u>
+moe_q4_k.hip: segments_q4_k<8u, 3u>
+moe_q4_k.hip: segments_q4_k<8u, 4u>
+moe_q4_k.hip: segments_q4_k<8u, 5u>
+moe_q4_k.hip: segments_q4_k<8u, 6u>
+moe_q4_k.hip: segments_q4_k<8u, 7u>
+moe_q4_k.hip: segments_q4_k<8u, 8u>
 moe_q4_k.hip: segments_q4_k<9u, 1u>
 moe_q4_k.hip: segments_q4_k<9u, 2u>
 moe_q4_k.hip: segments_q4_k<9u, 3u>
