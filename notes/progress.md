@@ -475,6 +475,11 @@ are not measured again.
   one allocation each), `rf_linear` (both models' Q4_K and Q6_K products), `rf_hip_latch`,
   `rf_dequantize_row`, `rf_loader_device_copy`. No kernel changed; both models' golden tests
   pass. [Entry](2026-12-11-phase3-host-blocks.md).
+- **Phase 4, the whole contract**: pre-tokenizers and chat formats are tables; the server's
+  snapshot points come from the chat render; Inkling keeps sequences and snapshots (3636 MiB a
+  slot at 65536 tokens with the drafter), its drafter follows every call, and the engine runs
+  the speculation loop over a family's calls. `bench_engine` times any family. The run-time
+  shapes (`rf_hparams`) wait for a second checkpoint size. [Entry](2026-12-11-phase4-contract.md).
 
 ## Next
 

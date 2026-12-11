@@ -146,11 +146,12 @@ All but the last from [DFlash2](2026-12-10-dflash2.md#open-questions-and-next-st
   other than 1 are refused. The plan calls `n > 1`, `logprobs`, grammars and images not
   planned. ([server](2026-12-05-server.md))
 - **One request at a time**: no batching across requests.
-- **Inkling keeps one sequence and no snapshot**, so a regenerated reply or a second
-  conversation prefills from the start. It needs the short convolutions' histories saved; the
-  window layers' rings (3072 rows) put a snapshot or clone point within 2048 tokens of the
-  position; the drafter's caches and `f_rnn` go with a sequence too.
-  ([Qwen4](2026-12-05-qwen4.md), "Several conversations")
+- ~~**Inkling keeps one sequence and no snapshot**~~: it keeps both since phase 4
+  ([entry](2026-12-11-phase4-contract.md#2-inkling-keeps-sequences-and-snapshots-the-engine-runs-the-speculation-loop)).
+  Left: a failed pass does not refuse its sequence until a reset, as Qwen4's do.
+- **Run-time shapes (`rf_hparams`)**: each family's shapes are compile-time enums, one
+  checkpoint size a family. Wanted with a second size of a family, and tested by its file
+  ([phase 4](2026-12-11-phase4-contract.md#3-what-phase-4-leaves)).
 - **A client that stops reading** holds the others up for up to 120 s, once 2.7 MB of its
   reply are unread (13000 tokens of a stream). Replies queued per connection: **bounded**, not
   built. ([audit](2026-12-06-audit.md#finding-4-a-client-that-stops-reading))

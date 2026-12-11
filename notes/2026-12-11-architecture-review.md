@@ -415,7 +415,9 @@ the later phases are checked and measured with. Each step is small enough for
    - Extract `rf_carver` (with lazy prefill growth), `rf_exec` (`LAUNCH`/trace/features),
      `rf_embed_gather`, `rf_narrow_bf16`, and `rf_linear` (`struct rf_proj_batch`).
    - Migrate Inkling, Qwen4, and DSpark onto them.
-4. **Phase 4 — The whole contract, and a top that knows no model:**
+4. **Phase 4 — The whole contract, and a top that knows no model:** *Done
+   ([entry](2026-12-11-phase4-contract.md)) but the run-time `rf_hparams`, left for a second
+   checkpoint size; `bench/{forward,prefill}.c` stay Inkling's beside a new `bench_engine`.*
    - Sequences and snapshots for Inkling (the short convolutions' histories, the window rings'
      reach of 2048 tokens, the drafter's caches and `f_rnn`: [backlog](backlog.md), Server), so
      that nothing in the family table is optional and the server has one cache policy.
