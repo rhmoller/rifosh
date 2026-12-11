@@ -1,0 +1,11 @@
+	POST /v1/chat/completions HTTP/1.1
+Host: x
+Content-Type: application/json
+Content-Length: 74
+
+{"messages": [{"role": "user", "content": "ramble: a"}], "max_tokens": 20}POST /v1/completions HTTP/1.1
+Host: x
+Content-Type: application/json
+Content-Length: 40
+
+{"prompt": "ramble: a", "max_tokens": 2}

@@ -1,0 +1,6 @@
+POST /v1/chat/completions HTTP/1.1
+Host: x
+Content-Type: application/json
+Content-Length: 130
+
+{"messages": [{"role": "user", "content": "say:<think></think>hello"}], "stream": true, "stream_options": {"include_usage": true}}

@@ -28,7 +28,9 @@ The list is a curation of the best models for Strix Halo, and it grows slowly: a
 added once it earns its place, and none is dropped while it is still being evaluated against
 the others. Adding one is a forward pass of its own and one file behind the engine
 (`src/rf_engine_model.h`: its architecture, drafting defaults and calls; a line in
-`rf_engine.c`'s list); the server, chat API and caches are shared.
+`rf_families.c`'s list); the server, chat API and caches are shared. What the engine asks of
+a family is a test: the family suite (`tests/family_suite.h`), which a model joins with one
+small file naming its files (`tests/model/suite_<model>.c`).
 
 ## Running
 
@@ -90,10 +92,10 @@ llama.cpp master through `LLAMA_CPP_DIR`).
 | Path | What |
 |---|---|
 | `src/` | The engine. Host C23; kernels go in `.hip` files with small `extern "C"` launchers. Inkling's forward pass is `rf_forward`, Qwen4's `rf_qwen4_forward`; `rf_engine` puts either behind the server (`rf_server`, `rf_http`, `rf_chat`), through one `rf_engine_<model>.c` each. |
-| `tests/` | Unit tests (`rf_test.h` harness) and the golden dumps' reader (`rf_tensor_file.h`); `tests/gpu/` GPU tests; `tests/model/` model tests. |
+| `tests/` | Unit tests (`rf_test.h` harness) and the golden dumps' reader (`rf_tensor_file.h`); `tests/toy/` a model family without a model or a GPU, which the engine's and the server's tests run on; `tests/gpu/` GPU tests; `tests/model/` model tests. |
 | `fuzz/` | libFuzzer targets for everything that parses bytes, with seed corpora. |
 | `bench/` | Benchmarks, compared against `bench/baseline.json`. |
-| `tools/` | The gate (`check.sh`), fuzzing, coverage, benchmarks, and the golden-dump tool. |
+| `tools/` | The gate (`check.sh`) and its checks, fuzzing, coverage, mutation, benchmarks (`bench.sh`, `alternate.py`, `budget.py`), and the golden-dump tool. |
 | `notes/` | The notebook: findings and progress, one dated entry per piece of work. |
 
 ## Building and testing
@@ -157,14 +159,14 @@ the time of each step.
 
 | Tier | What | When |
 |---|---|---|
-| `quick` | format check, cppcheck, module boundaries, the release build and its unused exports, its tests without `slow` | while iterating |
-| `commit` (default) | format check, cppcheck, module boundaries, every preset built (so gcc `-fanalyzer` and clang-tidy too) and release's unused exports, then of the tests whose inputs changed (`--changed`, its default): release's but the long one (label `long`), asan's, msan's and tsan's but the model tests (label `model`, which release runs), and the fuzz corpus replay | before each commit, and all a merge to `main` needs |
+| `quick` | format check, cppcheck, module boundaries, the release build, its unused exports and its launchers' tests, its tests without `slow` | while iterating |
+| `commit` (default) | format check, cppcheck, module boundaries, every preset built (so gcc `-fanalyzer` and clang-tidy too), release's unused exports and launchers' tests, then of the tests whose inputs changed (`--changed`, its default): release's but the long one (label `long`), asan's, msan's and tsan's but the model tests (label `model`, which release runs), and the fuzz corpus replay | before each commit, and all a merge to `main` needs |
 | `full` | every preset's every test, plus gcc's tests, each fuzz target for 10 seconds (`RIFOSH_FUZZ_SECONDS`), the coverage report, the surviving mutants against their baseline and the benchmark comparison (`RIFOSH_SKIP_BENCH=1` leaves it out); 20 minutes and more, with the GPU to itself | at most once a week, or when asked for; never a condition for committing or merging |
 
 The `tidy` preset is built but its tests are not run: they would repeat asan's without the
 sanitizers.
 
-Two checks keep the shape of `src/`, each a ratchet: what is there now passes, and a known
+Three checks keep the shape of `src/`, each a ratchet: what is there now passes, and a known
 exception is a line with its reason, which fails once it is no longer needed.
 
 - **Module boundaries** (`tools/layers.py`, no build needed). Every file of `src/` is in one
@@ -177,6 +179,9 @@ exception is a line with its reason, which fails once it is no longer needed.
   of `src/` that no other file of `src/` uses must be made static, deleted, or listed in
   `KEPT` with why: a reference kernel the fused ones are tested against, a seam for fuzzing,
   one module's interface its unit test calls.
+- **Launchers' tests** (`tools/launchers.py`, on the same objects). Every function a kernel
+  file exports is called by a test in `tests/gpu/`, or listed in `UNTESTED` with why. Whether
+  the test holds it to a CPU reference on awkward sizes is still the reviewer's to see.
 
 - `--changed` runs only the tests whose inputs changed since they last passed in that preset:
   the test executable, which Ninja relinks when anything compiled into it changes, and the
@@ -192,9 +197,12 @@ exception is a line with its reason, which fails once it is no longer needed.
 
 The summary also notes the kernels at 230 or more of the 256 VGPRs a wave has, which one small
 change or a new compiler can tip into spilling (`kernels.no_scratch` reads the kernels the
-build links and fails on any scratch; the Debug presets' kernels, from the system's clang, are
-listed only), and
-names those new since the last run that checked the kernels: `build/release/kernel-registers.txt`.
+build links and fails on any scratch), and names those new since the last run that checked
+the kernels: `build/release/kernel-registers.txt`. The Debug presets' kernels come from the
+system's clang, which spills where ROCm's does not: there the kernels with scratch must be
+the ones `tests/system_compiler_spills.txt` lists, no more and no fewer, so a change that
+makes another spill there is seen before it spills where it ships. After a compiler update
+the list is written again (`tools/no_scratch.sh --write-baseline`, as its header says).
 
 ## Golden references
 
@@ -268,6 +276,32 @@ as the change that moved it.
 token's expert products and small kernels, `bench_qwen4` a Qwen4 token's mixers and MoE blocks
 and a prefill pass's largest products, each on weights of the model's sizes.
 
+Whether a change is faster is not read off one run of each: the machine drifts by more than
+most changes are worth.
+
+```sh
+tools/alternate.py bench_moe                 # the tree against HEAD, in turns
+tools/alternate.py --base main --rounds 8 bench_qwen4
+```
+
+builds the base commit in a worktree of its own (`../rifosh-base`, or `RIFOSH_BASE_TREE`) and
+runs the benchmark of both in turns, base tree tree base, then tree base base tree. For each
+metric it prints the medians, the change, and the noise (how far two runs of one binary were
+apart within a round), and says "better" or "worse" only when every round agrees by more than
+that.
+
+Where a token's time goes comes from a kernel trace:
+
+```sh
+tools/budget.py --rows tools/budget/inkling.rows -- \
+    build/release/src/rifosh generate "$RIFOSH_MODEL" -p "The capital of France is" -n 64
+```
+
+runs the command under `rocprofv3`, cuts the trace into passes, and prints the decode
+budget's table for a note: each row's launches and kernel time a token, then the gaps and the
+span. A row is a kernel, or with `--rows` what a file folds into one
+(`tools/budget/<model>.rows`); a kernel no row names keeps a row of its own.
+
 ## Writing tests
 
 Unit tests live in `tests/` and use the small harness in `tests/rf_test.h`:
@@ -322,10 +356,28 @@ bugs.
 class and passes only when the sanitizer reports the bug, so a build that has lost its
 instrumentation fails.
 
+The engine and the server are tested without a model, on the toy family (`tests/toy/`): a
+family whose next token is a function of the text so far, so every expected answer is exact.
+A prompt can script the reply (`say:TEXT`), and the toy's controls make its drafter wrong,
+unsure, silent or behind, a pass fail, a buffer fail, a pass slow. `rifosh_toy` is `rifosh`
+with the toy as its only family.
+
+- `tests/family_suite.c` is what the engine asks of any family: drafted, stopped, continued,
+  restored or cloned, it gives the tokens of plain decoding. `test_family_toy` runs it in
+  every preset; `test_family_inkling`, `test_family_qwen4` and `test_family_qwen4_dflash` on
+  the models (labels `model`, `gpu`, `slow`).
+- `tests/test_engine_toy.c` is the engine itself, with a family that records what it is
+  asked.
+- `tests/test_server_toy.py` is `rifosh_toy serve` over HTTP, in four groups that run side by
+  side (`requests`, `caches`, `failures`, `connections`), in every preset.
+  `tests/model/test_server.py` keeps what only a model shows. Both use `tests/serving.py`.
+
 ## Fuzzing
 
-Anything that parses bytes from a file gets a fuzz target: `fuzz/fuzz_<name>.c`, seeds in
-`fuzz/corpus/<name>/`, and one line `rifosh_add_fuzzer(<name>)` in `fuzz/CMakeLists.txt`.
+Anything that parses bytes from a file or a socket gets a fuzz target: `fuzz/fuzz_<name>.c`,
+seeds in `fuzz/corpus/<name>/`, and one line `rifosh_add_fuzzer(<name>)` in
+`fuzz/CMakeLists.txt`. `fuzz_serve` is the whole server on the toy family: an input is what a
+client sends on a connection, and all the server answers must be whole responses.
 
 ```sh
 tools/fuzz.sh tensor_file 300   # fuzz for 300 seconds
@@ -363,8 +415,9 @@ never written. A survivor is a bug the tests would miss, or a change that change
 equivalent mutant): those stay listed in `tests/surviving_mutants.txt`, each with why, and
 `--baseline` fails on a survivor not listed there and on a listed one that now dies. The
 first run builds the copies (a minute each, 8 at a time by default); after that, a mutant
-takes about a second. Host C only: the kernels are held to their CPU references and the
-golden dumps instead.
+takes about a second (the server's far longer: its tests start servers and wait on real
+clocks; its 570 took 1163 s with `--jobs 16`). Host C only: the kernels are held to their CPU references and the golden dumps
+instead.
 
 ## Toolchain notes
 

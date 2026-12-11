@@ -36,6 +36,7 @@ enum {
 };
 
 static volatile sig_atomic_t g_stopping = 0;
+static bool g_quiet = false; /* rf_serve_options.quiet */
 
 static void on_signal(int sig)
 {
@@ -53,6 +54,9 @@ static double now(void)
 /* A line on stderr, after the local time: "2026-12-05 14:03:22.123 ". */
 [[gnu::format(printf, 1, 2)]] static void say(const char *format, ...)
 {
+    if (g_quiet) {
+        return;
+    }
     struct timespec t;
     struct tm local;
     char stamp[32] = "";
@@ -88,12 +92,6 @@ struct server {
     struct rf_sample_params defaults;
     char id[128];
     uint64_t requests;
-    /* For the server's tests (RIFOSH_FAIL_STEP=N in the environment): a generation's N-th
-     * single-token pass fails, as on a HIP error. 0: none does. */
-    uint32_t fail_step;
-    /* And RIFOSH_FAIL_BUFFER=N: at a generation's N-th token a buffer fails, as without
-     * memory. 0: none does. */
-    uint32_t fail_buffer;
     /* How long a connection may idle, and a client take nothing of a response:
      * TIMEOUT_SECONDS, or for the server's tests RIFOSH_IDLE_SECONDS. */
     double idle_seconds;
@@ -256,9 +254,7 @@ static bool stop_param(const struct rf_json *req, struct params *p)
         if (s->type != RF_JSON_STRING) {
             return false;
         }
-        if (s->length > 0) {
-            p->stop[p->n_stop++] = s->text;
-        }
+        p->stop[p->n_stop++] = s->text; /* (an empty one stops nothing: rf_stop_feed) */
     }
     return true;
 }
@@ -336,13 +332,8 @@ static bool emit(void *ctx, int32_t token)
     if (g_stopping) {
         return false;
     }
-    if (s->fail_buffer != 0 && g->n_generated == s->fail_buffer) {
-        struct rf_buf lost = {0};
-        rf_buf_fail(&lost);
-    }
     const bool more = g->on_token(g->ctx, token);
-    if (more &&
-        (g->n_generated == g->max_tokens || g->n_prompt + g->n_generated >= s->o->context)) {
+    if (more && g->n_generated == g->max_tokens) { /* (generate() has cut it to the context) */
         g->length = true;
         return false;
     }
@@ -413,9 +404,7 @@ static uint32_t start_conversation(struct server *s, uint32_t oldest, uint32_t d
     s->cache->n = 0;
     if (head > 0 && rf_engine_clone(&s->e, donor) && rf_engine_restore(&s->e, RF_SNAPSHOT_HEAD)) {
         say("cache %u: from cache %u's first message, %u tokens", oldest, donor, head);
-        memcpy(s->cache->tokens, s->seq, head * sizeof *s->seq);
-        s->cache->n = head;
-        return head;
+        return head; /* (generate() says what the cache holds, when it is through) */
     }
     return rf_engine_reset(&s->e) ? 0 : UINT32_MAX;
 }
@@ -536,14 +525,13 @@ static bool decode(struct generation *g, uint32_t from)
     }
     const double prompt = now() - start;
     g->prompt_seconds += prompt;
-    for (uint32_t steps = 1;; steps++) {
+    for (;;) {
         const int32_t token = greedy ? next : rf_sample(&g->sampler, logits);
         rf_sampler_accept(&g->sampler, token);
         if (!emit(g, token)) {
             break;
         }
-        if (!rf_engine_step(&s->e, token, logits, greedy ? &next : nullptr) ||
-            steps == s->fail_step) {
+        if (!rf_engine_step(&s->e, token, logits, greedy ? &next : nullptr)) {
             return false;
         }
     }
@@ -565,8 +553,7 @@ static bool speculate(struct generation *g, uint32_t from)
 {
     struct server *s = g->s;
     struct rf_spec_stats stats;
-    const uint32_t room = s->o->context - g->n_prompt;
-    const uint32_t steps = g->max_tokens < room ? g->max_tokens : room;
+    const uint32_t steps = g->max_tokens; /* (generate() has cut it to the context) */
     const struct rf_spec_sampler sampler = {.pick = pick, .ctx = g, .logits = s->logits};
     const double start = now();
     const int32_t *prompt = s->seq + from;
@@ -577,10 +564,7 @@ static bool speculate(struct generation *g, uint32_t from)
                                                       emit, g, &stats);
     g->prompt_seconds += stats.prompt_seconds;
     g->generate_seconds = now() - start - stats.prompt_seconds;
-    if (ok && g->n_generated == steps && !g->length) {
-        g->length = true;
-    }
-    return ok;
+    return ok; /* (emit() has said whether the limit ended it, as for decode()) */
 }
 
 /* Generates after the prompt in s->seq; afterwards s->cache holds what its sequence does. */
@@ -1253,18 +1237,21 @@ static bool answer_buffered(struct server *s, struct conn *c)
 {
     while (!g_stopping) {
         struct rf_http_request req;
-        enum rf_http_result r = rf_http_parse(rf_buf_str(&c->in), c->in.length, &req);
-        if (r == RF_HTTP_OK && req.content_length > MAX_BODY) {
-            r = RF_HTTP_TOO_LARGE;
-        }
-        if (r == RF_HTTP_INCOMPLETE ||
-            (r == RF_HTTP_OK && c->in.length < req.head_length + req.content_length)) {
+        const enum rf_http_result r = rf_http_parse(rf_buf_str(&c->in), c->in.length, &req);
+        /* refused by the length it announces, before it comes */
+        const bool too_large = r == RF_HTTP_OK && req.content_length > MAX_BODY;
+        if (r == RF_HTTP_INCOMPLETE || (r == RF_HTTP_OK && !too_large &&
+                                        c->in.length < req.head_length + req.content_length)) {
             return true; /* the rest is still coming */
         }
-        if (r != RF_HTTP_OK) {
+        if (r != RF_HTTP_OK || too_large) {
             c->what[0] = '\0';
             c->failures = rf_buf_failures();
-            send_error(c, status_of(r), "malformed request", false);
+            if (too_large) {
+                send_error(c, 413, "the body is larger than 32 MiB", false);
+            } else {
+                send_error(c, status_of(r), "malformed request", false);
+            }
             return false;
         }
         bool keep_alive = req.keep_alive;
@@ -1320,6 +1307,7 @@ static void model_id(struct server *s)
 
 static bool start_engine(struct server *s)
 {
+    g_quiet = s->o->quiet;
     char error[256] = "";
     const struct rf_engine_options eo = {.model = s->o->model,
                                          .draft = s->o->draft,
@@ -1327,7 +1315,7 @@ static bool start_engine(struct server *s)
                                          .n_draft = s->o->n_draft,
                                          .p_min = s->o->p_min,
                                          .sequences = s->o->slots};
-    if (!rf_engine_open(&eo, &s->e, error, sizeof error)) {
+    if (!rf_engine_open(s->o->families, &eo, &s->e, error, sizeof error)) {
         say("rifosh: %s: %s", s->o->model, error);
         return false;
     }
@@ -1349,16 +1337,6 @@ static bool start_engine(struct server *s)
         s->o->context);
     s->defaults = sampling_defaults(s->e.gguf);
     model_id(s);
-    const char *fail_step = getenv("RIFOSH_FAIL_STEP");
-    if (fail_step != nullptr) {
-        s->fail_step = (uint32_t)strtoul(fail_step, nullptr, 10);
-        say("RIFOSH_FAIL_STEP: pass %u of every generation fails", s->fail_step);
-    }
-    const char *fail_buffer = getenv("RIFOSH_FAIL_BUFFER");
-    if (fail_buffer != nullptr) {
-        s->fail_buffer = (uint32_t)strtoul(fail_buffer, nullptr, 10);
-        say("RIFOSH_FAIL_BUFFER: a buffer fails at token %u of every generation", s->fail_buffer);
-    }
     const char *idle = getenv("RIFOSH_IDLE_SECONDS");
     s->idle_seconds = TIMEOUT_SECONDS;
     if (idle != nullptr && strtod(idle, nullptr) > 0.0) {
@@ -1430,6 +1408,21 @@ static void admit(const struct server *s, struct conn *conns, int listener)
     conns[slot] = (struct conn){.fd = fd, .last = now(), .patience = s->idle_seconds};
 }
 
+/*
+ * A connection's turn after a poll at `polled`: what it sent is taken and answered. False when
+ * it is to be dropped: it closed, a request ended it, or it has idled too long (or sent a
+ * request that never finished arriving). Idle as of the poll, not of when its turn comes:
+ * answering one before it can take minutes, and a request it sent meanwhile is in its socket,
+ * unseen by that poll.
+ */
+static bool attend(struct server *s, struct conn *c, bool readable, double polled)
+{
+    if (readable) {
+        return take_in(c) && answer_buffered(s, c);
+    }
+    return polled - c->last <= s->idle_seconds;
+}
+
 /* One round: waits up to a second for something to do, then does it. */
 static void serve_round(struct server *s, struct conn *conns, int listener)
 {
@@ -1446,17 +1439,10 @@ static void serve_round(struct server *s, struct conn *conns, int listener)
     if (poll(fds, n, 1000) < 0) {
         return; /* EINTR at a signal */
     }
-    /* Idle as of now, not of when its turn comes: answering one before it can take minutes,
-     * and a request it sent meanwhile is in its socket, unseen by this poll. */
     const double polled = now();
     for (nfds_t k = 1; k < n; k++) {
         struct conn *c = &conns[index[k]];
-        /* idle too long, or a request that never finished arriving */
-        bool keep = polled - c->last <= s->idle_seconds;
-        if (fds[k].revents != 0) {
-            keep = take_in(c) && answer_buffered(s, c);
-        }
-        if (!keep) {
+        if (!attend(s, c, fds[k].revents != 0, polled)) {
             drop(c);
         }
     }
@@ -1498,4 +1484,19 @@ int rf_serve(const struct rf_serve_options *o)
     (void)close(fd);
     stop_engine(&s);
     return EXIT_SUCCESS;
+}
+
+bool rf_serve_connection(const struct rf_serve_options *o, int fd)
+{
+    struct server s = {.o = o};
+    const bool started = start_engine(&s);
+    struct conn c = {.fd = fd, .last = now(), .patience = s.idle_seconds};
+    for (bool keep = started; keep && !g_stopping;) {
+        struct pollfd in = {.fd = fd, .events = POLLIN};
+        const bool polled = poll(&in, 1, 1000) >= 0; /* (not at a signal) */
+        keep = !polled || attend(&s, &c, in.revents != 0, now());
+    }
+    drop(&c);
+    stop_engine(&s);
+    return started;
 }

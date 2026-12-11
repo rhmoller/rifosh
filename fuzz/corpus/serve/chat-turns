@@ -1,0 +1,26 @@
+POST /v1/chat/completions HTTP/1.1
+Host: x
+Content-Type: application/json
+Content-Length: 270
+
+{"reasoning_effort": "none", "temperature": 0, "tools": [{"type": "function", "function": {"name": "f", "description": "d", "parameters": {"type": "object", "properties": {"a": {"type": "string"}}}}}], "messages": [{"role": "user", "content": "say:<think></think>one"}]}POST /v1/chat/completions HTTP/1.1
+Host: x
+Content-Type: application/json
+Content-Length: 366
+
+{"reasoning_effort": "none", "temperature": 0, "tools": [{"type": "function", "function": {"name": "f", "description": "d", "parameters": {"type": "object", "properties": {"a": {"type": "string"}}}}}], "messages": [{"role": "user", "content": "say:<think></think>one"}, {"role": "assistant", "content": "one"}, {"role": "user", "content": "say:<think></think>two"}]}POST /v1/chat/completions HTTP/1.1
+Host: x
+Content-Type: application/json
+Content-Length: 463
+
+{"reasoning_effort": "none", "temperature": 0, "tools": [{"type": "function", "function": {"name": "f", "description": "d", "parameters": {"type": "object", "properties": {"a": {"type": "string"}}}}}], "messages": [{"role": "user", "content": "say:<think></think>one"}, {"role": "assistant", "content": "one"}, {"role": "user", "content": "say:<think></think>two"}, {"role": "assistant", "content": "to"}, {"role": "user", "content": "say:<think></think>three"}]}POST /v1/chat/completions HTTP/1.1
+Host: x
+Content-Type: application/json
+Content-Length: 411
+
+{"messages": [{"role": "user", "content": "say:<think></think>one"}, {"role": "assistant", "content": "other"}, {"role": "user", "content": "ramble: x"}], "reasoning_effort": "none", "max_tokens": 9, "seed": 4, "temperature": 0.9, "top_p": 0.9, "top_k": 5, "tools": [{"type": "function", "function": {"name": "f", "description": "d", "parameters": {"type": "object", "properties": {"a": {"type": "string"}}}}}]}POST /v1/chat/completions HTTP/1.1
+Host: x
+Content-Type: application/json
+Content-Length: 271
+
+{"reasoning_effort": "none", "temperature": 0, "tools": [{"type": "function", "function": {"name": "f", "description": "d", "parameters": {"type": "object", "properties": {"a": {"type": "string"}}}}}], "messages": [{"role": "user", "content": "say:<think></think>else"}]}

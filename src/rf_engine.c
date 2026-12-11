@@ -1,6 +1,6 @@
 /*
- * The engine (rf_engine.h): picks the model family by the file's general.architecture and
- * hands each call to it (rf_engine_model.h).
+ * The engine (rf_engine.h): picks the model family by the file's general.architecture, among
+ * those the caller names, and hands each call to it (rf_engine_model.h).
  */
 #include "rf_engine.h"
 #include "rf_engine_model.h"
@@ -14,15 +14,11 @@
 #include <stdio.h>
 #include <string.h>
 
-/* The families rifosh runs: a new one is a line here. */
-static const struct rf_engine_model *const models[] = {&rf_engine_inkling, &rf_engine_qwen4};
-enum {
-    MODELS = sizeof models / sizeof models[0]
-};
-
-static const struct rf_engine_model *model_named(const char *architecture, size_t n)
+/* The family of this architecture among the list's (it ends with a null), or null. */
+static const struct rf_engine_model *model_named(const struct rf_engine_model *const *models,
+                                                 const char *architecture, size_t n)
 {
-    for (size_t i = 0; i < MODELS; i++) {
+    for (size_t i = 0; models[i] != nullptr; i++) {
         if (strlen(models[i]->architecture) == n &&
             memcmp(models[i]->architecture, architecture, n) == 0) {
             return models[i];
@@ -31,12 +27,14 @@ static const struct rf_engine_model *model_named(const char *architecture, size_
     return nullptr;
 }
 
-/* The families' architectures into out (size bytes, cut short if need be): "a, b". */
-static void list_models(char *out, size_t size)
+/* The families' architectures into out (size bytes, cut short if need be): "a, b", or
+ * "no model" for a list of none. */
+static void list_models(const struct rf_engine_model *const *models, char *out, size_t size)
 {
     size_t at = 0;
-    for (size_t i = 0; i < MODELS; i++) {
-        const char *parts[2] = {i > 0 ? ", " : "", models[i]->architecture};
+    for (size_t i = 0; models[i] != nullptr || i == 0; i++) {
+        const bool none = models[i] == nullptr;
+        const char *parts[2] = {i > 0 ? ", " : "", none ? "no model" : models[i]->architecture};
         for (size_t j = 0; j < 2; j++) {
             const size_t n = strlen(parts[j]);
             const size_t room = size - 1 - at;
@@ -44,12 +42,16 @@ static void list_models(char *out, size_t size)
             memcpy(out + at, parts[j], k);
             at += k;
         }
+        if (none) {
+            break;
+        }
     }
     out[at] = '\0';
 }
 
 /* The family that runs the file at path, or null with a message. */
-static const struct rf_engine_model *model_of(const char *path, char *error, size_t error_size)
+static const struct rf_engine_model *model_of(const struct rf_engine_model *const *models,
+                                              const char *path, char *error, size_t error_size)
 {
     struct rf_gguf gguf;
     if (!rf_gguf_open(path, &gguf, error, error_size)) {
@@ -57,12 +59,13 @@ static const struct rf_engine_model *model_of(const char *path, char *error, siz
     }
     struct rf_gguf_string arch = {0};
     const bool named = rf_gguf_get_string(&gguf, "general.architecture", &arch);
-    const struct rf_engine_model *model = named ? model_named(arch.data, arch.size) : nullptr;
+    const struct rf_engine_model *model =
+        named ? model_named(models, arch.data, arch.size) : nullptr;
     if (!named) {
         (void)snprintf(error, error_size, "the file names no general.architecture");
     } else if (model == nullptr) {
         char runs[256];
-        list_models(runs, sizeof runs);
+        list_models(models, runs, sizeof runs);
         const int shown = arch.size < 64 ? (int)arch.size : 64; /* a name, not the file's bytes */
         (void)snprintf(error, error_size, "architecture %.*s: rifosh runs %s", shown, arch.data,
                        runs);
@@ -85,11 +88,12 @@ static void draft_settings(const struct rf_engine_model *model, uint32_t *n_draf
     }
 }
 
-bool rf_engine_open(const struct rf_engine_options *o, struct rf_engine *e, char *error,
+bool rf_engine_open(const struct rf_engine_model *const *families,
+                    const struct rf_engine_options *o, struct rf_engine *e, char *error,
                     size_t error_size)
 {
     *e = (struct rf_engine){.o = *o};
-    e->model = model_of(o->model, error, error_size);
+    e->model = model_of(families, o->model, error, error_size);
     if (e->model == nullptr) {
         return false;
     }

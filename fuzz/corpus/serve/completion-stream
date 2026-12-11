@@ -1,0 +1,6 @@
+POST /v1/completions HTTP/1.1
+Host: x
+Content-Type: application/json
+Content-Length: 69
+
+{"prompt": "ramble: go", "max_tokens": 12, "stream": true, "seed": 1}

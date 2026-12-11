@@ -202,17 +202,24 @@ All but the last from [DFlash2](2026-12-10-dflash2.md#open-questions-and-next-st
 ## Architecture
 
 All from the [architecture review](2026-12-11-architecture-review.md), which has the design
-(2.1) and the order (5). The bugs are handled; the rest is not started.
+(2.1) and the order (5). The bugs and phase 0 are done; phase 1 is next.
 
 - **The bugs it lists** (section 4) are done but for three without a test: the refusal of
   loop controllers that are not F32, of an `output.weight` that is not Q6_K under the drafter,
-  and the two loaders' out-of-memory message. Each needs a model file or a failing `calloc`;
-  the toy family below would give them one. Three claims did not hold and changed nothing.
-  ([entry](2026-12-11-review-bugs.md#open-questions-and-next-steps))
-- **Seams and tools** (phase 0): the families handed to the engine, the engine and server in
-  the host-only library, a toy family and a suite every family passes, a check that every
-  launcher has a GPU test, a script that alternates two binaries, one from a trace to the
-  budget's table, a baseline of the system compiler's spills.
+  and the two loaders' out-of-memory message. Each needs a model file made wrong or a failing
+  `calloc`: the toy family does not reach the models' loaders. Three claims did not hold and
+  changed nothing. ([entry](2026-12-11-review-bugs.md#open-questions-and-next-steps))
+- **The last drafted round drafts one token more than it needs** (`rf_spec_run`, `most =
+  steps - emitted`): a row nobody reads, and a drafted reply ends one token before the
+  context does, where a plain one fills it. **Not tried**: `steps - emitted - 1`, and a plain
+  pass when that is 0. ([entry](2026-12-11-phase0-seams.md#3-the-family-suite))
+- **The server's mutants nobody has looked at**: 22 of `rf_server.c`'s 61 survivors are
+  listed as not triaged, most where a `malloc`, a `socket` or a `recv` would have to fail.
+  Each is a missing test or a change that changes nothing.
+  ([entry](2026-12-11-phase0-seams.md#6-mutation))
+- **One budget table.** `progress.md`'s is by parts of the model, by hand, of 2026-12-04;
+  `tools/budget.py` gives one by kernel from a trace, for either model. Not yet joined, and
+  Qwen4 has none on the board. ([entry](2026-12-11-phase0-seams.md#7-the-four-tools))
 - **Boundaries and names** (phase 1): shared kernels that include no model's header;
   Inkling's files under its name.
 - **Shared device code and the ports it allows** (phase 2): its section 3 lists the

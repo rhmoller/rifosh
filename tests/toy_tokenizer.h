@@ -7,6 +7,10 @@
  * bytes_to_unicode, so that any text can be tokenized and decoded back; then the tokens of
  * toy_words, merged by toy_merges (rank = index), and toy_special (control, but the last,
  * user-defined).
+ *
+ * With toy_options.architecture it is a whole model file for the toy family
+ * (tests/toy/toy_family.h): that general.architecture, ChatML's control tokens after the
+ * others (toy_chat), and the end of a turn as tokenizer.ggml.eos_token_id.
  */
 
 #include "rf_gguf.h"
@@ -30,9 +34,23 @@ enum {
     TOY_COUNT,
 };
 
+/* a model file's, after them (toy_chat) */
+enum {
+    TOY_IM_START = TOY_COUNT,
+    TOY_IM_END,
+    TOY_ENDOFTEXT,
+    TOY_THINK,
+    TOY_THINK_END,
+    TOY_CALL,
+    TOY_CALL_END,
+    TOY_MODEL_COUNT,
+};
+
 static const char *const toy_words[] = {"he", "ll", "hell", "hello", "\xC4\xA0w", "el", "wow"};
 static const char *const toy_special[] = {"<|a|>", "<|a|>!", "<|user|>"};
 static const char *const toy_merges[] = {"h e", "l l", "he ll", "hell o", "\xC4\xA0 w", "e l"};
+static const char *const toy_chat[] = {"<|im_start|>", "<|im_end|>",  "<|endoftext|>", "<think>",
+                                       "</think>",     "<tool_call>", "</tool_call>"};
 
 struct toy_image {
     uint8_t *bytes;
@@ -110,6 +128,9 @@ struct toy_options {
     const char *pre;   /* tokenizer.ggml.pre; null: "inkling2" */
     bool no_merges;
     bool short_types; /* one type fewer than tokens */
+    /* general.architecture, for a model file: ChatML's tokens too, and the eos id; null: a
+     * tokenizer only */
+    const char *architecture;
 };
 
 /* The image; free its bytes. */
@@ -118,15 +139,23 @@ static struct toy_image toy_build(struct toy_options o)
     struct toy_image m = {0};
     toy_put(&m, "GGUF", 4);
     toy_u32(&m, 3);
-    toy_u64(&m, 0);                   /* tensors */
-    toy_u64(&m, o.no_merges ? 4 : 5); /* keys */
+    const bool model = o.architecture != nullptr;
+    const uint32_t count = model ? TOY_MODEL_COUNT : TOY_COUNT;
+    toy_u64(&m, 0);                                           /* tensors */
+    toy_u64(&m, (o.no_merges ? 4u : 5u) + (model ? 2u : 0u)); /* keys */
+    if (model) {
+        toy_key_string(&m, "general.architecture", o.architecture);
+        toy_str(&m, "tokenizer.ggml.eos_token_id");
+        toy_u32(&m, RF_GGUF_U32);
+        toy_u32(&m, TOY_IM_END);
+    }
     toy_key_string(&m, "tokenizer.ggml.model", o.model != nullptr ? o.model : "gpt2");
     toy_key_string(&m, "tokenizer.ggml.pre", o.pre != nullptr ? o.pre : "inkling2");
 
     toy_str(&m, "tokenizer.ggml.tokens");
     toy_u32(&m, RF_GGUF_ARRAY);
     toy_u32(&m, RF_GGUF_STRING);
-    toy_u64(&m, TOY_COUNT);
+    toy_u64(&m, count);
     for (unsigned b = 0; b < 256; b++) {
         char s[2] = {0};
         const size_t n = toy_byte_spelling(b, s);
@@ -138,11 +167,14 @@ static struct toy_image toy_build(struct toy_options o)
     for (size_t i = 0; i < sizeof toy_special / sizeof *toy_special; i++) {
         toy_str(&m, toy_special[i]);
     }
+    for (size_t i = 0; model && i < sizeof toy_chat / sizeof *toy_chat; i++) {
+        toy_str(&m, toy_chat[i]);
+    }
 
     toy_str(&m, "tokenizer.ggml.token_type");
     toy_u32(&m, RF_GGUF_ARRAY);
     toy_u32(&m, RF_GGUF_I32);
-    const uint32_t types = o.short_types ? TOY_COUNT - 1 : TOY_COUNT;
+    const uint32_t types = o.short_types ? count - 1 : count;
     toy_u64(&m, types);
     for (uint32_t id = 0; id < types; id++) {
         uint32_t type = id >= TOY_SPECIAL_A ? 3 : 1; /* control, normal */

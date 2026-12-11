@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """
-`rifosh serve` end to end, over HTTP, with only the standard library: the endpoints, a tool call
-and its result sent back, streaming as OpenAI clients parse it, stop strings, the cache reused
-for a continued prompt (greedy: the same tokens as a cold start), errors, and a clean SIGTERM.
+`rifosh serve` end to end with the models, over HTTP: what only a model can show. A tool call
+and its result sent back, streaming, stop strings, the cache reused for a continued prompt
+(greedy: the same tokens as a cold start), and a clean SIGTERM. With the drafter an answer
+sampled with a seed is the one of a server without it. Then Qwen4 with its MTP drafter: greedy
+text drafted, stopped and continued from the cache is the text of a server without the
+drafter, and so is an answer sampled with a seed; its slots and snapshots.
 
-With the drafter an answer sampled with a seed is the one of a server without it. Then Qwen4
-with its MTP drafter: greedy text drafted, stopped and continued from the cache is the text of
-a server without the drafter, and so is an answer sampled with a seed.
+The server's own logic (errors, failures, connections, caches) is tested on the toy family,
+without a GPU: tests/test_server_toy.py.
 
 Usage: test_server.py RIFOSH_BINARY. Needs a GPU, and RIFOSH_MODEL and RIFOSH_DRAFT (Inkling 2
 Mini and its drafter), or RIFOSH_QWEN4 and RIFOSH_QWEN4_MTP, or both; exits 77 (skipped) with
@@ -16,120 +18,11 @@ neither. Labels: model, gpu.
 import json
 import os
 import re
-import signal
-import socket
-import subprocess
 import sys
-import threading
-import time
-import urllib.error
-import urllib.request
 
-FAILURES = []
-
-
-def check(ok, what):
-    print(("ok   " if ok else "FAIL ") + what, flush=True)
-    if not ok:
-        FAILURES.append(what)
-
-
-def free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
-
-
-class Server:
-    def __init__(self, binary, port, model, draft, slots=None, env=None):
-        self.base = f"http://127.0.0.1:{port}"
-        drafting = ["--draft", draft] if draft else []
-        slotted = ["--slots", str(slots)] if slots else []
-        self.proc = subprocess.Popen(
-            [binary, "serve", model, *drafting, *slotted, "--port", str(port), "--context",
-             "4096"],
-            stderr=subprocess.PIPE, text=True, env=dict(os.environ, **(env or {})))
-        deadline = time.time() + 120
-        while time.time() < deadline:
-            if self.proc.poll() is not None:
-                raise RuntimeError("the server exited: " + self.proc.stderr.read())
-            try:
-                if self.get("/health")["status"] == "ok":
-                    return
-            except OSError:
-                time.sleep(0.2)
-        raise RuntimeError("the server did not come up")
-
-    def request(self, method, path, body=None):
-        data = None if body is None else json.dumps(body).encode()
-        req = urllib.request.Request(self.base + path, data, {"content-type": "application/json"},
-                                     method=method)
-        try:
-            with urllib.request.urlopen(req, timeout=300) as r:
-                return r.status, r.read().decode()
-        except urllib.error.HTTPError as e:
-            return e.code, e.read().decode()
-
-    def get(self, path):
-        return json.loads(self.request("GET", path)[1])
-
-    def post(self, path, body):
-        status, text = self.request("POST", path, body)
-        return status, json.loads(text)
-
-    def stream(self, path, body):
-        """The data of each server-sent event, as a client reads them."""
-        status, text = self.request("POST", path, dict(body, stream=True))
-        events = [e[len("data: "):] for e in text.split("\n\n") if e.startswith("data: ")]
-        return status, events
-
-    def stop(self, timeout=120):  # a sanitizer's exit report takes a while
-        self.proc.send_signal(signal.SIGTERM)
-        try:
-            code = self.proc.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            self.proc.kill()
-            code = None
-        return code, self.proc.stderr.read()
-
-
-TOOLS = [{"type": "function", "function": {
-    "name": "get_weather", "description": "Current weather in a city",
-    "parameters": {"type": "object", "properties": {"city": {"type": "string"}},
-                   "required": ["city"]}}}]
-
-
-def test_endpoints(s):
-    models = s.get("/v1/models")
-    check(models["object"] == "list" and len(models["data"]) == 1, "/v1/models lists the model")
-    status, _ = s.request("OPTIONS", "/v1/chat/completions")
-    check(status == 204, "OPTIONS answers 204 (CORS preflight)")
-    status, body = s.post("/v1/nope", {})
-    check(status == 404 and "error" in body, "an unknown path is 404 with an error object")
-
-
-def test_connections(s):
-    """An idle keep-alive connection must not hold up another (HTTP clients pool them)."""
-    port = int(s.base.rsplit(":", 1)[1])
-    idle = socket.create_connection(("127.0.0.1", port))
-    idle.sendall(b"GET /health HTTP/1.1\r\nHost: x\r\n\r\n")
-    first = idle.recv(4096)
-    start = time.time()
-    status, _ = s.request("GET", "/v1/models")
-    check(first.startswith(b"HTTP/1.1 200") and status == 200 and time.time() - start < 2,
-          f"a second connection is answered while the first idles ({time.time() - start:.2f} s)")
-    # two requests in one write, on the idle connection: both answered, in order
-    idle.sendall(b"GET /health HTTP/1.1\r\nHost: x\r\n\r\nGET /nope HTTP/1.1\r\nHost: x\r\n"
-                 b"Connection: close\r\n\r\n")
-    got = b""
-    while True:
-        piece = idle.recv(4096)
-        if not piece:
-            break
-        got += piece
-    idle.close()
-    check(got.count(b"HTTP/1.1 ") == 2 and got.index(b"200 OK") < got.index(b"404"),
-          "pipelined requests are answered in order, then the connection closes")
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+from serving import (FAILURES, Server, TOOLS, check, free_port, test_connections,  # noqa: E402
+                     test_endpoints, test_errors)
 
 
 def test_chat_and_tools(s):
@@ -231,21 +124,6 @@ def test_reuse_is_exact(s):
     s.post("/v1/completions", dict(greedy, prompt="unrelated", max_tokens=1))
     b = s.post("/v1/completions", dict(sampled, prompt="Tell me a story."))[1]
     check(a["choices"][0]["text"] == b["choices"][0]["text"], "the same seed, the same sample")
-
-
-def test_errors(s):
-    for body, what in [({"messages": [{"role": "user", "content": "x"}], "temperature": -1},
-                        "a temperature out of range"),
-                       ({"messages": [{"role": "user", "content": "x"}], "n": 2}, "n = 2"),
-                       ({"messages": [{"role": "user", "content": [
-                           {"type": "image_url", "image_url": {"url": "x"}}]}]}, "an image"),
-                       ({"prompt": "x" * 40000}, "a prompt longer than the context")]:
-        path = "/v1/completions" if "prompt" in body else "/v1/chat/completions"
-        status, r = s.post(path, body)
-        check(status == 400 and isinstance(r.get("error", {}).get("message"), str),
-              what + " is refused with a message")
-    status, text = s.request("POST", "/v1/chat/completions", None)
-    check(status in (400, 411), "a POST without a body is refused")
 
 
 def test_client_tokens_are_text(s, token, what):
@@ -451,201 +329,6 @@ def test_qwen4(binary):
           f"{drafted_sample['tok_s']:.0f} drafted, {plain_sample['tok_s']:.0f} plain")
 
 
-def test_failed_pass(binary, model):
-    """
-    A forward pass that fails in the middle of a reply (RIFOSH_FAIL_STEP=3: the third
-    single-token pass of every generation): a stream ends with an error, not as a reply that
-    finished; a request that is not streamed gets a 500; a reply too short to get there, and
-    the server afterwards, are as ever.
-    """
-    s = Server(binary, free_port(), model, None, env={"RIFOSH_FAIL_STEP": "3"})
-    try:
-        chat = {"messages": [{"role": "user", "content": "Count from one to twenty."}],
-                "temperature": 0, "max_tokens": 40}
-        text = {"prompt": "Once upon a time", "temperature": 0, "max_tokens": 40}
-        for path, body in (("/v1/chat/completions", chat), ("/v1/completions", text)):
-            status, events = s.stream(path, body)
-            chunks = [json.loads(e) for e in events if e != "[DONE]"]
-            error = chunks[-1].get("error") if chunks else None
-            check(status == 200 and len(chunks) > 1 and isinstance(error, dict) and
-                  isinstance(error.get("message"), str) and error.get("type") == "server_error",
-                  f"{path}: a stream whose pass failed ends with an error: " + repr(events[-2:]))
-            check("[DONE]" not in events and
-                  all(c["choices"][0]["finish_reason"] is None for c in chunks if c.get("choices")),
-                  f"{path}: and neither a finish_reason nor [DONE] says it finished")
-            status, r = s.post(path, body)
-            check(status == 500 and r.get("error", {}).get("type") == "server_error",
-                  f"{path}: not streamed, it is a 500")
-        status, r = s.post("/v1/completions", dict(text, max_tokens=3))
-        check(status == 200 and r["choices"][0]["finish_reason"] == "length" and
-              r["usage"]["completion_tokens"] == 3,
-              "a reply that ends before the failing pass is whole")
-    finally:
-        code, log = s.stop()
-    check(code == 0, "the server stops cleanly after failed passes")
-    check(sum("the forward pass failed" in line for line in log.splitlines()) >= 4,
-          "each failed generation is logged")
-
-
-OUT_OF_MEMORY = {"error": {"message": "out of memory", "type": "server_error", "code": 500}}
-
-
-def test_out_of_memory(binary, model):
-    """
-    A buffer that cannot grow in the middle of a reply (RIFOSH_FAIL_BUFFER=3: one fails at the
-    third token of every generation, as without memory): what was built for the client is cut
-    short somewhere, so it is not sent. A stream ends with the error as its last event and
-    nothing after it; a request that is not streamed gets a 500; either way the connection is
-    closed. A reply too short to get there, and the server afterwards, are as ever.
-    """
-    s = Server(binary, free_port(), model, None, env={"RIFOSH_FAIL_BUFFER": "3"})
-    try:
-        chat = {"messages": [{"role": "user", "content": "Count from one to twenty."}],
-                "temperature": 0, "max_tokens": 40}
-        text = {"prompt": "Once upon a time", "temperature": 0, "max_tokens": 40}
-        for path, body in (("/v1/chat/completions", chat), ("/v1/completions", text)):
-            status, sent = s.request("POST", path, dict(body, stream=True))
-            events = [e[len("data: "):] for e in sent.split("\n\n") if e.startswith("data: ")]
-            chunks = [json.loads(e) for e in events if e != "[DONE]"]
-            check(status == 200 and len(chunks) > 1 and chunks[-1] == OUT_OF_MEMORY and
-                  sent.endswith("}\n\n"),
-                  f"{path}: a stream that ran out of memory ends with the error, a whole event: " +
-                  repr(sent[-90:]))
-            check("[DONE]" not in events and len(chunks) <= 4 and
-                  all(c["choices"][0]["finish_reason"] is None for c in chunks if c.get("choices")),
-                  f"{path}: and nothing after it, neither a finish_reason nor [DONE] "
-                  f"({len(chunks)} events)")
-            status, r = s.post(path, body)
-            check(status == 500 and r == OUT_OF_MEMORY, f"{path}: not streamed, it is a 500")
-        port = int(s.base.rsplit(":", 1)[1])
-        sock = socket.create_connection(("127.0.0.1", port))
-        sock.settimeout(60)
-        status, r = exchange(sock, "POST", "/v1/completions", text)
-        check(status == 500 and r == OUT_OF_MEMORY and sock.recv(4096) == b"",
-              "and the connection is closed, though the client asked to keep it")
-        sock.close()
-        status, r = s.post("/v1/completions", dict(text, max_tokens=2))
-        check(status == 200 and r["choices"][0]["finish_reason"] == "length" and
-              r["usage"]["completion_tokens"] == 2,
-              "a reply that ends before the buffer fails is whole")
-    finally:
-        code, log = s.stop()
-    check(code == 0, "the server stops cleanly after running out of memory")
-    check(sum("out of memory" in line for line in log.splitlines()) >= 5,
-          "each reply cut short is logged")
-
-
-def exchange(sock, method, path, body=None):
-    """One request on an open connection: the status and the body, as JSON."""
-    data = b"" if body is None else json.dumps(body).encode()
-    sock.sendall(f"{method} {path} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
-                 f"Content-Length: {len(data)}\r\n\r\n".encode() + data)
-    got = b""
-    while b"\r\n\r\n" not in got:
-        piece = sock.recv(65536)
-        if not piece:
-            return 0, {}
-        got += piece
-    head, _, rest = got.partition(b"\r\n\r\n")
-    length = int(re.search(rb"(?i)content-length: *(\d+)", head).group(1))
-    while len(rest) < length:
-        piece = sock.recv(65536)
-        if not piece:
-            return 0, {}
-        rest += piece
-    return int(head.split()[1]), json.loads(rest)
-
-
-def test_request_during_a_generation(binary, model):
-    """
-    A request that arrives on an idle keep-alive connection while another connection's reply
-    is being generated is answered after it, however long its connection had idled by then
-    (here the limit is 3 s, RIFOSH_IDLE_SECONDS, and the reply takes longer): HTTP clients pool
-    their connections, and send the next request on one that has been waiting.
-    """
-    s = Server(binary, free_port(), model, None, env={"RIFOSH_IDLE_SECONDS": "3"})
-    try:
-        port = int(s.base.rsplit(":", 1)[1])
-        # two connections the server knows, the busy one first: it is served first in a round
-        busy = socket.create_connection(("127.0.0.1", port))
-        check(exchange(busy, "GET", "/health")[0] == 200, "the first connection is open")
-        waiting = socket.create_connection(("127.0.0.1", port))
-        check(exchange(waiting, "GET", "/health")[0] == 200, "and the second")
-        waiting.settimeout(60)
-        reply = {}
-
-        def generate():
-            reply["status"], reply["body"] = exchange(
-                busy, "POST", "/v1/completions",
-                {"prompt": "Chapter 1\n\nIt was a long", "max_tokens": 400, "temperature": 0})
-        long_one = threading.Thread(target=generate)
-        long_one.start()
-        time.sleep(1.5)
-        waiting.sendall(b"GET /health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
-        long_one.join()
-        t = reply["body"].get("timings", {})
-        took = (t.get("prompt_ms", 0) + t.get("predicted_ms", 0)) / 1000
-        check(reply["status"] == 200 and took > 3.5,
-              f"the reply took longer than a connection may idle ({took:.1f} s)")
-        try:
-            got = waiting.recv(4096)
-        except OSError as e:
-            got = repr(e).encode()
-        check(got.startswith(b"HTTP/1.1 200"),
-              "a request sent meanwhile on a waiting connection is answered: " + repr(got[:40]))
-        waiting.close()
-        busy.close()
-        idle = socket.create_connection(("127.0.0.1", port))
-        idle.settimeout(30)
-        start = time.time()
-        check(idle.recv(4096) == b"" and 2 < time.time() - start < 8,
-              f"a connection that sends nothing is still closed ({time.time() - start:.1f} s)")
-        idle.close()
-        # a client that takes nothing of its answers holds the others up that long, no longer
-        deaf = flood_without_reading(port)
-        time.sleep(1)
-        start = time.time()
-        status, _ = s.request("GET", "/v1/models")
-        check(status == 200 and time.time() - start < 10,
-              f"a client that stops reading is given up on ({time.time() - start:.1f} s)")
-        deaf.close()
-    finally:
-        code, _ = s.stop()
-    check(code == 0, "the server stops cleanly")
-
-
-def flood_without_reading(port):
-    """A connection with thousands of pipelined requests on it, whose answers nobody takes."""
-    deaf = socket.socket()
-    deaf.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
-    deaf.connect(("127.0.0.1", port))
-    flood = b"GET /health HTTP/1.1\r\nHost: x\r\n\r\n" * 400000
-
-    def send():
-        try:
-            deaf.sendall(flood)
-        except OSError:
-            pass
-    threading.Thread(target=send, daemon=True).start()
-    return deaf
-
-
-def test_stops_while_a_client_does_not_read(binary, model):
-    """
-    SIGTERM stops the server at once though it is in the middle of writing to a client that
-    has stopped reading (thousands of pipelined requests whose answers nobody takes).
-    """
-    s = Server(binary, free_port(), model, None)
-    deaf = flood_without_reading(int(s.base.rsplit(":", 1)[1]))
-    time.sleep(3)
-    start = time.time()
-    code, _ = s.stop(timeout=20)
-    check(code == 0 and time.time() - start < 10,
-          f"SIGTERM stops a server blocked on a client that does not read "
-          f"({time.time() - start:.1f} s, exit {code})")
-    deaf.close()
-
-
 def main():
     inkling = "RIFOSH_MODEL" in os.environ and "RIFOSH_DRAFT" in os.environ
     qwen4 = "RIFOSH_QWEN4" in os.environ and "RIFOSH_QWEN4_MTP" in os.environ
@@ -656,10 +339,6 @@ def main():
         test_inkling(sys.argv[1])
     if qwen4:
         test_qwen4(sys.argv[1])
-    model = os.environ["RIFOSH_MODEL" if inkling else "RIFOSH_QWEN4"]
-    for test in (test_failed_pass, test_out_of_memory, test_request_during_a_generation,
-                 test_stops_while_a_client_does_not_read):
-        test(sys.argv[1], model)
     print(f"{len(FAILURES)} failure(s)")
     return 1 if FAILURES else 0
 

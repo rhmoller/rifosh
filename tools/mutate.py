@@ -56,12 +56,14 @@ TESTS = {
     "src/rf_chat.c": "^(test_chat|fuzz_corpus\\.chat)$",
     "src/rf_chat_qwen4.c": "^(test_chat|fuzz_corpus\\.chat)$",
     "src/rf_cursor.c": "^(test_cursor|test_gguf|test_tensor_file|fuzz_corpus\\.(cursor|gguf))$",
+    "src/rf_engine.c": "^(test_engine_toy|test_family_toy)$",
     "src/rf_gguf.c": "^(test_gguf|test_vocab|test_tokenizer(_llama|_qwen4)?|fuzz_corpus\\.(gguf|tokenize))$",
     "src/rf_http.c": "^(test_http|fuzz_corpus\\.http)$",
     "src/rf_json.c": "^(test_json|test_chat|fuzz_corpus\\.(json|chat))$",
     "src/rf_quant.c": "^test_quant$",
     "src/rf_qwen4_dflash_walk.c": "^test_qwen4_dflash_walk$",
     "src/rf_sample.c": "^test_sample$",
+    "src/rf_server.c": "^(test_server_toy\\..*|fuzz_corpus\\.serve)$",
     "src/rf_spec.c": "^test_spec_run$",
     "src/rf_tokenizer.c": "^(test_tokenizer(_llama|_qwen4)?|fuzz_corpus\\.tokenize)$",
     "src/rf_vocab.c": "^(test_vocab|test_tokenizer(_llama|_qwen4)?)$",
@@ -236,8 +238,13 @@ def targets(tree, regex):
                          capture_output=True, text=True, errors="replace", check=True).stdout
     names = [line.split(":", 1)[1].strip() for line in out.splitlines()
              if line.strip().startswith("Test") and "#" in line]
-    return sorted({f"fuzz_{n.split('.', 1)[1]}_replay" if n.startswith("fuzz_corpus.") else n
-                   for n in names})
+    def target(name):
+        if name.startswith("fuzz_corpus."):
+            return f"fuzz_{name.split('.', 1)[1]}_replay"
+        if name.startswith("test_server_toy."):
+            return "rifosh_toy"  # the binary the Python test starts
+        return name
+    return sorted({target(n) for n in names})
 
 
 def try_mutant(tree, m, regex, timeout, build_targets):

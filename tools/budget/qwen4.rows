@@ -1,0 +1,12 @@
+# The decode budget's rows for Qwen4 35B-A3B, for tools/budget.py --rows.
+# NAME: REGEX, the first that matches a kernel's name.
+Experts (route, gate+up, down, sum): ^(qwen4_gate_up|qwen4_down|down_q6_k|route_kernel|moe_out)
+Dense Q4_K matvecs: ^segments_q4_k
+Q6_K matvecs (output projection and others): ^matvec_q6_k
+BF16 matvecs: ^(matvec_split|matvec_bf16)
+Hyper-connections (the mixer, pre-mix, post-combine): ^hc_
+Gated DeltaNet (the delta rule, its short convolution): ^(delta_|ssm_conv)
+Attention (prep, chunks, combine, rope): ^(attention_|rope_)
+Norms and small ops: ^(norm_|to_f16|pool_mean|ple_)
+Argmax: ^argmax_
+Runtime fills and copies: ^__amd_rocclr

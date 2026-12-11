@@ -3,9 +3,9 @@
 
 /*
  * A model family behind the engine (rf_engine.h): the general.architecture it runs, its
- * drafting defaults, and the functions the engine's calls go to. One file each
- * (rf_engine_inkling.c, rf_engine_qwen4.c); adding a model is a new file with one of these and
- * a line in rf_engine.c's list. Not part of the API: include rf_engine.h.
+ * drafting defaults, and the functions the engine's calls go to. One file a family, with one
+ * of these, and a header that declares it; adding a model is those two and a line in the list
+ * of families (rf_families.c). Not part of the API: include rf_engine.h.
  */
 
 #include "rf_engine.h"
@@ -49,8 +49,5 @@ struct rf_engine_model {
     uint32_t (*saved)(const void *impl, enum rf_engine_snapshot which);
     bool (*clone)(void *impl, uint32_t from);
 };
-
-extern const struct rf_engine_model rf_engine_inkling;
-extern const struct rf_engine_model rf_engine_qwen4;
 
 #endif

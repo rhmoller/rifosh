@@ -1,0 +1,11 @@
+POST /v1/chat/completions HTTP/1.1
+Host: x
+Content-Type: application/json
+Content-Length: 389
+
+{"messages": [{"role": "user", "content": "say:<think>look</think><tool_call>\n<function=get_weather>\n<parameter=city>\nOslo\n</parameter>\n</function>\n</tool_call>"}], "tools": [{"type": "function", "function": {"name": "get_weather", "description": "The weather.", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}}], "temperature": 0}POST /v1/chat/completions HTTP/1.1
+Host: x
+Content-Type: application/json
+Content-Length: 661
+
+{"messages": [{"role": "user", "content": "say:<think></think><tool_call>\n<function=get_weather>\n<parameter=city>\nOslo\n</parameter>\n</function>\n</tool_call>"}, {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "get_weather", "arguments": "{\"city\":\"Oslo\"}"}}]}, {"role": "tool", "tool_call_id": "c1", "content": "{\"t\":4}"}, {"role": "user", "content": "say:<think></think>4"}], "tools": [{"type": "function", "function": {"name": "get_weather", "description": "The weather.", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}}], "stream": true}

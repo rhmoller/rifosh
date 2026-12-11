@@ -1,19 +1,17 @@
+#include "rf_engine.h"
+#include "rf_families.h"
 #include "rf_file.h"
 #include "rf_gguf.h"
+#include "rf_server.h"
+#include "rf_spec.h"
 #include "rf_tokenizer.h"
+#include "rf_vocab.h"
 
+#include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-#ifdef RIFOSH_HAVE_GPU
-#include "rf_engine.h"
-#include "rf_server.h"
-#include "rf_spec.h"
-#include "rf_vocab.h"
-
-#include <errno.h>
 #include <time.h>
 
 enum {
@@ -276,7 +274,7 @@ static int generate(struct generate_args *a)
     struct rf_engine e;
     char error[256] = "";
     const double start = now();
-    if (!rf_engine_open(&o, &e, error, sizeof error)) {
+    if (!rf_engine_open(rf_families, &o, &e, error, sizeof error)) {
         (void)fprintf(stderr, "rifosh: %s: %s\n", a->model, error);
         return EXIT_FAILURE;
     }
@@ -295,13 +293,15 @@ static int generate(struct generate_args *a)
     rf_engine_close(&e);
     return ok ? EXIT_SUCCESS : EXIT_FAILURE;
 }
-#endif
 
-#ifdef RIFOSH_HAVE_GPU
 static bool parse_serve(int argc, char **argv, struct rf_serve_options *o)
 {
-    *o = (struct rf_serve_options){
-        .host = "127.0.0.1", .port = 8080, .context = 16384, .p_min = -1.0f, .slots = 4};
+    *o = (struct rf_serve_options){.families = rf_families,
+                                   .host = "127.0.0.1",
+                                   .port = 8080,
+                                   .context = 16384,
+                                   .p_min = -1.0f,
+                                   .slots = 4};
     if (argc < 3) {
         return false;
     }
@@ -340,7 +340,6 @@ static bool parse_serve(int argc, char **argv, struct rf_serve_options *o)
     }
     return true;
 }
-#endif
 
 /* FILE's text as token ids, comma-separated on one line (special tokens parsed, as
  * llama-tokenize does): the TOKENS file of bench_tier and the like. Needs no GPU. */
@@ -385,8 +384,10 @@ static int tokenize_file(const char *model, const char *path)
 static const char usage[] =
     "usage: rifosh --version\n"
     "       rifosh tokenize MODEL FILE\n"
-    "         FILE's text as token ids, comma-separated, as llama.cpp tokenizes it\n"
-#ifdef RIFOSH_HAVE_GPU
+    "         FILE's text as token ids, comma-separated, as llama.cpp tokenizes it\n";
+
+/* And what a build with model families has (rf_families.h). */
+static const char usage_models[] =
     "       rifosh generate MODEL (TOKEN,TOKEN,... | -p TEXT | -f FILE) [-n STEPS] [--context N]\n"
     "                       [--llama-rounding] [--draft DRAFTER [--draft-n N] [--draft-p-min P]]\n"
     "                       [--tier-top K [--tier-tail]]\n"
@@ -403,9 +404,15 @@ static const char usage[] =
     "                    [--draft DRAFTER [--draft-n N] [--draft-p-min P]]\n"
     "         the OpenAI API (/v1/chat/completions, /v1/completions, /v1/models) on\n"
     "         http://ADDR:N (default 127.0.0.1:8080), context 16384 by default; with a\n"
-    "         drafter every request is drafted, sampled ones too\n"
-#endif
-    ;
+    "         drafter every request is drafted, sampled ones too\n";
+
+static void print_usage(void)
+{
+    (void)fputs(usage, stderr);
+    if (rf_families[0] != nullptr) {
+        (void)fputs(usage_models, stderr);
+    }
+}
 
 int main(int argc, char **argv)
 {
@@ -416,11 +423,10 @@ int main(int argc, char **argv)
     if (argc == 4 && strcmp(argv[1], "tokenize") == 0) {
         return tokenize_file(argv[2], argv[3]);
     }
-#ifdef RIFOSH_HAVE_GPU
     if (argc >= 2 && strcmp(argv[1], "generate") == 0) {
         static struct generate_args args;
         if (!parse_generate(argc, argv, &args)) {
-            (void)fputs(usage, stderr);
+            print_usage();
             return EXIT_FAILURE;
         }
         return generate(&args);
@@ -428,12 +434,11 @@ int main(int argc, char **argv)
     if (argc >= 2 && strcmp(argv[1], "serve") == 0) {
         struct rf_serve_options o;
         if (!parse_serve(argc, argv, &o)) {
-            (void)fputs(usage, stderr);
+            print_usage();
             return EXIT_FAILURE;
         }
         return rf_serve(&o);
     }
-#endif
-    (void)fputs(usage, stderr);
+    print_usage();
     return EXIT_FAILURE;
 }

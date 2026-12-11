@@ -1,0 +1,6 @@
+POST /v1/chat/completions HTTP/1.1
+Host: x
+Content-Type: application/json
+Content-Length: 90
+
+{"messages": [{"role": "user", "content": "ramble: a"}], "max_tokens": 20, "stream": true}

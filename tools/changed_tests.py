@@ -8,7 +8,8 @@ A test is selected unless it passed before with the same command and every input
 older than that pass. Its inputs are the files its command names: the test executable
 (which Ninja relinks whenever anything compiled into it changes) and any file or source
 directory among its arguments (the kernels' objects for kernels.no_scratch, the corpus for
-the fuzz replays). Not tracked: the environment (RIFOSH_MODEL and friends) and the files a test
+the fuzz replays). A Python script among them counts with the scripts beside it and one
+directory up, which it may import (tests/serving.py). Not tracked: the environment (RIFOSH_MODEL and friends) and the files a test
 opens by a compiled-in path (tests/data), so after changing those run without --changed.
 
 The state file is JSON: {test name: {"command": [...], "passed": unix time}}. "passed" is
@@ -50,6 +51,25 @@ def newest_mtime(path, build_root):
     return newest
 
 
+def newest_script(path):
+    """The newest of the Python files beside a script and one directory up."""
+    here = os.path.dirname(os.path.realpath(path))
+    newest = None
+    for directory in (here, os.path.dirname(here)):
+        try:
+            names = os.listdir(directory)
+        except OSError:
+            continue
+        for name in names:
+            if name.endswith(".py"):
+                try:
+                    mtime = os.stat(os.path.join(directory, name)).st_mtime
+                except OSError:
+                    continue
+                newest = mtime if newest is None else max(newest, mtime)
+    return newest
+
+
 def load_state(path):
     try:
         with open(path) as f:
@@ -77,6 +97,8 @@ def select(preset, state_path):
             if not os.path.isabs(arg):
                 continue
             mtime = newest_mtime(arg, build_root)
+            if arg.endswith(".py") and mtime is not None:
+                mtime = max(mtime, newest_script(arg) or mtime)
             if mtime is not None and mtime > before["passed"]:
                 chosen.append(name)
                 break

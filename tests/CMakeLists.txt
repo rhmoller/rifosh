@@ -39,6 +39,62 @@ rifosh_add_test(test_chat test_chat.c)
 target_link_options(test_chat PRIVATE -Wl,--wrap=malloc -Wl,--wrap=realloc)
 target_link_libraries(test_quant PRIVATE m)
 
+# The toy family (toy/toy_family.h): a model behind the engine with no GPU and no weights, for
+# the tests of everything above a family. toy_file writes its model file at build time.
+add_library(toy_family STATIC toy/toy_family.c)
+target_include_directories(toy_family PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/toy" "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(toy_family PUBLIC rifosh_core PRIVATE rifosh_options)
+target_compile_definitions(toy_family PRIVATE _POSIX_C_SOURCE=200809L) # nanosleep
+add_executable(toy_file toy/toy_file.c)
+target_include_directories(toy_file PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(toy_file PRIVATE rifosh_core rifosh_options)
+set(TOY_MODEL_FILE "${CMAKE_CURRENT_BINARY_DIR}/toy.gguf")
+add_custom_command(OUTPUT "${TOY_MODEL_FILE}"
+    COMMAND toy_file "${TOY_MODEL_FILE}"
+    DEPENDS toy_file
+    COMMENT "Writing the toy family's model file"
+    VERBATIM)
+add_custom_target(toy_model ALL DEPENDS "${TOY_MODEL_FILE}")
+
+# `rifosh` with the toy family in place of the models (toy/toy_families.c is its list): the
+# command line and the server as they are, for their tests.
+add_executable(rifosh_toy "${PROJECT_SOURCE_DIR}/src/main.c" toy/toy_families.c)
+target_compile_definitions(rifosh_toy PRIVATE
+    RIFOSH_VERSION="${PROJECT_VERSION}" _POSIX_C_SOURCE=200809L)
+target_link_libraries(rifosh_toy PRIVATE toy_family rifosh_core rifosh_options)
+add_dependencies(rifosh_toy toy_model)
+
+# The family suite (family_suite.h): what the engine promises of any family, built once a
+# family. The toy's runs everywhere.
+function(rifosh_add_family_suite name fixture)
+    rifosh_add_test(${name} family_suite.c ${fixture})
+    set_tests_properties(${name} PROPERTIES SKIP_RETURN_CODE 77)
+endfunction()
+rifosh_add_family_suite(test_family_toy toy/suite_toy.c)
+target_link_libraries(test_family_toy PRIVATE toy_family)
+target_compile_definitions(test_family_toy PRIVATE TOY_MODEL_FILE="${TOY_MODEL_FILE}")
+add_dependencies(test_family_toy toy_model)
+
+# The engine itself, on the toy and on a family of the test's own.
+rifosh_add_test(test_engine_toy test_engine_toy.c)
+target_link_libraries(test_engine_toy PRIVATE toy_family)
+target_compile_definitions(test_engine_toy PRIVATE TOY_MODEL_FILE="${TOY_MODEL_FILE}")
+add_dependencies(test_engine_toy toy_model)
+
+# `rifosh serve` on the toy, over HTTP, by a Python client (standard library only): the
+# server's own logic, in every preset. A test a group, so that they run side by side.
+find_package(Python3 COMPONENTS Interpreter)
+if(Python3_FOUND)
+    foreach(group requests caches failures connections)
+        add_test(NAME test_server_toy.${group} COMMAND Python3::Interpreter
+            ${CMAKE_CURRENT_SOURCE_DIR}/test_server_toy.py $<TARGET_FILE:rifosh_toy>
+            "${TOY_MODEL_FILE}" ${group})
+        set_tests_properties(test_server_toy.${group} PROPERTIES
+            ENVIRONMENT "${RIFOSH_TEST_ENV}" TIMEOUT 300)
+    endforeach()
+endif()
+
 # GPU tests run on the real GPU in every preset built with RIFOSH_HIP, and report "Not Run"
 # (exit 77) when no GPU is visible. Label: gpu.
 if(RIFOSH_HIP)
@@ -84,11 +140,13 @@ if(RIFOSH_HIP)
     # No kernel may use scratch memory (tools/no_scratch.sh reads the built kernels). The
     # kernels near the register limit go to kernel-registers.txt, for tools/check.sh's
     # summary. Debug builds (the sanitizers', clang-tidy's) compile the kernels with the
-    # system's clang, whose device code spills where ROCm's does not: those are listed only.
+    # system's clang, whose device code spills where ROCm's does not: there the kernels
+    # that spill are the ones system_compiler_spills.txt lists, no more and no fewer.
     add_test(NAME kernels.no_scratch
              COMMAND "${PROJECT_SOURCE_DIR}/tools/no_scratch.sh"
                      --report "${CMAKE_BINARY_DIR}/kernel-registers.txt"
-                     "$<$<CONFIG:Debug>:--list-only>" "${CMAKE_HIP_COMPILER}"
+                     "$<$<CONFIG:Debug>:--baseline;${CMAKE_CURRENT_SOURCE_DIR}/system_compiler_spills.txt>"
+                     "${CMAKE_HIP_COMPILER}"
                      "$<TARGET_OBJECTS:rifosh_gpu>"
              COMMAND_EXPAND_LISTS)
 endif()
@@ -164,8 +222,16 @@ if(RIFOSH_HIP)
     rifosh_add_model_test(test_engine model/test_engine.c)
     target_link_libraries(test_engine PRIVATE rifosh_gpu)
     set_tests_properties(test_engine PROPERTIES LABELS "model;gpu")
-    # `rifosh serve` over HTTP, by a Python client (standard library only)
-    find_package(Python3 COMPONENTS Interpreter)
+    # the family suite (family_suite.h), a build a model and drafter
+    rifosh_add_family_suite(test_family_inkling model/suite_inkling.c)
+    rifosh_add_family_suite(test_family_qwen4 model/suite_qwen4.c)
+    rifosh_add_family_suite(test_family_qwen4_dflash model/suite_qwen4.c)
+    target_compile_definitions(test_family_qwen4_dflash PRIVATE QWEN4_DFLASH)
+    foreach(suite test_family_inkling test_family_qwen4 test_family_qwen4_dflash)
+        target_link_libraries(${suite} PRIVATE rifosh_gpu)
+        set_tests_properties(${suite} PROPERTIES LABELS "model;gpu" TIMEOUT 600)
+    endforeach()
+    # `rifosh serve` with the models: what only a model shows (the rest: test_server_toy)
     if(Python3_FOUND)
         add_test(NAME test_server COMMAND Python3::Interpreter
             ${CMAKE_CURRENT_SOURCE_DIR}/model/test_server.py $<TARGET_FILE:rifosh>)
@@ -179,7 +245,8 @@ endif()
 # presets). Label: slow. `ctest -LE slow` leaves them out while iterating.
 if(RIFOSH_HIP)
     set_property(TEST test_spec test_engine test_forward_batch test_golden_moe_gpu test_qwen4_qsa
-        test_qwen4_spec test_qwen4_spec_dflash APPEND PROPERTY LABELS slow)
+        test_qwen4_spec test_qwen4_spec_dflash test_family_inkling test_family_qwen4
+        test_family_qwen4_dflash APPEND PROPERTY LABELS slow)
     if(TEST test_server)
         set_property(TEST test_server APPEND PROPERTY LABELS slow)
     endif()
@@ -215,21 +282,25 @@ set_tests_properties(cli.tokenize_refuses PROPERTIES
     ENVIRONMENT "${RIFOSH_TEST_ENV}"
     PASS_REGULAR_EXPRESSION "rifosh: tokenizer: ")
 
+# The engine picks the model's family by general.architecture, among those rf_families.c
+# names: the small test model's (rftest) is refused with the families rifosh runs, before any
+# GPU or socket is touched. A build without a GPU has no family.
 if(RIFOSH_HIP)
-    # The engine picks the model's family by general.architecture: the small test model's
-    # (rftest) is refused with the families rifosh runs, before any GPU or socket is touched.
-    add_test(NAME cli.serve_refuses_architecture COMMAND rifosh serve
-        ${CMAKE_CURRENT_SOURCE_DIR}/data/small.gguf)
-    set_tests_properties(cli.serve_refuses_architecture PROPERTIES
-        ENVIRONMENT "${RIFOSH_TEST_ENV}"
-        PASS_REGULAR_EXPRESSION "architecture rftest: rifosh runs inkling2_loop, qwen4exp\n")
-    # generate loads its model the same way, behind the engine
-    add_test(NAME cli.generate_refuses_architecture COMMAND rifosh generate
-        ${CMAKE_CURRENT_SOURCE_DIR}/data/small.gguf 1,2 -n 1)
-    set_tests_properties(cli.generate_refuses_architecture PROPERTIES
-        ENVIRONMENT "${RIFOSH_TEST_ENV}"
-        PASS_REGULAR_EXPRESSION "architecture rftest: rifosh runs inkling2_loop, qwen4exp\n")
+    set(rifosh_runs "inkling2_loop, qwen4exp")
+else()
+    set(rifosh_runs "no model")
 endif()
+add_test(NAME cli.serve_refuses_architecture COMMAND rifosh serve
+    ${CMAKE_CURRENT_SOURCE_DIR}/data/small.gguf)
+set_tests_properties(cli.serve_refuses_architecture PROPERTIES
+    ENVIRONMENT "${RIFOSH_TEST_ENV}"
+    PASS_REGULAR_EXPRESSION "architecture rftest: rifosh runs ${rifosh_runs}\n")
+# generate loads its model the same way, behind the engine
+add_test(NAME cli.generate_refuses_architecture COMMAND rifosh generate
+    ${CMAKE_CURRENT_SOURCE_DIR}/data/small.gguf 1,2 -n 1)
+set_tests_properties(cli.generate_refuses_architecture PROPERTIES
+    ENVIRONMENT "${RIFOSH_TEST_ENV}"
+    PASS_REGULAR_EXPRESSION "architecture rftest: rifosh runs ${rifosh_runs}\n")
 
 # Sanitizer canaries: prove that each sanitizer in this build really reports its class of bug.
 if(RIFOSH_SANITIZE)

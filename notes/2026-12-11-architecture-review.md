@@ -378,7 +378,8 @@ The first review's four phases, with the second's seams and tools put first: the
 the later phases are checked and measured with. Each step is small enough for
 `tools/check.sh`, `tools/kernel_code.sh` (the same hashes for a move) and `tools/bench.sh`.
 
-0. **Phase 0 — Seams and tools (no kernel changes):**
+0. **Phase 0 — Seams and tools (no kernel changes):** *Done 2026-12-11:
+   [phase 0](2026-12-11-phase0-seams.md); the bugs before it, [one by one](2026-12-11-review-bugs.md).*
    - `rf_engine_open` takes the list of families; `rf_engine.c` and `rf_server.c` move to
      `rifosh_core`.
    - The toy family and the family suite (2.1). The server's tests on the toy in the quick
@@ -428,9 +429,12 @@ the later phases are checked and measured with. Each step is small enough for
 - Which model #3 (or #3/#4) is next on the horizon? Knowing whether it uses standard GQA/MLA/RoPE/SwiGLU/MoE vs exotic mixers will tell us which `prim/` templates (especially `attention_decode.h`, `attention_prefill.h`, and `moe.h`) pay back immediately.
 - Should Inkling's unprefixed files (`rf_model`, `rf_forward`, `rf_draft`) be renamed to `rf_inkling_*`, or left as-is to minimize git churn? Both reviews say rename; the roadmap has it in Phase 1, where it is a pure move.
 - For Qwen4 DFlash2 verify batches (`T=4..8`), how much of the 34 ms verify batch is `R=1` BF16/Q6_K matvecs + unshared-KV attention vs Q4_K MoE? Measuring that with `rocprofv3` will rank the Phase 2 kernel ports by real tok/s impact.
-- Does the toy family live in `tests/`, as the golden dumps' reader does, or in `src/` behind a
-  build option? In `tests/` the binary cannot serve it, which is the point.
+- ~~Does the toy family live in `tests/`, as the golden dumps' reader does, or in `src/` behind a
+  build option? In `tests/` the binary cannot serve it, which is the point.~~ In `tests/toy/`;
+  `rifosh_toy` is a second binary, of the tests, with the toy as its only family.
 - Are requests batched together wanted (2.1, "Not in this design")? If so, the contract's
   `batch` should be written with a second call in mind.
-- How much of the family suite can Inkling pass before Phase 4? Its sequences and snapshots
-  are the cases it would skip.
+- ~~How much of the family suite can Inkling pass before Phase 4? Its sequences and snapshots
+  are the cases it would skip.~~ 6 of 11 cases have something to check on Inkling; the 5
+  others are sequences, snapshots, clones and a pass made to fail
+  ([phase 0](2026-12-11-phase0-seams.md#3-the-family-suite)).

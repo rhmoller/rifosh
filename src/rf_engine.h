@@ -2,13 +2,14 @@
 #define RF_ENGINE_H
 
 /*
- * A model behind the server, of a family chosen by the file's general.architecture
- * (rf_engine_model.h, one file each): Inkling-2 (rf_engine_inkling.c: rf_forward, with the
- * DSpark drafter if one is given) or Qwen4 (rf_engine_qwen4.c: rf_qwen4_forward, with the MTP
- * drafter if one is given). The engine holds the model, its tokenizer, its chat format and its
+ * A model behind the server, of a family chosen by the file's general.architecture from the
+ * families the caller names (rf_engine_model.h says what a family is; rf_families.h lists the
+ * ones rifosh runs). The engine holds the model, its tokenizer, its chat format and its
  * sequences: tokens go in at the next positions, logits or the argmax come out. A sequence goes
- * back only to a snapshot (where the family keeps them) or to the start: neither model's state
- * can simply be cut back, for the recurrent layers.
+ * back only to a snapshot (where the family keeps them) or to the start: a model's state
+ * cannot simply be cut back where it has recurrent layers.
+ *
+ * Nothing here or in rf_engine.c is of one model or needs a GPU: a family brings both.
  */
 
 #include "rf_chat.h"
@@ -68,8 +69,13 @@ struct rf_engine {
     void *impl;                          /* and its own state */
 };
 
-/* Loads the model (and the drafter) and sets up its forward pass. False with a message. */
-[[nodiscard]] bool rf_engine_open(const struct rf_engine_options *o, struct rf_engine *e,
+/*
+ * Loads the model (and the drafter) and sets up its forward pass, with the family among
+ * `families` (a list that ends with a null) that runs the file's architecture. False with a
+ * message, which names the families when none of them does.
+ */
+[[nodiscard]] bool rf_engine_open(const struct rf_engine_model *const *families,
+                                  const struct rf_engine_options *o, struct rf_engine *e,
                                   char *error, size_t error_size);
 void rf_engine_close(struct rf_engine *e);
 

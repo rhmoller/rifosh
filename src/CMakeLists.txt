@@ -3,6 +3,7 @@ add_library(rifosh_core STATIC
     rf_chat.c
     rf_chat_qwen4.c
     rf_cursor.c
+    rf_engine.c
     rf_file.c
     rf_gguf.c
     rf_http.c
@@ -11,20 +12,21 @@ add_library(rifosh_core STATIC
     rf_quant.c
     rf_qwen4_dflash_walk.c
     rf_sample.c
+    rf_server.c
     rf_spec.c
     rf_vocab.c
     rf_tokenizer.c)
 target_include_directories(rifosh_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(rifosh_core PUBLIC m PRIVATE rifosh_options)
 # rf_gguf.c maps files (mmap, fstat) and lets go of their pages: madvise is not POSIX, and
-# glibc's posix_madvise(POSIX_MADV_DONTNEED) does nothing.
+# glibc's posix_madvise(POSIX_MADV_DONTNEED) does nothing. rf_server.c and rf_spec.c time
+# their work (clock_gettime).
 target_compile_definitions(rifosh_core PRIVATE _POSIX_C_SOURCE=200809L _DEFAULT_SOURCE)
 
 if(RIFOSH_HIP)
     # Host C that talks to the HIP runtime, plus the kernels.
     add_library(rifosh_gpu STATIC
         rf_draft.c
-        rf_engine.c
         rf_engine_inkling.c
         rf_engine_qwen4.c
         rf_forward.c
@@ -38,7 +40,6 @@ if(RIFOSH_HIP)
         rf_qwen4_forward_dflash.c
         rf_qwen4_state.c
         rf_qwen4_spec.c
-        rf_server.c
         kernels/draft.hip
         kernels/tier.hip
         kernels/gemm.hip
@@ -58,16 +59,16 @@ if(RIFOSH_HIP)
         kernels/qwen4_dflash.hip)
     target_include_directories(rifosh_gpu PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
     target_link_libraries(rifosh_gpu PUBLIC rifosh_core hip::host PRIVATE rifosh_options)
-    # rf_server.c times requests (clock_gettime); so does rf_spec.c, in the core.
-    set_source_files_properties(rf_server.c PROPERTIES
-        COMPILE_DEFINITIONS _POSIX_C_SOURCE=200809L)
 endif()
 
-add_executable(rifosh main.c)
-target_compile_definitions(rifosh PRIVATE RIFOSH_VERSION="${PROJECT_VERSION}")
+# main.c knows no model: rf_families.c names the families, which need the GPU. Without one the
+# list is empty, and `generate` and `serve` say so.
+add_executable(rifosh main.c rf_families.c)
+target_compile_definitions(rifosh PRIVATE
+    RIFOSH_VERSION="${PROJECT_VERSION}" _POSIX_C_SOURCE=200809L)
 target_link_libraries(rifosh PRIVATE rifosh_core rifosh_options)
 if(RIFOSH_HIP)
     target_link_libraries(rifosh PRIVATE rifosh_gpu)
-    target_compile_definitions(rifosh PRIVATE RIFOSH_HAVE_GPU _POSIX_C_SOURCE=200809L)
+    target_compile_definitions(rifosh PRIVATE RIFOSH_HAVE_GPU)
 endif()
 set_property(GLOBAL APPEND PROPERTY RIFOSH_COVERAGE_BINARIES "$<TARGET_FILE:rifosh>")

@@ -5,11 +5,13 @@
 #   tools/check.sh [quick|commit|full] [--changed|--all] [--keep-going] [--snapshot]
 #
 #   quick     format check, cppcheck, the module boundaries (tools/layers.py), the release
-#             build, its unused exports (tools/exports.py) and its tests without the slow
-#             ones. For iterating: about a minute.
+#             build, its unused exports (tools/exports.py), its launchers' tests
+#             (tools/launchers.py) and its tests without the slow ones. For iterating: about
+#             a minute.
 #   commit    (the default) format check, cppcheck and the module boundaries. Then every
 #             preset is built, which includes gcc's -fanalyzer and clang-tidy, and release's
-#             unused exports are checked. Then release's tests but the long one
+#             unused exports and launchers' tests are checked. Then release's tests but the
+#             long one
 #             (label long: test_forward_long), asan's, msan's and tsan's but the model tests
 #             (label model: they run in release, and under a sanitizer took 6 of the gate's 12
 #             minutes), and the fuzz corpus replay; of those, only the tests whose inputs
@@ -245,6 +247,7 @@ for preset in "${presets[@]}"; do
     step "$preset: build" build "$preset"
     if [[ $preset == release ]]; then
         step "release: exports" tools/exports.py build/release
+        step "release: launchers" tools/launchers.py build/release
     fi
 done
 

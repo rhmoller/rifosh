@@ -8,8 +8,9 @@ fails on any cycle of includes between files, which header guards would otherwis
 
 The rules say what the code already is, so that it stays that way: the two models know
 nothing of each other, the shared code knows neither (only the engine's one file a model,
-rf_engine_<model>.c, joins them), and the server and the command line reach a model only
-through the engine. Tests, benchmarks and fuzz targets may include anything.
+rf_engine_<model>.c, joins them), the server reaches a model only through the engine, and
+the command line names the families (rf_families.c) and no more of them than that. Tests,
+benchmarks and fuzz targets may include anything.
 
     tools/layers.py           # check; prints each violation, exits 1 if there is any
     tools/layers.py --graph   # print the module graph as it is (edges and counts)
@@ -35,13 +36,14 @@ MODULES = [
     # Qwen4: the model, its forward pass and state, the MTP drafter.
     ("qwen4", ["rf_qwen4*"]),
     # Each model behind the engine: the one place a model meets the shared code above it.
-    ("engine_inkling", ["rf_engine_inkling.c"]),
-    ("engine_qwen4", ["rf_engine_qwen4.c"]),
+    ("engine_inkling", ["rf_engine_inkling.[ch]"]),
+    ("engine_qwen4", ["rf_engine_qwen4.[ch]"]),
     ("engine", ["rf_engine.[ch]", "rf_engine_model.h"]),
     # The chat templates (Qwen4's is text, not the model: it needs nothing of rf_qwen4*).
     ("chat", ["rf_chat*"]),
     ("server", ["rf_server.[ch]"]),
-    ("app", ["main.c"]),
+    # The command line, and the list of families it hands to the engine and the server.
+    ("app", ["main.c", "rf_families.[ch]"]),
     # Kernels. Those of one model; then those shared by weight format (gemm, the MoE
     # products), which launch for either model and so declare through both models' headers.
     ("kernels_inkling", ["kernels/attention.hip", "kernels/control.hip", "kernels/draft.hip",
@@ -62,10 +64,10 @@ ALLOWED = {
     "inkling": {"core", "inkling"},
     "qwen4": {"core", "qwen4"},
     "engine": {"core", "chat", "engine"},
-    "engine_inkling": {"core", "chat", "engine", "inkling"},
-    "engine_qwen4": {"core", "chat", "engine", "qwen4"},
+    "engine_inkling": {"core", "chat", "engine", "engine_inkling", "inkling"},
+    "engine_qwen4": {"core", "chat", "engine", "engine_qwen4", "qwen4"},
     "server": {"core", "chat", "engine", "server"},
-    "app": {"core", "engine", "server"},
+    "app": {"core", "engine", "server", "app", "engine_inkling", "engine_qwen4"},
     "kernels": {"core", "kernels", "inkling", "qwen4", "kernels_inkling"},
     "kernels_inkling": {"core", "inkling", "kernels", "kernels_inkling"},
     "kernels_qwen4": {"core", "qwen4", "kernels", "kernels_qwen4"},

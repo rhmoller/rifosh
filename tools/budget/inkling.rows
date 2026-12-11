@@ -1,0 +1,11 @@
+# The decode budget's rows for Inkling-2 (notes/progress.md), for tools/budget.py --rows.
+# NAME: REGEX, the first that matches a kernel's name.
+Experts, one launch a visit (router, gate+up+SITU, down+sum): ^moe_decode_kernel
+Experts in batches (gate+up; down): ^(moe_situ_q4_k_grouped|moe_pairs_grouped|moe_matvec)
+Dense Q4_K matvecs (attention and small tensors): ^segments_q4_k
+Q6_K matvecs (output projection, some attn_v): ^matvec_q6_k
+Loop controllers and router (F32, BF16): ^(control_|router_)
+Attention (prep and the kernel): ^attention_
+Mix, norms, convolutions, softcap: ^(mix_|rms_norm|short_conv|softcap)
+Argmax: ^argmax_
+Runtime fills and copies: ^__amd_rocclr

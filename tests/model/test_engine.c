@@ -7,6 +7,7 @@
  */
 
 #include "rf_engine.h"
+#include "rf_engine_inkling.h"
 #include "rf_gpu.h"
 #include "rf_spec.h"
 #include "rf_test.h"
@@ -46,8 +47,9 @@ static struct rf_engine *engine(void)
     }
     const struct rf_engine_options o = {
         .model = model, .draft = draft, .context = CONTEXT, .n_draft = ASKED, .p_min = 0.0f};
+    static const struct rf_engine_model *const families[] = {&rf_engine_inkling, nullptr};
     char error[256] = "";
-    if (!rf_engine_open(&o, &e, error, sizeof error)) {
+    if (!rf_engine_open(families, &o, &e, error, sizeof error)) {
         rf_test_fail(__FILE__, __LINE__, "opening %s: %s", model, error);
         exit(1);
     }

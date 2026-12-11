@@ -5,6 +5,8 @@
  * Inkling-2 behind the engine (rf_engine_model.h): rf_forward, with the DSpark drafter
  * (rf_draft) if one is given. One sequence, no snapshots.
  */
+#include "rf_engine_inkling.h"
+
 #include "rf_engine.h"
 #include "rf_engine_model.h"
 

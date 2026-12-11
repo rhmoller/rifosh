@@ -246,7 +246,7 @@ are not measured again.
   16.8 → 0.3 (Inkling); loading 0.7 → 1.5 s
   ([notes](2026-12-06-audit.md#finding-4-a-loaded-model-was-in-memory-twice)).
 - **Server: a reply cut short for want of memory is tested** (`RIFOSH_FAIL_BUFFER`,
-  `test_out_of_memory`). Writes queued for each connection are not built: the kernel takes
+  `test_out_of_memory`; since 2026-12-11 the toy family's `TOY_FAIL_BUFFER`). Writes queued for each connection are not built: the kernel takes
   2.7 MB for a client that reads nothing, 13000 tokens of a stream
   ([why](2026-12-06-audit.md#finding-4-a-client-that-stops-reading)).
 - **One loader for the three kinds of file** (`rf_loader.h`): the checks of keys and tensors
@@ -423,6 +423,19 @@ are not measured again.
   tokens, `rifosh tokenize`; prefill attends exactly with the tier on (575 -> 1390 tok/s on
   37K tokens). On a code text top 1024 + tail agrees with exact on every top-1 at 32K and
   128K. [Entry](2026-12-04-two-tier-kv.md#a-second-text-the-cli-and-prefill-2026-12-05).
+
+- **The architecture rework's phase 0: seams and tools.** The engine takes its families, and
+  it and the server are host-only code (`rifosh_core`). A toy family (`tests/toy/`) stands in
+  for a model: the engine's and the server's tests run on it in every preset, 17 s, with
+  exact answers; `fuzz_serve` fuzzes whole requests; both files are in `tools/mutate.py`. A
+  family suite (`tests/family_suite.c`) is what the engine asks of a family, and the toy,
+  Inkling and Qwen4 (both drafters) pass it. `rf_server.c`'s mutants: 508 of 570 killed. The
+  tests found two wrong answers of the server's, fixed: a drafted reply that ends on its last allowed token said `length`, and a
+  body over 32 MiB got 431. New tools: `tools/launchers.py` (every launcher has a GPU test,
+  in the gate), `tools/alternate.py` (two builds' benchmark in turns),
+  `tools/budget.py` (a kernel trace to the budget's table), and the list of kernels the
+  system's compiler spills (`tests/system_compiler_spills.txt`). No kernel changed, by hash.
+  [Entry](2026-12-11-phase0-seams.md).
 
 ## Next
 

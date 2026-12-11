@@ -35,3 +35,16 @@ rifosh_add_fuzzer(tokenize)
 rifosh_add_fuzzer(json)
 rifosh_add_fuzzer(http)
 rifosh_add_fuzzer(chat)
+
+# The whole server on the toy family, which is a test's (tests/toy), and its model file.
+rifosh_add_fuzzer(serve toy_family)
+foreach(target fuzz_serve fuzz_serve_replay)
+    if(TARGET ${target})
+        target_compile_definitions(${target} PRIVATE
+            TOY_MODEL_FILE="${PROJECT_BINARY_DIR}/tests/toy.gguf")
+        if(RIFOSH_FUZZ)
+            target_compile_definitions(${target} PRIVATE _POSIX_C_SOURCE=200809L) # setenv
+        endif()
+        add_dependencies(${target} toy_model)
+    endif()
+endforeach()

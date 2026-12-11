@@ -5,6 +5,8 @@
  * Qwen4 behind the engine (rf_engine_model.h): rf_qwen4_forward, with the drafter if one is
  * given (MTP or DFlash2, by its file), its sequences (o.sequences) and snapshots.
  */
+#include "rf_engine_qwen4.h"
+
 #include "rf_engine.h"
 #include "rf_engine_model.h"
 

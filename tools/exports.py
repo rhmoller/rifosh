@@ -46,6 +46,8 @@ KEPT = {
     "rf_forward_set_tier_tail": BENCH,
     "rf_gpu_available": "tests and benchmarks skip without a GPU; the engine fails to load",
     "rf_gguf_parse": SEAM,
+    "rf_serve_connection": ("the server on a connection that is already there, for the fuzz "
+                            "target (a socket pair); rf_serve listens and polls many"),
     "rf_loader_data_size": UNIT,
     "rf_cursor_read_u8": UNIT,
     "rf_http_header": UNIT,

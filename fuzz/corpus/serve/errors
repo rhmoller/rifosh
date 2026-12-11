@@ -1,0 +1,30 @@
+POST /v1/chat/completions HTTP/1.1
+Host: x
+Content-Type: application/json
+Content-Length: 16
+
+{"messages": []}POST /v1/chat/completions HTTP/1.1
+Host: x
+Content-Type: application/json
+Content-Length: 67
+
+{"messages": [{"role": "user", "content": "a"}], "temperature": -1}POST /v1/completions HTTP/1.1
+Host: x
+Content-Type: application/json
+Content-Length: 13
+
+{"prompt": 7}POST /v1/nope HTTP/1.1
+Host: x
+Content-Type: application/json
+Content-Length: 2
+
+{}POST /v1/chat/completions HTTP/1.1
+Host: x
+Content-Type: application/json
+Content-Length: 17
+
+{"messages": "x"}POST /v1/completions HTTP/1.1
+Content-Length: 3
+
+{]}GET / HTTP/9.9
+

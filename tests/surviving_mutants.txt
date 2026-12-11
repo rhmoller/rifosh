@@ -6,12 +6,55 @@
 #
 # The lines under "Not triaged" were the survivors when the baseline was made (2026-12-07,
 # 538 of 3217 mutants): each is a missing test or an equivalent mutant, not yet told apart.
+# src/rf_server.c's came on 2026-12-11 (22 of its 570 mutants; 39 more have their reason).
 # Taking one means a test that kills it (and its line goes) or a reason beside it.
 
 # Triaged
 src/rf_http.c: request_line: < -> <=: while (i < line.n && is_tchar((unsigned char)line.p[i])) {  # reads the line end, never a tchar
 src/rf_http.c: request_line: >= -> >: if (i == 0 || i >= line.n || line.p[i] != ' ') {  # at i == line.n it reads the line end, never ' ': BAD either way
 src/rf_http.c: request_line: >= -> >: if (i == target || i >= line.n || line.p[i] != ' ') {  # at i == line.n it reads the line end, never ' ': BAD either way
+src/rf_engine.c: list_models: < -> <=: const size_t k = n < room ? n : room;  # at n == room both give n
+src/rf_engine.c: model_of: < -> <=: const int shown = arch.size < 64 ? (int)arch.size : 64; /* a name, not the file's bytes */  # at 64 both give 64
+src/rf_engine.c: draft_settings: > -> >=: if (model->n_draft_max != 0 && *n_draft > model->n_draft_max) {  # at the most, it is set to the most
+src/rf_server.c: send_all: > -> >=: if (g_stopping || now() - waiting_since > c->patience) {  # differs only when the wait is the patience exactly, to the clock's last digit
+src/rf_server.c: send_all: >= -> <: } else if (k >= 0 || errno != EINTR) {  # differs only for a send that gives 0 or EINTR, which a non-blocking send of some bytes does not
+src/rf_server.c: cut_short: true -> false: return true;  # the client is gone already: what the caller sends after is not sent (send_all)
+src/rf_server.c: cut_short: > -> >=: if (n > 0 && send_all(c, head, (size_t)n) &&  # snprintf of these heads never gives 0
+src/rf_server.c: cut_short: true #2 -> false: return true;  # c->gone is set: what the caller sends after is not sent (send_all)
+src/rf_server.c: usable: < #2 -> <=: while (same < c->n && same < n_prompt && c->tokens[same] == s->seq[same]) {  # one token past the prompt's end: both uses of same ask for less than n_prompt as well
+src/rf_server.c: usable: > -> >=: *restore = saved != UINT32_MAX && saved > 0 && saved <= same && saved < n_prompt;  # a snapshot at token 0 gives 0, which is nowhere already
+src/rf_server.c: head_of: || -> &&: if (!rf_engine_use(&s->e, i) || (drafting && !rf_engine_draft_in_step(&s->e))) {  # a drafter that falls behind keeps no snapshots (Inkling's, the toy's with TOY_DRAFT_LAGS): there is no head to find either way
+src/rf_server.c: head_of: > -> >=: if (head == UINT32_MAX || head < HEAD_MIN || head >= n_prompt || head > c->n) {  # a cache never holds its head alone: generate() leaves it the prompt, or nothing
+src/rf_server.c: reuse_or_reset: false -> true: bool back = false;  # usable() sets it first
+src/rf_server.c: reuse_or_reset: > -> >=: if (here > from) {  # a tie: either cache holds the prompt as far
+src/rf_server.c: prefill_to: false -> true: return false;  # a sequence refuses every call after a failed pass (the family suite's last case): the request fails at the next one
+src/rf_server.c: save_points: < -> <=: while (head < g->n_prompt && s->seq[head] != header) {  # past the prompt's end either way: a head is used only below n_prompt
+src/rf_server.c: save_points: > -> >=: if (reply < g->n_prompt && reply > 0 && reply >= from) {  # a snapshot at token 0, which usable() never goes back to
+src/rf_server.c: generate: > -> >=: if (g->max_tokens == 0 || g->max_tokens > s->o->context - g->n_prompt) {  # at the room exactly, it is set to the room
+src/rf_server.c: per_second: > -> >=: return seconds > 0 ? (double)n / seconds : 0.0;  # a time of 0 s exactly, which no pass takes
+src/rf_server.c: stream_start: false -> true: rf_http_response_head(&head, 200, "text/event-stream", SIZE_MAX, false);  # without a length the head says close whatever it is told (rf_http_response_head)
+src/rf_server.c: log_generation: - #2 -> (nothing): const long cache = g->s->cache != nullptr ? (long)(g->s->cache - g->s->caches) : -1;  # generate() has chosen a cache whenever a generation is logged
+src/rf_server.c: chat_token: < -> <=: n = n < sizeof bytes ? n : sizeof bytes;  # at the size both give the size
+src/rf_server.c: completion_token: < -> <=: rf_buf_append(&k->pending, bytes, n < sizeof bytes ? n : sizeof bytes);  # at the size both give the size
+src/rf_server.c: route: ++ -> --: s->requests++;  # the count only has to change from request to request (an id, a seed)
+src/rf_server.c: route: < -> <=: (int)(req->method.n < 16 ? req->method.n : 16), req->method.p,  # at 16 both give 16
+src/rf_server.c: route: < -> <=: (int)(req->path.n < 64 ? req->path.n : 64), req->path.p);  # at 64 both give 64
+src/rf_server.c: answer_buffered: && -> ||: if (c->in.data != nullptr && used < c->in.length) {  # differs only by a move of no bytes
+src/rf_server.c: answer_buffered: < -> <=: if (c->in.data != nullptr && used < c->in.length) {  # differs only by a move of no bytes
+src/rf_server.c: answer_buffered: > -> >=: if (c->in.length == 0 && c->in.capacity > KEPT_BYTES) {  # whether an empty buffer's room is kept shows in memory only
+src/rf_server.c: listen_on: < -> <=: if (fd < 0) {  # : if (fd < 0)=differs only for descriptor 0: the standard input, unless the server is started without one, which no test does
+src/rf_server.c: admit: < -> <=: if (fd < 0) {  # differs only for descriptor 0: the standard input, unless the server is started without one, which no test does
+src/rf_server.c: admit: < -> <=: if (conns[i].fd < 0) {  # differs only for descriptor 0: the standard input, unless the server is started without one, which no test does
+src/rf_server.c: admit: < -> <=: if (conns[i].last < conns[slot].last) {  # a tie of two readings of the clock
+src/rf_server.c: admit: >= -> >: if (conns[slot].fd >= 0) {  #  -> >: if (conns[slot].fd >= 0)=differs only for descriptor 0: the standard input, unless the server is started without one, which no test does
+src/rf_server.c: attend: <= -> <: return polled - c->last <= s->idle_seconds;  # differs only at the idle limit exactly, to the clock's last digit
+src/rf_server.c: serve_round: >= -> >: if (conns[i].fd >= 0) {  # differs only for descriptor 0: the standard input, unless the server is started without one, which no test does
+src/rf_server.c: rf_serve: < -> <=: if (fd < 0) {  # differs only for descriptor 0: the standard input, unless the server is started without one, which no test does
+src/rf_server.c: rf_serve: < -> >=: for (size_t i = 0; i < MAX_CONNECTIONS; i++) {  # the connections are left uninitialised: the msan preset's tests report it (tried 2026-12-11), the mutate preset is ASan's
+src/rf_server.c: rf_serve: ++ -> --: for (size_t i = 0; i < MAX_CONNECTIONS; i++) {  # all connections but the first are left uninitialised: as the line above
+src/rf_server.c: rf_serve: - -> (nothing): conns[i] = (struct conn){.fd = -1};  # closes descriptor 1, the standard output, in the first round; the server writes nothing there
+src/rf_server.c: rf_serve: >= -> >: if (conns[i].fd >= 0) {  # differs only for descriptor 0: the standard input, unless the server is started without one, which no test does
+src/rf_server.c: rf_serve_connection: >= -> >: const bool polled = poll(&in, 1, 1000) >= 0; /* (not at a signal) */  # differs only once the connection has idled its 120 s, which the fuzz target's never does
 
 # Not triaged
 src/rf_buf.c: reserve: > -> <=: capacity = capacity > SIZE_MAX / 2 ? need : capacity * 2;
@@ -547,3 +590,25 @@ src/rf_vocab.c: utf8_next: >= -> <: *cp = len == 1 && c >= 0x80 ? UINT32_MAX : v
 src/rf_vocab.c: utf8_next: >= -> >: *cp = len == 1 && c >= 0x80 ? UINT32_MAX : value;
 src/rf_vocab.c: rf_byte_level_decode: - -> +: const size_t len = utf8_next(s + i, length - i, &cp);
 src/rf_vocab.c: rf_byte_level_decode: < #2 -> <=: if (written < size) {
+src/rf_server.c: send_all: - -> (nothing): double waiting_since = -1.0;
+src/rf_server.c: send_all: > -> >=: if (k > 0) {
+src/rf_server.c: send_all: < -> <=: } else if (k < 0 && errno == EAGAIN) { /* (Linux: EWOULDBLOCK is the same number) */
+src/rf_server.c: send_all: < -> <=: if (waiting_since < 0.0) {
+src/rf_server.c: send_all: >= -> >: } else if (k >= 0 || errno != EINTR) {
+src/rf_server.c: reuse_or_reset: false -> true: bool restore = false;
+src/rf_server.c: reuse_or_reset: > -> >=: if (its_head > head) {
+src/rf_server.c: decode: false -> true: return false;
+src/rf_server.c: generate: != -> ==: if (s->cache != nullptr) {
+src/rf_server.c: generate: > -> >=: if (!ok || pos > g->n_prompt + g->n_generated) {
+src/rf_server.c: stream_start: false -> true: if (!cut_short(c, false)) {
+src/rf_server.c: tokenize_prompt: false -> true: return false;
+src/rf_server.c: chat_answer: true -> false: send_response(ch->c, 200, "application/json", &b, true);
+src/rf_server.c: take_in: < -> <=: if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
+src/rf_server.c: take_in: true -> false: return true;
+src/rf_server.c: answer_buffered: > -> <=: if (c->in.length == 0 && c->in.capacity > KEPT_BYTES) {
+src/rf_server.c: answer_buffered: false #3 -> true: return false;
+src/rf_server.c: start_engine: || -> &&: if (!ok || s->seq == nullptr || s->logits == nullptr) {
+src/rf_server.c: start_engine: || #2 -> &&: if (!ok || s->seq == nullptr || s->logits == nullptr) {
+src/rf_server.c: start_engine: false #2 -> true: return false;
+src/rf_server.c: listen_on: - -> (nothing): return -1;
+src/rf_server.c: rf_serve: ++ #2 -> --: for (size_t i = 0; i < MAX_CONNECTIONS; i++) {
