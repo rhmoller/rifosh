@@ -38,6 +38,11 @@ target_link_libraries(bench_forward PRIVATE rifosh_options rifosh_gpu rifosh_cor
 # clock_gettime is POSIX.
 target_compile_definitions(bench_forward PRIVATE _POSIX_C_SOURCE=200809L)
 
+# Any family's prefill and decode through rf_engine; needs the model file.
+add_executable(bench_engine engine.c ${PROJECT_SOURCE_DIR}/src/rf_families.c)
+target_link_libraries(bench_engine PRIVATE rifosh_options rifosh_gpu rifosh_core)
+target_compile_definitions(bench_engine PRIVATE _POSIX_C_SOURCE=200809L RIFOSH_HAVE_GPU)
+
 # Two-tier attention against exact on real text; needs the model file.
 add_executable(bench_tier tier.c)
 target_link_libraries(bench_tier PRIVATE rifosh_options rifosh_gpu rifosh_core m)
