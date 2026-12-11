@@ -773,3 +773,40 @@ RF_TEST(no_stop_strings_passes_everything)
     rf_stop_free(&st);
     rf_buf_free(&out);
 }
+
+/* Whether the prompt's text at `at` starts with `prefix`. */
+static bool text_at(const struct rf_chat_prompt *p, size_t at, const char *prefix)
+{
+    const size_t n = strlen(prefix);
+    return at <= p->text.length && p->text.length - at >= n &&
+           memcmp(rf_buf_str(&p->text) + at, prefix, n) == 0;
+}
+
+/*
+ * The head ends where the request's first message begins, after the template's own lines,
+ * and the reply's turn where the template opens it (Qwen4) or at the end, where the model
+ * opens it (Inkling).
+ */
+RF_TEST(render_marks_the_head_and_the_reply)
+{
+    static const char request[] = "{\"messages\":[{\"role\":\"system\",\"content\":\"Be @.\"},"
+                                  "{\"role\":\"user\",\"content\":\"Hi @\"},"
+                                  "{\"role\":\"assistant\",\"content\":\"Hello\"},"
+                                  "{\"role\":\"user\",\"content\":\"And @?\"}]}";
+    struct rf_chat_prompt q = {0};
+    if (render_with(RF_CHAT_QWEN4, request, "brief", &q)) {
+        RF_CHECK(text_at(&q, q.head_end, "<|im_start|>system\nBe brief."));
+        RF_CHECK(text_at(&q, 0, "<|im_start|>system\nReasoning effort"));
+        RF_CHECK(text_at(&q, q.reply_start, "<|im_start|>assistant\n<think>"));
+        RF_CHECK(q.head_end < q.reply_start);
+    }
+    rf_chat_prompt_free(&q);
+    struct rf_chat_prompt k = {0};
+    if (render_with(RF_CHAT_INKLING, request, "brief", &k)) {
+        RF_CHECK(k.head_end < k.reply_start);
+        RF_CHECK(text_at(&k, k.head_end, "<|"));
+        RF_CHECK(strstr(rf_buf_str(&k.text) + k.head_end, "Be brief") != nullptr);
+        RF_CHECK(k.reply_start == k.text.length);
+    }
+    rf_chat_prompt_free(&k);
+}

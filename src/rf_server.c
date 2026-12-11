@@ -310,6 +310,10 @@ typedef bool (*token_fn)(void *ctx, int32_t token);
 struct generation {
     struct server *s;
     uint32_t n_prompt; /* s->seq holds the prompt */
+    /* a chat prompt's: where its head ends and the reply's turn begins (rf_chat_prompt), as
+     * tokens; 0: a raw prompt, where the family's reply header marks both */
+    uint32_t head;
+    uint32_t reply;
     uint32_t max_tokens;
     struct rf_sampler sampler;
     token_fn on_token;
@@ -481,16 +485,20 @@ static bool prefill_to(struct generation *g, uint32_t from, uint32_t to)
 static uint32_t save_points(struct generation *g, uint32_t from)
 {
     struct server *s = g->s;
-    const int32_t header = s->e.reply_header;
-    uint32_t head = 1;
-    while (head < g->n_prompt && s->seq[head] != header) {
-        head++;
-    }
-    uint32_t reply = g->n_prompt;
-    for (uint32_t i = g->n_prompt; i-- > from;) {
-        if (s->seq[i] == header) {
-            reply = i;
-            break;
+    uint32_t head = g->head;
+    uint32_t reply = g->reply >= from && g->reply < g->n_prompt ? g->reply : g->n_prompt;
+    if (head == 0) { /* a raw prompt: the first header after the first token, and the last */
+        const int32_t header = s->e.reply_header;
+        head = 1;
+        while (head < g->n_prompt && s->seq[head] != header) {
+            head++;
+        }
+        reply = g->n_prompt;
+        for (uint32_t i = g->n_prompt; i-- > from;) {
+            if (s->seq[i] == header) {
+                reply = i;
+                break;
+            }
         }
     }
     if (!s->e.snapshots) {
@@ -702,12 +710,63 @@ static void log_generation(const char *kind, const struct generation *g, const c
  * `plain` (rf_tokenize_marked); false with a message and the status to answer with if it does
  * not fit the context (the client's mistake) or the tokenizer had no memory for it (ours).
  */
-static bool tokenize_prompt(struct server *s, const char *text, size_t n,
-                            const struct rf_span *plain, size_t n_plain, uint32_t *count,
-                            char *error, size_t error_size, int *status)
+/* rf_tokenize_marked of text[from, to) into s->seq + at (room permitting), the plain spans
+ * that fall in it moved to it (in `moved`, room for all of them). */
+static size_t tokenize_part(struct server *s, const char *text, size_t from, size_t to,
+                            const struct rf_span *plain, size_t n_plain, struct rf_span *moved,
+                            size_t at)
 {
-    const size_t k =
-        rf_tokenize_marked(&s->e.tokenizer, text, n, plain, n_plain, s->seq, s->o->context);
+    size_t n = 0;
+    for (size_t i = 0; i < n_plain; i++) {
+        const size_t a = plain[i].start > from ? plain[i].start : from;
+        const size_t end = plain[i].start + plain[i].size;
+        const size_t b = end < to ? end : to;
+        if (a < b) {
+            moved[n++] = (struct rf_span){.start = a - from, .size = b - a};
+        }
+    }
+    const size_t room = at < s->o->context ? s->o->context - at : 0;
+    return rf_tokenize_marked(&s->e.tokenizer, text + from, to - from, moved, n,
+                              room > 0 ? s->seq + at : nullptr, room);
+}
+
+/* The prompt's tokens, a stretch at a time between the cuts (tokenize_prompt); SIZE_MAX for
+ * no memory. */
+static size_t tokenize_cut(struct server *s, const char *text, size_t n,
+                           const struct rf_span *plain, size_t n_plain, const size_t *cuts,
+                           uint32_t *marks)
+{
+    struct rf_span *moved = n_plain > 0 ? malloc(n_plain * sizeof *moved) : nullptr;
+    if (n_plain > 0 && moved == nullptr) {
+        return SIZE_MAX;
+    }
+    const size_t bounds[4] = {0, cuts[0] < n ? cuts[0] : n, cuts[1] < n ? cuts[1] : n, n};
+    size_t k = 0;
+    for (size_t i = 0; i < 3 && k != SIZE_MAX; i++) {
+        const size_t from = bounds[i] < bounds[i + 1] ? bounds[i] : bounds[i + 1];
+        const size_t part = tokenize_part(s, text, from, bounds[i + 1], plain, n_plain, moved, k);
+        k = part == SIZE_MAX || k + part < k ? SIZE_MAX : k + part;
+        if (i < 2) {
+            marks[i] = k < UINT32_MAX ? (uint32_t)k : UINT32_MAX;
+        }
+    }
+    free(moved);
+    return k;
+}
+
+/*
+ * The prompt's tokens into s->seq, a stretch at a time: [0, cuts[0]), [cuts[0], cuts[1]) and the
+ * rest, so that marks[i] is the token cuts[i] begins. Each cut is before a control token, where
+ * the whole would split too. Without cuts, the whole at once.
+ */
+static bool tokenize_prompt(struct server *s, const char *text, size_t n,
+                            const struct rf_span *plain, size_t n_plain, const size_t *cuts,
+                            uint32_t *marks, uint32_t *count, char *error, size_t error_size,
+                            int *status)
+{
+    const size_t k = cuts == nullptr ? rf_tokenize_marked(&s->e.tokenizer, text, n, plain, n_plain,
+                                                          s->seq, s->o->context)
+                                     : tokenize_cut(s, text, n, plain, n_plain, cuts, marks);
     if (k == SIZE_MAX) {
         (void)snprintf(error, error_size, "out of memory");
         *status = 500;
@@ -735,6 +794,8 @@ struct chat {
     struct rf_buf content; /* all of it, for an answer not streamed */
     struct rf_buf reasoning;
     uint32_t calls_sent;
+    uint32_t head; /* the prompt's marks (struct generation) */
+    uint32_t reply;
 };
 
 /* One streamed chunk with a delta; field is "content" or "reasoning_content". */
@@ -883,6 +944,8 @@ static void chat_run(struct chat *ch, uint32_t n_prompt, bool *keep_alive)
     struct server *s = ch->s;
     struct generation g = {.s = s,
                            .n_prompt = n_prompt,
+                           .head = ch->head,
+                           .reply = ch->reply,
                            .max_tokens = ch->p->max_tokens,
                            .on_token = chat_token,
                            .ctx = ch};
@@ -924,6 +987,7 @@ static void handle_chat(struct server *s, struct conn *c, const struct rf_json *
     char message[256] = "";
     struct rf_chat_prompt prompt = {0};
     uint32_t n_prompt = 0;
+    uint32_t marks[2] = {0, 0};
     if (!read_params(s, req, &p, &error)) {
         send_error(c, 400, error, *keep_alive);
         return;
@@ -934,15 +998,21 @@ static void handle_chat(struct server *s, struct conn *c, const struct rf_json *
     if (ok) {
         size_t n_plain = 0;
         const struct rf_span *plain = rf_chat_prompt_plain(&prompt, &n_plain);
-        ok = tokenize_prompt(s, rf_buf_str(&prompt.text), prompt.text.length, plain, n_plain,
-                             &n_prompt, message, sizeof message, &status);
+        const size_t cuts[2] = {prompt.head_end, prompt.reply_start};
+        ok = tokenize_prompt(s, rf_buf_str(&prompt.text), prompt.text.length, plain, n_plain, cuts,
+                             marks, &n_prompt, message, sizeof message, &status);
     }
     rf_chat_prompt_free(&prompt);
     if (!ok) {
         send_error(c, status, message, *keep_alive);
         return;
     }
-    struct chat ch = {.s = s, .c = c, .p = &p, .stop = {.words = p.stop, .n_words = p.n_stop}};
+    struct chat ch = {.s = s,
+                      .c = c,
+                      .p = &p,
+                      .stop = {.words = p.stop, .n_words = p.n_stop},
+                      .head = marks[0],
+                      .reply = marks[1]};
     (void)snprintf(ch.id, sizeof ch.id, "chatcmpl-%llx%llx", (unsigned long long)time(nullptr),
                    (unsigned long long)s->requests);
     rf_chat_stream_init(&ch.out, &s->e.specials, req);
@@ -1050,8 +1120,8 @@ static bool completion_prompt(struct server *s, const struct rf_json *prompt, ui
     *status = 400;
     if (prompt != nullptr && prompt->type == RF_JSON_STRING) {
         /* a raw prompt is the client's whole: its control tokens are tokens */
-        return tokenize_prompt(s, prompt->text, prompt->length, nullptr, 0, n, error, error_size,
-                               status);
+        return tokenize_prompt(s, prompt->text, prompt->length, nullptr, 0, nullptr, nullptr, n,
+                               error, error_size, status);
     }
     if (prompt == nullptr || prompt->type != RF_JSON_ARRAY || prompt->count == 0 ||
         prompt->count >= s->o->context) {
