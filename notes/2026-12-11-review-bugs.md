@@ -122,6 +122,7 @@ skipped and 130 more survive; that is the tool's warning, not a finding.
   ("the drafter reads the model's output.weight as q6_K").
 
 **Not tested**: both need a model file of another type, and there is none. Read only.
+*Since:* [tested](#later-the-three-fixes-without-a-test-2026-12-11).
 
 ## 5. The most drafts a round
 
@@ -148,6 +149,7 @@ a batch, so nothing reached either hole.
   with `snprintf`. They go through `rf_loader_fail`. The other two the review names
   (`rf_draft.c`, `rf_qwen4_dflash.c`) promise no such thing in their headers and are left.
   **Not tested** (it needs `calloc` to fail in a model load).
+  *Since:* [tested](#later-the-three-fixes-without-a-test-2026-12-11).
 - `rf_engine_prefill` with no tokens returned true with nothing written to the logits. It
   returns false (`a_prefill_of_nothing_is_refused`).
 - Removed: `rf_forward.c`'s `zero_id` device buffer, never read. `main.c`'s second
@@ -183,8 +185,39 @@ a batch, so nothing reached either hole.
 
 ## Open questions and next steps
 
-- The Q6_K and F32 refusals and the two loaders' out-of-memory path have no test. A toy
-  family's files (the review's phase 0) would give them one.
+- ~~The Q6_K and F32 refusals and the two loaders' out-of-memory path have no test. A toy
+  family's files (the review's phase 0) would give them one.~~ They have, below; the toy
+  family was not the way (it does not reach the models' loaders).
 - The drafter's device bytes are printed nowhere, so `markov_w2`'s 97.7 MiB is by the file.
 - A tool's result and an earlier assistant turn are plain too. That is the safe side; whether
   a client wants to send a real control token inside a chat (nobody asked) is open.
+
+## Later: the three fixes without a test (2026-12-11)
+
+Branch `review-bug-tests`, on `e279f5f`. Release preset, 2026-12-11.
+
+**A model file wrong in one tensor's type** (`tests/model/test_wrong_model.c`, labels model
+and gpu, 5.0 s). There is no such file, so the test makes one from the real one: the head
+(keys and tensor table) with one tensor's type changed and every offset after it moved to
+where the tensor before now ends, which the parser asks for, over a data section that is a
+hole. It is as long as the real file and takes the head's megabytes on disk. Its weights are
+zeroes, enough for what is checked before a pass.
+
+- `blk.6.loop_k_ctrl_gain.weight` as BF16: `rf_model_load` refuses with "loop controller 1 of
+  layer 6 is bf16, not f32". **Not seen failing**: the code before the fix gave the same
+  message, after the copy to the device. What the fix changed is when, and the test does not
+  see that (a time limit would be a guess about the machine).
+- `output.weight` as Q4_K: the engine with the drafter does not open, "the drafter reads the
+  model's output.weight as q6_K"; without the drafter it opens. Without the two checks
+  (`rf_engine_inkling.c`, `rf_draft_create`) the engine opened with the drafter and the test
+  failed.
+
+**The loaders without memory** (`tests/gpu/test_load_fails.c`, label gpu; needs neither a
+model nor a GPU). The linker puts the test's `calloc` in place of the real one for this one
+executable (`-Wl,--wrap=calloc`), and it refuses when told: the loaders' first allocation,
+before the file is opened. `rf_model_load` and `rf_qwen4_load` return false with "out of
+memory", and with a null `error` and a size they write nothing. With `rf_model_load`'s old
+`snprintf` the test ends in a segmentation fault (exit 139).
+
+`tools/check.sh` (commit) passes, 358 s; `test_load_fails` also under ASan. No kernel or
+source of `src/` changed.

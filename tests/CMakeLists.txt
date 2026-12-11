@@ -134,6 +134,11 @@ if(RIFOSH_HIP)
     rifosh_add_test(test_loader gpu/test_loader.c)
     target_link_libraries(test_loader PRIVATE rifosh_gpu rifosh_core m)
     set_tests_properties(test_loader PROPERTIES LABELS gpu SKIP_RETURN_CODE 77)
+    # the model loaders when calloc fails: the linker puts the test's calloc in its place
+    rifosh_add_test(test_load_fails gpu/test_load_fails.c)
+    target_link_libraries(test_load_fails PRIVATE rifosh_gpu rifosh_core m)
+    target_link_options(test_load_fails PRIVATE -Wl,--wrap=calloc)
+    set_tests_properties(test_load_fails PROPERTIES LABELS gpu)
 endif()
 
 if(RIFOSH_HIP)
@@ -222,6 +227,13 @@ if(RIFOSH_HIP)
     rifosh_add_model_test(test_engine model/test_engine.c)
     target_link_libraries(test_engine PRIVATE rifosh_gpu)
     set_tests_properties(test_engine PROPERTIES LABELS "model;gpu")
+    # model files wrong in one tensor's type, made in the build directory (a few MiB each)
+    rifosh_add_model_test(test_wrong_model model/test_wrong_model.c)
+    target_link_libraries(test_wrong_model PRIVATE rifosh_gpu)
+    target_compile_definitions(test_wrong_model PRIVATE
+        WRONG_MODEL_FILE="${CMAKE_CURRENT_BINARY_DIR}/wrong_model.gguf"
+        _POSIX_C_SOURCE=200809L) # ftruncate
+    set_tests_properties(test_wrong_model PROPERTIES LABELS "model;gpu")
     # the family suite (family_suite.h), a build a model and drafter
     rifosh_add_family_suite(test_family_inkling model/suite_inkling.c)
     rifosh_add_family_suite(test_family_qwen4 model/suite_qwen4.c)

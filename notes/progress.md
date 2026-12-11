@@ -437,6 +437,11 @@ are not measured again.
   system's compiler spills (`tests/system_compiler_spills.txt`). No kernel changed, by hash.
   [Entry](2026-12-11-phase0-seams.md).
 
+- **The review's last three fixes have their tests**: model files wrong in one tensor's
+  type, made from the real file's head over a hole (`test_wrong_model`), and the loaders
+  with a `calloc` that fails (`test_load_fails`).
+  [Entry](2026-12-11-review-bugs.md#later-the-three-fixes-without-a-test-2026-12-11).
+
 ## Next
 
 What comes first. Everything else left open is in [backlog.md](backlog.md).
