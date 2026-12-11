@@ -5,10 +5,11 @@ models on one machine: a Strix Halo box (Ryzen AI Max+ 395, Radeon 8060S, gfx115
 unified memory). Host code in C23, GPU kernels in HIP, no dependencies beyond ROCm.
 
 The machine sets the rules. Every byte of weights a token needs comes over a ~240 GB/s memory
-bus (LEARNINGS.md 3.1), so decode speed is read bandwidth: each kernel is measured against the
-bytes it must read, and the model's numbers are checked against llama.cpp's, tensor by tensor.
-What is known about the models and the machine is in [LEARNINGS.md](LEARNINGS.md); where the
-work stands is in [notes/progress.md](notes/progress.md).
+bus (notes/LEARNINGS.md 3.1), so decode speed is read bandwidth: each kernel is measured
+against the bytes it must read, and the model's numbers are checked against llama.cpp's, tensor
+by tensor. What is known about the models and the machine is in
+[notes/LEARNINGS.md](notes/LEARNINGS.md); where the work stands is in
+[notes/progress.md](notes/progress.md).
 
 ## Models
 

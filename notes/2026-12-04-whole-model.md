@@ -142,3 +142,9 @@ not bandwidth:
    (no rounding kernels, less traffic); rounding stays for checking.
 4. A tokenizer encoder (GPT-2 pre-tokenizer + merges), so the CLI takes text.
 5. Batched prefill: the prompt now runs token by token at decode speed.
+
+*Since:* all five were taken up. 1: the [mix](2026-12-04-mix-kernel.md) and
+[launch fusion](2026-12-04-launch-fusion.md) entries (HIP graphs gave ~6% a call there and were
+not pursued). 2 and 3: [long golden dumps](2026-12-04-long-golden.md); f32 stays the default.
+4: [tokenizer](2026-12-04-tokenizer.md). 5: [batched forward](2026-12-04-batched-forward.md),
+then [prefill](2026-12-04-prefill.md).

@@ -119,3 +119,7 @@ Prefill uses the same router, 8 tokens a workgroup row: 4096 tokens 1290.9 → 1
 
 - The rank loop is still ~2.4 us a pass of two tokens: a top-8 that reads less than all 128
   selections a thread, or several workgroups routing, would take a batch's router to ~9 us.
+
+*Since:* from 3 tokens on a wave picks its token's 8 by wave-wide argmax: 19.3 → 15.3 µs at 8
+tokens in that entry's microbenchmark
+([batch segments](2026-12-04-batch-segments.md#the-router-picking-the-experts)).

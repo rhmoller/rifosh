@@ -155,6 +155,10 @@ What did not work:
 - JetBrains' two-tier KV, to read ~1/8 of the 32 KiB per key per step.
 - Prefill is ~140 tok/s: a 128K prompt takes 15 minutes.
 
+*Since:* the two-tier cache is in, opt-in ([entry](2026-12-04-two-tier-kv.md)), and prefill
+runs at ~1740 tok/s ([entry](2026-12-04-prefill.md)). The first item is open
+([backlog](backlog.md)).
+
 ## The kernels in named phases (2026-12-06)
 
 `attention_kernel` (216 lines) and `sparse_attention_kernel` (251) split into their phases:

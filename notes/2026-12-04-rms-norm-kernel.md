@@ -54,3 +54,9 @@ registers, 12 values per thread. The model needs 2304 at most.
   also go into the controller's down projection. Then HIP graphs.
 - The 8 × 128 V norm leaves half of each 256-thread workgroup idle. It is small (48 calls)
   and not worth a kernel of its own yet.
+
+*Since:* the norms were folded into their neighbours, the controllers' two into the down
+projection and the V norm into `rf_attention_prep` ([launch fusion](2026-12-04-launch-fusion.md)).
+HIP graphs were measured: ~6% a call there, and nothing for a whole token
+([one launch for the experts](2026-12-04-moe-decode-launches.md#the-gap-is-on-the-gpu)). Not
+pursued.

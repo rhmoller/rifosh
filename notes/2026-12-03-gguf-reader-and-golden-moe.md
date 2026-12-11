@@ -124,6 +124,10 @@ other quantized matmul in the model.
 I have not decided; it needs the whole model running to see the effect on logits and tokens.
 The comparison infrastructure supports both: `rf_ggml_round_input` is the emulation.
 
+*Since:* decided for f32. Over 1714 steps it changes no token where llama.cpp's choice is
+clear, and the rounding brings no measurable fidelity
+([long golden dumps](2026-12-04-long-golden.md#free-running-and-the-f32-question)).
+
 ## Speed
 
 Nothing changed in the kernels. The GPU golden test takes 41 s under ASan. Most of that is the

@@ -146,3 +146,10 @@ tests pass. 512 -> 464 launches a token. `bench_forward` at position 2000, ms a 
 - Gaps: 865 launches at ~2.6 µs. The next cuts would be the MoE pair (gate+up and down),
   the controller pair, and the out projection with the conv+add after it.
 - Batched forward and the DSpark drafter: one weight read for several tokens.
+
+*Since:* the MoE pair is one launch a token ([entry](2026-12-04-moe-decode-launches.md)), and
+so is the controller pair, with the norm after it
+([batch segments](2026-12-04-batch-segments.md#one-launch-for-both-kernels)). The out
+projection was not fused with its convolution; the convolution went into the mix after it
+(above). The batched pass and the drafter: [batched forward](2026-12-04-batched-forward.md),
+[DSpark](2026-12-04-dspark-drafter.md).

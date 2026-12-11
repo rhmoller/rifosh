@@ -1,6 +1,6 @@
 # Progress
 
-Last updated 2026-12-10.
+Last updated 2026-12-11.
 
 ## Goal
 
@@ -29,6 +29,13 @@ if everything ran at 240 GB/s with no gaps.
 `bench/baseline.json`. "In model ms" is kernel time per decode token, taken from a
 `rocprofv3` kernel trace of `rifosh generate`. The total is wall time without the profiler.
 See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
+
+*Since:* the table is as measured on 2026-12-04, at 865 launches a token. After it the experts
+went into one launch a token, the convolutions into the mixes and three controllers into one
+launch (~464 launches a token at position 2000), and the q, k and v controllers are read as
+BF16. Plain decoding is 18.86 ms a token (2026-12-06,
+[audit](2026-12-06-audit.md#finding-2-inklings-loop-controllers-as-bf16-where-three-share-a-launch)). The parts
+are not measured again.
 
 ## Done
 
@@ -412,6 +419,8 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
 
 ## Next
 
+What comes first. Everything else left open is in [backlog.md](backlog.md).
+
 1. Cheaper rounds: on the code prompt a round is ~44 ms for 4.1 tokens, the target's batch
    most of it (its grouped MoE reads each distinct expert near the bus); the drafter ~6 ms
    (Markov pick 1.9, base logits 1.9, its Q8_0 layers 1.4; a 4-bit w2 costs acceptance,
@@ -442,7 +451,10 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
 
 ## Open questions
 
-- Does a read-only *file* mapping registered with `hipHostRegister` read at 240 GB/s like an
-  anonymous one? That decides whether the model is mapped or copied.
+- ~~Does a read-only *file* mapping registered with `hipHostRegister` read at 240 GB/s like an
+  anonymous one? That decides whether the model is mapped or copied.~~ Answered 2026-12-06
+  ([audit](2026-12-06-audit.md#rejected-the-kernels-read-the-mapping-zero-copy)): decode reads it as fast (18.75
+  against 18.83 ms a token), a 7998-token prefill is 15% slower, and the text differs. The
+  model is copied.
 - The kernels alone reach 220–232 GB/s (92–96% of the ceiling); launch gaps lose more than
   that. Is anything left in the kernels worth chasing before the gaps?

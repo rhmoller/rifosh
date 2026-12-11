@@ -148,6 +148,11 @@ whether the project is actually getting harder to evolve.
 - Read the primary papers behind the 2026 claims (CodeScene AI break rate, MSR 2026 agent
   readability study) before relying on their numbers.
 
+*Since:* Lizard and the hotspot and change-coupling counts were run once, kernels included
+([Qwen4](2026-12-05-qwen4.md), "structure after the speed work"). Mull is not packaged for
+this machine; `tools/mutate.py` does its job for host C ([checks](2026-12-07-checks.md)). The
+ratchet, the change requests and the papers are open ([backlog](backlog.md)).
+
 ## Sources
 
 - [Code Red: The Business Impact of Code Quality](https://ar5iv.labs.arxiv.org/html/2203.04374)

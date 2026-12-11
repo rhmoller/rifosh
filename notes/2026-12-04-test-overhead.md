@@ -197,6 +197,11 @@ tab held ~30% CPU throughout.
 - Does the `no_scratch` difference between system clang and ROCm clang mean the gate should
   check both compilers for scratch, as it now does by accident through the asan preset?
 
+*Since:* the tiers are merged. The scratch check reads each preset's own kernels, so it sees
+every compiler the build uses
+([audit](2026-12-06-audit.md#finding-5-the-scratch-check-read-other-kernels-than-the-builds)). The other three
+are open ([backlog](backlog.md)).
+
 ## The commit tier again (2026-12-06)
 
 The Qwen4 model tests took `check.sh commit` from 155 s to 731 s: release's tests 277 s (114 of

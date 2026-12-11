@@ -133,3 +133,7 @@ workgroups a mix would need a reduction across them (twice: squares, then scores
    code, and needs their benchmarks and golden tests rerun.
 3. The mix is now ~3 µs of kernel plus ~1.8 µs of launch gap per call. The rest is launch
    count: fusing the mix with the rms_norm that follows it is the obvious next fold.
+
+*Since:* all three are done: 1 in the [rms_norm entry](2026-12-04-rms-norm-kernel.md), 2 in the
+[contraction entry](2026-12-04-fp-contract.md) (`on`, with no change in speed), 3 in
+[launch fusion](2026-12-04-launch-fusion.md).

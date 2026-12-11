@@ -89,4 +89,6 @@ chat turn from a file:
 
     <|message_user|><|content_text|>Write a haiku about GPUs.<|end_message|><|message_model|><|content_text|>
 
-gives a haiku (13 prompt tokens). The prompt is limited to 4096 tokens, as before.
+gives a haiku (13 prompt tokens). The prompt is limited to 4096 tokens, as before. *Since:* up to
+1M tokens
+([two-tier](2026-12-04-two-tier-kv.md#a-second-text-the-cli-and-prefill-2026-12-05)).

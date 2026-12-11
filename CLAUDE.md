@@ -39,7 +39,7 @@ this file. What follows is only what no tool here can check.
 
 - Each piece of work gets a dated entry in `notes/` (notes/README.md says how: what was
   measured and how, the dead ends with their numbers, open questions). `notes/progress.md`
-  changes in the same commit. What is settled goes to `LEARNINGS.md`.
+  changes in the same commit. What is settled goes to `notes/LEARNINGS.md`.
 - Commit subject `Area: what changed, in plain words`; the body says why and what was
   measured. Comments, notes and messages in short plain sentences, as the existing ones are.
 - Code that is no one model's stays free of both models (`tools/layers.py` checks the includes;
