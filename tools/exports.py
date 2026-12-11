@@ -28,8 +28,11 @@ SINGLE = ("the one-token or one-pass form, which the model tests hold to the gol
           "and the batched path to; the engine runs batches")
 BENCH = "for benchmarks and tests: puts a pass at a position or attention mode at will"
 SEAM = "parses from memory, for the fuzz targets and tests; the engine reads files"
+CODEC = ("the block codec rf_dequantize_row and rf_matvec_ref are built on, and the CPU "
+         "reference the GPU tests dequantize their weights with")
 UNIT = "part of a small module's interface that its unit test calls directly"
 KEPT = {
+    "rf_dequantize": CODEC,
     "rf_clip": REFERENCE,
     "rf_tier_rotate": REFERENCE,
     "rf_situ": REFERENCE,

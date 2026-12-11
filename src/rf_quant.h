@@ -112,6 +112,11 @@ enum rf_qtype : uint32_t { // NOLINT(performance-enum-size): GGUF stores it as u
  */
 [[nodiscard]] bool rf_dequantize(enum rf_qtype type, const uint8_t *src, size_t blocks, float *dst);
 
+/* Row `row` of a table of rows of n weights (an embedding table), as n floats into dst. False
+ * for a type rf_dequantize does not take or an n that is not whole blocks. */
+[[nodiscard]] bool rf_dequantize_row(enum rf_qtype type, const uint8_t *table, size_t row,
+                                     uint32_t n, float *dst);
+
 /*
  * Reference matrix-vector product: y[r] = sum_c W[r][c] * x[c] for a row-major matrix of
  * `rows` rows of k weights (k a multiple of the block size). Accumulates in double.

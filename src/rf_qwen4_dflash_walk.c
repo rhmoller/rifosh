@@ -13,9 +13,7 @@ static bool table_row(const struct rf_qwen4_dflash_tables *t, const uint8_t *row
     if (id < 0 || (uint32_t)id >= t->vocab) {
         return false;
     }
-    const size_t bytes = rf_qtype_row_bytes(t->type, t->rank);
-    return bytes > 0 && rf_dequantize(t->type, rows + (size_t)id * bytes,
-                                      t->rank / rf_qtype_block_weights(t->type), out);
+    return rf_dequantize_row(t->type, rows, (size_t)id, t->rank, out);
 }
 
 /* The scores of a position's candidates after the token whose row, times the position's gate,

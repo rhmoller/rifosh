@@ -225,6 +225,13 @@ bool rf_dequantize(enum rf_qtype type, const uint8_t *src, size_t blocks, float 
     return true;
 }
 
+bool rf_dequantize_row(enum rf_qtype type, const uint8_t *table, size_t row, uint32_t n, float *dst)
+{
+    const size_t bytes = rf_qtype_row_bytes(type, n);
+    return bytes > 0 &&
+           rf_dequantize(type, table + row * bytes, n / rf_qtype_block_weights(type), dst);
+}
+
 bool rf_matvec_ref(enum rf_qtype type, const uint8_t *weights, size_t rows, size_t k,
                    const float *x, float *y, double *magnitude)
 {

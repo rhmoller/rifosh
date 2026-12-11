@@ -417,3 +417,39 @@ RF_TEST(bf16_dequantize_and_round)
     RF_REQUIRE(rf_matvec_ref(RF_BF16, raw, 1, 3, (const float[]){1.0f, 2.0f, 4.0f}, &y, nullptr));
     RF_CHECK(y == 1.0f - 5.0f + 4.0f * (1.0f + step));
 }
+
+/* Row r of a table is what rf_dequantize gives for the row's bytes; n of part of a block is
+ * refused. */
+RF_TEST(dequantize_row_is_its_rows_blocks)
+{
+    enum {
+        N = 512,
+        ROWS = 3,
+        MOST_ROW_BYTES = 544 /* Q8_0's 16 blocks of 34 */
+    };
+    static uint8_t table[ROWS * MOST_ROW_BYTES];
+    for (size_t b = 0; b < sizeof table; b++) {
+        table[b] = (uint8_t)(b * 37U + 11U);
+    }
+    const enum rf_qtype types[] = {RF_Q4_K, RF_Q8_0, RF_Q5_0, RF_Q6_K};
+    for (size_t i = 0; i < sizeof types / sizeof types[0]; i++) {
+        const size_t row_bytes = rf_qtype_row_bytes(types[i], N);
+        RF_CHECK(row_bytes > 0 && row_bytes <= MOST_ROW_BYTES);
+        float got[N];
+        float want[N];
+        RF_CHECK(rf_dequantize_row(types[i], table, 2, N, got));
+        RF_CHECK(rf_dequantize(types[i], table + 2 * row_bytes,
+                               N / rf_qtype_block_weights(types[i]), want));
+        uint32_t wrong = 0;
+        for (size_t j = 0; j < N; j++) {
+            uint32_t a = 0;
+            uint32_t b = 0;
+            memcpy(&a, &got[j], sizeof a);
+            memcpy(&b, &want[j], sizeof b);
+            wrong += a != b ? 1U : 0U;
+        }
+        RF_CHECK_UINT_EQ(wrong, 0);
+    }
+    float out[N];
+    RF_CHECK(!rf_dequantize_row(RF_Q4_K, table, 0, 100, out));
+}
