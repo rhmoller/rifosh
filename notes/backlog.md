@@ -199,6 +199,26 @@ All but the last from [DFlash2](2026-12-10-dflash2.md#open-questions-and-next-st
   metrics agree; the primary papers behind the 2026 claims.
   ([metrics](2026-12-05-code-quality-metrics.md))
 
+## Architecture
+
+All from the [architecture review](2026-12-11-architecture-review.md), which has the design
+(2.1) and the order (5). None of it is started.
+
+- **The bugs it lists** (section 4). Four were read again in the source and hold: Inkling's
+  `token_embd` goes to the device though only the host reads it (~260 MiB by its shape); the
+  engine's reset of Inkling leaves the drafter as it was; the server parses special tokens in
+  user text; Qwen4's rewind can move forward. None is run or fixed. The others are not
+  rechecked.
+- **Seams and tools** (phase 0): the families handed to the engine, the engine and server in
+  the host-only library, a toy family and a suite every family passes, a check that every
+  launcher has a GPU test, a script that alternates two binaries, one from a trace to the
+  budget's table, a baseline of the system compiler's spills.
+- **Boundaries and names** (phase 1): shared kernels that include no model's header;
+  Inkling's files under its name.
+- **Shared device code and the ports it allows** (phase 2): its section 3 lists the
+  candidates. All are **not tried** but the first, which two measurements bound at nothing.
+- **Host building blocks** (phase 3) and **the whole family contract** (phase 4).
+
 ## The machine and the toolchain
 
 - **Kernels reading the file's mapping gave another text.** With `hipHostRegister` of the
