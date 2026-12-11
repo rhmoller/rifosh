@@ -1,5 +1,5 @@
 /*
- * The model loaders without memory: rf_model_load and rf_qwen4_load return false, with "out
+ * The model loaders without memory: rf_inkling_model_load and rf_qwen4_load return false, with "out
  * of memory" for a caller that takes the message, and without writing one for a caller that
  * passes null (their headers: "error (if not null)"). The loaders' first allocation fails
  * here: the linker wraps calloc for this test (-Wl,--wrap=calloc), and the wrapper refuses
@@ -30,10 +30,10 @@ void *__wrap_calloc(size_t count, size_t size)
 
 RF_TEST(inklings_loader_without_memory_says_so)
 {
-    struct rf_model *m = nullptr;
+    struct rf_inkling_model *m = nullptr;
     char error[64] = "";
     refuse = true;
-    const bool loaded = rf_model_load("no such file", &m, error, sizeof error);
+    const bool loaded = rf_inkling_model_load("no such file", &m, error, sizeof error);
     const bool refused = !refuse; /* it was the loader's allocation */
     refuse = false;
     RF_CHECK(!loaded && refused && m == nullptr);
@@ -42,10 +42,10 @@ RF_TEST(inklings_loader_without_memory_says_so)
 
 RF_TEST(inklings_loader_without_memory_writes_no_message_to_null)
 {
-    struct rf_model *m = nullptr;
+    struct rf_inkling_model *m = nullptr;
     refuse = true;
     /* (a size with it: a loader that only looked at the size would write) */
-    const bool loaded = rf_model_load("no such file", &m, nullptr, 64);
+    const bool loaded = rf_inkling_model_load("no such file", &m, nullptr, 64);
     refuse = false;
     RF_CHECK(!loaded && m == nullptr);
 }

@@ -2,7 +2,7 @@
 #define RF_ENGINE_INKLING_H
 
 /*
- * Inkling-2 behind the engine: rf_forward, with the DSpark drafter if one is given.
+ * Inkling-2 behind the engine: rf_inkling_forward, with the DSpark drafter if one is given.
  * A family for rf_engine_open's list.
  */
 

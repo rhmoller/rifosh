@@ -215,7 +215,7 @@ if(RIFOSH_HIP)
     target_link_libraries(test_forward_batch PRIVATE rifosh_gpu)
     set_tests_properties(test_forward_batch PROPERTIES LABELS "model;gpu")
     # ~2 minutes of GPU work whose own host code is a text parser; under a sanitizer it would
-    # repeat that for nothing new (test_forward_batch covers rf_forward's host side there).
+    # repeat that for nothing new (test_forward_batch covers rf_inkling_forward's host side there).
     if(NOT RIFOSH_SANITIZE)
         rifosh_add_model_test(test_forward_long model/test_forward_long.c)
         target_link_libraries(test_forward_long PRIVATE rifosh_gpu)

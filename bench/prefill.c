@@ -4,8 +4,8 @@
  *   bench_prefill MODEL TOKENS [--tokens N] [--batch P] [--reps R] [--compare C]
  *
  * TOKENS is a file of comma-separated token ids (as bench_tier's). Feeds the first N tokens
- * (default 2048) from position 0, P at a time (default RF_PREFILL_MAX; up to RF_BATCH_MAX
- * through rf_forward_batch), R times (default 3, after one untimed run), and prints tokens
+ * (default 2048) from position 0, P at a time (default RF_INKLING_PREFILL_MAX; up to RF_BATCH_MAX
+ * through rf_inkling_forward_batch), R times (default 3, after one untimed run), and prints tokens
  * per second. --compare C instead feeds C prompts, the first N tokens in batches of P
  * (prefill) and in batches of RF_BATCH_MAX, each prompt P tokens longer than the last, and
  * compares the last token's logits: top-1 agreement and KL divergence. Not part of
@@ -46,9 +46,9 @@ static bool parse_args(int argc, char **argv, struct options *o)
             return false;
         }
         const long v = strtol(argv[i + 1], nullptr, 10);
-        if (strcmp(argv[i], "--tokens") == 0 && v >= 1 && v <= RF_ATTENTION_MAX_KEYS / 2) {
+        if (strcmp(argv[i], "--tokens") == 0 && v >= 1 && v <= RF_INKLING_ATTENTION_MAX_KEYS / 2) {
             o->tokens = (uint32_t)v;
-        } else if (strcmp(argv[i], "--batch") == 0 && v >= 1 && v <= RF_PREFILL_MAX) {
+        } else if (strcmp(argv[i], "--batch") == 0 && v >= 1 && v <= RF_INKLING_PREFILL_MAX) {
             o->batch = (uint32_t)v;
         } else if (strcmp(argv[i], "--reps") == 0 && v >= 1 && v <= 100) {
             o->reps = (uint32_t)v;
@@ -92,9 +92,9 @@ static int32_t *read_tokens(const char *path, uint32_t *n)
 }
 
 /* The first o->tokens of seq from position 0; seconds, or a negative on failure. */
-static double feed(struct rf_forward *f, const struct options *o, const int32_t *seq)
+static double feed(struct rf_inkling_forward *f, const struct options *o, const int32_t *seq)
 {
-    if (!rf_forward_reset(f)) {
+    if (!rf_inkling_forward_reset(f)) {
         return -1.0;
     }
     const double start = now();
@@ -102,8 +102,8 @@ static double feed(struct rf_forward *f, const struct options *o, const int32_t 
         const uint32_t n = o->tokens - at < o->batch ? o->tokens - at : o->batch;
         int32_t top = 0;
         const bool ok = n <= RF_BATCH_MAX && o->batch <= RF_BATCH_MAX
-                            ? rf_forward_batch(f, seq + at, n, nullptr, nullptr)
-                            : rf_forward_prefill(f, seq + at, n, nullptr, &top);
+                            ? rf_inkling_forward_batch(f, seq + at, n, nullptr, nullptr)
+                            : rf_inkling_forward_prefill(f, seq + at, n, nullptr, &top);
         if (!ok) {
             return -1.0;
         }
@@ -117,19 +117,19 @@ static double kl_divergence(const float *a, const float *b, bool *same_top)
 {
     size_t top_a = 0;
     size_t top_b = 0;
-    for (size_t i = 1; i < RF_VOCAB; i++) {
+    for (size_t i = 1; i < RF_INKLING_VOCAB; i++) {
         top_a = a[i] > a[top_a] ? i : top_a;
         top_b = b[i] > b[top_b] ? i : top_b;
     }
     *same_top = top_a == top_b;
     double sa = 0.0;
     double sb = 0.0;
-    for (size_t i = 0; i < RF_VOCAB; i++) {
+    for (size_t i = 0; i < RF_INKLING_VOCAB; i++) {
         sa += exp((double)a[i] - (double)a[top_a]);
         sb += exp((double)b[i] - (double)b[top_b]);
     }
     double kl = 0.0;
-    for (size_t i = 0; i < RF_VOCAB; i++) {
+    for (size_t i = 0; i < RF_INKLING_VOCAB; i++) {
         const double la = (double)a[i] - (double)a[top_a] - log(sa);
         const double lb = (double)b[i] - (double)b[top_b] - log(sb);
         kl += exp(la) * (la - lb);
@@ -139,23 +139,25 @@ static double kl_divergence(const float *a, const float *b, bool *same_top)
 
 /* The last token's logits of seq[0 .. end - 1] fed from position 0, `batch` at a time (prefill
  * above RF_BATCH_MAX). */
-static bool last_logits(struct rf_forward *f, const int32_t *seq, uint32_t end, uint32_t batch,
-                        float *logits, float *scratch)
+static bool last_logits(struct rf_inkling_forward *f, const int32_t *seq, uint32_t end,
+                        uint32_t batch, float *logits, float *scratch)
 {
-    if (!rf_forward_reset(f)) {
+    if (!rf_inkling_forward_reset(f)) {
         return false;
     }
     for (uint32_t at = 0; at < end;) {
         const uint32_t n = end - at < batch ? end - at : batch;
         const bool last = at + n == end;
-        const bool ok = batch > RF_BATCH_MAX
-                            ? rf_forward_prefill(f, seq + at, n, last ? logits : nullptr, nullptr)
-                            : rf_forward_batch(f, seq + at, n, last ? scratch : nullptr, nullptr);
+        const bool ok =
+            batch > RF_BATCH_MAX
+                ? rf_inkling_forward_prefill(f, seq + at, n, last ? logits : nullptr, nullptr)
+                : rf_inkling_forward_batch(f, seq + at, n, last ? scratch : nullptr, nullptr);
         if (!ok) {
             return false;
         }
         if (last && batch <= RF_BATCH_MAX) {
-            memcpy(logits, scratch + (size_t)(n - 1) * RF_VOCAB, RF_VOCAB * sizeof *logits);
+            memcpy(logits, scratch + (size_t)(n - 1) * RF_INKLING_VOCAB,
+                   RF_INKLING_VOCAB * sizeof *logits);
         }
         at += n;
     }
@@ -163,11 +165,11 @@ static bool last_logits(struct rf_forward *f, const int32_t *seq, uint32_t end, 
 }
 
 /* The prompts of --compare, through both paths. */
-static bool compare(struct rf_forward *f, const struct options *o, const int32_t *seq)
+static bool compare(struct rf_inkling_forward *f, const struct options *o, const int32_t *seq)
 {
-    float *prefill = malloc(RF_VOCAB * sizeof *prefill);
-    float *exact = malloc(RF_VOCAB * sizeof *exact);
-    float *batch = malloc((size_t)RF_BATCH_MAX * RF_VOCAB * sizeof *batch);
+    float *prefill = malloc(RF_INKLING_VOCAB * sizeof *prefill);
+    float *exact = malloc(RF_INKLING_VOCAB * sizeof *exact);
+    float *batch = malloc((size_t)RF_BATCH_MAX * RF_INKLING_VOCAB * sizeof *batch);
     bool ok = prefill != nullptr && exact != nullptr && batch != nullptr;
     uint32_t agree = 0;
     double kl_sum = 0.0;
@@ -196,7 +198,7 @@ static bool compare(struct rf_forward *f, const struct options *o, const int32_t
 
 int main(int argc, char **argv)
 {
-    struct options o = {.tokens = 2048, .batch = RF_PREFILL_MAX, .reps = 3};
+    struct options o = {.tokens = 2048, .batch = RF_INKLING_PREFILL_MAX, .reps = 3};
     if (!parse_args(argc, argv, &o)) {
         (void)fputs("usage: bench_prefill MODEL TOKENS [--tokens N] [--batch P] [--reps R] "
                     "[--compare C]\n",
@@ -212,19 +214,19 @@ int main(int argc, char **argv)
         free(seq);
         return 1;
     }
-    struct rf_model *m = nullptr;
+    struct rf_inkling_model *m = nullptr;
     char error[256] = "";
-    if (!rf_model_load(argv[1], &m, error, sizeof error)) {
+    if (!rf_inkling_model_load(argv[1], &m, error, sizeof error)) {
         (void)fprintf(stderr, "bench_prefill: %s: %s\n", argv[1], error);
         free(seq);
         return 1;
     }
-    const struct rf_forward_options fo = {.max_context = needed};
-    struct rf_forward *f = nullptr;
+    const struct rf_inkling_forward_options fo = {.max_context = needed};
+    struct rf_inkling_forward *f = nullptr;
     int status = 1;
     if (o.compare > 0) {
-        status = rf_forward_create(m, &fo, &f) && compare(f, &o, seq) ? 0 : 1;
-    } else if (rf_forward_create(m, &fo, &f) && feed(f, &o, seq) >= 0.0) {
+        status = rf_inkling_forward_create(m, &fo, &f) && compare(f, &o, seq) ? 0 : 1;
+    } else if (rf_inkling_forward_create(m, &fo, &f) && feed(f, &o, seq) >= 0.0) {
         double best = -1.0;
         status = 0;
         for (uint32_t r = 0; r < o.reps && status == 0; r++) {
@@ -237,8 +239,8 @@ int main(int argc, char **argv)
                    (double)o.tokens / best, o.reps);
         }
     }
-    rf_forward_free(f);
-    rf_model_free(m);
+    rf_inkling_forward_free(f);
+    rf_inkling_model_free(m);
     free(seq);
     return status;
 }

@@ -455,6 +455,11 @@ are not measured again.
 - **Phase 1, step 4: Inkling's files carry its name** (`rf_inkling_*`, `kernels/inkling_*`),
   as Qwen4's do. `tools/layers.py` has a pattern where it had 16 names.
   [Entry](2026-12-11-phase1-boundaries.md#4-inklings-files-carry-its-name).
+- **Phase 1, step 5: Inkling's types, functions and constants carry its name**
+  (`rf_inkling_model`, `rf_inkling_forward`, `rf_inkling_draft`, `RF_INKLING_HIDDEN` and 54
+  more). Phase 1 is done: 266 kernels, none with other code than before it but for one
+  kernel deleted and two offsets.
+  [Entry](2026-12-11-phase1-boundaries.md#5-inklings-types-functions-and-constants-carry-its-name).
 
 ## Next
 

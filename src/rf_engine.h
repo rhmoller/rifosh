@@ -41,7 +41,7 @@ struct rf_engine_options {
     uint32_t sequences;
     /* For measuring (rifosh generate); a family without one refuses it. llama.cpp's rounding of
      * the products' inputs (both); two-tier attention, this many keys a query, and its tail
-     * (Inkling's: rf_forward_options). */
+     * (Inkling's: rf_inkling_forward_options). */
     bool llama_rounding;
     uint32_t tier_top;
     bool tier_tail;

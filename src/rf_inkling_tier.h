@@ -25,16 +25,16 @@ extern "C" {
 #endif
 
 enum {
-    RF_TIER_DIM = 128,
-    RF_TIER_KEY_WORDS = RF_TIER_DIM / 16 + 1, /* codes, then the scale */
-    RF_TIER_SIGN_KEYS = 32                    /* keys a sign word */
+    RF_INKLING_TIER_DIM = 128,
+    RF_INKLING_TIER_KEY_WORDS = RF_INKLING_TIER_DIM / 16 + 1, /* codes, then the scale */
+    RF_INKLING_TIER_SIGN_KEYS = 32                            /* keys a sign word */
 };
 
 /*
  * A tier of `count` rows (n_head_kv x rows, rf_tier_store; row r of KV head g is row
  * i = g * rows + r). Keys as word planes, so that a wave reading a word of consecutive rows
- * reads consecutive words: word w of row i at keys[w * count + i] (RF_TIER_KEY_WORDS words a
- * row). Values: the scales, values[i]; then the signs transposed, so that the tail reads a
+ * reads consecutive words: word w of row i at keys[w * count + i] (RF_INKLING_TIER_KEY_WORDS words
+ * a row). Values: the scales, values[i]; then the signs transposed, so that the tail reads a
  * dimension's signs of 16 keys as one word: for each head g and block b of 32 rows
  * (rows rounded up to 32), 128 words, dimension d's at
  *   values[count + (g * ceil(rows / 32) + b) * 128 + d]
@@ -48,22 +48,23 @@ struct rf_tier {
 
 /* A row put together (for tests). */
 struct rf_tier_key {
-    uint32_t k[RF_TIER_DIM / 16]; /* 2-bit codes, dimension d in bits 2 (d % 16) of word d / 16 */
+    uint32_t k[RF_INKLING_TIER_DIM /
+               16]; /* 2-bit codes, dimension d in bits 2 (d % 16) of word d / 16 */
     float k_scale;
 };
 
 struct rf_tier_value {
-    uint32_t v[RF_TIER_DIM / 32]; /* signs (1: negative), dimension d in bit d % 32 */
+    uint32_t v[RF_INKLING_TIER_DIM / 32]; /* signs (1: negative), dimension d in bit d % 32 */
     float v_scale;
 };
 
 static inline struct rf_tier_key rf_tier_key_at(const uint32_t *keys, size_t count, size_t i)
 {
     struct rf_tier_key row;
-    for (size_t w = 0; w < RF_TIER_DIM / 16; w++) {
+    for (size_t w = 0; w < RF_INKLING_TIER_DIM / 16; w++) {
         row.k[w] = keys[w * count + i];
     }
-    memcpy(&row.k_scale, &keys[(RF_TIER_KEY_WORDS - 1) * count + i], sizeof row.k_scale);
+    memcpy(&row.k_scale, &keys[(RF_INKLING_TIER_KEY_WORDS - 1) * count + i], sizeof row.k_scale);
     return row;
 }
 
@@ -71,8 +72,8 @@ static inline struct rf_tier_key rf_tier_key_at(const uint32_t *keys, size_t cou
 static inline size_t rf_tier_value_words(uint32_t n_head_kv, uint32_t rows)
 {
     const size_t heads = n_head_kv;
-    const size_t blocks = (rows + RF_TIER_SIGN_KEYS - 1) / RF_TIER_SIGN_KEYS;
-    return heads * rows + heads * blocks * RF_TIER_DIM;
+    const size_t blocks = (rows + RF_INKLING_TIER_SIGN_KEYS - 1) / RF_INKLING_TIER_SIGN_KEYS;
+    return heads * rows + heads * blocks * RF_INKLING_TIER_DIM;
 }
 
 /* The bit of key k (0-31) of a block in its sign words. */
@@ -88,12 +89,13 @@ static inline struct rf_tier_value rf_tier_value_at(const uint32_t *values, uint
     const size_t head = g;
     const size_t heads = n_head_kv;
     const size_t count = heads * rows;
-    const size_t blocks = (rows + RF_TIER_SIGN_KEYS - 1) / RF_TIER_SIGN_KEYS;
-    const uint32_t *signs = values + count + (head * blocks + r / RF_TIER_SIGN_KEYS) * RF_TIER_DIM;
-    const uint32_t bit = rf_tier_sign_bit(r % RF_TIER_SIGN_KEYS);
+    const size_t blocks = (rows + RF_INKLING_TIER_SIGN_KEYS - 1) / RF_INKLING_TIER_SIGN_KEYS;
+    const uint32_t *signs =
+        values + count + (head * blocks + r / RF_INKLING_TIER_SIGN_KEYS) * RF_INKLING_TIER_DIM;
+    const uint32_t bit = rf_tier_sign_bit(r % RF_INKLING_TIER_SIGN_KEYS);
     struct rf_tier_value row;
     memset(&row, 0, sizeof row);
-    for (size_t d = 0; d < RF_TIER_DIM; d++) {
+    for (size_t d = 0; d < RF_INKLING_TIER_DIM; d++) {
         row.v[d / 32] |= ((signs[d] >> bit) & 1U) << (d % 32);
     }
     memcpy(&row.v_scale, &values[head * rows + r], sizeof row.v_scale);
@@ -153,19 +155,19 @@ struct rf_tier_select_args {
 /*
  * The tail: what the keys a query leaves out (rf_tier_select: older than its newest `recent`,
  * order key below its threshold) would add to its attention, from the tier alone, but for
- * keys whose score is more than RF_TIER_TAIL_CUTOFF below the threshold's (each weighs less
+ * keys whose score is more than RF_INKLING_TIER_TAIL_CUTOFF below the threshold's (each weighs less
  * than e^-16 of any key taken, so all of them less than (keys / top) e^-16 of those). Logit
  * score - sink[h] (the scan's score; no relative bias reaches past `recent`), value the
  * tier's v_scale * signs, rotated back. For each query head (t * n_head + h) the result goes
- * to tail + (t * n_head + h) * RF_TIER_TAIL as rf_attention's chunk partials are laid out:
+ * to tail + (t * n_head + h) * RF_INKLING_TIER_TAIL as rf_attention's chunk partials are laid out:
  *   [0, 128)  sum_j exp(l_j - m) v_j     [128] m = max_j l_j (-inf: no tail)
  *   [129]     sum_j exp(l_j - m)
  * rf_attention adds it to the exact keys (rf_attention_args.tail). partials is scratch of
  * rf_tier_tail_partials floats. Two launches.
  */
 enum {
-    RF_TIER_TAIL = RF_TIER_DIM + 4,
-    RF_TIER_TAIL_CUTOFF = 16
+    RF_INKLING_TIER_TAIL = RF_INKLING_TIER_DIM + 4,
+    RF_INKLING_TIER_TAIL_CUTOFF = 16
 };
 
 struct rf_tier_tail_args {

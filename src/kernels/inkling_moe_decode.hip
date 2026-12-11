@@ -51,7 +51,7 @@ constexpr unsigned line = 32;
 constexpr unsigned routed = 0;
 constexpr unsigned finished = 1;
 constexpr unsigned first_gated = 2;
-static_assert((first_gated + rf_routing::router_max_used) * line <= RF_MOE_DECODE_COUNTERS);
+static_assert((first_gated + rf_routing::router_max_used) * line <= RF_INKLING_MOE_DECODE_COUNTERS);
 
 // The work of one launch, and its grid.
 struct decode_plan {

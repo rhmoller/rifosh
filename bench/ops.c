@@ -37,14 +37,14 @@ enum {
 
 /* Device buffers: states, query columns, an output and a weight, filled with small values. */
 struct buffers {
-    struct rf_mix_states states; /* all RF_MIX_MAX_STATES */
+    struct rf_mix_states states; /* all RF_INKLING_MIX_MAX_STATES */
     const float *query;
     const float *weight;
     float *out;
     hipStream_t stream; /* null: the default stream */
     float *controllers; /* CONTROLLERS sets of down, gain, forget: ~226 MB, more than any cache */
     float *low;
-    uint32_t *counters; /* RF_CONTROL_COUNTERS zeros */
+    uint32_t *counters; /* RF_INKLING_CONTROL_COUNTERS zeros */
     float *normed;
 };
 
@@ -135,7 +135,7 @@ static struct rf_loop_controller_args controller(const struct buffers *b, unsign
         .low = b->low + (size_t)slot * RANK,
         .out = b->out + (size_t)slot * HIDDEN,
         .tokens = 1,
-        .counters = fused ? b->counters + (size_t)slot * RF_CONTROL_COUNTERS : nullptr,
+        .counters = fused ? b->counters + (size_t)slot * RF_INKLING_CONTROL_COUNTERS : nullptr,
         .norm_weight = fused ? b->weight : nullptr,
         .norm_eps = 1e-6f,
         .normed = fused ? b->normed + (size_t)slot * HIDDEN : nullptr,
@@ -258,7 +258,7 @@ int main(int argc, char **argv)
     }
 
     /* states, query columns, output columns and a weight row in one allocation */
-    const size_t floats = (size_t)(RF_MIX_MAX_STATES + 2 * MAX_COLUMNS + 1) * HIDDEN;
+    const size_t floats = (size_t)(RF_INKLING_MIX_MAX_STATES + 2 * MAX_COLUMNS + 1) * HIDDEN;
     float *host = malloc(floats * sizeof *host);
     float *device = nullptr;
     if (host == nullptr || !RF_HIP_CHECK(hipMalloc((void **)&device, floats * sizeof *device))) {
@@ -268,13 +268,13 @@ int main(int argc, char **argv)
     for (size_t i = 0; i < floats; i++) {
         host[i] = (float)((i * 2654435761U) % 1000) * 1e-3f - 0.5f;
     }
-    struct buffers b = {.states = {.count = RF_MIX_MAX_STATES}};
-    for (size_t s = 0; s < RF_MIX_MAX_STATES; s++) {
+    struct buffers b = {.states = {.count = RF_INKLING_MIX_MAX_STATES}};
+    for (size_t s = 0; s < RF_INKLING_MIX_MAX_STATES; s++) {
         b.states.state[s] = device + s * HIDDEN;
     }
-    b.query = device + (size_t)RF_MIX_MAX_STATES * HIDDEN;
-    b.out = device + (size_t)(RF_MIX_MAX_STATES + MAX_COLUMNS) * HIDDEN;
-    b.weight = device + (size_t)(RF_MIX_MAX_STATES + 2 * MAX_COLUMNS) * HIDDEN;
+    b.query = device + (size_t)RF_INKLING_MIX_MAX_STATES * HIDDEN;
+    b.out = device + (size_t)(RF_INKLING_MIX_MAX_STATES + MAX_COLUMNS) * HIDDEN;
+    b.weight = device + (size_t)(RF_INKLING_MIX_MAX_STATES + 2 * MAX_COLUMNS) * HIDDEN;
 
     const size_t controller_bytes = (size_t)CONTROLLERS * CONTROLLER_FLOATS * sizeof(float);
     void *weights = nullptr;
@@ -284,9 +284,10 @@ int main(int argc, char **argv)
     if (!RF_HIP_CHECK(hipMalloc(&weights, controller_bytes)) ||
         !RF_HIP_CHECK(hipMemset(weights, 0, controller_bytes)) ||
         !RF_HIP_CHECK(hipMalloc(&low, (size_t)SET * RANK * sizeof(float))) ||
-        !RF_HIP_CHECK(hipMalloc(&counters, (size_t)SET * RF_CONTROL_COUNTERS * sizeof(uint32_t))) ||
         !RF_HIP_CHECK(
-            hipMemset(counters, 0, (size_t)SET * RF_CONTROL_COUNTERS * sizeof(uint32_t))) ||
+            hipMalloc(&counters, (size_t)SET * RF_INKLING_CONTROL_COUNTERS * sizeof(uint32_t))) ||
+        !RF_HIP_CHECK(
+            hipMemset(counters, 0, (size_t)SET * RF_INKLING_CONTROL_COUNTERS * sizeof(uint32_t))) ||
         !RF_HIP_CHECK(hipMalloc(&normed, (size_t)SET * HIDDEN * sizeof(float)))) {
         return 1;
     }

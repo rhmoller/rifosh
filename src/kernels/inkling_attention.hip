@@ -25,7 +25,7 @@ namespace
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): one piece, as the kernels it was
 __device__ void prep_kv_head(const rf_attention_prep_args &a, bool value, unsigned h)
 {
-    constexpr uint32_t dim = RF_HEAD_DIM;
+    constexpr uint32_t dim = RF_INKLING_HEAD_DIM;
     const size_t width = static_cast<size_t>(a.heads_kv) * dim;
     float *x = value ? a.v : a.k;
     const unsigned c = h * dim + threadIdx.x;
@@ -80,7 +80,7 @@ __device__ float tau_of(const rf_attention_prep_args &a, unsigned t)
 __device__ void store_kv_chunk(const rf_attention_prep_args &a, bool value, unsigned c,
                                uint32_t first, uint32_t end)
 {
-    constexpr uint32_t dim = RF_HEAD_DIM;
+    constexpr uint32_t dim = RF_INKLING_HEAD_DIM;
     const size_t width = static_cast<size_t>(a.heads_kv) * dim;
     const float *x = value ? a.v : a.k;
     uint16_t *cache = value ? a.v_cache : a.k_cache;
@@ -99,7 +99,7 @@ __device__ void store_kv_chunk(const rf_attention_prep_args &a, bool value, unsi
 __device__ void prep_kv_head_out(const rf_attention_prep_args &a, bool value, unsigned h,
                                  uint32_t first, uint32_t end)
 {
-    constexpr uint32_t dim = RF_HEAD_DIM;
+    constexpr uint32_t dim = RF_INKLING_HEAD_DIM;
     const size_t width = static_cast<size_t>(a.heads_kv) * dim;
     float *x = value ? a.v : a.k;
     const unsigned c = h * dim + threadIdx.x;
@@ -128,7 +128,7 @@ __global__ __launch_bounds__(threads) void attention_prep_kernel(rf_attention_pr
 {
     const unsigned lane = threadIdx.x % wave;
     const unsigned b = blockIdx.x;
-    constexpr uint32_t dim = RF_HEAD_DIM;
+    constexpr uint32_t dim = RF_INKLING_HEAD_DIM;
     const uint32_t first = blockIdx.y * RF_BATCH_MAX;
     const uint32_t end = min(a.tokens, first + RF_BATCH_MAX);
     const auto tau = [&](uint32_t t) {
@@ -159,7 +159,7 @@ __global__ __launch_bounds__(threads) void attention_prep_kernel(rf_attention_pr
 
 // --- Attention -------------------------------------------------------------------------------
 
-// Split by keys. Workgroup (g, s) takes KV head g and the RF_ATTENTION_CHUNK keys of chunk
+// Split by keys. Workgroup (g, s) takes KV head g and the RF_INKLING_ATTENTION_CHUNK keys of chunk
 // lo_chunk + s, for every query that reads head g: its attention_group query heads for each of
 // the T tokens, so the batch reads each key once. Per query and chunk it leaves the chunk's
 // max logit m, the sum l of exp(logit - m) and the sum of exp(logit - m) v in the scratch; the
@@ -167,12 +167,12 @@ __global__ __launch_bounds__(threads) void attention_prep_kernel(rf_attention_pr
 // Which keys a token sees, the chunks they fall in and the order of every sum do not depend on
 // the batch, so each token gets the bits it gets alone. (The phases are functions of their own:
 // under -ffp-contract=on, a multiply fuses into an add only within one expression.)
-constexpr unsigned attention_chunk = RF_ATTENTION_CHUNK;
+constexpr unsigned attention_chunk = RF_INKLING_ATTENTION_CHUNK;
 constexpr unsigned attention_group = 3;
 constexpr unsigned attention_max_rel = 32;
 // a chunk's partial: the sums, then m, then l, padded so that each partial is 16-byte aligned
-constexpr unsigned attention_partial = RF_HEAD_DIM + 4;
-static_assert(attention_partial == RF_TIER_TAIL);
+constexpr unsigned attention_partial = RF_INKLING_HEAD_DIM + 4;
+static_assert(attention_partial == RF_INKLING_TIER_TAIL);
 
 // Loads a thread keeps in flight for a batch of that many tokens (`small` up to 2): the larger
 // batches' sums take the registers (T = 5..8 spilled to scratch with 16).
@@ -187,13 +187,13 @@ constexpr unsigned unroll_for(unsigned batch, unsigned small)
     return 4;
 }
 // the combine: thread (s, c) adds up dimensions 4c..4c+3 of the chunks whose index is s mod this
-constexpr unsigned combine_slices = threads / (RF_HEAD_DIM / 4);
-static_assert(combine_slices * (RF_HEAD_DIM / 4) == threads);
+constexpr unsigned combine_slices = threads / (RF_INKLING_HEAD_DIM / 4);
+static_assert(combine_slices * (RF_INKLING_HEAD_DIM / 4) == threads);
 // the values' sums: thread (part, pair) takes dimensions 2 pair and 2 pair + 1 of the keys
 // whose index is part mod value_parts
-constexpr unsigned value_pairs = RF_HEAD_DIM / 2;
+constexpr unsigned value_pairs = RF_INKLING_HEAD_DIM / 2;
 constexpr unsigned value_parts = threads / value_pairs;
-static_assert(value_parts == 4 && attention_chunk == 2 * RF_HEAD_DIM);
+static_assert(value_parts == 4 && attention_chunk == 2 * RF_INKLING_HEAD_DIM);
 
 struct attention_plan {
     uint32_t lo_chunk;
@@ -224,16 +224,16 @@ __device__ float *partial_of(const rf_attention_args &a, const attention_plan &p
 // A partial no key went into: the combine skips it.
 __device__ void empty_partial(float *partial)
 {
-    partial[RF_HEAD_DIM] = -INFINITY;
-    partial[RF_HEAD_DIM + 1] = 0.0f;
+    partial[RF_INKLING_HEAD_DIM] = -INFINITY;
+    partial[RF_INKLING_HEAD_DIM + 1] = 0.0f;
 }
 
 // The workgroup's queries into LDS: q, and each one's sink and (two-tier) threshold.
 template <unsigned Q>
-__device__ void load_queries(const rf_attention_args &a, float (&q)[Q][RF_HEAD_DIM],
+__device__ void load_queries(const rf_attention_args &a, float (&q)[Q][RF_INKLING_HEAD_DIM],
                              float (&sink)[Q], uint32_t (&threshold)[Q])
 {
-    constexpr unsigned dim = RF_HEAD_DIM;
+    constexpr unsigned dim = RF_INKLING_HEAD_DIM;
     for (unsigned i = threadIdx.x; i < Q * dim; i += threads) {
         q[i / dim][i % dim] = a.q[query_head(a, i / dim) * dim + i % dim];
     }
@@ -244,13 +244,14 @@ __device__ void load_queries(const rf_attention_args &a, float (&q)[Q][RF_HEAD_D
     }
 }
 
-// key (RF_HEAD_DIM halves) against every query: dot[i] += key . q[i], Unroll of the key's
+// key (RF_INKLING_HEAD_DIM halves) against every query: dot[i] += key . q[i], Unroll of the key's
 // 16-byte pieces in flight.
 template <unsigned Q, unsigned Unroll>
-__device__ void key_dots(const uint4 *key, const float (&q)[Q][RF_HEAD_DIM], float (&dot)[Q])
+__device__ void key_dots(const uint4 *key, const float (&q)[Q][RF_INKLING_HEAD_DIM],
+                         float (&dot)[Q])
 {
 #pragma unroll Unroll
-    for (unsigned c = 0; c < RF_HEAD_DIM / 8; c++) {
+    for (unsigned c = 0; c < RF_INKLING_HEAD_DIM / 8; c++) {
         const uint4 bits = key[c];
         const uint32_t words[4] = {bits.x, bits.y, bits.z, bits.w};
         float x[8];
@@ -273,16 +274,16 @@ __device__ void key_dots(const uint4 *key, const float (&q)[Q][RF_HEAD_DIM], flo
 // through p (free by then): after, part 0's acc plus spilled(p)[i][0] is the total (added as
 // it is written: added here, the batches of 4 and 5 tokens took more registers).
 template <unsigned Q>
-__device__ float (&spilled(float (&p)[Q][attention_chunk])) [Q][2][RF_HEAD_DIM] {
-    static_assert(sizeof(float[Q][2][RF_HEAD_DIM]) == sizeof p);
-    return *reinterpret_cast<float (*)[Q][2][RF_HEAD_DIM]>(&p[0][0]);
+__device__ float (&spilled(float (&p)[Q][attention_chunk])) [Q][2][RF_INKLING_HEAD_DIM] {
+    static_assert(sizeof(float[Q][2][RF_INKLING_HEAD_DIM]) == sizeof p);
+    return *reinterpret_cast<float (*)[Q][2][RF_INKLING_HEAD_DIM]>(&p[0][0]);
 }
 
 template <unsigned Q>
 __device__
     void add_parts(float2 (&acc)[Q], float (&p)[Q][attention_chunk], unsigned part, unsigned d0)
 {
-    float (&spill)[Q][2][RF_HEAD_DIM] = spilled<Q>(p);
+    float (&spill)[Q][2][RF_INKLING_HEAD_DIM] = spilled<Q>(p);
     if (part >= 2) {
 #pragma unroll
         for (unsigned i = 0; i < Q; i++) {
@@ -360,11 +361,11 @@ __device__ float relative_bias(const rf_attention_args &a, unsigned i, uint32_t 
 // two-tier, does not take it). Whether any query sees it.
 template <unsigned T, unsigned Q, bool Early>
 __device__ bool chunk_logits(const rf_attention_args &a, uint32_t pos,
-                             const float (&q)[Q][RF_HEAD_DIM],
+                             const float (&q)[Q][RF_INKLING_HEAD_DIM],
                              const float (&rel)[Q][attention_max_rel], const float (&sink)[Q],
                              const uint32_t (&threshold)[Q], float (&logit)[Q])
 {
-    constexpr unsigned dim = RF_HEAD_DIM;
+    constexpr unsigned dim = RF_INKLING_HEAD_DIM;
     bool sees[Q];
     const bool used = seen_by<Q>(a, pos, threshold, sees);
     // Early (attention_kernel): each token's bias row (n_rel a multiple of 4, rows 16-byte
@@ -427,7 +428,7 @@ template <unsigned Q>
 __device__ void combine_max(const rf_attention_args &a, const attention_plan &plan,
                             float (&max_of)[Q])
 {
-    constexpr unsigned dim = RF_HEAD_DIM;
+    constexpr unsigned dim = RF_INKLING_HEAD_DIM;
     const unsigned lane = threadIdx.x % wave;
     for (unsigned i = threadIdx.x / wave; i < Q; i += waves_per_group) {
         const float *chunk = partial_of(a, plan, i, 0);
@@ -451,10 +452,10 @@ __device__ void combine_max(const rf_attention_args &a, const attention_plan &pl
 template <unsigned Q>
 __device__ void
 combine_out(const rf_attention_args &a, unsigned t, const float (&max_of)[Q],
-            const float4 (&slice_acc)[attention_group][combine_slices][RF_HEAD_DIM / 4],
+            const float4 (&slice_acc)[attention_group][combine_slices][RF_INKLING_HEAD_DIM / 4],
             const float (&slice_sum)[attention_group][combine_slices])
 {
-    constexpr unsigned dim = RF_HEAD_DIM;
+    constexpr unsigned dim = RF_INKLING_HEAD_DIM;
     for (unsigned w = threadIdx.x; w < attention_group * dim; w += threads) {
         const unsigned h = w / dim;
         const unsigned d = w % dim;
@@ -483,7 +484,7 @@ combine_out(const rf_attention_args &a, unsigned t, const float (&max_of)[Q],
 template <unsigned Q>
 __device__ void combine_chunks(const rf_attention_args &a, const attention_plan &plan)
 {
-    constexpr unsigned dim = RF_HEAD_DIM;
+    constexpr unsigned dim = RF_INKLING_HEAD_DIM;
     __shared__ float max_of[Q];
     __shared__ float4 slice_acc[attention_group][combine_slices][dim / 4];
     __shared__ float slice_sum[attention_group][combine_slices];
@@ -542,13 +543,13 @@ __device__ rf_attention_args batch_slice(rf_attention_args a, const attention_pl
     const uint32_t t0 = blockIdx.z * T;
     const size_t heads = static_cast<size_t>(t0) * a.n_head;
     a.n_keys += t0;
-    a.q += heads * RF_HEAD_DIM;
+    a.q += heads * RF_INKLING_HEAD_DIM;
     a.rel += heads * a.n_rel;
     a.sink += heads;
-    a.out += heads * RF_HEAD_DIM;
+    a.out += heads * RF_INKLING_HEAD_DIM;
     if (a.gate != nullptr) {
-        a.gate += heads * RF_HEAD_DIM;
-        a.gated += heads * RF_HEAD_DIM;
+        a.gate += heads * RF_INKLING_HEAD_DIM;
+        a.gated += heads * RF_INKLING_HEAD_DIM;
     }
     a.scratch += heads * plan.chunks * attention_partial;
     a.counters += static_cast<size_t>(blockIdx.z) * a.n_head_kv;
@@ -567,7 +568,7 @@ template <unsigned T, unsigned Keys>
 __device__ void load_early_values(const rf_attention_args &a, uint32_t first,
                                   uint32_t (&v_bits)[Keys])
 {
-    constexpr unsigned dim = RF_HEAD_DIM;
+    constexpr unsigned dim = RF_INKLING_HEAD_DIM;
     const uint32_t newest = a.n_keys + T - 2; // the last token's own key
     const size_t row_width = static_cast<size_t>(a.n_head_kv) * dim;
     const uint16_t *v_head = a.v_cache + static_cast<size_t>(blockIdx.x) * dim +
@@ -597,11 +598,11 @@ __device__ void load_early_values(const rf_attention_args &a, uint32_t first,
 // query_head, or the sinks loaded first, the batches of 3 to 5 tokens ran out of registers
 // (the same arithmetic, optimized in another order).
 template <unsigned Q>
-__device__ void load_inputs(const rf_attention_args &a, float (&q)[Q][RF_HEAD_DIM],
+__device__ void load_inputs(const rf_attention_args &a, float (&q)[Q][RF_INKLING_HEAD_DIM],
                             float (&rel)[Q][attention_max_rel], float (&sink)[Q],
                             uint32_t (&threshold)[Q])
 {
-    constexpr unsigned dim = RF_HEAD_DIM;
+    constexpr unsigned dim = RF_INKLING_HEAD_DIM;
     const unsigned g = blockIdx.x;
     for (unsigned i = threadIdx.x; i < Q * dim; i += threads) {
         const unsigned qi = i / dim;
@@ -660,7 +661,7 @@ __device__ void chunk_values(const rf_attention_args &a, uint32_t first,
                              const uint32_t (&used)[attention_chunk],
                              const uint32_t (&v_bits)[Keys], float2 (&acc)[Q])
 {
-    constexpr unsigned dim = RF_HEAD_DIM;
+    constexpr unsigned dim = RF_INKLING_HEAD_DIM;
     const unsigned pair = threadIdx.x % value_pairs;
     const unsigned part = threadIdx.x / value_pairs;
     const uint32_t newest = a.n_keys + T - 2; // the last token's own key
@@ -722,7 +723,7 @@ __global__ __launch_bounds__(threads) void attention_kernel(rf_attention_args ba
 {
     const rf_attention_args a = batch_slice<T>(batch, plan);
     constexpr unsigned Q = attention_group * T; // NOLINT(readability-identifier-naming)
-    constexpr unsigned dim = RF_HEAD_DIM;
+    constexpr unsigned dim = RF_INKLING_HEAD_DIM;
     __shared__ float q[Q][dim];
     __shared__ float rel[Q][attention_max_rel];
     __shared__ float sink[Q];
@@ -876,10 +877,10 @@ __device__ uint32_t list_taken(const rf_attention_args &a, const uint32_t (&thre
 // 2. entry k's logits: -inf for the queries that do not take it.
 template <unsigned T, unsigned Q>
 __device__ void entry_logits(const rf_attention_args &a, const sparse_list &s, uint32_t k,
-                             const float (&q)[Q][RF_HEAD_DIM], const float (&sink)[Q],
+                             const float (&q)[Q][RF_INKLING_HEAD_DIM], const float (&sink)[Q],
                              float (&logit)[Q])
 {
-    constexpr unsigned dim = RF_HEAD_DIM;
+    constexpr unsigned dim = RF_INKLING_HEAD_DIM;
     const uint32_t mask = s.takers[k];
     const size_t row_width = static_cast<size_t>(a.n_head_kv) * dim;
     const auto *key =
@@ -924,7 +925,7 @@ __global__ __launch_bounds__(threads) void sparse_attention_kernel(rf_attention_
                                                                    uint32_t old_chunks)
 {
     constexpr unsigned Q = attention_group * T; // NOLINT(readability-identifier-naming)
-    constexpr unsigned dim = RF_HEAD_DIM;
+    constexpr unsigned dim = RF_INKLING_HEAD_DIM;
     static_assert(Q <= 32);
     __shared__ float q[Q][dim];
     __shared__ float sink[Q];
@@ -1085,7 +1086,7 @@ extern "C" hipError_t rf_attention_prep(const rf_attention_prep_args *args, hipS
     rf_attention_prep_args a = *args;
     a.tokens = a.tokens > 0 ? a.tokens : 1;
     const bool out_of_place = a.k_in != nullptr;
-    if (!(a.qk_threshold > 0.0f) || !(a.rel_threshold > 0.0f) || a.n_rel > RF_HEAD_DIM ||
+    if (!(a.qk_threshold > 0.0f) || !(a.rel_threshold > 0.0f) || a.n_rel > RF_INKLING_HEAD_DIM ||
         a.heads == 0 || a.heads_kv == 0 || out_of_place != (a.v_in != nullptr) ||
         (out_of_place &&
          (a.k_in == a.k || a.v_in == a.v || a.k_backup != nullptr || a.v_backup != nullptr)) ||
@@ -1125,13 +1126,13 @@ rf_attention_args attention_from(const rf_attention_args &a, uint32_t t0)
     rf_attention_args b = a;
     const size_t heads = static_cast<size_t>(t0) * a.n_head;
     b.n_keys += t0;
-    b.q += heads * RF_HEAD_DIM;
+    b.q += heads * RF_INKLING_HEAD_DIM;
     b.rel += heads * a.n_rel;
     b.sink += heads;
-    b.out += heads * RF_HEAD_DIM;
+    b.out += heads * RF_INKLING_HEAD_DIM;
     if (a.gate != nullptr) {
-        b.gate += heads * RF_HEAD_DIM;
-        b.gated += heads * RF_HEAD_DIM;
+        b.gate += heads * RF_INKLING_HEAD_DIM;
+        b.gated += heads * RF_INKLING_HEAD_DIM;
     }
     return b;
 }
@@ -1248,7 +1249,7 @@ extern "C" hipError_t rf_attention(const rf_attention_args *args, hipStream_t st
     const rf_attention_args &a = *args;
     const uint32_t queries = a.n_queries > 0 ? a.n_queries : 1;
     if (a.n_keys == 0 || queries > RF_TOKENS_MAX ||
-        a.n_keys + queries - 1 > RF_ATTENTION_MAX_KEYS || a.n_head_kv == 0 ||
+        a.n_keys + queries - 1 > RF_INKLING_ATTENTION_MAX_KEYS || a.n_head_kv == 0 ||
         a.n_head != attention_group * a.n_head_kv || a.n_rel > attention_max_rel ||
         a.scratch == nullptr || a.counters == nullptr ||
         (a.scores != nullptr && (queries > RF_BATCH_MAX || a.threshold == nullptr ||
@@ -1266,7 +1267,8 @@ extern "C" hipError_t rf_attention(const rf_attention_args *args, hipStream_t st
     for (uint32_t t0 = 0; t0 < full;) {
         const rf_attention_args b = attention_from(a, t0);
         uint32_t groups = (full - t0) / RF_BATCH_MAX;
-        groups = groups < RF_ATTENTION_GROUPS ? groups : uint32_t{RF_ATTENTION_GROUPS};
+        groups =
+            groups < RF_INKLING_ATTENTION_GROUPS ? groups : uint32_t{RF_INKLING_ATTENTION_GROUPS};
         attention_plan plan = plan_for(b, groups * RF_BATCH_MAX);
         while (groups > 1 && !plan_fits(b, groups * RF_BATCH_MAX, plan)) {
             groups--;

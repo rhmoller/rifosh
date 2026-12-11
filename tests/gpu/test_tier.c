@@ -18,7 +18,7 @@
 #include <string.h>
 
 enum : size_t {
-    D = RF_TIER_DIM,
+    D = RF_INKLING_TIER_DIM,
     HEADS = 24,
     KV = 8,
     WIDTH = KV * D
@@ -111,7 +111,7 @@ static struct rf_tier device_tier(size_t rows)
 {
     const size_t value_words = rf_tier_value_words(KV, (uint32_t)rows);
     return (struct rf_tier){
-        .keys = to_device(nullptr, KV * rows * RF_TIER_KEY_WORDS * sizeof(uint32_t)),
+        .keys = to_device(nullptr, KV * rows * RF_INKLING_TIER_KEY_WORDS * sizeof(uint32_t)),
         .values = to_device(nullptr, value_words * sizeof(uint32_t))};
 }
 
@@ -119,9 +119,9 @@ static struct rf_tier device_tier(size_t rows)
 static struct rf_tier_key *download_keys(struct rf_tier t, size_t rows)
 {
     const size_t count = KV * rows;
-    uint32_t *words = host_alloc(count * RF_TIER_KEY_WORDS * sizeof *words);
+    uint32_t *words = host_alloc(count * RF_INKLING_TIER_KEY_WORDS * sizeof *words);
     struct rf_tier_key *out = host_alloc(count * sizeof *out);
-    from_device(words, t.keys, count * RF_TIER_KEY_WORDS * sizeof *words);
+    from_device(words, t.keys, count * RF_INKLING_TIER_KEY_WORDS * sizeof *words);
     for (size_t i = 0; i < count; i++) {
         out[i] = rf_tier_key_at(words, count, i);
     }
@@ -486,7 +486,7 @@ static void host_tail(const struct tail_case *c, const float *s, uint32_t thr, f
     double y_size[D] = {0};
     *l_sum = 0.0;
     *m_want = -(double)INFINITY;
-    const double gap = RF_TIER_TAIL_CUTOFF;
+    const double gap = RF_INKLING_TIER_TAIL_CUTOFF;
     const double cutoff = score_of_order(thr) - gap;
     for (uint32_t j = 0; j < end; j++) {
         if (rf_tier_order(s[j]) >= thr || !((double)s[j] >= cutoff)) {
@@ -541,7 +541,7 @@ static void check_tail(struct tail_case c)
     uint32_t *dthr = to_device(thr, heads * sizeof *thr);
     const size_t partials = rf_tier_tail_partials(HEADS, c.n_keys, c.queries);
     float *dp = to_device(nullptr, partials * sizeof(float));
-    float *dtail = to_device(nullptr, heads * RF_TIER_TAIL * sizeof(float));
+    float *dtail = to_device(nullptr, heads * RF_INKLING_TIER_TAIL * sizeof(float));
     const struct rf_tier_tail_args a = {.scores = ds,
                                         .stride = stride,
                                         .threshold = dthr,
@@ -557,8 +557,8 @@ static void check_tail(struct tail_case c)
                                         .tail = dtail};
     RF_CHECK(RF_HIP_CHECK(rf_tier_tail(&a, nullptr)));
     struct rf_tier_value *rows = download_values(dt, end);
-    float *got = host_alloc(heads * RF_TIER_TAIL * sizeof *got);
-    from_device(got, dtail, heads * RF_TIER_TAIL * sizeof *got);
+    float *got = host_alloc(heads * RF_INKLING_TIER_TAIL * sizeof *got);
+    from_device(got, dtail, heads * RF_INKLING_TIER_TAIL * sizeof *got);
     size_t bad = 0;
     double want[D];
     double size[D];
@@ -566,7 +566,7 @@ static void check_tail(struct tail_case c)
         const struct tail_case seen = {c.n_keys + t, 1, c.recent};
         for (size_t h = 0; h < HEADS; h++) {
             const size_t qi = (size_t)t * HEADS + h;
-            const float *g = got + qi * RF_TIER_TAIL;
+            const float *g = got + qi * RF_INKLING_TIER_TAIL;
             double l_sum = 0.0;
             double m = 0.0;
             host_tail(&seen, s + qi * stride, thr[qi], sink[qi], rows + (h / 3) * end, (double)g[D],

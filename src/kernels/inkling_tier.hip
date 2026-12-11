@@ -19,7 +19,7 @@ using rf_device::order_key;
 using rf_device::wave;
 using rf_device::wave_sum;
 
-constexpr unsigned dim = RF_TIER_DIM;
+constexpr unsigned dim = RF_INKLING_TIER_DIM;
 constexpr unsigned group = 3; // query heads per KV head, as rf_attention
 constexpr unsigned scan_keys = 256;
 constexpr unsigned select_threads = 1024;
@@ -102,9 +102,10 @@ __global__ __launch_bounds__(dim) void store_kernel(const uint16_t *k_cache,
     // word w of this row at plane w
     const size_t count = static_cast<size_t>(gridDim.x) * rows;
     uint32_t *key_out = tier.keys + static_cast<size_t>(g) * rows + row;
-    const size_t sign_blocks = (rows + RF_TIER_SIGN_KEYS - 1) / RF_TIER_SIGN_KEYS;
-    uint32_t *sign_word =
-        tier.values + count + (g * sign_blocks + row / RF_TIER_SIGN_KEYS) * dim + d; // dimension d
+    const size_t sign_blocks = (rows + RF_INKLING_TIER_SIGN_KEYS - 1) / RF_INKLING_TIER_SIGN_KEYS;
+    uint32_t *sign_word = tier.values + count +
+                          (g * sign_blocks + row / RF_INKLING_TIER_SIGN_KEYS) * dim +
+                          d; // dimension d
 
     // the key: codes against the RMS, then the scale that fits them best (least squares)
     const float k = x[0][d];
@@ -139,7 +140,7 @@ __global__ __launch_bounds__(dim) void store_kernel(const uint16_t *k_cache,
     const float v = x[1][d];
     // this row's bit of the word, set or cleared (each bit is one row's: any order gives the
     // same word)
-    const uint32_t bit = 1U << sign_bit(static_cast<uint32_t>(row % RF_TIER_SIGN_KEYS));
+    const uint32_t bit = 1U << sign_bit(static_cast<uint32_t>(row % RF_INKLING_TIER_SIGN_KEYS));
     if (v < 0.0f) {
         atomicOr(sign_word, bit);
     } else {
@@ -432,14 +433,14 @@ constexpr unsigned tail_dim_blocks = dim / wave; // step 3: wave w takes 32 dime
 constexpr unsigned tail_half_blocks = tail_keys / 16 / 2;
 constexpr unsigned tail_half_words = tail_half_blocks / 2;
 static_assert(tail_waves == 2 * tail_dim_blocks);
-static_assert(tail_keys % RF_TIER_SIGN_KEYS == 0);
+static_assert(tail_keys % RF_INKLING_TIER_SIGN_KEYS == 0);
 static_assert(tail_keys / 16 == 2 * wave); // the used blocks: a ballot of two words a lane
-constexpr unsigned tail_max_chunks = (RF_ATTENTION_MAX_KEYS + tail_keys - 1) / tail_keys;
+constexpr unsigned tail_max_chunks = (RF_INKLING_ATTENTION_MAX_KEYS + tail_keys - 1) / tail_keys;
 
 using half2 = _Float16 __attribute__((ext_vector_type(2)));
 
-constexpr float tail_cutoff =
-    static_cast<float>(static_cast<int>(RF_TIER_TAIL_CUTOFF)); // (1.4e-5 at 128K keys, top 1024)
+constexpr float tail_cutoff = static_cast<float>(
+    static_cast<int>(RF_INKLING_TIER_TAIL_CUTOFF)); // (1.4e-5 at 128K keys, top 1024)
 
 // The score whose order key this is (order_key's inverse); NaN for 0.
 __device__ float score_of_order(uint32_t key)
@@ -506,14 +507,14 @@ __global__ __launch_bounds__(tail_threads) void tail_chunk_kernel(rf_tier_tail_a
     const unsigned w = threadIdx.x / wave;
     const unsigned d = (w % tail_dim_blocks) * wave + lane;
     const unsigned half = w / tail_dim_blocks;
-    const size_t sign_blocks = (a.rows + RF_TIER_SIGN_KEYS - 1) / RF_TIER_SIGN_KEYS;
-    const uint32_t block0 = first / RF_TIER_SIGN_KEYS + half * tail_half_words;
+    const size_t sign_blocks = (a.rows + RF_INKLING_TIER_SIGN_KEYS - 1) / RF_INKLING_TIER_SIGN_KEYS;
+    const uint32_t block0 = first / RF_INKLING_TIER_SIGN_KEYS + half * tail_half_words;
     const uint32_t *signs = a.tier.values + count + static_cast<size_t>(g) * sign_blocks * dim;
     uint32_t sign_words[tail_half_words];
 #pragma unroll
     for (unsigned i = 0; i < tail_half_words; i++) {
         const uint32_t b = block0 + i;
-        sign_words[i] = b * RF_TIER_SIGN_KEYS < end ? signs[size_t{b} * dim + d] : 0U;
+        sign_words[i] = b * RF_INKLING_TIER_SIGN_KEYS < end ? signs[size_t{b} * dim + d] : 0U;
     }
 
     float l[group][tail_per_thread];
@@ -618,7 +619,7 @@ __global__ __launch_bounds__(tail_threads) void tail_chunk_kernel(rf_tier_tail_a
     if (half == 0) {
 #pragma unroll
         for (unsigned i = 0; i < group; i++) {
-            float *out = a.partials + ((head0 + i) * chunks + blockIdx.y) * RF_TIER_TAIL;
+            float *out = a.partials + ((head0 + i) * chunks + blockIdx.y) * RF_INKLING_TIER_TAIL;
             out[d] = y[i] + second[i][d];
             if (d == 0) {
                 out[dim] = m[i];
@@ -656,16 +657,18 @@ __global__ __launch_bounds__(dim) void tail_combine_kernel(rf_tier_tail_args a, 
     __shared__ float reduce[dim / wave];
     const size_t head = static_cast<size_t>(blockIdx.y) * a.n_head + blockIdx.x;
     const unsigned d = threadIdx.x;
-    const float *p = a.partials + head * chunks * RF_TIER_TAIL;
+    const float *p = a.partials + head * chunks * RF_INKLING_TIER_TAIL;
     float m = -INFINITY;
     for (uint32_t c = d; c < chunks; c += dim) {
-        const float2 ml = *reinterpret_cast<const float2 *>(p + size_t{c} * RF_TIER_TAIL + dim);
+        const float2 ml =
+            *reinterpret_cast<const float2 *>(p + size_t{c} * RF_INKLING_TIER_TAIL + dim);
         m = ml.y > 0.0f ? fmaxf(m, ml.x) : m;
     }
     m = combine_reduce<true>(m, reduce);
     float l = 0.0f;
     for (uint32_t c = d; c < chunks; c += dim) {
-        const float2 ml = *reinterpret_cast<const float2 *>(p + size_t{c} * RF_TIER_TAIL + dim);
+        const float2 ml =
+            *reinterpret_cast<const float2 *>(p + size_t{c} * RF_INKLING_TIER_TAIL + dim);
         const float s = ml.y > 0.0f ? expf(ml.x - m) : 0.0f; // 0: an empty chunk
         scale[c] = s;
         l += s * ml.y;
@@ -674,13 +677,13 @@ __global__ __launch_bounds__(dim) void tail_combine_kernel(rf_tier_tail_args a, 
     float acc = 0.0f;
 #pragma unroll 8
     for (uint32_t c = 0; c < chunks; c++) {
-        acc += scale[c] * p[size_t{c} * RF_TIER_TAIL + d]; // an empty chunk's sums are 0
+        acc += scale[c] * p[size_t{c} * RF_INKLING_TIER_TAIL + d]; // an empty chunk's sums are 0
     }
     // x = s * (H y) / sqrt(dim): the store's rotation undone (H is its own inverse, up to dim)
     x[0][d] = acc;
     __syncthreads();
     hadamard<1>(x, dim);
-    float *out = a.tail + head * RF_TIER_TAIL;
+    float *out = a.tail + head * RF_INKLING_TIER_TAIL;
     out[d] = sign_of(d) * x[0][d];
     if (d == 0) {
         out[dim] = m;
@@ -770,7 +773,7 @@ extern "C" hipError_t rf_tier_scan(const rf_tier_scan_args *args, hipStream_t st
 extern "C" size_t rf_tier_tail_partials(uint32_t n_head, uint32_t max_keys, uint32_t queries)
 {
     const uint32_t q = queries > 0 ? queries : 1;
-    return static_cast<size_t>(q) * n_head * tail_chunks(max_keys + q - 1) * RF_TIER_TAIL;
+    return static_cast<size_t>(q) * n_head * tail_chunks(max_keys + q - 1) * RF_INKLING_TIER_TAIL;
 }
 
 extern "C" hipError_t rf_tier_tail(const rf_tier_tail_args *args, hipStream_t stream)
@@ -781,7 +784,7 @@ extern "C" hipError_t rf_tier_tail(const rf_tier_tail_args *args, hipStream_t st
     if (a.scores == nullptr || a.threshold == nullptr || a.tier.values == nullptr ||
         a.sink == nullptr || a.partials == nullptr || a.tail == nullptr || a.n_keys == 0 ||
         a.n_queries > RF_BATCH_MAX || a.n_head_kv == 0 || a.n_head != group * a.n_head_kv ||
-        a.stride < end || a.rows < end || end > RF_ATTENTION_MAX_KEYS) {
+        a.stride < end || a.rows < end || end > RF_INKLING_ATTENTION_MAX_KEYS) {
         return hipErrorInvalidValue;
     }
     const uint32_t chunks = tail_chunks(end);

@@ -26,11 +26,11 @@ struct draft_layer {
     bool swa;
     const float *attn_norm, *q_norm, *k_norm, *ffn_norm;
     const float *ctx_norm, *k_ctx_norm;
-    float ctx_mix[RF_FEATURES]; /* host */
+    float ctx_mix[RF_INKLING_FEATURES]; /* host */
     struct rf_weight q, k, v, out, k_ctx, v_ctx, gate, up, down;
 };
 
-struct rf_draft_model {
+struct rf_inkling_draft_model {
     struct rf_gguf gguf;
     uint8_t *device;
     size_t device_size;
@@ -40,16 +40,16 @@ struct rf_draft_model {
 
     const float *token_embd_norm;
     const float *output_norm;
-    const float *mask_embd; /* RF_DRAFT_BLOCK - 1 rows */
+    const float *mask_embd; /* RF_INKLING_DRAFT_BLOCK - 1 rows */
     const float *markov_ctx_norm;
-    float markov_ctx_mix[RF_FEATURES]; /* host */
-    const uint16_t *markov_w1;         /* BF16, RF_VOCAB x RF_DRAFT_RANK */
-    int8_t *markov_w2_q;               /* rf_markov_w2_quantize of markov_w2 (device) */
-    uint16_t *markov_w2_d;             /* and its scales */
+    float markov_ctx_mix[RF_INKLING_FEATURES]; /* host */
+    const uint16_t *markov_w1;                 /* BF16, RF_INKLING_VOCAB x RF_INKLING_DRAFT_RANK */
+    int8_t *markov_w2_q;                       /* rf_markov_w2_quantize of markov_w2 (device) */
+    uint16_t *markov_w2_d;                     /* and its scales */
     const float *markov_w2_bias;
     const uint16_t *joint; /* BF16, 3 rank x (2 rank + 2 hidden) */
     const float *joint_bias;
-    struct draft_layer layers[RF_DRAFT_LAYERS];
+    struct draft_layer layers[RF_INKLING_DRAFT_LAYERS];
 };
 
 static const uint16_t *bf16(struct rf_loader *l, const char *name, uint64_t ne0, uint64_t ne1)
@@ -67,15 +67,15 @@ static struct rf_weight q8(struct rf_loader *l, const char *name, uint64_t k, ui
     return rf_loader_matrix(l, name, k, rows, 1, is_q8_0);
 }
 
-/* An F32 vector of RF_FEATURES read on the host, from the mapping. */
+/* An F32 vector of RF_INKLING_FEATURES read on the host, from the mapping. */
 static void host_mix(struct rf_loader *l, const char *name, float *out)
 {
-    const uint64_t ne[1] = {RF_FEATURES};
+    const uint64_t ne[1] = {RF_INKLING_FEATURES};
     const struct rf_gguf_tensor *t = rf_loader_find(l, name, 1, ne, false);
     if (t != nullptr && t->type != RF_F32) {
         rf_loader_fail(l, "tensor %s is not f32", name);
     } else if (t != nullptr) {
-        memcpy(out, t->data, RF_FEATURES * sizeof(float));
+        memcpy(out, t->data, RF_INKLING_FEATURES * sizeof(float));
     }
 }
 
@@ -100,7 +100,7 @@ static void expect_array(struct rf_loader *l, const char *key, enum rf_gguf_valu
     }
 }
 
-static void check_header(struct rf_loader *l, struct rf_draft_model *m)
+static void check_header(struct rf_loader *l, struct rf_inkling_draft_model *m)
 {
     rf_loader_check_architecture(l);
     if (!l->ok) {
@@ -110,25 +110,25 @@ static void check_header(struct rf_loader *l, struct rf_draft_model *m)
         const char *key;
         uint64_t want;
     } uints[] = {
-        {"block_count", RF_DRAFT_LAYERS},
-        {"embedding_length", RF_HIDDEN},
-        {"feed_forward_length", RF_DRAFT_FF},
-        {"attention.head_count", RF_HEADS},
-        {"attention.head_count_kv", RF_HEADS_KV},
-        {"attention.key_length", RF_DRAFT_HEAD},
-        {"attention.value_length", RF_DRAFT_HEAD},
-        {"rope.dimension_count", RF_DRAFT_HEAD},
-        {"attention.sliding_window", RF_DRAFT_WINDOW},
-        {"block_size", RF_DRAFT_BLOCK},
+        {"block_count", RF_INKLING_DRAFT_LAYERS},
+        {"embedding_length", RF_INKLING_HIDDEN},
+        {"feed_forward_length", RF_INKLING_DRAFT_FF},
+        {"attention.head_count", RF_INKLING_HEADS},
+        {"attention.head_count_kv", RF_INKLING_HEADS_KV},
+        {"attention.key_length", RF_INKLING_DRAFT_HEAD},
+        {"attention.value_length", RF_INKLING_DRAFT_HEAD},
+        {"rope.dimension_count", RF_INKLING_DRAFT_HEAD},
+        {"attention.sliding_window", RF_INKLING_DRAFT_WINDOW},
+        {"block_size", RF_INKLING_DRAFT_BLOCK},
     };
     for (size_t i = 0; i < sizeof uints / sizeof uints[0]; i++) {
         rf_loader_expect_uint(l, uints[i].key, uints[i].want);
     }
-    static const int32_t layers[RF_FEATURES] = {5, 23, 41, 48};
-    expect_array(l, "dflash.target_layers", RF_GGUF_I32, layers, RF_FEATURES);
-    static const int32_t pattern[RF_DRAFT_LAYERS] = {1, 0, 1};
+    static const int32_t layers[RF_INKLING_FEATURES] = {5, 23, 41, 48};
+    expect_array(l, "dflash.target_layers", RF_GGUF_I32, layers, RF_INKLING_FEATURES);
+    static const int32_t pattern[RF_INKLING_DRAFT_LAYERS] = {1, 0, 1};
     expect_array(l, "dflash.attention.sliding_window_pattern", RF_GGUF_BOOL, pattern,
-                 RF_DRAFT_LAYERS);
+                 RF_INKLING_DRAFT_LAYERS);
     /* the variant rifosh implements: anchor first, Markov head with context, no confidence */
     static const struct {
         const char *key;
@@ -147,47 +147,52 @@ static void check_header(struct rf_loader *l, struct rf_draft_model *m)
     m->rope_base = rf_loader_float(l, "rope.freq_base");
 }
 
-static void load_tensors(struct rf_loader *l, struct rf_draft_model *m)
+static void load_tensors(struct rf_loader *l, struct rf_inkling_draft_model *m)
 {
-    const uint64_t joint_width = 2 * (uint64_t)RF_DRAFT_RANK + 2 * (uint64_t)RF_HIDDEN;
-    m->token_embd_norm = rf_loader_vector(l, "token_embd_norm.weight", RF_HIDDEN, 1, false);
-    m->output_norm = rf_loader_vector(l, "output_norm.weight", RF_HIDDEN, 1, false);
-    m->mask_embd = rf_loader_vector(l, "mask_embd.weight", RF_HIDDEN, RF_DRAFT_BLOCK - 1, false);
-    m->markov_ctx_norm = rf_loader_vector(l, "markov_ctx_norm.weight", RF_HIDDEN, 1, false);
+    const uint64_t joint_width =
+        2 * (uint64_t)RF_INKLING_DRAFT_RANK + 2 * (uint64_t)RF_INKLING_HIDDEN;
+    m->token_embd_norm = rf_loader_vector(l, "token_embd_norm.weight", RF_INKLING_HIDDEN, 1, false);
+    m->output_norm = rf_loader_vector(l, "output_norm.weight", RF_INKLING_HIDDEN, 1, false);
+    m->mask_embd = rf_loader_vector(l, "mask_embd.weight", RF_INKLING_HIDDEN,
+                                    RF_INKLING_DRAFT_BLOCK - 1, false);
+    m->markov_ctx_norm = rf_loader_vector(l, "markov_ctx_norm.weight", RF_INKLING_HIDDEN, 1, false);
     host_mix(l, "markov_ctx_mix.weight", m->markov_ctx_mix);
-    m->markov_w1 = bf16(l, "markov_w1.weight", RF_DRAFT_RANK, RF_VOCAB);
+    m->markov_w1 = bf16(l, "markov_w1.weight", RF_INKLING_DRAFT_RANK, RF_INKLING_VOCAB);
     /* w2 is read once, by quantize_w2: it stays in the file */
-    const uint64_t w2_ne[2] = {RF_DRAFT_RANK, RF_VOCAB};
+    const uint64_t w2_ne[2] = {RF_INKLING_DRAFT_RANK, RF_INKLING_VOCAB};
     const struct rf_gguf_tensor *w2 = rf_loader_find(l, "markov_w2.weight", 2, w2_ne, false);
     if (w2 != nullptr && w2->type != RF_BF16) {
         rf_loader_fail(l, "tensor markov_w2.weight is not bf16");
     }
     l->host[0] = w2;
-    m->markov_w2_bias = rf_loader_vector(l, "markov_w2.bias", RF_VOCAB, 1, false);
-    m->joint = bf16(l, "joint_proj.weight", joint_width, 3 * (uint64_t)RF_DRAFT_RANK);
-    m->joint_bias = rf_loader_vector(l, "joint_proj.bias", 3 * (uint64_t)RF_DRAFT_RANK, 1, false);
-    for (int i = 0; i < RF_DRAFT_LAYERS && l->ok; i++) {
+    m->markov_w2_bias = rf_loader_vector(l, "markov_w2.bias", RF_INKLING_VOCAB, 1, false);
+    m->joint = bf16(l, "joint_proj.weight", joint_width, 3 * (uint64_t)RF_INKLING_DRAFT_RANK);
+    m->joint_bias =
+        rf_loader_vector(l, "joint_proj.bias", 3 * (uint64_t)RF_INKLING_DRAFT_RANK, 1, false);
+    for (int i = 0; i < RF_INKLING_DRAFT_LAYERS && l->ok; i++) {
         struct draft_layer *y = &m->layers[i];
         char name[96];
 #define NAME(what) ((void)snprintf(name, sizeof name, "blk.%d.%s", i, what), name)
         y->swa = i != 1;
-        y->attn_norm = rf_loader_vector(l, NAME("attn_norm.weight"), RF_HIDDEN, 1, false);
-        y->q_norm = rf_loader_vector(l, NAME("attn_q_norm.weight"), RF_DRAFT_HEAD, 1, false);
-        y->k_norm = rf_loader_vector(l, NAME("attn_k_norm.weight"), RF_DRAFT_HEAD, 1, false);
+        y->attn_norm = rf_loader_vector(l, NAME("attn_norm.weight"), RF_INKLING_HIDDEN, 1, false);
+        y->q_norm =
+            rf_loader_vector(l, NAME("attn_q_norm.weight"), RF_INKLING_DRAFT_HEAD, 1, false);
+        y->k_norm =
+            rf_loader_vector(l, NAME("attn_k_norm.weight"), RF_INKLING_DRAFT_HEAD, 1, false);
         y->k_ctx_norm =
-            rf_loader_vector(l, NAME("attn_k_ctx_norm.weight"), RF_DRAFT_HEAD, 1, false);
-        y->ctx_norm = rf_loader_vector(l, NAME("ctx_norm.weight"), RF_HIDDEN, 1, false);
-        y->ffn_norm = rf_loader_vector(l, NAME("ffn_norm.weight"), RF_HIDDEN, 1, false);
+            rf_loader_vector(l, NAME("attn_k_ctx_norm.weight"), RF_INKLING_DRAFT_HEAD, 1, false);
+        y->ctx_norm = rf_loader_vector(l, NAME("ctx_norm.weight"), RF_INKLING_HIDDEN, 1, false);
+        y->ffn_norm = rf_loader_vector(l, NAME("ffn_norm.weight"), RF_INKLING_HIDDEN, 1, false);
         host_mix(l, NAME("ctx_mix.weight"), y->ctx_mix);
-        y->q = q8(l, NAME("attn_q.weight"), RF_HIDDEN, RF_Q_WIDTH);
-        y->k = q8(l, NAME("attn_k.weight"), RF_HIDDEN, RF_KV_WIDTH);
-        y->v = q8(l, NAME("attn_v.weight"), RF_HIDDEN, RF_KV_WIDTH);
-        y->k_ctx = q8(l, NAME("attn_k_ctx.weight"), RF_HIDDEN, RF_KV_WIDTH);
-        y->v_ctx = q8(l, NAME("attn_v_ctx.weight"), RF_HIDDEN, RF_KV_WIDTH);
-        y->out = q8(l, NAME("attn_output.weight"), RF_Q_WIDTH, RF_HIDDEN);
-        y->gate = q8(l, NAME("ffn_gate.weight"), RF_HIDDEN, RF_DRAFT_FF);
-        y->up = q8(l, NAME("ffn_up.weight"), RF_HIDDEN, RF_DRAFT_FF);
-        y->down = q8(l, NAME("ffn_down.weight"), RF_DRAFT_FF, RF_HIDDEN);
+        y->q = q8(l, NAME("attn_q.weight"), RF_INKLING_HIDDEN, RF_INKLING_Q_WIDTH);
+        y->k = q8(l, NAME("attn_k.weight"), RF_INKLING_HIDDEN, RF_INKLING_KV_WIDTH);
+        y->v = q8(l, NAME("attn_v.weight"), RF_INKLING_HIDDEN, RF_INKLING_KV_WIDTH);
+        y->k_ctx = q8(l, NAME("attn_k_ctx.weight"), RF_INKLING_HIDDEN, RF_INKLING_KV_WIDTH);
+        y->v_ctx = q8(l, NAME("attn_v_ctx.weight"), RF_INKLING_HIDDEN, RF_INKLING_KV_WIDTH);
+        y->out = q8(l, NAME("attn_output.weight"), RF_INKLING_Q_WIDTH, RF_INKLING_HIDDEN);
+        y->gate = q8(l, NAME("ffn_gate.weight"), RF_INKLING_HIDDEN, RF_INKLING_DRAFT_FF);
+        y->up = q8(l, NAME("ffn_up.weight"), RF_INKLING_HIDDEN, RF_INKLING_DRAFT_FF);
+        y->down = q8(l, NAME("ffn_down.weight"), RF_INKLING_DRAFT_FF, RF_INKLING_HIDDEN);
 #undef NAME
     }
 }
@@ -195,12 +200,12 @@ static void load_tensors(struct rf_loader *l, struct rf_draft_model *m)
 /* The Markov head's w2 as Q8_0 (rf_markov_w2_quantize), which rf_markov_pick reads in half
  * the bytes (notes/2026-12-04-batch-segments.md). The file's BF16 (the loader's host tensor)
  * is on the device only for this. */
-static void quantize_w2(struct rf_loader *l, struct rf_draft_model *m)
+static void quantize_w2(struct rf_loader *l, struct rf_inkling_draft_model *m)
 {
     void *q = nullptr;
     void *d = nullptr;
     void *w2 = nullptr;
-    const size_t values = (size_t)RF_VOCAB * RF_DRAFT_RANK;
+    const size_t values = (size_t)RF_INKLING_VOCAB * RF_INKLING_DRAFT_RANK;
     if (!RF_HIP_CHECK(hipMalloc(&q, values)) ||
         !RF_HIP_CHECK(hipMalloc(&d, values / 32 * sizeof(uint16_t))) ||
         !RF_HIP_CHECK(hipMalloc(&w2, values * sizeof(uint16_t)))) {
@@ -213,18 +218,18 @@ static void quantize_w2(struct rf_loader *l, struct rf_draft_model *m)
     m->markov_w2_d = d;
     /* (not hipMemcpy from the mapping, which the runtime would pin: rf_loader_upload) */
     if (rf_loader_upload(l, l->host[0], w2) &&
-        (!RF_HIP_CHECK(
-             rf_markov_w2_quantize(w2, RF_VOCAB, m->markov_w2_q, m->markov_w2_d, nullptr)) ||
+        (!RF_HIP_CHECK(rf_markov_w2_quantize(w2, RF_INKLING_VOCAB, m->markov_w2_q, m->markov_w2_d,
+                                             nullptr)) ||
          !RF_HIP_CHECK(hipDeviceSynchronize()))) {
         rf_loader_fail(l, "quantizing the Markov head failed");
     }
     (void)RF_HIP_CHECK(hipFree(w2));
 }
 
-bool rf_draft_model_load(const char *path, struct rf_draft_model **out, char *error,
-                         size_t error_size)
+bool rf_inkling_draft_model_load(const char *path, struct rf_inkling_draft_model **out, char *error,
+                                 size_t error_size)
 {
-    struct rf_draft_model *m = calloc(1, sizeof *m);
+    struct rf_inkling_draft_model *m = calloc(1, sizeof *m);
     if (m == nullptr) {
         (void)snprintf(error, error_size, "out of memory");
         return false;
@@ -248,14 +253,14 @@ bool rf_draft_model_load(const char *path, struct rf_draft_model **out, char *er
         quantize_w2(&l, m);
     }
     if (!l.ok) {
-        rf_draft_model_free(m);
+        rf_inkling_draft_model_free(m);
         return false;
     }
     *out = m;
     return true;
 }
 
-void rf_draft_model_free(struct rf_draft_model *model)
+void rf_inkling_draft_model_free(struct rf_inkling_draft_model *model)
 {
     if (model == nullptr) {
         return;
@@ -276,29 +281,29 @@ void rf_draft_model_free(struct rf_draft_model *model)
 /* --- the state --------------------------------------------------------------------------- */
 
 enum : size_t {
-    T = RF_DRAFT_BLOCK
+    T = RF_INKLING_DRAFT_BLOCK
 };
 
-struct rf_draft {
-    const struct rf_draft_model *m;
-    const struct rf_model *target;
+struct rf_inkling_draft {
+    const struct rf_inkling_draft_model *m;
+    const struct rf_inkling_model *target;
     hipStream_t stream;
     uint32_t max_context;
     uint32_t pos; /* injected positions */
     bool ok;
 
-    uint16_t *k_cache[RF_DRAFT_LAYERS]; /* (max_context + T) x RF_KV_WIDTH f16 */
-    uint16_t *v_cache[RF_DRAFT_LAYERS];
+    uint16_t *k_cache[RF_INKLING_DRAFT_LAYERS]; /* (max_context + T) x RF_INKLING_KV_WIDTH f16 */
+    uint16_t *v_cache[RF_INKLING_DRAFT_LAYERS];
     float *f_rnn; /* of the last injected position */
 
     /* scratch, T tokens each */
     float *x, *h, *q, *k, *v, *attn, *gate, *up, *base, *partials, *p;
-    float *attn_partials; /* rf_draft_attention's, for max_context + T keys */
+    float *attn_partials; /* rf_inkling_draft_attention's, for max_context + T keys */
     size_t attn_partial_floats;
     float *state[2];
     float *markov;
     int32_t *prev; /* T + 1: the anchor, then each draft, then the stop step (0: none) */
-    float embd[RF_HIDDEN];
+    float embd[RF_INKLING_HIDDEN];
 };
 
 #define LAUNCH(d, expr)                                                                            \
@@ -308,7 +313,7 @@ struct rf_draft {
         }                                                                                          \
     } while (0)
 
-static void *alloc(struct rf_draft *d, size_t bytes)
+static void *alloc(struct rf_inkling_draft *d, size_t bytes)
 {
     void *p = nullptr;
     if (d->ok && (!RF_HIP_CHECK(hipMalloc(&p, bytes)) || !RF_HIP_CHECK(hipMemset(p, 0, bytes)))) {
@@ -317,15 +322,16 @@ static void *alloc(struct rf_draft *d, size_t bytes)
     return p;
 }
 
-bool rf_draft_create(const struct rf_draft_model *model, const struct rf_model *target,
-                     uint32_t max_context, struct rf_draft **out)
+bool rf_inkling_draft_create(const struct rf_inkling_draft_model *model,
+                             const struct rf_inkling_model *target, uint32_t max_context,
+                             struct rf_inkling_draft **out)
 {
-    /* rf_draft_block reads the target's output head with rf_matvec_q6_k_tokens */
+    /* rf_inkling_draft_block reads the target's output head with rf_matvec_q6_k_tokens */
     if (model == nullptr || target == nullptr || target->output.type != RF_Q6_K ||
-        max_context == 0 || max_context > RF_DRAFT_MAX_KEYS - T) {
+        max_context == 0 || max_context > RF_INKLING_DRAFT_MAX_KEYS - T) {
         return false;
     }
-    struct rf_draft *d = calloc(1, sizeof *d);
+    struct rf_inkling_draft *d = calloc(1, sizeof *d);
     if (d == nullptr) {
         return false;
     }
@@ -334,37 +340,38 @@ bool rf_draft_create(const struct rf_draft_model *model, const struct rf_model *
     d->max_context = max_context;
     d->ok = RF_HIP_CHECK(hipStreamCreateWithFlags(&d->stream, hipStreamNonBlocking));
     const size_t rows = (size_t)max_context + T;
-    for (int i = 0; i < RF_DRAFT_LAYERS; i++) {
-        d->k_cache[i] = alloc(d, rows * RF_KV_WIDTH * sizeof(uint16_t));
-        d->v_cache[i] = alloc(d, rows * RF_KV_WIDTH * sizeof(uint16_t));
+    for (int i = 0; i < RF_INKLING_DRAFT_LAYERS; i++) {
+        d->k_cache[i] = alloc(d, rows * RF_INKLING_KV_WIDTH * sizeof(uint16_t));
+        d->v_cache[i] = alloc(d, rows * RF_INKLING_KV_WIDTH * sizeof(uint16_t));
     }
-    d->f_rnn = alloc(d, RF_HIDDEN * sizeof(float));
-    d->x = alloc(d, T * RF_HIDDEN * sizeof(float));
-    d->h = alloc(d, T * RF_HIDDEN * sizeof(float));
-    d->q = alloc(d, T * RF_Q_WIDTH * sizeof(float));
-    d->k = alloc(d, T * RF_KV_WIDTH * sizeof(float));
-    d->v = alloc(d, T * RF_KV_WIDTH * sizeof(float));
-    d->attn = alloc(d, T * RF_Q_WIDTH * sizeof(float));
-    d->gate = alloc(d, T * RF_DRAFT_FF * sizeof(float));
-    d->up = alloc(d, T * RF_DRAFT_FF * sizeof(float));
-    d->base = alloc(d, (T - 1) * (size_t)RF_VOCAB_PADDED * sizeof(float));
-    d->partials = alloc(d, rf_markov_pick_partials(RF_VOCAB) * sizeof(float));
+    d->f_rnn = alloc(d, RF_INKLING_HIDDEN * sizeof(float));
+    d->x = alloc(d, T * RF_INKLING_HIDDEN * sizeof(float));
+    d->h = alloc(d, T * RF_INKLING_HIDDEN * sizeof(float));
+    d->q = alloc(d, T * RF_INKLING_Q_WIDTH * sizeof(float));
+    d->k = alloc(d, T * RF_INKLING_KV_WIDTH * sizeof(float));
+    d->v = alloc(d, T * RF_INKLING_KV_WIDTH * sizeof(float));
+    d->attn = alloc(d, T * RF_INKLING_Q_WIDTH * sizeof(float));
+    d->gate = alloc(d, T * RF_INKLING_DRAFT_FF * sizeof(float));
+    d->up = alloc(d, T * RF_INKLING_DRAFT_FF * sizeof(float));
+    d->base = alloc(d, (T - 1) * (size_t)RF_INKLING_VOCAB_PADDED * sizeof(float));
+    d->partials = alloc(d, rf_markov_pick_partials(RF_INKLING_VOCAB) * sizeof(float));
     d->p = alloc(d, T * sizeof(float));
-    d->attn_partial_floats = rf_draft_attention_partials(RF_HEADS, T, max_context + T);
+    d->attn_partial_floats =
+        rf_inkling_draft_attention_partials(RF_INKLING_HEADS, T, max_context + T);
     d->attn_partials = alloc(d, d->attn_partial_floats * sizeof(float));
-    d->state[0] = alloc(d, RF_DRAFT_RANK * sizeof(float));
-    d->state[1] = alloc(d, RF_DRAFT_RANK * sizeof(float));
-    d->markov = alloc(d, RF_DRAFT_RANK * sizeof(float));
+    d->state[0] = alloc(d, RF_INKLING_DRAFT_RANK * sizeof(float));
+    d->state[1] = alloc(d, RF_INKLING_DRAFT_RANK * sizeof(float));
+    d->markov = alloc(d, RF_INKLING_DRAFT_RANK * sizeof(float));
     d->prev = alloc(d, (T + 1) * sizeof(int32_t));
     if (!d->ok) {
-        rf_draft_free(d);
+        rf_inkling_draft_free(d);
         return false;
     }
     *out = d;
     return true;
 }
 
-void rf_draft_free(struct rf_draft *d)
+void rf_inkling_draft_free(struct rf_inkling_draft *d)
 {
     if (d == nullptr) {
         return;
@@ -378,7 +385,7 @@ void rf_draft_free(struct rf_draft *d)
             (void)RF_HIP_CHECK(hipFree(buffers[i]));
         }
     }
-    for (int i = 0; i < RF_DRAFT_LAYERS; i++) {
+    for (int i = 0; i < RF_INKLING_DRAFT_LAYERS; i++) {
         if (d->k_cache[i] != nullptr) {
             (void)RF_HIP_CHECK(hipFree(d->k_cache[i]));
         }
@@ -392,12 +399,12 @@ void rf_draft_free(struct rf_draft *d)
     free(d);
 }
 
-void rf_draft_reset(struct rf_draft *d)
+void rf_inkling_draft_reset(struct rf_inkling_draft *d)
 {
     d->pos = 0;
 }
 
-bool rf_draft_seek(struct rf_draft *d, uint32_t pos)
+bool rf_inkling_draft_seek(struct rf_inkling_draft *d, uint32_t pos)
 {
     if (pos > d->max_context) {
         return false;
@@ -406,74 +413,77 @@ bool rf_draft_seek(struct rf_draft *d, uint32_t pos)
     return true;
 }
 
-uint32_t rf_draft_position(const struct rf_draft *d)
+uint32_t rf_inkling_draft_position(const struct rf_inkling_draft *d)
 {
     return d->pos;
 }
 
 /* y (tokens x w->rows, dense) = w x (tokens x w->k, dense). */
-static void q8_matvec(struct rf_draft *d, const struct rf_weight *w, const float *x, float *y,
-                      uint32_t tokens)
+static void q8_matvec(struct rf_inkling_draft *d, const struct rf_weight *w, const float *x,
+                      float *y, uint32_t tokens)
 {
     LAUNCH(d,
            rf_matvec_q8_0_tokens(w->data, w->rows, w->k, x, w->k, y, w->rows, tokens, d->stream));
 }
 
 /* K (normed, rotated) and V of n tokens to layer i's cache at positions pos .. pos + n - 1. */
-static void store_kv(struct rf_draft *d, int i, const float *k_norm, uint32_t pos, uint32_t n)
+static void store_kv(struct rf_inkling_draft *d, int i, const float *k_norm, uint32_t pos,
+                     uint32_t n)
 {
-    const struct rf_draft_heads_args k = {.x = d->k,
-                                          .x_stride = RF_KV_WIDTH,
-                                          .heads = RF_HEADS_KV,
-                                          .tokens = n,
-                                          .weight = k_norm,
-                                          .eps = d->m->rms_eps,
-                                          .rope_base = d->m->rope_base,
-                                          .pos0 = pos,
-                                          .cache = d->k_cache[i],
-                                          .cache_pos0 = pos};
-    LAUNCH(d, rf_draft_heads(&k, d->stream));
-    const struct rf_draft_heads_args v = {.x = d->v,
-                                          .x_stride = RF_KV_WIDTH,
-                                          .heads = RF_HEADS_KV,
-                                          .tokens = n,
-                                          .cache = d->v_cache[i],
-                                          .cache_pos0 = pos};
-    LAUNCH(d, rf_draft_heads(&v, d->stream));
+    const struct rf_inkling_draft_heads_args k = {.x = d->k,
+                                                  .x_stride = RF_INKLING_KV_WIDTH,
+                                                  .heads = RF_INKLING_HEADS_KV,
+                                                  .tokens = n,
+                                                  .weight = k_norm,
+                                                  .eps = d->m->rms_eps,
+                                                  .rope_base = d->m->rope_base,
+                                                  .pos0 = pos,
+                                                  .cache = d->k_cache[i],
+                                                  .cache_pos0 = pos};
+    LAUNCH(d, rf_inkling_draft_heads(&k, d->stream));
+    const struct rf_inkling_draft_heads_args v = {.x = d->v,
+                                                  .x_stride = RF_INKLING_KV_WIDTH,
+                                                  .heads = RF_INKLING_HEADS_KV,
+                                                  .tokens = n,
+                                                  .cache = d->v_cache[i],
+                                                  .cache_pos0 = pos};
+    LAUNCH(d, rf_inkling_draft_heads(&v, d->stream));
 }
 
 /* Up to T tokens' K and V into every layer's cache from position pos. */
-static void inject_kv(struct rf_draft *d, const float *features, uint32_t pos, uint32_t n)
+static void inject_kv(struct rf_inkling_draft *d, const float *features, uint32_t pos, uint32_t n)
 {
-    const struct rf_draft_model *m = d->m;
-    for (int i = 0; i < RF_DRAFT_LAYERS; i++) {
+    const struct rf_inkling_draft_model *m = d->m;
+    for (int i = 0; i < RF_INKLING_DRAFT_LAYERS; i++) {
         const struct draft_layer *y = &m->layers[i];
-        LAUNCH(d, rf_feature_mix(features, RF_FEATURES, y->ctx_mix, RF_HIDDEN, n, d->h, d->stream));
-        LAUNCH(d, rf_rms_norm(d->h, y->ctx_norm, n, RF_HIDDEN, m->rms_eps, d->h, d->stream));
+        LAUNCH(d, rf_feature_mix(features, RF_INKLING_FEATURES, y->ctx_mix, RF_INKLING_HIDDEN, n,
+                                 d->h, d->stream));
+        LAUNCH(d,
+               rf_rms_norm(d->h, y->ctx_norm, n, RF_INKLING_HIDDEN, m->rms_eps, d->h, d->stream));
         q8_matvec(d, &y->k_ctx, d->h, d->k, n);
         q8_matvec(d, &y->v_ctx, d->h, d->v, n);
         store_kv(d, i, y->k_ctx_norm, pos, n);
     }
 }
 
-bool rf_draft_inject(struct rf_draft *d, const float *features, uint32_t n)
+bool rf_inkling_draft_inject(struct rf_inkling_draft *d, const float *features, uint32_t n)
 {
     if (features == nullptr || n == 0 || n > d->max_context - d->pos) {
         return false;
     }
     d->ok = true;
-    const struct rf_draft_model *m = d->m;
+    const struct rf_inkling_draft_model *m = d->m;
     /* T tokens a launch, as the kernels take them; one wait for all (a prefill's pass waited
      * 256 times for 2048 tokens) */
     for (uint32_t t0 = 0; t0 < n; t0 += T) {
-        inject_kv(d, features + (size_t)t0 * RF_FEATURES * RF_HIDDEN, d->pos + t0,
+        inject_kv(d, features + (size_t)t0 * RF_INKLING_FEATURES * RF_INKLING_HIDDEN, d->pos + t0,
                   n - t0 < T ? n - t0 : T);
     }
     /* f_rnn of the last token only: a block reads that of the position before its anchor */
-    const float *last = features + (size_t)(n - 1) * RF_FEATURES * RF_HIDDEN;
-    LAUNCH(d,
-           rf_feature_mix(last, RF_FEATURES, m->markov_ctx_mix, RF_HIDDEN, 1, d->f_rnn, d->stream));
-    LAUNCH(d, rf_rms_norm(d->f_rnn, m->markov_ctx_norm, 1, RF_HIDDEN, m->rms_eps, d->f_rnn,
+    const float *last = features + (size_t)(n - 1) * RF_INKLING_FEATURES * RF_INKLING_HIDDEN;
+    LAUNCH(d, rf_feature_mix(last, RF_INKLING_FEATURES, m->markov_ctx_mix, RF_INKLING_HIDDEN, 1,
+                             d->f_rnn, d->stream));
+    LAUNCH(d, rf_rms_norm(d->f_rnn, m->markov_ctx_norm, 1, RF_INKLING_HIDDEN, m->rms_eps, d->f_rnn,
                           d->stream));
     LAUNCH(d, hipStreamSynchronize(d->stream));
     if (d->ok) {
@@ -483,107 +493,111 @@ bool rf_draft_inject(struct rf_draft *d, const float *features, uint32_t n)
 }
 
 /* The block's input rows: the anchor's normed embedding, then the mask rows. */
-static void block_input(struct rf_draft *d, int32_t anchor, uint32_t tokens)
+static void block_input(struct rf_inkling_draft *d, int32_t anchor, uint32_t tokens)
 {
-    const size_t row_bytes = rf_qtype_row_bytes(RF_Q4_K, RF_HIDDEN);
+    const size_t row_bytes = rf_qtype_row_bytes(RF_Q4_K, RF_INKLING_HIDDEN);
     if (!rf_dequantize(RF_Q4_K, d->target->token_embd + (size_t)anchor * row_bytes,
-                       RF_HIDDEN / RF_Q4_K_BLOCK_WEIGHTS, d->embd)) {
+                       RF_INKLING_HIDDEN / RF_Q4_K_BLOCK_WEIGHTS, d->embd)) {
         d->ok = false;
         return;
     }
     LAUNCH(d, hipMemcpyAsync(d->x, d->embd, sizeof d->embd, hipMemcpyHostToDevice, d->stream));
-    LAUNCH(d,
-           rf_rms_norm(d->x, d->m->token_embd_norm, 1, RF_HIDDEN, d->m->rms_eps, d->x, d->stream));
+    LAUNCH(d, rf_rms_norm(d->x, d->m->token_embd_norm, 1, RF_INKLING_HIDDEN, d->m->rms_eps, d->x,
+                          d->stream));
     if (tokens > 1) {
-        LAUNCH(d, hipMemcpyAsync(d->x + RF_HIDDEN, d->m->mask_embd,
-                                 (size_t)(tokens - 1) * RF_HIDDEN * sizeof(float),
+        LAUNCH(d, hipMemcpyAsync(d->x + RF_INKLING_HIDDEN, d->m->mask_embd,
+                                 (size_t)(tokens - 1) * RF_INKLING_HIDDEN * sizeof(float),
                                  hipMemcpyDeviceToDevice, d->stream));
     }
     LAUNCH(d, hipMemcpyAsync(d->prev, &anchor, sizeof anchor, hipMemcpyHostToDevice, d->stream));
     /* both copies are from pageable host memory: done once the calls return */
 }
 
-static void block_layer(struct rf_draft *d, int i, uint32_t pos0, uint32_t tokens)
+static void block_layer(struct rf_inkling_draft *d, int i, uint32_t pos0, uint32_t tokens)
 {
     const struct draft_layer *y = &d->m->layers[i];
     const float eps = d->m->rms_eps;
-    LAUNCH(d, rf_rms_norm(d->x, y->attn_norm, tokens, RF_HIDDEN, eps, d->h, d->stream));
+    LAUNCH(d, rf_rms_norm(d->x, y->attn_norm, tokens, RF_INKLING_HIDDEN, eps, d->h, d->stream));
     q8_matvec(d, &y->q, d->h, d->q, tokens);
     q8_matvec(d, &y->k, d->h, d->k, tokens);
     q8_matvec(d, &y->v, d->h, d->v, tokens);
-    const struct rf_draft_heads_args q = {.x = d->q,
-                                          .x_stride = RF_Q_WIDTH,
-                                          .heads = RF_HEADS,
-                                          .tokens = tokens,
-                                          .weight = y->q_norm,
-                                          .eps = eps,
-                                          .rope_base = d->m->rope_base,
-                                          .pos0 = pos0,
-                                          .out = d->q,
-                                          .out_stride = RF_Q_WIDTH};
-    LAUNCH(d, rf_draft_heads(&q, d->stream));
+    const struct rf_inkling_draft_heads_args q = {.x = d->q,
+                                                  .x_stride = RF_INKLING_Q_WIDTH,
+                                                  .heads = RF_INKLING_HEADS,
+                                                  .tokens = tokens,
+                                                  .weight = y->q_norm,
+                                                  .eps = eps,
+                                                  .rope_base = d->m->rope_base,
+                                                  .pos0 = pos0,
+                                                  .out = d->q,
+                                                  .out_stride = RF_INKLING_Q_WIDTH};
+    LAUNCH(d, rf_inkling_draft_heads(&q, d->stream));
     store_kv(d, i, y->k_norm, pos0, tokens);
     /* every block token sees the anchor's keys: the window is the anchor's */
-    const uint32_t lo = y->swa && pos0 >= RF_DRAFT_WINDOW ? pos0 - (RF_DRAFT_WINDOW - 1) : 0;
-    const struct rf_draft_attention_args a = {.q = d->q,
-                                              .q_stride = RF_Q_WIDTH,
-                                              .k_cache = d->k_cache[i],
-                                              .v_cache = d->v_cache[i],
-                                              .key_lo = lo,
-                                              .key_hi = pos0 + tokens,
-                                              .heads = RF_HEADS,
-                                              .heads_kv = RF_HEADS_KV,
-                                              .scale = 1.0f / sqrtf((float)RF_DRAFT_HEAD),
-                                              .out = d->attn,
-                                              .out_stride = RF_Q_WIDTH,
-                                              .tokens = tokens,
-                                              .partials = d->attn_partials,
-                                              .partial_floats = d->attn_partial_floats};
-    LAUNCH(d, rf_draft_attention(&a, d->stream));
+    const uint32_t lo =
+        y->swa && pos0 >= RF_INKLING_DRAFT_WINDOW ? pos0 - (RF_INKLING_DRAFT_WINDOW - 1) : 0;
+    const struct rf_inkling_draft_attention_args a = {.q = d->q,
+                                                      .q_stride = RF_INKLING_Q_WIDTH,
+                                                      .k_cache = d->k_cache[i],
+                                                      .v_cache = d->v_cache[i],
+                                                      .key_lo = lo,
+                                                      .key_hi = pos0 + tokens,
+                                                      .heads = RF_INKLING_HEADS,
+                                                      .heads_kv = RF_INKLING_HEADS_KV,
+                                                      .scale = 1.0f /
+                                                               sqrtf((float)RF_INKLING_DRAFT_HEAD),
+                                                      .out = d->attn,
+                                                      .out_stride = RF_INKLING_Q_WIDTH,
+                                                      .tokens = tokens,
+                                                      .partials = d->attn_partials,
+                                                      .partial_floats = d->attn_partial_floats};
+    LAUNCH(d, rf_inkling_draft_attention(&a, d->stream));
     q8_matvec(d, &y->out, d->attn, d->h, tokens);
-    LAUNCH(d, rf_add(d->h, d->x, tokens * RF_HIDDEN, d->x, d->stream));
-    LAUNCH(d, rf_rms_norm(d->x, y->ffn_norm, tokens, RF_HIDDEN, eps, d->h, d->stream));
+    LAUNCH(d, rf_add(d->h, d->x, tokens * RF_INKLING_HIDDEN, d->x, d->stream));
+    LAUNCH(d, rf_rms_norm(d->x, y->ffn_norm, tokens, RF_INKLING_HIDDEN, eps, d->h, d->stream));
     q8_matvec(d, &y->gate, d->h, d->gate, tokens);
     q8_matvec(d, &y->up, d->h, d->up, tokens);
-    LAUNCH(d, rf_silu_mul(d->gate, d->up, tokens * RF_DRAFT_FF, d->gate, d->stream));
+    LAUNCH(d, rf_silu_mul(d->gate, d->up, tokens * RF_INKLING_DRAFT_FF, d->gate, d->stream));
     q8_matvec(d, &y->down, d->gate, d->h, tokens);
-    LAUNCH(d, rf_add(d->h, d->x, tokens * RF_HIDDEN, d->x, d->stream));
+    LAUNCH(d, rf_add(d->h, d->x, tokens * RF_INKLING_HIDDEN, d->x, d->stream));
 }
 
-bool rf_draft_block(struct rf_draft *d, int32_t anchor, uint32_t n, float p_min, int32_t *drafts,
-                    uint32_t *made)
+bool rf_inkling_draft_block(struct rf_inkling_draft *d, int32_t anchor, uint32_t n, float p_min,
+                            int32_t *drafts, uint32_t *made)
 {
     const uint32_t tokens = n + 1;
-    if (n == 0 || tokens > T || anchor < 0 || anchor >= RF_VOCAB || drafts == nullptr ||
+    if (n == 0 || tokens > T || anchor < 0 || anchor >= RF_INKLING_VOCAB || drafts == nullptr ||
         made == nullptr || !(p_min >= 0.0f && p_min <= 1.0f) || d->pos == 0 ||
         d->pos + tokens > d->max_context + T) {
         return false;
     }
     d->ok = true;
-    const struct rf_draft_model *m = d->m;
+    const struct rf_inkling_draft_model *m = d->m;
     const uint32_t pos0 = d->pos;
     block_input(d, anchor, tokens);
-    for (int i = 0; i < RF_DRAFT_LAYERS; i++) {
+    for (int i = 0; i < RF_INKLING_DRAFT_LAYERS; i++) {
         block_layer(d, i, pos0, tokens);
     }
     /* the hidden states, and the base logits at the mask positions */
-    LAUNCH(d, rf_rms_norm(d->x, m->output_norm, tokens, RF_HIDDEN, m->rms_eps, d->h, d->stream));
+    LAUNCH(d, rf_rms_norm(d->x, m->output_norm, tokens, RF_INKLING_HIDDEN, m->rms_eps, d->h,
+                          d->stream));
     const struct rf_weight *out = &d->target->output;
-    LAUNCH(d, rf_matvec_q6_k_tokens(out->data, RF_VOCAB, out->k, d->h + RF_HIDDEN, RF_HIDDEN,
-                                    d->base, RF_VOCAB_PADDED, n, d->stream));
+    LAUNCH(d, rf_matvec_q6_k_tokens(out->data, RF_INKLING_VOCAB, out->k, d->h + RF_INKLING_HIDDEN,
+                                    RF_INKLING_HIDDEN, d->base, RF_INKLING_VOCAB_PADDED, n,
+                                    d->stream));
     /* the Markov chain: one position after another, greedy, until a draft is less likely
      * than p_min (that draft is dropped, and the steps after it do nothing) */
-    LAUNCH(d, hipMemsetAsync(d->state[0], 0, RF_DRAFT_RANK * sizeof(float), d->stream));
+    LAUNCH(d, hipMemsetAsync(d->state[0], 0, RF_INKLING_DRAFT_RANK * sizeof(float), d->stream));
     LAUNCH(d, hipMemsetAsync(d->prev + T, 0, sizeof(int32_t), d->stream));
     int32_t *stop = p_min > 0.0f ? d->prev + T : nullptr;
     for (uint32_t i = 1; i <= n; i++) {
         const struct rf_markov_step_args s = {.w1 = m->markov_w1,
-                                              .vocab = RF_VOCAB,
+                                              .vocab = RF_INKLING_VOCAB,
                                               .prev = d->prev + (i - 1),
                                               .state_in = d->state[(i - 1) % 2],
-                                              .hidden = d->h + (size_t)i * RF_HIDDEN,
+                                              .hidden = d->h + (size_t)i * RF_INKLING_HIDDEN,
                                               .f_rnn = d->f_rnn,
-                                              .n = RF_HIDDEN,
+                                              .n = RF_INKLING_HIDDEN,
                                               .joint = m->joint,
                                               .joint_bias = m->joint_bias,
                                               .state_out = d->state[i % 2],
@@ -594,8 +608,9 @@ bool rf_draft_block(struct rf_draft *d, int32_t anchor, uint32_t n, float p_min,
                                               .w2_d = m->markov_w2_d,
                                               .bias = m->markov_w2_bias,
                                               .markov = d->markov,
-                                              .base = d->base + (size_t)(i - 1) * RF_VOCAB_PADDED,
-                                              .rows = RF_VOCAB,
+                                              .base = d->base +
+                                                      (size_t)(i - 1) * RF_INKLING_VOCAB_PADDED,
+                                              .rows = RF_INKLING_VOCAB,
                                               .softcap = d->target->logit_softcap,
                                               .partials = d->partials,
                                               .pick = d->prev + i,

@@ -1,11 +1,11 @@
 /*
- * Model and GPU tiers: the whole forward pass (rf_forward) against a golden dump of
+ * Model and GPU tiers: the whole forward pass (rf_inkling_forward) against a golden dump of
  * llama.cpp's CPU backend. The dump's prompt is fed token by token; every intermediate tensor
  * the forward pass traces is compared with llama.cpp's tensor of the same name, cache slot and
  * token, and the greedy next token of each step must match.
  *
- * Two runs: with llama.cpp's input rounding (rf_forward_options.llama_rounding), which should
- * follow the dump closely all the way through, and in f32, as rifosh runs by default, which
+ * Two runs: with llama.cpp's input rounding (rf_inkling_forward_options.llama_rounding), which
+ * should follow the dump closely all the way through, and in f32, as rifosh runs by default, which
  * drifts by about 1% per matmul (notes/2026-12-03-gguf-reader-and-golden-moe.md) but must
  * still pick the same tokens.
  *
@@ -49,7 +49,7 @@ struct run {
     size_t token; /* index within the step */
     struct name_stats names[MAX_NAMES];
     size_t n_names;
-    float *host;        /* RF_VOCAB_PADDED floats */
+    float *host;        /* RF_INKLING_VOCAB_PADDED floats */
     bool force;         /* overwrite each traced tensor with llama.cpp's */
     double tight;       /* the error a comparison is counted against */
     double l_out_first; /* first visit's l_out error of the run's first token */
@@ -186,20 +186,21 @@ static void print_stats(const char *title, const struct run *r)
 
 /* Feeds the dump's steps; checks every step's greedy token. Returns the last step's logits
  * difference from llama.cpp (max |ours - golden|), or -1. */
-static void run_golden(const struct rf_model *m, const struct golden *g, struct run *r,
+static void run_golden(const struct rf_inkling_model *m, const struct golden *g, struct run *r,
                        bool rounding, bool trace)
 {
-    struct rf_forward *f = nullptr;
-    const struct rf_forward_options o = {
+    struct rf_inkling_forward *f = nullptr;
+    const struct rf_inkling_forward_options o = {
         .max_context = 64,
         .llama_rounding = rounding,
         .trace = trace ? compare : nullptr,
         .trace_ctx = r,
     };
-    float *logits = calloc(RF_VOCAB, sizeof *logits);
+    float *logits = calloc(RF_INKLING_VOCAB, sizeof *logits);
     r->g = g;
-    r->host = calloc(RF_VOCAB_PADDED, sizeof *r->host);
-    if (logits == nullptr || r->host == nullptr || !RF_CHECK(rf_forward_create(m, &o, &f))) {
+    r->host = calloc(RF_INKLING_VOCAB_PADDED, sizeof *r->host);
+    if (logits == nullptr || r->host == nullptr ||
+        !RF_CHECK(rf_inkling_forward_create(m, &o, &f))) {
         (void)RF_CHECK(logits != nullptr && r->host != nullptr);
         free(logits);
         free(r->host);
@@ -210,25 +211,26 @@ static void run_golden(const struct rf_model *m, const struct golden *g, struct 
         for (size_t i = 0; i < g->input_tokens[step]; i++) {
             r->token = i;
             const bool last = i + 1 == g->input_tokens[step];
-            if (!RF_CHECK(rf_forward_token(f, g->tokens[step][i], last ? logits : nullptr))) {
+            if (!RF_CHECK(
+                    rf_inkling_forward_token(f, g->tokens[step][i], last ? logits : nullptr))) {
                 goto done;
             }
         }
-        const size_t token = argmax(logits, RF_VOCAB);
+        const size_t token = argmax(logits, RF_INKLING_VOCAB);
         RF_CHECK_INT_EQ(token, g->next_token[step]);
         printf("  step %d: next token %zu (llama.cpp %lld), logit %.4f\n", step, token,
                g->next_token[step], (double)logits[token]);
     }
 done:
-    rf_forward_free(f);
+    rf_inkling_forward_free(f);
     free(logits);
     free(r->host);
     r->host = nullptr;
 }
 
-static const struct rf_model *load_model(void)
+static const struct rf_inkling_model *load_model(void)
 {
-    static struct rf_model *model = nullptr;
+    static struct rf_inkling_model *model = nullptr;
     if (model != nullptr) {
         return model;
     }
@@ -240,7 +242,7 @@ static const struct rf_model *load_model(void)
         RF_SKIP("no GPU");
     }
     char error[256] = "";
-    if (!rf_model_load(path, &model, error, sizeof error)) {
+    if (!rf_inkling_model_load(path, &model, error, sizeof error)) {
         rf_test_fail(__FILE__, __LINE__, "loading %s: %s", path, error);
         return nullptr;
     }
@@ -262,7 +264,7 @@ static const struct rf_model *load_model(void)
 RF_TEST(every_op_matches_llama_cpp_on_its_inputs)
 {
     const struct golden *g = require_golden();
-    const struct rf_model *m = load_model();
+    const struct rf_inkling_model *m = load_model();
     RF_REQUIRE(g != nullptr && m != nullptr);
     static struct run r = {.force = true, .tight = 1e-5};
     run_golden(m, g, &r, true, true);
@@ -288,7 +290,7 @@ RF_TEST(every_op_matches_llama_cpp_on_its_inputs)
 RF_TEST(forward_with_llama_rounding_picks_llama_cpp_tokens)
 {
     const struct golden *g = require_golden();
-    const struct rf_model *m = load_model();
+    const struct rf_inkling_model *m = load_model();
     RF_REQUIRE(g != nullptr && m != nullptr);
     static struct run r = {.tight = 1e-2};
     run_golden(m, g, &r, true, true);
@@ -298,7 +300,7 @@ RF_TEST(forward_with_llama_rounding_picks_llama_cpp_tokens)
 RF_TEST(forward_in_f32_picks_llama_cpp_tokens)
 {
     const struct golden *g = require_golden();
-    const struct rf_model *m = load_model();
+    const struct rf_inkling_model *m = load_model();
     RF_REQUIRE(g != nullptr && m != nullptr);
     static struct run r = {.tight = 1e-2};
     run_golden(m, g, &r, false, true);

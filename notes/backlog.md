@@ -202,7 +202,7 @@ All but the last from [DFlash2](2026-12-10-dflash2.md#open-questions-and-next-st
 ## Architecture
 
 All from the [architecture review](2026-12-11-architecture-review.md), which has the design
-(2.1) and the order (5). The bugs and phase 0 are done; phase 1 is next.
+(2.1) and the order (5). The bugs, phase 0 and phase 1 are done; phase 2 is next.
 
 - **The loop controllers' refusal is tested, but not that it comes before the copy.** The
   test sees the message, which the code before the fix gave too, later. A way to see whether
@@ -219,8 +219,10 @@ All from the [architecture review](2026-12-11-architecture-review.md), which has
 - **One budget table.** `progress.md`'s is by parts of the model, by hand, of 2026-12-04;
   `tools/budget.py` gives one by kernel from a trace, for either model. Not yet joined, and
   Qwen4 has none on the board. ([entry](2026-12-11-phase0-seams.md#7-the-four-tools))
-- **Boundaries and names** (phase 1): shared kernels that include no model's header;
-  Inkling's files under its name.
+- **Left of phase 1, for phase 2:** `rf_qwen4_to_f16` against `rf_to_f16` (another kernel,
+  so with a measurement); the launchers general by what they compute but one model's by
+  use; Inkling's launchers' names. **Not tried.**
+  ([entry](2026-12-11-phase1-boundaries.md#open-questions-and-next-steps))
 - **Shared device code and the ports it allows** (phase 2): its section 3 lists the
   candidates. All are **not tried** but the first, which two measurements bound at nothing.
 - **Host building blocks** (phase 3) and **the whole family contract** (phase 4).

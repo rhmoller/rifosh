@@ -98,24 +98,24 @@ RF_TEST(loop_controllers_that_are_not_f32_are_refused)
     const char *model = real_model();
     static const char path[] = WRONG_MODEL_FILE;
     char name[96];
-    (void)snprintf(name, sizeof name, "blk.%d.loop_k_ctrl_gain.weight", RF_CORE_FIRST);
+    (void)snprintf(name, sizeof name, "blk.%d.loop_k_ctrl_gain.weight", RF_INKLING_CORE_FIRST);
     RF_REQUIRE(wrong_copy(model, name, RF_BF16, path));
-    struct rf_model *m = nullptr;
+    struct rf_inkling_model *m = nullptr;
     char error[160] = "";
-    const bool loaded = rf_model_load(path, &m, error, sizeof error);
+    const bool loaded = rf_inkling_model_load(path, &m, error, sizeof error);
     RF_CHECK(!loaded);
     char want[160];
     (void)snprintf(want, sizeof want, "loop controller 1 of layer %d is bf16, not f32",
-                   RF_CORE_FIRST);
+                   RF_INKLING_CORE_FIRST);
     RF_CHECK_STR_EQ(error, want);
     if (loaded) {
-        rf_model_free(m);
+        rf_inkling_model_free(m);
     }
     (void)remove(path);
 }
 
-/* The drafter reads the model's output head as Q6_K (rf_draft_block). With a head of another
- * type the engine does not open with the drafter, and says why; without it, it opens. */
+/* The drafter reads the model's output head as Q6_K (rf_inkling_draft_block). With a head of
+ * another type the engine does not open with the drafter, and says why; without it, it opens. */
 RF_TEST(a_drafter_refuses_a_model_whose_output_is_not_q6_k)
 {
     const char *model = real_model();

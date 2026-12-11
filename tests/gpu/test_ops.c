@@ -413,7 +413,7 @@ static float ggml_rms_scale(const float *x, size_t n)
 
 /* Host states and query of one trial; element j belongs to state j % count alone. */
 struct mix_trial {
-    float states[RF_MIX_MAX_STATES][MIX_N];
+    float states[RF_INKLING_MIX_MAX_STATES][MIX_N];
     float query[MIX_N];
     float got[MIX_N];
     uint32_t count;
@@ -463,8 +463,8 @@ RF_TEST(mix_rounds_as_ggml)
     uint64_t rng = 121;
     size_t wrong = 0;
     for (uint32_t trial = 0; trial < 64; trial++) {
-        const uint32_t count = 1 + trial % RF_MIX_MAX_STATES;
-        const uint32_t d = (trial / RF_MIX_MAX_STATES) % count;
+        const uint32_t count = 1 + trial % RF_INKLING_MIX_MAX_STATES;
+        const uint32_t d = (trial / RF_INKLING_MIX_MAX_STATES) % count;
         const float magnitude = 0.01f * (float)(1U << (trial % 12)); /* 0.01 .. 20 */
         mix_trial_fill(&t, count, magnitude, &rng);
         for (size_t k = 0; trial % 2 == 1 && k < count; k++) {
@@ -538,9 +538,9 @@ RF_TEST(mix_weights_round_as_ggml)
     uint64_t rng = 131;
     double worst = 0.0;
     for (uint32_t trial = 0; trial < 64; trial++) {
-        mix_trial_fill(&t, 2 + trial % (RF_MIX_MAX_STATES - 1), 2.0f, &rng);
-        float norm[RF_MIX_MAX_STATES] = {0};
-        float weight[RF_MIX_MAX_STATES] = {0};
+        mix_trial_fill(&t, 2 + trial % (RF_INKLING_MIX_MAX_STATES - 1), 2.0f, &rng);
+        float norm[RF_INKLING_MIX_MAX_STATES] = {0};
+        float weight[RF_INKLING_MIX_MAX_STATES] = {0};
         for (size_t k = 0; k < t.count; k++) {
             norm[k] = ggml_rms_scale(t.states[k], MIX_N);
         }
@@ -868,7 +868,7 @@ static void check_loop_controller_fused(size_t n, uint64_t seed)
     float *want_normed = zalloc(outputs * sizeof *want);
     float *got = zalloc(outputs * sizeof *got);
     float *got_normed = zalloc(outputs * sizeof *got);
-    uint32_t *counts = zalloc(RF_CONTROL_COUNTERS * sizeof *counts);
+    uint32_t *counts = zalloc(RF_INKLING_CONTROL_COUNTERS * sizeof *counts);
     fill(cur, inputs, seed, 2.0f);
     fill(msg, inputs, seed + 1, 1.0f);
     fill(down, RANK * 2 * n, seed + 2, 0.05f);
@@ -885,7 +885,7 @@ static void check_loop_controller_fused(size_t n, uint64_t seed)
     const struct fused_buffers b = {.low = upload(want, RF_BATCH_MAX * RANK * sizeof *want),
                                     .out = upload(want, outputs * sizeof *want),
                                     .normed = upload(want, outputs * sizeof *want)};
-    uint32_t *d_counts = upload(counts, RF_CONTROL_COUNTERS * sizeof *counts);
+    uint32_t *d_counts = upload(counts, RF_INKLING_CONTROL_COUNTERS * sizeof *counts);
     for (uint32_t tokens = 1; tokens <= RF_BATCH_MAX; tokens++) {
         const struct rf_loop_controller_args two = {
             .cur = d_cur,
@@ -924,8 +924,8 @@ static void check_loop_controller_fused(size_t n, uint64_t seed)
             }
         }
     }
-    if (download(counts, d_counts, RF_CONTROL_COUNTERS * sizeof *counts)) {
-        for (size_t i = 0; i < RF_CONTROL_COUNTERS; i++) {
+    if (download(counts, d_counts, RF_INKLING_CONTROL_COUNTERS * sizeof *counts)) {
+        for (size_t i = 0; i < RF_INKLING_CONTROL_COUNTERS; i++) {
             RF_CHECK_UINT_EQ(counts[i], 0);
         }
     }
@@ -1138,7 +1138,7 @@ static bool left_out(uint32_t d, uint32_t window, const float *scores, const uin
 struct tier_ref {
     const float *scores; /* null, or the two-tier selection (head h's scores at h * n_keys) */
     const uint32_t *threshold;
-    const float *tail; /* null, or RF_TIER_TAIL a head: what the left-out keys add */
+    const float *tail; /* null, or RF_INKLING_TIER_TAIL a head: what the left-out keys add */
 };
 
 /* The tail's max, or m if it has none. */
@@ -1178,7 +1178,7 @@ static void attention_ref(const float *q, const uint16_t *k, const uint16_t *v, 
             p[j] = out_of_it ? -(double)INFINITY : ref_logit(q, k, rel_bias, rel, sink, h, j, d);
             m = fmax(m, p[j]);
         }
-        const float *tail = tier.tail != nullptr ? tier.tail + h * RF_TIER_TAIL : nullptr;
+        const float *tail = tier.tail != nullptr ? tier.tail + h * RF_INKLING_TIER_TAIL : nullptr;
         m = with_tail(m, tail);
         double sum = exp(-m);
         for (uint32_t j = 0; j < n_keys; j++) {
@@ -1236,10 +1236,10 @@ static float *tier_scores(struct attention_case c, uint32_t *threshold)
 /* A tail with its max now above, now below the keys', and none for every fourth head. */
 static float *random_tail(void)
 {
-    float *tail = zalloc(HEADS * RF_TIER_TAIL * sizeof *tail);
-    fill(tail, HEADS * RF_TIER_TAIL, 98, 3.0f);
+    float *tail = zalloc(HEADS * RF_INKLING_TIER_TAIL * sizeof *tail);
+    fill(tail, HEADS * RF_INKLING_TIER_TAIL, 98, 3.0f);
     for (size_t h = 0; h < HEADS; h++) {
-        float *th = tail + h * RF_TIER_TAIL;
+        float *th = tail + h * RF_INKLING_TIER_TAIL;
         th[D] = h % 4 == 0 ? -INFINITY : 4.0f * th[D];
         th[D + 1] = h % 4 == 0 ? 0.0f : 50.0f + 10.0f * th[D + 1];
     }
@@ -1275,7 +1275,8 @@ static void check_attention(struct attention_case c)
     const struct tier_ref tier = {.scores = scores, .threshold = threshold, .tail = tail};
     attention_ref(q, k, v, c.n_keys, c.window, rel_bias, rel, sink, tier, want);
     float *d_scores = scores != nullptr ? upload(scores, HEADS * rows * sizeof *scores) : nullptr;
-    float *d_tail = tail != nullptr ? upload(tail, HEADS * RF_TIER_TAIL * sizeof *tail) : nullptr;
+    float *d_tail =
+        tail != nullptr ? upload(tail, HEADS * RF_INKLING_TIER_TAIL * sizeof *tail) : nullptr;
     uint32_t *d_threshold = upload(threshold, sizeof threshold);
 
     const size_t cache_rows = c.ring > 0 ? c.ring : rows;
@@ -1515,8 +1516,8 @@ RF_TEST(bad_arguments_are_rejected)
     ctrl.n = RF_NORM_MAX_N + 1;
     expect_invalid(rf_loop_controller(&ctrl, nullptr));
     struct rf_mix_states one = {.count = 1, .state = {f}};
-    expect_invalid(rf_mix(one, f, 1, RF_MIX_MAX_N + 1, 1e-6f, 1.0f, f, nullptr));
-    struct rf_mix_states many = {.count = RF_MIX_MAX_STATES + 1};
+    expect_invalid(rf_mix(one, f, 1, RF_INKLING_MIX_MAX_N + 1, 1e-6f, 1.0f, f, nullptr));
+    struct rf_mix_states many = {.count = RF_INKLING_MIX_MAX_STATES + 1};
     expect_invalid(rf_mix(many, f, 1, 16, 1e-6f, 1.0f, f, nullptr));
     expect_invalid(rf_clip(f, nullptr, 2, 16, 0.0f, 1.0f, nullptr));
     expect_invalid(short_conv(f, f, f, 3, f, 16, 1.0f, f));
@@ -1587,7 +1588,7 @@ RF_TEST(bad_arguments_are_rejected)
     a.ring = 0;
     a.window = 0;
     a.n_queries = 0;
-    a.n_keys = RF_ATTENTION_MAX_KEYS + 1;
+    a.n_keys = RF_INKLING_ATTENTION_MAX_KEYS + 1;
     expect_invalid(rf_attention(&a, nullptr));
     a.n_keys = 1;
     a.n_head_kv = 7;

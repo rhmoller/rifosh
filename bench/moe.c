@@ -109,7 +109,7 @@ struct buffers {
     /* rf_moe_decode's: every layer's router, a bias, its outputs and its counters */
     float *router, *bias, *logits, *norm, *scaled, *situ;
     int32_t *picked;
-    uint32_t *counters; /* RF_MOE_DECODE_COUNTERS, then the router's one */
+    uint32_t *counters; /* RF_INKLING_MOE_DECODE_COUNTERS, then the router's one */
     uint32_t *launch;   /* the host's count of rf_moe_decode launches */
     hipEvent_t start;
     hipEvent_t stop;
@@ -146,7 +146,7 @@ static bool setup(struct buffers *b, unsigned tokens)
     for (size_t i = 0; i < router_floats; i++) { /* small, so that the picks are real ones */
         router[i] = (float)((int)(splitmix64(&state) % 2001) - 1000) * 1e-4f;
     }
-    const size_t counter_bytes = (RF_MOE_DECODE_COUNTERS + 1) * sizeof(uint32_t);
+    const size_t counter_bytes = (RF_INKLING_MOE_DECODE_COUNTERS + 1) * sizeof(uint32_t);
     const bool decode_ok =
         RF_HIP_CHECK(hipMalloc((void **)&b->router, router_floats * sizeof *router)) &&
         RF_HIP_CHECK(
@@ -252,7 +252,7 @@ static bool launch_visit(const struct buffers *b, enum part part, const int32_t 
                        .ids = b->picked,
                        .norm = b->norm,
                        .scaled = b->scaled,
-                       .counter = b->counters + RF_MOE_DECODE_COUNTERS,
+                       .counter = b->counters + RF_INKLING_MOE_DECODE_COUNTERS,
                        .tokens = 1},
             .gate_up = b->gate_up[layer],
             .gate_up_stride = expert_bytes(RF_Q4_K, HIDDEN, HIDDEN),

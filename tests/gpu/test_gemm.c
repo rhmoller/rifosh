@@ -738,7 +738,7 @@ struct flash_case {
 enum {
     F_HEADS = 6,
     F_KV = 2,
-    F_D = RF_HEAD_DIM,
+    F_D = RF_INKLING_HEAD_DIM,
     F_REL = 16,
     F_EXTENT = 256
 };

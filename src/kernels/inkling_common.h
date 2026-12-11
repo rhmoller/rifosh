@@ -47,7 +47,7 @@ using rf_routing::matvec_f32_row;
 // Channel c of graph::convolve (rf_short_conv) over `tokens` tokens, token t's input at
 // x[t * stride + c] and output at y[t * stride + c] (x and y may alias); token t's taps at
 // taps + t * taps_stride. The history moves on by all the tokens; with backup, its old
-// values and the inputs go to backup + c * RF_CONV_BACKUP (rf_conv_rollback).
+// values and the inputs go to backup + c * RF_INKLING_CONV_BACKUP (rf_conv_rollback).
 [[maybe_unused]] __device__ void conv_tokens(const float *x, size_t stride, const float *weight,
                                              const float *taps, size_t taps_stride,
                                              uint32_t per_head, float *history, float *backup,
@@ -57,7 +57,8 @@ using rf_routing::matvec_f32_row;
     float h0 = h[0];
     float h1 = h[1];
     float h2 = h[2];
-    float *b = backup != nullptr ? backup + static_cast<size_t>(c) * RF_CONV_BACKUP : nullptr;
+    float *b =
+        backup != nullptr ? backup + static_cast<size_t>(c) * RF_INKLING_CONV_BACKUP : nullptr;
     if (b != nullptr) {
         b[0] = h0;
         b[1] = h1;

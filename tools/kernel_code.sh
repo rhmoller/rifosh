@@ -68,6 +68,9 @@ for object in "$@"; do
         # "..." is the zeroes up to the next function, which depend on what follows
         name != "" && NF && $0 !~ /^[ \t]*\.\.\.$/ {
             sub(/\/\/ [0-9A-F]+: /, "// ")
+            # the line of a branch names its target as <KERNEL+0x..>: the name is left out, so
+            # that a kernel keeps its hash when the types of its arguments are renamed
+            sub(/<.*\+0x/, "<+0x")
             body = body $0 "\n"
         }
         END { flush() }'

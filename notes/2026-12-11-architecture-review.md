@@ -390,7 +390,9 @@ the later phases are checked and measured with. Each step is small enough for
      spills.
    - The bugs of §4, each from a test that fails first (`l->host[0] = embd`, `rf_draft_reset`,
      the rewind).
-1. **Phase 1 — Boundaries and names (zero ISA change):**
+1. **Phase 1 — Boundaries and names (zero ISA change):** *Done 2026-12-11:
+   [phase 1](2026-12-11-phase1-boundaries.md), but for `rf_qwen4_to_f16`, which is another
+   kernel than `rf_to_f16` and goes with phase 2.*
    - Remove `#include "router.h"` from `gemm.hip`, extract `wmma_blocks.h`, move
      `hc_up_gemm_kernel` to `qwen4_hc.hip` and `qwen4_gate_up`/`down` out of `moe_q4_k.hip` (or
      generalize them), and tighten `ALLOWED["kernels"]` to `{"core", "kernels"}`.

@@ -12,7 +12,7 @@
  * A batch gives each token the same bits as running its tokens one at a time: every kernel
  * does each token's arithmetic as it would alone. So a prompt can go in as batches, and a
  * speculative decoder can check several drafted tokens in one pass and keep a prefix of them
- * (rf_forward_rewind).
+ * (rf_inkling_forward_rewind).
  */
 
 #include "rf_inkling_model.h"
@@ -25,33 +25,35 @@
  * layer visit's cache slot (-1 for result_norm and result_output), after the stream has been
  * synchronized. data is a device pointer to count values: int32 for "ffn_moe_topk", float
  * otherwise. Only valid during the call. For a batch of n tokens, count is n times one
- * token's, token after token; "result_output" then has RF_VOCAB_PADDED values per token.
+ * token's, token after token; "result_output" then has RF_INKLING_VOCAB_PADDED values per token.
  *
  * The callback may overwrite the values; the pass goes on from what it leaves there. A test
  * uses that to feed llama.cpp's own tensors back in, so that every op is checked on llama.cpp's
  * inputs.
  */
 enum {
-    RF_FEATURES = 4 /* target features the DSpark drafter reads */
+    RF_INKLING_FEATURES = 4 /* target features the DSpark drafter reads */
 };
 
-typedef void (*rf_trace_fn)(void *ctx, const char *name, int slot, void *data, size_t count);
+typedef void (*rf_inkling_trace_fn)(void *ctx, const char *name, int slot, void *data,
+                                    size_t count);
 
-struct rf_forward_options {
-    uint32_t max_context; /* tokens; at most RF_ATTENTION_MAX_KEYS (rf_ops.h) */
+struct rf_inkling_forward_options {
+    uint32_t max_context; /* tokens; at most RF_INKLING_ATTENTION_MAX_KEYS (rf_ops.h) */
     /*
      * Round every matmul input as llama.cpp's CPU backend does (Q8_K, Q8_0): much closer to
      * its golden dumps, for checking. Otherwise f32 inputs.
      */
     bool llama_rounding;
-    rf_trace_fn trace; /* may be null */
+    rf_inkling_trace_fn trace; /* may be null */
     void *trace_ctx;
     /*
-     * Keep the DSpark drafter's target features of each batch (rf_forward_features): the
-     * inputs of the layer visits in feature_visits, RF_VISITS meaning the final norm output.
+     * Keep the DSpark drafter's target features of each batch (rf_inkling_forward_features): the
+     * inputs of the layer visits in feature_visits, RF_INKLING_VISITS meaning the final norm
+     * output.
      */
     bool features;
-    uint32_t feature_visits[RF_FEATURES];
+    uint32_t feature_visits[RF_INKLING_FEATURES];
     /*
      * Keep every row for the window layers too, instead of a ring of their window and a
      * batch: the same results with more memory, for testing the ring.
@@ -61,75 +63,77 @@ struct rf_forward_options {
      * 0: exact attention only. Otherwise also keep the two-tier copy of the global keys and
      * values (rf_inkling_tier.h, 448 bytes a position for the 8 global visits), and let global
      * attention read only each query's tier_top best keys by it, and its newest
-     * RF_REL_EXTENT. rf_forward_set_tier_top changes how many (0: exact again). Batches of
-     * more than RF_BATCH_MAX tokens (prefill) attend exactly, and fill the tier.
+     * RF_INKLING_REL_EXTENT. rf_inkling_forward_set_tier_top changes how many (0: exact again).
+     * Batches of more than RF_BATCH_MAX tokens (prefill) attend exactly, and fill the tier.
      */
     uint32_t tier_top;
     /*
      * With tier_top: also add what the keys global attention leaves out would give, from the
      * tier alone (rf_tier_tail: their approximate logits, values as scaled signs).
-     * rf_forward_set_tier_tail turns it on and off.
+     * rf_inkling_forward_set_tier_tail turns it on and off.
      */
     bool tier_tail;
 };
 
-struct rf_forward;
+struct rf_inkling_forward;
 
 /* Allocates caches and scratch for a model. False on a bad option or allocation failure. */
-[[nodiscard]] bool rf_forward_create(const struct rf_model *model,
-                                     const struct rf_forward_options *options,
-                                     struct rf_forward **out);
+[[nodiscard]] bool rf_inkling_forward_create(const struct rf_inkling_model *model,
+                                             const struct rf_inkling_forward_options *options,
+                                             struct rf_inkling_forward **out);
 
-void rf_forward_free(struct rf_forward *f);
+void rf_inkling_forward_free(struct rf_inkling_forward *f);
 
 /* Forgets the sequence: back to position 0, caches and histories cleared. */
-[[nodiscard]] bool rf_forward_reset(struct rf_forward *f);
+[[nodiscard]] bool rf_inkling_forward_reset(struct rf_inkling_forward *f);
 
 /* The position the next token will take. */
-[[nodiscard]] uint32_t rf_forward_position(const struct rf_forward *f);
+[[nodiscard]] uint32_t rf_inkling_forward_position(const struct rf_inkling_forward *f);
 
 /*
  * For benchmarks: the next token goes to position pos (below max_context), with whatever the
  * caches hold. What comes out is meaningless; how long it takes is that of real text.
  */
-[[nodiscard]] bool rf_forward_seek(struct rf_forward *f, uint32_t pos);
+[[nodiscard]] bool rf_inkling_forward_seek(struct rf_inkling_forward *f, uint32_t pos);
 
 /* How many keys global attention takes by the tier from the next batch on; 0: every key.
  * False if f keeps no tier (tier_top was 0) and top is not 0. */
-[[nodiscard]] bool rf_forward_set_tier_top(struct rf_forward *f, uint32_t top);
+[[nodiscard]] bool rf_inkling_forward_set_tier_top(struct rf_inkling_forward *f, uint32_t top);
 
 /* Whether tiered attention adds the tail (options.tier_tail) from the next batch on. False if
  * f keeps no tier and on is true. */
-[[nodiscard]] bool rf_forward_set_tier_tail(struct rf_forward *f, bool on);
+[[nodiscard]] bool rf_inkling_forward_set_tier_tail(struct rf_inkling_forward *f, bool on);
 
 /*
- * Runs one token at the next position. If logits is not null it receives RF_VOCAB floats
+ * Runs one token at the next position. If logits is not null it receives RF_INKLING_VOCAB floats
  * (the padding dropped); otherwise the output projection is skipped. False on a HIP error or
  * a full context.
  */
-[[nodiscard]] bool rf_forward_token(struct rf_forward *f, int32_t token, float *logits);
+[[nodiscard]] bool rf_inkling_forward_token(struct rf_inkling_forward *f, int32_t token,
+                                            float *logits);
 
 /*
  * Runs n tokens (1 to RF_BATCH_MAX) at the next n positions. logits, if not null, receives
- * n x RF_VOCAB floats; argmax, if not null, each token's most likely next token (the first of
- * equal logits). With both null the output projection is skipped. False on a bad argument, a
- * HIP error or a full context.
+ * n x RF_INKLING_VOCAB floats; argmax, if not null, each token's most likely next token (the first
+ * of equal logits). With both null the output projection is skipped. False on a bad argument, a HIP
+ * error or a full context.
  */
-[[nodiscard]] bool rf_forward_batch(struct rf_forward *f, const int32_t *tokens, uint32_t n,
-                                    float *logits, int32_t *argmax);
+[[nodiscard]] bool rf_inkling_forward_batch(struct rf_inkling_forward *f, const int32_t *tokens,
+                                            uint32_t n, float *logits, int32_t *argmax);
 
 enum {
-    RF_PREFILL_MAX = 2048 /* tokens of rf_forward_prefill */
+    RF_INKLING_PREFILL_MAX = 2048 /* tokens of rf_inkling_forward_prefill */
 };
 
 /*
- * Runs n tokens (1 to RF_PREFILL_MAX) at the next n positions, for a prompt: logits (RF_VOCAB
- * floats) and argmax, either may be null, of the last token only. Not with a trace, and not
- * rewound (rf_forward_rewind refuses until the next batch). The first call with more than
- * RF_BATCH_MAX tokens grows the scratch to 4 GiB (2 MiB a token of RF_PREFILL_MAX).
+ * Runs n tokens (1 to RF_INKLING_PREFILL_MAX) at the next n positions, for a prompt: logits
+ * (RF_INKLING_VOCAB floats) and argmax, either may be null, of the last token only. Not with a
+ * trace, and not rewound (rf_inkling_forward_rewind refuses until the next batch). The first call
+ * with more than RF_BATCH_MAX tokens grows the scratch to 4 GiB (2 MiB a token of
+ * RF_INKLING_PREFILL_MAX).
  */
-[[nodiscard]] bool rf_forward_prefill(struct rf_forward *f, const int32_t *tokens, uint32_t n,
-                                      float *logits, int32_t *argmax);
+[[nodiscard]] bool rf_inkling_forward_prefill(struct rf_inkling_forward *f, const int32_t *tokens,
+                                              uint32_t n, float *logits, int32_t *argmax);
 
 /*
  * Keeps only the first `keep` tokens of the last batch: the position goes back to just after
@@ -137,12 +141,12 @@ enum {
  * left; the next batch overwrites them.) False if keep is more than the last batch had, or
  * less than a batch of one token (single tokens keep no backup).
  */
-[[nodiscard]] bool rf_forward_rewind(struct rf_forward *f, uint32_t keep);
+[[nodiscard]] bool rf_inkling_forward_rewind(struct rf_inkling_forward *f, uint32_t keep);
 
 /*
- * The last batch's target features, if options.features: up to RF_PREFILL_MAX x
- * RF_FEATURES x RF_HIDDEN floats on the device, token after token. Null otherwise.
+ * The last batch's target features, if options.features: up to RF_INKLING_PREFILL_MAX x
+ * RF_INKLING_FEATURES x RF_INKLING_HIDDEN floats on the device, token after token. Null otherwise.
  */
-[[nodiscard]] const float *rf_forward_features(const struct rf_forward *f);
+[[nodiscard]] const float *rf_inkling_forward_features(const struct rf_inkling_forward *f);
 
 #endif

@@ -245,7 +245,7 @@ __global__ __launch_bounds__(threads) void control_up_kernel(rf_loop_controller_
 // which each workgroup of the down, up and norm phase adds 1 to; the last workgroup of the last
 // phase sets them back to 0. Same bits as the separate kernels.
 constexpr unsigned control_line = 32;
-static_assert(3 * control_line <= RF_CONTROL_COUNTERS);
+static_assert(3 * control_line <= RF_INKLING_CONTROL_COUNTERS);
 
 template <unsigned T, bool Narrow>
 __device__ void control_fused_body(const rf_loop_controller_args &a, unsigned block,
@@ -293,12 +293,12 @@ __global__ __launch_bounds__(threads) void control_fused_kernel(rf_loop_controll
     control_fused_body<T, false>(a, blockIdx.x, down_x, up_groups);
 }
 
-// rf_loop_controllers: up to RF_CONTROLLERS_MAX controllers of the same shape in one launch,
-// each on its own counters. Every controller's down workgroups come first, then the up ones,
-// then the norms, so that the workgroups each phase waits for are dispatched before it.
+// rf_loop_controllers: up to RF_INKLING_CONTROLLERS_MAX controllers of the same shape in one
+// launch, each on its own counters. Every controller's down workgroups come first, then the up
+// ones, then the norms, so that the workgroups each phase waits for are dispatched before it.
 // Narrow: all their weights are BF16.
 struct control_set {
-    rf_loop_controller_args a[RF_CONTROLLERS_MAX];
+    rf_loop_controller_args a[RF_INKLING_CONTROLLERS_MAX];
 };
 
 template <unsigned T, bool Narrow>
@@ -323,7 +323,7 @@ __global__ __launch_bounds__(threads) void control_set_kernel(control_set s, uns
         block = down_groups + up_groups + b % norm_groups;
     }
     // constant indices: a variable one into the argument would put it all in scratch
-    static_assert(RF_CONTROLLERS_MAX == 3);
+    static_assert(RF_INKLING_CONTROLLERS_MAX == 3);
     switch (c) {
     case 0:
         control_fused_body<T, Narrow>(s.a[0], block, down_x, up_groups);
@@ -717,7 +717,7 @@ void control_set_launch(const control_set &s, unsigned count, hipStream_t stream
 extern "C" hipError_t rf_loop_controllers(const struct rf_loop_controller_args *args,
                                           uint32_t count, hipStream_t stream)
 {
-    if (count > RF_CONTROLLERS_MAX) {
+    if (count > RF_INKLING_CONTROLLERS_MAX) {
         return hipErrorInvalidValue;
     }
     control_set s{};

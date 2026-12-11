@@ -7,8 +7,8 @@ compiler, 2026-12-11. One section a step, each its own commit.
 ## How "no kernel changed" is shown
 
 `tools/kernel_code.sh` on the release build's kernel objects, before the first change and
-after each step, compared by kernel name (a kernel may change file). The tool had to change
-first: its hash took in the address of each instruction, which the disassembler writes into
+after each step, compared by kernel name (a kernel may change file), and by hash alone
+where names changed (section 5). The tool had to change first: its hash took in the address of each instruction, which the disassembler writes into
 the line's comment, so every kernel after a moved one got a new hash. It took in the zeroes
 between two functions too ("..."), which a kernel now last in its file does not have. Both
 are left out now. With that, `sum_splits_kernel` before and after a kernel above it left the
@@ -105,3 +105,38 @@ The notes before this one keep the old names.
 **Measured:** the 266 kernels of step 3, each the same (`tools/kernel_code.sh`, by kernel
 name). `tools/check.sh` (commit): passes, 408 s. It notes five kernels near spilling as
 new: their file's name is, their register counts are what they were.
+
+## 5. Inkling's types, functions and constants carry its name
+
+What Inkling's headers declared under plain names, as if the engine had one model:
+
+- `rf_model*` -> `rf_inkling_model*`, `rf_forward*` -> `rf_inkling_forward*`, `rf_draft*` ->
+  `rf_inkling_draft*` (types and functions, the drafter's two launchers among them),
+  `struct rf_layer` -> `struct rf_inkling_layer`, `rf_trace_fn` -> `rf_inkling_trace_fn`.
+- The 55 constants of its headers: `RF_HIDDEN` -> `RF_INKLING_HIDDEN`, and so each of
+  `RF_LAYERS`, `RF_VOCAB`, `RF_DRAFT_*`, `RF_TIER_*`, `RF_MIX_*`, `RF_ATTENTION_*`,
+  `RF_CTRL_*` and the rest. None was defined elsewhere too, and no new name was taken.
+
+By a script over the tracked sources, tools, README and `LEARNINGS.md` (whole identifiers
+only): 1669 replacements in 44 files, then the formatter.
+
+`tools/kernel_code.sh` changed once more for it: a branch's line named its target as the
+kernel's name and an offset, and six kernels' names hold a type that was renamed. The name
+is left out of what is hashed.
+
+**Measured:** 266 kernels before and after, the same 266 hashes; 6 kernels have a new name.
+`tools/check.sh` (commit): passes, 471 s; 68 release tests, the sanitizer builds 46, 32 and 32.
+The rename touched most tests, so the gate ran them all.
+
+**Not done:** Inkling's launchers and their argument types (`rf_mix`, `rf_attention`,
+`rf_clip`, `rf_router`, `rf_tier_*`, `rf_markov_*` and the others of `rf_inkling_ops.h`,
+`rf_inkling_tier.h` and `rf_inkling_draft_ops.h`, about 30). Their header says whose they
+are, and phase 2 moves the general ones among them to shared code under shared names.
+
+## Open questions and next steps
+
+- `rf_qwen4_to_f16` against `rf_to_f16`, measured (section 2): phase 2.
+- The launchers that are general by what they compute but one model's by use (section 3),
+  and Inkling's launchers' names (section 5): with phase 2's `prim/`.
+- `tools/kernel_code.sh` cannot tell a kernel's distance to a device global from a change
+  (section 3). Two kernels have one. If more come, the tool needs the relocations.

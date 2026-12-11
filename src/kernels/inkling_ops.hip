@@ -117,7 +117,7 @@ __global__ void conv_rollback_kernel(float *history, const float *backup, size_t
     if (c >= channels) {
         return;
     }
-    const float *b = backup + c * RF_CONV_BACKUP;
+    const float *b = backup + c * RF_INKLING_CONV_BACKUP;
     float *h = history + c * 3;
     // the last three of [b0, b1, b2, x_0 .. x_{accepted-1}]
     for (unsigned i = 0; i < 3; i++) {

@@ -9,9 +9,9 @@
  * cannot be rewound: those go on from P). Real text matters: consecutive tokens share
  * experts, which a batch reads once. Prints ms per batch and per token. --batch times that
  * size only (for a profiler). --context C times the batches at position C instead, with the
- * caches holding whatever they hold (rf_forward_seek): the cost of attention over C keys
- * without filling them. --draft FILE then times blocks of 7 drafts (rf_draft_block, p_min 0)
- * with the drafter at the same position. Not part of tools/bench.sh: it needs the model file.
+ * caches holding whatever they hold (rf_inkling_forward_seek): the cost of attention over C keys
+ * without filling them. --draft FILE then times blocks of 7 drafts (rf_inkling_draft_block, p_min
+ * 0) with the drafter at the same position. Not part of tools/bench.sh: it needs the model file.
  */
 
 #include "rf_inkling_draft.h"
@@ -63,7 +63,8 @@ static bool parse_args(int argc, char **argv, struct options *o)
             o->reps = (uint32_t)v;
         } else if (strcmp(argv[i], "--batch") == 0 && v >= 1 && v <= RF_BATCH_MAX) {
             o->only = (uint32_t)v;
-        } else if (strcmp(argv[i], "--context") == 0 && v >= 1 && v <= RF_ATTENTION_MAX_KEYS / 2) {
+        } else if (strcmp(argv[i], "--context") == 0 && v >= 1 &&
+                   v <= RF_INKLING_ATTENTION_MAX_KEYS / 2) {
             o->context = (uint32_t)v;
         } else {
             return false;
@@ -73,19 +74,19 @@ static bool parse_args(int argc, char **argv, struct options *o)
 }
 
 /* The prompt and its greedy continuation, `count` tokens in all, one token at a time. */
-static bool greedy(struct rf_forward *f, int32_t *seq, uint32_t count)
+static bool greedy(struct rf_inkling_forward *f, int32_t *seq, uint32_t count)
 {
     static const int32_t prompt[] = {371, 151451, 149879, 151194, 149884};
     const uint32_t n_prompt = sizeof prompt / sizeof prompt[0];
     memcpy(seq, prompt, sizeof prompt);
     int32_t ids[RF_BATCH_MAX];
-    if (!rf_forward_batch(f, prompt, n_prompt, nullptr, ids)) {
+    if (!rf_inkling_forward_batch(f, prompt, n_prompt, nullptr, ids)) {
         return false;
     }
     int32_t next = ids[n_prompt - 1];
     for (uint32_t at = n_prompt; at < count; at++) {
         seq[at] = next;
-        if (!rf_forward_batch(f, &seq[at], 1, nullptr, &next)) {
+        if (!rf_inkling_forward_batch(f, &seq[at], 1, nullptr, &next)) {
             return false;
         }
     }
@@ -93,14 +94,14 @@ static bool greedy(struct rf_forward *f, int32_t *seq, uint32_t count)
 }
 
 /* Back to position `position` with seq before it in the caches. */
-static bool fill(struct rf_forward *f, const int32_t *seq, uint32_t position)
+static bool fill(struct rf_inkling_forward *f, const int32_t *seq, uint32_t position)
 {
-    if (!rf_forward_reset(f)) {
+    if (!rf_inkling_forward_reset(f)) {
         return false;
     }
     for (uint32_t at = 0; at < position;) {
         const uint32_t n = position - at < RF_BATCH_MAX ? position - at : RF_BATCH_MAX;
-        if (!rf_forward_batch(f, seq + at, n, nullptr, nullptr)) {
+        if (!rf_inkling_forward_batch(f, seq + at, n, nullptr, nullptr)) {
             return false;
         }
         at += n;
@@ -109,12 +110,14 @@ static bool fill(struct rf_forward *f, const int32_t *seq, uint32_t position)
 }
 
 /* R batches of the n tokens at the same position; ms per batch, or a negative on failure. */
-static double time_batches(struct rf_forward *f, const int32_t *tokens, uint32_t n, uint32_t reps)
+static double time_batches(struct rf_inkling_forward *f, const int32_t *tokens, uint32_t n,
+                           uint32_t reps)
 {
     int32_t ids[RF_BATCH_MAX];
     const double start = now();
     for (uint32_t r = 0; r < reps; r++) {
-        if (!rf_forward_batch(f, tokens, n, nullptr, ids) || (n >= 2 && !rf_forward_rewind(f, 0))) {
+        if (!rf_inkling_forward_batch(f, tokens, n, nullptr, ids) ||
+            (n >= 2 && !rf_inkling_forward_rewind(f, 0))) {
             return -1.0;
         }
     }
@@ -122,33 +125,34 @@ static double time_batches(struct rf_forward *f, const int32_t *tokens, uint32_t
 }
 
 /* ms per block of 7 drafts at the bench's position, or a negative on failure. */
-static double time_drafts(const struct rf_model *m, const struct options *o, uint32_t max_context)
+static double time_drafts(const struct rf_inkling_model *m, const struct options *o,
+                          uint32_t max_context)
 {
-    struct rf_draft_model *dm = nullptr;
+    struct rf_inkling_draft_model *dm = nullptr;
     char error[256] = "";
-    if (!rf_draft_model_load(o->draft, &dm, error, sizeof error)) {
+    if (!rf_inkling_draft_model_load(o->draft, &dm, error, sizeof error)) {
         (void)fprintf(stderr, "bench_forward: %s: %s\n", o->draft, error);
         return -1.0;
     }
-    struct rf_draft *d = nullptr;
+    struct rf_inkling_draft *d = nullptr;
     double ms = -1.0;
     const uint32_t at = o->context > 0 ? o->context : o->position;
-    if (rf_draft_create(dm, m, max_context, &d) && rf_draft_seek(d, at)) {
-        int32_t drafts[RF_DRAFT_BLOCK];
+    if (rf_inkling_draft_create(dm, m, max_context, &d) && rf_inkling_draft_seek(d, at)) {
+        int32_t drafts[RF_INKLING_DRAFT_BLOCK];
         uint32_t made = 0;
-        bool ok = rf_draft_block(d, 1000, 7, 0.0f, drafts, &made); /* warm up */
+        bool ok = rf_inkling_draft_block(d, 1000, 7, 0.0f, drafts, &made); /* warm up */
         const double start = now();
         for (uint32_t r = 0; r < o->reps && ok; r++) {
-            ok = rf_draft_block(d, 1000, 7, 0.0f, drafts, &made);
+            ok = rf_inkling_draft_block(d, 1000, 7, 0.0f, drafts, &made);
         }
         ms = ok ? 1e3 * (now() - start) / (double)o->reps : -1.0;
     }
-    rf_draft_free(d);
-    rf_draft_model_free(dm);
+    rf_inkling_draft_free(d);
+    rf_inkling_draft_model_free(dm);
     return ms;
 }
 
-static bool run(struct rf_forward *f, const struct options *o, int32_t *seq)
+static bool run(struct rf_inkling_forward *f, const struct options *o, int32_t *seq)
 {
     if (!greedy(f, seq, o->position + RF_BATCH_MAX)) {
         return false;
@@ -160,8 +164,9 @@ static bool run(struct rf_forward *f, const struct options *o, int32_t *seq)
         }
         /* two batches to warm up, then from position P (or C) again */
         if (o->context > 0) {
-            if (!rf_forward_seek(f, o->context) || time_batches(f, seq + o->position, n, 2) < 0.0 ||
-                !rf_forward_seek(f, o->context)) {
+            if (!rf_inkling_forward_seek(f, o->context) ||
+                time_batches(f, seq + o->position, n, 2) < 0.0 ||
+                !rf_inkling_forward_seek(f, o->context)) {
                 return false;
             }
         } else if (!fill(f, seq, o->position) || time_batches(f, seq + o->position, n, 2) < 0.0 ||
@@ -188,17 +193,17 @@ int main(int argc, char **argv)
                     stderr);
         return 2;
     }
-    struct rf_model *m = nullptr;
+    struct rf_inkling_model *m = nullptr;
     char error[256] = "";
-    if (!rf_model_load(argv[1], &m, error, sizeof error)) {
+    if (!rf_inkling_model_load(argv[1], &m, error, sizeof error)) {
         (void)fprintf(stderr, "bench_forward: %s: %s\n", argv[1], error);
         return 1;
     }
     const uint32_t last = o.context > o.position ? o.context : o.position;
-    const struct rf_forward_options fo = {.max_context = last + o.reps + 4 * RF_BATCH_MAX};
-    struct rf_forward *f = nullptr;
+    const struct rf_inkling_forward_options fo = {.max_context = last + o.reps + 4 * RF_BATCH_MAX};
+    struct rf_inkling_forward *f = nullptr;
     int status = 1;
-    if (rf_forward_create(m, &fo, &f)) {
+    if (rf_inkling_forward_create(m, &fo, &f)) {
         static int32_t seq[MAX_POSITION + RF_BATCH_MAX];
         status = run(f, &o, seq) ? 0 : 1;
         if (status == 0 && o.draft != nullptr) {
@@ -206,8 +211,8 @@ int main(int argc, char **argv)
             status = ms < 0.0 ? 1 : 0;
             printf("drafter: %.2f ms per block of 7 drafts\n", ms);
         }
-        rf_forward_free(f);
+        rf_inkling_forward_free(f);
     }
-    rf_model_free(m);
+    rf_inkling_model_free(m);
     return status;
 }

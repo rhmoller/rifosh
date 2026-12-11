@@ -40,7 +40,7 @@ enum {
     TOP = 16,
     WINDOW = 1024, /* the window layers' keys */
     MAX_STEPS = 1 << 12,
-    MAX_PROMPT = RF_PREFILL_MAX,
+    MAX_PROMPT = RF_INKLING_PREFILL_MAX,
 };
 
 /* A margin below this is a near tie, where float differences may pick either token. Measured
@@ -85,7 +85,7 @@ static bool parse_top(const char *s, struct top *t)
     for (int i = 0; i < TOP; i++) {
         char *end = nullptr;
         t->id[i] = (int32_t)strtol(s, &end, 10);
-        if (end == s || *end != ':' || t->id[i] < 0 || t->id[i] >= RF_VOCAB) {
+        if (end == s || *end != ':' || t->id[i] < 0 || t->id[i] >= RF_INKLING_VOCAB) {
             return false;
         }
         s = end + 1;
@@ -160,9 +160,9 @@ static const struct long_dump *load_dump(const char *name)
     return &d;
 }
 
-static const struct rf_model *load_model(void)
+static const struct rf_inkling_model *load_model(void)
 {
-    static struct rf_model *model = nullptr;
+    static struct rf_inkling_model *model = nullptr;
     if (model != nullptr) {
         return model;
     }
@@ -174,7 +174,7 @@ static const struct rf_model *load_model(void)
         RF_SKIP("no GPU");
     }
     char error[256] = "";
-    if (!rf_model_load(path, &model, error, sizeof error)) {
+    if (!rf_inkling_model_load(path, &model, error, sizeof error)) {
         rf_test_fail(__FILE__, __LINE__, "loading %s: %s", path, error);
         return nullptr;
     }
@@ -235,29 +235,30 @@ static void compare(struct stats *s, const struct long_dump *d, size_t step, con
 }
 
 /* Feeds llama.cpp's tokens and compares every step. */
-static void teacher_forced(const struct rf_model *m, const struct long_dump *d, bool llama_rounding,
-                           struct stats *s)
+static void teacher_forced(const struct rf_inkling_model *m, const struct long_dump *d,
+                           bool llama_rounding, struct stats *s)
 {
-    struct rf_forward *f = nullptr;
-    const struct rf_forward_options o = {.max_context = 4096, .llama_rounding = llama_rounding};
-    float *logits = malloc((size_t)RF_VOCAB * sizeof *logits);
-    if (!RF_CHECK(logits != nullptr && rf_forward_create(m, &o, &f))) {
+    struct rf_inkling_forward *f = nullptr;
+    const struct rf_inkling_forward_options o = {.max_context = 4096,
+                                                 .llama_rounding = llama_rounding};
+    float *logits = malloc((size_t)RF_INKLING_VOCAB * sizeof *logits);
+    if (!RF_CHECK(logits != nullptr && rf_inkling_forward_create(m, &o, &f))) {
         free(logits);
         return;
     }
     int32_t argmax = -1;
-    bool ok = rf_forward_prefill(f, d->prompt, (uint32_t)d->prompt_count, logits, &argmax);
+    bool ok = rf_inkling_forward_prefill(f, d->prompt, (uint32_t)d->prompt_count, logits, &argmax);
     if (ok) {
         compare(s, d, 0, logits, argmax);
     }
     for (size_t step = 1; ok && step < d->steps; step++) {
-        ok = rf_forward_batch(f, &d->next[step - 1], 1, logits, &argmax);
+        ok = rf_inkling_forward_batch(f, &d->next[step - 1], 1, logits, &argmax);
         if (ok) {
             compare(s, d, step, logits, argmax);
         }
     }
     RF_CHECK(ok);
-    rf_forward_free(f);
+    rf_inkling_forward_free(f);
     free(logits);
 }
 
@@ -294,7 +295,7 @@ static void report(const char *mode, const char *name, const struct stats *s)
  */
 static void check_teacher_forced(const char *name, bool llama_rounding)
 {
-    const struct rf_model *m = load_model();
+    const struct rf_inkling_model *m = load_model();
     const struct long_dump *d = m != nullptr ? load_dump(name) : nullptr;
     if (d == nullptr) {
         return; /* load_model or load_dump failed the test (or skipped it) */
@@ -343,16 +344,16 @@ RF_TEST(long_decode_teacher_forced_in_f32)
  */
 static void check_free_running(const char *name)
 {
-    const struct rf_model *m = load_model();
+    const struct rf_inkling_model *m = load_model();
     const struct long_dump *d = m != nullptr ? load_dump(name) : nullptr;
     if (d == nullptr) {
         return; /* load_model or load_dump failed the test (or skipped it) */
     }
-    struct rf_forward *f = nullptr;
-    const struct rf_forward_options o = {.max_context = 4096};
-    RF_REQUIRE(rf_forward_create(m, &o, &f));
+    struct rf_inkling_forward *f = nullptr;
+    const struct rf_inkling_forward_options o = {.max_context = 4096};
+    RF_REQUIRE(rf_inkling_forward_create(m, &o, &f));
     int32_t token = -1;
-    bool ok = rf_forward_prefill(f, d->prompt, (uint32_t)d->prompt_count, nullptr, &token);
+    bool ok = rf_inkling_forward_prefill(f, d->prompt, (uint32_t)d->prompt_count, nullptr, &token);
     size_t ties = 0;
     size_t first_tie = d->steps;
     for (size_t step = 0; ok && step < d->steps; step++) {
@@ -366,13 +367,13 @@ static void check_free_running(const char *name)
             first_tie = first_tie < step ? first_tie : step;
             token = d->next[step];
         }
-        ok = step + 1 == d->steps || rf_forward_batch(f, &token, 1, nullptr, &token);
+        ok = step + 1 == d->steps || rf_inkling_forward_batch(f, &token, 1, nullptr, &token);
     }
     RF_CHECK(ok);
     printf("  f32, %s, free running: %zu of %zu steps are llama.cpp's tokens; %zu near ties "
            "went the other way, the first at step %zu\n",
            name, d->steps - ties, d->steps, ties, first_tie);
-    rf_forward_free(f);
+    rf_inkling_forward_free(f);
 }
 
 RF_TEST(long_prompt_free_running_differs_only_at_near_ties)

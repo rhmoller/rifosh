@@ -37,9 +37,9 @@ enum {
     PROMPT = sizeof prompt / sizeof prompt[0]
 };
 
-static const struct rf_model *target(void)
+static const struct rf_inkling_model *target(void)
 {
-    static struct rf_model *model = nullptr;
+    static struct rf_inkling_model *model = nullptr;
     if (model != nullptr) {
         return model;
     }
@@ -51,16 +51,16 @@ static const struct rf_model *target(void)
         RF_SKIP("no GPU");
     }
     char error[256] = "";
-    if (!rf_model_load(path, &model, error, sizeof error)) {
+    if (!rf_inkling_model_load(path, &model, error, sizeof error)) {
         rf_test_fail(__FILE__, __LINE__, "loading %s: %s", path, error);
         exit(1);
     }
     return model;
 }
 
-static const struct rf_draft_model *drafter(void)
+static const struct rf_inkling_draft_model *drafter(void)
 {
-    static struct rf_draft_model *model = nullptr;
+    static struct rf_inkling_draft_model *model = nullptr;
     if (model != nullptr) {
         return model;
     }
@@ -70,7 +70,7 @@ static const struct rf_draft_model *drafter(void)
     }
     (void)target();
     char error[256] = "";
-    if (!rf_draft_model_load(path, &model, error, sizeof error)) {
+    if (!rf_inkling_draft_model_load(path, &model, error, sizeof error)) {
         rf_test_fail(__FILE__, __LINE__, "loading %s: %s", path, error);
         exit(1);
     }
@@ -85,31 +85,32 @@ static void must(bool ok, const char *what)
     }
 }
 
-static struct rf_forward *create_target(bool features)
+static struct rf_inkling_forward *create_target(bool features)
 {
-    const struct rf_forward_options o = {
-        .max_context = CONTEXT, .features = features, .feature_visits = {5, 23, 41, RF_VISITS}};
-    struct rf_forward *f = nullptr;
-    must(rf_forward_create(target(), &o, &f), "rf_forward_create");
+    const struct rf_inkling_forward_options o = {.max_context = CONTEXT,
+                                                 .features = features,
+                                                 .feature_visits = {5, 23, 41, RF_INKLING_VISITS}};
+    struct rf_inkling_forward *f = nullptr;
+    must(rf_inkling_forward_create(target(), &o, &f), "rf_inkling_forward_create");
     return f;
 }
 
 /* Plain greedy decoding, one token at a time. */
 static void greedy(int32_t *out)
 {
-    struct rf_forward *f = create_target(false);
+    struct rf_inkling_forward *f = create_target(false);
     int32_t ids[RF_BATCH_MAX] = {0};
     int32_t next = 0;
     for (uint32_t at = 0; at < PROMPT; at += RF_BATCH_MAX) {
         const uint32_t n = PROMPT - at < RF_BATCH_MAX ? PROMPT - at : RF_BATCH_MAX;
-        must(rf_forward_batch(f, prompt + at, n, nullptr, ids), "prompt");
+        must(rf_inkling_forward_batch(f, prompt + at, n, nullptr, ids), "prompt");
         next = ids[n - 1];
     }
     for (int i = 0; i < STEPS; i++) {
         out[i] = next;
-        must(rf_forward_batch(f, &next, 1, nullptr, &next), "decode");
+        must(rf_inkling_forward_batch(f, &next, 1, nullptr, &next), "decode");
     }
-    rf_forward_free(f);
+    rf_inkling_forward_free(f);
 }
 
 struct collected {
@@ -129,16 +130,16 @@ static bool collect(void *ctx, int32_t token)
 
 static struct rf_spec_stats speculate(uint32_t n_draft, float p_min, struct collected *out)
 {
-    struct rf_forward *f = create_target(true);
-    struct rf_draft *d = nullptr;
-    must(rf_draft_create(drafter(), target(), CONTEXT, &d), "rf_draft_create");
+    struct rf_inkling_forward *f = create_target(true);
+    struct rf_inkling_draft *d = nullptr;
+    must(rf_inkling_draft_create(drafter(), target(), CONTEXT, &d), "rf_inkling_draft_create");
     struct rf_spec_stats stats;
     *out = (struct collected){0};
     must(
         rf_inkling_spec_generate(f, d, prompt, PROMPT, STEPS, n_draft, p_min, collect, out, &stats),
         "rf_inkling_spec_generate");
-    rf_draft_free(d);
-    rf_forward_free(f);
+    rf_inkling_draft_free(d);
+    rf_inkling_forward_free(f);
     return stats;
 }
 
@@ -206,9 +207,9 @@ RF_TEST(stopping_and_going_on_gives_the_same_tokens)
     greedy(want);
     static const uint32_t stops[] = {1, 2, 9, 17, 40};
     for (size_t i = 0; i < sizeof stops / sizeof stops[0]; i++) {
-        struct rf_forward *f = create_target(true);
-        struct rf_draft *d = nullptr;
-        must(rf_draft_create(drafter(), target(), CONTEXT, &d), "rf_draft_create");
+        struct rf_inkling_forward *f = create_target(true);
+        struct rf_inkling_draft *d = nullptr;
+        must(rf_inkling_draft_create(drafter(), target(), CONTEXT, &d), "rf_inkling_draft_create");
         struct rf_spec_stats st;
         struct stopping got = {.stop_after = stops[i]};
         must(rf_inkling_spec_generate(f, d, prompt, PROMPT, STEPS, 7, 0.0f, collect_until, &got,
@@ -216,8 +217,8 @@ RF_TEST(stopping_and_going_on_gives_the_same_tokens)
              "first part");
         RF_CHECK_UINT_EQ(got.n, stops[i]);
         /* the target and the drafter hold the prompt and all but the last emitted token */
-        RF_CHECK_UINT_EQ(rf_forward_position(f), PROMPT + got.n - 1);
-        RF_CHECK_UINT_EQ(rf_draft_position(d), rf_forward_position(f));
+        RF_CHECK_UINT_EQ(rf_inkling_forward_position(f), PROMPT + got.n - 1);
+        RF_CHECK_UINT_EQ(rf_inkling_draft_position(d), rf_inkling_forward_position(f));
         /* go on, with the last one as the prompt */
         const uint32_t first = got.n;
         got.stop_after = STEPS;
@@ -232,8 +233,8 @@ RF_TEST(stopping_and_going_on_gives_the_same_tokens)
                 break;
             }
         }
-        rf_draft_free(d);
-        rf_forward_free(f);
+        rf_inkling_draft_free(d);
+        rf_inkling_forward_free(f);
     }
 }
 
@@ -264,65 +265,67 @@ RF_TEST(a_pass_injected_at_once_drafts_as_eight_at_a_time)
     enum {
         PASS = 20
     };
-    static_assert((size_t)PASS <= (size_t)PROMPT && (size_t)PASS % RF_DRAFT_BLOCK != 0);
-    struct rf_forward *f = create_target(true);
-    must(rf_forward_prefill(f, prompt, PASS, nullptr, nullptr), "prefill");
-    const float *features = rf_forward_features(f);
-    int32_t drafts[2][RF_DRAFT_BLOCK] = {0};
+    static_assert((size_t)PASS <= (size_t)PROMPT && (size_t)PASS % RF_INKLING_DRAFT_BLOCK != 0);
+    struct rf_inkling_forward *f = create_target(true);
+    must(rf_inkling_forward_prefill(f, prompt, PASS, nullptr, nullptr), "prefill");
+    const float *features = rf_inkling_forward_features(f);
+    int32_t drafts[2][RF_INKLING_DRAFT_BLOCK] = {0};
     uint32_t made[2] = {0};
     for (int once = 0; once < 2; once++) {
-        struct rf_draft *d = nullptr;
-        must(rf_draft_create(drafter(), target(), CONTEXT, &d), "rf_draft_create");
-        const uint32_t step = once != 0 ? PASS : RF_DRAFT_BLOCK;
+        struct rf_inkling_draft *d = nullptr;
+        must(rf_inkling_draft_create(drafter(), target(), CONTEXT, &d), "rf_inkling_draft_create");
+        const uint32_t step = once != 0 ? PASS : RF_INKLING_DRAFT_BLOCK;
         for (uint32_t t0 = 0; t0 < PASS; t0 += step) {
             const uint32_t n = PASS - t0 < step ? PASS - t0 : step;
-            RF_CHECK(rf_draft_inject(d, features + (size_t)t0 * RF_FEATURES * RF_HIDDEN, n));
+            RF_CHECK(rf_inkling_draft_inject(
+                d, features + (size_t)t0 * RF_INKLING_FEATURES * RF_INKLING_HIDDEN, n));
         }
-        RF_CHECK_UINT_EQ(rf_draft_position(d), PASS);
-        RF_CHECK(
-            rf_draft_block(d, prompt[PASS], RF_DRAFT_BLOCK - 1, 0.0f, drafts[once], &made[once]));
-        rf_draft_free(d);
+        RF_CHECK_UINT_EQ(rf_inkling_draft_position(d), PASS);
+        RF_CHECK(rf_inkling_draft_block(d, prompt[PASS], RF_INKLING_DRAFT_BLOCK - 1, 0.0f,
+                                        drafts[once], &made[once]));
+        rf_inkling_draft_free(d);
     }
     RF_CHECK_UINT_EQ(made[1], made[0]);
     for (uint32_t i = 0; i < made[0] && i < made[1]; i++) {
         RF_CHECK_UINT_EQ((uint32_t)drafts[1][i], (uint32_t)drafts[0][i]);
     }
-    rf_forward_free(f);
+    rf_inkling_forward_free(f);
 }
 
 RF_TEST(the_drafter_refuses_bad_calls)
 {
-    struct rf_draft *d = nullptr;
-    must(rf_draft_create(drafter(), target(), CONTEXT, &d), "rf_draft_create");
-    int32_t drafts[RF_DRAFT_BLOCK];
+    struct rf_inkling_draft *d = nullptr;
+    must(rf_inkling_draft_create(drafter(), target(), CONTEXT, &d), "rf_inkling_draft_create");
+    int32_t drafts[RF_INKLING_DRAFT_BLOCK];
     uint32_t made = 0;
-    RF_CHECK(!rf_draft_block(d, 1000, 3, 0.0f, drafts, &made)); /* nothing injected yet */
-    struct rf_forward *f = create_target(true);
-    must(rf_forward_batch(f, prompt, 5, nullptr, nullptr), "prompt");
-    RF_CHECK(rf_draft_inject(d, rf_forward_features(f), 5));
-    RF_CHECK_UINT_EQ(rf_draft_position(d), 5);
-    RF_CHECK(!rf_draft_block(d, 1000, 0, 0.0f, drafts, &made));
-    RF_CHECK(!rf_draft_block(d, 1000, RF_DRAFT_BLOCK, 0.0f, drafts, &made));
-    RF_CHECK(!rf_draft_block(d, -1, 3, 0.0f, drafts, &made));
-    RF_CHECK(!rf_draft_block(d, RF_VOCAB, 3, 0.0f, drafts, &made));
-    RF_CHECK(!rf_draft_block(d, 1000, 3, -0.1f, drafts, &made));
-    RF_CHECK(!rf_draft_block(d, 1000, 3, 1.5f, drafts, &made));
-    RF_CHECK(!rf_draft_block(d, 1000, 3, 0.0f, drafts, nullptr));
-    RF_CHECK(!rf_draft_inject(d, rf_forward_features(f), 0));
-    RF_CHECK(!rf_draft_inject(d, rf_forward_features(f), CONTEXT - 4)); /* one too many */
-    RF_CHECK(rf_draft_block(d, 1000, 3, 0.0f, drafts, &made));
+    RF_CHECK(!rf_inkling_draft_block(d, 1000, 3, 0.0f, drafts, &made)); /* nothing injected yet */
+    struct rf_inkling_forward *f = create_target(true);
+    must(rf_inkling_forward_batch(f, prompt, 5, nullptr, nullptr), "prompt");
+    RF_CHECK(rf_inkling_draft_inject(d, rf_inkling_forward_features(f), 5));
+    RF_CHECK_UINT_EQ(rf_inkling_draft_position(d), 5);
+    RF_CHECK(!rf_inkling_draft_block(d, 1000, 0, 0.0f, drafts, &made));
+    RF_CHECK(!rf_inkling_draft_block(d, 1000, RF_INKLING_DRAFT_BLOCK, 0.0f, drafts, &made));
+    RF_CHECK(!rf_inkling_draft_block(d, -1, 3, 0.0f, drafts, &made));
+    RF_CHECK(!rf_inkling_draft_block(d, RF_INKLING_VOCAB, 3, 0.0f, drafts, &made));
+    RF_CHECK(!rf_inkling_draft_block(d, 1000, 3, -0.1f, drafts, &made));
+    RF_CHECK(!rf_inkling_draft_block(d, 1000, 3, 1.5f, drafts, &made));
+    RF_CHECK(!rf_inkling_draft_block(d, 1000, 3, 0.0f, drafts, nullptr));
+    RF_CHECK(!rf_inkling_draft_inject(d, rf_inkling_forward_features(f), 0));
+    RF_CHECK(!rf_inkling_draft_inject(d, rf_inkling_forward_features(f),
+                                      CONTEXT - 4)); /* one too many */
+    RF_CHECK(rf_inkling_draft_block(d, 1000, 3, 0.0f, drafts, &made));
     RF_CHECK_UINT_EQ(made, 3);
     for (int i = 0; i < 3; i++) {
-        RF_CHECK(drafts[i] >= 0 && drafts[i] < RF_VOCAB);
+        RF_CHECK(drafts[i] >= 0 && drafts[i] < RF_INKLING_VOCAB);
     }
-    RF_CHECK_UINT_EQ(rf_draft_position(d), 5); /* a block injects nothing */
-    rf_draft_reset(d);
-    RF_CHECK_UINT_EQ(rf_draft_position(d), 0);
-    rf_forward_free(f);
-    rf_draft_free(d);
-    struct rf_draft_model *wrong = nullptr;
+    RF_CHECK_UINT_EQ(rf_inkling_draft_position(d), 5); /* a block injects nothing */
+    rf_inkling_draft_reset(d);
+    RF_CHECK_UINT_EQ(rf_inkling_draft_position(d), 0);
+    rf_inkling_forward_free(f);
+    rf_inkling_draft_free(d);
+    struct rf_inkling_draft_model *wrong = nullptr;
     char error[256] = "";
-    RF_CHECK(!rf_draft_model_load(getenv("RIFOSH_MODEL"), &wrong, error, sizeof error));
+    RF_CHECK(!rf_inkling_draft_model_load(getenv("RIFOSH_MODEL"), &wrong, error, sizeof error));
     RF_CHECK(strstr(error, "dflash") != nullptr);
 }
 
@@ -341,7 +344,7 @@ static float *rows_of_logits(void)
 {
     static float *rows = nullptr;
     if (rows == nullptr) {
-        rows = malloc((size_t)RF_BATCH_MAX * RF_VOCAB * sizeof *rows);
+        rows = malloc((size_t)RF_BATCH_MAX * RF_INKLING_VOCAB * sizeof *rows);
         must(rows != nullptr, "malloc");
     }
     return rows;
@@ -350,18 +353,18 @@ static float *rows_of_logits(void)
 /* Plain sampled decoding, one token at a time. */
 static void sampled(uint64_t seed, int32_t *out)
 {
-    struct rf_forward *f = create_target(false);
+    struct rf_inkling_forward *f = create_target(false);
     struct rf_sampler s;
-    must(rf_sampler_init(&s, RF_VOCAB, sampling, seed), "rf_sampler_init");
+    must(rf_sampler_init(&s, RF_INKLING_VOCAB, sampling, seed), "rf_sampler_init");
     float *logits = rows_of_logits();
     /* the prompt as the loop feeds it: a prefill pass has other bits than batches */
-    must(rf_forward_prefill(f, prompt, PROMPT, logits, nullptr), "prompt");
+    must(rf_inkling_forward_prefill(f, prompt, PROMPT, logits, nullptr), "prompt");
     for (int i = 0; i < STEPS; i++) {
         out[i] = pick(&s, logits);
-        must(rf_forward_batch(f, &out[i], 1, logits, nullptr), "decode");
+        must(rf_inkling_forward_batch(f, &out[i], 1, logits, nullptr), "decode");
     }
     rf_sampler_free(&s);
-    rf_forward_free(f);
+    rf_inkling_forward_free(f);
 }
 
 /*
@@ -372,7 +375,7 @@ static void sampled(uint64_t seed, int32_t *out)
 RF_TEST(sampled_speculation_gives_the_sampled_tokens)
 {
     (void)drafter();
-    static const uint32_t drafts[] = {1, 3, RF_DRAFT_BLOCK - 1, 7, 7, 7};
+    static const uint32_t drafts[] = {1, 3, RF_INKLING_DRAFT_BLOCK - 1, 7, 7, 7};
     static const uint32_t stops[] = {STEPS, STEPS, STEPS, 1, 9, 22};
     uint32_t accepted = 0;
     uint32_t refused = 0;
@@ -380,11 +383,12 @@ RF_TEST(sampled_speculation_gives_the_sampled_tokens)
         int32_t want[STEPS];
         sampled(seed, want);
         for (size_t run = 0; run < sizeof drafts / sizeof drafts[0]; run++) {
-            struct rf_forward *f = create_target(true);
-            struct rf_draft *d = nullptr;
-            must(rf_draft_create(drafter(), target(), CONTEXT, &d), "rf_draft_create");
+            struct rf_inkling_forward *f = create_target(true);
+            struct rf_inkling_draft *d = nullptr;
+            must(rf_inkling_draft_create(drafter(), target(), CONTEXT, &d),
+                 "rf_inkling_draft_create");
             struct rf_sampler s;
-            must(rf_sampler_init(&s, RF_VOCAB, sampling, seed), "rf_sampler_init");
+            must(rf_sampler_init(&s, RF_INKLING_VOCAB, sampling, seed), "rf_sampler_init");
             const struct rf_spec_sampler sampler = {
                 .pick = pick, .ctx = &s, .logits = rows_of_logits()};
             struct rf_spec_stats st;
@@ -393,8 +397,8 @@ RF_TEST(sampled_speculation_gives_the_sampled_tokens)
                                         collect_until, &got, &st),
                  "rf_inkling_spec_sample");
             RF_CHECK_UINT_EQ(got.n, stops[run]);
-            RF_CHECK_UINT_EQ(rf_forward_position(f), PROMPT + got.n - 1);
-            RF_CHECK_UINT_EQ(rf_draft_position(d), rf_forward_position(f));
+            RF_CHECK_UINT_EQ(rf_inkling_forward_position(f), PROMPT + got.n - 1);
+            RF_CHECK_UINT_EQ(rf_inkling_draft_position(d), rf_inkling_forward_position(f));
             accepted += st.accepted;
             refused += st.drafted - st.accepted;
             if (got.n < STEPS) { /* the rest, from what the target and the sampler hold */
@@ -413,8 +417,8 @@ RF_TEST(sampled_speculation_gives_the_sampled_tokens)
                 }
             }
             rf_sampler_free(&s);
-            rf_draft_free(d);
-            rf_forward_free(f);
+            rf_inkling_draft_free(d);
+            rf_inkling_forward_free(f);
         }
         int32_t greedy_tokens[STEPS];
         greedy(greedy_tokens);
@@ -427,9 +431,9 @@ RF_TEST(sampled_speculation_gives_the_sampled_tokens)
     printf("sampled: %u drafts kept, %u taken back\n", accepted, refused);
     RF_CHECK(accepted > 0 && refused > 0);
     /* a sampler is needed, and its pick and rows */
-    struct rf_forward *f = create_target(true);
-    struct rf_draft *d = nullptr;
-    must(rf_draft_create(drafter(), target(), CONTEXT, &d), "rf_draft_create");
+    struct rf_inkling_forward *f = create_target(true);
+    struct rf_inkling_draft *d = nullptr;
+    must(rf_inkling_draft_create(drafter(), target(), CONTEXT, &d), "rf_inkling_draft_create");
     struct rf_spec_stats st;
     struct stopping got = {.stop_after = STEPS};
     const struct rf_spec_sampler none = {.pick = nullptr, .logits = rows_of_logits()};
@@ -437,36 +441,36 @@ RF_TEST(sampled_speculation_gives_the_sampled_tokens)
                                      &st));
     RF_CHECK(
         !rf_inkling_spec_sample(f, d, prompt, PROMPT, 4, 3, 0.0f, &none, collect_until, &got, &st));
-    RF_CHECK_UINT_EQ(rf_forward_position(f), 0);
-    rf_draft_free(d);
-    rf_forward_free(f);
+    RF_CHECK_UINT_EQ(rf_inkling_forward_position(f), 0);
+    rf_inkling_draft_free(d);
+    rf_inkling_forward_free(f);
 }
 
 RF_TEST(generate_checks_its_arguments)
 {
-    struct rf_draft *d = nullptr;
-    must(rf_draft_create(drafter(), target(), CONTEXT, &d), "rf_draft_create");
+    struct rf_inkling_draft *d = nullptr;
+    must(rf_inkling_draft_create(drafter(), target(), CONTEXT, &d), "rf_inkling_draft_create");
     struct collected got = {0};
     struct rf_spec_stats s;
-    struct rf_forward *plain = create_target(false);
+    struct rf_inkling_forward *plain = create_target(false);
     RF_CHECK(!rf_inkling_spec_generate(plain, d, prompt, PROMPT, 4, 3, 0.0f, collect, &got, &s));
-    rf_forward_free(plain);
-    struct rf_forward *f = create_target(true);
+    rf_inkling_forward_free(plain);
+    struct rf_inkling_forward *f = create_target(true);
     RF_CHECK(!rf_inkling_spec_generate(f, d, prompt, 0, 4, 3, 0.0f, collect, &got, &s));
     RF_CHECK(!rf_inkling_spec_generate(f, d, prompt, PROMPT, 4, 0, 0.0f, collect, &got, &s));
-    RF_CHECK(!rf_inkling_spec_generate(f, d, prompt, PROMPT, 4, RF_DRAFT_BLOCK, 0.0f, collect, &got,
-                                       &s));
+    RF_CHECK(!rf_inkling_spec_generate(f, d, prompt, PROMPT, 4, RF_INKLING_DRAFT_BLOCK, 0.0f,
+                                       collect, &got, &s));
     /* no steps: the prompt goes in, nothing comes out */
     RF_CHECK(rf_inkling_spec_generate(f, d, prompt, PROMPT, 0, 3, 0.0f, collect, &got, &s));
     RF_CHECK_UINT_EQ(got.n, 0);
-    RF_CHECK_UINT_EQ(rf_forward_position(f), PROMPT);
+    RF_CHECK_UINT_EQ(rf_inkling_forward_position(f), PROMPT);
     /* going on from there is fine; not with the drafter somewhere else */
-    rf_draft_reset(d);
+    rf_inkling_draft_reset(d);
     RF_CHECK(!rf_inkling_spec_generate(f, d, prompt, PROMPT, 4, 3, 0.0f, collect, &got, &s));
     /* a bad p_min is the drafter's to refuse */
-    rf_forward_free(f);
+    rf_inkling_forward_free(f);
     f = create_target(true);
     RF_CHECK(!rf_inkling_spec_generate(f, d, prompt, PROMPT, 4, 3, 2.0f, collect, &got, &s));
-    rf_forward_free(f);
-    rf_draft_free(d);
+    rf_inkling_forward_free(f);
+    rf_inkling_draft_free(d);
 }

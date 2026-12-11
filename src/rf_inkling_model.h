@@ -16,41 +16,41 @@
 #include <stdint.h>
 
 enum {
-    RF_HIDDEN = 2304,
-    RF_LAYERS = 24,
-    RF_BLOCK = 6, /* attn_res.block_size: a new residual stream every 6 layers */
-    RF_CORE_FIRST = 6,
-    RF_CORE_END = 18,
-    RF_PASSES = 3,
-    RF_VISITS = 48,
-    RF_HEADS = 24,
-    RF_HEADS_KV = 8,
-    RF_HEAD_SIZE = 128,
-    RF_Q_WIDTH = RF_HEADS * RF_HEAD_SIZE,     /* 3072 */
-    RF_KV_WIDTH = RF_HEADS_KV * RF_HEAD_SIZE, /* 1024 */
-    RF_REL = 16,                              /* relative_length */
-    RF_REL_EXTENT = 1024,
-    RF_WINDOW = 1024,
-    RF_CONV = 4,
-    RF_CONV_CHANNELS = 2 * RF_KV_WIDTH + 2 * RF_HIDDEN, /* 6656 */
-    RF_EXPERTS = 128,
-    RF_EXPERTS_USED = 8,
-    RF_EXPERT_FF = 1152,
-    RF_LOOP_RANK = 64,
-    RF_LOOP_CONTROLS = 4, /* q, k, v, ffn */
-    RF_VOCAB_PADDED = 201024,
-    RF_VOCAB = 200058,
+    RF_INKLING_HIDDEN = 2304,
+    RF_INKLING_LAYERS = 24,
+    RF_INKLING_BLOCK = 6, /* attn_res.block_size: a new residual stream every 6 layers */
+    RF_INKLING_CORE_FIRST = 6,
+    RF_INKLING_CORE_END = 18,
+    RF_INKLING_PASSES = 3,
+    RF_INKLING_VISITS = 48,
+    RF_INKLING_HEADS = 24,
+    RF_INKLING_HEADS_KV = 8,
+    RF_INKLING_HEAD_SIZE = 128,
+    RF_INKLING_Q_WIDTH = RF_INKLING_HEADS * RF_INKLING_HEAD_SIZE,     /* 3072 */
+    RF_INKLING_KV_WIDTH = RF_INKLING_HEADS_KV * RF_INKLING_HEAD_SIZE, /* 1024 */
+    RF_INKLING_REL = 16,                                              /* relative_length */
+    RF_INKLING_REL_EXTENT = 1024,
+    RF_INKLING_WINDOW = 1024,
+    RF_INKLING_CONV = 4,
+    RF_INKLING_CONV_CHANNELS = 2 * RF_INKLING_KV_WIDTH + 2 * RF_INKLING_HIDDEN, /* 6656 */
+    RF_INKLING_EXPERTS = 128,
+    RF_INKLING_EXPERTS_USED = 8,
+    RF_INKLING_EXPERT_FF = 1152,
+    RF_INKLING_LOOP_RANK = 64,
+    RF_INKLING_LOOP_CONTROLS = 4, /* q, k, v, ffn */
+    RF_INKLING_VOCAB_PADDED = 201024,
+    RF_INKLING_VOCAB = 200058,
 };
 
 enum {
-    RF_CTRL_NARROW = 3, /* q, k, v */
-    RF_CTRL_GAIN_AT = RF_LOOP_RANK * 2 * RF_HIDDEN,
-    RF_CTRL_FORGET_AT = RF_CTRL_GAIN_AT + RF_HIDDEN * RF_LOOP_RANK,
-    RF_CTRL_WEIGHTS = RF_CTRL_FORGET_AT + RF_HIDDEN * RF_LOOP_RANK
+    RF_INKLING_CTRL_NARROW = 3, /* q, k, v */
+    RF_INKLING_CTRL_GAIN_AT = RF_INKLING_LOOP_RANK * 2 * RF_INKLING_HIDDEN,
+    RF_INKLING_CTRL_FORGET_AT = RF_INKLING_CTRL_GAIN_AT + RF_INKLING_HIDDEN * RF_INKLING_LOOP_RANK,
+    RF_INKLING_CTRL_WEIGHTS = RF_INKLING_CTRL_FORGET_AT + RF_INKLING_HIDDEN * RF_INKLING_LOOP_RANK
 };
 
 /* One physical layer. Float vectors are device pointers. */
-struct rf_layer {
+struct rf_inkling_layer {
     bool global; /* full attention (layers 5, 11, 17, 23), else a 1024-token window */
 
     /* Attention inputs: one depth-mix query column on window layers, three (Q, K, V) on
@@ -78,18 +78,18 @@ struct rf_layer {
     size_t down_stride;
 
     /* Core layers (6..17) only. */
-    const float *msg_query;                         /* 2304 x 4 */
-    struct rf_weight ctrl_down[RF_LOOP_CONTROLS];   /* F32, 64 x 4608 */
-    struct rf_weight ctrl_gain[RF_LOOP_CONTROLS];   /* F32, 2304 x 64 */
-    struct rf_weight ctrl_forget[RF_LOOP_CONTROLS]; /* F32, 2304 x 64 */
+    const float *msg_query;                                 /* 2304 x 4 */
+    struct rf_weight ctrl_down[RF_INKLING_LOOP_CONTROLS];   /* F32, 64 x 4608 */
+    struct rf_weight ctrl_gain[RF_INKLING_LOOP_CONTROLS];   /* F32, 2304 x 64 */
+    struct rf_weight ctrl_forget[RF_INKLING_LOOP_CONTROLS]; /* F32, 2304 x 64 */
     /* The down, gain and forget of q's, k's and v's controllers (which share a launch, and
-     * wait for memory there) as BF16, one after another (RF_CTRL_GAIN_AT, RF_CTRL_FORGET_AT),
-     * when every weight of the three controllers is a BF16 value, as the files' are: the same
-     * sums from half the bytes. All three, or all null. */
-    const uint16_t *ctrl_bf16[RF_CTRL_NARROW];
+     * wait for memory there) as BF16, one after another (RF_INKLING_CTRL_GAIN_AT,
+     * RF_INKLING_CTRL_FORGET_AT), when every weight of the three controllers is a BF16 value, as
+     * the files' are: the same sums from half the bytes. All three, or all null. */
+    const uint16_t *ctrl_bf16[RF_INKLING_CTRL_NARROW];
 };
 
-struct rf_model {
+struct rf_inkling_model {
     struct rf_gguf gguf; /* the mapped file */
     uint8_t *device;     /* the data section, on the device */
     size_t device_size;
@@ -110,16 +110,16 @@ struct rf_model {
     const float *output_res_query;
     const float *output_norm;
     struct rf_weight output; /* Q6_K, 201024 x 2304 */
-    struct rf_layer layers[RF_LAYERS];
+    struct rf_inkling_layer layers[RF_INKLING_LAYERS];
 };
 
 /*
  * Maps the file, checks it, and copies its tensors to the device. On failure returns false
  * with a message in error (if not null) and *out untouched.
  */
-[[nodiscard]] bool rf_model_load(const char *path, struct rf_model **out, char *error,
-                                 size_t error_size);
+[[nodiscard]] bool rf_inkling_model_load(const char *path, struct rf_inkling_model **out,
+                                         char *error, size_t error_size);
 
-void rf_model_free(struct rf_model *model);
+void rf_inkling_model_free(struct rf_inkling_model *model);
 
 #endif

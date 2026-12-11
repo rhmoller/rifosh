@@ -25,7 +25,7 @@ namespace
 // that version: each thread sums its elements in the same order, and group_sum_each reduces as
 // group_sum does.
 constexpr unsigned mix_per_thread = 12;
-static_assert(mix_per_thread * threads == RF_MIX_MAX_N);
+static_assert(mix_per_thread * threads == RF_INKLING_MIX_MAX_N);
 static_assert(mix_per_thread == norm_per_thread); // the mix's output goes through norm_registers
 
 // A row held in registers as rms_norm_row holds it (element threadIdx.x + j * threads), stored.
@@ -254,9 +254,9 @@ hipError_t launch_mix(const rf_mix_states &states, const float *query, uint32_t 
                       hipStream_t stream)
 {
     const rf_conv_args &c = states.conv;
-    if (states.count == 0 || states.count > RF_MIX_MAX_STATES || n > mix_per_thread * threads ||
-        (normed && n_queries > RF_MIX_MAX_COLUMNS) || states.tokens > RF_TOKENS_MAX ||
-        (states.tokens > 1 && states.stride < n) ||
+    if (states.count == 0 || states.count > RF_INKLING_MIX_MAX_STATES ||
+        n > mix_per_thread * threads || (normed && n_queries > RF_INKLING_MIX_MAX_COLUMNS) ||
+        states.tokens > RF_TOKENS_MAX || (states.tokens > 1 && states.stride < n) ||
         (c.weight != nullptr &&
          (states.tokens > 1 || n_queries != 1 || c.channels != n || c.tokens > 1 ||
           c.taps != nullptr || c.backup != nullptr || c.picked != nullptr || c.x == nullptr ||
@@ -267,7 +267,7 @@ hipError_t launch_mix(const rf_mix_states &states, const float *query, uint32_t 
     if (n_queries == 0 || n == 0) {
         return hipSuccess;
     }
-    static_assert(RF_MIX_MAX_STATES == 8);
+    static_assert(RF_INKLING_MIX_MAX_STATES == 8);
     switch (states.count) {
     case 1:
         mix_launch<1, normed>(states, query, n_queries, n, eps, scale, norm, out, stream);

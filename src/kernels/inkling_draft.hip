@@ -62,12 +62,12 @@ bool aligned16(const void *p)
 
 // --- heads: norm + rope -----------------------------------------------------------------------
 
-constexpr unsigned head = RF_DRAFT_HEAD;
+constexpr unsigned head = RF_INKLING_DRAFT_HEAD;
 constexpr unsigned half_head = head / 2;
 
 // One workgroup of 64 threads per (head, token); thread i holds elements i and i + 64, the
 // pair NeoX RoPE rotates together.
-__global__ __launch_bounds__(half_head) void heads_kernel(rf_draft_heads_args a)
+__global__ __launch_bounds__(half_head) void heads_kernel(rf_inkling_draft_heads_args a)
 {
     __shared__ float slots[half_head / wave];
     const unsigned h = blockIdx.x;
@@ -109,8 +109,8 @@ __global__ __launch_bounds__(half_head) void heads_kernel(rf_draft_heads_args a)
 
 // --- attention --------------------------------------------------------------------------------
 
-constexpr unsigned attention_chunk = RF_DRAFT_SPLIT; // keys a workgroup takes at a time
-constexpr unsigned attention_partial = head + 2;     // the sums, then m, then l
+constexpr unsigned attention_chunk = RF_INKLING_DRAFT_SPLIT; // keys a workgroup takes at a time
+constexpr unsigned attention_partial = head + 2;             // the sums, then m, then l
 constexpr unsigned attention_max_splits = 32;
 constexpr unsigned attention_parts = threads / (head / 2); // threads per dimension pair
 static_assert(attention_chunk == threads);
@@ -139,7 +139,7 @@ uint32_t attention_splits(uint32_t keys)
 // One slice writes out; more leave (sums, m, l) for the combine.
 // Dimensions d, d + 1 of query head h of token t: the output, or with several slices this
 // slice's partial sums (and m, l with d = 0).
-__device__ void write_attention(const rf_draft_attention_args &a, unsigned h, unsigned t,
+__device__ void write_attention(const rf_inkling_draft_attention_args &a, unsigned h, unsigned t,
                                 unsigned d, float s0, float s1, float m, float l)
 {
     if (gridDim.y == 1) {
@@ -294,7 +294,7 @@ template <unsigned Q> __device__ void draft_add_parts(float *lds, float (&acc)[Q
 //      part, part + 4, ... (4 bytes of each value row a thread).
 // One slice writes out; more leave (sums, m, l) for the combine.
 template <unsigned Q>
-__global__ __launch_bounds__(threads) void draft_attention_kernel(rf_draft_attention_args a,
+__global__ __launch_bounds__(threads) void draft_attention_kernel(rf_inkling_draft_attention_args a,
                                                                   uint32_t per_split)
 {
     static_assert(2 * head == attention_chunk); // lds holds the parts' sums at the end
@@ -345,8 +345,9 @@ __global__ __launch_bounds__(threads) void draft_attention_kernel(rf_draft_atten
 }
 
 // Workgroup (h, t): the splits of query head h of token t added up.
-__global__ __launch_bounds__(head) void draft_attention_combine_kernel(rf_draft_attention_args a,
-                                                                       uint32_t splits)
+__global__
+__launch_bounds__(head) void draft_attention_combine_kernel(rf_inkling_draft_attention_args a,
+                                                            uint32_t splits)
 {
     const unsigned h = blockIdx.x;
     const unsigned t = blockIdx.y;
@@ -397,7 +398,7 @@ __global__ void feature_mix_kernel(const float *x, uint32_t count, mix_weights m
 
 // --- Markov head ------------------------------------------------------------------------------
 
-constexpr unsigned rank = RF_DRAFT_RANK;
+constexpr unsigned rank = RF_INKLING_DRAFT_RANK;
 
 // Workgroup r computes rows r, rank + r and 2 rank + r of the joint projection, then channel
 // r of the state. Thread i takes the input pairs 2i, 2i + 512, ...
@@ -718,7 +719,8 @@ __launch_bounds__(pick_final_threads) void markov_pick_final_kernel(rf_markov_pi
 
 } // namespace
 
-extern "C" hipError_t rf_draft_heads(const rf_draft_heads_args *args, hipStream_t stream)
+extern "C" hipError_t rf_inkling_draft_heads(const rf_inkling_draft_heads_args *args,
+                                             hipStream_t stream)
 {
     if (args == nullptr || args->x == nullptr || args->heads == 0 || args->tokens == 0 ||
         args->tokens > RF_BATCH_MAX || (args->out == nullptr && args->cache == nullptr) ||
@@ -732,13 +734,14 @@ extern "C" hipError_t rf_draft_heads(const rf_draft_heads_args *args, hipStream_
     return hipGetLastError();
 }
 
-extern "C" hipError_t rf_draft_attention(const rf_draft_attention_args *args, hipStream_t stream)
+extern "C" hipError_t rf_inkling_draft_attention(const rf_inkling_draft_attention_args *args,
+                                                 hipStream_t stream)
 {
     if (args == nullptr || args->q == nullptr || args->k_cache == nullptr ||
         args->v_cache == nullptr || args->out == nullptr || args->heads == 0 ||
         args->heads_kv == 0 || args->heads % args->heads_kv != 0 || args->tokens == 0 ||
         args->tokens > RF_BATCH_MAX || args->key_hi <= args->key_lo ||
-        args->key_hi - args->key_lo > RF_DRAFT_MAX_KEYS ||
+        args->key_hi - args->key_lo > RF_INKLING_DRAFT_MAX_KEYS ||
         (args->tokens > 1 && (args->q_stride < static_cast<size_t>(args->heads) * head ||
                               args->out_stride < static_cast<size_t>(args->heads) * head))) {
         return hipErrorInvalidValue;
@@ -747,10 +750,10 @@ extern "C" hipError_t rf_draft_attention(const rf_draft_attention_args *args, hi
     const uint32_t splits = attention_splits(keys);
     const uint32_t per_split = attention_per_split(keys);
     const uint32_t queries = args->heads / args->heads_kv * args->tokens;
-    if (queries > RF_DRAFT_MAX_QUERIES ||
-        (splits > 1 &&
-         (args->partials == nullptr ||
-          args->partial_floats < rf_draft_attention_partials(args->heads, args->tokens, keys)))) {
+    if (queries > RF_INKLING_DRAFT_MAX_QUERIES ||
+        (splits > 1 && (args->partials == nullptr ||
+                        args->partial_floats < rf_inkling_draft_attention_partials(
+                                                   args->heads, args->tokens, keys)))) {
         return hipErrorInvalidValue;
     }
     const dim3 grid(args->heads_kv, splits);
@@ -761,7 +764,7 @@ extern "C" hipError_t rf_draft_attention(const rf_draft_attention_args *args, hi
     } else if (queries <= 12) {
         draft_attention_kernel<12><<<grid, threads, 0, stream>>>(*args, per_split);
     } else {
-        draft_attention_kernel<RF_DRAFT_MAX_QUERIES>
+        draft_attention_kernel<RF_INKLING_DRAFT_MAX_QUERIES>
             <<<grid, threads, 0, stream>>>(*args, per_split);
     }
     if (splits > 1) {
@@ -771,7 +774,8 @@ extern "C" hipError_t rf_draft_attention(const rf_draft_attention_args *args, hi
     return hipGetLastError();
 }
 
-extern "C" size_t rf_draft_attention_partials(uint32_t heads, uint32_t tokens, uint32_t keys)
+extern "C" size_t rf_inkling_draft_attention_partials(uint32_t heads, uint32_t tokens,
+                                                      uint32_t keys)
 {
     const size_t splits = attention_splits(keys);
     return splits * tokens * heads * attention_partial;

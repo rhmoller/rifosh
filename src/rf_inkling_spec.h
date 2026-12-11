@@ -22,8 +22,8 @@ enum {
 
 /*
  * rf_spec_run for the target, which must have been created with features on (feature_visits
- * 5, 23, 41, RF_VISITS), and the drafter: up to `steps` greedy tokens through emit, drafting
- * up to n_draft (1 to RF_DRAFT_BLOCK - 1) at a time.
+ * 5, 23, 41, RF_INKLING_VISITS), and the drafter: up to `steps` greedy tokens through emit,
+ * drafting up to n_draft (1 to RF_INKLING_DRAFT_BLOCK - 1) at a time.
  *
  * The target and the drafter must be at the same position: 0 (the drafter is reset), or where
  * an earlier call left them, to go on from there (the prompt then continues what they hold).
@@ -31,14 +31,15 @@ enum {
  *
  * False on a bad argument, a HIP error or a full context; the tokens emitted until then stand.
  */
-[[nodiscard]] bool rf_inkling_spec_generate(struct rf_forward *f, struct rf_draft *d,
-                                            const int32_t *prompt, size_t n_prompt, uint32_t steps,
-                                            uint32_t n_draft, float p_min, rf_emit_fn emit,
-                                            void *ctx, struct rf_spec_stats *stats);
+[[nodiscard]] bool rf_inkling_spec_generate(struct rf_inkling_forward *f,
+                                            struct rf_inkling_draft *d, const int32_t *prompt,
+                                            size_t n_prompt, uint32_t steps, uint32_t n_draft,
+                                            float p_min, rf_emit_fn emit, void *ctx,
+                                            struct rf_spec_stats *stats);
 
-/* The same with a sampler (logits: RF_BATCH_MAX x RF_VOCAB floats): the tokens of plain
+/* The same with a sampler (logits: RF_BATCH_MAX x RF_INKLING_VOCAB floats): the tokens of plain
  * decoding with it. */
-[[nodiscard]] bool rf_inkling_spec_sample(struct rf_forward *f, struct rf_draft *d,
+[[nodiscard]] bool rf_inkling_spec_sample(struct rf_inkling_forward *f, struct rf_inkling_draft *d,
                                           const int32_t *prompt, size_t n_prompt, uint32_t steps,
                                           uint32_t n_draft, float p_min,
                                           const struct rf_spec_sampler *sampler, rf_emit_fn emit,

@@ -20,13 +20,14 @@ extern "C" {
 #endif
 
 enum {
-    RF_CONV_BACKUP = 3 + RF_BATCH_MAX /* floats per channel of a convolution backup */
+    RF_INKLING_CONV_BACKUP = 3 + RF_BATCH_MAX /* floats per channel of a convolution backup */
 };
 
-/* The states of a depth mix: up to RF_MIX_MAX_STATES vectors of at most RF_MIX_MAX_N floats. */
+/* The states of a depth mix: up to RF_INKLING_MIX_MAX_STATES vectors of at most
+ * RF_INKLING_MIX_MAX_N floats. */
 enum {
-    RF_MIX_MAX_STATES = 8,
-    RF_MIX_MAX_N = 3072
+    RF_INKLING_MIX_MAX_STATES = 8,
+    RF_INKLING_MIX_MAX_N = 3072
 };
 
 struct rf_conv_args {
@@ -50,7 +51,7 @@ struct rf_conv_args {
 };
 
 struct rf_mix_states {
-    const float *state[RF_MIX_MAX_STATES];
+    const float *state[RF_INKLING_MIX_MAX_STATES];
     uint32_t count;
     uint32_t tokens; /* 0 or 1: one token; more: token t's states at state[i] + t * stride */
     size_t stride;   /* at least n */
@@ -69,22 +70,22 @@ struct rf_mix_states {
  *   p     = softmax_i(scale * (s_i . q))  (ggml_soft_max_ext)
  *   out_j = sum_i p_i s_i                 n floats, at out + j * n
  */
-/* Invalid value for no states, more than RF_MIX_MAX_STATES, or n over RF_MIX_MAX_N. Up to
- * RF_TOKENS_MAX tokens. */
+/* Invalid value for no states, more than RF_INKLING_MIX_MAX_STATES, or n over RF_INKLING_MIX_MAX_N.
+ * Up to RF_TOKENS_MAX tokens. */
 [[nodiscard]] hipError_t rf_mix(struct rf_mix_states states, const float *query, uint32_t n_queries,
                                 uint32_t n, float eps, float scale, float *out, hipStream_t stream);
 
 /*
  * rf_mix, then each output column through rms_norm (rf_rms_norm's arithmetic, so the same
  * bits): column j by norm->weight[j] (null: no weight) with norm->eps. At most
- * RF_MIX_MAX_COLUMNS columns.
+ * RF_INKLING_MIX_MAX_COLUMNS columns.
  */
 enum {
-    RF_MIX_MAX_COLUMNS = 4
+    RF_INKLING_MIX_MAX_COLUMNS = 4
 };
 
 struct rf_norm_after {
-    const float *weight[RF_MIX_MAX_COLUMNS];
+    const float *weight[RF_INKLING_MIX_MAX_COLUMNS];
     float eps;
     /* null, or also each output as f16 (the f32 value rounded): column j of token t at
      * out16 + (j * tokens + t) * n, each column's tokens n apart */
@@ -116,7 +117,7 @@ struct rf_loop_controller_args {
     float *out;            /* tokens x n */
     size_t cur_stride;     /* floats from one token's cur to the next; 0: n */
     size_t message_stride; /* the same for message */
-    /* Optional, for up to RF_BATCH_MAX tokens: RF_CONTROL_COUNTERS device words, all 0 at
+    /* Optional, for up to RF_BATCH_MAX tokens: RF_INKLING_CONTROL_COUNTERS device words, all 0 at
      * first and left 0, which make it one launch (one launch at a time per counters). */
     uint32_t *counters;
     /* Optional: also normed = rf_rms_norm(out, norm_weight, norm_eps), tokens x n (not out);
@@ -137,15 +138,15 @@ struct rf_loop_controller_args {
 };
 
 enum {
-    RF_CONTROL_COUNTERS = 96, /* three 128-byte lines */
-    RF_CONTROLLERS_MAX = 3
+    RF_INKLING_CONTROL_COUNTERS = 96, /* three 128-byte lines */
+    RF_INKLING_CONTROLLERS_MAX = 3
 };
 
 [[nodiscard]] hipError_t rf_loop_controller(const struct rf_loop_controller_args *args,
                                             hipStream_t stream);
 
 /*
- * Up to RF_CONTROLLERS_MAX independent controllers, each as rf_loop_controller runs it (the
+ * Up to RF_INKLING_CONTROLLERS_MAX independent controllers, each as rf_loop_controller runs it (the
  * same bits). With counters (each its own) and the same n, tokens (at most RF_BATCH_MAX) and
  * norm or not, they share one launch; otherwise they run one after another.
  *
@@ -177,7 +178,7 @@ enum {
  *   sum = base + y                                         if sum is not null (no taps then)
  * and the history becomes [h1, h2, x]. Token t's x, y, base and sum start at t * channels;
  * its taps at taps + t * taps_stride (0: heads * 4). y may be x.
- * With backup (channels * RF_CONV_BACKUP floats), the old history and the inputs are kept
+ * With backup (channels * RF_INKLING_CONV_BACKUP floats), the old history and the inputs are kept
  * there, so that rf_conv_rollback can undo tokens of the batch; then at most RF_BATCH_MAX
  * tokens. Without, up to RF_TOKENS_MAX; more than RF_BATCH_MAX need y apart from x (then the
  * tokens go in parallel: each output reads only inputs). Every token gets the bits it gets
@@ -214,26 +215,26 @@ enum {
  *
  * q: n_head x 128, f32; caches: rows of n_head_kv x 128 f16, key j in row j, or in row
  * j % ring when ring > 0 (a sliding window's ring: ring >= window + queries - 1). Head h reads
- * kv head h / 3: n_head must be 3 n_head_kv. n_keys at most RF_ATTENTION_MAX_KEYS. (llama.cpp's
- * CPU flash attention matches with q in f32, not rounded to f16: checked against the golden
- * dump.)
+ * kv head h / 3: n_head must be 3 n_head_kv. n_keys at most RF_INKLING_ATTENTION_MAX_KEYS.
+ * (llama.cpp's CPU flash attention matches with q in f32, not rounded to f16: checked against the
+ * golden dump.)
  *
- * The keys go in chunks of RF_ATTENTION_CHUNK at fixed positions, each read once for all the
- * queries of the batch (or, with few chunks, once for each token); scratch holds each chunk's
+ * The keys go in chunks of RF_INKLING_ATTENTION_CHUNK at fixed positions, each read once for all
+ * the queries of the batch (or, with few chunks, once for each token); scratch holds each chunk's
  * partial result and counters (zero before the first launch, zero again after each) find the
  * last chunk to finish, which adds them up. A query's result does not depend on the batch
  * around it.
  *
  * Up to RF_BATCH_MAX queries take RF_BATCH_MAX x n_head_kv counters. More (up to
  * RF_TOKENS_MAX, not two-tier) go as groups of RF_BATCH_MAX side by side, each as a batch of
- * its own, as many to a launch as fit in the scratch: RF_ATTENTION_GROUPS x n_head_kv counters,
- * and at least rf_attention_scratch(n_head, keys, RF_BATCH_MAX) floats.
+ * its own, as many to a launch as fit in the scratch: RF_INKLING_ATTENTION_GROUPS x n_head_kv
+ * counters, and at least rf_attention_scratch(n_head, keys, RF_BATCH_MAX) floats.
  */
 enum {
-    RF_ATTENTION_MAX_KEYS = 1 << 20,
-    RF_ATTENTION_CHUNK = 256,
-    RF_ATTENTION_GROUPS = 64,
-    RF_HEAD_DIM = 128
+    RF_INKLING_ATTENTION_MAX_KEYS = 1 << 20,
+    RF_INKLING_ATTENTION_CHUNK = 256,
+    RF_INKLING_ATTENTION_GROUPS = 64,
+    RF_INKLING_HEAD_DIM = 128
 };
 
 /* Floats of scratch for rf_attention with up to max_keys + queries - 1 keys. */
@@ -261,7 +262,7 @@ struct rf_attention_args {
     uint32_t ring;      /* 0, or the rows of a ring cache */
     float *scratch;     /* rf_attention_scratch floats */
     size_t scratch_floats;
-    uint32_t *counters; /* RF_BATCH_MAX or RF_ATTENTION_GROUPS x n_head_kv (above) */
+    uint32_t *counters; /* RF_BATCH_MAX or RF_INKLING_ATTENTION_GROUPS x n_head_kv (above) */
     /*
      * Two-tier (rf_inkling_tier.h): null, or query i = t * n_head + h reads key j only if j is
      * among its newest `recent` keys or rf_tier_order(scores[i * scores_stride + j]) is at least
@@ -273,7 +274,7 @@ struct rf_attention_args {
     uint32_t recent;
     /*
      * With scores: null, or what the left-out keys would add, from the tier (rf_tier_tail,
-     * RF_TIER_TAIL floats a query i, the layout of a chunk's partial): added in after the
+     * RF_INKLING_TIER_TAIL floats a query i, the layout of a chunk's partial): added in after the
      * keys read exactly.
      */
     const float *tail;
@@ -394,14 +395,13 @@ struct rf_router_f32_args {
  *       rows of router.k a expert),
  *   out = down with the router-weighted sum as rf_moe_matvec_sum_* (down Q8_0 or Q5_0,
  *       router.k rows of ff).
- * Its phases wait for each other through `counters`, RF_MOE_DECODE_COUNTERS device words, all
- * 0 at first and left as the kernel needs them; `launch` must not be 0 and must differ from
- * the previous launch's on the same counters (a launch count). One launch at a time per
- * buffer. That relies on the GPU starting a kernel's workgroups in order of their index, as
- * AMD GPUs do.
+ * Its phases wait for each other through `counters`, RF_INKLING_MOE_DECODE_COUNTERS device words,
+ * all 0 at first and left as the kernel needs them; `launch` must not be 0 and must differ from the
+ * previous launch's on the same counters (a launch count). One launch at a time per buffer. That
+ * relies on the GPU starting a kernel's workgroups in order of their index, as AMD GPUs do.
  */
 enum {
-    RF_MOE_DECODE_COUNTERS = 2048
+    RF_INKLING_MOE_DECODE_COUNTERS = 2048
 };
 
 struct rf_moe_decode_args {

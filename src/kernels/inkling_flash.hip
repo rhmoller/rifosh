@@ -31,7 +31,7 @@ using float8 = float __attribute__((ext_vector_type(8)));
 using rf_device::sigmoid;
 using rf_device::wave;
 
-constexpr unsigned dim = RF_HEAD_DIM;
+constexpr unsigned dim = RF_INKLING_HEAD_DIM;
 constexpr unsigned group = 3; // query heads per KV head
 constexpr unsigned tile_tokens = 32;
 constexpr unsigned token_blocks = tile_tokens / 16;
@@ -41,7 +41,7 @@ constexpr unsigned tile_keys = 64;
 constexpr unsigned key_blocks = tile_keys / 16;
 constexpr unsigned k_row = dim + 8;       // halves; padding spreads LDS banks
 constexpr unsigned v_row = tile_keys + 8; // halves
-constexpr unsigned max_rel = 16;          // RF_REL
+constexpr unsigned max_rel = 16;          // RF_INKLING_REL
 
 // out * sigmoid(gate), rounded to f32 (for gated16: f32_rounded.h)
 __device__ float gate_value(float out, float gate)
@@ -274,7 +274,7 @@ extern "C" hipError_t rf_attention_prefill(const rf_attention_args *args, hipStr
     const rf_attention_args &a = *args;
     const uint32_t queries = a.n_queries > 0 ? a.n_queries : 1;
     if (a.n_keys == 0 || queries > RF_TOKENS_MAX ||
-        a.n_keys + queries - 1 > RF_ATTENTION_MAX_KEYS || a.n_head_kv == 0 ||
+        a.n_keys + queries - 1 > RF_INKLING_ATTENTION_MAX_KEYS || a.n_head_kv == 0 ||
         a.n_head != group * a.n_head_kv || a.n_rel > max_rel || a.scores != nullptr ||
         (a.out == nullptr && a.gate == nullptr) || (a.gated16 != nullptr && a.gate == nullptr) ||
         (a.ring > 0 && (a.window == 0 || a.ring < a.window + queries - 1))) {

@@ -205,7 +205,7 @@ static void reference_heads(const float *x, uint32_t heads, const float *weight,
                             float base, uint32_t pos, double *out)
 {
     enum : uint32_t {
-        D = RF_DRAFT_HEAD
+        D = RF_INKLING_DRAFT_HEAD
     };
     for (uint32_t h = 0; h < heads; h++) {
         const float *v = x + (size_t)h * D;
@@ -237,27 +237,27 @@ static void check_heads(bool norm, float base, uint32_t pos0)
 {
     const uint32_t heads = 3;
     const uint32_t tokens = 5;
-    const size_t width = (size_t)heads * RF_DRAFT_HEAD;
+    const size_t width = (size_t)heads * RF_INKLING_DRAFT_HEAD;
     const size_t stride = width + 8;
     float *x = random_host(tokens * stride, pos0 + 1, 3.0f);
-    float *w = random_host(RF_DRAFT_HEAD, 7, 2.0f);
+    float *w = random_host(RF_INKLING_DRAFT_HEAD, 7, 2.0f);
     float *dx = to_device(x, tokens * stride * sizeof(float));
-    float *dw = to_device(w, RF_DRAFT_HEAD * sizeof(float));
+    float *dw = to_device(w, RF_INKLING_DRAFT_HEAD * sizeof(float));
     float *dout = to_device(nullptr, tokens * width * sizeof(float));
     uint16_t *dcache = to_device(nullptr, (tokens + 10) * width * sizeof(uint16_t));
-    const struct rf_draft_heads_args a = {.x = dx,
-                                          .x_stride = stride,
-                                          .heads = heads,
-                                          .tokens = tokens,
-                                          .weight = norm ? dw : nullptr,
-                                          .eps = 1e-6f,
-                                          .rope_base = base,
-                                          .pos0 = pos0,
-                                          .out = dout,
-                                          .out_stride = width,
-                                          .cache = dcache,
-                                          .cache_pos0 = 10};
-    RF_CHECK(RF_HIP_CHECK(rf_draft_heads(&a, nullptr)));
+    const struct rf_inkling_draft_heads_args a = {.x = dx,
+                                                  .x_stride = stride,
+                                                  .heads = heads,
+                                                  .tokens = tokens,
+                                                  .weight = norm ? dw : nullptr,
+                                                  .eps = 1e-6f,
+                                                  .rope_base = base,
+                                                  .pos0 = pos0,
+                                                  .out = dout,
+                                                  .out_stride = width,
+                                                  .cache = dcache,
+                                                  .cache_pos0 = 10};
+    RF_CHECK(RF_HIP_CHECK(rf_inkling_draft_heads(&a, nullptr)));
     float *got = host_alloc(tokens * width * sizeof(float));
     uint16_t *cache = host_alloc((tokens + 10) * width * sizeof(uint16_t));
     from_device(got, dout, tokens * width * sizeof(float));
@@ -293,11 +293,11 @@ RF_TEST(heads_norm_and_rotate_like_the_reference)
     check_heads(false, 0.0f, 7);
     check_heads(true, 0.0f, 7);
     float *f = to_device(nullptr, 4096);
-    struct rf_draft_heads_args a = {.x = f, .heads = 1, .tokens = 1};
-    RF_CHECK(rf_draft_heads(&a, nullptr) == hipErrorInvalidValue); /* no output */
+    struct rf_inkling_draft_heads_args a = {.x = f, .heads = 1, .tokens = 1};
+    RF_CHECK(rf_inkling_draft_heads(&a, nullptr) == hipErrorInvalidValue); /* no output */
     a.out = f;
     a.tokens = 9;
-    RF_CHECK(rf_draft_heads(&a, nullptr) == hipErrorInvalidValue);
+    RF_CHECK(rf_inkling_draft_heads(&a, nullptr) == hipErrorInvalidValue);
     release(f);
 }
 
@@ -307,8 +307,8 @@ static void check_attention(uint32_t lo, uint32_t hi, uint32_t tokens)
 {
     const uint32_t heads = 6;
     const uint32_t heads_kv = 2;
-    const size_t q_width = (size_t)heads * RF_DRAFT_HEAD;
-    const size_t kv_width = (size_t)heads_kv * RF_DRAFT_HEAD;
+    const size_t q_width = (size_t)heads * RF_INKLING_DRAFT_HEAD;
+    const size_t kv_width = (size_t)heads_kv * RF_INKLING_DRAFT_HEAD;
     float *q = random_host(tokens * q_width, 1, 1.0f);
     uint16_t *k = host_alloc(hi * kv_width * sizeof(uint16_t));
     uint16_t *v = host_alloc(hi * kv_width * sizeof(uint16_t));
@@ -323,24 +323,24 @@ static void check_attention(uint32_t lo, uint32_t hi, uint32_t tokens)
     uint16_t *dk = to_device(k, hi * kv_width * sizeof(uint16_t));
     uint16_t *dv = to_device(v, hi * kv_width * sizeof(uint16_t));
     float *dout = to_device(nullptr, tokens * q_width * sizeof(float));
-    const size_t n_partials = rf_draft_attention_partials(heads, tokens, hi - lo);
+    const size_t n_partials = rf_inkling_draft_attention_partials(heads, tokens, hi - lo);
     float *partials = to_device(nullptr, n_partials * sizeof(float));
     const float scale = 0.3f;
-    const struct rf_draft_attention_args a = {.q = dq,
-                                              .q_stride = q_width,
-                                              .k_cache = dk,
-                                              .v_cache = dv,
-                                              .key_lo = lo,
-                                              .key_hi = hi,
-                                              .heads = heads,
-                                              .heads_kv = heads_kv,
-                                              .scale = scale,
-                                              .out = dout,
-                                              .out_stride = q_width,
-                                              .tokens = tokens,
-                                              .partials = partials,
-                                              .partial_floats = n_partials};
-    RF_CHECK(RF_HIP_CHECK(rf_draft_attention(&a, nullptr)));
+    const struct rf_inkling_draft_attention_args a = {.q = dq,
+                                                      .q_stride = q_width,
+                                                      .k_cache = dk,
+                                                      .v_cache = dv,
+                                                      .key_lo = lo,
+                                                      .key_hi = hi,
+                                                      .heads = heads,
+                                                      .heads_kv = heads_kv,
+                                                      .scale = scale,
+                                                      .out = dout,
+                                                      .out_stride = q_width,
+                                                      .tokens = tokens,
+                                                      .partials = partials,
+                                                      .partial_floats = n_partials};
+    RF_CHECK(RF_HIP_CHECK(rf_inkling_draft_attention(&a, nullptr)));
     float *got = host_alloc(tokens * q_width * sizeof(float));
     from_device(got, dout, tokens * q_width * sizeof(float));
     double *s = host_alloc(hi * sizeof(double));
@@ -351,9 +351,9 @@ static void check_attention(uint32_t lo, uint32_t hi, uint32_t tokens)
             double max = -(double)INFINITY;
             for (uint32_t j = lo; j < hi; j++) {
                 double dot = 0.0;
-                for (uint32_t d = 0; d < RF_DRAFT_HEAD; d++) {
-                    dot += (double)q[t * q_width + (size_t)h * RF_DRAFT_HEAD + d] *
-                           from_half(k[j * kv_width + (size_t)g * RF_DRAFT_HEAD + d]);
+                for (uint32_t d = 0; d < RF_INKLING_DRAFT_HEAD; d++) {
+                    dot += (double)q[t * q_width + (size_t)h * RF_INKLING_DRAFT_HEAD + d] *
+                           from_half(k[j * kv_width + (size_t)g * RF_INKLING_DRAFT_HEAD + d]);
                 }
                 s[j] = dot * (double)scale;
                 max = fmax(max, s[j]);
@@ -363,12 +363,13 @@ static void check_attention(uint32_t lo, uint32_t hi, uint32_t tokens)
                 s[j] = exp(s[j] - max);
                 sum += s[j];
             }
-            for (uint32_t d = 0; d < RF_DRAFT_HEAD; d++) {
+            for (uint32_t d = 0; d < RF_INKLING_DRAFT_HEAD; d++) {
                 double o = 0.0;
                 for (uint32_t j = lo; j < hi; j++) {
-                    o += s[j] * from_half(v[j * kv_width + (size_t)g * RF_DRAFT_HEAD + d]);
+                    o += s[j] * from_half(v[j * kv_width + (size_t)g * RF_INKLING_DRAFT_HEAD + d]);
                 }
-                near(&e, d, got[t * q_width + (size_t)h * RF_DRAFT_HEAD + d], o / sum, 2.0, 2e-5);
+                near(&e, d, got[t * q_width + (size_t)h * RF_INKLING_DRAFT_HEAD + d], o / sum, 2.0,
+                     2e-5);
             }
         }
     }
@@ -398,31 +399,31 @@ RF_TEST(attention_matches_reference)
     check_attention(5, 70000, 8); /* 31 splits of 9 chunks */
     float *f = to_device(nullptr, 4096);
     uint16_t *halves = to_device(nullptr, 4096);
-    struct rf_draft_attention_args a = {.q = f,
-                                        .k_cache = halves,
-                                        .v_cache = halves,
-                                        .key_lo = 3,
-                                        .key_hi = 3,
-                                        .heads = 4,
-                                        .heads_kv = 2,
-                                        .out = f,
-                                        .tokens = 1};
-    RF_CHECK(rf_draft_attention(&a, nullptr) == hipErrorInvalidValue); /* no keys */
+    struct rf_inkling_draft_attention_args a = {.q = f,
+                                                .k_cache = halves,
+                                                .v_cache = halves,
+                                                .key_lo = 3,
+                                                .key_hi = 3,
+                                                .heads = 4,
+                                                .heads_kv = 2,
+                                                .out = f,
+                                                .tokens = 1};
+    RF_CHECK(rf_inkling_draft_attention(&a, nullptr) == hipErrorInvalidValue); /* no keys */
     a.key_hi = 4;
     a.heads_kv = 3;
-    RF_CHECK(rf_draft_attention(&a, nullptr) == hipErrorInvalidValue);
+    RF_CHECK(rf_inkling_draft_attention(&a, nullptr) == hipErrorInvalidValue);
     a.heads_kv = 2;
-    a.key_hi = 3 + RF_DRAFT_SPLIT + 1; /* two splits and no partials */
-    RF_CHECK(rf_draft_attention(&a, nullptr) == hipErrorInvalidValue);
+    a.key_hi = 3 + RF_INKLING_DRAFT_SPLIT + 1; /* two splits and no partials */
+    RF_CHECK(rf_inkling_draft_attention(&a, nullptr) == hipErrorInvalidValue);
     a.partials = f;
-    a.partial_floats = rf_draft_attention_partials(4, 1, RF_DRAFT_SPLIT + 1) - 1;
-    RF_CHECK(rf_draft_attention(&a, nullptr) == hipErrorInvalidValue);
-    a.partial_floats = rf_draft_attention_partials(4, 1, RF_DRAFT_SPLIT + 1);
-    RF_CHECK(RF_HIP_CHECK(rf_draft_attention(&a, nullptr)));
+    a.partial_floats = rf_inkling_draft_attention_partials(4, 1, RF_INKLING_DRAFT_SPLIT + 1) - 1;
+    RF_CHECK(rf_inkling_draft_attention(&a, nullptr) == hipErrorInvalidValue);
+    a.partial_floats = rf_inkling_draft_attention_partials(4, 1, RF_INKLING_DRAFT_SPLIT + 1);
+    RF_CHECK(RF_HIP_CHECK(rf_inkling_draft_attention(&a, nullptr)));
     a.key_hi = 4;
     a.heads = 8;
-    a.tokens = RF_DRAFT_MAX_QUERIES / 4 + 1; /* 4 queries a KV head per token */
-    RF_CHECK(rf_draft_attention(&a, nullptr) == hipErrorInvalidValue);
+    a.tokens = RF_INKLING_DRAFT_MAX_QUERIES / 4 + 1; /* 4 queries a KV head per token */
+    RF_CHECK(rf_inkling_draft_attention(&a, nullptr) == hipErrorInvalidValue);
     release(halves);
     release(f);
 }
@@ -490,18 +491,18 @@ static uint16_t *random_bf16(size_t n, uint64_t seed, float scale)
     return w;
 }
 
-/* The joint projection's input: [state, w1 row, hidden, f_rnn] (RF_DRAFT_RANK, RF_DRAFT_RANK,
- * n, n). */
+/* The joint projection's input: [state, w1 row, hidden, f_rnn] (RF_INKLING_DRAFT_RANK,
+ * RF_INKLING_DRAFT_RANK, n, n). */
 static void markov_input(double *x, const float *state, const uint16_t *w1_row, const float *hidden,
                          const float *f_rnn, uint32_t n)
 {
-    for (uint32_t i = 0; i < RF_DRAFT_RANK; i++) {
+    for (uint32_t i = 0; i < RF_INKLING_DRAFT_RANK; i++) {
         x[i] = (double)state[i];
-        x[RF_DRAFT_RANK + i] = from_bf16(w1_row[i]);
+        x[RF_INKLING_DRAFT_RANK + i] = from_bf16(w1_row[i]);
     }
     for (uint32_t i = 0; i < n; i++) {
-        x[2 * RF_DRAFT_RANK + i] = (double)hidden[i];
-        x[2 * RF_DRAFT_RANK + n + i] = (double)f_rnn[i];
+        x[2 * RF_INKLING_DRAFT_RANK + i] = (double)hidden[i];
+        x[2 * RF_INKLING_DRAFT_RANK + n + i] = (double)f_rnn[i];
     }
 }
 
@@ -509,7 +510,7 @@ RF_TEST(markov_step_matches_reference)
 {
     require_gpu();
     enum : uint32_t {
-        R = RF_DRAFT_RANK,
+        R = RF_INKLING_DRAFT_RANK,
         N = 512,
         VOCAB = 300,
         WIDTH = 2 * R + 2 * N
@@ -623,7 +624,7 @@ struct pick_case {
     bool quantized; /* w2 as rf_markov_w2_quantize gives it */
 };
 
-/* w: rows x RF_DRAFT_RANK, the weights the pick should see */
+/* w: rows x RF_INKLING_DRAFT_RANK, the weights the pick should see */
 static void reference_pick(const double *w, const float *bias, const float *markov,
                            const float *base, uint32_t rows, float softcap, uint32_t *best,
                            double *p, double *second_gap)
@@ -632,8 +633,8 @@ static void reference_pick(const double *w, const float *bias, const float *mark
     double max = -(double)INFINITY;
     for (uint32_t r = 0; r < rows; r++) {
         double s = 0.0;
-        for (uint32_t i = 0; i < RF_DRAFT_RANK; i++) {
-            s += w[(size_t)r * RF_DRAFT_RANK + i] * (double)markov[i];
+        for (uint32_t i = 0; i < RF_INKLING_DRAFT_RANK; i++) {
+            s += w[(size_t)r * RF_INKLING_DRAFT_RANK + i] * (double)markov[i];
         }
         l[r] = s + (double)bias[r] + (double)base[r];
         if (softcap > 0.0f) {
@@ -671,7 +672,7 @@ struct pick_device {
 static double *pick_weights(const uint16_t *w2, uint32_t rows, bool quantized,
                             struct pick_device *dev, struct rf_markov_pick_args *a)
 {
-    const size_t values = (size_t)rows * RF_DRAFT_RANK;
+    const size_t values = (size_t)rows * RF_INKLING_DRAFT_RANK;
     double *w = host_alloc(values * sizeof *w);
     if (!quantized) {
         for (size_t i = 0; i < values; i++) {
@@ -699,14 +700,14 @@ static double *pick_weights(const uint16_t *w2, uint32_t rows, bool quantized,
 static void check_pick(struct pick_case c)
 {
     const uint32_t rows = c.rows;
-    uint16_t *w2 = random_bf16((size_t)rows * RF_DRAFT_RANK, 1, 0.1f);
+    uint16_t *w2 = random_bf16((size_t)rows * RF_INKLING_DRAFT_RANK, 1, 0.1f);
     float *bias = random_host(rows, 2, 1.0f);
-    float *markov = random_host(RF_DRAFT_RANK, 3, 1.0f);
+    float *markov = random_host(RF_INKLING_DRAFT_RANK, 3, 1.0f);
     float *base = random_host(rows, 4, 20.0f);
     if (c.tie) {
         const uint32_t twin = rows - 2;
-        memcpy(w2 + (size_t)twin * RF_DRAFT_RANK, w2 + (size_t)100 * RF_DRAFT_RANK,
-               RF_DRAFT_RANK * sizeof *w2);
+        memcpy(w2 + (size_t)twin * RF_INKLING_DRAFT_RANK, w2 + (size_t)100 * RF_INKLING_DRAFT_RANK,
+               RF_INKLING_DRAFT_RANK * sizeof *w2);
         bias[twin] = bias[100];
         base[100] = 60.0f;
         base[twin] = 60.0f;
@@ -720,7 +721,7 @@ static void check_pick(struct pick_case c)
     reference_pick(w, bias, markov, base, rows, c.softcap, &want, &want_p, &gap);
     const int32_t start[2] = {-7, 0}; /* pick, stop */
     dev.floats[0] = to_device(bias, rows * sizeof(float));
-    dev.floats[1] = to_device(markov, RF_DRAFT_RANK * sizeof(float));
+    dev.floats[1] = to_device(markov, RF_INKLING_DRAFT_RANK * sizeof(float));
     dev.floats[2] = to_device(base, rows * sizeof(float));
     dev.floats[3] = to_device(nullptr, rf_markov_pick_partials(rows) * sizeof(float));
     dev.floats[4] = to_device(nullptr, sizeof(float));
@@ -788,7 +789,7 @@ RF_TEST(markov_w2_quantize_matches_ggml)
 {
     require_gpu();
     const uint32_t rows = 1001;
-    const size_t values = (size_t)rows * RF_DRAFT_RANK;
+    const size_t values = (size_t)rows * RF_INKLING_DRAFT_RANK;
     uint16_t *w2 = random_bf16(values, 9, 0.1f);
     memset(w2 + 64, 0, 32 * sizeof *w2);
     w2[5 * 32 + 7] = to_bf16(-3.0f); /* a block whose largest is negative */
@@ -821,7 +822,7 @@ RF_TEST(markov_w2_quantize_matches_ggml)
 RF_TEST(markov_pick_refuses_bad_arguments)
 {
     require_gpu();
-    uint16_t *dw2 = to_device(nullptr, (size_t)64 * RF_DRAFT_RANK * 2);
+    uint16_t *dw2 = to_device(nullptr, (size_t)64 * RF_INKLING_DRAFT_RANK * 2);
     float *dfloats = to_device(nullptr, 1024 * sizeof(float));
     int32_t *dints = to_device(nullptr, 4 * sizeof(int32_t));
     const struct rf_markov_pick_args good = {.w2 = dw2,

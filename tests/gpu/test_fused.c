@@ -119,7 +119,7 @@ enum : size_t {
 
 static void check_mix_norm(uint32_t count, uint32_t columns, uint64_t seed)
 {
-    float *states[RF_MIX_MAX_STATES] = {nullptr};
+    float *states[RF_INKLING_MIX_MAX_STATES] = {nullptr};
     struct rf_mix_states s = {.count = count};
     for (uint32_t i = 0; i < count; i++) {
         /* magnitudes far apart, as the model's streams are */
@@ -132,13 +132,13 @@ static void check_mix_norm(uint32_t count, uint32_t columns, uint64_t seed)
     float *want = random_device((size_t)columns * N, 0, 0.0f);
     float *got = random_device((size_t)columns * N, 0, 0.0f);
     struct rf_norm_after norm = {.eps = 1e-5f};
-    for (uint32_t j = 0; j < columns && j < RF_MIX_MAX_COLUMNS; j++) {
+    for (uint32_t j = 0; j < columns && j < RF_INKLING_MIX_MAX_COLUMNS; j++) {
         /* column 1 without a weight */
         norm.weight[j] = j == 1 ? nullptr : weights + (size_t)j * N;
     }
     const float scale = 1.0f / sqrtf((float)N);
     bool ok = RF_CHECK(RF_HIP_CHECK(rf_mix(s, query, columns, N, 1e-6f, scale, mixed, nullptr)));
-    for (uint32_t j = 0; ok && j < columns && j < RF_MIX_MAX_COLUMNS; j++) {
+    for (uint32_t j = 0; ok && j < columns && j < RF_INKLING_MIX_MAX_COLUMNS; j++) {
         ok = RF_CHECK(RF_HIP_CHECK(rf_rms_norm(mixed + (size_t)j * N, norm.weight[j], 1, N,
                                                norm.eps, want + (size_t)j * N, nullptr)));
     }
@@ -171,7 +171,7 @@ RF_TEST(mix_norm_is_mix_then_rms_norm)
  * normed and not. */
 static void check_mix_conv(uint32_t count, bool add, bool normed, uint64_t seed)
 {
-    float *states[RF_MIX_MAX_STATES] = {nullptr};
+    float *states[RF_INKLING_MIX_MAX_STATES] = {nullptr};
     struct rf_mix_states s = {.count = count};
     for (uint32_t i = 0; i + 1 < count; i++) {
         states[i] = random_device(N, seed + i, ldexpf(1.0f, (int)(3 * i) - 4));
@@ -510,8 +510,8 @@ static void check_conv_of_experts(uint32_t tokens)
     float *history = random_device((size_t)N * 3, 3, 2.0f);
     float *base = random_device(values, 4, 8.0f);
     float *history2 = clone(history, (size_t)N * 3 * sizeof(float));
-    float *backup = random_device((size_t)N * RF_CONV_BACKUP, 0, 0.0f);
-    float *backup2 = random_device((size_t)N * RF_CONV_BACKUP, 0, 0.0f);
+    float *backup = random_device((size_t)N * RF_INKLING_CONV_BACKUP, 0, 0.0f);
+    float *backup2 = random_device((size_t)N * RF_INKLING_CONV_BACKUP, 0, 0.0f);
     float *x = random_device(values, 0, 0.0f);
     float *y = random_device(values, 5, 1.0f); /* overwritten */
     float *want = random_device(values, 0, 0.0f);
@@ -544,7 +544,7 @@ static void check_conv_of_experts(uint32_t tokens)
         RF_CHECK(RF_HIP_CHECK(rf_short_conv(&fused, nullptr)))) {
         same_bits("convolved", y, x, values * sizeof(float));
         same_bits("history", history2, history, (size_t)N * 3 * sizeof(float));
-        same_bits("backup", backup2, backup, (size_t)N * RF_CONV_BACKUP * sizeof(float));
+        same_bits("backup", backup2, backup, (size_t)N * RF_INKLING_CONV_BACKUP * sizeof(float));
         same_bits("sum", got, want, values * sizeof(float));
     }
     void *all[] = {picked, weights, weight, history, base, history2,
@@ -661,8 +661,8 @@ RF_TEST(fused_kernels_reject_bad_arguments)
     float *d = random_device(64, 0, 0.0f);
     struct rf_mix_states one = {.count = 1, .state = {d}};
     struct rf_norm_after norm = {.eps = 1e-6f};
-    RF_CHECK(rf_mix_norm(one, d, RF_MIX_MAX_COLUMNS + 1, 4, 1e-6f, 1.0f, &norm, d, nullptr) ==
-             hipErrorInvalidValue);
+    RF_CHECK(rf_mix_norm(one, d, RF_INKLING_MIX_MAX_COLUMNS + 1, 4, 1e-6f, 1.0f, &norm, d,
+                         nullptr) == hipErrorInvalidValue);
     struct rf_attention_prep_args prep = {.heads = HEADS,
                                           .heads_kv = HEADS_KV,
                                           .n_rel = REL,

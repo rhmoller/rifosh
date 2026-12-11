@@ -4,8 +4,8 @@
  *   bench_tier MODEL TOKENS [--context C] [--steps N] [--top K[,K...]] [--reps R]
  *
  * TOKENS is a file of comma-separated token ids (llama-tokenize --ids, brackets removed). The
- * first C tokens go in as a prompt (rf_forward_prefill; the tier is kept all the same). Then,
- * for each of N steps, the same two tokens run with the tier, with the tier and its tail
+ * first C tokens go in as a prompt (rf_inkling_forward_prefill; the tier is kept all the same).
+ * Then, for each of N steps, the same two tokens run with the tier, with the tier and its tail
  * (rf_tier_tail), and exactly, from the same caches, and the first one's logits are
  * compared: top-1 agreement, KL divergence of each tier's distribution from the exact one,
  * and how often exact attention predicts the text. Then R single-token steps at position C
@@ -75,7 +75,7 @@ static bool parse_args(int argc, char **argv, struct options *o)
             continue;
         }
         const long v = strtol(argv[i + 1], nullptr, 10);
-        if (strcmp(argv[i], "--context") == 0 && v >= 1 && v <= RF_ATTENTION_MAX_KEYS / 2) {
+        if (strcmp(argv[i], "--context") == 0 && v >= 1 && v <= RF_INKLING_ATTENTION_MAX_KEYS / 2) {
             o->context = (uint32_t)v;
         } else if (strcmp(argv[i], "--steps") == 0 && v >= 1 && v <= 100000) {
             o->steps = (uint32_t)v;
@@ -123,19 +123,19 @@ static double kl_divergence(const float *exact, const float *tier, bool *same_to
 {
     size_t best_e = 0;
     size_t best_t = 0;
-    for (size_t i = 1; i < RF_VOCAB; i++) {
+    for (size_t i = 1; i < RF_INKLING_VOCAB; i++) {
         best_e = exact[i] > exact[best_e] ? i : best_e;
         best_t = tier[i] > tier[best_t] ? i : best_t;
     }
     *same_top = best_e == best_t;
     double se = 0.0;
     double st = 0.0;
-    for (size_t i = 0; i < RF_VOCAB; i++) {
+    for (size_t i = 0; i < RF_INKLING_VOCAB; i++) {
         se += exp((double)exact[i] - (double)exact[best_e]);
         st += exp((double)tier[i] - (double)tier[best_t]);
     }
     double kl = 0.0;
-    for (size_t i = 0; i < RF_VOCAB; i++) {
+    for (size_t i = 0; i < RF_INKLING_VOCAB; i++) {
         const double le = (double)exact[i] - (double)exact[best_e] - log(se);
         const double lt = (double)tier[i] - (double)tier[best_t] - log(st);
         kl += exp(le) * (le - lt);
@@ -143,12 +143,13 @@ static double kl_divergence(const float *exact, const float *tier, bool *same_to
     return kl;
 }
 
-static bool prefill(struct rf_forward *f, const int32_t *seq, uint32_t context)
+static bool prefill(struct rf_inkling_forward *f, const int32_t *seq, uint32_t context)
 {
     const double start = now();
     for (uint32_t at = 0; at < context;) {
-        const uint32_t n = context - at < RF_PREFILL_MAX ? context - at : RF_PREFILL_MAX;
-        if (!rf_forward_prefill(f, seq + at, n, nullptr, nullptr)) {
+        const uint32_t n =
+            context - at < RF_INKLING_PREFILL_MAX ? context - at : RF_INKLING_PREFILL_MAX;
+        if (!rf_inkling_forward_prefill(f, seq + at, n, nullptr, nullptr)) {
             return false;
         }
         at += n;
@@ -185,20 +186,21 @@ static void agreement_print(const struct options *o, uint32_t skip, const char *
 }
 
 /* The pair's logits with the tier (and its tail if `tail`), then back to before it. */
-static bool tiered(struct rf_forward *f, const struct options *o, const int32_t *pair, bool tail,
-                   float *logits)
+static bool tiered(struct rf_inkling_forward *f, const struct options *o, const int32_t *pair,
+                   bool tail, float *logits)
 {
-    return rf_forward_set_tier_top(f, o->top) && rf_forward_set_tier_tail(f, tail) &&
-           rf_forward_batch(f, pair, 2, logits, nullptr) && rf_forward_rewind(f, 0);
+    return rf_inkling_forward_set_tier_top(f, o->top) &&
+           rf_inkling_forward_set_tier_tail(f, tail) &&
+           rf_inkling_forward_batch(f, pair, 2, logits, nullptr) && rf_inkling_forward_rewind(f, 0);
 }
 
 /* Steps `skip` to skip + steps - 1 after the context. */
-static bool compare(struct rf_forward *f, const struct options *o, const int32_t *seq,
+static bool compare(struct rf_inkling_forward *f, const struct options *o, const int32_t *seq,
                     uint32_t skip)
 {
-    float *tier = malloc((size_t)2 * RF_VOCAB * sizeof *tier);
-    float *tail = malloc((size_t)2 * RF_VOCAB * sizeof *tail);
-    float *exact = malloc((size_t)2 * RF_VOCAB * sizeof *exact);
+    float *tier = malloc((size_t)2 * RF_INKLING_VOCAB * sizeof *tier);
+    float *tail = malloc((size_t)2 * RF_INKLING_VOCAB * sizeof *tail);
+    float *exact = malloc((size_t)2 * RF_INKLING_VOCAB * sizeof *exact);
     bool ok = tier != nullptr && tail != nullptr && exact != nullptr;
     struct agreement plain = {0};
     struct agreement with_tail = {0};
@@ -207,8 +209,8 @@ static bool compare(struct rf_forward *f, const struct options *o, const int32_t
         const int32_t *pair = seq + o->context + skip + s;
         int32_t ids[2] = {-1, -1};
         ok = tiered(f, o, pair, false, tier) && tiered(f, o, pair, true, tail) &&
-             rf_forward_set_tier_top(f, 0) && rf_forward_batch(f, pair, 2, exact, ids) &&
-             rf_forward_rewind(f, 1);
+             rf_inkling_forward_set_tier_top(f, 0) &&
+             rf_inkling_forward_batch(f, pair, 2, exact, ids) && rf_inkling_forward_rewind(f, 1);
         if (ok) {
             agreement_add(&plain, exact, tier);
             agreement_add(&with_tail, exact, tail);
@@ -226,20 +228,20 @@ static bool compare(struct rf_forward *f, const struct options *o, const int32_t
 }
 
 /* ms per single-token step at position C, with top keys (0: exact). */
-static double time_steps(struct rf_forward *f, const struct options *o, const int32_t *seq,
+static double time_steps(struct rf_inkling_forward *f, const struct options *o, const int32_t *seq,
                          uint32_t top, bool tail)
 {
-    if (!rf_forward_set_tier_top(f, top) || !rf_forward_set_tier_tail(f, tail)) {
+    if (!rf_inkling_forward_set_tier_top(f, top) || !rf_inkling_forward_set_tier_tail(f, tail)) {
         return -1.0;
     }
     double total = 0.0;
     for (uint32_t r = 0; r < o->reps + 2; r++) {
         int32_t id = 0;
-        if (!rf_forward_seek(f, o->context)) {
+        if (!rf_inkling_forward_seek(f, o->context)) {
             return -1.0;
         }
         const double start = now();
-        if (!rf_forward_batch(f, seq + o->context, 1, nullptr, &id)) {
+        if (!rf_inkling_forward_batch(f, seq + o->context, 1, nullptr, &id)) {
             return -1.0;
         }
         total += r >= 2 ? now() - start : 0.0;
@@ -248,7 +250,7 @@ static double time_steps(struct rf_forward *f, const struct options *o, const in
 }
 
 /* The comparisons, each top in turn from where the last left the caches, then the timings. */
-static bool measure(struct rf_forward *f, struct options *o, const int32_t *seq)
+static bool measure(struct rf_inkling_forward *f, struct options *o, const int32_t *seq)
 {
     for (uint32_t i = 0; i < o->n_tops; i++) {
         o->top = o->tops[i];
@@ -291,23 +293,23 @@ int main(int argc, char **argv)
         free(seq);
         return 1;
     }
-    struct rf_model *m = nullptr;
+    struct rf_inkling_model *m = nullptr;
     char error[256] = "";
-    if (!rf_model_load(argv[1], &m, error, sizeof error)) {
+    if (!rf_inkling_model_load(argv[1], &m, error, sizeof error)) {
         (void)fprintf(stderr, "bench_tier: %s: %s\n", argv[1], error);
         free(seq);
         return 1;
     }
-    const struct rf_forward_options fo = {.max_context = o.context + steps + 2 * RF_BATCH_MAX,
-                                          .tier_top = o.tops[0]};
-    struct rf_forward *f = nullptr;
+    const struct rf_inkling_forward_options fo = {
+        .max_context = o.context + steps + 2 * RF_BATCH_MAX, .tier_top = o.tops[0]};
+    struct rf_inkling_forward *f = nullptr;
     int status = 1;
-    if (rf_forward_create(m, &fo, &f) && rf_forward_set_tier_top(f, 0) &&
+    if (rf_inkling_forward_create(m, &fo, &f) && rf_inkling_forward_set_tier_top(f, 0) &&
         prefill(f, seq, o.context)) {
         status = measure(f, &o, seq) ? 0 : 1;
     }
-    rf_forward_free(f);
-    rf_model_free(m);
+    rf_inkling_forward_free(f);
+    rf_inkling_model_free(m);
     free(seq);
     return status;
 }

@@ -503,7 +503,7 @@ static void check_decode(const struct decode_case *c, uint64_t seed)
     uint8_t *down = random_weights(c->down_type, (size_t)c->experts * c->k, c->ff, seed + 1);
     float *w = random_device((size_t)c->experts * c->k, seed + 2, 0.05f);
     float *bias = random_device(c->experts, seed + 3, 0.1f);
-    uint32_t *counters = device_alloc(RF_MOE_DECODE_COUNTERS * sizeof(uint32_t));
+    uint32_t *counters = device_alloc(RF_INKLING_MOE_DECODE_COUNTERS * sizeof(uint32_t));
     struct decode_out want = decode_out(c);
     struct decode_out got = decode_out(c);
     const bool q8 = c->down_type == RF_Q8_0;
@@ -540,13 +540,13 @@ static void check_decode(const struct decode_case *c, uint64_t seed)
         release(x);
     }
     /* every counter but the first (the last launch's number) back at 0 */
-    uint32_t *host = calloc(RF_MOE_DECODE_COUNTERS, sizeof *host);
-    if (host != nullptr &&
-        RF_CHECK(RF_HIP_CHECK(hipMemcpy(host, counters, RF_MOE_DECODE_COUNTERS * sizeof *host,
-                                        hipMemcpyDeviceToHost)))) {
+    uint32_t *host = calloc(RF_INKLING_MOE_DECODE_COUNTERS, sizeof *host);
+    if (host != nullptr && RF_CHECK(RF_HIP_CHECK(hipMemcpy(
+                               host, counters, RF_INKLING_MOE_DECODE_COUNTERS * sizeof *host,
+                               hipMemcpyDeviceToHost)))) {
         RF_CHECK_UINT_EQ(host[0], 4);
         uint32_t nonzero = 0;
-        for (size_t i = 1; i < RF_MOE_DECODE_COUNTERS; i++) {
+        for (size_t i = 1; i < RF_INKLING_MOE_DECODE_COUNTERS; i++) {
             nonzero += host[i] != 0;
         }
         RF_CHECK_UINT_EQ(nonzero, 0);
@@ -578,7 +578,7 @@ RF_TEST(moe_decode_rejects_bad_arguments)
 {
     require_gpu();
     float *f = device_alloc(4096);
-    uint32_t *counters = device_alloc(RF_MOE_DECODE_COUNTERS * sizeof(uint32_t));
+    uint32_t *counters = device_alloc(RF_INKLING_MOE_DECODE_COUNTERS * sizeof(uint32_t));
     const struct rf_moe_decode_args good = {
         .router = {.weights = f,
                    .x = f,
@@ -842,7 +842,7 @@ static struct rf_loop_controller_args bf16_case_args(const struct bf16_case *k, 
         .tokens = k->tokens,
         .cur_stride = (size_t)3 * N,
         .message_stride = (size_t)4 * N,
-        .counters = k->counters + c * RF_CONTROL_COUNTERS,
+        .counters = k->counters + c * RF_INKLING_CONTROL_COUNTERS,
         .norm_weight = norm ? k->norm_weight + c * N : nullptr,
         .norm_eps = 1e-6f,
         .normed = norm ? buf[1] : nullptr};
@@ -860,8 +860,8 @@ static void check_bf16_controllers(uint32_t tokens, bool norm)
     float *cur = random_device((size_t)tokens * 3 * N, 310 + tokens, 4.0f);
     float *message = random_device((size_t)tokens * 4 * N, 320 + tokens, 1.0f);
     float *norm_weight = random_device((size_t)BF16_CONTROLLERS * N, 330, 2.0f);
-    uint32_t *counters =
-        device_alloc((size_t)RF_CONTROLLERS_MAX * RF_CONTROL_COUNTERS * sizeof(uint32_t));
+    uint32_t *counters = device_alloc((size_t)RF_INKLING_CONTROLLERS_MAX *
+                                      RF_INKLING_CONTROL_COUNTERS * sizeof(uint32_t));
     const struct bf16_case k = {.tokens = tokens,
                                 .wide = wide,
                                 .narrow = narrow,
@@ -931,10 +931,11 @@ static void check_controllers(uint32_t tokens, bool norm)
     float *message = random_device((size_t)tokens * 4 * N, 80 + tokens, 1.0f);
     float *w = random_device((size_t)3 * 3 * rank * N, 90, 0.05f);
     float *norm_weight = random_device((size_t)3 * N, 91, 2.0f);
-    uint32_t *counters =
-        device_alloc((size_t)RF_CONTROLLERS_MAX * RF_CONTROL_COUNTERS * sizeof(uint32_t));
-    (void)RF_CHECK(RF_HIP_CHECK(hipMemset(
-        counters, 0, (size_t)RF_CONTROLLERS_MAX * RF_CONTROL_COUNTERS * sizeof(uint32_t))));
+    uint32_t *counters = device_alloc((size_t)RF_INKLING_CONTROLLERS_MAX *
+                                      RF_INKLING_CONTROL_COUNTERS * sizeof(uint32_t));
+    (void)RF_CHECK(RF_HIP_CHECK(hipMemset(counters, 0,
+                                          (size_t)RF_INKLING_CONTROLLERS_MAX *
+                                              RF_INKLING_CONTROL_COUNTERS * sizeof(uint32_t))));
     const size_t outs = (size_t)tokens * N;
     float *buf[2][3][3]; /* [run: together, alone][controller][out, normed, low] */
     struct rf_loop_controller_args args[2][3];
@@ -958,7 +959,7 @@ static void check_controllers(uint32_t tokens, bool norm)
                 .tokens = tokens,
                 .cur_stride = stride,
                 .message_stride = 4 * N,
-                .counters = counters + (size_t)c * RF_CONTROL_COUNTERS,
+                .counters = counters + (size_t)c * RF_INKLING_CONTROL_COUNTERS,
                 .norm_weight = norm ? norm_weight + (size_t)c * N : nullptr,
                 .norm_eps = 1e-6f,
                 .normed = norm ? buf[r][c][1] : nullptr};
@@ -979,7 +980,7 @@ static void check_controllers(uint32_t tokens, bool norm)
     }
     args[0][1].counters = args[0][0].counters; /* shared counters: one after another, still */
     RF_CHECK(RF_HIP_CHECK(rf_loop_controllers(args[0], 3, nullptr)));
-    expect_invalid(rf_loop_controllers(args[0], RF_CONTROLLERS_MAX + 1, nullptr));
+    expect_invalid(rf_loop_controllers(args[0], RF_INKLING_CONTROLLERS_MAX + 1, nullptr));
     for (uint32_t r = 0; r < 2; r++) {
         for (uint32_t c = 0; c < 3; c++) {
             for (uint32_t k = 0; k < 3; k++) {
@@ -1016,7 +1017,7 @@ static void check_conv(bool taps, bool add, uint32_t tokens)
     float *start = device_alloc((size_t)channels * 3 * sizeof(float));
     RF_CHECK(RF_HIP_CHECK(
         hipMemcpy(start, history, (size_t)channels * 3 * sizeof(float), hipMemcpyDeviceToDevice)));
-    float *backup = device_alloc((size_t)channels * RF_CONV_BACKUP * sizeof(float));
+    float *backup = device_alloc((size_t)channels * RF_INKLING_CONV_BACKUP * sizeof(float));
     float *y = device_alloc((size_t)tokens * channels * sizeof(float));
     float *sum = device_alloc((size_t)tokens * channels * sizeof(float));
     const struct rf_conv_args batch = {.x = x,
@@ -1094,7 +1095,7 @@ RF_TEST(convolution_gives_each_token_its_own_bits_and_rolls_back)
 enum : uint32_t {
     HEADS = 6,
     HEADS_KV = 2,
-    D = RF_HEAD_DIM,
+    D = RF_INKLING_HEAD_DIM,
     REL = 16
 };
 
@@ -1245,7 +1246,7 @@ static struct attention_scratch attention_scratch(uint32_t n_head, uint32_t n_he
     struct attention_scratch s = {.n = rf_attention_scratch(n_head, keys, queries)};
     void *floats = nullptr;
     void *counters = nullptr;
-    const size_t n_counters = (size_t)RF_ATTENTION_GROUPS * n_head_kv;
+    const size_t n_counters = (size_t)RF_INKLING_ATTENTION_GROUPS * n_head_kv;
     RF_CHECK(RF_HIP_CHECK(hipMalloc(&floats, s.n * sizeof(float))) &&
              RF_HIP_CHECK(hipMalloc(&counters, n_counters * sizeof(uint32_t))) &&
              RF_HIP_CHECK(hipMemset(counters, 0, n_counters * sizeof(uint32_t))));
@@ -1397,7 +1398,7 @@ static void check_attention(struct attention_case c)
     a.n_queries = RF_TOKENS_MAX + 1;
     expect_invalid(rf_attention(&a, nullptr));
     a.n_queries = 2;
-    a.n_keys = RF_ATTENTION_MAX_KEYS;
+    a.n_keys = RF_INKLING_ATTENTION_MAX_KEYS;
     expect_invalid(rf_attention(&a, nullptr));
     free(host_cache[0]);
     free(host_cache[1]);
