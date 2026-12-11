@@ -175,7 +175,7 @@ static void check_segments(uint32_t k, uint32_t tokens)
         for (size_t s = 0; s < SEGMENTS; s++) {
             const struct rf_q4_k_segment alone = {
                 .weights = w[s], .x = x + t * stride, .y = one, .rows = rows[s]};
-            RF_CHECK(RF_HIP_CHECK(rf_matvec_q4_k_segments(&alone, 1, k, nullptr)));
+            RF_CHECK(RF_HIP_CHECK(rf_matvec_q4_k_segments_tokens(&alone, 1, k, 1, nullptr)));
             same_bits("q4_k segment", t, y[s] + (size_t)t * rows[s], one, rows[s] * sizeof(float));
         }
     }
@@ -191,8 +191,8 @@ RF_TEST(q4_k_segments_give_each_token_its_own_bits)
 {
     require_gpu();
     for (uint32_t tokens = 1; tokens <= RF_Q4_K_MAX_TOKENS; tokens++) {
-        check_segments(N, tokens);   /* the unrolled k = 2304 kernel */
-        check_segments(512, tokens); /* the general one */
+        check_segments(N, tokens);    /* the unrolled k = 2304 kernel */
+        check_segments(512, tokens);  /* the general one */
         check_segments(2048, tokens); /* Qwen4's k: 8 blocks */
     }
     const struct rf_q4_k_segment seg = {.rows = 0};
@@ -214,7 +214,8 @@ static void check_q6_k_tokens(uint32_t rows)
         RF_CHECK(RF_HIP_CHECK(
             rf_matvec_q6_k_tokens(w, rows, k, x, stride, y, rows + 3, tokens, nullptr)));
         for (uint32_t t = 0; t < tokens; t++) {
-            RF_CHECK(RF_HIP_CHECK(rf_matvec_q6_k(w, rows, k, x + t * stride, one, nullptr)));
+            RF_CHECK(RF_HIP_CHECK(
+                rf_matvec_q6_k_tokens(w, rows, k, x + t * stride, k, one, rows, 1, nullptr)));
             same_bits("q6_k", t, y + (size_t)t * (rows + 3), one, rows * sizeof(float));
         }
         release(y);

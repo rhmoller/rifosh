@@ -322,7 +322,7 @@ static void *must_alloc(size_t bytes)
 }
 
 /*
- * rf_matvec_q4_k_segments: several matrices in one launch, each output bit for bit what
+ * rf_matvec_q4_k_segments_tokens: several matrices in one launch, each output bit for bit what
  * rf_moe_matvec_q4_k gives for the matrix alone (the same lanes sum in the same order).
  * The shapes are one attention visit's (q, k, v, rel, sink, gate, both conv taps), scaled
  * down, plus an empty segment; inputs are shared by some segments and not others.
@@ -379,7 +379,8 @@ static void check_segments(uint32_t k)
             RF_CHECK(RF_HIP_CHECK(rf_moe_matvec_q4_k(d_w + weight_at[s], 0, rows[s], k, d_zero, 1,
                                                      segments[s].x, 0, d_want + y_at[s], nullptr)));
     }
-    ok = ok && RF_CHECK(RF_HIP_CHECK(rf_matvec_q4_k_segments(segments, COUNT, k, nullptr))) &&
+    ok = ok &&
+         RF_CHECK(RF_HIP_CHECK(rf_matvec_q4_k_segments_tokens(segments, COUNT, k, 1, nullptr))) &&
          RF_CHECK(
              RF_HIP_CHECK(hipMemcpy(got, d_got, y_count * sizeof *got, hipMemcpyDeviceToHost))) &&
          RF_CHECK(
@@ -427,16 +428,16 @@ RF_TEST(q4_k_segments_reject_bad_arguments)
     for (size_t s = 0; s <= RF_Q4_K_MAX_SEGMENTS; s++) {
         seg[s] = (struct rf_q4_k_segment){.weights = mem, .x = d, .y = d, .rows = 1};
     }
-    RF_CHECK(rf_matvec_q4_k_segments(seg, RF_Q4_K_MAX_SEGMENTS + 1, 256, nullptr) ==
+    RF_CHECK(rf_matvec_q4_k_segments_tokens(seg, RF_Q4_K_MAX_SEGMENTS + 1, 256, 1, nullptr) ==
              hipErrorInvalidValue);
-    RF_CHECK(rf_matvec_q4_k_segments(seg, 1, 300, nullptr) == hipErrorInvalidValue);
-    RF_CHECK(rf_matvec_q4_k_segments(seg, 1, 0, nullptr) == hipErrorInvalidValue);
+    RF_CHECK(rf_matvec_q4_k_segments_tokens(seg, 1, 300, 1, nullptr) == hipErrorInvalidValue);
+    RF_CHECK(rf_matvec_q4_k_segments_tokens(seg, 1, 0, 1, nullptr) == hipErrorInvalidValue);
     seg[0].x = d + 1;
-    RF_CHECK(rf_matvec_q4_k_segments(seg, 1, 256, nullptr) == hipErrorInvalidValue);
+    RF_CHECK(rf_matvec_q4_k_segments_tokens(seg, 1, 256, 1, nullptr) == hipErrorInvalidValue);
     seg[0].x = d;
     seg[0].weights = (const uint8_t *)mem + 4;
-    RF_CHECK(rf_matvec_q4_k_segments(seg, 1, 256, nullptr) == hipErrorInvalidValue);
+    RF_CHECK(rf_matvec_q4_k_segments_tokens(seg, 1, 256, 1, nullptr) == hipErrorInvalidValue);
     seg[0].rows = 0;
-    RF_CHECK(rf_matvec_q4_k_segments(seg, 0, 256, nullptr) == hipSuccess);
+    RF_CHECK(rf_matvec_q4_k_segments_tokens(seg, 0, 256, 1, nullptr) == hipSuccess);
     (void)RF_HIP_CHECK(hipFree(mem));
 }

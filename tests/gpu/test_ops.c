@@ -214,7 +214,7 @@ static hipError_t launch_f32(const void *w, uint32_t rows, uint32_t k, const flo
 static hipError_t launch_q6_k(const void *w, uint32_t rows, uint32_t k, const float *x, float *y,
                               hipStream_t s)
 {
-    return rf_matvec_q6_k(w, rows, k, x, y, s);
+    return rf_matvec_q6_k_tokens(w, rows, k, x, k, y, rows, 1, s);
 }
 
 static void check_dense(enum rf_qtype type, const uint8_t *weights, size_t rows, size_t k)
@@ -1491,7 +1491,7 @@ RF_TEST(bad_arguments_are_rejected)
     float *f = mem;
     expect_invalid(rf_matvec_f32(f, 4, 6, f, f, nullptr));     /* k % 4 */
     expect_invalid(rf_matvec_f32(f + 1, 4, 8, f, f, nullptr)); /* alignment */
-    expect_invalid(rf_matvec_q6_k(mem, 4, 100, f, f, nullptr));
+    expect_invalid(rf_matvec_q6_k_tokens(mem, 4, 100, f, 100, f, 4, 1, nullptr));
     expect_invalid(rf_round_input(RF_F32, f, 256, f, nullptr));
     expect_invalid(rf_round_input(RF_Q4_K, f, 128, f, nullptr));
     expect_invalid(rf_round_input(RF_Q8_0, f, 48, f, nullptr));

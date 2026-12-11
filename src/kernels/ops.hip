@@ -400,12 +400,6 @@ extern "C" hipError_t rf_matvec_q6_k_tokens(const uint8_t *weights, uint32_t row
     return hipGetLastError();
 }
 
-extern "C" hipError_t rf_matvec_q6_k(const uint8_t *weights, uint32_t rows, uint32_t k,
-                                     const float *x, float *y, hipStream_t stream)
-{
-    return rf_matvec_q6_k_tokens(weights, rows, k, x, k, y, rows, 1, stream);
-}
-
 // --- Argmax ----------------------------------------------------------------------------------
 
 namespace

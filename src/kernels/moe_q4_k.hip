@@ -72,7 +72,7 @@ __global__ __launch_bounds__(threads) void moe_situ_q4_k_grouped(
     }
 }
 
-// Several dense matrices in one launch (rf_matvec_q4_k_segments): workgroup g works on
+// Several dense matrices in one launch (rf_matvec_q4_k_segments_tokens): workgroup g works on
 // segment s where first_group[s] <= g < first_group[s + 1], with the plain kernel's layout.
 struct segment_table {
     rf_q4_k_segment segment[RF_Q4_K_MAX_SEGMENTS];
@@ -450,10 +450,4 @@ rf_moe_matvec_situ_q4_k_grouped(const uint8_t *weights, size_t expert_stride, ui
             weights, expert_stride, rows, row_blocks, groups, n_used, x, x_stride, sp, s);
     }
     return hipGetLastError();
-}
-
-extern "C" hipError_t rf_matvec_q4_k_segments(const struct rf_q4_k_segment *segments,
-                                              uint32_t count, uint32_t k, hipStream_t stream)
-{
-    return rf_matvec_q4_k_segments_tokens(segments, count, k, 1, stream);
 }

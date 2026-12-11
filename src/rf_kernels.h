@@ -128,20 +128,17 @@ struct rf_q4_k_segment {
     size_t y_stride; /* the same for outputs; 0: rows */
 };
 
-[[nodiscard]] hipError_t rf_matvec_q4_k_segments(const struct rf_q4_k_segment *segments,
-                                                 uint32_t count, uint32_t k, hipStream_t stream);
-
 /*
- * rf_matvec_q4_k_segments for `tokens` inputs (1 to RF_Q4_K_MAX_TOKENS) per segment, read
- * from the weights once: each output equals the one-token call's, bit for bit.
+ * Dense y = W x of `count` Q4_K weights of k, for `tokens` inputs (1 to RF_Q4_K_MAX_TOKENS) per
+ * segment, read from the weights once: each output equals the one-token call's, bit for bit.
  */
 [[nodiscard]] hipError_t rf_matvec_q4_k_segments_tokens(const struct rf_q4_k_segment *segments,
                                                         uint32_t count, uint32_t k, uint32_t tokens,
                                                         hipStream_t stream);
 
 /*
- * rf_matvec_q4_k_segments for any number of tokens, for prefill: weights and inputs rounded to
- * f16, products summed in f32 by the matrix instructions (WMMA), so ~1e-3 relative from the
+ * rf_matvec_q4_k_segments_tokens for any number of tokens, for prefill: weights and inputs rounded
+ * to f16, products summed in f32 by the matrix instructions (WMMA), so ~1e-3 relative from the
  * matrix-vector kernels. Same rules for the segments, but the inputs are x16 (8-byte aligned,
  * x unused); x_stride at least k, y_stride at least rows (or 0).
  */

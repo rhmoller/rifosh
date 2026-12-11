@@ -19,7 +19,7 @@
  *   prefill_hc_down  the mixers' down products of a 512-token pass, on the matrix
  *                 instructions (rf_to_f16, rf_gemm_bf16 in 16 parts)
  *   prefill_q4_k  a pass's 30 DeltaNet input products (12288 rows of 2048, Q4_K), 512 tokens
- *   dense_q4_k    the same 30 products for one decoded token (rf_matvec_q4_k_segments): the
+ *   dense_q4_k    the same 30 products for one decoded token (rf_matvec_q4_k_segments_tokens): the
  *                 dense Q4_K rows of 8 blocks, as most of a token's are
  *   dense_q4_k_batch4  the same for a pass of 4 tokens (rf_matvec_q4_k_segments_tokens)
  *
@@ -335,10 +335,11 @@ static bool dense_q4_k(const struct buffers *b, unsigned token, uint32_t tokens)
                                                 .y = b->y,
                                                 .rows = QKV_ROWS,
                                                 .x_stride = HIDDEN};
-        const bool ok = tokens == 1
-                            ? RF_HIP_CHECK(rf_matvec_q4_k_segments(&segment, 1, HIDDEN, nullptr))
-                            : RF_HIP_CHECK(rf_matvec_q4_k_segments_tokens(&segment, 1, HIDDEN,
-                                                                          tokens, nullptr));
+        const bool ok =
+            tokens == 1
+                ? RF_HIP_CHECK(rf_matvec_q4_k_segments_tokens(&segment, 1, HIDDEN, 1, nullptr))
+                : RF_HIP_CHECK(
+                      rf_matvec_q4_k_segments_tokens(&segment, 1, HIDDEN, tokens, nullptr));
         if (!ok) {
             return false;
         }

@@ -47,10 +47,6 @@ enum {
 [[nodiscard]] hipError_t rf_matvec_f32(const float *weights, uint32_t rows, uint32_t k,
                                        const float *x, float *y, hipStream_t stream);
 
-/* Dense y = W x for a Q6_K W (rf_quant.h) of `rows` rows of k (k a multiple of 256). */
-[[nodiscard]] hipError_t rf_matvec_q6_k(const uint8_t *weights, uint32_t rows, uint32_t k,
-                                        const float *x, float *y, hipStream_t stream);
-
 /*
  * The input as llama.cpp's CPU backend rounds it for weights of `weight_type`
  * (rf_ggml_round_input, rf_quant.h): Q8_K per 256 for Q4_K and Q6_K, Q8_0 per 32 for Q8_0
