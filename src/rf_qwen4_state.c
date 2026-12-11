@@ -6,6 +6,8 @@
 #include "rf_qwen4_forward.h"
 #include "rf_qwen4_forward_internal.h"
 
+#include "rf_carver.h"
+
 #include "rf_gpu.h"
 #include "rf_kernels.h"
 #include "rf_qwen4.h"
@@ -21,31 +23,18 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* Hands out 256-byte aligned pieces of a block, or counts them (base null). */
-struct carver {
-    uint8_t *base;
-    size_t used;
-};
+#define FLOATS(c, n) ((float *)rf_carve((c), (size_t)(n) * sizeof(float)))
 
-static void *carve(struct carver *c, size_t bytes)
-{
-    void *p = c->base != nullptr ? c->base + c->used : nullptr;
-    c->used += (bytes + 255) & ~(size_t)255;
-    return p;
-}
-
-#define FLOATS(c, n) ((float *)carve((c), (size_t)(n) * sizeof(float)))
-
-static void carve_state(struct rf_qwen4_forward *f, struct carver *c)
+static void carve_state(struct rf_qwen4_forward *f, struct rf_carver *c)
 {
     const size_t kv = (size_t)f->o.max_context * KV_WIDTH;
     const int layers = mtp_drafts(f) ? RF_QWEN4_LAYERS + 1 : RF_QWEN4_LAYERS;
     for (int il = 0; il < layers; il++) {
         if (f->m->layers[il].attention) {
-            f->sq->k_cache[il] = carve(c, kv * sizeof(uint16_t));
-            f->sq->v_cache[il] = carve(c, kv * sizeof(uint16_t));
-            f->sq->idx_raw[il] = carve(c, (size_t)f->o.max_context * IDX_DIM * sizeof(uint16_t));
-            f->sq->idx_pooled[il] = carve(c, f->pools * IDX_DIM * sizeof(uint16_t));
+            f->sq->k_cache[il] = rf_carve(c, kv * sizeof(uint16_t));
+            f->sq->v_cache[il] = rf_carve(c, kv * sizeof(uint16_t));
+            f->sq->idx_raw[il] = rf_carve(c, (size_t)f->o.max_context * IDX_DIM * sizeof(uint16_t));
+            f->sq->idx_pooled[il] = rf_carve(c, f->pools * IDX_DIM * sizeof(uint16_t));
         } else {
             f->sq->conv_history[il] = FLOATS(c, (size_t)CONV_STATE * f->slots);
             f->sq->ssm_state[il] = FLOATS(c, (size_t)SSM_STATE * f->slots);
@@ -58,13 +47,13 @@ static void carve_state(struct rf_qwen4_forward *f, struct carver *c)
     if (dflash_drafts(f)) {
         const size_t rows = (size_t)f->o.max_context + RF_QWEN4_DFLASH_BLOCK;
         for (int il = 0; il < RF_QWEN4_DFLASH_LAYERS; il++) {
-            f->sq->df_k[il] = carve(c, rows * RF_QWEN4_DFLASH_KV * sizeof(uint16_t));
-            f->sq->df_v[il] = carve(c, rows * RF_QWEN4_DFLASH_KV * sizeof(uint16_t));
+            f->sq->df_k[il] = rf_carve(c, rows * RF_QWEN4_DFLASH_KV * sizeof(uint16_t));
+            f->sq->df_v[il] = rf_carve(c, rows * RF_QWEN4_DFLASH_KV * sizeof(uint16_t));
         }
     }
 }
 
-static void carve_snapshots(struct rf_qwen4_forward *f, struct carver *c)
+static void carve_snapshots(struct rf_qwen4_forward *f, struct rf_carver *c)
 {
     for (int k = 0; k < RF_QWEN4_SNAPSHOTS; k++) {
         struct snapshot *sn = &f->sq->snaps[k];
@@ -82,7 +71,7 @@ static void carve_snapshots(struct rf_qwen4_forward *f, struct carver *c)
 }
 
 /* A DeltaNet block's own buffers (deltanet). */
-static void carve_deltanet(struct rf_qwen4_forward *f, struct carver *c)
+static void carve_deltanet(struct rf_qwen4_forward *f, struct rf_carver *c)
 {
     struct scratch *s = &f->s;
     s->qkvz = FLOATS(c, SSM_QKVZ * PREFILL);
@@ -99,7 +88,7 @@ static void carve_deltanet(struct rf_qwen4_forward *f, struct carver *c)
 }
 
 /* An attention block's own (attention; the drafter's input borrows q_full). */
-static void carve_attention(struct rf_qwen4_forward *f, struct carver *c)
+static void carve_attention(struct rf_qwen4_forward *f, struct rf_carver *c)
 {
     struct scratch *s = &f->s;
     s->q_full = FLOATS(c, 2 * Q_WIDTH * PREFILL);
@@ -114,23 +103,23 @@ static void carve_attention(struct rf_qwen4_forward *f, struct carver *c)
     s->idx_q = FLOATS(c, IDX_Q * PREFILL);
     s->pooled = FLOATS(c, IDX_DIM * PREFILL);
     s->idx_score = FLOATS(c, f->pools * PREFILL);
-    s->pick = carve(c, f->pools * PREFILL);
-    s->visible = (uint32_t *)carve(c, (size_t)VISIBLE * BATCH * sizeof(uint32_t));
+    s->pick = rf_carve(c, f->pools * PREFILL);
+    s->visible = (uint32_t *)rf_carve(c, (size_t)VISIBLE * BATCH * sizeof(uint32_t));
 }
 
 /* The experts' own (moe). */
-static void carve_moe(struct rf_qwen4_forward *f, struct carver *c)
+static void carve_moe(struct rf_qwen4_forward *f, struct rf_carver *c)
 {
     struct scratch *s = &f->s;
     s->logits = FLOATS(c, RF_QWEN4_EXPERTS * PREFILL);
     s->probs = FLOATS(c, RF_QWEN4_EXPERTS * PREFILL);
     s->weights = FLOATS(c, USED * PREFILL);
-    s->ids = (int32_t *)carve(c, (size_t)USED * PREFILL * sizeof(int32_t));
+    s->ids = (int32_t *)rf_carve(c, (size_t)USED * PREFILL * sizeof(int32_t));
     s->e_gate = FLOATS(c, USED * FF * PREFILL);
     s->e_up = FLOATS(c, USED * FF * PREFILL);
     s->e_act = FLOATS(c, USED * FF * PREFILL);
-    s->sorted = carve(c, sizeof(struct rf_moe_sorted));
-    s->e_act16 = carve(c, (size_t)USED * FF * PREFILL * sizeof(uint16_t));
+    s->sorted = rf_carve(c, sizeof(struct rf_moe_sorted));
+    s->e_act16 = rf_carve(c, (size_t)USED * FF * PREFILL * sizeof(uint16_t));
     s->e_down = FLOATS(c, USED * HIDDEN * PREFILL);
     s->moe = FLOATS(c, HIDDEN * PREFILL);
     s->s_gate = FLOATS(c, RF_QWEN4_SHARED_FF * PREFILL);
@@ -141,7 +130,7 @@ static void carve_moe(struct rf_qwen4_forward *f, struct carver *c)
 }
 
 /* The PLE's own (ple). */
-static void carve_ple(struct rf_qwen4_forward *f, struct carver *c)
+static void carve_ple(struct rf_qwen4_forward *f, struct rf_carver *c)
 {
     struct scratch *s = &f->s;
     s->ple_emb = FLOATS(c, HIDDEN * PREFILL);
@@ -156,7 +145,7 @@ static void carve_ple(struct rf_qwen4_forward *f, struct carver *c)
 }
 
 /* The DFlash2 drafter's (rf_qwen4_forward_dflash.c). */
-static void carve_dflash(struct rf_qwen4_forward *f, struct carver *c)
+static void carve_dflash(struct rf_qwen4_forward *f, struct rf_carver *c)
 {
     enum {
         BLOCK = RF_QWEN4_DFLASH_BLOCK,
@@ -182,18 +171,18 @@ static void carve_dflash(struct rf_qwen4_forward *f, struct carver *c)
     s->spans =
         FLOATS(c, rf_qwen4_attention_partial_floats(RF_QWEN4_DFLASH_HEADS, RF_QWEN4_DFLASH_HEAD_DIM,
                                                     BLOCK, RF_QWEN4_DFLASH_WINDOW));
-    s->visible = (uint32_t *)carve(c, (size_t)DFLASH_VISIBLE * BLOCK * sizeof(uint32_t));
-    s->ids = (int32_t *)carve(c, (size_t)RF_QWEN4_DFLASH_TOP_K * AFTER * sizeof(int32_t));
+    s->visible = (uint32_t *)rf_carve(c, (size_t)DFLASH_VISIBLE * BLOCK * sizeof(uint32_t));
+    s->ids = (int32_t *)rf_carve(c, (size_t)RF_QWEN4_DFLASH_TOP_K * AFTER * sizeof(int32_t));
     s->unary = FLOATS(c, RF_QWEN4_DFLASH_TOP_K * AFTER);
     s->sel_gate = FLOATS(c, RF_QWEN4_DFLASH_RANK * AFTER);
     s->top = FLOATS(c, RF_QWEN4_TOP_K_SCRATCH * AFTER);
 }
 
-static void carve_scratch(struct rf_qwen4_forward *f, struct carver *c)
+static void carve_scratch(struct rf_qwen4_forward *f, struct rf_carver *c)
 {
     struct scratch *s = &f->s;
     s->rounded = FLOATS(c, ROUNDED_MAX);
-    s->x16 = carve(c, (size_t)ROUNDED_MAX * sizeof(uint16_t));
+    s->x16 = rf_carve(c, (size_t)ROUNDED_MAX * sizeof(uint16_t));
     s->hc_scale = FLOATS(c, HC * PREFILL);
     s->partial = FLOATS(c, (size_t)SPLITS * SPLIT_ROWS * PREFILL);
     s->res = FLOATS(c, WIDTH * PREFILL);
@@ -210,7 +199,7 @@ static void carve_scratch(struct rf_qwen4_forward *f, struct carver *c)
      * pass runs them one after another: the four kinds share one region, as large as the
      * largest (the PLE's). Apart they were 1.1 GiB of a pass's scratch at 2048 tokens.
      */
-    static void (*const kinds[])(struct rf_qwen4_forward *, struct carver *) = {
+    static void (*const kinds[])(struct rf_qwen4_forward *, struct rf_carver *) = {
         carve_deltanet, carve_attention, carve_moe, carve_ple};
     const size_t shared = c->used;
     size_t end = shared;
@@ -221,7 +210,7 @@ static void carve_scratch(struct rf_qwen4_forward *f, struct carver *c)
     }
     c->used = end;
     s->out_logits = FLOATS(c, (size_t)RF_QWEN4_VOCAB * BATCH);
-    s->argmax = (int32_t *)carve(c, BATCH * sizeof(int32_t));
+    s->argmax = (int32_t *)rf_carve(c, BATCH * sizeof(int32_t));
     s->top_p = FLOATS(c, 1);
     s->top_parts = FLOATS(c, RF_QWEN4_TOP_PROB_SCRATCH);
     if (mtp_drafts(f)) {
@@ -378,13 +367,13 @@ static bool make_sequence(struct rf_qwen4_forward *f)
     if (q->tokens == nullptr || !RF_HIP_CHECK(hipMalloc(&q->state_block, f->state_bytes))) {
         return false;
     }
-    struct carver state = {.base = q->state_block};
+    struct rf_carver state = {.base = q->state_block};
     carve_state(f, &state);
     if (f->o.snapshot) {
         if (!RF_HIP_CHECK(hipMalloc(&q->snap_block, f->snap_bytes))) {
             return false;
         }
-        struct carver snap = {.base = q->snap_block};
+        struct rf_carver snap = {.base = q->snap_block};
         carve_snapshots(f, &snap);
     }
     return rf_qwen4_forward_reset(f);
@@ -413,21 +402,21 @@ bool rf_qwen4_forward_create(const struct rf_qwen4_model *model,
         return false;
     }
     f->sq = &f->seqs[0];
-    struct carver state = {0};
+    struct rf_carver state = {0};
     carve_state(f, &state);
     f->state_bytes = state.used;
     if (options->snapshot) {
-        struct carver snap = {0};
+        struct rf_carver snap = {0};
         carve_snapshots(f, &snap);
         f->snap_bytes = snap.used;
     }
-    struct carver scratch = {0};
+    struct rf_carver scratch = {0};
     carve_scratch(f, &scratch);
     bool ok = RF_HIP_CHECK(hipStreamCreate(&f->stream));
     f->stream_made = ok;
     ok = ok && RF_HIP_CHECK(hipMalloc(&f->scratch_block, scratch.used));
     if (ok) {
-        scratch = (struct carver){.base = f->scratch_block};
+        scratch = (struct rf_carver){.base = f->scratch_block};
         carve_scratch(f, &scratch);
     }
     for (uint32_t i = 0; i < f->n_seqs && ok; i++) {

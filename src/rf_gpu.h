@@ -22,6 +22,13 @@ extern "C" {
 
 #define RF_HIP_CHECK(expr) rf_hip_check((expr), #expr, __FILE__, __LINE__)
 
+/*
+ * A pass's launches go through this: while *ok, an err other than hipSuccess prints what
+ * failed and the error to stderr and clears *ok. The first failure stops the rest: a caller
+ * launches only while *ok.
+ */
+void rf_hip_latch(bool *ok, hipError_t err, const char *what);
+
 /* Exit status for a test or benchmark that cannot run because no GPU is visible (CTest: SKIP). */
 #define RF_EXIT_SKIP 77
 

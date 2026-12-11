@@ -1,5 +1,8 @@
 #include "rf_inkling_forward.h"
 
+#include "rf_carver.h"
+#include "rf_linear.h"
+
 #include "rf_gpu.h"
 #include "rf_inkling_model.h"
 #include "rf_inkling_ops.h"
@@ -55,6 +58,7 @@ struct rf_inkling_forward {
     const struct rf_inkling_model *m;
     struct rf_inkling_forward_options o;
     hipStream_t stream;
+    void *block; /* every buffer but the arena, one allocation (rf_carver) */
     uint32_t pos;
     uint32_t n;          /* tokens in the current batch */
     uint32_t last_batch; /* tokens of the last batch, for rf_inkling_forward_rewind */
@@ -119,10 +123,7 @@ static uint32_t tile(const struct rf_inkling_forward *f, uint32_t t0)
 
 static void launch(struct rf_inkling_forward *f, hipError_t err, const char *what)
 {
-    if (f->ok && err != hipSuccess) {
-        (void)fprintf(stderr, "rifosh: %s failed: %s\n", what, hipGetErrorString(err));
-        f->ok = false;
-    }
+    rf_hip_latch(&f->ok, err, what);
 }
 
 /* A pending convolution (conv_add), launched. */
@@ -203,12 +204,7 @@ static bool f16_inputs(const struct rf_inkling_forward *f)
 static void gemm(struct rf_inkling_forward *f, const struct rf_weight *w, const uint16_t *x16,
                  float *y)
 {
-    const struct rf_q4_k_segment seg = {.weights = w->data, .x16 = x16, .y = y, .rows = w->rows};
-    if (w->type == RF_Q4_K) {
-        LAUNCH(f, rf_gemm_q4_k_segments(&seg, 1, w->k, f->n, f->stream));
-    } else {
-        LAUNCH(f, rf_gemm_q6_k(&seg, w->k, f->n, f->stream));
-    }
+    LAUNCH(f, rf_linear_f16(w, x16, f->n, y, f->stream));
 }
 
 /* y = W x for each token of the batch (y rows apart), the input rounded as llama.cpp rounds
@@ -225,21 +221,8 @@ static void matvec(struct rf_inkling_forward *f, const struct rf_weight *w, stru
     }
     switch (w->type) {
     case RF_Q4_K:
-        for (uint32_t t0 = 0; t0 < f->n; t0 += RF_BATCH_MAX) {
-            const struct rf_q4_k_segment seg = {.weights = w->data,
-                                                .x = in.p + t0 * in.stride,
-                                                .y = y + (size_t)t0 * w->rows,
-                                                .rows = w->rows,
-                                                .x_stride = in.stride};
-            LAUNCH(f, rf_matvec_q4_k_segments_tokens(&seg, 1, w->k, tile(f, t0), f->stream));
-        }
-        break;
     case RF_Q6_K:
-        for (uint32_t t0 = 0; t0 < f->n; t0 += RF_BATCH_MAX) {
-            LAUNCH(f, rf_matvec_q6_k_tokens(w->data, w->rows, w->k, in.p + t0 * in.stride,
-                                            in.stride, y + (size_t)t0 * w->rows, w->rows,
-                                            tile(f, t0), f->stream));
-        }
+        LAUNCH(f, rf_linear(w, in.p, in.stride, f->n, y, f->stream));
         break;
     case RF_F32:
         for (uint32_t t = 0; t < f->n; t++) {
@@ -1183,11 +1166,10 @@ static float tau_at(const struct rf_inkling_model *m, uint32_t pos)
 /* The embedding rows of the batch's tokens, normalized (build_inputs). */
 static const float *embed(struct rf_inkling_forward *f, const int32_t *tokens, uint32_t n)
 {
-    const size_t row_bytes = rf_qtype_row_bytes(RF_Q4_K, RF_INKLING_HIDDEN);
     float *x = scratch(f, (size_t)n * RF_INKLING_HIDDEN);
     for (uint32_t t = 0; t < n && f->ok; t++) {
-        if (!rf_dequantize(RF_Q4_K, f->m->token_embd + (size_t)tokens[t] * row_bytes,
-                           RF_INKLING_HIDDEN / RF_Q4_K_BLOCK_WEIGHTS, f->embd[t])) {
+        if (!rf_dequantize_row(RF_Q4_K, f->m->token_embd, (size_t)tokens[t], RF_INKLING_HIDDEN,
+                               f->embd[t])) {
             f->ok = false;
         }
     }
@@ -1510,6 +1492,44 @@ bool rf_inkling_forward_reset(struct rf_inkling_forward *f)
            RF_HIP_CHECK(hipMemset(f->history, 0, history_bytes()));
 }
 
+/* What the buffers' sizes depend on, but the pass's options. */
+struct sizes {
+    size_t tier_words;
+    size_t key_words;
+    size_t tail_floats;
+    bool features;
+    bool tiers;
+};
+
+/* Every buffer but the arena (which grows: arena_for), from c (rf_carver). */
+static void carve_buffers(struct rf_inkling_forward *f, const struct sizes *z, struct rf_carver *c)
+{
+    const size_t used = (size_t)RF_INKLING_PREFILL_MAX * RF_INKLING_EXPERTS_USED;
+    const size_t counters =
+        (size_t)RF_INKLING_ATTENTION_GROUPS * RF_INKLING_HEADS_KV * sizeof(uint32_t);
+    f->kv = rf_carve(c, kv_bytes(f));
+    f->attn_scratch = rf_carve(c, f->attn_scratch_floats * sizeof(float));
+    f->attn_counters = rf_carve(c, counters);
+    f->history = rf_carve(c, history_bytes());
+    f->backup = rf_carve(c, backup_bytes());
+    f->ids = rf_carve(c, used * sizeof(int32_t));
+    f->expert_weights = rf_carve(c, used * sizeof(float));
+    f->logits = rf_carve(c, (size_t)RF_BATCH_MAX * RF_INKLING_VOCAB_PADDED * sizeof(float));
+    f->argmax = rf_carve(c, RF_BATCH_MAX * sizeof(int32_t));
+    f->counter = rf_carve(c, COUNTERS * sizeof(uint32_t));
+    f->groups = rf_carve(c, sizeof(struct rf_moe_groups));
+    f->sorted = rf_carve(c, sizeof(struct rf_moe_sorted));
+    f->features = z->features ? rf_carve(c, features_bytes()) : nullptr;
+    if (z->tiers) {
+        f->tier.keys = rf_carve(c, z->tier_words * sizeof(uint32_t));
+        f->tier.values = f->tier.keys != nullptr ? f->tier.keys + z->key_words : nullptr;
+        f->tier_scores =
+            rf_carve(c, (size_t)RF_BATCH_MAX * RF_INKLING_HEADS * f->tier_stride * sizeof(float));
+        f->tier_threshold = rf_carve(c, (size_t)RF_BATCH_MAX * RF_INKLING_HEADS * sizeof(uint32_t));
+        f->tier_tail = rf_carve(c, z->tail_floats * sizeof(float));
+    }
+}
+
 bool rf_inkling_forward_create(const struct rf_inkling_model *model,
                                const struct rf_inkling_forward_options *options,
                                struct rf_inkling_forward **out)
@@ -1532,78 +1552,31 @@ bool rf_inkling_forward_create(const struct rf_inkling_model *model,
     /* a batch at any position (prefill attention takes none) */
     f->attn_scratch_floats =
         rf_attention_scratch(RF_INKLING_HEADS, options->max_context, RF_BATCH_MAX);
-    void *attn_scratch = nullptr;
-    void *attn_counters = nullptr;
-    void *kv = nullptr;
-    void *hist = nullptr;
-    void *back = nullptr;
-    void *arena = nullptr;
-    void *ids = nullptr;
-    void *weights = nullptr;
-    void *logits = nullptr;
-    void *argmax = nullptr;
-    void *counter = nullptr;
-    void *features = nullptr;
-    void *groups = nullptr;
-    void *sorted = nullptr;
-    void *tier = nullptr;
-    void *tier_scores = nullptr;
-    void *tier_threshold = nullptr;
-    void *tier_tail = nullptr;
     size_t key_words = 0;
-    const size_t tier_words = plan_tier(f, &key_words);
+    const struct sizes z = {
+        .tier_words = plan_tier(f, &key_words),
+        .key_words = key_words,
+        .tail_floats = TIER_TAIL_FLOATS +
+                       rf_tier_tail_partials(RF_INKLING_HEADS, options->max_context, RF_BATCH_MAX),
+        .features = options->features,
+        .tiers = options->tier_top > 0};
     f->tier_top = options->tier_top;
     f->tier_tail_on = options->tier_top > 0 && options->tier_tail;
-    const size_t tail_floats =
-        TIER_TAIL_FLOATS +
-        rf_tier_tail_partials(RF_INKLING_HEADS, options->max_context, RF_BATCH_MAX);
     f->tier_stride = (size_t)options->max_context + RF_BATCH_MAX;
-    const bool tiers = options->tier_top > 0;
-    const size_t used = (size_t)RF_INKLING_PREFILL_MAX * RF_INKLING_EXPERTS_USED;
-    bool ok =
-        RF_HIP_CHECK(hipStreamCreate(&f->stream)) && RF_HIP_CHECK(hipMalloc(&kv, kv_bytes(f))) &&
-        RF_HIP_CHECK(hipMalloc(&attn_scratch, f->attn_scratch_floats * sizeof(float))) &&
-        RF_HIP_CHECK(hipMalloc(&attn_counters, (size_t)RF_INKLING_ATTENTION_GROUPS *
-                                                   RF_INKLING_HEADS_KV * sizeof(uint32_t))) &&
-        RF_HIP_CHECK(hipMalloc(&hist, history_bytes())) &&
-        RF_HIP_CHECK(hipMalloc(&back, backup_bytes())) &&
-        RF_HIP_CHECK(hipMalloc(&arena, (size_t)ARENA_FLOATS * RF_BATCH_MAX * sizeof(float))) &&
-        RF_HIP_CHECK(hipMalloc(&ids, used * sizeof(int32_t))) &&
-        RF_HIP_CHECK(hipMalloc(&weights, used * sizeof(float))) &&
-        RF_HIP_CHECK(
-            hipMalloc(&logits, (size_t)RF_BATCH_MAX * RF_INKLING_VOCAB_PADDED * sizeof(float))) &&
-        RF_HIP_CHECK(hipMalloc(&argmax, RF_BATCH_MAX * sizeof(int32_t))) &&
-        RF_HIP_CHECK(hipMalloc(&counter, COUNTERS * sizeof(uint32_t))) &&
-        RF_HIP_CHECK(hipMalloc(&groups, sizeof(struct rf_moe_groups))) &&
-        RF_HIP_CHECK(hipMalloc(&sorted, sizeof(struct rf_moe_sorted))) &&
-        (!options->features || RF_HIP_CHECK(hipMalloc(&features, features_bytes()))) &&
-        (!tiers ||
-         (RF_HIP_CHECK(hipMalloc(&tier, tier_words * sizeof(uint32_t))) &&
-          RF_HIP_CHECK(hipMalloc(&tier_scores, (size_t)RF_BATCH_MAX * RF_INKLING_HEADS *
-                                                   f->tier_stride * sizeof(float))) &&
-          RF_HIP_CHECK(hipMalloc(&tier_threshold,
-                                 (size_t)RF_BATCH_MAX * RF_INKLING_HEADS * sizeof(uint32_t))) &&
-          RF_HIP_CHECK(hipMalloc(&tier_tail, tail_floats * sizeof(float)))));
-    f->kv = kv;
-    f->attn_scratch = attn_scratch;
-    f->attn_counters = attn_counters;
-    f->history = hist;
-    f->backup = back;
+    struct rf_carver count = {0};
+    carve_buffers(f, &z, &count);
+    void *block = nullptr;
+    void *arena = nullptr;
+    bool ok = RF_HIP_CHECK(hipStreamCreate(&f->stream)) &&
+              RF_HIP_CHECK(hipMalloc(&block, count.used)) &&
+              RF_HIP_CHECK(hipMalloc(&arena, (size_t)ARENA_FLOATS * RF_BATCH_MAX * sizeof(float)));
+    f->block = block;
     f->arena = arena;
     f->arena_tokens = RF_BATCH_MAX;
-    f->ids = ids;
-    f->expert_weights = weights;
-    f->logits = logits;
-    f->argmax = argmax;
-    f->counter = counter;
-    f->features = features;
-    f->groups = groups;
-    f->sorted = sorted;
-    f->tier.keys = tier;
-    f->tier.values = tier != nullptr ? f->tier.keys + key_words : nullptr;
-    f->tier_scores = tier_scores;
-    f->tier_threshold = tier_threshold;
-    f->tier_tail = tier_tail;
+    if (ok) {
+        struct rf_carver c = {.base = block};
+        carve_buffers(f, &z, &c);
+    }
     ok = ok && RF_HIP_CHECK(hipMemset(f->counter, 0, COUNTERS * sizeof(uint32_t))) &&
          RF_HIP_CHECK(hipMemset(f->attn_counters, 0,
                                 (size_t)RF_INKLING_ATTENTION_GROUPS * RF_INKLING_HEADS_KV *
@@ -1624,11 +1597,7 @@ void rf_inkling_forward_free(struct rf_inkling_forward *f)
     if (f == nullptr) {
         return;
     }
-    void *buffers[] = {f->kv,        f->attn_scratch, f->attn_counters, f->history,
-                       f->backup,    f->arena,        f->ids,           f->expert_weights,
-                       f->logits,    f->argmax,       f->counter,       f->features,
-                       f->groups,    f->tier.keys,    f->tier_scores,   f->tier_threshold,
-                       f->tier_tail, f->sorted};
+    void *buffers[] = {f->block, f->arena};
     for (size_t i = 0; i < sizeof buffers / sizeof buffers[0]; i++) {
         if (buffers[i] != nullptr) {
             (void)RF_HIP_CHECK(hipFree(buffers[i]));

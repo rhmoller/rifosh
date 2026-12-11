@@ -7,6 +7,7 @@
  * snapshots. Not part of the API: include rf_qwen4_forward.h.
  */
 
+#include "rf_gpu.h"
 #include "rf_qwen4.h"
 #include "rf_qwen4_dflash.h"
 #include "rf_qwen4_forward.h"
@@ -198,8 +199,7 @@ static inline bool dflash_drafts(const struct rf_qwen4_forward *f)
 
 /* Notes a failed call (what: its text) on stderr and fails f's current sequence: every later
  * LAUNCH is skipped, and the call in progress returns false. */
-void rf_qwen4_launch(struct rf_qwen4_forward *f, hipError_t err, const char *what);
-#define LAUNCH(f, expr) rf_qwen4_launch((f), (f)->sq->ok ? (expr) : hipSuccess, #expr)
+#define LAUNCH(f, expr) rf_hip_latch(&(f)->sq->ok, (f)->sq->ok ? (expr) : hipSuccess, #expr)
 
 /* What the DFlash2 drafter's passes use of the forward pass (rf_qwen4_forward.c): a product
  * of the pass's f->n inputs, a trace of its values, and its tokens' embeddings (HIDDEN each). */

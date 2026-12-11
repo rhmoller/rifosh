@@ -4,6 +4,7 @@
  * passes the API offers. Its setup, sequences and snapshots are rf_qwen4_state.c.
  */
 #include "rf_qwen4_forward.h"
+#include "rf_linear.h"
 #include "rf_qwen4_forward_internal.h"
 
 #include "rf_kernels.h"
@@ -29,14 +30,6 @@ static_assert(RF_QWEN4_EXPERTS_USED + 0 <= RF_QWEN4_ROUTE_MAX_USED + 0);
 static_assert(RF_QWEN4_BATCH_MAX + 0 <= RF_QWEN4_TOKENS_MAX + 0 &&
               RF_QWEN4_BATCH_MAX + 0 <= RF_Q4_K_MAX_TOKENS + 0 &&
               RF_QWEN4_BATCH_MAX + 0 <= RF_BATCH_MAX + 0);
-
-void rf_qwen4_launch(struct rf_qwen4_forward *f, hipError_t err, const char *what)
-{
-    if (f->sq->ok && err != hipSuccess) {
-        (void)fprintf(stderr, "rifosh: %s failed: %s\n", what, hipGetErrorString(err));
-        f->sq->ok = false;
-    }
-}
 
 /* count: one token's values; the batch's are traced together. */
 static void trace(struct rf_qwen4_forward *f, const char *name, int layer, int nth, void *data,
@@ -97,23 +90,9 @@ static void product_tile(struct rf_qwen4_forward *f, const struct rf_weight *w, 
         LAUNCH(f, rf_qwen4_matvec_bf16((const uint16_t *)(const void *)w->data, w->rows, w->k, in,
                                        y, n, f->stream));
         break;
-    case RF_Q4_K: {
-        const struct rf_q4_k_segment segment = {
-            .weights = w->data, .x = in, .y = y, .rows = w->rows};
-        if (n == 1) {
-            LAUNCH(f, rf_matvec_q4_k_segments(&segment, 1, w->k, f->stream));
-        } else {
-            LAUNCH(f, rf_matvec_q4_k_segments_tokens(&segment, 1, w->k, n, f->stream));
-        }
-        break;
-    }
+    case RF_Q4_K:
     case RF_Q6_K:
-        if (n == 1) {
-            LAUNCH(f, rf_matvec_q6_k(w->data, w->rows, w->k, in, y, f->stream));
-        } else {
-            LAUNCH(f, rf_matvec_q6_k_tokens(w->data, w->rows, w->k, in, w->k, y, w->rows, n,
-                                            f->stream));
-        }
+        LAUNCH(f, rf_linear(w, in, w->k, n, y, f->stream));
         break;
     default:
         f->sq->ok = false;
@@ -149,14 +128,12 @@ static uint32_t splits(const struct rf_qwen4_forward *f, const struct rf_weight 
 static void gemm16(struct rf_qwen4_forward *f, const struct rf_weight *w, const uint16_t *x16,
                    float *y)
 {
-    const struct rf_q4_k_segment segment = {
-        .weights = w->data, .x16 = x16, .y = y, .rows = w->rows};
-    if (w->type == RF_Q4_K) {
-        LAUNCH(f, rf_gemm_q4_k_segments(&segment, 1, w->k, f->n, f->stream));
-    } else if (w->type == RF_Q6_K) {
-        LAUNCH(f, rf_gemm_q6_k(&segment, w->k, f->n, f->stream));
-    } else {
+    if (w->type == RF_BF16) {
+        const struct rf_q4_k_segment segment = {
+            .weights = w->data, .x16 = x16, .y = y, .rows = w->rows};
         LAUNCH(f, rf_gemm_bf16(&segment, w->k, f->n, splits(f, w), f->s.partial, f->stream));
+    } else {
+        LAUNCH(f, rf_linear_f16(w, x16, f->n, y, f->stream));
     }
 }
 
@@ -940,10 +917,10 @@ static void moe(struct rf_qwen4_forward *f, int il)
                                s->block, f->stream));
 }
 
-/* Gathers rows of a host table (row_bytes each, `type`) into the device buffer, n floats a
+/* Gathers rows of a host table (n weights of `type` each) into the device buffer, n floats a
  * row, through the staging rows. */
 static void gather(struct rf_qwen4_forward *f, const uint8_t *table, enum rf_qtype type,
-                   size_t row_bytes, const uint32_t *rows, uint32_t count, uint32_t n, float *dst)
+                   const uint32_t *rows, uint32_t count, uint32_t n, float *dst)
 {
     float *host = f->host_rows;
     if ((size_t)count * n > sizeof f->host_rows / sizeof *host) {
@@ -951,8 +928,7 @@ static void gather(struct rf_qwen4_forward *f, const uint8_t *table, enum rf_qty
         return;
     }
     for (uint32_t r = 0; r < count; r++) {
-        if (!rf_dequantize(type, table + (size_t)rows[r] * row_bytes,
-                           n / rf_qtype_block_weights(type), host + (size_t)r * n)) {
+        if (!rf_dequantize_row(type, table, rows[r], n, host + (size_t)r * n)) {
             f->sq->ok = false;
         }
     }
@@ -971,8 +947,7 @@ static void ple(struct rf_qwen4_forward *f, int il)
         rf_qwen4_ple_rows(m, f->sq->tokens, f->sq->pos + t, rows + (size_t)t * RF_QWEN4_PLE_HEADS);
     }
     static_assert(RF_QWEN4_PLE_HEADS * RF_QWEN4_PLE_DIM == HIDDEN);
-    gather(f, m->ple_table, RF_Q5_0, rf_qtype_row_bytes(RF_Q5_0, RF_QWEN4_PLE_DIM), rows,
-           f->n * RF_QWEN4_PLE_HEADS, RF_QWEN4_PLE_DIM, s->ple_emb);
+    gather(f, m->ple_table, RF_Q5_0, rows, f->n * RF_QWEN4_PLE_HEADS, RF_QWEN4_PLE_DIM, s->ple_emb);
     trace(f, "ple_embd", -1, 0, s->ple_emb, HIDDEN);
     product(f, &y->ple_key, s->ple_emb, s->ple_key);
     product(f, &y->ple_value, s->ple_emb, s->ple_value);
@@ -1028,8 +1003,7 @@ static void embed(struct rf_qwen4_forward *f, const int32_t *tokens)
     for (uint32_t t = 0; t < f->n; t++) {
         rows[t] = (uint32_t)tokens[t];
     }
-    gather(f, f->m->token_embd, RF_Q4_K, rf_qtype_row_bytes(RF_Q4_K, HIDDEN), rows, f->n, HIDDEN,
-           s->block);
+    gather(f, f->m->token_embd, RF_Q4_K, rows, f->n, HIDDEN, s->block);
     trace(f, "model.input_embed", -1, 0, s->block, HIDDEN);
     for (uint32_t h = 0; h < HC; h++) {
         LAUNCH(f, hipMemcpy2DAsync(s->res + (size_t)h * HIDDEN, WIDTH * sizeof(float), s->block,
@@ -1056,8 +1030,7 @@ void rf_qwen4_forward_embeddings(struct rf_qwen4_forward *f, const int32_t *toke
     for (uint32_t t = 0; t < f->n; t++) {
         f->rows[t] = (uint32_t)tokens[t];
     }
-    gather(f, f->m->token_embd, RF_Q4_K, rf_qtype_row_bytes(RF_Q4_K, HIDDEN), f->rows, f->n, HIDDEN,
-           dst);
+    gather(f, f->m->token_embd, RF_Q4_K, f->rows, f->n, HIDDEN, dst);
 }
 
 /* ------------------------------------------------------------------- the MTP drafter */
@@ -1085,8 +1058,7 @@ static void mtp_input(struct rf_qwen4_forward *f, const int32_t *tokens, float *
     for (uint32_t t = 0; t < f->n; t++) {
         f->rows[t] = (uint32_t)tokens[t];
     }
-    gather(f, f->m->token_embd, RF_Q4_K, rf_qtype_row_bytes(RF_Q4_K, HIDDEN), f->rows, f->n, HIDDEN,
-           s->block);
+    gather(f, f->m->token_embd, RF_Q4_K, f->rows, f->n, HIDDEN, s->block);
     trace(f, "mtp_tok_embd", MTP, 0, s->block, HIDDEN);
     norm(f, (struct rf_qwen4_norm_args){.x = s->block,
                                         .x_token = HIDDEN,

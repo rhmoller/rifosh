@@ -28,3 +28,11 @@ bool rf_gpu_available(void)
     }
     return true;
 }
+
+void rf_hip_latch(bool *ok, hipError_t err, const char *what)
+{
+    if (*ok && err != hipSuccess) {
+        (void)fprintf(stderr, "rifosh: %s failed: %s\n", what, hipGetErrorString(err));
+        *ok = false;
+    }
+}

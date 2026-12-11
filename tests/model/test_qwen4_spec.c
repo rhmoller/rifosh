@@ -16,7 +16,7 @@
 #include "rf_qwen4_dflash.h"
 #endif
 #include "rf_qwen4_forward.h"
-#include "rf_qwen4_forward_internal.h" /* rf_qwen4_launch: a call the test fails */
+#include "rf_qwen4_forward_internal.h" /* LAUNCH: a call the test fails */
 #include "rf_qwen4_spec.h"
 #include "rf_sample.h"
 #include "rf_spec.h"
@@ -825,7 +825,7 @@ RF_TEST(a_clone_goes_back_to_the_head)
 /* Fails the call in progress on the current sequence, as a HIP launch that failed does. */
 static void fail_a_launch(struct rf_qwen4_forward *f)
 {
-    rf_qwen4_launch(f, hipErrorInvalidValue, "a launch (failed by the test)");
+    LAUNCH(f, hipErrorInvalidValue); /* "hipErrorInvalidValue failed" on stderr */
 }
 
 /*

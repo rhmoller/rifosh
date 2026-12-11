@@ -1,5 +1,7 @@
 #include "rf_inkling_draft.h"
 
+#include "rf_carver.h"
+
 #include "rf_gguf.h"
 #include "rf_gpu.h"
 #include "rf_inkling_draft_ops.h"
@@ -288,6 +290,7 @@ struct rf_inkling_draft {
     const struct rf_inkling_draft_model *m;
     const struct rf_inkling_model *target;
     hipStream_t stream;
+    void *block; /* every buffer, one allocation (rf_carver) */
     uint32_t max_context;
     uint32_t pos; /* injected positions */
     bool ok;
@@ -306,20 +309,33 @@ struct rf_inkling_draft {
     float embd[RF_INKLING_HIDDEN];
 };
 
-#define LAUNCH(d, expr)                                                                            \
-    do {                                                                                           \
-        if ((d)->ok && !RF_HIP_CHECK(expr)) {                                                      \
-            (d)->ok = false;                                                                       \
-        }                                                                                          \
-    } while (0)
+#define LAUNCH(d, expr) rf_hip_latch(&(d)->ok, (d)->ok ? (expr) : hipSuccess, #expr)
 
-static void *alloc(struct rf_inkling_draft *d, size_t bytes)
+/* Every buffer, from c (rf_carver). */
+static void carve_buffers(struct rf_inkling_draft *d, struct rf_carver *c)
 {
-    void *p = nullptr;
-    if (d->ok && (!RF_HIP_CHECK(hipMalloc(&p, bytes)) || !RF_HIP_CHECK(hipMemset(p, 0, bytes)))) {
-        d->ok = false;
+    const size_t rows = (size_t)d->max_context + T;
+    for (int i = 0; i < RF_INKLING_DRAFT_LAYERS; i++) {
+        d->k_cache[i] = rf_carve(c, rows * RF_INKLING_KV_WIDTH * sizeof(uint16_t));
+        d->v_cache[i] = rf_carve(c, rows * RF_INKLING_KV_WIDTH * sizeof(uint16_t));
     }
-    return p;
+    d->f_rnn = rf_carve(c, RF_INKLING_HIDDEN * sizeof(float));
+    d->x = rf_carve(c, T * RF_INKLING_HIDDEN * sizeof(float));
+    d->h = rf_carve(c, T * RF_INKLING_HIDDEN * sizeof(float));
+    d->q = rf_carve(c, T * RF_INKLING_Q_WIDTH * sizeof(float));
+    d->k = rf_carve(c, T * RF_INKLING_KV_WIDTH * sizeof(float));
+    d->v = rf_carve(c, T * RF_INKLING_KV_WIDTH * sizeof(float));
+    d->attn = rf_carve(c, T * RF_INKLING_Q_WIDTH * sizeof(float));
+    d->gate = rf_carve(c, T * RF_INKLING_DRAFT_FF * sizeof(float));
+    d->up = rf_carve(c, T * RF_INKLING_DRAFT_FF * sizeof(float));
+    d->base = rf_carve(c, (T - 1) * (size_t)RF_INKLING_VOCAB_PADDED * sizeof(float));
+    d->partials = rf_carve(c, rf_markov_pick_partials(RF_INKLING_VOCAB) * sizeof(float));
+    d->p = rf_carve(c, T * sizeof(float));
+    d->attn_partials = rf_carve(c, d->attn_partial_floats * sizeof(float));
+    d->state[0] = rf_carve(c, RF_INKLING_DRAFT_RANK * sizeof(float));
+    d->state[1] = rf_carve(c, RF_INKLING_DRAFT_RANK * sizeof(float));
+    d->markov = rf_carve(c, RF_INKLING_DRAFT_RANK * sizeof(float));
+    d->prev = rf_carve(c, (T + 1) * sizeof(int32_t));
 }
 
 bool rf_inkling_draft_create(const struct rf_inkling_draft_model *model,
@@ -339,30 +355,18 @@ bool rf_inkling_draft_create(const struct rf_inkling_draft_model *model,
     d->target = target;
     d->max_context = max_context;
     d->ok = RF_HIP_CHECK(hipStreamCreateWithFlags(&d->stream, hipStreamNonBlocking));
-    const size_t rows = (size_t)max_context + T;
-    for (int i = 0; i < RF_INKLING_DRAFT_LAYERS; i++) {
-        d->k_cache[i] = alloc(d, rows * RF_INKLING_KV_WIDTH * sizeof(uint16_t));
-        d->v_cache[i] = alloc(d, rows * RF_INKLING_KV_WIDTH * sizeof(uint16_t));
-    }
-    d->f_rnn = alloc(d, RF_INKLING_HIDDEN * sizeof(float));
-    d->x = alloc(d, T * RF_INKLING_HIDDEN * sizeof(float));
-    d->h = alloc(d, T * RF_INKLING_HIDDEN * sizeof(float));
-    d->q = alloc(d, T * RF_INKLING_Q_WIDTH * sizeof(float));
-    d->k = alloc(d, T * RF_INKLING_KV_WIDTH * sizeof(float));
-    d->v = alloc(d, T * RF_INKLING_KV_WIDTH * sizeof(float));
-    d->attn = alloc(d, T * RF_INKLING_Q_WIDTH * sizeof(float));
-    d->gate = alloc(d, T * RF_INKLING_DRAFT_FF * sizeof(float));
-    d->up = alloc(d, T * RF_INKLING_DRAFT_FF * sizeof(float));
-    d->base = alloc(d, (T - 1) * (size_t)RF_INKLING_VOCAB_PADDED * sizeof(float));
-    d->partials = alloc(d, rf_markov_pick_partials(RF_INKLING_VOCAB) * sizeof(float));
-    d->p = alloc(d, T * sizeof(float));
     d->attn_partial_floats =
         rf_inkling_draft_attention_partials(RF_INKLING_HEADS, T, max_context + T);
-    d->attn_partials = alloc(d, d->attn_partial_floats * sizeof(float));
-    d->state[0] = alloc(d, RF_INKLING_DRAFT_RANK * sizeof(float));
-    d->state[1] = alloc(d, RF_INKLING_DRAFT_RANK * sizeof(float));
-    d->markov = alloc(d, RF_INKLING_DRAFT_RANK * sizeof(float));
-    d->prev = alloc(d, (T + 1) * sizeof(int32_t));
+    struct rf_carver count = {0};
+    carve_buffers(d, &count);
+    void *block = nullptr;
+    d->ok = d->ok && RF_HIP_CHECK(hipMalloc(&block, count.used)) &&
+            RF_HIP_CHECK(hipMemset(block, 0, count.used));
+    d->block = block;
+    if (d->ok) {
+        struct rf_carver c = {.base = block};
+        carve_buffers(d, &c);
+    }
     if (!d->ok) {
         rf_inkling_draft_free(d);
         return false;
@@ -376,22 +380,8 @@ void rf_inkling_draft_free(struct rf_inkling_draft *d)
     if (d == nullptr) {
         return;
     }
-    void *buffers[] = {
-        d->f_rnn,        d->x,    d->h,        d->q, d->k,        d->v,        d->attn,   d->gate,
-        d->up,           d->base, d->partials, d->p, d->state[0], d->state[1], d->markov, d->prev,
-        d->attn_partials};
-    for (size_t i = 0; i < sizeof buffers / sizeof buffers[0]; i++) {
-        if (buffers[i] != nullptr) {
-            (void)RF_HIP_CHECK(hipFree(buffers[i]));
-        }
-    }
-    for (int i = 0; i < RF_INKLING_DRAFT_LAYERS; i++) {
-        if (d->k_cache[i] != nullptr) {
-            (void)RF_HIP_CHECK(hipFree(d->k_cache[i]));
-        }
-        if (d->v_cache[i] != nullptr) {
-            (void)RF_HIP_CHECK(hipFree(d->v_cache[i]));
-        }
+    if (d->block != nullptr) {
+        (void)RF_HIP_CHECK(hipFree(d->block));
     }
     if (d->stream != nullptr) {
         (void)RF_HIP_CHECK(hipStreamDestroy(d->stream));
@@ -495,9 +485,8 @@ bool rf_inkling_draft_inject(struct rf_inkling_draft *d, const float *features, 
 /* The block's input rows: the anchor's normed embedding, then the mask rows. */
 static void block_input(struct rf_inkling_draft *d, int32_t anchor, uint32_t tokens)
 {
-    const size_t row_bytes = rf_qtype_row_bytes(RF_Q4_K, RF_INKLING_HIDDEN);
-    if (!rf_dequantize(RF_Q4_K, d->target->token_embd + (size_t)anchor * row_bytes,
-                       RF_INKLING_HIDDEN / RF_Q4_K_BLOCK_WEIGHTS, d->embd)) {
+    if (!rf_dequantize_row(RF_Q4_K, d->target->token_embd, (size_t)anchor, RF_INKLING_HIDDEN,
+                           d->embd)) {
         d->ok = false;
         return;
     }
