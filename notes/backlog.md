@@ -152,12 +152,8 @@ All but the last from [DFlash2](2026-12-10-dflash2.md#open-questions-and-next-st
   ([looked into](2026-12-11-server-backlog.md#2-one-request-at-a-time-and-health-waits-too))
 - ~~**Inkling keeps one sequence and no snapshot**~~: it keeps both since phase 4
   ([entry](2026-12-11-phase4-contract.md#2-inkling-keeps-sequences-and-snapshots-the-engine-runs-the-speculation-loop)).
-  Left: a failed pass does not refuse its sequence until a reset, as Qwen4's do. The server
-  never meets it: a failed reply empties its slot
-  ([looked into](2026-12-11-server-backlog.md#7-inklings-failed-pass-as-the-server-sees-it)).
-- **Run-time shapes (`rf_hparams`)**: each family's shapes are compile-time enums, one
-  checkpoint size a family. Wanted with a second size of a family, and tested by its file
-  ([phase 4](2026-12-11-phase4-contract.md#3-what-phase-4-leaves)).
+  A failed pass refuses its sequence until a reset, as Qwen4's does (since 2026-12-11,
+  [entry](2026-12-11-architecture-leftovers.md#7-phase-4s-leftovers)).
 - **A client that stops reading** holds the others up for up to 120 s, once 2.7 MB of its
   reply are unread (13000 tokens of a stream). Replies queued per connection: **bounded**, not
   built. ([audit](2026-12-06-audit.md#finding-4-a-client-that-stops-reading))
@@ -190,8 +186,6 @@ All but the last from [DFlash2](2026-12-10-dflash2.md#open-questions-and-next-st
 - **A stale baseline.** `qwen4.prefill_hc_down` reads 20.6% better than `bench/baseline.json`
   (29.1 → 23.1 ms a pass) with the same kernel code. It wants a commit of its own.
   ([DFlash2](2026-12-10-dflash2.md))
-- **The decode budget's parts are from 2026-12-04** ([progress](progress.md)): the total is
-  measured since (18.86 ms a token), the table's rows are not.
 - No benchmark of attention or of the DeltaNet recurrence; the model's profile covers them.
 - `test_golden_moe_gpu` is 37 s under ASan (guess: the CPU's Σ|w·x|). Profile it before
   shortening it.
@@ -208,42 +202,23 @@ All but the last from [DFlash2](2026-12-10-dflash2.md#open-questions-and-next-st
 ## Architecture
 
 All from the [architecture review](2026-12-11-architecture-review.md), which has the design
-(2.1) and the order (5). The bugs and the four phases are done; what they left is below.
+(2.1) and the order (5). The bugs and the four phases are done, and so are their leftovers
+([entry](2026-12-11-architecture-leftovers.md)); what is still open:
 
-- **The loop controllers' refusal is tested, but not that it comes before the copy.** The
-  test sees the message, which the code before the fix gave too, later. A way to see whether
-  the device copy ran (the loader counting its copies, say) would close it. **Not tried.**
-  ([entry](2026-12-11-review-bugs.md#later-the-three-fixes-without-a-test-2026-12-11))
-- **The last drafted round drafts one token more than it needs** (`rf_spec_run`, `most =
-  steps - emitted`): a row nobody reads, and a drafted reply ends one token before the
-  context does, where a plain one fills it. **Not tried**: `steps - emitted - 1`, and a plain
-  pass when that is 0. ([entry](2026-12-11-phase0-seams.md#3-the-family-suite))
-- **The server's mutants nobody has looked at**: 22 of `rf_server.c`'s 61 survivors are
-  listed as not triaged, most where a `malloc`, a `socket` or a `recv` would have to fail.
-  Each is a missing test or a change that changes nothing.
-  ([entry](2026-12-11-phase0-seams.md#6-mutation))
-- **One budget table.** `progress.md`'s is by parts of the model, by hand, of 2026-12-04;
-  `tools/budget.py` gives one by kernel from a trace, for either model. Not yet joined, and
-  Qwen4 has none on the board. ([entry](2026-12-11-phase0-seams.md#7-the-four-tools))
-- **Left of phase 1, for phase 2:** `rf_qwen4_to_f16` against `rf_to_f16` (another kernel,
-  so with a measurement); the launchers general by what they compute but one model's by
-  use; Inkling's launchers' names. **Not tried.**
-  ([entry](2026-12-11-phase1-boundaries.md#open-questions-and-next-steps))
+- **The server's mutants nobody has looked at**: 22 of `rf_server.c`'s survivors are listed
+  as not triaged, most where a `malloc`, a `socket` or a `recv` would have to fail. The list
+  is stale since the server fixes (2026-12-11) moved some lines. It needs `tools/mutate.py`
+  on `rf_server.c`, about 20 minutes, run when asked.
+  ([entry](2026-12-11-architecture-leftovers.md#3-the-servers-untriaged-mutants-not-done))
 - **The ports** (phase 2, part B): the review's section 3 lists the candidates. Done: the
-  expert products' fixed rows (+1.5%), one f16 conversion; the global-load audit found
-  nothing where it looked. Round 2: the dense Q4_K rows of 8 blocks (+9.2%); the router's
-  select and the pair sums measured at nothing. The rest are **not tried**, most for want of
-  a benchmark that times them (the attention templates, Qwen4's wins for Inkling).
+  expert products' fixed rows (+1.5%), one f16 conversion, the dense Q4_K rows of 8 blocks
+  (+9.2%); the global-load audit, the router's select and the pair sums measured at nothing.
+  The rest are **not tried**, most for want of a benchmark that times them (the attention
+  templates, Qwen4's wins for Inkling). Qwen4's mixer output converted to f16 once a layer
+  (Inkling's projection batch, the part that applies): no change, reverted.
   ([entry](2026-12-11-phase2-ports.md#not-tried-and-why))
-- **Left of phase 3**: Qwen4's scratch grown on its first prefill, as Inkling's arena is; one
-  trace helper for both models (their callbacks differ); Qwen4 on Inkling's projection batch,
-  for want of a Qwen4 prefill benchmark. **Not tried.**
-  ([entry](2026-12-11-phase3-host-blocks.md))
-- **Left of phase 4**: run-time shapes (`rf_hparams`) and Inkling's failed passes (Server,
-  above); a tagged union for the chat specials and the stream's state (47 uses, no change in
-  behaviour); the two tokenizers' matchers kept apart (two regexes that match differently);
-  `bench_forward` and `bench_prefill` still Inkling's, beside `bench_engine`.
-  ([entry](2026-12-11-phase4-contract.md))
+- **Run-time shapes (`rf_hparams`)**: with a second checkpoint size of a family, its file the
+  test ([phase 4](2026-12-11-phase4-contract.md#3-what-phase-4-leaves)).
 
 ## The machine and the toolchain
 

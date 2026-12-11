@@ -9,33 +9,56 @@ per second as the memory bus allows. Decode reads every needed weight once per t
 measure of a kernel is its effective read bandwidth against the ~240 GB/s ceiling
 (LEARNINGS.md 3.1).
 
-## Decode budget, stock Q4_K_M
+## Decode budget
 
-Bytes from LEARNINGS.md 3; "ideal" is those bytes at 240 GB/s. 70 tok/s is the ceiling
-if everything ran at 240 GB/s with no gaps.
+Where a decode token's time goes, by kernel, from a `rocprofv3` trace
+(`tools/budget.py --rows tools/budget/<model>.rows --tokens 120 -- rifosh generate MODEL -p
+"The capital of France is" -n 128`, release, 2026-12-11,
+[entry](2026-12-11-architecture-leftovers.md#4-one-budget-table)). The span is under the
+profiler; `rifosh generate` without it: Inkling 18.92 ms a token, Qwen4 16.16 ms. The bus
+allows Inkling's 3262 MiB a token in 14.25 ms (LEARNINGS.md 3) and Qwen4's in ~11.4-12.2
+([backlog](backlog.md#qwen4-decode-164-ms-a-token-plain-the-bus-allows-114-122)).
 
-| Part | MiB / token | Ideal ms | Bench ms | In model ms | Status |
-|---|---|---|---|---|---|
-| Experts, gate+up+SITU (Q4_K) | 1094 | 4.78 | 5.45 | 5.15 | fused, [entry](2026-12-04-moe-fusion.md) |
-| Experts, down+weighted sum (Q8_0 / Q5_0) | 820 | 3.58 | 4.22 | 3.94 | fused, [entry](2026-12-04-moe-fusion.md) |
-| Attention and small tensors (dense Q4_K) | 715 | 3.12 | | 3.33 | one launch per visit, [entry](2026-12-04-launch-fusion.md) |
-| Output projection (Q6_K, with some attn_v) | 362 | 1.58 | | 1.84 | first cut |
-| Loop controllers + router (F32) | 271 | 1.18 | 1.66 (ctrl) | 2.09 | fused, ~150 GB/s |
-| Not bandwidth: mix+norm 0.85, rms_norm 0.21, attention 0.30, prep 0.16, conv+add 0.17 | – | 0 | | 1.7 | [mix](2026-12-04-mix-kernel.md), [rms_norm](2026-12-04-rms-norm-kernel.md), [fusion](2026-12-04-launch-fusion.md) |
-| Launch gaps (865 launches) | – | 0 | | ~2.3 | [fused](2026-12-04-launch-fusion.md) from 1677 |
-| **Total** | **3262** | **14.25** | | **19.7** | **50.9 tok/s, ~174 GB/s** |
+Inkling 2 Mini, stock Q4_K_M:
 
-"Bench ms" comes from the benchmarks in `bench/` (launch gaps included) and is recorded in
-`bench/baseline.json`. "In model ms" is kernel time per decode token, taken from a
-`rocprofv3` kernel trace of `rifosh generate`. The total is wall time without the profiler.
-See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
+| Kernels | Launches | ms | % | µs a launch |
+|---|---|---|---|---|
+| Experts, one launch a visit (router, gate+up+SITU, down+sum) | 48 | 9.57 | 49.4% | 199.5 |
+| Dense Q4_K matvecs (attention and small tensors) | 96 | 3.35 | 17.3% | 34.9 |
+| Q6_K matvecs (output projection, some attn_v) | 21 | 1.85 | 9.6% | 88.2 |
+| Loop controllers and router (F32, BF16) | 48 | 1.35 | 7.0% | 28.1 |
+| Attention (prep and the kernel) | 96 | 1.04 | 5.4% | 10.9 |
+| Mix, norms, convolutions, softcap | 151 | 0.91 | 4.7% | 6.0 |
+| Argmax | 2 | 0.00 | 0.0% | 2.2 |
+| Runtime fills and copies | 2 | 0.00 | 0.0% | 1.6 |
+| **Kernels** | **464** | **18.08** | 93.3% | |
+| Gaps: between launches, and the host between passes | | 1.30 | 6.7% | 2.8 |
+| **Span, under the profiler** | | **19.37** | | |
 
-*Since:* the table is as measured on 2026-12-04, at 865 launches a token. After it the experts
-went into one launch a token, the convolutions into the mixes and three controllers into one
-launch (~464 launches a token at position 2000), and the q, k and v controllers are read as
-BF16. Plain decoding is 18.86 ms a token (2026-12-06,
-[audit](2026-12-06-audit.md#finding-2-inklings-loop-controllers-as-bf16-where-three-share-a-launch)). The parts
-are not measured again.
+A token: the mean of 120 decode passes, 19.22 to 19.68 ms each; 51.6 tok/s under the profiler.
+
+Qwen4 35B-A3B:
+
+| Kernels | Launches | ms | % | µs a launch |
+|---|---|---|---|---|
+| Experts (route, gate+up, down, sum) | 160 | 3.74 | 19.1% | 23.4 |
+| Q6_K matvecs (output projection and others) | 21 | 3.28 | 16.7% | 156.3 |
+| Dense Q4_K matvecs | 82 | 2.78 | 14.2% | 33.8 |
+| Hyper-connections (the mixer, pre-mix, post-combine) | 163 | 2.37 | 12.1% | 14.5 |
+| BF16 matvecs | 161 | 2.00 | 10.2% | 12.4 |
+| Gated DeltaNet (the delta rule, its short convolution) | 60 | 0.74 | 3.8% | 12.4 |
+| Attention (prep, chunks, combine, rope) | 32.5 | 0.27 | 1.4% | 8.2 |
+| Norms and small ops | 82.5 | 0.19 | 0.9% | 2.3 |
+| Runtime fills and copies | 7 | 0.01 | 0.1% | 1.8 |
+| Argmax | 2 | 0.01 | 0.1% | 5.0 |
+| **Kernels** | **771** | **15.38** | 78.5% | |
+| Gaps: between launches, and the host between passes | | 4.22 | 21.5% | 5.5 |
+| **Span, under the profiler** | | **19.60** | | |
+
+A token: the mean of 120 decode passes, 16.79 to 26.84 ms each; 51.0 tok/s under the profiler.
+
+The table it replaces, Inkling's by part of the model with each part's bytes (2026-12-04, 865
+launches a token), is kept in [the entry](2026-12-11-architecture-leftovers.md#4-one-budget-table).
 
 ## Done
 
@@ -485,6 +508,14 @@ are not measured again.
   by its size before 11-15 s of tokenizing, and `logprobs` is ignored, not refused. All five
   fixes built the same day: a client gone at 0.5 s now stops its reply at 0.55 s (was 6.05),
   `/health` during a reply is answered in 0.06 s (was 2.74). [Entry](2026-12-11-server-backlog.md).
+- The architecture review's leftovers: Inkling's failed pass refuses its sequence until a reset,
+  and the model suites fail a real pass (a wrapped `hipStreamSynchronize`); the last drafted
+  round drafts no row it does not read, so drafting fills the context as plain decoding does;
+  the loader's refusal is shown to come before the copy; Inkling's 47 launcher names carry its
+  name, and `tools/kernel_code.sh` hashes a distance to a table as what it reaches (277
+  kernels the same). The budget is one table a model, from `tools/budget.py`. Qwen4's mixer
+  output as f16 once a layer: no change (2104.5, 2091.0 -> 2090.2, 2102.0 prefill tok/s),
+  reverted. [Entry](2026-12-11-architecture-leftovers.md).
 
 ## Next
 
