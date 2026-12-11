@@ -298,6 +298,44 @@ RF_PROPERTY(tokens_decode_back_to_the_text, 400)
     toy_close(&toy);
 }
 
+/* No text of n bytes is fewer than n / longest tokens (rounded up): not with control tokens,
+ * nor with invalid UTF-8, whose bytes are replacement characters of three. And some token is
+ * that long. */
+RF_PROPERTY(no_token_stands_for_more_than_the_longest, 400)
+{
+    struct toy toy;
+    char error[128];
+    RF_REQUIRE(toy_open(&toy, (struct toy_options){0}, error, sizeof error));
+    size_t most = 0;
+    for (size_t id = 0; id < toy.t.vocab.count; id++) {
+        const size_t n = rf_vocab_decode(&toy.t.vocab, (int32_t)id, nullptr, 0);
+        most = n > most ? n : most;
+    }
+    RF_CHECK_UINT_EQ(toy.t.longest, most);
+    static const struct {
+        const char *text;
+        size_t n;
+    } pieces[] = {{"hello", 5}, {"<|a|>!", 6}, {"<|user|>", 8},
+                  {"\xff", 1},  {"\xc3", 1},   {" wow", 4}};
+    char text[96] = "";
+    size_t n = 0;
+    const size_t parts = rf_gen_length(gen, 12);
+    for (size_t p = 0; p < parts; p++) {
+        if (rf_gen_chance(gen, 50)) {
+            const size_t k = rf_gen_below(gen, sizeof pieces / sizeof *pieces);
+            if (n + pieces[k].n <= sizeof text) {
+                memcpy(text + n, pieces[k].text, pieces[k].n);
+                n += pieces[k].n;
+            }
+        } else {
+            n += rf_gen_utf8(gen, text + n, sizeof text - n < 9 ? sizeof text - n : 9);
+        }
+    }
+    const size_t count = rf_tokenize(&toy.t, text, n, rf_gen_chance(gen, 50), nullptr, 0);
+    RF_CHECK(count * toy.t.longest >= n);
+    toy_close(&toy);
+}
+
 /* ---------------------------------------------------------------- marked stretches */
 
 /* Tokenizes text with the stretches plain and checks the ids. */

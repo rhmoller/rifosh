@@ -48,6 +48,9 @@ struct rf_tokenizer {
     /* special tokens to split out, longest first */
     int32_t *special;
     size_t special_count;
+    /* The most bytes of text one token stands for (its bytes, decoded): a text of n bytes is
+     * at least n / longest tokens, rounded up. */
+    size_t longest;
 };
 
 /*

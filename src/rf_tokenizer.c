@@ -269,6 +269,10 @@ bool rf_tokenizer_load(const struct rf_gguf *gguf, struct rf_tokenizer *out, cha
     }
     t.types = types->data;
     t.pre = pre_tokenizer;
+    for (size_t id = 0; id < t.vocab.count; id++) {
+        const size_t n = rf_vocab_decode(&t.vocab, (int32_t)id, nullptr, 0);
+        t.longest = n > t.longest ? n : t.longest;
+    }
     if (!index_tokens(&t) || !index_merges(&t, merges) || !index_special(&t)) {
         rf_tokenizer_free(&t);
         return fail(error, error_size, "tokenizer: out of memory");
