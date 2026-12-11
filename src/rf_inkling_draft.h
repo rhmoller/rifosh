@@ -63,6 +63,27 @@ void rf_inkling_draft_reset(struct rf_inkling_draft *d);
 [[nodiscard]] uint32_t rf_inkling_draft_position(const struct rf_inkling_draft *d);
 
 /*
+ * Snapshots, as the target's (rf_inkling_forward_save): the position and the state of its last
+ * token (the caches are by position and need none). Each is kept until it is replaced, a reset,
+ * or a restore to an earlier one.
+ */
+enum {
+    RF_INKLING_DRAFT_SNAPSHOTS = 2
+};
+
+/* Keeps snapshot `snapshot` at the position. False for no such snapshot or on a HIP error. */
+[[nodiscard]] bool rf_inkling_draft_save(struct rf_inkling_draft *d, uint32_t snapshot);
+
+/* Goes back to snapshot `snapshot`, if there is one at or before the position; later ones go.
+ * False otherwise, and nothing changes. */
+[[nodiscard]] bool rf_inkling_draft_restore(struct rf_inkling_draft *d, uint32_t snapshot);
+
+/* Makes d a copy of `from`, a drafter of the same model and context: its positions, caches and
+ * snapshots. False on a HIP error, or if they differ. */
+[[nodiscard]] bool rf_inkling_draft_copy(struct rf_inkling_draft *d,
+                                         const struct rf_inkling_draft *from);
+
+/*
  * Injects n target tokens' features (device, n x RF_INKLING_FEATURES x RF_INKLING_HIDDEN, as
  * rf_inkling_forward_features gives them) at the next n positions: any number, a whole prefill pass
  * at once. Waits for the work to finish, so the features may be overwritten after it returns.

@@ -298,6 +298,8 @@ struct rf_inkling_draft {
     uint16_t *k_cache[RF_INKLING_DRAFT_LAYERS]; /* (max_context + T) x RF_INKLING_KV_WIDTH f16 */
     uint16_t *v_cache[RF_INKLING_DRAFT_LAYERS];
     float *f_rnn; /* of the last injected position */
+    float *saved_f_rnn[RF_INKLING_DRAFT_SNAPSHOTS];
+    uint32_t saved[RF_INKLING_DRAFT_SNAPSHOTS]; /* positions, UINT32_MAX: none */
 
     /* scratch, T tokens each */
     float *x, *h, *q, *k, *v, *attn, *gate, *up, *base, *partials, *p;
@@ -320,6 +322,9 @@ static void carve_buffers(struct rf_inkling_draft *d, struct rf_carver *c)
         d->v_cache[i] = rf_carve(c, rows * RF_INKLING_KV_WIDTH * sizeof(uint16_t));
     }
     d->f_rnn = rf_carve(c, RF_INKLING_HIDDEN * sizeof(float));
+    for (int i = 0; i < RF_INKLING_DRAFT_SNAPSHOTS; i++) {
+        d->saved_f_rnn[i] = rf_carve(c, RF_INKLING_HIDDEN * sizeof(float));
+    }
     d->x = rf_carve(c, T * RF_INKLING_HIDDEN * sizeof(float));
     d->h = rf_carve(c, T * RF_INKLING_HIDDEN * sizeof(float));
     d->q = rf_carve(c, T * RF_INKLING_Q_WIDTH * sizeof(float));
@@ -371,6 +376,7 @@ bool rf_inkling_draft_create(const struct rf_inkling_draft_model *model,
         rf_inkling_draft_free(d);
         return false;
     }
+    rf_inkling_draft_reset(d);
     *out = d;
     return true;
 }
@@ -392,6 +398,69 @@ void rf_inkling_draft_free(struct rf_inkling_draft *d)
 void rf_inkling_draft_reset(struct rf_inkling_draft *d)
 {
     d->pos = 0;
+    for (int i = 0; i < RF_INKLING_DRAFT_SNAPSHOTS; i++) {
+        d->saved[i] = UINT32_MAX;
+    }
+}
+
+bool rf_inkling_draft_save(struct rf_inkling_draft *d, uint32_t snapshot)
+{
+    if (snapshot >= RF_INKLING_DRAFT_SNAPSHOTS) {
+        return false;
+    }
+    d->saved[snapshot] = UINT32_MAX;
+    if (!RF_HIP_CHECK(hipMemcpy(d->saved_f_rnn[snapshot], d->f_rnn,
+                                RF_INKLING_HIDDEN * sizeof(float), hipMemcpyDeviceToDevice))) {
+        return false;
+    }
+    d->saved[snapshot] = d->pos;
+    return true;
+}
+
+bool rf_inkling_draft_restore(struct rf_inkling_draft *d, uint32_t snapshot)
+{
+    if (snapshot >= RF_INKLING_DRAFT_SNAPSHOTS || d->saved[snapshot] == UINT32_MAX ||
+        d->saved[snapshot] > d->pos ||
+        !RF_HIP_CHECK(hipMemcpy(d->f_rnn, d->saved_f_rnn[snapshot],
+                                RF_INKLING_HIDDEN * sizeof(float), hipMemcpyDeviceToDevice))) {
+        return false;
+    }
+    d->pos = d->saved[snapshot];
+    for (int i = 0; i < RF_INKLING_DRAFT_SNAPSHOTS; i++) {
+        if (d->saved[i] != UINT32_MAX && d->saved[i] > d->pos) {
+            d->saved[i] = UINT32_MAX;
+        }
+    }
+    return true;
+}
+
+bool rf_inkling_draft_copy(struct rf_inkling_draft *d, const struct rf_inkling_draft *from)
+{
+    if (from->m != d->m || from->max_context != d->max_context) {
+        return false;
+    }
+    const size_t cache = ((size_t)d->max_context + T) * RF_INKLING_KV_WIDTH * sizeof(uint16_t);
+    bool ok = true;
+    for (int i = 0; ok && i < RF_INKLING_DRAFT_LAYERS; i++) {
+        ok = RF_HIP_CHECK(
+                 hipMemcpy(d->k_cache[i], from->k_cache[i], cache, hipMemcpyDeviceToDevice)) &&
+             RF_HIP_CHECK(
+                 hipMemcpy(d->v_cache[i], from->v_cache[i], cache, hipMemcpyDeviceToDevice));
+    }
+    ok = ok && RF_HIP_CHECK(hipMemcpy(d->f_rnn, from->f_rnn, RF_INKLING_HIDDEN * sizeof(float),
+                                      hipMemcpyDeviceToDevice));
+    for (int i = 0; ok && i < RF_INKLING_DRAFT_SNAPSHOTS; i++) {
+        ok = RF_HIP_CHECK(hipMemcpy(d->saved_f_rnn[i], from->saved_f_rnn[i],
+                                    RF_INKLING_HIDDEN * sizeof(float), hipMemcpyDeviceToDevice));
+    }
+    if (!ok) {
+        return false;
+    }
+    d->pos = from->pos;
+    for (int i = 0; i < RF_INKLING_DRAFT_SNAPSHOTS; i++) {
+        d->saved[i] = from->saved[i];
+    }
+    return true;
 }
 
 bool rf_inkling_draft_seek(struct rf_inkling_draft *d, uint32_t pos)
@@ -399,6 +468,7 @@ bool rf_inkling_draft_seek(struct rf_inkling_draft *d, uint32_t pos)
     if (pos > d->max_context) {
         return false;
     }
+    rf_inkling_draft_reset(d);
     d->pos = pos;
     return true;
 }
