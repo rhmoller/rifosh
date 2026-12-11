@@ -11,6 +11,7 @@
  */
 
 #include "golden.h"
+#include "inkling_golden.h"
 #include "rf_gguf.h"
 #include "rf_gpu.h"
 #include "rf_kernels.h"

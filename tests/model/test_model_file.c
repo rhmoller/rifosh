@@ -7,6 +7,7 @@
  */
 
 #include "golden.h"
+#include "inkling_golden.h"
 #include "rf_file.h"
 #include "rf_gguf.h"
 #include "rf_quant.h"

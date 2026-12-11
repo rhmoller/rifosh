@@ -161,7 +161,7 @@ endif()
 
 # Model tests read real model data (a golden dump, later the model file itself) named by
 # environment variables, and report "Not Run" without it. Label: model.
-add_library(rf_golden STATIC model/golden.c)
+add_library(rf_golden STATIC model/golden.c model/inkling_golden.c)
 target_include_directories(rf_golden PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/model")
 target_link_libraries(rf_golden PUBLIC rf_tensor_file PRIVATE rifosh_core rf_test rifosh_options)
 
@@ -299,9 +299,10 @@ set_tests_properties(cli.tokenize_refuses PROPERTIES
 
 # The engine picks the model's family by general.architecture, among those rf_families.c
 # names: the small test model's (rftest) is refused with the families rifosh runs, before any
-# GPU or socket is touched. A build without a GPU has no family.
+# GPU or socket is touched (any list of them: a new family does not change the test). A build
+# without a GPU has no family.
 if(RIFOSH_HIP)
-    set(rifosh_runs "inkling2_loop, qwen4exp")
+    set(rifosh_runs "[a-z0-9_]+(, [a-z0-9_]+)*")
 else()
     set(rifosh_runs "no model")
 endif()

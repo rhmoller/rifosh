@@ -17,15 +17,6 @@
 #include <stdint.h>
 
 enum {
-    HIDDEN = 2304,
-    EXPERT_FF = 1152,
-    PHYSICAL_LAYERS = 24,
-    CORE_FIRST = 6,
-    CORE_END = 18, /* one past the last core layer */
-    PASSES = 3,
-    VISITS = 48,
-    EXPERTS = 128,
-    EXPERTS_USED = 8,
     MAX_STEPS = 64,
     MAX_ENTRIES = 65536,
     MAX_STEP_TOKENS = 4096,
@@ -86,14 +77,5 @@ const struct entry *golden_find_nth(const struct golden *g, int step, const char
 
 /* Loads an entry's tensor; on failure, fails the test and returns false. */
 bool golden_load(const struct golden *g, const struct entry *e, struct rf_tensor *t);
-
-/* Strips a "-<slot>" suffix: returns the slot, or -1 when the name is not base-<slot>. */
-int slot_of(const char *name, const char *base);
-
-/* Cache slot of each layer visit, in execution order (LEARNINGS.md 2.2). */
-void expected_visit_slots(int slots[VISITS]);
-
-/* The physical layer whose weights a cache slot uses. */
-int layer_of_slot(int slot);
 
 #endif

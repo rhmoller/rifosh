@@ -7,6 +7,7 @@
  */
 
 #include "golden.h"
+#include "inkling_golden.h"
 #include "rf_tensor_file.h"
 #include "rf_test.h"
 
