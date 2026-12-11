@@ -3,7 +3,7 @@
 //
 //   rf_golden_dump -m MODEL.gguf -o OUT_DIR [-p PROMPT | -f PROMPT_FILE] [-n DECODE_STEPS]
 //                  [-t THREADS] [--ngl N] [--filter REGEX] [--top K] [--ubatch N]
-//                  [--mtp MTP.gguf]
+//                  [--mtp MTP.gguf] [--dflash2 DFLASH2.gguf]
 //
 // Step 0 evaluates the whole prompt (special tokens such as <|end_message|> parsed, as
 // llama-cli does); each later step evaluates the greedy next token. Every
@@ -21,7 +21,8 @@
 // generated text) are written with \\, \t and \n escaped, one line each.
 //
 // With --mtp the dumps are of an MTP drafter's passes instead, the prompt's catch-up and
-// DECODE_STEPS draft steps (see run_mtp).
+// DECODE_STEPS draft steps (see run_mtp). With --dflash2 they are of a DFlash2 drafter's
+// injections and blocks, DECODE_STEPS + 1 rounds of them (see run_dflash2).
 //
 // This is a tool, not part of rifosh: it is C++ because llama.cpp is.
 
@@ -31,6 +32,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -65,8 +67,9 @@ struct options {
     int ngl = 0;
     std::string filter = default_filter;
     int top = 0;
-    int ubatch = 0;  // tokens a llama.cpp ubatch; 0: the whole prompt at once
-    std::string mtp; // the MTP drafter's file: dump its passes instead (see run_mtp)
+    int ubatch = 0;      // tokens a llama.cpp ubatch; 0: the whole prompt at once
+    std::string mtp;     // the MTP drafter's file: dump its passes instead (see run_mtp)
+    std::string dflash2; // a DFlash2 drafter's file: dump its passes instead (see run_dflash2)
 };
 
 struct dump_state {
@@ -295,11 +298,13 @@ bool parse_options(int argc, char **argv, options &o)
             o.filter = value;
         } else if (arg == "--mtp") {
             o.mtp = value;
+        } else if (arg == "--dflash2") {
+            o.dflash2 = value;
         } else {
             return false;
         }
     }
-    return !o.model.empty() && !o.out_dir.empty();
+    return !o.model.empty() && !o.out_dir.empty() && (o.mtp.empty() || o.dflash2.empty());
 }
 
 llama_token argmax(const float *logits, int n)
@@ -513,6 +518,212 @@ int run_mtp(const options &o, dump_state &s, FILE *meta, llama_model *model, lla
     return status;
 }
 
+// The target's "hc_mixed" of every layer in a pass: the first of each layer, which is the token
+// mixer's hyper-connection mix (the MoE's follows it under the same name). A DFlash2 drafter
+// whose dflash.target_feature is hc_mixed reads five of them (see run_dflash2).
+struct feature_capture {
+    std::vector<std::vector<float>> rows; // by layer: [n_embd x tokens] of the last pass
+    std::vector<bool> seen;
+    bool failed = false;
+
+    void start()
+    {
+        seen.assign(seen.size(), false);
+    }
+};
+
+bool capture_callback(ggml_tensor *t, bool ask, void *user_data)
+{
+    auto &c = *static_cast<feature_capture *>(user_data);
+    static const char prefix[] = "hc_mixed-";
+    if (std::strncmp(t->name, prefix, sizeof prefix - 1) != 0) {
+        return !ask;
+    }
+    const size_t il = static_cast<size_t>(std::atoi(t->name + sizeof prefix - 1));
+    if (il >= c.seen.size() || c.seen[il]) {
+        return !ask;
+    }
+    if (ask) {
+        return true;
+    }
+    if (t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t)) {
+        c.failed = true;
+        return true;
+    }
+    c.rows[il].resize(static_cast<size_t>(ggml_nelements(t)));
+    ggml_backend_tensor_get(t, c.rows[il].data(), 0, ggml_nbytes(t));
+    c.seen[il] = true;
+    return true;
+}
+
+// The model's value of a metadata key as text, or "" without it.
+std::string meta_value(const llama_model *model, const char *key)
+{
+    char buf[64] = {};
+    return llama_model_meta_val_str(model, key, buf, sizeof buf) >= 0 ? buf : "";
+}
+
+// --dflash2: rounds of a DFlash2 drafter (architecture dflash with a candidate selector) beside
+// the target, as llama.cpp's draft-dflash2 driver runs it, but with the features the drafter's
+// dflash.target_feature names: for hc_mixed, the target's "hc_mixed" at the drafter's target
+// layers (llama.cpp itself hands a Qwen4 drafter the mean of the four streams).
+//
+// Round r (0 to DECODE_STEPS) is two steps. Step 2r: the target evaluates its tokens (the
+// prompt, then its own greedy token of the round before; not dumped), and their features
+// ("features", [layers x n_embd, tokens]) are injected into the drafter at their positions.
+// Step 2r + 1: the block [next, mask x (block_size - 1)] at the next positions, next the
+// target's greedy token; "lattice" is the selector's output a block row ([n_embd, block_size]:
+// top_k candidates, then top_k x top_k scores, successor fastest), and meta has the block's
+// tokens ("input"), the greedy walk's picks ("drafts") and their probabilities ("draft_p").
+// The block's own keys are then taken out of the drafter's cache, as the driver does.
+int run_dflash2(const options &o, dump_state &s, FILE *meta, llama_model *model,
+                llama_context *ctx_tgt, feature_capture &cap, llama_context_params cp,
+                const std::vector<llama_token> &tokens)
+{
+    llama_model_params mp = llama_model_default_params();
+    mp.n_gpu_layers = o.ngl;
+    llama_model *dft = llama_model_load_from_file(o.dflash2.c_str(), mp);
+    if (dft == nullptr) {
+        std::fprintf(stderr, "cannot load %s\n", o.dflash2.c_str());
+        return 1;
+    }
+    const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
+    const int64_t width = llama_model_n_embd(model);
+    const int64_t n_embd = llama_model_n_embd(dft);
+    const int32_t *layers = llama_model_target_layer_ids(dft);
+    const int64_t n_layers = llama_model_target_layer_ids_n(dft);
+    const int block = std::atoi(meta_value(dft, "dflash.block_size").c_str());
+    const int top_k = llama_model_dflash_selector_top_k(dft);
+    const bool causal = meta_value(dft, "dflash.attention.causal") == "true";
+    const llama_token mask = llama_vocab_mask(llama_model_get_vocab(dft));
+    if (meta_value(dft, "dflash.target_feature") != "hc_mixed" || layers == nullptr || block < 2 ||
+        top_k <= 0 || top_k * (top_k + 1) > n_embd) {
+        std::fputs("not a DFlash2 drafter that reads hc_mixed\n", stderr);
+        return 1;
+    }
+    std::fprintf(meta, "dflash2\t%s\n", o.dflash2.c_str());
+    std::fprintf(meta, "causal\t%d\n", causal ? 1 : 0);
+
+    cp.ctx_other = ctx_tgt;
+    cp.cb_eval = eval_callback;
+    cp.cb_eval_user_data = &s;
+    llama_context *ctx = llama_init_from_model(dft, cp);
+    if (ctx == nullptr) {
+        std::fputs("cannot create the drafter's context\n", stderr);
+        return 1;
+    }
+    llama_set_embeddings_nextn(ctx, true, false);
+    llama_set_causal_attn(ctx, causal);
+    llama_batch_ext *batch = llama_batch_ext_init(ctx);
+
+    int status = batch != nullptr ? 0 : 1;
+    std::vector<llama_token> input = tokens;
+    int pos = 0; // positions the target and the drafter hold
+    for (int round = 0; round <= o.decode_steps && status == 0; round++) {
+        cap.start();
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+        const int rc = llama_decode(
+            ctx_tgt, llama_batch_get_one(input.data(), static_cast<int>(input.size())));
+#pragma GCC diagnostic pop
+        const int n = static_cast<int>(input.size());
+        std::vector<float> features(static_cast<size_t>(n * n_layers * width));
+        bool ok = rc == 0 && !cap.failed;
+        for (int64_t k = 0; k < n_layers && ok; k++) {
+            const size_t il = static_cast<size_t>(layers[k]);
+            ok = il < cap.seen.size() && cap.seen[il] &&
+                 cap.rows[il].size() == static_cast<size_t>(n * width);
+            for (int i = 0; i < n && ok; i++) {
+                std::memcpy(features.data() + (i * n_layers + k) * width,
+                            cap.rows[il].data() + i * width,
+                            static_cast<size_t>(width) * sizeof(float));
+            }
+        }
+        if (!ok) {
+            std::fprintf(stderr, "round %d: the target gave no features\n", round);
+            status = 1;
+            break;
+        }
+        const llama_token next = argmax(llama_get_logits_ith(ctx_tgt, -1), n_vocab);
+
+        // the injection
+        s.step = 2 * round;
+        s.order = 0;
+        char step_dir[32];
+        std::snprintf(step_dir, sizeof step_dir, "step-%03d", s.step);
+        std::filesystem::create_directories(s.out_dir / step_dir);
+        ok = write_rows(s, "features", features.data(), n_layers * width, n);
+        llama_batch_ext_clear(batch);
+        for (int i = 0; i < n && ok; i++) {
+            const llama_embd row = {features.data() + i * n_layers * width, 1,
+                                    static_cast<size_t>(n_layers * width)};
+            const int32_t idx = llama_batch_ext_add_embd(batch, 0, row);
+            const llama_pos at[4] = {pos + i, pos + i, pos + i, 0};
+            ok = idx >= 0 && llama_batch_ext_set_pos(batch, idx, at);
+        }
+        ok = ok && llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch) == 0 && !s.failed;
+        write_tokens(meta, "input", s.step, input);
+        pos += n;
+
+        // the block
+        s.step = 2 * round + 1;
+        s.order = 0;
+        std::snprintf(step_dir, sizeof step_dir, "step-%03d", s.step);
+        std::filesystem::create_directories(s.out_dir / step_dir);
+        std::vector<llama_token> row_tokens(static_cast<size_t>(block), mask);
+        row_tokens[0] = next;
+        llama_batch_ext_clear(batch);
+        for (int i = 0; i < block && ok; i++) {
+            const int32_t idx =
+                llama_batch_ext_add_token(batch, 0, row_tokens[static_cast<size_t>(i)]);
+            const llama_pos at[4] = {pos + i, 0, 0, 0};
+            ok = idx >= 0 && llama_batch_ext_set_pos(batch, idx, at);
+        }
+        ok = ok && llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch) == 0 && !s.failed;
+        const float *lattice = ok ? llama_get_embeddings_nextn(ctx) : nullptr;
+        if (lattice == nullptr || !write_rows(s, "lattice", lattice, n_embd, block)) {
+            std::fprintf(stderr, "round %d failed\n", round);
+            status = 1;
+            break;
+        }
+        // the greedy walk of common/speculative.cpp's draft-dflash2
+        std::vector<llama_token> drafts;
+        std::string probabilities;
+        int predecessor = 0;
+        for (int i = 1; i < block; i++) {
+            const float *row = lattice + i * n_embd;
+            const float *scores = row + top_k + predecessor * top_k;
+            predecessor = static_cast<int>(std::max_element(scores, scores + top_k) - scores);
+            float sum = 0.0f;
+            for (int k = 0; k < top_k; k++) {
+                sum += std::exp(scores[k] - scores[predecessor]);
+            }
+            char text[32];
+            std::snprintf(text, sizeof text, "%s%.9g", i == 1 ? "" : ",",
+                          static_cast<double>(1.0f / sum));
+            probabilities += text;
+            drafts.push_back(static_cast<llama_token>(row[predecessor]));
+        }
+        write_tokens(meta, "input", s.step, row_tokens);
+        write_tokens(meta, "drafts", s.step, drafts);
+        std::fprintf(meta, "draft_p\t%d\t%s\n", s.step, probabilities.c_str());
+        std::fprintf(stderr, "round %d: %d tokens in, next %d, first drafts %d %d %d\n", round, n,
+                     next, drafts[0], drafts.size() > 1 ? drafts[1] : -1,
+                     drafts.size() > 2 ? drafts[2] : -1);
+        if (!llama_memory_seq_rm(llama_get_memory(ctx), 0, pos, -1)) {
+            std::fputs("cannot take the block out of the drafter's cache\n", stderr);
+            status = 1;
+        }
+        input = {next};
+    }
+    if (batch != nullptr) {
+        llama_batch_ext_free(batch);
+    }
+    llama_free(ctx);
+    llama_model_free(dft);
+    return status;
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -522,7 +733,8 @@ int main(int argc, char **argv)
         std::fputs(
             "usage: rf_golden_dump -m MODEL.gguf -o OUT_DIR [-p PROMPT | -f PROMPT_FILE]\n"
             "                      [-n DECODE_STEPS] [-t THREADS] [--ngl N] [--filter REGEX]\n"
-            "                      [--top K] [--ubatch N] [--mtp MTP.gguf]\n",
+            "                      [--top K] [--ubatch N] [--mtp MTP.gguf | --dflash2 "
+            "DFLASH2.gguf]\n",
             stderr);
         return 2;
     }
@@ -576,7 +788,14 @@ int main(int argc, char **argv)
     // of host-weight matmuls to the GPU.
     cp.op_offload = o.ngl > 0;
     const llama_context_params cp_plain = cp;
-    if (o.mtp.empty()) {
+    feature_capture cap;
+    if (!o.dflash2.empty()) {
+        const size_t n_layer = static_cast<size_t>(llama_model_n_layer(model));
+        cap.rows.resize(n_layer);
+        cap.seen.resize(n_layer);
+        cp.cb_eval = capture_callback;
+        cp.cb_eval_user_data = &cap;
+    } else if (o.mtp.empty()) {
         cp.cb_eval = eval_callback;
         cp.cb_eval_user_data = &s;
     }
@@ -604,9 +823,13 @@ int main(int argc, char **argv)
     std::fprintf(meta, "filter\t%s\n", o.filter.c_str());
     write_text(meta, "prompt", o.prompt);
     std::fprintf(meta, "n_vocab\t%d\n", llama_vocab_n_tokens(vocab));
-    if (!o.mtp.empty()) {
-        llama_set_embeddings_nextn(ctx, true, false);
-        const int status = run_mtp(o, s, meta, model, ctx, cp_plain, tokens);
+    if (!o.mtp.empty() || !o.dflash2.empty()) {
+        if (!o.mtp.empty()) {
+            llama_set_embeddings_nextn(ctx, true, false);
+        }
+        const int status = o.mtp.empty()
+                               ? run_dflash2(o, s, meta, model, ctx, cap, cp_plain, tokens)
+                               : run_mtp(o, s, meta, model, ctx, cp_plain, tokens);
         std::fclose(meta);
         std::fclose(s.index);
         std::fprintf(stderr, "%zu tensors, %.1f MiB in %s\n", s.files,

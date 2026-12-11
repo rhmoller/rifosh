@@ -50,7 +50,7 @@ struct rf_qwen4_forward_options {
     bool llama_rounding;
     rf_qwen4_trace_fn trace; /* may be null */
     void *trace_ctx;
-    /* Drafting with the model's MTP drafter (rf_qwen4_load_mtp before), for
+    /* Drafting with the model's drafter (rf_qwen4_load_drafter before), for
      * rf_qwen4_forward_draft. */
     bool drafter;
     /* Passes can be taken back (rf_qwen4_forward_rewind): the recurrent states are kept as

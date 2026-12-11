@@ -45,6 +45,9 @@
 #   RIFOSH_QWEN4=FILE         Qwen4 for its model tests, and RIFOSH_QWEN4_MTP=FILE its drafter
 #                             (defaults Qwen4-35B-A3B-Q4_K_M.gguf and mtp-Qwen4-35B-A3B-
 #                             Q4_K_M.gguf in ~/models/qwen4-35b-a3b, when they exist)
+#   RIFOSH_QWEN4_DFLASH=FILE and RIFOSH_QWEN4_DFLASH_GOLDEN_DIR=DIR
+#                             Qwen4's DFlash2 drafter and its golden dump (defaults
+#                             Qwen4-35B-A3B-DFlash2-BF16.gguf and golden/cpu-dflash2 there)
 #   RIFOSH_QWEN4_GOLDEN_DIR=DIR, RIFOSH_QWEN4_QSA_GOLDEN_DIR=DIR and
 #   RIFOSH_QWEN4_MTP_GOLDEN_DIR=DIR
 #                             Qwen4's golden dumps: a short prompt, a long one and the
@@ -127,6 +130,8 @@ model_default RIFOSH_QWEN4_MTP -f "$qwen4/mtp-Qwen4-35B-A3B-Q4_K_M.gguf"
 model_default RIFOSH_QWEN4_GOLDEN_DIR -d "$qwen4/golden/cpu-france"
 model_default RIFOSH_QWEN4_QSA_GOLDEN_DIR -d "$qwen4/golden/cpu-qsa"
 model_default RIFOSH_QWEN4_MTP_GOLDEN_DIR -d "$qwen4/golden/cpu-mtp"
+model_default RIFOSH_QWEN4_DFLASH -f "$qwen4/Qwen4-35B-A3B-DFlash2-BF16.gguf"
+model_default RIFOSH_QWEN4_DFLASH_GOLDEN_DIR -d "$qwen4/golden/cpu-dflash2"
 
 results=()
 failed=0

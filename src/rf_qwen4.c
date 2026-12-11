@@ -4,6 +4,7 @@
 #include "rf_gpu.h"
 #include "rf_loader.h"
 #include "rf_quant.h"
+#include "rf_qwen4_dflash.h"
 #include "rf_weight.h"
 
 #include <hip/hip_runtime_api.h>
@@ -32,52 +33,6 @@ static struct rf_weight matrix(struct rf_loader *l, const char *name, uint64_t k
                                uint64_t experts)
 {
     return rf_loader_matrix(l, name, k, rows, experts, multiplies);
-}
-
-/* Element i of an integer array (any width; signed values must be >= 0). */
-static bool array_uint(const struct rf_gguf_array *a, uint64_t i, uint64_t *out)
-{
-    const uint8_t *p = a->data;
-    switch (a->type) {
-    case RF_GGUF_U8:
-    case RF_GGUF_BOOL:
-        *out = p[i];
-        return true;
-    case RF_GGUF_U32:
-    case RF_GGUF_I32: {
-        uint32_t v = 0;
-        memcpy(&v, p + i * 4, 4);
-        *out = v;
-        return a->type == RF_GGUF_U32 || (int32_t)v >= 0;
-    }
-    case RF_GGUF_U64:
-    case RF_GGUF_I64: {
-        uint64_t v = 0;
-        memcpy(&v, p + i * 8, 8);
-        *out = v;
-        return a->type == RF_GGUF_U64 || (int64_t)v >= 0;
-    }
-    default:
-        return false;
-    }
-}
-
-/* Reads the integer array `key` of exactly n elements into out. */
-static void read_array(struct rf_loader *l, const char *key, uint64_t n, uint64_t *out)
-{
-    char full[96];
-    (void)snprintf(full, sizeof full, "%s.%s", l->arch, key);
-    const struct rf_gguf_kv *kv = rf_gguf_find_kv(l->g, full);
-    if (kv == nullptr || kv->type != RF_GGUF_ARRAY || kv->value.array.count != n) {
-        rf_loader_fail(l, "key %s is not an array of %llu", full, (unsigned long long)n);
-        return;
-    }
-    for (uint64_t i = 0; i < n; i++) {
-        if (!array_uint(&kv->value.array, i, &out[i])) {
-            rf_loader_fail(l, "key %s holds something other than unsigned integers", full);
-            return;
-        }
-    }
 }
 
 /* The architecture and the keys the model and its drafter share. */
@@ -142,8 +97,8 @@ static void check_architecture(struct rf_loader *l, struct rf_qwen4_model *m)
 
     uint64_t recurrent[RF_QWEN4_LAYERS] = {0};
     uint64_t compress[RF_QWEN4_LAYERS] = {0};
-    read_array(l, "attention.recurrent_layers", RF_QWEN4_LAYERS, recurrent);
-    read_array(l, "attention.compress_ratios", RF_QWEN4_LAYERS, compress);
+    rf_loader_uint_array(l, "attention.recurrent_layers", RF_QWEN4_LAYERS, recurrent);
+    rf_loader_uint_array(l, "attention.compress_ratios", RF_QWEN4_LAYERS, compress);
     for (uint32_t i = 0; i < RF_QWEN4_LAYERS && l->ok; i++) {
         const bool attention = i % RF_QWEN4_ATTENTION_EVERY == RF_QWEN4_ATTENTION_EVERY - 1;
         if (recurrent[i] != (attention ? 0U : 1U) ||
@@ -155,19 +110,19 @@ static void check_architecture(struct rf_loader *l, struct rf_qwen4_model *m)
     /* imrope sections: for text every position component is the same, so this is NEOX rope
      * on the first RF_QWEN4_ROPE_DIMS dims; the sections only need to cover them */
     uint64_t sections[4] = {0};
-    read_array(l, "rope.dimension_sections", 4, sections);
+    rf_loader_uint_array(l, "rope.dimension_sections", 4, sections);
     if (l->ok && sections[0] + sections[1] + sections[2] + sections[3] != RF_QWEN4_ROPE_DIMS / 2) {
         rf_loader_fail(l, "rope sections do not cover the rotated dims");
     }
 
     uint64_t ple_layers[1] = {0};
-    read_array(l, "ple.layers", 1, ple_layers);
+    rf_loader_uint_array(l, "ple.layers", 1, ple_layers);
     if (l->ok && ple_layers[0] != RF_QWEN4_PLE_LAYER) {
         rf_loader_fail(l, "the PLE is not at layer %d", RF_QWEN4_PLE_LAYER);
     }
-    read_array(l, "ple.layer_multipliers", RF_QWEN4_PLE_NGRAM, m->ple_multipliers);
-    read_array(l, "ple.head_offsets", RF_QWEN4_PLE_HEADS, m->ple_offsets);
-    read_array(l, "ple.head_vocab_sizes", RF_QWEN4_PLE_HEADS, m->ple_vocab);
+    rf_loader_uint_array(l, "ple.layer_multipliers", RF_QWEN4_PLE_NGRAM, m->ple_multipliers);
+    rf_loader_uint_array(l, "ple.head_offsets", RF_QWEN4_PLE_HEADS, m->ple_offsets);
+    rf_loader_uint_array(l, "ple.head_vocab_sizes", RF_QWEN4_PLE_HEADS, m->ple_vocab);
     const uint64_t eos = rf_loader_uint(l, "ple.eos_token_id");
     if (eos >= RF_QWEN4_VOCAB) {
         rf_loader_fail(l, "key ple.eos_token_id is out of range");
@@ -434,8 +389,8 @@ static void check_mtp_architecture(struct rf_loader *l, const struct rf_qwen4_mo
     rf_loader_expect_uint(l, "nextn_predict_layers", 1);
     uint64_t recurrent[RF_QWEN4_LAYERS + 1] = {0};
     uint64_t compress[RF_QWEN4_LAYERS + 1] = {0};
-    read_array(l, "attention.recurrent_layers", RF_QWEN4_LAYERS + 1, recurrent);
-    read_array(l, "attention.compress_ratios", RF_QWEN4_LAYERS + 1, compress);
+    rf_loader_uint_array(l, "attention.recurrent_layers", RF_QWEN4_LAYERS + 1, recurrent);
+    rf_loader_uint_array(l, "attention.compress_ratios", RF_QWEN4_LAYERS + 1, compress);
     if (l->ok &&
         (recurrent[RF_QWEN4_MTP_LAYER] != 0 || compress[RF_QWEN4_MTP_LAYER] != RF_QWEN4_COMPRESS)) {
         rf_loader_fail(l, "the drafter's layer is not attention as rifosh expects");
@@ -500,9 +455,9 @@ static void free_mtp(struct rf_qwen4_model *m)
     m->layers[RF_QWEN4_MTP_LAYER] = (struct rf_qwen4_layer){0};
 }
 
-bool rf_qwen4_load_mtp(struct rf_qwen4_model *m, const char *path, char *error, size_t error_size)
+static bool load_mtp(struct rf_qwen4_model *m, const char *path, char *error, size_t error_size)
 {
-    if (m->mtp != nullptr) {
+    if (m->mtp != nullptr || m->dflash != nullptr) {
         (void)snprintf(error, error_size, "a drafter is loaded already");
         return false;
     }
@@ -539,12 +494,28 @@ bool rf_qwen4_load_mtp(struct rf_qwen4_model *m, const char *path, char *error, 
     return true;
 }
 
+bool rf_qwen4_load_drafter(struct rf_qwen4_model *m, const char *path, char *error,
+                           size_t error_size)
+{
+    struct rf_gguf g;
+    if (!rf_gguf_open(path, &g, error, error_size)) {
+        return false;
+    }
+    struct rf_gguf_string arch = {0};
+    const bool dflash =
+        rf_gguf_get_string(&g, "general.architecture", &arch) && rf_gguf_string_eq(arch, "dflash");
+    rf_gguf_free(&g);
+    return dflash ? rf_qwen4_dflash_load(m, path, error, error_size)
+                  : load_mtp(m, path, error, error_size);
+}
+
 void rf_qwen4_free(struct rf_qwen4_model *model)
 {
     if (model == nullptr) {
         return;
     }
     free_mtp(model);
+    rf_qwen4_dflash_free(model);
     if (model->device != nullptr) {
         (void)RF_HIP_CHECK(hipFree(model->device));
     }

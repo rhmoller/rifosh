@@ -15,7 +15,7 @@ work stands is in [notes/progress.md](notes/progress.md).
 | Model | File | Speed (single stream) | Status |
 |---|---|---|---|
 | Inkling 2 Mini | `Inkling-2-Mini-Q4_K_M.gguf`, DSpark drafter `dspark-Inkling-2-Mini-Q8_0.gguf` | decode 51 tok/s, 55-116 with the drafter; prompt ~1380 tok/s | tuned |
-| Qwen4 35B-A3B | `Qwen4-35B-A3B-Q4_K_M.gguf`, MTP drafter `mtp-Qwen4-35B-A3B-Q4_K_M.gguf` | decode 55 tok/s, 59-84 with the drafter; prompt ~1420 tok/s | tuned ([notes](notes/2026-12-05-qwen4.md)) |
+| Qwen4 35B-A3B | `Qwen4-35B-A3B-Q4_K_M.gguf`, MTP drafter `mtp-Qwen4-35B-A3B-Q4_K_M.gguf` or DFlash2 drafter `Qwen4-35B-A3B-DFlash2-BF16.gguf` | decode 61 tok/s, 71-97 with the MTP drafter, 76-122 with DFlash2 ([notes](notes/2026-12-10-dflash2.md)); prompt ~1420 tok/s | tuned ([notes](notes/2026-12-05-qwen4.md)) |
 
 Both are the stock GGUF files llama.cpp runs; rifosh picks the model by the file's
 `general.architecture`. Each forward pass is written for its model (Inkling's looped layers
@@ -45,8 +45,8 @@ build/release/src/rifosh generate path/to/Inkling-2-Mini-Q4_K_M.gguf 371,151451,
 turn is `<|message_user|><|content_text|>...<|end_message|><|message_model|><|content_text|>`
 for Inkling, `<|im_start|>user\n...<|im_end|>\n<|im_start|>assistant\n<think>` for Qwen4.
 
-`--draft DRAFTER` decodes with a drafter, Inkling's DSpark or Qwen4's MTP head (the same
-tokens, more of them per pass); `--context N` sets the KV cache length (default 4096); `--llama-rounding` rounds every
+`--draft DRAFTER` decodes with a drafter, Inkling's DSpark, Qwen4's MTP head or Qwen4's
+DFlash2 (picked by the file's `general.architecture`; the same tokens, more of them per pass); `--context N` sets the KV cache length (default 4096); `--llama-rounding` rounds every
 matmul input as llama.cpp's CPU backend does, for comparing with its golden dumps.
 
 ## Serving
@@ -137,7 +137,7 @@ cmake --build --preset asan --target cppcheck       # C only
 |---|---|---|---|
 | Unit | none | every preset | nothing |
 | GPU | `gpu` | presets with GPU code | a visible GPU, else "Not Run" |
-| Model | `model` | every preset | Inkling: `RIFOSH_GOLDEN_DIR` (a golden dump), and for the whole-model tests `RIFOSH_MODEL` (the GGUF), `RIFOSH_DRAFT` (the drafter) and `RIFOSH_GOLDEN_LONG_DIR` (the long dumps). Qwen4: `RIFOSH_QWEN4` (the GGUF), `RIFOSH_QWEN4_MTP` (the drafter), `RIFOSH_QWEN4_GOLDEN_DIR`, `RIFOSH_QWEN4_QSA_GOLDEN_DIR` (a long-prompt dump) and `RIFOSH_QWEN4_MTP_GOLDEN_DIR` (the drafter's dump). Else "Not Run"; the gate sets each that is unset to its default path if that exists (they are listed at the top of `tools/check.sh`) and names the ones still unset |
+| Model | `model` | every preset | Inkling: `RIFOSH_GOLDEN_DIR` (a golden dump), and for the whole-model tests `RIFOSH_MODEL` (the GGUF), `RIFOSH_DRAFT` (the drafter) and `RIFOSH_GOLDEN_LONG_DIR` (the long dumps). Qwen4: `RIFOSH_QWEN4` (the GGUF), `RIFOSH_QWEN4_MTP` (the drafter), `RIFOSH_QWEN4_GOLDEN_DIR`, `RIFOSH_QWEN4_QSA_GOLDEN_DIR` (a long-prompt dump), `RIFOSH_QWEN4_MTP_GOLDEN_DIR` (the drafter's dump), `RIFOSH_QWEN4_DFLASH` (the DFlash2 drafter) and `RIFOSH_QWEN4_DFLASH_GOLDEN_DIR` (its dump). Else "Not Run"; the gate sets each that is unset to its default path if that exists (they are listed at the top of `tools/check.sh`) and names the ones still unset |
 | Benchmarks | none (not CTest) | `tools/bench.sh` | the GPU, a quiet machine |
 
 Select by label with CTest, e.g. `ctest --preset asan -L gpu` or `-LE model`. The few tests that
@@ -228,6 +228,17 @@ for `test_qwen4_mtp` (`RIFOSH_QWEN4_MTP_GOLDEN_DIR`):
 LLAMA_CPP_DIR=~/code/3rdparty/llama.cpp-master GOLDEN_BUILD=build/golden-master \
     RIFOSH_MODEL=$RIFOSH_QWEN4 tools/golden.sh ~/models/qwen4-35b-a3b/golden/cpu-mtp --filter . \
     --mtp $RIFOSH_QWEN4_MTP -n 3 --top 8 -p "The capital of France is"
+```
+
+`--dflash2 DFLASH2.gguf` dumps the DFlash2 drafter instead (the model's pass and what it
+leaves in the drafter's caches, then `-n` rounds of a block, its drafts and their
+probabilities) for `test_qwen4_dflash` (`RIFOSH_QWEN4_DFLASH_GOLDEN_DIR`). The drafter's GGUF
+is made from RadixArk's safetensors (notes/2026-12-10-dflash2.md):
+
+```sh
+LLAMA_CPP_DIR=~/code/3rdparty/llama.cpp-master GOLDEN_BUILD=build/golden-master \
+    RIFOSH_MODEL=$RIFOSH_QWEN4 tools/golden.sh ~/models/qwen4-35b-a3b/golden/cpu-dflash2 --filter . \
+    --dflash2 $RIFOSH_QWEN4_DFLASH -n 3 -p $'def fibonacci(n):\n    """Return the n-th Fibonacci number."""\n'
 ```
 
 `test_forward_long` checks rifosh past Inkling's window layers' 1024 keys against two long dumps

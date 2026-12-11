@@ -1,6 +1,6 @@
 # Progress
 
-Last updated 2026-12-05 (branch `expert-matvec`).
+Last updated 2026-12-10.
 
 ## Goal
 
@@ -314,6 +314,11 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
 - **Qwen4: decode attention in spans**: at 25.5K positions 85.7 → 19.8 ms a token (11.7 → 50
   tok/s), short prompts 18.3 → 17.5 ms: workgroups per span and kv head reading only QSA's
   picks, merged in order (a batch keeps single tokens' bits).
+- **Qwen4: the DFlash2 drafter** (2026-12-10): `--draft Qwen4-35B-A3B-DFlash2-BF16.gguf`, a
+  5-layer drafter that drafts 7 tokens in one pass, the same tokens as plain greedy. Code
+  61.5 → 122.0 tok/s (the MTP head 96.6), a list 104.4 (87.8), prose 75.6 (71.5). Teacher-forced
+  it matches llama.cpp's to 1e-4 (most tensors 1e-7). A round on code is 42 ms: the block 7.1,
+  the model's batch ~34. [Notes](2026-12-10-dflash2.md).
 - **Qwen4, 9/9: the MTP drafter**: `--draft mtp-Qwen4-35B-A3B-Q4_K_M.gguf` for generate and
   serve, the same tokens as plain greedy; 55 → 84 tok/s on code, 59 on prose (llama.cpp's
   draft-mtp 75 and 51, the same acceptance). The drafter matches llama.cpp's to 2e-7
@@ -430,6 +435,10 @@ See the [whole-model entry](2026-12-04-whole-model.md#speed-first-measurement).
    loads 8 at a time (50 -> 38 us). Fusing the tail into the old-keys kernel is bounded at
    ~0.2 ms of 23.9 a token at 64K and not done ([entry](2026-12-04-two-tier-kv.md#next)).
    Next for it: making it the default past some context if its fidelity holds on more texts.
+4. Qwen4's drafted round (code, DFlash2: 42 ms for 5 tokens): the model's batch of 8 is ~34
+   ms of it, the drafter's block 7.1 (0.9 GB read: its BF16 layers and the output head for 7
+   rows). A quantized drafter file, and a cut of the draft by what a wider batch costs
+   ([entry](2026-12-10-dflash2.md#open-questions-and-next-steps)).
 
 ## Open questions
 

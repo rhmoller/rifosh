@@ -1041,7 +1041,28 @@ static void embed(struct rf_qwen4_forward *f, const int32_t *tokens)
     trace(f, "hc_init", -1, 0, s->res, WIDTH);
 }
 
-/* ------------------------------------------------------------------- the drafter */
+void rf_qwen4_forward_product(struct rf_qwen4_forward *f, const struct rf_weight *w, const float *x,
+                              float *y)
+{
+    product(f, w, x, y);
+}
+
+void rf_qwen4_forward_trace(struct rf_qwen4_forward *f, const char *name, int layer, int nth,
+                            void *data, size_t count)
+{
+    trace(f, name, layer, nth, data, count);
+}
+
+void rf_qwen4_forward_embeddings(struct rf_qwen4_forward *f, const int32_t *tokens, float *dst)
+{
+    for (uint32_t t = 0; t < f->n; t++) {
+        f->rows[t] = (uint32_t)tokens[t];
+    }
+    gather(f, f->m->token_embd, RF_Q4_K, rf_qtype_row_bytes(RF_Q4_K, HIDDEN), f->rows, f->n, HIDDEN,
+           dst);
+}
+
+/* ------------------------------------------------------------------- the MTP drafter */
 
 /* The pass's residuals (before the final mixer) into the drafter's rows. */
 static void keep_rows(struct rf_qwen4_forward *f)
@@ -1179,8 +1200,9 @@ static bool run(struct rf_qwen4_forward *f, const int32_t *tokens, uint32_t n, u
     /* the drafter catches up when it drafts, or when more than RF_QWEN4_CATCH_UP tokens would
      * wait for it: a stream of single tokens without drafts (sampling) pays for it once in a
      * few hundred tokens, as a pass of them, not once a token */
-    if (f->o.drafter && f->sq->mpos < f->sq->pos &&
-        f->sq->pos - f->sq->mpos + n > RF_QWEN4_CATCH_UP) {
+    const bool mtp = mtp_drafts(f);
+    const bool dflash = dflash_drafts(f);
+    if (mtp && f->sq->mpos < f->sq->pos && f->sq->pos - f->sq->mpos + n > RF_QWEN4_CATCH_UP) {
         catch_up(f);
     }
     memcpy(f->sq->tokens + f->sq->pos, tokens, n * sizeof *tokens);
@@ -1192,6 +1214,9 @@ static bool run(struct rf_qwen4_forward *f, const int32_t *tokens, uint32_t n, u
             ple(f, il);
         }
         hc_mix(f, &m->layers[il].hc_attn, il, 0, s->inject_attn);
+        if (dflash) {
+            rf_qwen4_dflash_feature(f, il);
+        }
         if (m->layers[il].attention) {
             attention(f, il);
         } else {
@@ -1202,8 +1227,11 @@ static bool run(struct rf_qwen4_forward *f, const int32_t *tokens, uint32_t n, u
         moe(f, il);
         hc_post(f, s->inject_ffn, "l_last", il, 0);
     }
-    if (f->o.drafter) {
+    if (mtp) {
         keep_rows(f);
+    }
+    if (dflash) {
+        rf_qwen4_dflash_inject(f);
     }
     if (last && n > 1) { /* the last token's residual, as a pass of one */
         flush_post(f);
@@ -1222,8 +1250,7 @@ static bool run(struct rf_qwen4_forward *f, const int32_t *tokens, uint32_t n, u
         f->sq->slot = (f->sq->slot + n) % f->slots;
         /* a pass of more than may wait (a prompt's) is caught up with at once: it would be
          * before the next pass or draft anyway */
-        if (f->o.drafter && f->sq->mpos < f->sq->pos &&
-            f->sq->pos - f->sq->mpos > RF_QWEN4_CATCH_UP) {
+        if (mtp && f->sq->mpos < f->sq->pos && f->sq->pos - f->sq->mpos > RF_QWEN4_CATCH_UP) {
             catch_up(f);
             LAUNCH(f, hipStreamSynchronize(f->stream));
         }
@@ -1285,6 +1312,9 @@ bool rf_qwen4_forward_draft(struct rf_qwen4_forward *f, int32_t next, uint32_t n
     if (!f->o.drafter || !f->sq->ok || n == 0 || n > RF_QWEN4_DRAFT_MAX || next < 0 ||
         next >= RF_QWEN4_VOCAB || !(p_min >= 0.0f && p_min <= 1.0f) || f->sq->pos == 0) {
         return false;
+    }
+    if (dflash_drafts(f)) {
+        return rf_qwen4_dflash_draft(f, next, n, p_min, drafts, made);
     }
     /* next and the drafts must fit in the caches, in the batch that checks them */
     const uint32_t room = f->sq->pos < f->o.max_context ? f->o.max_context - f->sq->pos - 1 : 0;

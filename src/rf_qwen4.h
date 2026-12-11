@@ -131,6 +131,8 @@ struct rf_qwen4_mtp {
     struct rf_qwen4_hc hc_head; /* the final mixer (no injection) before the output */
 };
 
+struct rf_qwen4_dflash;
+
 struct rf_qwen4_model {
     struct rf_gguf gguf; /* the mapped file */
     uint8_t *device;     /* the tensors copied, on the device */
@@ -151,8 +153,10 @@ struct rf_qwen4_model {
 
     struct rf_qwen4_hc hc_head; /* the final mixer, the output norm (no injection) */
     struct rf_weight output;    /* Q6_K, 2048 -> RF_QWEN4_VOCAB */
-    struct rf_qwen4_layer layers[RF_QWEN4_LAYERS + 1]; /* the last the drafter's, if loaded */
-    struct rf_qwen4_mtp *mtp;                          /* or null */
+    struct rf_qwen4_layer layers[RF_QWEN4_LAYERS + 1]; /* the last the MTP drafter's, if loaded */
+    /* its drafter, one of the two or neither */
+    struct rf_qwen4_mtp *mtp;
+    struct rf_qwen4_dflash *dflash; /* rf_qwen4_dflash.h */
 };
 
 /*
@@ -163,11 +167,13 @@ struct rf_qwen4_model {
                                  size_t error_size);
 
 /*
- * Loads the MTP drafter's file for the model (rf_qwen4_mtp): its block onto the device. False
- * with a message, the model unchanged, if it is not a drafter for this model or one is loaded.
+ * Loads a drafter's file for the model, whichever of the two kinds it is (by its
+ * general.architecture): the DFlash2 drafter ("dflash": rf_qwen4_dflash_load), or else the MTP
+ * drafter (rf_qwen4_mtp), whose block goes onto the device. False with a message, the model
+ * unchanged, if it is not a drafter for this model or one is loaded.
  */
-[[nodiscard]] bool rf_qwen4_load_mtp(struct rf_qwen4_model *m, const char *path, char *error,
-                                     size_t error_size);
+[[nodiscard]] bool rf_qwen4_load_drafter(struct rf_qwen4_model *m, const char *path, char *error,
+                                         size_t error_size);
 
 /* Frees the model and its drafter. */
 void rf_qwen4_free(struct rf_qwen4_model *model);

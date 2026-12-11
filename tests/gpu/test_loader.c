@@ -29,14 +29,29 @@ enum {
     DATA = 212
 };
 
+/* A key holding an array of `count` values of a fixed-width type, `bytes` in all. */
+static void kv_array(struct writer *w, const char *key, enum rf_gguf_value_type type,
+                     uint64_t count, const void *values, size_t bytes)
+{
+    put_str(w, key);
+    put_u32(w, RF_GGUF_ARRAY);
+    put_u32(w, type);
+    put_u64(w, count);
+    put(w, values, bytes);
+}
+
 /* The file, parsed where it was written: it lives as long as the process. */
 static void toy_file(struct rf_gguf *g)
 {
     static struct writer w;
-    header(&w, 3, 5, 3);
+    header(&w, 3, 5, 7);
     kv_str(&w, "general.architecture", "toy");
     kv_u32(&w, "toy.n", 7);
     kv_f32(&w, "toy.eps", 0.5f);
+    kv_array(&w, "toy.layers", RF_GGUF_U32, 3, (const uint32_t[]){20, 24, 4000000000U}, 12);
+    kv_array(&w, "toy.flags", RF_GGUF_BOOL, 3, (const uint8_t[]){1, 0, 1}, 3);
+    kv_array(&w, "toy.wide", RF_GGUF_I64, 2, (const int64_t[]){5, INT64_MAX}, 16);
+    kv_array(&w, "toy.signed", RF_GGUF_I32, 2, (const int32_t[]){5, -1}, 8);
     tensor_info(&w, "a", 1, (const uint64_t[]){8}, RF_F32, A_AT);
     tensor_info(&w, "host", 1, (const uint64_t[]){3}, RF_F32, HOST_AT);
     tensor_info(&w, "b", 2, (const uint64_t[]){4, 2}, RF_F32, B_AT);
@@ -100,6 +115,51 @@ RF_TEST(keys_are_read_under_the_architecture)
     l.arch = "other";
     rf_loader_check_architecture(&l);
     RF_CHECK_STR_EQ(error, "the file's architecture is not other");
+    rf_gguf_free(&g);
+}
+
+RF_TEST(integer_arrays_are_read_whole_or_not_at_all)
+{
+    struct rf_gguf g;
+    toy_file(&g);
+    char error[256];
+    struct rf_loader l = loader(&g, error, sizeof error);
+    uint64_t v[3] = {0};
+    rf_loader_uint_array(&l, "layers", 3, v);
+    RF_CHECK(l.ok);
+    RF_CHECK_UINT_EQ(v[0], 20);
+    RF_CHECK_UINT_EQ(v[1], 24);
+    RF_CHECK_UINT_EQ(v[2], 4000000000U); /* unsigned: not a negative int32 */
+    rf_loader_uint_array(&l, "flags", 3, v);
+    RF_CHECK(l.ok);
+    RF_CHECK_UINT_EQ(v[0], 1);
+    RF_CHECK_UINT_EQ(v[1], 0);
+    RF_CHECK_UINT_EQ(v[2], 1);
+    rf_loader_uint_array(&l, "wide", 2, v);
+    RF_CHECK(l.ok);
+    RF_CHECK_UINT_EQ(v[0], 5);
+    RF_CHECK_UINT_EQ(v[1], (uint64_t)INT64_MAX);
+    RF_CHECK_STR_EQ(error, "");
+
+    /* another count, a key that is no array, a missing key, a negative element */
+    rf_loader_uint_array(&l, "layers", 2, v);
+    RF_CHECK(!l.ok);
+    RF_CHECK_STR_EQ(error, "key toy.layers is not an array of 2");
+    l = loader(&g, error, sizeof error);
+    rf_loader_uint_array(&l, "layers", 4, v);
+    RF_CHECK_STR_EQ(error, "key toy.layers is not an array of 4");
+    l = loader(&g, error, sizeof error);
+    rf_loader_uint_array(&l, "n", 1, v);
+    RF_CHECK_STR_EQ(error, "key toy.n is not an array of 1");
+    l = loader(&g, error, sizeof error);
+    rf_loader_uint_array(&l, "none", 1, v);
+    RF_CHECK_STR_EQ(error, "key toy.none is not an array of 1");
+    l = loader(&g, error, sizeof error);
+    v[0] = 0;
+    rf_loader_uint_array(&l, "signed", 2, v);
+    RF_CHECK(!l.ok);
+    RF_CHECK_UINT_EQ(v[0], 5); /* the elements before the bad one were written */
+    RF_CHECK_STR_EQ(error, "key toy.signed holds something other than unsigned integers");
     rf_gguf_free(&g);
 }
 

@@ -8,6 +8,7 @@
  */
 
 #include "rf_qwen4.h"
+#include "rf_qwen4_dflash.h"
 #include "rf_qwen4_forward.h"
 #include "rf_qwen4_ops.h"
 
@@ -48,6 +49,28 @@ enum {
     SPLITS = 16,
     SPLITS_8_FROM = 512,
     SPLITS_4_FROM = 1024,
+    /* the DFlash2 drafter's tokens a pass of its injection: its projection takes
+     * RF_QWEN4_DFLASH_FEATURES a token */
+    DFLASH_CHUNK = ROUNDED_MAX / RF_QWEN4_DFLASH_FEATURES,
+    /* a block query's list of positions to attend to: its count, then a window of them */
+    DFLASH_VISIBLE = 1 + RF_QWEN4_DFLASH_WINDOW,
+};
+
+/* The DFlash2 drafter's device scratch (rf_qwen4_forward_dflash.c). */
+struct dflash_scratch {
+    /* what a pass of the model leaves: PREFILL tokens' */
+    float *features; /* the mixed reads of the target layers, RF_QWEN4_DFLASH_FEATURES a token */
+    float *g;        /* their projection, HIDDEN */
+    float *k, *v;    /* a layer's keys and values, RF_QWEN4_DFLASH_KV (and a block's) */
+    /* a block's: RF_QWEN4_DFLASH_BLOCK tokens' */
+    float *x, *xn, *coef, *conv, *q_full, *q, *attn, *out, *ffn_inp; /* HIDDEN but coef */
+    float *gate, *up, *act;                                          /* RF_QWEN4_DFLASH_FF */
+    float *spans;      /* rf_qwen4_attention's partial */
+    uint32_t *visible; /* DFLASH_VISIBLE a token */
+    /* the selector's inputs, a position after the block's first: its candidates, their logits,
+     * its gate; and rf_qwen4_top_k's scratch */
+    int32_t *ids;
+    float *unary, *sel_gate, *top;
 };
 
 /* Device scratch for a pass: each buffer holds PREFILL tokens' values, token after token; the
@@ -82,6 +105,7 @@ struct scratch {
     int32_t *argmax;
     float *top_p;     /* the drafter's pick's probability */
     float *top_parts; /* rf_qwen4_top_prob's scratch */
+    struct dflash_scratch df;
 };
 
 /* A snapshot: its position (UINT32_MAX: none), the drafter's then, and a copy of the
@@ -110,8 +134,8 @@ struct sequence {
     /* the last pass, while it can be taken back (fewer tokens than slots, nothing since) */
     bool rewindable;
     uint32_t last_pos, last_slot, last_n;
-    /* The drafter (o.drafter) holds positions below mpos (at most pos + 1); h_rows row r is the
-     * model's residual at position mpos - 1 + r (r = 0 at position -1: zeros). */
+    /* The MTP drafter (mtp_drafts) holds positions below mpos (at most pos + 1); h_rows row r is
+     * the model's residual at position mpos - 1 + r (r = 0 at position -1: zeros). */
     uint32_t mpos;
     int32_t *tokens; /* host: the sequence so far, for the PLE's n-grams */
 
@@ -125,6 +149,12 @@ struct sequence {
     uint16_t *idx_pooled[RF_QWEN4_LAYERS + 1]; /* and a pooled key a block of 4 (f->pools) */
     float *ple_history;                        /* `slots` of WIDTH x 9 */
     float *h_rows;                             /* the drafter's: (PREFILL + 1) x WIDTH */
+    /* The DFlash2 drafter's caches (dflash_drafts), by position: max_context +
+     * RF_QWEN4_DFLASH_BLOCK rows of RF_QWEN4_DFLASH_KV, f16. Row p is what the model's token at
+     * p left; a block writes its own rows from the model's position on, and the model's
+     * later passes write over them. */
+    uint16_t *df_k[RF_QWEN4_DFLASH_LAYERS];
+    uint16_t *df_v[RF_QWEN4_DFLASH_LAYERS];
 
     void *snap_block; /* the snapshots' (o.snapshot), f->snap_bytes */
     struct snapshot snaps[RF_QWEN4_SNAPSHOTS];
@@ -155,9 +185,40 @@ struct rf_qwen4_forward {
     uint32_t rows[(size_t)RF_QWEN4_PLE_HEADS * PREFILL]; /* the gathers' rows */
 };
 
+/* Which of the model's drafters the pass drafts with (o.drafter), if any. */
+static inline bool mtp_drafts(const struct rf_qwen4_forward *f)
+{
+    return f->o.drafter && f->m->mtp != nullptr;
+}
+
+static inline bool dflash_drafts(const struct rf_qwen4_forward *f)
+{
+    return f->o.drafter && f->m->dflash != nullptr;
+}
+
 /* Notes a failed call (what: its text) on stderr and fails f's current sequence: every later
  * LAUNCH is skipped, and the call in progress returns false. */
 void rf_qwen4_launch(struct rf_qwen4_forward *f, hipError_t err, const char *what);
 #define LAUNCH(f, expr) rf_qwen4_launch((f), (f)->sq->ok ? (expr) : hipSuccess, #expr)
+
+/* What the DFlash2 drafter's passes use of the forward pass (rf_qwen4_forward.c): a product
+ * of the pass's f->n inputs, a trace of its values, and its tokens' embeddings (HIDDEN each). */
+void rf_qwen4_forward_product(struct rf_qwen4_forward *f, const struct rf_weight *w, const float *x,
+                              float *y);
+void rf_qwen4_forward_trace(struct rf_qwen4_forward *f, const char *name, int layer, int nth,
+                            void *data, size_t count);
+void rf_qwen4_forward_embeddings(struct rf_qwen4_forward *f, const int32_t *tokens, float *dst);
+
+/*
+ * The DFlash2 drafter's passes (rf_qwen4_forward_dflash.c). A pass of the model keeps the mixed
+ * read of each target layer as it goes (rf_qwen4_dflash_feature, after the layer's token
+ * mixer's hyper-connection mix), and at its end leaves its tokens in the drafter's caches
+ * (rf_qwen4_dflash_inject). rf_qwen4_dflash_draft is rf_qwen4_forward_draft for this drafter,
+ * its arguments checked.
+ */
+void rf_qwen4_dflash_feature(struct rf_qwen4_forward *f, int il);
+void rf_qwen4_dflash_inject(struct rf_qwen4_forward *f);
+[[nodiscard]] bool rf_qwen4_dflash_draft(struct rf_qwen4_forward *f, int32_t next, uint32_t n,
+                                         float p_min, int32_t *drafts, uint32_t *made);
 
 #endif

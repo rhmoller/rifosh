@@ -78,6 +78,47 @@ static char *read_text(const char *dir, const char *name)
     return text;
 }
 
+/* Comma-separated token ids into out, at most `most` (more is refused, not cut short). */
+static bool parse_ids(const char *c, int32_t *out, size_t most, size_t *count)
+{
+    size_t n = 0;
+    for (;;) {
+        char *end = nullptr;
+        const long id = strtol(c, &end, 10);
+        if (end == c || id < 0 || id > INT32_MAX || n == most) {
+            return false;
+        }
+        out[n++] = (int32_t)id;
+        if (*end != ',') {
+            break;
+        }
+        c = end + 1;
+    }
+    *count = n;
+    return true;
+}
+
+/* A step's "drafts" (is_ids) or "draft_p" line: a block's drafts and their probabilities. */
+static bool parse_drafts(long long step, const char *c, bool is_ids)
+{
+    golden.steps = (int)step + 1 > golden.steps ? (int)step + 1 : golden.steps;
+    if (is_ids) {
+        return parse_ids(c, golden.drafts[step], MAX_DRAFTS, &golden.n_drafts[step]);
+    }
+    for (size_t i = 0; i < MAX_DRAFTS; i++) {
+        char *end = nullptr;
+        golden.draft_p[step][i] = strtof(c, &end);
+        if (end == c) {
+            return false;
+        }
+        if (*end != ',') {
+            return true;
+        }
+        c = end + 1;
+    }
+    return false;
+}
+
 /* Records one meta.tsv line; lines this test does not need are accepted and ignored. */
 static bool parse_meta_line(char *line)
 {
@@ -86,8 +127,10 @@ static bool parse_meta_line(char *line)
     if (n == 2 && strcmp(f[0], "n_vocab") == 0) {
         return parse_ll(f[1], &golden.n_vocab);
     }
-    bool is_input = strcmp(f[0], "input") == 0;
-    if (n != 3 || (!is_input && strcmp(f[0], "next") != 0)) {
+    const bool is_input = strcmp(f[0], "input") == 0;
+    const bool is_drafts = strcmp(f[0], "drafts") == 0;
+    const bool is_draft_p = strcmp(f[0], "draft_p") == 0;
+    if (n != 3 || (!is_input && !is_drafts && !is_draft_p && strcmp(f[0], "next") != 0)) {
         return true;
     }
     long long step = 0;
@@ -95,22 +138,10 @@ static bool parse_meta_line(char *line)
         return false;
     }
     if (is_input) {
-        size_t tokens = 0;
-        const char *c = f[2];
-        for (;;) {
-            char *end = nullptr;
-            const long id = strtol(c, &end, 10);
-            if (end == c || id < 0 || id > INT32_MAX || tokens == MAX_STEP_TOKENS) {
-                return false; /* a longer step is refused, not cut short */
-            }
-            golden.tokens[step][tokens++] = (int32_t)id;
-            if (*end != ',') {
-                break;
-            }
-            c = end + 1;
-        }
-        golden.input_tokens[step] = tokens;
-        return true;
+        return parse_ids(f[2], golden.tokens[step], MAX_STEP_TOKENS, &golden.input_tokens[step]);
+    }
+    if (is_drafts || is_draft_p) {
+        return parse_drafts(step, f[2], is_drafts);
     }
     if (!parse_ll(f[2], &golden.next_token[step])) {
         return false;

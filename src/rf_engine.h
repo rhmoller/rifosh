@@ -28,12 +28,12 @@ enum {
 
 struct rf_engine_options {
     const char *model;
-    const char *draft; /* or null: Inkling's DSpark drafter or Qwen4's MTP drafter */
+    const char *draft; /* or null: Inkling's DSpark drafter, Qwen4's MTP or DFlash2 drafter */
     uint32_t context;  /* tokens */
     /* drafts a round, at most, and the drafter's least probability for one: 0 and below 0
      * for the drafter's defaults, the best measured (Inkling's DSpark: 7 drafts, 0.8; Qwen4's
-     * MTP: 3, 0.5); n_draft is cut to the family's most (Qwen4's RF_QWEN4_DRAFT_MAX: its MTP
-     * head gets few right past 3) */
+     * MTP: 3, 0.5, its head gets few right past 3; Qwen4's DFlash2: 7, 0.5); n_draft is cut to
+     * the family's most (Qwen4's RF_QWEN4_DRAFT_MAX) */
     uint32_t n_draft;
     float p_min;
     /* sequences held at once (rf_engine_use), 0 meaning 1; Inkling holds one whatever */

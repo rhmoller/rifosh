@@ -60,6 +60,7 @@ TESTS = {
     "src/rf_http.c": "^(test_http|fuzz_corpus\\.http)$",
     "src/rf_json.c": "^(test_json|test_chat|fuzz_corpus\\.(json|chat))$",
     "src/rf_quant.c": "^test_quant$",
+    "src/rf_qwen4_dflash_walk.c": "^test_qwen4_dflash_walk$",
     "src/rf_sample.c": "^test_sample$",
     "src/rf_spec.c": "^test_spec_run$",
     "src/rf_tokenizer.c": "^(test_tokenizer(_llama|_qwen4)?|fuzz_corpus\\.tokenize)$",

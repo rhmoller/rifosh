@@ -4,7 +4,7 @@
  * gathers must give what llama.cpp's graph gathered: the token embeddings (model.input_embed)
  * and the PLE n-gram rows (ple_embd), from the golden dump's prompt.
  *
- * The drafter (rf_qwen4_load_mtp, RIFOSH_QWEN4_MTP): its block's tensors on the device, its
+ * The drafter (rf_qwen4_load_drafter, RIFOSH_QWEN4_MTP): its block's tensors on the device, its
  * copies of the embedding and the output left out.
  *
  * Needs RIFOSH_QWEN4, RIFOSH_QWEN4_GOLDEN_DIR (tools/golden.sh with llama.cpp master) and a GPU.
@@ -290,7 +290,7 @@ static struct rf_qwen4_model *with_mtp(void)
         RF_SKIP("RIFOSH_QWEN4_MTP is not set (mtp-Qwen4-35B-A3B-Q4_K_M.gguf)");
     }
     char error[256];
-    if (!rf_qwen4_load_mtp(m, path, error, sizeof error)) {
+    if (!rf_qwen4_load_drafter(m, path, error, sizeof error)) {
         rf_test_fail(__FILE__, __LINE__, "%s", error);
         return nullptr;
     }
@@ -350,7 +350,7 @@ RF_TEST(drafter_refuses_the_model_and_a_second_load)
     }
     const struct rf_qwen4_mtp *loaded = m->mtp;
     char error[256] = "";
-    RF_CHECK(!rf_qwen4_load_mtp(m, getenv("RIFOSH_QWEN4_MTP"), error, sizeof error));
+    RF_CHECK(!rf_qwen4_load_drafter(m, getenv("RIFOSH_QWEN4_MTP"), error, sizeof error));
     RF_CHECK(strstr(error, "loaded already") != nullptr);
     RF_CHECK(m->mtp == loaded);
 }

@@ -23,6 +23,13 @@ enum {
 };
 #define RF_QWEN4_SPEC_P_MIN 0.5f
 
+/* The DFlash2 drafter's (notes/2026-12-10-dflash2.md): a block drafts all its positions at
+ * the cost of one, so the cut alone decides how many are checked. */
+enum {
+    RF_QWEN4_SPEC_DFLASH_N_DRAFT = 7
+};
+#define RF_QWEN4_SPEC_DFLASH_P_MIN 0.5f
+
 /*
  * rf_spec_run for the model, whose forward pass must have the drafter and rewinds on (options
  * drafter and rewind): up to `steps` greedy tokens through emit, drafting up to n_draft (1 to

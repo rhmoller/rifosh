@@ -5,10 +5,16 @@
  * the drafter reads the model right (a broken one is accepted almost never).
  *
  * Needs RIFOSH_QWEN4, RIFOSH_QWEN4_MTP (the mtp- GGUF) and a GPU. Labels: model, gpu.
+ *
+ * Built again with QWEN4_DFLASH as test_qwen4_spec_dflash, with RIFOSH_QWEN4_DFLASH: the same
+ * of the DFlash2 drafter (rf_qwen4_dflash.h).
  */
 
 #include "rf_gpu.h"
 #include "rf_qwen4.h"
+#ifdef QWEN4_DFLASH
+#include "rf_qwen4_dflash.h"
+#endif
 #include "rf_qwen4_forward.h"
 #include "rf_qwen4_forward_internal.h" /* rf_qwen4_launch: a call the test fails */
 #include "rf_qwen4_spec.h"
@@ -16,15 +22,28 @@
 #include "rf_spec.h"
 #include "rf_test.h"
 
+#include <hip/hip_runtime_api.h>
+
+#ifdef QWEN4_DFLASH
+#include <math.h>
+#endif
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 enum {
     STEPS = 48,
     CONTEXT = 256
 };
+
+/* The variable that names the drafter's file. */
+#ifdef QWEN4_DFLASH
+#define DRAFTER "RIFOSH_QWEN4_DFLASH"
+#else
+#define DRAFTER "RIFOSH_QWEN4_MTP"
+#endif
 
 /* "def quicksort(arr):\n    \"\"\"Sort a list of numbers in ascending order using
  * quicksort.\"\"\"\n", tokenized by llama.cpp. Code is what the drafter predicts well. */
@@ -41,16 +60,16 @@ static const struct rf_qwen4_model *model(void)
         return m;
     }
     const char *path = getenv("RIFOSH_QWEN4");
-    const char *mtp = getenv("RIFOSH_QWEN4_MTP");
-    if (path == nullptr || *path == '\0' || mtp == nullptr || *mtp == '\0') {
-        RF_SKIP("RIFOSH_QWEN4 or RIFOSH_QWEN4_MTP is not set");
+    const char *drafter = getenv(DRAFTER);
+    if (path == nullptr || *path == '\0' || drafter == nullptr || *drafter == '\0') {
+        RF_SKIP("RIFOSH_QWEN4 or " DRAFTER " is not set");
     }
     if (!rf_gpu_available()) {
         RF_SKIP("no GPU");
     }
     char error[256] = "";
     if (!rf_qwen4_load(path, &m, error, sizeof error) ||
-        !rf_qwen4_load_mtp(m, mtp, error, sizeof error)) {
+        !rf_qwen4_load_drafter(m, drafter, error, sizeof error)) {
         rf_test_fail(__FILE__, __LINE__, "loading: %s", error);
         exit(1);
     }
@@ -866,3 +885,269 @@ RF_TEST(a_failed_call_costs_its_sequence_until_a_reset)
     free(second);
     free(got);
 }
+
+#ifdef QWEN4_DFLASH
+/* ------------------------------------------------ what only the DFlash2 drafter has */
+
+enum {
+    D_WINDOW = RF_QWEN4_DFLASH_WINDOW,
+    D_ROWS = RF_QWEN4_DFLASH_BLOCK,
+    D_ROW = RF_QWEN4_DFLASH_Q,   /* a block row's attention output */
+    D_CACHE = RF_QWEN4_DFLASH_KV /* a position's keys or values in a cache */
+};
+
+/* The first layer's attention output of a draft's block, before the layer's output product:
+ * what a row's query made of the cache rows it saw, and of nothing else. */
+struct block_attention {
+    float rows[D_ROWS][D_ROW];
+    uint32_t seen;
+};
+
+static void keep_attention(void *ctx, const char *name, int layer, int nth, void *data,
+                           size_t count)
+{
+    (void)nth;
+    struct block_attention *a = ctx;
+    if (strcmp(name, "dflash_kqv_out") != 0 || layer != 0) {
+        return;
+    }
+    a->seen++;
+    must(count == sizeof a->rows / sizeof(float) &&
+             RF_HIP_CHECK(hipMemcpy(a->rows, data, sizeof a->rows, hipMemcpyDeviceToHost)),
+         "reading the block's attention");
+}
+
+/* Whether two rows have the same bits. */
+static bool same_row(const float *a, const float *b)
+{
+    for (uint32_t i = 0; i < D_ROW; i++) {
+        uint32_t x = 0;
+        uint32_t y = 0;
+        memcpy(&x, &a[i], sizeof x);
+        memcpy(&y, &b[i], sizeof y);
+        if (x != y) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool row_is_finite(const float *row)
+{
+    for (uint32_t i = 0; i < D_ROW; i++) {
+        if (!isfinite(row[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* The first layer's values in the drafter's cache at `rows` positions from `position`: kept in
+ * saved and made infinite, or put back. A query that sees one of them gets no finite output. */
+static void spoil(struct rf_qwen4_forward *f, uint32_t position, uint32_t rows, uint16_t *saved,
+                  bool put_back)
+{
+    static uint16_t infinite[D_CACHE];
+    for (uint32_t i = 0; i < D_CACHE; i++) {
+        infinite[i] = 0x7c00;
+    }
+    uint16_t *at = f->sq->df_v[0] + (size_t)position * D_CACHE;
+    const size_t bytes = (size_t)rows * D_CACHE * sizeof *saved;
+    must(RF_HIP_CHECK(hipDeviceSynchronize()), "sync");
+    if (put_back) {
+        must(RF_HIP_CHECK(hipMemcpy(at, saved, bytes, hipMemcpyHostToDevice)), "putting back");
+        return;
+    }
+    must(RF_HIP_CHECK(hipMemcpy(saved, at, bytes, hipMemcpyDeviceToHost)), "saving");
+    for (uint32_t r = 0; r < rows; r++) {
+        must(RF_HIP_CHECK(hipMemcpy(at + (size_t)r * D_CACHE, infinite, sizeof infinite,
+                                    hipMemcpyHostToDevice)),
+             "spoiling");
+    }
+}
+
+/*
+ * Past its window (RF_QWEN4_DFLASH_WINDOW positions, its own the last) a block row's query
+ * sees no cache row: with the values of position c spoiled, exactly the rows whose window
+ * reaches back to c lose their output, and the others keep their bits. The rows before the
+ * first row's window can all be spoiled and nothing changes.
+ */
+RF_TEST(a_block_row_sees_its_window_of_the_caches_and_no_more)
+{
+    enum {
+        DEPTH = D_WINDOW + 37,       /* the model's position at the draft */
+        FIRST = DEPTH + 1 - D_WINDOW /* the first position the block's first row sees */
+    };
+    static_assert(RF_QWEN4_PREFILL_MAX + 0 >= D_WINDOW);
+    static int32_t tokens[DEPTH];
+    for (size_t i = 0; i < DEPTH; i++) {
+        tokens[i] = prompt[(i * 5) % PROMPT];
+    }
+    static struct block_attention base;
+    static struct block_attention got;
+    static uint16_t saved[(size_t)FIRST * D_CACHE];
+    const struct rf_qwen4_forward_options o = {
+        .max_context = 4096, .drafter = true, .trace = keep_attention, .trace_ctx = &got};
+    struct rf_qwen4_forward *f = nullptr;
+    must(rf_qwen4_forward_create(model(), &o, &f), "rf_qwen4_forward_create");
+    must(rf_qwen4_forward_prefill(f, tokens, D_WINDOW, nullptr, nullptr), "prefill");
+    for (uint32_t i = D_WINDOW; i < DEPTH; i += RF_QWEN4_BATCH_MAX) {
+        const uint32_t n = DEPTH - i < RF_QWEN4_BATCH_MAX ? DEPTH - i : RF_QWEN4_BATCH_MAX;
+        must(rf_qwen4_forward_batch(f, tokens + i, n, nullptr, nullptr), "pass");
+    }
+    int32_t want[RF_QWEN4_DRAFT_MAX] = {0};
+    int32_t drafts[RF_QWEN4_DRAFT_MAX] = {0};
+    uint32_t want_made = 0;
+    uint32_t made = 0;
+    got.seen = 0;
+    must(rf_qwen4_forward_draft(f, prompt[0], RF_QWEN4_DRAFT_MAX, 0.0f, want, &want_made), "draft");
+    RF_CHECK_UINT_EQ(got.seen, 1);
+    RF_CHECK_UINT_EQ(want_made, RF_QWEN4_DRAFT_MAX);
+    base = got;
+    for (uint32_t r = 0; r < D_ROWS; r++) {
+        RF_CHECK(row_is_finite(base.rows[r]));
+    }
+
+    /* every position before the first row's window */
+    spoil(f, 0, FIRST, saved, false);
+    must(rf_qwen4_forward_draft(f, prompt[0], RF_QWEN4_DRAFT_MAX, 0.0f, drafts, &made), "draft");
+    RF_CHECK_MEM_EQ(got.rows, base.rows, sizeof base.rows);
+    RF_CHECK_UINT_EQ(made, want_made);
+    RF_CHECK_MEM_EQ(drafts, want, sizeof want);
+    spoil(f, 0, FIRST, saved, true);
+
+    /* position FIRST + j is the first that row j sees: rows 0 to j see it, the rest do not */
+    for (uint32_t j = 0; j < D_ROWS; j += 3) {
+        spoil(f, FIRST + j, 1, saved, false);
+        must(rf_qwen4_forward_draft(f, prompt[0], RF_QWEN4_DRAFT_MAX, 0.0f, drafts, &made),
+             "draft");
+        for (uint32_t r = 0; r < D_ROWS; r++) {
+            const bool sees = r <= j;
+            const bool ok =
+                sees ? !row_is_finite(got.rows[r]) : same_row(got.rows[r], base.rows[r]);
+            if (!RF_CHECK(ok)) {
+                printf("  position %u spoiled: row %u %s\n", FIRST + j, r,
+                       sees ? "does not see it" : "changed");
+            }
+        }
+        spoil(f, FIRST + j, 1, saved, true);
+    }
+
+    /* put back, a draft is the first one again: a draft leaves nothing behind for the next */
+    must(rf_qwen4_forward_draft(f, prompt[0], RF_QWEN4_DRAFT_MAX, 0.0f, drafts, &made), "draft");
+    RF_CHECK_MEM_EQ(got.rows, base.rows, sizeof base.rows);
+    RF_CHECK_UINT_EQ(made, want_made);
+    RF_CHECK_MEM_EQ(drafts, want, sizeof want);
+    rf_qwen4_forward_free(f);
+}
+
+/* Host memory; a test cannot go on without it. */
+static void *must_alloc(size_t bytes)
+{
+    void *p = malloc(bytes);
+    if (p == nullptr) {
+        rf_test_fail(__FILE__, __LINE__, "out of memory");
+        exit(1);
+    }
+    return p;
+}
+
+/* The drafter's caches of `n` positions, every layer's keys then values. */
+static uint16_t *caches(struct rf_qwen4_forward *f, uint32_t n)
+{
+    const size_t layer = (size_t)n * D_CACHE;
+    uint16_t *host = must_alloc((size_t)2 * RF_QWEN4_DFLASH_LAYERS * layer * sizeof *host);
+    must(RF_HIP_CHECK(hipDeviceSynchronize()), "sync");
+    for (size_t il = 0; il < RF_QWEN4_DFLASH_LAYERS; il++) {
+        must(RF_HIP_CHECK(hipMemcpy(host + 2 * il * layer, f->sq->df_k[il], layer * sizeof *host,
+                                    hipMemcpyDeviceToHost)) &&
+                 RF_HIP_CHECK(hipMemcpy(host + (2 * il + 1) * layer, f->sq->df_v[il],
+                                        layer * sizeof *host, hipMemcpyDeviceToHost)),
+             "reading the caches");
+    }
+    return host;
+}
+
+/*
+ * A pass of more tokens than the drafter's scratch holds features' products for (DFLASH_CHUNK)
+ * fills its caches in parts. They hold what the same features leave when given again from the
+ * scratch's start in other parts, at their positions. (The parts are of sizes whose products
+ * sum in the same order as the pass's own two, more than SPLITS_4_FROM tokens and then few: a
+ * prompt's pass gives a token other last bits when it is cut elsewhere, so the same tokens in
+ * two passes leave other bits.)
+ */
+RF_TEST(a_long_pass_fills_the_drafter_caches_in_parts)
+{
+    enum {
+        LONG = DFLASH_CHUNK + 62,
+        PART = SPLITS_4_FROM + 76 /* two of them, one over the other, cover the first part */
+    };
+    static_assert(RF_QWEN4_PREFILL_MAX - LONG >= 0 && PART + 0 < DFLASH_CHUNK + 0 &&
+                  2 * PART >= DFLASH_CHUNK + 0 && LONG - DFLASH_CHUNK <= SPLITS_8_FROM + 0);
+    static const struct {
+        uint32_t from, n;
+    } parts_of[] = {{0, PART}, {DFLASH_CHUNK - PART, PART}, {DFLASH_CHUNK, LONG - DFLASH_CHUNK}};
+    static int32_t tokens[LONG];
+    for (size_t i = 0; i < LONG; i++) {
+        tokens[i] = prompt[(i * 5) % PROMPT];
+    }
+    const struct rf_qwen4_forward_options o = {.max_context = 2048, .drafter = true};
+    struct rf_qwen4_forward *f = nullptr;
+    must(rf_qwen4_forward_create(model(), &o, &f), "rf_qwen4_forward_create");
+    must(rf_qwen4_forward_prefill(f, tokens, LONG, nullptr, nullptr), "prefill");
+    uint16_t *whole = caches(f, LONG);
+    int32_t drafts[2][RF_QWEN4_DRAFT_MAX] = {{0}};
+    uint32_t made[2] = {0};
+    must(rf_qwen4_forward_draft(f, prompt[0], RF_QWEN4_DRAFT_MAX, 0.0f, drafts[0], &made[0]),
+         "draft");
+
+    /* the pass's features are still in the scratch: a part's at a time, from its start */
+    const size_t token = (size_t)RF_QWEN4_DFLASH_FEATURES * sizeof(float);
+    float *features = must_alloc(LONG * token);
+    must(RF_HIP_CHECK(hipDeviceSynchronize()) &&
+             RF_HIP_CHECK(
+                 hipMemcpy(features, f->s.df.features, LONG * token, hipMemcpyDeviceToHost)),
+         "reading the features");
+    for (size_t il = 0; il < RF_QWEN4_DFLASH_LAYERS; il++) { /* nothing of the pass stays */
+        const size_t bytes = (size_t)LONG * D_CACHE * sizeof(uint16_t);
+        must(RF_HIP_CHECK(hipMemset(f->sq->df_k[il], 0, bytes)) &&
+                 RF_HIP_CHECK(hipMemset(f->sq->df_v[il], 0, bytes)),
+             "clearing the caches");
+    }
+    for (size_t i = 0; i < sizeof parts_of / sizeof parts_of[0]; i++) {
+        must(RF_HIP_CHECK(hipDeviceSynchronize()) &&
+                 RF_HIP_CHECK(hipMemcpy(f->s.df.features,
+                                        (const char *)features + parts_of[i].from * token,
+                                        parts_of[i].n * token, hipMemcpyHostToDevice)),
+             "writing a part's features");
+        f->sq->pos = parts_of[i].from;
+        f->n = parts_of[i].n;
+        rf_qwen4_dflash_inject(f);
+        must(f->sq->ok, "a part");
+    }
+    f->sq->pos = LONG;
+    uint16_t *parts = caches(f, LONG);
+    const size_t layer = (size_t)LONG * D_CACHE;
+    for (size_t i = 0; i < (size_t)2 * RF_QWEN4_DFLASH_LAYERS; i++) {
+        const uint16_t *x = whole + i * layer;
+        const uint16_t *y = parts + i * layer;
+        for (uint32_t r = 0; r < LONG; r++) {
+            if (!RF_CHECK(memcmp(x + (size_t)r * D_CACHE, y + (size_t)r * D_CACHE,
+                                 D_CACHE * sizeof *x) == 0)) {
+                printf("  layer %zu's %s differ at position %u\n", i / 2,
+                       i % 2 == 0 ? "keys" : "values", r);
+                break;
+            }
+        }
+    }
+    must(rf_qwen4_forward_draft(f, prompt[0], RF_QWEN4_DRAFT_MAX, 0.0f, drafts[1], &made[1]),
+         "draft");
+    RF_CHECK_UINT_EQ(made[0], RF_QWEN4_DRAFT_MAX);
+    RF_CHECK_UINT_EQ(made[1], made[0]);
+    RF_CHECK_MEM_EQ(drafts[1], drafts[0], sizeof drafts[0]);
+    free(features);
+    free(whole);
+    free(parts);
+    rf_qwen4_forward_free(f);
+}
+#endif

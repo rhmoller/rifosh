@@ -116,6 +116,31 @@ How it computes (checked by acceptance equal to llama.cpp's, `notes/2026-12-04-d
 - Drafting until the drafter's own probability falls under p_min = 0.8 (up to 7 drafts) beats any fixed draft length on every prompt tried; the late drafts of a fixed length are mostly rejected. In float that probability can be exactly 1.
 - On prose the drafter's first draft is usually under p_min, in runs of rounds; skipping the drafter after two such rounds keeps speculation from costing more than plain decoding.
 
+### 2.7 Qwen4's DFlash2 drafter
+
+Qwen4 35B-A3B has two drafters: the MTP head (one more block, one draft a pass) and RadixArk's
+DFlash2, a 5-layer transformer that drafts 7 tokens in one pass
+(`notes/2026-12-10-dflash2.md`, checked tensor by tensor against llama.cpp master).
+
+- It reads the model through an attention cache. Each token the model takes leaves keys and
+  values there, made from the token mixer's mixed read at layers 20, 24, 28, 32 and 36. It
+  has no embedding and no head of its own: it uses the model's `token_embd` and `output`.
+- A block is the token to draft from and 7 mask tokens. Attention is causal with a window of
+  2048, and the 2-tap convolutions around each sublayer look back only, so a shorter block
+  gives its rows the same values.
+- A selector picks among each position's 16 most likely tokens, given the pick before: a
+  rank-256 score on top of the logit. The walk's softmax over the 16 is the probability to cut
+  drafts by.
+- llama.cpp's `kqv_out` is the attention's output before the `attn_output` product.
+- Drafting until that probability falls under 0.5 (up to 7) is the best of the settings tried:
+  122 tok/s on code, 104 on a list, 76 on prose, plain 61. Without a cut 7 drafts lose to plain
+  decoding on prose.
+- A round's drafter cost is one block, ~7 ms, nearly the same for 4 rows as for 8: it is the
+  bytes of its layers and of the output head, 0.9 GB.
+- A prompt's pass gives a token other last bits when the prompt is cut elsewhere: products of
+  few rows sum in a number of parts that depends on the pass's size. Tests that compare
+  passes bit for bit must cut them alike.
+
 ## 3. The decode budget: bytes read per token
 
 Computed from the tensor tables of the files on disk, assuming one token at a time and 8 distinct experts per visit. This is arithmetic, not a measurement.

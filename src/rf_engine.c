@@ -93,11 +93,12 @@ bool rf_engine_open(const struct rf_engine_options *o, struct rf_engine *e, char
     if (e->model == nullptr) {
         return false;
     }
-    draft_settings(e->model, &e->o.n_draft, &e->o.p_min);
     if (!e->model->open(e, error, error_size)) {
         rf_engine_close(e);
         return false;
     }
+    /* after the family's open, which may have set those of the drafter it found */
+    draft_settings(e->model, &e->o.n_draft, &e->o.p_min);
     uint64_t eos = 0;
     if (rf_gguf_get_uint(e->gguf, "tokenizer.ggml.eos_token_id", &eos)) {
         e->eos = (int32_t)eos;

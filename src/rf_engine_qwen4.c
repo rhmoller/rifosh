@@ -2,8 +2,8 @@
 // (the calls take the family's state as the engine's void *impl; cppcheck would have those that
 // only use its handles take a const one, though they change what the handles point to)
 /*
- * Qwen4 behind the engine (rf_engine_model.h): rf_qwen4_forward, with the MTP drafter if one is
- * given, its sequences (o.sequences) and snapshots.
+ * Qwen4 behind the engine (rf_engine_model.h): rf_qwen4_forward, with the drafter if one is
+ * given (MTP or DFlash2, by its file), its sequences (o.sequences) and snapshots.
  */
 #include "rf_engine.h"
 #include "rf_engine_model.h"
@@ -71,8 +71,12 @@ static bool open_model(struct rf_engine *e, char *error, size_t error_size)
     if (!rf_qwen4_load(e->o.model, &q->m, error, error_size)) {
         return false;
     }
-    if (e->o.draft != nullptr && !rf_qwen4_load_mtp(q->m, e->o.draft, error, error_size)) {
+    if (e->o.draft != nullptr && !rf_qwen4_load_drafter(q->m, e->o.draft, error, error_size)) {
         return false;
+    }
+    if (q->m->dflash != nullptr) { /* its own defaults in place of the MTP drafter's */
+        e->o.n_draft = e->o.n_draft == 0 ? RF_QWEN4_SPEC_DFLASH_N_DRAFT : e->o.n_draft;
+        e->o.p_min = e->o.p_min < 0.0f ? RF_QWEN4_SPEC_DFLASH_P_MIN : e->o.p_min;
     }
     e->gguf = &q->m->gguf;
     e->vocab = RF_QWEN4_VOCAB;
@@ -82,7 +86,7 @@ static bool open_model(struct rf_engine *e, char *error, size_t error_size)
     if (!specials(e)) {
         return fail(error, error_size, "the model's chat tokens are missing");
     }
-    const bool drafter = q->m->mtp != nullptr;
+    const bool drafter = q->m->mtp != nullptr || q->m->dflash != nullptr;
     const struct rf_qwen4_forward_options fo = {.max_context = e->o.context,
                                                 .llama_rounding = e->o.llama_rounding,
                                                 .drafter = drafter,

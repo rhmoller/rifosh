@@ -5,7 +5,7 @@
  * Loading a golden reference dump (tools/golden.sh), shared by the model-tier tests.
  *
  * A dump directory holds meta.tsv (n_vocab, the input tokens and greedy next token of each
- * step) and index.tsv, one line per tensor file:
+ * step, or a block drafter's drafts) and index.tsv, one line per tensor file:
  *   step  order  name  op  dtype  shape  file  [srcs]
  * The srcs column (the op's source tensor names) is newer; dumps without it still load.
  */
@@ -29,6 +29,7 @@ enum {
     MAX_STEPS = 64,
     MAX_ENTRIES = 65536,
     MAX_STEP_TOKENS = 4096,
+    MAX_DRAFTS = 8,
 };
 
 struct entry {
@@ -51,6 +52,11 @@ struct golden {
     size_t input_tokens[MAX_STEPS];             /* how many tokens each step fed */
     int32_t tokens[MAX_STEPS][MAX_STEP_TOKENS]; /* and which */
     long long next_token[MAX_STEPS];
+    /* a block drafter's dump (tools/golden.sh --dflash2): a block step's drafts and their
+     * probabilities */
+    size_t n_drafts[MAX_STEPS];
+    int32_t drafts[MAX_STEPS][MAX_DRAFTS];
+    float draft_p[MAX_STEPS][MAX_DRAFTS];
 };
 
 /*

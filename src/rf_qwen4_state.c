@@ -9,6 +9,8 @@
 #include "rf_gpu.h"
 #include "rf_kernels.h"
 #include "rf_qwen4.h"
+#include "rf_qwen4_dflash.h"
+#include "rf_qwen4_dflash_walk.h"
 #include "rf_qwen4_ops.h"
 
 #include <hip/hip_runtime_api.h>
@@ -37,7 +39,7 @@ static void *carve(struct carver *c, size_t bytes)
 static void carve_state(struct rf_qwen4_forward *f, struct carver *c)
 {
     const size_t kv = (size_t)f->o.max_context * KV_WIDTH;
-    const int layers = f->o.drafter ? RF_QWEN4_LAYERS + 1 : RF_QWEN4_LAYERS;
+    const int layers = mtp_drafts(f) ? RF_QWEN4_LAYERS + 1 : RF_QWEN4_LAYERS;
     for (int il = 0; il < layers; il++) {
         if (f->m->layers[il].attention) {
             f->sq->k_cache[il] = carve(c, kv * sizeof(uint16_t));
@@ -50,8 +52,15 @@ static void carve_state(struct rf_qwen4_forward *f, struct carver *c)
         }
     }
     f->sq->ple_history = FLOATS(c, (size_t)WIDTH * RF_QWEN4_PLE_HISTORY * f->slots);
-    if (f->o.drafter) {
+    if (mtp_drafts(f)) {
         f->sq->h_rows = FLOATS(c, (size_t)WIDTH * (PREFILL + 1));
+    }
+    if (dflash_drafts(f)) {
+        const size_t rows = (size_t)f->o.max_context + RF_QWEN4_DFLASH_BLOCK;
+        for (int il = 0; il < RF_QWEN4_DFLASH_LAYERS; il++) {
+            f->sq->df_k[il] = carve(c, rows * RF_QWEN4_DFLASH_KV * sizeof(uint16_t));
+            f->sq->df_v[il] = carve(c, rows * RF_QWEN4_DFLASH_KV * sizeof(uint16_t));
+        }
     }
 }
 
@@ -66,7 +75,7 @@ static void carve_snapshots(struct rf_qwen4_forward *f, struct carver *c)
             }
         }
         sn->ple = FLOATS(c, (size_t)WIDTH * RF_QWEN4_PLE_HISTORY);
-        if (f->o.drafter) {
+        if (mtp_drafts(f)) {
             sn->rows = FLOATS(c, (size_t)WIDTH * (RF_QWEN4_CATCH_UP + 1));
         }
     }
@@ -146,6 +155,40 @@ static void carve_ple(struct rf_qwen4_forward *f, struct carver *c)
     s->ple_conv = FLOATS(c, WIDTH * PREFILL);
 }
 
+/* The DFlash2 drafter's (rf_qwen4_forward_dflash.c). */
+static void carve_dflash(struct rf_qwen4_forward *f, struct carver *c)
+{
+    enum {
+        BLOCK = RF_QWEN4_DFLASH_BLOCK,
+        AFTER = RF_QWEN4_DFLASH_BLOCK - 1, /* the positions the selector picks for */
+    };
+    struct dflash_scratch *s = &f->s.df;
+    s->features = FLOATS(c, (size_t)RF_QWEN4_DFLASH_FEATURES * PREFILL);
+    s->g = FLOATS(c, HIDDEN * PREFILL);
+    s->k = FLOATS(c, RF_QWEN4_DFLASH_KV * PREFILL);
+    s->v = FLOATS(c, RF_QWEN4_DFLASH_KV * PREFILL);
+    s->x = FLOATS(c, HIDDEN * BLOCK);
+    s->xn = FLOATS(c, HIDDEN * BLOCK);
+    s->coef = FLOATS(c, RF_QWEN4_DFLASH_COEF * BLOCK);
+    s->conv = FLOATS(c, HIDDEN * BLOCK);
+    s->q_full = FLOATS(c, RF_QWEN4_DFLASH_Q * BLOCK);
+    s->q = FLOATS(c, RF_QWEN4_DFLASH_Q * BLOCK);
+    s->attn = FLOATS(c, RF_QWEN4_DFLASH_Q * BLOCK);
+    s->out = FLOATS(c, HIDDEN * BLOCK);
+    s->ffn_inp = FLOATS(c, HIDDEN * BLOCK);
+    s->gate = FLOATS(c, RF_QWEN4_DFLASH_FF * BLOCK);
+    s->up = FLOATS(c, RF_QWEN4_DFLASH_FF * BLOCK);
+    s->act = FLOATS(c, RF_QWEN4_DFLASH_FF * BLOCK);
+    s->spans =
+        FLOATS(c, rf_qwen4_attention_partial_floats(RF_QWEN4_DFLASH_HEADS, RF_QWEN4_DFLASH_HEAD_DIM,
+                                                    BLOCK, RF_QWEN4_DFLASH_WINDOW));
+    s->visible = (uint32_t *)carve(c, (size_t)DFLASH_VISIBLE * BLOCK * sizeof(uint32_t));
+    s->ids = (int32_t *)carve(c, (size_t)RF_QWEN4_DFLASH_TOP_K * AFTER * sizeof(int32_t));
+    s->unary = FLOATS(c, RF_QWEN4_DFLASH_TOP_K * AFTER);
+    s->sel_gate = FLOATS(c, RF_QWEN4_DFLASH_RANK * AFTER);
+    s->top = FLOATS(c, RF_QWEN4_TOP_K_SCRATCH * AFTER);
+}
+
 static void carve_scratch(struct rf_qwen4_forward *f, struct carver *c)
 {
     struct scratch *s = &f->s;
@@ -181,8 +224,11 @@ static void carve_scratch(struct rf_qwen4_forward *f, struct carver *c)
     s->argmax = (int32_t *)carve(c, BATCH * sizeof(int32_t));
     s->top_p = FLOATS(c, 1);
     s->top_parts = FLOATS(c, RF_QWEN4_TOP_PROB_SCRATCH);
-    if (f->o.drafter) {
+    if (mtp_drafts(f)) {
         f->h_draft = FLOATS(c, WIDTH);
+    }
+    if (dflash_drafts(f)) {
+        carve_dflash(f, c);
     }
 }
 
@@ -227,7 +273,7 @@ static void copy_snapshot(struct rf_qwen4_forward *f, const struct snapshot *sn,
     float *history = q->ple_history + q->slot * history_floats;
     LAUNCH(f, hipMemcpyAsync(to_snapshot ? sn->ple : history, to_snapshot ? history : sn->ple,
                              history_floats * sizeof(float), kind, f->stream));
-    if (f->o.drafter) { /* its rows from mpos - 1 to the position */
+    if (mtp_drafts(f)) { /* its rows from mpos - 1 to the position */
         const size_t rows = (size_t)(sn->pos - sn->mpos) + 1;
         LAUNCH(f, hipMemcpyAsync(to_snapshot ? sn->rows : q->h_rows,
                                  to_snapshot ? q->h_rows : sn->rows, rows * WIDTH * sizeof(float),
@@ -246,6 +292,9 @@ bool rf_qwen4_forward_save(struct rf_qwen4_forward *f, uint32_t snapshot)
      * be the one that comes: it goes on from the position, whose row 0 it still has */
     sn->pos = f->sq->pos;
     sn->mpos = f->sq->mpos > f->sq->pos ? f->sq->pos : f->sq->mpos;
+    if (!mtp_drafts(f)) { /* no rows to keep: the DFlash2 drafter's state is its caches */
+        sn->mpos = sn->pos;
+    }
     if (sn->pos - sn->mpos > RF_QWEN4_CATCH_UP) { /* (never: a pass leaves no more waiting) */
         sn->pos = UINT32_MAX;
         return false;
@@ -342,7 +391,8 @@ bool rf_qwen4_forward_create(const struct rf_qwen4_model *model,
                              const struct rf_qwen4_forward_options *options,
                              struct rf_qwen4_forward **out)
 {
-    if (options->max_context == 0 || (options->drafter && model->mtp == nullptr)) {
+    if (options->max_context == 0 ||
+        (options->drafter && model->mtp == nullptr && model->dflash == nullptr)) {
         return false;
     }
     struct rf_qwen4_forward *f = calloc(1, sizeof *f);

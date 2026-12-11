@@ -72,6 +72,50 @@ float rf_loader_float(struct rf_loader *l, const char *key)
     return (float)value;
 }
 
+/* Element i of an integer array (any width; signed values must be >= 0). */
+static bool array_uint(const struct rf_gguf_array *a, uint64_t i, uint64_t *out)
+{
+    const uint8_t *p = a->data;
+    switch (a->type) {
+    case RF_GGUF_U8:
+    case RF_GGUF_BOOL:
+        *out = p[i];
+        return true;
+    case RF_GGUF_U32:
+    case RF_GGUF_I32: {
+        uint32_t v = 0;
+        memcpy(&v, p + i * 4, 4);
+        *out = v;
+        return a->type == RF_GGUF_U32 || (int32_t)v >= 0;
+    }
+    case RF_GGUF_U64:
+    case RF_GGUF_I64: {
+        uint64_t v = 0;
+        memcpy(&v, p + i * 8, 8);
+        *out = v;
+        return a->type == RF_GGUF_U64 || (int64_t)v >= 0;
+    }
+    default:
+        return false;
+    }
+}
+
+void rf_loader_uint_array(struct rf_loader *l, const char *key, uint64_t n, uint64_t *out)
+{
+    char full[96];
+    const struct rf_gguf_kv *kv = rf_gguf_find_kv(l->g, full_key(l, key, full, sizeof full));
+    if (kv == nullptr || kv->type != RF_GGUF_ARRAY || kv->value.array.count != n) {
+        rf_loader_fail(l, "key %s is not an array of %llu", full, (unsigned long long)n);
+        return;
+    }
+    for (uint64_t i = 0; i < n; i++) {
+        if (!array_uint(&kv->value.array, i, &out[i])) {
+            rf_loader_fail(l, "key %s holds something other than unsigned integers", full);
+            return;
+        }
+    }
+}
+
 const struct rf_gguf_tensor *rf_loader_find(struct rf_loader *l, const char *name, uint32_t ndim,
                                             const uint64_t *ne, bool optional)
 {

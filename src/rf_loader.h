@@ -43,6 +43,10 @@ void rf_loader_expect_uint(struct rf_loader *l, const char *key, uint64_t want);
 uint64_t rf_loader_uint(struct rf_loader *l, const char *key);
 float rf_loader_float(struct rf_loader *l, const char *key);
 
+/* The key <arch>.<key>: an array of exactly n integers (of any width, bools too; none
+ * negative), into out. */
+void rf_loader_uint_array(struct rf_loader *l, const char *key, uint64_t n, uint64_t *out);
+
 /*
  * The tensor named, whose dimensions must be the ndim given (ne[0] first) and 1 beyond them.
  * Null, and a failure unless it is optional and missing.

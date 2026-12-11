@@ -267,7 +267,7 @@ static struct rf_qwen4_model *mtp_model(void)
         RF_SKIP("RIFOSH_QWEN4_MTP is not set (mtp-Qwen4-35B-A3B-Q4_K_M.gguf)");
     }
     char error[256];
-    if (!rf_qwen4_load_mtp(m, path, error, sizeof error)) {
+    if (!rf_qwen4_load_drafter(m, path, error, sizeof error)) {
         rf_test_fail(__FILE__, __LINE__, "%s", error);
         return nullptr;
     }
