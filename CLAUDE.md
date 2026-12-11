@@ -9,6 +9,8 @@ this file. What follows is only what no tool here can check.
 
 - `tools/check.sh` (the commit tier) passes. A failing step is fixed, never skipped or
   silenced. `quick` while iterating; `full` only when asked.
+- Each step is committed when its gate passes, on the work's branch, without asking first.
+  A merge to `main` is still asked for.
 - A new exception in `tools/layers.py` (`EXCEPTIONS`), `tools/exports.py` (`KEPT`) or
   `tests/surviving_mutants.txt` needs a reason a reviewer would accept, written beside it.
   Changing the code so that the check passes is the first choice.
@@ -31,9 +33,9 @@ this file. What follows is only what no tool here can check.
 - A model's numbers: the golden dumps from llama.cpp (README "Golden references").
 - Something with an inverse or a simple model (parse and write, encode and decode, a cursor):
   an `RF_PROPERTY` (README "Writing tests").
-- After writing tests for a host module, `tools/mutate.py src/<file>.c` shows what they still
-  miss. A survivor is a missing test, or a change that changes nothing (then it goes in
-  `tests/surviving_mutants.txt` with why).
+- `tools/mutate.py` runs only when asked for: a file's mutants take minutes, the server's
+  twenty. Then a survivor is a missing test, or a change that changes nothing (then it goes
+  in `tests/surviving_mutants.txt` with why).
 
 ## Writing
 
