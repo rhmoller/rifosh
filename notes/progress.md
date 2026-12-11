@@ -521,6 +521,12 @@ launches a token), is kept in [the entry](2026-12-11-architecture-leftovers.md#4
   lists them. `serve`'s defaults are now a coding agent's: 131072 tokens, 2 slots (~30 GiB with
   either model). On code Qwen4 drafts fastest with DFlash2: 92-103 tok/s, MTP 82-87, none 60.
   [Entry](2026-12-11-serve-by-name.md).
+- **Several models, one server**: `rifosh serve qwen4 inkling` (or `rifosh serve`, the whole
+  file) serves both; a request's `model` picks one, and one not served is a 404 (it was not
+  read). Each loads at its first request and stays; a model that cannot load unloads the one
+  used longest ago. Both together take 63.4 GiB; Inkling loads in 1.9 s from the page cache,
+  6.9 s from disk, and switching between loaded models costs nothing.
+  [Entry](2026-12-11-serve-several.md).
 
 ## Next
 

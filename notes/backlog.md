@@ -160,6 +160,9 @@ All but the last from [DFlash2](2026-12-10-dflash2.md#open-questions-and-next-st
 - **A prefill of several passes does not look whether its client left** between them; a
   reply does between its tokens (since 2026-12-11).
   ([built](2026-12-11-server-backlog.md#built-2026-12-11-the-same-day))
+- **A model's load stalls the server** for its seconds (1.9 s from the page cache, 6.9-8.7
+  s from disk), `GET`s too; and eviction cannot tell a lack of memory from another failure.
+  ([several models](2026-12-11-serve-several.md#open))
 - **Inkling's DSpark keeps few sampled tokens**: 56-66 tok/s on code at temperature 1, 49
   without it, where greedy gives 122. The `-w2q8` drafter and `--draft-p-min` not tried.
   ([serve by name](2026-12-11-serve-by-name.md#open))
