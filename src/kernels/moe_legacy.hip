@@ -20,6 +20,7 @@
 // The kernels alone run at 231.5 GB/s (Q8_0) and 220.6 GB/s (Q5_0) with 16 rows, 90 VGPRs,
 // no scratch, 16 waves per SIMD.
 
+#include "moe_groups.h"
 #include "moe_pairs.h"
 #include "rf_kernels.h"
 #include "rf_ops.h"
@@ -186,7 +187,23 @@ hipError_t launch_grouped(const uint8_t *weights, size_t expert_stride, uint32_t
     return hipGetLastError();
 }
 
+// rf_moe_group: one workgroup, a thread a pick.
+__global__ void group_kernel(const int32_t *ids, uint32_t n, rf_moe_groups *groups)
+{
+    rf_groups::group_picks(ids, n, groups);
+}
+
 } // namespace
+
+extern "C" hipError_t rf_moe_group(const int32_t *ids, uint32_t n_picks, rf_moe_groups *groups,
+                                   hipStream_t stream)
+{
+    if (n_picks > RF_MOE_MAX_PICKS || groups == nullptr) {
+        return hipErrorInvalidValue;
+    }
+    group_kernel<<<1, RF_MOE_MAX_PICKS, 0, stream>>>(ids, n_picks, groups);
+    return hipGetLastError();
+}
 
 extern "C" hipError_t rf_moe_matvec_q8_0_grouped(const uint8_t *weights, size_t expert_stride,
                                                  uint32_t rows, uint32_t k,

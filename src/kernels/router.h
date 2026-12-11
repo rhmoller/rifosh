@@ -1,10 +1,11 @@
 #ifndef RF_KERNELS_ROUTER_H
 #define RF_KERNELS_ROUTER_H
 
-// The router's device code (rf_router, rf_router_f32 and rf_moe_group in inkling_ops.hip), shared
+// The router's device code (rf_router and rf_router_f32 in inkling_ops.hip), shared
 // with the fused decode kernel (moe_decode.hip).
 
 #include "device.h"
+#include "moe_groups.h"
 #include "rf_inkling_ops.h"
 #include "rf_kernels.h"
 #include "rf_ops.h"
@@ -21,6 +22,7 @@ using rf_device::matvec_f32_row;
 using rf_device::sigmoid;
 using rf_device::wave;
 using rf_device::wave_sum;
+using rf_groups::group_picks;
 
 // The row for T inputs (x + t * x_stride) by one wave, each weight loaded once: each token's
 // sum in matvec_f32_row's order, so that each gets the bits it gets alone. Lane 0 gets the
@@ -90,47 +92,6 @@ inline __device__ void route(const float *logits, const float *bias, uint32_t n_
                 scaled[i] = norm[i] * scale; // as scale_kernel
             }
         }
-    }
-}
-
-// The picks ids[0 .. n) grouped by expert (rf_moe_group), by a workgroup of at least n
-// threads: each pick finds whether it is its expert's first, the first ones count the firsts
-// before them for their group's index and collect their expert's picks.
-inline __device__ void group_picks(const int32_t *ids, uint32_t n, rf_moe_groups *groups)
-{
-    __shared__ int32_t id[RF_MOE_MAX_PICKS];
-    __shared__ uint64_t firsts;
-    static_assert(RF_MOE_MAX_PICKS == 64);
-    const unsigned p = threadIdx.x;
-    if (p == 0) {
-        firsts = 0;
-    }
-    if (p < n) {
-        id[p] = ids[p];
-    }
-    __syncthreads();
-    // the picks with p's expert, as bits; unrolled so that the reads overlap
-    uint64_t same = 0;
-    if (p < n) {
-        const int32_t mine = id[p];
-#pragma unroll 16
-        for (unsigned q = 0; q < n; q++) {
-            same |= id[q] == mine ? uint64_t{1} << q : 0;
-        }
-    }
-    const uint64_t below = (uint64_t{1} << p) - 1; // p < 64 where it is used
-    const bool first = p < n && (same & below) == 0;
-    if (first) {
-        atomicOr(reinterpret_cast<unsigned long long *>(&firsts), uint64_t{1} << p);
-    }
-    __syncthreads();
-    if (first) {
-        const auto u = static_cast<unsigned>(__builtin_popcountll(firsts & below));
-        groups->expert[u] = id[p];
-        groups->members[u] = same; // all at or after p, as p is the first
-    }
-    if (p == 0) {
-        groups->count = static_cast<uint32_t>(__builtin_popcountll(firsts));
     }
 }
 

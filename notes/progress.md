@@ -449,6 +449,9 @@ are not measured again.
   (Inkling's part is `inkling_ops.hip`), and two kernels that were there twice are there
   once: `rf_silu_mul` for both models, BF16 rounding in `rf_round_input`.
   [Entry](2026-12-11-phase1-boundaries.md#2-the-plain-operations-are-shared-and-two-duplicates-go).
+- **Phase 1, step 3: shared launchers in shared files.** `rf_moe_group` and the Q8_0 dense
+  product left the models' kernel files and headers.
+  [Entry](2026-12-11-phase1-boundaries.md#3-a-shared-launcher-is-declared-and-built-in-shared-files).
 
 ## Next
 

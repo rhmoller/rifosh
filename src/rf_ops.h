@@ -80,6 +80,15 @@ enum {
                                                hipStream_t stream);
 
 /*
+ * y[t * y_stride + r] = row r of the Q8_0 matrix (rows x k, k a multiple of 32) dot token t's
+ * x, for tokens 1 to RF_BATCH_MAX. x and x_stride must keep each row 16-byte aligned.
+ */
+[[nodiscard]] hipError_t rf_matvec_q8_0_tokens(const uint8_t *weights, uint32_t rows, uint32_t k,
+                                               const float *x, size_t x_stride, float *y,
+                                               size_t y_stride, uint32_t tokens,
+                                               hipStream_t stream);
+
+/*
  * out[r] = the index of the largest of row r's n values (rows `stride` apart), the first of
  * equals; NaNs are passed over. At most 64 rows. Uses a buffer of the library's: one call at a
  * time per process (calls on one stream are fine).

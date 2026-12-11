@@ -61,3 +61,25 @@ symbol that `tools/exports.py` refused (used by one file of `src/` only, as it c
 **Not done here:** `rf_qwen4_to_f16`. It is not `rf_to_f16` twice: that one converts four
 values a thread and asks for aligned rows of a multiple of 4. Putting it in Qwen4's decode
 changes what runs there, so it goes with the ports of phase 2, with its measurement.
+
+## 3. A shared launcher is declared and built in shared files
+
+Two launchers that are no one model's were still in a model's files.
+
+- `rf_moe_group` was declared in `rf_kernels.h` and built in Inkling's `inkling_ops.hip`. Its
+  kernel is in `moe_legacy.hip` now, beside the grouped products that read its result, and
+  `group_picks` went from `router.h` to `moe_groups.h`.
+- `rf_matvec_q8_0_tokens` (a dense product by weight format) was the drafter's. It is declared
+  in `rf_ops.h` and built in `ops.hip`, beside the Q6_K one.
+
+**Measured:** 266 kernels; 264 with the code they had. `argmax_chunk_kernel` and
+`argmax_final_kernel` differ in one instruction each of 257 and 212 lines: the distance
+from the instruction to `argmax_partial`, the library's buffer, which grew by the Q8_0
+kernels now lying between (0xcf90 -> 0x13960, 0xce98 -> 0x13868). `tools/kernel_code.sh`
+cannot tell that from a change; the two were read line by line.
+`tools/check.sh` (commit): passes, 409 s.
+
+**Not done:** Qwen4's launchers that only its own code calls and that are general by what
+they compute (`rf_qwen4_rope`, `rf_qwen4_top_k`, `rf_qwen4_top_prob`, `rf_qwen4_route`,
+`rf_qwen4_window_visible`), and the drafter's `rf_feature_mix`. A second model calling one
+is the reason to move it; phase 2 ports three of them and moves them then.

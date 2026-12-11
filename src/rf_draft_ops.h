@@ -33,15 +33,6 @@ enum {
 };
 
 /*
- * y[t * y_stride + r] = row r of the Q8_0 matrix (rows x k, k a multiple of 32) dot token t's
- * x, for tokens 1 to RF_BATCH_MAX. x and x_stride must keep each row 16-byte aligned.
- */
-[[nodiscard]] hipError_t rf_matvec_q8_0_tokens(const uint8_t *weights, uint32_t rows, uint32_t k,
-                                               const float *x, size_t x_stride, float *y,
-                                               size_t y_stride, uint32_t tokens,
-                                               hipStream_t stream);
-
-/*
  * Per-head RMS norm (if weight is set: x / sqrt(mean(x^2) + eps) * weight) and then NeoX
  * RoPE (if rope_base > 0) at position pos0 + t, of `heads` heads of RF_DRAFT_HEAD floats per
  * token. Writes the result as f32 to out (may be x) and/or as f16 to cache row

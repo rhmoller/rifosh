@@ -137,16 +137,10 @@ __global__ void store_kv_kernel(const float *k, const float *v, uint32_t width, 
 
 // --- Router ----------------------------------------------------------------------------------
 
-using rf_routing::group_picks;
 using rf_routing::route;
 using rf_routing::router_max_experts;
 using rf_routing::router_max_used;
 using rf_routing::router_waves;
-
-__global__ void group_kernel(const int32_t *ids, uint32_t n, rf_moe_groups *groups)
-{
-    group_picks(ids, n, groups);
-}
 
 __global__ __launch_bounds__(router_max_experts) void router_kernel(const float *logits,
                                                                     const float *bias,
@@ -257,16 +251,6 @@ extern "C" hipError_t rf_router(const float *logits, const float *bias, uint32_t
     }
     router_kernel<<<tokens, router_max_experts, 0, stream>>>(logits, bias, n_expert, n_used, probs,
                                                              ids, norm);
-    return hipGetLastError();
-}
-
-extern "C" hipError_t rf_moe_group(const int32_t *ids, uint32_t n_picks, rf_moe_groups *groups,
-                                   hipStream_t stream)
-{
-    if (n_picks > RF_MOE_MAX_PICKS || groups == nullptr) {
-        return hipErrorInvalidValue;
-    }
-    group_kernel<<<1, RF_MOE_MAX_PICKS, 0, stream>>>(ids, n_picks, groups);
     return hipGetLastError();
 }
 
