@@ -53,6 +53,8 @@ if(RIFOSH_HIP)
         kernels/attention.hip
         kernels/qwen4.hip
         kernels/qwen4_hc.hip
+        kernels/qwen4_hc_gemm.hip
+        kernels/qwen4_moe.hip
         kernels/qwen4_deltanet.hip
         kernels/qwen4_attention.hip
         kernels/qwen4_prefill.hip

@@ -1,0 +1,41 @@
+# Phase 1: boundaries and names (2026-12-11)
+
+The [architecture review](2026-12-11-architecture-review.md)'s phase 1: moves and renames, no
+kernel's code changed. Branch `phase1-boundaries`, on `bb7f114`. Release preset, ROCm's
+compiler, 2026-12-11. One section a step, each its own commit.
+
+## How "no kernel changed" is shown
+
+`tools/kernel_code.sh` on the release build's kernel objects, before the first change and
+after each step, compared by kernel name (a kernel may change file). The tool had to change
+first: its hash took in the address of each instruction, which the disassembler writes into
+the line's comment, so every kernel after a moved one got a new hash. It took in the zeroes
+between two functions too ("..."), which a kernel now last in its file does not have. Both
+are left out now. With that, `sum_splits_kernel` before and after a kernel above it left the
+file: the same 212 lines.
+
+## 1. The shared kernels know no model
+
+`gemm.hip` included `rf_qwen4_ops.h` and Inkling's `router.h`, `moe_q4_k.hip`
+`rf_qwen4_ops.h`: the shared kernel files held three of Qwen4's kernels, and one of them took
+its sigmoid from Inkling's router (it is `rf_device::sigmoid`, by another name).
+
+- `kernels/wmma_blocks.h` (new): what the kernels on the matrix instruction share, out of
+  `gemm.hip`: the workgroup's shape, `x_prefetch`, `q4_k_block`, `q6_k_block`, `bf16_block`,
+  the B fragments, `dense_groups`, `aligned16` and `aligned8`. In an anonymous namespace, as
+  `ops_common.h` is.
+- `kernels/qwen4_hc_gemm.hip` (new): `hc_up_gemm_kernel` and `rf_qwen4_hc_up_gemm`, out of
+  `gemm.hip`.
+- `kernels/qwen4_moe.hip` (new): `qwen4_gate_up`, `qwen4_down` and their launchers, out of
+  `moe_q4_k.hip`. They were moved, not made general: nothing of Inkling's would launch them.
+  `device_wave_size` went to `moe_q4_k.h` for the two files that ask it.
+- `tools/layers.py`: `ALLOWED["kernels"]` is `{"core", "kernels"}`. No exception.
+- `tests/system_compiler_spills.txt`: the two lines of `qwen4_gate_up` and `qwen4_down` name
+  their new file.
+
+**Measured:** 267 kernels before and after, the same code kernel by kernel
+(`tools/kernel_code.sh`). `tools/layers.py`: 105 files, 12 modules, no violations.
+`tools/check.sh` (commit): passes, 398 s, 58 tests.
+
+**Dead end:** `device_wave_size` as an `inline` function of `device.h` gave an external
+symbol that `tools/exports.py` refused (used by one file of `src/` only, as it counts).

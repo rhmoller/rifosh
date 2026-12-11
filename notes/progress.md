@@ -441,6 +441,10 @@ are not measured again.
   type, made from the real file's head over a hole (`test_wrong_model`), and the loaders
   with a `calloc` that fails (`test_load_fails`).
   [Entry](2026-12-11-review-bugs.md#later-the-three-fixes-without-a-test-2026-12-11).
+- **Phase 1, step 1: the shared kernels know no model.** Qwen4's three kernels left
+  `gemm.hip` and `moe_q4_k.hip`, the matrix instruction's blocks got a header, and
+  `tools/layers.py` lets shared kernels include only shared code. No kernel's code changed.
+  [Entry](2026-12-11-phase1-boundaries.md).
 
 ## Next
 

@@ -45,7 +45,7 @@ MODULES = [
     # The command line, and the list of families it hands to the engine and the server.
     ("app", ["main.c", "rf_families.[ch]"]),
     # Kernels. Those of one model; then those shared by weight format (gemm, the MoE
-    # products), which launch for either model and so declare through both models' headers.
+    # products), which launch for either model and know neither.
     ("kernels_inkling", ["kernels/attention.hip", "kernels/control.hip", "kernels/draft.hip",
                          "kernels/flash.hip", "kernels/mix.hip", "kernels/moe_decode.hip",
                          "kernels/inkling_common.h", "kernels/ops.hip", "kernels/router.h",
@@ -68,7 +68,7 @@ ALLOWED = {
     "engine_qwen4": {"core", "chat", "engine", "engine_qwen4", "qwen4"},
     "server": {"core", "chat", "engine", "server"},
     "app": {"core", "engine", "server", "app", "engine_inkling", "engine_qwen4"},
-    "kernels": {"core", "kernels", "inkling", "qwen4", "kernels_inkling"},
+    "kernels": {"core", "kernels"},
     "kernels_inkling": {"core", "inkling", "kernels", "kernels_inkling"},
     "kernels_qwen4": {"core", "qwen4", "kernels", "kernels_qwen4"},
 }

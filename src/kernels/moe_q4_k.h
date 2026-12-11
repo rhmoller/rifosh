@@ -444,4 +444,21 @@ __device__ void moe_situ_q4_k_grouped_rows_body(unsigned bx, unsigned by, const 
 
 } // namespace rf_q4k
 
+// For the launchers, each file its own (see ops_common.h).
+namespace
+{
+
+// The current device's wave size, asked once per process.
+[[maybe_unused]] int device_wave_size()
+{
+    static const int size = [] {
+        int value = 0;
+        return hipDeviceGetAttribute(&value, hipDeviceAttributeWarpSize, 0) == hipSuccess ? value
+                                                                                          : 0;
+    }();
+    return size;
+}
+
+} // namespace
+
 #endif

@@ -4,8 +4,9 @@
 # output changed no kernel.
 #
 # It reads the kernels the build links, as tools/no_scratch.sh does: each OBJECT's device code
-# (its .hip_fatbin section, unbundled), disassembled without addresses. One "HASH OBJECT
-# KERNEL" line a function, sorted by object and kernel.
+# (its .hip_fatbin section, unbundled), disassembled without addresses, so that a kernel
+# moved to another place or file keeps its hash. One "HASH OBJECT KERNEL" line a function,
+# sorted by object and kernel.
 #
 #   tools/kernel_code.sh HIP_COMPILER OBJECT... > before.txt
 #   (the change, and the build)
@@ -62,7 +63,13 @@ for object in "$@"; do
             print field[1], source, name
         }
         /^<.*>:$/ { flush(); name = substr($0, 2, length($0) - 3); body = ""; next }
-        name != "" && NF { body = body $0 "\n" }
+        # the comment of each line begins with its address in the object: left out, so that a
+        # kernel is the same wherever it lies (the bytes after it stay, branches are relative)
+        # "..." is the zeroes up to the next function, which depend on what follows
+        name != "" && NF && $0 !~ /^[ \t]*\.\.\.$/ {
+            sub(/\/\/ [0-9A-F]+: /, "// ")
+            body = body $0 "\n"
+        }
         END { flush() }'
 done | sort -k2
 exit $status
