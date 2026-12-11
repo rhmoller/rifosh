@@ -116,6 +116,12 @@ uint32_t attention_splits(uint32_t keys)
     return (keys + attention_per_split(keys) - 1) / attention_per_split(keys);
 }
 
+// Floats of partials that `splits` slices leave.
+size_t partial_floats(uint32_t splits, uint32_t heads, uint32_t tokens)
+{
+    return static_cast<size_t>(splits) * tokens * heads * attention_partial;
+}
+
 // One workgroup per (KV head g, slice of the keys) and Q queries: the group = heads / heads_kv
 // query heads of g for each token (query i is head g * group + i % group of token i / group;
 // Q may round that count up, the extra queries are zero and not written). Keys go in chunks
@@ -738,10 +744,12 @@ extern "C" hipError_t rf_inkling_draft_attention(const rf_inkling_draft_attentio
     const uint32_t splits = attention_splits(keys);
     const uint32_t per_split = attention_per_split(keys);
     const uint32_t queries = args->heads / args->heads_kv * args->tokens;
+    // (what these slices write: rf_inkling_draft_attention_partials is the most that any
+    // count of keys up to its own takes)
     if (queries > RF_INKLING_DRAFT_MAX_QUERIES ||
-        (splits > 1 && (args->partials == nullptr ||
-                        args->partial_floats < rf_inkling_draft_attention_partials(
-                                                   args->heads, args->tokens, keys)))) {
+        (splits > 1 &&
+         (args->partials == nullptr ||
+          args->partial_floats < partial_floats(splits, args->heads, args->tokens)))) {
         return hipErrorInvalidValue;
     }
     const dim3 grid(args->heads_kv, splits);
@@ -762,11 +770,15 @@ extern "C" hipError_t rf_inkling_draft_attention(const rf_inkling_draft_attentio
     return hipGetLastError();
 }
 
+// Fewer keys can make more slices (8192 keys are 32 slices of a chunk, 8193 are 17 of two), so
+// the most slices of up to `keys` keys is not those of `keys`: it is a slice a chunk, up to
+// attention_max_splits.
 extern "C" size_t rf_inkling_draft_attention_partials(uint32_t heads, uint32_t tokens,
                                                       uint32_t keys)
 {
-    const size_t splits = attention_splits(keys);
-    return splits * tokens * heads * attention_partial;
+    const uint32_t chunks = (keys + attention_chunk - 1) / attention_chunk;
+    return partial_floats(chunks < attention_max_splits ? chunks : attention_max_splits, heads,
+                          tokens);
 }
 
 extern "C" hipError_t rf_inkling_feature_mix(const float *x, uint32_t count, const float *mix,

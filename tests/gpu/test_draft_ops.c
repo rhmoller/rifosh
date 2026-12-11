@@ -303,7 +303,8 @@ RF_TEST(heads_norm_and_rotate_like_the_reference)
 
 /* --- attention ---------------------------------------------------------------------------- */
 
-static void check_attention(uint32_t lo, uint32_t hi, uint32_t tokens)
+/* Keys lo .. hi - 1, with partials for up to `fit` keys (at least hi - lo). */
+static void check_attention_sized(uint32_t lo, uint32_t hi, uint32_t tokens, uint32_t fit)
 {
     const uint32_t heads = 6;
     const uint32_t heads_kv = 2;
@@ -323,7 +324,7 @@ static void check_attention(uint32_t lo, uint32_t hi, uint32_t tokens)
     uint16_t *dk = to_device(k, hi * kv_width * sizeof(uint16_t));
     uint16_t *dv = to_device(v, hi * kv_width * sizeof(uint16_t));
     float *dout = to_device(nullptr, tokens * q_width * sizeof(float));
-    const size_t n_partials = rf_inkling_draft_attention_partials(heads, tokens, hi - lo);
+    const size_t n_partials = rf_inkling_draft_attention_partials(heads, tokens, fit);
     float *partials = to_device(nullptr, n_partials * sizeof(float));
     const float scale = 0.3f;
     const struct rf_inkling_draft_attention_args a = {.q = dq,
@@ -385,6 +386,11 @@ static void check_attention(uint32_t lo, uint32_t hi, uint32_t tokens)
     free(q);
 }
 
+static void check_attention(uint32_t lo, uint32_t hi, uint32_t tokens)
+{
+    check_attention_sized(lo, hi, tokens, hi - lo);
+}
+
 RF_TEST(attention_matches_reference)
 {
     require_gpu();
@@ -397,6 +403,10 @@ RF_TEST(attention_matches_reference)
     check_attention(7, 20000, 8); /* 27 splits of 3 chunks, the last partly used */
     check_attention(100, 2148, 1);
     check_attention(5, 70000, 8); /* 31 splits of 9 chunks */
+    /* partials for a 131072-token context and a block (31 splits of 17 chunks), which fewer
+     * keys split further: 32 splits of 1 chunk, and of 5 */
+    check_attention_sized(0, 8192, 8, 131080);
+    check_attention_sized(0, 40000, 8, 131080);
     float *f = to_device(nullptr, 4096);
     uint16_t *halves = to_device(nullptr, 4096);
     struct rf_inkling_draft_attention_args a = {.q = f,
@@ -429,6 +439,59 @@ RF_TEST(attention_matches_reference)
 }
 
 /* --- elementwise -------------------------------------------------------------------------- */
+
+/*
+ * Partials for a context fit every shorter one, though fewer keys can make more slices (a reply
+ * failed at token 39681 of a 131072-token context: 32 slices, and partials for the context's
+ * 31). Every count of chunks, whole and one key over: each is launched.
+ */
+RF_TEST(attention_partials_fit_every_shorter_context)
+{
+    require_gpu();
+    enum {
+        HEADS = 6,
+        HEADS_KV = 2,
+        TOKENS = 8,
+        KEYS = 131072 + TOKENS
+    };
+    const size_t q_floats = (size_t)TOKENS * HEADS * RF_INKLING_DRAFT_HEAD;
+    const size_t cache = (size_t)KEYS * HEADS_KV * RF_INKLING_DRAFT_HEAD * sizeof(uint16_t);
+    float *q = to_device(nullptr, q_floats * sizeof(float));
+    float *out = to_device(nullptr, q_floats * sizeof(float));
+    uint16_t *kv = to_device(nullptr, cache);
+    RF_CHECK(RF_HIP_CHECK(hipMemset(q, 0, q_floats * sizeof(float))));
+    RF_CHECK(RF_HIP_CHECK(hipMemset(kv, 0, cache)));
+    const size_t n_partials = rf_inkling_draft_attention_partials(HEADS, TOKENS, KEYS);
+    float *partials = to_device(nullptr, n_partials * sizeof(float));
+    struct rf_inkling_draft_attention_args a = {.q = q,
+                                                .q_stride = (size_t)HEADS * RF_INKLING_DRAFT_HEAD,
+                                                .k_cache = kv,
+                                                .v_cache = kv,
+                                                .heads = HEADS,
+                                                .heads_kv = HEADS_KV,
+                                                .scale = 1.0f,
+                                                .out = out,
+                                                .out_stride = (size_t)HEADS * RF_INKLING_DRAFT_HEAD,
+                                                .tokens = TOKENS,
+                                                .partials = partials,
+                                                .partial_floats = n_partials};
+    uint32_t refused = 0;
+    uint32_t larger = 0; /* counts of keys whose partials are more than the context's */
+    for (uint32_t keys = RF_INKLING_DRAFT_SPLIT; keys <= KEYS; keys += RF_INKLING_DRAFT_SPLIT) {
+        for (uint32_t over = 0; over < 2 && keys + over <= KEYS; over++) {
+            a.key_hi = keys + over;
+            refused += rf_inkling_draft_attention(&a, nullptr) == hipSuccess ? 0 : 1;
+            larger += rf_inkling_draft_attention_partials(HEADS, TOKENS, a.key_hi) > n_partials;
+        }
+    }
+    RF_CHECK_UINT_EQ(refused, 0);
+    RF_CHECK_UINT_EQ(larger, 0);
+    RF_CHECK(RF_HIP_CHECK(hipDeviceSynchronize()));
+    release(partials);
+    release(kv);
+    release(out);
+    release(q);
+}
 
 RF_TEST(silu_mul_and_feature_mix_match_reference)
 {

@@ -321,6 +321,39 @@ RF_TEST(a_pass_injected_at_once_drafts_as_eight_at_a_time)
     rf_inkling_forward_free(f);
 }
 
+/*
+ * A block drafts wherever a long context's reply has got to. Its attention's scratch is for the
+ * whole context, and fewer keys can take more of it (rf_inkling_draft_attention_partials): a
+ * reply failed at token 39681 of a 131072-token context. The keys of a block are those before
+ * it and its own, here every whole count of the attention's chunks and one over.
+ */
+RF_TEST(a_block_drafts_at_every_length_of_a_long_context)
+{
+    enum {
+        LONG = 131072,
+        CHUNK = 256
+    };
+    struct rf_inkling_draft *d = nullptr;
+    must(rf_inkling_draft_create(drafter(), target(), LONG, &d), "rf_inkling_draft_create");
+    int32_t drafts[RF_INKLING_DRAFT_BLOCK] = {0};
+    uint32_t made = 0;
+    uint32_t failed = 0;
+    uint32_t first = 0;
+    for (uint32_t keys = CHUNK; keys <= LONG; keys += CHUNK) {
+        for (uint32_t over = 0; over < 2 && keys + over <= LONG; over++) {
+            const uint32_t pos = keys + over - RF_INKLING_DRAFT_BLOCK;
+            must(rf_inkling_draft_seek(d, pos), "rf_inkling_draft_seek");
+            if (!rf_inkling_draft_block(d, 1000, RF_INKLING_DRAFT_BLOCK - 1, 0.0f, drafts, &made)) {
+                first = failed == 0 ? pos : first;
+                failed++;
+            }
+        }
+    }
+    RF_CHECK_UINT_EQ(failed, 0);
+    RF_CHECK_UINT_EQ(first, 0); /* (the first position that failed) */
+    rf_inkling_draft_free(d);
+}
+
 RF_TEST(the_drafter_refuses_bad_calls)
 {
     struct rf_inkling_draft *d = nullptr;
