@@ -160,6 +160,9 @@ All but the last from [DFlash2](2026-12-10-dflash2.md#open-questions-and-next-st
 - **A prefill of several passes does not look whether its client left** between them; a
   reply does between its tokens (since 2026-12-11).
   ([built](2026-12-11-server-backlog.md#built-2026-12-11-the-same-day))
+- **Inkling's DSpark keeps few sampled tokens**: 56-66 tok/s on code at temperature 1, 49
+  without it, where greedy gives 122. The `-w2q8` drafter and `--draft-p-min` not tried.
+  ([serve by name](2026-12-11-serve-by-name.md#open))
 - **A buffer that fails in a request answered during a reply** counts against the reply too
   (`rf_buf_failures` is one count), which then ends as out of memory. Not tested.
 

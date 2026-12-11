@@ -516,6 +516,11 @@ launches a token), is kept in [the entry](2026-12-11-architecture-leftovers.md#4
   kernels the same). The budget is one table a model, from `tools/budget.py`. Qwen4's mixer
   output as f16 once a layer: no change (2104.5, 2091.0 -> 2090.2, 2102.0 prefill tok/s),
   reverted. [Entry](2026-12-11-architecture-leftovers.md).
+- **Serve by name**: `rifosh serve qwen4` takes the model, its drafter and any settings from
+  `~/.config/rifosh/models.conf` (`rf_config`, fuzzed); flags win over them, and `rifosh models`
+  lists them. `serve`'s defaults are now a coding agent's: 131072 tokens, 2 slots (~30 GiB with
+  either model). On code Qwen4 drafts fastest with DFlash2: 92-103 tok/s, MTP 82-87, none 60.
+  [Entry](2026-12-11-serve-by-name.md).
 
 ## Next
 
