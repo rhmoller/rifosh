@@ -480,6 +480,10 @@ are not measured again.
   slot at 65536 tokens with the drafter), its drafter follows every call, and the engine runs
   the speculation loop over a family's calls. `bench_engine` times any family. The run-time
   shapes (`rf_hparams`) wait for a second checkpoint size. [Entry](2026-12-11-phase4-contract.md).
+- **The server's backlog, looked into**: a client that leaves a non-streamed reply is not
+  noticed (the reply runs on), `/health` waits behind any reply, a 32 MiB word could be refused
+  by its size before 11-15 s of tokenizing, and `logprobs` is ignored, not refused. Five fixes
+  ranked; none built. [Entry](2026-12-11-server-backlog.md).
 
 ## Next
 

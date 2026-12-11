@@ -142,25 +142,37 @@ All but the last from [DFlash2](2026-12-10-dflash2.md#open-questions-and-next-st
 
 ## Server
 
-- **Not implemented:** `tool_choice` and `response_format` are ignored; `logprobs` and `n`
-  other than 1 are refused. The plan calls `n > 1`, `logprobs`, grammars and images not
-  planned. ([server](2026-12-05-server.md))
-- **One request at a time**: no batching across requests.
+- **Not implemented:** `tool_choice`, `response_format` and `logprobs` are ignored (not
+  refused: `logprobs` was thought refused), `n` other than 1 is refused. Refusing what is not
+  done with a 400, and `"none"` by rendering no tools: small, **not built**. The plan calls
+  `n > 1`, `logprobs`, grammars and images not planned.
+  ([server](2026-12-05-server.md), [looked into](2026-12-11-server-backlog.md#5-parameters-ignored-or-refused))
+- **One request at a time, and nothing else answered meanwhile**: `/health` sent during a
+  reply waits for its end (2.72 s on the toy). Answering `GET` and `OPTIONS` between tokens:
+  medium, **not built**. No batching across requests.
+  ([looked into](2026-12-11-server-backlog.md#2-one-request-at-a-time-and-health-waits-too))
 - ~~**Inkling keeps one sequence and no snapshot**~~: it keeps both since phase 4
   ([entry](2026-12-11-phase4-contract.md#2-inkling-keeps-sequences-and-snapshots-the-engine-runs-the-speculation-loop)).
-  Left: a failed pass does not refuse its sequence until a reset, as Qwen4's do.
+  Left: a failed pass does not refuse its sequence until a reset, as Qwen4's do. The server
+  never meets it: a failed reply empties its slot
+  ([looked into](2026-12-11-server-backlog.md#7-inklings-failed-pass-as-the-server-sees-it)).
 - **Run-time shapes (`rf_hparams`)**: each family's shapes are compile-time enums, one
   checkpoint size a family. Wanted with a second size of a family, and tested by its file
   ([phase 4](2026-12-11-phase4-contract.md#3-what-phase-4-leaves)).
 - **A client that stops reading** holds the others up for up to 120 s, once 2.7 MB of its
   reply are unread (13000 tokens of a stream). Replies queued per connection: **bounded**, not
   built. ([audit](2026-12-06-audit.md#finding-4-a-client-that-stops-reading))
-- A client that leaves mid-stream is noticed only at the next write.
-- **A prompt that cannot fit the context is still tokenized**: a 32 MiB word holds the server
-  18 s to find it is 4,194,304 tokens. It could be refused by its size (bytes over context x
-  the longest token) before any BPE. ([server](2026-12-05-server.md))
-- `timings`' prefill rate is over the new tokens only, so a turn that is nearly all cache
-  shows a low one.
+- **A client that leaves a non-streamed reply is not noticed**: the reply runs to its end
+  (300 tokens, 6 s on the toy, for a client gone at 0.5 s; up to the context on a real model).
+  A stream notices at the next token. A `poll` for `POLLRDHUP` between tokens: small, **not
+  built**. ([looked into](2026-12-11-server-backlog.md#1-a-client-that-leaves-is-noticed-only-at-the-next-write))
+- **A prompt that cannot fit the context is still tokenized**: one word costs 0.33 s a MiB
+  (Inkling) and 0.45 (Qwen4). Refused by its bytes over context x the longest token (46 and
+  128 bytes) first, the worst is ~0.2 and ~0.8 s at the default context. Small, **not built**.
+  ([looked into](2026-12-11-server-backlog.md#3-a-prompt-that-cannot-fit-is-still-tokenized))
+- `timings`' prefill rate is over the new tokens only, as llama.cpp's is; llama.cpp also sends
+  `cache_n`, which rifosh's `timings` lacks. Trivial, **not built**.
+  ([looked into](2026-12-11-server-backlog.md#4-the-prompt-rate-counts-only-the-new-tokens))
 
 ## Tests and tools
 
