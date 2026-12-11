@@ -64,6 +64,7 @@ struct sequence {
     uint16_t *saved_window[RF_INKLING_SNAPSHOTS]; /* the rings' last RF_INKLING_WINDOW rows */
     uint32_t pos;
     uint32_t saved[RF_INKLING_SNAPSHOTS]; /* UINT32_MAX: none */
+    bool failed;                          /* refused until a reset (rf_inkling_forward_reset) */
 };
 
 struct rf_inkling_forward {
@@ -185,6 +186,22 @@ static void trace(struct rf_inkling_forward *f, const char *name, int slot, void
     if (f->ok) {
         f->o.trace(f->o.trace_ctx, name, slot, data, count * f->n);
     }
+}
+
+/* Whether the current sequence is refused: a call failed in it since its reset. */
+static bool refused(const struct rf_inkling_forward *f)
+{
+    return f->seqs[f->current].failed;
+}
+
+/* The end of a call about the current sequence: if it failed on the device, the sequence is
+ * refused from now on. */
+static bool settle(struct rf_inkling_forward *f, bool ok)
+{
+    if (!ok) {
+        f->seqs[f->current].failed = true;
+    }
+    return ok;
 }
 
 /* Rounds a batch's inputs as llama.cpp does, in one launch: the span from the first token's
@@ -1292,7 +1309,7 @@ static bool arena_for(struct rf_inkling_forward *f, uint32_t n)
 static bool run(struct rf_inkling_forward *f, const int32_t *tokens, uint32_t n, uint32_t n_out,
                 float *logits, int32_t *argmax)
 {
-    if (n == 0 || n > RF_INKLING_PREFILL_MAX || n > f->o.max_context - f->pos ||
+    if (refused(f) || n == 0 || n > RF_INKLING_PREFILL_MAX || n > f->o.max_context - f->pos ||
         (n > RF_BATCH_MAX && f->o.trace != nullptr)) {
         return false;
     }
@@ -1364,7 +1381,7 @@ static bool run(struct rf_inkling_forward *f, const int32_t *tokens, uint32_t n,
     } else {
         f->last_batch = 0;
     }
-    return f->ok;
+    return settle(f, f->ok);
 }
 
 bool rf_inkling_forward_batch(struct rf_inkling_forward *f, const int32_t *tokens, uint32_t n,
@@ -1389,7 +1406,7 @@ bool rf_inkling_forward_rewind(struct rf_inkling_forward *f, uint32_t keep)
     if (keep == f->last_batch) {
         return true;
     }
-    if (keep > f->last_batch || f->last_batch < 2) {
+    if (refused(f) || keep > f->last_batch || f->last_batch < 2) {
         return false;
     }
     const size_t channels = (size_t)RF_INKLING_VISITS * RF_INKLING_CONV_CHANNELS;
@@ -1400,7 +1417,7 @@ bool rf_inkling_forward_rewind(struct rf_inkling_forward *f, uint32_t keep)
         f->pos -= f->last_batch - keep;
         f->last_batch = keep;
     }
-    return ok;
+    return settle(f, ok);
 }
 
 const float *rf_inkling_forward_features(const struct rf_inkling_forward *f)
@@ -1433,7 +1450,7 @@ bool rf_inkling_forward_set_tier_tail(struct rf_inkling_forward *f, bool on)
 
 bool rf_inkling_forward_seek(struct rf_inkling_forward *f, uint32_t pos)
 {
-    if (pos >= f->o.max_context) {
+    if (refused(f) || pos >= f->o.max_context) {
         return false;
     }
     f->pos = pos;
@@ -1528,8 +1545,9 @@ bool rf_inkling_forward_reset(struct rf_inkling_forward *f)
     for (uint32_t i = 0; i < RF_INKLING_SNAPSHOTS; i++) {
         f->seqs[f->current].saved[i] = UINT32_MAX;
     }
-    return RF_HIP_CHECK(hipMemset(f->kv, 0, kv_bytes(f))) &&
-           RF_HIP_CHECK(hipMemset(f->history, 0, history_bytes()));
+    f->seqs[f->current].failed = !(RF_HIP_CHECK(hipMemset(f->kv, 0, kv_bytes(f))) &&
+                                   RF_HIP_CHECK(hipMemset(f->history, 0, history_bytes())));
+    return !refused(f);
 }
 
 /* The window layers' keys and values of the RF_INKLING_WINDOW positions before f->pos, between
@@ -1598,7 +1616,7 @@ uint32_t rf_inkling_forward_sequences(const struct rf_inkling_forward *f)
 bool rf_inkling_forward_save(struct rf_inkling_forward *f, uint32_t snapshot)
 {
     struct sequence *q = &f->seqs[f->current];
-    if (!f->o.snapshot || snapshot >= RF_INKLING_SNAPSHOTS) {
+    if (refused(f) || !f->o.snapshot || snapshot >= RF_INKLING_SNAPSHOTS) {
         return false;
     }
     q->saved[snapshot] = UINT32_MAX;
@@ -1611,14 +1629,14 @@ bool rf_inkling_forward_save(struct rf_inkling_forward *f, uint32_t snapshot)
     if (f->ok) {
         q->saved[snapshot] = f->pos;
     }
-    return f->ok;
+    return settle(f, f->ok);
 }
 
 bool rf_inkling_forward_restore(struct rf_inkling_forward *f, uint32_t snapshot)
 {
     struct sequence *q = &f->seqs[f->current];
-    if (!f->o.snapshot || snapshot >= RF_INKLING_SNAPSHOTS || q->saved[snapshot] == UINT32_MAX ||
-        q->saved[snapshot] > f->pos) {
+    if (refused(f) || !f->o.snapshot || snapshot >= RF_INKLING_SNAPSHOTS ||
+        q->saved[snapshot] == UINT32_MAX || q->saved[snapshot] > f->pos) {
         return false;
     }
     const uint32_t pos = f->pos;
@@ -1631,7 +1649,7 @@ bool rf_inkling_forward_restore(struct rf_inkling_forward *f, uint32_t snapshot)
     f->last_batch = 0;
     if (!f->ok) {
         f->pos = pos;
-        return false;
+        return settle(f, false);
     }
     for (uint32_t i = 0; i < RF_INKLING_SNAPSHOTS; i++) {
         if (q->saved[i] != UINT32_MAX && q->saved[i] > f->pos) {
@@ -1648,7 +1666,7 @@ uint32_t rf_inkling_forward_saved(const struct rf_inkling_forward *f, uint32_t s
 
 bool rf_inkling_forward_clone(struct rf_inkling_forward *f, uint32_t from)
 {
-    if (from >= f->n_seqs) {
+    if (from >= f->n_seqs || f->seqs[from].failed) {
         return false;
     }
     if (from == f->current) {
@@ -1659,8 +1677,9 @@ bool rf_inkling_forward_clone(struct rf_inkling_forward *f, uint32_t from)
     if (!RF_HIP_CHECK(hipMemcpy((uint8_t *)f->seq_block + f->current * f->seq_bytes,
                                 (const uint8_t *)f->seq_block + from * f->seq_bytes, f->seq_bytes,
                                 hipMemcpyDeviceToDevice))) {
-        return false;
+        return settle(f, false);
     }
+    q->failed = false; /* whatever a failed call left in it is written over */
     f->pos = source->pos;
     f->last_batch = 0;
     for (uint32_t i = 0; i < RF_INKLING_SNAPSHOTS; i++) {

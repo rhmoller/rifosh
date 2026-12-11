@@ -6,6 +6,7 @@
 #include "rf_engine.h"
 #include "rf_engine_inkling.h"
 #include "rf_gpu.h"
+#include "suite_fail.h"
 
 #include <stdlib.h>
 
@@ -29,4 +30,5 @@ const struct suite_family suite_family = {
     .available = rf_gpu_available,
     .prompt = "def quicksort(arr):\n    \"\"\"Sort a list of numbers in ascending order using "
               "quicksort.\"\"\"\n",
+    .fail_pass = suite_fail_pass,
 };

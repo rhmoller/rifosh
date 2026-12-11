@@ -93,7 +93,11 @@ struct rf_inkling_forward;
 
 void rf_inkling_forward_free(struct rf_inkling_forward *f);
 
-/* Forgets the sequence: back to position 0, caches and histories cleared. */
+/* Forgets the sequence: back to position 0, caches and histories cleared.
+ *
+ * A sequence in which a pass, a rewind, a snapshot or a clone failed on the device holds what
+ * nobody knows: every call about it is refused (false), and it lends nothing to a clone, until
+ * it is reset or made a clone of another. The other sequences go on as they were. */
 [[nodiscard]] bool rf_inkling_forward_reset(struct rf_inkling_forward *f);
 
 /* The position the next token will take. */

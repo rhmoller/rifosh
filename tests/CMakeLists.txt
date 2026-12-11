@@ -68,7 +68,7 @@ add_dependencies(rifosh_toy toy_model)
 # The family suite (family_suite.h): what the engine promises of any family, built once a
 # family. The toy's runs everywhere.
 function(rifosh_add_family_suite name fixture)
-    rifosh_add_test(${name} family_suite.c ${fixture})
+    rifosh_add_test(${name} family_suite.c ${fixture} ${ARGN})
     set_tests_properties(${name} PROPERTIES SKIP_RETURN_CODE 77)
 endfunction()
 rifosh_add_family_suite(test_family_toy toy/suite_toy.c)
@@ -239,12 +239,15 @@ if(RIFOSH_HIP)
         _POSIX_C_SOURCE=200809L) # ftruncate
     set_tests_properties(test_wrong_model PROPERTIES LABELS "model;gpu")
     # the family suite (family_suite.h), a build a model and drafter
-    rifosh_add_family_suite(test_family_inkling model/suite_inkling.c)
-    rifosh_add_family_suite(test_family_qwen4 model/suite_qwen4.c)
-    rifosh_add_family_suite(test_family_qwen4_dflash model/suite_qwen4.c)
+    rifosh_add_family_suite(test_family_inkling model/suite_inkling.c model/suite_fail.c)
+    rifosh_add_family_suite(test_family_qwen4 model/suite_qwen4.c model/suite_fail.c)
+    rifosh_add_family_suite(test_family_qwen4_dflash model/suite_qwen4.c model/suite_fail.c)
     target_compile_definitions(test_family_qwen4_dflash PRIVATE QWEN4_DFLASH)
     foreach(suite test_family_inkling test_family_qwen4 test_family_qwen4_dflash)
         target_link_libraries(${suite} PRIVATE rifosh_gpu)
+        # a pass made to fail (model/suite_fail.c)
+        target_link_options(${suite} PRIVATE -Wl,--wrap=hipStreamCreate
+            -Wl,--wrap=hipStreamSynchronize)
         set_tests_properties(${suite} PROPERTIES LABELS "model;gpu" TIMEOUT 600)
     endforeach()
     # `rifosh serve` with the models: what only a model shows (the rest: test_server_toy)
