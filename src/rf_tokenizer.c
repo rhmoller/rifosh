@@ -221,19 +221,43 @@ static const struct rf_gguf_array *array_of(const struct rf_gguf *gguf, const ch
     return &kv->value.array;
 }
 
+/* The pre-tokenizers by their tokenizer.ggml.pre names. A model with a pre-tokenizer of its
+ * own adds a line here and a matcher to `matchers`. */
+static const struct {
+    const char *name;
+    enum rf_pre_tokenizer pre;
+} pre_names[] = {
+    {"inkling2", RF_PRE_GPT4O},
+    {"gpt-4o", RF_PRE_GPT4O},
+    {"qwen4", RF_PRE_QWEN35},
+    {"qwen35", RF_PRE_QWEN35},
+};
+
+/* The pre-tokenizer named `name`, false for one this file does not have. */
+static bool pre_named(struct rf_gguf_string name, enum rf_pre_tokenizer *out)
+{
+    for (size_t i = 0; i < sizeof pre_names / sizeof pre_names[0]; i++) {
+        if (rf_gguf_string_eq(name, pre_names[i].name)) {
+            *out = pre_names[i].pre;
+            return true;
+        }
+    }
+    return false;
+}
+
 bool rf_tokenizer_load(const struct rf_gguf *gguf, struct rf_tokenizer *out, char *error,
                        size_t error_size)
 {
     *out = (struct rf_tokenizer){0};
     struct rf_gguf_string model = {0};
     struct rf_gguf_string pre = {0};
+    enum rf_pre_tokenizer pre_tokenizer = RF_PRE_GPT4O;
     if (!rf_gguf_get_string(gguf, "tokenizer.ggml.model", &model) ||
         !rf_gguf_string_eq(model, "gpt2") ||
-        !rf_gguf_get_string(gguf, "tokenizer.ggml.pre", &pre) ||
-        !(rf_gguf_string_eq(pre, "inkling2") || rf_gguf_string_eq(pre, "gpt-4o") ||
-          rf_gguf_string_eq(pre, "qwen4"))) {
+        !rf_gguf_get_string(gguf, "tokenizer.ggml.pre", &pre) || !pre_named(pre, &pre_tokenizer)) {
         return fail(error, error_size,
-                    "tokenizer: only byte-level BPE with the inkling2 or qwen4 pre-tokenizer");
+                    "tokenizer: only byte-level BPE with the inkling2, gpt-4o, qwen4 or qwen35 "
+                    "pre-tokenizer");
     }
     const struct rf_gguf_array *types = array_of(gguf, "tokenizer.ggml.token_type", RF_GGUF_I32);
     const struct rf_gguf_array *merges = array_of(gguf, "tokenizer.ggml.merges", RF_GGUF_STRING);
@@ -244,7 +268,7 @@ bool rf_tokenizer_load(const struct rf_gguf *gguf, struct rf_tokenizer *out, cha
         return fail(error, error_size, "tokenizer: tokens, token types or merges unreadable");
     }
     t.types = types->data;
-    t.pre = rf_gguf_string_eq(pre, "qwen4") ? RF_PRE_QWEN35 : RF_PRE_GPT4O;
+    t.pre = pre_tokenizer;
     if (!index_tokens(&t) || !index_merges(&t, merges) || !index_special(&t)) {
         rf_tokenizer_free(&t);
         return fail(error, error_size, "tokenizer: out of memory");
@@ -825,6 +849,12 @@ static bool word(const struct rf_tokenizer *t, struct work *w, size_t start, siz
 
 /* A piece of plain text split into words as std::regex_iterator splits it: each match a
  * word, and the code points between two matches (none, in practice) one word. */
+/* The length of the word at code point i of p, 0 if none starts there: a pre-tokenizer's. */
+static size_t (*const matchers[])(const struct piece *p, size_t i) = {
+    [RF_PRE_GPT4O] = match_at,
+    [RF_PRE_QWEN35] = match_qwen35,
+};
+
 static bool tokenize_piece(const struct rf_tokenizer *t, struct work *w, const char *text,
                            size_t length, struct output *o)
 {
@@ -836,7 +866,7 @@ static bool tokenize_piece(const struct rf_tokenizer *t, struct work *w, const c
     const struct piece p = {w->cp, w->f, n};
     size_t gap = 0; /* where the code points no match took start */
     for (size_t i = 0; i < n;) {
-        const size_t len = t->pre == RF_PRE_QWEN35 ? match_qwen35(&p, i) : match_at(&p, i);
+        const size_t len = matchers[t->pre](&p, i);
         if (len == 0) {
             i++;
             continue;

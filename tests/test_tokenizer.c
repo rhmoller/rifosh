@@ -217,6 +217,27 @@ RF_TEST(output_holds_at_most_capacity_and_the_count_is_the_whole)
     toy_close(&toy);
 }
 
+/* Every tokenizer.ggml.pre name the loader knows gives its pre-tokenizer. */
+RF_TEST(loader_knows_each_pre_tokenizer_by_its_names)
+{
+    static const struct {
+        const char *name;
+        enum rf_pre_tokenizer pre;
+    } names[] = {{"inkling2", RF_PRE_GPT4O},
+                 {"gpt-4o", RF_PRE_GPT4O},
+                 {"qwen4", RF_PRE_QWEN35},
+                 {"qwen35", RF_PRE_QWEN35}};
+    for (size_t i = 0; i < sizeof names / sizeof names[0]; i++) {
+        struct toy toy;
+        char error[128];
+        if (RF_CHECK(
+                toy_open(&toy, (struct toy_options){.pre = names[i].name}, error, sizeof error))) {
+            RF_CHECK(toy.t.pre == names[i].pre);
+        }
+        toy_close(&toy);
+    }
+}
+
 RF_TEST(loader_rejects_other_tokenizers_and_missing_parts)
 {
     struct toy toy;
