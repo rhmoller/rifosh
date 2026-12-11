@@ -34,6 +34,12 @@ struct rf_loader {
 
 [[gnu::format(printf, 2, 3)]] void rf_loader_fail(struct rf_loader *l, const char *format, ...);
 
+/* A device copy of `bytes` of host memory (a model's BF16 copy of weights the file holds as
+ * F32), or null for none. A failed copy fails l with "cannot copy <what> to the device"; what
+ * was allocated is still returned, for the model to free. */
+[[nodiscard]] void *rf_loader_device_copy(struct rf_loader *l, const void *host, size_t bytes,
+                                          const char *what);
+
 /* Fails unless the file's general.architecture is l->arch. */
 void rf_loader_check_architecture(struct rf_loader *l);
 

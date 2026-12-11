@@ -322,13 +322,8 @@ static void narrow_routers(struct rf_loader *l, struct rf_qwen4_model *m, uint32
                        rf_f32_as_bf16(shared->data, RF_QWEN4_HIDDEN, to + router_weights);
         narrow += is_narrow[i] ? 1 : 0;
     }
-    void *copy = nullptr;
-    if (narrow > 0 &&
-        (!RF_HIP_CHECK(hipMalloc(&copy, narrow * layer_bytes)) ||
-         !RF_HIP_CHECK(hipMemcpy(copy, host, narrow * layer_bytes, hipMemcpyHostToDevice)))) {
-        rf_loader_fail(l, "cannot copy the routers to the device");
-    }
-    *device = copy; /* (the model's, to free, also when the copy failed) */
+    /* (the model's, to free, also when the copy failed) */
+    *device = rf_loader_device_copy(l, host, narrow * layer_bytes, "the routers");
     for (uint32_t i = 0, at = 0; i < count && l->ok; i++) {
         if (is_narrow[i]) {
             m->layers[first + i].router_bf16 = *device + (size_t)at * ROUTER_WEIGHTS;

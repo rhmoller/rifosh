@@ -248,12 +248,8 @@ static void narrow_controls(struct rf_loader *l, struct rf_inkling_model *m)
         }
     }
     const size_t bytes = count * layer_weights * sizeof *host;
-    void *device = nullptr;
-    if (count > 0 && (!RF_HIP_CHECK(hipMalloc(&device, bytes)) ||
-                      !RF_HIP_CHECK(hipMemcpy(device, host, bytes, hipMemcpyHostToDevice)))) {
-        rf_loader_fail(l, "cannot copy the loop controllers to the device");
-    }
-    m->narrow = device; /* (the model's, to free, also when the copy failed) */
+    /* (the model's, to free, also when the copy failed) */
+    m->narrow = rf_loader_device_copy(l, host, bytes, "the loop controllers");
     for (size_t k = 0; k < count && l->ok; k++) {
         for (size_t c = 0; c < RF_INKLING_CTRL_NARROW; c++) {
             made[k]->ctrl_bf16[c] = m->narrow + k * layer_weights + c * RF_INKLING_CTRL_WEIGHTS;

@@ -280,3 +280,13 @@ bool rf_loader_copy(struct rf_loader *l, size_t *size)
     }
     return true;
 }
+
+void *rf_loader_device_copy(struct rf_loader *l, const void *host, size_t bytes, const char *what)
+{
+    void *device = nullptr;
+    if (bytes > 0 && (!RF_HIP_CHECK(hipMalloc(&device, bytes)) ||
+                      !RF_HIP_CHECK(hipMemcpy(device, host, bytes, hipMemcpyHostToDevice)))) {
+        rf_loader_fail(l, "cannot copy %s to the device", what);
+    }
+    return device;
+}
