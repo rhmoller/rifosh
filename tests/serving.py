@@ -38,8 +38,8 @@ class Server:
         drafting = ["--draft", draft] if draft else []
         slotted = ["--slots", str(slots)] if slots else []
         self.proc = subprocess.Popen(
-            [binary, "serve", model, *drafting, *slotted, "--port", str(port), "--context",
-             str(context), *args],
+            [binary, "serve", model, *drafting, *slotted, "--port", str(port),
+             *(["--context", str(context)] if context else []), *args],
             stderr=subprocess.PIPE, text=True, env=dict(os.environ, **(env or {})))
         # The log is read as it comes: a pipe holds 64 KiB, a few hundred requests' lines, and
         # a server that cannot write its log waits.

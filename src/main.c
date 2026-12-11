@@ -1,3 +1,4 @@
+#include "rf_config.h"
 #include "rf_engine.h"
 #include "rf_families.h"
 #include "rf_file.h"
@@ -294,51 +295,251 @@ static int generate(struct generate_args *a)
     return ok ? EXIT_SUCCESS : EXIT_FAILURE;
 }
 
-static bool parse_serve(int argc, char **argv, struct rf_serve_options *o)
+/*
+ * One of serve's flags, and the argument after it (or null for none): how many of the two it
+ * took (1 or 2), or 0 if it is not one of serve's flags or its value is wrong.
+ */
+static int serve_flag(struct rf_serve_options *o, const char *flag, const char *value)
+{
+    long v = 0;
+    if (strcmp(flag, "--no-draft") == 0) {
+        o->draft = nullptr;
+        return 1;
+    }
+    if (value == nullptr) {
+        return 0;
+    }
+    if (strcmp(flag, "--draft") == 0) {
+        o->draft = value;
+    } else if (strcmp(flag, "--host") == 0) {
+        o->host = value;
+    } else if (strcmp(flag, "--alias") == 0) {
+        o->alias = value;
+    } else if (strcmp(flag, "--port") == 0 && parse_long(value, 1, 65535, &v)) {
+        o->port = (uint16_t)v;
+    } else if (strcmp(flag, "--context") == 0 && parse_long(value, 2, RF_ENGINE_CONTEXT_MAX, &v)) {
+        o->context = (uint32_t)v;
+    } else if (strcmp(flag, "--slots") == 0 && parse_long(value, 1, 64, &v)) {
+        o->slots = (uint32_t)v;
+    } else if (strcmp(flag, "--draft-n") == 0 && parse_long(value, 1, RF_ENGINE_DRAFT_MAX, &v)) {
+        o->n_draft = (uint32_t)v;
+    } else if (!(strcmp(flag, "--draft-p-min") == 0 && parse_probability(value, &o->p_min))) {
+        return 0;
+    }
+    return 2;
+}
+
+/* ---------------------------------------------------------------- the models file */
+
+/* What a model's name brought: the file, and the paths made of its settings. */
+struct named {
+    struct rf_config config;
+    char path[1024]; /* the models file's */
+    char *model;
+    char *draft;
+};
+
+/* The models file: $RIFOSH_CONFIG, else $XDG_CONFIG_HOME/rifosh/models.conf, else
+ * ~/.config/rifosh/models.conf. False if none can be named. */
+static bool config_path(char *path, size_t size)
+{
+    const char *given = getenv("RIFOSH_CONFIG");
+    const char *xdg = getenv("XDG_CONFIG_HOME");
+    const char *home = getenv("HOME");
+    int n = -1;
+    if (given != nullptr && given[0] != '\0') {
+        n = snprintf(path, size, "%s", given);
+    } else if (xdg != nullptr && xdg[0] == '/') {
+        n = snprintf(path, size, "%s/rifosh/models.conf", xdg);
+    } else if (home != nullptr && home[0] != '\0') {
+        n = snprintf(path, size, "%s/.config/rifosh/models.conf", home);
+    }
+    return n > 0 && (size_t)n < size;
+}
+
+/* A path in the models file, as a new string: ~/ is the home folder, and a relative path is
+ * the file's folder's. Null for no memory. */
+static char *config_relative(const char *value, const char *config)
+{
+    const char *home = getenv("HOME");
+    const char *slash = strrchr(config, '/');
+    const char *base = "";
+    int base_n = 0;
+    const char *rest = value;
+    if (value[0] == '~' && value[1] == '/' && home != nullptr) {
+        base = home;
+        base_n = (int)strlen(home);
+        rest = value + 1;
+    } else if (value[0] != '/' && slash != nullptr) {
+        base = config;
+        base_n = (int)(slash - config + 1);
+    }
+    const size_t size = (size_t)base_n + strlen(rest) + 1;
+    char *out = malloc(size);
+    if (out != nullptr) {
+        (void)snprintf(out, size, "%.*s%s", base_n, base, rest);
+    }
+    return out;
+}
+
+/* Reads the models file into n->config. False, said on stderr, without one or with a wrong
+ * one; `missing` is what to say when there is none. */
+static bool read_config(struct named *n, const char *missing)
+{
+    uint8_t *data = nullptr;
+    size_t size = 0;
+    char error[160] = "";
+    if (!config_path(n->path, sizeof n->path)) {
+        (void)fputs("rifosh: no models file: neither RIFOSH_CONFIG nor HOME is set\n", stderr);
+        return false;
+    }
+    FILE *f = fopen(n->path, "rb");
+    if (f == nullptr) {
+        (void)fprintf(stderr, "rifosh: %s, and there is no models file %s (README \"Serving\")\n",
+                      missing, n->path);
+        return false;
+    }
+    (void)fclose(f);
+    if (!rf_read_file(n->path, &data, &size)) {
+        return false;
+    }
+    const bool ok = rf_config_parse((const char *)data, size, &n->config, error, sizeof error);
+    free(data);
+    if (!ok) {
+        (void)fprintf(stderr, "rifosh: %s: %s\n", n->path, error);
+    }
+    return ok;
+}
+
+static void free_named(struct named *n)
+{
+    free(n->model);
+    free(n->draft);
+    rf_config_free(&n->config);
+}
+
+/* The settings of model `name` into o, as their flags would set them. False, said on stderr,
+ * for no such model or a wrong setting. */
+static bool apply_named(struct named *n, const char *name, struct rf_serve_options *o)
+{
+    char missing[160];
+    (void)snprintf(missing, sizeof missing, "%s is not a file", name);
+    if (!read_config(n, missing)) {
+        return false;
+    }
+    const struct rf_config_model *m = rf_config_find(&n->config, name);
+    o->alias = name; /* the id in the API, unless the file or a flag says another */
+    if (m == nullptr) {
+        (void)fprintf(stderr, "rifosh: %s is neither a file nor a model of %s, which names:", name,
+                      n->path);
+        for (size_t i = 0; i < n->config.n_models; i++) {
+            (void)fprintf(stderr, " %s", n->config.models[i].name);
+        }
+        (void)fputs(n->config.n_models > 0 ? "\n" : " none\n", stderr);
+        return false;
+    }
+    for (size_t i = 0; i < m->n_settings; i++) {
+        const struct rf_config_setting *s = &m->settings[i];
+        char flag[64];
+        const bool model = strcmp(s->key, "model") == 0;
+        const bool draft = strcmp(s->key, "draft") == 0;
+        char **path = model ? &n->model : &n->draft;
+        if (model || draft) {
+            free(*path); /* null: no key comes twice in a model */
+            *path = config_relative(s->value, n->path);
+            if (*path == nullptr) {
+                (void)fputs("rifosh: out of memory\n", stderr);
+                return false;
+            }
+        }
+        (void)snprintf(flag, sizeof flag, "--%s", s->key);
+        if (model) {
+            o->model = n->model;
+        } else if (serve_flag(o, flag, draft ? n->draft : s->value) != 2) {
+            (void)fprintf(stderr, "rifosh: %s, line %u: %s = %s is not a setting of serve\n",
+                          n->path, s->line, s->key, s->value);
+            return false;
+        }
+    }
+    if (o->model == nullptr) {
+        (void)fprintf(stderr, "rifosh: %s, line %u: [%s] has no model\n", n->path, m->line,
+                      m->name);
+        return false;
+    }
+    return true;
+}
+
+/* Whether the command line's model is a file's path, not a name in the models file. */
+static bool is_path(const char *s)
+{
+    const size_t n = strlen(s);
+    return strchr(s, '/') != nullptr || (n > 5 && strcmp(s + n - 5, ".gguf") == 0);
+}
+
+/*
+ * serve's command line into o: the model (a path, or a name in the models file whose settings
+ * come first), then the flags, which win over the file's. False, said on stderr, if wrong.
+ */
+static bool parse_serve(int argc, char **argv, struct rf_serve_options *o, struct named *n)
 {
     *o = (struct rf_serve_options){.families = rf_families,
                                    .host = "127.0.0.1",
                                    .port = 8080,
-                                   .context = 16384,
+                                   .context = 131072,
                                    .p_min = -1.0f,
-                                   .slots = 4};
+                                   .slots = 2};
     if (argc < 3) {
         return false;
     }
-    o->model = argv[2];
+    if (is_path(argv[2])) {
+        o->model = argv[2];
+    } else if (!apply_named(n, argv[2], o)) {
+        return false;
+    }
     for (int i = 3; i < argc; i++) {
-        long value = 0;
-        const bool has_value = i + 1 < argc;
-        if (strcmp(argv[i], "--draft") == 0 && has_value) {
-            o->draft = argv[++i];
-        } else if (strcmp(argv[i], "--host") == 0 && has_value) {
-            o->host = argv[++i];
-        } else if (strcmp(argv[i], "--alias") == 0 && has_value) {
-            o->alias = argv[++i];
-        } else if (strcmp(argv[i], "--port") == 0 && has_value &&
-                   parse_long(argv[i + 1], 1, 65535, &value)) {
-            o->port = (uint16_t)value;
-            i++;
-        } else if (strcmp(argv[i], "--context") == 0 && has_value &&
-                   parse_long(argv[i + 1], 2, RF_ENGINE_CONTEXT_MAX, &value)) {
-            o->context = (uint32_t)value;
-            i++;
-        } else if (strcmp(argv[i], "--slots") == 0 && has_value &&
-                   parse_long(argv[i + 1], 1, 64, &value)) {
-            o->slots = (uint32_t)value;
-            i++;
-        } else if (strcmp(argv[i], "--draft-n") == 0 && has_value &&
-                   parse_long(argv[i + 1], 1, RF_ENGINE_DRAFT_MAX, &value)) {
-            o->n_draft = (uint32_t)value;
-            i++;
-        } else if (strcmp(argv[i], "--draft-p-min") == 0 && has_value &&
-                   parse_probability(argv[i + 1], &o->p_min)) {
-            i++;
-        } else {
+        const int took = serve_flag(o, argv[i], i + 1 < argc ? argv[i + 1] : nullptr);
+        if (took == 0) {
+            (void)fprintf(stderr, "rifosh: %s%s%s: not an option of serve, or a wrong value\n",
+                          argv[i], i + 1 < argc ? " " : "", i + 1 < argc ? argv[i + 1] : "");
             return false;
         }
+        i += took - 1;
     }
     return true;
+}
+
+/* Whether a file can be read. */
+static bool readable(const char *path)
+{
+    FILE *f = fopen(path, "rb");
+    if (f != nullptr) {
+        (void)fclose(f);
+    }
+    return f != nullptr;
+}
+
+/* `rifosh models`: the models file's names, each with its files and settings. */
+static int list_models(void)
+{
+    static struct named n;
+    if (!read_config(&n, "rifosh: no models to list")) {
+        return EXIT_FAILURE;
+    }
+    (void)printf("%s:\n", n.path);
+    for (size_t i = 0; i < n.config.n_models; i++) {
+        const struct rf_config_model *m = &n.config.models[i];
+        (void)printf("  %s\n", m->name);
+        for (size_t k = 0; k < m->n_settings; k++) {
+            const struct rf_config_setting *s = &m->settings[k];
+            const bool file = strcmp(s->key, "model") == 0 || strcmp(s->key, "draft") == 0;
+            char *path = file ? config_relative(s->value, n.path) : nullptr;
+            (void)printf("    %s = %s%s\n", s->key, path != nullptr ? path : s->value,
+                         path != nullptr && !readable(path) ? "  (missing)" : "");
+            free(path);
+        }
+    }
+    free_named(&n);
+    return EXIT_SUCCESS;
 }
 
 /* FILE's text as token ids, comma-separated on one line (special tokens parsed, as
@@ -400,11 +601,17 @@ static const char usage_models[] =
     "global attention reads each query's K best keys by\n"
     "         a 2-bit copy of the keys (and its newest 1024), not all of them; --tier-tail\n"
     "         adds what the rest would give, from the copy. Faster past ~32K, not exact.\n"
-    "       rifosh serve MODEL [--host ADDR] [--port N] [--context N] [--slots N] [--alias NAME]\n"
-    "                    [--draft DRAFTER [--draft-n N] [--draft-p-min P]]\n"
+    "       rifosh serve (NAME | MODEL) [--host ADDR] [--port N] [--context N] [--slots N]\n"
+    "                    [--alias NAME] [--draft DRAFTER [--draft-n N] [--draft-p-min P] | "
+    "--no-draft]\n"
     "         the OpenAI API (/v1/chat/completions, /v1/completions, /v1/models) on\n"
-    "         http://ADDR:N (default 127.0.0.1:8080), context 16384 by default; with a\n"
-    "         drafter every request is drafted, sampled ones too\n";
+    "         http://ADDR:N (default 127.0.0.1:8080), with a context of 131072 tokens and 2\n"
+    "         conversations cached by default; with a drafter every request is drafted,\n"
+    "         sampled ones too. NAME is a model of the models file, whose settings are these\n"
+    "         flags without their dashes; the flags given win over them\n"
+    "       rifosh models\n"
+    "         the models file's names and settings: $RIFOSH_CONFIG, else\n"
+    "         ~/.config/rifosh/models.conf (README \"Serving\")\n";
 
 static void print_usage(void)
 {
@@ -433,11 +640,20 @@ int main(int argc, char **argv)
     }
     if (argc >= 2 && strcmp(argv[1], "serve") == 0) {
         struct rf_serve_options o;
-        if (!parse_serve(argc, argv, &o)) {
-            print_usage();
+        static struct named named;
+        if (!parse_serve(argc, argv, &o, &named)) {
+            if (argc < 3) {
+                print_usage();
+            }
+            free_named(&named);
             return EXIT_FAILURE;
         }
-        return rf_serve(&o);
+        const int status = rf_serve(&o);
+        free_named(&named);
+        return status;
+    }
+    if (argc == 2 && strcmp(argv[1], "models") == 0) {
+        return list_models();
     }
     print_usage();
     return EXIT_FAILURE;

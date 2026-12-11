@@ -873,7 +873,7 @@ def test_starting(binary, model):
     s = Server(binary, free_port(), model, None, args=["--alias", "org/my.gguf"])
     try:
         check(s.get("/v1/models")["data"][0]["id"] == "org/my.gguf", "an alias is the id as given")
-        second = subprocess.run([binary, "serve", model, "--port", str(s.port)],
+        second = subprocess.run([binary, "serve", model, "--port", str(s.port), "--context", "4096"],
                                 capture_output=True, text=True, timeout=120)
         check(second.returncode == 1 and
               f"cannot listen on 127.0.0.1:{s.port}: " in second.stderr and
@@ -882,8 +882,8 @@ def test_starting(binary, model):
     finally:
         code, _ = s.stop()
     check(code == 0, "the server with an alias stops cleanly")
-    nowhere = subprocess.run([binary, "serve", model, "--port", str(free_port()), "--host",
-                              "not.an.address"], capture_output=True, text=True, timeout=120)
+    nowhere = subprocess.run([binary, "serve", model, "--port", str(free_port()), "--context",
+                              "4096", "--host", "not.an.address"], capture_output=True, text=True, timeout=120)
     check(nowhere.returncode == 1 and "cannot listen on not.an.address:" in nowhere.stderr and
           " ready in " not in nowhere.stderr,
           "a host that is no address is refused: " + nowhere.stderr.strip()[-60:])
@@ -899,6 +899,102 @@ def test_starting(binary, model):
             check(got == want, f"the file {name} is the model {want}: " + repr(got))
 
 
+def serve_named(binary, *args, env):
+    """`rifosh serve` that does not start: its exit status and its stderr."""
+    r = subprocess.run([binary, "serve", *args, "--port", str(free_port())], capture_output=True,
+                       text=True, timeout=120, env=dict(os.environ, **env))
+    return r.returncode, r.stderr
+
+
+def test_named_models(binary, model):
+    """`rifosh serve NAME` takes the models file's settings, and the flags given win over them;
+    what is wrong in the file is said with its line."""
+    with tempfile.TemporaryDirectory() as home:
+        os.mkdir(os.path.join(home, "m"))
+        shutil.copyfile(model, os.path.join(home, "m", "toy.gguf"))
+        config = os.path.join(home, "models.conf")
+        with open(config, "w") as f:
+            f.write("# the toy, twice\n"
+                    "[toy]\nmodel = m/toy.gguf\ndraft = ~/m/toy.gguf\ncontext = 256\nslots = 1\n"
+                    "[plain]\r\nmodel = ~/m/toy.gguf\r\n"
+                    "[gone]\nmodel = m/gone.gguf\n")
+        env = {"RIFOSH_CONFIG": config, "HOME": home, **DRAFTER}
+        s = Server(binary, free_port(), "toy", None, env=env, context=None)
+        try:
+            meta = s.get("/v1/models")["data"][0]
+        finally:
+            code, log = s.stop()
+        check(code == 0 and meta["id"] == "toy" and meta["meta"]["drafter"] is True and
+              meta["meta"]["n_ctx"] == 256 and "1 cache slot of 256 tokens" in log,
+              "a name brings its file's model, drafter, context and slots: " + repr(meta))
+        s = Server(binary, free_port(), "toy", None, env=env, context=512,
+                   args=["--slots", "2", "--no-draft"])
+        try:
+            meta = s.get("/v1/models")["data"][0]["meta"]
+        finally:
+            code, log = s.stop()
+        check(code == 0 and meta == {"n_ctx": 512, "drafter": False} and
+              "2 cache slots of 512 tokens" in log, "the flags win over the file: " + repr(meta))
+        s = Server(binary, free_port(), "plain", None, env=env, context=1024)
+        try:
+            meta = s.get("/v1/models")["data"][0]["meta"]
+        finally:
+            code, log = s.stop()
+        check(code == 0 and meta == {"n_ctx": 1024, "drafter": False} and
+              "2 cache slots of 1024 tokens" in log, "2 slots without a setting: " + repr(meta))
+        s = Server(binary, free_port(), "plain", None, env=env, context=1024)
+        try:
+            plain = s.get("/v1/models")["data"][0]["id"]
+        finally:
+            s.stop()
+        s = Server(binary, free_port(), "plain", None, env=env, context=1024,
+                   args=["--alias", "mine"])
+        try:
+            mine = s.get("/v1/models")["data"][0]["id"]
+        finally:
+            s.stop()
+        check(plain == "plain" and mine == "mine", "the name is the model's id, unless an alias "
+              f"is given: {plain}, {mine}")
+        code, err = serve_named(binary, "plain", env=env)
+        check(code == 1 and err.endswith("the toy's context is 2 to 65536 tokens\n"),
+              "a context of 131072 without a setting, more than the toy takes: " + err.strip())
+
+        listed = subprocess.run([binary, "models"], capture_output=True, text=True, timeout=60,
+                                env=dict(os.environ, **env))
+        want = (f"{config}:\n  toy\n    model = {home}/m/toy.gguf\n"
+                f"    draft = {home}/m/toy.gguf\n    context = 256\n    slots = 1\n"
+                f"  plain\n    model = {home}/m/toy.gguf\n"
+                f"  gone\n    model = {home}/m/gone.gguf  (missing)\n")
+        check(listed.returncode == 0 and listed.stdout == want,
+              "`rifosh models` lists the names, their files and what is missing: " +
+              repr(listed.stdout))
+        code, err = serve_named(binary, "other", env=env)
+        check(code == 1 and err == f"rifosh: other is neither a file nor a model of {config}, "
+              "which names: toy plain gone\n", "a name not in the file is refused: " + err)
+        code, err = serve_named(binary, "toy", "--slots", "0", env=env)
+        check(code == 1 and err == "rifosh: --slots 0: not an option of serve, or a wrong value\n",
+              "a wrong flag is named: " + err)
+        code, err = serve_named(binary, "gone", env=env)
+        check(code == 1 and f"rifosh: {home}/m/gone.gguf: " in err,
+              "a name's missing file is refused as a path is: " + err.strip()[-60:])
+        code, err = serve_named(binary, "missing.gguf", env=env)
+        check(code == 1 and "rifosh: missing.gguf: " in err and "models file" not in err,
+              "a .gguf is a path, not a name: " + err.strip()[-60:])
+        for text, why in (("[toy]\nslots = 0\n", f"{config}, line 2: slots = 0 is not a setting"),
+                          ("[toy]\nport = 80\nfast = yes\n",
+                           f"{config}, line 3: fast = yes is not a setting"),
+                          ("[toy]\ncontext = 64\n", f"{config}, line 1: [toy] has no model"),
+                          ("[toy]\nmodel\n", f"{config}: line 2: a setting is KEY = VALUE")):
+            with open(config, "w") as f:
+                f.write(text)
+            code, err = serve_named(binary, "toy", env=env)
+            check(code == 1 and err.startswith("rifosh: " + why),
+                  "a wrong models file is said with its line: " + err.strip())
+        code, err = serve_named(binary, "toy", env={"RIFOSH_CONFIG": config + ".none"})
+        check(code == 1 and err == f"rifosh: toy is not a file, and there is no models file "
+              f"{config}.none (README \"Serving\")\n", "no models file is said: " + err)
+
+
 def test_failures(binary, model):
     test_failed_pass(binary, model, None)
     test_failed_pass(binary, model, model)
@@ -906,6 +1002,7 @@ def test_failures(binary, model):
     test_failed_prompt(binary, model, model)
     test_out_of_memory(binary, model)
     test_starting(binary, model)
+    test_named_models(binary, model)
 
 
 def test_request_during_a_generation(binary, model):

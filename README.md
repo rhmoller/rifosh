@@ -54,12 +54,36 @@ matmul input as llama.cpp's CPU backend does, for comparing with its golden dump
 
 ## Serving
 
-`rifosh serve` puts a model behind the OpenAI API, for any OpenAI-compatible client:
+`rifosh serve` puts a model behind the OpenAI API, for any OpenAI-compatible client. Its
+defaults are for a coding agent: a context of 131072 tokens and 2 conversations cached (the
+agent and one subagent). Name the models once in the models file, `~/.config/rifosh/models.conf`
+(or `$RIFOSH_CONFIG`), with the drafter each is fastest with:
+
+```ini
+# Qwen4 with DFlash2: ~96 tok/s on code, MTP ~85, neither 60
+[qwen4]
+model = ~/models/qwen4-35b-a3b/Qwen4-35B-A3B-Q4_K_M.gguf
+draft = ~/models/qwen4-35b-a3b/Qwen4-35B-A3B-DFlash2-BF16.gguf
+
+[inkling]
+model = ~/models/Inkling-2-Mini-Q4_K_M.gguf
+draft = ~/models/dspark-Inkling-2-Mini-Q8_0.gguf
+```
+
+Then the name is enough:
 
 ```sh
-build/release/src/rifosh serve path/to/Qwen4-35B-A3B-Q4_K_M.gguf --port 8080
-build/release/src/rifosh serve path/to/Inkling-2-Mini-Q4_K_M.gguf --draft path/to/dspark-Inkling-2-Mini-Q8_0.gguf
+build/release/src/rifosh serve qwen4
+build/release/src/rifosh models          # the names, their files, and which are missing
+build/release/src/rifosh serve path/to/Qwen4-35B-A3B-Q4_K_M.gguf --context 32768   # a file works too
 ```
+
+A setting is a flag of `serve` without its dashes (`context = 65536`, `slots = 4`, `port = 8081`,
+`alias = ...`, `draft-n = 5`); a flag on the command line wins over it, and `--no-draft` leaves
+the file's drafter out. `~/` is the home folder and a relative path the models file's folder.
+The name is the model's id in the API. Sampling is the model's own (its file's `general.sampling.*`) unless a request says otherwise.
+At 131072 tokens a slot takes 4.2 GiB for Qwen4 with DFlash2 and 6.3 GiB for Inkling with DSpark
+(2 slots: 30.2 and 29.4 GiB with the weights, by `rocm-smi`).
 
 - `POST /v1/chat/completions`: messages, tools, `reasoning_effort`, streamed or not. The
   prompt is the model's own chat template, written out in C and checked byte for byte against
@@ -71,12 +95,12 @@ build/release/src/rifosh serve path/to/Inkling-2-Mini-Q4_K_M.gguf --draft path/t
 
 Requests run one at a time; between the tokens of one the server answers the others' `GET`s,
 and stops the reply if its client has left. The server keeps several conversations cached (`--slots`, default
-4): a request that continues one of them (the next turn) reuses
+2): a request that continues one of them (the next turn) reuses
 it, as does one that resends or edits its last reply, and a new one takes the slot used
 longest ago. A Qwen4 slot at `--context 65536` takes ~2.4 GiB with the drafter, and the scratch they share 1.7 GiB; an Inkling slot 3.55 GiB with its drafter. With a
 drafter loaded, every request drafts, sampled ones too (the same tokens as without it, more
 of them a pass). Options: `--host`, `--port`
-(default 127.0.0.1:8080), `--context` (default 16384), `--alias` (the model's id in the API). The log, with timings for each request, goes to stderr.
+(default 127.0.0.1:8080), `--context` (default 131072), `--alias` (the model's id in the API). The log, with timings for each request, goes to stderr.
 A reply that fails part way (a forward pass that fails, or no memory for some of it) is a 500;
 streamed, it ends with an `{"error": ...}` event in place of a `finish_reason` and `[DONE]`.
 A connection idle for 120 s is closed, as is a client that takes nothing of a response that long.
