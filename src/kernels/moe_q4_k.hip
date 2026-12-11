@@ -261,11 +261,6 @@ constexpr uint32_t segment_group_rows(uint32_t tokens)
     return rows_per_workgroup * (tokens > 1 ? segment_plans[tokens].rows : 1);
 }
 
-bool aligned16(const void *p)
-{
-    return reinterpret_cast<uintptr_t>(p) % 16 == 0;
-}
-
 // Shared by both launchers; sp is used only with_situ.
 template <bool with_situ>
 hipError_t launch(const uint8_t *weights, size_t expert_stride, uint32_t rows, uint32_t k,

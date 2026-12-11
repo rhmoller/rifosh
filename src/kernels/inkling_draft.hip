@@ -3,7 +3,8 @@
 //
 // Compiled for wave32 (gfx1151); every launch uses workgroups of whole waves.
 
-#include "device.h"
+#include "prim/math.h"
+#include "prim/reduce.h"
 #include "rf_inkling_draft_ops.h"
 
 #include <hip/hip_runtime.h>
@@ -21,9 +22,6 @@ using rf_device::sigmoid;
 using rf_device::wave;
 using rf_device::wave_max;
 using rf_device::wave_sum;
-
-constexpr unsigned threads = 256;
-constexpr unsigned waves_per_group = threads / wave;
 
 // Sum (or max) over the workgroup; every thread gets the result. `slots` is LDS of one float
 // per wave; the call ends with a barrier, so slots can be reused right after.
@@ -48,16 +46,6 @@ template <bool is_max> __device__ float group_reduce(float v, float *slots)
 __device__ float bf16_to_float(uint32_t bits)
 {
     return __builtin_bit_cast(float, bits << 16);
-}
-
-unsigned groups_for(size_t n, unsigned per_group)
-{
-    return static_cast<unsigned>((n + per_group - 1) / per_group);
-}
-
-bool aligned16(const void *p)
-{
-    return reinterpret_cast<uintptr_t>(p) % 16 == 0;
 }
 
 // --- heads: norm + rope -----------------------------------------------------------------------

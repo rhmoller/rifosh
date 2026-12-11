@@ -12,11 +12,10 @@
 // matrix-vector kernels' (f32 throughout) by ~1e-3 relative: for prefill only, where batch
 // invariance with decode is not needed.
 
-#include "device.h"
-#include "f32_rounded.h"
 #include "moe_q4_k.h"
+#include "prim/math.h"
+#include "prim/wmma_blocks.h"
 #include "rf_kernels.h"
-#include "wmma_blocks.h"
 
 #include <hip/hip_runtime.h>
 

@@ -202,7 +202,7 @@ All but the last from [DFlash2](2026-12-10-dflash2.md#open-questions-and-next-st
 ## Architecture
 
 All from the [architecture review](2026-12-11-architecture-review.md), which has the design
-(2.1) and the order (5). The bugs, phase 0 and phase 1 are done; phase 2 is next.
+(2.1) and the order (5). The bugs, phase 0, phase 1 and the move that begins phase 2 are done; its ports are next.
 
 - **The loop controllers' refusal is tested, but not that it comes before the copy.** The
   test sees the message, which the code before the fix gave too, later. A way to see whether

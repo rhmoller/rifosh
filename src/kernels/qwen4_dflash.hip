@@ -183,7 +183,7 @@ extern "C" hipError_t rf_qwen4_top_k(const float *logits, uint32_t n, uint32_t r
         return hipSuccess;
     }
     auto *parts = reinterpret_cast<top_entry *>(scratch);
-    const unsigned n_parts = n == 0 ? 1 : groups_of(n, top_stretch);
+    const unsigned n_parts = n == 0 ? 1 : groups_for(n, top_stretch);
     top_k_part_kernel<<<dim3(n_parts, rows), threads, 0, stream>>>(logits, n, row_stride, k, parts);
     if (const hipError_t err = hipGetLastError(); err != hipSuccess) {
         return err;
@@ -203,7 +203,7 @@ extern "C" hipError_t rf_qwen4_dflash_conv(const rf_qwen4_dflash_conv_args *args
     if (a.channels == 0 || a.tokens == 0) {
         return hipSuccess;
     }
-    dflash_conv_kernel<<<dim3(groups_of(a.channels, threads), a.tokens), threads, 0, stream>>>(a);
+    dflash_conv_kernel<<<dim3(groups_for(a.channels, threads), a.tokens), threads, 0, stream>>>(a);
     return hipGetLastError();
 }
 

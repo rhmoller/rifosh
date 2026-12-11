@@ -2,11 +2,13 @@
 #define RF_KERNELS_QWEN4_COMMON_H
 
 // What the Qwen4 kernel files share (qwen4.hip, qwen4_hc.hip, qwen4_deltanet.hip,
-// qwen4_attention.hip): activations and conversions, the rings of recurrent states, the RMS
-// norm of a row, and a workgroup's max. In an anonymous namespace, as when they were one file
-// (see ops_common.h): each kernel file gets its own copy of the same code.
+// qwen4_attention.hip) beyond prim/: the rings of recurrent states and the norm kernels. In an
+// anonymous namespace, as when they were one file (see prim/math.h): each kernel file gets its
+// own copy of the same code.
 
-#include "ops_common.h"
+#include "prim/math.h"
+#include "prim/norm.h"
+#include "prim/reduce.h"
 #include "rf_qwen4_ops.h"
 
 #include <hip/hip_runtime.h>
@@ -21,12 +23,6 @@ namespace
 // Tokens a pass of the products and mixers takes at once.
 constexpr unsigned tokens_max = RF_QWEN4_TOKENS_MAX;
 
-// Workgroups of `size` covering n.
-[[maybe_unused]] unsigned groups_of(size_t n, unsigned size)
-{
-    return static_cast<unsigned>((n + size - 1) / size);
-}
-
 // Rows up to norm_per_thread * threads (the streams' norms and the heads'); the drafter's norm of
 // a whole residual, up to RF_QWEN4_NORM_MAX_N, holds more a thread.
 constexpr unsigned norm_narrow_n = norm_per_thread * threads;
@@ -35,17 +31,6 @@ constexpr unsigned norm_narrow_n = norm_per_thread * threads;
 constexpr unsigned norm_rows_from = 64;
 constexpr unsigned norm_wide_per_thread = 32;
 static_assert(norm_wide_per_thread * threads == RF_QWEN4_NORM_MAX_N);
-
-[[maybe_unused]] __device__ float silu(float x)
-{
-    return x / (1.0f + expf(-x));
-}
-
-[[maybe_unused]] __device__ float half_at(const uint8_t *p)
-{
-    return half_bits_to_float(
-        static_cast<uint16_t>(static_cast<unsigned>(p[0]) | static_cast<unsigned>(p[1]) << 8U));
-}
 
 // --- Rings of states (rf_qwen4_ring) ----------------------------------------------------------
 
@@ -67,55 +52,6 @@ static_assert(norm_wide_per_thread * threads == RF_QWEN4_NORM_MAX_N);
 }
 
 // --- Norm ------------------------------------------------------------------------------------
-
-// Value i of a normed row: v by the row's scale, its weight (w may be null), post unless it
-// is 1, and its gate's sigmoid (gate may be null).
-[[maybe_unused]] __device__ float norm_value(float v, float scale, const float *w, float post,
-                                             const float *gate, unsigned i)
-{
-    float r = v * scale;
-    if (w != nullptr) {
-        r = r * w[i];
-    }
-    if (post != 1.0f) {
-        r = r * post;
-    }
-    if (gate != nullptr) {
-        r = r * sigmoid(gate[i]);
-    }
-    return r;
-}
-
-// Workgroup (row, token).
-// The RMS norm of one row's values, v[j] = row[threadIdx.x + j * threads] (0 past n), the
-// workgroup's, into out (the same positions); w (n) may be null. norm_scale: what each value
-// is multiplied by first. With gate (n) each value
-// is multiplied by its gate's sigmoid, as mul_sigmoid_kernel multiplies the stored norm.
-template <unsigned PerThread = norm_per_thread>
-__device__ float norm_scale(const float (&v)[PerThread], uint32_t n, float eps)
-{
-    pair_sum squares[1] = {};
-#pragma unroll
-    for (unsigned j = 0; j < PerThread; j++) {
-        squares[0] = add_square(squares[0], v[j]);
-    }
-    group_sum_each(squares); // every thread has read its values: out may be row
-    return 1.0f / sqrtf(divide(squares[0], static_cast<float>(n)) + eps);
-}
-
-template <unsigned PerThread = norm_per_thread>
-__device__ void norm_values(const float (&v)[PerThread], uint32_t n, const float *w, float eps,
-                            float post, float *out, const float *gate = nullptr)
-{
-    const float scale = norm_scale<PerThread>(v, n, eps);
-#pragma unroll
-    for (unsigned j = 0; j < PerThread; j++) {
-        const unsigned i = threadIdx.x + j * threads;
-        if (i < n) {
-            out[i] = norm_value(v[j], scale, w, post, gate, i);
-        }
-    }
-}
 
 template <unsigned PerThread>
 __global__ __launch_bounds__(threads) void norm_kernel(rf_qwen4_norm_args a)
@@ -174,24 +110,6 @@ __global__ __launch_bounds__(threads) void norm_kernel(rf_qwen4_norm_args a)
             out[i] = norm_value(v[j], scale, w, a.post, gate, i);
         }
     }
-}
-
-// --- Reductions ------------------------------------------------------------------------------
-
-[[maybe_unused]] __device__ float group_max(float v)
-{
-    __shared__ float partial[waves_per_group];
-    v = wave_max(v);
-    if (threadIdx.x % wave == 0) {
-        partial[threadIdx.x / wave] = v;
-    }
-    __syncthreads();
-    float m = partial[0];
-    for (unsigned i = 1; i < waves_per_group; i++) {
-        m = fmaxf(m, partial[i]);
-    }
-    __syncthreads();
-    return m;
 }
 
 } // namespace

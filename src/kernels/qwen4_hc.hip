@@ -3,7 +3,6 @@
 
 #include "qwen4_common.h"
 #include "rf_qwen4_ops.h"
-#include "weighted_sum.h"
 
 #include <hip/hip_runtime.h>
 
@@ -189,7 +188,7 @@ extern "C" hipError_t rf_qwen4_hc_low(const float *down, uint32_t rank, uint32_t
     if (n == 0 || tokens == 0) {
         return hipSuccess;
     }
-    hc_low_kernel<<<dim3(groups_of(n, threads), tokens), threads, 0, stream>>>(
+    hc_low_kernel<<<dim3(groups_for(n, threads), tokens), threads, 0, stream>>>(
         down, rank, n_inject, 1.0f / static_cast<float>(hc), lo, inject);
     return hipGetLastError();
 }
@@ -237,7 +236,7 @@ extern "C" hipError_t rf_qwen4_hc_pre(const float *xn, const float *gate, uint32
     if (n == 0 || tokens == 0) {
         return hipSuccess;
     }
-    hc_pre_kernel<<<dim3(groups_of(n, threads), tokens), threads, 0, stream>>>(
+    hc_pre_kernel<<<dim3(groups_for(n, threads), tokens), threads, 0, stream>>>(
         xn, gate, n, hc, 1.0f / static_cast<float>(hc), out);
     return hipGetLastError();
 }
@@ -248,7 +247,7 @@ extern "C" hipError_t rf_qwen4_hc_post(const float *block, const float *inject, 
     if (n == 0 || hc == 0 || tokens == 0) {
         return hipSuccess;
     }
-    const dim3 grid(groups_of(static_cast<size_t>(n) * hc, threads), tokens);
+    const dim3 grid(groups_for(static_cast<size_t>(n) * hc, threads), tokens);
     hc_post_kernel<<<grid, threads, 0, stream>>>(block, inject, n, hc, res);
     return hipGetLastError();
 }

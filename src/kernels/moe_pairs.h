@@ -5,8 +5,10 @@
 // described), shared with the fused decode kernel (inkling_moe_decode.hip). Each kernel's work is a
 // function of its workgroup's coordinates (bx, by), as in moe_q4_k.h.
 
-#include "device.h"
 #include "moe_groups.h"
+#include "prim/math.h"
+#include "prim/quant_blocks.h"
+#include "prim/reduce.h"
 #include "rf_kernels.h"
 
 #include <hip/hip_runtime.h>
@@ -17,8 +19,6 @@
 namespace rf_pairs
 {
 
-constexpr unsigned threads = 256;
-constexpr unsigned pair_weights = 64;
 constexpr size_t max_partials = size_t{64} * 1024 / sizeof(float); // the LDS of one workgroup
 // Rows per workgroup. At the model's k = 1152 that is 288 pairs, 5.6 KiB of LDS partials.
 constexpr size_t tile_rows_wanted = 16;
@@ -26,85 +26,6 @@ constexpr size_t tile_rows_wanted = 16;
 // 8 experts, 19.0 KiB of LDS. 4, 8, 16 and 32 rows all ran within 2 GB/s of each other
 // (bench_moe down_sum, 2026-12-04); 32 was ahead in both runs.
 constexpr size_t sum_tile_rows_wanted = 32;
-
-using rf_device::half_to_float;
-
-// The 4 bytes that start 2 bytes into lo: the high half of lo, then the low half of hi.
-inline __device__ uint32_t shift16(uint32_t lo, uint32_t hi)
-{
-    return (lo >> 16) | (hi << 16);
-}
-
-inline __device__ float signed_byte(uint32_t v, unsigned byte)
-{
-    return static_cast<float>(static_cast<int8_t>(static_cast<uint8_t>(v >> (8 * byte))));
-}
-
-// Sum of the 4 signed bytes of v times x.
-inline __device__ float dot_i8x4(uint32_t v, float4 x)
-{
-    return signed_byte(v, 0) * x.x + signed_byte(v, 1) * x.y + signed_byte(v, 2) * x.z +
-           signed_byte(v, 3) * x.w;
-}
-
-struct q8_0_pair {
-    static constexpr unsigned words = 17; // 68 bytes
-
-    // w: the pair; x: its 64 inputs.
-    __device__ static float dot(const uint32_t *w, const float4 *x)
-    {
-        // Block A: d in bytes 0-1, quants in bytes 2-33. Block B: d in 34-35, quants in 36-67.
-        float a = 0.0f;
-        float b = 0.0f;
-#pragma unroll
-        for (unsigned j = 0; j < 8; j++) {
-            a += dot_i8x4(shift16(w[j], w[j + 1]), x[j]);
-            b += dot_i8x4(w[9 + j], x[8 + j]);
-        }
-        return half_to_float(w[0]) * a + half_to_float(w[8] >> 16) * b;
-    }
-};
-
-// d * sum_i (q_i - 16) * x_i for one Q5_0 block: h holds the fifth bits, qs the 16 nibble
-// bytes, x the block's 32 inputs.
-inline __device__ float q5_0_block(uint32_t d_bits, uint32_t h, const uint32_t qs[4],
-                                   const float4 *x)
-{
-    float dot = 0.0f;
-    float sum = 0.0f;
-#pragma unroll
-    for (unsigned j = 0; j < 4; j++) {
-        const uint32_t v = qs[j];
-        const uint32_t h_low = h >> (4 * j);       // fifth bits of weights 4j .. 4j+3
-        const uint32_t h_high = h >> (16 + 4 * j); // and of weights 16+4j .. 16+4j+3
-        const float4 xl = x[j];
-        const float4 xh = x[4 + j];
-        const float lo[4] = {xl.x, xl.y, xl.z, xl.w};
-        const float hi[4] = {xh.x, xh.y, xh.z, xh.w};
-#pragma unroll
-        for (unsigned t = 0; t < 4; t++) {
-            const uint32_t q_low = ((v >> (8 * t)) & 15U) | ((h_low >> t) & 1U) << 4;
-            const uint32_t q_high = ((v >> (8 * t + 4)) & 15U) | ((h_high >> t) & 1U) << 4;
-            dot += static_cast<float>(q_low) * lo[t] + static_cast<float>(q_high) * hi[t];
-            sum += lo[t] + hi[t];
-        }
-    }
-    return half_to_float(d_bits) * (dot - 16.0f * sum);
-}
-
-struct q5_0_pair {
-    static constexpr unsigned words = 11; // 44 bytes
-
-    __device__ static float dot(const uint32_t *w, const float4 *x)
-    {
-        // Block A: d 0-1, qh 2-5, qs 6-21. Block B: d 22-23, qh 24-27, qs 28-43.
-        const uint32_t qs_a[4] = {shift16(w[1], w[2]), shift16(w[2], w[3]), shift16(w[3], w[4]),
-                                  shift16(w[4], w[5])};
-        const uint32_t qs_b[4] = {w[7], w[8], w[9], w[10]};
-        return q5_0_block(w[0], shift16(w[0], w[1]), qs_a, x) +
-               q5_0_block(w[5] >> 16, w[6], qs_b, x + 8);
-    }
-};
 
 // The workgroup's dynamic LDS; declared once, for both kernels.
 inline __device__ float *dynamic_lds()

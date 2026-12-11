@@ -1,12 +1,14 @@
 #ifndef RF_KERNELS_INKLING_COMMON_H
 #define RF_KERNELS_INKLING_COMMON_H
 
-// What Inkling's small kernels share beyond ops_common.h (inkling_ops.hip, inkling_mix.hip,
+// What Inkling's small kernels share beyond prim/ (inkling_ops.hip, inkling_mix.hip,
 // inkling_attention.hip, inkling_control.hip): the router's row product, graph::clip of a row and
-// the short convolution. In an anonymous namespace, as ops_common.h is.
+// the short convolution. In an anonymous namespace, as prim/math.h says.
 
 #include "inkling_router.h"
-#include "ops_common.h"
+#include "prim/math.h"
+#include "prim/norm.h"
+#include "prim/reduce.h"
 #include "rf_inkling_ops.h"
 #include "rf_ops.h"
 

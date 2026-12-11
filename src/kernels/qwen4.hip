@@ -4,7 +4,6 @@
 
 #include "qwen4_common.h"
 #include "rf_qwen4_ops.h"
-#include "weighted_sum.h"
 
 #include <hip/hip_runtime.h>
 
@@ -487,7 +486,7 @@ extern "C" hipError_t rf_qwen4_norm(const rf_qwen4_norm_args *args, hipStream_t 
     }
     const size_t rows = static_cast<size_t>(args->rows) * args->tokens;
     if (args->n <= threads && rows >= norm_rows_from) {
-        norm_rows_kernel<<<groups_of(rows, waves_per_group), threads, 0, stream>>>(*args);
+        norm_rows_kernel<<<groups_for(rows, waves_per_group), threads, 0, stream>>>(*args);
         return hipGetLastError();
     }
     const dim3 grid(args->rows, args->tokens);
@@ -514,7 +513,7 @@ extern "C" hipError_t rf_qwen4_matvec_bf16(const uint16_t *weights, uint32_t row
                             weights, rows, k, x, y);
     } else {
         launch_matvec_bf16(std::make_integer_sequence<unsigned, tokens_max>{}, tokens,
-                           dim3(groups_of(rows, waves_per_group)), stream, weights, rows, k, x, y);
+                           dim3(groups_for(rows, waves_per_group)), stream, weights, rows, k, x, y);
     }
     return hipGetLastError();
 }
@@ -545,7 +544,7 @@ extern "C" hipError_t rf_qwen4_moe_matvec_q6_k(const uint8_t *weights, size_t ex
     if (rows == 0 || n_ids == 0) {
         return hipSuccess;
     }
-    const dim3 grid(groups_of(rows, waves_per_group), n_ids);
+    const dim3 grid(groups_for(rows, waves_per_group), n_ids);
     moe_matvec_q6_k_kernel<<<grid, threads, 0, stream>>>(weights, expert_stride, rows, k, ids,
                                                          ids_per_x, x, x_stride, y);
     return hipGetLastError();
@@ -573,7 +572,7 @@ extern "C" hipError_t rf_qwen4_ffn_out(const float *moe, const float *shared,
     if (n == 0 || tokens == 0) {
         return hipSuccess;
     }
-    ffn_out_kernel<<<dim3(groups_of(n, threads), tokens), threads, 0, stream>>>(
+    ffn_out_kernel<<<dim3(groups_for(n, threads), tokens), threads, 0, stream>>>(
         moe, shared, shared_gate, n, out);
     return hipGetLastError();
 }
@@ -594,7 +593,7 @@ extern "C" hipError_t rf_qwen4_ple_conv(const rf_qwen4_ple_conv_args *args, hipS
     if (args->channels == 0 || args->tokens == 0) {
         return hipSuccess;
     }
-    ple_conv_kernel<<<groups_of(args->channels, threads), threads, 0, stream>>>(*args);
+    ple_conv_kernel<<<groups_for(args->channels, threads), threads, 0, stream>>>(*args);
     return hipGetLastError();
 }
 
@@ -646,7 +645,7 @@ extern "C" hipError_t rf_qwen4_down_q6_k(const rf_qwen4_down_args *args, hipStre
     if (a.rows == 0 || a.n_ids + a.tokens == 0) {
         return hipSuccess;
     }
-    const dim3 grid(groups_of(a.rows, waves_per_group), a.n_ids + a.tokens);
+    const dim3 grid(groups_for(a.rows, waves_per_group), a.n_ids + a.tokens);
     down_q6_k_kernel<<<grid, threads, 0, stream>>>(a);
     return hipGetLastError();
 }
@@ -661,7 +660,7 @@ extern "C" hipError_t rf_qwen4_moe_out(const float *picks, const float *weights,
     if (n == 0 || tokens == 0) {
         return hipSuccess;
     }
-    moe_out_kernel<<<dim3(groups_of(n, threads), tokens), threads, 0, stream>>>(
+    moe_out_kernel<<<dim3(groups_for(n, threads), tokens), threads, 0, stream>>>(
         picks, weights, n_used, shared, shared_gate, n, out);
     return hipGetLastError();
 }

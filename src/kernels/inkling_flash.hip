@@ -11,8 +11,7 @@
 // lane l ^ 16, and P^T's B fragment (lane l % 16: query l % 16, its 16 keys) another 8. The
 // running max starts at 0, the sink's zero logit, which the sum gets as exp(-m) at the end.
 
-#include "device.h"
-#include "f32_rounded.h"
+#include "prim/math.h"
 #include "rf_inkling_ops.h"
 #include "rf_ops.h"
 
@@ -43,7 +42,7 @@ constexpr unsigned k_row = dim + 8;       // halves; padding spreads LDS banks
 constexpr unsigned v_row = tile_keys + 8; // halves
 constexpr unsigned max_rel = 16;          // RF_INKLING_REL
 
-// out * sigmoid(gate), rounded to f32 (for gated16: f32_rounded.h)
+// out * sigmoid(gate), rounded to f32 (for gated16: prim/math.h)
 __device__ float gate_value(float out, float gate)
 {
     return rf_round::f32_rounded(out * sigmoid(gate));

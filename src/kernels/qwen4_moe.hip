@@ -2,8 +2,8 @@
 // rf_qwen4_ops.h): the picked experts and the shared one in one launch, on the rows and the
 // block sums of moe_q4_k.hip (moe_q4_k.h).
 
-#include "device.h"
 #include "moe_q4_k.h"
+#include "prim/math.h"
 #include "rf_qwen4_ops.h"
 
 #include <hip/hip_runtime.h>
@@ -15,11 +15,6 @@ namespace
 {
 
 using namespace rf_q4k;
-
-bool aligned16(const void *p)
-{
-    return reinterpret_cast<uintptr_t>(p) % 16 == 0;
-}
 
 // rf_qwen4_gate_up_q4_k: row groups paired as with SITU, group 2j on gate row j and 2j + 1 on
 // up row j, but of two tensors; workgroup row y the pick y, or past the picks the shared

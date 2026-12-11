@@ -42,9 +42,7 @@
 namespace
 {
 
-constexpr unsigned threads = 256;
-static_assert(rf_q4k::threads == threads && rf_pairs::threads == threads &&
-              rf_routing::router_max_experts == threads);
+static_assert(rf_routing::router_max_experts == threads);
 
 // Counter i is word i * line of the buffer.
 constexpr unsigned line = 32;

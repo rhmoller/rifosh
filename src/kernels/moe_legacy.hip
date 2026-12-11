@@ -22,9 +22,9 @@
 
 #include "moe_groups.h"
 #include "moe_pairs.h"
+#include "prim/reduce.h"
 #include "rf_kernels.h"
 #include "rf_ops.h"
-#include "weighted_sum.h"
 
 #include <hip/hip_runtime.h>
 

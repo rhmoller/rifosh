@@ -1,11 +1,11 @@
 // The Qwen4 mixer's up product for prefill batches, on the matrix instruction
 // (rf_qwen4_hc_up_gemm, rf_qwen4_ops.h), with the workgroup and the fragments of gemm.hip's
-// dense kernel (wmma_blocks.h).
+// dense kernel (prim/wmma_blocks.h).
 
-#include "device.h"
+#include "prim/math.h"
+#include "prim/wmma_blocks.h"
 #include "rf_kernels.h"
 #include "rf_qwen4_ops.h"
-#include "wmma_blocks.h"
 
 #include <hip/hip_runtime.h>
 

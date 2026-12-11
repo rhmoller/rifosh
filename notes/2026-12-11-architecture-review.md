@@ -401,7 +401,8 @@ the later phases are checked and measured with. Each step is small enough for
    - Rename Inkling's unprefixed files and constants (`rf_model` → `rf_inkling_model`, and so
      on): mechanical, the same hashes, and `layers.py` loses its list of 16 names.
 2. **Phase 2 — Build `src/kernels/prim/` & harvest cross-model perf wins:**
-   - Extract `prim/{math,reduce,norm,quant_blocks,wmma_blocks}.h` first (`kernel_code.sh`
+   - *Done 2026-12-11: [the five headers](2026-12-11-phase2-prim.md).* Extract
+     `prim/{math,reduce,norm,quant_blocks,wmma_blocks}.h` first (`kernel_code.sh`
      identical).
    - Port the wins from §3 one commit at a time, each measured against its base: wave-shuffle
      `top_k`/`top_prob`/`route`, `pair_sum` on `route`/`ple`/`clip`, `q4_k_format` header hoist

@@ -5,9 +5,9 @@
 
 #include "inkling_common.h"
 #include "inkling_router.h"
+#include "prim/reduce.h"
 #include "rf_inkling_ops.h"
 #include "rf_ops.h"
-#include "weighted_sum.h"
 
 #include <hip/hip_runtime.h>
 

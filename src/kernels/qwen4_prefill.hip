@@ -18,7 +18,7 @@
 // a lane holds one query's scores, so the row max and sum take one shuffle with lane l ^ 16,
 // and P^T's B fragment another 8.
 
-#include "device.h"
+#include "prim/math.h"
 #include "rf_qwen4_ops.h"
 
 #include <hip/hip_runtime.h>

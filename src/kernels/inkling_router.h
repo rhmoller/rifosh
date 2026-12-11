@@ -4,8 +4,9 @@
 // The router's device code (rf_router and rf_router_f32 in inkling_ops.hip), shared
 // with the fused decode kernel (inkling_moe_decode.hip).
 
-#include "device.h"
 #include "moe_groups.h"
+#include "prim/math.h"
+#include "prim/reduce.h"
 #include "rf_inkling_ops.h"
 #include "rf_kernels.h"
 #include "rf_ops.h"

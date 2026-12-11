@@ -4,7 +4,6 @@
 
 #include "qwen4_common.h"
 #include "rf_qwen4_ops.h"
-#include "weighted_sum.h"
 
 #include <hip/hip_runtime.h>
 
@@ -643,7 +642,7 @@ extern "C" hipError_t rf_qwen4_mul_sigmoid(const float *a, const float *gate, si
     if (total == 0 || tokens == 0) {
         return hipSuccess;
     }
-    mul_sigmoid_kernel<<<dim3(groups_of(total, threads), tokens), threads, 0, stream>>>(
+    mul_sigmoid_kernel<<<dim3(groups_for(total, threads), tokens), threads, 0, stream>>>(
         a, gate, gate_stride, gate_token, rows, n, out);
     return hipGetLastError();
 }
@@ -712,7 +711,7 @@ extern "C" hipError_t rf_qwen4_to_f16(const float *x, uint32_t n, uint16_t *out,
     if (n == 0) {
         return hipSuccess;
     }
-    to_f16_kernel<<<groups_of(n, threads), threads, 0, stream>>>(x, n, out);
+    to_f16_kernel<<<groups_for(n, threads), threads, 0, stream>>>(x, n, out);
     return hipGetLastError();
 }
 
@@ -739,7 +738,7 @@ extern "C" hipError_t rf_qwen4_index_score(const rf_qwen4_index_args *args, hipS
     if (args->tokens == 0 || n_vis == 0) {
         return hipSuccess;
     }
-    index_score_kernel<<<dim3(groups_of(n_vis, index_threads), args->tokens), index_threads, 0,
+    index_score_kernel<<<dim3(groups_for(n_vis, index_threads), args->tokens), index_threads, 0,
                          stream>>>(*args);
     return hipGetLastError();
 }

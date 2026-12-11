@@ -460,6 +460,9 @@ are not measured again.
   more). Phase 1 is done: 266 kernels, none with other code than before it but for one
   kernel deleted and two offsets.
   [Entry](2026-12-11-phase1-boundaries.md#5-inklings-types-functions-and-constants-carry-its-name).
+- **Phase 2, part A: the shared device code is in `kernels/prim/`** (`math`, `reduce`,
+  `norm`, `quant_blocks`, `wmma_blocks`), from six places. 266 kernels, each with the hash
+  it had. [Entry](2026-12-11-phase2-prim.md).
 
 ## Next
 

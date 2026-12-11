@@ -2,8 +2,10 @@
 // elementwise ops and the argmax. Written for correctness and for llama.cpp's rounding order
 // first.
 
-#include "device.h"
-#include "ops_common.h"
+#include "prim/math.h"
+#include "prim/norm.h"
+#include "prim/quant_blocks.h"
+#include "prim/reduce.h"
 #include "rf_ops.h"
 
 #include <hip/hip_runtime.h>
@@ -34,8 +36,6 @@ __global__ __launch_bounds__(threads) void matvec_f32_kernel(const float *weight
     }
 }
 
-constexpr unsigned q6_k_block_bytes = 210;
-
 // One wave per row; lane l takes, in each block, weights 128n + l + 32i for n = 0, 1 and
 // i = 0..3: the four values one ql/qh byte pair encodes in each half (rf_quant.h). With T
 // tokens, each weight is decoded once and applied to every token, in the same order.
@@ -56,121 +56,6 @@ constexpr unsigned q6_k_rows_by_tokens[RF_BATCH_MAX + 1] = {1, 1, 1, 2, 2, 4, 4,
 template <unsigned T> constexpr unsigned q6_k_rows = q6_k_rows_by_tokens[T];
 template <unsigned T> constexpr bool q6_k_staged = T >= 5;
 static_assert(threads == 256); // matvec_q6_k_kernel copies a block's inputs a thread each
-
-// The lane's four quants of half n of a Q6_K block (l + 32 i, i = 0..3, of its 128 weights);
-// returns the half's 8 scales.
-// Q6_K weights as global memory: with LDS in the kernel (the staged inputs), plain pointers to
-// them became flat loads, which also wait on the LDS counter.
-using q6_k_global = const __attribute__((address_space(1))) uint8_t;
-using q6_k_scales = const __attribute__((address_space(1))) int8_t;
-
-// Only a C-style cast converts to an address space (static_cast and reinterpret_cast refuse).
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wold-style-cast"
-__device__ q6_k_global *q6_k_weights(const uint8_t *p)
-{
-    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-cstyle-cast,google-readability-casting): see above
-    return (q6_k_global *)p;
-}
-#pragma clang diagnostic pop
-
-__device__ q6_k_scales *q6_k_half(q6_k_global *block, unsigned n, unsigned l, int (&q)[4])
-{
-    q6_k_global *low = block + size_t{64} * n;
-    const unsigned h = block[128 + 32 * n + l];
-    const unsigned lo0 = low[l];
-    const unsigned lo1 = low[l + 32];
-    q[0] = static_cast<int>((lo0 & 15U) | (h & 3U) << 4) - 32;
-    q[1] = static_cast<int>((lo1 & 15U) | ((h >> 2) & 3U) << 4) - 32;
-    q[2] = static_cast<int>((lo0 >> 4) | ((h >> 4) & 3U) << 4) - 32;
-    q[3] = static_cast<int>((lo1 >> 4) | (h >> 6) << 4) - 32;
-    return reinterpret_cast<q6_k_scales *>(block + 192 + size_t{8} * n);
-}
-
-// Half n of a block of R rows (scale d[r], quants q[r], scales sc[r]) applied to T tokens'
-// inputs (in: the block's first input of token 0).
-template <unsigned T, unsigned R>
-__device__ void q6_k_half_dots(const float (&d)[R], const int (&q)[R][4],
-                               q6_k_scales *const (&sc)[R], const float *in, size_t x_stride,
-                               unsigned n, unsigned l, float (&acc)[R][T])
-{
-    const unsigned is = l / 16;
-#pragma unroll
-    for (unsigned t = 0; t < T; t++) {
-        const float *xs = in + t * x_stride + static_cast<size_t>(128 * n + l);
-        const float x0 = xs[0];
-        const float x1 = xs[32];
-        const float x2 = xs[64];
-        const float x3 = xs[96];
-#pragma unroll
-        for (unsigned r = 0; r < R; r++) {
-            acc[r][t] += d[r] * static_cast<float>(sc[r][is]) * static_cast<float>(q[r][0]) * x0;
-            acc[r][t] +=
-                d[r] * static_cast<float>(sc[r][is + 2]) * static_cast<float>(q[r][1]) * x1;
-            acc[r][t] +=
-                d[r] * static_cast<float>(sc[r][is + 4]) * static_cast<float>(q[r][2]) * x2;
-            acc[r][t] +=
-                d[r] * static_cast<float>(sc[r][is + 6]) * static_cast<float>(q[r][3]) * x3;
-        }
-    }
-}
-
-// Half n of a block of R rows applied to T tokens, the inputs from LDS: xs[t][n][l] holds
-// lane l's four inputs of half n (l + 32 i, i = 0..3) of token t. q6_k_half_dots' arithmetic.
-template <unsigned T, unsigned R>
-__device__ void q6_k_half_dots_staged(const float (&d)[R], const int (&q)[R][4],
-                                      q6_k_scales *const (&sc)[R], const float4 (*xs)[2][wave],
-                                      unsigned n, unsigned l, float (&acc)[R][T])
-{
-    const unsigned is = l / 16;
-#pragma unroll
-    for (unsigned t = 0; t < T; t++) {
-        const float4 x = xs[t][n][l];
-#pragma unroll
-        for (unsigned r = 0; r < R; r++) {
-            acc[r][t] += d[r] * static_cast<float>(sc[r][is]) * static_cast<float>(q[r][0]) * x.x;
-            acc[r][t] +=
-                d[r] * static_cast<float>(sc[r][is + 2]) * static_cast<float>(q[r][1]) * x.y;
-            acc[r][t] +=
-                d[r] * static_cast<float>(sc[r][is + 4]) * static_cast<float>(q[r][2]) * x.z;
-            acc[r][t] +=
-                d[r] * static_cast<float>(sc[r][is + 6]) * static_cast<float>(q[r][3]) * x.w;
-        }
-    }
-}
-
-// The wave's R rows' blocks: rows first, first + waves_per_group, ...; a row past the end
-// reads row 0 (and writes nothing).
-template <unsigned R>
-__device__ void q6_k_rows_start(const uint8_t *weights, unsigned first, uint32_t rows,
-                                uint32_t blocks, q6_k_global *(&block)[R])
-{
-#pragma unroll
-    for (unsigned r = 0; r < R; r++) {
-        const unsigned row = first + r * waves_per_group < rows ? first + r * waves_per_group : 0;
-        block[r] = q6_k_weights(weights) + static_cast<size_t>(row) * blocks * q6_k_block_bytes;
-    }
-}
-
-// The rows' next blocks.
-template <unsigned R> __device__ void q6_k_next(q6_k_global *(&block)[R])
-{
-#pragma unroll
-    for (unsigned r = 0; r < R; r++) {
-        block[r] += q6_k_block_bytes;
-    }
-}
-
-// The blocks' scales d.
-template <unsigned R> __device__ void q6_k_scales_d(q6_k_global *const (&block)[R], float (&d)[R])
-{
-#pragma unroll
-    for (unsigned r = 0; r < R; r++) {
-        const auto d_bits =
-            static_cast<uint16_t>(block[r][208] | static_cast<unsigned>(block[r][209]) << 8);
-        d[r] = half_bits_to_float(d_bits);
-    }
-}
 
 // With staged, the workgroup first copies each block's T x 256 inputs to LDS (one read for
 // its 8 waves' rows instead of one per wave), in the order a lane reads them.

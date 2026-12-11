@@ -3,7 +3,6 @@
 
 #include "qwen4_common.h"
 #include "rf_qwen4_ops.h"
-#include "weighted_sum.h"
 
 #include <hip/hip_runtime.h>
 
@@ -261,7 +260,7 @@ extern "C" hipError_t rf_qwen4_ssm_conv(const float *x, size_t x_token, const fl
     if (channels == 0 || tokens == 0) {
         return hipSuccess;
     }
-    const dim3 grid(groups_of(channels, threads), groups_of(tokens, ssm_chunk));
+    const dim3 grid(groups_for(channels, threads), groups_for(tokens, ssm_chunk));
     ssm_conv_kernel<<<grid, threads, 0, stream>>>(x, x_token, weight, history, channels, tokens,
                                                   out);
     return hipGetLastError();
