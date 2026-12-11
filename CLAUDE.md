@@ -7,10 +7,13 @@ this file. What follows is only what no tool here can check.
 
 ## Before a commit
 
-- `tools/check.sh` (the commit tier) passes. A failing step is fixed, never skipped or
-  silenced. `quick` while iterating; `full` only when asked.
-- Each step is committed when its gate passes, on the work's branch, without asking first.
-  A merge to `main` is still asked for.
+- `tools/check.sh` (the commit tier) has passed on the state the work ends in. It runs once
+  for a piece of work, not once a commit: the work is written whole first, then the gate
+  runs, then what it reports is fixed. A failing step is fixed, never skipped or silenced.
+  `full` only when asked.
+- The work is then committed in chunks a reader can follow, on its branch, without asking
+  first and without a gate run each. Only the last commit is the gated state, and it says
+  so. A merge to `main` is still asked for.
 - A new exception in `tools/layers.py` (`EXCEPTIONS`), `tools/exports.py` (`KEPT`) or
   `tests/surviving_mutants.txt` needs a reason a reviewer would accept, written beside it.
   Changing the code so that the check passes is the first choice.
@@ -22,7 +25,7 @@ this file. What follows is only what no tool here can check.
 - A claim about speed or bytes comes with its measurement: the command, the preset, the
   date. "(guess)" marks anything not measured.
 - A change meant to leave the kernels' code alone (a move, a rename, a header split) is shown
-  to: `tools/kernel_code.sh` hashes before and after, identical.
+  to: `tools/kernel_code.sh` hashes before the work and after it, identical.
 - A change meant to be faster is measured with `tools/bench.sh`. `bench/baseline.json` moves
   only in the commit whose change moved it, on purpose.
 
