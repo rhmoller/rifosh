@@ -3,6 +3,7 @@ add_library(rifosh_core STATIC
     rf_chat.c
     rf_chat_inkling.c
     rf_chat_qwen4.c
+    rf_config.c
     rf_cursor.c
     rf_engine.c
     rf_file.c

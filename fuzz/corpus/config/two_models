@@ -1,0 +1,10 @@
+# rifosh models
+[qwen4]
+model = ~/models/Qwen4-35B-A3B-Q4_K_M.gguf
+draft = ~/models/Qwen4-35B-A3B-DFlash2-BF16.gguf
+
+[inkling]
+model = /m/Inkling-2-Mini-Q4_K_M.gguf
+draft = dspark.gguf
+context = 65536
+slots = 4
