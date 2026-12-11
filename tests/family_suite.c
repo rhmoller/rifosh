@@ -243,27 +243,25 @@ RF_TEST(sampled_drafting_gives_the_sampled_tokens)
 }
 
 /*
- * A context of n tokens gives n - prompt tokens drafted, as the server asks for at most: the
- * last round's pass holds the last token too, with a draft, though the model keeps all but
- * it. (A token at a time it gives one more, which the context then holds: the next case.)
+ * A context of n tokens gives n - prompt + 1 tokens drafted, as it does a token at a time:
+ * the model holds all of them but the last, and no pass held more (rf_spec_run drafts no row
+ * it does not read). The last token does not fit after them.
  */
 RF_TEST(drafting_runs_to_the_end_of_the_context)
 {
     const int32_t *want = reference();
     struct rf_engine *e = engine();
     must(rf_engine_reset(e), "reset");
-    const uint32_t steps = CONTEXT - n_prompt;
+    const uint32_t steps = CONTEXT - n_prompt + 1;
     struct collected got = {0};
     struct rf_spec_stats stats;
     must(rf_engine_speculate(e, prompt, n_prompt, steps, collect, &got, &stats), "speculate");
     RF_CHECK_UINT_EQ(got.n, steps);
     (void)same_tokens(got.tokens, want, STEPS, "to the end of the context");
-    RF_CHECK_UINT_EQ(rf_engine_position(e), CONTEXT - 1);
-    /* the last token goes in, and none after it */
-    int32_t next = 0;
-    RF_CHECK(rf_engine_step(e, got.tokens[steps - 1], nullptr, &next));
     RF_CHECK_UINT_EQ(rf_engine_position(e), CONTEXT);
-    RF_CHECK(!rf_engine_step(e, next, nullptr, &next));
+    /* nothing more goes in */
+    int32_t next = 0;
+    RF_CHECK(!rf_engine_step(e, got.tokens[steps - 1], nullptr, &next));
     RF_CHECK(!rf_engine_prefill(e, prompt, 1, nullptr, &next));
     RF_CHECK_UINT_EQ(rf_engine_position(e), CONTEXT);
     must(rf_engine_reset(e), "reset");

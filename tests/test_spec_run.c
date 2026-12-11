@@ -36,6 +36,7 @@ struct fake {
     uint32_t extra;                                          /* drafts more than asked for */
     uint32_t fail_prompt, fail_draft, fail_batch, fail_keep; /* the call to fail, from 1 */
     uint32_t batch_calls, keep_calls;
+    uint32_t peak; /* the most tokens the model held at once */
     float p_min_seen;
 };
 
@@ -63,6 +64,7 @@ static bool take(struct fake *k, const int32_t *tokens, size_t n, float *logits,
     }
     for (size_t t = 0; t < n; t++) {
         k->held[k->n++] = tokens[t];
+        k->peak = k->n > k->peak ? k->n : k->peak;
         const bool out = !last_only || t == n - 1;
         const size_t row = last_only ? 0 : t;
         if (out && logits != nullptr) {
@@ -313,7 +315,9 @@ RF_TEST(stopping_and_going_on_gives_the_same_tokens)
     }
 }
 
-/* The steps run out on a draft: no more is emitted, and the model holds all but the last. */
+/* The steps run out on a draft: no more is emitted, and the model holds all but the last. No
+ * pass held more than that, as plain decoding's last: no draft is made whose row is not read
+ * (a round with one token to go is a plain pass). */
 RF_TEST(no_token_past_the_steps)
 {
     int32_t want[STEPS] = {0};
@@ -326,6 +330,7 @@ RF_TEST(no_token_past_the_steps)
         RF_CHECK(rf_spec_run(&m, prompt, PROMPT, steps, 7, 0.0f, nullptr, collect, &got, &st));
         check_tokens(&got, want, steps, 7);
         RF_CHECK_UINT_EQ(k.n, PROMPT + steps - 1);
+        RF_CHECK_UINT_EQ(k.peak, PROMPT + steps - 1);
         RF_CHECK_UINT_EQ(st.accepted, st.drafted); /* none drafted past the last one wanted */
     }
 }

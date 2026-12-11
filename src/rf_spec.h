@@ -108,6 +108,8 @@ struct rf_spec_model {
  * Generation ends after `steps` tokens or when emit returns false. Either way the model then
  * holds the prompt and every emitted token but the last (a stop at a draft inside a pass takes
  * the rest back), so the next call goes on with that token as its prompt, or with it and more.
+ * No pass holds more than the prompt and steps - 1 tokens, as plain decoding's last does: a
+ * context that holds plain decoding's steps holds drafting's.
  *
  * False on a bad argument or when the model fails; the tokens emitted until then stand.
  */

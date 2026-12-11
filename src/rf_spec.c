@@ -128,10 +128,16 @@ bool rf_spec_run(const struct rf_spec_model *m, const int32_t *prompt, size_t n_
         if (!emit(ctx, next) || emitted == steps) {
             break;
         }
-        /* no drafts past the last token wanted (each round adds at least one) */
-        const uint32_t most = n_draft < steps - emitted ? n_draft : steps - emitted;
+        /* No draft whose row would not be read: a round emits its kept drafts and the token
+         * after them, so steps - emitted - 1 drafts reach the last token wanted. With one
+         * token left the round is a plain pass, and the model holds no more than plain
+         * decoding has it hold. */
+        const uint32_t left = steps - emitted - 1;
+        const uint32_t most = n_draft < left ? n_draft : left;
         struct spec_round r = {.batch = {next}};
-        if (rf_spec_backoff_ask(&b, stats)) {
+        if (most == 0) {
+            stats->skipped++; /* (a round without the drafter, as stats count them) */
+        } else if (rf_spec_backoff_ask(&b, stats)) {
             if (!m->draft(m->ctx, next, most, p_min, r.batch + 1, &r.drafts) || r.drafts > most) {
                 return false;
             }
