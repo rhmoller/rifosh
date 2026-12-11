@@ -5,6 +5,10 @@
  * that is a hole, so it takes megabytes on disk. Its weights are zeroes, which is enough for
  * what is checked before any pass. Needs RIFOSH_MODEL, RIFOSH_DRAFT and a GPU. Labels: model,
  * gpu.
+ *
+ * A file refused in the checking pass is refused before its weights go to the device: the
+ * linker wraps rf_loader_copy for this test (-Wl,--wrap=rf_loader_copy), and the wrapper
+ * counts the copies.
  */
 #include "rf_engine.h"
 #include "rf_engine_inkling.h"
@@ -23,6 +27,22 @@
 #include <unistd.h>
 
 static const struct rf_engine_model *const families[] = {&rf_engine_inkling, nullptr};
+
+struct rf_loader;
+
+// The linker's names, and it must see them.
+// NOLINTBEGIN(bugprone-reserved-identifier,cert-dcl37-c,cert-dcl51-cpp,readability-identifier-naming,misc-use-internal-linkage)
+bool __real_rf_loader_copy(struct rf_loader *l, size_t *size);
+bool __wrap_rf_loader_copy(struct rf_loader *l, size_t *size);
+
+static unsigned copies; /* of a data section to the device, so far */
+
+bool __wrap_rf_loader_copy(struct rf_loader *l, size_t *size)
+{
+    copies++;
+    return __real_rf_loader_copy(l, size);
+}
+// NOLINTEND(bugprone-reserved-identifier,cert-dcl37-c,cert-dcl51-cpp,readability-identifier-naming,misc-use-internal-linkage)
 
 /* The real model's file, or the test is skipped. */
 static const char *real_model(void)
@@ -91,8 +111,8 @@ static bool wrong_copy(const char *model, const char *tensor, enum rf_qtype type
     return ok;
 }
 
-/* rf_loop_controller reads the controllers as F32. One that is not is refused when the file
- * is checked, with its place and type. */
+/* rf_inkling_loop_controller reads the controllers as F32. One that is not is refused when the file
+ * is checked, with its place and type, before anything is copied to the device. */
 RF_TEST(loop_controllers_that_are_not_f32_are_refused)
 {
     const char *model = real_model();
@@ -102,8 +122,10 @@ RF_TEST(loop_controllers_that_are_not_f32_are_refused)
     RF_REQUIRE(wrong_copy(model, name, RF_BF16, path));
     struct rf_inkling_model *m = nullptr;
     char error[160] = "";
+    const unsigned before = copies;
     const bool loaded = rf_inkling_model_load(path, &m, error, sizeof error);
     RF_CHECK(!loaded);
+    RF_CHECK_UINT_EQ(copies - before, 0);
     char want[160];
     (void)snprintf(want, sizeof want, "loop controller 1 of layer %d is bf16, not f32",
                    RF_INKLING_CORE_FIRST);
@@ -133,8 +155,10 @@ RF_TEST(a_drafter_refuses_a_model_whose_output_is_not_q6_k)
     }
     o.draft = nullptr;
     error[0] = '\0';
+    const unsigned before = copies;
     const bool plain = rf_engine_open(families, &o, &e, error, sizeof error);
     RF_CHECK(plain);
+    RF_CHECK_UINT_EQ(copies - before, 1); /* (the wrapper sees the loader's copy) */
     RF_CHECK_STR_EQ(error, "");
     if (plain) {
         rf_engine_close(&e);

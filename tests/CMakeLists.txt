@@ -233,6 +233,7 @@ if(RIFOSH_HIP)
     # model files wrong in one tensor's type, made in the build directory (a few MiB each)
     rifosh_add_model_test(test_wrong_model model/test_wrong_model.c)
     target_link_libraries(test_wrong_model PRIVATE rifosh_gpu)
+    target_link_options(test_wrong_model PRIVATE -Wl,--wrap=rf_loader_copy)
     target_compile_definitions(test_wrong_model PRIVATE
         WRONG_MODEL_FILE="${CMAKE_CURRENT_BINARY_DIR}/wrong_model.gguf"
         _POSIX_C_SOURCE=200809L) # ftruncate
