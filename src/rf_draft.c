@@ -44,9 +44,8 @@ struct rf_draft_model {
     const float *markov_ctx_norm;
     float markov_ctx_mix[RF_FEATURES]; /* host */
     const uint16_t *markov_w1;         /* BF16, RF_VOCAB x RF_DRAFT_RANK */
-    const uint16_t *markov_w2;
-    int8_t *markov_w2_q;   /* rf_markov_w2_quantize of markov_w2 (device) */
-    uint16_t *markov_w2_d; /* and its scales */
+    int8_t *markov_w2_q;               /* rf_markov_w2_quantize of markov_w2 (device) */
+    uint16_t *markov_w2_d;             /* and its scales */
     const float *markov_w2_bias;
     const uint16_t *joint; /* BF16, 3 rank x (2 rank + 2 hidden) */
     const float *joint_bias;
@@ -157,7 +156,13 @@ static void load_tensors(struct rf_loader *l, struct rf_draft_model *m)
     m->markov_ctx_norm = rf_loader_vector(l, "markov_ctx_norm.weight", RF_HIDDEN, 1, false);
     host_mix(l, "markov_ctx_mix.weight", m->markov_ctx_mix);
     m->markov_w1 = bf16(l, "markov_w1.weight", RF_DRAFT_RANK, RF_VOCAB);
-    m->markov_w2 = bf16(l, "markov_w2.weight", RF_DRAFT_RANK, RF_VOCAB);
+    /* w2 is read once, by quantize_w2: it stays in the file */
+    const uint64_t w2_ne[2] = {RF_DRAFT_RANK, RF_VOCAB};
+    const struct rf_gguf_tensor *w2 = rf_loader_find(l, "markov_w2.weight", 2, w2_ne, false);
+    if (w2 != nullptr && w2->type != RF_BF16) {
+        rf_loader_fail(l, "tensor markov_w2.weight is not bf16");
+    }
+    l->host[0] = w2;
     m->markov_w2_bias = rf_loader_vector(l, "markov_w2.bias", RF_VOCAB, 1, false);
     m->joint = bf16(l, "joint_proj.weight", joint_width, 3 * (uint64_t)RF_DRAFT_RANK);
     m->joint_bias = rf_loader_vector(l, "joint_proj.bias", 3 * (uint64_t)RF_DRAFT_RANK, 1, false);
@@ -188,25 +193,32 @@ static void load_tensors(struct rf_loader *l, struct rf_draft_model *m)
 }
 
 /* The Markov head's w2 as Q8_0 (rf_markov_w2_quantize), which rf_markov_pick reads in half
- * the bytes (notes/2026-12-04-batch-segments.md). */
+ * the bytes (notes/2026-12-04-batch-segments.md). The file's BF16 (the loader's host tensor)
+ * is on the device only for this. */
 static void quantize_w2(struct rf_loader *l, struct rf_draft_model *m)
 {
     void *q = nullptr;
     void *d = nullptr;
+    void *w2 = nullptr;
     const size_t values = (size_t)RF_VOCAB * RF_DRAFT_RANK;
     if (!RF_HIP_CHECK(hipMalloc(&q, values)) ||
-        !RF_HIP_CHECK(hipMalloc(&d, values / 32 * sizeof(uint16_t)))) {
+        !RF_HIP_CHECK(hipMalloc(&d, values / 32 * sizeof(uint16_t))) ||
+        !RF_HIP_CHECK(hipMalloc(&w2, values * sizeof(uint16_t)))) {
         (void)RF_HIP_CHECK(hipFree(q));
+        (void)RF_HIP_CHECK(hipFree(d));
         rf_loader_fail(l, "cannot allocate the quantized Markov head");
         return;
     }
     m->markov_w2_q = q;
     m->markov_w2_d = d;
-    if (!RF_HIP_CHECK(rf_markov_w2_quantize(m->markov_w2, RF_VOCAB, m->markov_w2_q, m->markov_w2_d,
-                                            nullptr)) ||
-        !RF_HIP_CHECK(hipDeviceSynchronize())) {
+    /* (not hipMemcpy from the mapping, which the runtime would pin: rf_loader_upload) */
+    if (rf_loader_upload(l, l->host[0], w2) &&
+        (!RF_HIP_CHECK(
+             rf_markov_w2_quantize(w2, RF_VOCAB, m->markov_w2_q, m->markov_w2_d, nullptr)) ||
+         !RF_HIP_CHECK(hipDeviceSynchronize()))) {
         rf_loader_fail(l, "quantizing the Markov head failed");
     }
+    (void)RF_HIP_CHECK(hipFree(w2));
 }
 
 bool rf_draft_model_load(const char *path, struct rf_draft_model **out, char *error,
@@ -308,8 +320,9 @@ static void *alloc(struct rf_draft *d, size_t bytes)
 bool rf_draft_create(const struct rf_draft_model *model, const struct rf_model *target,
                      uint32_t max_context, struct rf_draft **out)
 {
-    if (model == nullptr || target == nullptr || max_context == 0 ||
-        max_context > RF_DRAFT_MAX_KEYS - T) {
+    /* rf_draft_block reads the target's output head with rf_matvec_q6_k_tokens */
+    if (model == nullptr || target == nullptr || target->output.type != RF_Q6_K ||
+        max_context == 0 || max_context > RF_DRAFT_MAX_KEYS - T) {
         return false;
     }
     struct rf_draft *d = calloc(1, sizeof *d);

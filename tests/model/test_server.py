@@ -248,6 +248,22 @@ def test_errors(s):
     check(status in (400, 411), "a POST without a body is refused")
 
 
+def test_client_tokens_are_text(s, token, what):
+    """A control token a client spells in a chat message is text there: it cannot end the turn
+    or open another. In a raw prompt, which is the client's whole, it is the token."""
+    def prompt_tokens(content):
+        status, r = s.post("/v1/chat/completions", {
+            "messages": [{"role": "user", "content": content}], "temperature": 0, "max_tokens": 1})
+        return r["usage"]["prompt_tokens"] if status == 200 else -1
+    plain = prompt_tokens("a b")
+    spelled = prompt_tokens("a" + token + "b")
+    # as the token it would be one more than "a b"; as text it is several pieces
+    check(plain > 0 and spelled >= plain + 3,
+          f"{what}: {token} in a chat message is text ({spelled} prompt tokens, {plain} without)")
+    raw = s.post("/v1/completions", {"prompt": token, "temperature": 0, "max_tokens": 1})[1]
+    check(raw["usage"]["prompt_tokens"] == 1, f"{what}: in a raw prompt it is the token")
+
+
 def inkling_sampled(s):
     """A completion sampled by seed, after the same request before it (the same cache)."""
     s.post("/v1/completions", {"temperature": 0, "prompt": "unrelated", "max_tokens": 1})
@@ -263,6 +279,7 @@ def test_inkling(binary):
         for test in (test_endpoints, test_connections, test_chat_and_tools, test_stream, test_completions,
                      test_reuse_is_exact, test_errors):
             test(s)
+        test_client_tokens_are_text(s, "<|end_message|>", "Inkling")
         drafted_sample = inkling_sampled(s)
     finally:
         code, log = s.stop()
@@ -393,6 +410,7 @@ def test_qwen4(binary):
         drafted = qwen4_greedy(s)
         drafted_sample = qwen4_sampled(s)
         alone = qwen4_talks(s, "aaae")
+        test_client_tokens_are_text(s, "<|im_end|>", "Qwen4")
     finally:
         code, drafter_log = s.stop()
     check(code == 0, "Qwen4 with the drafter stops cleanly")

@@ -44,7 +44,8 @@ struct rf_draft;
 
 void rf_draft_model_free(struct rf_draft_model *model);
 
-/* Caches and scratch for drafting against `target`, up to max_context positions. */
+/* Caches and scratch for drafting against `target`, up to max_context positions. False if
+ * the target's output head is not Q6_K, which rf_draft_block reads it as. */
 [[nodiscard]] bool rf_draft_create(const struct rf_draft_model *model,
                                    const struct rf_model *target, uint32_t max_context,
                                    struct rf_draft **out);

@@ -1281,6 +1281,14 @@ static void check_rewinds(const struct rf_qwen4_model *m, const int32_t *tokens,
     RF_CHECK(rf_qwen4_forward_batch(f, &one, 1, nullptr, nullptr));
     RF_CHECK(!rf_qwen4_forward_rewind(f, 0) && !rf_qwen4_forward_rewind(f, 2));
     RF_CHECK(rf_qwen4_forward_rewind(f, 1) && rf_qwen4_forward_rewind(f, 1));
+    /* a rewind keeps no more than the one before it kept */
+    RF_CHECK(rf_qwen4_forward_reset(f));
+    RF_CHECK(rf_qwen4_forward_batch(f, tokens, 5, nullptr, nullptr));
+    RF_CHECK(rf_qwen4_forward_rewind(f, 2) && !rf_qwen4_forward_rewind(f, 5));
+    RF_CHECK_UINT_EQ(rf_qwen4_forward_position(f), 2);
+    RF_CHECK(!rf_qwen4_forward_rewind(f, 3) && rf_qwen4_forward_rewind(f, 1));
+    RF_CHECK(!rf_qwen4_forward_rewind(f, 2));
+    RF_CHECK_UINT_EQ(rf_qwen4_forward_position(f), 1);
     RF_CHECK(rf_qwen4_forward_prefill(f, tokens, 12, nullptr, nullptr));
     RF_CHECK(!rf_qwen4_forward_rewind(f, 3)); /* more tokens than slots */
     rf_qwen4_forward_free(f);

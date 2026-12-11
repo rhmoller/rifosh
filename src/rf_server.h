@@ -13,8 +13,8 @@
  * one at a time, the others waiting until it is done. The engine holds a few sequences
  * (`slots`, Qwen4; Inkling one): a request goes on from the one whose tokens it starts with,
  * or from the one's snapshot (rf_engine_save) its prompt leaves after; otherwise the one used
- * longest ago starts over. Greedy requests
- * (temperature 0, no penalties) use the drafter if one is loaded.
+ * longest ago starts over. Every request uses the drafter if one is loaded, a sampled one
+ * too: its tokens are the ones plain decoding would sample.
  */
 
 #include <stddef.h>

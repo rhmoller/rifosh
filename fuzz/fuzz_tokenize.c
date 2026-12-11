@@ -8,6 +8,7 @@
  */
 
 #include "fuzz_target.h"
+#include "rf_buf.h"
 #include "rf_gguf.h"
 #include "rf_tokenizer.h"
 #include "rf_vocab.h"
@@ -84,13 +85,20 @@ static const struct rf_tokenizer *toy(size_t which)
     return &t[which];
 }
 
-static void check(const struct rf_tokenizer *t, const uint8_t *data, size_t size, bool special)
+/* The ids decode back to the text, whichever of its control tokens are tokens: with `plain`
+ * (n_plain stretches) those outside the stretches, else all (special) or none. */
+static void check(const struct rf_tokenizer *t, const uint8_t *data, size_t size, bool special,
+                  const struct rf_span *plain, size_t n_plain)
 {
-    const size_t n = rf_tokenize(t, (const char *)data, size, special, nullptr, 0);
+    const char *text = (const char *)data;
+    const size_t n = plain != nullptr
+                         ? rf_tokenize_marked(t, text, size, plain, n_plain, nullptr, 0)
+                         : rf_tokenize(t, text, size, special, nullptr, 0);
     FUZZ_ASSERT(n != SIZE_MAX && n <= 3 * size);
     int32_t *ids = malloc((n + 1) * sizeof *ids);
     FUZZ_ASSERT(ids != nullptr);
-    FUZZ_ASSERT(rf_tokenize(t, (const char *)data, size, special, ids, n) == n);
+    FUZZ_ASSERT((plain != nullptr ? rf_tokenize_marked(t, text, size, plain, n_plain, ids, n)
+                                  : rf_tokenize(t, text, size, special, ids, n)) == n);
     uint8_t *want = malloc(3 * size + 1);
     uint8_t *got = malloc(3 * size + 1);
     FUZZ_ASSERT(want != nullptr && got != nullptr);
@@ -113,8 +121,15 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 {
     for (size_t which = 0; which < 2; which++) {
         const struct rf_tokenizer *t = toy(which);
-        check(t, data, size, true);
-        check(t, data, size, false);
+        check(t, data, size, true, nullptr, 0);
+        check(t, data, size, false, nullptr, 0);
+        /* three stretches placed by the input's first bytes: the second touches the first or
+         * is empty, the last may run past the end */
+        const size_t a = size > 0 ? data[0] % (size + 1) : 0;
+        const size_t b = size > 1 ? data[1] % 7U : 0;
+        const size_t c = size > 2 ? data[2] % 5U : 0;
+        const struct rf_span plain[3] = {{a, b}, {a + b, c}, {a + b + c + 3, size}};
+        check(t, data, size, true, plain, 3);
     }
     return 0;
 }

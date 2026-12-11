@@ -1,5 +1,6 @@
 #include "rf_tokenizer.h"
 
+#include "rf_buf.h"
 #include "rf_gguf.h"
 #include "rf_unicode_classes.h"
 #include "rf_vocab.h"
@@ -897,9 +898,39 @@ static const char *find_bytes(const char *hay, size_t hay_size, const char *need
     return nullptr;
 }
 
-/* Splits the plain fragments of `in` at every occurrence of special token id, into out. */
+/* The stretches of a text in which a control token is text (rf_tokenize_marked). */
+struct marks {
+    const struct rf_span *plain; /* in order, not overlapping */
+    size_t count;
+};
+
+/* Whether the `size` bytes at `start` have a byte in one of the stretches. */
+static bool marked(const struct marks *m, size_t start, size_t size)
+{
+    size_t lo = 0; /* the first stretch that ends after start */
+    size_t hi = m->count;
+    while (lo < hi) {
+        const size_t mid = lo + (hi - lo) / 2;
+        if (m->plain[mid].start + m->plain[mid].size <= start) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    for (size_t i = lo; i < m->count && m->plain[i].start < start + size; i++) {
+        if (m->plain[i].size > 0) { /* (an empty stretch has no byte) */
+            return true;
+        }
+    }
+    return false;
+}
+
+/*
+ * Splits the plain fragments of `in` at every occurrence of special token id, into out; with
+ * `m`, but for the occurrences that have a byte in its stretches, which stay text.
+ */
 static bool split_at(const struct rf_tokenizer *t, const char *text, const struct fragments *in,
-                     int32_t id, struct fragments *out)
+                     int32_t id, const struct marks *m, struct fragments *out)
 {
     const struct rf_gguf_string s = t->vocab.tokens[id];
     out->count = 0;
@@ -912,14 +943,21 @@ static bool split_at(const struct rf_tokenizer *t, const char *text, const struc
             continue;
         }
         const char *hit = nullptr;
-        while ((hit = find_bytes(text + f.start, f.size, s.data, s.size)) != nullptr) {
+        size_t from = 0; /* where in the fragment the search goes on */
+        while ((hit = find_bytes(text + f.start + from, f.size - from, s.data, s.size)) !=
+               nullptr) {
             const size_t before_size = (size_t)(hit - (text + f.start));
+            if (m != nullptr && marked(m, f.start + before_size, s.size)) {
+                from = before_size + 1;
+                continue;
+            }
             if ((before_size > 0 && !push(out, (struct fragment){f.start, before_size, -1})) ||
                 !push(out, (struct fragment){0, 0, id})) {
                 return false;
             }
             f.start += before_size + s.size;
             f.size -= before_size + s.size;
+            from = 0;
         }
         if (f.size > 0 && !push(out, f)) {
             return false;
@@ -928,17 +966,17 @@ static bool split_at(const struct rf_tokenizer *t, const char *text, const struc
     return true;
 }
 
+/* The text as fragments: a user-defined token is one wherever it is written, any other
+ * special token where it has no byte in m's stretches. */
 static bool partition(const struct rf_tokenizer *t, const char *text, size_t length,
-                      bool parse_special, struct fragments *f)
+                      const struct marks *m, struct fragments *f)
 {
     struct fragments other = {0};
     bool ok = push(f, (struct fragment){0, length, -1});
     for (size_t k = 0; ok && k < t->special_count; k++) {
         const int32_t id = t->special[k];
-        if (!parse_special && type_of(t, (size_t)id) != TYPE_USER_DEFINED) {
-            continue;
-        }
-        ok = split_at(t, text, f, id, &other);
+        const bool user_defined = type_of(t, (size_t)id) == TYPE_USER_DEFINED;
+        ok = split_at(t, text, f, id, user_defined ? nullptr : m, &other);
         const struct fragments swap = *f;
         *f = other;
         other = swap;
@@ -947,15 +985,16 @@ static bool partition(const struct rf_tokenizer *t, const char *text, size_t len
     return ok;
 }
 
-size_t rf_tokenize(const struct rf_tokenizer *t, const char *text, size_t length,
-                   bool parse_special, int32_t *out, size_t capacity)
+/* rf_tokenize_marked, the stretches as m. */
+static size_t tokenize(const struct rf_tokenizer *t, const char *text, size_t length,
+                       const struct marks *m, int32_t *out, size_t capacity)
 {
     struct output o = {out, capacity, 0};
     struct fragments f = {0};
     if (length == 0) {
         return 0;
     }
-    if (!partition(t, text, length, parse_special, &f)) {
+    if (!partition(t, text, length, m, &f)) {
         free(f.items);
         return SIZE_MAX;
     }
@@ -980,4 +1019,20 @@ size_t rf_tokenize(const struct rf_tokenizer *t, const char *text, size_t length
     free(w.heap.items);
     free(f.items);
     return ok ? o.count : SIZE_MAX;
+}
+
+size_t rf_tokenize(const struct rf_tokenizer *t, const char *text, size_t length,
+                   bool parse_special, int32_t *out, size_t capacity)
+{
+    const struct rf_span all = {0, length};
+    const struct marks m = {&all, parse_special ? 0 : 1};
+    return tokenize(t, text, length, &m, out, capacity);
+}
+
+size_t rf_tokenize_marked(const struct rf_tokenizer *t, const char *text, size_t length,
+                          const struct rf_span *plain, size_t n_plain, int32_t *out,
+                          size_t capacity)
+{
+    const struct marks m = {plain, n_plain};
+    return tokenize(t, text, length, &m, out, capacity);
 }

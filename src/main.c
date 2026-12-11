@@ -281,23 +281,17 @@ static int generate(struct generate_args *a)
         return EXIT_FAILURE;
     }
     (void)fprintf(stderr, "loaded %s in %.1f s\n", a->model, now() - start);
-    struct rf_vocab vocab = {0};
-    bool ok = rf_vocab_load(e.gguf, &vocab);
-    if (!ok) {
-        (void)fputs("rifosh: cannot read the vocabulary\n", stderr);
-    } else {
-        ok = prompt_tokens(a, &e);
-    }
+    const struct rf_vocab *vocab = &e.tokenizer.vocab; /* the engine read it already */
+    bool ok = prompt_tokens(a, &e);
     if (ok) {
         for (size_t i = 0; i < a->prompt_count; i++) {
-            print_token(&vocab, a->prompt[i]);
+            print_token(vocab, a->prompt[i]);
         }
-        ok = e.drafter ? decode_drafted(&e, a, &vocab) : decode(&e, a, &vocab);
+        ok = e.drafter ? decode_drafted(&e, a, vocab) : decode(&e, a, vocab);
         if (!ok) {
             (void)fputs("rifosh: the forward pass failed\n", stderr);
         }
     }
-    rf_vocab_free(&vocab);
     rf_engine_close(&e);
     return ok ? EXIT_SUCCESS : EXIT_FAILURE;
 }
@@ -409,7 +403,7 @@ static const char usage[] =
     "                    [--draft DRAFTER [--draft-n N] [--draft-p-min P]]\n"
     "         the OpenAI API (/v1/chat/completions, /v1/completions, /v1/models) on\n"
     "         http://ADDR:N (default 127.0.0.1:8080), context 16384 by default; with a\n"
-    "         drafter Qwen4 drafts for every request, Inkling for greedy ones\n"
+    "         drafter every request is drafted, sampled ones too\n"
 #endif
     ;
 

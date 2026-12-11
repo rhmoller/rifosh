@@ -18,6 +18,7 @@
  *    BPE merges its bytes, lowest merge rank first, then leftmost.
  */
 
+#include "rf_buf.h"
 #include "rf_gguf.h"
 #include "rf_vocab.h"
 
@@ -71,5 +72,16 @@ void rf_tokenizer_free(struct rf_tokenizer *t);
  */
 [[nodiscard]] size_t rf_tokenize(const struct rf_tokenizer *t, const char *text, size_t length,
                                  bool parse_special, int32_t *out, size_t capacity);
+
+/*
+ * rf_tokenize with parse_special, but for the n_plain stretches `plain` of the text (in order,
+ * not overlapping): a control token with a byte in one of them is text, as without
+ * parse_special. For a prompt a template wrote around text that is someone else's: the
+ * template's control tokens are tokens, and one spelled in that text is not. No stretch is
+ * rf_tokenize with parse_special; one over the whole text is rf_tokenize without.
+ */
+[[nodiscard]] size_t rf_tokenize_marked(const struct rf_tokenizer *t, const char *text,
+                                        size_t length, const struct rf_span *plain, size_t n_plain,
+                                        int32_t *out, size_t capacity);
 
 #endif

@@ -58,11 +58,28 @@ enum rf_chat_format {
 };
 
 /*
+ * A prompt as a template writes it: the text, and which stretches of it are the request's own
+ * (the messages' text and reasoning, names, tool definitions, a call's arguments) and not the
+ * template's. A control token spelled in one of those is text, not the token
+ * (rf_tokenize_marked takes them): what a client writes in a message cannot end the turn or
+ * open another. Zero it before rf_chat_render; free it after.
+ */
+struct rf_chat_prompt {
+    struct rf_buf text;
+    struct rf_buf plain; /* struct rf_span items: rf_chat_prompt_plain */
+};
+
+/* The prompt's plain stretches, none empty, in order and not overlapping, and how many. */
+[[nodiscard]] const struct rf_span *rf_chat_prompt_plain(const struct rf_chat_prompt *p,
+                                                         size_t *count);
+void rf_chat_prompt_free(struct rf_chat_prompt *p);
+
+/*
  * The prompt for request (a /v1/chat/completions body), in format's template. False with a
  * message for the client.
  */
 [[nodiscard]] bool rf_chat_render(enum rf_chat_format format, const struct rf_json *request,
-                                  struct rf_buf *out, char *error, size_t error_size);
+                                  struct rf_chat_prompt *out, char *error, size_t error_size);
 
 /* The token ids the output parser watches for. */
 struct rf_chat_specials {

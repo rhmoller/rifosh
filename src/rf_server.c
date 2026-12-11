@@ -714,13 +714,16 @@ static void log_generation(const char *kind, const struct generation *g, const c
 }
 
 /*
- * Tokenizes text into s->seq; false with a message and the status to answer with if it does
+ * Tokenizes text into s->seq, its control tokens as tokens but in the n_plain stretches
+ * `plain` (rf_tokenize_marked); false with a message and the status to answer with if it does
  * not fit the context (the client's mistake) or the tokenizer had no memory for it (ours).
  */
-static bool tokenize_prompt(struct server *s, const char *text, size_t n, uint32_t *count,
+static bool tokenize_prompt(struct server *s, const char *text, size_t n,
+                            const struct rf_span *plain, size_t n_plain, uint32_t *count,
                             char *error, size_t error_size, int *status)
 {
-    const size_t k = rf_tokenize(&s->e.tokenizer, text, n, true, s->seq, s->o->context);
+    const size_t k =
+        rf_tokenize_marked(&s->e.tokenizer, text, n, plain, n_plain, s->seq, s->o->context);
     if (k == SIZE_MAX) {
         (void)snprintf(error, error_size, "out of memory");
         *status = 500;
@@ -935,21 +938,26 @@ static void handle_chat(struct server *s, struct conn *c, const struct rf_json *
     struct params p;
     const char *error = nullptr;
     char message[256] = "";
-    struct rf_buf prompt = {0};
+    struct rf_chat_prompt prompt = {0};
     uint32_t n_prompt = 0;
     if (!read_params(s, req, &p, &error)) {
         send_error(c, 400, error, *keep_alive);
         return;
     }
     int status = 400;
-    if (!rf_chat_render(s->e.specials.format, req, &prompt, message, sizeof message) ||
-        !tokenize_prompt(s, rf_buf_str(&prompt), prompt.length, &n_prompt, message, sizeof message,
-                         &status)) {
+    /* the template's control tokens are tokens; one a client spelled in a message is text */
+    bool ok = rf_chat_render(s->e.specials.format, req, &prompt, message, sizeof message);
+    if (ok) {
+        size_t n_plain = 0;
+        const struct rf_span *plain = rf_chat_prompt_plain(&prompt, &n_plain);
+        ok = tokenize_prompt(s, rf_buf_str(&prompt.text), prompt.text.length, plain, n_plain,
+                             &n_prompt, message, sizeof message, &status);
+    }
+    rf_chat_prompt_free(&prompt);
+    if (!ok) {
         send_error(c, status, message, *keep_alive);
-        rf_buf_free(&prompt);
         return;
     }
-    rf_buf_free(&prompt);
     struct chat ch = {.s = s, .c = c, .p = &p, .stop = {.words = p.stop, .n_words = p.n_stop}};
     (void)snprintf(ch.id, sizeof ch.id, "chatcmpl-%llx%llx", (unsigned long long)time(nullptr),
                    (unsigned long long)s->requests);
@@ -1057,7 +1065,9 @@ static bool completion_prompt(struct server *s, const struct rf_json *prompt, ui
 {
     *status = 400;
     if (prompt != nullptr && prompt->type == RF_JSON_STRING) {
-        return tokenize_prompt(s, prompt->text, prompt->length, n, error, error_size, status);
+        /* a raw prompt is the client's whole: its control tokens are tokens */
+        return tokenize_prompt(s, prompt->text, prompt->length, nullptr, 0, n, error, error_size,
+                               status);
     }
     if (prompt == nullptr || prompt->type != RF_JSON_ARRAY || prompt->count == 0 ||
         prompt->count >= s->o->context) {

@@ -303,6 +303,9 @@ bool rf_qwen4_forward_save(struct rf_qwen4_forward *f, uint32_t snapshot)
     if (!f->sq->ok) {
         sn->pos = UINT32_MAX;
     }
+    /* the snapshot is of the whole pass: a rewind after it would leave it holding tokens the
+     * sequence no longer has */
+    f->sq->rewindable = false;
     return f->sq->ok;
 }
 

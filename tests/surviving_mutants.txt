@@ -43,7 +43,6 @@ src/rf_chat.c: key_order: - -> +: return (a->key_length > b->key_length) - (a->k
 src/rf_chat.c: key_order: < -> >=: return (a->key_length > b->key_length) - (a->key_length < b->key_length);
 src/rf_chat.c: key_order: < -> <=: return (a->key_length > b->key_length) - (a->key_length < b->key_length);
 src/rf_chat.c: sorted_args: > -> >=: (const struct rf_json **)malloc((args->count > 0 ? args->count : 1) * sizeof *m);
-src/rf_chat.c: sorted_args: false -> true: return false;
 src/rf_chat.c: sorted_args: && -> ||: for (const struct rf_json *c = args->first; c != nullptr && n < args->count; c = c->next) {
 src/rf_chat.c: sorted_args: < -> <=: for (const struct rf_json *c = args->first; c != nullptr && n < args->count; c = c->next) {
 src/rf_chat.c: tool_call: > -> >=: if (is_string(args) && args->length > 0) {
@@ -129,7 +128,6 @@ src/rf_chat_qwen4.c: order_messages: + -> -: if (m != nullptr && n + n_run == ro
 src/rf_chat_qwen4.c: render_assistant: false -> true: return false;
 src/rf_chat_qwen4.c: render_assistant: false #2 -> true: return false;
 src/rf_chat_qwen4.c: render_messages: > -> >=: const size_t count = messages->count > 0 ? messages->count : 1;
-src/rf_chat_qwen4.c: render_messages: && -> ||: bool ok = order != nullptr && run != nullptr;
 src/rf_chat_qwen4.c: render_messages: false -> true: bool any_user = false;
 src/rf_chat_qwen4.c: render_messages: || -> &&: const bool keep = preserve_thinking || !any_user || i >= last_user;
 src/rf_chat_qwen4.c: render_messages: >= -> >: const bool keep = preserve_thinking || !any_user || i >= last_user;
@@ -515,9 +513,9 @@ src/rf_tokenizer.c: split_at: > -> >=: if ((before_size > 0 && !push(out, (struc
 src/rf_tokenizer.c: split_at: false #2 -> true: return false;
 src/rf_tokenizer.c: split_at: > -> >=: if (f.size > 0 && !push(out, f)) {
 src/rf_tokenizer.c: split_at: false #3 -> true: return false;
-src/rf_tokenizer.c: rf_tokenize: > -> >=: longest = f.items[i].size > longest ? f.items[i].size : longest;
-src/rf_tokenizer.c: rf_tokenize: && -> ||: bool ok = w.cp != nullptr && w.f != nullptr;
-src/rf_tokenizer.c: rf_tokenize: >= -> >: if (f.items[i].id >= 0) {
+src/rf_tokenizer.c: tokenize: > -> >=: longest = f.items[i].size > longest ? f.items[i].size : longest;
+src/rf_tokenizer.c: tokenize: && -> ||: bool ok = w.cp != nullptr && w.f != nullptr;
+src/rf_tokenizer.c: tokenize: >= -> >: if (f.items[i].id >= 0) {
 src/rf_vocab.c: rf_vocab_load: || #2 -> &&: if (kv == nullptr || kv->type != RF_GGUF_ARRAY || kv->value.array.type != RF_GGUF_STRING ||
 src/rf_vocab.c: rf_vocab_load: > -> >=: kv->value.array.count == 0 || kv->value.array.count > INT32_MAX) {
 src/rf_vocab.c: rf_vocab_load: - -> +: if (a->size - at < sizeof length) {

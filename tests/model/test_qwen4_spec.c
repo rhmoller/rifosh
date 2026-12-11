@@ -749,6 +749,23 @@ RF_TEST(sequences_do_not_see_each_other)
     }
 }
 
+/* A snapshot is of the whole pass: once it is kept, none of the pass is taken back, or the
+ * snapshot would hold tokens the sequence no longer has. */
+RF_TEST(a_snapshot_ends_the_rewinding)
+{
+    const struct rf_qwen4_forward_options o = {
+        .max_context = CONTEXT, .drafter = true, .rewind = true, .snapshot = true};
+    struct rf_qwen4_forward *f = nullptr;
+    must(rf_qwen4_forward_create(model(), &o, &f), "rf_qwen4_forward_create");
+    must(rf_qwen4_forward_batch(f, prompt, 4, nullptr, nullptr), "a batch");
+    must(rf_qwen4_forward_rewind(f, 3), "a rewind");
+    must(rf_qwen4_forward_save(f, 0), "save");
+    RF_CHECK(!rf_qwen4_forward_rewind(f, 2));
+    RF_CHECK_UINT_EQ(rf_qwen4_forward_position(f), 3);
+    RF_CHECK_UINT_EQ(rf_qwen4_forward_saved(f, 0), 3);
+    rf_qwen4_forward_free(f);
+}
+
 /*
  * A sequence cloned from another and taken back to its earlier snapshot (the head) goes on
  * from there as a fresh one fed the head would, the later snapshot gone; the other sequence
@@ -856,6 +873,8 @@ RF_TEST(a_failed_call_costs_its_sequence_until_a_reset)
     RF_CHECK(!rf_qwen4_forward_prompt(f, tokens + N, N, got, nullptr));
     RF_CHECK(!rf_qwen4_forward_rewind(f, 1));
     RF_CHECK(!rf_qwen4_forward_draft(f, tokens[0], 3, 0.0f, drafts, &made));
+    RF_CHECK(!rf_qwen4_forward_draft(f, tokens[0], 3, 0.0f, nullptr, &made));
+    RF_CHECK(!rf_qwen4_forward_draft(f, tokens[0], 3, 0.0f, drafts, nullptr));
     RF_CHECK(!rf_qwen4_forward_save(f, 1));
     RF_CHECK(!rf_qwen4_forward_restore(f, 0));
 

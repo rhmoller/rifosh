@@ -4,6 +4,7 @@
  * Agreement with llama.cpp on the real vocabulary is tests/model/test_tokenizer_llama.c.
  */
 
+#include "rf_buf.h"
 #include "rf_gguf.h"
 #include "rf_test.h"
 #include "rf_tokenizer.h"
@@ -272,6 +273,194 @@ RF_PROPERTY(tokens_decode_back_to_the_text, 400)
     RF_CHECK_UINT_EQ(m, n);
     if (m == n) {
         RF_CHECK_MEM_EQ(back, text, n);
+    }
+    toy_close(&toy);
+}
+
+/* ---------------------------------------------------------------- marked stretches */
+
+/* Tokenizes text with the stretches plain and checks the ids. */
+static void check_marked(const struct toy *toy, const char *text, const struct rf_span *plain,
+                         size_t n_plain, const int32_t *want, size_t want_count)
+{
+    int32_t ids[64];
+    const size_t n = rf_tokenize_marked(&toy->t, text, strlen(text), plain, n_plain, ids, 64);
+    if (RF_CHECK_UINT_EQ(n, want_count)) {
+        RF_CHECK_MEM_EQ(ids, want, n * sizeof *ids);
+    }
+}
+
+#define PLAIN(...)                                                                                 \
+    ((const struct rf_span[]){__VA_ARGS__}),                                                       \
+        sizeof((const struct rf_span[]){__VA_ARGS__}) / sizeof(struct rf_span)
+
+RF_TEST(a_control_token_in_a_plain_stretch_is_text)
+{
+    struct toy toy;
+    char error[128];
+    RF_REQUIRE(toy_open(&toy, (struct toy_options){0}, error, sizeof error));
+    /* the template's token, then the same spelling in someone's text */
+    check_marked(&toy, "<|a|>x<|a|>", PLAIN({6, 5}),
+                 IDS(TOY_SPECIAL_A, 'x', '<', '|', 'a', '|', '>'));
+    check_marked(&toy, "<|a|>x<|a|>", PLAIN({0, 5}),
+                 IDS('<', '|', 'a', '|', '>', 'x', TOY_SPECIAL_A));
+    /* one byte of it is enough, the first or the last: a text cannot finish a token the
+     * template began, nor begin one it ends */
+    check_marked(&toy, "<|a|>", PLAIN({0, 1}), IDS('<', '|', 'a', '|', '>'));
+    check_marked(&toy, "<|a|>", PLAIN({4, 1}), IDS('<', '|', 'a', '|', '>'));
+    check_marked(&toy, "<|a|>", PLAIN({2, 1}), IDS('<', '|', 'a', '|', '>'));
+    /* a stretch beside it leaves it a token */
+    check_marked(&toy, "x<|a|>y", PLAIN({0, 1}, {6, 1}), IDS('x', TOY_SPECIAL_A, 'y'));
+    /* the longer token has a plain byte, the shorter one inside it has none */
+    check_marked(&toy, "<|a|>!", PLAIN({5, 1}), IDS(TOY_SPECIAL_A, '!'));
+    /* after one that stays text, the next is found */
+    check_marked(&toy, "<|a|><|a|>", PLAIN({1, 2}), IDS('<', '|', 'a', '|', '>', TOY_SPECIAL_A));
+    /* an empty stretch has no byte */
+    check_marked(&toy, "<|a|>", PLAIN({2, 0}), IDS(TOY_SPECIAL_A));
+    check_marked(&toy, "<|a|>", PLAIN({2, 0}, {3, 1}), IDS('<', '|', 'a', '|', '>'));
+    /* a user-defined token is one wherever it is written, as without parse_special */
+    check_marked(&toy, "<|user|>", PLAIN({0, 8}), IDS(TOY_USER));
+    /* merges go across a stretch's ends: it marks control tokens, it does not cut the text */
+    check_marked(&toy, "hello", PLAIN({2, 2}), IDS(TOY_HELLO));
+    /* the count without room for the ids */
+    RF_CHECK_UINT_EQ(rf_tokenize_marked(&toy.t, "<|a|>x", 6, PLAIN({0, 5}), nullptr, 0), 6);
+    RF_CHECK_UINT_EQ(rf_tokenize_marked(&toy.t, "", 0, nullptr, 0, nullptr, 0), 0);
+    toy_close(&toy);
+}
+
+/*
+ * The model of rf_tokenize_marked, written the long way: each special token, longest first,
+ * takes its occurrences left to right where no byte is taken yet and, for a control token,
+ * none is in a plain stretch; what is left between them is tokenized as text.
+ */
+enum {
+    MODEL_TEXT = 96
+};
+
+struct model {
+    int owner[MODEL_TEXT]; /* which of toy_special a byte is of, or -1 */
+    bool plain[MODEL_TEXT];
+};
+
+enum {
+    MODEL_USER = 2 /* toy_special's user-defined token: TOY_USER */
+};
+
+/* toy_special[which] takes its occurrences in the n bytes of text. */
+static void model_take(struct model *m, const char *text, size_t n, int which)
+{
+    const char *spelled = toy_special[which];
+    const size_t len = strlen(spelled);
+    for (size_t i = 0; i + len <= n;) {
+        bool takes = memcmp(text + i, spelled, len) == 0;
+        for (size_t j = i; takes && j < i + len; j++) {
+            takes = m->owner[j] < 0 && (which == MODEL_USER || !m->plain[j]);
+        }
+        for (size_t j = i; takes && j < i + len; j++) {
+            m->owner[j] = which;
+        }
+        i += takes ? len : 1;
+    }
+}
+
+static size_t marked_model(const struct toy *toy, const char *text, size_t n,
+                           const struct rf_span *plain, size_t n_plain, int32_t *out,
+                           size_t capacity)
+{
+    static_assert(TOY_SPECIAL_A + MODEL_USER == TOY_USER);
+    struct model m = {0};
+    if (!RF_CHECK(n <= MODEL_TEXT)) {
+        return SIZE_MAX;
+    }
+    for (size_t i = 0; i < n; i++) {
+        m.owner[i] = -1;
+    }
+    for (size_t k = 0; k < n_plain; k++) {
+        for (size_t i = plain[k].start; i < plain[k].start + plain[k].size && i < n; i++) {
+            m.plain[i] = true;
+        }
+    }
+    for (int which = MODEL_USER; which >= 0; which--) { /* the longest first */
+        model_take(&m, text, n, which);
+    }
+    size_t count = 0;
+    for (size_t i = 0; i < n;) {
+        size_t end = i;
+        if (count >= capacity) {
+            rf_test_fail(__FILE__, __LINE__, "the model's ids do not fit");
+            return SIZE_MAX;
+        }
+        if (m.owner[i] >= 0) {
+            out[count++] = TOY_SPECIAL_A + m.owner[i];
+            end = i + strlen(toy_special[m.owner[i]]);
+        } else {
+            while (end < n && m.owner[end] < 0) {
+                end++;
+            }
+            const size_t made =
+                rf_tokenize(&toy->t, text + i, end - i, false, out + count, capacity - count);
+            if (made > capacity - count) {
+                rf_test_fail(__FILE__, __LINE__, "the model's ids do not fit");
+                return SIZE_MAX;
+            }
+            count += made;
+        }
+        i = end;
+    }
+    return count;
+}
+
+/*
+ * Any text of the toy's words, special tokens and pieces of them, with any plain stretches:
+ * rf_tokenize_marked gives the model's ids. With no stretch that is rf_tokenize with
+ * parse_special, with one over the whole text rf_tokenize without.
+ */
+RF_PROPERTY(marked_stretches_keep_control_tokens_text, 600)
+{
+    struct toy toy;
+    char error[128];
+    RF_REQUIRE(toy_open(&toy, (struct toy_options){0}, error, sizeof error));
+    static const char *const pieces[] = {"he",     "hello",    " w",  "<|a|>", "<|a|>", "<|a|>!",
+                                         "<|a|>!", "<|user|>", "<|a", "|>",    "!",     "<"};
+    char text[96] = "";
+    size_t n = 0;
+    const size_t parts = rf_gen_length(gen, 14);
+    for (size_t p = 0; p < parts; p++) {
+        const char *s = pieces[rf_gen_below(gen, sizeof pieces / sizeof *pieces)];
+        const size_t len = strlen(s);
+        if (n + len < sizeof text) {
+            memcpy(text + n, s, len + 1);
+            n += len;
+        }
+    }
+    /* up to four stretches in order, some empty, some touching, the last maybe past the end */
+    struct rf_span plain[4];
+    size_t n_plain = rf_gen_below(gen, 5);
+    size_t at = 0;
+    for (size_t k = 0; k < n_plain; k++) {
+        at += rf_gen_below(gen, 9);
+        plain[k] = (struct rf_span){at, rf_gen_below(gen, 8)};
+        at += plain[k].size;
+    }
+    const unsigned kind = (unsigned)rf_gen_below(gen, 8);
+    if (kind == 0) {
+        n_plain = 0;
+    } else if (kind == 1) {
+        plain[0] = (struct rf_span){0, n + rf_gen_below(gen, 2)};
+        n_plain = 1;
+    }
+    int32_t got[96];
+    int32_t want[96];
+    const size_t count = rf_tokenize_marked(&toy.t, text, n, plain, n_plain, got, 96);
+    const size_t model = marked_model(&toy, text, n, plain, n_plain, want, 96);
+    if (RF_CHECK_UINT_EQ(count, model)) {
+        RF_CHECK_MEM_EQ(got, want, count * sizeof *got);
+    }
+    if (kind < 2) {
+        const size_t plainly = rf_tokenize(&toy.t, text, n, kind == 0, want, 96);
+        if (RF_CHECK_UINT_EQ(count, plainly)) {
+            RF_CHECK_MEM_EQ(got, want, count * sizeof *got);
+        }
     }
     toy_close(&toy);
 }

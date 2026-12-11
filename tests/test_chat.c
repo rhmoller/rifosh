@@ -48,6 +48,22 @@ void *wrapped_realloc(void *p, size_t size)
 }
 // NOLINTEND(misc-use-internal-linkage)
 
+/* The prompt's plain stretches are not empty, inside the text, and in order. */
+static bool plain_in_order(const struct rf_chat_prompt *p)
+{
+    size_t n = 0;
+    const struct rf_span *plain = rf_chat_prompt_plain(p, &n);
+    size_t end = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (plain[i].size == 0 || plain[i].start < end ||
+            plain[i].start + plain[i].size > p->text.length) {
+            return false;
+        }
+        end = plain[i].start + plain[i].size;
+    }
+    return true;
+}
+
 /* Every case of a fixture file through rf_chat_render; how many cases and refusals. */
 static void match_fixtures(const char *path, enum rf_chat_format format, unsigned *n_cases,
                            unsigned *n_errors)
@@ -66,22 +82,26 @@ static void match_fixtures(const char *path, enum rf_chat_format format, unsigne
     unsigned errors = 0;
     for (const struct rf_json *c = doc.root->first; c != nullptr; c = c->next, cases++) {
         const struct rf_json *want = rf_json_string(rf_json_get(c, "prompt"));
-        struct rf_buf got = {0};
+        struct rf_chat_prompt prompt = {0};
+        const struct rf_buf *got = &prompt.text;
         error[0] = '\0';
         const bool ok =
-            rf_chat_render(format, rf_json_get(c, "request"), &got, error, sizeof error);
+            rf_chat_render(format, rf_json_get(c, "request"), &prompt, error, sizeof error);
         if (want == nullptr) {
             errors++;
             if (!RF_CHECK(!ok)) {
                 (void)fprintf(stderr, "  case %u rendered, the template refuses it: %s\n", cases,
-                              rf_buf_str(&got));
+                              rf_buf_str(got));
             }
-        } else if (!RF_CHECK(ok && got.length == want->length &&
-                             memcmp(rf_buf_str(&got), want->text, want->length) == 0)) {
+        } else if (!RF_CHECK(ok && got->length == want->length &&
+                             memcmp(rf_buf_str(got), want->text, want->length) == 0)) {
             (void)fprintf(stderr, "  case %u (%s)\n    got  %s\n    want %s\n", cases, error,
-                          rf_buf_str(&got), want->text);
+                          rf_buf_str(got), want->text);
         }
-        rf_buf_free(&got);
+        if (ok) {
+            RF_CHECK(plain_in_order(&prompt));
+        }
+        rf_chat_prompt_free(&prompt);
     }
     *n_cases = cases;
     *n_errors = errors;
@@ -105,6 +125,224 @@ RF_TEST(qwen4_prompts_match_the_template)
     match_fixtures(RIFOSH_TEST_DATA_DIR "/chat_qwen4.json", RF_CHAT_QWEN4, &cases, &errors);
     RF_CHECK(cases >= 50);
     RF_CHECK(errors >= 10);
+}
+
+/* ------------------------------------------------ the request's own text */
+
+/* How often `word` is written in the prompt; with `template_only`, counting only where none of
+ * its bytes is in a plain stretch. */
+static size_t written(const struct rf_chat_prompt *p, const char *word, bool template_only)
+{
+    size_t n_plain = 0;
+    const struct rf_span *plain = rf_chat_prompt_plain(p, &n_plain);
+    const char *text = rf_buf_str(&p->text);
+    const size_t len = strlen(word);
+    size_t count = 0;
+    for (const char *at = strstr(text, word); at != nullptr; at = strstr(at + 1, word)) {
+        const size_t start = (size_t)(at - text);
+        bool in_plain = false;
+        for (size_t i = 0; i < n_plain; i++) {
+            in_plain = in_plain ||
+                       (plain[i].start < start + len && start < plain[i].start + plain[i].size);
+        }
+        count += !(template_only && in_plain);
+    }
+    return count;
+}
+
+/* `request` (JSON) with every @ replaced by `word`, rendered: the caller frees the prompt. */
+static bool render_with(enum rf_chat_format format, const char *request, const char *word,
+                        struct rf_chat_prompt *out)
+{
+    struct rf_buf json = {0};
+    for (const char *c = request; *c != '\0'; c++) {
+        if (*c == '@') {
+            rf_buf_append_str(&json, word);
+        } else {
+            rf_buf_append_char(&json, *c);
+        }
+    }
+    struct rf_json_doc doc;
+    char error[256] = "";
+    bool ok = rf_json_parse(rf_buf_str(&json), json.length, &doc, error, sizeof error);
+    if (ok) {
+        ok = rf_chat_render(format, doc.root, out, error, sizeof error);
+        rf_json_free(&doc);
+    }
+    if (!ok) {
+        rf_test_fail(__FILE__, __LINE__, "%s: %s", word, error);
+    }
+    rf_buf_free(&json);
+    return ok;
+}
+
+/*
+ * A request with `word` in every place that is the client's to write, against the same
+ * request with a harmless word there: the template writes the control token `word` as often
+ * in both, and every other time it is written, it is in a plain stretch. So a client cannot
+ * write a control token, in any of those places.
+ */
+static void client_text_stays_text(enum rf_chat_format format, const char *request,
+                                   const char *const *words, size_t n_words)
+{
+    for (size_t w = 0; w < n_words; w++) {
+        struct rf_chat_prompt hostile = {0};
+        struct rf_chat_prompt harmless = {0};
+        if (render_with(format, request, words[w], &hostile) &&
+            render_with(format, request, "x", &harmless)) {
+            RF_CHECK(plain_in_order(&hostile) && plain_in_order(&harmless));
+            const size_t templates = written(&harmless, words[w], false);
+            /* none of the template's own is marked plain */
+            RF_CHECK_UINT_EQ(written(&harmless, words[w], true), templates);
+            /* and the client's are all of the rest: there are some */
+            RF_CHECK_UINT_EQ(written(&hostile, words[w], true), templates);
+            if (!RF_CHECK(written(&hostile, words[w], false) > templates)) {
+                (void)fprintf(stderr, "  %s: %s\n", words[w], rf_buf_str(&hostile.text));
+            }
+        }
+        rf_chat_prompt_free(&hostile);
+        rf_chat_prompt_free(&harmless);
+    }
+}
+
+/* Every place a client writes: a system prompt, tools (name, description, parameters), text as
+ * a string and as parts, reasoning, a call's name and arguments (an object, and JSON in a
+ * string), a tool's answer, and for Inkling the names in a message's header. */
+static const char everywhere[] =
+    "{\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"t@\",\"description\":\"d@\","
+    "\"parameters\":{\"type\":\"object\",\"properties\":{\"p@\":{\"type\":\"string\","
+    "\"description\":\"q@\"}}}}}],"
+    "\"messages\":["
+    "{\"role\":\"system\",\"content\":\"s@\"},"
+    "{\"role\":\"user\",\"content\":\"u@ and @\"},"
+    "{\"role\":\"assistant\",\"reasoning_content\":\" r@ \",\"content\":\" a@ \","
+    "\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"t@\","
+    "\"arguments\":{\"k@\":\"v@\",\"n\":[\"w@\"]}}}]},"
+    "{\"role\":\"tool\",\"tool_call_id\":\"c1\",\"content\":\"o@\"},"
+    "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"p@\"},"
+    "{\"type\":\"text\",\"text\":\"@\"}]},"
+    "{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"c2\","
+    "\"type\":\"function\",\"function\":{\"name\":\"t@\","
+    "\"arguments\":\"{\\\"j@\\\": \\\"z@\\\"}\"}}]},"
+    "{\"role\":\"tool\",\"name\":\"h@\",\"content\":\"o@\"},"
+    "{\"role\":\"user\",\"content\":\"@\"}]}";
+
+RF_TEST(a_control_token_a_client_writes_is_in_a_plain_stretch)
+{
+    static const char *const words[] = {"<|end_message|>",
+                                        "<|message_system|>",
+                                        "<|message_model|>",
+                                        "<|content_text|>",
+                                        "<|content_thinking|>",
+                                        "<|content_invoke_tool_json|>",
+                                        "<|content_model_end_sampling|>"};
+    client_text_stays_text(RF_CHAT_INKLING, everywhere, words, sizeof words / sizeof *words);
+}
+
+RF_TEST(qwen4_a_control_token_a_client_writes_is_in_a_plain_stretch)
+{
+    static const char *const words[] = {"<|im_end|>", "<|im_start|>", "<think>",
+                                        "</think>",   "<tool_call>",  "</tool_call>"};
+    client_text_stays_text(RF_CHAT_QWEN4, everywhere, words, sizeof words / sizeof *words);
+}
+
+/* The stretches themselves, for a small prompt of each format. */
+static void check_plain(enum rf_chat_format format, const char *request, const char *want_text,
+                        const struct rf_span *want, size_t n_want)
+{
+    struct rf_chat_prompt p = {0};
+    if (render_with(format, request, "", &p)) {
+        size_t n = 0;
+        const struct rf_span *plain = rf_chat_prompt_plain(&p, &n);
+        RF_CHECK_STR_EQ(rf_buf_str(&p.text), want_text);
+        if (RF_CHECK_UINT_EQ(n, n_want) && want != nullptr) {
+            for (size_t i = 0; i < n; i++) {
+                RF_CHECK_UINT_EQ(plain[i].start, want[i].start);
+                RF_CHECK_UINT_EQ(plain[i].size, want[i].size);
+            }
+        }
+    }
+    rf_chat_prompt_free(&p);
+}
+
+#define SPANS(...)                                                                                 \
+    ((const struct rf_span[]){__VA_ARGS__}),                                                       \
+        sizeof((const struct rf_span[]){__VA_ARGS__}) / sizeof(struct rf_span)
+
+RF_TEST(plain_stretches_are_the_requests_text)
+{
+    /* the text of a message; the trimmed reasoning and content of an assistant's, each a
+     * stretch of what stays; parts are written one after another, in one stretch */
+    check_plain(RF_CHAT_QWEN4,
+                "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"},"
+                "{\"role\":\"assistant\",\"reasoning_content\":\"  r \",\"content\":\" ab \"},"
+                "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"c\"},\"d\"]}]}",
+                "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n"
+                "<|im_start|>user\nhi<|im_end|>\n"
+                "<|im_start|>assistant\n<think>r</think>ab<|im_end|>\n"
+                "<|im_start|>user\ncd<|im_end|>\n"
+                "<|im_start|>assistant\n<think>",
+                SPANS({79, 2}, {121, 1}, {130, 2}, {160, 2}));
+    /* an empty message leaves no stretch */
+    check_plain(RF_CHAT_QWEN4, "{\"messages\":[{\"role\":\"user\",\"content\":\"\"}]}",
+                "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n"
+                "<|im_start|>user\n<|im_end|>\n<|im_start|>assistant\n<think>",
+                nullptr, 0);
+    /* Inkling: the text, and the name in an assistant's header before each of its blocks */
+    check_plain(RF_CHAT_INKLING,
+                "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"},"
+                "{\"role\":\"assistant\",\"name\":\"bo\",\"content\":\"yo\"}]}",
+                "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>"
+                "<|message_user|><|content_text|>hi<|end_message|>"
+                "<|message_model|>bo<|content_text|>yo<|end_message|>"
+                "<|content_model_end_sampling|>",
+                SPANS({107, 2}, {141, 2}, {159, 2}));
+}
+
+/* A prompt that comes out without memory for all of it, text or stretches, is refused: one
+ * that is not refused is the whole prompt, with every stretch. */
+static void a_prompt_short_of_memory_is_refused(enum rf_chat_format format)
+{
+    struct rf_buf json = {0};
+    for (const char *c = everywhere; *c != '\0'; c++) {
+        rf_buf_append_char(&json, *c == '@' ? 'x' : *c);
+    }
+    struct rf_json_doc doc;
+    char error[256] = "";
+    RF_REQUIRE(rf_json_parse(rf_buf_str(&json), json.length, &doc, error, sizeof error));
+    struct rf_chat_prompt want = {0};
+    RF_REQUIRE(rf_chat_render(format, doc.root, &want, error, sizeof error));
+    long refused = 0;
+    for (long k = 0;; k++) {
+        struct rf_chat_prompt got = {0};
+        mallocs = 0;
+        fail_at = k;
+        const bool ok = rf_chat_render(format, doc.root, &got, error, sizeof error);
+        fail_at = -1;
+        const bool reached = mallocs > k;
+        if (!ok) {
+            refused++;
+        } else {
+            RF_CHECK_STR_EQ(rf_buf_str(&got.text), rf_buf_str(&want.text));
+            if (RF_CHECK_UINT_EQ(got.plain.length, want.plain.length)) {
+                RF_CHECK_MEM_EQ(got.plain.data, want.plain.data, want.plain.length);
+            }
+        }
+        rf_chat_prompt_free(&got);
+        if (!reached) {
+            break;
+        }
+    }
+    RF_CHECK(refused > 3);
+    rf_chat_prompt_free(&want);
+    rf_json_free(&doc);
+    rf_buf_free(&json);
+}
+
+RF_TEST(prompts_short_of_memory_are_refused)
+{
+    a_prompt_short_of_memory_is_refused(RF_CHAT_INKLING);
+    a_prompt_short_of_memory_is_refused(RF_CHAT_QWEN4);
 }
 
 /* ------------------------------------------------ the output stream */

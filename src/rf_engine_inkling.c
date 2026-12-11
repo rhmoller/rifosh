@@ -14,6 +14,7 @@
 #include "rf_inkling_ops.h"
 #include "rf_inkling_spec.h"
 #include "rf_model.h"
+#include "rf_quant.h"
 #include "rf_spec.h"
 #include "rf_tokenizer.h"
 
@@ -92,9 +93,14 @@ static bool open_model(struct rf_engine *e, char *error, size_t error_size)
                                           .tier_tail = e->o.tier_tail,
                                           .features = k->dm != nullptr,
                                           .feature_visits = {5, 23, 41, RF_VISITS}};
-    if (!rf_forward_create(k->m, &fo, &k->f) ||
-        (k->dm != nullptr && !rf_draft_create(k->dm, k->m, e->o.context, &k->d))) {
+    if (!rf_forward_create(k->m, &fo, &k->f)) {
         return fail(error, error_size, "cannot set up the forward pass");
+    }
+    if (k->dm != nullptr && k->m->output.type != RF_Q6_K) {
+        return fail(error, error_size, "the drafter reads the model's output.weight as q6_K");
+    }
+    if (k->dm != nullptr && !rf_draft_create(k->dm, k->m, e->o.context, &k->d)) {
+        return fail(error, error_size, "cannot set up the drafter");
     }
     e->eos = e->specials.eos;
     e->drafter = k->d != nullptr;
@@ -127,9 +133,15 @@ static bool draft_in_step(const void *impl)
     return k->d == nullptr || rf_draft_position(k->d) == rf_forward_position(k->f);
 }
 
+/* The drafter too: its caches are of the tokens that go, and it is in step with the pass
+ * again only once it has been given what the pass takes next (draft_in_step). */
 static bool reset(void *impl)
 {
-    return rf_forward_reset(of(impl)->f);
+    const struct inkling *k = of(impl);
+    if (k->d != nullptr) {
+        rf_draft_reset(k->d);
+    }
+    return rf_forward_reset(k->f);
 }
 
 /* In passes of up to RF_PREFILL_MAX tokens. */
@@ -171,6 +183,7 @@ const struct rf_engine_model rf_engine_inkling = {
     .architecture = "inkling2_loop",
     .n_draft = RF_INKLING_SPEC_N_DRAFT,
     .p_min = RF_INKLING_SPEC_P_MIN,
+    .n_draft_max = RF_DRAFT_BLOCK - 1,
     .open = open_model,
     .close = close_model,
     .position = position,

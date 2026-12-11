@@ -45,12 +45,21 @@ static void render(const uint8_t *data, size_t size)
     }
     const enum rf_chat_format formats[] = {RF_CHAT_INKLING, RF_CHAT_QWEN4};
     for (size_t f = 0; f < sizeof formats / sizeof formats[0]; f++) {
-        struct rf_buf out = {0};
+        struct rf_chat_prompt out = {0};
         char error[128] = "";
         if (rf_chat_render(formats[f], doc.root, &out, error, sizeof error)) {
-            FUZZ_ASSERT(error[0] == '\0' && !out.failed);
+            FUZZ_ASSERT(error[0] == '\0' && !out.text.failed && !out.plain.failed);
+            /* the plain stretches: not empty, in the text, in order */
+            size_t n = 0;
+            const struct rf_span *plain = rf_chat_prompt_plain(&out, &n);
+            size_t end = 0;
+            for (size_t i = 0; i < n; i++) {
+                FUZZ_ASSERT(plain[i].size > 0 && plain[i].start >= end);
+                end = plain[i].start + plain[i].size;
+                FUZZ_ASSERT(end <= out.text.length);
+            }
         }
-        rf_buf_free(&out);
+        rf_chat_prompt_free(&out);
     }
     rf_json_free(&doc);
 }

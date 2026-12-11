@@ -74,6 +74,14 @@ struct rf_weight rf_loader_matrix(struct rf_loader *l, const char *name, uint64_
 size_t rf_loader_data_size(const struct rf_gguf *g);
 
 /*
+ * Copies tensor t's bytes from the file to device memory at `to` (t->size bytes), as
+ * rf_loader_copy copies the rest: through pinned memory of its own, letting go of the file's
+ * pages. For a host tensor the device needs for a while (to make something else of it).
+ * False, and l failed, on a HIP error.
+ */
+bool rf_loader_upload(struct rf_loader *l, const struct rf_gguf_tensor *t, void *to);
+
+/*
  * Allocates device memory for the data section without l->host's tensors, *size bytes, and
  * copies it there: l->device, which the caller frees with hipFree, also after a failure. A
  * host tensor is left out with the padding after it, so that every other tensor is as aligned

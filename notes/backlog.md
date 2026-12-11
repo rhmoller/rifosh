@@ -202,13 +202,13 @@ All but the last from [DFlash2](2026-12-10-dflash2.md#open-questions-and-next-st
 ## Architecture
 
 All from the [architecture review](2026-12-11-architecture-review.md), which has the design
-(2.1) and the order (5). None of it is started.
+(2.1) and the order (5). The bugs are handled; the rest is not started.
 
-- **The bugs it lists** (section 4). Four were read again in the source and hold: Inkling's
-  `token_embd` goes to the device though only the host reads it (~260 MiB by its shape); the
-  engine's reset of Inkling leaves the drafter as it was; the server parses special tokens in
-  user text; Qwen4's rewind can move forward. None is run or fixed. The others are not
-  rechecked.
+- **The bugs it lists** (section 4) are done but for three without a test: the refusal of
+  loop controllers that are not F32, of an `output.weight` that is not Q6_K under the drafter,
+  and the two loaders' out-of-memory message. Each needs a model file or a failing `calloc`;
+  the toy family below would give them one. Three claims did not hold and changed nothing.
+  ([entry](2026-12-11-review-bugs.md#open-questions-and-next-steps))
 - **Seams and tools** (phase 0): the families handed to the engine, the engine and server in
   the host-only library, a toy family and a suite every family passes, a check that every
   launcher has a GPU test, a script that alternates two binaries, one from a trace to the

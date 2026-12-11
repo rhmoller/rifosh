@@ -17,6 +17,36 @@ static void append(struct rf_buf *b, const struct rf_json *s)
     rf_buf_append(b, s->text, s->length);
 }
 
+/* ---------------------------------------------------------------- the request's own text */
+
+const struct rf_span *rf_chat_prompt_plain(const struct rf_chat_prompt *p, size_t *count)
+{
+    *count = p->plain.length / sizeof(struct rf_span);
+    return (const struct rf_span *)(const void *)p->plain.data; /* (from malloc: aligned) */
+}
+
+void rf_chat_prompt_free(struct rf_chat_prompt *p)
+{
+    rf_buf_free(&p->text);
+    rf_buf_free(&p->plain);
+}
+
+void rf_chat_plain_end(struct rf_chat_prompt *p, size_t from)
+{
+    if (p->text.length > from) {
+        const struct rf_span span = {from, p->text.length - from};
+        rf_buf_append(&p->plain, (const char *)&span, sizeof span);
+    }
+}
+
+/* The text of string s, the request's own, into the prompt. */
+static void append_plain(struct rf_chat_prompt *p, const struct rf_json *s)
+{
+    const size_t from = plain_begin(p);
+    append(&p->text, s);
+    rf_chat_plain_end(p, from);
+}
+
 /* `a == b` for the scalars a client sends as ids. */
 static bool same_value(const struct rf_json *a, const struct rf_json *b)
 {
@@ -105,14 +135,16 @@ static bool effort_message(const struct rf_json *eff, struct rf_buf *out, char *
 /* ---------------------------------------------------------------- tools */
 
 /* {{ tool_state.specs | tojson(sort_keys=true, separators=(",", ":")) }} */
-static bool tool_declarations(const struct rf_json *tools, struct rf_buf *out, char *error,
+static bool tool_declarations(const struct rf_json *tools, struct rf_chat_prompt *p, char *error,
                               size_t error_size)
 {
     const struct rf_json_style style = {.sort_keys = true, .compact = true};
+    struct rf_buf *out = &p->text;
     rf_buf_append_str(out, "<|message_system|>tool_declare<|content_xml|>[");
     if (tools->type != RF_JSON_ARRAY) {
         return fail(error, error_size, "tools must be an array");
     }
+    const size_t from = plain_begin(p); /* the declarations: the tools' own JSON */
     for (const struct rf_json *tool = tools->first; tool != nullptr; tool = tool->next) {
         const struct rf_json *fn = rf_json_get(tool, "function");
         fn = fn != nullptr ? fn : tool;
@@ -145,6 +177,7 @@ static bool tool_declarations(const struct rf_json *tools, struct rf_buf *out, c
         }
         rf_buf_append_char(out, '}');
     }
+    rf_chat_plain_end(p, from);
     rf_buf_append_str(out, "]");
     rf_buf_append_str(out, end_message);
     return true;
@@ -195,9 +228,10 @@ static bool sorted_args(const struct rf_json *args, struct rf_buf *out)
 
 /* One assistant tool call: <|message_model|>NAME<|content_invoke_tool_json|>{"name":..,"args":..}
  */
-static bool tool_call(const struct rf_json *message, const struct rf_json *tc, struct rf_buf *out,
-                      char *error, size_t error_size)
+static bool tool_call(const struct rf_json *message, const struct rf_json *tc,
+                      struct rf_chat_prompt *p, char *error, size_t error_size)
 {
+    struct rf_buf *out = &p->text;
     const struct rf_json *fn = rf_json_get(tc, "function");
     const struct rf_json *name = rf_json_get(fn, "name");
     if (!is_string(name)) {
@@ -220,12 +254,15 @@ static bool tool_call(const struct rf_json *message, const struct rf_json *tc, s
         return fail(error, error_size, "tool call arguments must be an object");
     }
     rf_buf_append_str(out, "<|message_model|>");
-    append(out, name);
-    rf_buf_append_str(out, "<|content_invoke_tool_json|>{\"name\":");
+    append_plain(p, name);
+    rf_buf_append_str(out, "<|content_invoke_tool_json|>");
+    const size_t from = plain_begin(p); /* the call: its name and arguments as JSON */
+    rf_buf_append_str(out, "{\"name\":");
     rf_json_write_string(out, name->text, name->length);
     rf_buf_append_str(out, ",\"args\":{");
     const bool ok = !truthy(args) || sorted_args(args, out);
     rf_buf_append_str(out, "}}");
+    rf_chat_plain_end(p, from);
     rf_buf_append_str(out, end_message);
     rf_json_free(&parsed);
     if (!ok) {
@@ -236,17 +273,35 @@ static bool tool_call(const struct rf_json *message, const struct rf_json *tc, s
 
 /* ---------------------------------------------------------------- messages */
 
+/* A message's header, which opens each of its blocks: the role token, then from `name` on the
+ * names, which are the request's own text. */
+struct head {
+    struct rf_buf text;
+    size_t name;
+};
+
+/* The header into the prompt, its names marked plain. */
+static void append_head(struct rf_chat_prompt *p, const struct head *h)
+{
+    rf_buf_append(&p->text, rf_buf_str(&h->text), h->name);
+    const size_t from = plain_begin(p);
+    rf_buf_append(&p->text, rf_buf_str(&h->text) + h->name, h->text.length - h->name);
+    rf_chat_plain_end(p, from);
+}
+
 /* The header: the role token, a tool's name (given, or of the call it answers: every call with
  * that id, as the template appends them) or an assistant's name. */
-static bool header(const struct rf_json *messages, const struct rf_json *message,
-                   struct rf_buf *out, char *error, size_t error_size)
+static bool header(const struct rf_json *messages, const struct rf_json *message, struct head *h,
+                   char *error, size_t error_size)
 {
+    struct rf_buf *out = &h->text;
     const struct rf_json *role = rf_json_get(message, "role");
     const char *token = role_token(role);
     if (token == nullptr) {
         return fail(error, error_size, "Unknown message role");
     }
     rf_buf_append_str(out, token);
+    h->name = out->length; /* (0 if there was no memory for the token) */
     const struct rf_json *name = rf_json_get(message, "name");
     const struct rf_json *id = rf_json_get(message, "tool_call_id");
     if ((string_is(role, "tool") || string_is(role, "assistant")) && truthy(name)) {
@@ -276,17 +331,18 @@ static bool header(const struct rf_json *messages, const struct rf_json *message
 }
 
 /* One content part as a block of its own (header: the message's header). */
-static bool content_part(const struct rf_json *part, const char *head, size_t head_length,
-                         struct rf_buf *out, char *error, size_t error_size)
+static bool content_part(const struct rf_json *part, const struct head *head,
+                         struct rf_chat_prompt *p, char *error, size_t error_size)
 {
+    struct rf_buf *out = &p->text;
     const struct rf_json *type = rf_json_get(part, "type");
     if (is_string(part) || type == nullptr || string_is(type, "text") ||
         string_is(type, "input_text")) {
         const struct rf_json *text = is_string(part) ? part : rf_json_get(part, "text");
-        rf_buf_append(out, head, head_length);
+        append_head(p, head);
         rf_buf_append_str(out, "<|content_text|>");
         if (is_string(text)) {
-            append(out, text);
+            append_plain(p, text);
         }
         rf_buf_append_str(out, end_message);
         return true;
@@ -303,13 +359,15 @@ static bool content_part(const struct rf_json *part, const char *head, size_t he
 }
 
 /* The content: a text block (empty too when text_anyway), or a block per part. */
-static bool message_content(const struct rf_json *content, bool text_anyway, const char *head,
-                            size_t head_length, struct rf_buf *out, char *error, size_t error_size)
+static bool message_content(const struct rf_json *content, bool text_anyway,
+                            const struct head *head, struct rf_chat_prompt *p, char *error,
+                            size_t error_size)
 {
+    struct rf_buf *out = &p->text;
     if (is_string(content) && (content->length > 0 || text_anyway)) {
-        rf_buf_append(out, head, head_length);
+        append_head(p, head);
         rf_buf_append_str(out, "<|content_text|>");
-        append(out, content);
+        append_plain(p, content);
         rf_buf_append_str(out, end_message);
         return true;
     }
@@ -320,7 +378,7 @@ static bool message_content(const struct rf_json *content, bool text_anyway, con
         return fail(error, error_size, "message content must be a string or a list of parts");
     }
     for (const struct rf_json *part = content->first; part != nullptr; part = part->next) {
-        if (!content_part(part, head, head_length, out, error, error_size)) {
+        if (!content_part(part, head, p, error, error_size)) {
             return false;
         }
     }
@@ -328,9 +386,10 @@ static bool message_content(const struct rf_json *content, bool text_anyway, con
 }
 
 /* The message's thinking, text blocks and tool calls. */
-static bool message_body(const struct rf_json *message, const char *head, size_t head_length,
-                         struct rf_buf *out, char *error, size_t error_size)
+static bool message_body(const struct rf_json *message, const struct head *head,
+                         struct rf_chat_prompt *p, char *error, size_t error_size)
 {
+    struct rf_buf *out = &p->text;
     const bool assistant = string_is(rf_json_get(message, "role"), "assistant");
     const struct rf_json *reasoning = rf_json_get(message, "reasoning_content");
     const struct rf_json *content = rf_json_get(message, "content");
@@ -339,13 +398,13 @@ static bool message_body(const struct rf_json *message, const char *head, size_t
         if (!is_string(reasoning)) {
             return fail(error, error_size, "reasoning_content must be a string");
         }
-        rf_buf_append(out, head, head_length);
+        append_head(p, head);
         rf_buf_append_str(out, "<|content_thinking|>");
-        append(out, reasoning);
+        append_plain(p, reasoning);
         rf_buf_append_str(out, end_message);
     }
     const bool text_anyway = !(assistant && (truthy(calls) || truthy(reasoning)));
-    if (!message_content(content, text_anyway, head, head_length, out, error, error_size)) {
+    if (!message_content(content, text_anyway, head, p, error, error_size)) {
         return false;
     }
     if (assistant && truthy(calls)) {
@@ -353,7 +412,7 @@ static bool message_body(const struct rf_json *message, const char *head, size_t
             return fail(error, error_size, "tool_calls must be an array");
         }
         for (const struct rf_json *tc = calls->first; tc != nullptr; tc = tc->next) {
-            if (!tool_call(message, tc, out, error, error_size)) {
+            if (!tool_call(message, tc, p, error, error_size)) {
                 return false;
             }
         }
@@ -375,20 +434,21 @@ static const struct rf_json *effort_of(const struct rf_json *request)
     return eff;
 }
 
-static bool render_inkling(const struct rf_json *request, struct rf_buf *out, char *error,
+static bool render_inkling(const struct rf_json *request, struct rf_chat_prompt *p, char *error,
                            size_t error_size)
 {
+    struct rf_buf *out = &p->text;
     const struct rf_json *messages = rf_json_get(request, "messages");
     if (messages == nullptr || messages->type != RF_JSON_ARRAY) {
         return fail(error, error_size, "messages must be an array");
     }
     const struct rf_json *tools = rf_json_get(request, "tools");
-    if (truthy(tools) && !tool_declarations(tools, out, error, error_size)) {
+    if (truthy(tools) && !tool_declarations(tools, p, error, error_size)) {
         return false;
     }
     const struct rf_json *eff = effort_of(request);
     bool effort_emitted = false;
-    struct rf_buf head = {0};
+    struct head head = {0};
     bool ok = true;
     for (const struct rf_json *m = messages->first; m != nullptr && ok; m = m->next) {
         if (role_token(rf_json_get(m, "role")) == nullptr) {
@@ -399,15 +459,15 @@ static bool render_inkling(const struct rf_json *request, struct rf_buf *out, ch
             ok = effort_message(eff, out, error, error_size);
             effort_emitted = true;
         }
-        rf_buf_truncate(&head, 0);
+        rf_buf_truncate(&head.text, 0);
         ok = ok && header(messages, m, &head, error, error_size) &&
-             message_body(m, rf_buf_str(&head), head.length, out, error, error_size);
+             message_body(m, &head, p, error, error_size);
     }
     if (ok && !effort_emitted) {
         ok = effort_message(eff, out, error, error_size);
     }
-    const bool failed = head.failed || out->failed;
-    rf_buf_free(&head);
+    const bool failed = head.text.failed || out->failed || p->plain.failed;
+    rf_buf_free(&head.text);
     if (ok && failed) {
         return fail(error, error_size, "out of memory");
     }
@@ -500,8 +560,8 @@ void rf_chat_stream_init(struct rf_chat_stream *s, const struct rf_chat_specials
     }
 }
 
-bool rf_chat_render(enum rf_chat_format format, const struct rf_json *request, struct rf_buf *out,
-                    char *error, size_t error_size)
+bool rf_chat_render(enum rf_chat_format format, const struct rf_json *request,
+                    struct rf_chat_prompt *out, char *error, size_t error_size)
 {
     if (format == RF_CHAT_QWEN4) {
         return rf_chat_render_qwen4(request, out, error, error_size);

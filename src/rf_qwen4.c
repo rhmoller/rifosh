@@ -341,12 +341,15 @@ static void narrow_routers(struct rf_loader *l, struct rf_qwen4_model *m, uint32
 bool rf_qwen4_load(const char *path, struct rf_qwen4_model **out, char *error, size_t error_size)
 {
     struct rf_qwen4_model *m = calloc(1, sizeof *m);
+    struct rf_loader l = {.g = m != nullptr ? &m->gguf : nullptr,
+                          .arch = "qwen4exp",
+                          .error = error,
+                          .error_size = error_size,
+                          .ok = true};
     if (m == nullptr) {
-        (void)snprintf(error, error_size, "out of memory");
+        rf_loader_fail(&l, "out of memory");
         return false;
     }
-    struct rf_loader l = {
-        .g = &m->gguf, .arch = "qwen4exp", .error = error, .error_size = error_size, .ok = true};
     if (!rf_gguf_open(path, &m->gguf, error, error_size)) {
         free(m);
         return false;

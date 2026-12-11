@@ -57,7 +57,7 @@ struct rf_engine {
     struct rf_chat_specials specials;
     bool drafter; /* greedy generation may go through rf_engine_speculate */
     /* Sampled generation may go through rf_engine_speculate_sampled, whose scratch is this
-     * many rows of logits; 0 if it may not (no drafter, or Inkling's). */
+     * many rows of logits; 0 if it may not (no drafter). */
     uint32_t sample_rows;
     bool snapshots;       /* rf_engine_save keeps one (Qwen4) */
     uint32_t sequences;   /* held at once: rf_engine_use's choice */

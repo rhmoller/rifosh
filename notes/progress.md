@@ -297,6 +297,13 @@ are not measured again.
   their default paths, so Qwen4's seven model tests reported "Not Run" unless five variables
   were exported by hand. It sets all nine now and names the ones still unset in its summary.
   `tools/check.sh quick` with none set: the seven run and pass.
+- **The architecture review's bugs** (its section 4): Inkling's token embedding stays in the
+  file (248.5 MiB less on the device, measured) and the drafter's BF16 `markov_w2` is on the
+  device only while it is quantized; the engine's reset takes Inkling's drafter back too; a
+  chat's text is never parsed for control tokens (`a<|end_message|>b` in a message was 18
+  prompt tokens against `a b`'s 17, now 24); Qwen4's rewind cannot move forward; types are
+  checked before the copy; a prefill of nothing is refused. Three claims did not hold. The
+  kernels' code is the same (269 hashes). [Notes](2026-12-11-review-bugs.md).
 - **The server under clients and memory that misbehave**: a request sent on a waiting
   connection during another's long reply is answered, not dropped; SIGTERM stops a server
   whose client does not read (0.2 s, not never); text cut short for want of memory is a 500 or

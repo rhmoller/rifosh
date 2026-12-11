@@ -161,6 +161,9 @@ if(RIFOSH_HIP)
     rifosh_add_model_test(test_spec model/test_spec.c)
     target_link_libraries(test_spec PRIVATE rifosh_gpu)
     set_tests_properties(test_spec PROPERTIES LABELS "model;gpu")
+    rifosh_add_model_test(test_engine model/test_engine.c)
+    target_link_libraries(test_engine PRIVATE rifosh_gpu)
+    set_tests_properties(test_engine PROPERTIES LABELS "model;gpu")
     # `rifosh serve` over HTTP, by a Python client (standard library only)
     find_package(Python3 COMPONENTS Interpreter)
     if(Python3_FOUND)
@@ -175,7 +178,7 @@ endif()
 # The tests that take most of the suite's time (seconds in release, minutes in the Debug
 # presets). Label: slow. `ctest -LE slow` leaves them out while iterating.
 if(RIFOSH_HIP)
-    set_property(TEST test_spec test_forward_batch test_golden_moe_gpu test_qwen4_qsa
+    set_property(TEST test_spec test_engine test_forward_batch test_golden_moe_gpu test_qwen4_qsa
         test_qwen4_spec test_qwen4_spec_dflash APPEND PROPERTY LABELS slow)
     if(TEST test_server)
         set_property(TEST test_server APPEND PROPERTY LABELS slow)

@@ -237,6 +237,15 @@ static bool upload(const struct rf_gguf *g, const uint8_t *from, size_t n, uint8
     return RF_HIP_CHECK(hipHostFree(pinned)) && ok;
 }
 
+bool rf_loader_upload(struct rf_loader *l, const struct rf_gguf_tensor *t, void *to)
+{
+    if (!upload(l->g, t->data, t->size, to)) {
+        rf_loader_fail(l, "copying a tensor to the device failed");
+        return false;
+    }
+    return true;
+}
+
 bool rf_loader_copy(struct rf_loader *l, size_t *size)
 {
     const struct rf_gguf *g = l->g;

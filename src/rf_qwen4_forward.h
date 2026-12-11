@@ -154,7 +154,8 @@ enum {
 /*
  * Takes back the end of the last pass (options.rewind): keeps its first `keep` tokens (1 to
  * the pass's n), as if it had been a pass of those alone; their logits stand. Only after a pass
- * of up to RF_QWEN4_BATCH_MAX tokens and before anything else but another rewind. False
+ * of up to RF_QWEN4_BATCH_MAX tokens and before anything else but another rewind, which
+ * keeps no more than this one did (a snapshot too ends it: rf_qwen4_forward_save). False
  * otherwise, and nothing changes.
  */
 [[nodiscard]] bool rf_qwen4_forward_rewind(struct rf_qwen4_forward *f, uint32_t keep);

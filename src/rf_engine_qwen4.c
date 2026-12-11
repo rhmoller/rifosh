@@ -127,7 +127,7 @@ static bool reset(void *impl)
 
 static bool prefill(void *impl, const int32_t *tokens, uint32_t n, float *logits, int32_t *argmax)
 {
-    return n == 0 || rf_qwen4_forward_prompt(of(impl)->f, tokens, n, logits, argmax);
+    return rf_qwen4_forward_prompt(of(impl)->f, tokens, n, logits, argmax);
 }
 
 static bool step(void *impl, int32_t token, float *logits, int32_t *argmax)

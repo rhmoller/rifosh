@@ -15,6 +15,12 @@ struct rf_buf {
     bool failed;
 };
 
+/* A stretch of a buffer or a text: `size` bytes from `start`. */
+struct rf_span {
+    size_t start;
+    size_t size;
+};
+
 void rf_buf_append(struct rf_buf *b, const char *bytes, size_t n);
 void rf_buf_append_str(struct rf_buf *b, const char *s);
 void rf_buf_append_char(struct rf_buf *b, char c);

@@ -77,7 +77,6 @@ struct rf_forward {
     float *arena;   /* per-batch scratch, ARENA_FLOATS * arena_tokens */
     size_t arena_used;
     uint32_t arena_tokens; /* RF_BATCH_MAX, grown to RF_PREFILL_MAX by the first prefill */
-    int32_t *zero_id;      /* a device 0: dense Q4_K runs as one "expert" of the MoE kernel */
     int32_t *ids;          /* the current visit's experts, RF_PREFILL_MAX x RF_EXPERTS_USED */
     float *expert_weights;
     float *logits;          /* RF_BATCH_MAX x RF_VOCAB_PADDED */
@@ -1506,7 +1505,6 @@ bool rf_forward_create(const struct rf_model *model, const struct rf_forward_opt
     void *hist = nullptr;
     void *back = nullptr;
     void *arena = nullptr;
-    void *zero = nullptr;
     void *ids = nullptr;
     void *weights = nullptr;
     void *logits = nullptr;
@@ -1536,7 +1534,6 @@ bool rf_forward_create(const struct rf_model *model, const struct rf_forward_opt
         RF_HIP_CHECK(hipMalloc(&hist, history_bytes())) &&
         RF_HIP_CHECK(hipMalloc(&back, backup_bytes())) &&
         RF_HIP_CHECK(hipMalloc(&arena, (size_t)ARENA_FLOATS * RF_BATCH_MAX * sizeof(float))) &&
-        RF_HIP_CHECK(hipMalloc(&zero, sizeof(int32_t))) &&
         RF_HIP_CHECK(hipMalloc(&ids, used * sizeof(int32_t))) &&
         RF_HIP_CHECK(hipMalloc(&weights, used * sizeof(float))) &&
         RF_HIP_CHECK(hipMalloc(&logits, (size_t)RF_BATCH_MAX * RF_VOCAB_PADDED * sizeof(float))) &&
@@ -1558,7 +1555,6 @@ bool rf_forward_create(const struct rf_model *model, const struct rf_forward_opt
     f->backup = back;
     f->arena = arena;
     f->arena_tokens = RF_BATCH_MAX;
-    f->zero_id = zero;
     f->ids = ids;
     f->expert_weights = weights;
     f->logits = logits;
@@ -1572,8 +1568,7 @@ bool rf_forward_create(const struct rf_model *model, const struct rf_forward_opt
     f->tier_scores = tier_scores;
     f->tier_threshold = tier_threshold;
     f->tier_tail = tier_tail;
-    ok = ok && RF_HIP_CHECK(hipMemset(f->zero_id, 0, sizeof(int32_t))) &&
-         RF_HIP_CHECK(hipMemset(f->counter, 0, COUNTERS * sizeof(uint32_t))) &&
+    ok = ok && RF_HIP_CHECK(hipMemset(f->counter, 0, COUNTERS * sizeof(uint32_t))) &&
          RF_HIP_CHECK(hipMemset(f->attn_counters, 0,
                                 (size_t)RF_ATTENTION_GROUPS * RF_HEADS_KV * sizeof(uint32_t))) &&
          rf_forward_reset(f);
@@ -1592,11 +1587,11 @@ void rf_forward_free(struct rf_forward *f)
     if (f == nullptr) {
         return;
     }
-    void *buffers[] = {
-        f->kv,          f->attn_scratch,   f->attn_counters, f->history,        f->backup,
-        f->arena,       f->zero_id,        f->ids,           f->expert_weights, f->logits,
-        f->argmax,      f->counter,        f->features,      f->groups,         f->tier.keys,
-        f->tier_scores, f->tier_threshold, f->tier_tail,     f->sorted};
+    void *buffers[] = {f->kv,        f->attn_scratch, f->attn_counters, f->history,
+                       f->backup,    f->arena,        f->ids,           f->expert_weights,
+                       f->logits,    f->argmax,       f->counter,       f->features,
+                       f->groups,    f->tier.keys,    f->tier_scores,   f->tier_threshold,
+                       f->tier_tail, f->sorted};
     for (size_t i = 0; i < sizeof buffers / sizeof buffers[0]; i++) {
         if (buffers[i] != nullptr) {
             (void)RF_HIP_CHECK(hipFree(buffers[i]));

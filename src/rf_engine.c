@@ -158,7 +158,7 @@ bool rf_engine_clone(struct rf_engine *e, uint32_t from)
 bool rf_engine_prefill(struct rf_engine *e, const int32_t *tokens, uint32_t n, float *logits,
                        int32_t *argmax)
 {
-    return e->model->prefill(e->impl, tokens, n, logits, argmax);
+    return n > 0 && e->model->prefill(e->impl, tokens, n, logits, argmax);
 }
 
 bool rf_engine_step(struct rf_engine *e, int32_t token, float *logits, int32_t *argmax)

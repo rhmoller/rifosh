@@ -71,11 +71,12 @@ static void load_loop_controls(struct rf_loader *l, int i, struct rf_layer *laye
         layer->ctrl_gain[c] = matrix(l, name, RF_LOOP_RANK, RF_HIDDEN, 1);
         (void)snprintf(name, sizeof name, "blk.%d.loop_%s_ctrl_forget.weight", i, names[c]);
         layer->ctrl_forget[c] = matrix(l, name, RF_LOOP_RANK, RF_HIDDEN, 1);
-        /* rf_loop_controller reads them as F32, as the stock files store them */
+        /* rf_loop_controller reads them as F32, as the stock files store them (checked in the
+         * checking pass too, where nothing is on the device yet) */
         const struct rf_weight *w[3] = {&layer->ctrl_down[c], &layer->ctrl_gain[c],
                                         &layer->ctrl_forget[c]};
         for (size_t j = 0; j < 3; j++) {
-            if (w[j]->data != nullptr && w[j]->type != RF_F32) {
+            if (w[j]->type != RF_F32) {
                 rf_loader_fail(l, "loop controller %d of layer %d is %s, not f32", c, i,
                                rf_qtype_name(w[j]->type));
             }
@@ -161,6 +162,7 @@ static void load_tensors(struct rf_loader *l, struct rf_model *m)
     if (embd != nullptr && embd->type != RF_Q4_K) {
         rf_loader_fail(l, "token_embd is not q4_K");
     }
+    l->host[0] = embd; /* read a row a token on the host: left out of the copy */
     m->token_embd = embd != nullptr ? embd->data : nullptr;
     m->token_embd_norm = rf_loader_vector(l, "token_embd_norm.weight", RF_HIDDEN, 1, false);
     m->output_res_query = rf_loader_vector(l, "output_res_query.weight", RF_HIDDEN, 1, false);
@@ -244,22 +246,22 @@ static void narrow_controls(struct rf_loader *l, struct rf_model *m)
 bool rf_model_load(const char *path, struct rf_model **out, char *error, size_t error_size)
 {
     struct rf_model *m = calloc(1, sizeof *m);
-    if (m == nullptr) {
-        (void)snprintf(error, error_size, "out of memory");
-        return false;
-    }
-    struct rf_loader l = {.g = &m->gguf,
+    struct rf_loader l = {.g = m != nullptr ? &m->gguf : nullptr,
                           .arch = "inkling2_loop",
                           .error = error,
                           .error_size = error_size,
                           .ok = true};
+    if (m == nullptr) {
+        rf_loader_fail(&l, "out of memory");
+        return false;
+    }
     if (!rf_gguf_open(path, &m->gguf, error, error_size)) {
         free(m);
         return false;
     }
     check_architecture(&l, m);
     if (l.ok) {
-        load_tensors(&l, m); /* the checking pass, before 16 GiB are copied */
+        load_tensors(&l, m); /* the checking pass, which also names the host tensor */
     }
     const bool copied = l.ok && rf_loader_copy(&l, &m->device_size);
     m->device = l.device;

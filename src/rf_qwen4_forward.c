@@ -1265,6 +1265,7 @@ bool rf_qwen4_forward_rewind(struct rf_qwen4_forward *f, uint32_t keep)
     }
     f->sq->pos = f->sq->last_pos + keep;
     f->sq->slot = (f->sq->last_slot + keep) % f->slots;
+    f->sq->last_n = keep; /* as if it had been a pass of those alone: no rewind takes more */
     return true;
 }
 
@@ -1308,6 +1309,9 @@ bool rf_qwen4_forward_token(struct rf_qwen4_forward *f, int32_t token, float *lo
 bool rf_qwen4_forward_draft(struct rf_qwen4_forward *f, int32_t next, uint32_t n, float p_min,
                             int32_t *drafts, uint32_t *made)
 {
+    if (drafts == nullptr || made == nullptr) {
+        return false;
+    }
     *made = 0;
     if (!f->o.drafter || !f->sq->ok || n == 0 || n > RF_QWEN4_DRAFT_MAX || next < 0 ||
         next >= RF_QWEN4_VOCAB || !(p_min >= 0.0f && p_min <= 1.0f) || f->sq->pos == 0) {

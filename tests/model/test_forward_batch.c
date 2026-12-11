@@ -256,6 +256,31 @@ RF_TEST(rewind_keeps_a_prefix_of_the_batch)
     free(want);
 }
 
+/* The embedding is read a row a token on the host, from the file: the device copy is the
+ * data section without it (260 MiB less). */
+RF_TEST(the_token_embedding_stays_in_the_file)
+{
+    const struct rf_model *m = load_model();
+    if (m == nullptr) {
+        return; /* (the load failed, and said so) */
+    }
+    const struct rf_gguf_tensor *embd = rf_gguf_find_tensor(&m->gguf, "token_embd.weight");
+    const struct rf_gguf_tensor *out = rf_gguf_find_tensor(&m->gguf, "output.weight");
+    if (embd == nullptr || out == nullptr) {
+        rf_test_fail(__FILE__, __LINE__, "the embedding or the output head is missing");
+        return;
+    }
+    RF_CHECK(m->token_embd == embd->data);
+    RF_CHECK_UINT_EQ(m->device_size,
+                     m->gguf.file_size - (size_t)(m->gguf.data - m->gguf.file) - embd->size);
+    /* the tensor after it is where the kernels read it: the output head, by its last bytes */
+    RF_REQUIRE(out->size >= 64);
+    uint8_t got[64];
+    RF_REQUIRE(RF_HIP_CHECK(hipMemcpy(got, m->output.data + out->size - sizeof got, sizeof got,
+                                      hipMemcpyDeviceToHost)));
+    RF_CHECK(memcmp(got, out->data + out->size - sizeof got, sizeof got) == 0);
+}
+
 RF_TEST(a_single_token_cannot_be_rewound)
 {
     struct rf_forward *f = create(load_model(), false);
