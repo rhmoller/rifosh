@@ -2465,8 +2465,9 @@ static void check_attention_prep(uint32_t tokens, uint32_t pos, uint64_t seed)
     RF_CHECK(RF_HIP_CHECK(rf_qwen4_norm(&k_args, nullptr)));
     RF_CHECK(RF_HIP_CHECK(rf_qwen4_rope(q[0], HEADS, DIM, ROPE, pos, 1, tokens, base, nullptr)));
     RF_CHECK(RF_HIP_CHECK(rf_qwen4_rope(k[0], KV, DIM, ROPE, pos, 1, tokens, base, nullptr)));
-    RF_CHECK(RF_HIP_CHECK(rf_qwen4_to_f16(k[0], tokens * KV_N, k16[0], nullptr)));
-    RF_CHECK(RF_HIP_CHECK(rf_qwen4_to_f16(v, tokens * KV_N, v16[0], nullptr)));
+    const uint32_t kv = tokens * KV_N;
+    RF_CHECK(RF_HIP_CHECK(rf_to_f16(k[0], kv, 1, kv, k16[0], kv, nullptr)));
+    RF_CHECK(RF_HIP_CHECK(rf_to_f16(v, kv, 1, kv, v16[0], kv, nullptr)));
     /* and the one */
     struct rf_qwen4_attention_prep_args prep = {.q_full = q_full,
                                                 .q_stride = Q_STRIDE,
@@ -2624,14 +2625,14 @@ RF_TEST(to_f16_rounds_to_nearest_even)
 {
     require_gpu();
     enum {
-        N = 1003
+        N = 1004 /* a multiple of 4, as rf_to_f16 asks; more than a workgroup's 1024 / 4 */
     };
     uint64_t state = 82;
     float *x = awkward_floats(N, &state);
     float *dx = upload(x, N * sizeof *x);
     uint16_t *dout = upload(nullptr, (N + 1) * sizeof(uint16_t));
     uint16_t got[N + 1];
-    RF_CHECK(RF_HIP_CHECK(rf_qwen4_to_f16(dx, N, dout, nullptr)));
+    RF_CHECK(RF_HIP_CHECK(rf_to_f16(dx, N, 1, N, dout, N, nullptr)));
     if (download(got, dout, sizeof got)) {
         uint32_t wrong = 0;
         for (size_t i = 0; i < N; i++) {

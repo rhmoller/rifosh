@@ -7,6 +7,7 @@
 #include "rf_qwen4_forward.h"
 #include "rf_qwen4_forward_internal.h"
 
+#include "rf_kernels.h"
 #include "rf_ops.h"
 #include "rf_qwen4.h"
 #include "rf_qwen4_dflash.h"
@@ -104,8 +105,8 @@ static void inject(struct rf_qwen4_forward *f, uint32_t pos)
                                 f->stream));
         trace(f, "dflash_Kcur_injected", il, s->k, D_KV);
         trace(f, "dflash_Vcur_injected", il, s->v, D_KV);
-        LAUNCH(f, rf_qwen4_to_f16(s->k, f->n * D_KV, f->sq->df_k[il] + row, f->stream));
-        LAUNCH(f, rf_qwen4_to_f16(s->v, f->n * D_KV, f->sq->df_v[il] + row, f->stream));
+        LAUNCH(f, rf_to_f16(s->k, D_KV, f->n, D_KV, f->sq->df_k[il] + row, D_KV, f->stream));
+        LAUNCH(f, rf_to_f16(s->v, D_KV, f->n, D_KV, f->sq->df_v[il] + row, D_KV, f->stream));
     }
 }
 

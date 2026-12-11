@@ -379,14 +379,6 @@ __global__ __launch_bounds__(threads) void attention_combine_kernel(rf_qwen4_att
 
 // --- QSA indexer -----------------------------------------------------------------------------
 
-__global__ void to_f16_kernel(const float *x, uint32_t n, uint16_t *out)
-{
-    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) {
-        out[i] = float_to_half_bits(x[i]);
-    }
-}
-
 // Workgroup per block, thread per value.
 __global__ void pool_mean_kernel(const uint16_t *raw, uint32_t dim, uint32_t first, float *out)
 {
@@ -703,15 +695,6 @@ extern "C" hipError_t rf_qwen4_attention_prep(const rf_qwen4_attention_prep_args
     const float theta_scale = powf(a.rope_base, -2.0f / static_cast<float>(a.rope_dims));
     attention_prep_kernel<<<dim3(a.heads + 2 * a.kv_heads, a.tokens), threads, 0, stream>>>(
         a, theta_scale);
-    return hipGetLastError();
-}
-
-extern "C" hipError_t rf_qwen4_to_f16(const float *x, uint32_t n, uint16_t *out, hipStream_t stream)
-{
-    if (n == 0) {
-        return hipSuccess;
-    }
-    to_f16_kernel<<<groups_for(n, threads), threads, 0, stream>>>(x, n, out);
     return hipGetLastError();
 }
 

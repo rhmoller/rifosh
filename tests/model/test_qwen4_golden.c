@@ -27,6 +27,7 @@
 #include "rf_qwen4.h"
 #include "rf_qwen4_forward.h"
 #ifdef QWEN4_QSA
+#include "rf_kernels.h"
 #include "rf_qwen4_ops.h"
 #endif
 #include "rf_tensor_file.h"
@@ -580,13 +581,14 @@ static void check_pooling(const struct rf_qwen4_model *m, const struct golden *g
                                                 .eps = m->rms_eps,
                                                 .post = 1.0f};
         RF_CHECK(
-            RF_HIP_CHECK(rf_qwen4_to_f16(raw32, (uint32_t)raw.count, c->raw16, nullptr)) &&
+            RF_HIP_CHECK(rf_to_f16(raw32, raw.count, 1, (uint32_t)raw.count, c->raw16, raw.count,
+                                   nullptr)) &&
             RF_HIP_CHECK(
                 rf_qwen4_pool_mean(c->raw16, dim, 0, (uint32_t)c->blocks, c->pooled, nullptr)) &&
             RF_HIP_CHECK(rf_qwen4_norm(&norm, nullptr)) &&
             RF_HIP_CHECK(rf_qwen4_rope(c->pooled, 1, dim, RF_QWEN4_ROPE_DIMS, 0, RF_QWEN4_KPOOL,
                                        (uint32_t)c->blocks, m->rope_base, nullptr)) &&
-            RF_HIP_CHECK(rf_qwen4_to_f16(c->pooled, n, c->pooled16, nullptr)));
+            RF_HIP_CHECK(rf_to_f16(c->pooled, n, 1, n, c->pooled16, n, nullptr)));
         const double e_fresh = rel_err(c->pooled, fresh.data, n);
         /* the cached keys, back from f16 */
         float *back = nullptr;
@@ -762,8 +764,9 @@ static void check_attention(const struct golden *g, struct qsa_check *c)
             (void **)&c->scores, rf_qwen4_attention_partial_floats(
                                      RF_QWEN4_HEADS, RF_QWEN4_HEAD_DIM, CHUNK, VISIBLE_STRIDE - 1) *
                                      sizeof(float)));
-        bool ok = RF_HIP_CHECK(rf_qwen4_to_f16(k32, (uint32_t)k.count, c->k16, nullptr)) &&
-                  RF_HIP_CHECK(rf_qwen4_to_f16(v32, (uint32_t)v.count, c->v16, nullptr));
+        bool ok =
+            RF_HIP_CHECK(rf_to_f16(k32, k.count, 1, (uint32_t)k.count, c->k16, k.count, nullptr)) &&
+            RF_HIP_CHECK(rf_to_f16(v32, v.count, 1, (uint32_t)v.count, c->v16, v.count, nullptr));
         for (size_t t0 = 0; t0 < c->tokens && ok; t0 += CHUNK) {
             const size_t n = c->tokens - t0 < CHUNK ? c->tokens - t0 : CHUNK;
             const struct rf_qwen4_attention_args args = {.q = c->q + t0 * q_width,

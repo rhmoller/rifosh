@@ -290,7 +290,7 @@ struct rf_qwen4_delta_args {
  * it stands for. For token t, at position pos + t:
  *   q = rope(norm(q_full's heads, q_norm))     rf_qwen4_norm, rf_qwen4_rope
  *   k = rope(norm(k, k_norm)), in place        the same
- *   k_cache, v_cache = k, v as f16             rf_qwen4_to_f16
+ *   k_cache, v_cache = k, v as f16             rf_to_f16
  * q_full: heads rows of dim, q_stride apart, a token's q_token on; q: heads x dim a token; k
  * and v: kv_heads x dim a token, as a cache's row. The norms have one weight (dim) for every
  * head and no post factor. dim at most 256.
@@ -415,10 +415,6 @@ struct rf_qwen4_prefill_attention_args {
 
 [[nodiscard]] hipError_t
 rf_qwen4_attention_prefill(const struct rf_qwen4_prefill_attention_args *args, hipStream_t stream);
-
-/* out[i] = x[i] as f16 bits (round to nearest even), n values. */
-[[nodiscard]] hipError_t rf_qwen4_to_f16(const float *x, uint32_t n, uint16_t *out,
-                                         hipStream_t stream);
 
 /*
  * QSA's pooled keys before their norm and rope ("indexer_pool_k_new"'s input): for blocks

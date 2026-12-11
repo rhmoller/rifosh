@@ -603,8 +603,8 @@ static void index_keys(struct rf_qwen4_forward *f, int il)
     struct scratch *s = &f->s;
     product(f, &y->index_k, s->mixed, s->idx_k);
     trace(f, "indexer_k_raw", il, 0, s->idx_k, IDX_DIM);
-    LAUNCH(f, rf_qwen4_to_f16(s->idx_k, f->n * IDX_DIM,
-                              f->sq->idx_raw[il] + (size_t)f->sq->pos * IDX_DIM, f->stream));
+    LAUNCH(f, rf_to_f16(s->idx_k, IDX_DIM, f->n, IDX_DIM,
+                        f->sq->idx_raw[il] + (size_t)f->sq->pos * IDX_DIM, IDX_DIM, f->stream));
     const uint32_t first = f->sq->pos / RF_QWEN4_KPOOL;
     const uint32_t blocks = (f->sq->pos + f->n) / RF_QWEN4_KPOOL - first;
     if (blocks == 0) {
@@ -624,8 +624,8 @@ static void index_keys(struct rf_qwen4_forward *f, int il)
                             f->stream));
     LAUNCH(f, rf_qwen4_rope(s->pooled, 1, IDX_DIM, RF_QWEN4_ROPE_DIMS, first * RF_QWEN4_KPOOL,
                             RF_QWEN4_KPOOL, blocks, f->m->rope_base, f->stream));
-    LAUNCH(f, rf_qwen4_to_f16(s->pooled, blocks * IDX_DIM,
-                              f->sq->idx_pooled[il] + (size_t)first * IDX_DIM, f->stream));
+    LAUNCH(f, rf_to_f16(s->pooled, IDX_DIM, blocks, IDX_DIM,
+                        f->sq->idx_pooled[il] + (size_t)first * IDX_DIM, IDX_DIM, f->stream));
 }
 
 /* QSA's indexer queries for the pass, if a token of it sees more blocks than it keeps. */
@@ -746,8 +746,10 @@ static void attention_inputs_traced(struct rf_qwen4_forward *f, int il)
                             f->m->rope_base, f->stream));
     trace(f, "Kcur", il, 1, s->k, KV_WIDTH);
     const size_t row = (size_t)f->sq->pos * KV_WIDTH;
-    LAUNCH(f, rf_qwen4_to_f16(s->k, f->n * KV_WIDTH, f->sq->k_cache[il] + row, f->stream));
-    LAUNCH(f, rf_qwen4_to_f16(s->v, f->n * KV_WIDTH, f->sq->v_cache[il] + row, f->stream));
+    LAUNCH(f, rf_to_f16(s->k, KV_WIDTH, f->n, KV_WIDTH, f->sq->k_cache[il] + row, KV_WIDTH,
+                        f->stream));
+    LAUNCH(f, rf_to_f16(s->v, KV_WIDTH, f->n, KV_WIDTH, f->sq->v_cache[il] + row, KV_WIDTH,
+                        f->stream));
 }
 
 /* The same with the norms, the turns and the caches' f16 in one launch (five fewer). */
