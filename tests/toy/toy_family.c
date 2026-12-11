@@ -520,6 +520,9 @@ static bool allocate(struct toy *k, uint32_t sequences)
     return ok;
 }
 
+/* Toys open now: TOY_OPEN_MAX, if set, is how many fit in "memory" at once. */
+static uint32_t g_open;
+
 static bool open_toy(struct rf_engine *e, char *error, size_t error_size)
 {
     if (e->o.llama_rounding || e->o.tier_top != 0 || e->o.tier_tail) {
@@ -528,10 +531,15 @@ static bool open_toy(struct rf_engine *e, char *error, size_t error_size)
     if (e->o.context < 2 || e->o.context > TOY_CONTEXT_MAX) {
         return fail(error, error_size, "the toy's context is 2 to 65536 tokens");
     }
+    const uint32_t most = from_environment("TOY_OPEN_MAX");
+    if (most > 0 && g_open >= most) {
+        return fail(error, error_size, "out of memory: TOY_OPEN_MAX toys are open");
+    }
     struct toy *k = calloc(1, sizeof *k);
     if (k == nullptr) {
         return fail(error, error_size, "out of memory");
     }
+    g_open++;
     e->impl = k;
     if (!rf_gguf_open(e->o.model, &k->gguf, error, error_size)) {
         return false;
@@ -579,6 +587,7 @@ static void close_toy(void *impl)
     if (k == nullptr) {
         return;
     }
+    g_open--;
     for (uint32_t i = 0; k->sequences != nullptr && i < k->n_sequences; i++) {
         free(k->sequences[i].tokens);
     }

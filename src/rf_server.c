@@ -83,17 +83,27 @@ struct cache {
 
 struct conn;
 
-struct server {
-    const struct rf_serve_options *o;
+/* A model served, and while it is loaded its engine and what the server keeps for it. */
+struct model {
+    const struct rf_serve_model *o;
     struct rf_engine e;
     struct cache *caches;  /* one an engine sequence */
     int32_t *cache_tokens; /* theirs, context each, in one allocation */
-    struct cache *cache;   /* the current request's: the engine's current sequence */
-    uint64_t clock;        /* requests that chose a cache */
     int32_t *seq;          /* a request's prompt, then what it generates */
     float *logits;
     struct rf_sample_params defaults;
+    uint64_t used; /* the server's clock when a request last chose it */
+    bool loaded;
     char id[128];
+    char file_id[128]; /* the file's name without .gguf, which names it too */
+};
+
+struct server {
+    const struct rf_serve_options *o;
+    struct model *models; /* o->n_models */
+    struct model *m;      /* the current request's */
+    struct cache *cache;  /* the current request's: the engine's current sequence */
+    uint64_t clock;       /* requests that chose a cache or a model */
     uint64_t requests;
     /* How long a connection may idle, and a client take nothing of a response:
      * TIMEOUT_SECONDS, or for the server's tests RIFOSH_IDLE_SECONDS. */
@@ -279,7 +289,7 @@ static bool unasked(const struct rf_json *v)
 static bool read_params(const struct server *s, const struct rf_json *req, struct params *p,
                         const char **error)
 {
-    *p = (struct params){.sample = s->defaults, .seed = (uint64_t)time(nullptr) ^ s->requests};
+    *p = (struct params){.sample = s->m->defaults, .seed = (uint64_t)time(nullptr) ^ s->requests};
     double max = 0.0;
     double k = (double)p->sample.top_k;
     double seed = 0.0;
@@ -328,7 +338,7 @@ typedef bool (*token_fn)(void *ctx, int32_t token);
 
 struct generation {
     struct server *s;
-    uint32_t n_prompt; /* s->seq holds the prompt */
+    uint32_t n_prompt; /* s->m->seq holds the prompt */
     /* a chat prompt's: where its head ends and the reply's turn begins (rf_chat_prompt), as
      * tokens; 0: a raw prompt, where the family's reply header marks both */
     uint32_t head;
@@ -355,7 +365,7 @@ static bool emit(void *ctx, int32_t token)
 {
     struct generation *g = ctx;
     struct server *s = g->s;
-    s->seq[g->n_prompt + g->n_generated++] = token;
+    s->m->seq[g->n_prompt + g->n_generated++] = token;
     if (g_stopping || !between_tokens(s)) {
         return false;
     }
@@ -375,19 +385,19 @@ static bool emit(void *ctx, int32_t token)
  */
 static uint32_t usable(struct server *s, uint32_t i, uint32_t n_prompt, bool *restore)
 {
-    const struct cache *c = &s->caches[i];
+    const struct cache *c = &s->m->caches[i];
     *restore = false;
     uint32_t same = 0;
-    while (same < c->n && same < n_prompt && c->tokens[same] == s->seq[same]) {
+    while (same < c->n && same < n_prompt && c->tokens[same] == s->m->seq[same]) {
         same++;
     }
-    if (same == 0 || !rf_engine_use(&s->e, i)) {
+    if (same == 0 || !rf_engine_use(&s->m->e, i)) {
         return 0;
     }
-    if (same == c->n && same < n_prompt && rf_engine_position(&s->e) == same) {
+    if (same == c->n && same < n_prompt && rf_engine_position(&s->m->e) == same) {
         return same;
     }
-    const uint32_t saved = rf_engine_saved(&s->e, RF_SNAPSHOT_REPLY);
+    const uint32_t saved = rf_engine_saved(&s->m->e, RF_SNAPSHOT_REPLY);
     *restore = saved != UINT32_MAX && saved > 0 && saved <= same && saved < n_prompt;
     return *restore ? saved : 0;
 }
@@ -402,15 +412,15 @@ enum {
  * conversation with the same first message: Qwen4's holds the tools); 0 otherwise. */
 static uint32_t head_of(struct server *s, uint32_t i, uint32_t n_prompt)
 {
-    const struct cache *c = &s->caches[i];
-    if (!rf_engine_use(&s->e, i)) {
+    const struct cache *c = &s->m->caches[i];
+    if (!rf_engine_use(&s->m->e, i)) {
         return 0;
     }
-    const uint32_t head = rf_engine_saved(&s->e, RF_SNAPSHOT_HEAD);
+    const uint32_t head = rf_engine_saved(&s->m->e, RF_SNAPSHOT_HEAD);
     if (head == UINT32_MAX || head < HEAD_MIN || head >= n_prompt || head > c->n) {
         return 0;
     }
-    return memcmp(c->tokens, s->seq, head * sizeof *s->seq) == 0 ? head : 0;
+    return memcmp(c->tokens, s->m->seq, head * sizeof *s->m->seq) == 0 ? head : 0;
 }
 
 /*
@@ -420,19 +430,20 @@ static uint32_t head_of(struct server *s, uint32_t i, uint32_t n_prompt)
  */
 static uint32_t start_conversation(struct server *s, uint32_t oldest, uint32_t donor, uint32_t head)
 {
-    s->cache = &s->caches[oldest];
-    if (!rf_engine_use(&s->e, oldest)) {
+    s->cache = &s->m->caches[oldest];
+    if (!rf_engine_use(&s->m->e, oldest)) {
         return UINT32_MAX;
     }
     if (s->cache->n > 0) {
         say("cache %u: starts over (it held %u tokens)", oldest, s->cache->n);
     }
     s->cache->n = 0;
-    if (head > 0 && rf_engine_clone(&s->e, donor) && rf_engine_restore(&s->e, RF_SNAPSHOT_HEAD)) {
+    if (head > 0 && rf_engine_clone(&s->m->e, donor) &&
+        rf_engine_restore(&s->m->e, RF_SNAPSHOT_HEAD)) {
         say("cache %u: from cache %u's first message, %u tokens", oldest, donor, head);
         return head; /* (generate() says what the cache holds, when it is through) */
     }
-    return rf_engine_reset(&s->e) ? 0 : UINT32_MAX;
+    return rf_engine_reset(&s->m->e) ? 0 : UINT32_MAX;
 }
 
 /*
@@ -448,7 +459,7 @@ static uint32_t reuse_or_reset(struct server *s, uint32_t n_prompt)
     uint32_t oldest = 0;
     uint32_t donor = 0;
     uint32_t head = 0;
-    for (uint32_t i = 0; i < s->e.sequences; i++) {
+    for (uint32_t i = 0; i < s->m->e.sequences; i++) {
         bool back = false;
         const uint32_t here = usable(s, i, n_prompt, &back);
         if (here > from) {
@@ -461,28 +472,28 @@ static uint32_t reuse_or_reset(struct server *s, uint32_t n_prompt)
             donor = i;
             head = its_head;
         }
-        if (s->caches[i].used < s->caches[oldest].used) {
+        if (s->m->caches[i].used < s->m->caches[oldest].used) {
             oldest = i;
         }
     }
-    s->caches[from > 0 ? best : oldest].used = ++s->clock;
+    s->m->caches[from > 0 ? best : oldest].used = ++s->clock;
     if (from == 0) {
         return start_conversation(s, oldest, donor, head);
     }
-    s->cache = &s->caches[best];
-    if (!rf_engine_use(&s->e, best)) {
+    s->cache = &s->m->caches[best];
+    if (!rf_engine_use(&s->m->e, best)) {
         return UINT32_MAX;
     }
     if (!restore) {
         return from;
     }
     say("cache %u: back to its snapshot at token %u of %u", best, from, s->cache->n);
-    if (rf_engine_restore(&s->e, RF_SNAPSHOT_REPLY)) {
+    if (rf_engine_restore(&s->m->e, RF_SNAPSHOT_REPLY)) {
         s->cache->n = from;
         return from;
     }
     s->cache->n = 0;
-    return rf_engine_reset(&s->e) ? 0 : UINT32_MAX;
+    return rf_engine_reset(&s->m->e) ? 0 : UINT32_MAX;
 }
 
 /* The prompt from `from` to `to` into the sequence (to >= from), timed. False on an error. */
@@ -490,7 +501,7 @@ static bool prefill_to(struct generation *g, uint32_t from, uint32_t to)
 {
     struct server *s = g->s;
     const double start = now();
-    if (to > from && !rf_engine_prefill(&s->e, s->seq + from, to - from, nullptr, nullptr)) {
+    if (to > from && !rf_engine_prefill(&s->m->e, s->m->seq + from, to - from, nullptr, nullptr)) {
         return false;
     }
     g->prompt_seconds += now() - start;
@@ -510,30 +521,30 @@ static uint32_t save_points(struct generation *g, uint32_t from)
     uint32_t head = g->head;
     uint32_t reply = g->reply >= from && g->reply < g->n_prompt ? g->reply : g->n_prompt;
     if (head == 0) { /* a raw prompt: the first header after the first token, and the last */
-        const int32_t header = s->e.reply_header;
+        const int32_t header = s->m->e.reply_header;
         head = 1;
-        while (head < g->n_prompt && s->seq[head] != header) {
+        while (head < g->n_prompt && s->m->seq[head] != header) {
             head++;
         }
         reply = g->n_prompt;
         for (uint32_t i = g->n_prompt; i-- > from;) {
-            if (s->seq[i] == header) {
+            if (s->m->seq[i] == header) {
                 reply = i;
                 break;
             }
         }
     }
-    if (!s->e.snapshots) {
+    if (!s->m->e.snapshots) {
         return from;
     }
-    if (head >= from && head < g->n_prompt && rf_engine_saved(&s->e, RF_SNAPSHOT_HEAD) != head) {
-        if (!prefill_to(g, from, head) || !rf_engine_save(&s->e, RF_SNAPSHOT_HEAD)) {
+    if (head >= from && head < g->n_prompt && rf_engine_saved(&s->m->e, RF_SNAPSHOT_HEAD) != head) {
+        if (!prefill_to(g, from, head) || !rf_engine_save(&s->m->e, RF_SNAPSHOT_HEAD)) {
             return UINT32_MAX;
         }
         from = head;
     }
     if (reply < g->n_prompt && reply > 0 && reply >= from) {
-        if (!prefill_to(g, from, reply) || !rf_engine_save(&s->e, RF_SNAPSHOT_REPLY)) {
+        if (!prefill_to(g, from, reply) || !rf_engine_save(&s->m->e, RF_SNAPSHOT_REPLY)) {
             return UINT32_MAX;
         }
         from = reply;
@@ -546,10 +557,10 @@ static bool decode(struct generation *g, uint32_t from)
 {
     struct server *s = g->s;
     const bool greedy = rf_sampler_greedy(&g->sampler);
-    float *logits = greedy ? nullptr : s->logits;
+    float *logits = greedy ? nullptr : s->m->logits;
     int32_t next = 0;
     const double start = now();
-    if (!rf_engine_prefill(&s->e, s->seq + from, g->n_prompt - from, logits,
+    if (!rf_engine_prefill(&s->m->e, s->m->seq + from, g->n_prompt - from, logits,
                            greedy ? &next : nullptr)) {
         return false;
     }
@@ -561,7 +572,7 @@ static bool decode(struct generation *g, uint32_t from)
         if (!emit(g, token)) {
             break;
         }
-        if (!rf_engine_step(&s->e, token, logits, greedy ? &next : nullptr)) {
+        if (!rf_engine_step(&s->m->e, token, logits, greedy ? &next : nullptr)) {
             return false;
         }
     }
@@ -584,24 +595,25 @@ static bool speculate(struct generation *g, uint32_t from)
     struct server *s = g->s;
     struct rf_spec_stats stats;
     const uint32_t steps = g->max_tokens; /* (generate() has cut it to the context) */
-    const struct rf_spec_sampler sampler = {.pick = pick, .ctx = g, .logits = s->logits};
+    const struct rf_spec_sampler sampler = {.pick = pick, .ctx = g, .logits = s->m->logits};
     const double start = now();
-    const int32_t *prompt = s->seq + from;
+    const int32_t *prompt = s->m->seq + from;
     const size_t n_prompt = g->n_prompt - from;
     const bool ok = rf_sampler_greedy(&g->sampler)
-                        ? rf_engine_speculate(&s->e, prompt, n_prompt, steps, emit, g, &stats)
-                        : rf_engine_speculate_sampled(&s->e, prompt, n_prompt, steps, &sampler,
+                        ? rf_engine_speculate(&s->m->e, prompt, n_prompt, steps, emit, g, &stats)
+                        : rf_engine_speculate_sampled(&s->m->e, prompt, n_prompt, steps, &sampler,
                                                       emit, g, &stats);
     g->prompt_seconds += stats.prompt_seconds;
     g->generate_seconds = now() - start - stats.prompt_seconds;
     return ok; /* (emit() has said whether the limit ended it, as for decode()) */
 }
 
-/* Generates after the prompt in s->seq; afterwards s->cache holds what its sequence does. */
+/* Generates after the prompt in s->m->seq; afterwards s->cache holds what its sequence does. */
 static bool generate(struct generation *g)
 {
     struct server *s = g->s;
-    const bool drafting = s->e.drafter && (rf_sampler_greedy(&g->sampler) || s->e.sample_rows > 0);
+    const bool drafting =
+        s->m->e.drafter && (rf_sampler_greedy(&g->sampler) || s->m->e.sample_rows > 0);
     g->drafted = drafting;
     const uint32_t reused = reuse_or_reset(s, g->n_prompt);
     const uint32_t from = reused != UINT32_MAX ? save_points(g, reused) : UINT32_MAX;
@@ -612,16 +624,16 @@ static bool generate(struct generation *g)
         return false;
     }
     g->n_reused = reused;
-    if (g->max_tokens == 0 || g->max_tokens > s->o->context - g->n_prompt) {
-        g->max_tokens = s->o->context - g->n_prompt;
+    if (g->max_tokens == 0 || g->max_tokens > s->m->o->context - g->n_prompt) {
+        g->max_tokens = s->m->o->context - g->n_prompt;
     }
     const bool ok = drafting ? speculate(g, from) : decode(g, from);
-    const uint32_t pos = rf_engine_position(&s->e);
+    const uint32_t pos = rf_engine_position(&s->m->e);
     if (!ok || pos > g->n_prompt + g->n_generated) {
         s->cache->n = 0; /* unknown: start over next time */
         return ok;
     }
-    memcpy(s->cache->tokens, s->seq, pos * sizeof *s->cache->tokens);
+    memcpy(s->cache->tokens, s->m->seq, pos * sizeof *s->cache->tokens);
     s->cache->n = pos;
     return true;
 }
@@ -666,7 +678,7 @@ static void envelope(struct rf_buf *b, const struct server *s, const char *id, c
 {
     rf_buf_printf(b, "{\"id\":\"%s\",\"object\":\"%s\",\"created\":%lld,\"model\":", id, object,
                   (long long)time(nullptr));
-    rf_json_write_string(b, s->id, strlen(s->id));
+    rf_json_write_string(b, s->m->id, strlen(s->m->id));
 }
 
 static void stream_start(struct conn *c)
@@ -720,7 +732,7 @@ static void log_generation(const char *kind, const struct generation *g, const c
     } else if (c->gone) {
         end = "the client left";
     }
-    const long cache = g->s->cache != nullptr ? (long)(g->s->cache - g->s->caches) : -1;
+    const long cache = g->s->cache != nullptr ? (long)(g->s->cache - g->s->m->caches) : -1;
     say("%s: cache %ld, %u prompt tokens (%u reused) in %.2f s, %u generated in %.2f s at %.1f "
         "tok/s%s, %s",
         kind, cache, g->n_prompt, g->n_reused, g->prompt_seconds, g->n_generated,
@@ -730,11 +742,11 @@ static void log_generation(const char *kind, const struct generation *g, const c
 }
 
 /*
- * Tokenizes text into s->seq, its control tokens as tokens but in the n_plain stretches
+ * Tokenizes text into s->m->seq, its control tokens as tokens but in the n_plain stretches
  * `plain` (rf_tokenize_marked); false with a message and the status to answer with if it does
  * not fit the context (the client's mistake) or the tokenizer had no memory for it (ours).
  */
-/* rf_tokenize_marked of text[from, to) into s->seq + at (room permitting), the plain spans
+/* rf_tokenize_marked of text[from, to) into s->m->seq + at (room permitting), the plain spans
  * that fall in it moved to it (in `moved`, room for all of them). */
 static size_t tokenize_part(struct server *s, const char *text, size_t from, size_t to,
                             const struct rf_span *plain, size_t n_plain, struct rf_span *moved,
@@ -749,9 +761,9 @@ static size_t tokenize_part(struct server *s, const char *text, size_t from, siz
             moved[n++] = (struct rf_span){.start = a - from, .size = b - a};
         }
     }
-    const size_t room = at < s->o->context ? s->o->context - at : 0;
-    return rf_tokenize_marked(&s->e.tokenizer, text + from, to - from, moved, n,
-                              room > 0 ? s->seq + at : nullptr, room);
+    const size_t room = at < s->m->o->context ? s->m->o->context - at : 0;
+    return rf_tokenize_marked(&s->m->e.tokenizer, text + from, to - from, moved, n,
+                              room > 0 ? s->m->seq + at : nullptr, room);
 }
 
 /* The prompt's tokens, a stretch at a time between the cuts (tokenize_prompt); SIZE_MAX for
@@ -779,7 +791,7 @@ static size_t tokenize_cut(struct server *s, const char *text, size_t n,
 }
 
 /*
- * The prompt's tokens into s->seq, a stretch at a time: [0, cuts[0]), [cuts[0], cuts[1]) and the
+ * The prompt's tokens into s->m->seq, a stretch at a time: [0, cuts[0]), [cuts[0], cuts[1]) and the
  * rest, so that marks[i] is the token cuts[i] begins. Each cut is before a control token, where
  * the whole would split too. Without cuts, the whole at once.
  */
@@ -790,25 +802,25 @@ static bool tokenize_prompt(struct server *s, const char *text, size_t n,
 {
     /* refused by its bytes first, when no tokenizing could make it fit: a long word costs ~0.4
      * s a MiB to tokenize, and nothing else is served meanwhile */
-    const size_t longest = s->e.tokenizer.longest > 0 ? s->e.tokenizer.longest : 1;
+    const size_t longest = s->m->e.tokenizer.longest > 0 ? s->m->e.tokenizer.longest : 1;
     const size_t least = n / longest + (n % longest != 0 ? 1 : 0);
-    if (least >= s->o->context) {
+    if (least >= s->m->o->context) {
         (void)snprintf(error, error_size, "the prompt is at least %zu tokens; the context holds %u",
-                       least, s->o->context - 1);
+                       least, s->m->o->context - 1);
         *status = 400;
         return false;
     }
-    const size_t k = cuts == nullptr ? rf_tokenize_marked(&s->e.tokenizer, text, n, plain, n_plain,
-                                                          s->seq, s->o->context)
+    const size_t k = cuts == nullptr ? rf_tokenize_marked(&s->m->e.tokenizer, text, n, plain,
+                                                          n_plain, s->m->seq, s->m->o->context)
                                      : tokenize_cut(s, text, n, plain, n_plain, cuts, marks);
     if (k == SIZE_MAX) {
         (void)snprintf(error, error_size, "out of memory");
         *status = 500;
         return false;
     }
-    if (k == 0 || k >= s->o->context) {
+    if (k == 0 || k >= s->m->o->context) {
         (void)snprintf(error, error_size, "the prompt is %zu tokens; the context holds %u", k,
-                       s->o->context - 1);
+                       s->m->o->context - 1);
         *status = 400;
         return false;
     }
@@ -900,7 +912,7 @@ static bool chat_token(void *ctx, int32_t token)
 {
     struct chat *ch = ctx;
     char bytes[512];
-    size_t n = rf_vocab_decode(&ch->s->e.tokenizer.vocab, token, bytes, sizeof bytes);
+    size_t n = rf_vocab_decode(&ch->s->m->e.tokenizer.vocab, token, bytes, sizeof bytes);
     n = n < sizeof bytes ? n : sizeof bytes;
     rf_chat_stream_token(&ch->out, token, bytes, n);
     flush_chat(ch);
@@ -972,7 +984,7 @@ static void chat_finish(struct chat *ch)
     rf_buf_free(&rest);
 }
 
-/* Runs a chat request whose prompt is in s->seq, and answers it: the reply, or an error. */
+/* Runs a chat request whose prompt is in s->m->seq, and answers it: the reply, or an error. */
 static void chat_run(struct chat *ch, uint32_t n_prompt, bool *keep_alive)
 {
     struct server *s = ch->s;
@@ -983,7 +995,7 @@ static void chat_run(struct chat *ch, uint32_t n_prompt, bool *keep_alive)
                            .max_tokens = ch->p->max_tokens,
                            .on_token = chat_token,
                            .ctx = ch};
-    if (!rf_sampler_init(&g.sampler, s->e.vocab, ch->p->sample, ch->p->seed)) {
+    if (!rf_sampler_init(&g.sampler, s->m->e.vocab, ch->p->sample, ch->p->seed)) {
         send_error(ch->c, 500, "out of memory", *keep_alive);
         return;
     }
@@ -1028,7 +1040,7 @@ static void handle_chat(struct server *s, struct conn *c, const struct rf_json *
     }
     int status = 400;
     /* the template's control tokens are tokens; one a client spelled in a message is text */
-    bool ok = rf_chat_render(s->e.specials.format, req, &prompt, message, sizeof message);
+    bool ok = rf_chat_render(s->m->e.specials.format, req, &prompt, message, sizeof message);
     if (ok) {
         size_t n_plain = 0;
         const struct rf_span *plain = rf_chat_prompt_plain(&prompt, &n_plain);
@@ -1049,7 +1061,7 @@ static void handle_chat(struct server *s, struct conn *c, const struct rf_json *
                       .reply = marks[1]};
     (void)snprintf(ch.id, sizeof ch.id, "chatcmpl-%llx%llx", (unsigned long long)time(nullptr),
                    (unsigned long long)s->requests);
-    rf_chat_stream_init(&ch.out, &s->e.specials, req);
+    rf_chat_stream_init(&ch.out, &s->m->e.specials, req);
     chat_run(&ch, n_prompt, keep_alive);
     rf_chat_stream_free(&ch.out);
     rf_stop_free(&ch.stop);
@@ -1090,11 +1102,11 @@ static void completion_text(struct completion *k, const struct rf_buf *text)
 static bool completion_token(void *ctx, int32_t token)
 {
     struct completion *k = ctx;
-    if (token == k->s->e.eos) {
+    if (token == k->s->m->e.eos) {
         return false;
     }
     char bytes[512];
-    size_t n = rf_vocab_decode(&k->s->e.tokenizer.vocab, token, bytes, sizeof bytes);
+    size_t n = rf_vocab_decode(&k->s->m->e.tokenizer.vocab, token, bytes, sizeof bytes);
     rf_buf_append(&k->pending, bytes, n < sizeof bytes ? n : sizeof bytes);
     struct rf_buf utf8 = {0};
     struct rf_buf out = {0};
@@ -1147,7 +1159,7 @@ static void completion_end(struct completion *k, const struct generation *g)
     rf_buf_free(&b);
 }
 
-/* The prompt as token ids (an array) or text, into s->seq. */
+/* The prompt as token ids (an array) or text, into s->m->seq. */
 static bool completion_prompt(struct server *s, const struct rf_json *prompt, uint32_t *n,
                               char *error, size_t error_size, int *status)
 {
@@ -1158,19 +1170,19 @@ static bool completion_prompt(struct server *s, const struct rf_json *prompt, ui
                                error, error_size, status);
     }
     if (prompt == nullptr || prompt->type != RF_JSON_ARRAY || prompt->count == 0 ||
-        prompt->count >= s->o->context) {
+        prompt->count >= s->m->o->context) {
         (void)snprintf(error, error_size, "prompt must be a string or 1 to %u token ids",
-                       s->o->context - 1);
+                       s->m->o->context - 1);
         return false;
     }
     uint32_t i = 0;
     for (const struct rf_json *t = prompt->first; t != nullptr; t = t->next) {
         if (t->type != RF_JSON_NUMBER || !t->integer || t->number < 0 ||
-            t->number >= (double)s->e.vocab) {
-            (void)snprintf(error, error_size, "token ids must be integers below %u", s->e.vocab);
+            t->number >= (double)s->m->e.vocab) {
+            (void)snprintf(error, error_size, "token ids must be integers below %u", s->m->e.vocab);
             return false;
         }
-        s->seq[i++] = (int32_t)t->number;
+        s->m->seq[i++] = (int32_t)t->number;
     }
     *n = i;
     return true;
@@ -1201,7 +1213,7 @@ static void handle_completion(struct server *s, struct conn *c, const struct rf_
                            .max_tokens = p.max_tokens > 0 ? p.max_tokens : 16,
                            .on_token = completion_token,
                            .ctx = &k};
-    if (!rf_sampler_init(&g.sampler, s->e.vocab, p.sample, p.seed)) {
+    if (!rf_sampler_init(&g.sampler, s->m->e.vocab, p.sample, p.seed)) {
         send_error(c, 500, "out of memory", *keep_alive);
         return;
     }
@@ -1227,29 +1239,99 @@ static void handle_completion(struct server *s, struct conn *c, const struct rf_
 
 /* ---------------------------------------------------------------- routing */
 
-static void handle_models(const struct server *s, struct conn *c, bool keep_alive)
-{
-    struct rf_buf b = {0};
-    rf_buf_append_str(&b, "{\"object\":\"list\",\"data\":[{\"id\":");
-    rf_json_write_string(&b, s->id, strlen(s->id));
-    rf_buf_printf(&b,
-                  ",\"object\":\"model\",\"created\":%lld,\"owned_by\":\"rifosh\","
-                  "\"meta\":{\"n_ctx\":%u,\"drafter\":%s}}]}",
-                  (long long)time(nullptr), s->o->context, s->e.drafter ? "true" : "false");
-    send_response(c, 200, "application/json", &b, keep_alive);
-    rf_buf_free(&b);
-}
-
-/*
- * A chat's tool_choice and response_format: what is not done is refused (the error, or null),
- * not answered otherwise. tool_choice "none" offers no tools: they leave the request.
- */
+/* Whether v is the string text. */
 static bool text_is(const struct rf_json *v, const char *text)
 {
     return v != nullptr && v->type == RF_JSON_STRING && v->length == strlen(text) &&
            memcmp(v->text, text, v->length) == 0;
 }
 
+/* Every model served; whether it is loaded now, and with its drafter (or will be). */
+static void handle_models(const struct server *s, struct conn *c, bool keep_alive)
+{
+    struct rf_buf b = {0};
+    rf_buf_append_str(&b, "{\"object\":\"list\",\"data\":[");
+    for (size_t i = 0; i < s->o->n_models; i++) {
+        const struct model *m = &s->models[i];
+        rf_buf_append_str(&b, i > 0 ? ",{\"id\":" : "{\"id\":");
+        rf_json_write_string(&b, m->id, strlen(m->id));
+        const bool drafter = m->loaded ? m->e.drafter : m->o->draft != nullptr;
+        rf_buf_printf(&b,
+                      ",\"object\":\"model\",\"created\":%lld,\"owned_by\":\"rifosh\","
+                      "\"meta\":{\"n_ctx\":%u,\"drafter\":%s,\"loaded\":%s}}",
+                      (long long)time(nullptr), m->o->context, drafter ? "true" : "false",
+                      m->loaded ? "true" : "false");
+    }
+    rf_buf_append_str(&b, "]}");
+    send_response(c, 200, "application/json", &b, keep_alive);
+    rf_buf_free(&b);
+}
+
+static bool load_model(struct server *s, struct model *m);
+
+/* The model a request's "model" names (an id, or a file's name without .gguf; none, the
+ * first), or null. */
+static struct model *named_model(struct server *s, const struct rf_json *name)
+{
+    if (name == nullptr || name->type == RF_JSON_NULL) {
+        return &s->models[0];
+    }
+    for (size_t i = 0; i < s->o->n_models; i++) {
+        struct model *m = &s->models[i];
+        if (text_is(name, m->id) || text_is(name, m->file_id)) {
+            return m;
+        }
+    }
+    return nullptr;
+}
+
+/* The 404 for a model not served, which names those that are. */
+static void not_served(const struct server *s, struct conn *c, const struct rf_json *name,
+                       bool keep_alive)
+{
+    struct rf_buf message = {0};
+    if (name != nullptr && name->type == RF_JSON_STRING) {
+        rf_buf_printf(&message, "no model \"%.*s\" here; the models are",
+                      (int)(name->length < 64 ? name->length : 64), name->text);
+    } else {
+        rf_buf_append_str(&message, "no model of that kind here; the models are");
+    }
+    for (size_t i = 0; i < s->o->n_models; i++) {
+        rf_buf_printf(&message, "%s %s", i > 0 ? "," : "", s->models[i].id);
+    }
+    send_error(c, 404, message.failed ? "no such model" : rf_buf_str(&message), keep_alive);
+    rf_buf_free(&message);
+}
+
+/*
+ * The model a request names, loaded, as s->m. False, answered, for a model not served or one
+ * that cannot be loaded.
+ */
+static bool choose_model(struct server *s, struct conn *c, const struct rf_json *req,
+                         bool keep_alive)
+{
+    const struct rf_json *name = rf_json_get(req, "model");
+    struct model *m = named_model(s, name);
+    if (m == nullptr) {
+        not_served(s, c, name, keep_alive);
+        return false;
+    }
+    s->cache = nullptr; /* (it may be a model's that makes room) */
+    if (!m->loaded && !load_model(s, m)) {
+        char message[192];
+        (void)snprintf(message, sizeof message, "the model %s could not be loaded", m->id);
+        send_error(c, 503, message, keep_alive);
+        return false;
+    }
+    m->used = ++s->clock;
+    s->m = m;
+    return true;
+}
+
+/*
+ * A chat's tool_choice and response_format: what is not done is refused (the error, or null),
+ * not answered otherwise. tool_choice "none" offers no tools: they leave the request.
+ */
 static const char *chat_options(struct rf_json *req)
 {
     const struct rf_json *choice = rf_json_get(req, "tool_choice");
@@ -1300,6 +1382,8 @@ static void handle_post(struct server *s, struct conn *c, const struct rf_http_r
     }
     if (refused != nullptr) {
         send_error(c, 400, refused, *keep_alive);
+    } else if (!choose_model(s, c, doc.root, *keep_alive)) {
+        /* answered */
     } else if (chat) {
         handle_chat(s, c, doc.root, keep_alive);
     } else {
@@ -1502,66 +1586,162 @@ static struct rf_sample_params sampling_defaults(const struct rf_gguf *gguf)
     return p;
 }
 
-static void model_id(struct server *s)
+/* A model's id (its alias, else its file's name without .gguf) and its file's id. */
+static void model_ids(struct model *m)
 {
-    const char *path = s->o->alias != nullptr ? s->o->alias : s->o->model;
-    const char *slash = strrchr(path, '/');
-    const char *name = s->o->alias != nullptr || slash == nullptr ? path : slash + 1;
-    (void)snprintf(s->id, sizeof s->id, "%s", name);
-    const size_t n = strlen(s->id);
-    if (s->o->alias == nullptr && n > 5 && strcmp(s->id + n - 5, ".gguf") == 0) {
-        s->id[n - 5] = '\0';
+    const char *slash = strrchr(m->o->model, '/');
+    (void)snprintf(m->file_id, sizeof m->file_id, "%s", slash != nullptr ? slash + 1 : m->o->model);
+    const size_t n = strlen(m->file_id);
+    if (n > 5 && strcmp(m->file_id + n - 5, ".gguf") == 0) {
+        m->file_id[n - 5] = '\0';
     }
+    (void)snprintf(m->id, sizeof m->id, "%s", m->o->alias != nullptr ? m->o->alias : m->file_id);
 }
 
-static bool start_engine(struct server *s)
+/* What the server keeps for a loaded model, and its engine, let go. */
+static void unload_model(struct model *m)
+{
+    free(m->cache_tokens);
+    free(m->caches);
+    free(m->seq);
+    free(m->logits);
+    if (m->loaded || m->e.model != nullptr) {
+        rf_engine_close(&m->e);
+    }
+    m->cache_tokens = nullptr;
+    m->caches = nullptr;
+    m->seq = nullptr;
+    m->logits = nullptr;
+    m->loaded = false;
+}
+
+/* The engine of m, opened. False with the reason in error. */
+static bool open_engine(const struct server *s, struct model *m, char *error, size_t error_size)
+{
+    const struct rf_engine_options eo = {.model = m->o->model,
+                                         .draft = m->o->draft,
+                                         .context = m->o->context,
+                                         .n_draft = m->o->n_draft,
+                                         .p_min = m->o->p_min,
+                                         .sequences = m->o->slots};
+    return rf_engine_open(s->o->families, &eo, &m->e, error, error_size);
+}
+
+/* The loaded model other than m used longest ago, or null. */
+static struct model *longest_unused(struct server *s, const struct model *m)
+{
+    struct model *oldest = nullptr;
+    for (size_t i = 0; i < s->o->n_models; i++) {
+        struct model *k = &s->models[i];
+        if (k != m && k->loaded && (oldest == nullptr || k->used < oldest->used)) {
+            oldest = k;
+        }
+    }
+    return oldest;
+}
+
+/*
+ * Loads m: its engine, unloading the others used longest ago one at a time while it cannot be
+ * opened (memory, most likely), then the server's buffers for it. False, logged, if it cannot.
+ */
+static bool load_model(struct server *s, struct model *m)
+{
+    const double start = now();
+    char error[256] = "";
+    bool opened = open_engine(s, m, error, sizeof error);
+    for (struct model *k = longest_unused(s, m); !opened && k != nullptr;
+         k = longest_unused(s, m)) {
+        say("rifosh: %s unloaded to make room for %s (%s)", k->id, m->id, error);
+        unload_model(k);
+        opened = open_engine(s, m, error, sizeof error);
+    }
+    if (!opened) {
+        say("rifosh: %s: %s", m->o->model, error);
+        return false;
+    }
+    const uint32_t context = m->o->context;
+    m->caches = calloc(m->e.sequences, sizeof *m->caches);
+    m->cache_tokens = malloc((size_t)m->e.sequences * context * sizeof *m->cache_tokens);
+    m->seq = malloc((size_t)context * sizeof *m->seq);
+    /* a token's, or a round of drafts' rows */
+    const size_t rows = m->e.sample_rows > 0 ? m->e.sample_rows : 1;
+    m->logits = malloc(rows * m->e.vocab * sizeof *m->logits);
+    if (m->caches == nullptr || m->cache_tokens == nullptr || m->seq == nullptr ||
+        m->logits == nullptr) {
+        say("rifosh: %s: out of memory", m->id);
+        unload_model(m);
+        return false;
+    }
+    for (uint32_t i = 0; i < m->e.sequences; i++) {
+        m->caches[i] = (struct cache){.tokens = m->cache_tokens + (size_t)i * context};
+    }
+    m->defaults = sampling_defaults(m->e.gguf);
+    m->loaded = true;
+    say("rifosh: %s loaded in %.1f s: %u cache slot%s of %u tokens%s", m->id, now() - start,
+        m->e.sequences, m->e.sequences == 1 ? "" : "s", context,
+        m->e.drafter ? ", drafter on" : "");
+    return true;
+}
+
+/* Whether a file can be opened for reading. */
+static bool can_read(const char *path)
+{
+    FILE *f = fopen(path, "rb");
+    if (f != nullptr) {
+        (void)fclose(f);
+    }
+    return f != nullptr;
+}
+
+/*
+ * The models, each with its id, the first loaded. False, logged, if two have one id, a file of
+ * one that is not loaded yet cannot be read, or the first cannot be loaded.
+ */
+static bool start(struct server *s)
 {
     g_quiet = s->o->quiet;
-    char error[256] = "";
-    const struct rf_engine_options eo = {.model = s->o->model,
-                                         .draft = s->o->draft,
-                                         .context = s->o->context,
-                                         .n_draft = s->o->n_draft,
-                                         .p_min = s->o->p_min,
-                                         .sequences = s->o->slots};
-    if (!rf_engine_open(s->o->families, &eo, &s->e, error, sizeof error)) {
-        say("rifosh: %s: %s", s->o->model, error);
-        return false;
-    }
-    s->caches = calloc(s->e.sequences, sizeof *s->caches);
-    s->cache_tokens = malloc((size_t)s->e.sequences * s->o->context * sizeof *s->cache_tokens);
-    const bool ok = s->caches != nullptr && s->cache_tokens != nullptr;
-    for (uint32_t i = 0; ok && i < s->e.sequences; i++) {
-        s->caches[i].tokens = s->cache_tokens + (size_t)i * s->o->context;
-    }
-    s->seq = malloc((size_t)s->o->context * sizeof *s->seq);
-    /* a token's, or a round of drafts' rows */
-    const size_t rows = s->e.sample_rows > 0 ? s->e.sample_rows : 1;
-    s->logits = malloc(rows * s->e.vocab * sizeof *s->logits);
-    if (!ok || s->seq == nullptr || s->logits == nullptr) {
-        say("rifosh: out of memory");
-        return false;
-    }
-    say("%u cache slot%s of %u tokens", s->e.sequences, s->e.sequences == 1 ? "" : "s",
-        s->o->context);
-    s->defaults = sampling_defaults(s->e.gguf);
-    model_id(s);
     const char *idle = getenv("RIFOSH_IDLE_SECONDS");
     s->idle_seconds = TIMEOUT_SECONDS;
     if (idle != nullptr && strtod(idle, nullptr) > 0.0) {
         s->idle_seconds = strtod(idle, nullptr);
         say("RIFOSH_IDLE_SECONDS: a connection idles %.1f s at most", s->idle_seconds);
     }
-    return true;
+    s->models = calloc(s->o->n_models > 0 ? s->o->n_models : 1, sizeof *s->models);
+    if (s->models == nullptr || s->o->n_models == 0) {
+        say("rifosh: %s", s->models == nullptr ? "out of memory" : "no model to serve");
+        return false;
+    }
+    for (size_t i = 0; i < s->o->n_models; i++) {
+        struct model *m = &s->models[i];
+        m->o = &s->o->models[i];
+        model_ids(m);
+        for (size_t j = 0; j < i; j++) {
+            if (strcmp(s->models[j].id, m->id) == 0) {
+                say("rifosh: two models are %s: give one an alias", m->id);
+                return false;
+            }
+        }
+        const char *missing = can_read(m->o->model) ? nullptr : m->o->model;
+        if (missing == nullptr && m->o->draft != nullptr && !can_read(m->o->draft)) {
+            missing = m->o->draft;
+        }
+        if (i > 0 && missing != nullptr) {
+            say("rifosh: %s: cannot read %s", m->id, missing);
+            return false;
+        }
+    }
+    s->m = &s->models[0];
+    s->m->used = ++s->clock;
+    return load_model(s, s->m);
 }
 
-static void stop_engine(struct server *s)
+static void stop(struct server *s)
 {
-    free(s->cache_tokens);
-    free(s->caches);
-    rf_engine_close(&s->e);
-    free(s->seq);
-    free(s->logits);
+    for (size_t i = 0; s->models != nullptr && i < s->o->n_models; i++) {
+        unload_model(&s->models[i]);
+    }
+    free(s->models);
+    s->models = nullptr;
 }
 
 static int listen_on(const struct rf_serve_options *o)
@@ -1737,20 +1917,22 @@ static void serve_round(struct server *s, struct conn *conns, int listener)
 int rf_serve(const struct rf_serve_options *o)
 {
     struct server s = {.o = o, .listener = -1};
-    const double start = now();
-    if (!start_engine(&s)) {
-        stop_engine(&s);
+    const double began = now();
+    if (!start(&s)) {
+        stop(&s);
         return EXIT_FAILURE;
     }
     const int fd = listen_on(o);
     if (fd < 0) {
         say("rifosh: cannot listen on %s:%u: %s", o->host, o->port, strerror(errno));
-        stop_engine(&s);
+        stop(&s);
         return EXIT_FAILURE;
     }
     on_signals();
-    say("rifosh: %s ready in %.1f s on http://%s:%u (context %u%s)", s.id, now() - start, o->host,
-        o->port, o->context, s.e.drafter ? ", drafter on" : "");
+    say("rifosh: ready in %.1f s on http://%s:%u", now() - began, o->host, o->port);
+    for (size_t i = 1; i < o->n_models; i++) {
+        say("rifosh: %s loads at its first request", s.models[i].id);
+    }
     struct conn conns[MAX_CONNECTIONS];
     for (size_t i = 0; i < MAX_CONNECTIONS; i++) {
         conns[i] = (struct conn){.fd = -1};
@@ -1767,14 +1949,14 @@ int rf_serve(const struct rf_serve_options *o)
     }
     say("rifosh: stopping");
     (void)close(fd);
-    stop_engine(&s);
+    stop(&s);
     return EXIT_SUCCESS;
 }
 
 bool rf_serve_connection(const struct rf_serve_options *o, int fd)
 {
     struct server s = {.o = o, .listener = -1};
-    const bool started = start_engine(&s);
+    const bool started = start(&s);
     struct conn c = {.fd = fd, .last = now(), .patience = s.idle_seconds};
     for (bool keep = started; keep && !g_stopping;) {
         struct pollfd in = {.fd = fd, .events = POLLIN};
@@ -1782,6 +1964,6 @@ bool rf_serve_connection(const struct rf_serve_options *o, int fd)
         keep = !polled || attend(&s, &c, in.revents != 0, now());
     }
     drop(&c);
-    stop_engine(&s);
+    stop(&s);
     return started;
 }

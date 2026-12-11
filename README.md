@@ -54,7 +54,7 @@ matmul input as llama.cpp's CPU backend does, for comparing with its golden dump
 
 ## Serving
 
-`rifosh serve` puts a model behind the OpenAI API, for any OpenAI-compatible client. Its
+`rifosh serve` puts models behind the OpenAI API, for any OpenAI-compatible client. Its
 defaults are for a coding agent: a context of 131072 tokens and 2 conversations cached (the
 agent and one subagent). Name the models once in the models file, `~/.config/rifosh/models.conf`
 (or `$RIFOSH_CONFIG`), with the drafter each is fastest with:
@@ -74,6 +74,8 @@ Then the name is enough:
 
 ```sh
 build/release/src/rifosh serve qwen4
+build/release/src/rifosh serve qwen4 inkling   # both: a request's "model" picks one
+build/release/src/rifosh serve                 # every model of the file
 build/release/src/rifosh models          # the names, their files, and which are missing
 build/release/src/rifosh serve path/to/Qwen4-35B-A3B-Q4_K_M.gguf --context 32768   # a file works too
 ```
@@ -84,6 +86,14 @@ the file's drafter out. `~/` is the home folder and a relative path the models f
 The name is the model's id in the API. Sampling is the model's own (its file's `general.sampling.*`) unless a request says otherwise.
 At 131072 tokens a slot takes 4.2 GiB for Qwen4 with DFlash2 and 6.3 GiB for Inkling with DSpark
 (2 slots: 30.2 and 29.4 GiB with the weights, by `rocm-smi`).
+
+With several models, `/v1/models` lists them all, and a request's `model` picks one by its id
+or its file's name (none: the first; another: a 404). The first is loaded at the start, each
+other one at its first request (Inkling 1.9 s from the page cache, 6.9 s from disk), and then
+stays: Qwen4 and Inkling together take 63.4 GiB, and a request goes from one to the other
+without waiting. A model that cannot be loaded unloads the other used longest ago, with its
+cached conversations, and tries again. A flag on the command line is every model's; `--draft`
+and `--alias` name one model's files, so with several they go in the models file.
 
 - `POST /v1/chat/completions`: messages, tools, `reasoning_effort`, streamed or not. The
   prompt is the model's own chat template, written out in C and checked byte for byte against

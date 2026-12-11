@@ -632,14 +632,15 @@ def test_limits(binary, model, draft):
         status, r = s.post(TEXT, dict(GREEDY, prompt=[-1], max_tokens=1))
         check(status == 400, f"{how}: and not below zero")
         models = s.get("/v1/models")["data"][0]
-        check(models["id"] == "toy" and models["meta"] == {"n_ctx": 128, "drafter": bool(draft)},
+        check(models["id"] == "toy" and
+              models["meta"] == {"n_ctx": 128, "drafter": bool(draft), "loaded": True},
               f"{how}: /v1/models names the file and says what it holds: " + repr(models["meta"]))
     finally:
         code, log = s.stop()
     check(code == 0, f"{how}: the server with a small context stops cleanly")
-    check("1 cache slot of 128 tokens" in log and
-          re.search(r"toy ready in \d\.\d s on http://127\.0\.0\.1:\d+ \(context 128"
-                    + (", drafter on" if draft else r"\)"), log) is not None,
+    check(re.search(r"rifosh: toy loaded in \d\.\d s: 1 cache slot of 128 tokens"
+                    + (", drafter on" if draft else "$"), log, re.M) is not None and
+          re.search(r"rifosh: ready in \d\.\d s on http://127\.0\.0\.1:\d+$", log, re.M),
           f"{how}: the log says what was started")
 
 
@@ -933,14 +934,14 @@ def test_named_models(binary, model):
             meta = s.get("/v1/models")["data"][0]["meta"]
         finally:
             code, log = s.stop()
-        check(code == 0 and meta == {"n_ctx": 512, "drafter": False} and
+        check(code == 0 and meta == {"n_ctx": 512, "drafter": False, "loaded": True} and
               "2 cache slots of 512 tokens" in log, "the flags win over the file: " + repr(meta))
         s = Server(binary, free_port(), "plain", None, env=env, context=1024)
         try:
             meta = s.get("/v1/models")["data"][0]["meta"]
         finally:
             code, log = s.stop()
-        check(code == 0 and meta == {"n_ctx": 1024, "drafter": False} and
+        check(code == 0 and meta == {"n_ctx": 1024, "drafter": False, "loaded": True} and
               "2 cache slots of 1024 tokens" in log, "2 slots without a setting: " + repr(meta))
         s = Server(binary, free_port(), "plain", None, env=env, context=1024)
         try:
@@ -995,6 +996,113 @@ def test_named_models(binary, model):
               f"{config}.none (README \"Serving\")\n", "no models file is said: " + err)
 
 
+def test_several_models(binary, model):
+    """Several models from one server: a request's "model" picks one, loaded at its first
+    request; one that cannot be loaded unloads the one used longest ago; what is not served is
+    a 404."""
+    with tempfile.TemporaryDirectory() as home:
+        for name in ("one", "two"):
+            shutil.copyfile(model, os.path.join(home, name + ".gguf"))
+        config = os.path.join(home, "models.conf")
+        with open(config, "w") as f:
+            f.write("[a]\nmodel = one.gguf\ncontext = 256\nslots = 1\n"
+                    "[b]\nmodel = two.gguf\ndraft = two.gguf\ncontext = 512\n"
+                    "[big]\nmodel = one.gguf\ncontext = 100000\n")
+        env = {"RIFOSH_CONFIG": config, **DRAFTER}
+        ask = {"prompt": "the cat sat", "max_tokens": 4, **GREEDY}
+
+        def loaded(s):
+            return {m["id"]: m["meta"]["loaded"] for m in s.get("/v1/models")["data"]}
+
+        s = Server(binary, free_port(), "a", None, env=env, context=None, args=["b"])
+        try:
+            models = s.get("/v1/models")["data"]
+            check([(m["id"], m["meta"]) for m in models] ==
+                  [("a", {"n_ctx": 256, "drafter": False, "loaded": True}),
+                   ("b", {"n_ctx": 512, "drafter": True, "loaded": False})],
+                  "/v1/models lists every model, the first loaded: " + repr(models))
+            status, r = s.post(TEXT, dict(ask, model="b"))
+            check(status == 200 and r["model"] == "b" and loaded(s) == {"a": True, "b": True},
+                  "a request for the second loads it, and the first stays: " + repr(r)[:80])
+            status, r = s.post(TEXT, dict(ask, model="one"))
+            check(status == 200 and r["model"] == "a", "a file's name picks its model too")
+            status, r = s.post(TEXT, ask)
+            check(status == 200 and r["model"] == "a", "without a model, the first")
+            status, r = s.post(TEXT, dict(ask, model="gpt-4"))
+            check(status == 404 and r["error"]["message"] ==
+                  'no model "gpt-4" here; the models are a, b', "a model not served is a 404")
+            status, r = s.post(CHAT, {"messages": [{"role": "user", "content": "hi"}],
+                                      "model": 5})
+            check(status == 404 and r["error"]["message"] ==
+                  "no model of that kind here; the models are a, b", "so is a model not named")
+        finally:
+            code, log = s.stop()
+        check(code == 0 and "rifosh: b loads at its first request" in log and
+              re.search(r"rifosh: b loaded in \d\.\d s: 2 cache slots of 512 tokens, drafter on",
+                        log) is not None, "the log says when each is loaded")
+
+        s = Server(binary, free_port(), "a", None, env=dict(env, TOY_OPEN_MAX="1"),
+                   context=None, args=["b", "big"])
+        try:
+            reply = s.post(TEXT, dict(ask, model="a"))[1]["choices"][0]["text"]
+            go_on = dict(ask, model="a", prompt=ask["prompt"] + reply + " and")
+            again = s.post(TEXT, go_on)[1]["timings"]["cache_n"]
+            status, r = s.post(TEXT, dict(ask, model="b"))
+            check(status == 200 and loaded(s) == {"a": False, "b": True, "big": False},
+                  "with room for one, the second unloads the first")
+            status, r = s.post(TEXT, go_on)
+            check(status == 200 and loaded(s) == {"a": True, "b": False, "big": False} and
+                  again > 0 and r["timings"]["cache_n"] == 0,
+                  "and back: its cached conversation went with it "
+                  f"(reused {again} tokens, then {r['timings']['cache_n']})")
+            status, r = s.post(TEXT, dict(ask, model="big"))
+            check(status == 503 and r["error"]["message"] == "the model big could not be loaded" and
+                  loaded(s) == {"a": False, "b": False, "big": False},
+                  "a model that cannot be loaded at all is a 503, once the others made room")
+            status, r = s.post(TEXT, dict(ask, model="b"))
+            check(status == 200 and loaded(s)["b"], "and the others load again")
+        finally:
+            code, log = s.stop()
+        check(code == 0 and "rifosh: a unloaded to make room for b (out of memory: " in log and
+              "rifosh: b unloaded to make room for a (" in log and
+              "the toy's context is 2 to 65536 tokens" in log, "the log says what made room")
+
+        s = Server(binary, free_port(), "a", None, env=env, context=None,
+                   args=["b", "--context", "300"])
+        try:
+            meta = [m["meta"]["n_ctx"] for m in s.get("/v1/models")["data"]]
+        finally:
+            s.stop()
+        check(meta == [300, 300], "a flag is every model's: " + repr(meta))
+        with open(config, "a") as f:
+            f.write("[c]\nmodel = gone.gguf\n")
+        for args, why in ((["a", "b", "--draft", "two.gguf"],
+                           "rifosh: --draft is one model's: give it in the models file\n"),
+                          (["a", "b", "--alias", "x"],
+                           "rifosh: --alias is one model's: give it in the models file\n"),
+                          (["a", "a"], "two models are a: give one an alias"),
+                          (["a", "c"], f"rifosh: c: cannot read {home}/gone.gguf")):
+            code, err = serve_named(binary, *args, env=env)
+            check(code == 1 and why in err, f"serve {' '.join(args)} is refused: " + err.strip())
+        with open(config, "w") as f:
+            f.write("[a]\nmodel = one.gguf\nport = 1\n[b]\nmodel = two.gguf\nport = 2\n")
+        code, err = serve_named(binary, env=env)
+        check(code == 1 and err == "rifosh: a and b ask for another port each\n",
+              "two models' settings of the server must agree: " + err.strip())
+        with open(config, "w") as f:
+            f.write("[a]\nmodel = one.gguf\ncontext = 256\n[b]\nmodel = two.gguf\n"
+                    "context = 256\n")
+        s = Server(binary, free_port(), "a", None, env=env, context=None)
+        s.stop()
+        proc = subprocess.Popen([binary, "serve", "--port", str(free_port())],
+                                stderr=subprocess.PIPE, text=True, env=dict(os.environ, **env))
+        time.sleep(1)
+        proc.terminate()
+        _, err = proc.communicate(timeout=60)
+        check("rifosh: a loaded in " in err and "rifosh: b loads at its first request" in err,
+              "without a name, every model of the file: " + err.strip()[-80:])
+
+
 def test_failures(binary, model):
     test_failed_pass(binary, model, None)
     test_failed_pass(binary, model, model)
@@ -1003,6 +1111,7 @@ def test_failures(binary, model):
     test_out_of_memory(binary, model)
     test_starting(binary, model)
     test_named_models(binary, model)
+    test_several_models(binary, model)
 
 
 def test_request_during_a_generation(binary, model):

@@ -219,13 +219,13 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     set("TOY_NOTHING_EVERY", drafter, "5");
     set("TOY_FAIL_PASS", (how & HOW_FAIL_PASS) != 0, "3");
     set("TOY_FAIL_BUFFER", (how & HOW_FAIL_BUFFER) != 0, "2");
-    const struct rf_serve_options o = {.families = families,
-                                       .model = TOY_MODEL_FILE,
-                                       .draft = drafter ? TOY_MODEL_FILE : nullptr,
-                                       .context = CONTEXT,
-                                       .p_min = -1.0f,
-                                       .slots = 1 + (how & HOW_SLOTS) / 2,
-                                       .quiet = true};
+    const struct rf_serve_model m = {.model = TOY_MODEL_FILE,
+                                     .draft = drafter ? TOY_MODEL_FILE : nullptr,
+                                     .context = CONTEXT,
+                                     .p_min = -1.0f,
+                                     .slots = 1 + (how & HOW_SLOTS) / 2};
+    const struct rf_serve_options o = {
+        .families = families, .models = &m, .n_models = 1, .quiet = true};
     int pair[2];
     FUZZ_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
     struct client c = {.fd = pair[0], .send = data + 1, .size = size - 1};
