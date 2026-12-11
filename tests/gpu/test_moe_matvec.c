@@ -412,6 +412,7 @@ RF_TEST(q4_k_segments_match_one_matrix_at_a_time)
     require_gpu();
     check_segments(2304); /* the model's k, the unrolled kernel */
     check_segments(512);  /* the run-time loop */
+    check_segments(2048); /* Qwen4's k, the kernel of 8 blocks */
 }
 
 RF_TEST(q4_k_segments_reject_bad_arguments)

@@ -193,6 +193,7 @@ RF_TEST(q4_k_segments_give_each_token_its_own_bits)
     for (uint32_t tokens = 1; tokens <= RF_Q4_K_MAX_TOKENS; tokens++) {
         check_segments(N, tokens);   /* the unrolled k = 2304 kernel */
         check_segments(512, tokens); /* the general one */
+        check_segments(2048, tokens); /* Qwen4's k: 8 blocks */
     }
     const struct rf_q4_k_segment seg = {.rows = 0};
     expect_invalid(rf_matvec_q4_k_segments_tokens(&seg, 1, N, 0, nullptr));

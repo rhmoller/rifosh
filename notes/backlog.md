@@ -225,8 +225,9 @@ All from the [architecture review](2026-12-11-architecture-review.md), which has
   ([entry](2026-12-11-phase1-boundaries.md#open-questions-and-next-steps))
 - **The ports** (phase 2, part B): the review's section 3 lists the candidates. Done: the
   expert products' fixed rows (+1.5%), one f16 conversion; the global-load audit found
-  nothing where it looked. The rest are **not tried**, most for want of a benchmark that
-  times them: the dense Q4_K rows of 8 blocks (15.9% of a Qwen4 token) first.
+  nothing where it looked. Round 2: the dense Q4_K rows of 8 blocks (+9.2%); the router's
+  select and the pair sums measured at nothing. The rest are **not tried**, most for want of
+  a benchmark that times them (the attention templates, Qwen4's wins for Inkling).
   ([entry](2026-12-11-phase2-ports.md#not-tried-and-why))
 - **Host building blocks** (phase 3) and **the whole family contract** (phase 4).
 

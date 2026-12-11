@@ -116,6 +116,21 @@
             "unit": "us",
             "better": "lower"
         },
+        "qwen4.dense_q4_k.gbps": {
+            "value": 214.03,
+            "unit": "GB/s",
+            "better": "higher"
+        },
+        "qwen4.dense_q4_k.us_per_token": {
+            "value": 1984.22,
+            "unit": "us",
+            "better": "lower"
+        },
+        "qwen4.dense_q4_k_batch4.us_per_pass": {
+            "value": 2299.62,
+            "unit": "us",
+            "better": "lower"
+        },
         "qwen4.hc.gbps": {
             "value": 174.4,
             "unit": "GB/s",

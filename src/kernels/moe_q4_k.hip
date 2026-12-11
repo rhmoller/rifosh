@@ -338,6 +338,8 @@ void segments_launch(const segment_table &table, uint32_t groups, uint32_t row_b
     const size_t lds = T > 1 && segment_plans[T].sums ? sizeof(float) * T * row_blocks * 16 : 0;
     if (row_blocks == 9) {
         segments_q4_k<9, T><<<groups, threads, lds, stream>>>(table, row_blocks);
+    } else if (row_blocks == 8) { // k = 2048, Qwen4's hidden size
+        segments_q4_k<8, T><<<groups, threads, lds, stream>>>(table, row_blocks);
     } else {
         segments_q4_k<0, T><<<groups, threads, lds, stream>>>(table, row_blocks);
     }

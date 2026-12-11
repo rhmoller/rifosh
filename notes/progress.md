@@ -467,6 +467,10 @@ are not measured again.
   fixed, 4278 -> 4213 us a token (+1.5%, `bench_qwen4` against `main` in turns), and one
   conversion to f16 for both models. An audit found flat loads in 15 kernels of 266, none
   where the review looked. [Entry](2026-12-11-phase2-ports.md).
+- **Phase 2, round 2**: Qwen4's dense Q4_K rows with their 8 blocks fixed, +9.2% on
+  `bench_qwen4`'s new `dense_q4_k` (2174 -> 1974 us a token), +11.4% for 4 tokens. The router's
+  selects and the pair sums measured at nothing and were reverted.
+  [Entry](2026-12-11-phase2-ports.md#4-qwen4s-dense-q4_k-rows-8-blocks-at-compile-time-round-2).
 
 ## Next
 
