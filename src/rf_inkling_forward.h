@@ -73,6 +73,15 @@ struct rf_inkling_forward_options {
      * rf_inkling_forward_set_tier_tail turns it on and off.
      */
     bool tier_tail;
+    /*
+     * Sequences held at once (0: 1), each with its own caches, convolution histories, two-tier
+     * copy and snapshots; the scratch and stream are shared. One is current
+     * (rf_inkling_forward_use): every call is about it.
+     */
+    uint32_t sequences;
+    /* Snapshots of a sequence can be kept (rf_inkling_forward_save): the histories and the
+     * window layers' last RF_INKLING_WINDOW keys and values, 164 MiB each (40 window visits). */
+    bool snapshot;
 };
 
 struct rf_inkling_forward;
@@ -124,6 +133,42 @@ void rf_inkling_forward_free(struct rf_inkling_forward *f);
 enum {
     RF_INKLING_PREFILL_MAX = 2048 /* tokens of rf_inkling_forward_prefill */
 };
+
+/*
+ * Makes sequence `sequence` (below options.sequences) the current one: the calls after are
+ * about it, and the others stay as they are. False if there is no such sequence.
+ */
+[[nodiscard]] bool rf_inkling_forward_use(struct rf_inkling_forward *f, uint32_t sequence);
+[[nodiscard]] uint32_t rf_inkling_forward_sequences(const struct rf_inkling_forward *f);
+
+/*
+ * Snapshots of the current sequence (options.snapshot), each kept until it is replaced, the
+ * sequence resets, or it goes back to an earlier one: the convolution histories and the window
+ * layers' rings at a position (the global layers' caches are by position and need none). Two,
+ * as Qwen4's (rf_engine: where the model's reply starts, and where the first message ends).
+ */
+enum {
+    RF_INKLING_SNAPSHOTS = 2
+};
+
+/* Keeps snapshot `snapshot` (below RF_INKLING_SNAPSHOTS) at the position; the last pass can no
+ * longer be rewound. False without the option, for no such snapshot, or on a HIP error. */
+[[nodiscard]] bool rf_inkling_forward_save(struct rf_inkling_forward *f, uint32_t snapshot);
+
+/*
+ * Goes back to snapshot `snapshot`: the position becomes its position, and the model goes on
+ * from there as if nothing had run since; snapshots past it go. Only while the position is at
+ * or past it and there was no reset since. False otherwise, and nothing changes.
+ */
+[[nodiscard]] bool rf_inkling_forward_restore(struct rf_inkling_forward *f, uint32_t snapshot);
+
+/* Snapshot `snapshot`'s position, or UINT32_MAX for none. */
+[[nodiscard]] uint32_t rf_inkling_forward_saved(const struct rf_inkling_forward *f,
+                                                uint32_t snapshot);
+
+/* Makes the current sequence a copy of sequence `from`: its position, state and snapshots.
+ * False for no such sequence, or on a HIP error. */
+[[nodiscard]] bool rf_inkling_forward_clone(struct rf_inkling_forward *f, uint32_t from);
 
 /*
  * Runs n tokens (1 to RF_INKLING_PREFILL_MAX) at the next n positions, for a prompt: logits

@@ -2,7 +2,7 @@
  * Model and GPU tiers: batches through the whole forward pass (rf_inkling_forward_batch) give each
  * token the same bits as feeding the tokens one at a time, with and without llama.cpp's input
  * rounding; rf_inkling_forward_rewind undoes the tail of a batch; argmax and the drafter's target
- * features come out right.
+ * features come out right; a snapshot and a clone keep the window rings.
  *
  * Needs RIFOSH_MODEL and a GPU. Labels: model, gpu.
  */
@@ -421,9 +421,10 @@ RF_TEST(window_rings_give_the_bits_of_full_caches)
 {
     const struct rf_inkling_model *m = load_model();
     enum {
-        START = RF_INKLING_WINDOW - 24,
-        LONG = RF_INKLING_WINDOW + 4 * RF_BATCH_MAX +
-            5 /* the last batches straddle the ring's end */
+        /* a window layer has a ring past this context (rf_inkling_forward.c) */
+        RING = RF_INKLING_WINDOW + RF_INKLING_PREFILL_MAX,
+        START = RING - 24,
+        LONG = RING + 4 * RF_BATCH_MAX + 5 /* the last batches straddle the ring's end */
     };
     struct rf_inkling_forward *f[2] = {nullptr, nullptr};
     for (int i = 0; i < 2; i++) {
@@ -453,6 +454,95 @@ RF_TEST(window_rings_give_the_bits_of_full_caches)
     free(got[0]);
     rf_inkling_forward_free(f[1]);
     rf_inkling_forward_free(f[0]);
+}
+
+/* n tokens of a made-up text from position `at`. */
+static void text_at(uint32_t at, uint32_t n, int32_t *out)
+{
+    for (uint32_t i = 0; i < n; i++) {
+        out[i] = (int32_t)(((at + i) * 7919U) % 150000U + 1000U);
+    }
+}
+
+/* The next RF_BATCH_MAX tokens of the text, as one batch, into logits. */
+static void batch_at(struct rf_inkling_forward *f, float *logits)
+{
+    int32_t seq[RF_BATCH_MAX];
+    text_at(rf_inkling_forward_position(f), RF_BATCH_MAX, seq);
+    must(rf_inkling_forward_batch(f, seq, RF_BATCH_MAX, logits, nullptr), "a batch");
+}
+
+/* The next n tokens of the text, in prefill passes. */
+static void prefill_text(struct rf_inkling_forward *f, uint32_t n)
+{
+    static int32_t seq[RF_INKLING_PREFILL_MAX];
+    for (uint32_t done = 0; done < n;) {
+        const uint32_t k = n - done < RF_INKLING_PREFILL_MAX ? n - done : RF_INKLING_PREFILL_MAX;
+        text_at(rf_inkling_forward_position(f), k, seq);
+        must(rf_inkling_forward_prefill(f, seq, k, nullptr, nullptr), "a prefill");
+        done += k;
+    }
+}
+
+/* A snapshot whose window wraps the rings goes back exactly: after enough tokens to write every
+ * ring row again, a restore and the same tokens give the same bits. A clone of the sequence
+ * holds the snapshot too, and a restore drops the snapshots past it. */
+RF_TEST(a_snapshot_keeps_the_window_rings)
+{
+    const struct rf_inkling_model *m = load_model();
+    enum {
+        RING = RF_INKLING_WINDOW + RF_INKLING_PREFILL_MAX,
+        AT = RING + RF_INKLING_WINDOW / 2, /* its window wraps the ring */
+        LONG = AT + RF_BATCH_MAX + RING + RF_BATCH_MAX
+    };
+    const struct rf_inkling_forward_options o = {
+        .max_context = LONG, .sequences = 2, .snapshot = true};
+    struct rf_inkling_forward *f = nullptr;
+    must(rf_inkling_forward_create(m, &o, &f), "create");
+    RF_CHECK_UINT_EQ(rf_inkling_forward_sequences(f), 2);
+    RF_CHECK_UINT_EQ(rf_inkling_forward_saved(f, 0), UINT32_MAX);
+    RF_CHECK(!rf_inkling_forward_restore(f, 0));
+    RF_CHECK(!rf_inkling_forward_save(f, RF_INKLING_SNAPSHOTS));
+    must(rf_inkling_forward_seek(f, AT - RF_INKLING_WINDOW - RF_BATCH_MAX), "seek");
+    prefill_text(f, RF_INKLING_WINDOW + RF_BATCH_MAX);
+    must(rf_inkling_forward_save(f, 0), "save");
+    RF_CHECK_UINT_EQ(rf_inkling_forward_saved(f, 0), AT);
+    RF_CHECK(!rf_inkling_forward_rewind(f, 1)); /* a snapshot ends the pass before it */
+    float *want = logits_for(RF_BATCH_MAX);
+    float *got = logits_for(RF_BATCH_MAX);
+    batch_at(f, want);
+    prefill_text(f, RING); /* every ring row again */
+    must(rf_inkling_forward_save(f, 1), "save");
+    must(rf_inkling_forward_restore(f, 0), "restore");
+    RF_CHECK_UINT_EQ(rf_inkling_forward_position(f), AT);
+    RF_CHECK_UINT_EQ(rf_inkling_forward_saved(f, 0), AT);
+    RF_CHECK_UINT_EQ(rf_inkling_forward_saved(f, 1), UINT32_MAX);
+    batch_at(f, got);
+    for (uint32_t t = 0; t < RF_BATCH_MAX; t++) {
+        same_logits("restored", AT + t, got + (size_t)t * RF_INKLING_VOCAB,
+                    want + (size_t)t * RF_INKLING_VOCAB);
+    }
+    /* a clone holds it: the other sequence goes back to it as this one did */
+    must(rf_inkling_forward_use(f, 1), "use");
+    RF_CHECK_UINT_EQ(rf_inkling_forward_position(f), 0);
+    RF_CHECK_UINT_EQ(rf_inkling_forward_saved(f, 0), UINT32_MAX);
+    must(rf_inkling_forward_clone(f, 0), "clone");
+    RF_CHECK_UINT_EQ(rf_inkling_forward_position(f), AT + RF_BATCH_MAX);
+    prefill_text(f, RING);
+    must(rf_inkling_forward_restore(f, 0), "restore the clone");
+    batch_at(f, got);
+    for (uint32_t t = 0; t < RF_BATCH_MAX; t++) {
+        same_logits("cloned", AT + t, got + (size_t)t * RF_INKLING_VOCAB,
+                    want + (size_t)t * RF_INKLING_VOCAB);
+    }
+    must(rf_inkling_forward_use(f, 0), "use");
+    RF_CHECK_UINT_EQ(rf_inkling_forward_position(f), AT + RF_BATCH_MAX);
+    RF_CHECK(!rf_inkling_forward_use(f, 2));
+    must(rf_inkling_forward_reset(f), "reset");
+    RF_CHECK_UINT_EQ(rf_inkling_forward_saved(f, 0), UINT32_MAX);
+    free(got);
+    free(want);
+    rf_inkling_forward_free(f);
 }
 
 /* rf_inkling_forward_seek moves the position (for benchmarks), within the context only. */
