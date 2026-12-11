@@ -19,6 +19,9 @@
  *   prefill_hc_down  the mixers' down products of a 512-token pass, on the matrix
  *                 instructions (rf_to_f16, rf_gemm_bf16 in 16 parts)
  *   prefill_q4_k  a pass's 30 DeltaNet input products (12288 rows of 2048, Q4_K), 512 tokens
+ *   dense_q4_k    the same 30 products for one decoded token (rf_matvec_q4_k_segments): the
+ *                 dense Q4_K rows of 8 blocks, as most of a token's are
+ *   dense_q4_k_batch4  the same for a pass of 4 tokens (rf_matvec_q4_k_segments_tokens)
  *
  * The experts come from 8 layers' worth of weights (4.2 GB), visited in turn, the mixers' from
  * all 81. Reports time per token or pass and, for the decode parts, effective read bandwidth
@@ -323,6 +326,26 @@ static bool prefill_q4_k(const struct buffers *b, unsigned token, uint32_t token
     return true;
 }
 
+/* The 30 DeltaNet input products of `tokens` decoded tokens (1 to 8), each its own weights. */
+static bool dense_q4_k(const struct buffers *b, unsigned token, uint32_t tokens)
+{
+    for (int c = 0; c < QKV_CALLS; c++) {
+        const struct rf_q4_k_segment segment = {.weights = b->qkv[(token + (unsigned)c) % QKV_POOL],
+                                                .x = b->wide + (size_t)(token % 8) * HIDDEN,
+                                                .y = b->y,
+                                                .rows = QKV_ROWS,
+                                                .x_stride = HIDDEN};
+        const bool ok = tokens == 1
+                            ? RF_HIP_CHECK(rf_matvec_q4_k_segments(&segment, 1, HIDDEN, nullptr))
+                            : RF_HIP_CHECK(rf_matvec_q4_k_segments_tokens(&segment, 1, HIDDEN,
+                                                                          tokens, nullptr));
+        if (!ok) {
+            return false;
+        }
+    }
+    return true;
+}
+
 struct part {
     const char *name;
     bool (*run)(const struct buffers *, unsigned token, uint32_t tokens);
@@ -385,6 +408,7 @@ int main(int argc, char **argv)
     }
     const size_t hc_bytes =
         (size_t)MIXERS * ((size_t)DOWN_ROWS * WIDTH + (size_t)WIDTH * RANK) * sizeof(uint16_t);
+    const size_t dense_bytes = (size_t)QKV_CALLS * quant_bytes(RF_Q4_K, QKV_ROWS, HIDDEN);
     size_t moe_bytes = 0;
     for (int l = 0; l < LAYERS; l++) {
         moe_bytes += (size_t)2 * (USED + 1) * quant_bytes(RF_Q4_K, FF, HIDDEN) +
@@ -397,6 +421,8 @@ int main(int argc, char **argv)
         {"moe_batch4", moe_token, 0.0, "pass", 0.0, BATCH, 1},
         {"prefill_hc_down", prefill_hc_down, 0.0, "pass", 0.0, PREFILL, 10},
         {"prefill_q4_k", prefill_q4_k, 0.0, "pass", 0.0, PREFILL, 10},
+        {"dense_q4_k", dense_q4_k, (double)dense_bytes, "token", 0.0, 1, 1},
+        {"dense_q4_k_batch4", dense_q4_k, 0.0, "pass", 0.0, BATCH, 1},
     };
     static struct buffers b; /* (device memory is the process's to give back) */
     bool ok = setup(&b);
