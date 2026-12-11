@@ -17,7 +17,8 @@
 struct rf_engine_model {
     const char *architecture; /* the file's general.architecture */
     /* The drafter's defaults (rf_engine_options): drafts a round and the least
-     * probability for one, the best measured; and the most drafts a round, 0 for no limit. */
+     * probability for one, the best measured; and the most drafts a round, 0 for no limit but
+     * the drafter's (rf_spec_model.n_draft_max). */
     uint32_t n_draft;
     float p_min;
     uint32_t n_draft_max;
@@ -31,18 +32,17 @@ struct rf_engine_model {
     bool (*open)(struct rf_engine *e, char *error, size_t error_size);
     void (*close)(void *impl);
 
-    /* The calls, on the family's state (e->impl). */
+    /* The calls, on the family's state (e->impl). A drafter follows the model through each of
+     * them: it is always at the model's position. */
     uint32_t (*position)(const void *impl);
     bool (*reset)(void *impl);
     bool (*prefill)(void *impl, const int32_t *tokens, uint32_t n, float *logits, int32_t *argmax);
     bool (*step)(void *impl, int32_t token, float *logits, int32_t *argmax);
-    /* rf_spec_run with the family's drafter: greedy, or with a sampler (not null). */
-    bool (*speculate)(void *impl, const int32_t *prompt, size_t n_prompt, uint32_t steps,
-                      uint32_t n_draft, float p_min, const struct rf_spec_sampler *sampler,
-                      rf_emit_fn emit, void *ctx, struct rf_spec_stats *stats);
+    /* The model and its drafter as rf_spec_run takes them (m->ctx and all), which the engine
+     * runs: greedy, or with a sampler. False without a drafter. */
+    bool (*spec)(void *impl, struct rf_spec_model *m);
 
     /* Optional, null when the family has no such thing. */
-    bool (*draft_in_step)(const void *impl);                 /* a drafter of its own position */
     bool (*use)(void *impl, uint32_t i);                     /* more than one sequence */
     bool (*save)(void *impl, enum rf_engine_snapshot which); /* and the three below */
     bool (*restore)(void *impl, enum rf_engine_snapshot which);

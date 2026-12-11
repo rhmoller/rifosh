@@ -29,19 +29,18 @@ enum {
 
 struct rf_engine_options {
     const char *model;
-    const char *draft; /* or null: Inkling's DSpark drafter, Qwen4's MTP or DFlash2 drafter */
+    const char *draft; /* or null: the family's drafter */
     uint32_t context;  /* tokens */
     /* drafts a round, at most, and the drafter's least probability for one: 0 and below 0
-     * for the drafter's defaults, the best measured (Inkling's DSpark: 7 drafts, 0.8; Qwen4's
-     * MTP: 3, 0.5, its head gets few right past 3; Qwen4's DFlash2: 7, 0.5); n_draft is cut to
-     * the family's most (Qwen4's RF_QWEN4_DRAFT_MAX) */
+     * for the drafter's defaults, the best measured (each family's rf_engine_model); n_draft is
+     * cut to the family's most and its drafter's */
     uint32_t n_draft;
     float p_min;
-    /* sequences held at once (rf_engine_use), 0 meaning 1; Inkling holds one whatever */
+    /* sequences held at once (rf_engine_use), 0 meaning 1 */
     uint32_t sequences;
     /* For measuring (rifosh generate); a family without one refuses it. llama.cpp's rounding of
      * the products' inputs (both); two-tier attention, this many keys a query, and its tail
-     * (Inkling's: rf_inkling_forward_options). */
+     * (a family's forward options say what they do). */
     bool llama_rounding;
     uint32_t tier_top;
     bool tier_tail;
@@ -60,7 +59,7 @@ struct rf_engine {
     /* Sampled generation may go through rf_engine_speculate_sampled, whose scratch is this
      * many rows of logits; 0 if it may not (no drafter). */
     uint32_t sample_rows;
-    bool snapshots;       /* rf_engine_save keeps one (Qwen4) */
+    bool snapshots;       /* rf_engine_save keeps them */
     uint32_t sequences;   /* held at once: rf_engine_use's choice */
     int32_t reply_header; /* the token that opens the model's turn in a chat prompt */
     /* private */
@@ -81,7 +80,6 @@ void rf_engine_close(struct rf_engine *e);
 
 /* The position the next token takes; with drafting, whether the drafter is there too. */
 [[nodiscard]] uint32_t rf_engine_position(const struct rf_engine *e);
-[[nodiscard]] bool rf_engine_draft_in_step(const struct rf_engine *e);
 
 /*
  * Makes sequence i (below e->sequences) the current one: every call after is about it, and the
@@ -100,14 +98,15 @@ enum rf_engine_snapshot {
 
 /*
  * A snapshot of the current sequence at its position (e->snapshots), replacing that kind's
- * before, and going back to it: rf_qwen4_forward_save's and _restore's terms. rf_engine_saved:
- * its position, or UINT32_MAX for none.
+ * before, and going back to it, while the position is at or past it and there was no reset
+ * since; snapshots past it go. rf_engine_saved: its position, or UINT32_MAX for none.
  */
 [[nodiscard]] bool rf_engine_save(struct rf_engine *e, enum rf_engine_snapshot which);
 [[nodiscard]] bool rf_engine_restore(struct rf_engine *e, enum rf_engine_snapshot which);
 [[nodiscard]] uint32_t rf_engine_saved(const struct rf_engine *e, enum rf_engine_snapshot which);
 
-/* Makes the current sequence a copy of sequence `from` (e->snapshots): rf_qwen4_forward_clone. */
+/* Makes the current sequence a copy of sequence `from` (e->snapshots): its tokens, state and
+ * snapshots. */
 [[nodiscard]] bool rf_engine_clone(struct rf_engine *e, uint32_t from);
 
 /* n >= 1 tokens at the next positions, in as many passes as it takes; the last one's logits

@@ -30,28 +30,9 @@ enum {
 };
 #define RF_QWEN4_SPEC_DFLASH_P_MIN 0.5f
 
-/*
- * rf_spec_run for the model, whose forward pass must have the drafter and rewinds on (options
- * drafter and rewind): up to `steps` greedy tokens through emit, drafting up to n_draft (1 to
- * RF_QWEN4_DRAFT_MAX) at a time.
- *
- * The model goes on from where it is (position 0 or where an earlier call left it), and then
- * holds the prompt and every emitted token but the last.
- *
- * False on a bad argument, a HIP error or a full context; the tokens emitted until then stand.
- */
-[[nodiscard]] bool rf_qwen4_spec_generate(struct rf_qwen4_forward *f, const int32_t *prompt,
-                                          size_t n_prompt, uint32_t steps, uint32_t n_draft,
-                                          float p_min, rf_emit_fn emit, void *ctx,
-                                          struct rf_spec_stats *stats);
-
-/*
- * The same with a sampler (logits: RF_QWEN4_BATCH_MAX x RF_QWEN4_VOCAB floats): the tokens of
- * plain decoding with it.
- */
-[[nodiscard]] bool rf_qwen4_spec_sample(struct rf_qwen4_forward *f, const int32_t *prompt,
-                                        size_t n_prompt, uint32_t steps, uint32_t n_draft,
-                                        float p_min, const struct rf_spec_sampler *sampler,
-                                        rf_emit_fn emit, void *ctx, struct rf_spec_stats *stats);
+/* rf_spec_model's calls on f (m->ctx is f), for rf_spec_run. False if f does not draft: its
+ * forward pass needs the drafter and rewinds on (rf_qwen4_forward_speculates). The model goes
+ * on from where it is, and after a run holds the prompt and every emitted token but the last. */
+[[nodiscard]] bool rf_qwen4_spec_model(struct rf_qwen4_forward *f, struct rf_spec_model *m);
 
 #endif

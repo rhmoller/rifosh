@@ -88,9 +88,9 @@ RF_TEST(a_prefill_of_nothing_is_refused)
     RF_CHECK_UINT_EQ(rf_engine_position(e), 0);
 }
 
-/* After a drafted generation the drafter is at the pass's position. A reset and a plain
- * prefill to that same position leave it with the other conversation's caches: it is not in
- * step, whatever its position was. And the drafted tokens from a reset are the first ones. */
+/* A reset takes the drafter back with the model: after a drafted generation, a reset and a
+ * prefill of another text to the same position, the drafted tokens from a reset are the first
+ * ones. */
 RF_TEST(a_reset_takes_the_drafter_back_too)
 {
     struct rf_engine *e = engine();
@@ -100,7 +100,6 @@ RF_TEST(a_reset_takes_the_drafter_back_too)
     RF_REQUIRE(rf_engine_reset(e));
     RF_REQUIRE(rf_engine_speculate(e, prompt, PROMPT, STEPS, collect, &first, &stats));
     RF_CHECK_UINT_EQ(first.n, STEPS);
-    RF_CHECK(rf_engine_draft_in_step(e));
     const uint32_t was = rf_engine_position(e);
     RF_REQUIRE(was > PROMPT && was < CONTEXT);
 
@@ -111,7 +110,6 @@ RF_TEST(a_reset_takes_the_drafter_back_too)
     RF_REQUIRE(rf_engine_reset(e));
     RF_REQUIRE(rf_engine_prefill(e, other, was, nullptr, nullptr));
     RF_CHECK_UINT_EQ(rf_engine_position(e), was);
-    RF_CHECK(!rf_engine_draft_in_step(e));
 
     RF_REQUIRE(rf_engine_reset(e));
     RF_REQUIRE(rf_engine_speculate(e, prompt, PROMPT, STEPS, collect, &again, &stats));

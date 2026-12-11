@@ -69,9 +69,9 @@ build/release/src/rifosh serve path/to/Inkling-2-Mini-Q4_K_M.gguf --draft path/t
 - `GET /v1/models`, `GET /health`.
 
 Requests run one at a time. The server keeps several conversations cached (`--slots`, default
-4; Qwen4 only, Inkling keeps one): a request that continues one of them (the next turn) reuses
+4): a request that continues one of them (the next turn) reuses
 it, as does one that resends or edits its last reply, and a new one takes the slot used
-longest ago. A Qwen4 slot at `--context 65536` takes ~2.4 GiB with the drafter, and the scratch they share 1.7 GiB. With a
+longest ago. A Qwen4 slot at `--context 65536` takes ~2.4 GiB with the drafter, and the scratch they share 1.7 GiB; an Inkling slot 3.55 GiB with its drafter. With a
 drafter loaded, every request drafts, sampled ones too (the same tokens as without it, more
 of them a pass). Options: `--host`, `--port`
 (default 127.0.0.1:8080), `--context` (default 16384), `--alias` (the model's id in the API). The log, with timings for each request, goes to stderr.

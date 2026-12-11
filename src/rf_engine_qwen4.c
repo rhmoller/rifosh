@@ -137,15 +137,9 @@ static bool step(void *impl, int32_t token, float *logits, int32_t *argmax)
     return rf_qwen4_forward_batch(of(impl)->f, &token, 1, logits, argmax);
 }
 
-static bool speculate(void *impl, const int32_t *prompt, size_t n_prompt, uint32_t steps,
-                      uint32_t n_draft, float p_min, const struct rf_spec_sampler *sampler,
-                      rf_emit_fn emit, void *ctx, struct rf_spec_stats *stats)
+static bool spec(void *impl, struct rf_spec_model *m)
 {
-    struct rf_qwen4_forward *f = of(impl)->f;
-    return sampler == nullptr ? rf_qwen4_spec_generate(f, prompt, n_prompt, steps, n_draft, p_min,
-                                                       emit, ctx, stats)
-                              : rf_qwen4_spec_sample(f, prompt, n_prompt, steps, n_draft, p_min,
-                                                     sampler, emit, ctx, stats);
+    return rf_qwen4_spec_model(of(impl)->f, m);
 }
 
 static bool use(void *impl, uint32_t i)
@@ -190,7 +184,7 @@ const struct rf_engine_model rf_engine_qwen4 = {
     .reset = reset,
     .prefill = prefill,
     .step = step,
-    .speculate = speculate,
+    .spec = spec,
     .use = use,
     .save = save,
     .restore = restore,

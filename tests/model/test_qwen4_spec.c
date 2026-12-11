@@ -38,6 +38,36 @@ enum {
     CONTEXT = 256
 };
 
+/* rf_spec_run over the model and its drafter (rf_qwen4_spec_model): greedy, or with a sampler,
+ * which spec_sample needs. */
+static bool spec_run(struct rf_qwen4_forward *f, const int32_t *tokens, size_t n_tokens,
+                     uint32_t steps, uint32_t n_draft, float p_min,
+                     const struct rf_spec_sampler *sampler, rf_emit_fn emit, void *ctx,
+                     struct rf_spec_stats *stats)
+{
+    struct rf_spec_model m;
+    *stats = (struct rf_spec_stats){0};
+    return rf_qwen4_spec_model(f, &m) &&
+           rf_spec_run(&m, tokens, n_tokens, steps, n_draft, p_min, sampler, emit, ctx, stats);
+}
+
+static bool spec_generate(struct rf_qwen4_forward *f, const int32_t *tokens, size_t n_tokens,
+                          uint32_t steps, uint32_t n_draft, float p_min, rf_emit_fn emit, void *ctx,
+                          struct rf_spec_stats *stats)
+{
+    return spec_run(f, tokens, n_tokens, steps, n_draft, p_min, nullptr, emit, ctx, stats);
+}
+
+static bool spec_sample(struct rf_qwen4_forward *f, const int32_t *tokens, size_t n_tokens,
+                        uint32_t steps, uint32_t n_draft, float p_min,
+                        const struct rf_spec_sampler *sampler, rf_emit_fn emit, void *ctx,
+                        struct rf_spec_stats *stats)
+{
+    *stats = (struct rf_spec_stats){0};
+    return sampler != nullptr &&
+           spec_run(f, tokens, n_tokens, steps, n_draft, p_min, sampler, emit, ctx, stats);
+}
+
 /* The variable that names the drafter's file. */
 #ifdef QWEN4_DFLASH
 #define DRAFTER "RIFOSH_QWEN4_DFLASH"
@@ -152,8 +182,8 @@ static struct rf_spec_stats speculate(uint32_t n_draft, float p_min, uint32_t co
     struct rf_qwen4_forward *f = create(true, context);
     struct rf_spec_stats stats;
     *out = (struct collected){.stop_after = STEPS};
-    must(rf_qwen4_spec_generate(f, prompt, PROMPT, STEPS, n_draft, p_min, collect, out, &stats),
-         "rf_qwen4_spec_generate");
+    must(spec_generate(f, prompt, PROMPT, STEPS, n_draft, p_min, collect, out, &stats),
+         "spec_generate");
     rf_qwen4_forward_free(f);
     return stats;
 }
@@ -202,16 +232,15 @@ RF_TEST(stopping_and_going_on_gives_the_same_tokens)
         struct rf_qwen4_forward *f = create(true, CONTEXT);
         struct rf_spec_stats st;
         struct collected got = {.stop_after = stops[i]};
-        must(rf_qwen4_spec_generate(f, prompt, PROMPT, STEPS, 3, 0.0f, collect, &got, &st),
-             "first part");
+        must(spec_generate(f, prompt, PROMPT, STEPS, 3, 0.0f, collect, &got, &st), "first part");
         RF_CHECK_UINT_EQ(got.n, stops[i]);
         /* the model holds the prompt and all but the last emitted token */
         RF_CHECK_UINT_EQ(rf_qwen4_forward_position(f), PROMPT + got.n - 1);
         const uint32_t first = got.n;
         got.stop_after = STEPS;
-        must(rf_qwen4_spec_generate(f, got.tokens + first - 1, 1, STEPS - first, 3, 0.0f, collect,
-                                    &got, &st),
-             "the rest");
+        must(
+            spec_generate(f, got.tokens + first - 1, 1, STEPS - first, 3, 0.0f, collect, &got, &st),
+            "the rest");
         RF_CHECK_UINT_EQ(got.n, STEPS);
         (void)same_tokens(&got, want, STEPS, "stopped after", stops[i]);
         rf_qwen4_forward_free(f);
@@ -277,9 +306,9 @@ RF_TEST(sampled_speculation_gives_the_sampled_tokens)
                 .pick = pick, .ctx = &s, .logits = rows_of_logits()};
             struct rf_spec_stats st;
             struct collected got = {.stop_after = stops[run]};
-            must(rf_qwen4_spec_sample(f, prompt, PROMPT, STEPS, drafts[run], 0.0f, &sampler,
-                                      collect, &got, &st),
-                 "rf_qwen4_spec_sample");
+            must(spec_sample(f, prompt, PROMPT, STEPS, drafts[run], 0.0f, &sampler, collect, &got,
+                             &st),
+                 "spec_sample");
             RF_CHECK_UINT_EQ(got.n, stops[run]);
             RF_CHECK_UINT_EQ(rf_qwen4_forward_position(f), PROMPT + got.n - 1);
             accepted += st.accepted;
@@ -287,8 +316,8 @@ RF_TEST(sampled_speculation_gives_the_sampled_tokens)
             if (got.n < STEPS) { /* the rest, from what the model and the sampler hold */
                 const uint32_t first = got.n;
                 got.stop_after = STEPS;
-                must(rf_qwen4_spec_sample(f, got.tokens + first - 1, 1, STEPS - first, drafts[run],
-                                          0.0f, &sampler, collect, &got, &st),
+                must(spec_sample(f, got.tokens + first - 1, 1, STEPS - first, drafts[run], 0.0f,
+                                 &sampler, collect, &got, &st),
                      "the rest");
             }
             RF_CHECK_UINT_EQ(got.n, STEPS);
@@ -311,8 +340,8 @@ RF_TEST(sampled_speculation_gives_the_sampled_tokens)
     struct rf_spec_stats st;
     struct collected got = {.stop_after = STEPS};
     const struct rf_spec_sampler none = {.pick = nullptr, .logits = rows_of_logits()};
-    RF_CHECK(!rf_qwen4_spec_sample(f, prompt, PROMPT, 4, 3, 0.0f, nullptr, collect, &got, &st));
-    RF_CHECK(!rf_qwen4_spec_sample(f, prompt, PROMPT, 4, 3, 0.0f, &none, collect, &got, &st));
+    RF_CHECK(!spec_sample(f, prompt, PROMPT, 4, 3, 0.0f, nullptr, collect, &got, &st));
+    RF_CHECK(!spec_sample(f, prompt, PROMPT, 4, 3, 0.0f, &none, collect, &got, &st));
     RF_CHECK_UINT_EQ(rf_qwen4_forward_position(f), 0);
     rf_qwen4_forward_free(f);
 }
@@ -344,23 +373,22 @@ RF_TEST(generate_checks_its_arguments)
     struct collected got = {.stop_after = STEPS};
     struct rf_spec_stats s;
     struct rf_qwen4_forward *plain = create(false, CONTEXT);
-    RF_CHECK(!rf_qwen4_spec_generate(plain, prompt, PROMPT, 4, 3, 0.0f, collect, &got, &s));
+    RF_CHECK(!spec_generate(plain, prompt, PROMPT, 4, 3, 0.0f, collect, &got, &s));
     RF_CHECK_UINT_EQ(rf_qwen4_forward_position(plain), 0); /* refused before the prompt */
     rf_qwen4_forward_free(plain);
     const struct rf_qwen4_forward_options no_rewind = {.max_context = CONTEXT, .drafter = true};
     must(rf_qwen4_forward_create(model(), &no_rewind, &plain), "rf_qwen4_forward_create");
-    RF_CHECK(!rf_qwen4_spec_generate(plain, prompt, PROMPT, 4, 3, 0.0f, collect, &got, &s));
+    RF_CHECK(!spec_generate(plain, prompt, PROMPT, 4, 3, 0.0f, collect, &got, &s));
     rf_qwen4_forward_free(plain);
     struct rf_qwen4_forward *f = create(true, CONTEXT);
-    RF_CHECK(!rf_qwen4_spec_generate(f, prompt, 0, 4, 3, 0.0f, collect, &got, &s));
-    RF_CHECK(!rf_qwen4_spec_generate(f, prompt, PROMPT, 4, 0, 0.0f, collect, &got, &s));
-    RF_CHECK(!rf_qwen4_spec_generate(f, prompt, PROMPT, 4, RF_QWEN4_DRAFT_MAX + 1, 0.0f, collect,
-                                     &got, &s));
-    RF_CHECK(!rf_qwen4_spec_generate(f, prompt, PROMPT, 4, 3, -0.1f, collect, &got, &s));
-    RF_CHECK(!rf_qwen4_spec_generate(f, prompt, PROMPT, 4, 3, 1.5f, collect, &got, &s));
+    RF_CHECK(!spec_generate(f, prompt, 0, 4, 3, 0.0f, collect, &got, &s));
+    RF_CHECK(!spec_generate(f, prompt, PROMPT, 4, 0, 0.0f, collect, &got, &s));
+    RF_CHECK(!spec_generate(f, prompt, PROMPT, 4, RF_QWEN4_DRAFT_MAX + 1, 0.0f, collect, &got, &s));
+    RF_CHECK(!spec_generate(f, prompt, PROMPT, 4, 3, -0.1f, collect, &got, &s));
+    RF_CHECK(!spec_generate(f, prompt, PROMPT, 4, 3, 1.5f, collect, &got, &s));
     RF_CHECK_UINT_EQ(rf_qwen4_forward_position(f), 0);
     /* no steps: the prompt goes in, nothing comes out */
-    RF_CHECK(rf_qwen4_spec_generate(f, prompt, PROMPT, 0, 3, 0.0f, collect, &got, &s));
+    RF_CHECK(spec_generate(f, prompt, PROMPT, 0, 3, 0.0f, collect, &got, &s));
     RF_CHECK_UINT_EQ(got.n, 0);
     RF_CHECK_UINT_EQ(rf_qwen4_forward_position(f), PROMPT);
     rf_qwen4_forward_free(f);
@@ -411,13 +439,13 @@ RF_TEST(a_snapshot_goes_back_exactly)
     must(rf_qwen4_forward_restore(f, 0), "restore");
     struct rf_spec_stats st;
     struct collected first = {.stop_after = RUN};
-    must(rf_qwen4_spec_generate(f, prompt + AT, PROMPT - AT, RUN, 3, 0.0f, collect, &first, &st),
+    must(spec_generate(f, prompt + AT, PROMPT - AT, RUN, 3, 0.0f, collect, &first, &st),
          "first run");
     /* again from the snapshot */
     RF_CHECK(rf_qwen4_forward_restore(f, 0));
     RF_CHECK_UINT_EQ(rf_qwen4_forward_position(f), AT);
     struct collected again = {.stop_after = RUN};
-    must(rf_qwen4_spec_generate(f, prompt + AT, PROMPT - AT, RUN, 3, 0.0f, collect, &again, &st),
+    must(spec_generate(f, prompt + AT, PROMPT - AT, RUN, 3, 0.0f, collect, &again, &st),
          "second run");
     RF_CHECK_UINT_EQ(again.n, first.n);
     (void)same_tokens(&again, first.tokens, RUN, "again, run", RUN);
@@ -432,12 +460,12 @@ RF_TEST(a_snapshot_goes_back_exactly)
     RF_CHECK(same_logits(want, got, logit_n));
     must(rf_qwen4_forward_restore(f, 0), "restore");
     struct collected after = {.stop_after = RUN};
-    must(rf_qwen4_spec_generate(f, prompt + AT, PROMPT - AT, RUN, 3, 0.0f, collect, &after, &st),
+    must(spec_generate(f, prompt + AT, PROMPT - AT, RUN, 3, 0.0f, collect, &after, &st),
          "after a draft");
     (void)same_tokens(&after, first.tokens, RUN, "after a draft, run", RUN);
     RF_CHECK(rf_qwen4_forward_restore(f, 0));
     struct collected restored = {.stop_after = RUN};
-    must(rf_qwen4_spec_generate(f, prompt + AT, PROMPT - AT, RUN, 3, 0.0f, collect, &restored, &st),
+    must(spec_generate(f, prompt + AT, PROMPT - AT, RUN, 3, 0.0f, collect, &restored, &st),
          "restored after a draft");
     (void)same_tokens(&restored, first.tokens, RUN, "restored after a draft, run", RUN);
     /* not below the snapshot, not after a reset */

@@ -28,6 +28,37 @@ enum {
     CONTEXT = 128
 };
 
+/* rf_spec_run over the target and drafter (rf_inkling_spec_model): greedy, or with a sampler,
+ * which spec_sample needs. */
+static bool spec_run(struct rf_inkling_forward *f, struct rf_inkling_draft *d,
+                     const int32_t *tokens, size_t n_tokens, uint32_t steps, uint32_t n_draft,
+                     float p_min, const struct rf_spec_sampler *sampler, rf_emit_fn emit, void *ctx,
+                     struct rf_spec_stats *stats)
+{
+    struct rf_inkling_spec k = {.f = f, .d = d};
+    struct rf_spec_model m;
+    *stats = (struct rf_spec_stats){0};
+    return rf_inkling_spec_model(&k, &m) &&
+           rf_spec_run(&m, tokens, n_tokens, steps, n_draft, p_min, sampler, emit, ctx, stats);
+}
+
+static bool spec_generate(struct rf_inkling_forward *f, struct rf_inkling_draft *d,
+                          const int32_t *tokens, size_t n_tokens, uint32_t steps, uint32_t n_draft,
+                          float p_min, rf_emit_fn emit, void *ctx, struct rf_spec_stats *stats)
+{
+    return spec_run(f, d, tokens, n_tokens, steps, n_draft, p_min, nullptr, emit, ctx, stats);
+}
+
+static bool spec_sample(struct rf_inkling_forward *f, struct rf_inkling_draft *d,
+                        const int32_t *tokens, size_t n_tokens, uint32_t steps, uint32_t n_draft,
+                        float p_min, const struct rf_spec_sampler *sampler, rf_emit_fn emit,
+                        void *ctx, struct rf_spec_stats *stats)
+{
+    *stats = (struct rf_spec_stats){0};
+    return sampler != nullptr &&
+           spec_run(f, d, tokens, n_tokens, steps, n_draft, p_min, sampler, emit, ctx, stats);
+}
+
 /* "def quicksort(arr):\n    \"\"\"Sort a list of numbers in ascending order using
  * quicksort.\"\"\"\n", tokenized by llama.cpp. Code is what the drafter predicts well. */
 static const int32_t prompt[] = {1719,   157021, 2227,   7,      4754,   8,      25,     198,
@@ -135,9 +166,8 @@ static struct rf_spec_stats speculate(uint32_t n_draft, float p_min, struct coll
     must(rf_inkling_draft_create(drafter(), target(), CONTEXT, &d), "rf_inkling_draft_create");
     struct rf_spec_stats stats;
     *out = (struct collected){0};
-    must(
-        rf_inkling_spec_generate(f, d, prompt, PROMPT, STEPS, n_draft, p_min, collect, out, &stats),
-        "rf_inkling_spec_generate");
+    must(spec_generate(f, d, prompt, PROMPT, STEPS, n_draft, p_min, collect, out, &stats),
+         "spec_generate");
     rf_inkling_draft_free(d);
     rf_inkling_forward_free(f);
     return stats;
@@ -212,8 +242,7 @@ RF_TEST(stopping_and_going_on_gives_the_same_tokens)
         must(rf_inkling_draft_create(drafter(), target(), CONTEXT, &d), "rf_inkling_draft_create");
         struct rf_spec_stats st;
         struct stopping got = {.stop_after = stops[i]};
-        must(rf_inkling_spec_generate(f, d, prompt, PROMPT, STEPS, 7, 0.0f, collect_until, &got,
-                                      &st),
+        must(spec_generate(f, d, prompt, PROMPT, STEPS, 7, 0.0f, collect_until, &got, &st),
              "first part");
         RF_CHECK_UINT_EQ(got.n, stops[i]);
         /* the target and the drafter hold the prompt and all but the last emitted token */
@@ -222,8 +251,8 @@ RF_TEST(stopping_and_going_on_gives_the_same_tokens)
         /* go on, with the last one as the prompt */
         const uint32_t first = got.n;
         got.stop_after = STEPS;
-        must(rf_inkling_spec_generate(f, d, got.tokens + first - 1, 1, STEPS - first, 7, 0.0f,
-                                      collect_until, &got, &st),
+        must(spec_generate(f, d, got.tokens + first - 1, 1, STEPS - first, 7, 0.0f, collect_until,
+                           &got, &st),
              "the rest");
         RF_CHECK_UINT_EQ(got.n, STEPS);
         for (uint32_t k = 0; k < got.n; k++) {
@@ -393,9 +422,9 @@ RF_TEST(sampled_speculation_gives_the_sampled_tokens)
                 .pick = pick, .ctx = &s, .logits = rows_of_logits()};
             struct rf_spec_stats st;
             struct stopping got = {.stop_after = stops[run]};
-            must(rf_inkling_spec_sample(f, d, prompt, PROMPT, STEPS, drafts[run], 0.0f, &sampler,
-                                        collect_until, &got, &st),
-                 "rf_inkling_spec_sample");
+            must(spec_sample(f, d, prompt, PROMPT, STEPS, drafts[run], 0.0f, &sampler,
+                             collect_until, &got, &st),
+                 "spec_sample");
             RF_CHECK_UINT_EQ(got.n, stops[run]);
             RF_CHECK_UINT_EQ(rf_inkling_forward_position(f), PROMPT + got.n - 1);
             RF_CHECK_UINT_EQ(rf_inkling_draft_position(d), rf_inkling_forward_position(f));
@@ -404,8 +433,8 @@ RF_TEST(sampled_speculation_gives_the_sampled_tokens)
             if (got.n < STEPS) { /* the rest, from what the target and the sampler hold */
                 const uint32_t first = got.n;
                 got.stop_after = STEPS;
-                must(rf_inkling_spec_sample(f, d, got.tokens + first - 1, 1, STEPS - first,
-                                            drafts[run], 0.0f, &sampler, collect_until, &got, &st),
+                must(spec_sample(f, d, got.tokens + first - 1, 1, STEPS - first, drafts[run], 0.0f,
+                                 &sampler, collect_until, &got, &st),
                      "the rest");
             }
             RF_CHECK_UINT_EQ(got.n, STEPS);
@@ -437,10 +466,8 @@ RF_TEST(sampled_speculation_gives_the_sampled_tokens)
     struct rf_spec_stats st;
     struct stopping got = {.stop_after = STEPS};
     const struct rf_spec_sampler none = {.pick = nullptr, .logits = rows_of_logits()};
-    RF_CHECK(!rf_inkling_spec_sample(f, d, prompt, PROMPT, 4, 3, 0.0f, nullptr, collect_until, &got,
-                                     &st));
-    RF_CHECK(
-        !rf_inkling_spec_sample(f, d, prompt, PROMPT, 4, 3, 0.0f, &none, collect_until, &got, &st));
+    RF_CHECK(!spec_sample(f, d, prompt, PROMPT, 4, 3, 0.0f, nullptr, collect_until, &got, &st));
+    RF_CHECK(!spec_sample(f, d, prompt, PROMPT, 4, 3, 0.0f, &none, collect_until, &got, &st));
     RF_CHECK_UINT_EQ(rf_inkling_forward_position(f), 0);
     rf_inkling_draft_free(d);
     rf_inkling_forward_free(f);
@@ -453,24 +480,24 @@ RF_TEST(generate_checks_its_arguments)
     struct collected got = {0};
     struct rf_spec_stats s;
     struct rf_inkling_forward *plain = create_target(false);
-    RF_CHECK(!rf_inkling_spec_generate(plain, d, prompt, PROMPT, 4, 3, 0.0f, collect, &got, &s));
+    RF_CHECK(!spec_generate(plain, d, prompt, PROMPT, 4, 3, 0.0f, collect, &got, &s));
     rf_inkling_forward_free(plain);
     struct rf_inkling_forward *f = create_target(true);
-    RF_CHECK(!rf_inkling_spec_generate(f, d, prompt, 0, 4, 3, 0.0f, collect, &got, &s));
-    RF_CHECK(!rf_inkling_spec_generate(f, d, prompt, PROMPT, 4, 0, 0.0f, collect, &got, &s));
-    RF_CHECK(!rf_inkling_spec_generate(f, d, prompt, PROMPT, 4, RF_INKLING_DRAFT_BLOCK, 0.0f,
-                                       collect, &got, &s));
+    RF_CHECK(!spec_generate(f, d, prompt, 0, 4, 3, 0.0f, collect, &got, &s));
+    RF_CHECK(!spec_generate(f, d, prompt, PROMPT, 4, 0, 0.0f, collect, &got, &s));
+    RF_CHECK(
+        !spec_generate(f, d, prompt, PROMPT, 4, RF_INKLING_DRAFT_BLOCK, 0.0f, collect, &got, &s));
     /* no steps: the prompt goes in, nothing comes out */
-    RF_CHECK(rf_inkling_spec_generate(f, d, prompt, PROMPT, 0, 3, 0.0f, collect, &got, &s));
+    RF_CHECK(spec_generate(f, d, prompt, PROMPT, 0, 3, 0.0f, collect, &got, &s));
     RF_CHECK_UINT_EQ(got.n, 0);
     RF_CHECK_UINT_EQ(rf_inkling_forward_position(f), PROMPT);
     /* going on from there is fine; not with the drafter somewhere else */
     rf_inkling_draft_reset(d);
-    RF_CHECK(!rf_inkling_spec_generate(f, d, prompt, PROMPT, 4, 3, 0.0f, collect, &got, &s));
+    RF_CHECK(!spec_generate(f, d, prompt, PROMPT, 4, 3, 0.0f, collect, &got, &s));
     /* a bad p_min is the drafter's to refuse */
     rf_inkling_forward_free(f);
     f = create_target(true);
-    RF_CHECK(!rf_inkling_spec_generate(f, d, prompt, PROMPT, 4, 3, 2.0f, collect, &got, &s));
+    RF_CHECK(!spec_generate(f, d, prompt, PROMPT, 4, 3, 2.0f, collect, &got, &s));
     rf_inkling_forward_free(f);
     rf_inkling_draft_free(d);
 }

@@ -129,11 +129,6 @@ bool rf_engine_use(struct rf_engine *e, uint32_t i)
     return e->model->use != nullptr ? e->model->use(e->impl, i) : i == 0;
 }
 
-bool rf_engine_draft_in_step(const struct rf_engine *e)
-{
-    return e->model->draft_in_step == nullptr || e->model->draft_in_step(e->impl);
-}
-
 bool rf_engine_reset(struct rf_engine *e)
 {
     return e->model->reset(e->impl);
@@ -170,18 +165,32 @@ bool rf_engine_step(struct rf_engine *e, int32_t token, float *logits, int32_t *
     return e->model->step(e->impl, token, logits, argmax);
 }
 
+/* rf_spec_run over the family's model and drafter, with at most its drafter's drafts a round. */
+static bool speculate(struct rf_engine *e, const int32_t *prompt, size_t n_prompt, uint32_t steps,
+                      const struct rf_spec_sampler *sampler, rf_emit_fn emit, void *ctx,
+                      struct rf_spec_stats *stats)
+{
+    struct rf_spec_model m;
+    *stats = (struct rf_spec_stats){0};
+    if (!e->model->spec(e->impl, &m)) {
+        return false;
+    }
+    const uint32_t n_draft = e->o.n_draft < m.n_draft_max ? e->o.n_draft : m.n_draft_max;
+    return rf_spec_run(&m, prompt, n_prompt, steps, n_draft, e->o.p_min, sampler, emit, ctx, stats);
+}
+
 bool rf_engine_speculate(struct rf_engine *e, const int32_t *prompt, size_t n_prompt,
                          uint32_t steps, rf_emit_fn emit, void *ctx, struct rf_spec_stats *stats)
 {
-    return e->drafter && e->model->speculate(e->impl, prompt, n_prompt, steps, e->o.n_draft,
-                                             e->o.p_min, nullptr, emit, ctx, stats);
+    *stats = (struct rf_spec_stats){0};
+    return e->drafter && speculate(e, prompt, n_prompt, steps, nullptr, emit, ctx, stats);
 }
 
 bool rf_engine_speculate_sampled(struct rf_engine *e, const int32_t *prompt, size_t n_prompt,
                                  uint32_t steps, const struct rf_spec_sampler *sampler,
                                  rf_emit_fn emit, void *ctx, struct rf_spec_stats *stats)
 {
+    *stats = (struct rf_spec_stats){0};
     return e->sample_rows > 0 && sampler != nullptr &&
-           e->model->speculate(e->impl, prompt, n_prompt, steps, e->o.n_draft, e->o.p_min, sampler,
-                               emit, ctx, stats);
+           speculate(e, prompt, n_prompt, steps, sampler, emit, ctx, stats);
 }

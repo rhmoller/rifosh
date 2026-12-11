@@ -109,24 +109,65 @@ static bool spy_step(void *impl, int32_t token, float *logits, int32_t *argmax)
     return true;
 }
 
-static bool spy_speculate(void *impl, const int32_t *prompt, size_t n_prompt, uint32_t steps,
-                          uint32_t n_draft, float p_min, const struct rf_spec_sampler *sampler,
-                          rf_emit_fn emit, void *ctx, struct rf_spec_stats *stats)
+/* The spy's drafter, as rf_spec_run asks it: the prompt's logits (sampled) or pick (greedy),
+ * and a round's most drafts and least probability. It drafts nothing. */
+static bool spy_spec_prompt(void *ctx, const int32_t *tokens, size_t n, float *logits,
+                            int32_t *next)
 {
-    (void)impl;
-    (void)prompt;
-    (void)n_prompt;
-    (void)steps;
-    (void)emit;
     (void)ctx;
-    (void)stats;
-    spy.n_draft = n_draft;
-    spy.p_min = p_min;
-    spy.sampled = sampler != nullptr;
+    (void)tokens;
+    (void)n;
+    spy.sampled = logits != nullptr;
+    spy_answer(logits, next);
     return true;
 }
 
-/* No optional call: one sequence, no snapshots, a drafter that is always in step. */
+/* (drafts and logits below are not const: the callbacks' types, rf_spec_model's and
+ * rf_pick_fn's, are a family's and a sampler's, which write them) */
+static bool spy_spec_draft(void *ctx, int32_t next, uint32_t most, float p_min,
+                           int32_t *drafts, // NOLINT(readability-non-const-parameter)
+                           uint32_t *made)
+{
+    (void)ctx;
+    (void)next;
+    (void)drafts;
+    spy.n_draft = most;
+    spy.p_min = p_min;
+    *made = 0;
+    return true;
+}
+
+static bool spy_spec_batch(void *ctx, const int32_t *tokens, uint32_t n, float *logits,
+                           int32_t *picks)
+{
+    (void)ctx;
+    (void)tokens;
+    for (uint32_t i = 0; i < n; i++) {
+        spy_answer(logits != nullptr ? logits + (size_t)i * TOY_COUNT : nullptr,
+                   picks != nullptr ? picks + i : nullptr);
+    }
+    return true;
+}
+
+static bool spy_spec_keep(void *ctx, uint32_t keep, uint32_t n)
+{
+    (void)ctx;
+    return keep == n;
+}
+
+static bool spy_spec(void *impl, struct rf_spec_model *m)
+{
+    (void)impl;
+    *m = (struct rf_spec_model){.vocab = TOY_COUNT,
+                                .n_draft_max = RF_ENGINE_DRAFT_MAX,
+                                .prompt = spy_spec_prompt,
+                                .draft = spy_spec_draft,
+                                .batch = spy_spec_batch,
+                                .keep = spy_spec_keep};
+    return true;
+}
+
+/* No optional call: one sequence, no snapshots. */
 static const struct rf_engine_model spy_family = {
     .architecture = "spy",
     .n_draft = 3,
@@ -138,7 +179,7 @@ static const struct rf_engine_model spy_family = {
     .reset = spy_reset,
     .prefill = spy_prefill,
     .step = spy_step,
-    .speculate = spy_speculate,
+    .spec = spy_spec,
 };
 
 /* The same, with no most drafts a round. */
@@ -152,7 +193,7 @@ static const struct rf_engine_model unlimited_family = {
     .reset = spy_reset,
     .prefill = spy_prefill,
     .step = spy_step,
-    .speculate = spy_speculate,
+    .spec = spy_spec,
 };
 
 static const struct rf_engine_model *const families[] = {&spy_family, &toy_family,
@@ -305,7 +346,22 @@ static bool nothing(void *ctx, int32_t token)
     return false;
 }
 
-/* What the family's speculate is handed for these options: its drafts a round. */
+/* Takes two tokens: the prompt's next, and the first round's. */
+static bool two(void *ctx, int32_t token)
+{
+    (void)token;
+    uint32_t *n = ctx;
+    return ++*n < 2;
+}
+
+static int32_t pick_first(void *ctx, float *logits) // NOLINT(readability-non-const-parameter)
+{
+    (void)ctx;
+    (void)logits;
+    return 0;
+}
+
+/* What the family's drafter is asked for these options: its drafts a round. */
 static uint32_t drafts_for(const char *architecture, uint32_t n_draft, float p_min, float *p_seen)
 {
     struct rf_engine e;
@@ -320,7 +376,8 @@ static uint32_t drafts_for(const char *architecture, uint32_t n_draft, float p_m
     const int32_t prompt = 1;
     struct rf_spec_stats stats;
     spy.n_draft = UINT32_MAX;
-    RF_CHECK(rf_engine_speculate(&e, &prompt, 1, 1, nothing, nullptr, &stats));
+    uint32_t taken = 0;
+    RF_CHECK(rf_engine_speculate(&e, &prompt, 1, 20, two, &taken, &stats));
     RF_CHECK(!spy.sampled);
     *p_seen = spy.p_min;
     rf_engine_close(&e);
@@ -339,8 +396,8 @@ RF_TEST(the_drafting_defaults_are_the_familys_and_its_most_holds)
     RF_CHECK_UINT_EQ(drafts_for("spy", 6, -0.5f, &p), 5); /* cut to its most */
     RF_CHECK(p == 0.25f);
     RF_CHECK_UINT_EQ(drafts_for("spy", 100, 1.0f, &p), 5);
-    /* a family that names no most is not cut */
-    RF_CHECK_UINT_EQ(drafts_for("unlimited", 100, -1.0f, &p), 100);
+    /* a family that names no most is cut to its drafter's (rf_spec_model.n_draft_max) */
+    RF_CHECK_UINT_EQ(drafts_for("unlimited", 100, -1.0f, &p), RF_ENGINE_DRAFT_MAX);
     RF_CHECK_UINT_EQ(drafts_for("unlimited", 0, -1.0f, &p), 3);
 }
 
@@ -352,8 +409,8 @@ RF_TEST(drafting_needs_a_drafter_and_sampling_a_sampler)
     struct rf_engine_options o = {.model = path, .context = 64, .p_min = -1.0f};
     const int32_t prompt = 1;
     struct rf_spec_stats stats;
-    float row[TOY_COUNT] = {0};
-    const struct rf_spec_sampler sampler = {.logits = row};
+    float rows[RF_SPEC_BATCH_MAX * TOY_COUNT] = {0};
+    const struct rf_spec_sampler sampler = {.pick = pick_first, .logits = rows};
     RF_REQUIRE(open_with(families, &o, &e, error, sizeof error));
     spy.n_draft = UINT32_MAX;
     RF_CHECK(!rf_engine_speculate(&e, &prompt, 1, 1, nothing, nullptr, &stats));
@@ -365,7 +422,8 @@ RF_TEST(drafting_needs_a_drafter_and_sampling_a_sampler)
     RF_REQUIRE(open_with(families, &o, &e, error, sizeof error));
     RF_CHECK(!rf_engine_speculate_sampled(&e, &prompt, 1, 1, nullptr, nothing, nullptr, &stats));
     RF_CHECK_UINT_EQ(spy.n_draft, UINT32_MAX);
-    RF_CHECK(rf_engine_speculate_sampled(&e, &prompt, 1, 1, &sampler, nothing, nullptr, &stats));
+    uint32_t taken = 0;
+    RF_CHECK(rf_engine_speculate_sampled(&e, &prompt, 1, 20, &sampler, two, &taken, &stats));
     RF_CHECK(spy.sampled);
     RF_CHECK_UINT_EQ(spy.n_draft, 3);
     rf_engine_close(&e);
@@ -381,7 +439,6 @@ RF_TEST(a_family_without_the_optional_calls_has_one_sequence_and_no_snapshot)
     RF_REQUIRE(open_with(families, &o, &e, error, sizeof error));
     RF_CHECK(rf_engine_use(&e, 0));
     RF_CHECK(!rf_engine_use(&e, 1));
-    RF_CHECK(rf_engine_draft_in_step(&e));
     RF_CHECK(!rf_engine_save(&e, RF_SNAPSHOT_REPLY));
     RF_CHECK(!rf_engine_restore(&e, RF_SNAPSHOT_REPLY));
     RF_CHECK_UINT_EQ(rf_engine_saved(&e, RF_SNAPSHOT_REPLY), UINT32_MAX);

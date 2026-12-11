@@ -24,7 +24,7 @@
  * The drafter (any toy file as the engine's `draft`) knows the function. toy_controls says
  * when it is wrong or unsure, and which calls fail. `rifosh_toy serve` reads them from the
  * environment: TOY_WRONG_EVERY, TOY_UNSURE_EVERY, TOY_NOTHING_EVERY, TOY_FAIL_PASS,
- * TOY_FAIL_BUFFER, TOY_PASS_MS, TOY_DRAFT_LAGS.
+ * TOY_FAIL_BUFFER, TOY_PASS_MS.
  */
 
 #include "rf_engine.h"
@@ -46,11 +46,6 @@ struct toy_controls {
     /* In that pass a buffer fails (rf_buf_fail), as without memory; the pass itself works. */
     uint32_t fail_buffer;
     uint32_t pass_ms; /* every pass sleeps this long */
-    /* A drafter that sees only the passes it drafts for, as one that reads the model's
-     * features does: a prefill or a step leaves it behind (draft_in_step says so, and drafting
-     * is refused) until a reset. Then there are no snapshots, and no rows to sample drafts
-     * from. Read when the engine opens. */
-    bool lags;
     /* what the toy counted, since it was opened */
     uint32_t passes;
     uint32_t draft_calls;

@@ -52,7 +52,6 @@ struct sequence {
     uint32_t last_n;           /* the last pass's tokens while it can be taken back; else 0 */
     uint32_t saved[SNAPSHOTS]; /* positions, or none */
     bool failed;
-    bool behind; /* toy_controls.lags: the drafter has not seen all of it */
 };
 
 struct toy {
@@ -270,26 +269,14 @@ static bool pass(struct toy *k, const int32_t *tokens, uint32_t n, float *logits
     return true;
 }
 
-/* A pass the drafter has no part in: with toy_controls.lags it is behind from then on. */
-static bool plain(struct toy *k, bool passed)
-{
-    k->seq->behind = k->seq->behind || (passed && k->c.lags && k->drafter);
-    return passed;
-}
-
 static bool prefill(void *impl, const int32_t *tokens, uint32_t n, float *logits, int32_t *argmax)
 {
-    return plain(of(impl), pass(of(impl), tokens, n, logits, argmax, false, true));
+    return pass(of(impl), tokens, n, logits, argmax, false, true);
 }
 
 static bool step(void *impl, int32_t token, float *logits, int32_t *argmax)
 {
-    return plain(of(impl), pass(of(impl), &token, 1, logits, argmax, false, false));
-}
-
-static bool draft_in_step(const void *impl)
-{
-    return !((const struct toy *)impl)->seq->behind;
+    return pass(of(impl), &token, 1, logits, argmax, false, false);
 }
 
 /* ---------------------------------------------------------------- with the drafter */
@@ -365,20 +352,17 @@ static bool spec_draft(void *ctx, int32_t next, uint32_t most, float p_min, int3
     return true;
 }
 
-static bool speculate(void *impl, const int32_t *prompt, size_t n_prompt, uint32_t steps,
-                      uint32_t n_draft, float p_min, const struct rf_spec_sampler *sampler,
-                      rf_emit_fn emit, void *ctx, struct rf_spec_stats *stats)
+static bool spec(void *impl, struct rf_spec_model *m)
 {
     struct toy *k = impl;
-    const struct rf_spec_model m = {.ctx = k,
-                                    .vocab = k->vocab,
-                                    .n_draft_max = TOY_DRAFT_MAX,
-                                    .prompt = spec_prompt,
-                                    .draft = spec_draft,
-                                    .batch = spec_batch,
-                                    .keep = spec_keep};
-    return !k->seq->behind &&
-           rf_spec_run(&m, prompt, n_prompt, steps, n_draft, p_min, sampler, emit, ctx, stats);
+    *m = (struct rf_spec_model){.ctx = k,
+                                .vocab = k->vocab,
+                                .n_draft_max = TOY_DRAFT_MAX,
+                                .prompt = spec_prompt,
+                                .draft = spec_draft,
+                                .batch = spec_batch,
+                                .keep = spec_keep};
+    return k->drafter;
 }
 
 /* ---------------------------------------------------------------- sequences and snapshots */
@@ -393,7 +377,6 @@ static void start_over(struct sequence *q)
     q->n = 0;
     q->last_n = 0;
     q->failed = false;
-    q->behind = false;
     for (uint32_t i = 0; i < SNAPSHOTS; i++) {
         q->saved[i] = none;
     }
@@ -463,7 +446,6 @@ static bool clone(void *impl, uint32_t from)
     if (q != source) {
         memcpy(q->tokens, source->tokens, source->n * sizeof *q->tokens);
         q->n = source->n;
-        q->behind = source->behind;
         memcpy(q->saved, source->saved, sizeof q->saved);
     }
     q->last_n = 0;
@@ -580,13 +562,12 @@ static bool open_toy(struct rf_engine *e, char *error, size_t error_size)
                                  .fail_pass = from_environment("TOY_FAIL_PASS"),
                                  .fail_prefill = from_environment("TOY_FAIL_PREFILL") != 0,
                                  .fail_buffer = from_environment("TOY_FAIL_BUFFER"),
-                                 .pass_ms = from_environment("TOY_PASS_MS"),
-                                 .lags = from_environment("TOY_DRAFT_LAGS") != 0};
+                                 .pass_ms = from_environment("TOY_PASS_MS")};
     e->vocab = k->vocab;
     e->eos = k->end;
     e->drafter = k->drafter;
-    e->sample_rows = k->drafter && !k->c.lags ? RF_SPEC_BATCH_MAX : 0;
-    e->snapshots = !k->c.lags;
+    e->sample_rows = k->drafter ? RF_SPEC_BATCH_MAX : 0;
+    e->snapshots = true;
     e->sequences = k->n_sequences;
     e->reply_header = e->specials.turn_ends[2]; /* <|im_start|> */
     return true;
@@ -627,8 +608,7 @@ const struct rf_engine_model toy_family = {
     .reset = reset,
     .prefill = prefill,
     .step = step,
-    .speculate = speculate,
-    .draft_in_step = draft_in_step,
+    .spec = spec,
     .use = use,
     .save = save,
     .restore = restore,

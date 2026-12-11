@@ -350,8 +350,7 @@ static bool emit(void *ctx, int32_t token)
  * snapshot if the prompt leaves the cache after it (a reply sent back otherwise than the model
  * wrote it, or the same prompt again): *restore then.
  */
-static uint32_t usable(struct server *s, uint32_t i, uint32_t n_prompt, bool drafting,
-                       bool *restore)
+static uint32_t usable(struct server *s, uint32_t i, uint32_t n_prompt, bool *restore)
 {
     const struct cache *c = &s->caches[i];
     *restore = false;
@@ -359,7 +358,7 @@ static uint32_t usable(struct server *s, uint32_t i, uint32_t n_prompt, bool dra
     while (same < c->n && same < n_prompt && c->tokens[same] == s->seq[same]) {
         same++;
     }
-    if (same == 0 || !rf_engine_use(&s->e, i) || (drafting && !rf_engine_draft_in_step(&s->e))) {
+    if (same == 0 || !rf_engine_use(&s->e, i)) {
         return 0;
     }
     if (same == c->n && same < n_prompt && rf_engine_position(&s->e) == same) {
@@ -378,10 +377,10 @@ enum {
 
 /* Where cache i's head snapshot is, if the prompt starts with the tokens before it (a new
  * conversation with the same first message: Qwen4's holds the tools); 0 otherwise. */
-static uint32_t head_of(struct server *s, uint32_t i, uint32_t n_prompt, bool drafting)
+static uint32_t head_of(struct server *s, uint32_t i, uint32_t n_prompt)
 {
     const struct cache *c = &s->caches[i];
-    if (!rf_engine_use(&s->e, i) || (drafting && !rf_engine_draft_in_step(&s->e))) {
+    if (!rf_engine_use(&s->e, i)) {
         return 0;
     }
     const uint32_t head = rf_engine_saved(&s->e, RF_SNAPSHOT_HEAD);
@@ -418,7 +417,7 @@ static uint32_t start_conversation(struct server *s, uint32_t oldest, uint32_t d
  * first), which starts over: s->cache, and its sequence the engine's current one. The position
  * the prompt goes on from, or UINT32_MAX on an error.
  */
-static uint32_t reuse_or_reset(struct server *s, uint32_t n_prompt, bool drafting)
+static uint32_t reuse_or_reset(struct server *s, uint32_t n_prompt)
 {
     uint32_t best = 0;
     uint32_t from = 0;
@@ -428,13 +427,13 @@ static uint32_t reuse_or_reset(struct server *s, uint32_t n_prompt, bool draftin
     uint32_t head = 0;
     for (uint32_t i = 0; i < s->e.sequences; i++) {
         bool back = false;
-        const uint32_t here = usable(s, i, n_prompt, drafting, &back);
+        const uint32_t here = usable(s, i, n_prompt, &back);
         if (here > from) {
             best = i;
             from = here;
             restore = back;
         }
-        const uint32_t its_head = head_of(s, i, n_prompt, drafting);
+        const uint32_t its_head = head_of(s, i, n_prompt);
         if (its_head > head) {
             donor = i;
             head = its_head;
@@ -581,7 +580,7 @@ static bool generate(struct generation *g)
     struct server *s = g->s;
     const bool drafting = s->e.drafter && (rf_sampler_greedy(&g->sampler) || s->e.sample_rows > 0);
     g->drafted = drafting;
-    const uint32_t reused = reuse_or_reset(s, g->n_prompt, drafting);
+    const uint32_t reused = reuse_or_reset(s, g->n_prompt);
     const uint32_t from = reused != UINT32_MAX ? save_points(g, reused) : UINT32_MAX;
     if (from == UINT32_MAX) {
         if (s->cache != nullptr) {

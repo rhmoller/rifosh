@@ -9,7 +9,7 @@ text that is a function of everything before it, so every expectation here is ex
                sampling by seed, errors, the log; with the drafter and without, the same
                answers
   caches       slots, snapshots and their edges, a shared first message, which slot gives
-               way, the context's end, a drafter that falls behind
+               way, the context's end
   failures     a pass that fails and a buffer that cannot grow, in the middle of a reply; a
                prompt's pass that fails; a port that is taken, a host that is no address, a
                file that is not there
@@ -631,50 +631,6 @@ def test_snapshot_edges(binary, model, draft):
           f"{how}: and the log says each")
 
 
-def test_lagging_drafter(binary, model):
-    """
-    A drafter that falls behind when a pass is not drafted (TOY_DRAFT_LAGS, as one that reads
-    the model's features does): a sampled request decodes without it, and the next drafted one
-    cannot go on from that cache: it starts over, and gives what it would from the start.
-    """
-    s = Server(binary, free_port(), model, model, env=dict(DRAFTER, TOY_DRAFT_LAGS="1"))
-    base = "ramble: The quick brown fox"
-    try:
-        first = s.post(TEXT, dict(GREEDY, prompt=base, max_tokens=20))[1]
-        text = first["choices"][0]["text"]
-        onward = s.post(TEXT, dict(GREEDY, prompt=base + text, max_tokens=20))[1]
-        check(cached(onward) == onward["usage"]["prompt_tokens"] - 1,
-              "a drafted reply goes on from a drafted one")
-        text += onward["choices"][0]["text"]
-        sampled_one = s.post(TEXT, {"prompt": base + text, "max_tokens": 10, "seed": 4})[1]
-        check(cached(sampled_one) == sampled_one["usage"]["prompt_tokens"] - 1,
-              "a sampled reply goes on from it too, without the drafter")
-        text += sampled_one["choices"][0]["text"]
-        after = s.post(TEXT, dict(GREEDY, prompt=base + text, max_tokens=20))
-        check(after[0] == 200 and cached(after[1]) == 0,
-              f"the drafted reply after it starts over: the drafter is behind "
-              f"({after[0]}, {cached(after[1]) if after[0] == 200 else '-'} reused)")
-        again = s.post(TEXT, dict(GREEDY, prompt=base + text + after[1]["choices"][0]["text"],
-                                  max_tokens=5))[1]
-        check(cached(again) == again["usage"]["prompt_tokens"] - 1, "and the next goes on again")
-        r = chat(s, [user(say("still here"))], reasoning_effort="none")
-        check(message_of(r).get("content") == "still here", "a chat works without snapshots")
-    finally:
-        code, log = s.stop()
-    check(code == 0, "the server with a drafter that lags stops cleanly")
-    lines = [line for line in log.splitlines() if " generated in " in line]
-    drafted = ["(drafted)" in line for line in lines]
-    check(drafted == [True, True, False, True, True, True],
-          "the sampled reply is the one not drafted: " + repr(drafted))
-    plain = Server(binary, free_port(), model, None)
-    try:
-        want = plain.post(TEXT, dict(GREEDY, prompt=base + text, max_tokens=20))[1]
-    finally:
-        plain.stop()
-    check(after[1]["choices"][0]["text"] == want["choices"][0]["text"],
-          "what it gives is what a server without a drafter gives")
-
-
 def answers(binary, model, draft):
     """What a server answers to requests of every kind, and its log."""
     s = Server(binary, free_port(), model, draft, env=DRAFTER)
@@ -734,7 +690,6 @@ def test_caches(binary, model):
     test_limits(binary, model, None)
     test_snapshot_edges(binary, model, model)
     test_snapshot_edges(binary, model, None)
-    test_lagging_drafter(binary, model)
 
 
 def test_failed_pass(binary, model, draft):

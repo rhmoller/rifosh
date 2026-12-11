@@ -3,7 +3,8 @@
 // only use its handles take a const one, though they change what the handles point to)
 /*
  * Inkling-2 behind the engine (rf_engine_model.h): rf_inkling_forward, with the DSpark drafter
- * (rf_inkling_draft) if one is given. One sequence, no snapshots.
+ * (rf_inkling_draft) if one is given, a drafter a sequence. Every call that runs the model
+ * gives the drafter its features too, so that it is always where the model is.
  */
 #include "rf_engine_inkling.h"
 
@@ -28,9 +29,10 @@
 
 struct inkling {
     struct rf_inkling_model *m;
-    struct rf_inkling_forward *f;
     struct rf_inkling_draft_model *dm; /* the drafter, if given */
-    struct rf_inkling_draft *d;
+    struct rf_inkling_draft **drafts;  /* one a sequence, with dm */
+    uint32_t n_drafts;
+    struct rf_inkling_spec live; /* the model, and the current sequence's drafter */
 };
 
 /* The family's state, the engine's impl: its handles (pointers) are used, never replaced. */
@@ -95,21 +97,34 @@ static bool open_model(struct rf_engine *e, char *error, size_t error_size)
                                                   .tier_top = e->o.tier_top,
                                                   .tier_tail = e->o.tier_tail,
                                                   .features = k->dm != nullptr,
-                                                  .feature_visits = {5, 23, 41, RF_INKLING_VISITS}};
-    if (!rf_inkling_forward_create(k->m, &fo, &k->f)) {
+                                                  .feature_visits = {5, 23, 41, RF_INKLING_VISITS},
+                                                  .sequences = e->o.sequences,
+                                                  .snapshot = true};
+    if (!rf_inkling_forward_create(k->m, &fo, &k->live.f)) {
         return fail(error, error_size, "cannot set up the forward pass");
     }
+    e->sequences = rf_inkling_forward_sequences(k->live.f);
     if (k->dm != nullptr && k->m->output.type != RF_Q6_K) {
         return fail(error, error_size, "the drafter reads the model's output.weight as q6_K");
     }
-    if (k->dm != nullptr && !rf_inkling_draft_create(k->dm, k->m, e->o.context, &k->d)) {
-        return fail(error, error_size, "cannot set up the drafter");
+    if (k->dm != nullptr) {
+        k->drafts = (struct rf_inkling_draft **)calloc(e->sequences, sizeof *k->drafts);
+        if (k->drafts == nullptr) {
+            return fail(error, error_size, "out of memory");
+        }
+        k->n_drafts = e->sequences;
+        for (uint32_t i = 0; i < e->sequences; i++) {
+            if (!rf_inkling_draft_create(k->dm, k->m, e->o.context, &k->drafts[i])) {
+                return fail(error, error_size, "cannot set up the drafter");
+            }
+        }
+        k->live.d = k->drafts[0];
     }
     e->eos = e->specials.eos;
-    e->drafter = k->d != nullptr;
+    e->drafter = k->dm != nullptr;
     e->sample_rows = e->drafter ? RF_SPEC_BATCH_MAX : 0;
     e->reply_header = e->specials.header;
-    e->sequences = 1;
+    e->snapshots = true;
     return true;
 }
 
@@ -117,8 +132,11 @@ static void close_model(void *impl)
 {
     struct inkling *k = impl;
     if (k != nullptr) {
-        rf_inkling_draft_free(k->d);
-        rf_inkling_forward_free(k->f);
+        for (uint32_t i = 0; i < k->n_drafts; i++) {
+            rf_inkling_draft_free(k->drafts[i]);
+        }
+        free((void *)k->drafts);
+        rf_inkling_forward_free(k->live.f);
         rf_inkling_draft_model_free(k->dm);
         rf_inkling_model_free(k->m);
         free(k);
@@ -127,55 +145,77 @@ static void close_model(void *impl)
 
 static uint32_t position(const void *impl)
 {
-    return rf_inkling_forward_position(of(impl)->f);
+    return rf_inkling_forward_position(of(impl)->live.f);
 }
 
-static bool draft_in_step(const void *impl)
-{
-    const struct inkling *k = of(impl);
-    return k->d == nullptr || rf_inkling_draft_position(k->d) == rf_inkling_forward_position(k->f);
-}
-
-/* The drafter too: its caches are of the tokens that go, and it is in step with the pass
- * again only once it has been given what the pass takes next (draft_in_step). */
 static bool reset(void *impl)
 {
     const struct inkling *k = of(impl);
-    if (k->d != nullptr) {
-        rf_inkling_draft_reset(k->d);
+    if (k->live.d != nullptr) {
+        rf_inkling_draft_reset(k->live.d);
     }
-    return rf_inkling_forward_reset(k->f);
+    return rf_inkling_forward_reset(k->live.f);
 }
 
-/* In passes of up to RF_INKLING_PREFILL_MAX tokens. */
 static bool prefill(void *impl, const int32_t *tokens, uint32_t n, float *logits, int32_t *argmax)
 {
-    for (uint32_t at = 0; at < n;) {
-        const uint32_t k = n - at < RF_INKLING_PREFILL_MAX ? n - at : RF_INKLING_PREFILL_MAX;
-        const bool last = at + k == n;
-        if (!rf_inkling_forward_prefill(of(impl)->f, tokens + at, k, last ? logits : nullptr,
-                                        last ? argmax : nullptr)) {
-            return false;
-        }
-        at += k;
-    }
-    return true;
+    struct inkling *k = impl;
+    return rf_inkling_spec_prompt(&k->live, tokens, n, logits, argmax);
 }
 
 static bool step(void *impl, int32_t token, float *logits, int32_t *argmax)
 {
-    return rf_inkling_forward_batch(of(impl)->f, &token, 1, logits, argmax);
+    const struct inkling *k = of(impl);
+    return rf_inkling_forward_batch(k->live.f, &token, 1, logits, argmax) &&
+           (k->live.d == nullptr ||
+            rf_inkling_draft_inject(k->live.d, rf_inkling_forward_features(k->live.f), 1));
 }
 
-static bool speculate(void *impl, const int32_t *prompt, size_t n_prompt, uint32_t steps,
-                      uint32_t n_draft, float p_min, const struct rf_spec_sampler *sampler,
-                      rf_emit_fn emit, void *ctx, struct rf_spec_stats *stats)
+static bool spec(void *impl, struct rf_spec_model *m)
+{
+    struct inkling *k = impl;
+    return rf_inkling_spec_model(&k->live, m);
+}
+
+static bool use(void *impl, uint32_t i)
+{
+    struct inkling *k = impl;
+    if (!rf_inkling_forward_use(k->live.f, i)) {
+        return false;
+    }
+    k->live.d = k->drafts != nullptr ? k->drafts[i] : nullptr;
+    return true;
+}
+
+static_assert((unsigned)RF_SNAPSHOT_HEAD < (unsigned)RF_INKLING_SNAPSHOTS &&
+                  RF_INKLING_SNAPSHOTS + 0 == RF_INKLING_DRAFT_SNAPSHOTS + 0,
+              "an Inkling sequence and its drafter keep each kind");
+
+static bool save(void *impl, enum rf_engine_snapshot which)
 {
     const struct inkling *k = of(impl);
-    return sampler == nullptr ? rf_inkling_spec_generate(k->f, k->d, prompt, n_prompt, steps,
-                                                         n_draft, p_min, emit, ctx, stats)
-                              : rf_inkling_spec_sample(k->f, k->d, prompt, n_prompt, steps, n_draft,
-                                                       p_min, sampler, emit, ctx, stats);
+    return rf_inkling_forward_save(k->live.f, (uint32_t)which) &&
+           (k->live.d == nullptr || rf_inkling_draft_save(k->live.d, (uint32_t)which));
+}
+
+static bool restore(void *impl, enum rf_engine_snapshot which)
+{
+    const struct inkling *k = of(impl);
+    return rf_inkling_forward_restore(k->live.f, (uint32_t)which) &&
+           (k->live.d == nullptr || rf_inkling_draft_restore(k->live.d, (uint32_t)which));
+}
+
+static uint32_t saved(const void *impl, enum rf_engine_snapshot which)
+{
+    return rf_inkling_forward_saved(of(impl)->live.f, (uint32_t)which);
+}
+
+static bool clone(void *impl, uint32_t from)
+{
+    const struct inkling *k = of(impl);
+    return rf_inkling_forward_clone(k->live.f, from) &&
+           (k->live.d == nullptr || k->live.d == k->drafts[from] ||
+            rf_inkling_draft_copy(k->live.d, k->drafts[from]));
 }
 
 /* the command line's limits (rf_engine.h) are this family's */
@@ -193,6 +233,10 @@ const struct rf_engine_model rf_engine_inkling = {
     .reset = reset,
     .prefill = prefill,
     .step = step,
-    .speculate = speculate,
-    .draft_in_step = draft_in_step,
+    .spec = spec,
+    .use = use,
+    .save = save,
+    .restore = restore,
+    .saved = saved,
+    .clone = clone,
 };

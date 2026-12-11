@@ -23,7 +23,6 @@ src/rf_server.c: cut_short: > -> >=: if (n > 0 && send_all(c, head, (size_t)n) &
 src/rf_server.c: cut_short: true #2 -> false: return true;  # c->gone is set: what the caller sends after is not sent (send_all)
 src/rf_server.c: usable: < #2 -> <=: while (same < c->n && same < n_prompt && c->tokens[same] == s->seq[same]) {  # one token past the prompt's end: both uses of same ask for less than n_prompt as well
 src/rf_server.c: usable: > -> >=: *restore = saved != UINT32_MAX && saved > 0 && saved <= same && saved < n_prompt;  # a snapshot at token 0 gives 0, which is nowhere already
-src/rf_server.c: head_of: || -> &&: if (!rf_engine_use(&s->e, i) || (drafting && !rf_engine_draft_in_step(&s->e))) {  # a drafter that falls behind keeps no snapshots (Inkling's, the toy's with TOY_DRAFT_LAGS): there is no head to find either way
 src/rf_server.c: head_of: > -> >=: if (head == UINT32_MAX || head < HEAD_MIN || head >= n_prompt || head > c->n) {  # a cache never holds its head alone: generate() leaves it the prompt, or nothing
 src/rf_server.c: reuse_or_reset: false -> true: bool back = false;  # usable() sets it first
 src/rf_server.c: reuse_or_reset: > -> >=: if (here > from) {  # a tie: either cache holds the prompt as far
