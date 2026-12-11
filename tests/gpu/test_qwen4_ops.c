@@ -1289,6 +1289,7 @@ RF_TEST(gate_up_has_the_bits_of_expert_products_and_swiglu)
     check_gate_up(100, 512, 1, 61);
     check_gate_up(37, 768, 5, 62);
     check_gate_up(70, 512, 8, 63);
+    check_gate_up(37, 2048, 3, 64); /* the model's 8 blocks a row: the unrolled kernel */
 }
 
 /* The mixer's post and norm, fused, against rf_qwen4_hc_post and the grouped rf_qwen4_norm. */

@@ -463,6 +463,10 @@ are not measured again.
 - **Phase 2, part A: the shared device code is in `kernels/prim/`** (`math`, `reduce`,
   `norm`, `quant_blocks`, `wmma_blocks`), from six places. 266 kernels, each with the hash
   it had. [Entry](2026-12-11-phase2-prim.md).
+- **Phase 2, part B, the first ports**: Qwen4's expert products with their rows' length
+  fixed, 4278 -> 4213 us a token (+1.5%, `bench_qwen4` against `main` in turns), and one
+  conversion to f16 for both models. An audit found flat loads in 15 kernels of 266, none
+  where the review looked. [Entry](2026-12-11-phase2-ports.md).
 
 ## Next
 

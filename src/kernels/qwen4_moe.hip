@@ -16,9 +16,39 @@ namespace
 
 using namespace rf_q4k;
 
+// A lane's part of one row's product with its input: the row's blocks in order. blocks_fixed >
+// 0 fixes their count at compile time (the model's 8 of a gate or up row, 2 of a down row),
+// unrolled by row_unroll at most; 0 takes `blocks` at run time. The same sum either way.
+constexpr unsigned gate_up_blocks = 8;
+constexpr unsigned down_blocks = 2;
+constexpr unsigned row_unroll = 4;
+
+template <unsigned blocks_fixed>
+__device__ float row_dot(const uint8_t *row_weights, const float *input, unsigned blocks,
+                         unsigned sub)
+{
+    float acc = 0.0f;
+    if constexpr (blocks_fixed > 0) {
+#pragma unroll row_unroll
+        for (unsigned b = 0; b < blocks_fixed; b++) {
+            acc += block_partial(row_weights, input, sub);
+            row_weights += block_bytes;
+            input += block_weights;
+        }
+    } else {
+        for (unsigned b = 0; b < blocks; b++) {
+            acc += block_partial(row_weights, input, sub);
+            row_weights += block_bytes;
+            input += block_weights;
+        }
+    }
+    return acc;
+}
+
 // rf_qwen4_gate_up_q4_k: row groups paired as with SITU, group 2j on gate row j and 2j + 1 on
 // up row j, but of two tensors; workgroup row y the pick y, or past the picks the shared
 // expert for token y - n_ids.
+template <unsigned blocks_fixed>
 __global__ __launch_bounds__(threads) void qwen4_gate_up(rf_qwen4_gate_up_args a)
 {
     const unsigned sub = threadIdx.x % lanes_per_row;
@@ -40,11 +70,7 @@ __global__ __launch_bounds__(threads) void qwen4_gate_up(rf_qwen4_gate_up_args a
             input = a.x + (y / a.ids_per_x) * a.x_stride;
         }
         const uint8_t *row_weights = weights + static_cast<size_t>(j) * blocks * block_bytes;
-        for (unsigned b = 0; b < blocks; b++) {
-            acc += block_partial(row_weights, input, sub);
-            row_weights += block_bytes;
-            input += block_weights;
-        }
+        acc = row_dot<blocks_fixed>(row_weights, input, blocks, sub);
     }
     for (unsigned offset = lanes_per_row / 2; offset > 0; offset /= 2) {
         acc += __shfl_xor(acc, static_cast<int>(offset), static_cast<int>(lanes_per_row));
@@ -59,6 +85,7 @@ __global__ __launch_bounds__(threads) void qwen4_gate_up(rf_qwen4_gate_up_args a
 
 // rf_qwen4_down_q4_k: moe_matvec_q4_k's rows (not paired), workgroup row y past the picks on
 // the shared expert for token y - n_ids.
+template <unsigned blocks_fixed>
 __global__ __launch_bounds__(threads) void qwen4_down(rf_qwen4_down_args a)
 {
     const unsigned sub = threadIdx.x % lanes_per_row;
@@ -74,11 +101,7 @@ __global__ __launch_bounds__(threads) void qwen4_down(rf_qwen4_down_args a)
             shared ? a.shared + row_at
                    : a.weights + static_cast<size_t>(a.ids[y]) * a.expert_stride + row_at;
         const float *input = (shared ? a.shared_x : a.x) + static_cast<size_t>(t) * a.k;
-        for (unsigned b = 0; b < blocks; b++) {
-            acc += block_partial(row_weights, input, sub);
-            row_weights += block_bytes;
-            input += block_weights;
-        }
+        acc = row_dot<blocks_fixed>(row_weights, input, blocks, sub);
     }
     for (unsigned offset = lanes_per_row / 2; offset > 0; offset /= 2) {
         acc += __shfl_xor(acc, static_cast<int>(offset), static_cast<int>(lanes_per_row));
@@ -108,7 +131,11 @@ extern "C" hipError_t rf_qwen4_gate_up_q4_k(const rf_qwen4_gate_up_args *args, h
         return hipErrorInvalidDeviceFunction;
     }
     const dim3 grid((2 * a.ff + rows_per_workgroup - 1) / rows_per_workgroup, picks);
-    qwen4_gate_up<<<grid, threads, 0, stream>>>(a);
+    if (a.k == gate_up_blocks * block_weights) {
+        qwen4_gate_up<gate_up_blocks><<<grid, threads, 0, stream>>>(a);
+    } else {
+        qwen4_gate_up<0><<<grid, threads, 0, stream>>>(a);
+    }
     return hipGetLastError();
 }
 
@@ -127,6 +154,10 @@ extern "C" hipError_t rf_qwen4_down_q4_k(const rf_qwen4_down_args *args, hipStre
         return hipErrorInvalidDeviceFunction;
     }
     const dim3 grid((a.rows + rows_per_workgroup - 1) / rows_per_workgroup, a.n_ids + a.tokens);
-    qwen4_down<<<grid, threads, 0, stream>>>(a);
+    if (a.k == down_blocks * block_weights) {
+        qwen4_down<down_blocks><<<grid, threads, 0, stream>>>(a);
+    } else {
+        qwen4_down<0><<<grid, threads, 0, stream>>>(a);
+    }
     return hipGetLastError();
 }

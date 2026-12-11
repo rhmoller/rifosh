@@ -23,8 +23,10 @@ moe_q4_k.hip: moe_situ_q4_k_grouped<0u, 1u>
 moe_q4_k.hip: moe_situ_q4_k_grouped<0u, 2u>
 moe_q4_k.hip: moe_situ_q4_k_grouped<9u, 1u>
 moe_q4_k.hip: moe_situ_q4_k_grouped<9u, 2u>
-qwen4_moe.hip: qwen4_down
-qwen4_moe.hip: qwen4_gate_up
+qwen4_moe.hip: qwen4_down<0u>
+qwen4_moe.hip: qwen4_down<2u>
+qwen4_moe.hip: qwen4_gate_up<0u>
+qwen4_moe.hip: qwen4_gate_up<8u>
 moe_q4_k.hip: segments_q4_k<0u, 1u>
 moe_q4_k.hip: segments_q4_k<0u, 2u>
 moe_q4_k.hip: segments_q4_k<0u, 3u>
