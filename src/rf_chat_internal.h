@@ -2,8 +2,8 @@
 #define RF_CHAT_INTERNAL_H
 
 /*
- * What the chat templates share (rf_chat.c, rf_chat_qwen4.c): a Jinja template's view of the
- * request's JSON.
+ * What the chat formats share (rf_chat.c, rf_chat_inkling.c, rf_chat_qwen4.c): a Jinja template's
+ * view of the request's JSON.
  */
 
 #include "rf_buf.h"
@@ -11,6 +11,7 @@
 #include "rf_json.h"
 
 #include <stddef.h>
+#include <stdint.h>
 #include <string.h>
 
 /* Leaves the message in error and returns false, for `return fail(...)`. */
@@ -67,8 +68,20 @@ static inline size_t plain_begin(const struct rf_chat_prompt *p)
 
 void rf_chat_plain_end(struct rf_chat_prompt *p, size_t from);
 
-/* Qwen4's template (rf_chat_qwen4.c), which rf_chat_render calls for RF_CHAT_QWEN4. */
-[[nodiscard]] bool rf_chat_render_qwen4(const struct rf_json *request, struct rf_chat_prompt *p,
-                                        char *error, size_t error_size);
+/*
+ * A chat format: its template (rf_chat_render) and its part of the output stream
+ * (rf_chat_stream_init, _token and _finish). A format is a file of its own, which defines
+ * one of these; rf_chat.c holds them by enum rf_chat_format.
+ */
+struct rf_chat_ops {
+    bool (*render)(const struct rf_json *request, struct rf_chat_prompt *p, char *error,
+                   size_t error_size);
+    void (*begin)(struct rf_chat_stream *s, const struct rf_json *request);
+    void (*token)(struct rf_chat_stream *s, int32_t id, const char *bytes, size_t n);
+    void (*finish)(struct rf_chat_stream *s);
+};
+
+extern const struct rf_chat_ops rf_chat_inkling_ops; /* rf_chat_inkling.c */
+extern const struct rf_chat_ops rf_chat_qwen4_ops;   /* rf_chat_qwen4.c */
 
 #endif

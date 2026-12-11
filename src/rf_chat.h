@@ -67,6 +67,16 @@ enum rf_chat_format {
 struct rf_chat_prompt {
     struct rf_buf text;
     struct rf_buf plain; /* struct rf_span items: rf_chat_prompt_plain */
+    /*
+     * Where in text the request's first message begins, after what the template writes before
+     * them (Qwen4: its system line and the tools; Inkling: the tools): what another conversation
+     * with the same settings shares. And where the turn the model answers in begins: what the
+     * next request, with this reply sent back, shares; text's length for a turn the model opens
+     * itself. Each is before a control token of the template, so the text on either side
+     * tokenizes as it does in the whole. A server keeps its state at both.
+     */
+    size_t head_end;
+    size_t reply_start;
 };
 
 /* The prompt's plain stretches, none empty, in order and not overlapping, and how many. */
@@ -151,11 +161,6 @@ void rf_chat_stream_free(struct rf_chat_stream *s);
  */
 void rf_chat_stream_call(struct rf_chat_stream *s, const char *name, size_t name_length,
                          const struct rf_buf *arguments);
-
-/* Qwen4's part of rf_chat_stream_init, _token and _finish (rf_chat_qwen4.c). */
-void rf_chat_qwen4_begin(struct rf_chat_stream *s, const struct rf_json *request);
-void rf_chat_qwen4_token(struct rf_chat_stream *s, int32_t id, const char *bytes, size_t n);
-void rf_chat_qwen4_finish(struct rf_chat_stream *s);
 
 /*
  * Moves the complete UTF-8 at the front of *pending to out (invalid bytes as U+FFFD); with

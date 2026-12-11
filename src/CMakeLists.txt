@@ -1,6 +1,7 @@
 add_library(rifosh_core STATIC
     rf_buf.c
     rf_chat.c
+    rf_chat_inkling.c
     rf_chat_qwen4.c
     rf_cursor.c
     rf_engine.c

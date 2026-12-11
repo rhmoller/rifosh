@@ -54,6 +54,7 @@ BASELINE = ROOT / "tests" / "surviving_mutants.txt"
 TESTS = {
     "src/rf_buf.c": None,
     "src/rf_chat.c": "^(test_chat|fuzz_corpus\\.chat)$",
+    "src/rf_chat_inkling.c": "^(test_chat|fuzz_corpus\\.chat)$",
     "src/rf_chat_qwen4.c": "^(test_chat|fuzz_corpus\\.chat)$",
     "src/rf_cursor.c": "^(test_cursor|test_gguf|test_tensor_file|fuzz_corpus\\.(cursor|gguf))$",
     "src/rf_engine.c": "^(test_engine_toy|test_family_toy)$",

@@ -658,8 +658,8 @@ static bool render_messages(const struct rf_json *messages, bool preserve_thinki
     return ok;
 }
 
-bool rf_chat_render_qwen4(const struct rf_json *request, struct rf_chat_prompt *p, char *error,
-                          size_t error_size)
+static bool qwen4_render(const struct rf_json *request, struct rf_chat_prompt *p, char *error,
+                         size_t error_size)
 {
     struct rf_buf *out = &p->text;
     const struct rf_json *messages = rf_json_get(request, "messages");
@@ -686,8 +686,10 @@ bool rf_chat_render_qwen4(const struct rf_json *request, struct rf_chat_prompt *
         }
     }
     rf_buf_append_str(out, "<|im_end|>\n");
+    p->head_end = out->length;
     bool ok = render_messages(messages, st.preserve_thinking, p, error, error_size);
     if (ok) {
+        p->reply_start = out->length;
         rf_buf_append_str(out, "<|im_start|>assistant\n<think>");
         if (strcmp(st.effort, "off") == 0) {
             rf_buf_append_str(out, "</think>");
@@ -707,10 +709,10 @@ enum {
     CALL,        /* in a <tool_call> */
 };
 
-void rf_chat_qwen4_begin(struct rf_chat_stream *s, const struct rf_json *request)
+static void qwen4_begin(struct rf_chat_stream *s, const struct rf_json *request)
 {
     struct settings st = {.effort = "high"};
-    (void)read_settings(request, &st, nullptr, 0); /* rf_chat_render_qwen4 took it */
+    (void)read_settings(request, &st, nullptr, 0); /* qwen4_render took it */
     s->state = strcmp(st.effort, "off") == 0 ? TEXT : THINK;
     s->tools = rf_json_get(request, "tools");
 }
@@ -927,7 +929,7 @@ static bool turn_end(const struct rf_chat_stream *s, int32_t id)
     return false;
 }
 
-void rf_chat_qwen4_token(struct rf_chat_stream *s, int32_t id, const char *bytes, size_t n)
+static void qwen4_token(struct rf_chat_stream *s, int32_t id, const char *bytes, size_t n)
 {
     if (s->done) {
         return;
@@ -956,8 +958,15 @@ void rf_chat_qwen4_token(struct rf_chat_stream *s, int32_t id, const char *bytes
     }
 }
 
-void rf_chat_qwen4_finish(struct rf_chat_stream *s)
+static void qwen4_finish(struct rf_chat_stream *s)
 {
     end_block(s, false);
     s->state = TEXT;
 }
+
+const struct rf_chat_ops rf_chat_qwen4_ops = {
+    .render = qwen4_render,
+    .begin = qwen4_begin,
+    .token = qwen4_token,
+    .finish = qwen4_finish,
+};

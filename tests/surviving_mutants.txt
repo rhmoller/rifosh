@@ -65,40 +65,40 @@ src/rf_buf.c: reserve: < -> <=: while (capacity < need) {
 src/rf_buf.c: reserve: > -> >=: capacity = capacity > SIZE_MAX / 2 ? need : capacity * 2;
 src/rf_buf.c: rf_buf_append: > -> >=: if (n > 0) {
 src/rf_buf.c: rf_buf_printf: < -> <=: if (n < 0) {
-src/rf_chat.c: same_value: || -> &&: if (a == nullptr || b == nullptr || a->type != b->type) {
-src/rf_chat.c: same_value: || #2 -> &&: if (a == nullptr || b == nullptr || a->type != b->type) {
-src/rf_chat.c: same_value: false -> true: return false;
-src/rf_chat.c: same_value: == -> !=: return a->type == RF_JSON_NUMBER && a->number == b->number;
-src/rf_chat.c: same_value: && -> ||: return a->type == RF_JSON_NUMBER && a->number == b->number;
-src/rf_chat.c: same_value: == #2 -> !=: return a->type == RF_JSON_NUMBER && a->number == b->number;
-src/rf_chat.c: is_python_space: || #2 -> &&: return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
-src/rf_chat.c: is_python_space: || #3 -> &&: return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
-src/rf_chat.c: is_python_space: || #4 -> &&: return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
-src/rf_chat.c: is_python_space: || #5 -> &&: return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
-src/rf_chat.c: effort_message: < -> <=: while (start < end && is_python_space(eff->text[start])) {
-src/rf_chat.c: effort_message: > -> >=: while (end > start && is_python_space(eff->text[end - 1])) {
+src/rf_chat_inkling.c: same_value: || -> &&: if (a == nullptr || b == nullptr || a->type != b->type) {
+src/rf_chat_inkling.c: same_value: || #2 -> &&: if (a == nullptr || b == nullptr || a->type != b->type) {
+src/rf_chat_inkling.c: same_value: false -> true: return false;
+src/rf_chat_inkling.c: same_value: == -> !=: return a->type == RF_JSON_NUMBER && a->number == b->number;
+src/rf_chat_inkling.c: same_value: && -> ||: return a->type == RF_JSON_NUMBER && a->number == b->number;
+src/rf_chat_inkling.c: same_value: == #2 -> !=: return a->type == RF_JSON_NUMBER && a->number == b->number;
+src/rf_chat_inkling.c: is_python_space: || #2 -> &&: return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
+src/rf_chat_inkling.c: is_python_space: || #3 -> &&: return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
+src/rf_chat_inkling.c: is_python_space: || #4 -> &&: return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
+src/rf_chat_inkling.c: is_python_space: || #5 -> &&: return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
+src/rf_chat_inkling.c: effort_message: < -> <=: while (start < end && is_python_space(eff->text[start])) {
+src/rf_chat_inkling.c: effort_message: > -> >=: while (end > start && is_python_space(eff->text[end - 1])) {
 src/rf_buf.c: rf_buf_truncate: <= -> <: if (b->data != nullptr && length <= b->length) {
-src/rf_chat.c: key_order: < -> <=: const size_t n = a->key_length < b->key_length ? a->key_length : b->key_length;
-src/rf_chat.c: key_order: < -> >=: const size_t n = a->key_length < b->key_length ? a->key_length : b->key_length;
-src/rf_chat.c: key_order: > -> <=: return (a->key_length > b->key_length) - (a->key_length < b->key_length);
-src/rf_chat.c: key_order: > -> >=: return (a->key_length > b->key_length) - (a->key_length < b->key_length);
-src/rf_chat.c: key_order: - -> +: return (a->key_length > b->key_length) - (a->key_length < b->key_length);
-src/rf_chat.c: key_order: < -> >=: return (a->key_length > b->key_length) - (a->key_length < b->key_length);
-src/rf_chat.c: key_order: < -> <=: return (a->key_length > b->key_length) - (a->key_length < b->key_length);
-src/rf_chat.c: sorted_args: > -> >=: (const struct rf_json **)malloc((args->count > 0 ? args->count : 1) * sizeof *m);
-src/rf_chat.c: sorted_args: && -> ||: for (const struct rf_json *c = args->first; c != nullptr && n < args->count; c = c->next) {
-src/rf_chat.c: sorted_args: < -> <=: for (const struct rf_json *c = args->first; c != nullptr && n < args->count; c = c->next) {
-src/rf_chat.c: tool_call: > -> >=: if (is_string(args) && args->length > 0) {
-src/rf_chat.c: header: || -> &&: if (!string_is(role, "tool") || !truthy(id)) {
-src/rf_chat.c: header: || #2 -> &&: if (!string_is(rf_json_get(prev, "role"), "assistant") || !truthy(calls) ||
-src/rf_chat.c: header: || -> &&: if (!string_is(rf_json_get(prev, "role"), "assistant") || !truthy(calls) ||
-src/rf_chat.c: content_part: || -> &&: if (string_is(type, "image") || string_is(type, "input_image") ||
-src/rf_chat.c: content_part: || #2 -> &&: if (string_is(type, "image") || string_is(type, "input_image") ||
-src/rf_chat.c: content_part: || -> &&: if (string_is(type, "audio") || string_is(type, "input_audio") ||
-src/rf_chat.c: content_part: || #2 -> &&: if (string_is(type, "audio") || string_is(type, "input_audio") ||
-src/rf_chat.c: render_inkling: || -> &&: if (messages == nullptr || messages->type != RF_JSON_ARRAY) {
-src/rf_chat.c: render_inkling: false -> true: return false;
-src/rf_chat.c: render_inkling: || -> &&: const bool failed = head.failed || out->failed;
+src/rf_chat_inkling.c: key_order: < -> <=: const size_t n = a->key_length < b->key_length ? a->key_length : b->key_length;
+src/rf_chat_inkling.c: key_order: < -> >=: const size_t n = a->key_length < b->key_length ? a->key_length : b->key_length;
+src/rf_chat_inkling.c: key_order: > -> <=: return (a->key_length > b->key_length) - (a->key_length < b->key_length);
+src/rf_chat_inkling.c: key_order: > -> >=: return (a->key_length > b->key_length) - (a->key_length < b->key_length);
+src/rf_chat_inkling.c: key_order: - -> +: return (a->key_length > b->key_length) - (a->key_length < b->key_length);
+src/rf_chat_inkling.c: key_order: < -> >=: return (a->key_length > b->key_length) - (a->key_length < b->key_length);
+src/rf_chat_inkling.c: key_order: < -> <=: return (a->key_length > b->key_length) - (a->key_length < b->key_length);
+src/rf_chat_inkling.c: sorted_args: > -> >=: (const struct rf_json **)malloc((args->count > 0 ? args->count : 1) * sizeof *m);
+src/rf_chat_inkling.c: sorted_args: && -> ||: for (const struct rf_json *c = args->first; c != nullptr && n < args->count; c = c->next) {
+src/rf_chat_inkling.c: sorted_args: < -> <=: for (const struct rf_json *c = args->first; c != nullptr && n < args->count; c = c->next) {
+src/rf_chat_inkling.c: tool_call: > -> >=: if (is_string(args) && args->length > 0) {
+src/rf_chat_inkling.c: header: || -> &&: if (!string_is(role, "tool") || !truthy(id)) {
+src/rf_chat_inkling.c: header: || #2 -> &&: if (!string_is(rf_json_get(prev, "role"), "assistant") || !truthy(calls) ||
+src/rf_chat_inkling.c: header: || -> &&: if (!string_is(rf_json_get(prev, "role"), "assistant") || !truthy(calls) ||
+src/rf_chat_inkling.c: content_part: || -> &&: if (string_is(type, "image") || string_is(type, "input_image") ||
+src/rf_chat_inkling.c: content_part: || #2 -> &&: if (string_is(type, "image") || string_is(type, "input_image") ||
+src/rf_chat_inkling.c: content_part: || -> &&: if (string_is(type, "audio") || string_is(type, "input_audio") ||
+src/rf_chat_inkling.c: content_part: || #2 -> &&: if (string_is(type, "audio") || string_is(type, "input_audio") ||
+src/rf_chat_inkling.c: render_inkling: || -> &&: if (messages == nullptr || messages->type != RF_JSON_ARRAY) {
+src/rf_chat_inkling.c: render_inkling: false -> true: return false;
+src/rf_chat_inkling.c: render_inkling: || -> &&: const bool failed = head.failed || out->failed;
 src/rf_chat.c: sequence: < -> <=: if (c < 0x80) {
 src/rf_chat.c: sequence: & -> |: cp = c & 0x1Fu;
 src/rf_chat.c: sequence: & -> |: cp = c & 0x0Fu;
@@ -110,15 +110,15 @@ src/rf_chat.c: sequence: || #2 -> &&: if (cp < min || cp > 0x10FFFF || (cp >= 0x
 src/rf_chat.c: sequence: >= -> >: if (cp < min || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
 src/rf_chat.c: sequence: <= -> <: if (cp < min || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
 src/rf_chat.c: rf_chat_stream_free: < -> <=: for (uint32_t i = 0; i < s->n_calls; i++) {
-src/rf_chat.c: end_tool: true -> false: rf_utf8_drain(&s->json, &text, true);
-src/rf_chat.c: end_tool: && -> ||: if (is_string(name) && args != nullptr && args->type == RF_JSON_OBJECT &&
-src/rf_chat.c: end_tool: < -> <=: s->n_calls < RF_CHAT_MAX_TOOL_CALLS) {
-src/rf_chat.c: flush_block: true -> false: rf_utf8_drain(&s->pending, &s->reasoning, true);
-src/rf_chat.c: is_other_role: ++ -> --: for (size_t i = 0; i < sizeof s->sp.others / sizeof s->sp.others[0]; i++) {
-src/rf_chat.c: special: true -> false: return true;
-src/rf_chat.c: rf_chat_stream_token: false -> true: rf_utf8_drain(&s->pending, &s->reasoning, false);
-src/rf_chat.c: rf_chat_stream_finish: == -> !=: if (s->state == TOOL) {
-src/rf_chat.c: rf_chat_stream_finish: true -> false: rf_utf8_drain(&s->json, &s->content, true);
+src/rf_chat_inkling.c: end_tool: true -> false: rf_utf8_drain(&s->json, &text, true);
+src/rf_chat_inkling.c: end_tool: && -> ||: if (is_string(name) && args != nullptr && args->type == RF_JSON_OBJECT &&
+src/rf_chat_inkling.c: end_tool: < -> <=: s->n_calls < RF_CHAT_MAX_TOOL_CALLS) {
+src/rf_chat_inkling.c: flush_block: true -> false: rf_utf8_drain(&s->pending, &s->reasoning, true);
+src/rf_chat_inkling.c: is_other_role: ++ -> --: for (size_t i = 0; i < sizeof s->sp.others / sizeof s->sp.others[0]; i++) {
+src/rf_chat_inkling.c: special: true -> false: return true;
+src/rf_chat_inkling.c: inkling_token: false -> true: rf_utf8_drain(&s->pending, &s->reasoning, false);
+src/rf_chat_inkling.c: inkling_finish: == -> !=: if (s->state == TOOL) {
+src/rf_chat_inkling.c: inkling_finish: true -> false: rf_utf8_drain(&s->json, &s->content, true);
 src/rf_chat.c: partial_suffix: > -> >=: for (size_t k = len > 0 ? len - 1 : 0; k > best; k--) {
 src/rf_chat.c: partial_suffix: - -> +: for (size_t k = len > 0 ? len - 1 : 0; k > best; k--) {
 src/rf_chat.c: partial_suffix: > #2 -> >=: for (size_t k = len > 0 ? len - 1 : 0; k > best; k--) {
@@ -174,7 +174,7 @@ src/rf_chat_qwen4.c: render_messages: > -> >=: const size_t count = messages->co
 src/rf_chat_qwen4.c: render_messages: false -> true: bool any_user = false;
 src/rf_chat_qwen4.c: render_messages: || -> &&: const bool keep = preserve_thinking || !any_user || i >= last_user;
 src/rf_chat_qwen4.c: render_messages: >= -> >: const bool keep = preserve_thinking || !any_user || i >= last_user;
-src/rf_chat_qwen4.c: rf_chat_render_qwen4: || -> &&: if (messages == nullptr || messages->type != RF_JSON_ARRAY) {
+src/rf_chat_qwen4.c: qwen4_render: || -> &&: if (messages == nullptr || messages->type != RF_JSON_ARRAY) {
 src/rf_chat_qwen4.c: string_type: == -> !=: if (type == nullptr || type->type != RF_JSON_ARRAY) {
 src/rf_chat_qwen4.c: string_type: != -> ==: if (type == nullptr || type->type != RF_JSON_ARRAY) {
 src/rf_chat_qwen4.c: string_type: || -> &&: if (type == nullptr || type->type != RF_JSON_ARRAY) {
@@ -194,9 +194,9 @@ src/rf_chat_qwen4.c: parse_call: && -> ||: value_length -= value_length > 0 && v
 src/rf_chat_qwen4.c: parse_call: > -> >=: value_length -= value_length > 0 && value[value_length - 1] == '\n';
 src/rf_chat_qwen4.c: end_block: true -> false: feed_text(s, "", 0, true);
 src/rf_chat_qwen4.c: end_call: true -> false: rf_utf8_drain(&s->json, &text, true);
-src/rf_chat_qwen4.c: rf_chat_qwen4_token: false -> true: end_block(s, false);
-src/rf_chat_qwen4.c: rf_chat_qwen4_token: false #2 -> true: end_block(s, false);
-src/rf_chat_qwen4.c: rf_chat_qwen4_token: false -> true: feed_text(s, bytes, n, false);
+src/rf_chat_qwen4.c: qwen4_token: false -> true: end_block(s, false);
+src/rf_chat_qwen4.c: qwen4_token: false #2 -> true: end_block(s, false);
+src/rf_chat_qwen4.c: qwen4_token: false -> true: feed_text(s, bytes, n, false);
 src/rf_gguf.c: fail: > -> >=: if (error != nullptr && error_size > 0) {
 src/rf_gguf.c: fail: && -> ||: if (error != nullptr && error_size > 0) {
 src/rf_gguf.c: read_string: || -> &&: if (!rf_cursor_read_u64(c, &size) || size > rf_cursor_remaining(c) ||
