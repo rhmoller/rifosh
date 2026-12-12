@@ -16,7 +16,7 @@ by tensor. What is known about the models and the machine is in
 | Model | File | Speed (single stream) | Status |
 |---|---|---|---|
 | Inkling 2 Mini | `Inkling-2-Mini-Q4_K_M.gguf`, DSpark drafter `dspark-Inkling-2-Mini-Q8_0.gguf` | decode 51 tok/s, 55-116 with the drafter; prompt ~1380 tok/s | tuned |
-| Qwen4 35B-A3B | `Qwen4-35B-A3B-Q4_K_M.gguf`, MTP drafter `mtp-Qwen4-35B-A3B-Q4_K_M.gguf` or DFlash2 drafter `Qwen4-35B-A3B-DFlash2-BF16.gguf` | decode 61 tok/s, 71-97 with the MTP drafter, 76-122 with DFlash2 ([notes](notes/2026-12-10-dflash2.md)); prompt ~1420 tok/s | tuned ([notes](notes/2026-12-05-qwen4.md)) |
+| Qwen4 35B-A3B | `Qwen4-35B-A3B-Q4_K_M.gguf`, MTP drafter `mtp-Qwen4-35B-A3B-Q4_K_M.gguf` (the head of 2026-12-07, quantized as [the notes](notes/2026-12-12-qwen4-drafters.md#the-drafters) say) or DFlash2 drafter `Qwen4-35B-A3B-DFlash2-BF16.gguf` | decode 61 tok/s; with the MTP drafter 75-103 greedy, 77 on an agent's sampled requests; with DFlash2 73-115 greedy, 60 on the agent's ([notes](notes/2026-12-12-qwen4-drafters.md)); prompt ~1420 tok/s | tuned ([notes](notes/2026-12-05-qwen4.md)) |
 
 Both are the stock GGUF files llama.cpp runs; rifosh picks the model by the file's
 `general.architecture`. Each forward pass is written for its model (Inkling's looped layers
@@ -60,10 +60,10 @@ agent and one subagent). Name the models once in the models file, `~/.config/rif
 (or `$RIFOSH_CONFIG`), with the drafter each is fastest with:
 
 ```ini
-# Qwen4 with DFlash2: ~96 tok/s on code, MTP ~85, neither 60
+# Qwen4 with its MTP head of 2026-12-07: 77 tok/s on an agent's requests, DFlash2 60, none 57
 [qwen4]
 model = ~/models/qwen4-35b-a3b/Qwen4-35B-A3B-Q4_K_M.gguf
-draft = ~/models/qwen4-35b-a3b/Qwen4-35B-A3B-DFlash2-BF16.gguf
+draft = ~/models/qwen4-35b-a3b/mtp-1207/mtp-Qwen4-35B-A3B-Q4_K_M.gguf
 
 [inkling]
 model = ~/models/Inkling-2-Mini-Q4_K_M.gguf
@@ -84,8 +84,8 @@ A setting is a flag of `serve` without its dashes (`context = 65536`, `slots = 4
 `alias = ...`, `draft-n = 5`); a flag on the command line wins over it, and `--no-draft` leaves
 the file's drafter out. `~/` is the home folder and a relative path the models file's folder.
 The name is the model's id in the API. Sampling is the model's own (its file's `general.sampling.*`) unless a request says otherwise.
-At 131072 tokens a slot takes 4.2 GiB for Qwen4 with DFlash2 and 6.3 GiB for Inkling with DSpark
-(2 slots: 30.2 and 29.4 GiB with the weights, by `rocm-smi`).
+At 131072 tokens a slot takes 4.0 GiB for Qwen4 with its MTP head (4.2 with DFlash2) and 6.3 GiB
+for Inkling with DSpark (2 slots: 29.6, 30.2 and 29.4 GiB with the weights, by `rocm-smi`).
 
 With several models, `/v1/models` lists them all, and a request's `model` picks one by its id
 or its file's name (none: the first; another: a 404). The first is loaded at the start, each
