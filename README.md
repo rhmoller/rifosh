@@ -469,3 +469,7 @@ instead.
   instrumented, which MSan cannot tolerate and which floods TSan.
 - **Use pthreads, not C11 `<threads.h>`**: ThreadSanitizer cannot intercept glibc's
   `thrd_create` and crashes on the first thread.
+
+## License
+
+MIT: see [LICENSE](LICENSE).
