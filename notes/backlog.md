@@ -124,8 +124,13 @@ Marks: **not tried**; **bounded** (measured, the most it can give is known, not 
 
 ## Qwen4: drafting (DFlash2: 42 ms a round for 5 tokens on code)
 
-- **A quantized drafter file** (Q4_K or Q8_0) would halve the layers' 475 MB of the block's
-  0.9 GB and 7.1 ms. What it costs in acceptance is not measured.
+- **DFlash2 loses to plain decoding on short sampled turns** (an agent's tool calls: 53.0
+  against 57.5 tok/s at 4K, temperature 1, thinking on). The MTP head is the default drafter
+  since 2026-12-12 for that reason. How many drafts it keeps sampled is not logged.
+  ([drafters](2026-12-12-qwen4-drafters.md#open-questions-and-next-steps))
+- A quantized drafter file: Q4_K layers keep as many drafts and gain ~9% sampled, 2-12%
+  greedy (since 2026-12-12, not the default file). Q8_0 layers would need a Q8_0 product in
+  Qwen4's pass, which it has not. ([drafters](2026-12-12-qwen4-drafters.md))
 - The output head is read for the block's 7 rows (417 MB), and again by the model's batch a
   moment later.
 - **A cut of the draft by what a wider batch costs**, as gufo's `dflash2_policy.hpp` has:

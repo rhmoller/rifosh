@@ -1,6 +1,6 @@
 # Progress
 
-Last updated 2026-12-11.
+Last updated 2026-12-12.
 
 ## Goal
 
@@ -532,6 +532,11 @@ launches a token), is kept in [the entry](2026-12-11-architecture-leftovers.md#4
   attention splits its keys into up to 32 slices, and its scratch was sized for the slices of
   the whole context, 31, though 27% of the shorter lengths take 32. Sized for the most now;
   no kernel changed. [Entry](2026-12-11-draft-partials.md).
+- **Qwen4's drafter is the MTP head again, Qwen's of 2026-12-07**: on eight of a coding
+  agent's requests (sampled at temperature 1, thinking on, 4K-43K tokens) it gives 77 tok/s,
+  the old head 69, DFlash2 60, none 57; DFlash2 loses on short turns. Greedy on code DFlash2
+  still wins (115 against 103). DFlash2's layers as Q4_K: as many drafts kept, ~9% faster.
+  The head's 3 drafts and 0.5 cut stay. [Entry](2026-12-12-qwen4-drafters.md).
 
 ## Next
 
@@ -562,8 +567,9 @@ What comes first. Everything else left open is in [backlog.md](backlog.md).
    Next for it: making it the default past some context if its fidelity holds on more texts.
 4. Qwen4's drafted round (code, DFlash2: 42 ms for 5 tokens): the model's batch of 8 is ~34
    ms of it, the drafter's block 7.1 (0.9 GB read: its BF16 layers and the output head for 7
-   rows). A quantized drafter file, and a cut of the draft by what a wider batch costs
-   ([entry](2026-12-10-dflash2.md#open-questions-and-next-steps)).
+   rows). Q4_K layers are measured (~9% faster); a cut of the draft by what a wider batch
+   costs is not, and might stop DFlash2 losing on an agent's short sampled turns
+   ([entry](2026-12-12-qwen4-drafters.md#open-questions-and-next-steps)).
 
 ## Open questions
 

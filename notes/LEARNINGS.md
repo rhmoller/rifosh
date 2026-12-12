@@ -137,6 +137,17 @@ DFlash2, a 5-layer transformer that drafts 7 tokens in one pass
   decoding on prose.
 - A round's drafter cost is one block, ~7 ms, nearly the same for 4 rows as for 8: it is the
   bytes of its layers and of the output head, 0.9 GB.
+- Greedy speeds say little about an agent's. Sampled at the model's temperature 1.0 with
+  thinking on, on eight of botface's requests (4K-43K tokens), DFlash2 gave 1.04x plain
+  decoding and lost on short turns (53.0 against 57.5 tok/s); the MTP head gave 1.21x, and
+  1.35x with Qwen's update of 2026-12-07 (77 tok/s). Greedy on code DFlash2 still wins, 115
+  against 103 (`notes/2026-12-12-qwen4-drafters.md`).
+- Its layers as Q4_K (the selector's tables Q8_0, `selector_hidden` BF16) keep as many drafts
+  as BF16 and are ~9% faster sampled.
+- The MTP update of 2026-12-07 (`Qwen/Qwen4-35B-A3B` `e45bb95`) is the drafter to use: on code
+  3.40 tokens a pass where the old head gave 2.58. ggml-org's sidecars of it are BF16, Q8_0
+  and Q4_0, none of which rifosh's loader takes (`token_embd` Q4_K, `output` the model's
+  type): it is quantized to the old file's types, as the entry says.
 - A prompt's pass gives a token other last bits when the prompt is cut elsewhere: products of
   few rows sum in a number of parts that depends on the pass's size. Tests that compare
   passes bit for bit must cut them alike.
