@@ -713,6 +713,7 @@ def answers(binary, model, draft):
 
 
 def test_requests(binary, model):
+    test_web_pages(binary, model)
     drafted, log = answers(binary, model, model)
     plain, plain_log = answers(binary, model, None)
     for what in drafted:
@@ -738,6 +739,73 @@ def test_requests(binary, model):
     check(any(" error 400 POST /v1/chat/completions: " in line for line in lines) and
           any(" error 404 POST /v1/nope: " in line for line in lines),
           "errors are logged with the request")
+
+
+def ask(port, head, body=b""):
+    """One request, its head's lines as given (Content-Length added for a body), on a
+    connection of its own: the answer's status, head and body."""
+    with socket.create_connection(("127.0.0.1", port), timeout=30) as sock:
+        if body:
+            head += f"\r\nContent-Length: {len(body)}"
+        sock.sendall(head.encode() + b"\r\nConnection: close\r\n\r\n" + body)
+        got = b""
+        while True:
+            piece = sock.recv(65536)
+            if not piece:
+                break
+            got += piece
+    answer, _, rest = got.partition(b"\r\n\r\n")
+    return int(answer.split()[1]), answer.decode(), rest
+
+
+def test_web_pages(binary, model):
+    """
+    A web page's request (a browser names its origin: Origin) is refused unless --cors names
+    the page's origin ("*": any), and only then do answers carry the CORS headers that let a
+    page read them. Clients that are not browsers send no Origin, and are answered as ever.
+    """
+    body = json.dumps(dict(GREEDY, prompt=raw("ok"), max_tokens=2)).encode()
+    post = "POST /v1/completions HTTP/1.1\r\nHost: x\r\nContent-Type: text/plain"
+    s = Server(binary, free_port(), model, None)
+    try:
+        page = ask(s.port, post + "\r\nOrigin: http://evil.example", body)
+        listed = ask(s.port, "GET /v1/models HTTP/1.1\r\nHost: x\r\nOrigin: null")
+        preflight = ask(s.port, "OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: x\r\n"
+                        "Origin: http://evil.example\r\nAccess-Control-Request-Method: POST")
+        plain = ask(s.port, post, body)
+    finally:
+        code, log = s.stop()
+    check(page[0] == 403 and b"--cors" in page[2] and listed[0] == 403 and preflight[0] == 403,
+          f"without --cors a page's POST, GET and preflight are refused "
+          f"({page[0]}, {listed[0]}, {preflight[0]})")
+    check(plain[0] == 200 and not any("access-control" in h.lower()
+                                      for h in (page[1], plain[1])),
+          "a client without an Origin is answered, and no answer has CORS headers")
+    check(code == 0 and " error 403 POST /v1/completions: " in log, "the refusal is logged")
+    s = Server(binary, free_port(), model, None, args=["--cors", "http://a.example"])
+    try:
+        mine = ask(s.port, post + "\r\nOrigin: http://a.example", body)
+        preflight = ask(s.port, "OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: x\r\n"
+                        "Origin: http://a.example\r\nAccess-Control-Request-Method: POST")
+        other = ask(s.port, post + "\r\nOrigin: http://b.example", body)
+    finally:
+        s.stop()
+    allowed = "\r\nAccess-Control-Allow-Origin: http://a.example\r\n"
+    check(mine[0] == 200 and allowed in mine[1] + "\r\n" and preflight[0] == 204 and
+          allowed in preflight[1] + "\r\n",
+          f"with --cors its origin's pages may call ({mine[0]}, {preflight[0]})")
+    check(other[0] == 403, f"and those of another origin not ({other[0]})")
+    s = Server(binary, free_port(), model, None, args=["--cors", "*"])
+    try:
+        any_page = ask(s.port, post + "\r\nOrigin: http://b.example", body)
+    finally:
+        s.stop()
+    check(any_page[0] == 200 and "\r\nAccess-Control-Allow-Origin: *" in any_page[1],
+          f"with --cors * any page may ({any_page[0]})")
+    for value in ("example.com", "http://a.example b", ""):
+        code, err = serve_named(binary, model, "--cors", value, env={})
+        check(code == 1 and "--cors" in err and "not an option of serve" in err,
+              f"--cors {value!r} is not an origin: " + err.strip())
 
 
 def test_caches(binary, model):
@@ -1089,6 +1157,12 @@ def test_several_models(binary, model):
         code, err = serve_named(binary, env=env)
         check(code == 1 and err == "rifosh: a and b ask for another port each\n",
               "two models' settings of the server must agree: " + err.strip())
+        with open(config, "w") as f:
+            f.write("[a]\nmodel = one.gguf\ncors = http://a.example\n"
+                    "[b]\nmodel = two.gguf\ncors = *\n")
+        code, err = serve_named(binary, env=env)
+        check(code == 1 and err == "rifosh: a and b ask for another cors each\n",
+              "their cors too: " + err.strip())
         with open(config, "w") as f:
             f.write("[a]\nmodel = one.gguf\ncontext = 256\n[b]\nmodel = two.gguf\n"
                     "context = 256\n")

@@ -36,7 +36,8 @@ enum {
 };
 
 static volatile sig_atomic_t g_stopping = 0;
-static bool g_quiet = false; /* rf_serve_options.quiet */
+static bool g_quiet = false;         /* rf_serve_options.quiet */
+static const char *g_cors = nullptr; /* rf_serve_options.cors */
 
 static void on_signal(int sig)
 {
@@ -194,7 +195,8 @@ static void send_response(struct conn *c, int status, const char *type, const st
                           bool keep_alive)
 {
     struct rf_buf head = {0};
-    rf_http_response_head(&head, status, type, body != nullptr ? body->length : 0, keep_alive);
+    rf_http_response_head(&head, status, type, body != nullptr ? body->length : 0, keep_alive,
+                          g_cors);
     if (!cut_short(c, false)) {
         (void)send_all(c, rf_buf_str(&head), head.length);
         if (body != nullptr) {
@@ -684,7 +686,7 @@ static void envelope(struct rf_buf *b, const struct server *s, const char *id, c
 static void stream_start(struct conn *c)
 {
     struct rf_buf head = {0};
-    rf_http_response_head(&head, 200, "text/event-stream", SIZE_MAX, false);
+    rf_http_response_head(&head, 200, "text/event-stream", SIZE_MAX, false, g_cors);
     if (!cut_short(c, false)) {
         (void)send_all(c, rf_buf_str(&head), head.length);
     }
@@ -1401,12 +1403,36 @@ static void name_request(struct server *s, struct conn *c, const struct rf_http_
                    (int)(req->path.n < 64 ? req->path.n : 64), req->path.p);
 }
 
+/*
+ * Whether a request is refused for coming from a web page, and answered so (403). A browser
+ * names the page's origin in every request a script makes to another site (Origin); clients
+ * that are not browsers name none. Without --cors no page may call: else any site the user
+ * opens could run the models and read their answers, push the cached conversations out and
+ * load or unload models. With it, the page of that origin may ("*": any page).
+ */
+static bool refused_origin(struct conn *c, const struct rf_http_request *req, bool keep_alive)
+{
+    const struct rf_http_span *origin = rf_http_header(req, "origin");
+    if (origin == nullptr ||
+        (g_cors != nullptr && (strcmp(g_cors, "*") == 0 || rf_http_span_is(*origin, g_cors)))) {
+        return false;
+    }
+    send_error(c, 403,
+               g_cors == nullptr
+                   ? "a web page's request (it names an Origin) is refused: see serve --cors"
+                   : "a request from another origin than --cors names is refused",
+               keep_alive);
+    return true;
+}
+
 /* What needs no model: everything but a POST, which may be answered during another's reply. */
 static void route_light(struct server *s, struct conn *c, const struct rf_http_request *req,
                         bool keep_alive)
 {
     name_request(s, c, req);
-    if (rf_http_span_is(req->method, "OPTIONS")) {
+    if (refused_origin(c, req, keep_alive)) {
+        /* answered */
+    } else if (rf_http_span_is(req->method, "OPTIONS")) {
         send_response(c, 204, nullptr, nullptr, keep_alive);
     } else if (rf_http_span_is(req->method, "GET") && (rf_http_span_is(req->path, "/health") ||
                                                        rf_http_span_is(req->path, "/v1/health"))) {
@@ -1430,6 +1456,9 @@ static void route(struct server *s, struct conn *c, const struct rf_http_request
         return;
     }
     name_request(s, c, req);
+    if (refused_origin(c, req, *keep_alive)) {
+        return;
+    }
     s->busy = c;
     s->checked = now();
     handle_post(s, c, req, body, keep_alive);
@@ -1700,6 +1729,7 @@ static bool can_read(const char *path)
 static bool start(struct server *s)
 {
     g_quiet = s->o->quiet;
+    g_cors = s->o->cors;
     const char *idle = getenv("RIFOSH_IDLE_SECONDS");
     s->idle_seconds = TIMEOUT_SECONDS;
     if (idle != nullptr && strtod(idle, nullptr) > 0.0) {

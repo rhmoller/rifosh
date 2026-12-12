@@ -151,18 +151,26 @@ RF_TEST(other_refusals_have_their_own_status)
 RF_TEST(response_heads)
 {
     struct rf_buf b = {0};
-    rf_http_response_head(&b, 200, "application/json", 2, true);
+    rf_http_response_head(&b, 200, "application/json", 2, true, nullptr);
     RF_CHECK_STR_EQ(rf_buf_str(&b), "HTTP/1.1 200 OK\r\n"
                                     "Content-Type: application/json\r\n"
                                     "Content-Length: 2\r\n"
                                     "Connection: keep-alive\r\n"
-                                    "Access-Control-Allow-Origin: *\r\n"
+                                    "\r\n");
+    rf_buf_truncate(&b, 0);
+    /* with an origin, the CORS headers that let its pages call */
+    rf_http_response_head(&b, 403, "application/json", 2, true, "https://a.example");
+    RF_CHECK_STR_EQ(rf_buf_str(&b), "HTTP/1.1 403 Forbidden\r\n"
+                                    "Content-Type: application/json\r\n"
+                                    "Content-Length: 2\r\n"
+                                    "Connection: keep-alive\r\n"
+                                    "Access-Control-Allow-Origin: https://a.example\r\n"
                                     "Access-Control-Allow-Headers: *\r\n"
                                     "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
                                     "\r\n");
     rf_buf_truncate(&b, 0);
     /* a stream ends with the connection */
-    rf_http_response_head(&b, 200, "text/event-stream", SIZE_MAX, true);
+    rf_http_response_head(&b, 200, "text/event-stream", SIZE_MAX, true, nullptr);
     RF_CHECK(strstr(rf_buf_str(&b), "Content-Length") == nullptr);
     RF_CHECK(strstr(rf_buf_str(&b), "Connection: close\r\n") != nullptr);
     RF_CHECK(strstr(rf_buf_str(&b), "Cache-Control: no-cache\r\n") != nullptr);
@@ -170,6 +178,7 @@ RF_TEST(response_heads)
     rf_http_sse_event(&b, "{\"a\":1}", 7);
     RF_CHECK_STR_EQ(rf_buf_str(&b), "data: {\"a\":1}\n\n");
     rf_buf_free(&b);
+    RF_CHECK_STR_EQ(rf_http_reason(403), "Forbidden");
     RF_CHECK_STR_EQ(rf_http_reason(404), "Not Found");
     RF_CHECK_STR_EQ(rf_http_reason(299), "");
 }

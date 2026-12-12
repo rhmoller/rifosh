@@ -107,6 +107,12 @@ and `--alias` name one model's files, so with several they go in the models file
 - `POST /v1/completions`: a raw prompt, as text or token ids.
 - `GET /v1/models`, `GET /health`: answered during a reply too.
 
+Web pages may not call the server: a request that names an `Origin` (a browser sends one for
+a page's script) is refused with a 403, so that a site open in the browser cannot run the
+models, read their answers or push the cached conversations out. `--cors ORIGIN` lets the
+pages of one origin call (`https://host:port`, or `*` for any), and only then do answers
+carry CORS headers. Clients that are not browsers send no `Origin` and are not affected.
+
 Requests run one at a time; between the tokens of one the server answers the others' `GET`s,
 and stops the reply if its client has left. The server keeps several conversations cached (`--slots`, default
 2): a request that continues one of them (the next turn) reuses
@@ -114,7 +120,8 @@ it, as does one that resends or edits its last reply, and a new one takes the sl
 longest ago. A Qwen4 slot at `--context 65536` takes ~2.4 GiB with the drafter, and the scratch they share 1.7 GiB; an Inkling slot 3.55 GiB with its drafter. With a
 drafter loaded, every request drafts, sampled ones too (the same tokens as without it, more
 of them a pass). Options: `--host`, `--port`
-(default 127.0.0.1:8080), `--context` (default 131072), `--alias` (the model's id in the API). The log, with timings for each request, goes to stderr.
+(default 127.0.0.1:8080), `--context` (default 131072), `--alias` (the model's id in the API),
+`--cors` (above). The log, with timings for each request, goes to stderr.
 A reply that fails part way (a forward pass that fails, or no memory for some of it) is a 500;
 streamed, it ends with an `{"error": ...}` event in place of a `finish_reason` and `[DONE]`.
 A connection idle for 120 s is closed, as is a client that takes nothing of a response that long.

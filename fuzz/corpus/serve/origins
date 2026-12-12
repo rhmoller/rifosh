@@ -1,0 +1,26 @@
+ POST /v1/completions HTTP/1.1
+Host: x
+Content-Type: application/json
+Origin: http://a.example
+Content-Length: 55
+
+{"prompt": "say:ok", "temperature": 0, "max_tokens": 4}POST /v1/completions HTTP/1.1
+Host: x
+Content-Type: application/json
+Origin: http://b.example
+Content-Length: 55
+
+{"prompt": "say:ok", "temperature": 0, "max_tokens": 4}OPTIONS /v1/completions HTTP/1.1
+Host: x
+Origin: http://a.example
+
+GET /v1/models HTTP/1.1
+Host: x
+Origin: null
+
+POST /v1/completions HTTP/1.1
+Host: x
+Content-Type: application/json
+Content-Length: 55
+
+{"prompt": "say:ok", "temperature": 0, "max_tokens": 4}

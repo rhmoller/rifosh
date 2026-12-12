@@ -299,10 +299,22 @@ enum {
     SERVE_MODELS_MAX = 16
 };
 
+/* Whether s can be --cors: "*", or an origin ("https://example.com:8443"), which goes into
+ * a header as it is: visible ASCII, no spaces. */
+static bool is_origin(const char *s)
+{
+    for (const char *p = s; *p != '\0'; p++) {
+        if (*p <= ' ' || *p >= 0x7F) {
+            return false;
+        }
+    }
+    return strcmp(s, "*") == 0 || strstr(s, "://") != nullptr;
+}
+
 /*
- * One of serve's flags, and the argument after it (or null for none), into o (--host, --port)
- * or m (the rest): how many of the two it took (1 or 2), or 0 if it is not one of serve's flags
- * or its value is wrong.
+ * One of serve's flags, and the argument after it (or null for none), into o (--host, --port,
+ * --cors) or m (the rest): how many of the two it took (1 or 2), or 0 if it is not one of
+ * serve's flags or its value is wrong.
  */
 static int serve_flag(struct rf_serve_options *o, struct rf_serve_model *m, const char *flag,
                       const char *value)
@@ -319,6 +331,8 @@ static int serve_flag(struct rf_serve_options *o, struct rf_serve_model *m, cons
         m->draft = value;
     } else if (strcmp(flag, "--host") == 0) {
         o->host = value;
+    } else if (strcmp(flag, "--cors") == 0 && is_origin(value)) {
+        o->cors = value;
     } else if (strcmp(flag, "--alias") == 0) {
         m->alias = value;
     } else if (strcmp(flag, "--port") == 0 && parse_long(value, 1, 65535, &v)) {
@@ -438,11 +452,11 @@ struct serve_setup {
     struct rf_serve_options o;
     struct rf_serve_model models[SERVE_MODELS_MAX];
     struct named named;
-    /* the --host and --port of the models file, and the model whose settings gave them */
-    const char *host, *port, *host_from, *port_from;
+    /* the --host, --port and --cors of the models file, and the model whose settings gave them */
+    const char *host, *port, *cors, *host_from, *port_from, *cors_from;
 };
 
-/* A model's host or port setting, which another model's must not contradict. */
+/* A model's host, port or cors setting, which another model's must not contradict. */
 static bool server_setting(const char *name, const struct rf_config_setting *s, const char **value,
                            const char **from)
 {
@@ -484,7 +498,8 @@ static bool apply_named(struct serve_setup *u, const char *name, struct rf_serve
         (void)snprintf(flag, sizeof flag, "--%s", s->key);
         if (value == nullptr ||
             (strcmp(s->key, "host") == 0 && !server_setting(name, s, &u->host, &u->host_from)) ||
-            (strcmp(s->key, "port") == 0 && !server_setting(name, s, &u->port, &u->port_from))) {
+            (strcmp(s->key, "port") == 0 && !server_setting(name, s, &u->port, &u->port_from)) ||
+            (strcmp(s->key, "cors") == 0 && !server_setting(name, s, &u->cors, &u->cors_from))) {
             return false;
         }
         if (strcmp(s->key, "model") == 0) {
@@ -690,13 +705,15 @@ static const char usage_models[] =
     "       rifosh serve [NAME | MODEL]... [--host ADDR] [--port N] [--context N] [--slots N]\n"
     "                    [--alias NAME] [--draft DRAFTER [--draft-n N] [--draft-p-min P] | "
     "--no-draft]\n"
+    "                    [--cors ORIGIN]\n"
     "         the OpenAI API (/v1/chat/completions, /v1/completions, /v1/models) on\n"
     "         http://ADDR:N (default 127.0.0.1:8080), with a context of 131072 tokens and 2\n"
     "         conversations cached by default; with a drafter every request is drafted,\n"
     "         sampled ones too. NAME is a model of the models file, whose settings are these\n"
     "         flags without their dashes; the flags given win over them, for every model.\n"
     "         With several models a request's \"model\" picks one, loaded at its first\n"
-    "         request; with none named, every model of the file is served\n"
+    "         request; with none named, every model of the file is served. Web pages\n"
+    "         may call only with --cors: those of ORIGIN (\"https://host:port\"), any with *\n"
     "       rifosh models\n"
     "         the models file's names and settings: $RIFOSH_CONFIG, else\n"
     "         ~/.config/rifosh/models.conf (README \"Serving\")\n";

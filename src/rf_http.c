@@ -260,6 +260,8 @@ const char *rf_http_reason(int status)
         return "No Content";
     case 400:
         return "Bad Request";
+    case 403:
+        return "Forbidden";
     case 404:
         return "Not Found";
     case 405:
@@ -282,7 +284,7 @@ const char *rf_http_reason(int status)
 }
 
 void rf_http_response_head(struct rf_buf *b, int status, const char *content_type,
-                           size_t content_length, bool keep_alive)
+                           size_t content_length, bool keep_alive, const char *cors)
 {
     rf_buf_printf(b, "HTTP/1.1 %d %s\r\n", status, rf_http_reason(status));
     if (content_type != nullptr) {
@@ -295,10 +297,14 @@ void rf_http_response_head(struct rf_buf *b, int status, const char *content_typ
     }
     rf_buf_append_str(b, keep_alive && content_length != SIZE_MAX ? "Connection: keep-alive\r\n"
                                                                   : "Connection: close\r\n");
-    rf_buf_append_str(b, "Access-Control-Allow-Origin: *\r\n"
-                         "Access-Control-Allow-Headers: *\r\n"
-                         "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-                         "\r\n");
+    if (cors != nullptr) {
+        rf_buf_printf(b,
+                      "Access-Control-Allow-Origin: %s\r\n"
+                      "Access-Control-Allow-Headers: *\r\n"
+                      "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n",
+                      cors);
+    }
+    rf_buf_append_str(b, "\r\n");
 }
 
 void rf_http_sse_event(struct rf_buf *b, const char *data, size_t length)

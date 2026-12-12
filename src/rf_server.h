@@ -10,7 +10,8 @@
  *   POST /v1/completions        a raw prompt (text or token ids)
  *
  * Up to 64 connections are open at once (keep-alive, idle ones closed after 120 s); requests run
- * one at a time, the others waiting until it is done.
+ * one at a time, the others waiting until it is done. Web pages may not call unless `cors`
+ * names their origin.
  *
  * It serves one model or several. A request's "model" names one, by its id (`alias`, else the
  * file's name without .gguf) or its file's name; without one it goes to the first, and an id it
@@ -46,6 +47,9 @@ struct rf_serve_options {
     size_t n_models;                               /* at least 1 */
     const char *host;                              /* an IPv4 address; default 127.0.0.1 */
     uint16_t port;
+    /* the origin whose web pages may call ("*": any), with the CORS headers that let them;
+     * null: none, and a request that names an Origin (a page's) is refused with a 403 */
+    const char *cors;
     bool quiet; /* no log on stderr */
 };
 

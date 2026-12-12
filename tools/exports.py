@@ -53,7 +53,6 @@ KEPT = {
                             "target (a socket pair); rf_serve listens and polls many"),
     "rf_loader_data_size": UNIT,
     "rf_cursor_read_u8": UNIT,
-    "rf_http_header": UNIT,
     "rf_http_reason": UNIT,
     "rf_json_string": UNIT,
     "rf_sampler_uniform": UNIT,

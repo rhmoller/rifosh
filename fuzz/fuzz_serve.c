@@ -40,11 +40,14 @@
 
 /* The first byte's bits. */
 enum : unsigned {
-    HOW_DRAFTER = 1,     /* with the toy's drafter (wrong, unsure or silent now and then) */
-    HOW_SLOTS = 2 | 4,   /* 1 to 4 cache slots */
-    HOW_FAIL_PASS = 8,   /* the model's third pass after a prompt fails */
-    HOW_FAIL_BUFFER = 16 /* a buffer cannot grow in its second */
+    HOW_DRAFTER = 1,      /* with the toy's drafter (wrong, unsure or silent now and then) */
+    HOW_SLOTS = 2 | 4,    /* 1 to 4 cache slots */
+    HOW_FAIL_PASS = 8,    /* the model's third pass after a prompt fails */
+    HOW_FAIL_BUFFER = 16, /* a buffer cannot grow in its second */
+    HOW_CORS = 32         /* web pages of cors_origin may call (rf_serve_options.cors) */
 };
+
+static const char cors_origin[] = "http://a.example";
 
 enum {
     CONTEXT = 1024
@@ -224,8 +227,11 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
                                      .context = CONTEXT,
                                      .p_min = -1.0f,
                                      .slots = 1 + (how & HOW_SLOTS) / 2};
-    const struct rf_serve_options o = {
-        .families = families, .models = &m, .n_models = 1, .quiet = true};
+    const struct rf_serve_options o = {.families = families,
+                                       .models = &m,
+                                       .n_models = 1,
+                                       .cors = (how & HOW_CORS) != 0 ? cors_origin : nullptr,
+                                       .quiet = true};
     int pair[2];
     FUZZ_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
     struct client c = {.fd = pair[0], .send = data + 1, .size = size - 1};

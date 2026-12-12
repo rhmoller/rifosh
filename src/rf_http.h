@@ -65,11 +65,12 @@ const char *rf_http_reason(int status);
 
 /*
  * A response head: status line, Content-Type, Content-Length (unless content_length is
- * SIZE_MAX: then a stream that ends with the connection), Connection, and CORS headers so that
- * browser clients may call. Ends with the empty line.
+ * SIZE_MAX: then a stream that ends with the connection), Connection, and with an origin in
+ * cors ("*" for any) the CORS headers that let a web page of that origin call. Ends with the
+ * empty line.
  */
 void rf_http_response_head(struct rf_buf *b, int status, const char *content_type,
-                           size_t content_length, bool keep_alive);
+                           size_t content_length, bool keep_alive, const char *cors);
 
 /* One server-sent event carrying data (one line: JSON has no raw newlines): "data: ...\n\n". */
 void rf_http_sse_event(struct rf_buf *b, const char *data, size_t length);
