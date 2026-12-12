@@ -1,0 +1,94 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="780" height="440" viewBox="0 0 780 440" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+  <title>HIP's execution hierarchy and the memory hierarchy on gfx1151</title>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#57606a"/>
+    </marker>
+  </defs>
+  <rect x="1" y="1" width="778" height="438" rx="12" fill="#ffffff" stroke="#d0d7de"/>
+
+  <!-- left: who runs -->
+  <text x="24" y="34" font-size="15" font-weight="600" fill="#1f2328">Who runs: a launch, split three ways</text>
+
+  <rect x="24" y="50" width="350" height="104" rx="8" fill="#ddf4ff" stroke="#54aeff"/>
+  <text x="36" y="70" font-size="13" font-weight="600" fill="#0969da">grid: one kernel launch</text>
+  <text x="362" y="70" font-size="11" fill="#57606a" text-anchor="end">kernel&lt;&lt;&lt;groups, 256, 0, stream&gt;&gt;&gt;</text>
+  <g fill="#ffffff" stroke="#54aeff">
+    <rect x="36" y="82" width="58" height="26" rx="4"/><rect x="100" y="82" width="58" height="26" rx="4"/>
+    <rect x="164" y="82" width="58" height="26" rx="4"/><rect x="228" y="82" width="58" height="26" rx="4"/>
+    <rect x="36" y="114" width="58" height="26" rx="4"/><rect x="100" y="114" width="58" height="26" rx="4"/>
+    <rect x="164" y="114" width="58" height="26" rx="4" fill="#0969da"/><rect x="228" y="114" width="58" height="26" rx="4"/>
+  </g>
+  <g font-size="10" fill="#57606a" text-anchor="middle">
+    <text x="65" y="99">blockIdx 0</text><text x="129" y="99">1</text><text x="193" y="99">2</text><text x="257" y="99">3</text>
+    <text x="65" y="131">4</text><text x="129" y="131">5</text><text x="257" y="131">7</text>
+  </g>
+  <text x="193" y="131" font-size="10" fill="#ffffff" text-anchor="middle">6</text>
+  <text x="330" y="118" font-size="16" fill="#57606a" text-anchor="middle">…</text>
+
+  <line x1="193" y1="141" x2="193" y2="168" stroke="#57606a" stroke-width="1.5" marker-end="url(#arrow)"/>
+
+  <rect x="24" y="172" width="350" height="104" rx="8" fill="#fbefff" stroke="#c297ff"/>
+  <text x="36" y="192" font-size="13" font-weight="600" fill="#8250df">workgroup: 256 threads</text>
+  <text x="362" y="192" font-size="11" fill="#57606a" text-anchor="end">on one CU; shares LDS</text>
+  <g fill="#ffffff" stroke="#c297ff">
+    <rect x="36" y="204" width="76" height="26" rx="4" fill="#8250df"/><rect x="118" y="204" width="76" height="26" rx="4"/>
+    <rect x="200" y="204" width="76" height="26" rx="4"/><rect x="282" y="204" width="80" height="26" rx="4"/>
+    <rect x="36" y="236" width="76" height="26" rx="4"/><rect x="118" y="236" width="76" height="26" rx="4"/>
+    <rect x="200" y="236" width="76" height="26" rx="4"/><rect x="282" y="236" width="80" height="26" rx="4"/>
+  </g>
+  <g font-size="10" fill="#57606a" text-anchor="middle">
+    <text x="74" y="221" fill="#ffffff">wave 0</text><text x="156" y="221">wave 1</text><text x="238" y="221">wave 2</text><text x="322" y="221">wave 3</text>
+    <text x="74" y="253">wave 4</text><text x="156" y="253">wave 5</text><text x="238" y="253">wave 6</text><text x="322" y="253">wave 7</text>
+  </g>
+
+  <line x1="74" y1="263" x2="74" y2="290" stroke="#57606a" stroke-width="1.5" marker-end="url(#arrow)"/>
+
+  <rect x="24" y="294" width="350" height="84" rx="8" fill="#dafbe1" stroke="#4ac26b"/>
+  <text x="36" y="314" font-size="13" font-weight="600" fill="#1a7f37">wave: 32 lanes in lockstep</text>
+  <text x="362" y="314" font-size="11" fill="#57606a" text-anchor="end">one instruction, 32 data</text>
+  <g fill="#1a7f37">
+    <rect x="36" y="326" width="8" height="18" rx="1"/><rect x="46" y="326" width="8" height="18" rx="1"/><rect x="56" y="326" width="8" height="18" rx="1"/><rect x="66" y="326" width="8" height="18" rx="1"/>
+    <rect x="76" y="326" width="8" height="18" rx="1"/><rect x="86" y="326" width="8" height="18" rx="1"/><rect x="96" y="326" width="8" height="18" rx="1"/><rect x="106" y="326" width="8" height="18" rx="1"/>
+    <rect x="116" y="326" width="8" height="18" rx="1"/><rect x="126" y="326" width="8" height="18" rx="1"/><rect x="136" y="326" width="8" height="18" rx="1"/><rect x="146" y="326" width="8" height="18" rx="1"/>
+    <rect x="156" y="326" width="8" height="18" rx="1"/><rect x="166" y="326" width="8" height="18" rx="1"/><rect x="176" y="326" width="8" height="18" rx="1"/><rect x="186" y="326" width="8" height="18" rx="1"/>
+    <rect x="196" y="326" width="8" height="18" rx="1"/><rect x="206" y="326" width="8" height="18" rx="1"/><rect x="216" y="326" width="8" height="18" rx="1"/><rect x="226" y="326" width="8" height="18" rx="1"/>
+    <rect x="236" y="326" width="8" height="18" rx="1"/><rect x="246" y="326" width="8" height="18" rx="1"/><rect x="256" y="326" width="8" height="18" rx="1"/><rect x="266" y="326" width="8" height="18" rx="1"/>
+    <rect x="276" y="326" width="8" height="18" rx="1"/><rect x="286" y="326" width="8" height="18" rx="1"/><rect x="296" y="326" width="8" height="18" rx="1"/><rect x="306" y="326" width="8" height="18" rx="1"/>
+    <rect x="316" y="326" width="8" height="18" rx="1"/><rect x="326" y="326" width="8" height="18" rx="1"/><rect x="336" y="326" width="8" height="18" rx="1"/><rect x="346" y="326" width="8" height="18" rx="1"/>
+  </g>
+  <text x="36" y="364" font-size="11" fill="#57606a">lanes swap registers with __shfl_xor: no memory, no barrier</text>
+
+  <!-- right: where data lives -->
+  <text x="404" y="34" font-size="15" font-weight="600" fill="#1f2328">Where data lives: small and fast at the top</text>
+
+  <polygon points="520,52 640,52 660,112 500,112" fill="#dafbe1" stroke="#4ac26b"/>
+  <text x="580" y="76" font-size="13" font-weight="600" fill="#1a7f37" text-anchor="middle">registers</text>
+  <text x="580" y="94" font-size="11" fill="#1f2328" text-anchor="middle">per lane, up to 256</text>
+  <text x="580" y="107" font-size="10" fill="#57606a" text-anchor="middle">past that: spilled to scratch</text>
+
+  <polygon points="498,118 662,118 682,178 478,178" fill="#fbefff" stroke="#c297ff"/>
+  <text x="580" y="142" font-size="13" font-weight="600" fill="#8250df" text-anchor="middle">LDS (__shared__)</text>
+  <text x="580" y="160" font-size="11" fill="#1f2328" text-anchor="middle">on chip, ≤ 64 KiB a workgroup</text>
+  <text x="580" y="173" font-size="10" fill="#57606a" text-anchor="middle">staging tiles, cross-wave sums</text>
+
+  <polygon points="476,184 684,184 704,244 456,244" fill="#f6f8fa" stroke="#8c959f"/>
+  <text x="580" y="208" font-size="13" font-weight="600" fill="#57606a" text-anchor="middle">caches</text>
+  <text x="580" y="226" font-size="11" fill="#1f2328" text-anchor="middle">L0 per CU, L1, L2: the hardware's choice</text>
+  <text x="580" y="239" font-size="10" fill="#57606a" text-anchor="middle">reused inputs and small tables stay here</text>
+
+  <polygon points="454,250 706,250 730,330 430,330" fill="#ddf4ff" stroke="#54aeff"/>
+  <text x="580" y="276" font-size="13" font-weight="600" fill="#0969da" text-anchor="middle">DRAM: hipMalloc'd (GTT)</text>
+  <text x="580" y="296" font-size="11" fill="#1f2328" text-anchor="middle">120 GiB, shared with the CPU, ~240 GB/s</text>
+  <text x="580" y="312" font-size="10" fill="#57606a" text-anchor="middle">the weights, the caches, every activation;</text>
+  <text x="580" y="324" font-size="10" fill="#57606a" text-anchor="middle">scratch lives here too</text>
+
+  <line x1="748" y1="320" x2="748" y2="62" stroke="#57606a" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <text x="742" y="200" font-size="11" fill="#57606a" text-anchor="middle" transform="rotate(-90 742 200)">faster, smaller, closer</text>
+
+  <text x="404" y="360" font-size="12" fill="#1f2328">A fast kernel reads DRAM once, in wide coalesced</text>
+  <text x="404" y="376" font-size="12" fill="#1f2328">loads, and does the rest in registers and LDS.</text>
+
+  <text x="24" y="412" font-size="11" fill="#57606a">Radeon 8060S (gfx1151, RDNA 3.5), from rocminfo: 40 compute units, 2 SIMDs each, wave32, up to 32 waves a CU,</text>
+  <text x="24" y="427" font-size="11" fill="#57606a">workgroups up to 1024 threads (rifosh uses 256). Bandwidth: notes/LEARNINGS.md 3.1.</text>
+</svg>
