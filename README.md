@@ -113,8 +113,9 @@ models, read their answers or push the cached conversations out. `--cors ORIGIN`
 pages of one origin call (`https://host:port`, or `*` for any), and only then do answers
 carry CORS headers. Clients that are not browsers send no `Origin` and are not affected.
 
-Requests run one at a time; between the tokens of one the server answers the others' `GET`s,
-and stops the reply if its client has left. The server keeps several conversations cached (`--slots`, default
+Requests run one at a time; between the tokens of one the server answers the others' `GET`s
+(a client that has no room left for its answer waits until the reply ends: the reply waits
+for no client), and stops the reply if its client has left. The server keeps several conversations cached (`--slots`, default
 2): a request that continues one of them (the next turn) reuses
 it, as does one that resends or edits its last reply, and a new one takes the slot used
 longest ago. A Qwen4 slot at `--context 65536` takes ~2.4 GiB with the drafter, and the scratch they share 1.7 GiB; an Inkling slot 3.55 GiB with its drafter. With a

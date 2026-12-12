@@ -1404,6 +1404,45 @@ def test_between_tokens(binary, model):
     check(code == 0, "the server stops cleanly")
 
 
+def test_a_deaf_client_during_a_reply(binary, model):
+    """
+    A client that takes nothing of its answers, while another's reply is generating (3 s: 300
+    tokens of 10 ms): its requests wait for after the reply, or it is dropped, and the reply
+    does not wait for it (a connection's patience here is 30 s, RIFOSH_IDLE_SECONDS). Others
+    are still answered between the tokens.
+    """
+    s = Server(binary, free_port(), model, None,
+               env={"RIFOSH_IDLE_SECONDS": "30", "TOY_PASS_MS": "10"})
+    try:
+        busy = socket.create_connection(("127.0.0.1", s.port))
+        busy.settimeout(60)
+        reply = {}
+
+        def generate():
+            reply["status"], reply["body"] = exchange(
+                busy, "POST", TEXT,
+                {"prompt": "ramble: Chapter 1", "max_tokens": 300, "temperature": 0})
+        started = time.time()
+        long_one = threading.Thread(target=generate)
+        long_one.start()
+        time.sleep(0.3)
+        deaf = flood_without_reading(s.port)
+        time.sleep(1.0)
+        asked = time.time()
+        status, _ = s.request("GET", "/health")
+        light = time.time() - asked
+        long_one.join()
+        took = time.time() - started
+        deaf.close()
+        busy.close()
+    finally:
+        code, _ = s.stop()
+    check(reply.get("status") == 200 and took < 15,
+          f"a client that does not read holds up no reply ({took:.1f} s)")
+    check(status == 200 and light < 2, f"others are answered meanwhile ({light:.2f} s)")
+    check(code == 0, "the server stops cleanly")
+
+
 def test_a_request_behind_a_large_one(binary, model):
     """A request sent in one write with a large one before it (over 1 MiB: the server lets
     go of a buffer that size between requests) is answered after it, not lost with the room."""
@@ -1564,6 +1603,7 @@ def test_connections_under_load(binary, model):
     test_a_slow_reader_gets_everything(binary, model)
     test_a_client_that_leaves(binary, model)
     test_between_tokens(binary, model)
+    test_a_deaf_client_during_a_reply(binary, model)
     test_a_request_behind_a_large_one(binary, model)
     test_stops_with_a_request_half_sent(binary, model)
     test_many_connections(binary, model)

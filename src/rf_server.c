@@ -119,22 +119,26 @@ struct server {
 
 /* A connection, with what has been read from it but not yet handled. */
 struct conn {
-    double last;     /* when it last sent something */
-    double patience; /* seconds it may take nothing of a response before it is dropped */
+    double last; /* when it last sent something */
+    /* seconds it may take nothing of a response before it is dropped; 0 while the server
+     * answers it between the tokens of another's reply, which waits for no client */
+    double patience;
     size_t failures; /* rf_buf_failures() when its request began: more now, and what was built
                       * for the answer is cut short somewhere */
     struct rf_buf in;
-    int fd;        /* -1: a free slot */
-    bool gone;     /* a write failed, or between tokens its end read as closed: it left */
-    bool held;     /* a POST is in `in` whole, read during another's reply, to answer after */
+    int fd;    /* -1: a free slot */
+    bool gone; /* a write failed, or between tokens its end read as closed: it left */
+    /* a request is in `in` whole, read during another's reply, to answer after it: a POST, or
+     * any request once the client has left no room for its answer */
+    bool held;
     char what[96]; /* the request being answered, "POST /v1/completions", for the log */
 };
 
 /*
  * Sends all of it, waiting while the client's buffer is full. The client is gone (false) if a
- * write fails, if it takes nothing for c->patience seconds, or if the server is told to stop
- * while it waits: a client that does not read holds up neither the others for long nor the
- * stop at all.
+ * write fails, if it takes nothing for c->patience seconds (with a patience of 0, at once), or
+ * if the server is told to stop while it waits: a client that does not read holds up neither
+ * the others for long nor the stop at all.
  */
 static bool send_all(struct conn *c, const char *p, size_t n)
 {
@@ -149,7 +153,7 @@ static bool send_all(struct conn *c, const char *p, size_t n)
             if (waiting_since < 0.0) {
                 waiting_since = now();
             }
-            if (g_stopping || now() - waiting_since > c->patience) {
+            if (g_stopping || c->patience <= 0.0 || now() - waiting_since > c->patience) {
                 c->gone = true;
             } else {
                 struct pollfd room = {.fd = c->fd, .events = POLLOUT};
@@ -1573,8 +1577,16 @@ static bool answer_buffered(struct server *s, struct conn *c)
     return false;
 }
 
-/* answer_buffered during another's reply: up to the first POST, which is held (c->held) for
- * after it. */
+/* Whether c's socket has room for more of what is sent to it. */
+static bool writable(const struct conn *c)
+{
+    struct pollfd p = {.fd = c->fd, .events = POLLOUT};
+    return poll(&p, 1, 0) == 1 && ((unsigned)p.revents & (unsigned)POLLOUT) != 0;
+}
+
+/* answer_buffered during another's reply: up to the first POST, or the first request whose
+ * client has no room for its answer, which is held (c->held) for after it. (The reply waits
+ * for no client: one that takes nothing would otherwise stop it for as long as its patience.) */
 static bool answer_light(struct server *s, struct conn *c)
 {
     while (!g_stopping) {
@@ -1583,7 +1595,7 @@ static bool answer_light(struct server *s, struct conn *c)
         if (n != NEXT_READY) {
             return n == NEXT_WAIT;
         }
-        if (rf_http_span_is(req.method, "POST")) {
+        if (rf_http_span_is(req.method, "POST") || !writable(c)) {
             c->held = true;
             return true;
         }
@@ -1888,7 +1900,10 @@ static void serve_others(struct server *s)
     }
     for (nfds_t k = 1; k < n; k++) {
         struct conn *c = &s->conns[index[k]];
-        if (fds[k].revents != 0 && !(take_in(c) && answer_light(s, c))) {
+        c->patience = 0.0; /* an answer that does not fit at once drops it (answer_light) */
+        const bool keep = fds[k].revents == 0 || (take_in(c) && answer_light(s, c));
+        c->patience = s->idle_seconds;
+        if (!keep) {
             drop(c);
         }
     }
