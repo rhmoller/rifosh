@@ -152,6 +152,10 @@ All but the last from [DFlash2](2026-12-10-dflash2.md#open-questions-and-next-st
   2026-12-11; they were ignored). The plan calls `n > 1`, `logprobs`, grammars and images not
   planned.
   ([server](2026-12-05-server.md), [looked into](2026-12-11-server-backlog.md#5-parameters-ignored-or-refused))
+- **No key, and a log that takes a request's text as it came**: with `--host` other than
+  loopback anyone on the network can call (web pages cannot, since 2026-12-12); a request's
+  `model` (64 bytes at most) reaches the log unescaped. A GET by a DNS rebinding page is
+  answered (the models' names). ([entry](2026-12-12-serve-hardening.md#open))
 - **One request at a time**: no batching across requests. A POST during a reply waits for it;
   `GET` and `OPTIONS` are answered between its tokens (since 2026-12-11).
   ([looked into](2026-12-11-server-backlog.md#2-one-request-at-a-time-and-health-waits-too))
