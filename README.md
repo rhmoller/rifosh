@@ -126,6 +126,8 @@ of them a pass). Options: `--host`, `--port`
 A reply that fails part way (a forward pass that fails, or no memory for some of it) is a 500;
 streamed, it ends with an `{"error": ...}` event in place of a `finish_reason` and `[DONE]`.
 A connection idle for 120 s is closed, as is a client that takes nothing of a response that long.
+A client that asks for it (`Expect: 100-continue`, as curl does past 1 MiB) is sent a `100
+Continue` before its body.
 See [notes/2026-12-05-server.md](notes/2026-12-05-server.md).
 
 ## Requirements

@@ -149,12 +149,19 @@ static void check_events(const char *p, size_t n)
     }
 }
 
-/* Every response, one after another, and nothing else. */
+/* Every response, one after another, and nothing else; before one, a 100 Continue may come
+ * (the request asked for it). */
 static void check_responses(const char *p, size_t n)
 {
     static const char status_line[] = "HTTP/1.1 ";
     static const char length[] = "\r\nContent-Length: ";
+    static const char go_on[] = "HTTP/1.1 100 Continue\r\n\r\n";
     while (n > 0) {
+        if (n >= sizeof go_on - 1 && memcmp(p, go_on, sizeof go_on - 1) == 0) {
+            p += sizeof go_on - 1;
+            n -= sizeof go_on - 1;
+            continue;
+        }
         const char *blank = find(p, n, "\r\n\r\n");
         FUZZ_ASSERT(blank != nullptr);
         const size_t head = (size_t)(blank - p) + 4;

@@ -194,6 +194,8 @@ static enum rf_http_result framing(struct rf_http_request *req)
             }
             has_length = true;
             req->content_length = length;
+        } else if (equals_ignoring_case(h->name, "expect")) {
+            req->expect_continue = req->minor_version == 1 && list_has(h->value, "100-continue");
         } else if (equals_ignoring_case(h->name, "connection")) {
             if (list_has(h->value, "close")) {
                 req->keep_alive = false;

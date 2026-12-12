@@ -49,6 +49,8 @@ struct rf_http_request {
     size_t head_length; /* bytes up to and with the empty line */
     size_t content_length;
     bool keep_alive; /* HTTP/1.1 unless "Connection: close"; 1.0 only with "keep-alive" */
+    /* "Expect: 100-continue" (HTTP/1.1 only): the client waits for a 100 before its body */
+    bool expect_continue;
 };
 
 /* Parses the head at the start of buf (length bytes so far). */

@@ -54,6 +54,21 @@ RF_TEST(bare_line_feeds_and_http_1_0)
     RF_CHECK(!req.keep_alive);
 }
 
+RF_TEST(expect_100_continue)
+{
+    struct rf_http_request req;
+    RF_REQUIRE(parse("POST / HTTP/1.1\r\nExpect: 100-Continue\r\nContent-Length: 5\r\n\r\n",
+                     &req) == RF_HTTP_OK);
+    RF_CHECK(req.expect_continue);
+    RF_REQUIRE(parse("POST / HTTP/1.1\r\nContent-Length: 5\r\n\r\n", &req) == RF_HTTP_OK);
+    RF_CHECK(!req.expect_continue);
+    /* another expectation is not this one, and an HTTP/1.0 client is not sent a 100 */
+    RF_REQUIRE(parse("POST / HTTP/1.1\r\nExpect: something\r\n\r\n", &req) == RF_HTTP_OK);
+    RF_CHECK(!req.expect_continue);
+    RF_REQUIRE(parse("POST / HTTP/1.0\r\nExpect: 100-continue\r\n\r\n", &req) == RF_HTTP_OK);
+    RF_CHECK(!req.expect_continue);
+}
+
 RF_TEST(an_unfinished_head_asks_for_more)
 {
     struct rf_http_request req;

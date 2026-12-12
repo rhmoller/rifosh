@@ -131,7 +131,8 @@ struct conn {
     /* a request is in `in` whole, read during another's reply, to answer after it: a POST, or
      * any request once the client has left no room for its answer */
     bool held;
-    char what[96]; /* the request being answered, "POST /v1/completions", for the log */
+    bool continued; /* the request in `in` asked for a 100 Continue (Expect), and has it */
+    char what[96];  /* the request being answered, "POST /v1/completions", for the log */
 };
 
 /*
@@ -1528,7 +1529,14 @@ static enum next next_request(struct conn *c, struct rf_http_request *req)
     const bool too_large = r == RF_HTTP_OK && req->content_length > MAX_BODY;
     if (r == RF_HTTP_INCOMPLETE ||
         (r == RF_HTTP_OK && !too_large && c->in.length < req->head_length + req->content_length)) {
-        return NEXT_WAIT;
+        /* a client that asked (curl does, past 1 MiB) waits for this before its body; without
+         * it, until its own timeout (curl's: 1 s) */
+        static const char go_on[] = "HTTP/1.1 100 Continue\r\n\r\n";
+        if (r == RF_HTTP_OK && req->expect_continue && !c->continued) {
+            c->continued = true;
+            (void)send_all(c, go_on, sizeof go_on - 1);
+        }
+        return c->gone ? NEXT_CLOSE : NEXT_WAIT;
     }
     if (r == RF_HTTP_OK && !too_large) {
         c->failures = rf_buf_failures();
@@ -1552,6 +1560,7 @@ static bool request_done(struct conn *c, const struct rf_http_request *req, bool
         memmove(c->in.data, c->in.data + used, c->in.length - used);
     }
     rf_buf_truncate(&c->in, c->in.length - used);
+    c->continued = false;
     if (c->in.length == 0 && c->in.capacity > KEPT_BYTES) {
         rf_buf_free(&c->in); /* a large request's room is not kept while the client idles */
     }

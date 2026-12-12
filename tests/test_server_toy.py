@@ -1443,6 +1443,69 @@ def test_a_deaf_client_during_a_reply(binary, model):
     check(code == 0, "the server stops cleanly")
 
 
+def test_expect_continue(binary, model):
+    """A client that asks (Expect: 100-continue, as curl does past 1 MiB) is told to go on
+    before it sends its body; one that sends it anyway, or speaks HTTP/1.0, is not."""
+    s = Server(binary, free_port(), model, None)
+    body = json.dumps(dict(GREEDY, prompt=raw("ok"), max_tokens=2)).encode()
+    head = (b"POST /v1/completions HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\n"
+            b"Content-Length: " + str(len(body)).encode() + b"\r\n\r\n")
+    go_on = b"HTTP/1.1 100 Continue\r\n\r\n"
+    try:
+        sock = socket.create_connection(("127.0.0.1", s.port))
+        sock.settimeout(2)
+        sock.sendall(head)
+        try:
+            first = sock.recv(4096)
+        except OSError:
+            first = b""
+        sock.settimeout(30)
+        sock.sendall(body)
+        status, answer = exchange_rest(sock)
+        sock.sendall(head + body)  # the next request, its body with it: no 100 then
+        again, _ = exchange_rest(sock)
+        sock.close()
+        old = socket.create_connection(("127.0.0.1", s.port))
+        old.sendall(head.replace(b"HTTP/1.1", b"HTTP/1.0", 1))
+        old.settimeout(0.5)
+        try:
+            early = old.recv(4096)
+        except OSError:
+            early = b""
+        old.settimeout(30)
+        old.sendall(body)
+        late = old.recv(4096)
+        old.close()
+    finally:
+        code, _ = s.stop()
+    check(first == go_on, "a client that asks is told to go on: " + repr(first[:40]))
+    check(status == 200 and answer.get("choices") and again == 200,
+          f"and answered when its body comes ({status}); the next one without a 100 ({again})")
+    check(early == b"" and late.startswith(b"HTTP/1.1 200"),
+          "an HTTP/1.0 client gets no 100: " + repr((early[:30], late[:20])))
+    check(code == 0, "the server stops cleanly")
+
+
+def exchange_rest(sock):
+    """The answer to a request already sent: its status and body, as JSON (exchange's end)."""
+    got = b""
+    while b"\r\n\r\n" not in got:
+        piece = sock.recv(65536)
+        if not piece:
+            return 0, {}
+        got += piece
+    head, _, rest = got.partition(b"\r\n\r\n")
+    named = re.search(rb"(?i)content-length: *(\d+)", head)
+    if named is None:  # (a 100 Continue)
+        return int(head.split()[1]), {}
+    while len(rest) < int(named.group(1)):
+        piece = sock.recv(65536)
+        if not piece:
+            return 0, {}
+        rest += piece
+    return int(head.split()[1]), json.loads(rest)
+
+
 def test_a_request_behind_a_large_one(binary, model):
     """A request sent in one write with a large one before it (over 1 MiB: the server lets
     go of a buffer that size between requests) is answered after it, not lost with the room."""
@@ -1604,6 +1667,7 @@ def test_connections_under_load(binary, model):
     test_a_client_that_leaves(binary, model)
     test_between_tokens(binary, model)
     test_a_deaf_client_during_a_reply(binary, model)
+    test_expect_continue(binary, model)
     test_a_request_behind_a_large_one(binary, model)
     test_stops_with_a_request_half_sent(binary, model)
     test_many_connections(binary, model)
