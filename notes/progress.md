@@ -537,6 +537,9 @@ launches a token), is kept in [the entry](2026-12-11-architecture-leftovers.md#4
   the old head 69, DFlash2 60, none 57; DFlash2 loses on short turns. Greedy on code DFlash2
   still wins (115 against 103). DFlash2's layers as Q4_K: as many drafts kept, ~9% faster.
   The head's 3 drafts and 0.5 cut stay. [Entry](2026-12-12-qwen4-drafters.md).
+- **Two explainers**: `docs/architecture.md` (the theory of an inference engine, and rifosh's
+  code around it) and `docs/hip.md` (HIP, with rifosh's kernels as the examples), with Mermaid
+  diagrams and four SVG figures; the README links both. [Entry](2026-12-12-explainers.md).
 
 ## Next
 

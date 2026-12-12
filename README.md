@@ -11,6 +11,10 @@ by tensor. What is known about the models and the machine is in
 [notes/LEARNINGS.md](notes/LEARNINGS.md); where the work stands is in
 [notes/progress.md](notes/progress.md).
 
+New here? [How rifosh works](docs/architecture.md) explains the theory an inference engine
+rests on and how the code is laid out around it, with diagrams; [HIP in rifosh](docs/hip.md)
+explains the GPU programming model the kernels are written in.
+
 ## Models
 
 | Model | File | Speed (single stream) | Status |
