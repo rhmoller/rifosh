@@ -1,0 +1,65 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="780" height="450" viewBox="0 0 780 450" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+  <title>Roofline of Strix Halo: decode is memory-bound, prefill is compute-bound</title>
+  <rect x="1" y="1" width="778" height="448" rx="12" fill="#ffffff" stroke="#d0d7de"/>
+
+  <!-- plot area: x = 90 + 157.5*log10(AI), AI 1..10000; y = 360 - 106.67*(log10(P)+1), P 0.1..100 TFLOP/s -->
+  <g stroke="#eaeef2" stroke-width="1">
+    <line x1="90" y1="40" x2="90" y2="360"/>
+    <line x1="247.5" y1="40" x2="247.5" y2="360"/>
+    <line x1="405" y1="40" x2="405" y2="360"/>
+    <line x1="562.5" y1="40" x2="562.5" y2="360"/>
+    <line x1="720" y1="40" x2="720" y2="360"/>
+    <line x1="90" y1="360" x2="720" y2="360"/>
+    <line x1="90" y1="253.3" x2="720" y2="253.3"/>
+    <line x1="90" y1="146.7" x2="720" y2="146.7"/>
+    <line x1="90" y1="40" x2="720" y2="40"/>
+  </g>
+
+  <!-- regions -->
+  <polygon points="90,40 455.1,40 455.1,360 90,360" fill="#ddf4ff" opacity="0.55"/>
+  <polygon points="455.1,40 720,40 720,360 455.1,360" fill="#fff1e5" opacity="0.6"/>
+  <text x="100" y="58" font-size="13" fill="#0969da" font-weight="600">memory-bound</text>
+  <text x="710" y="326" font-size="13" fill="#bc4c00" font-weight="600" text-anchor="end">compute-bound</text>
+
+  <!-- roofs -->
+  <polyline points="90,319.5 455.1,72.1 720,72.1" fill="none" stroke="#1f2328" stroke-width="3" stroke-linejoin="round"/>
+  <text x="352" y="134" font-size="13" fill="#1f2328" transform="rotate(-34.1 352 134)">240 GB/s</text>
+  <text x="590" y="64" font-size="13" fill="#1f2328" text-anchor="middle">matrix units: ~50 TFLOP/s</text>
+  <line x1="455.1" y1="72.1" x2="455.1" y2="360" stroke="#8c959f" stroke-dasharray="4 4"/>
+  <text x="461" y="350" font-size="12" fill="#57606a">ridge: ~208 FLOP/byte</text>
+
+  <!-- workloads (Q4_K: 4.5 bits a weight, 2 FLOPs a weight a token) -->
+  <circle cx="176.8" cy="260.6" r="8" fill="#0969da"/>
+  <text x="190" y="282" font-size="13" fill="#0969da" font-weight="600">decode, 1 token</text>
+  <text x="190" y="298" font-size="12" fill="#57606a">3.6 FLOP/byte: the units wait for memory</text>
+
+  <circle cx="318.9" cy="164.4" r="8" fill="#8250df"/>
+  <text x="332" y="184" font-size="13" fill="#8250df" font-weight="600">verify, 8 tokens</text>
+  <text x="332" y="200" font-size="12" fill="#57606a">28 FLOP/byte</text>
+
+  <circle cx="508.6" cy="72.1" r="8" fill="#bc4c00"/>
+  <text x="508.6" y="100" font-size="12" fill="#bc4c00" font-weight="600" text-anchor="middle">prefill, an expert</text>
+  <text x="508.6" y="114" font-size="11" fill="#57606a" text-anchor="middle">~128 tokens each</text>
+
+  <circle cx="698.3" cy="72.1" r="8" fill="#bc4c00"/>
+  <text x="694" y="100" font-size="12" fill="#bc4c00" font-weight="600" text-anchor="end">prefill, dense</text>
+  <text x="694" y="114" font-size="11" fill="#57606a" text-anchor="end">2048 tokens</text>
+
+  <!-- axes -->
+  <g font-size="12" fill="#57606a" text-anchor="middle">
+    <text x="90" y="378">1</text>
+    <text x="247.5" y="378">10</text>
+    <text x="405" y="378">100</text>
+    <text x="562.5" y="378">1000</text>
+    <text x="720" y="378">10000</text>
+  </g>
+  <g font-size="12" fill="#57606a" text-anchor="end">
+    <text x="82" y="364">0.1</text>
+    <text x="82" y="257">1</text>
+    <text x="82" y="151">10</text>
+    <text x="82" y="44">100</text>
+  </g>
+  <text x="405" y="402" font-size="13" fill="#1f2328" text-anchor="middle">arithmetic intensity: FLOPs per byte read (log)</text>
+  <text x="30" y="200" font-size="13" fill="#1f2328" text-anchor="middle" transform="rotate(-90 30 200)">attainable TFLOP/s (log)</text>
+  <text x="405" y="430" font-size="12" fill="#57606a" text-anchor="middle">Strix Halo (gfx1151): 240 GB/s measured read bandwidth, 47-50 TFLOPS f16 WMMA measured. Points for Q4_K weights.</text>
+</svg>

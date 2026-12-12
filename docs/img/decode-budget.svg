@@ -1,0 +1,64 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="780" height="360" viewBox="0 0 780 360" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+  <title>One decoded token of Inkling 2 Mini: the bytes it reads and the time it takes</title>
+  <defs>
+    <pattern id="gaps" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+      <rect width="6" height="6" fill="#eaeef2"/>
+      <line x1="0" y1="0" x2="0" y2="6" stroke="#8c959f" stroke-width="2"/>
+    </pattern>
+  </defs>
+  <rect x="1" y="1" width="778" height="358" rx="12" fill="#ffffff" stroke="#d0d7de"/>
+  <text x="24" y="34" font-size="15" font-weight="600" fill="#1f2328">One token of Inkling 2 Mini (stock Q4_K_M), plain decode</text>
+
+  <!-- bytes: 640 px for 3262 MiB -->
+  <text x="24" y="70" font-size="13" font-weight="600" fill="#1f2328">Bytes read</text>
+  <text x="24" y="86" font-size="12" fill="#57606a">3262 MiB</text>
+  <g font-size="12" fill="#ffffff">
+    <rect x="110" y="56" width="214.6" height="34" fill="#0969da"/>
+    <text x="118" y="77">experts: gate + up 1094</text>
+    <rect x="324.6" y="56" width="160.9" height="34" fill="#218bff"/>
+    <text x="332" y="77">experts: down 820</text>
+    <rect x="485.5" y="56" width="140.3" height="34" fill="#8250df"/>
+    <text x="492" y="77">attention, small 715</text>
+    <rect x="625.8" y="56" width="71.0" height="34" fill="#bf8700"/>
+    <rect x="696.8" y="56" width="42.6" height="34" fill="#1a7f37"/>
+    <rect x="739.4" y="56" width="10.6" height="34" fill="#cf222e"/>
+  </g>
+  <g font-size="12" fill="#57606a">
+    <rect x="456" y="102" width="10" height="10" fill="#bf8700"/><text x="471" y="111">output head 362</text>
+    <rect x="573" y="102" width="10" height="10" fill="#1a7f37"/><text x="588" y="111">loop control 217</text>
+    <rect x="692" y="102" width="10" height="10" fill="#cf222e"/><text x="707" y="111">router 54</text>
+  </g>
+  <text x="110" y="111" font-size="12" fill="#57606a">MiB a token, from the file's tensor table</text>
+
+  <!-- the arithmetic -->
+  <rect x="110" y="128" width="640" height="40" rx="8" fill="#f6f8fa" stroke="#d0d7de"/>
+  <text x="430" y="153" font-size="14" fill="#1f2328" text-anchor="middle">3.42 GB ÷ 240 GB/s = <tspan font-weight="700">14.25 ms</tspan> a token, at best: a ceiling of ~70 tok/s</text>
+
+  <!-- time: 32 px a ms -->
+  <text x="24" y="206" font-size="13" font-weight="600" fill="#1f2328">Time taken</text>
+  <text x="24" y="222" font-size="12" fill="#57606a">19.37 ms</text>
+  <g font-size="12" fill="#ffffff">
+    <rect x="110" y="192" width="306.2" height="34" fill="#0969da"/>
+    <text x="118" y="213">experts, one launch a visit: 9.57 ms</text>
+    <rect x="416.2" y="192" width="107.2" height="34" fill="#8250df"/>
+    <text x="423" y="213">dense Q4_K 3.35</text>
+    <rect x="523.4" y="192" width="59.2" height="34" fill="#bf8700"/>
+    <rect x="582.6" y="192" width="43.2" height="34" fill="#1a7f37"/>
+    <rect x="625.8" y="192" width="33.3" height="34" fill="#bc4c00"/>
+    <rect x="659.1" y="192" width="29.1" height="34" fill="#6e7781"/>
+    <rect x="688.2" y="192" width="41.6" height="34" fill="url(#gaps)"/>
+  </g>
+  <line x1="566" y1="180" x2="566" y2="238" stroke="#cf222e" stroke-width="2" stroke-dasharray="5 3"/>
+  <text x="566" y="176" font-size="12" fill="#cf222e" text-anchor="middle" font-weight="600">the bus allows 14.25 ms</text>
+  <g font-size="12" fill="#57606a">
+    <rect x="110" y="246" width="10" height="10" fill="#bf8700"/><text x="125" y="255">Q6_K, output head 1.85</text>
+    <rect x="274" y="246" width="10" height="10" fill="#1a7f37"/><text x="289" y="255">loop control, router 1.35</text>
+    <rect x="446" y="246" width="10" height="10" fill="#bc4c00"/><text x="461" y="255">attention 1.04</text>
+    <rect x="559" y="246" width="10" height="10" fill="#6e7781"/><text x="574" y="255">mix, norms 0.91</text>
+    <rect x="676" y="246" width="10" height="10" fill="url(#gaps)" stroke="#8c959f"/><text x="691" y="255">gaps 1.30</text>
+  </g>
+
+  <text x="24" y="292" font-size="12" fill="#1f2328">464 kernel launches a token. The experts' gate+up product reads at 226 GB/s, near the bus; the rest of the way to the</text>
+  <text x="24" y="310" font-size="12" fill="#1f2328">ceiling is spread over the smaller kernels and the gaps between launches. To go past it, decode several tokens a pass.</text>
+  <text x="24" y="340" font-size="11" fill="#57606a">rocprofv3 trace, 120 tokens, release, 2026-12-11 (notes/progress.md); bytes from notes/LEARNINGS.md §3. Without the profiler: 18.92 ms.</text>
+</svg>

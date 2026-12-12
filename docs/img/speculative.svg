@@ -1,0 +1,65 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="780" height="350" viewBox="0 0 780 350" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+  <title>Speculative decoding: the same tokens, more of them per pass of the model</title>
+  <rect x="1" y="1" width="778" height="348" rx="12" fill="#ffffff" stroke="#d0d7de"/>
+  <text x="24" y="34" font-size="15" font-weight="600" fill="#1f2328">Speculative decoding, on a timeline (7.5 px a ms)</text>
+
+  <!-- plain: 16.26 ms a pass = 122 px -->
+  <text x="24" y="80" font-size="13" font-weight="600" fill="#1f2328">Plain</text>
+  <text x="24" y="96" font-size="12" fill="#57606a">5 tokens</text><text x="24" y="111" font-size="12" fill="#57606a">81 ms</text>
+  <g font-size="11" fill="#ffffff" text-anchor="middle">
+    <rect x="110" y="64" width="120" height="30" rx="4" fill="#0969da"/><text x="170" y="83">pass, 16 ms</text>
+    <rect x="232" y="64" width="120" height="30" rx="4" fill="#0969da"/><text x="292" y="83">pass, 16 ms</text>
+    <rect x="354" y="64" width="120" height="30" rx="4" fill="#0969da"/><text x="414" y="83">pass, 16 ms</text>
+    <rect x="476" y="64" width="120" height="30" rx="4" fill="#0969da"/><text x="536" y="83">pass, 16 ms</text>
+    <rect x="598" y="64" width="120" height="30" rx="4" fill="#0969da"/><text x="658" y="83">pass, 16 ms</text>
+  </g>
+  <g font-size="11" fill="#ffffff" text-anchor="middle">
+    <rect x="158" y="100" width="24" height="20" rx="3" fill="#218bff"/><text x="170" y="114">+1</text>
+    <rect x="280" y="100" width="24" height="20" rx="3" fill="#218bff"/><text x="292" y="114">+1</text>
+    <rect x="402" y="100" width="24" height="20" rx="3" fill="#218bff"/><text x="414" y="114">+1</text>
+    <rect x="524" y="100" width="24" height="20" rx="3" fill="#218bff"/><text x="536" y="114">+1</text>
+    <rect x="646" y="100" width="24" height="20" rx="3" fill="#218bff"/><text x="658" y="114">+1</text>
+  </g>
+
+  <!-- drafted: drafter 7.1 ms = 53 px, verify 34.5 ms = 258 px -->
+  <text x="24" y="170" font-size="13" font-weight="600" fill="#1f2328">Drafted</text>
+  <text x="24" y="186" font-size="12" fill="#57606a">10 tokens</text><text x="24" y="201" font-size="12" fill="#57606a">83 ms</text>
+  <g font-size="11" fill="#ffffff" text-anchor="middle">
+    <rect x="110" y="154" width="51" height="30" rx="4" fill="#8250df"/><text x="135.5" y="173">draft 7</text>
+    <rect x="163" y="154" width="256" height="30" rx="4" fill="#0969da"/><text x="291" y="173">the model checks 8 tokens in one pass, 34 ms</text>
+    <rect x="424" y="154" width="51" height="30" rx="4" fill="#8250df"/><text x="449.5" y="173">draft 7</text>
+    <rect x="477" y="154" width="256" height="30" rx="4" fill="#0969da"/><text x="605" y="173">the model checks 8 tokens in one pass, 34 ms</text>
+  </g>
+  <g font-size="11" text-anchor="middle">
+    <!-- round 1 -->
+    <rect x="171" y="190" width="26" height="20" rx="3" fill="#1a7f37"/><text x="184" y="204" fill="#fff">d1</text>
+    <rect x="201" y="190" width="26" height="20" rx="3" fill="#1a7f37"/><text x="214" y="204" fill="#fff">d2</text>
+    <rect x="231" y="190" width="26" height="20" rx="3" fill="#1a7f37"/><text x="244" y="204" fill="#fff">d3</text>
+    <rect x="261" y="190" width="26" height="20" rx="3" fill="#1a7f37"/><text x="274" y="204" fill="#fff">d4</text>
+    <rect x="291" y="190" width="26" height="20" rx="3" fill="#cf222e"/><text x="304" y="204" fill="#fff">d5</text>
+    <rect x="321" y="190" width="26" height="20" rx="3" fill="#eaeef2"/><text x="334" y="204" fill="#8c959f">d6</text>
+    <rect x="351" y="190" width="26" height="20" rx="3" fill="#eaeef2"/><text x="364" y="204" fill="#8c959f">d7</text>
+    <rect x="385" y="190" width="26" height="20" rx="3" fill="#218bff"/><text x="398" y="204" fill="#fff">+1</text>
+    <!-- round 2 -->
+    <rect x="485" y="190" width="26" height="20" rx="3" fill="#1a7f37"/><text x="498" y="204" fill="#fff">d1</text>
+    <rect x="515" y="190" width="26" height="20" rx="3" fill="#1a7f37"/><text x="528" y="204" fill="#fff">d2</text>
+    <rect x="545" y="190" width="26" height="20" rx="3" fill="#1a7f37"/><text x="558" y="204" fill="#fff">d3</text>
+    <rect x="575" y="190" width="26" height="20" rx="3" fill="#1a7f37"/><text x="588" y="204" fill="#fff">d4</text>
+    <rect x="605" y="190" width="26" height="20" rx="3" fill="#cf222e"/><text x="618" y="204" fill="#fff">d5</text>
+    <rect x="635" y="190" width="26" height="20" rx="3" fill="#eaeef2"/><text x="648" y="204" fill="#8c959f">d6</text>
+    <rect x="665" y="190" width="26" height="20" rx="3" fill="#eaeef2"/><text x="678" y="204" fill="#8c959f">d7</text>
+    <rect x="699" y="190" width="26" height="20" rx="3" fill="#218bff"/><text x="712" y="204" fill="#fff">+1</text>
+  </g>
+
+  <!-- legend -->
+  <g font-size="12" fill="#57606a">
+    <rect x="110" y="232" width="12" height="12" rx="2" fill="#1a7f37"/><text x="128" y="242">a draft the model agrees with: kept</text>
+    <rect x="370" y="232" width="12" height="12" rx="2" fill="#cf222e"/><text x="388" y="242">the first it disagrees with</text>
+    <rect x="110" y="254" width="12" height="12" rx="2" fill="#eaeef2" stroke="#d0d7de"/><text x="128" y="264">after it: thrown away</text>
+    <rect x="370" y="254" width="12" height="12" rx="2" fill="#218bff"/><text x="388" y="264">the model's own next token, always one</text>
+  </g>
+
+  <text x="24" y="296" font-size="12" fill="#1f2328">A pass over 8 tokens costs about twice a pass over one, because the weights are read once for all 8.</text>
+  <text x="24" y="314" font-size="12" fill="#1f2328">The output is the same tokens: a draft is kept only where it is what the model would have picked.</text>
+  <text x="24" y="338" font-size="11" fill="#57606a">Qwen4 + DFlash2, code prompt, greedy: 41.6 ms a round, 5.0 tokens (notes/2026-12-10-dflash2.md). Sampled, with thinking, fewer drafts survive.</text>
+</svg>

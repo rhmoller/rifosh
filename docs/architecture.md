@@ -1,0 +1,461 @@
+# How rifosh works
+
+rifosh runs large language models on one machine, a Strix Halo box, and tries to make every
+token come out as fast as its memory bus allows. This page explains the ideas an inference
+engine is built on, and then how rifosh's code is laid out around them. The numbers are
+rifosh's own, measured on that machine; each one links to the note it comes from.
+
+- **Part 1, the theory:** [one token at a time](#1-a-model-makes-one-token-at-a-time) ·
+  [decode is a memory problem](#2-decode-is-a-memory-problem) ·
+  [where a token's time goes](#3-where-a-tokens-time-goes) ·
+  [three regimes](#4-three-regimes-three-kernel-paths) ·
+  [mixture of experts](#5-mixture-of-experts) ·
+  [attention, caches and state](#6-attention-caches-and-state) ·
+  [speculative decoding](#7-speculative-decoding) · [exactness](#8-exactness)
+- **Part 2, the code:** [the layers](#9-the-layers) ·
+  [a request, start to finish](#10-a-request-start-to-finish) ·
+  [the engine contract](#11-the-engine-contract) · [the two models](#12-the-two-models) ·
+  [the kernels](#13-the-kernels) · [where things are](#14-where-things-are) ·
+  [how a change is checked](#15-how-a-change-is-checked)
+
+---
+
+# Part 1: the theory
+
+## 1. A model makes one token at a time
+
+A language model is a function from the tokens so far to a score for every possible next token
+(the logits). Text comes out by calling it again and again: pick a token, append it, run the
+model once more.
+
+```mermaid
+flowchart LR
+    P["prompt<br/>'Write a parser in C'"] --> T["tokenizer<br/>text → token ids"]
+    T --> PF["PREFILL<br/>one pass over all<br/>prompt tokens at once"]
+    PF --> L["logits<br/>a score per token<br/>of the vocabulary"]
+    L --> S["sampler<br/>argmax, or<br/>temperature + top-k/top-p"]
+    S --> N["next token"]
+    N --> D["DECODE<br/>one pass for<br/>one new token"]
+    D --> L
+    N --> O["detokenize<br/>→ streamed text"]
+    PF -.->|"leaves behind"| C[("cache:<br/>keys, values,<br/>recurrent state")]
+    C -.->|"read and extended"| D
+```
+
+Two phases matter, and they behave nothing alike:
+
+- **Prefill** reads the prompt, thousands of tokens in one go. It is a large matrix product,
+  and the arithmetic units are what limit it.
+- **Decode** makes the reply, one token a pass. Every pass must read every weight the token
+  needs, to do very little arithmetic with each. The memory bus is what limits it.
+
+A pass does not start from scratch: what each layer worked out for earlier tokens is kept in a
+**cache** (attention's keys and values, a recurrent layer's state), so a new token only
+computes its own part.
+
+## 2. Decode is a memory problem
+
+The **roofline** says which limit applies. A kernel's *arithmetic intensity* is the work it
+does per byte it reads. Below the machine's balance point, the bus cannot feed the arithmetic
+units fast enough; above it, the units are the limit.
+
+![Roofline of Strix Halo](img/roofline.svg)
+
+On this machine the bus delivers ~240 GB/s
+([LEARNINGS 3.1](../notes/LEARNINGS.md#31-measured-gpu-read-bandwidth)) and the matrix units
+~47-50 TFLOP/s ([inference fundamentals](../notes/2026-12-11-inference-fundamentals.md)), so
+the balance point is ~208 FLOPs a byte. A decode step with 4.5-bit weights does about 3.6. It
+is a long way into memory-bound territory, which leads to the one formula that rules decode:
+
+> **tokens per second ≤ memory bandwidth ÷ bytes read per token**
+
+Everything that makes decode faster either reads fewer bytes (smaller numbers, fewer
+weights, less cache), reads them at closer to the bus's speed, or gets more than one token out
+of each read.
+
+## 3. Where a token's time goes
+
+For Inkling 2 Mini, the bytes a token reads add up to a ceiling of ~70 tokens a second. The
+measured token takes 19.4 ms instead of 14.25: the gap is what is left to win.
+
+![One Inkling token: bytes read and time taken](img/decode-budget.svg)
+
+Two lessons hide in that picture:
+
+- **The experts are most of the bytes, and most of the time.** Their kernel is already near
+  the bus, so the gains left are elsewhere.
+- **Launches cost time of their own.** 464 kernels a token, with a few microseconds of idle
+  GPU between each, add up to 1.3 ms. That is why rifosh **fuses** kernels: one launch for a
+  layer visit's whole expert block: router, gate and up, down and the weighted sum.
+
+## 4. Three regimes, three kernel paths
+
+How many tokens a pass carries decides which limit applies, and rifosh has a kernel path for
+each ([`src/rf_linear.h`](../src/rf_linear.h) picks one for a weight's type and the pass's size).
+
+| Regime | Tokens a pass | What limits it | rifosh's path |
+|---|---|---|---|
+| **Decode** | 1 | the bus: every weight read for one token | matrix-vector kernels that read quantized blocks straight from memory and unpack them in registers |
+| **Verify a draft** | 2-8 (`RF_BATCH_MAX`) | still the bus: the weights are read once for all the tokens | the same kernels, each weight block read once and used for up to 8 tokens |
+| **Prefill** | up to 2048 a pass | the arithmetic units | `rf_linear_f16`: inputs as f16, weights unpacked into the matrix instructions' (WMMA) tiles |
+
+The middle row is the one speculative decoding lives on (section 7): 8 tokens cost little
+more than one, because the weights dominate and are read once.
+
+## 5. Mixture of experts
+
+Both of rifosh's models are **mixture-of-experts** models. Each layer has many small
+feed-forward networks (experts), and a router sends each token to a few of them. Most of the
+model's weights are experts, but a token reads only the ones it was sent to.
+
+```mermaid
+flowchart LR
+    X["token's hidden state"] --> R{"router<br/>a score per expert"}
+    R -->|"top 8"| E1["expert 17"]
+    R -->|"top 8"| E2["expert 42"]
+    R -->|"top 8"| E3["… 6 more"]
+    R -.->|"the other 120 or 248:<br/>not read at all"| Z["unused experts"]
+    X --> SH["shared expert<br/>(Qwen4 only)"]
+    E1 & E2 & E3 --> W(("weighted<br/>sum"))
+    SH --> W
+    W --> Y["layer output"]
+```
+
+| | Inkling 2 Mini | Qwen4 35B-A3B |
+|---|---|---|
+| Experts a layer | 128, 8 used | 256, 8 used, plus a shared one |
+| Share of weights in experts | ~94% | most of 35B; ~3B used a token |
+
+In decode this is what makes a 35B model fast: a token reads ~3B weights' worth. In prefill
+the trick is the reverse. Many tokens of a batch pick the same experts, so rifosh sorts the
+picks by expert and reads each expert's weights once for all the tokens that chose it.
+
+## 6. Attention, caches and state
+
+Attention lets each token look back at earlier ones. Each earlier token leaves a **key** and a
+**value** in the cache; a new token's **query** scores every key and takes the weighted sum of
+the values. The cache grows with the context, and at long context reading it costs more than
+the weights do.
+
+The models cut that cost in different ways:
+
+| Technique | What it saves | Where |
+|---|---|---|
+| **Grouped-query attention** | several query heads share one key/value head: fewer bytes cached | Inkling 3 to 1, Qwen4 8 to 1 |
+| **Sliding window** | most layers look back only 1024 tokens | Inkling: 20 of 24 layers |
+| **Linear recurrence** | no cache at all: a fixed 128×128 state per head, updated each token | Qwen4: 30 of 40 layers (Gated DeltaNet) |
+| **Sparse attention** | an indexer picks the 512 best blocks of 4 keys to attend to | Qwen4's 10 attention layers |
+| **Two tiers** (opt-in) | a 2-bit copy of the keys picks which full keys to read | Inkling's global layers, past ~32K |
+
+Two kernel ideas recur:
+
+- **Split keys** in decode: one query against 100K keys would keep one workgroup busy and the
+  rest of the GPU idle, so the keys are split across many workgroups, each with a partial
+  softmax, combined at the end.
+- **Flash attention** in prefill: the N×N score matrix is never written out; tiles of keys and
+  values pass through on-chip memory with a running softmax.
+
+A recurrent state cannot be cut back to an earlier position the way a key/value cache can be
+truncated. So rifosh keeps **snapshots** of a sequence at the places a chat goes back to: where
+the system prompt and tools end, and where the model's reply begins (section 10).
+
+## 7. Speculative decoding
+
+Decode is bound by reading the weights, and a pass over 8 tokens reads them once. So a small,
+cheap **drafter** guesses the next few tokens, and the big model checks them all in one pass.
+It keeps the guesses up to the first one it disagrees with, and its own pick at that place
+comes free.
+
+![Speculative decoding on a timeline](img/speculative.svg)
+
+```mermaid
+flowchart TD
+    A["last committed token"] --> B{"ask the drafter?<br/>(it is skipped for a while<br/>after rounds it got nothing right)"}
+    B -->|yes| C["drafter proposes up to n tokens,<br/>stopping at one it is less<br/>than p_min sure of"]
+    B -->|no| E
+    C --> E["the model runs the token<br/>and the drafts in one pass"]
+    E --> F["keep each draft while it equals<br/>the model's own pick<br/>(greedy, or the sampler's)"]
+    F --> G["add the model's pick after the<br/>last kept draft: always ≥ 1 token"]
+    G --> H["take the rejected drafts back:<br/>the model and drafter stand<br/>after the last kept token"]
+    H --> A
+```
+
+The output is exactly what plain decoding would give, token for token: the drafter only
+changes how many tokens come out of a pass. The loop is written once
+([`src/rf_spec.c`](../src/rf_spec.c)) over what it needs of a model, and each model brings its
+drafters:
+
+| Model | Drafter | How it drafts |
+|---|---|---|
+| Inkling 2 Mini | DSpark (368M, separate file) | a block of up to 7 drafts at once, reading the model's hidden states |
+| Qwen4 | MTP head (one more layer) | one draft a step, 3 a round by default |
+| Qwen4 | DFlash2 (5 layers, separate file) | a block of 7 drafts in one pass, with a candidate selector |
+
+How much a drafter wins depends on the text. Code is predictable and drafts well. Prose and
+a model's thinking do not, and sampling at temperature 1 makes guessing harder still. On a
+coding agent's real requests the MTP head beats DFlash2, although DFlash2 wins on greedy code
+prompts ([notes](../notes/2026-12-12-qwen4-drafters.md)).
+
+## 8. Exactness
+
+A fast engine that gives other tokens is not useful, so rifosh holds itself to llama.cpp's
+output:
+
+- **Golden dumps.** llama.cpp writes every named intermediate of a pass (per layer: Q, K, V,
+  attention output, router picks, expert output, the residual stream, logits) to files. Tests
+  run the same tokens through rifosh and compare tensor by tensor.
+- **Teacher forcing.** Long comparisons feed both engines the same tokens, so one flipped
+  token does not derail everything after it, and measure how far the distributions drift (KL
+  divergence).
+- **Order of arithmetic.** Floating-point addition is not associative; a different summation
+  order can flip a near-tie in a router or a logit. Where it matters, rifosh sums in the order
+  llama.cpp does, or with compensated float sums that are as exact as doubles.
+
+---
+
+# Part 2: the code
+
+Host code is C23, GPU kernels are HIP, and there are no dependencies beyond ROCm. Every file in
+`src/` belongs to one module, and which module may include which is checked by a tool
+([`tools/layers.py`](../tools/layers.py)), so the structure below is not a wish: the build
+fails if it breaks.
+
+## 9. The layers
+
+```mermaid
+flowchart TD
+    subgraph APP["app: the command line"]
+        main["main.c<br/>generate · serve · models"]
+        fam["rf_families.c<br/>the list of model families"]
+    end
+    subgraph SRV["server"]
+        server["rf_server.c<br/>OpenAI API, slots, snapshots"]
+    end
+    subgraph ENG["engine: model-agnostic"]
+        engine["rf_engine.c<br/>open · prefill · step · speculate<br/>sequences · snapshots"]
+    end
+    subgraph CHAT["chat"]
+        chat["rf_chat*.c<br/>request → prompt text,<br/>tokens → reasoning / text / tool calls"]
+    end
+    subgraph JOIN["one file per model joins it to the engine"]
+        ei["rf_engine_inkling.c"]
+        eq["rf_engine_qwen4.c"]
+    end
+    subgraph MODELS["models: know nothing of each other"]
+        ink["rf_inkling_*<br/>load · forward · DSpark"]
+        qw["rf_qwen4_*<br/>load · forward · state · MTP · DFlash2"]
+    end
+    subgraph KER["GPU kernels (HIP)"]
+        ki["kernels/inkling_*"]
+        kq["kernels/qwen4_*"]
+        ks["kernels/ shared by weight format<br/>gemm · moe_q4_k · ops"]
+        kp["kernels/prim/<br/>reductions · norms · quant blocks · WMMA tiles"]
+    end
+    subgraph CORE["core: no one model's"]
+        core["GGUF · tokenizer · vocab · sampling · spec loop<br/>quant formats · loader · JSON · HTTP · GPU runtime"]
+    end
+
+    main --> server
+    main --> engine
+    main --> fam
+    fam --> ei & eq
+    server --> engine
+    server --> chat
+    engine --> chat
+    ei --> engine
+    eq --> engine
+    ei --> ink
+    eq --> qw
+    ki --> ink
+    kq --> qw
+    ki & kq --> ks
+    ks --> kp
+    ink & qw & engine & server & chat & ks --> core
+```
+
+The arrows are "may include". The rules that matter:
+
+- **The two models know nothing of each other.** Inkling's files never include Qwen4's, nor the
+  reverse.
+- **Shared code knows neither model.** The engine, the server and the chat formats reach a
+  model only through `rf_engine_<model>.c`, the one file where a model meets them.
+- **The command line names the families**, in one list (`rf_families.c`), and nothing else.
+
+So adding a model is a forward pass of its own, one engine file, and one line in the list.
+The server, the API, the caches and the speculative loop come with it.
+
+## 10. A request, start to finish
+
+What happens when a coding agent sends a chat request to `rifosh serve`:
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as client (agent)
+    participant S as rf_server
+    participant Ch as rf_chat
+    participant Tk as rf_tokenizer
+    participant E as rf_engine
+    participant F as model family
+    participant G as GPU kernels
+
+    C->>S: POST /v1/chat/completions<br/>messages, tools, stream
+    S->>S: parse HTTP + JSON, pick the model by "model"
+    S->>Ch: render the model's chat template
+    Ch-->>S: prompt text (system, tools, turns, reply header)
+    S->>Tk: tokenize
+    Tk-->>S: token ids
+    S->>S: find the slot whose cached tokens<br/>share the longest prefix
+    S->>E: restore a snapshot, or clone another<br/>slot's system prompt and tools
+    S->>E: prefill the new tokens only
+    E->>F: prefill (passes of up to 2048)
+    F->>G: matrix-instruction kernels
+    loop until a stop token, a stop string or max_tokens
+        S->>E: speculate (or step)
+        E->>F: draft, then verify in one batch
+        F->>G: batched decode kernels
+        F-->>E: kept tokens
+        E-->>S: tokens
+        S->>Ch: tokens → reasoning / content / tool calls
+        S-->>C: SSE chunks
+    end
+    S->>E: snapshot at the reply's start
+    S-->>C: final chunk: finish_reason, usage, timings
+```
+
+The step to notice is the cache lookup. An agent sends the whole conversation every turn,
+tens of thousands of tokens. rifosh keeps a few conversations (**slots**), each with its tokens
+and snapshots. A new turn usually shares all but its last few hundred tokens with a slot, so
+only those are prefilled. In a botface session, a turn of 29,033 tokens prefilled its 1,366
+new ones and showed its first token after 1.1 s; the whole prompt would have taken ~20 s.
+
+## 11. The engine contract
+
+Everything model-specific sits behind one struct,
+[`struct rf_engine_model`](../src/rf_engine_model.h). The engine, the server and the command
+line call through it and never see the model.
+
+| Member | What a family gives |
+|---|---|
+| `architecture` | the GGUF `general.architecture` it runs: the engine picks the family by the file |
+| `n_draft`, `p_min`, `n_draft_max` | its drafter's best measured defaults |
+| `open`, `close` | load the model, drafter and tokenizer; set up the forward pass |
+| `position`, `reset` | where the next token goes; back to the start |
+| `prefill`, `step` | many tokens, or one: logits or the argmax out |
+| `spec` | the model and drafter as the shared speculative loop needs them |
+| `use`, `save`, `restore`, `saved`, `clone` | optional: several sequences and their snapshots |
+
+A **toy family** in `tests/toy/` implements the same struct on the CPU, so the engine and the
+server are tested without a model or a GPU.
+
+## 12. The two models
+
+Both are the stock GGUF files llama.cpp runs, each with a forward pass written for it.
+
+**Inkling 2 Mini** ([LEARNINGS 2](../notes/LEARNINGS.md#2-the-model-exactly)): 24 physical
+layers, the middle 12 run three times, so a token makes 48 layer visits.
+
+```mermaid
+flowchart LR
+    emb["embedding<br/>+ norm"] --> pre["prelude<br/>layers 0-5"]
+    pre --> c1["core, pass 1<br/>layers 6-17"]
+    pre --> c2["core, pass 2<br/>layers 6-17"]
+    pre --> c3["core, pass 3<br/>layers 6-17"]
+    c1 -.->|"messages through<br/>loop controllers"| c2
+    c2 -.->|"messages"| c3
+    c3 --> coda["coda<br/>layers 18-23"]
+    coda --> out["depth mix · norm<br/>output head · soft-cap"]
+```
+
+Each visit has its own cache. Every 6th layer attends globally; the rest look back 1024
+tokens. Each core pass starts again from the prelude's output, steered by what the previous
+pass sends through small learned gates.
+
+**Qwen4 35B-A3B** ([notes](../notes/2026-12-05-qwen4.md)): 40 layers in a repeating pattern of
+three linear-recurrence layers and one attention layer, each followed by a mixture of experts.
+
+```mermaid
+flowchart LR
+    emb["embedding<br/>→ 4 residual streams"] --> ple["n-gram embeddings<br/>(layer 1: 16 hashed lookups<br/>into a 13 GiB table)"]
+    ple --> blk
+    subgraph blk["× 10"]
+        direction LR
+        d1["DeltaNet<br/>+ MoE"] --> d2["DeltaNet<br/>+ MoE"] --> d3["DeltaNet<br/>+ MoE"] --> at["sparse attention<br/>+ MoE"]
+    end
+    blk --> mix["hyper-connection mix<br/>→ output head"]
+    mix -.->|"drafters read it"| mtp["MTP head (one more layer)<br/>or DFlash2"]
+```
+
+Instead of one residual stream it keeps four (**hyper-connections**), mixed before and after
+every block. 30 of its 40 token mixers are Gated DeltaNet, whose state does not grow with the
+context; only the 10 attention layers keep keys and values.
+
+## 13. The kernels
+
+`src/kernels/` is organised by who may use what:
+
+| Folder or files | What | Used by |
+|---|---|---|
+| `prim/` | building blocks inlined into kernels: wave and block reductions, compensated sums, RMS norm, quantized block decoders, WMMA fragment layouts | every kernel |
+| `ops.hip`, `gemm.hip`, `moe_q4_k.hip`, `moe_legacy.hip` | kernels by weight format, for either model: dense Q4_K/Q6_K matvecs, the prefill GEMM, expert products in Q4_K and in Q8_0/Q5_0 | both models |
+| `inkling_*.hip` | attention (decode and flash), loop control, depth mix, two-tier keys, DSpark, fused MoE decode | Inkling |
+| `qwen4_*.hip` | DeltaNet, sparse attention, hyper-connections, MoE, prefill, DFlash2 | Qwen4 |
+
+The C host code reaches kernels only through small launcher functions declared in
+`rf_ops.h`, `rf_kernels.h` and each model's `*_ops.h`. A host file never sees HIP device
+code, and a kernel never sees host structures.
+
+## 14. Where things are
+
+| Area | Files |
+|---|---|
+| Command line | `main.c`, `rf_families.c`, `rf_config.c` (the models file) |
+| Serving | `rf_server.c`, `rf_http.c`, `rf_json.c` |
+| Chat formats | `rf_chat.c`, `rf_chat_inkling.c`, `rf_chat_qwen4.c` |
+| Engine | `rf_engine.c`, `rf_engine_model.h`, `rf_engine_inkling.c`, `rf_engine_qwen4.c` |
+| Text | `rf_tokenizer.c` (byte-level BPE, as llama.cpp splits it), `rf_vocab.c` (ids back to text) |
+| Decoding | `rf_sample.c` (penalties, top-k, top-p, min-p, temperature), `rf_spec.c` (the drafting loop) |
+| Model files | `rf_gguf.c` (the format), `rf_loader.c` (checked loading), `rf_quant.c` (block formats) |
+| Inkling | `rf_inkling_model.c`, `rf_inkling_forward.c`, `rf_inkling_draft.c`, `rf_inkling_spec.c` |
+| Qwen4 | `rf_qwen4.c`, `rf_qwen4_forward.c`, `rf_qwen4_state.c`, `rf_qwen4_spec.c`, `rf_qwen4_dflash*.c` |
+| GPU plumbing | `rf_gpu.c`, `rf_carver.h` (many buffers from one allocation), `rf_linear.c` |
+| Measuring | `bench/` (bandwidth, kernels, engine), `tools/bench.sh`, `tools/budget.py` |
+
+## 15. How a change is checked
+
+One script, [`tools/check.sh`](../tools/check.sh), is the gate. It runs before work is
+committed, and it decides, not a reviewer's memory.
+
+```mermaid
+flowchart LR
+    subgraph checks["static checks"]
+        f["format"] --> cp["cppcheck"] --> ly["module layers"]
+    end
+    subgraph builds["seven builds"]
+        direction TB
+        rel["release<br/>+ unused exports"]
+        san["ASan · MSan · TSan"]
+        oth["gcc · clang-tidy · fuzz"]
+    end
+    subgraph runs["tests"]
+        u["unit and property tests"] --> gp["GPU kernels vs CPU<br/>references, awkward sizes"] --> gd["whole models vs<br/>llama.cpp golden dumps"] --> co["fuzz corpora"]
+    end
+    checks --> builds --> runs
+```
+
+Beside the gate:
+
+- **Fuzzing** for everything that reads bytes from outside: GGUF files, HTTP, JSON, chat
+  requests, the models file.
+- **Mutation testing** (`tools/mutate.py`): change the code on purpose and check that some
+  test fails.
+- **Benchmarks against a baseline** (`tools/bench.sh`, `bench/baseline.json`): a speed claim
+  comes with its measurement.
+- **A notebook** (`notes/`): each piece of work gets a dated entry with what was measured, how,
+  and the dead ends, and what is settled moves to [`LEARNINGS.md`](../notes/LEARNINGS.md).
+
+---
+
+*Further reading:* [inference fundamentals](../notes/2026-12-11-inference-fundamentals.md) goes
+deeper into the GPU side (waves, memory hierarchy, coalescing, numerics), with pointers into
+the kernels to study.
