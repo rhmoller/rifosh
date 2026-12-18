@@ -74,7 +74,7 @@ size_t rf_qtype_row_bytes(enum rf_qtype type, uint64_t k)
 bool rf_qtype_supported(enum rf_qtype type)
 {
     return type == RF_F32 || type == RF_BF16 || type == RF_Q4_K || type == RF_Q6_K ||
-           type == RF_Q8_0 || type == RF_Q5_0;
+           type == RF_Q8_0 || type == RF_Q5_0 || type == RF_MXFP4;
 }
 
 static void q4_k_scale_min(const uint8_t *scales, unsigned j, unsigned *sc, unsigned *m)
@@ -162,6 +162,26 @@ static void dequantize_q5_0(const uint8_t *block, float *out)
     }
 }
 
+/* ggml_e8m0_to_fp32_half: 2^(e - 128), as float bits (e = 0 and 1 are subnormal). */
+static float e8m0_half(uint8_t e)
+{
+    const uint32_t bits = e < 2 ? 0x00200000U << e : (uint32_t)(e - 1) << 23;
+    float d = 0.0f;
+    memcpy(&d, &bits, sizeof d);
+    return d;
+}
+
+static void dequantize_mxfp4(const uint8_t *block, float *out)
+{
+    static const int8_t values[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+    const float d = e8m0_half(block[0]);
+    const uint8_t *qs = block + 1;
+    for (unsigned i = 0; i < 16; i++) {
+        out[i] = (float)values[qs[i] & 15U] * d;
+        out[16 + i] = (float)values[qs[i] >> 4] * d;
+    }
+}
+
 static void dequantize_bf16(const uint8_t *block, float *out)
 {
     const uint32_t bits = ((uint32_t)block[0] | (uint32_t)block[1] << 8) << 16;
@@ -213,6 +233,8 @@ bool rf_dequantize(enum rf_qtype type, const uint8_t *src, size_t blocks, float 
         one = dequantize_q5_0;
     } else if (type == RF_BF16) {
         one = dequantize_bf16;
+    } else if (type == RF_MXFP4) {
+        one = dequantize_mxfp4;
     }
     if (one == nullptr) {
         return false;
@@ -307,7 +329,7 @@ bool rf_ggml_round_input(enum rf_qtype weight_type, const float *x, size_t k, fl
     if (weight_type == RF_Q4_K || weight_type == RF_Q6_K) {
         block = 256;
         round_block = round_q8_k;
-    } else if (weight_type == RF_Q8_0 || weight_type == RF_Q5_0) {
+    } else if (weight_type == RF_Q8_0 || weight_type == RF_Q5_0 || weight_type == RF_MXFP4) {
         block = 32;
         round_block = round_q8_0;
     } else if (weight_type == RF_BF16) {

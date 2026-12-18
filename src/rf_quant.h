@@ -45,10 +45,19 @@
  *     weight 128n + l + 64 = d * sc[is + 4] * (ql'[l]     >> 4  | (qh'[l] >> 4 & 3) << 4)
  *     weight 128n + l + 96 = d * sc[is + 6] * (ql'[l + 32] >> 4 | (qh'[l] >> 6)     << 4)
  *
+ * MXFP4 (ffn_up_exps and ffn_down_exps of a model trained in it): 32 weights in 17 bytes.
+ *   uint8   e           E8M0 scale: d = 2^(e - 128), half the OCP scale 2^(e - 127), as
+ *                       ggml_e8m0_to_fp32_half (e = 0 and 1 are the subnormals 2^-128, 2^-127)
+ *   uint8   qs[16]      4-bit E2M1 codes, as the doubled values
+ *                       kv = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12}
+ *   Weight i (i = 0..15) is d * kv[qs[i] & 15]; weight 16 + i is d * kv[qs[i] >> 4]. Every
+ *   product is exact (a power of two times a small integer) unless it overflows: past
+ *   e = 252 the largest code gives infinity, as in ggml.
+ *
  * F32 (norms, router, loop controllers): one weight per 4-byte "block".
  *
  * Q8_0 and Q5_0 blocks are only 2-byte aligned; a pair of blocks is 4-byte aligned. So are
- * Q6_K blocks.
+ * Q6_K blocks. MXFP4 blocks have no alignment at all.
  */
 
 #include <stddef.h>
@@ -67,6 +76,7 @@ enum rf_qtype : uint32_t { // NOLINT(performance-enum-size): GGUF stores it as u
     RF_Q6_K = 14,
     RF_Q8_K = 15,
     RF_BF16 = 30,
+    RF_MXFP4 = 39,
 };
 
 #define RF_Q4_K_BLOCK_WEIGHTS 256
@@ -77,6 +87,8 @@ enum rf_qtype : uint32_t { // NOLINT(performance-enum-size): GGUF stores it as u
 #define RF_Q5_0_BLOCK_BYTES 22
 #define RF_Q6_K_BLOCK_WEIGHTS 256
 #define RF_Q6_K_BLOCK_BYTES 210
+#define RF_MXFP4_BLOCK_WEIGHTS 32
+#define RF_MXFP4_BLOCK_BYTES 17
 
 /* Weights per block, or 0 for a number ggml does not define (or has removed). */
 [[nodiscard]] size_t rf_qtype_block_weights(enum rf_qtype type);
@@ -93,7 +105,8 @@ enum rf_qtype : uint32_t { // NOLINT(performance-enum-size): GGUF stores it as u
  */
 [[nodiscard]] size_t rf_qtype_row_bytes(enum rf_qtype type, uint64_t k);
 
-/* Whether rf_dequantize and rf_matvec_ref handle the type: F32, BF16, Q4_K, Q6_K, Q8_0 and Q5_0. */
+/* Whether rf_dequantize and rf_matvec_ref handle the type: F32, BF16, Q4_K, Q6_K, Q8_0, Q5_0
+ * and MXFP4. */
 [[nodiscard]] bool rf_qtype_supported(enum rf_qtype type);
 
 /* x rounded to bf16 and back, as ggml_compute_fp32_to_bf16 rounds it. */
@@ -139,13 +152,14 @@ enum rf_qtype : uint32_t { // NOLINT(performance-enum-size): GGUF stores it as u
  * sign (the first, on ties); iscale = -127 / max; q = min(127, round(iscale * x)), rounding half to
  * even; scale = 1 / iscale, an f32. All zero if every input is. Q8_0 and Q5_0 weights: Q8_0, per 32
  * inputs, as the x86 AVX code does it. amax is the largest magnitude; q = round(x * (127 / amax)),
- * rounding half to even (0 if amax is 0); scale = (amax / 127) rounded to f16.
+ * rounding half to even (0 if amax is 0); scale = (amax / 127) rounded to f16. MXFP4 weights
+ * take Q8_0 inputs too (ggml-cpu's vec_dot_type for MXFP4).
  *
  *   BF16 weights: each input rounded to bf16, to nearest, ties to even (a NaN stays a NaN), as
  * ggml_compute_fp32_to_bf16.
  *
  * A dot product of dequantized weights with `out` then equals llama.cpp's, up to the order of
- * float rounding. k must be a multiple of 256 (Q4_K, Q6_K) or 32 (Q8_0, Q5_0). F32 weights
+ * float rounding. k must be a multiple of 256 (Q4_K, Q6_K) or 32 (Q8_0, Q5_0, MXFP4). F32 weights
  * take the input as it is, so there is nothing to round. Returns false, writing nothing, for
  * another weight type or k.
  */

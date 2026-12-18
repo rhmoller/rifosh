@@ -2,8 +2,11 @@
 """Write the quantization test fixtures: raw blocks and their dequantized values.
 
     PYTHONPATH=~/code/3rdparty/llama.cpp/gguf-py python3 tools/fixtures/make_quant_fixtures.py MODEL.gguf
+    PYTHONPATH=... python3 tools/fixtures/make_quant_fixtures.py --mxfp4 MXFP4_MODEL.gguf
 
-MODEL.gguf is the stock Inkling-2-Mini-Q4_K_M.gguf. The expected values come from gguf-py's
+MODEL.gguf is the stock Inkling-2-Mini-Q4_K_M.gguf; it gives the q4_k, q8_0, q5_0 and q6_k
+fixtures. MXFP4_MODEL.gguf is the first of the two files of NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE
+(it holds the experts of blk.3 to blk.22); it gives the mxfp4 fixture alone. The expected values come from gguf-py's
 numpy dequantizer, written independently of ggml's C code, so rifosh's dequantizer is checked
 against a second implementation rather than against a reading of the first.
 
@@ -16,8 +19,11 @@ values (f32, shape block_weights x blocks, in the format of tests/rf_tensor_file
   q5_0  128 blocks: 72 real (two rows of blk.6.ffn_down_exps), 4 edge cases, 52 random
   q6_k  64 blocks: 27 real (the first and last rows of output and a row of a Q6_K attn_v),
         5 edge cases, 32 random
+  mxfp4 224 blocks: 176 real (two rows of ffn_up_exps, 24 blocks each, then the last row of a
+        ffn_down_exps, 128 blocks), 8 edge cases, 40 random
 
-Random blocks are random bytes with a random finite f16 in every f16 field. The q4_k output
+Random blocks are random bytes with a random finite f16 in every f16 field (for mxfp4: a
+random scale exponent up to 252, the largest whose every code is finite). The q4_k output
 is byte-identical to what the earlier make_q4k_fixture.py wrote.
 """
 
@@ -53,6 +59,7 @@ Q4_K = Format("q4_k", GGMLQuantizationType.Q4_K, 144, 256, (0, 2))
 Q8_0 = Format("q8_0", GGMLQuantizationType.Q8_0, 34, 32, (0,))
 Q5_0 = Format("q5_0", GGMLQuantizationType.Q5_0, 22, 32, (0,))
 Q6_K = Format("q6_k", GGMLQuantizationType.Q6_K, 210, 256, (208,))
+MXFP4 = Format("mxfp4", GGMLQuantizationType.MXFP4, 17, 32, ())
 
 
 def real_blocks(reader, fmt, tensor_name, rows_wanted, shape):
@@ -62,8 +69,8 @@ def real_blocks(reader, fmt, tensor_name, rows_wanted, shape):
     for layer, expert, row in rows_wanted:
         t = tensors[tensor_name.format(layer=layer)]
         assert t.tensor_type == fmt.qtype, (t.name, t.tensor_type)
-        k, rows, experts = (int(x) for x in t.shape)
-        assert (k, rows, experts) == shape
+        k, rows, experts, *rest = (int(x) for x in t.shape)
+        assert (k, rows, experts) == shape and all(n == 1 for n in rest), t.shape
         raw = np.asarray(t.data).view(np.uint8).reshape(-1)
         row_bytes = k // fmt.block_weights * fmt.block_bytes
         start = (expert * rows + row) * row_bytes
@@ -173,6 +180,41 @@ def q6_k_edge_blocks():
     return blocks
 
 
+def mxfp4_edge_blocks():
+    blocks = np.zeros((8, 17), dtype=np.uint8)
+    # 0: all zero: the subnormal scale 2^-128 times code 0.
+    # 1: scale exponent 0 (2^-128, subnormal), every code.
+    blocks[1, 0] = 0
+    blocks[1, 1:] = np.arange(16, dtype=np.uint8) * 17
+    # 2: exponent 1 (2^-127, subnormal), codes 15 and 7 (-12 and 12).
+    blocks[2, 0] = 1
+    blocks[2, 1:] = 0x7F
+    # 3: exponent 2, the first normal scale, codes counting up and down.
+    blocks[3, 0] = 2
+    blocks[3, 1:] = np.arange(16, dtype=np.uint8) | (15 - np.arange(16, dtype=np.uint8)) << 4
+    # 4: exponent 127 (d = 1/2): the codes as the plain E2M1 values.
+    blocks[4, 0] = 127
+    blocks[4, 1:] = np.arange(16, dtype=np.uint8) * 17
+    # 5: exponent 128 (d = 1): the doubled values themselves; codes 0 and 8 (+0 and -0 in
+    # E2M1, both 0 here).
+    blocks[5, 0] = 128
+    blocks[5, 1:] = 0x80
+    # 6: exponent 252, the largest whose every code is finite: 12 * 2^124.
+    blocks[6, 0] = 252
+    blocks[6, 1:] = 0x7F
+    # 7: exponent 254 with only the codes of magnitude 1 (2^126).
+    blocks[7, 0] = 254
+    blocks[7, 1:] = 0x19
+    return blocks
+
+
+def random_mxfp4_blocks(count, seed):
+    rng = np.random.default_rng(seed)
+    blocks = rng.integers(0, 256, size=(count, 17), dtype=np.uint8)
+    blocks[:, 0] = rng.integers(0, 253, size=count, dtype=np.uint8)
+    return blocks
+
+
 def random_blocks(fmt, count, seed):
     rng = np.random.default_rng(seed)
     blocks = rng.integers(0, 256, size=(count, fmt.block_bytes), dtype=np.uint8)
@@ -203,7 +245,22 @@ def write_fixture(fmt, blocks):
     print(f"{fmt.name}: wrote {len(blocks)} blocks")
 
 
+def main_mxfp4(path):
+    reader = GGUFReader(path)
+    OUT.mkdir(parents=True, exist_ok=True)
+    up = "blk.{layer}.ffn_up_exps.weight"
+    down = "blk.{layer}.ffn_down_exps.weight"
+    write_fixture(MXFP4, np.concatenate([
+        real_blocks(reader, MXFP4, up, [(3, 0, 0), (17, 300, 4095)], (768, 4096, 512)),
+        real_blocks(reader, MXFP4, down, [(20, 511, 767)], (4096, 768, 512)),
+        mxfp4_edge_blocks(),
+        random_mxfp4_blocks(40, 0x5139),
+    ]))
+
+
 def main(argv):
+    if len(argv) == 3 and argv[1] == "--mxfp4":
+        return main_mxfp4(argv[2])
     if len(argv) != 2:
         raise SystemExit(__doc__)
     reader = GGUFReader(argv[1])

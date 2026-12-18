@@ -121,11 +121,10 @@ RF_TEST(type_table)
     RF_CHECK_UINT_EQ(rf_qtype_block_weights(RF_Q6_K), 256);
     RF_CHECK_UINT_EQ(rf_qtype_block_bytes(RF_Q6_K), 210);
     RF_CHECK_STR_EQ(rf_qtype_name(RF_BF16), "bf16");
-    const uint32_t mxfp4 = 39;
-    // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange)
-    RF_CHECK_STR_EQ(rf_qtype_name((enum rf_qtype)mxfp4), "mxfp4");
-    // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange)
-    RF_CHECK_UINT_EQ(rf_qtype_block_bytes((enum rf_qtype)mxfp4), 17);
+    RF_CHECK_STR_EQ(rf_qtype_name(RF_MXFP4), "mxfp4");
+    RF_CHECK_UINT_EQ(rf_qtype_block_weights(RF_MXFP4), RF_MXFP4_BLOCK_WEIGHTS);
+    RF_CHECK_UINT_EQ(rf_qtype_block_bytes(RF_MXFP4), RF_MXFP4_BLOCK_BYTES);
+    RF_CHECK_UINT_EQ(rf_qtype_row_bytes(RF_MXFP4, 768), 24 * 17);
     const uint32_t removed[] = {4, 5, 31, 32, 33, 36, 37, 38, 44, 1000};
     for (size_t i = 0; i < sizeof removed / sizeof removed[0]; i++) {
         // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange)
@@ -140,7 +139,7 @@ RF_TEST(type_table)
     RF_CHECK_UINT_EQ(rf_qtype_row_bytes(RF_F32, UINT64_MAX / 2), 0); /* overflows */
     RF_CHECK(rf_qtype_supported(RF_Q5_0) && rf_qtype_supported(RF_Q6_K) &&
              rf_qtype_supported(RF_F32) && rf_qtype_supported(RF_BF16) &&
-             !rf_qtype_supported(RF_F16));
+             rf_qtype_supported(RF_MXFP4) && !rf_qtype_supported(RF_F16));
 
     /* A type with a size but no dequantizer (Q4_0 is 2) is refused, not guessed at. */
     // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange)
@@ -238,6 +237,38 @@ RF_TEST(q6_k_dequantize_matches_gguf_py)
     check_dequantize(RF_Q6_K, "q6_k");
 }
 
+RF_TEST(mxfp4_dequantize_matches_gguf_py)
+{
+    check_dequantize(RF_MXFP4, "mxfp4");
+}
+
+/* Every MXFP4 weight is a power of two times a small integer: exact, subnormal scales too. */
+RF_TEST(mxfp4_dequantize_is_exact)
+{
+    static const float codes[16] = {0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
+                                    -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f};
+    uint8_t block[RF_MXFP4_BLOCK_BYTES];
+    for (unsigned i = 0; i < 16; i++) {
+        block[1 + i] = (uint8_t)(i | (15U - i) << 4);
+    }
+    const struct {
+        uint8_t e;
+        float scale; /* of the E2M1 value: 2^(e - 127) */
+    } cases[] = {{127, 1.0f},    {130, 8.0f},    {100, 0x1p-27f},
+                 {2, 0x1p-125f}, {1, 0x1p-126f}, {0, 0x1p-127f}};
+    for (size_t c = 0; c < sizeof cases / sizeof cases[0]; c++) {
+        block[0] = cases[c].e;
+        float out[RF_MXFP4_BLOCK_WEIGHTS];
+        RF_REQUIRE(rf_dequantize(RF_MXFP4, block, 1, out));
+        unsigned wrong = 0;
+        for (unsigned i = 0; i < 16; i++) {
+            wrong += out[i] != codes[i] * cases[c].scale;
+            wrong += out[16 + i] != codes[15 - i] * cases[c].scale;
+        }
+        RF_CHECK_UINT_EQ(wrong, 0);
+    }
+}
+
 RF_TEST(f32_dequantize_copies)
 {
     const float values[3] = {1.5f, -0.0f, 3e38f};
@@ -295,6 +326,7 @@ RF_TEST(matvec_ref_matches_dequantized_dot_products)
     check_matvec_ref(RF_Q8_0, "q8_0", 2, 1152);
     check_matvec_ref(RF_Q5_0, "q5_0", 2, 1152);
     check_matvec_ref(RF_Q6_K, "q6_k", 3, 2304);
+    check_matvec_ref(RF_MXFP4, "mxfp4", 2, 768); /* and two of 768 */
 }
 
 /* Q8_K: one f32 scale from the signed input of largest magnitude, ties to even. */
@@ -355,6 +387,9 @@ RF_TEST(ggml_round_input_q8_0)
     RF_CHECK(out[34] == 0.0f);
     RF_REQUIRE(rf_ggml_round_input(RF_Q5_0, x, 64, out)); /* Q5_0 weights take Q8_0 inputs too */
     RF_CHECK(out[32] == 127.0f * d);
+    float out_mxfp4[64];
+    RF_REQUIRE(rf_ggml_round_input(RF_MXFP4, x, 64, out_mxfp4)); /* and so do MXFP4 weights */
+    RF_CHECK_MEM_EQ(out_mxfp4, out, sizeof out);
 
     RF_CHECK(!rf_ggml_round_input(RF_Q8_0, x, 48, out));
     RF_CHECK(!rf_ggml_round_input(RF_Q4_K, x, 64, out));
@@ -431,7 +466,7 @@ RF_TEST(dequantize_row_is_its_rows_blocks)
     for (size_t b = 0; b < sizeof table; b++) {
         table[b] = (uint8_t)(b * 37U + 11U);
     }
-    const enum rf_qtype types[] = {RF_Q4_K, RF_Q8_0, RF_Q5_0, RF_Q6_K};
+    const enum rf_qtype types[] = {RF_Q4_K, RF_Q8_0, RF_Q5_0, RF_Q6_K, RF_MXFP4};
     for (size_t i = 0; i < sizeof types / sizeof types[0]; i++) {
         const size_t row_bytes = rf_qtype_row_bytes(types[i], N);
         RF_CHECK(row_bytes > 0 && row_bytes <= MOST_ROW_BYTES);
