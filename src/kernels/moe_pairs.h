@@ -172,11 +172,32 @@ __device__ void moe_matvec_sum_body(unsigned bx, unsigned by, const uint8_t *wei
 using rf_groups::group_chunk;
 using rf_groups::next_picks;
 
+// Where a pick's input is: its own, k floats a pick (the down projection's) ...
+struct own_inputs {};
+
+inline __device__ const float *pick_input(own_inputs /*inputs*/, const float *x, unsigned pick,
+                                          unsigned k)
+{
+    return x + static_cast<size_t>(pick) * k;
+}
+
+// ... or its token's, pick / n_used, x_stride floats a token (an up projection's).
+struct token_inputs {
+    uint32_t n_used;
+    size_t x_stride;
+};
+
+inline __device__ const float *pick_input(token_inputs inputs, const float *x, unsigned pick,
+                                          unsigned /*k*/)
+{
+    return x + (pick / inputs.n_used) * inputs.x_stride;
+}
+
 // Every pair of a tile against each of m picks' inputs, into partial[c * count + i].
-template <typename Pair>
+template <typename Pair, typename Inputs>
 __device__ void tile_partials(const uint32_t *tile_words, unsigned count, unsigned pairs,
-                              unsigned k, const float *x, const unsigned (&pick)[group_chunk],
-                              unsigned m, float *partial)
+                              unsigned k, const float *x, Inputs inputs,
+                              const unsigned (&pick)[group_chunk], unsigned m, float *partial)
 {
     for (unsigned i = threadIdx.x; i < count; i += threads) {
         const uint32_t *p = tile_words + static_cast<size_t>(i) * Pair::words;
@@ -189,9 +210,8 @@ __device__ void tile_partials(const uint32_t *tile_words, unsigned count, unsign
 #pragma unroll
         for (unsigned c = 0; c < group_chunk; c++) {
             if (c < m) {
-                const auto *input =
-                    reinterpret_cast<const float4 *>(x + static_cast<size_t>(pick[c]) * k +
-                                                     static_cast<size_t>(pair) * Pair::weights);
+                const auto *input = reinterpret_cast<const float4 *>(
+                    pick_input(inputs, x, pick[c], k) + static_cast<size_t>(pair) * Pair::weights);
                 partial[c * count + i] = Pair::dot(w, input);
             }
         }
@@ -221,11 +241,11 @@ inline __device__ void tile_sums(const float *partial, unsigned count, unsigned 
     }
 }
 
-template <typename Pair, unsigned pairs_fixed>
+template <typename Pair, unsigned pairs_fixed, typename Inputs = own_inputs>
 __device__ void moe_pairs_grouped_body(unsigned bx, unsigned by, const uint8_t *weights,
                                        size_t expert_stride, uint32_t rows, uint32_t pairs_per_row,
                                        uint32_t tile_rows, const rf_moe_groups *groups,
-                                       const float *x, float *y)
+                                       const float *x, float *y, Inputs inputs = {})
 {
     const unsigned u = by;
     if (u >= groups->count) {
@@ -245,7 +265,7 @@ __device__ void moe_pairs_grouped_body(unsigned bx, unsigned by, const uint8_t *
     while (left != 0) {
         unsigned pick[group_chunk];
         const unsigned m = next_picks(left, pick);
-        tile_partials<Pair>(tile_words, count, pairs, k, x, pick, m, partial);
+        tile_partials<Pair>(tile_words, count, pairs, k, x, inputs, pick, m, partial);
         __syncthreads();
         tile_sums(partial, count, pairs, tile, pick, m, rows, first_row, y);
         __syncthreads();

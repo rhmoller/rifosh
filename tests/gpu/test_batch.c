@@ -88,7 +88,10 @@ static uint8_t *random_weights(enum rf_qtype type, size_t rows, size_t k, uint64
     } else if (type == RF_Q6_K) {
         at[0] = 208;
     }
-    for (size_t b = 0; b < bytes / block_bytes; b++) {
+    for (size_t b = 0; b < bytes / block_bytes && type == RF_MXFP4; b++) {
+        host[b * block_bytes] = (uint8_t)(118 + splitmix64(&state) % 10); /* E8M0: 2^-9 .. 2^0 */
+    }
+    for (size_t b = 0; b < bytes / block_bytes && type != RF_MXFP4; b++) {
         for (size_t i = 0; i < halves; i++) {
             const uint64_t r = splitmix64(&state);
             const uint16_t d = (uint16_t)((3 + r % 8) << 10 | ((r >> 8) & 0x3FFU));
@@ -356,6 +359,78 @@ static void check_grouped_format(enum rf_qtype down_type)
     }
 }
 
+/*
+ * MXFP4's grouped up (a token's input for its picks) and down (an input a pick) with the
+ * weighted sum, against the one-token kernels; rows that leave the last workgroup's tile part
+ * empty (up 264 rows of 384: tiles of 85 rows; down 72 rows of 256: tiles of 128).
+ */
+static void check_grouped_mxfp4(uint32_t tokens, uint64_t seed)
+{
+    enum : uint32_t {
+        UP_ROWS = 264,
+        UP_K = 384,
+        DOWN_ROWS = 72,
+        DOWN_K = 256
+    };
+    static_assert(DOWN_K <= UP_ROWS);
+    const uint32_t picks = tokens * USED;
+    const size_t up_stride = (size_t)UP_ROWS * rf_qtype_row_bytes(RF_MXFP4, UP_K);
+    const size_t down_stride = (size_t)DOWN_ROWS * rf_qtype_row_bytes(RF_MXFP4, DOWN_K);
+    uint8_t *up = random_weights(RF_MXFP4, (size_t)EXPERTS * UP_ROWS, UP_K, seed);
+    uint8_t *down = random_weights(RF_MXFP4, (size_t)EXPERTS * DOWN_ROWS, DOWN_K, seed + 1);
+    int32_t host_ids[RF_MOE_MAX_PICKS];
+    random_ids(host_ids, tokens, seed + 2);
+    int32_t *ids = device_alloc(sizeof host_ids);
+    upload_to(ids, host_ids, picks * sizeof(int32_t));
+    struct rf_moe_groups *groups = device_alloc(sizeof *groups);
+    const size_t x_stride = UP_K + PAD;
+    float *x = random_device(tokens * x_stride, seed + 3, 1.0f);
+    float *ff = device_alloc((size_t)picks * UP_ROWS * sizeof(float));
+    float *picked = device_alloc((size_t)picks * DOWN_ROWS * sizeof(float));
+    float *weights = random_device(picks, seed + 4, 1.0f);
+    float *out = device_alloc((size_t)tokens * DOWN_ROWS * sizeof(float));
+    /* down reads the first DOWN_K of each pick's up rows: an input a pick, UP_ROWS apart */
+    RF_CHECK(RF_HIP_CHECK(rf_moe_group(ids, picks, groups, nullptr)));
+    RF_CHECK(RF_HIP_CHECK(rf_moe_matvec_mxfp4_grouped(up, up_stride, UP_ROWS, UP_K, groups, picks,
+                                                      USED, x, x_stride, ff, nullptr)));
+    RF_CHECK(RF_HIP_CHECK(rf_moe_matvec_mxfp4_grouped(down, down_stride, DOWN_ROWS, DOWN_K, groups,
+                                                      picks, 1, ff, UP_ROWS, picked, nullptr)));
+    RF_CHECK(
+        RF_HIP_CHECK(rf_moe_weighted_sum(picked, weights, USED, DOWN_ROWS, tokens, out, nullptr)));
+
+    float *ff_one = device_alloc((size_t)USED * UP_ROWS * sizeof(float));
+    float *down_in = device_alloc((size_t)USED * DOWN_K * sizeof(float));
+    float *out_one = device_alloc(DOWN_ROWS * sizeof(float));
+    for (uint32_t t = 0; t < tokens; t++) {
+        RF_CHECK(
+            RF_HIP_CHECK(rf_moe_matvec_mxfp4(up, up_stride, UP_ROWS, UP_K, ids + (size_t)t * USED,
+                                             USED, x + t * x_stride, 0, ff_one, nullptr)));
+        same_bits("grouped mxfp4 up", t, ff + (size_t)t * USED * UP_ROWS, ff_one,
+                  (size_t)USED * UP_ROWS * sizeof(float));
+        /* the sum kernel takes its inputs packed, DOWN_K apart */
+        RF_CHECK(RF_HIP_CHECK(hipMemcpy2D(down_in, DOWN_K * sizeof(float),
+                                          ff + (size_t)t * USED * UP_ROWS, UP_ROWS * sizeof(float),
+                                          DOWN_K * sizeof(float), USED, hipMemcpyDeviceToDevice)));
+        RF_CHECK(RF_HIP_CHECK(
+            rf_moe_matvec_sum_mxfp4(down, down_stride, DOWN_ROWS, DOWN_K, ids + (size_t)t * USED,
+                                    weights + (size_t)t * USED, USED, down_in, out_one, nullptr)));
+        same_bits("grouped mxfp4 down + weighted sum", t, out + (size_t)t * DOWN_ROWS, out_one,
+                  DOWN_ROWS * sizeof(float));
+    }
+    void *all[] = {up, down, ids, groups, x, ff, picked, weights, out, ff_one, down_in, out_one};
+    for (size_t i = 0; i < sizeof all / sizeof all[0]; i++) {
+        release(all[i]);
+    }
+}
+
+RF_TEST(grouped_experts_give_each_token_its_own_bits_mxfp4)
+{
+    require_gpu();
+    for (uint32_t tokens = 1; tokens <= RF_BATCH_MAX; tokens++) {
+        check_grouped_mxfp4(tokens, 300 + tokens);
+    }
+}
+
 /* Gate+up alone with 160 rows: from 4 tokens on each lane group computes two row groups, and
  * the last workgroup (64 row groups) is half past the end. */
 RF_TEST(grouped_situ_takes_rows_past_the_last_workgroup)
@@ -423,6 +498,14 @@ RF_TEST(grouped_experts_reject_bad_arguments)
     expect_invalid(rf_moe_matvec_q8_0_grouped(w, 0, 2, 100, groups, 4, f, f, nullptr));
     expect_invalid(
         rf_moe_matvec_q5_0_grouped(w, 0, 2, 64, groups, RF_MOE_MAX_PICKS + 1, f, f, nullptr));
+    expect_invalid(
+        rf_moe_matvec_mxfp4_grouped(w, 0, 2, 64, groups, 4, 1, f, 64, f, nullptr)); /* k */
+    expect_invalid(
+        rf_moe_matvec_mxfp4_grouped(w, 0, 2, 128, groups, 4, 0, f, 128, f, nullptr)); /* n_used */
+    expect_invalid(
+        rf_moe_matvec_mxfp4_grouped(w, 0, 2, 128, groups, 4, 1, f, 130, f, nullptr)); /* x_stride */
+    expect_invalid(rf_moe_matvec_mxfp4_grouped(w, 0, 2, 128, groups, RF_MOE_MAX_PICKS + 1, 1, f,
+                                               128, f, nullptr));
     expect_invalid(rf_moe_weighted_sum(f, f, 0, 4, 1, f, nullptr));
     expect_invalid(rf_moe_weighted_sum(f, f, 8, 4, RF_TOKENS_MAX + 1, f, nullptr));
     release(ids);

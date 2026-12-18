@@ -334,6 +334,18 @@ rf_moe_matvec_situ_q4_k_grouped(const uint8_t *weights, size_t expert_stride, ui
                                                     hipStream_t stream);
 
 /*
+ * MXFP4 for the grouped picks of several tokens, n_used picks to an input: pick p's input is
+ * x + (p / n_used) * x_stride (n_used experts a token for the up projection; 1 and k for the
+ * down's, an input a pick), its rows go to y + p * rows, and each value is rf_moe_matvec_mxfp4's,
+ * bit for bit. k a positive multiple of 128; weights and expert_stride 4-byte aligned, x
+ * 16-byte aligned and x_stride a multiple of 4.
+ */
+[[nodiscard]] hipError_t
+rf_moe_matvec_mxfp4_grouped(const uint8_t *weights, size_t expert_stride, uint32_t rows, uint32_t k,
+                            const struct rf_moe_groups *groups, uint32_t n_picks, uint32_t n_used,
+                            const float *x, size_t x_stride, float *y, hipStream_t stream);
+
+/*
  * out[t * rows + r] = sum over j of y[(t * n_used + j) * rows + r] * expert_weights[t * n_used
  * + j], each product rounded, added in order of j: rf_moe_matvec_sum_*'s arithmetic. Up to
  * RF_TOKENS_MAX (rf_ops.h) tokens.

@@ -70,6 +70,37 @@ __global__ __launch_bounds__(threads) void moe_pairs_grouped(
                                               pairs_per_row, tile_rows, groups, x, y);
 }
 
+// The same with a token's input for its picks (token_inputs).
+template <typename Pair, unsigned pairs_fixed>
+__global__ __launch_bounds__(threads) void moe_pairs_grouped_tokens(
+    const uint8_t *weights, size_t expert_stride, uint32_t rows, uint32_t pairs_per_row,
+    uint32_t tile_rows, const rf_moe_groups *groups, const float *x, float *y, token_inputs inputs)
+{
+    moe_pairs_grouped_body<Pair, pairs_fixed>(blockIdx.x, blockIdx.y, weights, expert_stride, rows,
+                                              pairs_per_row, tile_rows, groups, x, y, inputs);
+}
+
+// The grouped kernel for the picks' inputs, the pairs per row fixed or not.
+template <typename Pair, unsigned pairs_fixed>
+void launch_grouped_kernel(dim3 grid, size_t lds, hipStream_t stream, const uint8_t *weights,
+                           size_t expert_stride, uint32_t rows, uint32_t pairs, uint32_t tile_rows,
+                           const rf_moe_groups *groups, const float *x, float *y,
+                           own_inputs /*inputs*/)
+{
+    moe_pairs_grouped<Pair, pairs_fixed><<<grid, threads, lds, stream>>>(
+        weights, expert_stride, rows, pairs, tile_rows, groups, x, y);
+}
+
+template <typename Pair, unsigned pairs_fixed>
+void launch_grouped_kernel(dim3 grid, size_t lds, hipStream_t stream, const uint8_t *weights,
+                           size_t expert_stride, uint32_t rows, uint32_t pairs, uint32_t tile_rows,
+                           const rf_moe_groups *groups, const float *x, float *y,
+                           token_inputs inputs)
+{
+    moe_pairs_grouped_tokens<Pair, pairs_fixed><<<grid, threads, lds, stream>>>(
+        weights, expert_stride, rows, pairs, tile_rows, groups, x, y, inputs);
+}
+
 // rf_moe_weighted_sum: one thread per (token, row).
 __global__ void weighted_sum_kernel(const float *y, const float *expert_weights, uint32_t n_used,
                                     uint32_t rows, uint32_t tokens, float *out)
@@ -162,10 +193,10 @@ hipError_t launch_sum(const uint8_t *weights, size_t expert_stride, uint32_t row
 namespace
 {
 
-template <typename Pair>
+template <typename Pair, typename Inputs = own_inputs>
 hipError_t launch_grouped(const uint8_t *weights, size_t expert_stride, uint32_t rows, uint32_t k,
                           const rf_moe_groups *groups, uint32_t n_picks, const float *x, float *y,
-                          hipStream_t stream)
+                          hipStream_t stream, Inputs inputs = {})
 {
     if (k == 0 || k % Pair::weights != 0 || !aligned(weights, 4) || expert_stride % 4 != 0 ||
         !aligned(x, 16) || n_picks > RF_MOE_MAX_PICKS || groups == nullptr) {
@@ -187,11 +218,13 @@ hipError_t launch_grouped(const uint8_t *weights, size_t expert_stride, uint32_t
     const dim3 grid((rows + tile_rows - 1) / tile_rows, n_picks);
     const size_t lds = size_t{group_chunk} * tile_rows * pairs * sizeof(float);
     if (Pair::fixed_pairs != 0 && pairs == Pair::fixed_pairs) {
-        moe_pairs_grouped<Pair, Pair::fixed_pairs><<<grid, threads, lds, stream>>>(
-            weights, expert_stride, rows, static_cast<uint32_t>(pairs), tile_rows, groups, x, y);
+        launch_grouped_kernel<Pair, Pair::fixed_pairs>(grid, lds, stream, weights, expert_stride,
+                                                       rows, static_cast<uint32_t>(pairs),
+                                                       tile_rows, groups, x, y, inputs);
     } else {
-        moe_pairs_grouped<Pair, 0><<<grid, threads, lds, stream>>>(
-            weights, expert_stride, rows, static_cast<uint32_t>(pairs), tile_rows, groups, x, y);
+        launch_grouped_kernel<Pair, 0>(grid, lds, stream, weights, expert_stride, rows,
+                                       static_cast<uint32_t>(pairs), tile_rows, groups, x, y,
+                                       inputs);
     }
     return hipGetLastError();
 }
@@ -230,6 +263,19 @@ extern "C" hipError_t rf_moe_matvec_q5_0_grouped(const uint8_t *weights, size_t 
 {
     return launch_grouped<q5_0_pair>(weights, expert_stride, rows, k, groups, n_picks, x, y,
                                      stream);
+}
+
+extern "C" hipError_t rf_moe_matvec_mxfp4_grouped(const uint8_t *weights, size_t expert_stride,
+                                                  uint32_t rows, uint32_t k,
+                                                  const rf_moe_groups *groups, uint32_t n_picks,
+                                                  uint32_t n_used, const float *x, size_t x_stride,
+                                                  float *y, hipStream_t stream)
+{
+    if (n_used == 0 || x_stride % 4 != 0) {
+        return hipErrorInvalidValue;
+    }
+    return launch_grouped<mxfp4_quad>(weights, expert_stride, rows, k, groups, n_picks, x, y,
+                                      stream, token_inputs{n_used, x_stride});
 }
 
 extern "C" hipError_t rf_moe_weighted_sum(const float *y, const float *expert_weights,
