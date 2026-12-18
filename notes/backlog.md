@@ -258,10 +258,19 @@ All from the [architecture review](2026-12-11-architecture-review.md), which has
 The plan is [2026-12-17](2026-12-17-nemochonk-nano-plan.md); what is done, in
 [the first entry](2026-12-18-nemochonk-start.md).
 
-- **Prefill attention for many queries**: a workgroup per query and head reads every key it
-  sees; 4096 tokens prefill at 751 tok/s against 894 at 2048. A flash kernel for MQA (16
-  query heads on one KV head, dim 256). **Not tried.**
-  ([prefill](2026-12-18-nemochonk-prefill.md#open-questions-and-next-steps))
+- **Attention at long context, decode and prefill**: at a 9033-token context decode is 15.7
+  tok/s against 31 (~32 ms a token more, where K and V are 9 MiB a block) and a prefill of
+  it 476 tok/s; an agent's prompts are tens of thousands of tokens. Prefill: a workgroup per
+  query and head reads every key it sees (4096 tokens at 751 tok/s against 894 at 2048), and
+  its scores take 4 GiB of scratch at a 131072 context. A flash kernel for MQA (16 query
+  heads on one KV head, dim 256), and a split over positions for decode. **Not tried; next.**
+  ([engine](2026-12-18-nemochonk-engine.md#measured),
+  [prefill](2026-12-18-nemochonk-prefill.md#open-questions-and-next-steps))
+- **DSA**: past 2048 positions llama.cpp's attention keeps the indexer's top 2048 and this
+  one keeps all; the indexer's tensors are loaded and checked, not used. Needs a long golden
+  dump. **Not tried.**
+- **One sequence**: the server caches one NemoChonk conversation whatever `--slots` says; a
+  sequence is its KV caches (1 GiB at 131072) and states. **Not tried.**
 - **GDP's delta rule runs a pass's tokens in order**: with the convolution 0.078 s of a
   512-token prefill. The q and k norms and the gates do not depend on the state and could be
   computed for all tokens first; a chunked delta rule would go further. **Not tried.**
@@ -277,4 +286,6 @@ The plan is [2026-12-17](2026-12-17-nemochonk-nano-plan.md); what is done, in
 - **The MTP drafter**: in no published GGUF; it has to be exported from Mistral's
   safetensors. **Not tried.**
 - **The GGUF's chat template is a stub**; rifosh's chat format follows llama.cpp's
-  `mistralai-NemoChonk.jinja`. ([entry](2026-12-18-nemochonk-start.md#llamacpp-on-the-box))
+  `mistralai-NemoChonk.jinja`. **Done** ([engine](2026-12-18-nemochonk-engine.md#the-chat-template)).
+- **`rifosh generate` adds no BOS**, where the file asks for one (`add_bos_token`): a prompt
+  writes `<s>` itself. Whether generate should follow the file, for every model. **Question.**

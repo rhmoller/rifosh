@@ -573,6 +573,11 @@ launches a token), is kept in [the entry](2026-12-11-architecture-leftovers.md#4
   shared. A 512-token prefill 112 -> 958 tok/s (llama.cpp 670 on Vulkan), 2048 894, 4096
   751; batches of 8 unchanged at 11.4 ms a token. Such a prefill is within KL 1e-7 of
   batches, not their bits. [Entry](2026-12-18-nemochonk-prefill.md).
+- **NemoChonk end to end** (branch `nemochonk`): behind the engine, so `rifosh generate` and
+  `rifosh serve` run it; its chat format from llama.cpp's template (tools, thinking; 67
+  jinja2 fixtures matched), two snapshots of its states, one sequence, no drafter. The family
+  suite takes a family without a drafter, and passes for it; the server test runs it. Decode
+  31 tok/s, 15.7 at a 9000-token context (attention: next). [Entry](2026-12-18-nemochonk-engine.md).
 
 ## Next
 

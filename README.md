@@ -21,12 +21,15 @@ explains the GPU programming model the kernels are written in.
 |---|---|---|---|
 | Inkling 2 Mini | `Inkling-2-Mini-Q4_K_M.gguf`, DSpark drafter `dspark-Inkling-2-Mini-Q8_0.gguf` | decode 51 tok/s, 55-116 with the drafter; prompt ~1380 tok/s | tuned |
 | Qwen4 35B-A3B | `Qwen4-35B-A3B-Q4_K_M.gguf`, MTP drafter `mtp-Qwen4-35B-A3B-Q4_K_M.gguf` (the head of 2026-12-07, quantized as [the notes](notes/2026-12-12-qwen4-drafters.md#the-drafters) say) or DFlash2 drafter `Qwen4-35B-A3B-DFlash2-BF16.gguf` | decode 61 tok/s; with the MTP drafter 75-103 greedy, 77 on an agent's sampled requests; with DFlash2 73-115 greedy, 60 on the agent's ([notes](notes/2026-12-12-qwen4-drafters.md)); prompt ~1420 tok/s | tuned ([notes](notes/2026-12-05-qwen4.md)) |
+| NemoChonk Nano 95B-A7B Preview | `NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE.gguf`, its two published files merged with llama.cpp's `llama-gguf-split --merge` | decode 31 tok/s, 16 at a 9000-token context; prompt ~950 tok/s, 476 over 9000 tokens; no drafter yet | runs, not tuned ([notes](notes/2026-12-18-nemochonk-engine.md)) |
 
-Both are the stock GGUF files llama.cpp runs; rifosh picks the model by the file's
+They are the stock GGUF files llama.cpp runs; rifosh picks the model by the file's
 `general.architecture`. Each forward pass is written for its model (Inkling's looped layers
 and tiered attention; Qwen4's Gated DeltaNet, hyper-connections, per-layer embeddings and
-sparse attention), and both give llama.cpp's greedy tokens. Text only: neither model's vision
-input is supported.
+sparse attention; NemoChonk's wide residual streams, GDP and latent experts), and each gives
+llama.cpp's greedy tokens. NemoChonk's attention is dense: llama.cpp's sparse selection keeps
+every position up to 2048, so the two agree there and not past it. Text only: no model's
+vision input is supported.
 
 The list is a curation of the best models for Strix Halo, and it grows slowly: a model is
 added once it earns its place, and none is dropped while it is still being evaluated against
@@ -50,7 +53,9 @@ build/release/src/rifosh generate path/to/Inkling-2-Mini-Q4_K_M.gguf 371,151451,
 
 `-f FILE` reads the prompt from a file. Special tokens written in it are parsed, so a chat
 turn is `<|message_user|><|content_text|>...<|end_message|><|message_model|><|content_text|>`
-for Inkling, `<|im_start|>user\n...<|im_end|>\n<|im_start|>assistant\n<think>` for Qwen4.
+for Inkling, `<|im_start|>user\n...<|im_end|>\n<|im_start|>assistant\n<think>` for Qwen4,
+`<s>[MODEL_SETTINGS]{"reasoning_effort": "low"}[/MODEL_SETTINGS][INST]...[/INST]` for
+NemoChonk (`<s>` written out: nothing is added to a prompt).
 
 `--draft DRAFTER` decodes with a drafter, Inkling's DSpark, Qwen4's MTP head or Qwen4's
 DFlash2 (picked by the file's `general.architecture`; the same tokens, more of them per pass); `--context N` sets the KV cache length (default 4096); `--llama-rounding` rounds every
@@ -100,7 +105,8 @@ cached conversations, and tries again. A flag on the command line is every model
 and `--alias` name one model's files, so with several they go in the models file.
 
 - `POST /v1/chat/completions`: messages, tools, `reasoning_effort`, streamed or not. The
-  prompt is the model's own chat template, written out in C and checked byte for byte against
+  prompt is the model's own chat template (NemoChonk's: llama.cpp's `mistralai-NemoChonk.jinja`,
+  as the file's own has no tools), written out in C and checked byte for byte against
   jinja2's rendering of it; the answer comes back split into `reasoning_content`, `content`
   and `tool_calls`. `tool_choice` `"auto"` or `"none"` (no tools offered); other values,
   `response_format` other than text, `logprobs` and `n` above 1 are refused with a 400.
@@ -118,7 +124,7 @@ Requests run one at a time; between the tokens of one the server answers the oth
 for no client), and stops the reply if its client has left. The server keeps several conversations cached (`--slots`, default
 2): a request that continues one of them (the next turn) reuses
 it, as does one that resends or edits its last reply, and a new one takes the slot used
-longest ago. A Qwen4 slot at `--context 65536` takes ~2.4 GiB with the drafter, and the scratch they share 1.7 GiB; an Inkling slot 3.55 GiB with its drafter. With a
+longest ago. A Qwen4 slot at `--context 65536` takes ~2.4 GiB with the drafter, and the scratch they share 1.7 GiB; an Inkling slot 3.55 GiB with its drafter. NemoChonk holds one conversation for now, whatever `--slots` says. With a
 drafter loaded, every request drafts, sampled ones too (the same tokens as without it, more
 of them a pass). Options: `--host`, `--port`
 (default 127.0.0.1:8080), `--context` (default 131072), `--alias` (the model's id in the API),
