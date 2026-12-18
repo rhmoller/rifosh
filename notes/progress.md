@@ -583,6 +583,11 @@ launches a token), is kept in [the entry](2026-12-11-architecture-leftovers.md#4
   matrix instructions. Decode 30.2 tok/s at 16384 (11.4 before), prefill 807 tok/s there
   (334); over the server, a 9033-token prompt 845 tok/s and 29.5 tok/s after it. Scratch 34
   MB where it was 4 GiB at 131072. [Entry](2026-12-18-nemochonk-attention.md).
+- **NemoChonk's decode, fewer launches** (branch `nemochonk`): the streams' read and its
+  norm in one kernel, several Q8_0 products of one input in one launch
+  (`rf_matvec_q8_0_segments`, each row the bits it gets alone). 1037 launches a token to
+  732; decode 31.4-31.8 ms to 29.8 (33.5 tok/s), batches of 8 11.3 to 10.2 ms a token.
+  [Entry](2026-12-18-nemochonk-launches.md).
 
 ## Next
 

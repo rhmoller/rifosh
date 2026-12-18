@@ -266,11 +266,13 @@ The plan is [2026-12-17](2026-12-17-nemochonk-nano-plan.md); what is done, in
   positions; 0.6 at 220 GB/s): q holds 128 of its 212 VGPRs, and more loads in flight
   spilled. q in LDS, or the matrix instructions with q as two f16s. **Not tried.**
   ([attention](2026-12-18-nemochonk-attention.md#open))
-- **Decode at short context, 32.3 ms a token**, where its ~5.5 GB of weights take ~25 ms at
-  220 GB/s: 1037 launches a token, ~2.7 ms of gaps (guess, from LEARNINGS' 2.6 us), and the
-  small products' tails (GDP's alpha and beta are 24 and 72 rows). Fusing: the streams'
-  read with its norm, GDP's six products of one input in one launch. **Next.**
-  ([attention](2026-12-18-nemochonk-attention.md#open))
+- **Decode at short context**, where its ~5.5 GB of weights take ~25 ms at 220 GB/s: the
+  streams' reads with their norms, and GDP's and MQA's products of one input, each in one
+  launch: 1037 launches a token to 732, 31.4-31.8 ms to 29.8. **Done**
+  ([launches](2026-12-18-nemochonk-launches.md)). Left: the MoE block's tail at ~150 GB/s
+  (the routed norm, the shared expert's relu^2 and the add before the write are launches of
+  their own), the routed experts' down at ~150-166 GB/s, the F32 router as 64 workgroups.
+  **Not tried.** ([launches](2026-12-18-nemochonk-launches.md#open))
 - **DSA**: past 2048 positions llama.cpp's attention keeps the indexer's top 2048 and this
   one keeps all; the indexer's tensors are loaded and checked, not used. Needs a long golden
   dump. **Not tried.**
