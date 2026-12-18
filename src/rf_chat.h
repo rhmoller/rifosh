@@ -4,7 +4,7 @@
 /*
  * Chat formats: an OpenAI chat request (messages, tools, reasoning_effort) to the prompt text the
  * model's template makes, and the model's tokens back to reasoning, content and tool calls.
- * Two formats: Inkling-2's and Qwen4's.
+ * Three formats: Inkling-2's, Qwen4's and NemoChonk's.
  *
  * ---- Inkling-2
  *
@@ -46,6 +46,26 @@
  * turn again.
  */
 
+/*
+ * ---- NemoChonk
+ *
+ * llama.cpp's models/templates/mistralai-NemoChonk.jinja (the model file's own template is a
+ * shorter one, without tools or thinking), written out by hand as for the others;
+ * tests/data/chat_nemochonk.json holds the template's own output. The first user message is
+ * preceded by the tools ([AVAILABLE_TOOLS]) and "[MODEL_SETTINGS]{"reasoning_effort": E}", E
+ * low, high (the default) or max. Deliberate differences, beyond those of the others (string
+ * arguments parsed, images refused): OpenAI's effort names are taken as the nearest ("none" and
+ * "minimal" as low, "medium" as high, "xhigh" as max), and json_schema is refused, as the
+ * server refuses response_format.
+ *
+ * The prompt ends with [/INST] (or [/TOOL_RESULTS]): the model opens its turn itself, so the
+ * reply is taken to start before that tag. The head ends before the first [INST], after the
+ * system prompt, the tools and the settings. The model answers
+ *     [THINK]REASONING[/THINK]CONTENT[TOOL_CALLS]NAME[ARGS]{...}...</s>
+ * where the bracketed words and </s> are single control tokens. Reasoning and content come out
+ * as they are, untrimmed: the template writes them back the same.
+ */
+
 #include "rf_buf.h"
 #include "rf_json.h"
 
@@ -55,6 +75,7 @@
 enum rf_chat_format {
     RF_CHAT_INKLING,
     RF_CHAT_QWEN4,
+    RF_CHAT_NEMOCHONK,
 };
 
 /*
@@ -102,12 +123,14 @@ struct rf_chat_specials {
     int32_t end;       /* <|end_message|> */
     int32_t eos;       /* <|content_model_end_sampling|> */
     int32_t others[3]; /* the other roles' headers: the turn is over */
-    /* Qwen4 */
-    int32_t think;        /* <think> */
-    int32_t think_end;    /* </think> */
-    int32_t call;         /* <tool_call> */
-    int32_t call_end;     /* </tool_call> */
-    int32_t turn_ends[3]; /* <|im_end|>, <|endoftext|>, <|im_start|>: the turn is over */
+    /* Qwen4, and NemoChonk (after the comma) */
+    int32_t think;     /* <think>, [THINK] */
+    int32_t think_end; /* </think>, [/THINK] */
+    int32_t call;      /* <tool_call>, [TOOL_CALLS] */
+    int32_t call_end;  /* </tool_call> */
+    int32_t args;      /* [ARGS] */
+    /* <|im_end|>, <|endoftext|>, <|im_start|>; </s>, [INST], [TOOL_RESULTS]: the turn is over */
+    int32_t turn_ends[3];
 };
 
 struct rf_chat_tool_call {

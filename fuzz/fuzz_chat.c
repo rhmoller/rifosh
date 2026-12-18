@@ -1,9 +1,9 @@
 /*
- * rf_chat on arbitrary bytes, in both formats (Inkling's, Qwen4's). As a request: rendering
- * never fails unsafely, and a prompt it makes comes with no error. As a token stream (each byte
- * a token: 0-7 the special tokens, others a byte of text): reasoning, content and the calls'
- * arguments are always valid UTF-8 (checked by parsing them as JSON strings), and every call's
- * arguments are a JSON object.
+ * rf_chat on arbitrary bytes, in every format (Inkling's, Qwen4's, NemoChonk's). As a request:
+ * rendering never fails unsafely, and a prompt it makes comes with no error. As a token stream
+ * (each byte a token: 0-7 the special tokens, others a byte of text): reasoning, content and the
+ * calls' arguments are always valid UTF-8 (checked by parsing them as JSON strings), and every
+ * call's arguments are a JSON object.
  */
 
 #include "fuzz_target.h"
@@ -43,7 +43,7 @@ static void render(const uint8_t *data, size_t size)
     if (!rf_json_parse((const char *)data, size, &doc, nullptr, 0)) {
         return;
     }
-    const enum rf_chat_format formats[] = {RF_CHAT_INKLING, RF_CHAT_QWEN4};
+    const enum rf_chat_format formats[] = {RF_CHAT_INKLING, RF_CHAT_QWEN4, RF_CHAT_NEMOCHONK};
     for (size_t f = 0; f < sizeof formats / sizeof formats[0]; f++) {
         struct rf_chat_prompt out = {0};
         char error[128] = "";
@@ -100,6 +100,13 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
                                                   .call = 2,
                                                   .call_end = 3,
                                                   .turn_ends = {4, 5, 6}};
+    static const struct rf_chat_specials nemochonk = {.format = RF_CHAT_NEMOCHONK,
+                                                      .think = 0,
+                                                      .think_end = 1,
+                                                      .call = 2,
+                                                      .call_end = -1,
+                                                      .args = 3,
+                                                      .turn_ends = {4, 5, 6}};
     /* Qwen4's parser reads the tools' schemas */
     static const char request[] =
         "{\"tools\":[{\"function\":{\"name\":\"f\",\"parameters\":{\"properties\":"
@@ -107,6 +114,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     struct rf_json_doc doc;
     render(data, size);
     stream(data, size, &inkling, nullptr);
+    stream(data, size, &nemochonk, nullptr);
     if (rf_json_parse(request, sizeof request - 1, &doc, nullptr, 0)) {
         stream(data, size, &qwen4, doc.root);
         rf_json_free(&doc);

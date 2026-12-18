@@ -2,7 +2,7 @@
 #define RF_CHAT_INTERNAL_H
 
 /*
- * What the chat formats share (rf_chat.c, rf_chat_inkling.c, rf_chat_qwen4.c): a Jinja template's
+ * What the chat formats share (rf_chat.c and a file a format): a Jinja template's
  * view of the request's JSON.
  */
 
@@ -81,7 +81,8 @@ struct rf_chat_ops {
     void (*finish)(struct rf_chat_stream *s);
 };
 
-extern const struct rf_chat_ops rf_chat_inkling_ops; /* rf_chat_inkling.c */
-extern const struct rf_chat_ops rf_chat_qwen4_ops;   /* rf_chat_qwen4.c */
+extern const struct rf_chat_ops rf_chat_inkling_ops;   /* rf_chat_inkling.c */
+extern const struct rf_chat_ops rf_chat_qwen4_ops;     /* rf_chat_qwen4.c */
+extern const struct rf_chat_ops rf_chat_nemochonk_ops; /* rf_chat_nemochonk.c */
 
 #endif

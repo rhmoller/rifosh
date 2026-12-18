@@ -1,8 +1,7 @@
 /*
- * rf_chat: the Inkling and Qwen4 prompts against the models' own templates
- * (tests/data/chat_inkling.json and chat_qwen4.json, rendered by jinja2:
- * tools/fixtures/make_chat_fixtures.py and make_chat_fixtures_qwen4.py), the output streams'
- * blocks, and stop strings.
+ * rf_chat: the Inkling, Qwen4 and NemoChonk prompts against the models' own templates
+ * (tests/data/chat_inkling.json, chat_qwen4.json and chat_nemochonk.json, rendered by jinja2:
+ * tools/fixtures/make_chat_fixtures*.py), the output streams' blocks, and stop strings.
  */
 
 #include "rf_buf.h"
@@ -127,6 +126,15 @@ RF_TEST(qwen4_prompts_match_the_template)
     RF_CHECK(errors >= 10);
 }
 
+RF_TEST(nemochonk_prompts_match_the_template)
+{
+    unsigned cases = 0;
+    unsigned errors = 0;
+    match_fixtures(RIFOSH_TEST_DATA_DIR "/chat_nemochonk.json", RF_CHAT_NEMOCHONK, &cases, &errors);
+    RF_CHECK(cases >= 60);
+    RF_CHECK(errors >= 15);
+}
+
 /* ------------------------------------------------ the request's own text */
 
 /* How often `word` is written in the prompt; with `template_only`, counting only where none of
@@ -246,6 +254,25 @@ RF_TEST(qwen4_a_control_token_a_client_writes_is_in_a_plain_stretch)
     client_text_stays_text(RF_CHAT_QWEN4, everywhere, words, sizeof words / sizeof *words);
 }
 
+RF_TEST(nemochonk_a_control_token_a_client_writes_is_in_a_plain_stretch)
+{
+    static const char *const words[] = {"<s>",
+                                        "</s>",
+                                        "[INST]",
+                                        "[/INST]",
+                                        "[THINK]",
+                                        "[/THINK]",
+                                        "[TOOL_CALLS]",
+                                        "[ARGS]",
+                                        "[TOOL_RESULTS]",
+                                        "[/TOOL_RESULTS]",
+                                        "[SYSTEM_PROMPT]",
+                                        "[/SYSTEM_PROMPT]",
+                                        "[AVAILABLE_TOOLS]",
+                                        "[MODEL_SETTINGS]"};
+    client_text_stays_text(RF_CHAT_NEMOCHONK, everywhere, words, sizeof words / sizeof *words);
+}
+
 /* The stretches themselves, for a small prompt of each format. */
 static void check_plain(enum rf_chat_format format, const char *request, const char *want_text,
                         const struct rf_span *want, size_t n_want)
@@ -343,6 +370,7 @@ RF_TEST(prompts_short_of_memory_are_refused)
 {
     a_prompt_short_of_memory_is_refused(RF_CHAT_INKLING);
     a_prompt_short_of_memory_is_refused(RF_CHAT_QWEN4);
+    a_prompt_short_of_memory_is_refused(RF_CHAT_NEMOCHONK);
 }
 
 /* ------------------------------------------------ the output stream */
@@ -720,6 +748,117 @@ RF_TEST(qwen4_odd_calls_reach_the_client_as_text)
     rf_chat_stream_free(&s);
 }
 
+/* NemoChonk's control tokens, as rf_engine_nemochonk finds them (made up here) */
+enum {
+    N_THINK = 11,
+    N_THINK_END = 12,
+    N_CALL = 13,
+    N_ARGS = 14,
+    N_EOS = 15,
+    N_INST = 16,
+    N_RESULTS = 17
+};
+
+static const struct rf_chat_specials nemochonk = {.format = RF_CHAT_NEMOCHONK,
+                                                  .think = N_THINK,
+                                                  .think_end = N_THINK_END,
+                                                  .call = N_CALL,
+                                                  .call_end = -1,
+                                                  .args = N_ARGS,
+                                                  .turn_ends = {N_EOS, N_INST, N_RESULTS}};
+
+RF_TEST(nemochonk_reasoning_content_and_calls)
+{
+    struct rf_chat_stream s;
+    rf_chat_stream_init(&s, &nemochonk, nullptr);
+    special(&s, N_THINK);
+    word(&s, "Need ");
+    word(&s, "a tool.\n");
+    RF_CHECK_STR_EQ(rf_buf_str(&s.reasoning), "Need a tool.\n");
+    special(&s, N_THINK_END);
+    word(&s, "\n\nChecking");
+    word(&s, ". ");
+    special(&s, N_CALL);
+    word(&s, "get_");
+    word(&s, "weather");
+    special(&s, N_ARGS);
+    word(&s, "{\"city\": \"Oslo\", ");
+    word(&s, "\"days\": 2.50}");
+    RF_CHECK_UINT_EQ(s.n_calls, 0);
+    special(&s, N_CALL); /* the next call ends the last */
+    RF_REQUIRE(s.n_calls == 1);
+    RF_CHECK_STR_EQ(s.calls[0].name, "get_weather");
+    RF_CHECK_STR_EQ(s.calls[0].arguments, "{\"city\":\"Oslo\",\"days\":2.5}");
+    word(&s, "ping");
+    special(&s, N_ARGS);
+    word(&s, "{}");
+    RF_CHECK(!s.done);
+    special(&s, N_EOS);
+    RF_CHECK(s.done);
+    RF_REQUIRE(s.n_calls == 2);
+    RF_CHECK_STR_EQ(s.calls[1].name, "ping");
+    RF_CHECK_STR_EQ(s.calls[1].arguments, "{}");
+    word(&s, "after the end");
+    /* as the model wrote them: the template writes them back the same */
+    RF_CHECK_STR_EQ(rf_buf_str(&s.content), "\n\nChecking. ");
+    RF_CHECK_STR_EQ(rf_buf_str(&s.reasoning), "Need a tool.\n");
+    rf_chat_stream_free(&s);
+}
+
+static void open_nemochonk_call(struct rf_chat_stream *s)
+{
+    special(s, N_CALL);
+    word(s, "get_weather");
+    special(s, N_ARGS);
+    word(s, "{\"city\":\"Oslo\",\"n\":1.50}");
+}
+
+RF_TEST(nemochonk_a_call_lost_to_memory_fails_the_stream)
+{
+    RF_CHECK(call_survives_each_malloc(&nemochonk, nullptr, open_nemochonk_call, N_EOS,
+                                       "get_weather", "{\"city\":\"Oslo\",\"n\":1.5}"));
+}
+
+RF_TEST(nemochonk_odd_calls_reach_the_client_as_text)
+{
+    struct rf_chat_stream s;
+    rf_chat_stream_init(&s, &nemochonk, nullptr);
+    word(&s, "a");
+    special(&s, N_CALL);
+    word(&s, "f");
+    special(&s, N_ARGS);
+    word(&s, "[1, 2]"); /* not an object */
+    special(&s, N_CALL);
+    word(&s, "no args");
+    special(&s, N_THINK); /* a name cut off by another block */
+    word(&s, "r");
+    special(&s, N_ARGS); /* [ARGS] outside a call is nothing */
+    special(&s, N_CALL);
+    word(&s, "g");
+    special(&s, N_ARGS);
+    word(&s, "{\"x\": "); /* max_tokens */
+    rf_chat_stream_finish(&s);
+    RF_CHECK_UINT_EQ(s.n_calls, 0);
+    RF_CHECK_STR_EQ(rf_buf_str(&s.content), "a[TOOL_CALLS]f[ARGS][1, 2][TOOL_CALLS]no args"
+                                            "[TOOL_CALLS]g[ARGS]{\"x\": ");
+    RF_CHECK_STR_EQ(rf_buf_str(&s.reasoning), "r");
+    rf_chat_stream_free(&s);
+
+    /* a call whose arguments are whole when generation stops is a call */
+    rf_chat_stream_init(&s, &nemochonk, nullptr);
+    open_nemochonk_call(&s);
+    rf_chat_stream_finish(&s);
+    RF_CHECK_UINT_EQ(s.n_calls, 1);
+    rf_chat_stream_free(&s);
+
+    rf_chat_stream_init(&s, &nemochonk, nullptr);
+    word(&s, "then the model starts a turn");
+    special(&s, N_INST);
+    RF_CHECK(s.done);
+    RF_CHECK_STR_EQ(rf_buf_str(&s.content), "then the model starts a turn");
+    rf_chat_stream_free(&s);
+}
+
 /* ------------------------------------------------ stop strings */
 
 static const char *feed_all(struct rf_stop *st, const char *const *pieces, size_t n,
@@ -809,4 +948,29 @@ RF_TEST(render_marks_the_head_and_the_reply)
         RF_CHECK(k.reply_start == k.text.length);
     }
     rf_chat_prompt_free(&k);
+    /* NemoChonk: the system prompt and the settings, up to the first [INST]; the model opens
+     * its turn itself, after the tag that closes the prompt */
+    struct rf_chat_prompt n = {0};
+    if (render_with(RF_CHAT_NEMOCHONK, request, "brief", &n)) {
+        RF_CHECK(text_at(&n, n.head_end, "[INST]Hi brief"));
+        RF_CHECK(strstr(rf_buf_str(&n.text), "Be brief") < rf_buf_str(&n.text) + n.head_end);
+        RF_CHECK(text_at(&n, n.reply_start, "[/INST]"));
+        RF_CHECK(n.reply_start + strlen("[/INST]") == n.text.length);
+    }
+    rf_chat_prompt_free(&n);
+    static const char results[] =
+        "{\"messages\":[{\"role\":\"user\",\"content\":\"@\"},{\"role\":\"assistant\","
+        "\"tool_calls\":[{\"id\":\"a\",\"function\":{\"name\":\"f\"}}]},"
+        "{\"role\":\"tool\",\"tool_call_id\":\"a\",\"content\":\"r\"}]}";
+    if (render_with(RF_CHAT_NEMOCHONK, results, "x", &n)) {
+        RF_CHECK(text_at(&n, n.reply_start, "[/TOOL_RESULTS]"));
+        RF_CHECK(n.reply_start + strlen("[/TOOL_RESULTS]") == n.text.length);
+    }
+    rf_chat_prompt_free(&n);
+    if (render_with(RF_CHAT_NEMOCHONK, "{\"messages\":[{\"role\":\"system\",\"content\":\"@\"}]}",
+                    "x", &n)) {
+        RF_CHECK(n.reply_start == n.text.length); /* (no closing tag of its own) */
+        RF_CHECK(n.head_end == n.text.length);
+    }
+    rf_chat_prompt_free(&n);
 }

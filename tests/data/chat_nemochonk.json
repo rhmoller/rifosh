@@ -1,0 +1,1371 @@
+[
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello"
+    }
+   ]
+  },
+  "prompt": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Hello[/INST]"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "Be brief."
+    },
+    {
+     "role": "user",
+     "content": "Hi"
+    }
+   ]
+  },
+  "prompt": "<s>[SYSTEM_PROMPT]Be brief.[/SYSTEM_PROMPT][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Hi[/INST]"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "One."
+    },
+    {
+     "role": "system",
+     "content": "Two."
+    },
+    {
+     "role": "user",
+     "content": "Hello"
+    }
+   ]
+  },
+  "prompt": "<s>[SYSTEM_PROMPT]One.[/SYSTEM_PROMPT][SYSTEM_PROMPT]Two.[/SYSTEM_PROMPT][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Hello[/INST]"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello"
+    },
+    {
+     "role": "system",
+     "content": "Late."
+    },
+    {
+     "role": "user",
+     "content": "Again"
+    }
+   ]
+  },
+  "prompt": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Hello[/INST][SYSTEM_PROMPT]Late.[/SYSTEM_PROMPT][INST]Again[/INST]"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "developer",
+     "content": "Dev rules."
+    },
+    {
+     "role": "user",
+     "content": "Hello"
+    }
+   ]
+  },
+  "error": true
+ },
+ {
+  "request": {
+   "messages": []
+  },
+  "prompt": "<s>"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "Only a system prompt."
+    }
+   ]
+  },
+  "prompt": "<s>[SYSTEM_PROMPT]Only a system prompt.[/SYSTEM_PROMPT]"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is 2+2?"
+    },
+    {
+     "role": "assistant",
+     "content": "4",
+     "reasoning_content": "Two and two."
+    },
+    {
+     "role": "user",
+     "content": "And 3+3?"
+    }
+   ]
+  },
+  "prompt": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]What is 2+2?[/INST][THINK]Two and two.[/THINK]4</s>[INST]And 3+3?[/INST]"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello"
+    },
+    {
+     "role": "assistant",
+     "content": "Hi",
+     "reasoning_content": ""
+    }
+   ]
+  },
+  "prompt": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Hello[/INST]Hi</s>"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello"
+    },
+    {
+     "role": "assistant",
+     "content": "Hi",
+     "reasoning_content": null
+    }
+   ]
+  },
+  "prompt": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Hello[/INST]Hi</s>"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello"
+    },
+    {
+     "role": "assistant",
+     "content": "Hi",
+     "reasoning": "unused"
+    }
+   ]
+  },
+  "prompt": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Hello[/INST]Hi</s>"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello"
+    },
+    {
+     "role": "assistant",
+     "content": "Hi",
+     "prefix": true
+    }
+   ]
+  },
+  "prompt": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Hello[/INST]Hi"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello"
+    },
+    {
+     "role": "assistant",
+     "content": "Hi",
+     "prefix": false
+    }
+   ]
+  },
+  "prompt": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Hello[/INST]Hi</s>"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello"
+    },
+    {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "thinking",
+       "thinking": "Hm."
+      },
+      {
+       "type": "text",
+       "text": "Hi"
+      }
+     ]
+    }
+   ]
+  },
+  "prompt": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Hello[/INST][THINK]Hm.[/THINK]Hi</s>"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello"
+    },
+    {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "thinking",
+       "thinking": "Still",
+       "closed": false
+      }
+     ]
+    }
+   ]
+  },
+  "prompt": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Hello[/INST][THINK]Still</s>"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello"
+    },
+    {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "thinking",
+       "thinking": "x",
+       "closed": true
+      },
+      {
+       "type": "text",
+       "text": "y"
+      }
+     ]
+    }
+   ]
+  },
+  "prompt": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Hello[/INST][THINK]x[/THINK]y</s>"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello"
+    },
+    {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "thinking"
+      }
+     ]
+    }
+   ]
+  },
+  "error": true
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "thinking",
+       "thinking": "no"
+      }
+     ]
+    }
+   ]
+  },
+  "error": true
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "one"
+    },
+    {
+     "role": "user",
+     "content": "two"
+    },
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "three"
+      },
+      {
+       "type": "text",
+       "text": "four"
+      }
+     ]
+    }
+   ]
+  },
+  "prompt": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]one\n\ntwo\n\nthreefour[/INST]"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello"
+    },
+    {
+     "role": "assistant",
+     "content": "a"
+    },
+    {
+     "role": "assistant",
+     "content": "b",
+     "reasoning_content": "r"
+    },
+    {
+     "role": "assistant",
+     "content": "c"
+    }
+   ]
+  },
+  "prompt": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Hello[/INST]a[THINK]r[/THINK]b\n\nc</s>"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello"
+    }
+   ],
+   "reasoning_effort": "low"
+  },
+  "prompt": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS][INST]Hello[/INST]"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello"
+    }
+   ],
+   "reasoning_effort": "high"
+  },
+  "prompt": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Hello[/INST]"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello"
+    }
+   ],
+   "reasoning_effort": "max"
+  },
+  "prompt": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"max\"}[/MODEL_SETTINGS][INST]Hello[/INST]"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello"
+    }
+   ],
+   "reasoning_effort": null
+  },
+  "prompt": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Hello[/INST]"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello"
+    }
+   ],
+   "reasoning_effort": ""
+  },
+  "prompt": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Hello[/INST]"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello"
+    }
+   ],
+   "reasoning_effort": "none"
+  },
+  "prompt": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS][INST]Hello[/INST]",
+  "note": "OpenAI's name, taken as low"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello"
+    }
+   ],
+   "reasoning_effort": "minimal"
+  },
+  "prompt": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS][INST]Hello[/INST]",
+  "note": "OpenAI's name, taken as low"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello"
+    }
+   ],
+   "reasoning_effort": "medium"
+  },
+  "prompt": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Hello[/INST]",
+  "note": "OpenAI's name, taken as high"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello"
+    }
+   ],
+   "reasoning_effort": "xhigh"
+  },
+  "prompt": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"max\"}[/MODEL_SETTINGS][INST]Hello[/INST]",
+  "note": "OpenAI's name, taken as max"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello"
+    }
+   ],
+   "reasoning_effort": "huge"
+  },
+  "error": true
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello"
+    }
+   ],
+   "reasoning_effort": " low"
+  },
+  "error": true
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello"
+    }
+   ],
+   "reasoning_effort": 0.5
+  },
+  "error": true
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello"
+    }
+   ],
+   "reasoning_effort": false
+  },
+  "prompt": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Hello[/INST]"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "s"
+    }
+   ],
+   "reasoning_effort": "huge"
+  },
+  "prompt": "<s>[SYSTEM_PROMPT]s[/SYSTEM_PROMPT]"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello"
+    }
+   ],
+   "chat_template_kwargs": {
+    "reasoning_effort": "max"
+   }
+  },
+  "prompt": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"max\"}[/MODEL_SETTINGS][INST]Hello[/INST]"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello"
+    }
+   ],
+   "chat_template_kwargs": {
+    "json_schema": {
+     "type": "object"
+    }
+   }
+  },
+  "error": true,
+  "note": "rf_chat refuses json_schema, as the server refuses response_format"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Weather in Oslo?"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Current weather for a city",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "ping"
+     }
+    },
+    {
+     "function": {
+      "name": "untyped",
+      "description": "",
+      "parameters": {
+       "b": 1.5,
+       "a": [
+        true,
+        null
+       ]
+      },
+      "extra": 1
+     }
+    }
+   ]
+  },
+  "prompt": "<s>[AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Current weather for a city\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}}, {\"type\": \"function\", \"function\": {\"name\": \"ping\", \"description\": \"\", \"parameters\": {}}}, {\"type\": \"function\", \"function\": {\"name\": \"untyped\", \"description\": \"\", \"parameters\": {\"b\": 1.5, \"a\": [true, null]}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Weather in Oslo?[/INST]"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "sys"
+    },
+    {
+     "role": "user",
+     "content": "Hello"
+    },
+    {
+     "role": "assistant",
+     "content": "x"
+    },
+    {
+     "role": "user",
+     "content": "Hello"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "ping"
+     }
+    }
+   ]
+  },
+  "prompt": "<s>[SYSTEM_PROMPT]sys[/SYSTEM_PROMPT][AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"ping\", \"description\": \"\", \"parameters\": {}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Hello[/INST]x</s>[INST]Hello[/INST]"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello"
+    }
+   ],
+   "tools": []
+  },
+  "prompt": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Hello[/INST]"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function"
+    }
+   ]
+  },
+  "error": true
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello"
+    }
+   ],
+   "tools": [
+    "not a tool"
+   ]
+  },
+  "error": true
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "sys"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "ping"
+     }
+    }
+   ]
+  },
+  "prompt": "<s>[SYSTEM_PROMPT]sys[/SYSTEM_PROMPT]"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Weather in Oslo and Rome?"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "reasoning_content": "Two calls.",
+     "tool_calls": [
+      {
+       "id": "a",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": "{\"city\": \"Oslo\", \"days\": 2}"
+       }
+      },
+      {
+       "id": "b",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": {
+         "city": "Rome"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "b",
+     "content": "{\"temp\": 20}"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "a",
+     "content": [
+      {
+       "type": "text",
+       "text": "-3"
+      },
+      {
+       "type": "text",
+       "text": "C"
+      }
+     ]
+    },
+    {
+     "role": "assistant",
+     "content": "Oslo -3, Rome 20."
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Current weather for a city",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ]
+  },
+  "prompt": "<s>[AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Current weather for a city\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Weather in Oslo and Rome?[/INST][THINK]Two calls.[/THINK][TOOL_CALLS]get_weather[ARGS]{\"city\": \"Oslo\", \"days\": 2}[TOOL_CALLS]get_weather[ARGS]{\"city\": \"Rome\"}</s>[TOOL_RESULTS]-3C[/TOOL_RESULTS][TOOL_RESULTS]{\"temp\": 20}[/TOOL_RESULTS]Oslo -3, Rome 20.</s>"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello"
+    },
+    {
+     "role": "assistant",
+     "content": null,
+     "tool_calls": [
+      {
+       "id": "a",
+       "function": {
+        "name": "f"
+       }
+      },
+      {
+       "id": "b",
+       "function": {
+        "name": "g"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "b",
+     "content": "for b"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "nope",
+     "content": "unmatched"
+    },
+    {
+     "role": "tool",
+     "content": "no id"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "a",
+     "content": "for a"
+    }
+   ]
+  },
+  "prompt": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Hello[/INST][TOOL_CALLS]f[ARGS]{}[TOOL_CALLS]g[ARGS]{}</s>[TOOL_RESULTS]for a[/TOOL_RESULTS][TOOL_RESULTS]for b[/TOOL_RESULTS][TOOL_RESULTS]unmatched[/TOOL_RESULTS][TOOL_RESULTS]no id[/TOOL_RESULTS]"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello"
+    },
+    {
+     "role": "assistant",
+     "content": null,
+     "tool_calls": [
+      {
+       "id": 1,
+       "function": {
+        "name": "f"
+       }
+      },
+      {
+       "function": {
+        "name": "g"
+       }
+      },
+      {
+       "id": "a",
+       "function": {
+        "name": "h"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "a",
+     "content": "for a"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": 1,
+     "content": "for 1"
+    }
+   ]
+  },
+  "prompt": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Hello[/INST][TOOL_CALLS]f[ARGS]{}[TOOL_CALLS]g[ARGS]{}[TOOL_CALLS]h[ARGS]{}</s>[TOOL_RESULTS]for 1[/TOOL_RESULTS][TOOL_RESULTS]for a[/TOOL_RESULTS]"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello"
+    },
+    {
+     "role": "assistant",
+     "content": null,
+     "tool_calls": [
+      {
+       "id": "a",
+       "function": {
+        "name": "f"
+       }
+      },
+      {
+       "id": "a",
+       "function": {
+        "name": "g"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "a",
+     "content": "twice"
+    }
+   ]
+  },
+  "prompt": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Hello[/INST][TOOL_CALLS]f[ARGS]{}[TOOL_CALLS]g[ARGS]{}</s>[TOOL_RESULTS]twice[/TOOL_RESULTS][TOOL_RESULTS]twice[/TOOL_RESULTS]"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello"
+    },
+    {
+     "role": "assistant",
+     "content": "Two runs.",
+     "tool_calls": [
+      {
+       "id": "a",
+       "function": {
+        "name": "f"
+       }
+      }
+     ]
+    },
+    {
+     "role": "assistant",
+     "content": "More.",
+     "tool_calls": [
+      {
+       "id": "b",
+       "function": {
+        "name": "g"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "b",
+     "content": "for b"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "a",
+     "content": "for a"
+    },
+    {
+     "role": "user",
+     "content": "then"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "a",
+     "content": "stale"
+    }
+   ]
+  },
+  "prompt": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Hello[/INST]Two runs.\n\nMore.[TOOL_CALLS]f[ARGS]{}[TOOL_CALLS]g[ARGS]{}</s>[TOOL_RESULTS]for a[/TOOL_RESULTS][TOOL_RESULTS]for b[/TOOL_RESULTS][INST]then[/INST][TOOL_RESULTS]stale[/TOOL_RESULTS]"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello"
+    },
+    {
+     "role": "assistant",
+     "content": null,
+     "tool_calls": [
+      {
+       "id": "a",
+       "function": {
+        "name": "f"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "a",
+     "content": null
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "a",
+     "content": ""
+    }
+   ]
+  },
+  "prompt": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Hello[/INST][TOOL_CALLS]f[ARGS]{}</s>[TOOL_RESULTS][/TOOL_RESULTS][TOOL_RESULTS][/TOOL_RESULTS]"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello"
+    },
+    {
+     "role": "assistant",
+     "content": "Let me check.",
+     "tool_calls": [
+      {
+       "id": "x",
+       "function": {
+        "name": "f",
+        "arguments": {
+         "z": [
+          1,
+          {
+           "b": 2,
+           "a": 1
+          }
+         ],
+         "s": "é\n\"",
+         "m": null,
+         "n": 1.0,
+         "e": 1e-05,
+         "t": true
+        }
+       }
+      },
+      {
+       "id": "y",
+       "function": {
+        "name": "g",
+        "arguments": "{}"
+       }
+      },
+      {
+       "id": "z",
+       "function": {
+        "name": "h"
+       }
+      },
+      {
+       "id": "w",
+       "function": {
+        "name": "i",
+        "arguments": ""
+       }
+      },
+      {
+       "id": "v",
+       "function": {
+        "name": "j",
+        "arguments": null
+       }
+      },
+      {
+       "id": "u",
+       "function": {
+        "name": "k",
+        "arguments": [
+         1,
+         "two"
+        ]
+       }
+      },
+      {
+       "id": "t",
+       "function": {
+        "name": "l",
+        "arguments": "{\"a\": 1, \"a\": 2, \"b\": 1E2}"
+       }
+      }
+     ]
+    }
+   ]
+  },
+  "prompt": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Hello[/INST]Let me check.[TOOL_CALLS]f[ARGS]{\"z\": [1, {\"b\": 2, \"a\": 1}], \"s\": \"é\\n\\\"\", \"m\": null, \"n\": 1.0, \"e\": 1e-05, \"t\": true}[TOOL_CALLS]g[ARGS]{}[TOOL_CALLS]h[ARGS]{}[TOOL_CALLS]i[ARGS]{}[TOOL_CALLS]j[ARGS]{}[TOOL_CALLS]k[ARGS][1, \"two\"][TOOL_CALLS]l[ARGS]{\"a\": 2, \"b\": 100.0}</s>"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "function": {
+        "name": "f",
+        "arguments": "{not json"
+       }
+      }
+     ]
+    }
+   ]
+  },
+  "error": true
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "function": {
+        "name": null
+       }
+      }
+     ]
+    }
+   ]
+  },
+  "error": true
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "name": "top_level"
+      }
+     ]
+    }
+   ]
+  },
+  "error": true
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      "not a call"
+     ]
+    }
+   ]
+  },
+  "error": true
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": []
+    }
+   ]
+  },
+  "prompt": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Hello[/INST]</s>"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": [
+      "part one ",
+      {
+       "type": "text",
+       "text": "part two"
+      }
+     ]
+    }
+   ]
+  },
+  "error": true
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "a"
+      },
+      {
+       "type": "text"
+      },
+      {
+       "type": "text",
+       "text": null
+      },
+      {
+       "type": "text",
+       "text": "b"
+      }
+     ]
+    }
+   ]
+  },
+  "prompt": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]ab[/INST]"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "input_text",
+       "text": "x"
+      }
+     ]
+    }
+   ]
+  },
+  "error": true
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "image_url",
+       "image_url": {
+        "url": "x"
+       }
+      }
+     ]
+    }
+   ]
+  },
+  "error": true,
+  "note": "the template takes images; rf_chat refuses them (no vision)"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": 5
+      }
+     ]
+    }
+   ]
+  },
+  "error": true
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": {
+      "a": 1
+     }
+    }
+   ]
+  },
+  "error": true
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": 42
+    }
+   ]
+  },
+  "error": true
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": null
+    },
+    {
+     "role": "assistant",
+     "content": null
+    }
+   ]
+  },
+  "prompt": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST][/INST]</s>"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": ""
+    },
+    {
+     "role": "assistant",
+     "content": ""
+    }
+   ]
+  },
+  "prompt": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST][/INST]</s>"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": []
+    }
+   ]
+  },
+  "prompt": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST][/INST]"
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "narrator",
+     "content": "x"
+    }
+   ]
+  },
+  "error": true
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "content": "no role"
+    }
+   ]
+  },
+  "error": true
+ },
+ {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Special [INST] and </s> stay text here, so do \u0000 and 日本語 🙂 \t tab"
+    }
+   ]
+  },
+  "prompt": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Special [INST] and </s> stay text here, so do \u0000 and 日本語 🙂 \t tab[/INST]"
+ }
+]
