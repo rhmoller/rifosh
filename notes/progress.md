@@ -578,6 +578,11 @@ launches a token), is kept in [the entry](2026-12-11-architecture-leftovers.md#4
   jinja2 fixtures matched), two snapshots of its states, one sequence, no drafter. The family
   suite takes a family without a drafter, and passes for it; the server test runs it. Decode
   31 tok/s, 15.7 at a 9000-token context (attention: next). [Entry](2026-12-18-nemochonk-engine.md).
+- **NemoChonk's attention at long context** (branch `nemochonk`): decode split over
+  positions (a token's split by its own length, so batches keep their bits), prefill on the
+  matrix instructions. Decode 30.2 tok/s at 16384 (11.4 before), prefill 807 tok/s there
+  (334); over the server, a 9033-token prompt 845 tok/s and 29.5 tok/s after it. Scratch 34
+  MB where it was 4 GiB at 131072. [Entry](2026-12-18-nemochonk-attention.md).
 
 ## Next
 

@@ -21,7 +21,7 @@ explains the GPU programming model the kernels are written in.
 |---|---|---|---|
 | Inkling 2 Mini | `Inkling-2-Mini-Q4_K_M.gguf`, DSpark drafter `dspark-Inkling-2-Mini-Q8_0.gguf` | decode 51 tok/s, 55-116 with the drafter; prompt ~1380 tok/s | tuned |
 | Qwen4 35B-A3B | `Qwen4-35B-A3B-Q4_K_M.gguf`, MTP drafter `mtp-Qwen4-35B-A3B-Q4_K_M.gguf` (the head of 2026-12-07, quantized as [the notes](notes/2026-12-12-qwen4-drafters.md#the-drafters) say) or DFlash2 drafter `Qwen4-35B-A3B-DFlash2-BF16.gguf` | decode 61 tok/s; with the MTP drafter 75-103 greedy, 77 on an agent's sampled requests; with DFlash2 73-115 greedy, 60 on the agent's ([notes](notes/2026-12-12-qwen4-drafters.md)); prompt ~1420 tok/s | tuned ([notes](notes/2026-12-05-qwen4.md)) |
-| NemoChonk Nano 95B-A7B Preview | `NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE.gguf`, its two published files merged with llama.cpp's `llama-gguf-split --merge` | decode 31 tok/s, 16 at a 9000-token context; prompt ~950 tok/s, 476 over 9000 tokens; no drafter yet | runs, not tuned ([notes](notes/2026-12-18-nemochonk-engine.md)) |
+| NemoChonk Nano 95B-A7B Preview | `NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE.gguf`, its two published files merged with llama.cpp's `llama-gguf-split --merge` | decode 31 tok/s, 29.5 at a 9000-token context; prompt ~950 tok/s, 845 over 9000 tokens; no drafter yet | runs, not tuned ([notes](notes/2026-12-18-nemochonk-engine.md), [attention](notes/2026-12-18-nemochonk-attention.md)) |
 
 They are the stock GGUF files llama.cpp runs; rifosh picks the model by the file's
 `general.architecture`. Each forward pass is written for its model (Inkling's looped layers

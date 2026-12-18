@@ -258,14 +258,19 @@ All from the [architecture review](2026-12-11-architecture-review.md), which has
 The plan is [2026-12-17](2026-12-17-nemochonk-nano-plan.md); what is done, in
 [the first entry](2026-12-18-nemochonk-start.md).
 
-- **Attention at long context, decode and prefill**: at a 9033-token context decode is 15.7
-  tok/s against 31 (~32 ms a token more, where K and V are 9 MiB a block) and a prefill of
-  it 476 tok/s; an agent's prompts are tens of thousands of tokens. Prefill: a workgroup per
-  query and head reads every key it sees (4096 tokens at 751 tok/s against 894 at 2048), and
-  its scores take 4 GiB of scratch at a 131072 context. A flash kernel for MQA (16 query
-  heads on one KV head, dim 256), and a split over positions for decode. **Not tried; next.**
-  ([engine](2026-12-18-nemochonk-engine.md#measured),
-  [prefill](2026-12-18-nemochonk-prefill.md#open-questions-and-next-steps))
+- **Attention at long context, decode and prefill**: decode 15.7 tok/s at a 9033-token
+  context, a prompt that long 476 tok/s, 4 GiB of scores' scratch at 131072. A split over
+  positions for decode, a flash kernel for prefill: 29.5 tok/s and 845 there, 30.2 tok/s at
+  16384. **Done** ([attention](2026-12-18-nemochonk-attention.md)).
+- **Decode attention reads K and V at ~100 GB/s** (1.3 ms of a 33 ms token at 16384
+  positions; 0.6 at 220 GB/s): q holds 128 of its 212 VGPRs, and more loads in flight
+  spilled. q in LDS, or the matrix instructions with q as two f16s. **Not tried.**
+  ([attention](2026-12-18-nemochonk-attention.md#open))
+- **Decode at short context, 32.3 ms a token**, where its ~5.5 GB of weights take ~25 ms at
+  220 GB/s: 1037 launches a token, ~2.7 ms of gaps (guess, from LEARNINGS' 2.6 us), and the
+  small products' tails (GDP's alpha and beta are 24 and 72 rows). Fusing: the streams'
+  read with its norm, GDP's six products of one input in one launch. **Next.**
+  ([attention](2026-12-18-nemochonk-attention.md#open))
 - **DSA**: past 2048 positions llama.cpp's attention keeps the indexer's top 2048 and this
   one keeps all; the indexer's tensors are loaded and checked, not used. Needs a long golden
   dump. **Not tried.**
