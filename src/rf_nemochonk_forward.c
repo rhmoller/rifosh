@@ -1,6 +1,6 @@
 /*
  * The NemoChonk forward pass (rf_nemochonk_forward.h): the wide residual's reads and writes,
- * GDP and MQA mixers, the latent MoE and the dense FFNs, a token at a time.
+ * GDP and MQA mixers, the latent MoE and the dense FFNs, for a pass of one token or more.
  */
 #include "rf_nemochonk_forward.h"
 
@@ -49,27 +49,29 @@ struct layer_state {
     uint16_t *k, *v; /* f16, max_context x HEAD_DIM */
 };
 
-/* Device scratch, one token's. */
+/* Device scratch: each buffer holds its values for `tokens` tokens, a token's after the last's
+ * (the sizes below are a token's). */
 struct scratch {
+    uint32_t tokens;
     float *streams; /* WIDE */
     float *x;       /* a sublayer's input (normed) */
     float *shortcut;
-    float *sum;   /* a read before its norm */
-    float *out;   /* a sublayer's output */
-    float *extra; /* the shared expert's output */
-    float *qkv;   /* GDP's projections, SSM_CHANNELS; attention's q, k and v */
-    float *mixed; /* GDP's convolution output */
-    float *gates; /* GDP's alpha and beta */
-    float *inner; /* GDP's output, SSM_INNER; attention's, ATTENTION */
-    float *gate;  /* GDP's gate */
-    float *scores;
+    float *sum;    /* a read before its norm */
+    float *out;    /* a sublayer's output */
+    float *extra;  /* the shared expert's output */
+    float *qkv;    /* GDP's projections, SSM_CHANNELS; attention's q (ATTENTION), then k and v */
+    float *mixed;  /* GDP's convolution output */
+    float *gates;  /* GDP's alpha and beta */
+    float *inner;  /* GDP's output, SSM_INNER; attention's, ATTENTION */
+    float *gate;   /* GDP's gate */
+    float *scores; /* HEADS x max_context */
     float *router, *probs, *weights; /* EXPERTS, EXPERTS, USED */
     int32_t *ids;                    /* USED */
     float *latent, *routed;          /* LATENT */
     float *ff;                       /* UP_ROWS: the experts' up, or a dense FFN's */
     float *rounded;                  /* ROUNDED_MAX */
-    float *logits;                   /* VOCAB */
-    int32_t *argmax;
+    float *logits;                   /* VOCAB, for RF_BATCH_MAX tokens */
+    int32_t *argmax;                 /* RF_BATCH_MAX */
 };
 
 struct rf_nemochonk_forward {
@@ -78,82 +80,94 @@ struct rf_nemochonk_forward {
     hipStream_t stream;
     bool ok; /* false after a HIP error: every later call fails */
     uint32_t position;
+    uint32_t n;   /* the pass's tokens */
     void *device; /* one allocation for everything below */
     size_t device_size;
     struct layer_state layers[RF_NEMOCHONK_LAYERS];
     struct scratch s;
     float *host_embd; /* HIDDEN */
-    float *host_wide; /* WIDE */
+    float *host_wide; /* WIDE x scratch tokens */
 };
 
 #define LAUNCH(f, expr) rf_hip_latch(&(f)->ok, (f)->ok ? (expr) : hipSuccess, #expr)
 
-/* count: the values traced. */
+/* A tensor of `count` values a token, for `tokens` tokens. */
 static void trace(struct rf_nemochonk_forward *f, const char *name, int layer, void *data,
-                  size_t count)
+                  size_t count, uint32_t tokens)
 {
     if (f->o.trace == nullptr || !f->ok) {
         return;
     }
     LAUNCH(f, hipStreamSynchronize(f->stream));
     if (f->ok) {
-        f->o.trace(f->o.trace_ctx, name, layer, data, count);
+        f->o.trace(f->o.trace_ctx, name, layer, data, count * tokens, tokens);
     }
 }
 
-/* The input of a product with weights of `type`, k values, rounded as llama.cpp rounds it if
- * asked. */
+/* The input of a product with weights of `type`, k values for each of the pass's tokens,
+ * rounded as llama.cpp rounds it if asked. */
 static const float *product_input(struct rf_nemochonk_forward *f, enum rf_qtype type, uint32_t k,
-                                  const float *x)
+                                  const float *x, uint32_t tokens)
 {
     if (!f->o.llama_rounding || type == RF_F32) {
         return x;
     }
-    if (k > ROUNDED_MAX) {
+    if (k > ROUNDED_MAX || tokens > f->s.tokens) {
         f->ok = false;
         return x;
     }
-    /* MXFP4's products take Q8_0 inputs, as Q8_0's do */
-    LAUNCH(f, rf_round_input(RF_Q8_0, x, k, f->s.rounded, f->stream));
+    /* MXFP4's products take Q8_0 inputs, as Q8_0's do; k is a multiple of 32, so the tokens'
+     * blocks are each a token's */
+    LAUNCH(f, rf_round_input(RF_Q8_0, x, k * tokens, f->s.rounded, f->stream));
     return f->s.rounded;
 }
 
-/* y = W x of an input already rounded (product_input). */
+/* y = W x of inputs already rounded (product_input) for the pass's tokens, w->k apart, each
+ * token's output y_stride floats after the last's. */
 static void product_rounded(struct rf_nemochonk_forward *f, const struct rf_weight *w,
-                            const float *in, float *y)
+                            const float *in, float *y, size_t y_stride)
 {
-    switch (w->type) {
-    case RF_F32:
-        LAUNCH(f, rf_matvec_f32((const float *)(const void *)w->data, w->rows, w->k, in, y,
-                                f->stream));
-        break;
-    case RF_Q8_0:
-        LAUNCH(f,
-               rf_matvec_q8_0_tokens(w->data, w->rows, w->k, in, w->k, y, w->rows, 1, f->stream));
-        break;
-    default:
-        f->ok = false;
+    for (uint32_t t0 = 0; t0 < f->n; t0 += RF_BATCH_MAX) {
+        const uint32_t tile = f->n - t0 < RF_BATCH_MAX ? f->n - t0 : RF_BATCH_MAX;
+        const float *x = in + (size_t)t0 * w->k;
+        float *out = y + t0 * y_stride;
+        switch (w->type) {
+        case RF_F32:
+            for (uint32_t t = 0; t < tile; t++) {
+                LAUNCH(f, rf_matvec_f32((const float *)(const void *)w->data, w->rows, w->k,
+                                        x + (size_t)t * w->k, out + t * y_stride, f->stream));
+            }
+            break;
+        case RF_Q8_0:
+            LAUNCH(f, rf_matvec_q8_0_tokens(w->data, w->rows, w->k, x, w->k, out, y_stride, tile,
+                                            f->stream));
+            break;
+        default:
+            f->ok = false;
+        }
     }
 }
 
+/* y = W x for the pass's tokens, w->k and w->rows apart. */
 static void product(struct rf_nemochonk_forward *f, const struct rf_weight *w, const float *x,
                     float *y)
 {
-    product_rounded(f, w, product_input(f, w->type, w->k, x), y);
+    product_rounded(f, w, product_input(f, w->type, w->k, x, f->n), y, w->rows);
 }
 
-/* A read of the streams: their weighted sum, RMS-normed, times norm (HIDDEN). */
-static void read_streams(struct rf_nemochonk_forward *f, const float *weights, const float *norm,
-                         float *y)
+/* A read of `tokens` tokens' streams: their weighted sum, RMS-normed, times norm (HIDDEN). */
+static void read_streams(struct rf_nemochonk_forward *f, const float *streams, uint32_t tokens,
+                         const float *weights, const float *norm, float *y)
 {
-    LAUNCH(f, rf_nemochonk_hc_read(f->s.streams, weights, HIDDEN, f->s.sum, f->stream));
-    LAUNCH(f, rf_rms_norm(f->s.sum, norm, 1, HIDDEN, f->m->rms_eps, y, f->stream));
+    LAUNCH(f, rf_nemochonk_hc_read(streams, weights, HIDDEN * tokens, f->s.sum, f->stream));
+    LAUNCH(f, rf_rms_norm(f->s.sum, norm, tokens, HIDDEN, f->m->rms_eps, y, f->stream));
 }
 
 static void write_streams(struct rf_nemochonk_forward *f, const struct rf_nemochonk_hc *hc,
                           const float *update)
 {
-    LAUNCH(f, rf_nemochonk_hc_write(f->s.streams, hc->mix, hc->write, update, HIDDEN, f->stream));
+    LAUNCH(f, rf_nemochonk_hc_write(f->s.streams, hc->mix, hc->write, update, HIDDEN * f->n,
+                                    f->stream));
 }
 
 /* GDP: x (HIDDEN) into f->s.out. */
@@ -161,41 +175,73 @@ static void gdp(struct rf_nemochonk_forward *f, const struct rf_nemochonk_layer 
                 struct layer_state *st)
 {
     struct scratch *s = &f->s;
-    const float *in = product_input(f, RF_Q8_0, HIDDEN, s->x);
-    product_rounded(f, &y->q, in, s->qkv);
-    product_rounded(f, &y->k, in, s->qkv + RF_NEMOCHONK_SSM_Q);
-    product_rounded(f, &y->v, in, s->qkv + RF_NEMOCHONK_SSM_Q + RF_NEMOCHONK_SSM_K);
-    product_rounded(f, &y->alpha, in, s->gates);
-    product_rounded(f, &y->beta, in, s->gates + SSM_ALPHA);
-    product_rounded(f, &y->gate, in, s->gate);
-    LAUNCH(f, rf_nemochonk_conv(s->qkv, y->ssm_conv, st->conv, RF_NEMOCHONK_SSM_CHANNELS, s->mixed,
-                                f->stream));
-    LAUNCH(f, rf_nemochonk_delta(s->mixed, s->gates, s->gates + SSM_ALPHA, y->ssm_dt, y->ssm_a,
-                                 RF_NEMOCHONK_SSM_HEADS, st->delta, s->inner, f->stream));
+    const uint32_t channels = RF_NEMOCHONK_SSM_CHANNELS;
+    const float *in = product_input(f, RF_Q8_0, HIDDEN, s->x, f->n);
+    product_rounded(f, &y->q, in, s->qkv, channels);
+    product_rounded(f, &y->k, in, s->qkv + RF_NEMOCHONK_SSM_Q, channels);
+    product_rounded(f, &y->v, in, s->qkv + RF_NEMOCHONK_SSM_Q + RF_NEMOCHONK_SSM_K, channels);
+    product_rounded(f, &y->alpha, in, s->gates, SSM_GATES);
+    product_rounded(f, &y->beta, in, s->gates + SSM_ALPHA, SSM_GATES);
+    product_rounded(f, &y->gate, in, s->gate, RF_NEMOCHONK_SSM_INNER);
+    LAUNCH(f,
+           rf_nemochonk_conv(s->qkv, y->ssm_conv, st->conv, channels, f->n, s->mixed, f->stream));
+    LAUNCH(f, rf_nemochonk_delta(s->mixed, s->gates, s->gates + SSM_ALPHA, SSM_GATES, y->ssm_dt,
+                                 y->ssm_a, RF_NEMOCHONK_SSM_HEADS, f->n, st->delta, s->inner,
+                                 f->stream));
     LAUNCH(f, rf_nemochonk_gate_norm(s->inner, s->gate, y->ssm_norm, RF_NEMOCHONK_SSM_HEADS,
-                                     RF_NEMOCHONK_SSM_VALUE, f->m->rms_eps, f->stream));
+                                     RF_NEMOCHONK_SSM_VALUE, f->n, f->m->rms_eps, f->stream));
     product(f, &y->o, s->inner, s->out);
 }
 
-/* MQA attention over the positions so far: x into f->s.out. */
+/* MQA attention over the positions so far: x into f->s.out. q for the pass's tokens, then
+ * each token's k and v side by side. */
 static void attention(struct rf_nemochonk_forward *f, const struct rf_nemochonk_layer *y,
                       struct layer_state *st, int layer)
 {
     struct scratch *s = &f->s;
     const uint32_t dim = RF_NEMOCHONK_HEAD_DIM;
     const size_t at = (size_t)f->position * dim;
-    float *k = s->qkv + ATTENTION;
+    float *k = s->qkv + (size_t)f->n * ATTENTION;
     float *v = k + dim;
-    const float *in = product_input(f, RF_Q8_0, HIDDEN, s->x);
-    product_rounded(f, &y->q, in, s->qkv);
-    product_rounded(f, &y->k, in, k);
-    product_rounded(f, &y->v, in, v);
-    LAUNCH(f, rf_to_f16(k, dim, 1, dim, st->k + at, dim, f->stream));
-    LAUNCH(f, rf_to_f16(v, dim, 1, dim, st->v + at, dim, f->stream));
-    LAUNCH(f, rf_nemochonk_attention(s->qkv, st->k, st->v, f->position + 1, RF_NEMOCHONK_HEADS, dim,
-                                     1.0f / sqrtf((float)dim), s->scores, s->inner, f->stream));
-    trace(f, "kqv_out", layer, s->inner, ATTENTION);
+    const float *in = product_input(f, RF_Q8_0, HIDDEN, s->x, f->n);
+    product_rounded(f, &y->q, in, s->qkv, ATTENTION);
+    product_rounded(f, &y->k, in, k, 2 * dim);
+    product_rounded(f, &y->v, in, v, 2 * dim);
+    LAUNCH(f, rf_to_f16(k, 2 * dim, f->n, dim, st->k + at, dim, f->stream));
+    LAUNCH(f, rf_to_f16(v, 2 * dim, f->n, dim, st->v + at, dim, f->stream));
+    LAUNCH(f,
+           rf_nemochonk_attention(s->qkv, st->k, st->v, f->position + 1, RF_NEMOCHONK_HEADS, dim,
+                                  f->n, 1.0f / sqrtf((float)dim), s->scores, s->inner, f->stream));
+    trace(f, "kqv_out", layer, s->inner, ATTENTION, f->n);
     product(f, &y->o, s->inner, s->out);
+}
+
+/* The routed experts of the pass's tokens, a token at a time: up of s->latent into s->ff,
+ * relu^2, and down with the router's weighted sum into s->routed. */
+static void experts(struct rf_nemochonk_forward *f, const struct rf_nemochonk_layer *y, int layer)
+{
+    struct scratch *s = &f->s;
+    const uint32_t latent = RF_NEMOCHONK_LATENT;
+    const uint32_t ff = RF_NEMOCHONK_EXPERT_FF;
+    const size_t up_stride = (size_t)ff * rf_qtype_row_bytes(RF_MXFP4, latent);
+    const size_t down_stride = (size_t)latent * rf_qtype_row_bytes(RF_MXFP4, ff);
+    const float *in = product_input(f, RF_MXFP4, latent, s->latent, f->n);
+    for (uint32_t t = 0; t < f->n; t++) {
+        LAUNCH(f, rf_moe_matvec_mxfp4(y->up_exps.data, up_stride, ff, latent, s->ids + t * USED,
+                                      USED, in + (size_t)t * latent, 0, s->ff + (size_t)t * UP_ROWS,
+                                      f->stream));
+    }
+    trace(f, "ffn_moe_up", layer, s->ff, UP_ROWS, f->n);
+    LAUNCH(f, rf_nemochonk_relu2(s->ff, UP_ROWS * f->n, RF_NEMOCHONK_RELU_CLAMP, f->stream));
+    trace(f, "ffn_moe_relu_sqr", layer, s->ff, UP_ROWS, f->n);
+    in = product_input(f, RF_MXFP4, UP_ROWS, s->ff, f->n);
+    for (uint32_t t = 0; t < f->n; t++) {
+        LAUNCH(f, rf_moe_matvec_sum_mxfp4(y->down_exps.data, down_stride, latent, ff,
+                                          s->ids + t * USED, s->weights + t * USED, USED,
+                                          in + (size_t)t * UP_ROWS, s->routed + (size_t)t * latent,
+                                          f->stream));
+    }
+    trace(f, "ffn_moe_out", layer, s->routed, latent, f->n);
 }
 
 /* The latent MoE: experts on shortcut, the shared expert on x, their sum into f->s.out. */
@@ -203,44 +249,35 @@ static void moe(struct rf_nemochonk_forward *f, const struct rf_nemochonk_layer 
 {
     struct scratch *s = &f->s;
     const struct rf_nemochonk_model *m = f->m;
+    const uint32_t n = f->n;
     product(f, &y->router, s->shortcut, s->router);
     LAUNCH(f, rf_nemochonk_route(s->router, y->router_bias, RF_NEMOCHONK_EXPERTS, USED,
-                                 m->bias_on_logits, s->probs, s->ids, f->stream));
-    trace(f, "ffn_moe_probs", layer, s->probs, RF_NEMOCHONK_EXPERTS);
-    trace(f, "ffn_moe_topk", layer, s->ids, USED);
-    LAUNCH(f, rf_nemochonk_route_weights(s->probs, s->ids, USED, m->expert_scale, s->weights,
-                                         f->stream));
-    trace(f, "ffn_moe_weights_scaled", layer, s->weights, USED);
+                                 m->bias_on_logits, n, s->probs, s->ids, f->stream));
+    trace(f, "ffn_moe_probs", layer, s->probs, RF_NEMOCHONK_EXPERTS, n);
+    trace(f, "ffn_moe_topk", layer, s->ids, USED, n);
+    LAUNCH(f, rf_nemochonk_route_weights(s->probs, RF_NEMOCHONK_EXPERTS, s->ids, USED, n,
+                                         m->expert_scale, s->weights, f->stream));
+    trace(f, "ffn_moe_weights_scaled", layer, s->weights, USED, n);
 
     product(f, &y->latent_down, s->shortcut, s->latent);
-    const uint32_t latent = RF_NEMOCHONK_LATENT;
-    const uint32_t ff = RF_NEMOCHONK_EXPERT_FF;
-    const float *in = product_input(f, RF_MXFP4, latent, s->latent);
-    LAUNCH(f,
-           rf_moe_matvec_mxfp4(y->up_exps.data, (size_t)ff * rf_qtype_row_bytes(RF_MXFP4, latent),
-                               ff, latent, s->ids, USED, in, 0, s->ff, f->stream));
-    trace(f, "ffn_moe_up", layer, s->ff, UP_ROWS);
-    LAUNCH(f, rf_nemochonk_relu2(s->ff, UP_ROWS, RF_NEMOCHONK_RELU_CLAMP, f->stream));
-    trace(f, "ffn_moe_relu_sqr", layer, s->ff, UP_ROWS);
-    in = product_input(f, RF_MXFP4, UP_ROWS, s->ff);
-    LAUNCH(f, rf_moe_matvec_sum_mxfp4(y->down_exps.data,
-                                      (size_t)latent * rf_qtype_row_bytes(RF_MXFP4, ff), latent, ff,
-                                      s->ids, s->weights, USED, in, s->routed, f->stream));
-    trace(f, "ffn_moe_out", layer, s->routed, latent);
-    LAUNCH(f, rf_rms_norm(s->routed, y->routed_norm, 1, latent, m->rms_eps, s->routed, f->stream));
+    experts(f, y, layer);
+    LAUNCH(f, rf_rms_norm(s->routed, y->routed_norm, n, RF_NEMOCHONK_LATENT, m->rms_eps, s->routed,
+                          f->stream));
 
     product(f, &y->up, s->x, s->ff);
-    LAUNCH(f, rf_nemochonk_relu2(s->ff, ff, RF_NEMOCHONK_RELU_CLAMP, f->stream));
+    LAUNCH(f, rf_nemochonk_relu2(s->ff, RF_NEMOCHONK_EXPERT_FF * n, RF_NEMOCHONK_RELU_CLAMP,
+                                 f->stream));
     product(f, &y->down, s->ff, s->extra);
     product(f, &y->latent_up, s->routed, s->out);
-    LAUNCH(f, rf_add(s->extra, s->out, HIDDEN, s->out, f->stream));
+    LAUNCH(f, rf_add(s->extra, s->out, HIDDEN * n, s->out, f->stream));
 }
 
 static void dense_ffn(struct rf_nemochonk_forward *f, const struct rf_nemochonk_layer *y)
 {
     struct scratch *s = &f->s;
     product(f, &y->up, s->x, s->ff);
-    LAUNCH(f, rf_nemochonk_relu2(s->ff, RF_NEMOCHONK_DENSE_FF, RF_NEMOCHONK_RELU_CLAMP, f->stream));
+    LAUNCH(f, rf_nemochonk_relu2(s->ff, RF_NEMOCHONK_DENSE_FF * f->n, RF_NEMOCHONK_RELU_CLAMP,
+                                 f->stream));
     product(f, &y->down, s->ff, s->out);
 }
 
@@ -249,10 +286,10 @@ static void block(struct rf_nemochonk_forward *f, int layer)
     const struct rf_nemochonk_layer *y = &f->m->layers[layer];
     struct layer_state *st = &f->layers[layer];
     struct scratch *s = &f->s;
-    read_streams(f, y->hc_attn.read, y->attn_norm, s->x);
-    trace(f, "attn_norm", layer, s->x, HIDDEN);
+    read_streams(f, s->streams, f->n, y->hc_attn.read, y->attn_norm, s->x);
+    trace(f, "attn_norm", layer, s->x, HIDDEN, f->n);
     if (y->ffn == RF_NEMOCHONK_FFN_MOE) { /* from the streams before the mixer's write */
-        read_streams(f, y->hc_moe_read, y->pre_exp_norm, s->shortcut);
+        read_streams(f, s->streams, f->n, y->hc_moe_read, y->pre_exp_norm, s->shortcut);
     }
     if (y->attention) {
         attention(f, y, st, layer);
@@ -261,7 +298,7 @@ static void block(struct rf_nemochonk_forward *f, int layer)
     }
     write_streams(f, &y->hc_attn, s->out);
     if (y->ffn != RF_NEMOCHONK_FFN_NONE) {
-        read_streams(f, y->hc_ffn.read, y->ffn_norm, s->x);
+        read_streams(f, s->streams, f->n, y->hc_ffn.read, y->ffn_norm, s->x);
         if (y->ffn == RF_NEMOCHONK_FFN_MOE) {
             moe(f, y, layer);
         } else {
@@ -269,50 +306,101 @@ static void block(struct rf_nemochonk_forward *f, int layer)
         }
         write_streams(f, &y->hc_ffn, s->out);
     }
-    trace(f, "l_out", layer, s->streams, WIDE);
+    trace(f, "l_out", layer, s->streams, WIDE, f->n);
+}
+
+/* The tokens' embeddings into the streams, each copied to all three. */
+static bool embed(struct rf_nemochonk_forward *f, const int32_t *tokens)
+{
+    for (uint32_t t = 0; t < f->n; t++) {
+        if (!rf_dequantize_row(RF_Q8_0, f->m->token_embd, (size_t)tokens[t], HIDDEN,
+                               f->host_embd)) {
+            return false;
+        }
+        float *wide = f->host_wide + (size_t)t * WIDE;
+        for (size_t i = 0; i < HIDDEN; i++) {
+            for (size_t s = 0; s < RF_NEMOCHONK_STREAMS; s++) {
+                wide[i * RF_NEMOCHONK_STREAMS + s] = f->host_embd[i];
+            }
+        }
+    }
+    LAUNCH(f, hipMemcpyAsync(f->s.streams, f->host_wide, (size_t)f->n * WIDE * sizeof(float),
+                             hipMemcpyHostToDevice, f->stream));
+    return true;
+}
+
+/* The final read and the output for the last `rows` tokens of the pass. */
+static void output(struct rf_nemochonk_forward *f, uint32_t rows, float *logits, int32_t *argmax)
+{
+    struct scratch *s = &f->s;
+    read_streams(f, s->streams + (size_t)(f->n - rows) * WIDE, rows, f->m->hc_head_read,
+                 f->m->output_norm, s->x);
+    trace(f, "result_norm", -1, s->x, HIDDEN, rows);
+    if (logits == nullptr && argmax == nullptr) {
+        return;
+    }
+    const uint32_t n = f->n;
+    f->n = rows;
+    product(f, &f->m->output, s->x, s->logits);
+    f->n = n;
+    trace(f, "result_output", -1, s->logits, RF_NEMOCHONK_VOCAB, rows);
+    if (logits != nullptr) {
+        LAUNCH(f,
+               hipMemcpyAsync(logits, s->logits, (size_t)rows * RF_NEMOCHONK_VOCAB * sizeof(float),
+                              hipMemcpyDeviceToHost, f->stream));
+    }
+    if (argmax != nullptr) {
+        LAUNCH(f, rf_argmax_rows(s->logits, rows, RF_NEMOCHONK_VOCAB, RF_NEMOCHONK_VOCAB, s->argmax,
+                                 f->stream));
+        LAUNCH(f, hipMemcpyAsync(argmax, s->argmax, rows * sizeof *argmax, hipMemcpyDeviceToHost,
+                                 f->stream));
+    }
+}
+
+/* n tokens at the next positions; the output for all of them (all) or the last. */
+static bool run(struct rf_nemochonk_forward *f, const int32_t *tokens, uint32_t n, bool all,
+                float *logits, int32_t *argmax)
+{
+    if (!f->ok || n == 0 || n > f->s.tokens || (all && n > RF_BATCH_MAX) ||
+        n > f->o.max_context - f->position) {
+        return false;
+    }
+    for (uint32_t t = 0; t < n; t++) {
+        if (tokens[t] < 0 || tokens[t] >= RF_NEMOCHONK_VOCAB) {
+            return false;
+        }
+    }
+    f->n = n;
+    if (!embed(f, tokens)) {
+        return false;
+    }
+    for (int layer = 0; layer < RF_NEMOCHONK_LAYERS; layer++) {
+        block(f, layer);
+    }
+    output(f, all ? n : 1, logits, argmax);
+    LAUNCH(f, hipStreamSynchronize(f->stream));
+    if (f->ok) {
+        f->position += n;
+    }
+    return f->ok;
 }
 
 bool rf_nemochonk_forward_token(struct rf_nemochonk_forward *f, int32_t token, float *logits,
                                 int32_t *argmax)
 {
-    if (!f->ok || token < 0 || token >= RF_NEMOCHONK_VOCAB || f->position >= f->o.max_context) {
-        return false;
-    }
-    if (!rf_dequantize_row(RF_Q8_0, f->m->token_embd, (size_t)token, HIDDEN, f->host_embd)) {
-        return false;
-    }
-    for (size_t i = 0; i < HIDDEN; i++) {
-        for (size_t s = 0; s < RF_NEMOCHONK_STREAMS; s++) {
-            f->host_wide[i * RF_NEMOCHONK_STREAMS + s] = f->host_embd[i];
-        }
-    }
-    LAUNCH(f, hipMemcpyAsync(f->s.streams, f->host_wide, WIDE * sizeof(float),
-                             hipMemcpyHostToDevice, f->stream));
-    for (int layer = 0; layer < RF_NEMOCHONK_LAYERS; layer++) {
-        block(f, layer);
-    }
-    struct scratch *s = &f->s;
-    read_streams(f, f->m->hc_head_read, f->m->output_norm, s->x);
-    trace(f, "result_norm", -1, s->x, HIDDEN);
-    if (logits != nullptr || argmax != nullptr) {
-        product(f, &f->m->output, s->x, s->logits);
-        trace(f, "result_output", -1, s->logits, RF_NEMOCHONK_VOCAB);
-    }
-    if (logits != nullptr) {
-        LAUNCH(f, hipMemcpyAsync(logits, s->logits, RF_NEMOCHONK_VOCAB * sizeof(float),
-                                 hipMemcpyDeviceToHost, f->stream));
-    }
-    if (argmax != nullptr) {
-        LAUNCH(f, rf_argmax_rows(s->logits, 1, RF_NEMOCHONK_VOCAB, RF_NEMOCHONK_VOCAB, s->argmax,
-                                 f->stream));
-        LAUNCH(f,
-               hipMemcpyAsync(argmax, s->argmax, sizeof *argmax, hipMemcpyDeviceToHost, f->stream));
-    }
-    LAUNCH(f, hipStreamSynchronize(f->stream));
-    if (f->ok) {
-        f->position++;
-    }
-    return f->ok;
+    return run(f, &token, 1, true, logits, argmax);
+}
+
+bool rf_nemochonk_forward_batch(struct rf_nemochonk_forward *f, const int32_t *tokens, uint32_t n,
+                                float *logits, int32_t *argmax)
+{
+    return run(f, tokens, n, true, logits, argmax);
+}
+
+bool rf_nemochonk_forward_prefill(struct rf_nemochonk_forward *f, const int32_t *tokens, uint32_t n,
+                                  float *logits, int32_t *argmax)
+{
+    return run(f, tokens, n, false, logits, argmax);
 }
 
 /* ------------------------------------------------------------------- setup */
@@ -334,6 +422,7 @@ static void lay_out(struct rf_nemochonk_forward *f, struct carve *c)
 {
     const size_t context = f->o.max_context;
     struct scratch *s = &f->s;
+    const size_t tokens = s->tokens;
     for (int i = 0; i < RF_NEMOCHONK_LAYERS; i++) {
         struct layer_state *st = &f->layers[i];
         if (f->m->layers[i].attention) {
@@ -344,35 +433,35 @@ static void lay_out(struct rf_nemochonk_forward *f, struct carve *c)
             st->delta = take(c, DELTA_STATE, sizeof(float));
         }
     }
-    s->streams = take(c, WIDE, sizeof(float));
-    s->x = take(c, HIDDEN, sizeof(float));
-    s->shortcut = take(c, HIDDEN, sizeof(float));
-    s->sum = take(c, HIDDEN, sizeof(float));
-    s->out = take(c, HIDDEN, sizeof(float));
-    s->extra = take(c, HIDDEN, sizeof(float));
-    s->qkv = take(c, RF_NEMOCHONK_SSM_CHANNELS, sizeof(float));
-    s->mixed = take(c, RF_NEMOCHONK_SSM_CHANNELS, sizeof(float));
-    s->gates = take(c, SSM_GATES, sizeof(float));
-    s->inner = take(c, ATTENTION, sizeof(float));
-    s->gate = take(c, RF_NEMOCHONK_SSM_INNER, sizeof(float));
-    s->scores = take(c, (size_t)RF_NEMOCHONK_HEADS * context, sizeof(float));
-    s->router = take(c, RF_NEMOCHONK_EXPERTS, sizeof(float));
-    s->probs = take(c, RF_NEMOCHONK_EXPERTS, sizeof(float));
-    s->weights = take(c, USED, sizeof(float));
-    s->ids = take(c, USED, sizeof(int32_t));
-    s->latent = take(c, RF_NEMOCHONK_LATENT, sizeof(float));
-    s->routed = take(c, RF_NEMOCHONK_LATENT, sizeof(float));
-    s->ff = take(c, UP_ROWS, sizeof(float));
-    s->rounded = take(c, ROUNDED_MAX, sizeof(float));
-    s->logits = take(c, RF_NEMOCHONK_VOCAB, sizeof(float));
-    s->argmax = take(c, 1, sizeof(int32_t));
+    s->streams = take(c, tokens * WIDE, sizeof(float));
+    s->x = take(c, tokens * HIDDEN, sizeof(float));
+    s->shortcut = take(c, tokens * HIDDEN, sizeof(float));
+    s->sum = take(c, tokens * HIDDEN, sizeof(float));
+    s->out = take(c, tokens * HIDDEN, sizeof(float));
+    s->extra = take(c, tokens * HIDDEN, sizeof(float));
+    s->qkv = take(c, tokens * RF_NEMOCHONK_SSM_CHANNELS, sizeof(float));
+    s->mixed = take(c, tokens * RF_NEMOCHONK_SSM_CHANNELS, sizeof(float));
+    s->gates = take(c, tokens * SSM_GATES, sizeof(float));
+    s->inner = take(c, tokens * ATTENTION, sizeof(float));
+    s->gate = take(c, tokens * RF_NEMOCHONK_SSM_INNER, sizeof(float));
+    s->scores = take(c, tokens * RF_NEMOCHONK_HEADS * context, sizeof(float));
+    s->router = take(c, tokens * RF_NEMOCHONK_EXPERTS, sizeof(float));
+    s->probs = take(c, tokens * RF_NEMOCHONK_EXPERTS, sizeof(float));
+    s->weights = take(c, tokens * USED, sizeof(float));
+    s->ids = take(c, tokens * USED, sizeof(int32_t));
+    s->latent = take(c, tokens * RF_NEMOCHONK_LATENT, sizeof(float));
+    s->routed = take(c, tokens * RF_NEMOCHONK_LATENT, sizeof(float));
+    s->ff = take(c, tokens * UP_ROWS, sizeof(float));
+    s->rounded = take(c, tokens * ROUNDED_MAX, sizeof(float));
+    s->logits = take(c, (size_t)RF_BATCH_MAX * RF_NEMOCHONK_VOCAB, sizeof(float));
+    s->argmax = take(c, RF_BATCH_MAX, sizeof(int32_t));
 }
 
 bool rf_nemochonk_forward_create(const struct rf_nemochonk_model *model,
                                  const struct rf_nemochonk_forward_options *options,
                                  struct rf_nemochonk_forward **out)
 {
-    if (options->max_context == 0) {
+    if (options->max_context == 0 || options->max_tokens == 0) {
         return false;
     }
     struct rf_nemochonk_forward *f = calloc(1, sizeof *f);
@@ -382,8 +471,9 @@ bool rf_nemochonk_forward_create(const struct rf_nemochonk_model *model,
     f->m = model;
     f->o = *options;
     f->ok = true;
+    f->s.tokens = options->max_tokens > RF_BATCH_MAX ? options->max_tokens : RF_BATCH_MAX;
     f->host_embd = malloc(HIDDEN * sizeof(float));
-    f->host_wide = malloc(WIDE * sizeof(float));
+    f->host_wide = malloc((size_t)f->s.tokens * WIDE * sizeof(float));
     struct carve c = {0};
     lay_out(f, &c);
     f->device_size = c.used;

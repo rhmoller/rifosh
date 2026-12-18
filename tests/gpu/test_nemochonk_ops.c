@@ -211,7 +211,7 @@ RF_TEST(convolution_matches_the_reference_and_moves_its_history)
     float *d_weight = upload(weight, 4 * C * sizeof(float));
     float *d_history = upload(history, 3 * C * sizeof(float));
     float *d_out = upload(nullptr, C * sizeof(float));
-    if (RF_CHECK(RF_HIP_CHECK(rf_nemochonk_conv(d_x, d_weight, d_history, C, d_out, nullptr))) &&
+    if (RF_CHECK(RF_HIP_CHECK(rf_nemochonk_conv(d_x, d_weight, d_history, C, 1, d_out, nullptr))) &&
         download(got, d_out, C * sizeof(float))) {
         RF_CHECK(worst_error(got, want, C, 1e-3) < 1e-5);
     }
@@ -350,7 +350,7 @@ RF_TEST(delta_rule_matches_the_reference_over_two_tokens)
             !RF_CHECK(RF_HIP_CHECK(hipMemcpy(d_beta, beta, sizeof beta, hipMemcpyHostToDevice)))) {
             break;
         }
-        if (RF_CHECK(RF_HIP_CHECK(rf_nemochonk_delta(d_mixed, d_alpha, d_beta, d_dt, d_a, H,
+        if (RF_CHECK(RF_HIP_CHECK(rf_nemochonk_delta(d_mixed, d_alpha, d_beta, 0, d_dt, d_a, H, 1,
                                                      d_state, d_out, nullptr))) &&
             download(got, d_out, sizeof got) &&
             download(got_state, d_state, STATE * sizeof(float))) {
@@ -359,7 +359,7 @@ RF_TEST(delta_rule_matches_the_reference_over_two_tokens)
         }
     }
     RF_CHECK(RF_HIP_CHECK(
-        rf_nemochonk_delta(d_mixed, d_alpha, d_beta, d_dt, d_a, 0, d_state, d_out, nullptr)));
+        rf_nemochonk_delta(d_mixed, d_alpha, d_beta, 0, d_dt, d_a, 0, 1, d_state, d_out, nullptr)));
     release(d_out);
     release(d_state);
     release(d_a);
@@ -406,7 +406,7 @@ RF_TEST(gated_norm_matches_the_reference)
         float *d_gate = upload(gate, n * sizeof(float));
         float *d_weight = upload(weight, n * sizeof(float));
         if (RF_CHECK(RF_HIP_CHECK(
-                rf_nemochonk_gate_norm(d_x, d_gate, d_weight, heads, dim, eps, nullptr))) &&
+                rf_nemochonk_gate_norm(d_x, d_gate, d_weight, heads, dim, 1, eps, nullptr))) &&
             download(got, d_x, n * sizeof(float))) {
             if (!RF_CHECK(worst_error(got, want, n, 1e-2) < 1e-5)) {
                 printf("    dim %u\n", dim);
@@ -485,7 +485,7 @@ RF_TEST(attention_matches_the_reference)
     for (size_t c = 0; c < sizeof counts / sizeof counts[0]; c++) {
         const uint32_t positions = counts[c];
         attention_reference(q, k, v, positions, HEADS, DIM, scale, scores, want);
-        if (RF_CHECK(RF_HIP_CHECK(rf_nemochonk_attention(d_q, d_k, d_v, positions, HEADS, DIM,
+        if (RF_CHECK(RF_HIP_CHECK(rf_nemochonk_attention(d_q, d_k, d_v, positions, HEADS, DIM, 1,
                                                          scale, d_scores, d_out, nullptr))) &&
             download(got, d_out, sizeof got)) {
             if (!RF_CHECK(worst_error(got, want, HEADS * DIM, 1e-2) < 1e-5)) {
@@ -543,7 +543,7 @@ static void check_route(uint32_t experts, uint32_t used, bool bias_on_logits, ui
     int32_t *d_ids = upload(nullptr, used * sizeof(int32_t));
     float *got = zalloc(experts * sizeof(float));
     int32_t ids[RF_NEMOCHONK_ROUTE_USED_MAX];
-    if (RF_CHECK(RF_HIP_CHECK(rf_nemochonk_route(d_logits, d_bias, experts, used, bias_on_logits,
+    if (RF_CHECK(RF_HIP_CHECK(rf_nemochonk_route(d_logits, d_bias, experts, used, bias_on_logits, 1,
                                                  d_probs, d_ids, nullptr))) &&
         download(got, d_probs, experts * sizeof(float)) &&
         download(ids, d_ids, used * sizeof(int32_t))) {
@@ -607,8 +607,8 @@ RF_TEST(router_weights_are_normalized_and_scaled)
             sum += (double)probs[ids[i]];
         }
         const float total = fmaxf((float)sum, 6.103515625e-5f);
-        if (RF_CHECK(RF_HIP_CHECK(
-                rf_nemochonk_route_weights(d_probs, d_ids, USED, scale, d_weights, nullptr))) &&
+        if (RF_CHECK(RF_HIP_CHECK(rf_nemochonk_route_weights(d_probs, EXPERTS, d_ids, USED, 1,
+                                                             scale, d_weights, nullptr))) &&
             download(got, d_weights, sizeof got)) {
             for (size_t i = 0; i < USED; i++) {
                 RF_CHECK(rf_test_same_float(got[i], probs[ids[i]] / total * scale));
@@ -662,28 +662,224 @@ RF_TEST(bad_arguments_are_rejected)
     float *f = upload(nullptr, 4096 * sizeof(float));
     uint16_t *h = upload(nullptr, 4096 * sizeof(uint16_t));
     int32_t *ids = upload(nullptr, 64 * sizeof(int32_t));
-    expect_invalid(rf_nemochonk_gate_norm(f, f, f, 1, 0, 1e-5f, nullptr));
+    expect_invalid(rf_nemochonk_gate_norm(f, f, f, 1, 0, 1, 1e-5f, nullptr));
     expect_invalid(
-        rf_nemochonk_gate_norm(f, f, f, 1, RF_NEMOCHONK_GATE_DIM_MAX + 1, 1e-5f, nullptr));
-    expect_invalid(rf_nemochonk_attention(f, h, h, 1, 1, RF_NEMOCHONK_ATTENTION_DIM_MAX + 1, 1.0f,
-                                          f, f, nullptr));
-    expect_invalid(rf_nemochonk_attention(f, h, h, 1, 1, 0, 1.0f, f, f, nullptr));
-    expect_invalid(rf_nemochonk_attention(f, h, h, 0, 1, 8, 1.0f, f, f, nullptr));
+        rf_nemochonk_gate_norm(f, f, f, 1, RF_NEMOCHONK_GATE_DIM_MAX + 1, 1, 1e-5f, nullptr));
+    expect_invalid(rf_nemochonk_attention(f, h, h, 1, 1, RF_NEMOCHONK_ATTENTION_DIM_MAX + 1, 1,
+                                          1.0f, f, f, nullptr));
+    expect_invalid(rf_nemochonk_attention(f, h, h, 1, 1, 0, 1, 1.0f, f, f, nullptr));
+    expect_invalid(rf_nemochonk_attention(f, h, h, 0, 1, 8, 1, 1.0f, f, f, nullptr));
     expect_invalid(
-        rf_nemochonk_route(f, f, RF_NEMOCHONK_ROUTE_EXPERTS_MAX + 1, 1, false, f, ids, nullptr));
+        rf_nemochonk_route(f, f, RF_NEMOCHONK_ROUTE_EXPERTS_MAX + 1, 1, false, 1, f, ids, nullptr));
     expect_invalid(
-        rf_nemochonk_route(f, f, 64, RF_NEMOCHONK_ROUTE_USED_MAX + 1, false, f, ids, nullptr));
-    expect_invalid(rf_nemochonk_route(f, f, 4, 5, false, f, ids, nullptr));
-    expect_invalid(
-        rf_nemochonk_route_weights(f, ids, RF_NEMOCHONK_ROUTE_USED_MAX + 1, 1.0f, f, nullptr));
+        rf_nemochonk_route(f, f, 64, RF_NEMOCHONK_ROUTE_USED_MAX + 1, false, 1, f, ids, nullptr));
+    expect_invalid(rf_nemochonk_route(f, f, 4, 5, false, 1, f, ids, nullptr));
+    expect_invalid(rf_nemochonk_route_weights(f, 64, ids, RF_NEMOCHONK_ROUTE_USED_MAX + 1, 1, 1.0f,
+                                              f, nullptr));
     /* nothing to do is no error */
-    RF_CHECK(RF_HIP_CHECK(rf_nemochonk_attention(f, h, h, 1, 0, 8, 1.0f, f, f, nullptr)));
-    RF_CHECK(RF_HIP_CHECK(rf_nemochonk_route(f, f, 0, 0, false, f, ids, nullptr)));
-    RF_CHECK(RF_HIP_CHECK(rf_nemochonk_route_weights(f, ids, 0, 1.0f, f, nullptr)));
-    RF_CHECK(RF_HIP_CHECK(rf_nemochonk_gate_norm(f, f, f, 0, 8, 1e-5f, nullptr)));
-    RF_CHECK(RF_HIP_CHECK(rf_nemochonk_conv(f, f, f, 0, f, nullptr)));
+    RF_CHECK(RF_HIP_CHECK(rf_nemochonk_attention(f, h, h, 1, 0, 8, 1, 1.0f, f, f, nullptr)));
+    RF_CHECK(RF_HIP_CHECK(rf_nemochonk_attention(f, h, h, 1, 1, 8, 0, 1.0f, f, f, nullptr)));
+    RF_CHECK(RF_HIP_CHECK(rf_nemochonk_route(f, f, 0, 0, false, 1, f, ids, nullptr)));
+    RF_CHECK(RF_HIP_CHECK(rf_nemochonk_route(f, f, 4, 1, false, 0, f, ids, nullptr)));
+    RF_CHECK(RF_HIP_CHECK(rf_nemochonk_route_weights(f, 64, ids, 0, 1, 1.0f, f, nullptr)));
+    RF_CHECK(RF_HIP_CHECK(rf_nemochonk_route_weights(f, 64, ids, 4, 0, 1.0f, f, nullptr)));
+    RF_CHECK(RF_HIP_CHECK(rf_nemochonk_gate_norm(f, f, f, 0, 8, 1, 1e-5f, nullptr)));
+    RF_CHECK(RF_HIP_CHECK(rf_nemochonk_gate_norm(f, f, f, 1, 8, 0, 1e-5f, nullptr)));
+    RF_CHECK(RF_HIP_CHECK(rf_nemochonk_conv(f, f, f, 0, 1, f, nullptr)));
+    RF_CHECK(RF_HIP_CHECK(rf_nemochonk_conv(f, f, f, 8, 0, f, nullptr)));
+    RF_CHECK(RF_HIP_CHECK(rf_nemochonk_delta(f, f, f, 0, f, f, 1, 0, f, f, nullptr)));
     RF_CHECK(RF_HIP_CHECK(rf_nemochonk_relu2(f, 0, 16.0f, nullptr)));
     release(ids);
     release(h);
     release(f);
+}
+
+/* --- a pass of tokens -------------------------------------------------------------------- */
+
+enum : size_t {
+    PASS = 3 /* tokens */
+};
+
+/* Whether two device buffers hold the same bytes. */
+static bool same_bytes(const void *a, const void *b, size_t bytes)
+{
+    void *ha = zalloc(bytes);
+    void *hb = zalloc(bytes);
+    const bool same =
+        download(ha, a, bytes) && download(hb, b, bytes) && memcmp(ha, hb, bytes) == 0;
+    free(hb);
+    free(ha);
+    return same;
+}
+
+/* Random floats on the device. */
+static float *random_device(size_t n, uint64_t seed, float scale)
+{
+    float *x = zalloc(n * sizeof(float));
+    fill(x, n, seed, scale);
+    float *d = upload(x, n * sizeof(float));
+    free(x);
+    return d;
+}
+
+static void pass_conv(void)
+{
+    const size_t c = 1000;
+    float *x = random_device(PASS * c, 200, 2.0f);
+    float *weight = random_device(4 * c, 201, 1.0f);
+    float *history[2] = {random_device(3 * c, 202, 2.0f), random_device(3 * c, 202, 2.0f)};
+    float *out[2] = {upload(nullptr, PASS * c * sizeof(float)),
+                     upload(nullptr, PASS * c * sizeof(float))};
+    RF_CHECK(RF_HIP_CHECK(rf_nemochonk_conv(x, weight, history[0], c, PASS, out[0], nullptr)));
+    for (size_t t = 0; t < PASS; t++) {
+        RF_CHECK(RF_HIP_CHECK(
+            rf_nemochonk_conv(x + t * c, weight, history[1], c, 1, out[1] + t * c, nullptr)));
+    }
+    RF_CHECK(same_bytes(out[0], out[1], PASS * c * sizeof(float)));
+    RF_CHECK(same_bytes(history[0], history[1], 3 * c * sizeof(float)));
+    for (size_t i = 0; i < 2; i++) {
+        release(out[i]);
+        release(history[i]);
+    }
+    release(weight);
+    release(x);
+}
+
+static void pass_delta(void)
+{
+    const size_t heads = 5;
+    const size_t mixed_token = heads * D * (1 + STEPS) + STEPS * heads * V;
+    const size_t gate_token = heads + STEPS * heads; /* alpha, then beta */
+    const size_t out_token = heads * V;
+    float *mixed = random_device(PASS * mixed_token, 210, 1.0f);
+    float *gates = random_device(PASS * gate_token, 211, 3.0f);
+    float *dt = random_device(heads, 212, 1.0f);
+    float *a = random_device(heads, 213, 0.5f);
+    float *state[2] = {random_device(heads * D * V, 214, 0.5f),
+                       random_device(heads * D * V, 214, 0.5f)};
+    float *out[2] = {upload(nullptr, PASS * out_token * sizeof(float)),
+                     upload(nullptr, PASS * out_token * sizeof(float))};
+    RF_CHECK(RF_HIP_CHECK(rf_nemochonk_delta(mixed, gates, gates + heads, gate_token, dt, a,
+                                             (uint32_t)heads, PASS, state[0], out[0], nullptr)));
+    for (size_t t = 0; t < PASS; t++) {
+        const float *g = gates + t * gate_token;
+        RF_CHECK(RF_HIP_CHECK(rf_nemochonk_delta(mixed + t * mixed_token, g, g + heads, gate_token,
+                                                 dt, a, (uint32_t)heads, 1, state[1],
+                                                 out[1] + t * out_token, nullptr)));
+    }
+    RF_CHECK(same_bytes(out[0], out[1], PASS * out_token * sizeof(float)));
+    RF_CHECK(same_bytes(state[0], state[1], heads * D * V * sizeof(float)));
+    for (size_t i = 0; i < 2; i++) {
+        release(out[i]);
+        release(state[i]);
+    }
+    release(a);
+    release(dt);
+    release(gates);
+    release(mixed);
+}
+
+static void pass_gate_norm(void)
+{
+    const size_t heads = 7;
+    const size_t dim = 100;
+    const size_t token = heads * dim;
+    float *x[2] = {random_device(PASS * token, 220, 2.0f), random_device(PASS * token, 220, 2.0f)};
+    float *gate = random_device(PASS * token, 221, 3.0f);
+    float *weight = random_device(token, 222, 1.5f);
+    RF_CHECK(RF_HIP_CHECK(rf_nemochonk_gate_norm(x[0], gate, weight, (uint32_t)heads, (uint32_t)dim,
+                                                 PASS, 1e-5f, nullptr)));
+    for (size_t t = 0; t < PASS; t++) {
+        RF_CHECK(RF_HIP_CHECK(rf_nemochonk_gate_norm(x[1] + t * token, gate + t * token, weight,
+                                                     (uint32_t)heads, (uint32_t)dim, 1, 1e-5f,
+                                                     nullptr)));
+    }
+    RF_CHECK(same_bytes(x[0], x[1], PASS * token * sizeof(float)));
+    release(weight);
+    release(gate);
+    release(x[1]);
+    release(x[0]);
+}
+
+static void pass_attention(void)
+{
+    const size_t heads = 3;
+    const size_t dim = 200;
+    const uint32_t seen = 30; /* the pass's first token's positions */
+    const size_t positions = seen + PASS - 1;
+    const size_t token = heads * dim;
+    uint16_t *kv = zalloc(2 * positions * dim * sizeof(uint16_t));
+    uint64_t seed = 230;
+    for (size_t i = 0; i < 2 * positions * dim; i++) {
+        kv[i] = rf_float_to_half(random_float(&seed, 1.0f));
+    }
+    uint16_t *k = upload(kv, 2 * positions * dim * sizeof(uint16_t));
+    const uint16_t *v = k + positions * dim;
+    float *q = random_device(PASS * token, 231, 1.0f);
+    float *scores = upload(nullptr, heads * PASS * positions * sizeof(float));
+    float *out[2] = {upload(nullptr, PASS * token * sizeof(float)),
+                     upload(nullptr, PASS * token * sizeof(float))};
+    const float scale = 1.0f / sqrtf((float)dim);
+    RF_CHECK(RF_HIP_CHECK(rf_nemochonk_attention(q, k, v, seen, (uint32_t)heads, (uint32_t)dim,
+                                                 PASS, scale, scores, out[0], nullptr)));
+    for (uint32_t t = 0; t < PASS; t++) {
+        RF_CHECK(RF_HIP_CHECK(rf_nemochonk_attention(q + t * token, k, v, seen + t, (uint32_t)heads,
+                                                     (uint32_t)dim, 1, scale, scores,
+                                                     out[1] + t * token, nullptr)));
+    }
+    RF_CHECK(same_bytes(out[0], out[1], PASS * token * sizeof(float)));
+    release(out[1]);
+    release(out[0]);
+    release(scores);
+    release(q);
+    release(k);
+    free(kv);
+}
+
+static void pass_route(void)
+{
+    const uint32_t experts = 300;
+    const uint32_t used = 7;
+    float *logits = random_device(PASS * experts, 240, 4.0f);
+    float *bias = random_device(experts, 241, 0.5f);
+    float *probs[2] = {upload(nullptr, PASS * experts * sizeof(float)),
+                       upload(nullptr, PASS * experts * sizeof(float))};
+    int32_t *ids[2] = {upload(nullptr, PASS * used * sizeof(int32_t)),
+                       upload(nullptr, PASS * used * sizeof(int32_t))};
+    float *weights[2] = {upload(nullptr, PASS * used * sizeof(float)),
+                         upload(nullptr, PASS * used * sizeof(float))};
+    RF_CHECK(RF_HIP_CHECK(
+        rf_nemochonk_route(logits, bias, experts, used, false, PASS, probs[0], ids[0], nullptr)));
+    RF_CHECK(RF_HIP_CHECK(rf_nemochonk_route_weights(probs[0], experts, ids[0], used, PASS, 3.16f,
+                                                     weights[0], nullptr)));
+    for (size_t t = 0; t < PASS; t++) {
+        float *p = probs[1] + t * experts;
+        int32_t *i = ids[1] + t * used;
+        RF_CHECK(RF_HIP_CHECK(rf_nemochonk_route(logits + t * experts, bias, experts, used, false,
+                                                 1, p, i, nullptr)));
+        RF_CHECK(RF_HIP_CHECK(rf_nemochonk_route_weights(p, experts, i, used, 1, 3.16f,
+                                                         weights[1] + t * used, nullptr)));
+    }
+    RF_CHECK(same_bytes(probs[0], probs[1], PASS * experts * sizeof(float)));
+    RF_CHECK(same_bytes(ids[0], ids[1], PASS * used * sizeof(int32_t)));
+    RF_CHECK(same_bytes(weights[0], weights[1], PASS * used * sizeof(float)));
+    for (size_t i = 0; i < 2; i++) {
+        release(weights[i]);
+        release(ids[i]);
+        release(probs[i]);
+    }
+    release(bias);
+    release(logits);
+}
+
+/* A pass of tokens gives each the bits it gets in a pass of its own, the recurrent states
+ * (convolution, delta rule) carried from token to token. */
+RF_TEST(a_pass_gives_each_token_the_bits_it_gets_alone)
+{
+    require_gpu();
+    pass_conv();
+    pass_delta();
+    pass_gate_norm();
+    pass_attention();
+    pass_route();
 }

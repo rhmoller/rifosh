@@ -3,9 +3,13 @@
 
 /*
  * Launchers for the GPU kernels of the NemoChonk forward pass (rf_nemochonk_forward.c) that the
- * shared ones (rf_ops.h, rf_kernels.h) do not cover, for one token. Every pointer is a device
- * pointer; every function only enqueues work on `stream` and returns the launch's error
- * (hipErrorInvalidValue, launching nothing, for arguments outside the limits given).
+ * shared ones (rf_ops.h, rf_kernels.h) do not cover. Every pointer is a device pointer; every
+ * function only enqueues work on `stream` and returns the launch's error (hipErrorInvalidValue,
+ * launching nothing, for arguments outside the limits given).
+ *
+ * Those that take `tokens` run a pass of consecutive tokens, each token's values after the
+ * last's, and give each token the bits it gets in a pass of its own. The others work on
+ * values a token's are side by side with (n of them, for all the pass's tokens).
  *
  * Where llama.cpp's CPU backend rounds in a particular order, these round in the same order,
  * so that its golden dumps can be matched closely; sums may be added in another order. Names
@@ -53,16 +57,18 @@ enum {
                                                const float *update, uint32_t n, hipStream_t stream);
 
 /*
- * GDP's short convolution of one token ("SSM_CONV", then "SILU"): per channel c,
+ * GDP's short convolution ("SSM_CONV", then "SILU"): per channel c of each token,
  *   out[c] = silu(sum_j weight[4 c + j] * w_j),  w = (history[3 c .. 3 c + 2], x[c])
- * the taps added in order. Then history[3 c ..] = w_1 .. w_3.
+ * the taps added in order. Then history[3 c ..] = w_1 .. w_3, for the next token. x and out
+ * hold `channels` values a token.
  */
 [[nodiscard]] hipError_t rf_nemochonk_conv(const float *x, const float *weight, float *history,
-                                           uint32_t channels, float *out, hipStream_t stream);
+                                           uint32_t channels, uint32_t tokens, float *out,
+                                           hipStream_t stream);
 
 /*
- * GDP's delta rule for one token, `heads` heads. mixed is the convolution's output, laid out
- * as llama.cpp views it (D = RF_NEMOCHONK_DELTA_DIM, V = RF_NEMOCHONK_DELTA_VALUE, H = heads):
+ * GDP's delta rule, `heads` heads. mixed is the convolution's output, laid out as llama.cpp
+ * views it (D = RF_NEMOCHONK_DELTA_DIM, V = RF_NEMOCHONK_DELTA_VALUE, H = heads):
  *   q of head h     mixed[h D ..]
  *   k of step s     mixed[H D + s H D + h D ..]
  *   v of step s     mixed[4 H D + s H V + h V ..]
@@ -71,48 +77,58 @@ enum {
  * the decay g = softplus(alpha + dt_bias) * a. Three updates of the state S (D rows by V
  * columns, row-major, a head after another), the decay on the first only:
  *   S *= exp(g) (step 0);  d_j = (v_j - sum_i S_ij k_i) beta;  S_ij += k_i d_j
- * Then out[h V + j] = sum_i S_ij q_i / sqrt(D).
+ * Then out[h V + j] = sum_i S_ij q_i / sqrt(D). A token's mixed is 4 H D + 3 H V floats on
+ * from the last's, its alpha and beta gate_token floats, its out H V.
  */
 [[nodiscard]] hipError_t rf_nemochonk_delta(const float *mixed, const float *alpha,
-                                            const float *beta, const float *dt_bias, const float *a,
-                                            uint32_t heads, float *state, float *out,
+                                            const float *beta, size_t gate_token,
+                                            const float *dt_bias, const float *a, uint32_t heads,
+                                            uint32_t tokens, float *state, float *out,
                                             hipStream_t stream);
 
 /*
- * GDP's gated norm, in place: per head h of dim values (dim at most 256),
+ * GDP's gated norm, in place: per head h of dim values (dim at most 256) of each token,
  *   y = x * silu(gate);  x = rms_norm(y, eps) * weight      (weight: heads x dim)
+ * x and gate hold heads x dim values a token.
  */
 [[nodiscard]] hipError_t rf_nemochonk_gate_norm(float *x, const float *gate, const float *weight,
-                                                uint32_t heads, uint32_t dim, float eps,
-                                                hipStream_t stream);
+                                                uint32_t heads, uint32_t dim, uint32_t tokens,
+                                                float eps, hipStream_t stream);
 
 /*
- * Attention with one KV head over `positions` cached positions (1 or more), each query head
- * its own softmax: out[h dim + d] = sum_p softmax_p(scale q_h . k_p) v_p[d], in f32. k and v
- * hold dim f16 values a position, as llama.cpp's cache keeps them; q stays f32, as in its
- * CPU flash attention (rounding it to f16 put kqv_out 1.6e-4 off its dump, where f32 is
- * 2.7e-5). dim at most 256. scores is scratch of heads x positions floats.
+ * Attention with one KV head, each query head its own softmax: token t of the pass sees the
+ * first positions + t cached positions (positions 1 or more),
+ *   out[h dim + d] = sum_p softmax_p(scale q_h . k_p) v_p[d], in f32.
+ * k and v hold dim f16 values a position, as llama.cpp's cache keeps them; q stays f32, as in
+ * its CPU flash attention (rounding it to f16 put kqv_out 1.6e-4 off its dump, where f32 is
+ * 2.7e-5). q and out hold heads x dim values a token; dim at most 256. scores is scratch of
+ * heads x tokens x (positions + tokens - 1) floats.
  */
 [[nodiscard]] hipError_t rf_nemochonk_attention(const float *q, const uint16_t *k,
                                                 const uint16_t *v, uint32_t positions,
-                                                uint32_t heads, uint32_t dim, float scale,
-                                                float *scores, float *out, hipStream_t stream);
+                                                uint32_t heads, uint32_t dim, uint32_t tokens,
+                                                float scale, float *scores, float *out,
+                                                hipStream_t stream);
 
 /*
  * The router's choice ("ffn_moe_probs", "ffn_moe_topk"): probs = sigmoid(logits); the `used`
  * largest of probs + bias (or of logits + bias, bias_on_logits) into ids, largest first, the
- * lower index first among equals. experts at most 1024, used at most 16.
+ * lower index first among equals. experts at most 1024, used at most 16. logits and probs
+ * hold experts values a token, ids used.
  */
 [[nodiscard]] hipError_t rf_nemochonk_route(const float *logits, const float *bias,
                                             uint32_t experts, uint32_t used, bool bias_on_logits,
-                                            float *probs, int32_t *ids, hipStream_t stream);
+                                            uint32_t tokens, float *probs, int32_t *ids,
+                                            hipStream_t stream);
 
 /*
  * The chosen experts' weights ("ffn_moe_weights_scaled"): w_i = probs[ids[i]] / max(sum,
- * 2^-14) * scale, the sum of the used weights added in double. used at most 16.
+ * 2^-14) * scale, the sum of the used weights added in double. used at most 16. probs hold
+ * experts values a token, ids and weights used.
  */
-[[nodiscard]] hipError_t rf_nemochonk_route_weights(const float *probs, const int32_t *ids,
-                                                    uint32_t used, float scale, float *weights,
+[[nodiscard]] hipError_t rf_nemochonk_route_weights(const float *probs, uint32_t experts,
+                                                    const int32_t *ids, uint32_t used,
+                                                    uint32_t tokens, float scale, float *weights,
                                                     hipStream_t stream);
 
 /* The FFNs' activation, in place: x = relu(limit * tanh(x * (1 / limit)))^2. */

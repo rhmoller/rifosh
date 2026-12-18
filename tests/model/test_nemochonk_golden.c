@@ -4,7 +4,7 @@
  * intermediate tensor the pass traces is compared with llama.cpp's tensor of the same name,
  * block and token, and the greedy next token of each step must match.
  *
- * Three runs: each op fed llama.cpp's inputs (teacher forcing) with its input rounding, which
+ * The runs: each op fed llama.cpp's inputs (teacher forcing) with its input rounding, which
  * should match each op to float rounding; free running with the rounding; and in f32, as
  * rifosh runs by default, which drifts further but must still pick the same tokens.
  *
@@ -16,6 +16,7 @@
 #include "rf_gpu.h"
 #include "rf_nemochonk.h"
 #include "rf_nemochonk_forward.h"
+#include "rf_ops.h"
 #include "rf_tensor_file.h"
 #include "rf_test.h"
 
@@ -47,7 +48,9 @@ struct name_stats {
 struct run {
     const struct golden *g;
     int step;
-    size_t token; /* index within the step */
+    size_t first;  /* the pass's first token, within the step */
+    uint32_t pass; /* the pass's tokens */
+    size_t token;  /* the token compared, within the step */
     struct name_stats names[MAX_NAMES];
     size_t n_names;
     float *host;  /* RF_NEMOCHONK_VOCAB floats */
@@ -102,9 +105,8 @@ static const void *golden_column(struct run *r, const char *name, int layer, siz
     return (const uint8_t *)t->data + column * count * sizeof(float);
 }
 
-static void compare(void *ctx, const char *name, int layer, void *data, size_t count)
+static void compare_token(struct run *r, const char *name, int layer, void *data, size_t count)
 {
-    struct run *r = ctx;
     struct name_stats *s = stats_for(r, name);
     if (s == nullptr) {
         return;
@@ -158,6 +160,19 @@ static void compare(void *ctx, const char *name, int layer, void *data, size_t c
     rf_tensor_free(&t);
 }
 
+/* A traced tensor of `tokens` tokens: the pass's last ones (all, or only the last for the
+ * output of a prefill pass), each compared with its own column. */
+static void compare(void *ctx, const char *name, int layer, void *data, size_t count,
+                    uint32_t tokens)
+{
+    struct run *r = ctx;
+    const size_t per = count / tokens;
+    for (uint32_t t = 0; t < tokens; t++) {
+        r->token = r->first + r->pass - tokens + t;
+        compare_token(r, name, layer, (float *)data + t * per, per);
+    }
+}
+
 static void print_stats(const char *title, const struct run *r)
 {
     printf("  %s\n", title);
@@ -174,13 +189,15 @@ static void print_stats(const char *title, const struct run *r)
     }
 }
 
-/* Feeds the dump's steps; checks every step's greedy token. */
+/* Feeds the dump's steps, a token a pass or (prefill) a step a pass; checks every step's greedy
+ * token. */
 static void run_golden(const struct rf_nemochonk_model *m, const struct golden *g, struct run *r,
-                       bool rounding)
+                       bool rounding, bool prefill)
 {
     struct rf_nemochonk_forward *f = nullptr;
     const struct rf_nemochonk_forward_options o = {
         .max_context = 64,
+        .max_tokens = 16,
         .llama_rounding = rounding,
         .trace = compare,
         .trace_ctx = r,
@@ -198,10 +215,24 @@ static void run_golden(const struct rf_nemochonk_model *m, const struct golden *
     for (int step = 0; step < g->steps; step++) {
         r->step = step;
         int32_t token = -1;
-        for (size_t i = 0; i < g->input_tokens[step]; i++) {
-            r->token = i;
-            const bool last = i + 1 == g->input_tokens[step];
-            if (!RF_CHECK(rf_nemochonk_forward_token(f, g->tokens[step][i], last ? logits : nullptr,
+        const size_t n = g->input_tokens[step];
+        int32_t ids[16];
+        RF_REQUIRE(n <= sizeof ids / sizeof ids[0]);
+        for (size_t i = 0; i < n; i++) {
+            ids[i] = (int32_t)g->tokens[step][i];
+        }
+        if (prefill) {
+            r->first = 0;
+            r->pass = (uint32_t)n;
+            if (!RF_CHECK(rf_nemochonk_forward_prefill(f, ids, (uint32_t)n, logits, &token))) {
+                goto done;
+            }
+        }
+        for (size_t i = 0; i < n && !prefill; i++) {
+            r->first = i;
+            r->pass = 1;
+            const bool last = i + 1 == n;
+            if (!RF_CHECK(rf_nemochonk_forward_token(f, ids[i], last ? logits : nullptr,
                                                      last ? &token : nullptr))) {
                 goto done;
             }
@@ -244,6 +275,26 @@ static const struct golden *load_golden(void)
                                "a dump of NemoChonk Nano by tools/golden.sh");
 }
 
+static void check_ops(const struct run *r)
+{
+    RF_CHECK_UINT_EQ(r->n_names, 11);
+    for (size_t i = 0; i < r->n_names; i++) {
+        const struct name_stats *s = &r->names[i];
+        RF_CHECK_UINT_EQ(s->missing, 0);
+        RF_CHECK_UINT_EQ(s->topk_mismatches, 0);
+        if (strcmp(s->name, "ffn_moe_topk") == 0) {
+            continue;
+        }
+        RF_CHECK(s->compared > 0);
+        if (strcmp(s->name, "kqv_out") == 0) {
+            RF_CHECK(s->worst < 1e-4);
+        } else if (!RF_CHECK(s->worst < 1e-2 && s->above <= s->compared / 10)) {
+            printf("    %s: %zu above 1e-5, worst %.3g at %s\n", s->name, s->above, s->worst,
+                   s->where);
+        }
+    }
+}
+
 /*
  * Every op on llama.cpp's inputs: each traced tensor is compared, then replaced by
  * llama.cpp's. With its input rounding emulated, an op should match to float rounding.
@@ -261,24 +312,22 @@ RF_TEST(every_op_matches_llama_cpp_on_its_inputs)
     const struct rf_nemochonk_model *m = load_model();
     RF_REQUIRE(g != nullptr && m != nullptr);
     static struct run r = {.force = true, .tight = 1e-5};
-    run_golden(m, g, &r, true);
+    run_golden(m, g, &r, true, false);
     print_stats("llama.cpp's rounding, each op fed llama.cpp's inputs", &r);
-    RF_CHECK_UINT_EQ(r.n_names, 11);
-    for (size_t i = 0; i < r.n_names; i++) {
-        const struct name_stats *s = &r.names[i];
-        RF_CHECK_UINT_EQ(s->missing, 0);
-        RF_CHECK_UINT_EQ(s->topk_mismatches, 0);
-        if (strcmp(s->name, "ffn_moe_topk") == 0) {
-            continue;
-        }
-        RF_CHECK(s->compared > 0);
-        if (strcmp(s->name, "kqv_out") == 0) {
-            RF_CHECK(s->worst < 1e-4);
-        } else if (!RF_CHECK(s->worst < 1e-2 && s->above <= s->compared / 10)) {
-            printf("    %s: %zu above 1e-5, worst %.3g at %s\n", s->name, s->above, s->worst,
-                   s->where);
-        }
-    }
+    check_ops(&r);
+}
+
+/* The same with each step's tokens in one pass: the prompt's 6 tokens attend to each other,
+ * and the convolutions and delta rules go through them, within the pass. */
+RF_TEST(a_prompt_pass_matches_llama_cpp_on_its_inputs)
+{
+    const struct golden *g = load_golden();
+    const struct rf_nemochonk_model *m = load_model();
+    RF_REQUIRE(g != nullptr && m != nullptr);
+    static struct run r = {.force = true, .tight = 1e-5};
+    run_golden(m, g, &r, true, true);
+    print_stats("llama.cpp's rounding, each op fed llama.cpp's inputs, a step a pass", &r);
+    check_ops(&r);
 }
 
 /* Free running, each token's choices of experts against llama.cpp's: a near tie between two
@@ -304,7 +353,7 @@ RF_TEST(forward_with_llama_rounding_picks_llama_cpp_tokens)
     const struct rf_nemochonk_model *m = load_model();
     RF_REQUIRE(g != nullptr && m != nullptr);
     static struct run r = {.tight = 1e-2};
-    run_golden(m, g, &r, true);
+    run_golden(m, g, &r, true, false);
     print_stats("llama.cpp's rounding, free running", &r);
     check_experts(&r);
 }
@@ -315,7 +364,67 @@ RF_TEST(forward_in_f32_picks_llama_cpp_tokens)
     const struct rf_nemochonk_model *m = load_model();
     RF_REQUIRE(g != nullptr && m != nullptr);
     static struct run r = {.tight = 1e-2};
-    run_golden(m, g, &r, false);
+    run_golden(m, g, &r, false, false);
     print_stats("f32, free running", &r);
     check_experts(&r);
+}
+
+/* n tokens' logits from a pass of one token each, or batches of `batch` (0: a prefill of all,
+ * which gives only the last's). */
+static bool logits_of(const struct rf_nemochonk_model *m, const int32_t *tokens, uint32_t n,
+                      uint32_t batch, float *logits)
+{
+    const struct rf_nemochonk_forward_options o = {.max_context = 64, .max_tokens = 16};
+    struct rf_nemochonk_forward *f = nullptr;
+    if (!RF_CHECK(rf_nemochonk_forward_create(m, &o, &f))) {
+        return false;
+    }
+    bool ok = true;
+    if (batch == 0) {
+        ok = rf_nemochonk_forward_prefill(f, tokens, n,
+                                          logits + (size_t)(n - 1) * RF_NEMOCHONK_VOCAB, nullptr);
+    }
+    for (uint32_t t0 = 0; t0 < n && batch > 0 && ok; t0 += batch) {
+        const uint32_t count = n - t0 < batch ? n - t0 : batch;
+        ok = rf_nemochonk_forward_batch(f, tokens + t0, count,
+                                        logits + (size_t)t0 * RF_NEMOCHONK_VOCAB, nullptr);
+    }
+    rf_nemochonk_forward_free(f);
+    return RF_CHECK(ok);
+}
+
+/* A batch gives each token the bits it gets in a pass of its own, as speculative decoding's
+ * check of a draft needs; so does a prefill pass, for its last token. In f32, the default. */
+RF_TEST(a_batch_gives_each_token_the_bits_it_gets_alone)
+{
+    const struct rf_nemochonk_model *m = load_model();
+    RF_REQUIRE(m != nullptr);
+    /* "The capital of France is" and llama.cpp's three next tokens (the golden dump's) */
+    const int32_t tokens[] = {1, 2599, 9056, 1398, 10188, 1460, 13125, 1046, 3339};
+    enum : uint32_t {
+        N = sizeof tokens / sizeof tokens[0]
+    };
+    const size_t bytes = (size_t)N * RF_NEMOCHONK_VOCAB * sizeof(float);
+    float *alone = calloc(1, bytes);
+    float *other = calloc(1, bytes);
+    RF_REQUIRE(alone != nullptr && other != nullptr);
+    if (logits_of(m, tokens, N, 1, alone)) {
+        const uint32_t batches[] = {RF_BATCH_MAX, 3, 0};
+        for (size_t b = 0; b < sizeof batches / sizeof batches[0]; b++) {
+            memset(other, 0, bytes);
+            if (!logits_of(m, tokens, N, batches[b], other)) {
+                continue;
+            }
+            const uint32_t from = batches[b] == 0 ? N - 1 : 0;
+            const size_t row = RF_NEMOCHONK_VOCAB * sizeof(float);
+            for (uint32_t t = from; t < N; t++) {
+                if (!RF_CHECK_MEM_EQ(other + (size_t)t * RF_NEMOCHONK_VOCAB,
+                                     alone + (size_t)t * RF_NEMOCHONK_VOCAB, row)) {
+                    printf("    batches of %u: token %u differs\n", batches[b], t);
+                }
+            }
+        }
+    }
+    free(other);
+    free(alone);
 }
