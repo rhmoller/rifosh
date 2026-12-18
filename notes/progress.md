@@ -601,6 +601,12 @@ launches a token), is kept in [the entry](2026-12-11-architecture-leftovers.md#4
   (`rf_moe_matvec_mxfp4_grouped`, each token's bits): a batch of 4 47.3 to 41.8 ms, drafted
   decode 52.2 to 55.3 tok/s on code, 49.5 to 52.6 on prose, 42.6 to 44.4 on a chat story,
   the same text. [Entry](2026-12-18-nemochonk-batch-experts.md).
+- **NemoChonk's expert kernels faster** (branch `nemochonk`): the MXFP4 down gave each lane of
+  a wave its own 512 bytes of f32 input; a unit of neighbouring rows to neighbouring lanes
+  shares them, the same bits: down + sum 167.7 to 200 GB/s, a grouped batch of 4 164.7 to 189.7,
+  the up 188 to 195.5 (a tile without a second round). Inkling's kernels unchanged. Decode
+  29.8 to 29.1-29.5 ms a token (34.3 tok/s), drafted 57.5-57.9 on code, 54.6-54.9 on prose,
+  46.0 on a chat story. [Entry](2026-12-18-nemochonk-expert-kernels.md).
 
 ## Next
 

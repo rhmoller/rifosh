@@ -271,8 +271,9 @@ The plan is [2026-12-17](2026-12-17-nemochonk-nano-plan.md); what is done, in
   launch: 1037 launches a token to 732, 31.4-31.8 ms to 29.8. **Done**
   ([launches](2026-12-18-nemochonk-launches.md)). Left: the MoE block's tail at ~150 GB/s
   (the routed norm, the shared expert's relu^2 and the add before the write are launches of
-  their own), the routed experts' down at ~150-166 GB/s, the F32 router as 64 workgroups.
-  **Not tried.** ([launches](2026-12-18-nemochonk-launches.md#open))
+  their own), the F32 router as 64 workgroups. **Not tried.**
+  ([launches](2026-12-18-nemochonk-launches.md#open)) The routed experts' kernels: 166-188
+  to 195-200 GB/s. **Done** ([expert kernels](2026-12-18-nemochonk-expert-kernels.md))
 - **DSA**: past 2048 positions llama.cpp's attention keeps the indexer's top 2048 and this
   one keeps all; the indexer's tensors are loaded and checked, not used. Needs a long golden
   dump. **Not tried.**
@@ -295,9 +296,9 @@ The plan is [2026-12-17](2026-12-17-nemochonk-nano-plan.md); what is done, in
   **Done** ([drafter](2026-12-18-nemochonk-drafter.md)).
 - **The drafted round**: profiled; the drafter is ~1.5 ms a step, the rest the model's batch,
   where the routed experts were 13.6 of the 16.3 ms 3 more tokens add. Grouped: a batch of 4
-  41.8 ms, code 55.3 tok/s. Left: the F32 router a launch a token (~0.3 ms a token of a
-  batch), the expert kernels' bandwidth (the grouped MXFP4 kernel at 250 VGPRs). **Not
-  tried.**
+  41.8 ms, code 55.3 tok/s; its kernel by row, 189.7 GB/s, code 57.5-57.9
+  ([expert kernels](2026-12-18-nemochonk-expert-kernels.md)). Left: the F32 router a launch a
+  token (~0.3 ms a token of a batch). **Not tried.**
   ([batch experts](2026-12-18-nemochonk-batch-experts.md#open))
 - **Context tokens in the drafter's short vocabulary** (the first 32768 ids cover 80-87% of
   tokens, with the prompt's own 93-97%), and the drafter on sampled and agent requests.
