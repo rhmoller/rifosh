@@ -56,12 +56,12 @@
 #                             drafter's (defaults cpu-france, cpu-qsa and cpu-mtp in
 #                             ~/models/qwen4-35b-a3b/golden, when they exist; the README says
 #                             how to write them)
-#   RIFOSH_SKIP_BENCH=1       leave out the benchmark comparison (e.g. on a busy machine)
-
-set -uo pipefail
 #   RIFOSH_NEMOCHONK=FILE     NemoChonk Nano for its model tests: the first of the two files of
 #                             NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE (default in
 #                             ~/models/nemochonk, when it exists)
+#   RIFOSH_SKIP_BENCH=1       leave out the benchmark comparison (e.g. on a busy machine)
+
+set -uo pipefail
 cd "$(dirname "$0")/.."
 # $EPOCHREALTIME uses the locale's decimal separator; the arithmetic below needs a point.
 export LC_NUMERIC=C
@@ -125,6 +125,7 @@ model_default() { # VARIABLE -f|-d PATH
 }
 inkling=$HOME/models/inkling2
 qwen4=$HOME/models/qwen4-35b-a3b
+nemochonk=$HOME/models/nemochonk/NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE
 model_default RIFOSH_GOLDEN_DIR -d "$inkling/golden/q4km-cpu-france"
 model_default RIFOSH_GOLDEN_LONG_DIR -d "$inkling/golden/long"
 model_default RIFOSH_MODEL -f \
@@ -137,6 +138,7 @@ model_default RIFOSH_QWEN4_QSA_GOLDEN_DIR -d "$qwen4/golden/cpu-qsa"
 model_default RIFOSH_QWEN4_MTP_GOLDEN_DIR -d "$qwen4/golden/cpu-mtp"
 model_default RIFOSH_QWEN4_DFLASH -f "$qwen4/Qwen4-35B-A3B-DFlash2-BF16.gguf"
 model_default RIFOSH_QWEN4_DFLASH_GOLDEN_DIR -d "$qwen4/golden/cpu-dflash2"
+model_default RIFOSH_NEMOCHONK -f "$nemochonk/NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-00001-of-00002.gguf"
 
 results=()
 failed=0
@@ -159,7 +161,6 @@ registers_note() {
         fi
     done <"$registers"
 }
-nemochonk=$HOME/models/nemochonk/NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE
 
 summary() {
     printf '\n\033[1mSummary (%s%s)\033[0m\n' "$tier" "$( ((changed)) && echo ", changed tests only")"
@@ -172,7 +173,6 @@ summary() {
         printf '  (some model tests did not run: not set, and not where its default is: %s)\n' \
             "${missing[*]}"
     fi
-model_default RIFOSH_NEMOCHONK -f "$nemochonk/NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-00001-of-00002.gguf"
     registers_note
     printf '  %s s in all\n' "$(seconds_since "$started")"
 }
