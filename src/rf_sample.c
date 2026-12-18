@@ -140,6 +140,53 @@ static int32_t argmax(const float *logits, uint32_t n)
     return 0;
 }
 
+/*
+ * e^x for x <= 0, as the weights of logits below the max are: within an ulp of libm's exp, 0
+ * below -708 (where libm's is subnormal or 0; the sums it goes into are at least 1), NaN for
+ * NaN. Its own, with no branch or call, so that a loop of it vectorizes: libm's exp over a
+ * vocabulary of 262144 took 0.94 ms of a draw's 1.22 (notes/2026-12-18-sampler-and-drafts.md).
+ * 2^k times e^r for |r| <= ln 2 / 2, e^r by its Taylor series to r^13 (the next term below
+ * 2^-60).
+ */
+static double exp_nonpositive(double x)
+{
+    const double c = x >= -708.0 ? x : -708.0; /* NaN too, so that k below is a number */
+    const double k = floor(c * 0x1.71547652b82fep0 + 0.5); /* c / ln 2, rounded */
+    const double r = (c - k * 0x1.62e42fefa3800p-1) - k * 0x1.ef35793c76730p-45; /* ln 2's parts */
+    static const double taylor[] = {1.0 / 6227020800.0,
+                                    1.0 / 479001600.0,
+                                    1.0 / 39916800.0,
+                                    1.0 / 3628800.0,
+                                    1.0 / 362880.0,
+                                    1.0 / 40320.0,
+                                    1.0 / 5040.0,
+                                    1.0 / 720.0,
+                                    1.0 / 120.0,
+                                    1.0 / 24.0,
+                                    1.0 / 6.0,
+                                    0.5,
+                                    1.0,
+                                    1.0};
+    double e = taylor[0];
+    for (size_t i = 1; i < sizeof taylor / sizeof taylor[0]; i++) {
+        e = e * r + taylor[i];
+    }
+    const uint64_t bits = (uint64_t)((int64_t)k + 1023) << 52; /* 2^k: k is -1022 to 0 */
+    double scale;
+    memcpy(&scale, &bits, sizeof scale);
+    const double below = x != x ? x : 0.0; /* NaN stays NaN */
+    return x >= -708.0 ? e * scale : below;
+}
+
+/* weights[i] = e^((cand[i].logit - max) / t), apart from the sums so that it vectorizes */
+static void weigh(double *weights, const struct rf_sample_candidate *cand, uint32_t n, float max,
+                  double t)
+{
+    for (uint32_t i = 0; i < n; i++) {
+        weights[i] = exp_nonpositive((double)(cand[i].logit - max) / t);
+    }
+}
+
 static uint32_t bucket_of(float max, float logit)
 {
     const float d = (max - logit) * (float)BUCKETS_PER_NAT;
@@ -215,7 +262,7 @@ static uint32_t top_p_cut(const struct rf_sample_candidate *cand, uint32_t n, fl
 {
     double cum = 0.0;
     for (uint32_t i = 0; i < n; i++) {
-        cum += exp((double)(cand[i].logit - max)) / z;
+        cum += exp_nonpositive((double)(cand[i].logit - max)) / z;
         if (cum >= (double)top_p) {
             return i + 1;
         }
@@ -245,9 +292,10 @@ static uint32_t top_k(struct rf_sampler *s, const float *logits, float max)
     if (s->p.top_p >= 1.0f) {
         return n;
     }
+    weigh(s->weights, s->cand, n, max, 1.0);
     double z = 0.0;
     for (uint32_t i = 0; i < n; i++) {
-        z += exp((double)(s->cand[i].logit - max));
+        z += s->weights[i];
     }
     return top_p_cut(s->cand, n, max, z, s->p.top_p);
 }
@@ -265,6 +313,57 @@ static uint32_t min_p_cut(const struct rf_sample_candidate *cand, uint32_t n, fl
     return keep < n ? keep : n;
 }
 
+/* Whether no filter is asked for: every token a candidate. */
+static bool unfiltered(const struct rf_sampler *s)
+{
+    return (s->p.top_k == 0 || s->p.top_k >= s->n_vocab) && s->p.top_p >= 1.0f &&
+           s->p.min_p <= 0.0f;
+}
+
+/*
+ * The draw with no filter: every token weighed where it is (a NaN logit 0). No order is needed
+ * and no candidates are gathered, so that each pass over the vocabulary vectorizes: at 262144
+ * tokens the gather and the weights of the gathered took 0.30 ms of 0.32. (Min-p alone keeps
+ * the gather: it weighs only the few it keeps.) The total is summed in LANES running sums, the
+ * draw's search in order; the two differ only by the sums' rounding, as before.
+ */
+static int32_t draw_unfiltered(struct rf_sampler *s, const float *logits, float max, double u01)
+{
+    const uint32_t n = s->n_vocab;
+    const double t = (double)s->p.temperature;
+    double *w = s->weights;
+    for (uint32_t i = 0; i < n; i++) {
+        w[i] = logits[i] >= -INFINITY ? exp_nonpositive((double)(logits[i] - max) / t) : 0.0;
+    }
+    double lane[LANES] = {0};
+    uint32_t i = 0;
+    for (; i + LANES <= n; i += LANES) {
+        for (uint32_t j = 0; j < LANES; j++) {
+            lane[j] += w[i + j];
+        }
+    }
+    double z = 0.0;
+    for (; i < n; i++) {
+        z += w[i];
+    }
+    for (uint32_t j = 0; j < LANES; j++) {
+        z += lane[j];
+    }
+    const double u = u01 * z;
+    double cum = 0.0;
+    uint32_t last = 0; /* the last token weighed, if rounding takes the draw past them all */
+    for (i = 0; i < n; i++) {
+        if (w[i] > 0.0) {
+            cum += w[i];
+            last = i;
+            if (u < cum) {
+                return (int32_t)i;
+            }
+        }
+    }
+    return (int32_t)last;
+}
+
 /*
  * The candidates in s->cand, most probable first: top-k, then top-p of what top-k kept (of all
  * tokens without it), then min-p. Each keeps a prefix of the sorted logits, so only the buckets
@@ -277,7 +376,7 @@ static uint32_t candidates(struct rf_sampler *s, const float *logits, float max)
     uint32_t n = 0;
     if (!by_k && !by_p) {
         /* no prefix to find: min-p alone is a threshold, and the draw needs no order */
-        const float floor = s->p.min_p > 0.0f ? max + logf(s->p.min_p) : -INFINITY;
+        const float floor = max + logf(s->p.min_p);
         for (uint32_t i = 0; i < s->n_vocab; i++) {
             if (logits[i] >= floor) {
                 s->cand[n++] = (struct rf_sample_candidate){.logit = logits[i], .id = (int32_t)i};
@@ -290,11 +389,14 @@ static uint32_t candidates(struct rf_sampler *s, const float *logits, float max)
     if (by_k) { /* top-p then works on the k kept */
         n = top_k(s, logits, max);
     } else {
+        double *w = s->weights; /* the logits' weights, apart so that they vectorize */
+        for (uint32_t i = 0; i < s->n_vocab; i++) {
+            w[i] = exp_nonpositive((double)(logits[i] - max));
+        }
         double total = 0.0;
         for (uint32_t i = 0; i < s->n_vocab; i++) {
-            const double w = exp((double)(logits[i] - max));
-            mass[bucket_of(max, logits[i])] += w;
-            total += w;
+            mass[bucket_of(max, logits[i])] += w[i];
+            total += w[i];
         }
         n = gather(s, logits, max, bucket_reaching(mass, (double)s->p.top_p * total));
         n = top_p_cut(s->cand, n, max, total, s->p.top_p);
@@ -312,16 +414,17 @@ int32_t rf_sample(struct rf_sampler *s, float *logits)
     const float max = logits[best];
     /* one draw per token, however many candidates: a seed repeats whatever the filters cut */
     const double u01 = rf_sampler_uniform(s);
+    if (unfiltered(s)) {
+        return draw_unfiltered(s, logits, max, u01);
+    }
     const uint32_t n = candidates(s, logits, max);
     if (n <= 1) {
         return n == 1 ? s->cand[0].id : best;
     }
+    weigh(s->weights, s->cand, n, max, (double)s->p.temperature);
     double z = 0.0;
-    const double t = (double)s->p.temperature;
     for (uint32_t i = 0; i < n; i++) {
-        const double w = exp((double)(s->cand[i].logit - max) / t);
-        s->weights[i] = w;
-        z += w;
+        z += s->weights[i];
     }
     const double u = u01 * z;
     double cum = 0.0;

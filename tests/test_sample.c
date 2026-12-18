@@ -81,6 +81,24 @@ RF_TEST(temperature_one_follows_the_softmax)
     }
 }
 
+RF_TEST(no_filter_never_draws_a_nan_or_minus_infinity)
+{
+    /* the draw with no filter weighs every logit where it is: those two weigh nothing, even
+     * last, where rounding could take a draw past the rest */
+    float logits[24];
+    for (int i = 0; i < 24; i++) {
+        logits[i] = (float)(i % 3);
+    }
+    logits[1] = NAN; /* (not 0: argmax takes a NaN there for the max) */
+    logits[5] = -INFINITY;
+    logits[22] = NAN;
+    logits[23] = -INFINITY;
+    uint32_t hits[24];
+    histogram(rf_sample_defaults(), logits, 24, hits);
+    RF_CHECK_UINT_EQ(hits[1] + hits[5] + hits[22] + hits[23], 0);
+    RF_CHECK(hits[20] > 0); /* the last that can come out does */
+}
+
 RF_TEST(top_p_keeps_the_token_that_crosses)
 {
     float logits[4];
@@ -332,6 +350,9 @@ static void check_against_reference(struct rf_sample_params p)
 RF_TEST(draws_match_a_full_sort_reference)
 {
     check_against_reference((struct rf_sample_params){.temperature = 1.0f, .top_p = 1.0f});
+    /* the weights' exponents down to -2700: most underflow to 0, in libm's exp and the
+     * sampler's own */
+    check_against_reference((struct rf_sample_params){.temperature = 0.02f, .top_p = 1.0f});
     check_against_reference((struct rf_sample_params){.temperature = 0.7f, .top_p = 0.9f});
     check_against_reference(
         (struct rf_sample_params){.temperature = 1.0f, .top_p = 0.95f, .top_k = 20});
