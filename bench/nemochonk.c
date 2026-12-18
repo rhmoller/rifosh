@@ -1,0 +1,238 @@
+/*
+ * Decode-shaped benchmark of NemoChonk Nano's kernels, on weights the size and format of the
+ * MXFP4_MOE file's. So far its latent experts:
+ *
+ *   bench_nemochonk [--tokens N] [--json]
+ *
+ *   moe_up        the routed experts' up (MXFP4, 4096 rows of the 768-wide latent), one
+ *                 shared input, through rf_moe_matvec_mxfp4
+ *   moe_down_sum  their down (MXFP4, 768 rows of 4096), an input per expert, with the router
+ *                 weights' sum on the output (rf_moe_matvec_sum_mxfp4)
+ *
+ * Per token each part runs once for each of the 28 MoE layers, with 10 distinct random experts.
+ * A layer holds 32 experts, not the model's 512 (3.0 GB in all, not 44.6 GiB): a token reads
+ * 10 of them in each of 28 layers, 935 MB, so no expert is read twice a token and the 32 MiB
+ * cache holds none from one token to the next. Reports effective read bandwidth and time per
+ * token; the ceiling is the ~240 GB/s of bench_bandwidth.
+ *
+ * Weight values are random bytes with scales 2^-10 .. 2^-1: the kernels' speed does not depend
+ * on them, and their correctness is tested in tests/gpu/test_moe_matvec.c and test_moe_fused.c.
+ */
+
+#include "rf_gpu.h"
+#include "rf_kernels.h"
+#include "rf_quant.h"
+
+#include <hip/hip_runtime_api.h>
+
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+enum {
+    LAYERS = 28,      /* MoE layers */
+    EXPERTS = 32,     /* a layer's, here */
+    USED = 10,        /* experts a token */
+    LATENT = 768,     /* the experts' input and output width */
+    EXPERT_FF = 4096, /* their hidden width */
+    MAX_TOKENS = 1000,
+};
+
+struct buffers {
+    uint8_t *up[LAYERS];
+    uint8_t *down[LAYERS];
+    size_t up_stride;
+    size_t down_stride;
+    int32_t *ids;  /* MAX_TOKENS x LAYERS x USED distinct experts a layer */
+    float *latent; /* LATENT */
+    float *hidden; /* USED x EXPERT_FF */
+    float *router; /* USED */
+    float *out;    /* USED x EXPERT_FF */
+    hipEvent_t start;
+    hipEvent_t stop;
+};
+
+static uint64_t splitmix64(uint64_t *state)
+{
+    uint64_t x = (*state += 0x9e3779b97f4a7c15ULL);
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    return x ^ (x >> 31);
+}
+
+/* Random MXFP4 blocks with scales 2^-10 .. 2^-1, uploaded. */
+static bool mxfp4_weights(uint8_t **device, size_t bytes, uint64_t *state)
+{
+    uint8_t *host = malloc(bytes);
+    if (host == nullptr) {
+        return false;
+    }
+    for (size_t i = 0; i < bytes; i++) {
+        host[i] = (uint8_t)splitmix64(state);
+    }
+    for (size_t b = 0; b < bytes; b += RF_MXFP4_BLOCK_BYTES) {
+        host[b] = (uint8_t)(118 + host[b] % 10);
+    }
+    const bool ok = RF_HIP_CHECK(hipMalloc((void **)device, bytes)) &&
+                    RF_HIP_CHECK(hipMemcpy(*device, host, bytes, hipMemcpyHostToDevice));
+    free(host);
+    return ok;
+}
+
+static bool zeros(float **device, size_t n)
+{
+    return RF_HIP_CHECK(hipMalloc((void **)device, n * sizeof(float))) &&
+           RF_HIP_CHECK(hipMemset(*device, 0, n * sizeof(float)));
+}
+
+static bool setup(struct buffers *b)
+{
+    b->up_stride = (size_t)EXPERT_FF * rf_qtype_row_bytes(RF_MXFP4, LATENT);
+    b->down_stride = (size_t)LATENT * rf_qtype_row_bytes(RF_MXFP4, EXPERT_FF);
+    uint64_t state = 0x4E43;
+    bool ok = true;
+    for (int l = 0; ok && l < LAYERS; l++) {
+        ok = mxfp4_weights(&b->up[l], EXPERTS * b->up_stride, &state) &&
+             mxfp4_weights(&b->down[l], EXPERTS * b->down_stride, &state);
+    }
+    enum : size_t {
+        IDS = (size_t)MAX_TOKENS * LAYERS * USED
+    };
+    int32_t *ids = malloc(IDS * sizeof *ids);
+    if (ids == nullptr) {
+        return false;
+    }
+    for (size_t at = 0; at < IDS; at += USED) {
+        bool taken[EXPERTS] = {false};
+        for (size_t j = 0; j < USED; j++) {
+            uint32_t e = (uint32_t)(splitmix64(&state) % EXPERTS);
+            while (taken[e]) {
+                e = (e + 1) % EXPERTS;
+            }
+            taken[e] = true;
+            ids[at + j] = (int32_t)e;
+        }
+    }
+    ok = ok && RF_HIP_CHECK(hipMalloc((void **)&b->ids, IDS * sizeof *ids)) &&
+         RF_HIP_CHECK(hipMemcpy(b->ids, ids, IDS * sizeof *ids, hipMemcpyHostToDevice)) &&
+         zeros(&b->latent, LATENT) && zeros(&b->hidden, (size_t)USED * EXPERT_FF) &&
+         zeros(&b->router, USED) && zeros(&b->out, (size_t)USED * EXPERT_FF) &&
+         RF_HIP_CHECK(hipEventCreate(&b->start)) && RF_HIP_CHECK(hipEventCreate(&b->stop));
+    free(ids);
+    return ok;
+}
+
+static const int32_t *token_ids(const struct buffers *b, unsigned token, int layer)
+{
+    return b->ids + ((size_t)(token % MAX_TOKENS) * LAYERS + (size_t)layer) * USED;
+}
+
+static bool moe_up(const struct buffers *b, unsigned token)
+{
+    bool ok = true;
+    for (int l = 0; ok && l < LAYERS; l++) {
+        ok = RF_HIP_CHECK(rf_moe_matvec_mxfp4(b->up[l], b->up_stride, EXPERT_FF, LATENT,
+                                              token_ids(b, token, l), USED, b->latent, 0, b->out,
+                                              nullptr));
+    }
+    return ok;
+}
+
+static bool moe_down_sum(const struct buffers *b, unsigned token)
+{
+    bool ok = true;
+    for (int l = 0; ok && l < LAYERS; l++) {
+        ok = RF_HIP_CHECK(rf_moe_matvec_sum_mxfp4(b->down[l], b->down_stride, LATENT, EXPERT_FF,
+                                                  token_ids(b, token, l), b->router, USED,
+                                                  b->hidden, b->out, nullptr));
+    }
+    return ok;
+}
+
+struct part {
+    const char *name;
+    bool (*run)(const struct buffers *, unsigned token);
+    double bytes; /* of weights a token reads */
+    double us;    /* a token */
+};
+
+/* Times `tokens` tokens of a part after a few to warm up. */
+static bool time_part(const struct buffers *b, struct part *p, unsigned tokens)
+{
+    bool ok = true;
+    for (unsigned t = 0; ok && t < 3; t++) {
+        ok = p->run(b, t);
+    }
+    float ms = 0.0f;
+    ok = ok && RF_HIP_CHECK(hipEventRecord(b->start, nullptr));
+    for (unsigned t = 0; ok && t < tokens; t++) {
+        ok = p->run(b, 3 + t);
+    }
+    ok = ok && RF_HIP_CHECK(hipEventRecord(b->stop, nullptr)) &&
+         RF_HIP_CHECK(hipEventSynchronize(b->stop)) &&
+         RF_HIP_CHECK(hipEventElapsedTime(&ms, b->start, b->stop));
+    p->us = 1e3 * (double)ms / (double)tokens;
+    return ok;
+}
+
+static bool parse_args(int argc, char **argv, unsigned *tokens, bool *json)
+{
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--json") == 0) {
+            *json = true;
+        } else if (strcmp(argv[i], "--tokens") == 0 && i + 1 < argc) {
+            char *end = nullptr;
+            const unsigned long n = strtoul(argv[++i], &end, 10);
+            if (*end != '\0' || n == 0 || n > MAX_TOKENS) {
+                (void)fputs("--tokens must be 1..1000\n", stderr);
+                return false;
+            }
+            *tokens = (unsigned)n;
+        } else {
+            (void)fputs("usage: bench_nemochonk [--tokens N] [--json]\n", stderr);
+            return false;
+        }
+    }
+    return true;
+}
+
+int main(int argc, char **argv)
+{
+    unsigned tokens = 100;
+    bool json = false;
+    if (!parse_args(argc, argv, &tokens, &json)) {
+        return EXIT_FAILURE;
+    }
+    if (!rf_gpu_available()) {
+        return RF_EXIT_SKIP;
+    }
+    static struct buffers b; /* (device memory is the process's to give back) */
+    if (!setup(&b)) {
+        return EXIT_FAILURE;
+    }
+    struct part parts[] = {
+        {"moe_up", moe_up, (double)((size_t)LAYERS * USED * b.up_stride), 0.0},
+        {"moe_down_sum", moe_down_sum, (double)((size_t)LAYERS * USED * b.down_stride), 0.0},
+    };
+    for (size_t i = 0; i < sizeof parts / sizeof parts[0]; i++) {
+        if (!time_part(&b, &parts[i], tokens)) {
+            return EXIT_FAILURE;
+        }
+    }
+    for (size_t i = 0; i < sizeof parts / sizeof parts[0]; i++) {
+        const struct part *p = &parts[i];
+        const double gbps = p->bytes / (p->us * 1e-6) / 1e9;
+        (void)fprintf(stderr, "%-14s %7.1f MiB a token, %8.1f us a token, %6.1f GB/s\n", p->name,
+                      p->bytes / (1 << 20), p->us, gbps);
+        if (json) {
+            printf("{\"name\": \"nemochonk.%s.gbps\", \"value\": %.2f, \"unit\": \"GB/s\", "
+                   "\"better\": \"higher\"}\n"
+                   "{\"name\": \"nemochonk.%s.us_per_token\", \"value\": %.1f, \"unit\": "
+                   "\"us\", \"better\": \"lower\"}\n",
+                   p->name, gbps, p->name, p->us);
+        }
+    }
+    return EXIT_SUCCESS;
+}

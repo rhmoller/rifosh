@@ -197,6 +197,8 @@ inline __device__ float dot_i8x4(uint32_t v, float4 x)
 
 struct q8_0_pair {
     static constexpr unsigned words = 17; // 68 bytes
+    static constexpr unsigned weights = pair_weights;
+    static constexpr unsigned fixed_pairs = 18; // compiled for k = 1152, the stock model's down
 
     // w: the pair; x: its 64 inputs.
     __device__ static float dot(const uint32_t *w, const float4 *x)
@@ -242,6 +244,8 @@ inline __device__ float q5_0_block(uint32_t d_bits, uint32_t h, const uint32_t q
 
 struct q5_0_pair {
     static constexpr unsigned words = 11; // 44 bytes
+    static constexpr unsigned weights = pair_weights;
+    static constexpr unsigned fixed_pairs = 18;
 
     __device__ static float dot(const uint32_t *w, const float4 *x)
     {
@@ -251,6 +255,66 @@ struct q5_0_pair {
         const uint32_t qs_b[4] = {w[7], w[8], w[9], w[10]};
         return q5_0_block(w[0], shift16(w[0], w[1]), qs_a, x) +
                q5_0_block(w[5] >> 16, w[6], qs_b, x + 8);
+    }
+};
+
+// The 4 bytes that start n bytes into w (n known at compile time).
+inline __device__ uint32_t bytes_at(const uint32_t *w, unsigned n)
+{
+    const unsigned word = n / 4;
+    const unsigned shift = 8 * (n % 4);
+    return shift == 0 ? w[word] : (w[word] >> shift) | (w[word + 1] << (32 - shift));
+}
+
+// Twice the E2M1 values of the 4 nibbles v & 0x0F0F0F0F (rf_quant.h's MXFP4 table), as 4
+// signed bytes: two byte permutes look the codes up in the table's positive and negative
+// halves (registers, not memory: no table indexed by a variable), and bit 3 of each code picks
+// between them, as ggml's HIP kernels do.
+inline __device__ uint32_t e2m1_doubled_bytes(uint32_t v)
+{
+    constexpr uint32_t positive_low = 0x03020100U;  // codes 0-3: 0, 1, 2, 3
+    constexpr uint32_t positive_high = 0x0C080604U; // codes 4-7: 4, 6, 8, 12
+    constexpr uint32_t negative_low = 0xFDFEFF00U;  // codes 8-11: 0, -1, -2, -3
+    constexpr uint32_t negative_high = 0xF4F8FAFCU; // codes 12-15: -4, -6, -8, -12
+    const uint32_t index = v & 0x07070707U;
+    const uint32_t positive = __builtin_amdgcn_perm(positive_high, positive_low, index);
+    const uint32_t negative = __builtin_amdgcn_perm(negative_high, negative_low, index);
+    const uint32_t sign = ((v >> 3) & 0x01010101U) * 0xFFU; // 0xFF where bit 3 is set
+    return (negative & sign) | (positive & ~sign);
+}
+
+// The E8M0 scale of an MXFP4 block, halved as ggml's (the table holds twice the values):
+// 2^(e - 128), subnormal for e < 2.
+inline __device__ float e8m0_half(uint32_t e)
+{
+    return __uint_as_float(e < 2 ? 0x00200000U << e : (e - 1) << 23);
+}
+
+// Four MXFP4 blocks (17 bytes each: the scale's byte, then 16 bytes of codes, weight j in the
+// low nibble of byte j and weight 16 + j in its high nibble): 68 bytes, as a Q8_0 pair.
+struct mxfp4_quad {
+    static constexpr unsigned words = 17;
+    static constexpr unsigned weights = 128;
+    static constexpr unsigned fixed_pairs = 0; // none: every k at run time
+
+    // w: the quad; x: its 128 inputs.
+    __device__ static float dot(const uint32_t *w, const float4 *x)
+    {
+        float total = 0.0f;
+#pragma unroll
+        for (unsigned b = 0; b < 4; b++) {
+            const unsigned at = 17 * b;
+            float low = 0.0f;
+            float high = 0.0f;
+#pragma unroll
+            for (unsigned j = 0; j < 4; j++) {
+                const uint32_t v = bytes_at(w, at + 1 + 4 * j);
+                low += dot_i8x4(e2m1_doubled_bytes(v), x[8 * b + j]);
+                high += dot_i8x4(e2m1_doubled_bytes(v >> 4), x[8 * b + 4 + j]);
+            }
+            total += e8m0_half((w[at / 4] >> (8 * (at % 4))) & 0xFFU) * (low + high);
+        }
+        return total;
     }
 };
 

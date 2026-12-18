@@ -544,9 +544,6 @@ launches a token), is kept in [the entry](2026-12-11-architecture-leftovers.md#4
   theirs; between a reply's tokens it waits for no client (one that read nothing stopped a
   reply 30 s and more); it answers `Expect: 100-continue` (curl's bodies past 1 MiB waited
   1.01 s, now 0.055). [Entry](2026-12-12-serve-hardening.md).
-
-## Next
-
 - **NemoChonk Nano begun** (branch `nemochonk`): in llama.cpp on the box it decodes at 34.7
   tok/s on Vulkan (26.9 on HIP), prompts at 670 (320); its GGUF's chat template is a stub
   that drops tools. A golden dump; MXFP4 in `rf_quant`, checked against gguf-py; Tekken's
@@ -559,6 +556,14 @@ launches a token), is kept in [the entry](2026-12-11-architecture-leftovers.md#4
   up to 37% faster than clang 22's plans under clang 24; `bench/baseline.json` written again
   (prefill parts 9-19% faster from the compiler). The system clang's spill list is gone.
   [Entry](2026-12-18-clang24.md).
+- **MXFP4 expert kernels** (branch `nemochonk`): four MXFP4 blocks are a Q8_0 pair's 68
+  bytes, so MXFP4 takes the pairs' decode kernels (an output per expert, and the router's
+  sum); its codes decoded by byte permutes, 75 -> 203 GB/s. `bench_nemochonk`: up 188, down
+  with the sum 167 GB/s over 28 layers, 5.3 ms a token. Inkling's and Qwen4's kernels
+  unchanged. [Entry](2026-12-18-nemochonk-mxfp4.md).
+
+## Next
+
 What comes first. Everything else left open is in [backlog.md](backlog.md).
 
 1. Cheaper rounds: on the code prompt a round is ~44 ms for 4.1 tokens, the target's batch

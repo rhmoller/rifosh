@@ -3,8 +3,8 @@
  *
  *   rf_moe_matvec_situ_q4_k    gate+up with SITU on its output; reference rf_matvec_ref of
  *                              the gate and up rows, then rf_situ
- *   rf_moe_matvec_sum_q8_0/q5_0  down with the router-weighted sum on its output; reference
- *                              rf_moe_matvec_sum_ref
+ *   rf_moe_matvec_sum_q8_0/q5_0/mxfp4  down with the router-weighted sum on its output;
+ *                              reference rf_moe_matvec_sum_ref
  *
  * Outputs are pre-filled with NaN, so an unwritten value fails.
  */
@@ -58,6 +58,10 @@ static void fill_blocks(enum rf_qtype type, uint8_t *dst, size_t bytes, size_t h
         }
         for (size_t i = 0; i < block_bytes; i++) {
             block[i] = (uint8_t)splitmix64(&state);
+        }
+        if (type == RF_MXFP4) { /* an E8M0 scale, 2^-10 .. 2^-1 (halved as ggml's) */
+            block[0] = (uint8_t)(118 + splitmix64(&state) % 10);
+            continue;
         }
         for (size_t i = 0; i < halves; i++) {
             const uint64_t r = splitmix64(&state);
@@ -272,6 +276,7 @@ struct sum_format {
 
 static const struct sum_format sum_q8_0 = {RF_Q8_0, rf_moe_matvec_sum_q8_0, "q8_0"};
 static const struct sum_format sum_q5_0 = {RF_Q5_0, rf_moe_matvec_sum_q5_0, "q5_0"};
+static const struct sum_format sum_mxfp4 = {RF_MXFP4, rf_moe_matvec_sum_mxfp4, "mxfp4"};
 
 struct sum_case {
     const char *name;
@@ -410,6 +415,43 @@ RF_TEST(sum_q5_0_matches_reference)
     run_sum_cases(&sum_q5_0);
 }
 
+/* MXFP4, whose unit is 128 weights: the cases above with k a multiple of 128. */
+RF_TEST(sum_mxfp4_matches_reference)
+{
+    require_gpu();
+    const int32_t latent_ids[] = {8, 0, 3, 5, 1, 7, 2, 6, 9, 4};
+    /* ten router weights that sum to the latent MoE's scale of 3.16 */
+    const float latent_router[] = {0.52f, 0.44f, 0.38f, 0.33f, 0.30f,
+                                   0.28f, 0.27f, 0.24f, 0.21f, 0.19f};
+    const int32_t repeated[] = {1, 1, 0};
+    const float odd_router[] = {0.5f, -2.0f, 0.0f};
+    const int32_t one[] = {1};
+    const float unit[] = {1.0f};
+    const int32_t two[] = {1, 0};
+    const float pair[] = {3.0f, 5.0f};
+    /* 32 experts at k = 4096: 33 floats each a row, so 15 rows fit LDS, not 32 */
+    int32_t many[32];
+    float many_router[32];
+    for (int i = 0; i < 32; i++) {
+        many[i] = i % 3;
+        many_router[i] = 0.25f * (float)(i % 5) - 0.5f;
+    }
+    const struct sum_case cases[] = {
+        /* a latent MoE's down: 10 experts, 768 rows of 4096 */
+        {"latent shape", 10, 768, 4096, 10, latent_ids, latent_router, false},
+        {"small", 2, 37, 384, 3, repeated, odd_router, false},
+        {"single", 2, 33, 128, 1, one, unit, false},
+        /* No fixture case: its edge blocks' scales (up to 2^126) overflow float, and whether a
+         * weighted sum of such rows is inf or finite depends on the order of its additions.
+         * test_moe_matvec runs the fixture's blocks; two experts with weights 3 and 5 here. */
+        {"two", 2, 64, 768, 2, two, pair, false},
+        {"narrow tile", 3, 70, 4096, 32, many, many_router, false},
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        run_sum_case(&sum_mxfp4, &cases[i]);
+    }
+}
+
 /*
  * The products are added in order of expert. With one expert three times and weights 1e8,
  * -1e8, 1, in order the first two cancel exactly and leave d * 1 = d. In any other order d
@@ -474,6 +516,7 @@ RF_TEST(sum_adds_experts_in_order)
     require_gpu();
     check_sum_order(&sum_q8_0);
     check_sum_order(&sum_q5_0);
+    check_sum_order(&sum_mxfp4);
 }
 
 /* --- argument checks ----------------------------------------------------------------------- */
@@ -519,6 +562,18 @@ RF_TEST(bad_arguments_are_rejected_without_launching)
         e = sums[i](w, 64, 2, 64, ids, f, 0, f, f, nullptr);
         RF_CHECK_INT_EQ(e, success);
     }
+    e = rf_moe_matvec_sum_mxfp4(w, 68, 2, 64, ids, f, 1, f, f, nullptr);
+    RF_CHECK_INT_EQ(e, invalid); /* k not a multiple of 128 */
+    e = rf_moe_matvec_sum_mxfp4(w + 1, 68, 2, 128, ids, f, 1, f, f, nullptr);
+    RF_CHECK_INT_EQ(e, invalid); /* weights not 4-byte aligned */
+    e = rf_moe_matvec_sum_mxfp4(w, 17, 2, 128, ids, f, 1, f, f, nullptr);
+    RF_CHECK_INT_EQ(e, invalid); /* expert stride not a multiple of 4 */
+    e = rf_moe_matvec_sum_mxfp4(w, 68, 2, 128, ids, f, 1, f + 1, f, nullptr);
+    RF_CHECK_INT_EQ(e, invalid); /* x not 16-byte aligned */
+    e = rf_moe_matvec_sum_mxfp4(w, 68, 2, 4096, ids, f, 500, f, f, nullptr);
+    RF_CHECK_INT_EQ(e, invalid); /* one row of partials for 500 experts exceeds LDS */
+    e = rf_moe_matvec_sum_mxfp4(w, 68, 0, 128, ids, f, 1, f, f, nullptr);
+    RF_CHECK_INT_EQ(e, success);
     RF_CHECK(RF_HIP_CHECK(hipDeviceSynchronize()));
     (void)RF_HIP_CHECK(hipFree(mem));
 }

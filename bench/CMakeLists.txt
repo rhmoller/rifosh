@@ -32,6 +32,9 @@ target_link_libraries(bench_ops PRIVATE rifosh_gpu rifosh_core)
 rifosh_add_bench(qwen4 qwen4.c)
 target_link_libraries(bench_qwen4 PRIVATE rifosh_gpu rifosh_core)
 
+rifosh_add_bench(nemochonk nemochonk.c)
+target_link_libraries(bench_nemochonk PRIVATE rifosh_gpu rifosh_core)
+
 # Needs the model file, so not a tools/bench.sh benchmark.
 add_executable(bench_forward forward.c)
 target_link_libraries(bench_forward PRIVATE rifosh_options rifosh_gpu rifosh_core)

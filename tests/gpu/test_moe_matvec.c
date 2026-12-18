@@ -30,11 +30,21 @@ struct format {
     size_t halves;       /* f16 fields at the start of each block */
     size_t weight_align; /* required alignment of weights and expert_stride */
     uint32_t k_multiple; /* k must be a positive multiple of this */
+    /* MXFP4: the block's first byte, its E8M0 scale, is e_low + a random 0 .. e_span - 1 */
+    unsigned e_low;
+    unsigned e_span;    /* 0: no such byte */
+    double input_scale; /* inputs are this times a random -2 .. 2 */
 };
 
-static const struct format q4_k = {RF_Q4_K, rf_moe_matvec_q4_k, "q4_k", 2, 16, 256};
-static const struct format q8_0 = {RF_Q8_0, rf_moe_matvec_q8_0, "q8_0", 1, 4, 64};
-static const struct format q5_0 = {RF_Q5_0, rf_moe_matvec_q5_0, "q5_0", 1, 4, 64};
+static const struct format q4_k = {RF_Q4_K, rf_moe_matvec_q4_k, "q4_k", 2, 16, 256, 0, 0, 1.0};
+static const struct format q8_0 = {RF_Q8_0, rf_moe_matvec_q8_0, "q8_0", 1, 4, 64, 0, 0, 1.0};
+static const struct format q5_0 = {RF_Q5_0, rf_moe_matvec_q5_0, "q5_0", 1, 4, 64, 0, 0, 1.0};
+/* scales 2^-10 .. 2^-1 (halved as ggml's: the codes are twice the values) */
+static const struct format mxfp4 = {RF_MXFP4, rf_moe_matvec_mxfp4, "mxfp4", 0, 4, 128, 118, 10,
+                                    1.0};
+/* only the subnormal scales, e 0 and 1 (2^-128 and 2^-127), with inputs to match */
+static const struct format mxfp4_tiny = {RF_MXFP4, rf_moe_matvec_mxfp4, "mxfp4", 0, 4, 128, 0, 2,
+                                         0x1p100};
 
 static uint64_t splitmix64(uint64_t *state)
 {
@@ -98,6 +108,9 @@ static void fill_weights(const struct format *f, const struct case_buffers *h, u
         for (size_t i = 0; i < f->halves; i++) {
             const uint16_t d = random_scale_half(&state);
             memcpy(block + 2 * i, &d, 2);
+        }
+        if (f->e_span > 0) {
+            block[0] = (uint8_t)(f->e_low + splitmix64(&state) % f->e_span);
         }
     }
 }
@@ -187,7 +200,8 @@ static void run_case(const struct moe_case *c, bool use_fixture)
                      fixture_size / rf_qtype_block_bytes(f->type));
         uint64_t state = 0xC0FFEE;
         for (size_t i = 0; i < h.x_count; i++) {
-            h.x[i] = (float)((double)(splitmix64(&state) >> 11) * 0x1p-53 * 4.0 - 2.0);
+            h.x[i] = (float)(((double)(splitmix64(&state) >> 11) * 0x1p-53 * 4.0 - 2.0) *
+                             f->input_scale);
         }
         check_case(c, &h);
     }
@@ -208,6 +222,7 @@ static void require_gpu(void)
 }
 
 static const int32_t eight_ids[8] = {11, 3, 0, 15, 7, 12, 1, 9};
+static const int32_t ten_ids[10] = {11, 3, 0, 15, 7, 12, 1, 9, 3, 14};
 static const int32_t repeated_ids[5] = {2, 2, 0, 4, 2};
 static const int32_t three_ids[3] = {1, 0, 2};
 static const int32_t two_ids[2] = {1, 0};
@@ -257,6 +272,22 @@ RF_TEST(q5_0_down)
     run_down_cases(&q5_0);
 }
 
+/*
+ * MXFP4 at the shapes of a latent MoE (10 of 16 experts): up 4096 rows of 768 from one shared
+ * input, down 768 rows of 4096 from an input each; then the common cases at k = 768, where a
+ * row is 6 units and a workgroup takes more rows, and a row too long for a full tile.
+ */
+RF_TEST(mxfp4_up_and_down)
+{
+    require_gpu();
+    run_case(&(struct moe_case){&mxfp4, 16, 4096, 768, 10, ten_ids, true}, false);
+    run_case(&(struct moe_case){&mxfp4, 16, 768, 4096, 10, ten_ids, false}, false);
+    run_common_cases(&mxfp4, 768);
+    run_case(&(struct moe_case){&mxfp4, 2, 20, 1000 * 128, 2, two_ids, true}, false);
+    /* Subnormal scales: among normal ones (the fixture) they are below the tolerance. */
+    run_case(&(struct moe_case){&mxfp4_tiny, 3, 41, 768, 3, three_ids, false}, false);
+}
+
 static void check_rejections(const struct format *f)
 {
     void *mem = nullptr;
@@ -304,10 +335,13 @@ RF_TEST(rejects_bad_arguments_without_launching)
     check_rejections(&q4_k);
     check_rejections(&q8_0);
     check_rejections(&q5_0);
+    check_rejections(&mxfp4);
     /* A row whose partials cannot fit in LDS even one row at a time. */
     const hipError_t too_long =
         rf_moe_matvec_q8_0(nullptr, 0, 1, 64 * 16385, nullptr, 1, nullptr, 0, nullptr, nullptr);
     RF_CHECK(too_long == hipErrorInvalidValue);
+    RF_CHECK(rf_moe_matvec_mxfp4(nullptr, 0, 1, 128 * 16385, nullptr, 1, nullptr, 0, nullptr,
+                                 nullptr) == hipErrorInvalidValue);
 }
 
 /* Host memory a test cannot go on without: failure aborts. */

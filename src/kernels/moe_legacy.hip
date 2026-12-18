@@ -1,10 +1,12 @@
 // Mixture-of-experts matrix-vector products with Q8_0 and Q5_0 weights (see rf_kernels.h,
-// rf_quant.h), ggml's "legacy" 32-weight formats, used by the stock model's ffn_down_exps.
+// rf_quant.h), ggml's "legacy" 32-weight formats, used by the stock model's ffn_down_exps, and
+// with MXFP4 weights, which take the same kernels.
 //
 // Their blocks (34 and 22 bytes) are only 2-byte aligned, but a pair of blocks (68 and 44
 // bytes, 64 weights) is a whole number of 4-byte words, so the unit of work is a pair. In a
 // pair, block B's fields are word-aligned; block A's sit 2 bytes off and are realigned with
-// one funnel shift per word.
+// one funnel shift per word. MXFP4's 17-byte blocks are byte-aligned; four of them (68 bytes,
+// 128 weights) are the unit, its "pair", realigned the same way.
 //
 // An expert's rows are contiguous, so a tile of rows is one contiguous run of pairs. Thread t
 // of a workgroup takes pairs t, t + 256, ... of the tile: neighbouring lanes read neighbouring
@@ -91,21 +93,22 @@ hipError_t launch(const uint8_t *weights, size_t expert_stride, uint32_t rows, u
                   const int32_t *ids, uint32_t n_ids, const float *x, size_t x_stride, float *y,
                   hipStream_t stream)
 {
-    if (k == 0 || k % pair_weights != 0 || k / pair_weights > max_partials ||
+    if (k == 0 || k % Pair::weights != 0 || k / Pair::weights > max_partials ||
         !aligned(weights, 4) || expert_stride % 4 != 0 || !aligned(x, 16) || x_stride % 4 != 0) {
         return hipErrorInvalidValue;
     }
     if (rows == 0 || n_ids == 0) {
         return hipSuccess;
     }
-    const uint32_t pairs = k / pair_weights;
-    const auto tile_rows =
-        static_cast<uint32_t>(std::min<size_t>(tile_rows_wanted, max_partials / pairs));
+    const uint32_t pairs = k / Pair::weights;
+    // short rows (MXFP4's 6 units at k = 768) take more of them, a unit for every thread
+    const auto tile_rows = static_cast<uint32_t>(std::min<size_t>(
+        std::max<size_t>(tile_rows_wanted, (threads + pairs - 1) / pairs), max_partials / pairs));
     const dim3 grid((rows + tile_rows - 1) / tile_rows, n_ids);
     const size_t lds = static_cast<size_t>(tile_rows) * pairs * sizeof(float);
 
-    if (pairs == 18) { // k = 1152, the model's expert feed-forward width
-        moe_matvec_pairs<Pair, 18><<<grid, threads, lds, stream>>>(
+    if (Pair::fixed_pairs != 0 && pairs == Pair::fixed_pairs) {
+        moe_matvec_pairs<Pair, Pair::fixed_pairs><<<grid, threads, lds, stream>>>(
             weights, expert_stride, rows, pairs, tile_rows, ids, x, x_stride, y);
     } else {
         moe_matvec_pairs<Pair, 0><<<grid, threads, lds, stream>>>(
@@ -119,11 +122,11 @@ hipError_t launch_sum(const uint8_t *weights, size_t expert_stride, uint32_t row
                       const int32_t *ids, const float *expert_weights, uint32_t n_ids,
                       const float *x, float *y, hipStream_t stream)
 {
-    if (k == 0 || k % pair_weights != 0 || !aligned(weights, 4) || expert_stride % 4 != 0 ||
+    if (k == 0 || k % Pair::weights != 0 || !aligned(weights, 4) || expert_stride % 4 != 0 ||
         !aligned(x, 16) || !aligned(expert_weights, 4)) {
         return hipErrorInvalidValue;
     }
-    const size_t pairs = k / pair_weights;
+    const size_t pairs = k / Pair::weights;
     const size_t per_row = static_cast<size_t>(n_ids) * (pairs + 1); // partials + weighted
     if (per_row > max_partials) {
         return hipErrorInvalidValue;
@@ -131,13 +134,19 @@ hipError_t launch_sum(const uint8_t *weights, size_t expert_stride, uint32_t row
     if (rows == 0 || n_ids == 0) {
         return hipSuccess;
     }
-    const auto tile_rows =
-        static_cast<uint32_t>(std::min(sum_tile_rows_wanted, max_partials / per_row));
+    size_t wanted = sum_tile_rows_wanted;
+    // fewer rows than give every compute unit a workgroup: halve the tile, down to 16. At 768
+    // rows of 4096 MXFP4 (10 experts), 32 rows (24 workgroups) ran at 150 GB/s, 16 at 177, 8
+    // at 172 (notes/2026-12-18-nemochonk-mxfp4.md).
+    while (wanted > 16 && (rows + wanted - 1) / wanted < min_workgroups) {
+        wanted /= 2;
+    }
+    const auto tile_rows = static_cast<uint32_t>(std::min(wanted, max_partials / per_row));
     const dim3 grid((rows + tile_rows - 1) / tile_rows, 1); // y: the token, here the only one
     const size_t lds = tile_rows * per_row * sizeof(float);
 
-    if (pairs == 18) { // k = 1152, the model's expert feed-forward width
-        moe_matvec_sum<Pair, 18><<<grid, threads, lds, stream>>>(
+    if (Pair::fixed_pairs != 0 && pairs == Pair::fixed_pairs) {
+        moe_matvec_sum<Pair, Pair::fixed_pairs><<<grid, threads, lds, stream>>>(
             weights, expert_stride, rows, static_cast<uint32_t>(pairs), tile_rows, ids,
             expert_weights, n_ids, x, y);
     } else {
@@ -158,11 +167,11 @@ hipError_t launch_grouped(const uint8_t *weights, size_t expert_stride, uint32_t
                           const rf_moe_groups *groups, uint32_t n_picks, const float *x, float *y,
                           hipStream_t stream)
 {
-    if (k == 0 || k % pair_weights != 0 || !aligned(weights, 4) || expert_stride % 4 != 0 ||
+    if (k == 0 || k % Pair::weights != 0 || !aligned(weights, 4) || expert_stride % 4 != 0 ||
         !aligned(x, 16) || n_picks > RF_MOE_MAX_PICKS || groups == nullptr) {
         return hipErrorInvalidValue;
     }
-    const size_t pairs = k / pair_weights;
+    const size_t pairs = k / Pair::weights;
     if (pairs * group_chunk > max_partials) {
         return hipErrorInvalidValue;
     }
@@ -177,8 +186,8 @@ hipError_t launch_grouped(const uint8_t *weights, size_t expert_stride, uint32_t
         std::min(std::max<size_t>(1, threads / pairs), max_partials / (pairs * group_chunk)));
     const dim3 grid((rows + tile_rows - 1) / tile_rows, n_picks);
     const size_t lds = size_t{group_chunk} * tile_rows * pairs * sizeof(float);
-    if (pairs == 18) {
-        moe_pairs_grouped<Pair, 18><<<grid, threads, lds, stream>>>(
+    if (Pair::fixed_pairs != 0 && pairs == Pair::fixed_pairs) {
+        moe_pairs_grouped<Pair, Pair::fixed_pairs><<<grid, threads, lds, stream>>>(
             weights, expert_stride, rows, static_cast<uint32_t>(pairs), tile_rows, groups, x, y);
     } else {
         moe_pairs_grouped<Pair, 0><<<grid, threads, lds, stream>>>(
@@ -271,4 +280,21 @@ extern "C" hipError_t rf_moe_matvec_q5_0(const uint8_t *weights, size_t expert_s
                                          hipStream_t stream)
 {
     return launch<q5_0_pair>(weights, expert_stride, rows, k, ids, n_ids, x, x_stride, y, stream);
+}
+
+extern "C" hipError_t rf_moe_matvec_mxfp4(const uint8_t *weights, size_t expert_stride,
+                                          uint32_t rows, uint32_t k, const int32_t *ids,
+                                          uint32_t n_ids, const float *x, size_t x_stride, float *y,
+                                          hipStream_t stream)
+{
+    return launch<mxfp4_quad>(weights, expert_stride, rows, k, ids, n_ids, x, x_stride, y, stream);
+}
+
+extern "C" hipError_t rf_moe_matvec_sum_mxfp4(const uint8_t *weights, size_t expert_stride,
+                                              uint32_t rows, uint32_t k, const int32_t *ids,
+                                              const float *expert_weights, uint32_t n_ids,
+                                              const float *x, float *y, hipStream_t stream)
+{
+    return launch_sum<mxfp4_quad>(weights, expert_stride, rows, k, ids, expert_weights, n_ids, x, y,
+                                  stream);
 }

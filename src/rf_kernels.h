@@ -51,6 +51,12 @@ extern "C" {
                                             uint32_t n_ids, const float *x, size_t x_stride,
                                             float *y, hipStream_t stream);
 
+/* MXFP4. k a positive multiple of 128; weights and expert_stride 4-byte aligned. */
+[[nodiscard]] hipError_t rf_moe_matvec_mxfp4(const uint8_t *weights, size_t expert_stride,
+                                             uint32_t rows, uint32_t k, const int32_t *ids,
+                                             uint32_t n_ids, const float *x, size_t x_stride,
+                                             float *y, hipStream_t stream);
+
 /*
  * The gate+up product with the SITU activation on its output (rf_moe.h): for each selected
  * expert, rows / 2 values
@@ -91,9 +97,10 @@ extern "C" {
  * x               n_ids inputs of k floats, one per expert (the SITU output); 16-byte aligned.
  * y               rows floats.
  *
- * k a positive multiple of 64, and one row's partial sums for all experts must fit a
- * workgroup's LDS: n_ids * (k / 64 + 1) <= 16384. Returns hipErrorInvalidValue, launching
- * nothing, otherwise; hipSuccess, launching nothing, if rows or n_ids is 0.
+ * k a positive multiple of 64 (MXFP4: 128, u = 128 below), and one row's partial sums for all
+ * experts must fit a workgroup's LDS: n_ids * (k / u + 1) <= 16384, u = 64. Returns
+ * hipErrorInvalidValue, launching nothing, otherwise; hipSuccess, launching nothing, if rows or
+ * n_ids is 0.
  */
 [[nodiscard]] hipError_t rf_moe_matvec_sum_q8_0(const uint8_t *weights, size_t expert_stride,
                                                 uint32_t rows, uint32_t k, const int32_t *ids,
@@ -104,6 +111,11 @@ extern "C" {
                                                 uint32_t rows, uint32_t k, const int32_t *ids,
                                                 const float *expert_weights, uint32_t n_ids,
                                                 const float *x, float *y, hipStream_t stream);
+
+[[nodiscard]] hipError_t rf_moe_matvec_sum_mxfp4(const uint8_t *weights, size_t expert_stride,
+                                                 uint32_t rows, uint32_t k, const int32_t *ids,
+                                                 const float *expert_weights, uint32_t n_ids,
+                                                 const float *x, float *y, hipStream_t stream);
 
 /*
  * Several dense Q4_K matrix-vector products in one launch (one row per output, no experts):

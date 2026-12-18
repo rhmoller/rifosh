@@ -1,9 +1,11 @@
 #ifndef RF_KERNELS_MOE_PAIRS_H
 #define RF_KERNELS_MOE_PAIRS_H
 
-// The device code of the Q8_0 and Q5_0 expert products (moe_legacy.hip, where the layout is
-// described), shared with the fused decode kernel (inkling_moe_decode.hip). Each kernel's work is a
-// function of its workgroup's coordinates (bx, by), as in moe_q4_k.h.
+// The device code of the Q8_0, Q5_0 and MXFP4 expert products (moe_legacy.hip, where the
+// layout is described), shared with the fused decode kernel (inkling_moe_decode.hip). Each
+// kernel's work is a function of its workgroup's coordinates (bx, by), as in moe_q4_k.h. The
+// unit of work, a "pair", is any Pair of quant_blocks.h: Pair::words words holding
+// Pair::weights weights (two Q8_0 or Q5_0 blocks, or four MXFP4 blocks).
 
 #include "moe_groups.h"
 #include "prim/math.h"
@@ -26,6 +28,8 @@ constexpr size_t tile_rows_wanted = 16;
 // 8 experts, 19.0 KiB of LDS. 4, 8, 16 and 32 rows all ran within 2 GB/s of each other
 // (bench_moe down_sum, 2026-12-04); 32 was ahead in both runs.
 constexpr size_t sum_tile_rows_wanted = 32;
+// The workgroups moe_matvec_sum wants at least: the GPU's 40 compute units.
+constexpr size_t min_workgroups = 40;
 
 // The workgroup's dynamic LDS; declared once, for both kernels.
 inline __device__ float *dynamic_lds()
@@ -63,7 +67,7 @@ __device__ void moe_matvec_pairs_body(unsigned bx, unsigned by, const uint8_t *w
             w[j] = p[j];
         }
         const unsigned pair = i % pairs;
-        partial[i] = Pair::dot(w, input + static_cast<size_t>(pair) * (pair_weights / 4));
+        partial[i] = Pair::dot(w, input + static_cast<size_t>(pair) * (Pair::weights / 4));
     }
     __syncthreads();
 
@@ -103,7 +107,7 @@ __device__ void moe_matvec_sum_body(unsigned bx, unsigned by, const uint8_t *wei
 {
     float *partial = dynamic_lds();
     const unsigned pairs = pairs_fixed > 0 ? pairs_fixed : pairs_per_row;
-    const unsigned k = pairs * pair_weights;
+    const unsigned k = pairs * Pair::weights;
     // token by: its own experts, weights, inputs and output row
     const size_t token = by;
     ids += token * n_ids;
@@ -135,7 +139,7 @@ __device__ void moe_matvec_sum_body(unsigned bx, unsigned by, const uint8_t *wei
         }
         const unsigned pair = local % pairs;
         const auto *input = reinterpret_cast<const float4 *>(x + static_cast<size_t>(e) * k);
-        partial[i] = Pair::dot(w, input + static_cast<size_t>(pair) * (pair_weights / 4));
+        partial[i] = Pair::dot(w, input + static_cast<size_t>(pair) * (Pair::weights / 4));
     }
     __syncthreads();
 
@@ -187,7 +191,7 @@ __device__ void tile_partials(const uint32_t *tile_words, unsigned count, unsign
             if (c < m) {
                 const auto *input =
                     reinterpret_cast<const float4 *>(x + static_cast<size_t>(pick[c]) * k +
-                                                     static_cast<size_t>(pair) * pair_weights);
+                                                     static_cast<size_t>(pair) * Pair::weights);
                 partial[c * count + i] = Pair::dot(w, input);
             }
         }
@@ -229,7 +233,7 @@ __device__ void moe_pairs_grouped_body(unsigned bx, unsigned by, const uint8_t *
     }
     float *partial = dynamic_lds();
     const unsigned pairs = pairs_fixed > 0 ? pairs_fixed : pairs_per_row;
-    const unsigned k = pairs * pair_weights;
+    const unsigned k = pairs * Pair::weights;
     const unsigned first_row = bx * tile_rows;
     const unsigned tile = min(tile_rows, rows - first_row);
     const unsigned count = tile * pairs;
