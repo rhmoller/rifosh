@@ -133,7 +133,9 @@ See [notes/2026-12-05-server.md](notes/2026-12-05-server.md).
 ## Requirements
 
 CMake 3.28+, Ninja, clang (with compiler-rt, clang-tidy, clang-format, llvm-cov), gcc, cppcheck,
-python3, jq, and ROCm in `/opt/rocm`. For golden dumps, a llama.cpp tree that runs the model,
+python3, jq, and ROCm 10.2 or later in `/opt/rocm` (its clang 24 builds everything with GPU
+code; the system clang builds the host-only presets and lends its clang-tidy, clang-format and
+llvm-cov). For golden dumps, a llama.cpp tree that runs the model,
 built with HIP (default `~/code/3rdparty/llama.cpp/build-hip`, with Inkling 2 support; for Qwen4,
 llama.cpp master through `LLAMA_CPP_DIR`).
 
@@ -159,17 +161,19 @@ cmake --workflow --preset asan
 
 | Preset | Compiler | GPU code | What it checks |
 |---|---|---|---|
-| `asan` | clang | yes | AddressSanitizer, LeakSanitizer and UBSan on host code. The everyday build. |
+| `asan` | ROCm clang | yes | AddressSanitizer, LeakSanitizer and UBSan on host code. The everyday build. |
 | `msan` | clang | no | MemorySanitizer: reads of uninitialised memory. |
 | `tsan` | clang | no | ThreadSanitizer: data races. |
 | `release` | ROCm clang | yes | The tests against optimised code; the benchmarks run from here. |
 | `gcc` | gcc + ROCm clang | yes | A second compiler's warnings plus `-fanalyzer` on C, optimised. |
-| `tidy` | clang | yes | clang-tidy (with the Clang Static Analyzer) on C and on HIP. |
-| `coverage` | clang | yes | llvm-cov instrumentation of host C; use `tools/coverage.sh`. |
+| `tidy` | ROCm clang | yes | clang-tidy (with the Clang Static Analyzer) on C and on HIP. |
+| `coverage` | ROCm clang | yes | llvm-cov instrumentation of host C; use `tools/coverage.sh`. |
 | `fuzz` | clang | no | libFuzzer with AddressSanitizer and UBSan; use `tools/fuzz.sh`. |
 
-"clang" is the system clang (23); "ROCm clang" is AMD's clang 22 in `/opt/rocm/lib/llvm`, the
-compiler llama.cpp's HIP build uses. Kernels are therefore built and tested by both.
+"clang" is the system clang (23); "ROCm clang" is AMD's clang 24 in `/opt/rocm/lib/llvm` (ROCm
+10.2), the compiler llama.cpp's HIP build uses. Every build with GPU code uses ROCm clang: the
+system clang cannot link ROCm 10.2's device libraries. Its tools that ROCm does not ship
+(clang-tidy, clang-format, llvm-cov) are the system's.
 
 Warnings are errors in every preset, and any sanitizer report fails the test that produced it.
 The Debug presets (`asan`, `tidy`, `coverage`) leave host code unoptimised but build kernels at
@@ -248,11 +252,8 @@ exception is a line with its reason, which fails once it is no longer needed.
 The summary also notes the kernels at 230 or more of the 256 VGPRs a wave has, which one small
 change or a new compiler can tip into spilling (`kernels.no_scratch` reads the kernels the
 build links and fails on any scratch), and names those new since the last run that checked
-the kernels: `build/release/kernel-registers.txt`. The Debug presets' kernels come from the
-system's clang, which spills where ROCm's does not: there the kernels with scratch must be
-the ones `tests/system_compiler_spills.txt` lists, no more and no fewer, so a change that
-makes another spill there is seen before it spills where it ships. After a compiler update
-the list is written again (`tools/no_scratch.sh --write-baseline`, as its header says).
+the kernels: `build/release/kernel-registers.txt`. No build's kernels may use scratch, the
+Debug presets' included.
 
 ## Golden references
 
@@ -471,10 +472,14 @@ instead.
 
 ## Toolchain notes
 
-- **Sanitizers with HIP need upstream clang.** ROCm's clang 22 registers string-literal
-  globals twice when ASan and UBSan are combined, and ASan then aborts every test with a
-  false `odr-violation`. The `asan` preset therefore compiles HIP with the system clang, which
-  targets gfx1151 against the same ROCm; CMake refuses a sanitizer build with ROCm's clang.
+- **Sanitizers with HIP need ROCm's clang 24.** Its clang 22 registered string-literal
+  globals twice when ASan and UBSan were combined, and ASan then aborted every test with a
+  false `odr-violation`; the `asan` preset used the system clang then. From ROCm 10.2 the
+  system clang (23) cannot link ROCm's device libraries, and ROCm's clang 24 has no such bug;
+  CMake refuses a sanitizer build with ROCm's clang before 24.
+- **Device code is generated file by file (`-fno-offload-lto`).** clang 24's offload driver
+  (the only one it has) links the device code with full LTO by default, and that pipeline put
+  40 of the 275 kernels in scratch, every MoE one among them.
 - **Sanitizer flags reach HIP files as `-Xarch_host`**, host side only.
 - **LeakSanitizer ignores the HSA runtime's own allocations** (`__lsan_default_suppressions` in
   `tests/rf_test.c`, so it applies when a test binary is run by hand too); it frees

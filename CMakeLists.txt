@@ -48,6 +48,11 @@ if(RIFOSH_HIP)
     # inkling_control.hip's kernels kept 8 bytes of scratch (tools/no_scratch.sh).
     target_compile_options(rifosh_options INTERFACE
         "$<$<AND:$<COMPILE_LANGUAGE:HIP>,$<NOT:$<CONFIG:Release>>>:SHELL:-Xarch_device -O3>")
+    # Device code is generated file by file, as before clang's new offload driver (the only
+    # one from clang 24, ROCm 10.2). By default that driver links the device code with full
+    # LTO, whose pipeline put 40 of the 275 kernels in scratch, every MoE one among them
+    # (notes/2026-12-18-clang24.md).
+    target_compile_options(rifosh_options INTERFACE "$<$<COMPILE_LANGUAGE:HIP>:-fno-offload-lto>")
 endif()
 
 # Multiply-add contraction within one expression only, never across statements, so that the

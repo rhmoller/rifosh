@@ -147,15 +147,12 @@ if(RIFOSH_HIP)
 endif()
 
 if(RIFOSH_HIP)
-    # No kernel may use scratch memory (tools/no_scratch.sh reads the built kernels). The
-    # kernels near the register limit go to kernel-registers.txt, for tools/check.sh's
-    # summary. Debug builds (the sanitizers', clang-tidy's) compile the kernels with the
-    # system's clang, whose device code spills where ROCm's does not: there the kernels
-    # that spill are the ones system_compiler_spills.txt lists, no more and no fewer.
+    # No kernel may use scratch memory, in any build (tools/no_scratch.sh reads the built
+    # kernels). The kernels near the register limit go to kernel-registers.txt, for
+    # tools/check.sh's summary.
     add_test(NAME kernels.no_scratch
              COMMAND "${PROJECT_SOURCE_DIR}/tools/no_scratch.sh"
                      --report "${CMAKE_BINARY_DIR}/kernel-registers.txt"
-                     "$<$<CONFIG:Debug>:--baseline;${CMAKE_CURRENT_SOURCE_DIR}/system_compiler_spills.txt>"
                      "${CMAKE_HIP_COMPILER}"
                      "$<TARGET_OBJECTS:rifosh_gpu>"
              COMMAND_EXPAND_LISTS)
@@ -178,13 +175,13 @@ rifosh_add_model_test(test_golden model/test_golden.c)
 rifosh_add_model_test(test_model_file model/test_model_file.c)
 rifosh_add_model_test(test_golden_moe model/test_golden_moe.c)
 rifosh_add_model_test(test_tokenizer_llama model/test_tokenizer_llama.c)
+rifosh_add_model_test(test_tokenizer_qwen4 model/test_tokenizer_llama.c)
+target_compile_definitions(test_tokenizer_qwen4 PRIVATE FIXTURE="tokenizer_qwen4.bin"
+    MODEL_VARIABLE="RIFOSH_QWEN4" MODEL_WHAT="Qwen4-35B-A3B-Q4_K_M.gguf" CASES=125)
 rifosh_add_model_test(test_tokenizer_nemochonk model/test_tokenizer_llama.c)
 target_compile_definitions(test_tokenizer_nemochonk PRIVATE FIXTURE="tokenizer_nemochonk.bin"
     MODEL_VARIABLE="RIFOSH_NEMOCHONK"
     MODEL_WHAT="the first file of NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE" CASES=131)
-rifosh_add_model_test(test_tokenizer_qwen4 model/test_tokenizer_llama.c)
-target_compile_definitions(test_tokenizer_qwen4 PRIVATE FIXTURE="tokenizer_qwen4.bin"
-    MODEL_VARIABLE="RIFOSH_QWEN4" MODEL_WHAT="Qwen4-35B-A3B-Q4_K_M.gguf" CASES=125)
 if(RIFOSH_HIP)
     rifosh_add_model_test(test_golden_moe_gpu model/test_golden_moe_gpu.c)
     target_link_libraries(test_golden_moe_gpu PRIVATE rifosh_gpu)

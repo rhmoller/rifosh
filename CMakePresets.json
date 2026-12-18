@@ -25,18 +25,6 @@
             }
         },
         {
-            "name": "clang-hip",
-            "hidden": true,
-            "inherits": "base",
-            "cacheVariables": {
-                "CMAKE_C_COMPILER": "clang",
-                "CMAKE_HIP_COMPILER": "clang++",
-                "CMAKE_HIP_COMPILER_ROCM_ROOT": "/opt/rocm",
-                "CMAKE_PREFIX_PATH": "/opt/rocm",
-                "RIFOSH_HIP": "ON"
-            }
-        },
-        {
             "name": "rocm",
             "hidden": true,
             "inherits": "base",
@@ -58,9 +46,9 @@
         },
         {
             "name": "asan",
-            "displayName": "clang, AddressSanitizer + LeakSanitizer + UBSan, with GPU code",
+            "displayName": "ROCm clang, AddressSanitizer + LeakSanitizer + UBSan, with GPU code",
             "inherits": [
-                "clang-hip",
+                "rocm",
                 "sanitizer"
             ],
             "cacheVariables": {
@@ -106,8 +94,8 @@
         },
         {
             "name": "tidy",
-            "displayName": "clang, clang-tidy on every C file, with GPU code",
-            "inherits": "clang-hip",
+            "displayName": "ROCm clang, clang-tidy on every C file, with GPU code",
+            "inherits": "rocm",
             "cacheVariables": {
                 "CMAKE_BUILD_TYPE": "Debug",
                 "RIFOSH_CLANG_TIDY": "ON"
@@ -115,8 +103,8 @@
         },
         {
             "name": "coverage",
-            "displayName": "clang, llvm-cov source coverage of host C, with GPU code",
-            "inherits": "clang-hip",
+            "displayName": "ROCm clang, llvm-cov source coverage of host C, with GPU code",
+            "inherits": "rocm",
             "cacheVariables": {
                 "CMAKE_BUILD_TYPE": "Debug",
                 "RIFOSH_COVERAGE": "ON"

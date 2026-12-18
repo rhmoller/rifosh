@@ -14,36 +14,17 @@
 # to stdout and, with --report, to FILE (one "VGPRS SOURCE KERNEL" line each, sorted), which
 # tools/check.sh's summary reads.
 #
-# --baseline FILE is for builds whose kernels are not the ones that ship: the sanitizer
-# builds compile them with the system's compiler, whose device code spills where ROCm's does
-# not. There the kernels with scratch must be the ones FILE lists (one "SOURCE: KERNEL" a
-# line, # comments): a kernel that spills and is not listed fails, since a change that makes
-# it spill there has brought it near spilling where it ships; and so does a line whose
-# kernel no longer spills, so that its line goes. --write-baseline FILE writes the list as it
-# is now (after a compiler update, or a change that is meant to move it) and passes.
-#
-#   tools/no_scratch.sh [--report FILE] [--baseline FILE | --write-baseline FILE]
-#                       HIP_COMPILER OBJECT...
+#   tools/no_scratch.sh [--report FILE] HIP_COMPILER OBJECT...
 #
 # OBJECTs that are not kernels (not *.hip.o) are passed over.
 
 set -uo pipefail
 NEAR=230
 report=
-baseline=
-write_baseline=
 while [[ ${1:-} == --* ]]; do
     case $1 in
     --report)
         report=$2
-        shift 2
-        ;;
-    --baseline)
-        baseline=$2
-        shift 2
-        ;;
-    --write-baseline)
-        write_baseline=$2
         shift 2
         ;;
     *)
@@ -106,54 +87,7 @@ spilling=$(awk '$3 > 0 { printf "%s: %s uses %d bytes of scratch\n", $2, substr(
 if [[ -n $spilling ]]; then
     echo "$spilling"
     echo "no_scratch: $(wc -l <<<"$spilling") of $kernels kernels use scratch"
-    [[ -n $baseline$write_baseline ]] || status=1
-fi
-# the kernels with scratch as the baseline names them: "SOURCE: KERNEL", sorted
-awk '$3 > 0 { printf "%s: %s\n", $2, substr($0, index($0, $4)) }' "$out/named.txt" |
-    LC_ALL=C sort >"$out/spills.txt"
-version=$("$compiler" --version | head -n1)
-if [[ -n $write_baseline ]]; then
-    {
-        cat <<EOF
-# Kernels that use scratch when the system's compiler builds them: the sanitizer and
-# clang-tidy builds (tools/no_scratch.sh --baseline, the test kernels.no_scratch there).
-# ROCm's compiler builds what ships and spills none of them; there no kernel may.
-#
-# One line a kernel: SOURCE: KERNEL. The check fails on a kernel that spills and is not
-# listed, and on a line whose kernel no longer spills. After a compiler update, or a change
-# meant to move it, the list is written again, and the commit says which:
-#   tools/no_scratch.sh --write-baseline tests/system_compiler_spills.txt clang++ \\
-#       build/asan/src/CMakeFiles/rifosh_gpu.dir/kernels/*.hip.o
-#
-# Made with: $version
-EOF
-        cat "$out/spills.txt"
-    } >"$write_baseline"
-    echo "no_scratch: wrote $(wc -l <"$out/spills.txt") kernels to $write_baseline"
-elif [[ -n $baseline ]]; then
-    if [[ ! -f $baseline ]]; then
-        echo "no_scratch: no baseline $baseline" >&2
-        exit 2
-    fi
-    grep -v -e '^#' -e '^$' "$baseline" | LC_ALL=C sort >"$out/listed.txt"
-    new=$(LC_ALL=C comm -23 "$out/spills.txt" "$out/listed.txt")
-    gone=$(LC_ALL=C comm -13 "$out/spills.txt" "$out/listed.txt")
-    if [[ -n $new ]]; then
-        echo "no_scratch: kernels that use scratch and are not in $baseline:"
-        sed 's/^/  /' <<<"$new"
-        status=1
-    fi
-    if [[ -n $gone ]]; then
-        echo "no_scratch: lines of $baseline whose kernel uses no scratch now (delete them):"
-        sed 's/^/  /' <<<"$gone"
-        status=1
-    fi
-    made_with=$(sed -n 's/^# Made with: //p' "$baseline")
-    if [[ $status -ne 0 && $made_with != "$version" ]]; then
-        echo "no_scratch: the baseline was made with '$made_with'; this is '$version'." \
-            "If only the compiler changed, write it again (--write-baseline)."
-    fi
-    [[ $status -ne 0 ]] || echo "no_scratch: the kernels with scratch are the baseline's"
+    status=1
 fi
 near=$(awk -v near="$NEAR" '$1 >= near { print $1, $2, substr($0, index($0, $4)) }' "$out/named.txt")
 if [[ -n $near ]]; then
