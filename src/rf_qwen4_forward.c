@@ -891,9 +891,9 @@ static void moe(struct rf_qwen4_forward *f, int il)
         return;
     }
     if (f->n > BATCH) {
-        LAUNCH(f, rf_qwen4_router_prefill((const float *)(const void *)y->router.data,
-                                          RF_QWEN4_EXPERTS, y->shared_router, HIDDEN, s->mixed,
-                                          f->n, s->logits, s->s_router, f->stream));
+        LAUNCH(f, rf_gemm_f32((const float *)(const void *)y->router.data, RF_QWEN4_EXPERTS,
+                              y->shared_router, HIDDEN, s->mixed, f->n, s->logits, s->s_router,
+                              f->stream));
     }
     if (f->n <= BATCH && y->router_bf16 != nullptr) { /* the same bits from half the bytes */
         LAUNCH(f, rf_qwen4_router_bf16(y->router_bf16, RF_QWEN4_EXPERTS,

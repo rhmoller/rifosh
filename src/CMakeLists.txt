@@ -48,6 +48,7 @@ if(RIFOSH_HIP)
         kernels/inkling_draft.hip
         kernels/inkling_tier.hip
         kernels/gemm.hip
+        kernels/gemm_f32.hip
         kernels/inkling_flash.hip
         kernels/inkling_moe_decode.hip
         kernels/moe_q4_k.hip

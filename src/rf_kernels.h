@@ -173,6 +173,16 @@ struct rf_q4_k_segment {
                                       uint32_t tokens, hipStream_t stream);
 
 /*
+ * y = W x for many tokens of F32 W (rows x k, k a multiple of 16; w, extra and x 16-byte
+ * aligned): y[t * rows + r] for token t's input x + t * k, summed in f32 in order of k (not
+ * the matrix-vector kernels' bits). extra, if not null, an extra row (a router's shared one),
+ * into extra_y[t]; both null or neither.
+ */
+[[nodiscard]] hipError_t rf_gemm_f32(const float *w, uint32_t rows, const float *extra, uint32_t k,
+                                     const float *x, uint32_t tokens, float *y, float *extra_y,
+                                     hipStream_t stream);
+
+/*
  * The same for one BF16 matrix (segment->weights: rows of k bf16 values, 16-byte aligned), the
  * weights as f16 (exact in f16's normal range). With splits > 1 (up to k / 256), k is cut into
  * that many parts, each summed by its own workgroups into partial (splits x tokens x rows

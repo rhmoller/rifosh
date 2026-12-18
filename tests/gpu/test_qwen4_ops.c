@@ -1065,60 +1065,6 @@ RF_TEST(router_bf16_has_the_f32_routers_bits)
     release(got_s);
 }
 
-/* rf_qwen4_router_prefill against the products in doubles: F32 sums in another order. */
-static void check_router_prefill(uint32_t rows, uint32_t k, uint32_t tokens, uint64_t seed)
-{
-    uint64_t state = seed;
-    const size_t w_n = (size_t)(rows + 1) * k; /* the router's rows, then the shared row */
-    float *w = zalloc(w_n * sizeof *w);
-    float *x = zalloc((size_t)tokens * k * sizeof *x);
-    for (size_t i = 0; i < w_n; i++) {
-        w[i] = random_float(&state, 1.0f);
-    }
-    for (size_t i = 0; i < (size_t)tokens * k; i++) {
-        x[i] = random_float(&state, 1.0f);
-    }
-    float *d_w = upload(w, w_n * sizeof *w);
-    float *d_x = upload(x, (size_t)tokens * k * sizeof *x);
-    float *d_y = upload(nullptr, (size_t)tokens * rows * sizeof(float));
-    float *d_s = upload(nullptr, tokens * sizeof(float));
-    float *y = zalloc((size_t)tokens * (rows + 1) * sizeof *y); /* rows, then the shared logits */
-    size_t misses = 0;
-    if (RF_CHECK(RF_HIP_CHECK(rf_qwen4_router_prefill(d_w, rows, d_w + (size_t)rows * k, k, d_x,
-                                                      tokens, d_y, d_s, nullptr))) &&
-        download(y, d_y, (size_t)tokens * rows * sizeof *y) &&
-        download(y + (size_t)tokens * rows, d_s, tokens * sizeof *y)) {
-        for (uint32_t t = 0; t < tokens; t++) {
-            for (uint32_t r = 0; r <= rows; r++) {
-                double want = 0.0;
-                double size = 0.0;
-                for (uint32_t i = 0; i < k; i++) {
-                    want += (double)w[(size_t)r * k + i] * (double)x[(size_t)t * k + i];
-                    size += fabs((double)w[(size_t)r * k + i] * (double)x[(size_t)t * k + i]);
-                }
-                const float got = r < rows ? y[(size_t)t * rows + r] : y[(size_t)tokens * rows + t];
-                misses += !(fabs((double)got - want) <= 1e-6 * size);
-            }
-        }
-    }
-    RF_CHECK_UINT_EQ(misses, 0);
-    free(y);
-    free(x);
-    free(w);
-    release(d_s);
-    release(d_y);
-    release(d_x);
-    release(d_w);
-}
-
-RF_TEST(router_prefill_matches_the_products)
-{
-    require_gpu();
-    check_router_prefill(256, 2048, 150, 71); /* Qwen4's shape, partial token tiles */
-    check_router_prefill(63, 48, 9, 72);      /* the shared row in the first row tile */
-    check_router_prefill(64, 32, 64, 73);     /* and alone in the second */
-}
-
 RF_TEST(moe_out_has_the_bits_of_weighted_sum_and_ffn_out)
 {
     require_gpu();

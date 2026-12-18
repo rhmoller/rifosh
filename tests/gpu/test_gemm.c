@@ -234,6 +234,61 @@ static void check_gemm_q6_k(size_t rows, size_t k, size_t tokens)
     free(row);
 }
 
+/* rf_gemm_f32 against the products in doubles: F32 sums in another order. With `extra`, the
+ * rows then one more (a router's shared row) into its own output. */
+static void check_gemm_f32(uint32_t rows, uint32_t k, uint32_t tokens, bool extra, uint64_t seed)
+{
+    const uint32_t all = rows + (extra ? 1 : 0);
+    float *w = random_host((size_t)all * k, seed, 1.0f);
+    float *x = random_host((size_t)tokens * k, seed + 1, 1.0f);
+    float *d_w = to_device(w, (size_t)all * k * sizeof *w);
+    float *d_x = to_device(x, (size_t)tokens * k * sizeof *x);
+    float *d_y = to_device(nullptr, (size_t)tokens * rows * sizeof(float));
+    float *d_s = to_device(nullptr, tokens * sizeof(float));
+    float *y = host_alloc((size_t)tokens * all * sizeof *y); /* rows, then the extra row's */
+    RF_CHECK(RF_HIP_CHECK(rf_gemm_f32(d_w, rows, extra ? d_w + (size_t)rows * k : nullptr, k, d_x,
+                                      tokens, d_y, extra ? d_s : nullptr, nullptr)));
+    from_device(y, d_y, (size_t)tokens * rows * sizeof *y);
+    if (extra) {
+        from_device(y + (size_t)tokens * rows, d_s, tokens * sizeof *y);
+    }
+    size_t misses = 0;
+    for (uint32_t t = 0; t < tokens; t++) {
+        for (uint32_t r = 0; r < all; r++) {
+            double want = 0.0;
+            double size = 0.0;
+            for (uint32_t i = 0; i < k; i++) {
+                want += (double)w[(size_t)r * k + i] * (double)x[(size_t)t * k + i];
+                size += fabs((double)w[(size_t)r * k + i] * (double)x[(size_t)t * k + i]);
+            }
+            const float got = r < rows ? y[(size_t)t * rows + r] : y[(size_t)tokens * rows + t];
+            misses += !(fabs((double)got - want) <= 1e-6 * size);
+        }
+    }
+    RF_CHECK_UINT_EQ(misses, 0);
+    RF_CHECK_INT_EQ(rf_gemm_f32(d_w, rows, nullptr, k, d_x, tokens, d_y, d_s, nullptr),
+                    hipErrorInvalidValue); /* an output for no extra row */
+    RF_CHECK_INT_EQ(rf_gemm_f32(d_w, rows, nullptr, k + 8, d_x, tokens, d_y, nullptr, nullptr),
+                    hipErrorInvalidValue);
+    free(y);
+    free(x);
+    free(w);
+    release(d_s);
+    release(d_y);
+    release(d_x);
+    release(d_w);
+}
+
+RF_TEST(f32_gemm_matches_the_products)
+{
+    require_gpu();
+    check_gemm_f32(256, 2048, 150, true, 71); /* Qwen4's router, partial token tiles */
+    check_gemm_f32(63, 48, 9, true, 72);      /* the extra row in the first row tile */
+    check_gemm_f32(64, 32, 64, true, 73);     /* and alone in the second */
+    check_gemm_f32(512, 3072, 70, false, 74); /* NemoChonk's router */
+    check_gemm_f32(100, 16, 1, false, 75);    /* a partial row tile, one token */
+}
+
 RF_TEST(q6_k_gemm_matches_the_dequantized_product)
 {
     require_gpu();
