@@ -173,6 +173,7 @@ static bool time_part(const struct buffers *b, struct part *p, unsigned tokens)
     ok = ok && RF_HIP_CHECK(hipEventRecord(b->stop, nullptr)) &&
          RF_HIP_CHECK(hipEventSynchronize(b->stop)) &&
          RF_HIP_CHECK(hipEventElapsedTime(&ms, b->start, b->stop));
+    // NOLINTNEXTLINE(clang-analyzer-optin.taint.TaintedDiv): parse_args rejects 0
     p->us = 1e3 * (double)ms / (double)tokens;
     return ok;
 }

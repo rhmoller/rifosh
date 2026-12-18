@@ -561,6 +561,12 @@ launches a token), is kept in [the entry](2026-12-11-architecture-leftovers.md#4
   sum); its codes decoded by byte permutes, 75 -> 203 GB/s. `bench_nemochonk`: up 188, down
   with the sum 167 GB/s over 28 layers, 5.3 ms a token. Inkling's and Qwen4's kernels
   unchanged. [Entry](2026-12-18-nemochonk-mxfp4.md).
+- **NemoChonk's forward pass, a token at a time** (branch `nemochonk`): the loader (the two
+  files merged into one), its kernels (the wide residual, GDP, MQA, the router), and a pass
+  that gives llama.cpp's greedy tokens on the golden dump; each op on llama.cpp's inputs
+  within float rounding, all 2520 expert choices the same. Not tuned: 31.2 tok/s decode
+  (llama.cpp 34.7 on Vulkan). Q8_0 and Q8_K rounding of a block of subnormals gave NaN; now
+  zeros, as ggml. [Entry](2026-12-18-nemochonk-forward.md).
 
 ## Next
 

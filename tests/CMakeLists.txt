@@ -184,7 +184,7 @@ target_compile_definitions(test_tokenizer_qwen4 PRIVATE FIXTURE="tokenizer_qwen4
 rifosh_add_model_test(test_tokenizer_nemochonk model/test_tokenizer_llama.c)
 target_compile_definitions(test_tokenizer_nemochonk PRIVATE FIXTURE="tokenizer_nemochonk.bin"
     MODEL_VARIABLE="RIFOSH_NEMOCHONK"
-    MODEL_WHAT="the first file of NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE" CASES=131)
+    MODEL_WHAT="NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE.gguf, its two files merged" CASES=131)
 if(RIFOSH_HIP)
     rifosh_add_model_test(test_golden_moe_gpu model/test_golden_moe_gpu.c)
     target_link_libraries(test_golden_moe_gpu PRIVATE rifosh_gpu)
@@ -200,6 +200,9 @@ if(RIFOSH_HIP)
     target_compile_definitions(test_qwen4_spec_dflash PRIVATE QWEN4_DFLASH)
     target_link_libraries(test_qwen4_spec_dflash PRIVATE rifosh_gpu)
     set_tests_properties(test_qwen4_spec_dflash PROPERTIES LABELS "model;gpu")
+    rifosh_add_model_test(test_nemochonk_golden model/test_nemochonk_golden.c)
+    target_link_libraries(test_nemochonk_golden PRIVATE rifosh_gpu)
+    set_tests_properties(test_nemochonk_golden PROPERTIES LABELS "model;gpu")
     rifosh_add_model_test(test_qwen4_golden model/test_qwen4_golden.c)
     target_link_libraries(test_qwen4_golden PRIVATE rifosh_gpu)
     set_tests_properties(test_qwen4_golden PROPERTIES LABELS "model;gpu")

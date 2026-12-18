@@ -56,9 +56,11 @@
 #                             drafter's (defaults cpu-france, cpu-qsa and cpu-mtp in
 #                             ~/models/qwen4-35b-a3b/golden, when they exist; the README says
 #                             how to write them)
-#   RIFOSH_NEMOCHONK=FILE     NemoChonk Nano for its model tests: the first of the two files of
-#                             NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE (default in
-#                             ~/models/nemochonk, when it exists)
+#   RIFOSH_NEMOCHONK=FILE and RIFOSH_NEMOCHONK_GOLDEN_DIR=DIR
+#                             NemoChonk Nano for its model tests, the two files of
+#                             NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE merged into one, and its
+#                             golden dump (defaults the merged .gguf and golden/cpu-france in
+#                             ~/models/nemochonk, when they exist)
 #   RIFOSH_SKIP_BENCH=1       leave out the benchmark comparison (e.g. on a busy machine)
 
 set -uo pipefail
@@ -125,7 +127,7 @@ model_default() { # VARIABLE -f|-d PATH
 }
 inkling=$HOME/models/inkling2
 qwen4=$HOME/models/qwen4-35b-a3b
-nemochonk=$HOME/models/nemochonk/NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE
+nemochonk=$HOME/models/nemochonk
 model_default RIFOSH_GOLDEN_DIR -d "$inkling/golden/q4km-cpu-france"
 model_default RIFOSH_GOLDEN_LONG_DIR -d "$inkling/golden/long"
 model_default RIFOSH_MODEL -f \
@@ -138,7 +140,8 @@ model_default RIFOSH_QWEN4_QSA_GOLDEN_DIR -d "$qwen4/golden/cpu-qsa"
 model_default RIFOSH_QWEN4_MTP_GOLDEN_DIR -d "$qwen4/golden/cpu-mtp"
 model_default RIFOSH_QWEN4_DFLASH -f "$qwen4/Qwen4-35B-A3B-DFlash2-BF16.gguf"
 model_default RIFOSH_QWEN4_DFLASH_GOLDEN_DIR -d "$qwen4/golden/cpu-dflash2"
-model_default RIFOSH_NEMOCHONK -f "$nemochonk/NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-00001-of-00002.gguf"
+model_default RIFOSH_NEMOCHONK -f "$nemochonk/NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE.gguf"
+model_default RIFOSH_NEMOCHONK_GOLDEN_DIR -d "$nemochonk/golden/cpu-france"
 
 results=()
 failed=0

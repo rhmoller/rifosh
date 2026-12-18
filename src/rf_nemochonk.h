@@ -1,0 +1,136 @@
+#ifndef RF_NEMOCHONK_H
+#define RF_NEMOCHONK_H
+
+/*
+ * NemoChonk Nano 95B-A7B (GGUF architecture "nemochonk", notes/2026-12-17-nemochonk-nano-plan.md):
+ * the model file, checked against the shapes below and copied to the device, except the token
+ * embeddings, which stay in the mapping and are read a row a token on the host.
+ *
+ * 40 blocks. Each block has a token mixer, GDP (a delta rule of three updates a token) or MQA
+ * attention, by the file's head_count_kv. Then it has one of three things: no FFN, a dense
+ * ReLU^2 FFN, or the latent MoE (512 MXFP4 experts in a 768-wide latent, top 10, and a shared
+ * expert). Every block reads and writes 3 residual streams through fixed weights (wide
+ * residuals).
+ */
+
+#include "rf_gguf.h"
+#include "rf_weight.h"
+
+#include <stddef.h>
+#include <stdint.h>
+
+enum {
+    RF_NEMOCHONK_LAYERS = 40,
+    RF_NEMOCHONK_HIDDEN = 3072,
+    RF_NEMOCHONK_VOCAB = 262144,
+    RF_NEMOCHONK_STREAMS = 3, /* residual streams */
+
+    /* MQA attention: one KV head, no position encoding */
+    RF_NEMOCHONK_HEADS = 16,
+    RF_NEMOCHONK_HEAD_DIM = 256,
+    RF_NEMOCHONK_INDEXER_HEADS = 4,
+    RF_NEMOCHONK_INDEXER_DIM = 128,
+
+    /* GDP: per head a 128-row state, values of 64, three delta updates a token */
+    RF_NEMOCHONK_SSM_HEADS = 24,
+    RF_NEMOCHONK_SSM_DIM = 128,
+    RF_NEMOCHONK_SSM_VALUE = 64,
+    RF_NEMOCHONK_SSM_STEPS = 3,
+    RF_NEMOCHONK_SSM_CONV = 4,
+    RF_NEMOCHONK_SSM_Q = RF_NEMOCHONK_SSM_HEADS * RF_NEMOCHONK_SSM_DIM,       /* 3072 */
+    RF_NEMOCHONK_SSM_K = RF_NEMOCHONK_SSM_STEPS * RF_NEMOCHONK_SSM_Q,         /* 9216 */
+    RF_NEMOCHONK_SSM_INNER = RF_NEMOCHONK_SSM_HEADS * RF_NEMOCHONK_SSM_VALUE, /* 1536 */
+    RF_NEMOCHONK_SSM_V = RF_NEMOCHONK_SSM_STEPS * RF_NEMOCHONK_SSM_INNER,     /* 4608 */
+    RF_NEMOCHONK_SSM_CHANNELS = RF_NEMOCHONK_SSM_Q + RF_NEMOCHONK_SSM_K +
+        RF_NEMOCHONK_SSM_V, /* 16896 */
+
+    /* FFNs: ReLU^2 with the input clamped by RF_NEMOCHONK_RELU_CLAMP * tanh(x / it) */
+    RF_NEMOCHONK_DENSE_FF = 12288,
+    RF_NEMOCHONK_EXPERTS = 512,
+    RF_NEMOCHONK_EXPERTS_USED = 10,
+    RF_NEMOCHONK_EXPERT_FF = 4096,
+    RF_NEMOCHONK_LATENT = 768,
+    RF_NEMOCHONK_RELU_CLAMP = 16,
+};
+
+enum rf_nemochonk_ffn {
+    RF_NEMOCHONK_FFN_NONE,
+    RF_NEMOCHONK_FFN_DENSE,
+    RF_NEMOCHONK_FFN_MOE,
+};
+
+/* A block's wide-residual weights for one of its sublayers: the read (a weight per stream),
+ * the write (the same) and the 3 x 3 mix (F16, row r is output stream r's). */
+struct rf_nemochonk_hc {
+    const float *read;
+    const float *write;
+    const uint16_t *mix;
+};
+
+/* One block. Float vectors are device pointers. */
+struct rf_nemochonk_layer {
+    bool attention; /* MQA; otherwise GDP */
+    enum rf_nemochonk_ffn ffn;
+    const float *attn_norm; /* HIDDEN */
+    struct rf_nemochonk_hc hc_attn;
+
+    /* the token mixer: q, k, v and o are both kinds' */
+    struct rf_weight q, k, v, o; /* Q8_0 */
+
+    /* GDP */
+    struct rf_weight gate;  /* HIDDEN -> SSM_INNER */
+    struct rf_weight alpha; /* HIDDEN -> SSM_HEADS */
+    struct rf_weight beta;  /* HIDDEN -> SSM_STEPS x SSM_HEADS */
+    const float *ssm_conv;  /* SSM_CHANNELS x 4 (tap fastest) */
+    const float *ssm_a;     /* SSM_HEADS */
+    const float *ssm_dt;    /* SSM_HEADS */
+    const float *ssm_norm;  /* SSM_INNER */
+
+    /* MQA's indexer (DSA): loaded and checked, not used yet (dense attention) */
+    struct rf_weight index_q, index_k, index_proj;
+    const float *index_q_norm, *index_q_bias; /* HIDDEN */
+    const float *index_k_norm, *index_k_bias; /* INDEXER_DIM */
+
+    /* the FFN, if any */
+    const float *ffn_norm; /* HIDDEN */
+    struct rf_nemochonk_hc hc_ffn;
+    struct rf_weight up, down; /* the dense FFN's, or the MoE's shared expert's */
+
+    /* MoE: the router and the latent down projection read the streams before the mixer */
+    const float *hc_moe_read;  /* STREAMS */
+    const float *pre_exp_norm; /* HIDDEN */
+    struct rf_weight router;   /* F32, HIDDEN -> EXPERTS */
+    const float *router_bias;  /* EXPERTS */
+    struct rf_weight latent_down, latent_up;
+    const float *routed_norm;            /* LATENT */
+    struct rf_weight up_exps, down_exps; /* MXFP4, per expert */
+};
+
+struct rf_nemochonk_model {
+    struct rf_gguf gguf; /* the mapped file */
+    uint8_t *device;     /* the tensors copied, on the device */
+    size_t device_size;
+
+    float rms_eps;
+    float norm_eps; /* the indexer's layer norms */
+    float expert_scale;
+    bool bias_on_logits; /* the router's bias is added to the logits, not the scores */
+
+    const uint8_t *token_embd; /* host, in the mapping: Q8_0, VOCAB rows of HIDDEN */
+    const float *hc_head_read; /* STREAMS */
+    const float *output_norm;  /* HIDDEN */
+    struct rf_weight output;   /* Q8_0, HIDDEN -> VOCAB */
+    struct rf_nemochonk_layer layers[RF_NEMOCHONK_LAYERS];
+};
+
+/*
+ * Maps the file, checks it, and copies its tensors to the device. On failure returns false
+ * with a message in error (if not null) and *out untouched. One file: a split model is merged
+ * first (llama-gguf-split --merge).
+ */
+[[nodiscard]] bool rf_nemochonk_load(const char *path, struct rf_nemochonk_model **out, char *error,
+                                     size_t error_size);
+
+void rf_nemochonk_free(struct rf_nemochonk_model *model);
+
+#endif
