@@ -7,6 +7,7 @@
 #include "rf_gpu.h"
 #include "rf_half.h"
 #include "rf_nemochonk_ops.h"
+#include "rf_ops.h"
 #include "rf_test.h"
 
 #include <hip/hip_runtime_api.h>
@@ -105,9 +106,99 @@ static double silu(double x)
     return x * sigmoid(x);
 }
 
+static void expect_invalid(hipError_t e)
+{
+    RF_CHECK_INT_EQ(e, hipErrorInvalidValue);
+}
+
 /* --- the wide residual ------------------------------------------------------------------- */
 
-RF_TEST(residual_read_and_write_match_the_reference_bit_for_bit)
+/*
+ * Reads of the streams, normed: each value's sum in float, the second and third products
+ * fused, as ggml adds them (computed here), then rf_rms_norm's bits on those sums. Widths
+ * short of the norm's 3072 and at it, 3 tokens, one read and two in a launch.
+ */
+static void check_read_norm(uint32_t n, uint32_t count, uint64_t seed)
+{
+    enum : uint32_t {
+        TOKENS = 3
+    };
+    const size_t values = (size_t)TOKENS * n;
+    float *streams = zalloc(3 * values * sizeof(float));
+    float *sums = zalloc(values * sizeof(float));
+    float *got = zalloc(values * sizeof(float));
+    float *want = zalloc(values * sizeof(float));
+    float weights[RF_NEMOCHONK_READS_MAX][3];
+    float *norm = zalloc((size_t)RF_NEMOCHONK_READS_MAX * n * sizeof(float));
+    fill(streams, 3 * values, seed, 4.0f);
+    fill(&weights[0][0], (size_t)3 * RF_NEMOCHONK_READS_MAX, seed + 1, 1.5f);
+    fill(norm, (size_t)RF_NEMOCHONK_READS_MAX * n, seed + 2, 2.0f);
+    float *d_streams = upload(streams, 3 * values * sizeof(float));
+    float *d_sums = upload(nullptr, values * sizeof(float));
+    float *d_want = upload(nullptr, values * sizeof(float));
+    float *d_weights = upload(weights, sizeof weights);
+    float *d_norm = upload(norm, (size_t)RF_NEMOCHONK_READS_MAX * n * sizeof(float));
+    float *d_out[RF_NEMOCHONK_READS_MAX];
+    struct rf_nemochonk_read reads[RF_NEMOCHONK_READS_MAX];
+    for (uint32_t r = 0; r < RF_NEMOCHONK_READS_MAX; r++) {
+        d_out[r] = upload(nullptr, values * sizeof(float));
+        reads[r] = (struct rf_nemochonk_read){
+            .weights = d_weights + (size_t)3 * r, .norm = d_norm + (size_t)r * n, .y = d_out[r]};
+    }
+    const float eps = 1e-5f;
+    if (RF_CHECK(RF_HIP_CHECK(
+            rf_nemochonk_hc_read_norm(d_streams, n, TOKENS, eps, reads, count, nullptr)))) {
+        for (uint32_t r = 0; r < count; r++) {
+            for (size_t i = 0; i < values; i++) {
+                float sum = weights[r][0] * streams[3 * i];
+                sum = fmaf(weights[r][1], streams[3 * i + 1], sum);
+                sums[i] = fmaf(weights[r][2], streams[3 * i + 2], sum);
+            }
+            if (RF_CHECK(RF_HIP_CHECK(
+                    hipMemcpy(d_sums, sums, values * sizeof(float), hipMemcpyHostToDevice))) &&
+                RF_CHECK(RF_HIP_CHECK(rf_rms_norm(d_sums, d_norm + (size_t)r * n, TOKENS, n, eps,
+                                                  d_want, nullptr))) &&
+                download(want, d_want, values * sizeof(float)) &&
+                download(got, d_out[r], values * sizeof(float))) {
+                if (!RF_CHECK(memcmp(got, want, values * sizeof(float)) == 0)) {
+                    printf("    read %u of %u, n %u\n", r, count, n);
+                }
+            }
+        }
+    }
+    for (uint32_t r = 0; r < RF_NEMOCHONK_READS_MAX; r++) {
+        release(d_out[r]);
+    }
+    release(d_norm);
+    release(d_weights);
+    release(d_want);
+    release(d_sums);
+    release(d_streams);
+    free(norm);
+    free(want);
+    free(got);
+    free(sums);
+    free(streams);
+}
+
+RF_TEST(residual_reads_match_the_reference_bit_for_bit)
+{
+    require_gpu();
+    check_read_norm(1000, 1, 1);
+    check_read_norm(1000, 2, 11);
+    check_read_norm(RF_NORM_MAX_N, 2, 21);
+    float *f = upload(nullptr, 64 * sizeof(float));
+    const struct rf_nemochonk_read read = {.weights = f, .norm = f, .y = f};
+    expect_invalid(rf_nemochonk_hc_read_norm(f, RF_NORM_MAX_N + 1, 1, 1e-5f, &read, 1, nullptr));
+    expect_invalid(rf_nemochonk_hc_read_norm(f, 8, 1, 1e-5f, &read, 0, nullptr));
+    expect_invalid(
+        rf_nemochonk_hc_read_norm(f, 8, 1, 1e-5f, &read, RF_NEMOCHONK_READS_MAX + 1, nullptr));
+    RF_CHECK(RF_HIP_CHECK(rf_nemochonk_hc_read_norm(f, 0, 1, 1e-5f, &read, 1, nullptr)));
+    RF_CHECK(RF_HIP_CHECK(rf_nemochonk_hc_read_norm(f, 8, 0, 1e-5f, &read, 1, nullptr)));
+    release(f);
+}
+
+RF_TEST(residual_write_matches_the_reference_bit_for_bit)
 {
     require_gpu();
     enum : size_t {
@@ -117,36 +208,19 @@ RF_TEST(residual_read_and_write_match_the_reference_bit_for_bit)
     float *update = zalloc(N * sizeof(float));
     float *got = zalloc(3 * N * sizeof(float));
     float *want = zalloc(3 * N * sizeof(float));
-    float weights[3];
     float write[3];
     uint16_t mix[9];
     fill(streams, 3 * N, 1, 4.0f);
     fill(update, N, 2, 2.0f);
-    fill(weights, 3, 3, 1.5f);
     fill(write, 3, 4, 1.5f);
     uint64_t seed = 5;
     for (size_t i = 0; i < 9; i++) {
         mix[i] = rf_float_to_half(random_float(&seed, 1.2f));
     }
     float *d_streams = upload(streams, 3 * N * sizeof(float));
-    float *d_out = upload(nullptr, N * sizeof(float));
-    float *d_weights = upload(weights, sizeof weights);
     float *d_write = upload(write, sizeof write);
     uint16_t *d_mix = upload(mix, sizeof mix);
     float *d_update = upload(update, N * sizeof(float));
-
-    /* the read: float, the second and third products fused */
-    if (RF_CHECK(RF_HIP_CHECK(rf_nemochonk_hc_read(d_streams, d_weights, N, d_out, nullptr))) &&
-        download(got, d_out, N * sizeof(float))) {
-        size_t wrong = 0;
-        for (size_t i = 0; i < N; i++) {
-            float sum = weights[0] * streams[3 * i];
-            sum = fmaf(weights[1], streams[3 * i + 1], sum);
-            sum = fmaf(weights[2], streams[3 * i + 2], sum);
-            wrong += !rf_test_same_float(got[i], sum);
-        }
-        RF_CHECK_UINT_EQ(wrong, 0);
-    }
 
     /* the write: the mix added in double, then the update's product */
     for (size_t i = 0; i < N; i++) {
@@ -168,13 +242,10 @@ RF_TEST(residual_read_and_write_match_the_reference_bit_for_bit)
         }
         RF_CHECK_UINT_EQ(wrong, 0);
     }
-    RF_CHECK(RF_HIP_CHECK(rf_nemochonk_hc_read(d_streams, d_weights, 0, d_out, nullptr)));
     RF_CHECK(RF_HIP_CHECK(rf_nemochonk_hc_write(d_streams, d_mix, d_write, d_update, 0, nullptr)));
     release(d_update);
     release(d_mix);
     release(d_write);
-    release(d_weights);
-    release(d_out);
     release(d_streams);
     free(want);
     free(got);
@@ -740,11 +811,6 @@ RF_TEST(clamped_relu_squared_matches_the_reference)
 }
 
 /* --- limits ------------------------------------------------------------------------------ */
-
-static void expect_invalid(hipError_t e)
-{
-    RF_CHECK_INT_EQ(e, hipErrorInvalidValue);
-}
 
 RF_TEST(bad_arguments_are_rejected)
 {

@@ -39,15 +39,32 @@ enum {
     RF_NEMOCHONK_ROUTE_USED_MAX = 16,
 };
 
+/* A read of the wide residual's streams (rf_nemochonk_hc_read_norm): its weights (one a
+ * stream), the norm's weights, and where it goes. */
+struct rf_nemochonk_read {
+    const float *weights;
+    const float *norm;
+    float *y;
+};
+
+enum {
+    RF_NEMOCHONK_READS_MAX = 2
+};
+
 /*
- * The wide residual's read: out[i] = sum_s weights[s] * streams[3 i + s], the 3 streams of
- * value i side by side (llama.cpp's layout). In float, the second and third products fused
- * into the sum (fmaf), as ggml_vec_dot_f32's x86 build adds a row shorter than its vectors:
- * so it matched llama.cpp's "attn_norm" bit for bit, where a double sum of the rounded
- * products left 1-ulp differences that its Q8_0 inputs turned into 6e-4 by the block's end.
+ * Reads of the wide residual, each RMS-normed: for each of the tokens' n values,
+ *   sum_i = sum_s weights[s] * streams[3 i + s],
+ * the 3 streams of value i side by side (llama.cpp's layout), then y = rms_norm(sum) * norm,
+ * as rf_rms_norm computes it (n at most RF_NORM_MAX_N). The sum in float, the second and third
+ * products fused into it (fmaf), as ggml_vec_dot_f32's x86 build adds a row shorter than its
+ * vectors: so it matched llama.cpp's "attn_norm" bit for bit, where a double sum of the
+ * rounded products left 1-ulp differences that its Q8_0 inputs turned into 6e-4 by the
+ * block's end. 1 to RF_NEMOCHONK_READS_MAX reads of the same streams, in one launch.
  */
-[[nodiscard]] hipError_t rf_nemochonk_hc_read(const float *streams, const float *weights,
-                                              uint32_t n, float *out, hipStream_t stream);
+[[nodiscard]] hipError_t rf_nemochonk_hc_read_norm(const float *streams, uint32_t n,
+                                                   uint32_t tokens, float eps,
+                                                   const struct rf_nemochonk_read *reads,
+                                                   uint32_t count, hipStream_t stream);
 
 /*
  * The wide residual's write, in place on the streams, io:

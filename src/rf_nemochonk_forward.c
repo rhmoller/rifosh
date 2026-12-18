@@ -56,7 +56,6 @@ struct scratch {
     float *streams; /* WIDE */
     float *x;       /* a sublayer's input (normed) */
     float *shortcut;
-    float *sum;    /* a read before its norm */
     float *out;    /* a sublayer's output */
     float *extra;  /* the shared expert's output */
     float *qkv;    /* GDP's projections, SSM_CHANNELS; attention's q (ATTENTION), then k and v */
@@ -184,6 +183,45 @@ static void product_rounded(struct rf_nemochonk_forward *f, const struct rf_weig
     }
 }
 
+/* One of several products of the same input (products). */
+struct output {
+    const struct rf_weight *w;
+    float *y;
+    size_t y_stride;
+};
+
+/* Products of one input already rounded (product_input), as product_rounded each: Q8_0
+ * matrices of one k that are not for the GEMM in one launch a tile of RF_BATCH_MAX tokens,
+ * each row with the bits it gets alone. */
+static void products(struct rf_nemochonk_forward *f, const float *in, const struct output *outs,
+                     uint32_t count)
+{
+    bool together = count <= RF_MATVEC_SEGMENTS_MAX;
+    for (uint32_t i = 0; i < count && together; i++) {
+        together = outs[i].w->type == RF_Q8_0 && outs[i].w->k == outs[0].w->k &&
+                   !gemm_product(f, outs[i].w);
+    }
+    if (!together) {
+        for (uint32_t i = 0; i < count; i++) {
+            product_rounded(f, outs[i].w, in, outs[i].y, outs[i].y_stride);
+        }
+        return;
+    }
+    const uint32_t k = outs[0].w->k;
+    struct rf_matvec_segment segments[RF_MATVEC_SEGMENTS_MAX];
+    for (uint32_t t0 = 0; t0 < f->n; t0 += RF_BATCH_MAX) {
+        const uint32_t tile = f->n - t0 < RF_BATCH_MAX ? f->n - t0 : RF_BATCH_MAX;
+        for (uint32_t i = 0; i < count; i++) {
+            segments[i] = (struct rf_matvec_segment){.weights = outs[i].w->data,
+                                                     .rows = outs[i].w->rows,
+                                                     .y = outs[i].y + t0 * outs[i].y_stride,
+                                                     .y_stride = outs[i].y_stride};
+        }
+        LAUNCH(f, rf_matvec_q8_0_segments(segments, count, k, in + (size_t)t0 * k, k, tile,
+                                          f->stream));
+    }
+}
+
 /* y = W x for the pass's tokens, w->k and w->rows apart. */
 static void product(struct rf_nemochonk_forward *f, const struct rf_weight *w, const float *x,
                     float *y)
@@ -191,12 +229,12 @@ static void product(struct rf_nemochonk_forward *f, const struct rf_weight *w, c
     product_rounded(f, w, product_input(f, w->type, w->k, x, f->n), y, w->rows);
 }
 
-/* A read of `tokens` tokens' streams: their weighted sum, RMS-normed, times norm (HIDDEN). */
+/* Reads of `tokens` tokens' streams: their weighted sums, RMS-normed, times norms (HIDDEN). */
 static void read_streams(struct rf_nemochonk_forward *f, const float *streams, uint32_t tokens,
-                         const float *weights, const float *norm, float *y)
+                         const struct rf_nemochonk_read *reads, uint32_t count)
 {
-    LAUNCH(f, rf_nemochonk_hc_read(streams, weights, HIDDEN * tokens, f->s.sum, f->stream));
-    LAUNCH(f, rf_rms_norm(f->s.sum, norm, tokens, HIDDEN, f->m->rms_eps, y, f->stream));
+    LAUNCH(f, rf_nemochonk_hc_read_norm(streams, HIDDEN, tokens, f->m->rms_eps, reads, count,
+                                        f->stream));
 }
 
 static void write_streams(struct rf_nemochonk_forward *f, const struct rf_nemochonk_hc *hc,
@@ -213,12 +251,15 @@ static void gdp(struct rf_nemochonk_forward *f, const struct rf_nemochonk_layer 
     struct scratch *s = &f->s;
     const uint32_t channels = RF_NEMOCHONK_SSM_CHANNELS;
     const float *in = product_input(f, RF_Q8_0, HIDDEN, s->x, f->n);
-    product_rounded(f, &y->q, in, s->qkv, channels);
-    product_rounded(f, &y->k, in, s->qkv + RF_NEMOCHONK_SSM_Q, channels);
-    product_rounded(f, &y->v, in, s->qkv + RF_NEMOCHONK_SSM_Q + RF_NEMOCHONK_SSM_K, channels);
-    product_rounded(f, &y->alpha, in, s->gates, SSM_GATES);
-    product_rounded(f, &y->beta, in, s->gates + SSM_ALPHA, SSM_GATES);
-    product_rounded(f, &y->gate, in, s->gate, RF_NEMOCHONK_SSM_INNER);
+    const struct output outs[] = {
+        {&y->q, s->qkv, channels},
+        {&y->k, s->qkv + RF_NEMOCHONK_SSM_Q, channels},
+        {&y->v, s->qkv + RF_NEMOCHONK_SSM_Q + RF_NEMOCHONK_SSM_K, channels},
+        {&y->alpha, s->gates, SSM_GATES},
+        {&y->beta, s->gates + SSM_ALPHA, SSM_GATES},
+        {&y->gate, s->gate, RF_NEMOCHONK_SSM_INNER},
+    };
+    products(f, in, outs, sizeof outs / sizeof outs[0]);
     LAUNCH(f,
            rf_nemochonk_conv(s->qkv, y->ssm_conv, st->conv, channels, f->n, s->mixed, f->stream));
     LAUNCH(f, rf_nemochonk_delta(s->mixed, s->gates, s->gates + SSM_ALPHA, SSM_GATES, y->ssm_dt,
@@ -246,9 +287,12 @@ static void attention(struct rf_nemochonk_forward *f, const struct rf_nemochonk_
     float *k = s->qkv + (size_t)f->n * ATTENTION;
     float *v = k + dim;
     const float *in = product_input(f, RF_Q8_0, HIDDEN, s->x, f->n);
-    product_rounded(f, &y->q, in, s->qkv, ATTENTION);
-    product_rounded(f, &y->k, in, k, (size_t)2 * dim);
-    product_rounded(f, &y->v, in, v, (size_t)2 * dim);
+    const struct output outs[] = {
+        {&y->q, s->qkv, ATTENTION},
+        {&y->k, k, (size_t)2 * dim},
+        {&y->v, v, (size_t)2 * dim},
+    };
+    products(f, in, outs, sizeof outs / sizeof outs[0]);
     LAUNCH(f, rf_to_f16(k, (size_t)2 * dim, f->n, dim, st->k + at, dim, f->stream));
     LAUNCH(f, rf_to_f16(v, (size_t)2 * dim, f->n, dim, st->v + at, dim, f->stream));
     const float scale = 1.0f / sqrtf((float)dim);
@@ -393,11 +437,13 @@ static void block(struct rf_nemochonk_forward *f, int layer)
     const struct rf_nemochonk_layer *y = &f->m->layers[layer];
     struct layer_state *st = &f->layers[layer];
     struct scratch *s = &f->s;
-    read_streams(f, s->streams, f->n, y->hc_attn.read, y->attn_norm, s->x);
+    /* the MoE's router and latent read the streams before the mixer's write */
+    const struct rf_nemochonk_read reads[] = {
+        {.weights = y->hc_attn.read, .norm = y->attn_norm, .y = s->x},
+        {.weights = y->hc_moe_read, .norm = y->pre_exp_norm, .y = s->shortcut},
+    };
+    read_streams(f, s->streams, f->n, reads, y->ffn == RF_NEMOCHONK_FFN_MOE ? 2 : 1);
     trace(f, "attn_norm", layer, s->x, HIDDEN, f->n);
-    if (y->ffn == RF_NEMOCHONK_FFN_MOE) { /* from the streams before the mixer's write */
-        read_streams(f, s->streams, f->n, y->hc_moe_read, y->pre_exp_norm, s->shortcut);
-    }
     if (y->attention) {
         attention(f, y, st, layer);
     } else {
@@ -405,7 +451,9 @@ static void block(struct rf_nemochonk_forward *f, int layer)
     }
     write_streams(f, &y->hc_attn, s->out);
     if (y->ffn != RF_NEMOCHONK_FFN_NONE) {
-        read_streams(f, s->streams, f->n, y->hc_ffn.read, y->ffn_norm, s->x);
+        const struct rf_nemochonk_read read = {
+            .weights = y->hc_ffn.read, .norm = y->ffn_norm, .y = s->x};
+        read_streams(f, s->streams, f->n, &read, 1);
         if (y->ffn == RF_NEMOCHONK_FFN_MOE) {
             moe(f, y, layer);
         } else {
@@ -440,8 +488,9 @@ static bool embed(struct rf_nemochonk_forward *f, const int32_t *tokens)
 static void output(struct rf_nemochonk_forward *f, uint32_t rows, float *logits, int32_t *argmax)
 {
     struct scratch *s = &f->s;
-    read_streams(f, s->streams + (size_t)(f->n - rows) * WIDE, rows, f->m->hc_head_read,
-                 f->m->output_norm, s->x);
+    const struct rf_nemochonk_read read = {
+        .weights = f->m->hc_head_read, .norm = f->m->output_norm, .y = s->x};
+    read_streams(f, s->streams + (size_t)(f->n - rows) * WIDE, rows, &read, 1);
     trace(f, "result_norm", -1, s->x, HIDDEN, rows);
     if (logits == nullptr && argmax == nullptr) {
         return;
@@ -635,7 +684,6 @@ static void lay_out(struct rf_nemochonk_forward *f, struct carve *c)
     s->streams = take(c, tokens * WIDE, sizeof(float));
     s->x = take(c, tokens * HIDDEN, sizeof(float));
     s->shortcut = take(c, tokens * HIDDEN, sizeof(float));
-    s->sum = take(c, tokens * HIDDEN, sizeof(float));
     s->out = take(c, tokens * HIDDEN, sizeof(float));
     s->extra = take(c, tokens * HIDDEN, sizeof(float));
     s->qkv = take(c, tokens * RF_NEMOCHONK_SSM_CHANNELS, sizeof(float));

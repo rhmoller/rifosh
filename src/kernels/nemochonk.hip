@@ -4,6 +4,7 @@
 // arithmetic is the same in any pass.
 
 #include "prim/math.h"
+#include "prim/norm.h"
 #include "prim/reduce.h"
 #include "rf_nemochonk_ops.h"
 
@@ -25,18 +26,45 @@ unsigned groups(uint32_t n)
 
 // --- the wide residual -----------------------------------------------------------------------
 
-__global__ void hc_read_kernel(const float *in, const float *weights, uint32_t n, float *out)
+// Value i of a read of the streams: its weighted sum, as ggml adds it.
+__device__ float stream_sum(const float *in, const float *weights, size_t i)
 {
 #pragma clang fp contract(off)
-    const size_t i = static_cast<size_t>(blockIdx.x) * threads + threadIdx.x;
-    if (i >= n) {
-        return;
-    }
     float sum = weights[0] * in[i * streams];
     for (unsigned s = 1; s < streams; s++) {
         sum = fmaf(weights[s], in[i * streams + s], sum);
     }
-    out[i] = sum;
+    return sum;
+}
+
+struct reads {
+    rf_nemochonk_read read[RF_NEMOCHONK_READS_MAX];
+};
+
+// Workgroup (token, read): the read's sums of the token's n values, RMS-normed, as
+// rms_norm_row has them (prim/norm.h).
+__global__ __launch_bounds__(threads) void hc_read_norm_kernel(const float *in, uint32_t n,
+                                                               float eps, reads r)
+{
+    const rf_nemochonk_read &read = r.read[blockIdx.y];
+    const size_t at = static_cast<size_t>(blockIdx.x) * n;
+    float v[norm_per_thread];
+    float w[norm_per_thread];
+#pragma unroll
+    for (unsigned j = 0; j < norm_per_thread; j++) {
+        const unsigned i = threadIdx.x + j * threads;
+        const bool inside = i < n;
+        v[j] = inside ? stream_sum(in, read.weights, at + i) : 0.0f;
+        w[j] = inside ? read.norm[i] : 1.0f;
+    }
+    const float scale = norm_scale(v, n, eps);
+#pragma unroll
+    for (unsigned j = 0; j < norm_per_thread; j++) {
+        const unsigned i = threadIdx.x + j * threads;
+        if (i < n) {
+            read.y[at + i] = v[j] * scale * w[j];
+        }
+    }
 }
 
 __global__ void hc_write_kernel(float *io, const uint16_t *mix, const float *write,
@@ -346,13 +374,22 @@ __global__ void relu2_kernel(float *x, uint32_t n, float limit)
 
 } // namespace
 
-extern "C" hipError_t rf_nemochonk_hc_read(const float *streams_in, const float *weights,
-                                           uint32_t n, float *out, hipStream_t stream)
+extern "C" hipError_t rf_nemochonk_hc_read_norm(const float *streams_in, uint32_t n,
+                                                uint32_t tokens, float eps,
+                                                const struct rf_nemochonk_read *reads_in,
+                                                uint32_t count, hipStream_t stream)
 {
-    if (n == 0) {
+    if (n > RF_NORM_MAX_N || count == 0 || count > RF_NEMOCHONK_READS_MAX) {
+        return hipErrorInvalidValue;
+    }
+    if (n == 0 || tokens == 0) {
         return hipSuccess;
     }
-    hc_read_kernel<<<groups(n), threads, 0, stream>>>(streams_in, weights, n, out);
+    reads r = {};
+    for (uint32_t i = 0; i < count; i++) {
+        r.read[i] = reads_in[i];
+    }
+    hc_read_norm_kernel<<<dim3(tokens, count), threads, 0, stream>>>(streams_in, n, eps, r);
     return hipGetLastError();
 }
 
