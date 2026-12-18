@@ -31,7 +31,8 @@ enum {
     CONV_STATE = 3 * RF_NEMOCHONK_SSM_CHANNELS,
     DELTA_STATE = RF_NEMOCHONK_SSM_HEADS * RF_NEMOCHONK_SSM_DIM * RF_NEMOCHONK_SSM_VALUE,
     ATTENTION = RF_NEMOCHONK_HEADS * RF_NEMOCHONK_HEAD_DIM,
-    MTP_LAYER = RF_NEMOCHONK_LAYERS, /* the drafter's block, for the traces */
+    MTP_LAYER = RF_NEMOCHONK_LAYERS,        /* the drafter's block, for the traces */
+    GROUP_TOKENS = RF_MOE_MAX_PICKS / USED, /* the tokens of one rf_moe_group */
 };
 
 static_assert(RF_NEMOCHONK_SSM_DIM + 0 == RF_NEMOCHONK_DELTA_DIM + 0 &&
@@ -70,8 +71,9 @@ struct scratch {
     float *router, *probs, *weights; /* EXPERTS, EXPERTS, USED */
     int32_t *ids;                    /* USED */
     float *latent, *routed;          /* LATENT */
-    float *picked; /* USED x LATENT: a prefill chunk's down products, a pick's each */
+    float *picked; /* USED x LATENT: a prefill chunk's or a batch's down products, a pick's each */
     struct rf_moe_sorted *sorted; /* a prefill's picks by expert (one, not a token's) */
+    struct rf_moe_groups *groups; /* a batch's picks by expert, GROUP_TOKENS at a time */
     float *ff;                    /* UP_ROWS: the experts' up, or a dense FFN's */
     float *rounded;               /* ROUNDED_MAX */
     uint16_t *x16;                /* a GEMM's input as f16, ROUNDED_MAX */
@@ -398,12 +400,62 @@ static void experts_gemm(struct rf_nemochonk_forward *f, const struct rf_nemocho
     trace(f, "ffn_moe_out", layer, s->routed, latent, f->n);
 }
 
+/* Groups the picks of the n tokens from t0 (up to GROUP_TOKENS) by expert, into s->groups. */
+static void group_chunk(struct rf_nemochonk_forward *f, uint32_t t0, uint32_t n)
+{
+    LAUNCH(f, rf_moe_group(f->s.ids + (size_t)t0 * USED, n * USED, f->s.groups, f->stream));
+}
+
+/*
+ * The experts of a batch (2 to RF_BATCH_MAX tokens), each expert's rows read once for all the
+ * picks of it: consecutive tokens share experts (4 tokens of code pick 28.5 distinct of their
+ * 40 a layer, notes/2026-12-18-nemochonk-batch-experts.md). The picks grouped GROUP_TOKENS
+ * tokens at a time; up, relu^2, down, then the weighted sum, each value as experts() gets it
+ * for a token alone.
+ */
+static void experts_grouped(struct rf_nemochonk_forward *f, const struct rf_nemochonk_layer *y,
+                            int layer)
+{
+    struct scratch *s = &f->s;
+    const uint32_t latent = RF_NEMOCHONK_LATENT;
+    const uint32_t ff = RF_NEMOCHONK_EXPERT_FF;
+    const size_t up_expert_stride = (size_t)ff * rf_qtype_row_bytes(RF_MXFP4, latent);
+    const size_t down_expert_stride = (size_t)latent * rf_qtype_row_bytes(RF_MXFP4, ff);
+    const float *in = product_input(f, RF_MXFP4, latent, s->latent, f->n);
+    for (uint32_t t0 = 0; t0 < f->n; t0 += GROUP_TOKENS) {
+        const uint32_t n = f->n - t0 < GROUP_TOKENS ? f->n - t0 : GROUP_TOKENS;
+        group_chunk(f, t0, n);
+        LAUNCH(f, rf_moe_matvec_mxfp4_grouped(y->up_exps.data, up_expert_stride, ff, latent,
+                                              s->groups, n * USED, USED, in + (size_t)t0 * latent,
+                                              latent, s->ff + (size_t)t0 * UP_ROWS, f->stream));
+    }
+    trace(f, "ffn_moe_up", layer, s->ff, UP_ROWS, f->n);
+    LAUNCH(f, rf_nemochonk_relu2(s->ff, UP_ROWS * f->n, RF_NEMOCHONK_RELU_CLAMP, f->stream));
+    trace(f, "ffn_moe_relu_sqr", layer, s->ff, UP_ROWS, f->n);
+    in = product_input(f, RF_MXFP4, UP_ROWS, s->ff, f->n);
+    for (uint32_t t0 = 0; t0 < f->n; t0 += GROUP_TOKENS) {
+        const uint32_t n = f->n - t0 < GROUP_TOKENS ? f->n - t0 : GROUP_TOKENS;
+        if (f->n > GROUP_TOKENS) {
+            group_chunk(f, t0, n);
+        }
+        LAUNCH(f, rf_moe_matvec_mxfp4_grouped(y->down_exps.data, down_expert_stride, latent, ff,
+                                              s->groups, n * USED, 1, in + (size_t)t0 * UP_ROWS, ff,
+                                              s->picked + (size_t)t0 * USED * latent, f->stream));
+    }
+    LAUNCH(f, rf_moe_weighted_sum(s->picked, s->weights, USED, latent, f->n, s->routed, f->stream));
+    trace(f, "ffn_moe_out", layer, s->routed, latent, f->n);
+}
+
 /* The routed experts of the pass's tokens, a token at a time: up of s->latent into s->ff,
  * relu^2, and down with the router's weighted sum into s->routed. */
 static void experts(struct rf_nemochonk_forward *f, const struct rf_nemochonk_layer *y, int layer)
 {
     if (gemm_experts(f)) {
         experts_gemm(f, y, layer);
+        return;
+    }
+    if (f->n > 1 && f->n <= RF_BATCH_MAX) {
+        experts_grouped(f, y, layer);
         return;
     }
     struct scratch *s = &f->s;
@@ -978,6 +1030,7 @@ static void lay_out(struct rf_nemochonk_forward *f, struct carve *c)
     s->picked =
         take(c, (tokens < chunk ? tokens : chunk) * USED * RF_NEMOCHONK_LATENT, sizeof(float));
     s->sorted = take(c, 1, sizeof(struct rf_moe_sorted));
+    s->groups = take(c, 1, sizeof(struct rf_moe_groups));
     s->ff = take(c, tokens * UP_ROWS, sizeof(float));
     s->rounded = take(c, tokens * ROUNDED_MAX, sizeof(float));
     s->x16 = take(c, tokens * ROUNDED_MAX, sizeof(uint16_t));

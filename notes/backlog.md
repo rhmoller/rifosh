@@ -282,9 +282,9 @@ The plan is [2026-12-17](2026-12-17-nemochonk-nano-plan.md); what is done, in
   512-token prefill. The q and k norms and the gates do not depend on the state and could be
   computed for all tokens first; a chunked delta rule would go further. **Not tried.**
   ([prefill](2026-12-18-nemochonk-prefill.md#open-questions-and-next-steps))
-- **Grouped expert kernels for batches** would save at most ~7% of a batch of 8's expert
-  bytes (74.6 distinct experts of 80 picks, expected): **bounded** by arithmetic.
-  ([prefill](2026-12-18-nemochonk-prefill.md#dead-ends-and-surprises))
+- **Grouped expert kernels for batches**: the ~7% bound from random picks was wrong; 4
+  consecutive tokens pick 28.5 distinct experts of 40. A batch of 4 47.3 to 41.8 ms.
+  **Done** ([batch experts](2026-12-18-nemochonk-batch-experts.md))
 - **A rollback ring for the convolution and delta states**, for drafts: 9 slots (~225 MiB),
   a rewind moves the slot index. **Done** ([drafter](2026-12-18-nemochonk-drafter.md)).
 - **No `rocprofv3` in ROCm 10.2's `/opt/rocm/bin`**, so `tools/budget.py` cannot trace here;
@@ -293,9 +293,12 @@ The plan is [2026-12-17](2026-12-17-nemochonk-nano-plan.md); what is done, in
 - **The MTP drafter**: in no published GGUF; exported from Mistral's safetensors, loaded,
   drafting from 32768 rows of the output: decode 42.6-52.2 tok/s greedy where plain is 33.6.
   **Done** ([drafter](2026-12-18-nemochonk-drafter.md)).
-- **The drafted round**: ~38-45 ms for 1.6-2.3 tokens, where a plain token is 29.8; the
-  model's batch of up to 4 reads up to 40 experts a MoE layer where a token reads 10. Where
-  the round's time goes is not profiled. **Not tried.** ([drafter](2026-12-18-nemochonk-drafter.md#open))
+- **The drafted round**: profiled; the drafter is ~1.5 ms a step, the rest the model's batch,
+  where the routed experts were 13.6 of the 16.3 ms 3 more tokens add. Grouped: a batch of 4
+  41.8 ms, code 55.3 tok/s. Left: the F32 router a launch a token (~0.3 ms a token of a
+  batch), the expert kernels' bandwidth (the grouped MXFP4 kernel at 250 VGPRs). **Not
+  tried.**
+  ([batch experts](2026-12-18-nemochonk-batch-experts.md#open))
 - **Context tokens in the drafter's short vocabulary** (the first 32768 ids cover 80-87% of
   tokens, with the prompt's own 93-97%), and the drafter on sampled and agent requests.
   **Not tried.** ([drafter](2026-12-18-nemochonk-drafter.md#open))

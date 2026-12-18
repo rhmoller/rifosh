@@ -595,6 +595,12 @@ launches a token), is kept in [the entry](2026-12-11-architecture-leftovers.md#4
   on prose, 42.6 on a chat story (3 drafts, p_min 0.5), the same text; llama.cpp gains 2-11%
   from it. Against a dump of llama.cpp's drafter, teacher-forced, the same drafts.
   [Entry](2026-12-18-nemochonk-drafter.md).
+- **NemoChonk's batches read each expert once** (branch `nemochonk`): a drafted round is the
+  model's batch (~1.5 ms a draft step besides), and each token in a batch read its own 10
+  experts a layer; 4 consecutive tokens pick 28.5 distinct, not 40. Picks grouped by expert
+  (`rf_moe_matvec_mxfp4_grouped`, each token's bits): a batch of 4 47.3 to 41.8 ms, drafted
+  decode 52.2 to 55.3 tok/s on code, 49.5 to 52.6 on prose, 42.6 to 44.4 on a chat story,
+  the same text. [Entry](2026-12-18-nemochonk-batch-experts.md).
 
 ## Next
 
