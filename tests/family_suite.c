@@ -1,9 +1,10 @@
 /*
  * The family suite: what the engine promises of any model family, checked through rf_engine.h
- * alone. One engine, with the family's drafter:
+ * alone. One engine, with the family's drafter if it has one:
  *
  * - drafted decoding gives plain decoding's tokens, greedy or sampled, stopped and gone on
- *   anywhere, up to the end of the context;
+ *   anywhere, up to the end of the context (a family without a drafter: plain decoding does,
+ *   to the end of the context);
  * - a reset starts over, and a prefill of nothing is refused;
  * - where the family keeps snapshots: one goes back exactly, and forgets what came after it;
  * - where it holds several sequences: they do not see each other, and a clone is a copy;
@@ -52,8 +53,9 @@ static struct rf_engine *engine(void)
         return &e;
     }
     const char *model = suite_family.model();
-    const char *draft = suite_family.draft();
-    if (model == nullptr || *model == '\0' || draft == nullptr || *draft == '\0') {
+    const char *draft = suite_family.draft != nullptr ? suite_family.draft() : nullptr;
+    if (model == nullptr || *model == '\0' ||
+        (suite_family.draft != nullptr && (draft == nullptr || *draft == '\0'))) {
         RF_SKIP(suite_family.needs);
     }
     if (suite_family.available != nullptr && !suite_family.available()) {
@@ -152,7 +154,11 @@ RF_TEST(drafted_decoding_gives_the_plain_tokens)
 {
     const int32_t *want = reference();
     struct rf_engine *e = engine();
-    RF_REQUIRE(e->drafter);
+    RF_CHECK(e->drafter == (suite_family.draft != nullptr));
+    if (!e->drafter) {
+        RF_CHECK(e->sample_rows == 0);
+        return; /* (this family has none) */
+    }
     must(rf_engine_reset(e), "reset");
     struct collected got = {0};
     struct rf_spec_stats stats;
@@ -171,6 +177,9 @@ RF_TEST(stopping_and_going_on_gives_the_same_tokens)
 {
     const int32_t *want = reference();
     struct rf_engine *e = engine();
+    if (!e->drafter) {
+        return;
+    }
     static const uint32_t stops[] = {1, 2, 5, STEPS / 2, STEPS - 1};
     for (size_t s = 0; s < sizeof stops / sizeof *stops; s++) {
         must(rf_engine_reset(e), "reset");
@@ -207,6 +216,9 @@ static int32_t pick(void *ctx, float *logits)
 RF_TEST(sampled_drafting_gives_the_sampled_tokens)
 {
     struct rf_engine *e = engine();
+    if (!e->drafter) {
+        return;
+    }
     RF_REQUIRE(e->sample_rows >= RF_SPEC_BATCH_MAX);
     float *logits = malloc((size_t)e->sample_rows * e->vocab * sizeof *logits);
     must(logits != nullptr, "malloc");
@@ -254,8 +266,13 @@ RF_TEST(drafting_runs_to_the_end_of_the_context)
     must(rf_engine_reset(e), "reset");
     const uint32_t steps = CONTEXT - n_prompt + 1;
     struct collected got = {0};
-    struct rf_spec_stats stats;
-    must(rf_engine_speculate(e, prompt, n_prompt, steps, collect, &got, &stats), "speculate");
+    if (e->drafter) {
+        struct rf_spec_stats stats;
+        must(rf_engine_speculate(e, prompt, n_prompt, steps, collect, &got, &stats), "speculate");
+    } else {
+        greedy(e, prompt, n_prompt, got.tokens, steps);
+        got.n = steps;
+    }
     RF_CHECK_UINT_EQ(got.n, steps);
     (void)same_tokens(got.tokens, want, STEPS, "to the end of the context");
     RF_CHECK_UINT_EQ(rf_engine_position(e), CONTEXT);
@@ -317,11 +334,13 @@ RF_TEST(a_snapshot_goes_back_exactly)
     must(rf_engine_restore(e, RF_SNAPSHOT_REPLY), "restore");
     must(rf_engine_prefill(e, prompt, n_prompt, nullptr, &next), "other tokens");
     must(rf_engine_restore(e, RF_SNAPSHOT_REPLY), "restore");
-    struct collected got = {0};
-    struct rf_spec_stats stats;
-    must(rf_engine_speculate(e, want, 1, STEPS - 1, collect, &got, &stats), "speculate");
-    (void)same_tokens(got.tokens, want + 1, STEPS - 1, "drafted from the snapshot");
-    must(rf_engine_restore(e, RF_SNAPSHOT_REPLY), "restore");
+    if (e->drafter) {
+        struct collected got = {0};
+        struct rf_spec_stats stats;
+        must(rf_engine_speculate(e, want, 1, STEPS - 1, collect, &got, &stats), "speculate");
+        (void)same_tokens(got.tokens, want + 1, STEPS - 1, "drafted from the snapshot");
+        must(rf_engine_restore(e, RF_SNAPSHOT_REPLY), "restore");
+    }
     RF_CHECK_UINT_EQ(rf_engine_position(e), n_prompt);
     follows(e, 0, STEPS);
     /* a reset drops it */
@@ -469,6 +488,9 @@ RF_TEST(a_failed_pass_costs_its_sequence_until_a_reset)
 
     /* drafted: the run fails, and the tokens it gave until then stand */
     must(rf_engine_reset(e), "reset");
+    if (!e->drafter) {
+        return;
+    }
     suite_family.fail_pass(e, 3);
     struct collected got = {0};
     struct rf_spec_stats stats;

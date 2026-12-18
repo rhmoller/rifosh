@@ -14,7 +14,8 @@
 struct suite_family {
     const struct rf_engine_model *const *families; /* rf_engine_open's */
     /* The model's file and its drafter's; null: not here, and the suite is skipped with
-     * `needs`. */
+     * `needs`. draft itself is null for a family without a drafter: then plain decoding is
+     * held to the end of the context, and the drafted tests have nothing to check. */
     const char *(*model)(void);
     const char *(*draft)(void);
     const char *needs;

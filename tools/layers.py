@@ -39,6 +39,7 @@ MODULES = [
     # Each model behind the engine: the one place a model meets the shared code above it.
     ("engine_inkling", ["rf_engine_inkling.[ch]"]),
     ("engine_qwen4", ["rf_engine_qwen4.[ch]"]),
+    ("engine_nemochonk", ["rf_engine_nemochonk.[ch]"]),
     ("engine", ["rf_engine.[ch]", "rf_engine_model.h"]),
     # The chat templates (Qwen4's is text, not the model: it needs nothing of rf_qwen4*).
     ("chat", ["rf_chat*"]),
@@ -66,8 +67,9 @@ ALLOWED = {
     "engine": {"core", "chat", "engine"},
     "engine_inkling": {"core", "chat", "engine", "engine_inkling", "inkling"},
     "engine_qwen4": {"core", "chat", "engine", "engine_qwen4", "qwen4"},
+    "engine_nemochonk": {"core", "chat", "engine", "engine_nemochonk", "nemochonk"},
     "server": {"core", "chat", "engine", "server"},
-    "app": {"core", "engine", "server", "app", "engine_inkling", "engine_qwen4"},
+    "app": {"core", "engine", "server", "app", "engine_inkling", "engine_qwen4", "engine_nemochonk"},
     "kernels": {"core", "kernels"},
     "kernels_inkling": {"core", "inkling", "kernels", "kernels_inkling"},
     "kernels_qwen4": {"core", "qwen4", "kernels", "kernels_qwen4"},

@@ -31,9 +31,9 @@ SEAM = "parses from memory, for the fuzz targets and tests; the engine reads fil
 CODEC = ("the block codec rf_dequantize_row and rf_matvec_ref are built on, and the CPU "
          "reference the GPU tests dequantize their weights with")
 UNIT = "part of a small module's interface that its unit test calls directly"
-NEMOCHONK = ("NemoChonk's model and pass before its engine (rf_engine_nemochonk.c, which will "
-             "call them): until then only its golden test runs them "
-             "(notes/2026-12-18-nemochonk-forward.md)")
+NEMOCHONK = ("NemoChonk's passes of several tokens, which its golden test holds to the "
+             "one-token pass (a batch's bits, a prefill's bound); the engine runs tokens and "
+             "prompts (rf_nemochonk_forward_prompt)")
 KEPT = {
     "rf_dequantize": CODEC,
     "rf_inkling_clip": REFERENCE,
@@ -46,11 +46,6 @@ KEPT = {
     "rf_inkling_forward_token": SINGLE,
     "rf_qwen4_forward_token": SINGLE,
     "rf_qwen4_forward_prefill": SINGLE,
-    "rf_nemochonk_load": NEMOCHONK,
-    "rf_nemochonk_free": NEMOCHONK,
-    "rf_nemochonk_forward_create": NEMOCHONK,
-    "rf_nemochonk_forward_free": NEMOCHONK,
-    "rf_nemochonk_forward_token": NEMOCHONK,
     "rf_nemochonk_forward_batch": NEMOCHONK,
     "rf_nemochonk_forward_prefill": NEMOCHONK,
     "rf_inkling_forward_seek": BENCH,

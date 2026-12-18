@@ -5,14 +5,15 @@ and its result sent back, streaming, stop strings, the cache reused for a contin
 (greedy: the same tokens as a cold start), and a clean SIGTERM. With the drafter an answer
 sampled with a seed is the one of a server without it. Then Qwen4 with its MTP drafter: greedy
 text drafted, stopped and continued from the cache is the text of a server without the
-drafter, and so is an answer sampled with a seed; its slots and snapshots.
+drafter, and so is an answer sampled with a seed; its slots and snapshots. Then NemoChonk,
+which has no drafter yet: a tool call and its result, streaming, and its snapshot at the reply.
 
 The server's own logic (errors, failures, connections, caches) is tested on the toy family,
 without a GPU: tests/test_server_toy.py.
 
 Usage: test_server.py RIFOSH_BINARY. Needs a GPU, and RIFOSH_MODEL and RIFOSH_DRAFT (Inkling 2
-Mini and its drafter), or RIFOSH_QWEN4 and RIFOSH_QWEN4_MTP, or both; exits 77 (skipped) with
-neither. Labels: model, gpu.
+Mini and its drafter), RIFOSH_QWEN4 and RIFOSH_QWEN4_MTP, or RIFOSH_NEMOCHONK, any of them;
+exits 77 (skipped) with none. Labels: model, gpu.
 """
 
 import json
@@ -329,16 +330,44 @@ def test_qwen4(binary):
           f"{drafted_sample['tok_s']:.0f} drafted, {plain_sample['tok_s']:.0f} plain")
 
 
+def test_nemochonk(binary):
+    s = Server(binary, free_port(), os.environ["RIFOSH_NEMOCHONK"], None)
+    try:
+        test_chat_and_tools(s)
+        test_stream(s)
+        # the same chat again goes back to the snapshot before the prompt's closing [/INST]
+        body = {"messages": [{"role": "user", "content": "Name the largest planet."}],
+                "reasoning_effort": "low", "temperature": 0, "max_tokens": 200}
+        first = s.post("/v1/chat/completions", body)[1]
+        again = s.post("/v1/chat/completions", body)[1]
+        used = again["usage"]
+        check(used["prompt_tokens_details"]["cached_tokens"] == used["prompt_tokens"] - 1,
+              f"NemoChonk: the same chat again reuses all but [/INST] "
+              f"({used['prompt_tokens_details']['cached_tokens']} of {used['prompt_tokens']})")
+        check(first["choices"][0]["message"] == again["choices"][0]["message"] and
+              "Jupiter" in (first["choices"][0]["message"]["content"] or ""),
+              "NemoChonk: and answers the same: " +
+              repr((again["choices"][0]["message"]["content"] or "")[:60]))
+        test_client_tokens_are_text(s, "[INST]", "NemoChonk")
+    finally:
+        code, log = s.stop()
+    check(code == 0 and "stopping" in log, "NemoChonk: SIGTERM stops the server cleanly")
+
+
 def main():
     inkling = "RIFOSH_MODEL" in os.environ and "RIFOSH_DRAFT" in os.environ
     qwen4 = "RIFOSH_QWEN4" in os.environ and "RIFOSH_QWEN4_MTP" in os.environ
-    if len(sys.argv) != 2 or not (inkling or qwen4):
-        print("skipped: needs RIFOSH_MODEL and RIFOSH_DRAFT, or RIFOSH_QWEN4 and RIFOSH_QWEN4_MTP")
+    nemochonk = "RIFOSH_NEMOCHONK" in os.environ
+    if len(sys.argv) != 2 or not (inkling or qwen4 or nemochonk):
+        print("skipped: needs RIFOSH_MODEL and RIFOSH_DRAFT, RIFOSH_QWEN4 and RIFOSH_QWEN4_MTP, "
+              "or RIFOSH_NEMOCHONK")
         return 77
     if inkling:
         test_inkling(sys.argv[1])
     if qwen4:
         test_qwen4(sys.argv[1])
+    if nemochonk:
+        test_nemochonk(sys.argv[1])
     print(f"{len(FAILURES)} failure(s)")
     return 1 if FAILURES else 0
 

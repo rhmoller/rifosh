@@ -247,12 +247,14 @@ if(RIFOSH_HIP)
         WRONG_MODEL_FILE="${CMAKE_CURRENT_BINARY_DIR}/wrong_model.gguf"
         _POSIX_C_SOURCE=200809L) # ftruncate
     set_tests_properties(test_wrong_model PROPERTIES LABELS "model;gpu")
-    # the family suite (family_suite.h), a build a model and drafter
+    # the family suite (family_suite.h), a build a model and drafter (NemoChonk: none yet)
     rifosh_add_family_suite(test_family_inkling model/suite_inkling.c model/suite_fail.c)
     rifosh_add_family_suite(test_family_qwen4 model/suite_qwen4.c model/suite_fail.c)
     rifosh_add_family_suite(test_family_qwen4_dflash model/suite_qwen4.c model/suite_fail.c)
     target_compile_definitions(test_family_qwen4_dflash PRIVATE QWEN4_DFLASH)
-    foreach(suite test_family_inkling test_family_qwen4 test_family_qwen4_dflash)
+    rifosh_add_family_suite(test_family_nemochonk model/suite_nemochonk.c model/suite_fail.c)
+    foreach(suite test_family_inkling test_family_qwen4 test_family_qwen4_dflash
+            test_family_nemochonk)
         target_link_libraries(${suite} PRIVATE rifosh_gpu)
         # a pass made to fail (model/suite_fail.c)
         target_link_options(${suite} PRIVATE -Wl,--wrap=hipStreamCreate
@@ -274,7 +276,7 @@ endif()
 if(RIFOSH_HIP)
     set_property(TEST test_spec test_engine test_forward_batch test_golden_moe_gpu test_qwen4_qsa
         test_qwen4_spec test_qwen4_spec_dflash test_family_inkling test_family_qwen4
-        test_family_qwen4_dflash APPEND PROPERTY LABELS slow)
+        test_family_qwen4_dflash test_family_nemochonk APPEND PROPERTY LABELS slow)
     if(TEST test_server)
         set_property(TEST test_server APPEND PROPERTY LABELS slow)
     endif()
