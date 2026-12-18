@@ -10,6 +10,10 @@
  *
  * Needs RIFOSH_NEMOCHONK_GOLDEN_DIR, RIFOSH_NEMOCHONK (the merged file) and a GPU. Labels:
  * model, gpu.
+ *
+ * Built again with NEMOCHONK_MTP as test_nemochonk_mtp, on RIFOSH_NEMOCHONK_MTP_GOLDEN_DIR
+ * (tools/golden.sh --mtp) and with RIFOSH_NEMOCHONK_MTP: the drafter's catch-up on the prompt
+ * and its draft steps.
  */
 
 #include "golden.h"
@@ -189,6 +193,8 @@ static void print_stats(const char *title, const struct run *r)
     }
 }
 
+#ifndef NEMOCHONK_MTP
+
 /* Feeds the dump's steps, a token a pass or (prefill) a step a pass; checks every step's greedy
  * token. */
 static void run_golden(const struct rf_nemochonk_model *m, const struct golden *g, struct run *r,
@@ -250,7 +256,9 @@ done:
     r->host = nullptr;
 }
 
-static const struct rf_nemochonk_model *load_model(void)
+#endif
+
+static struct rf_nemochonk_model *load_model(void)
 {
     static struct rf_nemochonk_model *model = nullptr;
     if (model != nullptr) {
@@ -270,6 +278,264 @@ static const struct rf_nemochonk_model *load_model(void)
     }
     return model;
 }
+
+#ifdef NEMOCHONK_MTP
+
+/* ---- the drafter (RIFOSH_NEMOCHONK_MTP) against llama.cpp's draft-mtp passes */
+
+static const struct golden *load_golden(void)
+{
+    return require_golden_from("RIFOSH_NEMOCHONK_MTP_GOLDEN_DIR",
+                               "a dump of NemoChonk Nano's drafter by tools/golden.sh --mtp");
+}
+
+/* The model with its drafter, loaded once. */
+static const struct rf_nemochonk_model *load_drafter(void)
+{
+    struct rf_nemochonk_model *m = load_model();
+    if (m == nullptr || m->mtp != nullptr) {
+        return m;
+    }
+    const char *path = getenv("RIFOSH_NEMOCHONK_MTP");
+    if (path == nullptr || *path == '\0') {
+        RF_SKIP("RIFOSH_NEMOCHONK_MTP is not set (mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf)");
+    }
+    char error[256] = "";
+    if (!rf_nemochonk_load_drafter(m, path, error, sizeof error)) {
+        rf_test_fail(__FILE__, __LINE__, "loading %s: %s", path, error);
+        return nullptr;
+    }
+    return m;
+}
+
+/* The drafter's passes, told apart by their first trace: pass k is the dump's step k. */
+struct mtp_run {
+    struct run r;
+    int pass;     /* -1 while the model runs */
+    bool force_h; /* the drafter takes llama.cpp's hidden states, the model's and its own */
+    size_t h_compared;
+    double h_worst;
+};
+
+/*
+ * The hidden states llama.cpp's drafter took at a step (rows of them): at step 0 zeros, then
+ * the model's (h_tgt) but the last; at step 1 the model's last; later the drafter's own of the
+ * step before (its result_norm).
+ */
+static bool mtp_h_want(const struct golden *g, int step, float *host, size_t rows)
+{
+    struct rf_tensor t = {0};
+    const struct entry *e =
+        step <= 1 ? golden_find(g, 0, "h_tgt") : golden_find(g, step - 1, "result_norm");
+    if (!RF_CHECK(e != nullptr) || !golden_load(g, e, &t)) {
+        return false;
+    }
+    const size_t width = RF_NEMOCHONK_HIDDEN;
+    const size_t have = t.count / width;
+    bool ok = true;
+    if (step == 0) {
+        ok = RF_CHECK(have == rows);
+        if (ok) {
+            memset(host, 0, width * sizeof *host);
+            memcpy(host + width, t.data, (rows - 1) * width * sizeof *host);
+        }
+    } else {
+        ok = RF_CHECK(rows == 1);
+        memcpy(host, (const float *)t.data + (have - 1) * width, width * sizeof *host);
+    }
+    rf_tensor_free(&t);
+    return ok;
+}
+
+static void mtp_compare(void *ctx, const char *name, int layer, void *data, size_t count,
+                        uint32_t tokens)
+{
+    struct mtp_run *mr = ctx;
+    struct run *r = &mr->r;
+    const bool input = strcmp(name, "mtp_h_input") == 0;
+    if (input) {
+        mr->pass++;
+        r->step = mr->pass;
+        r->first = 0;
+        r->pass = tokens;
+    }
+    if (mr->pass < 0 || mr->pass >= r->g->steps) {
+        return;
+    }
+    if (!input) {
+        compare(r, name, layer, data, count, tokens);
+        return;
+    }
+    float *want = calloc(count, sizeof *want);
+    if (want != nullptr && mtp_h_want(r->g, r->step, want, tokens) &&
+        RF_HIP_CHECK(hipMemcpy(r->host, data, count * sizeof(float), hipMemcpyDeviceToHost))) {
+        double err2 = 0.0;
+        double ref2 = 0.0;
+        for (size_t i = 0; i < count; i++) {
+            const double d = (double)r->host[i] - (double)want[i];
+            err2 += d * d;
+            ref2 += (double)want[i] * (double)want[i];
+        }
+        const double rel = sqrt(err2 / (ref2 > 0.0 ? ref2 : 1.0));
+        mr->h_worst = rel > mr->h_worst ? rel : mr->h_worst;
+        mr->h_compared++;
+        if (r->force || mr->force_h) {
+            (void)RF_HIP_CHECK(hipMemcpy(data, want, count * sizeof(float), hipMemcpyHostToDevice));
+        }
+    }
+    free(want);
+}
+
+/*
+ * Free running, the drafts against llama.cpp's: each must be its pick or as likely within
+ * PICK_MARGIN of its logits, while the drafts before it were its picks (after another the
+ * steps take other tokens). Its drafter has near ties on the dump's prompt (step 1: 1046 and
+ * 1044 0.047 apart; step 2: 3339 and 13125 0.018), and ours, on its hidden states, gives its
+ * logits to 6.2e-3 relative (~0.1 at these logits; measured 2026-12-18).
+ */
+#define PICK_MARGIN 0.1
+
+static void check_drafts(const struct golden *g, const int32_t *drafts, uint32_t made)
+{
+    for (uint32_t i = 0; i < made; i++) {
+        const int step = (int)i + 1;
+        const int32_t best = (int32_t)g->next_token[step];
+        struct rf_tensor t = {0};
+        const struct entry *e = golden_find(g, step, "result_output");
+        if (!RF_CHECK(e != nullptr) || !golden_load(g, e, &t) ||
+            !RF_CHECK(t.count == RF_NEMOCHONK_VOCAB && drafts[i] >= 0 &&
+                      drafts[i] < RF_NEMOCHONK_VOCAB)) {
+            rf_tensor_free(&t);
+            return;
+        }
+        const float *logits = t.data;
+        const double behind = (double)logits[best] - (double)logits[drafts[i]];
+        if (!RF_CHECK(behind <= PICK_MARGIN)) {
+            printf("    draft %u: %d, %.3g behind llama.cpp's %d\n", i, drafts[i], behind, best);
+        } else if (drafts[i] != best) {
+            printf("    draft %u: %d, %.3g behind llama.cpp's %d: the later steps not compared\n",
+                   i, drafts[i], behind, best);
+        }
+        rf_tensor_free(&t);
+        if (drafts[i] != best) {
+            return;
+        }
+    }
+}
+
+/* The model on the dump's prompt, then the drafter's catch-up and drafts from llama.cpp's next
+ * token: teacher-forced each must be llama.cpp's, free running as check_drafts says. */
+static void run_drafter(const struct rf_nemochonk_model *m, struct mtp_run *mr, bool rounding)
+{
+    const struct golden *g = mr->r.g;
+    const struct rf_nemochonk_forward_options o = {.max_context = 64,
+                                                   .max_tokens = 16,
+                                                   .llama_rounding = rounding,
+                                                   .rewind = true,
+                                                   .drafter = true,
+                                                   .draft_vocab = RF_NEMOCHONK_VOCAB,
+                                                   .trace = mtp_compare,
+                                                   .trace_ctx = mr};
+    struct rf_nemochonk_forward *f = nullptr;
+    if (!RF_CHECK(rf_nemochonk_forward_create(m, &o, &f))) {
+        return;
+    }
+    mr->pass = -1;
+    const uint32_t prompt = (uint32_t)g->input_tokens[0];
+    int32_t drafts[RF_NEMOCHONK_DRAFT_MAX] = {0};
+    uint32_t made = 0;
+    const uint32_t steps = (uint32_t)g->steps - 1;
+    if (RF_CHECK(prompt <= RF_BATCH_MAX && steps <= RF_NEMOCHONK_DRAFT_MAX) &&
+        RF_CHECK(rf_nemochonk_forward_batch(f, g->tokens[0], prompt, nullptr, nullptr)) &&
+        RF_CHECK(rf_nemochonk_forward_draft(f, g->tokens[1][0], steps, 0.0f, drafts, &made))) {
+        RF_CHECK_UINT_EQ(made, steps);
+        for (uint32_t i = 0; i < made && mr->r.force; i++) {
+            if (!RF_CHECK(drafts[i] == g->next_token[i + 1])) {
+                printf("    draft %u: %d, llama.cpp %lld\n", i, drafts[i], g->next_token[i + 1]);
+            }
+        }
+        if (!mr->r.force) {
+            check_drafts(g, drafts, made);
+        }
+    }
+    RF_CHECK(mr->pass == g->steps - 1);
+    rf_nemochonk_forward_free(f);
+}
+
+static void drafter_against_llama_cpp(bool force, bool force_h, bool rounding)
+{
+    const struct golden *g = load_golden();
+    const struct rf_nemochonk_model *m = load_drafter();
+    if (m == nullptr || g == nullptr) {
+        return;
+    }
+    struct mtp_run *mr = calloc(1, sizeof *mr);
+    if (mr == nullptr) {
+        rf_test_fail(__FILE__, __LINE__, "out of memory");
+        return;
+    }
+    mr->r.g = g;
+    mr->r.force = force;
+    mr->force_h = force_h;
+    mr->r.tight = 1e-5;
+    mr->r.host = malloc((size_t)RF_BATCH_MAX * RF_NEMOCHONK_VOCAB * sizeof *mr->r.host);
+    if (mr->r.host != nullptr) {
+        run_drafter(m, mr, rounding);
+        const char *what = force_h ? "on llama.cpp's hidden states, f32:" : "free-running, f32:";
+        if (force) {
+            what = "teacher-forced, llama.cpp's rounding:";
+        } else if (rounding) {
+            what = force_h ? "on llama.cpp's hidden states, llama.cpp's rounding:"
+                           : "free-running, llama.cpp's rounding:";
+        }
+        print_stats(what, &mr->r);
+        printf("    %-24s %4zu compared  worst rel err %.3g\n", "mtp_h_input", mr->h_compared,
+               mr->h_worst);
+        RF_CHECK(mr->h_compared == (size_t)g->steps);
+        for (size_t i = 0; i < mr->r.n_names; i++) {
+            const struct name_stats *s = &mr->r.names[i];
+            RF_CHECK(s->compared > 0 && s->missing == 0);
+            if (force) { /* as check_ops: see teacher_forced_drafter_matches_llama_cpp */
+                RF_CHECK_UINT_EQ(s->topk_mismatches, 0);
+                const bool attention = strcmp(s->name, "kqv_out") == 0;
+                if (!RF_CHECK(s->worst < (attention ? 1e-3 : 1e-2) &&
+                              (attention || s->above <= s->compared / 3))) {
+                    printf("    %s: %zu above 1e-5, worst %.3g at %s\n", s->name, s->above,
+                           s->worst, s->where);
+                }
+            }
+        }
+    }
+    free(mr->r.host);
+    free(mr);
+}
+
+/*
+ * The drafter's ops on llama.cpp's inputs, each with its input rounding. As in the model's
+ * (every_op_matches_llama_cpp_on_its_inputs), an input near a Q8_0 rounding boundary can round
+ * the other way between two traces, and attention adds its softmax in another order. Measured
+ * on the dump of 2026-12-18 (cpu-france-mtp): ffn_moe_up 1 of 9 above 1e-5, worst 1.05e-3;
+ * result_norm 1 of 3, worst 4.9e-4; kqv_out 6 of 9, worst 2.1e-4; every other name 0 above
+ * 1e-5. Every draft is llama.cpp's.
+ */
+RF_TEST(teacher_forced_drafter_matches_llama_cpp)
+{
+    drafter_against_llama_cpp(true, false, true);
+}
+
+RF_TEST(drafter_on_llama_cpp_hidden_states_drafts_its_tokens)
+{
+    drafter_against_llama_cpp(false, true, true);
+    drafter_against_llama_cpp(false, true, false);
+}
+
+RF_TEST(free_running_drafter_drafts_llama_cpp_tokens)
+{
+    drafter_against_llama_cpp(false, false, true);
+    drafter_against_llama_cpp(false, false, false);
+}
+
+#else
 
 static const struct golden *load_golden(void)
 {
@@ -396,10 +662,58 @@ static bool logits_of(const struct rf_nemochonk_model *m, const int32_t *tokens,
     return RF_CHECK(ok);
 }
 
+/* Passes taken back, as speculative decoding's checks are (options.rewind): each pass's kept
+ * tokens give the logits a pass of each alone gives, and the ring of states wraps. */
+static void check_rewinds(const struct rf_nemochonk_model *m, const int32_t *tokens, uint32_t n,
+                          const float *alone)
+{
+    const struct rf_nemochonk_forward_options o = {
+        .max_context = 64, .max_tokens = 16, .rewind = true};
+    struct rf_nemochonk_forward *f = nullptr;
+    float *logits = calloc((size_t)RF_BATCH_MAX * RF_NEMOCHONK_VOCAB, sizeof(float));
+    if (logits == nullptr) {
+        rf_test_fail(__FILE__, __LINE__, "out of memory");
+        return;
+    }
+    if (!RF_CHECK(rf_nemochonk_forward_create(m, &o, &f))) {
+        free(logits);
+        return;
+    }
+    /* each a pass from where the last left off and how many of its tokens stay */
+    const uint32_t passes[][2] = {{5, 2}, {7, 4}, {3, 1}, {2, 1}, {RF_BATCH_MAX, 1}};
+    const size_t row = RF_NEMOCHONK_VOCAB * sizeof(float);
+    for (size_t p = 0; p < sizeof passes / sizeof passes[0]; p++) {
+        const uint32_t at = rf_nemochonk_forward_position(f);
+        const uint32_t count = passes[p][0] < n - at ? passes[p][0] : n - at;
+        if (!RF_CHECK(count > 0 &&
+                      rf_nemochonk_forward_batch(f, tokens + at, count, logits, nullptr))) {
+            break;
+        }
+        for (uint32_t t = 0; t < count; t++) {
+            if (!RF_CHECK_MEM_EQ(logits + (size_t)t * RF_NEMOCHONK_VOCAB,
+                                 alone + (size_t)(at + t) * RF_NEMOCHONK_VOCAB, row)) {
+                printf("    pass %zu: token %u differs\n", p, at + t);
+            }
+        }
+        const uint32_t keep = passes[p][1] < count ? passes[p][1] : count;
+        RF_CHECK(!rf_nemochonk_forward_rewind(f, 0));
+        RF_CHECK(!rf_nemochonk_forward_rewind(f, count + 1));
+        RF_CHECK(rf_nemochonk_forward_rewind(f, keep));
+        RF_CHECK(!rf_nemochonk_forward_rewind(f, keep + 1)); /* no more than the last kept */
+        RF_CHECK(rf_nemochonk_forward_position(f) == at + keep);
+    }
+    /* a prefill pass of more tokens than the ring has slots keeps no states to go back to */
+    RF_CHECK(rf_nemochonk_forward_reset(f));
+    RF_CHECK(rf_nemochonk_forward_prefill(f, tokens, RF_BATCH_MAX + 1, nullptr, nullptr));
+    RF_CHECK(!rf_nemochonk_forward_rewind(f, 1));
+    rf_nemochonk_forward_free(f);
+    free(logits);
+}
+
 /* A batch gives each token the bits it gets in a pass of its own, as speculative decoding's
  * check of a draft needs; so does a prefill pass of up to RF_BATCH_MAX tokens, for its last
  * token. In f32, the default. */
-RF_TEST(a_batch_gives_each_token_the_bits_it_gets_alone)
+RF_TEST(a_batch_gives_each_token_the_bits_it_gets_alone_and_can_be_taken_back)
 {
     const struct rf_nemochonk_model *m = load_model();
     RF_REQUIRE(m != nullptr);
@@ -418,6 +732,7 @@ RF_TEST(a_batch_gives_each_token_the_bits_it_gets_alone)
         return;
     }
     if (logits_of(m, tokens, N, 1, alone)) {
+        check_rewinds(m, tokens, N, alone);
         /* 0: a prefill of the first RF_BATCH_MAX, the last token alone */
         const uint32_t batches[] = {RF_BATCH_MAX, 3, 0};
         for (size_t b = 0; b < sizeof batches / sizeof batches[0]; b++) {
@@ -499,3 +814,5 @@ RF_TEST(a_prefill_pass_matches_batches)
     free(got);
     free(want);
 }
+
+#endif

@@ -106,6 +106,12 @@ static double silu(double x)
     return x * sigmoid(x);
 }
 
+/* A state updated in place: a ring of one slot. */
+static struct rf_ring in_place(float *state)
+{
+    return (struct rf_ring){.base = state, .slots = 1};
+}
+
 static void expect_invalid(hipError_t e)
 {
     RF_CHECK_INT_EQ(e, hipErrorInvalidValue);
@@ -282,7 +288,8 @@ RF_TEST(convolution_matches_the_reference_and_moves_its_history)
     float *d_weight = upload(weight, 4 * C * sizeof(float));
     float *d_history = upload(history, 3 * C * sizeof(float));
     float *d_out = upload(nullptr, C * sizeof(float));
-    if (RF_CHECK(RF_HIP_CHECK(rf_nemochonk_conv(d_x, d_weight, d_history, C, 1, d_out, nullptr))) &&
+    if (RF_CHECK(RF_HIP_CHECK(
+            rf_nemochonk_conv(d_x, d_weight, in_place(d_history), C, 1, d_out, nullptr))) &&
         download(got, d_out, C * sizeof(float))) {
         RF_CHECK(worst_error(got, want, C, 1e-3) < 1e-5);
     }
@@ -422,15 +429,15 @@ RF_TEST(delta_rule_matches_the_reference_over_two_tokens)
             break;
         }
         if (RF_CHECK(RF_HIP_CHECK(rf_nemochonk_delta(d_mixed, d_alpha, d_beta, 0, d_dt, d_a, H, 1,
-                                                     d_state, d_out, nullptr))) &&
+                                                     in_place(d_state), d_out, nullptr))) &&
             download(got, d_out, sizeof got) &&
             download(got_state, d_state, STATE * sizeof(float))) {
             RF_CHECK(worst_error(got, want, H * V, 1e-2) < 1e-5);
             RF_CHECK(worst_error(got_state, want_state, STATE, 1e-2) < 1e-5);
         }
     }
-    RF_CHECK(RF_HIP_CHECK(
-        rf_nemochonk_delta(d_mixed, d_alpha, d_beta, 0, d_dt, d_a, 0, 1, d_state, d_out, nullptr)));
+    RF_CHECK(RF_HIP_CHECK(rf_nemochonk_delta(d_mixed, d_alpha, d_beta, 0, d_dt, d_a, 0, 1,
+                                             in_place(d_state), d_out, nullptr)));
     release(d_out);
     release(d_state);
     release(d_a);
@@ -850,9 +857,9 @@ RF_TEST(bad_arguments_are_rejected)
     RF_CHECK(RF_HIP_CHECK(rf_nemochonk_route_weights(f, 64, ids, 4, 0, 1.0f, f, nullptr)));
     RF_CHECK(RF_HIP_CHECK(rf_nemochonk_gate_norm(f, f, f, 0, 8, 1, 1e-5f, nullptr)));
     RF_CHECK(RF_HIP_CHECK(rf_nemochonk_gate_norm(f, f, f, 1, 8, 0, 1e-5f, nullptr)));
-    RF_CHECK(RF_HIP_CHECK(rf_nemochonk_conv(f, f, f, 0, 1, f, nullptr)));
-    RF_CHECK(RF_HIP_CHECK(rf_nemochonk_conv(f, f, f, 8, 0, f, nullptr)));
-    RF_CHECK(RF_HIP_CHECK(rf_nemochonk_delta(f, f, f, 0, f, f, 1, 0, f, f, nullptr)));
+    RF_CHECK(RF_HIP_CHECK(rf_nemochonk_conv(f, f, in_place(f), 0, 1, f, nullptr)));
+    RF_CHECK(RF_HIP_CHECK(rf_nemochonk_conv(f, f, in_place(f), 8, 0, f, nullptr)));
+    RF_CHECK(RF_HIP_CHECK(rf_nemochonk_delta(f, f, f, 0, f, f, 1, 0, in_place(f), f, nullptr)));
     RF_CHECK(RF_HIP_CHECK(rf_nemochonk_relu2(f, 0, 16.0f, nullptr)));
     release(ids);
     release(h);
@@ -887,25 +894,83 @@ static float *random_device(size_t n, uint64_t seed, float scale)
     return d;
 }
 
+/* A ring of `slots` states of `floats` each, slot `from` holding a copy of `state` (on the
+ * device): the others zeros. */
+static float *ring_with(const float *state, size_t floats, uint32_t slots, uint32_t from)
+{
+    float *base = upload(nullptr, slots * floats * sizeof(float));
+    RF_CHECK(RF_HIP_CHECK(
+        hipMemcpy(base + from * floats, state, floats * sizeof(float), hipMemcpyDeviceToDevice)));
+    return base;
+}
+
+static struct rf_ring ring_of(float *base, size_t floats, uint32_t slots, uint32_t from)
+{
+    return (struct rf_ring){.base = base, .stride = floats, .slots = slots, .from = from};
+}
+
+/* After a pass of PASS tokens on the ring from slot `from`: token t's state in slot from + 1 + t
+ * (state_after[t], each `floats`) when the ring has more slots than the pass has tokens, else
+ * only the last; the other slots as they were (from's copy of first, zeros). */
+static void check_ring(const float *ring, uint32_t slots, uint32_t from, const float *first,
+                       float *const *state_after, size_t floats)
+{
+    const size_t bytes = floats * sizeof(float);
+    float *zeros = upload(nullptr, bytes);
+    for (uint32_t k = 0; k < slots; k++) {
+        const float *want = k == from ? first : zeros;
+        for (uint32_t t = 0; t < PASS; t++) {
+            if ((from + 1 + t) % slots == k && (t + 1 == PASS || PASS < slots)) {
+                want = state_after[t];
+            }
+        }
+        RF_CHECK(same_bytes(ring + k * floats, want, bytes));
+    }
+    release(zeros);
+}
+
 static void pass_conv(void)
 {
     const size_t c = 1000;
+    const size_t floats = 3 * c;
     float *x = random_device(PASS * c, 200, 2.0f);
     float *weight = random_device(4 * c, 201, 1.0f);
-    float *history[2] = {random_device(3 * c, 202, 2.0f), random_device(3 * c, 202, 2.0f)};
-    float *out[2] = {upload(nullptr, PASS * c * sizeof(float)),
+    float *first = random_device(floats, 202, 2.0f);
+    float *history[2] = {random_device(floats, 202, 2.0f), random_device(floats, 202, 2.0f)};
+    float *out[3] = {upload(nullptr, PASS * c * sizeof(float)),
+                     upload(nullptr, PASS * c * sizeof(float)),
                      upload(nullptr, PASS * c * sizeof(float))};
-    RF_CHECK(RF_HIP_CHECK(rf_nemochonk_conv(x, weight, history[0], c, PASS, out[0], nullptr)));
+    float *after[PASS];
+    RF_CHECK(
+        RF_HIP_CHECK(rf_nemochonk_conv(x, weight, in_place(history[0]), c, PASS, out[0], nullptr)));
     for (size_t t = 0; t < PASS; t++) {
+        RF_CHECK(RF_HIP_CHECK(rf_nemochonk_conv(x + t * c, weight, in_place(history[1]), c, 1,
+                                                out[1] + t * c, nullptr)));
+        after[t] = upload(nullptr, floats * sizeof(float));
         RF_CHECK(RF_HIP_CHECK(
-            rf_nemochonk_conv(x + t * c, weight, history[1], c, 1, out[1] + t * c, nullptr)));
+            hipMemcpy(after[t], history[1], floats * sizeof(float), hipMemcpyDeviceToDevice)));
     }
     RF_CHECK(same_bytes(out[0], out[1], PASS * c * sizeof(float)));
-    RF_CHECK(same_bytes(history[0], history[1], 3 * c * sizeof(float)));
-    for (size_t i = 0; i < 2; i++) {
-        release(out[i]);
-        release(history[i]);
+    RF_CHECK(same_bytes(history[0], history[1], floats * sizeof(float)));
+    /* on a ring, from a slot that wraps: a slot per token, then fewer slots than tokens */
+    const uint32_t rings[][2] = {{PASS + 1, PASS - 1}, {2, 1}}; /* slots, from */
+    for (size_t r = 0; r < sizeof rings / sizeof rings[0]; r++) {
+        float *ring = ring_with(first, floats, rings[r][0], rings[r][1]);
+        RF_CHECK(RF_HIP_CHECK(rf_nemochonk_conv(
+            x, weight, ring_of(ring, floats, rings[r][0], rings[r][1]), c, PASS, out[2], nullptr)));
+        RF_CHECK(same_bytes(out[0], out[2], PASS * c * sizeof(float)));
+        check_ring(ring, rings[r][0], rings[r][1], first, after, floats);
+        release(ring);
     }
+    for (size_t t = 0; t < PASS; t++) {
+        release(after[t]);
+    }
+    for (size_t i = 0; i < 3; i++) {
+        release(out[i]);
+    }
+    release(history[0]);
+    release(history[1]);
+    release(first);
     release(weight);
     release(x);
 }
@@ -916,28 +981,50 @@ static void pass_delta(void)
     const size_t mixed_token = heads * D * (1 + STEPS) + STEPS * heads * V;
     const size_t gate_token = heads + STEPS * heads; /* alpha, then beta */
     const size_t out_token = heads * V;
+    const size_t floats = heads * D * V;
     float *mixed = random_device(PASS * mixed_token, 210, 1.0f);
     float *gates = random_device(PASS * gate_token, 211, 3.0f);
     float *dt = random_device(heads, 212, 1.0f);
     float *a = random_device(heads, 213, 0.5f);
-    float *state[2] = {random_device(heads * D * V, 214, 0.5f),
-                       random_device(heads * D * V, 214, 0.5f)};
-    float *out[2] = {upload(nullptr, PASS * out_token * sizeof(float)),
+    float *first = random_device(floats, 214, 0.5f);
+    float *state[2] = {random_device(floats, 214, 0.5f), random_device(floats, 214, 0.5f)};
+    float *out[3] = {upload(nullptr, PASS * out_token * sizeof(float)),
+                     upload(nullptr, PASS * out_token * sizeof(float)),
                      upload(nullptr, PASS * out_token * sizeof(float))};
+    float *after[PASS];
     RF_CHECK(RF_HIP_CHECK(rf_nemochonk_delta(mixed, gates, gates + heads, gate_token, dt, a,
-                                             (uint32_t)heads, PASS, state[0], out[0], nullptr)));
+                                             (uint32_t)heads, PASS, in_place(state[0]), out[0],
+                                             nullptr)));
     for (size_t t = 0; t < PASS; t++) {
         const float *g = gates + t * gate_token;
         RF_CHECK(RF_HIP_CHECK(rf_nemochonk_delta(mixed + t * mixed_token, g, g + heads, gate_token,
-                                                 dt, a, (uint32_t)heads, 1, state[1],
+                                                 dt, a, (uint32_t)heads, 1, in_place(state[1]),
                                                  out[1] + t * out_token, nullptr)));
+        after[t] = upload(nullptr, floats * sizeof(float));
+        RF_CHECK(RF_HIP_CHECK(
+            hipMemcpy(after[t], state[1], floats * sizeof(float), hipMemcpyDeviceToDevice)));
     }
     RF_CHECK(same_bytes(out[0], out[1], PASS * out_token * sizeof(float)));
-    RF_CHECK(same_bytes(state[0], state[1], heads * D * V * sizeof(float)));
-    for (size_t i = 0; i < 2; i++) {
-        release(out[i]);
-        release(state[i]);
+    RF_CHECK(same_bytes(state[0], state[1], floats * sizeof(float)));
+    const uint32_t rings[][2] = {{PASS + 1, PASS - 1}, {2, 1}}; /* slots, from */
+    for (size_t r = 0; r < sizeof rings / sizeof rings[0]; r++) {
+        float *ring = ring_with(first, floats, rings[r][0], rings[r][1]);
+        RF_CHECK(RF_HIP_CHECK(rf_nemochonk_delta(
+            mixed, gates, gates + heads, gate_token, dt, a, (uint32_t)heads, PASS,
+            ring_of(ring, floats, rings[r][0], rings[r][1]), out[2], nullptr)));
+        RF_CHECK(same_bytes(out[0], out[2], PASS * out_token * sizeof(float)));
+        check_ring(ring, rings[r][0], rings[r][1], first, after, floats);
+        release(ring);
     }
+    for (size_t t = 0; t < PASS; t++) {
+        release(after[t]);
+    }
+    for (size_t i = 0; i < 3; i++) {
+        release(out[i]);
+    }
+    release(state[0]);
+    release(state[1]);
+    release(first);
     release(a);
     release(dt);
     release(gates);

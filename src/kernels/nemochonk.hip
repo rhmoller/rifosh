@@ -6,6 +6,7 @@
 #include "prim/math.h"
 #include "prim/norm.h"
 #include "prim/reduce.h"
+#include "prim/ring.h"
 #include "rf_nemochonk_ops.h"
 
 #include <hip/hip_runtime.h>
@@ -91,14 +92,14 @@ __global__ void hc_write_kernel(float *io, const uint16_t *mix, const float *wri
 // --- GDP -------------------------------------------------------------------------------------
 
 // Thread c: channel c, through the pass's tokens in order, its history in registers.
-__global__ void conv_kernel(const float *x, const float *weight, float *history, uint32_t channels,
+__global__ void conv_kernel(const float *x, const float *weight, rf_ring history, uint32_t channels,
                             uint32_t tokens, float *out)
 {
     const size_t c = static_cast<size_t>(blockIdx.x) * threads + threadIdx.x;
     if (c >= channels) {
         return;
     }
-    float *h = history + c * 3;
+    const float *h = ring_at(history, history.from, c * 3);
     float w[4] = {h[0], h[1], h[2], 0.0f};
     for (uint32_t t = 0; t < tokens; t++) {
         const size_t at = static_cast<size_t>(t) * channels + c;
@@ -111,10 +112,13 @@ __global__ void conv_kernel(const float *x, const float *weight, float *history,
         w[0] = w[1];
         w[1] = w[2];
         w[2] = w[3];
+        if (ring_keeps(history, t, tokens)) {
+            float *kept = ring_at(history, history.from + 1 + t, c * 3);
+            kept[0] = w[0];
+            kept[1] = w[1];
+            kept[2] = w[2];
+        }
     }
-    h[0] = w[0];
-    h[1] = w[1];
-    h[2] = w[2];
 }
 
 __device__ float softplus(float x)
@@ -232,17 +236,20 @@ __device__ void delta_token(const float *mixed, const float *alpha, const float 
 __global__ void __launch_bounds__(delta_threads)
     delta_kernel(const float *mixed, const float *alpha, const float *beta, size_t gate_token,
                  const float *dt_bias, const float *a, uint32_t heads, uint32_t tokens,
-                 float *state, float *out)
+                 rf_ring state, float *out)
 {
     __shared__ float qk[1 + delta_steps][delta_dim]; // q, then each step's k
     __shared__ float lds[delta_parts][wave];
     const unsigned h = blockIdx.x;
     const unsigned p = threadIdx.x / wave;
     const unsigned j = blockIdx.y * wave + threadIdx.x % wave;
-    float *column = state + static_cast<size_t>(h) * delta_dim * delta_value + j;
+    // the thread's rows of its column, in a slot
+    const size_t column = static_cast<size_t>(h) * delta_dim * delta_value +
+                          static_cast<size_t>(p) * delta_rows * delta_value + j;
     float s[delta_rows];
+    const float *from = ring_at(state, state.from, column);
     for (unsigned r = 0; r < delta_rows; r++) {
-        s[r] = column[static_cast<size_t>(p * delta_rows + r) * delta_value];
+        s[r] = from[static_cast<size_t>(r) * delta_value];
     }
     const size_t mixed_token =
         static_cast<size_t>(heads) * (delta_dim * (1 + delta_steps) + delta_steps * delta_value);
@@ -250,9 +257,12 @@ __global__ void __launch_bounds__(delta_threads)
     for (uint32_t t = 0; t < tokens; t++) {
         delta_token(mixed + t * mixed_token, alpha + t * gate_token, beta + t * gate_token, dt_bias,
                     a, heads, j, s, out + t * out_token, qk, lds);
-    }
-    for (unsigned r = 0; r < delta_rows; r++) {
-        column[static_cast<size_t>(p * delta_rows + r) * delta_value] = s[r];
+        if (ring_keeps(state, t, tokens)) {
+            float *kept = ring_at(state, state.from + 1 + t, column);
+            for (unsigned r = 0; r < delta_rows; r++) {
+                kept[static_cast<size_t>(r) * delta_value] = s[r];
+            }
+        }
     }
 }
 
@@ -403,7 +413,7 @@ extern "C" hipError_t rf_nemochonk_hc_write(float *io, const uint16_t *mix, cons
     return hipGetLastError();
 }
 
-extern "C" hipError_t rf_nemochonk_conv(const float *x, const float *weight, float *history,
+extern "C" hipError_t rf_nemochonk_conv(const float *x, const float *weight, rf_ring history,
                                         uint32_t channels, uint32_t tokens, float *out,
                                         hipStream_t stream)
 {
@@ -417,7 +427,7 @@ extern "C" hipError_t rf_nemochonk_conv(const float *x, const float *weight, flo
 
 extern "C" hipError_t rf_nemochonk_delta(const float *mixed, const float *alpha, const float *beta,
                                          size_t gate_token, const float *dt_bias, const float *a,
-                                         uint32_t heads, uint32_t tokens, float *state, float *out,
+                                         uint32_t heads, uint32_t tokens, rf_ring state, float *out,
                                          hipStream_t stream)
 {
     if (heads == 0 || tokens == 0) {

@@ -16,6 +16,8 @@
  * in quotes are the llama.cpp graph's (src/models/nemochonk.cpp).
  */
 
+#include "rf_ops.h"
+
 #include <hip/hip_runtime_api.h>
 
 #include <stddef.h>
@@ -81,11 +83,11 @@ enum {
  * GDP's short convolution ("SSM_CONV", then "SILU"): per channel c of each token,
  *   out[c] = silu(sum_j weight[4 c + j] * w_j),  w = (history[3 c .. 3 c + 2], x[c])
  * the taps added in order. Then history[3 c ..] = w_1 .. w_3, for the next token. x and out
- * hold `channels` values a token.
+ * hold `channels` values a token. The history (3 channels floats) is a ring's (rf_ops.h).
  */
-[[nodiscard]] hipError_t rf_nemochonk_conv(const float *x, const float *weight, float *history,
-                                           uint32_t channels, uint32_t tokens, float *out,
-                                           hipStream_t stream);
+[[nodiscard]] hipError_t rf_nemochonk_conv(const float *x, const float *weight,
+                                           struct rf_ring history, uint32_t channels,
+                                           uint32_t tokens, float *out, hipStream_t stream);
 
 /*
  * GDP's delta rule, `heads` heads. mixed is the convolution's output, laid out as llama.cpp
@@ -99,12 +101,13 @@ enum {
  * columns, row-major, a head after another), the decay on the first only:
  *   S *= exp(g) (step 0);  d_j = (v_j - sum_i S_ij k_i) beta;  S_ij += k_i d_j
  * Then out[h V + j] = sum_i S_ij q_i / sqrt(D). A token's mixed is 4 H D + 3 H V floats on
- * from the last's, its alpha and beta gate_token floats, its out H V.
+ * from the last's, its alpha and beta gate_token floats, its out H V. The state (H D V floats)
+ * is a ring's (rf_ops.h).
  */
 [[nodiscard]] hipError_t rf_nemochonk_delta(const float *mixed, const float *alpha,
                                             const float *beta, size_t gate_token,
                                             const float *dt_bias, const float *a, uint32_t heads,
-                                            uint32_t tokens, float *state, float *out,
+                                            uint32_t tokens, struct rf_ring state, float *out,
                                             hipStream_t stream);
 
 /*

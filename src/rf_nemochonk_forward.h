@@ -13,6 +13,7 @@
  */
 
 #include "rf_nemochonk.h"
+#include "rf_ops.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -37,6 +38,15 @@ struct rf_nemochonk_forward_options {
      * MXFP4 weights): closer to its golden dumps, for checking. Otherwise f32 inputs. The KV
      * cache is f16 either way. */
     bool llama_rounding;
+    /* Passes of up to RF_BATCH_MAX tokens can be taken back (rf_nemochonk_forward_rewind): GDP's
+     * states are kept as they were after each token of a pass (RF_BATCH_MAX + 1 copies, ~225
+     * MiB). */
+    bool rewind;
+    /* Drafting with the model's drafter (rf_nemochonk_load_drafter before, and rewind), for
+     * rf_nemochonk_forward_draft: its picks come from the output's first draft_vocab rows
+     * (1 to RF_NEMOCHONK_VOCAB), the vocabulary's most common tokens first. */
+    bool drafter;
+    uint32_t draft_vocab;
     rf_nemochonk_trace_fn trace; /* may be null */
     void *trace_ctx;
 };
@@ -82,8 +92,43 @@ void rf_nemochonk_forward_free(struct rf_nemochonk_forward *f);
                                                const int32_t *tokens, size_t n, float *logits,
                                                int32_t *argmax);
 
+/* Whether f drafts (options.drafter). */
+[[nodiscard]] bool rf_nemochonk_forward_drafts(const struct rf_nemochonk_forward *f);
+
 /* The position the next token takes. */
 [[nodiscard]] uint32_t rf_nemochonk_forward_position(const struct rf_nemochonk_forward *f);
+
+/*
+ * Takes back the end of the last pass (options.rewind): keeps its first `keep` tokens (1 to the
+ * pass's n), as if it had been a pass of those alone; their logits stand. Only after a pass of
+ * up to RF_BATCH_MAX tokens and before anything else but another rewind, which keeps no more
+ * than this one did (a snapshot, a restore or a reset too ends it). False otherwise, and
+ * nothing changes.
+ */
+[[nodiscard]] bool rf_nemochonk_forward_rewind(struct rf_nemochonk_forward *f, uint32_t keep);
+
+enum {
+    RF_NEMOCHONK_DRAFT_MAX = RF_BATCH_MAX - 1 /* drafts of rf_nemochonk_forward_draft */
+};
+
+/*
+ * Drafts (options.drafter) up to n (1 to RF_NEMOCHONK_DRAFT_MAX) tokens to follow `next`, the
+ * token the model takes at its position next: each the drafter's most likely (the first of
+ * equal logits), the first from next and the model's hidden state at the position before it,
+ * each later from the draft before it and the drafter's own hidden state (llama.cpp's
+ * draft-mtp). Stops before a draft whose probability is under p_min (0 to 1), or where next
+ * and the drafts would no longer fit in the context in one batch; *made says how many were
+ * written to drafts.
+ *
+ * The drafter keeps an attention cache of its own, which follows the model's tokens: it takes
+ * those the model took since it last drafted with next, in one pass (or first, when they are
+ * many). A pass of the model also has it take them first when they no longer fit its waiting
+ * room (more than max_tokens). Ends the last pass's rewind. False on a bad argument, at position
+ * 0 or on a HIP error.
+ */
+[[nodiscard]] bool rf_nemochonk_forward_draft(struct rf_nemochonk_forward *f, int32_t next,
+                                              uint32_t n, float p_min, int32_t *drafts,
+                                              uint32_t *made);
 
 /* Back to position 0, the states zeroed and the snapshots gone; after a failed call too. False
  * on a HIP error. */

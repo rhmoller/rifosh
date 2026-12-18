@@ -61,6 +61,10 @@
 #                             NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE merged into one, and its
 #                             golden dump (defaults the merged .gguf and golden/cpu-france in
 #                             ~/models/nemochonk, when they exist)
+#   RIFOSH_NEMOCHONK_MTP=FILE and RIFOSH_NEMOCHONK_MTP_GOLDEN_DIR=DIR
+#                             its MTP drafter (convert_hf_to_gguf.py --mtp, notes/2026-12-18-
+#                             nemochonk-drafter.md) and its dump (tools/golden.sh --mtp; defaults
+#                             mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf and golden/cpu-france-mtp)
 #   RIFOSH_SKIP_BENCH=1       leave out the benchmark comparison (e.g. on a busy machine)
 
 set -uo pipefail
@@ -142,6 +146,8 @@ model_default RIFOSH_QWEN4_DFLASH -f "$qwen4/Qwen4-35B-A3B-DFlash2-BF16.gguf"
 model_default RIFOSH_QWEN4_DFLASH_GOLDEN_DIR -d "$qwen4/golden/cpu-dflash2"
 model_default RIFOSH_NEMOCHONK -f "$nemochonk/NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE.gguf"
 model_default RIFOSH_NEMOCHONK_GOLDEN_DIR -d "$nemochonk/golden/cpu-france"
+model_default RIFOSH_NEMOCHONK_MTP -f "$nemochonk/mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf"
+model_default RIFOSH_NEMOCHONK_MTP_GOLDEN_DIR -d "$nemochonk/golden/cpu-france-mtp"
 
 results=()
 failed=0

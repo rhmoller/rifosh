@@ -18,6 +18,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 
 enum {
     HIDDEN = RF_NEMOCHONK_HIDDEN,
@@ -30,6 +31,7 @@ enum {
     CONV_STATE = 3 * RF_NEMOCHONK_SSM_CHANNELS,
     DELTA_STATE = RF_NEMOCHONK_SSM_HEADS * RF_NEMOCHONK_SSM_DIM * RF_NEMOCHONK_SSM_VALUE,
     ATTENTION = RF_NEMOCHONK_HEADS * RF_NEMOCHONK_HEAD_DIM,
+    MTP_LAYER = RF_NEMOCHONK_LAYERS, /* the drafter's block, for the traces */
 };
 
 static_assert(RF_NEMOCHONK_SSM_DIM + 0 == RF_NEMOCHONK_DELTA_DIM + 0 &&
@@ -42,7 +44,8 @@ static_assert(ATTENTION + 2 * RF_NEMOCHONK_HEAD_DIM <= RF_NEMOCHONK_SSM_CHANNELS
 static_assert(RF_NEMOCHONK_EXPERTS + 0 <= RF_NEMOCHONK_ROUTE_EXPERTS_MAX + 0 &&
               USED + 0 <= RF_NEMOCHONK_ROUTE_USED_MAX + 0);
 
-/* A block's state: GDP's convolution history and delta state, or attention's caches. */
+/* A block's state: GDP's convolution history and delta state (in slot 0 of the states'
+ * ring), or attention's caches. */
 struct layer_state {
     float *conv;     /* CONV_STATE */
     float *delta;    /* DELTA_STATE */
@@ -74,12 +77,18 @@ struct scratch {
     uint16_t *x16;                /* a GEMM's input as f16, ROUNDED_MAX */
     float *logits;                /* VOCAB, for RF_BATCH_MAX tokens */
     int32_t *argmax;              /* RF_BATCH_MAX */
+    /* the drafter's: its input, (embedding, hidden state) normed side by side (2 HIDDEN); its
+     * residual before and after the attention (HIDDEN each); its pick's probability and
+     * rf_top_prob's scratch */
+    float *eh, *resid, *resid2;
+    float *top_p, *top_parts;
 };
 
 /* The recurrent states at a position (rf_nemochonk_forward_save), UINT32_MAX for none. */
 struct snapshot {
     uint32_t position;
-    void *state; /* state_bytes */
+    void *state; /* slot_bytes */
+    float *h;    /* the drafter's: the model's hidden state before the position, HIDDEN */
 };
 
 struct rf_nemochonk_forward {
@@ -92,11 +101,30 @@ struct rf_nemochonk_forward {
     void *device; /* one allocation for everything below */
     size_t device_size;
     struct layer_state layers[RF_NEMOCHONK_LAYERS];
-    /* GDP's states, every block's conv and delta, in one span: what a reset zeroes and a
-     * snapshot keeps (the caches are by position and need neither) */
+    /* GDP's states, every block's conv and delta, in `slots` spans of slot_bytes (a ring,
+     * rf_ops.h: the pass starts from span `slot`): what a reset zeroes and a snapshot keeps of
+     * the slot (the caches are by position and need neither) */
     void *state;
-    size_t state_bytes;
+    size_t slot_bytes;
+    uint32_t slots, slot;
+    /* the last pass, for a rewind: where it started, its tokens, and whether each token's
+     * states were kept (fewer tokens than slots) and nothing ran since */
+    uint32_t last_position, last_slot, last_n;
+    bool rewindable;
     struct snapshot snaps[RF_NEMOCHONK_SNAPSHOTS];
+    /*
+     * The drafter (options.drafter): its attention cache, by position as the model's; mpos,
+     * the positions it has taken (mpos <= position: the model's tokens from mpos on wait for
+     * it); h_rows, the model's hidden states (its final norm's) at positions mpos - 1 on,
+     * h_rows_max of them (zeros before position 0); and its own of its last draft.
+     */
+    struct layer_state mtp;
+    uint32_t mpos;
+    uint32_t h_rows_max;
+    float *h_rows;
+    float *h_draft;   /* HIDDEN */
+    int32_t *tokens;  /* host: the token at each position, max_context */
+    int32_t *pending; /* host: a drafter pass's tokens, h_rows_max */
     struct scratch s;
     float *host_embd; /* HIDDEN */
     float *host_wide; /* WIDE x scratch tokens */
@@ -245,6 +273,13 @@ static void write_streams(struct rf_nemochonk_forward *f, const struct rf_nemoch
 }
 
 /* GDP: x (HIDDEN) into f->s.out. */
+/* A state of a block's in the states' ring, the pass starting from the current slot. */
+static struct rf_ring ring(const struct rf_nemochonk_forward *f, float *slot0)
+{
+    return (struct rf_ring){
+        .base = slot0, .stride = f->slot_bytes / sizeof(float), .slots = f->slots, .from = f->slot};
+}
+
 static void gdp(struct rf_nemochonk_forward *f, const struct rf_nemochonk_layer *y,
                 struct layer_state *st)
 {
@@ -260,11 +295,11 @@ static void gdp(struct rf_nemochonk_forward *f, const struct rf_nemochonk_layer 
         {&y->gate, s->gate, RF_NEMOCHONK_SSM_INNER},
     };
     products(f, in, outs, sizeof outs / sizeof outs[0]);
-    LAUNCH(f,
-           rf_nemochonk_conv(s->qkv, y->ssm_conv, st->conv, channels, f->n, s->mixed, f->stream));
+    LAUNCH(f, rf_nemochonk_conv(s->qkv, y->ssm_conv, ring(f, st->conv), channels, f->n, s->mixed,
+                                f->stream));
     LAUNCH(f, rf_nemochonk_delta(s->mixed, s->gates, s->gates + SSM_ALPHA, SSM_GATES, y->ssm_dt,
-                                 y->ssm_a, RF_NEMOCHONK_SSM_HEADS, f->n, st->delta, s->inner,
-                                 f->stream));
+                                 y->ssm_a, RF_NEMOCHONK_SSM_HEADS, f->n, ring(f, st->delta),
+                                 s->inner, f->stream));
     LAUNCH(f, rf_nemochonk_gate_norm(s->inner, s->gate, y->ssm_norm, RF_NEMOCHONK_SSM_HEADS,
                                      RF_NEMOCHONK_SSM_VALUE, f->n, f->m->rms_eps, f->stream));
     product(f, &y->o, s->inner, s->out);
@@ -484,6 +519,20 @@ static bool embed(struct rf_nemochonk_forward *f, const int32_t *tokens)
     return true;
 }
 
+/* The tokens' embeddings, a row each, into y (on the device). */
+static bool embed_rows(struct rf_nemochonk_forward *f, const int32_t *tokens, uint32_t n, float *y)
+{
+    for (uint32_t t = 0; t < n; t++) {
+        if (!rf_dequantize_row(RF_Q8_0, f->m->token_embd, (size_t)tokens[t], HIDDEN,
+                               f->host_wide + (size_t)t * HIDDEN)) {
+            return false;
+        }
+    }
+    LAUNCH(f, hipMemcpyAsync(y, f->host_wide, (size_t)n * HIDDEN * sizeof(float),
+                             hipMemcpyHostToDevice, f->stream));
+    return true;
+}
+
 /* The final read and the output for the last `rows` tokens of the pass. */
 static void output(struct rf_nemochonk_forward *f, uint32_t rows, float *logits, int32_t *argmax)
 {
@@ -513,6 +562,151 @@ static void output(struct rf_nemochonk_forward *f, uint32_t rows, float *logits,
     }
 }
 
+/* ------------------------------------------------------------------- the drafter */
+
+/* x into y, rms-normed with weight, for the pass's tokens. */
+static void norm_rows(struct rf_nemochonk_forward *f, const float *x, const float *weight,
+                      uint32_t rows, float *y)
+{
+    LAUNCH(f, rf_rms_norm(x, weight, rows, HIDDEN, f->m->rms_eps, y, f->stream));
+}
+
+/*
+ * The drafter on n tokens (up to the scratch's) at positions from pos, token t with the
+ * model's hidden state h + t x HIDDEN (llama.cpp's build_mtp). With pick: the last one's own
+ * hidden state into h_draft, and its most likely next token of the output's first draft_vocab
+ * rows and that token's probability (among them) into s.argmax[0] and s.top_p.
+ */
+static void mtp_pass(struct rf_nemochonk_forward *f, const int32_t *tokens, uint32_t n,
+                     uint32_t pos, float *h, bool pick)
+{
+    const struct rf_nemochonk_mtp *d = f->m->mtp;
+    const struct rf_nemochonk_layer *y = &d->layer;
+    struct scratch *s = &f->s;
+    const uint32_t model_position = f->position;
+    f->position = pos;
+    f->n = n;
+    trace(f, "mtp_h_input", -1, h, HIDDEN, n);
+    if (!embed_rows(f, tokens, n, s->x)) {
+        f->ok = false;
+    }
+    norm_rows(f, s->x, d->enorm, n, s->x);
+    norm_rows(f, h, d->hnorm, n, s->shortcut);
+    const size_t row = HIDDEN * sizeof(float);
+    LAUNCH(f,
+           hipMemcpy2DAsync(s->eh, 2 * row, s->x, row, row, n, hipMemcpyDeviceToDevice, f->stream));
+    LAUNCH(f, hipMemcpy2DAsync(s->eh + HIDDEN, 2 * row, s->shortcut, row, row, n,
+                               hipMemcpyDeviceToDevice, f->stream));
+    product(f, &d->eh_proj, s->eh, s->resid);
+    norm_rows(f, s->resid, y->attn_norm, n, s->x);
+    attention(f, y, &f->mtp, MTP_LAYER);
+    LAUNCH(f, rf_add(s->resid, s->out, HIDDEN * n, s->resid2, f->stream));
+    norm_rows(f, s->resid2, y->ffn_norm, n, s->x);
+    norm_rows(f, s->resid, y->pre_exp_norm, n, s->shortcut); /* the experts read the input */
+    moe(f, y, MTP_LAYER);
+    LAUNCH(f, rf_add(s->resid2, s->out, HIDDEN * n, s->resid2, f->stream));
+    if (pick) {
+        norm_rows(f, s->resid2 + (size_t)(n - 1) * HIDDEN, d->head_norm, 1, f->h_draft);
+        trace(f, "result_norm", -1, f->h_draft, HIDDEN, 1);
+        struct rf_weight out = f->m->output;
+        out.rows = f->o.draft_vocab;
+        f->n = 1;
+        product(f, &out, f->h_draft, s->logits);
+        trace(f, "result_output", -1, s->logits, out.rows, 1);
+        LAUNCH(f, rf_top_prob(s->logits, out.rows, s->top_parts, s->argmax, s->top_p, f->stream));
+    }
+    f->position = model_position;
+}
+
+/* After the drafter took c of the waiting tokens: their rows go, the next is row 0. */
+static void took(struct rf_nemochonk_forward *f, uint32_t c)
+{
+    if (c == 0) {
+        return;
+    }
+    const uint32_t left = f->position - f->mpos - c; /* rows c + 1 on */
+    if (left + 1 > c) {                              /* they overlap: in steps */
+        for (uint32_t r = 0; r <= left; r++) {
+            LAUNCH(f, hipMemcpyAsync(f->h_rows + (size_t)r * HIDDEN,
+                                     f->h_rows + (size_t)(c + r) * HIDDEN, HIDDEN * sizeof(float),
+                                     hipMemcpyDeviceToDevice, f->stream));
+        }
+    } else {
+        LAUNCH(f, hipMemcpyAsync(f->h_rows, f->h_rows + (size_t)c * HIDDEN,
+                                 (size_t)(left + 1) * HIDDEN * sizeof(float),
+                                 hipMemcpyDeviceToDevice, f->stream));
+    }
+    f->mpos += c;
+}
+
+/* The drafter, if there is one, takes every token the model took. */
+static void catch_up(struct rf_nemochonk_forward *f)
+{
+    while (f->o.drafter && f->ok && f->mpos < f->position) {
+        const uint32_t left = f->position - f->mpos;
+        const uint32_t c = left < f->s.tokens ? left : f->s.tokens;
+        mtp_pass(f, f->tokens + f->mpos, c, f->mpos, f->h_rows, false);
+        took(f, c);
+    }
+}
+
+/* Room in h_rows for a pass of n tokens' rows, after those waiting: else the drafter takes
+ * those first. */
+static void make_room(struct rf_nemochonk_forward *f, uint32_t n)
+{
+    if (f->position + 1 - f->mpos + n > f->h_rows_max) {
+        catch_up(f);
+    }
+}
+
+bool rf_nemochonk_forward_draft(struct rf_nemochonk_forward *f, int32_t next, uint32_t n,
+                                float p_min, int32_t *drafts, uint32_t *made)
+{
+    if (drafts == nullptr || made == nullptr) {
+        return false;
+    }
+    *made = 0;
+    if (!f->o.drafter || !f->ok || n == 0 || n > RF_NEMOCHONK_DRAFT_MAX || next < 0 ||
+        next >= RF_NEMOCHONK_VOCAB || !(p_min >= 0.0f && p_min <= 1.0f) || f->position == 0) {
+        return false;
+    }
+    /* next and the drafts must fit in the context, in the batch that checks them */
+    const uint32_t room = f->position < f->o.max_context ? f->o.max_context - f->position - 1 : 0;
+    const uint32_t most = n < room ? n : room;
+    f->rewindable = false; /* the drafter has taken the model's tokens of its last pass */
+    /* The tokens waiting go through the drafter with next, in the first draft's pass: one
+     * pass instead of two. Traced, every pass is of the tokens llama.cpp's graph takes. */
+    const uint32_t waiting = f->position - f->mpos;
+    if (waiting + 1 > f->s.tokens || f->o.trace != nullptr) {
+        catch_up(f);
+    }
+    int32_t token = next;
+    for (uint32_t i = 0; i < most && f->ok; i++) {
+        if (i == 0) {
+            const uint32_t w = f->position - f->mpos;
+            memcpy(f->pending, f->tokens + f->mpos, w * sizeof *f->pending);
+            f->pending[w] = next;
+            mtp_pass(f, f->pending, w + 1, f->mpos, f->h_rows, true);
+            took(f, w); /* next is the model's to take: the drafter takes it again after */
+        } else {
+            mtp_pass(f, &token, 1, f->position + i, f->h_draft, true);
+        }
+        int32_t pick = -1;
+        float p = 0.0f;
+        LAUNCH(f,
+               hipMemcpyAsync(&pick, f->s.argmax, sizeof pick, hipMemcpyDeviceToHost, f->stream));
+        LAUNCH(f, hipMemcpyAsync(&p, f->s.top_p, sizeof p, hipMemcpyDeviceToHost, f->stream));
+        LAUNCH(f, hipStreamSynchronize(f->stream));
+        if (!f->ok || pick < 0 || p < p_min) {
+            break;
+        }
+        drafts[i] = pick;
+        (*made)++;
+        token = pick;
+    }
+    return f->ok;
+}
+
 /* n tokens at the next positions; the output for all of them (all) or the last. */
 static bool run(struct rf_nemochonk_forward *f, const int32_t *tokens, uint32_t n, bool all,
                 float *logits, int32_t *argmax)
@@ -526,6 +720,10 @@ static bool run(struct rf_nemochonk_forward *f, const int32_t *tokens, uint32_t 
             return false;
         }
     }
+    if (f->o.drafter) {
+        make_room(f, n);
+        memcpy(f->tokens + f->position, tokens, n * sizeof *tokens);
+    }
     f->n = n;
     if (!embed(f, tokens)) {
         return false;
@@ -533,10 +731,22 @@ static bool run(struct rf_nemochonk_forward *f, const int32_t *tokens, uint32_t 
     for (int layer = 0; layer < RF_NEMOCHONK_LAYERS; layer++) {
         block(f, layer);
     }
+    if (f->o.drafter) { /* the pass's hidden states, for the drafter */
+        const struct rf_nemochonk_read read = {.weights = f->m->hc_head_read,
+                                               .norm = f->m->output_norm,
+                                               .y = f->h_rows +
+                                                    (size_t)(f->position + 1 - f->mpos) * HIDDEN};
+        read_streams(f, f->s.streams, n, &read, 1);
+    }
     output(f, all ? n : 1, logits, argmax);
     LAUNCH(f, hipStreamSynchronize(f->stream));
     if (f->ok) {
+        f->rewindable = n < f->slots;
+        f->last_position = f->position;
+        f->last_slot = f->slot;
+        f->last_n = n;
         f->position += n;
+        f->slot = (f->slot + n) % f->slots;
     }
     return f->ok;
 }
@@ -579,15 +789,42 @@ bool rf_nemochonk_forward_prompt(struct rf_nemochonk_forward *f, const int32_t *
 
 /* ------------------------------------------------------------------- state */
 
+bool rf_nemochonk_forward_drafts(const struct rf_nemochonk_forward *f)
+{
+    return f->o.drafter;
+}
+
 uint32_t rf_nemochonk_forward_position(const struct rf_nemochonk_forward *f)
 {
     return f->position;
 }
 
+bool rf_nemochonk_forward_rewind(struct rf_nemochonk_forward *f, uint32_t keep)
+{
+    if (!f->ok || !f->rewindable || keep == 0 || keep > f->last_n) {
+        return false;
+    }
+    f->position = f->last_position + keep;
+    f->slot = (f->last_slot + keep) % f->slots;
+    f->last_n = keep; /* as if it had been a pass of those alone: no rewind takes more */
+    return true;
+}
+
+/* The current slot of the states. */
+static void *state_slot(const struct rf_nemochonk_forward *f)
+{
+    return (uint8_t *)f->state + (size_t)f->slot * f->slot_bytes;
+}
+
 bool rf_nemochonk_forward_reset(struct rf_nemochonk_forward *f)
 {
     /* after a failed call too: nothing of what it left is kept */
-    f->ok = RF_HIP_CHECK(hipMemsetAsync(f->state, 0, f->state_bytes, f->stream)) &&
+    f->slot = 0;
+    f->rewindable = false;
+    f->mpos = 0;
+    f->ok = RF_HIP_CHECK(hipMemsetAsync(f->state, 0, f->slot_bytes, f->stream)) &&
+            (f->h_rows == nullptr || /* the hidden state before position 0 */
+             RF_HIP_CHECK(hipMemsetAsync(f->h_rows, 0, HIDDEN * sizeof(float), f->stream))) &&
             RF_HIP_CHECK(hipStreamSynchronize(f->stream));
     f->position = 0;
     for (int k = 0; k < RF_NEMOCHONK_SNAPSHOTS; k++) {
@@ -600,9 +837,16 @@ bool rf_nemochonk_forward_reset(struct rf_nemochonk_forward *f)
 static void copy_snapshot(struct rf_nemochonk_forward *f, const struct snapshot *sn,
                           bool to_snapshot)
 {
-    void *to = to_snapshot ? sn->state : f->state;
-    const void *from = to_snapshot ? f->state : sn->state;
-    LAUNCH(f, hipMemcpyAsync(to, from, f->state_bytes, hipMemcpyDeviceToDevice, f->stream));
+    void *to = to_snapshot ? sn->state : state_slot(f);
+    const void *from = to_snapshot ? state_slot(f) : sn->state;
+    LAUNCH(f, hipMemcpyAsync(to, from, f->slot_bytes, hipMemcpyDeviceToDevice, f->stream));
+    if (f->o.drafter) { /* the drafter has taken every token (save): row 0 is the last's */
+        LAUNCH(f, hipMemcpyAsync(to_snapshot ? sn->h : f->h_rows, to_snapshot ? f->h_rows : sn->h,
+                                 HIDDEN * sizeof(float), hipMemcpyDeviceToDevice, f->stream));
+    }
+    /* the snapshot is of the whole pass: a rewind after it would leave it holding tokens that
+     * went; after a restore the last pass is not the model's */
+    f->rewindable = false;
     LAUNCH(f, hipStreamSynchronize(f->stream));
 }
 
@@ -612,6 +856,7 @@ bool rf_nemochonk_forward_save(struct rf_nemochonk_forward *f, uint32_t snapshot
         return false;
     }
     struct snapshot *sn = &f->snaps[snapshot];
+    catch_up(f);
     copy_snapshot(f, sn, true);
     sn->position = f->ok ? f->position : UINT32_MAX;
     return f->ok;
@@ -628,6 +873,7 @@ bool rf_nemochonk_forward_restore(struct rf_nemochonk_forward *f, uint32_t snaps
     }
     copy_snapshot(f, sn, false);
     f->position = sn->position;
+    f->mpos = sn->position; /* its cache before the position is of the same tokens */
     for (int k = 0; k < RF_NEMOCHONK_SNAPSHOTS; k++) { /* those after it are of what went */
         if (f->snaps[k].position != UINT32_MAX && f->snaps[k].position > f->position) {
             f->snaps[k].position = UINT32_MAX;
@@ -649,10 +895,17 @@ struct carve {
     size_t used;
 };
 
-static void *take(struct carve *c, size_t count, size_t size)
+/* Where the next `bytes` go, 256-byte aligned. */
+static size_t place(struct carve *c, size_t bytes)
 {
     const size_t at = (c->used + 255) & ~(size_t)255;
-    c->used = at + count * size;
+    c->used = at + bytes;
+    return at;
+}
+
+static void *take(struct carve *c, size_t count, size_t size)
+{
+    const size_t at = place(c, count * size);
     return c->base != nullptr ? c->base + at : nullptr;
 }
 
@@ -661,18 +914,39 @@ static void lay_out(struct rf_nemochonk_forward *f, struct carve *c)
     const size_t context = f->o.max_context;
     struct scratch *s = &f->s;
     const size_t tokens = s->tokens;
-    const size_t state_at = (c->used + 255) & ~(size_t)255; /* take's alignment */
+    /* a slot of the states: each block's conv and delta, take's alignment apart */
+    size_t conv_at[RF_NEMOCHONK_LAYERS] = {0};
+    size_t delta_at[RF_NEMOCHONK_LAYERS] = {0};
+    struct carve slot = {0};
     for (int i = 0; i < RF_NEMOCHONK_LAYERS; i++) {
-        struct layer_state *st = &f->layers[i];
         if (!f->m->layers[i].attention) {
-            st->conv = take(c, CONV_STATE, sizeof(float));
-            st->delta = take(c, DELTA_STATE, sizeof(float));
+            conv_at[i] = place(&slot, CONV_STATE * sizeof(float));
+            delta_at[i] = place(&slot, DELTA_STATE * sizeof(float));
         }
     }
-    f->state = c->base != nullptr ? c->base + state_at : nullptr;
-    f->state_bytes = c->used - state_at;
+    f->slot_bytes = place(&slot, 0);
+    f->state = take(c, f->slots * f->slot_bytes, 1);
+    for (int i = 0; i < RF_NEMOCHONK_LAYERS; i++) {
+        struct layer_state *st = &f->layers[i];
+        if (!f->m->layers[i].attention && f->state != nullptr) {
+            st->conv = (float *)(void *)((uint8_t *)f->state + conv_at[i]);
+            st->delta = (float *)(void *)((uint8_t *)f->state + delta_at[i]);
+        }
+    }
     for (int k = 0; k < RF_NEMOCHONK_SNAPSHOTS; k++) {
-        f->snaps[k].state = take(c, f->state_bytes, 1);
+        f->snaps[k].state = take(c, f->slot_bytes, 1);
+        f->snaps[k].h = f->o.drafter ? take(c, HIDDEN, sizeof(float)) : nullptr;
+    }
+    if (f->o.drafter) {
+        f->mtp.k = take(c, context * RF_NEMOCHONK_HEAD_DIM, sizeof(uint16_t));
+        f->mtp.v = take(c, context * RF_NEMOCHONK_HEAD_DIM, sizeof(uint16_t));
+        f->h_rows = take(c, (size_t)f->h_rows_max * HIDDEN, sizeof(float));
+        f->h_draft = take(c, HIDDEN, sizeof(float));
+        s->eh = take(c, tokens * 2 * HIDDEN, sizeof(float));
+        s->resid = take(c, tokens * HIDDEN, sizeof(float));
+        s->resid2 = take(c, tokens * HIDDEN, sizeof(float));
+        s->top_p = take(c, 1, sizeof(float));
+        s->top_parts = take(c, RF_TOP_PROB_SCRATCH, sizeof(float));
     }
     for (int i = 0; i < RF_NEMOCHONK_LAYERS; i++) {
         struct layer_state *st = &f->layers[i];
@@ -715,7 +989,10 @@ bool rf_nemochonk_forward_create(const struct rf_nemochonk_model *model,
                                  const struct rf_nemochonk_forward_options *options,
                                  struct rf_nemochonk_forward **out)
 {
-    if (options->max_context == 0 || options->max_tokens == 0) {
+    if (options->max_context == 0 || options->max_tokens == 0 ||
+        (options->drafter &&
+         (model->mtp == nullptr || !options->rewind || options->draft_vocab == 0 ||
+          options->draft_vocab > RF_NEMOCHONK_VOCAB))) {
         return false;
     }
     struct rf_nemochonk_forward *f = calloc(1, sizeof *f);
@@ -725,9 +1002,19 @@ bool rf_nemochonk_forward_create(const struct rf_nemochonk_model *model,
     f->m = model;
     f->o = *options;
     f->ok = true;
+    f->slots = options->rewind ? RF_BATCH_MAX + 1 : 1;
     f->s.tokens = options->max_tokens > RF_BATCH_MAX ? options->max_tokens : RF_BATCH_MAX;
+    f->h_rows_max = f->s.tokens + 1;
     f->host_embd = malloc(HIDDEN * sizeof(float));
     f->host_wide = malloc((size_t)f->s.tokens * WIDE * sizeof(float));
+    if (options->drafter) {
+        f->tokens = calloc(options->max_context, sizeof *f->tokens);
+        f->pending = calloc(f->h_rows_max, sizeof *f->pending);
+        if (f->tokens == nullptr || f->pending == nullptr) {
+            rf_nemochonk_forward_free(f);
+            return false;
+        }
+    }
     struct carve c = {0};
     lay_out(f, &c);
     f->device_size = c.used;
@@ -761,5 +1048,7 @@ void rf_nemochonk_forward_free(struct rf_nemochonk_forward *f)
     }
     free(f->host_embd);
     free(f->host_wide);
+    free(f->tokens);
+    free(f->pending);
     free(f);
 }
