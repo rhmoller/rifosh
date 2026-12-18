@@ -91,6 +91,16 @@
             "unit": "us",
             "better": "lower"
         },
+        "nemochonk.attention_16k.gbps": {
+            "value": 98.51,
+            "unit": "GB/s",
+            "better": "higher"
+        },
+        "nemochonk.attention_16k.us_per_token": {
+            "value": 1362.5,
+            "unit": "us",
+            "better": "lower"
+        },
         "nemochonk.moe_down_sum.gbps": {
             "value": 166.12,
             "unit": "GB/s",
@@ -108,6 +118,11 @@
         },
         "nemochonk.moe_up.us_per_token": {
             "value": 2488.5,
+            "unit": "us",
+            "better": "lower"
+        },
+        "nemochonk.prefill_8k.us_per_pass": {
+            "value": 61635.0,
             "unit": "us",
             "better": "lower"
         },

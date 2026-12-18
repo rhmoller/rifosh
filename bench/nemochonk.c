@@ -1,6 +1,6 @@
 /*
  * Decode-shaped benchmark of NemoChonk Nano's kernels, on weights the size and format of the
- * MXFP4_MOE file's. So far its latent experts:
+ * MXFP4_MOE file's. So far its latent experts and its attention:
  *
  *   bench_nemochonk [--tokens N] [--json]
  *
@@ -8,8 +8,13 @@
  *                 shared input, through rf_moe_matvec_mxfp4
  *   moe_down_sum  their down (MXFP4, 768 rows of 4096), an input per expert, with the router
  *                 weights' sum on the output (rf_moe_matvec_sum_mxfp4)
+ *   attention_16k a token's attention in the 8 MQA layers at 16384 positions
+ *                 (rf_nemochonk_attention): 16 heads on one KV head of 256, f16 caches of 8 MiB
+ *                 a layer for K and as much for V
+ *   prefill_8k    the same for a prefill pass of 512 tokens after 8192 positions
+ *                 (rf_nemochonk_attention_prefill); time a pass, no bandwidth
  *
- * Per token each part runs once for each of the 28 MoE layers, with 10 distinct random experts.
+ * Per token each MoE part runs once for each of the 28 MoE layers, with 10 distinct random experts.
  * A layer holds 32 experts, not the model's 512 (3.0 GB in all, not 44.6 GiB): a token reads
  * 10 of them in each of 28 layers, 935 MB, so no expert is read twice a token and the 32 MiB
  * cache holds none from one token to the next. Reports effective read bandwidth and time per
@@ -20,7 +25,9 @@
  */
 
 #include "rf_gpu.h"
+#include "rf_half.h"
 #include "rf_kernels.h"
+#include "rf_nemochonk_ops.h"
 #include "rf_quant.h"
 
 #include <hip/hip_runtime_api.h>
@@ -38,6 +45,14 @@ enum {
     LATENT = 768,     /* the experts' input and output width */
     EXPERT_FF = 4096, /* their hidden width */
     MAX_TOKENS = 1000,
+    MQA_LAYERS = 8,
+    HEADS = 16,
+    HEAD_DIM = 256,
+    DECODE_POSITIONS = 16384,
+    PREFILL_SEEN = 8192, /* positions before the pass */
+    PREFILL_TOKENS = 512,
+    CACHE = PREFILL_SEEN + PREFILL_TOKENS > DECODE_POSITIONS ? PREFILL_SEEN + PREFILL_TOKENS
+                                                             : DECODE_POSITIONS,
 };
 
 struct buffers {
@@ -50,6 +65,10 @@ struct buffers {
     float *hidden; /* USED x EXPERT_FF */
     float *router; /* USED */
     float *out;    /* USED x EXPERT_FF */
+    uint16_t *k[MQA_LAYERS], *v[MQA_LAYERS]; /* CACHE x HEAD_DIM */
+    float *q;                                /* PREFILL_TOKENS x HEADS x HEAD_DIM */
+    float *heads_out;                        /* as q */
+    float *scratch;                          /* rf_nemochonk_attention's, a token */
     hipEvent_t start;
     hipEvent_t stop;
 };
@@ -87,6 +106,34 @@ static bool zeros(float **device, size_t n)
            RF_HIP_CHECK(hipMemset(*device, 0, n * sizeof(float)));
 }
 
+/* Random halves in [-1, 1), uploaded. */
+static bool halves(uint16_t **device, size_t n, uint64_t *state)
+{
+    uint16_t *host = malloc(n * sizeof *host);
+    if (host == nullptr) {
+        return false;
+    }
+    for (size_t i = 0; i < n; i++) {
+        host[i] = rf_float_to_half((float)(splitmix64(state) >> 40) / (float)(1 << 23) - 1.0f);
+    }
+    const bool ok = RF_HIP_CHECK(hipMalloc((void **)device, n * sizeof *host)) &&
+                    RF_HIP_CHECK(hipMemcpy(*device, host, n * sizeof *host, hipMemcpyHostToDevice));
+    free(host);
+    return ok;
+}
+
+static bool setup_attention(struct buffers *b, uint64_t *state)
+{
+    bool ok = true;
+    for (int l = 0; ok && l < MQA_LAYERS; l++) {
+        ok = halves(&b->k[l], (size_t)CACHE * HEAD_DIM, state) &&
+             halves(&b->v[l], (size_t)CACHE * HEAD_DIM, state);
+    }
+    return ok && zeros(&b->q, (size_t)PREFILL_TOKENS * HEADS * HEAD_DIM) &&
+           zeros(&b->heads_out, (size_t)PREFILL_TOKENS * HEADS * HEAD_DIM) &&
+           zeros(&b->scratch, rf_nemochonk_attention_scratch(HEADS, HEAD_DIM, 1));
+}
+
 static bool setup(struct buffers *b)
 {
     b->up_stride = (size_t)EXPERT_FF * rf_qtype_row_bytes(RF_MXFP4, LATENT);
@@ -115,7 +162,8 @@ static bool setup(struct buffers *b)
             ids[at + j] = (int32_t)e;
         }
     }
-    ok = ok && RF_HIP_CHECK(hipMalloc((void **)&b->ids, IDS * sizeof *ids)) &&
+    ok = ok && setup_attention(b, &state) &&
+         RF_HIP_CHECK(hipMalloc((void **)&b->ids, IDS * sizeof *ids)) &&
          RF_HIP_CHECK(hipMemcpy(b->ids, ids, IDS * sizeof *ids, hipMemcpyHostToDevice)) &&
          zeros(&b->latent, LATENT) && zeros(&b->hidden, (size_t)USED * EXPERT_FF) &&
          zeros(&b->router, USED) && zeros(&b->out, (size_t)USED * EXPERT_FF) &&
@@ -151,10 +199,34 @@ static bool moe_down_sum(const struct buffers *b, unsigned token)
     return ok;
 }
 
+static bool attention_16k(const struct buffers *b, unsigned token)
+{
+    (void)token;
+    bool ok = true;
+    for (int l = 0; ok && l < MQA_LAYERS; l++) {
+        ok = RF_HIP_CHECK(rf_nemochonk_attention(b->q, b->k[l], b->v[l], DECODE_POSITIONS, HEADS,
+                                                 HEAD_DIM, 1, 0.0625f, b->scratch, b->heads_out,
+                                                 nullptr));
+    }
+    return ok;
+}
+
+static bool prefill_8k(const struct buffers *b, unsigned token)
+{
+    (void)token;
+    bool ok = true;
+    for (int l = 0; ok && l < MQA_LAYERS; l++) {
+        ok = RF_HIP_CHECK(rf_nemochonk_attention_prefill(b->q, b->k[l], b->v[l], PREFILL_SEEN + 1,
+                                                         HEADS, HEAD_DIM, PREFILL_TOKENS, 0.0625f,
+                                                         b->heads_out, nullptr));
+    }
+    return ok;
+}
+
 struct part {
     const char *name;
     bool (*run)(const struct buffers *, unsigned token);
-    double bytes; /* of weights a token reads */
+    double bytes; /* of weights (or K and V) a token reads; 0: no bandwidth */
     double us;    /* a token */
 };
 
@@ -216,6 +288,9 @@ int main(int argc, char **argv)
     struct part parts[] = {
         {"moe_up", moe_up, (double)((size_t)LAYERS * USED * b.up_stride), 0.0},
         {"moe_down_sum", moe_down_sum, (double)((size_t)LAYERS * USED * b.down_stride), 0.0},
+        {"attention_16k", attention_16k,
+         (double)((size_t)MQA_LAYERS * 2 * DECODE_POSITIONS * HEAD_DIM * sizeof(uint16_t)), 0.0},
+        {"prefill_8k", prefill_8k, 0.0, 0.0},
     };
     for (size_t i = 0; i < sizeof parts / sizeof parts[0]; i++) {
         if (!time_part(&b, &parts[i], tokens)) {
@@ -224,6 +299,15 @@ int main(int argc, char **argv)
     }
     for (size_t i = 0; i < sizeof parts / sizeof parts[0]; i++) {
         const struct part *p = &parts[i];
+        if (p->bytes == 0.0) {
+            (void)fprintf(stderr, "%-14s %8.1f us a pass\n", p->name, p->us);
+            if (json) {
+                printf("{\"name\": \"nemochonk.%s.us_per_pass\", \"value\": %.1f, \"unit\": "
+                       "\"us\", \"better\": \"lower\"}\n",
+                       p->name, p->us);
+            }
+            continue;
+        }
         const double gbps = p->bytes / (p->us * 1e-6) / 1e9;
         (void)fprintf(stderr, "%-14s %7.1f MiB a token, %8.1f us a token, %6.1f GB/s\n", p->name,
                       p->bytes / (1 << 20), p->us, gbps);
