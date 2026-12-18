@@ -285,13 +285,20 @@ The plan is [2026-12-17](2026-12-17-nemochonk-nano-plan.md); what is done, in
 - **Grouped expert kernels for batches** would save at most ~7% of a batch of 8's expert
   bytes (74.6 distinct experts of 80 picks, expected): **bounded** by arithmetic.
   ([prefill](2026-12-18-nemochonk-prefill.md#dead-ends-and-surprises))
-- **A rollback ring for the convolution and delta states**, for drafts: wanted once there is
-  a drafter. **Not tried.**
+- **A rollback ring for the convolution and delta states**, for drafts: 9 slots (~225 MiB),
+  a rewind moves the slot index. **Done** ([drafter](2026-12-18-nemochonk-drafter.md)).
 - **No `rocprofv3` in ROCm 10.2's `/opt/rocm/bin`**, so `tools/budget.py` cannot trace here;
   `rocprofv2` could not allocate the model. Find the package that has it. **Question.**
   ([prefill](2026-12-18-nemochonk-prefill.md#dead-ends-and-surprises))
-- **The MTP drafter**: in no published GGUF; it has to be exported from Mistral's
-  safetensors. **Not tried.**
+- **The MTP drafter**: in no published GGUF; exported from Mistral's safetensors, loaded,
+  drafting from 32768 rows of the output: decode 42.6-52.2 tok/s greedy where plain is 33.6.
+  **Done** ([drafter](2026-12-18-nemochonk-drafter.md)).
+- **The drafted round**: ~38-45 ms for 1.6-2.3 tokens, where a plain token is 29.8; the
+  model's batch of up to 4 reads up to 40 experts a MoE layer where a token reads 10. Where
+  the round's time goes is not profiled. **Not tried.** ([drafter](2026-12-18-nemochonk-drafter.md#open))
+- **Context tokens in the drafter's short vocabulary** (the first 32768 ids cover 80-87% of
+  tokens, with the prompt's own 93-97%), and the drafter on sampled and agent requests.
+  **Not tried.** ([drafter](2026-12-18-nemochonk-drafter.md#open))
 - **The GGUF's chat template is a stub**; rifosh's chat format follows llama.cpp's
   `mistralai-NemoChonk.jinja`. **Done** ([engine](2026-12-18-nemochonk-engine.md#the-chat-template)).
 - **`rifosh generate` adds no BOS**, where the file asks for one (`add_bos_token`): a prompt

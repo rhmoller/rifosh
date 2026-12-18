@@ -588,6 +588,13 @@ launches a token), is kept in [the entry](2026-12-11-architecture-leftovers.md#4
   (`rf_matvec_q8_0_segments`, each row the bits it gets alone). 1037 launches a token to
   732; decode 31.4-31.8 ms to 29.8 (33.5 tok/s), batches of 8 11.3 to 10.2 ms a token.
   [Entry](2026-12-18-nemochonk-launches.md).
+- **NemoChonk's MTP drafter** (branch `nemochonk`): its head exported from Mistral's
+  safetensors by range requests (1.8 GB of 190) and llama.cpp's converter; loaded beside the
+  model, drafting from the output's first 32768 rows; GDP's states in a ring of 9 slots so a
+  pass can be taken back. Decode greedy 33.6 tok/s plain, with the drafter 52.2 on code, 49.5
+  on prose, 42.6 on a chat story (3 drafts, p_min 0.5), the same text; llama.cpp gains 2-11%
+  from it. Against a dump of llama.cpp's drafter, teacher-forced, the same drafts.
+  [Entry](2026-12-18-nemochonk-drafter.md).
 
 ## Next
 
