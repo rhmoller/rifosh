@@ -252,6 +252,15 @@ All from the [architecture review](2026-12-11-architecture-review.md), which has
   related: joined fragments moved the model's KLD up in the dense kernel (0.00162 → 0.00269)
   and down in the experts (0.00183 → 0.00162). **Question.**
   ([prefill](2026-12-04-prefill.md#half-fragments-for-the-experts-2026-12-05))
-- **When ROCm moves to LLVM 23**: 32 kernels spill to scratch under the system's clang 23
-  that ROCm's clang 22 keeps in registers, all of `moe_q4_k.hip`'s among them.
-  ([audit](2026-12-06-audit.md#finding-5-the-scratch-check-read-other-kernels-than-the-builds))
+
+## NemoChonk Nano (begun 2026-12-18, branch `nemochonk`)
+
+The plan is [2026-12-17](2026-12-17-nemochonk-nano-plan.md); what is done, in
+[the first entry](2026-12-18-nemochonk-start.md).
+
+- **The model is two files.** Merge them (`llama-gguf-split --merge`) or let `rf_gguf` read
+  a model in several files. **Not tried.**
+- **The MTP drafter**: in no published GGUF; it has to be exported from Mistral's
+  safetensors. **Not tried.**
+- **The GGUF's chat template is a stub**; rifosh's chat format follows llama.cpp's
+  `mistralai-NemoChonk.jinja`. ([entry](2026-12-18-nemochonk-start.md#llamacpp-on-the-box))
