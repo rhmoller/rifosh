@@ -419,6 +419,44 @@ struct q8_0_format {
     }
 };
 
+// MXFP4: 17-byte blocks, the E8M0 scale's byte, then 16 bytes of codes (weight j in the low
+// nibble of byte j, weight 16 + j in its high nibble), byte-aligned. Half h of the fragment
+// pair of a block: lane half l takes the codes of bytes 8 l .. 8 l + 7, low nibbles for weights
+// 0..15, high for 16..31, looked up as twice their values (e2m1_doubled_bytes), then times
+// 2^(e - 128) in f16 (exact for the codes; weights under f16's subnormals are lost).
+struct mxfp4_format {
+    static constexpr unsigned bytes = 17;
+    static constexpr unsigned block_weights = 32;
+    static constexpr unsigned groups = 1;
+    static constexpr bool joined = true;
+
+    __device__ static half16 fragment(const uint8_t *block, unsigned h)
+    {
+        uint32_t words[2];
+        __builtin_memcpy(words, block + 1 + 8 * lane_half(), sizeof words); // byte-aligned
+        const half2 d = splat(rf_pairs::e8m0_half(block[0]));
+        half8 a = {};
+#pragma unroll
+        for (unsigned i = 0; i < 2; i++) {
+            const uint32_t codes = h == 0 ? words[i] : words[i] >> 4;
+            // twice the values as unsigned bytes, then (1024 + v + 128) - 1152 = v, exactly
+            const uint32_t doubled = rf_pairs::e2m1_doubled_bytes(codes) ^ 0x80808080U;
+#pragma unroll
+            for (unsigned pair = 0; pair < 2; pair++) {
+                const half2 w = (plus_1024(doubled, pair) - half2{1152.0f16, 1152.0f16}) * d;
+                a[4 * i + 2 * pair] = w.x;
+                a[4 * i + 2 * pair + 1] = w.y;
+            }
+        }
+        return join(a);
+    }
+
+    __device__ static half16 fragment_at(const uint8_t *row, unsigned m)
+    {
+        return fragment(row + static_cast<size_t>(m / 2) * bytes, m % 2);
+    }
+};
+
 struct q5_0_format {
     static constexpr unsigned bytes = 22;
     static constexpr unsigned block_weights = 32;
@@ -536,15 +574,31 @@ __device__ void write_picks(const float8 (&acc)[moe_tiles], unsigned r0, uint32_
     }
 }
 
+// A pick's input: its own (one_input), or its token's, shared by per_row picks.
+struct one_input {
+    __device__ static constexpr uint32_t per_row()
+    {
+        return 1;
+    }
+};
+
+struct shared_input {
+    uint32_t n;
+
+    [[nodiscard]] __device__ uint32_t per_row() const
+    {
+        return n;
+    }
+};
+
 // Workgroup (row tile, pick tile): y[pick * rows + r] = row r of the tile's expert times the
-// pick's input (x + pick * k). A wave takes Groups groups of 16 rows, each input fragment
-// feeding all of them.
-template <typename Format, unsigned Groups>
-__global__ __launch_bounds__(threads) void moe_gemm_down_kernel(const uint8_t *weights,
-                                                                size_t expert_stride, uint32_t rows,
-                                                                uint32_t k,
-                                                                const rf_moe_sorted *sorted,
-                                                                const _Float16 *x, float *y)
+// pick's input (x + pick / inputs.per_row() * k). A wave takes Groups groups of 16 rows, each
+// input fragment feeding all of them. inputs goes last, so that one_input (empty) leaves the
+// other arguments where they were before shared_input.
+template <typename Format, unsigned Groups, typename Inputs>
+__global__ __launch_bounds__(threads) void moe_gemm_down_kernel(
+    const uint8_t *weights, size_t expert_stride, uint32_t rows, uint32_t k,
+    const rf_moe_sorted *sorted, const _Float16 *x, float *y, Inputs inputs)
 {
     __shared__ __attribute__((aligned(16))) _Float16 xs[RF_MOE_TILE][down_width + 8];
     __shared__ uint32_t pick[RF_MOE_TILE];
@@ -564,12 +618,12 @@ __global__ __launch_bounds__(threads) void moe_gemm_down_kernel(const uint8_t *w
     }
     float8 acc[Groups][moe_tiles] = {};
     pick_prefetch<down_width> next;
-    next.load(x, k, 1, pick, 0);
+    next.load(x, k, inputs.per_row(), pick, 0);
     for (uint32_t k0 = 0; k0 < k; k0 += down_width) {
         __syncthreads();
         next.store(count, xs);
         __syncthreads();
-        next.load(x, k, 1, pick, min(k0 + down_width, k - down_width));
+        next.load(x, k, inputs.per_row(), pick, min(k0 + down_width, k - down_width));
 #pragma unroll
         for (unsigned c = 0; c < down_width / 16; c++) {
             half16 a[Groups];
@@ -595,13 +649,17 @@ __global__ __launch_bounds__(threads) void moe_gemm_down_kernel(const uint8_t *w
     }
 }
 
-template <typename Format>
+// Shared: per_row may be more than 1 (a kernel more, for the formats that take it).
+template <typename Format, bool Shared = false>
 hipError_t launch_down(const uint8_t *weights, size_t expert_stride, uint32_t rows, uint32_t k,
                        const rf_moe_sorted *sorted, uint32_t n_picks, const uint16_t *x, float *y,
-                       hipStream_t stream)
+                       hipStream_t stream, uint32_t per_row = 1)
 {
-    if (weights == nullptr || sorted == nullptr || x == nullptr || y == nullptr ||
-        expert_stride % (Format::block_weights == 256 && Format::bytes % 16 == 0 ? 16 : 2) != 0 ||
+    const unsigned stride_align =
+        Format::bytes % 2 != 0 ? 1
+                               : (Format::block_weights == 256 && Format::bytes % 16 == 0 ? 16 : 2);
+    if (weights == nullptr || sorted == nullptr || x == nullptr || y == nullptr || per_row == 0 ||
+        (!Shared && per_row != 1) || expert_stride % stride_align != 0 ||
         (Format::bytes % 16 == 0 && !aligned16(weights)) || k == 0 || k % down_width != 0 ||
         k % Format::block_weights != 0 || !aligned8(x) || n_picks > RF_MOE_SORT_MAX_PICKS) {
         return hipErrorInvalidValue;
@@ -611,8 +669,17 @@ hipError_t launch_down(const uint8_t *weights, size_t expert_stride, uint32_t ro
     }
     const unsigned rows_a_tile = tile_rows * Format::groups;
     const dim3 grid((rows + rows_a_tile - 1) / rows_a_tile, moe_max_tiles(n_picks));
-    moe_gemm_down_kernel<Format, Format::groups><<<grid, threads, 0, stream>>>(
-        weights, expert_stride, rows, k, sorted, reinterpret_cast<const _Float16 *>(x), y);
+    const auto *x16 = reinterpret_cast<const _Float16 *>(x);
+    if constexpr (Shared) {
+        if (per_row != 1) {
+            moe_gemm_down_kernel<Format, Format::groups, shared_input>
+                <<<grid, threads, 0, stream>>>(weights, expert_stride, rows, k, sorted, x16, y,
+                                               shared_input{per_row});
+            return hipGetLastError();
+        }
+    }
+    moe_gemm_down_kernel<Format, Format::groups, one_input><<<grid, threads, 0, stream>>>(
+        weights, expert_stride, rows, k, sorted, x16, y, one_input{});
     return hipGetLastError();
 }
 
@@ -719,6 +786,15 @@ extern "C" hipError_t rf_moe_gemm_q8_0(const uint8_t *weights, size_t expert_str
                                        const uint16_t *x, float *y, hipStream_t stream)
 {
     return launch_down<q8_0_format>(weights, expert_stride, rows, k, sorted, n_picks, x, y, stream);
+}
+
+extern "C" hipError_t rf_moe_gemm_mxfp4(const uint8_t *weights, size_t expert_stride, uint32_t rows,
+                                        uint32_t k, const rf_moe_sorted *sorted, uint32_t n_picks,
+                                        uint32_t per_row, const uint16_t *x, float *y,
+                                        hipStream_t stream)
+{
+    return launch_down<mxfp4_format, true>(weights, expert_stride, rows, k, sorted, n_picks, x, y,
+                                           stream, per_row);
 }
 
 extern "C" hipError_t rf_moe_gemm_q5_0(const uint8_t *weights, size_t expert_stride, uint32_t rows,

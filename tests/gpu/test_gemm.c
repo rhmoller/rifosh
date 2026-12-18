@@ -356,6 +356,99 @@ RF_TEST(q8_0_gemm_matches_the_dequantized_product)
     check_gemm_q8_0(256, 1536, 1);
 }
 
+/* Random MXFP4 blocks, scales 2^-9 .. 2^-4 (ggml's halved E8M0: e 119 .. 124). */
+static uint8_t *random_mxfp4(size_t blocks, uint64_t seed)
+{
+    uint8_t *w = host_alloc(blocks * 17);
+    uint64_t state = seed;
+    for (size_t b = 0; b < blocks; b++) {
+        w[b * 17] = (uint8_t)(119 + splitmix64(&state) % 6);
+        for (size_t i = 1; i < 17; i++) {
+            w[b * 17 + i] = (uint8_t)splitmix64(&state);
+        }
+    }
+    return w;
+}
+
+/*
+ * MXFP4 experts on the matrix instructions: 512 experts (the sort's most), 10 picks a token,
+ * 300 rows (a tile and some), k 768; a token's input shared by its picks (per_row 10), then an
+ * input for each pick (per_row 1). Within 1e-3 of the f32 product of the f16-rounded inputs.
+ */
+static void check_experts_mxfp4(uint32_t tokens, uint32_t per_row)
+{
+    enum : uint32_t {
+        N_EXPERTS = 512,
+        PICKS_A_TOKEN = 10,
+        ROWS = 300,
+        K = 768
+    };
+    const uint32_t picks = tokens * PICKS_A_TOKEN;
+    int32_t *ids = host_alloc(picks * sizeof *ids);
+    for (uint32_t p = 0; p < picks; p++) { /* distinct within a token */
+        ids[p] = (int32_t)(((p / PICKS_A_TOKEN) * 37 + (p % PICKS_A_TOKEN) * 53) % N_EXPERTS);
+    }
+    const size_t row_bytes = (size_t)(K / 32) * 17;
+    const size_t stride = (size_t)ROWS * row_bytes;
+    uint8_t *w = random_mxfp4((size_t)N_EXPERTS * ROWS * (K / 32), 41);
+    const uint32_t inputs = picks / per_row;
+    float *x = random_host((size_t)inputs * K, 42, 1.0f);
+    int32_t *d_ids = to_device(ids, picks * sizeof *ids);
+    struct rf_moe_sorted *d_sorted = to_device(nullptr, sizeof *d_sorted);
+    uint8_t *d_w = to_device(w, (size_t)N_EXPERTS * stride);
+    float *d_x = to_device(x, (size_t)inputs * K * sizeof *x);
+    uint16_t *d_x16 = to_device(nullptr, (size_t)inputs * K * sizeof(uint16_t));
+    float *d_y = to_device(nullptr, (size_t)picks * ROWS * sizeof(float));
+    RF_CHECK(RF_HIP_CHECK(rf_moe_sort(d_ids, picks, N_EXPERTS, d_sorted, nullptr)));
+    RF_CHECK(RF_HIP_CHECK(rf_to_f16(d_x, K, inputs, K, d_x16, K, nullptr)));
+    RF_CHECK(RF_HIP_CHECK(
+        rf_moe_gemm_mxfp4(d_w, stride, ROWS, K, d_sorted, picks, per_row, d_x16, d_y, nullptr)));
+    float *y = host_alloc((size_t)picks * ROWS * sizeof *y);
+    from_device(y, d_y, (size_t)picks * ROWS * sizeof *y);
+    float *row = host_alloc(K * sizeof *row);
+    size_t misses = 0;
+    for (uint32_t p = 0; p < picks; p++) {
+        const float *xp = x + (size_t)(p / per_row) * K;
+        for (uint32_t r = 0; r < ROWS; r++) {
+            RF_CHECK(
+                rf_dequantize(RF_MXFP4, w + (size_t)ids[p] * stride + r * row_bytes, K / 32, row));
+            double want = 0.0;
+            double size = 0.0;
+            for (uint32_t i = 0; i < K; i++) {
+                const double xi = (double)rf_half_to_float(rf_float_to_half(xp[i]));
+                want += (double)row[i] * xi;
+                size += fabs((double)row[i] * xi);
+            }
+            misses += fabs((double)y[(size_t)p * ROWS + r] - want) > 1e-3 * size;
+        }
+    }
+    RF_CHECK_UINT_EQ(misses, 0);
+    RF_CHECK_INT_EQ(
+        rf_moe_gemm_mxfp4(d_w, stride, ROWS, K, d_sorted, picks, 0, d_x16, d_y, nullptr),
+        hipErrorInvalidValue);
+    RF_CHECK_INT_EQ(rf_moe_sort(d_ids, picks, N_EXPERTS + 1, d_sorted, nullptr),
+                    hipErrorInvalidValue);
+    free(row);
+    free(y);
+    release(d_y);
+    release(d_x16);
+    release(d_x);
+    release(d_w);
+    release(d_sorted);
+    release(d_ids);
+    free(x);
+    free(w);
+    free(ids);
+}
+
+RF_TEST(mxfp4_expert_gemm_matches_the_dequantized_products)
+{
+    require_gpu();
+    check_experts_mxfp4(7, 10);
+    check_experts_mxfp4(7, 1);
+    check_experts_mxfp4(60, 10);
+}
+
 /* Pick p of `tokens` tokens: expert (p * 5 + p / 7) % EXPERTS, so some experts get many. */
 static int32_t *picks_for(uint32_t tokens)
 {

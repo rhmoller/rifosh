@@ -189,7 +189,7 @@ struct rf_q4_k_segment {
  */
 enum {
     RF_MOE_SORT_MAX_PICKS = 16384,
-    RF_EXPERTS_SORT_MAX = 256,
+    RF_EXPERTS_SORT_MAX = 512,
     RF_MOE_TILE = 32,
     RF_MOE_MAX_TILES = RF_MOE_SORT_MAX_PICKS / RF_MOE_TILE + RF_EXPERTS_SORT_MAX
 };
@@ -247,6 +247,18 @@ struct rf_moe_sorted {
                                           uint32_t rows, uint32_t k,
                                           const struct rf_moe_sorted *sorted, uint32_t n_picks,
                                           const uint16_t *x, float *y, hipStream_t stream);
+
+/*
+ * The same for MXFP4 experts (17-byte blocks, byte-aligned; k a multiple of 128), pick p's input
+ * x + (p / per_row) * k: per_row 1 for an input a pick, n_used for a token's input shared by
+ * its picks. Weights whose scale puts them under f16's subnormals count as 0.
+ */
+[[nodiscard]] hipError_t rf_moe_gemm_mxfp4(const uint8_t *weights, size_t expert_stride,
+                                           uint32_t rows, uint32_t k,
+                                           const struct rf_moe_sorted *sorted, uint32_t n_picks,
+                                           uint32_t per_row, const uint16_t *x, float *y,
+                                           hipStream_t stream);
+
 [[nodiscard]] hipError_t rf_moe_gemm_q5_0(const uint8_t *weights, size_t expert_stride,
                                           uint32_t rows, uint32_t k,
                                           const struct rf_moe_sorted *sorted, uint32_t n_picks,
