@@ -13,6 +13,9 @@
  *                 a layer for K and as much for V
  *   prefill_8k    the same for a prefill pass of 512 tokens after 8192 positions
  *                 (rf_nemochonk_attention_prefill); time a pass, no bandwidth
+ *   moe_batch4    a batch of 4 tokens' experts, up and down, grouped by expert
+ *                 (rf_moe_group, rf_moe_matvec_mxfp4_grouped, rf_moe_weighted_sum): time a
+ *                 pass, and the bandwidth of the distinct experts' weights it reads
  *
  * Per token each MoE part runs once for each of the 28 MoE layers, with 10 distinct random experts.
  * A layer holds 32 experts, not the model's 512 (3.0 GB in all, not 44.6 GiB): a token reads
@@ -45,6 +48,8 @@ enum {
     LATENT = 768,     /* the experts' input and output width */
     EXPERT_FF = 4096, /* their hidden width */
     MAX_TOKENS = 1000,
+    BATCH = 4,                   /* moe_batch4's tokens */
+    PASSES = MAX_TOKENS / BATCH, /* its passes, the ids of 4 tokens of the table each */
     MQA_LAYERS = 8,
     HEADS = 16,
     HEAD_DIM = 256,
@@ -65,6 +70,14 @@ struct buffers {
     float *hidden; /* USED x EXPERT_FF */
     float *router; /* USED */
     float *out;    /* USED x EXPERT_FF */
+    /* moe_batch4's: the ids, PASSES x LAYERS x BATCH x USED (pass p's are tokens 4p to 4p + 3's);
+     * the inputs, BATCH x LATENT; the up's outputs, BATCH x USED x EXPERT_FF; the down's, BATCH
+     * x USED x LATENT; the router weights, BATCH x USED; the sums, BATCH x LATENT; the bytes of
+     * the distinct experts' weights a pass reads, a mean over the passes */
+    int32_t *batch_ids;
+    struct rf_moe_groups *groups;
+    float *batch_latent, *batch_up, *batch_down, *batch_router, *batch_out;
+    double batch_bytes;
     uint16_t *k[MQA_LAYERS], *v[MQA_LAYERS]; /* CACHE x HEAD_DIM */
     float *q;                                /* PREFILL_TOKENS x HEADS x HEAD_DIM */
     float *heads_out;                        /* as q */
@@ -134,6 +147,43 @@ static bool setup_attention(struct buffers *b, uint64_t *state)
            zeros(&b->scratch, rf_nemochonk_attention_scratch(HEADS, HEAD_DIM, 1));
 }
 
+/* moe_batch4's buffers, its ids those of the token table's tokens 4p to 4p + 3 for pass p. */
+static bool setup_batch(struct buffers *b, const int32_t *ids)
+{
+    enum : size_t {
+        IDS = (size_t)MAX_TOKENS * LAYERS * USED
+    };
+    int32_t *batch_ids = malloc(IDS * sizeof *batch_ids);
+    if (batch_ids == nullptr) {
+        return false;
+    }
+    size_t distinct = 0;
+    for (size_t pass = 0; pass < PASSES; pass++) {
+        for (size_t l = 0; l < LAYERS; l++) {
+            bool seen[EXPERTS] = {false};
+            for (size_t i = 0; i < (size_t)BATCH * USED;
+                 i++) { /* token i / USED, its pick i % USED */
+                const int32_t e = ids[((pass * BATCH + i / USED) * LAYERS + l) * USED + i % USED];
+                batch_ids[(pass * LAYERS + l) * BATCH * USED + i] = e;
+                distinct += seen[e] ? 0 : 1;
+                seen[e] = true;
+            }
+        }
+    }
+    b->batch_bytes = (double)distinct / (double)PASSES * (double)(b->up_stride + b->down_stride);
+    const bool ok = RF_HIP_CHECK(hipMalloc((void **)&b->batch_ids, IDS * sizeof *batch_ids)) &&
+                    RF_HIP_CHECK(hipMemcpy(b->batch_ids, batch_ids, IDS * sizeof *batch_ids,
+                                           hipMemcpyHostToDevice)) &&
+                    RF_HIP_CHECK(hipMalloc((void **)&b->groups, sizeof *b->groups)) &&
+                    zeros(&b->batch_latent, (size_t)BATCH * LATENT) &&
+                    zeros(&b->batch_up, (size_t)BATCH * USED * EXPERT_FF) &&
+                    zeros(&b->batch_down, (size_t)BATCH * USED * LATENT) &&
+                    zeros(&b->batch_router, (size_t)BATCH * USED) &&
+                    zeros(&b->batch_out, (size_t)BATCH * LATENT);
+    free(batch_ids);
+    return ok;
+}
+
 static bool setup(struct buffers *b)
 {
     b->up_stride = (size_t)EXPERT_FF * rf_qtype_row_bytes(RF_MXFP4, LATENT);
@@ -162,6 +212,7 @@ static bool setup(struct buffers *b)
             ids[at + j] = (int32_t)e;
         }
     }
+    ok = ok && setup_batch(b, ids);
     ok = ok && setup_attention(b, &state) &&
          RF_HIP_CHECK(hipMalloc((void **)&b->ids, IDS * sizeof *ids)) &&
          RF_HIP_CHECK(hipMemcpy(b->ids, ids, IDS * sizeof *ids, hipMemcpyHostToDevice)) &&
@@ -199,6 +250,25 @@ static bool moe_down_sum(const struct buffers *b, unsigned token)
     return ok;
 }
 
+static bool moe_batch4(const struct buffers *b, unsigned pass)
+{
+    bool ok = true;
+    for (int l = 0; ok && l < LAYERS; l++) {
+        const int32_t *ids =
+            b->batch_ids + ((size_t)(pass % PASSES) * LAYERS + (size_t)l) * BATCH * USED;
+        ok = RF_HIP_CHECK(rf_moe_group(ids, BATCH * USED, b->groups, nullptr)) &&
+             RF_HIP_CHECK(rf_moe_matvec_mxfp4_grouped(
+                 b->up[l], b->up_stride, EXPERT_FF, LATENT, b->groups, BATCH * USED, USED,
+                 b->batch_latent, LATENT, b->batch_up, nullptr)) &&
+             RF_HIP_CHECK(rf_moe_matvec_mxfp4_grouped(b->down[l], b->down_stride, LATENT, EXPERT_FF,
+                                                      b->groups, BATCH * USED, 1, b->batch_up,
+                                                      EXPERT_FF, b->batch_down, nullptr)) &&
+             RF_HIP_CHECK(rf_moe_weighted_sum(b->batch_down, b->batch_router, USED, LATENT, BATCH,
+                                              b->batch_out, nullptr));
+    }
+    return ok;
+}
+
 static bool attention_16k(const struct buffers *b, unsigned token)
 {
     (void)token;
@@ -228,6 +298,7 @@ struct part {
     bool (*run)(const struct buffers *, unsigned token);
     double bytes; /* of weights (or K and V) a token reads; 0: no bandwidth */
     double us;    /* a token */
+    bool pass;    /* a pass, not a token: moe_batch4's 4 tokens */
 };
 
 /* Times `tokens` tokens of a part after a few to warm up. */
@@ -286,11 +357,13 @@ int main(int argc, char **argv)
         return EXIT_FAILURE;
     }
     struct part parts[] = {
-        {"moe_up", moe_up, (double)((size_t)LAYERS * USED * b.up_stride), 0.0},
-        {"moe_down_sum", moe_down_sum, (double)((size_t)LAYERS * USED * b.down_stride), 0.0},
+        {"moe_up", moe_up, (double)((size_t)LAYERS * USED * b.up_stride), 0.0, false},
+        {"moe_down_sum", moe_down_sum, (double)((size_t)LAYERS * USED * b.down_stride), 0.0, false},
+        {"moe_batch4", moe_batch4, b.batch_bytes, 0.0, true},
         {"attention_16k", attention_16k,
-         (double)((size_t)MQA_LAYERS * 2 * DECODE_POSITIONS * HEAD_DIM * sizeof(uint16_t)), 0.0},
-        {"prefill_8k", prefill_8k, 0.0, 0.0},
+         (double)((size_t)MQA_LAYERS * 2 * DECODE_POSITIONS * HEAD_DIM * sizeof(uint16_t)), 0.0,
+         false},
+        {"prefill_8k", prefill_8k, 0.0, 0.0, false},
     };
     for (size_t i = 0; i < sizeof parts / sizeof parts[0]; i++) {
         if (!time_part(&b, &parts[i], tokens)) {
@@ -309,14 +382,15 @@ int main(int argc, char **argv)
             continue;
         }
         const double gbps = p->bytes / (p->us * 1e-6) / 1e9;
-        (void)fprintf(stderr, "%-14s %7.1f MiB a token, %8.1f us a token, %6.1f GB/s\n", p->name,
-                      p->bytes / (1 << 20), p->us, gbps);
+        const char *per = p->pass ? "pass" : "token";
+        (void)fprintf(stderr, "%-14s %7.1f MiB a %s, %8.1f us a %s, %6.1f GB/s\n", p->name,
+                      p->bytes / (1 << 20), per, p->us, per, gbps);
         if (json) {
             printf("{\"name\": \"nemochonk.%s.gbps\", \"value\": %.2f, \"unit\": \"GB/s\", "
                    "\"better\": \"higher\"}\n"
-                   "{\"name\": \"nemochonk.%s.us_per_token\", \"value\": %.1f, \"unit\": "
+                   "{\"name\": \"nemochonk.%s.us_per_%s\", \"value\": %.1f, \"unit\": "
                    "\"us\", \"better\": \"lower\"}\n",
-                   p->name, gbps, p->name, p->us);
+                   p->name, gbps, p->name, per, p->us);
         }
     }
     return EXIT_SUCCESS;
