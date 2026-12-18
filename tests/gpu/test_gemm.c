@@ -266,10 +266,12 @@ static void check_gemm_f32(uint32_t rows, uint32_t k, uint32_t tokens, bool extr
         }
     }
     RF_CHECK_UINT_EQ(misses, 0);
-    RF_CHECK_INT_EQ(rf_gemm_f32(d_w, rows, nullptr, k, d_x, tokens, d_y, d_s, nullptr),
-                    hipErrorInvalidValue); /* an output for no extra row */
-    RF_CHECK_INT_EQ(rf_gemm_f32(d_w, rows, nullptr, k + 8, d_x, tokens, d_y, nullptr, nullptr),
-                    hipErrorInvalidValue);
+    /* an output for no extra row; k not a multiple of 16 */
+    const hipError_t no_extra = rf_gemm_f32(d_w, rows, nullptr, k, d_x, tokens, d_y, d_s, nullptr);
+    RF_CHECK_INT_EQ(no_extra, hipErrorInvalidValue);
+    const hipError_t ragged =
+        rf_gemm_f32(d_w, rows, nullptr, k + 8, d_x, tokens, d_y, nullptr, nullptr);
+    RF_CHECK_INT_EQ(ragged, hipErrorInvalidValue);
     free(y);
     free(x);
     free(w);
@@ -388,9 +390,10 @@ static void check_gemm_q8_0(size_t rows, size_t k, size_t tokens)
     RF_CHECK_UINT_EQ(misses, 0);
     struct rf_q4_k_segment odd = seg;
     odd.weights = dw + 1; /* not even 2-byte aligned */
-    RF_CHECK_INT_EQ(rf_gemm_q8_0(&odd, (uint32_t)k, (uint32_t)tokens, nullptr),
-                    hipErrorInvalidValue);
-    RF_CHECK_INT_EQ(rf_gemm_q8_0(&seg, 288, (uint32_t)tokens, nullptr), hipErrorInvalidValue);
+    const hipError_t unaligned = rf_gemm_q8_0(&odd, (uint32_t)k, (uint32_t)tokens, nullptr);
+    RF_CHECK_INT_EQ(unaligned, hipErrorInvalidValue);
+    const hipError_t ragged = rf_gemm_q8_0(&seg, 288, (uint32_t)tokens, nullptr);
+    RF_CHECK_INT_EQ(ragged, hipErrorInvalidValue);
     release(dw);
     release(dx16);
     release(dx);
@@ -414,13 +417,12 @@ RF_TEST(q8_0_gemm_matches_the_dequantized_product)
 /* Random MXFP4 blocks, scales 2^-9 .. 2^-4 (ggml's halved E8M0: e 119 .. 124). */
 static uint8_t *random_mxfp4(size_t blocks, uint64_t seed)
 {
-    uint8_t *w = host_alloc(blocks * 17);
+    const size_t bytes = blocks * 17;
+    uint8_t *w = host_alloc(bytes);
     uint64_t state = seed;
-    for (size_t b = 0; b < blocks; b++) {
-        w[b * 17] = (uint8_t)(119 + splitmix64(&state) % 6);
-        for (size_t i = 1; i < 17; i++) {
-            w[b * 17 + i] = (uint8_t)splitmix64(&state);
-        }
+    for (size_t i = 0; i < bytes; i++) { /* a block's scale byte, then its codes */
+        const uint64_t r = splitmix64(&state);
+        w[i] = (uint8_t)(i % 17 == 0 ? 119 + r % 6 : r);
     }
     return w;
 }
@@ -478,11 +480,11 @@ static void check_experts_mxfp4(uint32_t tokens, uint32_t per_row)
         }
     }
     RF_CHECK_UINT_EQ(misses, 0);
-    RF_CHECK_INT_EQ(
-        rf_moe_gemm_mxfp4(d_w, stride, ROWS, K, d_sorted, picks, 0, d_x16, d_y, nullptr),
-        hipErrorInvalidValue);
-    RF_CHECK_INT_EQ(rf_moe_sort(d_ids, picks, N_EXPERTS + 1, d_sorted, nullptr),
-                    hipErrorInvalidValue);
+    const hipError_t no_share =
+        rf_moe_gemm_mxfp4(d_w, stride, ROWS, K, d_sorted, picks, 0, d_x16, d_y, nullptr);
+    RF_CHECK_INT_EQ(no_share, hipErrorInvalidValue);
+    const hipError_t too_many = rf_moe_sort(d_ids, picks, N_EXPERTS + 1, d_sorted, nullptr);
+    RF_CHECK_INT_EQ(too_many, hipErrorInvalidValue);
     free(row);
     free(y);
     release(d_y);

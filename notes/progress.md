@@ -567,6 +567,12 @@ launches a token), is kept in [the entry](2026-12-11-architecture-leftovers.md#4
   within float rounding, all 2520 expert choices the same. Not tuned: 31.2 tok/s decode
   (llama.cpp 34.7 on Vulkan). Q8_0 and Q8_K rounding of a block of subnormals gave NaN; now
   zeros, as ggml. [Entry](2026-12-18-nemochonk-forward.md).
+- **NemoChonk's prefill on the matrix instructions** (branch `nemochonk`): passes of several
+  tokens, then for more than 8 the Q8_0 products on a new Q8_0 GEMM, the experts on an MXFP4
+  expert GEMM (the sort up to 512 experts) and the router on Qwen4's F32 router GEMM, now
+  shared. A 512-token prefill 112 -> 958 tok/s (llama.cpp 670 on Vulkan), 2048 894, 4096
+  751; batches of 8 unchanged at 11.4 ms a token. Such a prefill is within KL 1e-7 of
+  batches, not their bits. [Entry](2026-12-18-nemochonk-prefill.md).
 
 ## Next
 

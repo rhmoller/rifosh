@@ -258,8 +258,22 @@ All from the [architecture review](2026-12-11-architecture-review.md), which has
 The plan is [2026-12-17](2026-12-17-nemochonk-nano-plan.md); what is done, in
 [the first entry](2026-12-18-nemochonk-start.md).
 
-- **The model is two files.** Merge them (`llama-gguf-split --merge`) or let `rf_gguf` read
-  a model in several files. **Not tried.**
+- **Prefill attention for many queries**: a workgroup per query and head reads every key it
+  sees; 4096 tokens prefill at 751 tok/s against 894 at 2048. A flash kernel for MQA (16
+  query heads on one KV head, dim 256). **Not tried.**
+  ([prefill](2026-12-18-nemochonk-prefill.md#open-questions-and-next-steps))
+- **GDP's delta rule runs a pass's tokens in order**: with the convolution 0.078 s of a
+  512-token prefill. The q and k norms and the gates do not depend on the state and could be
+  computed for all tokens first; a chunked delta rule would go further. **Not tried.**
+  ([prefill](2026-12-18-nemochonk-prefill.md#open-questions-and-next-steps))
+- **Grouped expert kernels for batches** would save at most ~7% of a batch of 8's expert
+  bytes (74.6 distinct experts of 80 picks, expected): **bounded** by arithmetic.
+  ([prefill](2026-12-18-nemochonk-prefill.md#dead-ends-and-surprises))
+- **A rollback ring for the convolution and delta states**, for drafts: wanted once there is
+  a drafter. **Not tried.**
+- **No `rocprofv3` in ROCm 10.2's `/opt/rocm/bin`**, so `tools/budget.py` cannot trace here;
+  `rocprofv2` could not allocate the model. Find the package that has it. **Question.**
+  ([prefill](2026-12-18-nemochonk-prefill.md#dead-ends-and-surprises))
 - **The MTP drafter**: in no published GGUF; it has to be exported from Mistral's
   safetensors. **Not tried.**
 - **The GGUF's chat template is a stub**; rifosh's chat format follows llama.cpp's

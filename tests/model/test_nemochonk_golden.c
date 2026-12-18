@@ -217,7 +217,9 @@ static void run_golden(const struct rf_nemochonk_model *m, const struct golden *
         int32_t token = -1;
         const size_t n = g->input_tokens[step];
         int32_t ids[16];
-        RF_REQUIRE(n <= sizeof ids / sizeof ids[0]);
+        if (!RF_CHECK(n <= sizeof ids / sizeof ids[0])) {
+            goto done;
+        }
         for (size_t i = 0; i < n; i++) {
             ids[i] = (int32_t)g->tokens[step][i];
         }
@@ -409,7 +411,12 @@ RF_TEST(a_batch_gives_each_token_the_bits_it_gets_alone)
     const size_t bytes = (size_t)N * RF_NEMOCHONK_VOCAB * sizeof(float);
     float *alone = calloc(1, bytes);
     float *other = calloc(1, bytes);
-    RF_REQUIRE(alone != nullptr && other != nullptr);
+    if (alone == nullptr || other == nullptr) {
+        rf_test_fail(__FILE__, __LINE__, "out of memory");
+        free(other);
+        free(alone);
+        return;
+    }
     if (logits_of(m, tokens, N, 1, alone)) {
         /* 0: a prefill of the first RF_BATCH_MAX, the last token alone */
         const uint32_t batches[] = {RF_BATCH_MAX, 3, 0};
@@ -435,7 +442,7 @@ RF_TEST(a_batch_gives_each_token_the_bits_it_gets_alone)
 /*
  * A prefill pass of more than RF_BATCH_MAX tokens, on the matrix instructions, against batches
  * of RF_BATCH_MAX: the last token's argmax the same, its distribution within KL divergence
- * PREFILL_KL (the GEMMs take f16 inputs, and sum in another order). The prompt: the golden
+ * 1e-6 (the GEMMs take f16 inputs, and sum in another order). The prompt: the golden
  * one, then the model's own greedy tokens, PREFILL_TOKENS in all.
  */
 RF_TEST(a_prefill_pass_matches_batches)
@@ -446,9 +453,7 @@ RF_TEST(a_prefill_pass_matches_batches)
         PROMPT = 6,
         PREFILL_TOKENS = 40
     };
-    /* 9.4e-9 seen (logits within 0.006), the next token the same; a wrong decode, an expert
-     * picked otherwise, is orders of magnitude more */
-    static const double PREFILL_KL = 1e-6;
+
     int32_t tokens[PREFILL_TOKENS] = {1, 2599, 9056, 1398, 10188, 1460};
     const struct rf_nemochonk_forward_options o = {.max_context = 64, .max_tokens = PREFILL_TOKENS};
     struct rf_nemochonk_forward *f = nullptr;
@@ -462,8 +467,12 @@ RF_TEST(a_prefill_pass_matches_batches)
     RF_REQUIRE(RF_CHECK(ok));
     float *want = calloc((size_t)PREFILL_TOKENS * RF_NEMOCHONK_VOCAB, sizeof *want);
     float *got = calloc(RF_NEMOCHONK_VOCAB, sizeof *got);
-    RF_REQUIRE(want != nullptr && got != nullptr);
-    int32_t want_next = -1;
+    if (want == nullptr || got == nullptr) {
+        rf_test_fail(__FILE__, __LINE__, "out of memory");
+        free(got);
+        free(want);
+        return;
+    }
     int32_t got_next = -2;
     if (logits_of(m, tokens, PREFILL_TOKENS, RF_BATCH_MAX, want) &&
         RF_CHECK(rf_nemochonk_forward_create(m, &o, &f))) {
@@ -471,7 +480,7 @@ RF_TEST(a_prefill_pass_matches_batches)
         rf_nemochonk_forward_free(f);
         const float *last = want + (size_t)(PREFILL_TOKENS - 1) * RF_NEMOCHONK_VOCAB;
         double worst = 0.0;
-        want_next = 0;
+        int32_t want_next = 0;
         for (size_t i = 0; i < RF_NEMOCHONK_VOCAB; i++) {
             const double d = fabs((double)got[i] - (double)last[i]);
             worst = d > worst ? d : worst;
@@ -483,7 +492,9 @@ RF_TEST(a_prefill_pass_matches_batches)
                PREFILL_TOKENS, kl, worst, got_next, want_next);
         RF_CHECK(ok);
         RF_CHECK_INT_EQ(got_next, want_next);
-        RF_CHECK(kl <= PREFILL_KL);
+        /* 9.4e-9 with the Q8_0 and expert GEMMs, 9.8e-8 with the router's too, the next token
+         * the same; a wrong decode, an expert picked otherwise, is orders of magnitude more */
+        RF_CHECK(kl <= 1e-6);
     }
     free(got);
     free(want);

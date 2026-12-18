@@ -433,7 +433,7 @@ struct mxfp4_format {
     __device__ static half16 fragment(const uint8_t *block, unsigned h)
     {
         uint32_t words[2];
-        __builtin_memcpy(words, block + 1 + 8 * lane_half(), sizeof words); // byte-aligned
+        __builtin_memcpy(words, block + 1 + size_t{8} * lane_half(), sizeof words); // byte-aligned
         const half2 d = splat(rf_pairs::e8m0_half(block[0]));
         half8 a = {};
 #pragma unroll
@@ -582,13 +582,20 @@ struct one_input {
     }
 };
 
-struct shared_input {
-    uint32_t n;
+class shared_input
+{
+  public:
+    __host__ __device__ explicit shared_input(uint32_t per_row) : n(per_row)
+    {
+    }
 
     [[nodiscard]] __device__ uint32_t per_row() const
     {
         return n;
     }
+
+  private:
+    uint32_t n;
 };
 
 // Workgroup (row tile, pick tile): y[pick * rows + r] = row r of the tile's expert times the
@@ -649,15 +656,23 @@ __global__ __launch_bounds__(threads) void moe_gemm_down_kernel(
     }
 }
 
+// The alignment of an expert's weights a format needs: none for byte-aligned blocks (MXFP4's
+// 17 bytes), 16 bytes for whole Q4_K blocks, 2 for the rest.
+template <typename Format> constexpr unsigned stride_alignment()
+{
+    if (Format::bytes % 2 != 0) {
+        return 1;
+    }
+    return Format::block_weights == 256 && Format::bytes % 16 == 0 ? 16 : 2;
+}
+
 // Shared: per_row may be more than 1 (a kernel more, for the formats that take it).
 template <typename Format, bool Shared = false>
 hipError_t launch_down(const uint8_t *weights, size_t expert_stride, uint32_t rows, uint32_t k,
                        const rf_moe_sorted *sorted, uint32_t n_picks, const uint16_t *x, float *y,
                        hipStream_t stream, uint32_t per_row = 1)
 {
-    const unsigned stride_align =
-        Format::bytes % 2 != 0 ? 1
-                               : (Format::block_weights == 256 && Format::bytes % 16 == 0 ? 16 : 2);
+    const unsigned stride_align = stride_alignment<Format>();
     if (weights == nullptr || sorted == nullptr || x == nullptr || y == nullptr || per_row == 0 ||
         (!Shared && per_row != 1) || expert_stride % stride_align != 0 ||
         (Format::bytes % 16 == 0 && !aligned16(weights)) || k == 0 || k % down_width != 0 ||
@@ -674,7 +689,7 @@ hipError_t launch_down(const uint8_t *weights, size_t expert_stride, uint32_t ro
         if (per_row != 1) {
             moe_gemm_down_kernel<Format, Format::groups, shared_input>
                 <<<grid, threads, 0, stream>>>(weights, expert_stride, rows, k, sorted, x16, y,
-                                               shared_input{per_row});
+                                               shared_input(per_row));
             return hipGetLastError();
         }
     }

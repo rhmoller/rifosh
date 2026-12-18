@@ -230,10 +230,10 @@ static void attention(struct rf_nemochonk_forward *f, const struct rf_nemochonk_
     float *v = k + dim;
     const float *in = product_input(f, RF_Q8_0, HIDDEN, s->x, f->n);
     product_rounded(f, &y->q, in, s->qkv, ATTENTION);
-    product_rounded(f, &y->k, in, k, 2 * dim);
-    product_rounded(f, &y->v, in, v, 2 * dim);
-    LAUNCH(f, rf_to_f16(k, 2 * dim, f->n, dim, st->k + at, dim, f->stream));
-    LAUNCH(f, rf_to_f16(v, 2 * dim, f->n, dim, st->v + at, dim, f->stream));
+    product_rounded(f, &y->k, in, k, (size_t)2 * dim);
+    product_rounded(f, &y->v, in, v, (size_t)2 * dim);
+    LAUNCH(f, rf_to_f16(k, (size_t)2 * dim, f->n, dim, st->k + at, dim, f->stream));
+    LAUNCH(f, rf_to_f16(v, (size_t)2 * dim, f->n, dim, st->v + at, dim, f->stream));
     LAUNCH(f,
            rf_nemochonk_attention(s->qkv, st->k, st->v, f->position + 1, RF_NEMOCHONK_HEADS, dim,
                                   f->n, 1.0f / sqrtf((float)dim), s->scores, s->inner, f->stream));
@@ -306,9 +306,9 @@ static void experts(struct rf_nemochonk_forward *f, const struct rf_nemochonk_la
     const size_t down_stride = (size_t)latent * rf_qtype_row_bytes(RF_MXFP4, ff);
     const float *in = product_input(f, RF_MXFP4, latent, s->latent, f->n);
     for (uint32_t t = 0; t < f->n; t++) {
-        LAUNCH(f, rf_moe_matvec_mxfp4(y->up_exps.data, up_stride, ff, latent, s->ids + t * USED,
-                                      USED, in + (size_t)t * latent, 0, s->ff + (size_t)t * UP_ROWS,
-                                      f->stream));
+        LAUNCH(f, rf_moe_matvec_mxfp4(y->up_exps.data, up_stride, ff, latent,
+                                      s->ids + (size_t)t * USED, USED, in + (size_t)t * latent, 0,
+                                      s->ff + (size_t)t * UP_ROWS, f->stream));
     }
     trace(f, "ffn_moe_up", layer, s->ff, UP_ROWS, f->n);
     LAUNCH(f, rf_nemochonk_relu2(s->ff, UP_ROWS * f->n, RF_NEMOCHONK_RELU_CLAMP, f->stream));
@@ -316,9 +316,9 @@ static void experts(struct rf_nemochonk_forward *f, const struct rf_nemochonk_la
     in = product_input(f, RF_MXFP4, UP_ROWS, s->ff, f->n);
     for (uint32_t t = 0; t < f->n; t++) {
         LAUNCH(f, rf_moe_matvec_sum_mxfp4(y->down_exps.data, down_stride, latent, ff,
-                                          s->ids + t * USED, s->weights + t * USED, USED,
-                                          in + (size_t)t * UP_ROWS, s->routed + (size_t)t * latent,
-                                          f->stream));
+                                          s->ids + (size_t)t * USED, s->weights + (size_t)t * USED,
+                                          USED, in + (size_t)t * UP_ROWS,
+                                          s->routed + (size_t)t * latent, f->stream));
     }
     trace(f, "ffn_moe_out", layer, s->routed, latent, f->n);
 }
