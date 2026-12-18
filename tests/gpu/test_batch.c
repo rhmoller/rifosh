@@ -362,15 +362,16 @@ static void check_grouped_format(enum rf_qtype down_type)
 /*
  * MXFP4's grouped up (a token's input for its picks) and down (an input a pick) with the
  * weighted sum, against the one-token kernels; rows that leave the last workgroup's tile part
- * empty (up 264 rows of 384: tiles of 85 rows; down 72 rows of 256: tiles of 128).
+ * empty (up 1160 rows of 384: tiles of 85 rows; down 72 rows of 1152: tiles of 28). The down's
+ * rows of 9 units go by row (moe_pairs.h's by_row), the up's of 3 along the row.
  */
 static void check_grouped_mxfp4(uint32_t tokens, uint64_t seed)
 {
     enum : uint32_t {
-        UP_ROWS = 264,
+        UP_ROWS = 1160,
         UP_K = 384,
         DOWN_ROWS = 72,
-        DOWN_K = 256
+        DOWN_K = 1152
     };
     static_assert(DOWN_K <= UP_ROWS);
     const uint32_t picks = tokens * USED;

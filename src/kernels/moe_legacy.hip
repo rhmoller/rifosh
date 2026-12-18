@@ -134,7 +134,7 @@ hipError_t launch(const uint8_t *weights, size_t expert_stride, uint32_t rows, u
     const uint32_t pairs = k / Pair::weights;
     // short rows (MXFP4's 6 units at k = 768) take more of them, a unit for every thread
     const auto tile_rows = static_cast<uint32_t>(std::min<size_t>(
-        std::max<size_t>(tile_rows_wanted, (threads + pairs - 1) / pairs), max_partials / pairs));
+        std::max<size_t>(tile_rows_wanted, threads / pairs), max_partials / pairs));
     const dim3 grid((rows + tile_rows - 1) / tile_rows, n_ids);
     const size_t lds = static_cast<size_t>(tile_rows) * pairs * sizeof(float);
 
@@ -158,7 +158,9 @@ hipError_t launch_sum(const uint8_t *weights, size_t expert_stride, uint32_t row
         return hipErrorInvalidValue;
     }
     const size_t pairs = k / Pair::weights;
-    const size_t per_row = static_cast<size_t>(n_ids) * (pairs + 1); // partials + weighted
+    // partials (partial_stride apart) + weighted
+    const size_t per_row =
+        static_cast<size_t>(n_ids) * (partial_stride<Pair>(static_cast<unsigned>(pairs)) + 1);
     if (per_row > max_partials) {
         return hipErrorInvalidValue;
     }
@@ -203,7 +205,8 @@ hipError_t launch_grouped(const uint8_t *weights, size_t expert_stride, uint32_t
         return hipErrorInvalidValue;
     }
     const size_t pairs = k / Pair::weights;
-    if (pairs * group_chunk > max_partials) {
+    const size_t stride = partial_stride<Pair>(static_cast<unsigned>(pairs));
+    if (stride * group_chunk > max_partials) {
         return hipErrorInvalidValue;
     }
     if (rows == 0 || n_picks == 0) {
@@ -214,9 +217,9 @@ hipError_t launch_grouped(const uint8_t *weights, size_t expert_stride, uint32_t
     // ms; 12, 13 and 7 rows, and two rows per thread (26 or 28 rows), were no faster
     // (notes/2026-12-04-batch-segments.md).
     const auto tile_rows = static_cast<uint32_t>(
-        std::min(std::max<size_t>(1, threads / pairs), max_partials / (pairs * group_chunk)));
+        std::min(std::max<size_t>(1, threads / pairs), max_partials / (stride * group_chunk)));
     const dim3 grid((rows + tile_rows - 1) / tile_rows, n_picks);
-    const size_t lds = size_t{group_chunk} * tile_rows * pairs * sizeof(float);
+    const size_t lds = size_t{group_chunk} * tile_rows * stride * sizeof(float);
     if (Pair::fixed_pairs != 0 && pairs == Pair::fixed_pairs) {
         launch_grouped_kernel<Pair, Pair::fixed_pairs>(grid, lds, stream, weights, expert_stride,
                                                        rows, static_cast<uint32_t>(pairs),

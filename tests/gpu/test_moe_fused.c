@@ -429,7 +429,8 @@ RF_TEST(sum_mxfp4_matches_reference)
     const float unit[] = {1.0f};
     const int32_t two[] = {1, 0};
     const float pair[] = {3.0f, 5.0f};
-    /* 32 experts at k = 4096: 33 floats each a row, so 15 rows fit LDS, not 32 */
+    /* 32 experts at k = 4096: 34 floats each a row (32 partials, a float of padding by row, the
+     * weighted value), so 15 rows fit LDS, not 32 */
     int32_t many[32];
     float many_router[32];
     for (int i = 0; i < 32; i++) {

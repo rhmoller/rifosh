@@ -199,6 +199,9 @@ struct q8_0_pair {
     static constexpr unsigned words = 17; // 68 bytes
     static constexpr unsigned weights = pair_weights;
     static constexpr unsigned fixed_pairs = 18; // compiled for k = 1152, the stock model's down
+    // threads along a row's units in the down + sum and the grouped kernels (moe_pairs.h's
+    // by_row)
+    static constexpr bool units_by_row = false;
 
     // w: the pair; x: its 64 inputs.
     __device__ static float dot(const uint32_t *w, const float4 *x)
@@ -246,6 +249,7 @@ struct q5_0_pair {
     static constexpr unsigned words = 11; // 44 bytes
     static constexpr unsigned weights = pair_weights;
     static constexpr unsigned fixed_pairs = 18;
+    static constexpr bool units_by_row = false;
 
     __device__ static float dot(const uint32_t *w, const float4 *x)
     {
@@ -296,6 +300,8 @@ struct mxfp4_quad {
     static constexpr unsigned words = 17;
     static constexpr unsigned weights = 128;
     static constexpr unsigned fixed_pairs = 0; // none: every k at run time
+    // threads a unit of neighbouring rows where a row is long (moe_pairs.h's by_row)
+    static constexpr bool units_by_row = true;
 
     // w: the quad; x: its 128 inputs.
     __device__ static float dot(const uint32_t *w, const float4 *x)
