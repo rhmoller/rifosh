@@ -84,6 +84,29 @@ enum {
                                                size_t y_stride, uint32_t tokens,
                                                hipStream_t stream);
 
+enum {
+    RF_MATVEC_SEGMENTS_MAX = 8
+};
+
+/* A matrix of rf_matvec_q8_0_segments: its rows, and where token t's outputs go (y + t *
+ * y_stride). */
+struct rf_matvec_segment {
+    const uint8_t *weights;
+    uint32_t rows;
+    float *y;
+    size_t y_stride;
+};
+
+/*
+ * rf_matvec_q8_0_tokens for 1 to RF_MATVEC_SEGMENTS_MAX matrices of the same k on the same
+ * inputs, in one launch: each row with the bits it gets there. For the small products of one
+ * input that a launch each would leave waiting on the launches.
+ */
+[[nodiscard]] hipError_t rf_matvec_q8_0_segments(const struct rf_matvec_segment *segments,
+                                                 uint32_t count, uint32_t k, const float *x,
+                                                 size_t x_stride, uint32_t tokens,
+                                                 hipStream_t stream);
+
 /*
  * out[r] = the index of the largest of row r's n values (rows `stride` apart), the first of
  * equals; NaNs are passed over. At most 64 rows. Uses a buffer of the library's: one call at a

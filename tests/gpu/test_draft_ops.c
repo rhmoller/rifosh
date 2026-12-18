@@ -199,6 +199,93 @@ RF_TEST(q8_0_matvec_matches_reference)
     release(f);
 }
 
+/* Several matrices on the same inputs in one launch: each matrix's outputs the bits
+ * rf_matvec_q8_0_tokens gives it alone, for every token count; the segments of other heights
+ * and output strides, a single row among them, and as many as there may be. */
+static void check_q8_0_segments(uint32_t count, uint32_t k, uint32_t tokens)
+{
+    enum : size_t {
+        OUTPUTS_MAX = (size_t)RF_BATCH_MAX * RF_MATVEC_SEGMENTS_MAX * 256 /* rows + stride */
+    };
+    const size_t stride = k + 32;
+    float *x = random_host(tokens * stride, tokens + 7, 1.0f);
+    float *dx = to_device(x, tokens * stride * sizeof(float));
+    struct rf_matvec_segment segments[RF_MATVEC_SEGMENTS_MAX];
+    uint8_t *dw[RF_MATVEC_SEGMENTS_MAX];
+    size_t outputs = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        const uint32_t rows = i == 1 ? 1 : 37 + 29 * i;
+        uint8_t *w = random_q8_0(rows, k, 100 + i);
+        dw[i] = to_device(w, rows * rf_qtype_row_bytes(RF_Q8_0, k));
+        free(w);
+        segments[i] = (struct rf_matvec_segment){
+            .weights = dw[i], .rows = rows, .y = nullptr, .y_stride = rows + i};
+        outputs += (size_t)tokens * segments[i].y_stride;
+    }
+    /* rows up to 37 + 29 x 7 = 240 and strides up to 247: within the bound */
+    outputs = RF_CHECK(outputs <= OUTPUTS_MAX) ? outputs : OUTPUTS_MAX;
+    float *dy = to_device(nullptr, outputs * sizeof(float));
+    float *dalone = to_device(nullptr, outputs * sizeof(float));
+    float *got = host_alloc(OUTPUTS_MAX * sizeof(float));
+    float *alone = host_alloc(OUTPUTS_MAX * sizeof(float));
+    size_t at = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        segments[i].y = dy + at;
+        RF_CHECK(
+            RF_HIP_CHECK(rf_matvec_q8_0_tokens(dw[i], segments[i].rows, k, dx, stride, dalone + at,
+                                               segments[i].y_stride, tokens, nullptr)));
+        at += (size_t)tokens * segments[i].y_stride;
+    }
+    RF_CHECK(RF_HIP_CHECK(hipMemset(dy, 0, outputs * sizeof(float))));
+    RF_CHECK(
+        RF_HIP_CHECK(rf_matvec_q8_0_segments(segments, count, k, dx, stride, tokens, nullptr)));
+    from_device(got, dy, outputs * sizeof(float));
+    from_device(alone, dalone, outputs * sizeof(float));
+    at = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        for (uint32_t t = 0; t < tokens; t++) {
+            const size_t row = at + (size_t)t * segments[i].y_stride;
+            if (!RF_CHECK(memcmp(got + row, alone + row, segments[i].rows * sizeof(float)) == 0)) {
+                printf("    segment %u of %u (%u rows), token %u of %u\n", i, count,
+                       segments[i].rows, t, tokens);
+            }
+        }
+        at += (size_t)tokens * segments[i].y_stride;
+        release(dw[i]);
+    }
+    free(alone);
+    free(got);
+    release(dalone);
+    release(dy);
+    release(dx);
+    free(x);
+}
+
+RF_TEST(q8_0_segments_give_each_matrix_its_bits_alone)
+{
+    require_gpu();
+    for (uint32_t tokens = 1; tokens <= RF_BATCH_MAX; tokens++) {
+        check_q8_0_segments(3, 2304, tokens);
+    }
+    check_q8_0_segments(1, 64, 2);
+    check_q8_0_segments(RF_MATVEC_SEGMENTS_MAX, 3072, 1);
+    float *f = to_device(nullptr, 4096);
+    struct rf_matvec_segment m = {.weights = (const uint8_t *)f, .rows = 2, .y = f, .y_stride = 2};
+    RF_CHECK(rf_matvec_q8_0_segments(&m, 0, 32, f, 64, 1, nullptr) == hipErrorInvalidValue);
+    RF_CHECK(rf_matvec_q8_0_segments(&m, RF_MATVEC_SEGMENTS_MAX + 1, 32, f, 64, 1, nullptr) ==
+             hipErrorInvalidValue);
+    RF_CHECK(rf_matvec_q8_0_segments(&m, 1, 33, f, 64, 1, nullptr) == hipErrorInvalidValue);
+    RF_CHECK(rf_matvec_q8_0_segments(&m, 1, 32, f, 64, 9, nullptr) == hipErrorInvalidValue);
+    RF_CHECK(rf_matvec_q8_0_segments(&m, 1, 32, f + 1, 64, 1, nullptr) == hipErrorInvalidValue);
+    RF_CHECK(rf_matvec_q8_0_segments(&m, 1, 32, f, 30, 2, nullptr) == hipErrorInvalidValue);
+    m.y_stride = 1;
+    RF_CHECK(rf_matvec_q8_0_segments(&m, 1, 32, f, 64, 2, nullptr) == hipErrorInvalidValue);
+    m.y_stride = 2;
+    m.rows = 0;
+    RF_CHECK(rf_matvec_q8_0_segments(&m, 1, 32, f, 64, 1, nullptr) == hipErrorInvalidValue);
+    release(f);
+}
+
 /* --- heads: norm + rope ------------------------------------------------------------------ */
 
 static void reference_heads(const float *x, uint32_t heads, const float *weight, float eps,

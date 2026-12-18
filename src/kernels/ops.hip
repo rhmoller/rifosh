@@ -138,16 +138,15 @@ constexpr unsigned q8_0_rows_by_tokens[RF_BATCH_MAX + 1] = {1, 1, 3, 3, 3, 3, 3,
 template <unsigned T> constexpr unsigned q8_0_rows = q8_0_rows_by_tokens[T];
 
 // A wave per row (R rows): lane l takes weights 4 * (l % 8) .. + 3 of every fourth block from
-// l / 8.
+// l / 8. Workgroup `group` of the matrix's.
 template <unsigned T>
-__global__ __launch_bounds__(threads) void matvec_q8_0_kernel(const uint8_t *w, uint32_t rows,
-                                                              uint32_t k, const float *x,
-                                                              size_t x_stride, float *y,
-                                                              size_t y_stride)
+__device__ __forceinline__ void q8_0_group(const uint8_t *w, uint32_t rows, uint32_t k,
+                                           const float *x, size_t x_stride, float *y,
+                                           size_t y_stride, uint32_t group)
 {
     constexpr unsigned wave_rows = q8_0_rows<T>;
     const unsigned lane = threadIdx.x % wave;
-    const uint32_t first = blockIdx.x * waves_per_group * wave_rows + threadIdx.x / wave;
+    const uint32_t first = group * waves_per_group * wave_rows + threadIdx.x / wave;
     if (first >= rows) {
         return;
     }
@@ -203,11 +202,54 @@ __global__ __launch_bounds__(threads) void matvec_q8_0_kernel(const uint8_t *w, 
 }
 
 template <unsigned T>
+__global__ __launch_bounds__(threads) void matvec_q8_0_kernel(const uint8_t *w, uint32_t rows,
+                                                              uint32_t k, const float *x,
+                                                              size_t x_stride, float *y,
+                                                              size_t y_stride)
+{
+    q8_0_group<T>(w, rows, k, x, x_stride, y, y_stride, blockIdx.x);
+}
+
+// Several matrices of one k on the same inputs: workgroups first[i] .. first[i + 1] - 1 are
+// matrix i's.
+struct q8_0_segments {
+    rf_matvec_segment segment[RF_MATVEC_SEGMENTS_MAX];
+    uint32_t first[RF_MATVEC_SEGMENTS_MAX + 1];
+    uint32_t count;
+};
+
+template <unsigned T>
+__global__ __launch_bounds__(threads) void matvec_q8_0_segments_kernel(q8_0_segments table,
+                                                                       uint32_t k, const float *x,
+                                                                       size_t x_stride)
+{
+    unsigned i = 0;
+    while (i + 1 < table.count && blockIdx.x >= table.first[i + 1]) {
+        i++;
+    }
+    const rf_matvec_segment &m = table.segment[i];
+    q8_0_group<T>(m.weights, m.rows, k, x, x_stride, m.y, m.y_stride, blockIdx.x - table.first[i]);
+}
+
+template <unsigned T>
 void launch_q8_0(const uint8_t *w, uint32_t rows, uint32_t k, const float *x, size_t x_stride,
                  float *y, size_t y_stride, hipStream_t stream)
 {
     matvec_q8_0_kernel<T><<<groups_for(rows, waves_per_group * q8_0_rows<T>), threads, 0, stream>>>(
         w, rows, k, x, x_stride, y, y_stride);
+}
+
+template <unsigned T>
+void launch_q8_0_segments(q8_0_segments &table, uint32_t k, const float *x, size_t x_stride,
+                          hipStream_t stream)
+{
+    table.first[0] = 0;
+    for (uint32_t i = 0; i < table.count; i++) {
+        table.first[i + 1] =
+            table.first[i] + groups_for(table.segment[i].rows, waves_per_group * q8_0_rows<T>);
+    }
+    matvec_q8_0_segments_kernel<T>
+        <<<table.first[table.count], threads, 0, stream>>>(table, k, x, x_stride);
 }
 
 // --- Input rounding --------------------------------------------------------------------------
@@ -507,6 +549,54 @@ extern "C" hipError_t rf_matvec_q8_0_tokens(const uint8_t *weights, uint32_t row
         break;
     default:
         launch_q8_0<8>(weights, rows, k, x, x_stride, y, y_stride, stream);
+        break;
+    }
+    return hipGetLastError();
+}
+
+extern "C" hipError_t rf_matvec_q8_0_segments(const struct rf_matvec_segment *segments,
+                                              uint32_t count, uint32_t k, const float *x,
+                                              size_t x_stride, uint32_t tokens, hipStream_t stream)
+{
+    if (segments == nullptr || count == 0 || count > RF_MATVEC_SEGMENTS_MAX || x == nullptr ||
+        k == 0 || k % q8_block != 0 || tokens == 0 || tokens > RF_BATCH_MAX || !aligned16(x) ||
+        (tokens > 1 && (x_stride < k || x_stride % 4 != 0))) {
+        return hipErrorInvalidValue;
+    }
+    q8_0_segments table = {};
+    table.count = count;
+    for (uint32_t i = 0; i < count; i++) {
+        const rf_matvec_segment &m = segments[i];
+        if (m.weights == nullptr || m.y == nullptr || m.rows == 0 ||
+            (tokens > 1 && m.y_stride < m.rows)) {
+            return hipErrorInvalidValue;
+        }
+        table.segment[i] = m;
+    }
+    switch (tokens) {
+    case 1:
+        launch_q8_0_segments<1>(table, k, x, x_stride, stream);
+        break;
+    case 2:
+        launch_q8_0_segments<2>(table, k, x, x_stride, stream);
+        break;
+    case 3:
+        launch_q8_0_segments<3>(table, k, x, x_stride, stream);
+        break;
+    case 4:
+        launch_q8_0_segments<4>(table, k, x, x_stride, stream);
+        break;
+    case 5:
+        launch_q8_0_segments<5>(table, k, x, x_stride, stream);
+        break;
+    case 6:
+        launch_q8_0_segments<6>(table, k, x, x_stride, stream);
+        break;
+    case 7:
+        launch_q8_0_segments<7>(table, k, x, x_stride, stream);
+        break;
+    default:
+        launch_q8_0_segments<8>(table, k, x, x_stride, stream);
         break;
     }
     return hipGetLastError();
