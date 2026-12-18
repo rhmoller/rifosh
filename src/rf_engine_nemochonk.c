@@ -97,7 +97,8 @@ static bool open_model(struct rf_engine *e, char *error, size_t error_size)
                                                     .llama_rounding = e->o.llama_rounding,
                                                     .rewind = drafter,
                                                     .drafter = drafter,
-                                                    .draft_vocab = RF_NEMOCHONK_SPEC_VOCAB};
+                                                    .draft_vocab = RF_NEMOCHONK_SPEC_VOCAB,
+                                                    .draft_context = RF_NEMOCHONK_SPEC_CONTEXT};
     if (!rf_nemochonk_forward_create(n->m, &fo, &n->f)) {
         return fail(error, error_size, "cannot set up the forward pass");
     }

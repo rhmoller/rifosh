@@ -18,7 +18,8 @@
  * output's rows to read a step. */
 enum {
     RF_NEMOCHONK_SPEC_N_DRAFT = 3,
-    RF_NEMOCHONK_SPEC_VOCAB = 32768
+    RF_NEMOCHONK_SPEC_VOCAB = 32768,
+    RF_NEMOCHONK_SPEC_CONTEXT = 8192 /* and up to this many of the context's tokens past it */
 };
 #define RF_NEMOCHONK_SPEC_P_MIN 0.5f
 

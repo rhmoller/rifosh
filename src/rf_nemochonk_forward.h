@@ -47,6 +47,9 @@ struct rf_nemochonk_forward_options {
      * (1 to RF_NEMOCHONK_VOCAB), the vocabulary's most common tokens first. */
     bool drafter;
     uint32_t draft_vocab;
+    /* And up to draft_context more (draft_vocab + draft_context at most RF_NEMOCHONK_VOCAB):
+     * the context's tokens past draft_vocab, as they come, until a reset. 0: none. */
+    uint32_t draft_context;
     rf_nemochonk_trace_fn trace; /* may be null */
     void *trace_ctx;
 };

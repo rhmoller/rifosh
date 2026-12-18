@@ -127,6 +127,12 @@ struct rf_nemochonk_forward {
     float *h_draft;   /* HIDDEN */
     int32_t *tokens;  /* host: the token at each position, max_context */
     int32_t *pending; /* host: a drafter pass's tokens, h_rows_max */
+    /* The context's tokens past draft_vocab that the drafter picks from too (draft_context):
+     * their output rows, n_context of them, the ids they are of, and whether each id has one */
+    uint8_t *context_rows;
+    int32_t *context_ids; /* host */
+    bool *in_context;     /* host, RF_NEMOCHONK_VOCAB */
+    uint32_t n_context;
     struct scratch s;
     float *host_embd; /* HIDDEN */
     float *host_wide; /* WIDE x scratch tokens */
@@ -663,9 +669,18 @@ static void mtp_pass(struct rf_nemochonk_forward *f, const int32_t *tokens, uint
         struct rf_weight out = f->m->output;
         out.rows = f->o.draft_vocab;
         f->n = 1;
-        product(f, &out, f->h_draft, s->logits);
+        if (f->n_context == 0) {
+            product(f, &out, f->h_draft, s->logits);
+        } else { /* the context's rows after the first draft_vocab, in one launch with them */
+            const struct rf_weight context = {
+                .data = f->context_rows, .type = out.type, .rows = f->n_context, .k = out.k};
+            const struct output outs[] = {{&out, s->logits, out.rows},
+                                          {&context, s->logits + out.rows, context.rows}};
+            products(f, product_input(f, out.type, out.k, f->h_draft, 1), outs, 2);
+        }
         trace(f, "result_output", -1, s->logits, out.rows, 1);
-        LAUNCH(f, rf_top_prob(s->logits, out.rows, s->top_parts, s->argmax, s->top_p, f->stream));
+        LAUNCH(f, rf_top_prob(s->logits, out.rows + f->n_context, s->top_parts, s->argmax, s->top_p,
+                              f->stream));
     }
     f->position = model_position;
 }
@@ -752,11 +767,32 @@ bool rf_nemochonk_forward_draft(struct rf_nemochonk_forward *f, int32_t next, ui
         if (!f->ok || pick < 0 || p < p_min) {
             break;
         }
+        if ((uint32_t)pick >= f->o.draft_vocab) { /* one of the context's */
+            pick = f->context_ids[(uint32_t)pick - f->o.draft_vocab];
+        }
         drafts[i] = pick;
         (*made)++;
         token = pick;
     }
     return f->ok;
+}
+
+/* The drafter picks from the output rows of the context's tokens past draft_vocab too: those
+ * of n tokens that have none yet get theirs, while there is room. */
+static void add_context(struct rf_nemochonk_forward *f, const int32_t *tokens, uint32_t n)
+{
+    const size_t row = rf_qtype_row_bytes(f->m->output.type, f->m->output.k);
+    for (uint32_t t = 0; t < n && f->n_context < f->o.draft_context; t++) {
+        const int32_t id = tokens[t];
+        if ((uint32_t)id < f->o.draft_vocab || f->in_context[id]) {
+            continue;
+        }
+        LAUNCH(f, hipMemcpyAsync(f->context_rows + f->n_context * row,
+                                 f->m->output.data + (size_t)id * row, row, hipMemcpyDeviceToDevice,
+                                 f->stream));
+        f->in_context[id] = true;
+        f->context_ids[f->n_context++] = id;
+    }
 }
 
 /* n tokens at the next positions; the output for all of them (all) or the last. */
@@ -775,6 +811,7 @@ static bool run(struct rf_nemochonk_forward *f, const int32_t *tokens, uint32_t 
     if (f->o.drafter) {
         make_room(f, n);
         memcpy(f->tokens + f->position, tokens, n * sizeof *tokens);
+        add_context(f, tokens, n);
     }
     f->n = n;
     if (!embed(f, tokens)) {
@@ -874,6 +911,10 @@ bool rf_nemochonk_forward_reset(struct rf_nemochonk_forward *f)
     f->slot = 0;
     f->rewindable = false;
     f->mpos = 0;
+    for (uint32_t i = 0; i < f->n_context; i++) {
+        f->in_context[f->context_ids[i]] = false;
+    }
+    f->n_context = 0;
     f->ok = RF_HIP_CHECK(hipMemsetAsync(f->state, 0, f->slot_bytes, f->stream)) &&
             (f->h_rows == nullptr || /* the hidden state before position 0 */
              RF_HIP_CHECK(hipMemsetAsync(f->h_rows, 0, HIDDEN * sizeof(float), f->stream))) &&
@@ -999,6 +1040,8 @@ static void lay_out(struct rf_nemochonk_forward *f, struct carve *c)
         s->resid2 = take(c, tokens * HIDDEN, sizeof(float));
         s->top_p = take(c, 1, sizeof(float));
         s->top_parts = take(c, RF_TOP_PROB_SCRATCH, sizeof(float));
+        f->context_rows =
+            take(c, f->o.draft_context, rf_qtype_row_bytes(f->m->output.type, f->m->output.k));
     }
     for (int i = 0; i < RF_NEMOCHONK_LAYERS; i++) {
         struct layer_state *st = &f->layers[i];
@@ -1045,7 +1088,8 @@ bool rf_nemochonk_forward_create(const struct rf_nemochonk_model *model,
     if (options->max_context == 0 || options->max_tokens == 0 ||
         (options->drafter &&
          (model->mtp == nullptr || !options->rewind || options->draft_vocab == 0 ||
-          options->draft_vocab > RF_NEMOCHONK_VOCAB))) {
+          options->draft_vocab > RF_NEMOCHONK_VOCAB ||
+          options->draft_context > RF_NEMOCHONK_VOCAB - options->draft_vocab))) {
         return false;
     }
     struct rf_nemochonk_forward *f = calloc(1, sizeof *f);
@@ -1063,7 +1107,10 @@ bool rf_nemochonk_forward_create(const struct rf_nemochonk_model *model,
     if (options->drafter) {
         f->tokens = calloc(options->max_context, sizeof *f->tokens);
         f->pending = calloc(f->h_rows_max, sizeof *f->pending);
-        if (f->tokens == nullptr || f->pending == nullptr) {
+        f->context_ids = calloc(options->draft_context + 1, sizeof *f->context_ids);
+        f->in_context = calloc(RF_NEMOCHONK_VOCAB, sizeof *f->in_context);
+        if (f->tokens == nullptr || f->pending == nullptr || f->context_ids == nullptr ||
+            f->in_context == nullptr) {
             rf_nemochonk_forward_free(f);
             return false;
         }
@@ -1103,5 +1150,7 @@ void rf_nemochonk_forward_free(struct rf_nemochonk_forward *f)
     free(f->host_wide);
     free(f->tokens);
     free(f->pending);
+    free(f->context_ids);
+    free(f->in_context);
     free(f);
 }

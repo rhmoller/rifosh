@@ -2,8 +2,8 @@
  * Model and GPU tiers: NemoChonk's MTP drafter in its forward pass (rf_nemochonk_spec.h), what
  * the family suite (suite_nemochonk.c: drafted decoding gives the plain tokens) does not see:
  * the drafter's rows of hidden states kept right round after round and across a snapshot, its
- * picks from the short vocabulary, its arguments, and a rate of accepted drafts that shows it
- * reads the model right (a broken one is accepted almost never).
+ * picks from the short vocabulary and the context's tokens, its arguments, and a rate of accepted
+ * drafts that shows it reads the model right (a broken one is accepted almost never).
  *
  * Needs RIFOSH_NEMOCHONK, RIFOSH_NEMOCHONK_MTP and a GPU. Labels: model, gpu.
  */
@@ -235,6 +235,119 @@ RF_TEST(drafts_come_from_the_short_vocabulary)
     rf_nemochonk_forward_free(f);
 }
 
+/* The context's tokens past the short vocabulary, n of them from `from`, the first `most`. */
+static uint32_t context_tokens(const int32_t *from, uint32_t n, uint32_t short_vocab, uint32_t most,
+                               int32_t *out)
+{
+    uint32_t count = 0;
+    for (uint32_t i = 0; i < n && count < most; i++) {
+        bool seen = (uint32_t)from[i] < short_vocab;
+        for (uint32_t j = 0; j < count && !seen; j++) {
+            seen = out[j] == from[i];
+        }
+        if (!seen) {
+            out[count++] = from[i];
+        }
+    }
+    return count;
+}
+
+/* Whether a draft is one of the short vocabulary's or of the context's. */
+static bool draftable(int32_t token, uint32_t short_vocab, const int32_t *context, uint32_t n)
+{
+    bool in = token >= 0 && (uint32_t)token < short_vocab;
+    for (uint32_t i = 0; i < n && !in; i++) {
+        in = context[i] == token;
+    }
+    return in;
+}
+
+enum {
+    SHORT_OF_CODE = 4000 /* the prompt has 8 tokens past it */
+};
+
+/*
+ * The context's tokens past the short vocabulary join its picks: as long as the whole
+ * vocabulary's picks are of the short one or the context's, drafts from both are the same
+ * tokens (each row's logit has the same bits in both), some of them the context's.
+ */
+RF_TEST(drafts_come_from_the_context_too)
+{
+    struct rf_nemochonk_forward *all = create(RF_BATCH_MAX, RF_NEMOCHONK_VOCAB);
+    struct rf_nemochonk_forward *some =
+        create_with((struct rf_nemochonk_forward_options){.max_context = CONTEXT,
+                                                          .max_tokens = RF_BATCH_MAX,
+                                                          .rewind = true,
+                                                          .drafter = true,
+                                                          .draft_vocab = SHORT_OF_CODE,
+                                                          .draft_context = PROMPT});
+    int32_t context[PROMPT];
+    const uint32_t n = context_tokens(prompt, PROMPT, SHORT_OF_CODE, PROMPT, context);
+    must(rf_nemochonk_forward_prompt(all, prompt, PROMPT, nullptr, nullptr), "prompt");
+    must(rf_nemochonk_forward_prompt(some, prompt, PROMPT, nullptr, nullptr), "prompt");
+    uint32_t compared = 0;
+    uint32_t of_context = 0;
+    for (uint32_t i = 0; i < PROMPT; i++) {
+        int32_t want[RF_NEMOCHONK_DRAFT_MAX] = {0};
+        int32_t got[RF_NEMOCHONK_DRAFT_MAX] = {0};
+        uint32_t made_all = 0;
+        uint32_t made = 0;
+        must(rf_nemochonk_forward_draft(all, prompt[i], RF_NEMOCHONK_DRAFT_MAX, 0.0f, want,
+                                        &made_all),
+             "draft");
+        must(rf_nemochonk_forward_draft(some, prompt[i], RF_NEMOCHONK_DRAFT_MAX, 0.0f, got, &made),
+             "draft");
+        RF_CHECK_UINT_EQ(made, RF_NEMOCHONK_DRAFT_MAX);
+        for (uint32_t d = 0; d < made; d++) {
+            RF_CHECK(draftable(got[d], SHORT_OF_CODE, context, n));
+        }
+        for (uint32_t d = 0; d < made && draftable(want[d], SHORT_OF_CODE, context, n); d++) {
+            RF_CHECK_INT_EQ(got[d], want[d]);
+            compared++;
+            of_context += (uint32_t)want[d] >= SHORT_OF_CODE;
+        }
+    }
+    RF_CHECK(compared > PROMPT);
+    RF_CHECK(of_context > 0);
+    rf_nemochonk_forward_free(all);
+    rf_nemochonk_forward_free(some);
+}
+
+/* draft_context caps the context's tokens, the first that come; a reset forgets them. */
+RF_TEST(the_context_tokens_are_capped_and_reset)
+{
+    enum {
+        MOST = 2,
+        LATER = 5 /* the second prompt starts there: none of its first two is the first's */
+    };
+    struct rf_nemochonk_forward *f =
+        create_with((struct rf_nemochonk_forward_options){.max_context = CONTEXT,
+                                                          .max_tokens = RF_BATCH_MAX,
+                                                          .rewind = true,
+                                                          .drafter = true,
+                                                          .draft_vocab = SHORT_OF_CODE,
+                                                          .draft_context = MOST});
+    for (int round = 0; round < 2; round++) {
+        const int32_t *from = round == 0 ? prompt : prompt + LATER;
+        const uint32_t n = round == 0 ? PROMPT : PROMPT - LATER;
+        int32_t context[MOST];
+        RF_REQUIRE(context_tokens(from, n, SHORT_OF_CODE, MOST, context) == MOST);
+        must(rf_nemochonk_forward_reset(f), "reset");
+        must(rf_nemochonk_forward_prompt(f, from, n, nullptr, nullptr), "prompt");
+        for (uint32_t i = 0; i < n; i++) {
+            int32_t drafts[RF_NEMOCHONK_DRAFT_MAX] = {0};
+            uint32_t made = 0;
+            must(
+                rf_nemochonk_forward_draft(f, from[i], RF_NEMOCHONK_DRAFT_MAX, 0.0f, drafts, &made),
+                "draft");
+            for (uint32_t d = 0; d < made; d++) {
+                RF_CHECK(draftable(drafts[d], SHORT_OF_CODE, context, MOST));
+            }
+        }
+    }
+    rf_nemochonk_forward_free(f);
+}
+
 /*
  * A snapshot partway into the prompt: drafted decoding from it, from it again, and from it
  * after a draft (a snapshot taken just after one too), gives the same tokens each time; the
@@ -318,6 +431,13 @@ RF_TEST(drafting_checks_its_arguments)
     RF_CHECK(!rf_nemochonk_forward_create(model(), &o, &f));
     o.draft_vocab = RF_NEMOCHONK_VOCAB + 1;
     RF_CHECK(!rf_nemochonk_forward_create(model(), &o, &f));
+    o = good; /* the short vocabulary and the context's tokens, together the whole at most */
+    o.draft_vocab = RF_NEMOCHONK_VOCAB - 10;
+    o.draft_context = 11;
+    RF_CHECK(!rf_nemochonk_forward_create(model(), &o, &f));
+    o.draft_context = 10;
+    must(rf_nemochonk_forward_create(model(), &o, &f), "the whole vocabulary");
+    rf_nemochonk_forward_free(f);
     /* without the drafter */
     struct rf_nemochonk_forward *plain = create_with((struct rf_nemochonk_forward_options){
         .max_context = CONTEXT, .max_tokens = RF_BATCH_MAX, .rewind = true});
