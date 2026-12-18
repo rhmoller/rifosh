@@ -59,6 +59,9 @@
 #   RIFOSH_SKIP_BENCH=1       leave out the benchmark comparison (e.g. on a busy machine)
 
 set -uo pipefail
+#   RIFOSH_NEMOCHONK=FILE     NemoChonk Nano for its model tests: the first of the two files of
+#                             NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE (default in
+#                             ~/models/nemochonk, when it exists)
 cd "$(dirname "$0")/.."
 # $EPOCHREALTIME uses the locale's decimal separator; the arithmetic below needs a point.
 export LC_NUMERIC=C
@@ -156,6 +159,7 @@ registers_note() {
         fi
     done <"$registers"
 }
+nemochonk=$HOME/models/nemochonk/NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE
 
 summary() {
     printf '\n\033[1mSummary (%s%s)\033[0m\n' "$tier" "$( ((changed)) && echo ", changed tests only")"
@@ -168,6 +172,7 @@ summary() {
         printf '  (some model tests did not run: not set, and not where its default is: %s)\n' \
             "${missing[*]}"
     fi
+model_default RIFOSH_NEMOCHONK -f "$nemochonk/NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-00001-of-00002.gguf"
     registers_note
     printf '  %s s in all\n' "$(seconds_since "$started")"
 }

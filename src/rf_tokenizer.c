@@ -231,6 +231,7 @@ static const struct {
     {"gpt-4o", RF_PRE_GPT4O},
     {"qwen4", RF_PRE_QWEN35},
     {"qwen35", RF_PRE_QWEN35},
+    {"tekken-num3", RF_PRE_TEKKEN_NUM3},
 };
 
 /* The pre-tokenizer named `name`, false for one this file does not have. */
@@ -256,8 +257,8 @@ bool rf_tokenizer_load(const struct rf_gguf *gguf, struct rf_tokenizer *out, cha
         !rf_gguf_string_eq(model, "gpt2") ||
         !rf_gguf_get_string(gguf, "tokenizer.ggml.pre", &pre) || !pre_named(pre, &pre_tokenizer)) {
         return fail(error, error_size,
-                    "tokenizer: only byte-level BPE with the inkling2, gpt-4o, qwen4 or qwen35 "
-                    "pre-tokenizer");
+                    "tokenizer: only byte-level BPE with the inkling2, gpt-4o, qwen4, qwen35 or "
+                    "tekken-num3 pre-tokenizer");
     }
     const struct rf_gguf_array *types = array_of(gguf, "tokenizer.ggml.token_type", RF_GGUF_I32);
     const struct rf_gguf_array *merges = array_of(gguf, "tokenizer.ggml.merges", RF_GGUF_STRING);
@@ -468,57 +469,54 @@ static size_t contraction(const struct piece *p, size_t i)
     return ascii_is(p, i + 1, 'd') ? i + 2 : i;
 }
 
+/* C? at i, if the regex has it (`contractions`): where it ends. */
+static size_t after_word(const struct piece *p, size_t i, bool contractions)
+{
+    return contractions ? contraction(p, i) : i;
+}
+
 /* P? U* L+ C? with the content after the prefix starting at s: where it ends, or 0. U* is
  * tried from its longest down; everything after L+ is optional, so the first U count with a
  * lower-case code point after it gives the match. */
-static size_t upper_then_lower(const struct piece *p, size_t s)
+static size_t upper_then_lower(const struct piece *p, size_t s, bool contractions)
 {
     const size_t upper_end = run(p, s, flag_upper);
     for (size_t k = upper_end + 1; k-- > s;) {
         if (has(p, k, flag_lower)) {
-            return contraction(p, run(p, k, flag_lower));
+            return after_word(p, run(p, k, flag_lower), contractions);
         }
     }
     return 0;
 }
 
 /* P? U+ L* C?, likewise: U+ takes its longest, and the rest always matches. */
-static size_t upper_word(const struct piece *p, size_t s)
+static size_t upper_word(const struct piece *p, size_t s, bool contractions)
 {
     const size_t upper_end = run(p, s, flag_upper);
-    return upper_end > s ? contraction(p, run(p, upper_end, flag_lower)) : 0;
+    return upper_end > s ? after_word(p, run(p, upper_end, flag_lower), contractions) : 0;
 }
 
 /*
  * The two letter alternatives, P? U* L+ C? | P? U+ L* C? (P the prefix class, U upper, L
- * lower, C the contraction), in std::regex's backtracking order: the whole first
- * alternative, with the optional prefix taken and then not, before the second. 0: no match.
+ * lower, C the contraction, which Tekken's regex does not have), in std::regex's
+ * backtracking order: the whole first alternative, with the optional prefix taken and then
+ * not, before the second. 0: no match.
  */
-static size_t letters(const struct piece *p, size_t i)
+static size_t letters(const struct piece *p, size_t i, bool contractions)
 {
     const bool prefix = prefix_char(p, i);
-    size_t end = prefix ? upper_then_lower(p, i + 1) : 0;
-    end = end > 0 ? end : upper_then_lower(p, i);
-    end = end > 0 || !prefix ? end : upper_word(p, i + 1);
-    end = end > 0 ? end : upper_word(p, i);
+    size_t end = prefix ? upper_then_lower(p, i + 1, contractions) : 0;
+    end = end > 0 ? end : upper_then_lower(p, i, contractions);
+    end = end > 0 || !prefix ? end : upper_word(p, i + 1, contractions);
+    end = end > 0 ? end : upper_word(p, i, contractions);
     return end > 0 ? end - i : 0;
 }
 
-/* The length of the regex's match at i, 0 if none. The alternatives, in order:
- *   letters (two), \p{N}{1,3}, " ?[^\s\p{L}\p{N}]+[\r\n/]*", \s*[\r\n]+, \s+(?!\S), \s+ */
-static size_t match_at(const struct piece *p, size_t i)
+/* The alternatives after the letters and digits, the same in both regexes:
+ *   " ?[^\s\p{L}\p{N}]+[\r\n/]*", \s*[\r\n]+, \s+(?!\S), \s+
+ * The length of the match at i, 0 if none. */
+static size_t rest_at(const struct piece *p, size_t i)
 {
-    const size_t word = letters(p, i);
-    if (word > 0) {
-        return word;
-    }
-    if (has(p, i, flag_digit)) {
-        size_t e = i + 1;
-        while (e < i + 3 && has(p, e, flag_digit)) {
-            e++;
-        }
-        return e - i;
-    }
     const size_t start = p->cp[i] == ' ' && other_char(p, i + 1) ? i + 1 : i;
     if (other_char(p, start)) {
         size_t e = start;
@@ -543,6 +541,46 @@ static size_t match_at(const struct piece *p, size_t i)
         return space_end - i; /* \s+(?!\S) whole at the end; else \s+ */
     }
     return space_end - 1 - i; /* \s+(?!\S): all but the last, which a non-space follows */
+}
+
+/* The length of the regex's match at i, 0 if none. The alternatives, in order:
+ *   letters (two), \p{N}{1,3}, then rest_at's */
+static size_t match_at(const struct piece *p, size_t i)
+{
+    const size_t word = letters(p, i, true);
+    if (word > 0) {
+        return word;
+    }
+    if (has(p, i, flag_digit)) {
+        size_t e = i + 1;
+        while (e < i + 3 && has(p, e, flag_digit)) {
+            e++;
+        }
+        return e - i;
+    }
+    return rest_at(p, i);
+}
+
+/*
+ * Tekken's regex with numbers in threes from the right ("tekken-num3"), which llama.cpp runs
+ * through std::regex on the collapsed text, as the GPT-4o one:
+ *   letters (two, without contractions), \p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N})), \p{N}{1,2},
+ *   then rest_at's
+ * The digits' lookahead holds where the digits after the match are a multiple of three, so in
+ * a run of r digits the first match takes r % 3 of them (3 if that is 0) and the others three
+ * each; \p{N}{1,2} never gets a turn. The length of the match at i, 0 if none.
+ */
+static size_t match_tekken_num3(const struct piece *p, size_t i)
+{
+    const size_t word = letters(p, i, false);
+    if (word > 0) {
+        return word;
+    }
+    if (has(p, i, flag_digit)) {
+        const size_t digits = run(p, i, flag_digit) - i;
+        return digits % 3 != 0 ? digits % 3 : 3;
+    }
+    return rest_at(p, i);
 }
 
 /*
@@ -857,6 +895,7 @@ static bool word(const struct rf_tokenizer *t, struct work *w, size_t start, siz
 static size_t (*const matchers[])(const struct piece *p, size_t i) = {
     [RF_PRE_GPT4O] = match_at,
     [RF_PRE_QWEN35] = match_qwen35,
+    [RF_PRE_TEKKEN_NUM3] = match_tekken_num3,
 };
 
 static bool tokenize_piece(const struct rf_tokenizer *t, struct work *w, const char *text,

@@ -178,6 +178,10 @@ rifosh_add_model_test(test_golden model/test_golden.c)
 rifosh_add_model_test(test_model_file model/test_model_file.c)
 rifosh_add_model_test(test_golden_moe model/test_golden_moe.c)
 rifosh_add_model_test(test_tokenizer_llama model/test_tokenizer_llama.c)
+rifosh_add_model_test(test_tokenizer_nemochonk model/test_tokenizer_llama.c)
+target_compile_definitions(test_tokenizer_nemochonk PRIVATE FIXTURE="tokenizer_nemochonk.bin"
+    MODEL_VARIABLE="RIFOSH_NEMOCHONK"
+    MODEL_WHAT="the first file of NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE" CASES=131)
 rifosh_add_model_test(test_tokenizer_qwen4 model/test_tokenizer_llama.c)
 target_compile_definitions(test_tokenizer_qwen4 PRIVATE FIXTURE="tokenizer_qwen4.bin"
     MODEL_VARIABLE="RIFOSH_QWEN4" MODEL_WHAT="Qwen4-35B-A3B-Q4_K_M.gguf" CASES=125)

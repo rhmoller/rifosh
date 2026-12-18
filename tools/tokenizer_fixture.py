@@ -2,14 +2,18 @@
 """Writes tests/data/tokenizer_llama.bin: texts and llama.cpp's tokens for them.
 
 Each text goes through llama.cpp's own llama-tokenize (--no-escape, so the bytes are taken
-as they are), with special tokens parsed, and for the texts that hold special tokens also
+as they are; --no-bos), with special tokens parsed, and for the texts that hold special tokens also
 without. tests/model/test_tokenizer_llama.c checks that rf_tokenize gives the same ids.
 
     tools/tokenizer_fixture.py LLAMA_TOKENIZE MODEL.gguf > tests/data/tokenizer_llama.bin
     tools/tokenizer_fixture.py LLAMA_TOKENIZE QWEN4.gguf qwen4 > tests/data/tokenizer_qwen4.bin
+    tools/tokenizer_fixture.py LLAMA_TOKENIZE NEMOCHONK.gguf nemochonk \
+        > tests/data/tokenizer_nemochonk.bin
 
 The third argument picks the model's special tokens for the cases that use them (inkling, the
-default, or qwen4); the other texts are the same for both. Qwen4 needs a llama.cpp that knows
+default, qwen4 or nemochonk); the other texts are the same for all, but for the extra cases
+of a flavor (EXTRA), which come last. For NemoChonk give the first of its two files (the
+tokenizer is in it) and a llama.cpp from 2026-12-17 on (tekken-num3). Qwen4 needs a llama.cpp that knows
 its pre-tokenizer (upstream master from 2026-12, not the inkling2 branch).
 
 The texts: hand-written cases for the pre-tokenizer's corners (letter case, contractions,
@@ -87,6 +91,31 @@ SPECIAL = {
               "\n\n<tool_call>\n{\"a\": 1}\n</tool_call><|im_end|><|endoftext|> text",
               "<|not_a_token|> <|im_end <|im_end| <think <tool_call>>",
               "<|im_end|>"),
+    "nemochonk": ("<s>[SYSTEM_PROMPT]Be brief.[/SYSTEM_PROMPT][MODEL_SETTINGS]{\"reasoning_effort\": "
+                  "\"low\"}[/MODEL_SETTINGS][INST]Hi there[/INST][THINK]x[/THINK]Hello[TOOL_CALLS]"
+                  "get_weather[ARGS]{\"city\": \"Copenhagen\"}</s>[TOOL_RESULTS]{\"t\": 3}"
+                  "[/TOOL_RESULTS] text<SPECIAL_500><unk><pad>",
+                  "[NOT_A_TOKEN] [INST [/INST [THINK]] [[INST]] <s <SPECIAL_ > <SPECIAL_1000>",
+                  "[INST]"),
+}
+
+# What marks a text that may hold special tokens, which is then tokenized both ways.
+MARKERS = {
+    "inkling": (b"<|", b"<think>", b"<tool_call>"),
+    "qwen4": (b"<|", b"<think>", b"<tool_call>"),
+    "nemochonk": (b"[", b"<s>", b"</s>", b"<unk>", b"<pad>", b"<SPECIAL"),
+}
+
+# Cases of one flavor only, after the others: what its pre-tokenizer does differently.
+EXTRA = {
+    "nemochonk": {
+        "digit_runs": "1 12 123 1234 12345 123456 1234567 12345678 123456789 1234567890 "
+                      "00 0000 00000 9999999 1.234.567 1,234,567 3.14159265 2026-12-18 "
+                      "\u0661\u0662\u0663\u0664\u0665 12\u066345 x1234y A12345b "
+                      "12\u00b2345 \u2155\u2156\u2157\u2158 9" + "8" * 40 + "\n",
+        "contractions_tekken": "it's IT'S we're WE'RE you've I'd DON'T can't y'all "
+                               "rock'n'roll 'tis O'Neil McDONALD'S\n",
+    },
 }
 
 INVALID = (b"ab\xffcd\xc3(\xe2\x82 x\xf0\x9f\x98 \xed\xa0\x80 \xc0\xaf \xf4\x90\x80\x80 "
@@ -118,6 +147,8 @@ def texts(llama_cpp, flavor):
         cases.append(("llama.cpp docs/build.md", f.read()[:20000]))
     with open(os.path.join(llama_cpp, "src", "llama-vocab.cpp"), "rb") as f:
         cases.append(("llama.cpp src/llama-vocab.cpp", f.read()[:20000]))
+    for name, text in EXTRA.get(flavor, {}).items():
+        cases.append((name, text.encode("utf-8")))
     return cases
 
 
@@ -125,7 +156,9 @@ def tokenize(tool, model, text, special):
     with tempfile.NamedTemporaryFile() as f:
         f.write(text)
         f.flush()
-        args = [tool, "-m", model, "-f", f.name, "--ids", "--no-escape", "--log-disable"]
+        # --no-bos: rf_tokenize adds none (tekken-num3 asks llama.cpp for one; the others not)
+        args = [tool, "-m", model, "-f", f.name, "--ids", "--no-escape", "--log-disable",
+                "--no-bos"]
         if not special:
             args.append("--no-parse-special")
         out = subprocess.run(args, capture_output=True, check=True).stdout.decode()
@@ -139,7 +172,7 @@ def main():
     llama_cpp = os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(tool))))
     records = []
     for name, text in texts(llama_cpp, flavor):
-        has_special = b"<|" in text or b"<think>" in text or b"<tool_call>" in text
+        has_special = any(m in text for m in MARKERS[flavor])
         for special in (True, False) if has_special else (True,):
             records.append((special, text, tokenize(tool, model, text, special)))
     out = sys.stdout.buffer

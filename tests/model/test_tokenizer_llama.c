@@ -7,7 +7,8 @@
  * Needs RIFOSH_MODEL; without it the tests are skipped. Label: model.
  *
  * Built a second time as test_tokenizer_qwen4, with FIXTURE, MODEL_VARIABLE and CASES set
- * for Qwen4 (tests/data/tokenizer_qwen4.bin, RIFOSH_QWEN4, 125 cases).
+ * for Qwen4 (tests/data/tokenizer_qwen4.bin, RIFOSH_QWEN4, 125 cases), and a third as
+ * test_tokenizer_nemochonk (tests/data/tokenizer_nemochonk.bin, RIFOSH_NEMOCHONK, 131 cases).
  */
 
 #include "golden.h"

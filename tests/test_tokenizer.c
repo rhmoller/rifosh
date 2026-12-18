@@ -89,6 +89,27 @@ RF_TEST(words_split_as_the_regex_splits_them)
     check_ids(&toy, "hello hello", true, IDS(TOY_HELLO, ' ', TOY_HELLO));
     /* digits go three at a time, and never with letters */
     check_ids(&toy, "1234h", true, IDS('1', '2', '3', '4', 'h'));
+    check_ids(&toy, "98712987", true, IDS(TOY_987, '1', '2', '9', '8', '7')); /* 987 129 87 */
+    toy_close(&toy);
+}
+
+/* tekken-num3: numbers in threes from the right, and no contractions after a word. */
+RF_TEST(tekken_num3_groups_numbers_from_the_right)
+{
+    struct toy toy;
+    char error[128];
+    RF_REQUIRE(toy_open(&toy, (struct toy_options){.pre = "tekken-num3"}, error, sizeof error));
+    check_ids(&toy, "987", true, IDS(TOY_987));
+    check_ids(&toy, "12987", true, IDS('1', '2', TOY_987));                   /* 12 987 */
+    check_ids(&toy, "1987", true, IDS('1', TOY_987));                         /* 1 987 */
+    check_ids(&toy, "987987", true, IDS(TOY_987, TOY_987));                   /* 987 987 */
+    check_ids(&toy, "98712987", true, IDS('9', '8', '7', '1', '2', TOY_987)); /* 98 712 987 */
+    check_ids(&toy, "hello987 987", true, IDS(TOY_HELLO, TOY_987, ' ', TOY_987));
+    /* the run ends at a non-digit: each run is grouped on its own */
+    check_ids(&toy, "1987x2987", true, IDS('1', TOY_987, 'x', '2', TOY_987));
+    /* "hello's" is "hello" then "'s", where GPT-4o's regex keeps "hello's" one word: both
+     * come out as the same bytes here, so this checks only that nothing else changed */
+    check_ids(&toy, "hello's", true, IDS(TOY_HELLO, '\'', 's'));
     toy_close(&toy);
 }
 
@@ -226,7 +247,8 @@ RF_TEST(loader_knows_each_pre_tokenizer_by_its_names)
     } names[] = {{"inkling2", RF_PRE_GPT4O},
                  {"gpt-4o", RF_PRE_GPT4O},
                  {"qwen4", RF_PRE_QWEN35},
-                 {"qwen35", RF_PRE_QWEN35}};
+                 {"qwen35", RF_PRE_QWEN35},
+                 {"tekken-num3", RF_PRE_TEKKEN_NUM3}};
     for (size_t i = 0; i < sizeof names / sizeof names[0]; i++) {
         struct toy toy;
         char error[128];

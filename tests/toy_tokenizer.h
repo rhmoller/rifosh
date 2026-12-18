@@ -28,6 +28,7 @@ enum {
     TOY_SPACE_W, /* "Ġw" */
     TOY_EL,
     TOY_WOW,            /* a token no merge makes: only the whole-word lookup finds it */
+    TOY_987,            /* digits: which three of a number make a word is the regex's */
     TOY_SPECIAL_A,      /* "<|a|>" */
     TOY_SPECIAL_A_BANG, /* "<|a|>!", which holds the shorter one */
     TOY_USER,           /* "<|user|>", user-defined: split out even without parse_special */
@@ -46,7 +47,8 @@ enum {
     TOY_MODEL_COUNT,
 };
 
-static const char *const toy_words[] = {"he", "ll", "hell", "hello", "\xC4\xA0w", "el", "wow"};
+static const char *const toy_words[] = {"he",        "ll", "hell", "hello",
+                                        "\xC4\xA0w", "el", "wow",  "987"};
 static const char *const toy_special[] = {"<|a|>", "<|a|>!", "<|user|>"};
 static const char *const toy_merges[] = {"h e", "l l", "he ll", "hell o", "\xC4\xA0 w", "e l"};
 static const char *const toy_chat[] = {"<|im_start|>", "<|im_end|>",  "<|endoftext|>", "<think>",

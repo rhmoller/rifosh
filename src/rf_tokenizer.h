@@ -2,9 +2,9 @@
 #define RF_TOKENIZER_H
 
 /*
- * Text to token ids, as llama.cpp's llama_tokenize gives them for Inkling 2 and Qwen4 (byte-level
- * BPE, tokenizer.ggml.pre "inkling2" or "qwen4", no BOS or EOS added). Step by step as llama.cpp
- * (src/llama-vocab.cpp, src/unicode.cpp):
+ * Text to token ids, as llama.cpp's llama_tokenize gives them for byte-level BPE with the
+ * pre-tokenizers below (tokenizer.ggml.pre "inkling2", "qwen4" or "tekken-num3"; no BOS or EOS
+ * added). Step by step as llama.cpp (src/llama-vocab.cpp, src/unicode.cpp):
  *
  * 1. Special tokens (control, and user-defined or unknown ones if there are any) are found
  *    in the raw text, longest first, and split it into pieces of plain text.
@@ -14,6 +14,8 @@
  *    backtracking. Here the regex is matched by hand. Invalid UTF-8 bytes become U+FFFD,
  *    one each. Qwen4 ("qwen4") uses Qwen3.5's regex, which llama.cpp does not run as a regex
  *    but by its hand-written unicode_regex_split_custom_qwen35, ported here as it is.
+ *    "tekken-num3" is Tekken's regex, which llama.cpp runs as it runs GPT-4o's: the same
+ *    letters without the contractions, and numbers in threes from the right.
  * 3. A word whose byte-level spelling is a token is that token (ignore_merges); otherwise
  *    BPE merges its bytes, lowest merge rank first, then leftmost.
  */
@@ -29,8 +31,9 @@ struct rf_merge; /* rf_tokenizer.c */
 
 /* How text is split into words before BPE (tokenizer.ggml.pre). */
 enum rf_pre_tokenizer : uint8_t {
-    RF_PRE_GPT4O,  /* "inkling2", "gpt-4o": the GPT-4o regex, as std::regex runs it */
-    RF_PRE_QWEN35, /* "qwen4" (and "qwen35"): llama.cpp's unicode_regex_split_custom_qwen35 */
+    RF_PRE_GPT4O,       /* "inkling2", "gpt-4o": the GPT-4o regex, as std::regex runs it */
+    RF_PRE_QWEN35,      /* "qwen4" (and "qwen35"): llama.cpp's unicode_regex_split_custom_qwen35 */
+    RF_PRE_TEKKEN_NUM3, /* "tekken-num3": Tekken's regex, numbers in threes from the right */
 };
 
 struct rf_tokenizer {
