@@ -2,13 +2,14 @@
 #define RF_KERNELS_QWEN4_COMMON_H
 
 // What the Qwen4 kernel files share (qwen4.hip, qwen4_hc.hip, qwen4_deltanet.hip,
-// qwen4_attention.hip) beyond prim/: the rings of recurrent states and the norm kernels. In an
+// qwen4_attention.hip) beyond prim/: the norm kernels. In an
 // anonymous namespace, as when they were one file (see prim/math.h): each kernel file gets its
 // own copy of the same code.
 
 #include "prim/math.h"
 #include "prim/norm.h"
 #include "prim/reduce.h"
+#include "prim/ring.h"
 #include "rf_qwen4_ops.h"
 
 #include <hip/hip_runtime.h>
@@ -31,25 +32,6 @@ constexpr unsigned norm_narrow_n = norm_per_thread * threads;
 constexpr unsigned norm_rows_from = 64;
 constexpr unsigned norm_wide_per_thread = 32;
 static_assert(norm_wide_per_thread * threads == RF_QWEN4_NORM_MAX_N);
-
-// --- Rings of states (rf_qwen4_ring) ----------------------------------------------------------
-
-[[maybe_unused]] __device__ uint32_t ring_slots(const rf_qwen4_ring &r)
-{
-    return r.slots > 0 ? r.slots : 1;
-}
-
-// Slot k (taken modulo the slots), plus offset.
-[[maybe_unused]] __device__ float *ring_at(const rf_qwen4_ring &r, size_t k, size_t offset)
-{
-    return r.base + (k % ring_slots(r)) * r.stride + offset;
-}
-
-// Whether the state after token t of a pass of `tokens` goes to its slot.
-[[maybe_unused]] __device__ bool ring_keeps(const rf_qwen4_ring &r, size_t t, size_t tokens)
-{
-    return t + 1 == tokens || tokens < ring_slots(r);
-}
 
 // --- Norm ------------------------------------------------------------------------------------
 

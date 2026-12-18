@@ -23,8 +23,7 @@ namespace
 constexpr unsigned ssm_chunk = 64;
 
 __global__ void ssm_conv_kernel(const float *x, size_t x_token, const float *weight,
-                                rf_qwen4_ring history, uint32_t channels, uint32_t tokens,
-                                float *out)
+                                rf_ring history, uint32_t channels, uint32_t tokens, float *out)
 {
     const unsigned c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= channels) {
@@ -101,7 +100,7 @@ template <bool Registers> class delta_column;
 template <> class delta_column<false>
 {
   public:
-    __device__ delta_column(const rf_qwen4_ring &r, size_t offset) : ring(r), at(offset)
+    __device__ delta_column(const rf_ring &r, size_t offset) : ring(r), at(offset)
     {
     }
     __device__ void token(size_t t)
@@ -122,7 +121,7 @@ template <> class delta_column<false>
     }
 
   private:
-    rf_qwen4_ring ring;
+    rf_ring ring;
     size_t at;
     const float *in = nullptr;
     float *out = nullptr;
@@ -132,7 +131,7 @@ template <> class delta_column<false>
 template <> class delta_column<true>
 {
   public:
-    __device__ delta_column(const rf_qwen4_ring &r, size_t offset) : ring(r), at(offset)
+    __device__ delta_column(const rf_ring &r, size_t offset) : ring(r), at(offset)
     {
         const float *p = ring_at(ring, ring.from, at);
 #pragma unroll
@@ -161,7 +160,7 @@ template <> class delta_column<true>
     }
 
   private:
-    rf_qwen4_ring ring;
+    rf_ring ring;
     size_t at;
     float s[delta_rows];
 };
@@ -254,7 +253,7 @@ __global__ __launch_bounds__(delta_threads) void delta_kernel(rf_qwen4_delta_arg
 } // namespace
 
 extern "C" hipError_t rf_qwen4_ssm_conv(const float *x, size_t x_token, const float *weight,
-                                        rf_qwen4_ring history, uint32_t channels, uint32_t tokens,
+                                        rf_ring history, uint32_t channels, uint32_t tokens,
                                         float *out, hipStream_t stream)
 {
     if (channels == 0 || tokens == 0) {

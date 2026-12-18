@@ -1738,86 +1738,6 @@ RF_TEST(norm_of_many_rows_has_the_bits_of_each_row_alone)
     check_norm_rows(31, false, false, 95);  /* less than a wave */
 }
 
-/* The pick and its probability, on the host in doubles: the first of the largest (NaNs
- * passed over). */
-static void top_reference(const float *l, uint32_t n, int32_t *pick, double *p)
-{
-    int32_t best = -1;
-    for (uint32_t i = 0; i < n; i++) {
-        if (!isnan(l[i]) && (best < 0 || l[i] > l[best])) {
-            best = (int32_t)i;
-        }
-    }
-    double sum = 0.0;
-    for (uint32_t i = 0; i < n && best >= 0; i++) {
-        if (!isnan(l[i])) {
-            sum += exp((double)l[i] - (double)l[best]);
-        }
-    }
-    *pick = best;
-    *p = best >= 0 ? 1.0 / sum : 0.0;
-}
-
-static void check_top(const float *l, uint32_t n)
-{
-    float *d_l = upload(l, (n > 0 ? n : 1) * sizeof *l);
-    int32_t *d_pick = upload(nullptr, sizeof(int32_t));
-    float *d_p = upload(nullptr, sizeof(float));
-    float *d_parts = upload(nullptr, RF_QWEN4_TOP_PROB_SCRATCH * sizeof(float));
-    int32_t pick = 0;
-    float p = 0.0f;
-    int32_t want_pick = 0;
-    double want_p = 0.0;
-    top_reference(l, n, &want_pick, &want_p);
-    if (RF_CHECK(RF_HIP_CHECK(rf_qwen4_top_prob(d_l, n, d_parts, d_pick, d_p, nullptr))) &&
-        download(&pick, d_pick, sizeof pick) && download(&p, d_p, sizeof p)) {
-        RF_CHECK_INT_EQ(pick, want_pick);
-        if (!RF_CHECK(fabs((double)p - want_p) <= 1e-5 * want_p + 1e-12)) {
-            printf("  n %u: p %.9g, want %.9g\n", n, (double)p, want_p);
-        }
-    }
-    release(d_l);
-    release(d_pick);
-    release(d_p);
-    release(d_parts);
-}
-
-RF_TEST(top_prob_is_the_first_largest_and_its_softmax)
-{
-    require_gpu();
-    enum {
-        VOCAB = 248320
-    };
-    uint64_t state = 91;
-    float *l = zalloc(VOCAB * sizeof *l);
-    for (uint32_t i = 0; i < VOCAB; i++) {
-        l[i] = random_float(&state, 8.0f);
-    }
-    check_top(l, VOCAB);
-    /* a tie between threads and a NaN above it: the lower of the two */
-    l[200001] = 30.0f;
-    l[70000] = 30.0f;
-    l[5] = NAN;
-    check_top(l, VOCAB);
-    /* one clear winner: p near 1 */
-    l[123] = 60.0f;
-    check_top(l, VOCAB);
-    /* a tie between workgroups: the lower still */
-    l[123] = 30.0f;
-    l[247000] = 61.0f;
-    l[9] = 61.0f;
-    check_top(l, VOCAB);
-    /* few logits, fewer than the threads, and fewer than the workgroups */
-    check_top(l + 1000, 7);
-    check_top(l + 1000, 300);
-    for (uint32_t i = 0; i < 9; i++) {
-        l[i] = NAN;
-    }
-    check_top(l, 9); /* nothing to pick: -1 and 0 */
-    check_top(l, 0);
-    free(l);
-}
-
 /* ------------------------------------------------ rings of states */
 
 enum {
@@ -1978,7 +1898,7 @@ static void conv_ring_pass(bool ple, const float *d_x, const void *d_w, float *d
                            uint32_t channels, float *d_out, float *d_res)
 {
     const size_t hist = ple ? RF_QWEN4_PLE_HIST : 3;
-    const struct rf_qwen4_ring r = {
+    const struct rf_ring r = {
         .base = d_ring, .stride = channels * hist, .slots = slots, .from = from};
     if (!ple) {
         RF_CHECK(

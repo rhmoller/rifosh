@@ -12,6 +12,8 @@
  * in quotes are the llama.cpp graph's (src/models/qwen4exp.cpp).
  */
 
+#include "rf_ops.h"
+
 #include <hip/hip_runtime_api.h>
 
 #include <stddef.h>
@@ -204,27 +206,13 @@ struct rf_qwen4_hc_up_args {
 [[nodiscard]] hipError_t rf_qwen4_hc_up(const struct rf_qwen4_hc_up_args *args, hipStream_t stream);
 
 /*
- * A recurrent state (a convolution's history, the delta rule's state) kept as a ring of `slots`
- * copies, `stride` floats apart from base, so that a pass can be taken back: the pass starts
- * from slot `from`; the state after its last token goes to slot (from + tokens) % slots and,
- * when tokens < slots, the state after each token t to slot (from + 1 + t) % slots. With one
- * slot (or 0) the state is updated in place.
- */
-struct rf_qwen4_ring {
-    float *base;
-    size_t stride;
-    uint32_t slots;
-    uint32_t from;
-};
-
-/*
  * The DeltaNet's causal convolution of 4 taps and silu ("conv_output_silu"):
  *   out[c] = silu(h[c][0] w[c][0] + h[c][1] w[c][1] + h[c][2] w[c][2] + x[c] w[c][3])
  * (summed in that order); then the history h[c] (3 floats a channel, in the ring) moves on by
  * x[c]. Token t's x is x_token floats on.
  */
 [[nodiscard]] hipError_t rf_qwen4_ssm_conv(const float *x, size_t x_token, const float *weight,
-                                           struct rf_qwen4_ring history, uint32_t channels,
+                                           struct rf_ring history, uint32_t channels,
                                            uint32_t tokens, float *out, hipStream_t stream);
 
 /*
@@ -262,7 +250,7 @@ struct rf_qwen4_delta_args {
     uint32_t k_heads;
     uint32_t v_heads;
     uint32_t tokens;
-    struct rf_qwen4_ring state;
+    struct rf_ring state;
     float *out;
 };
 
@@ -565,7 +553,7 @@ struct rf_qwen4_down_args {
 struct rf_qwen4_ple_conv_args {
     const float *x;
     const uint16_t *weight;
-    struct rf_qwen4_ring history;
+    struct rf_ring history;
     const float *gated;
     uint32_t channels;
     uint32_t tokens;
@@ -576,19 +564,6 @@ struct rf_qwen4_ple_conv_args {
 
 [[nodiscard]] hipError_t rf_qwen4_ple_conv(const struct rf_qwen4_ple_conv_args *args,
                                            hipStream_t stream);
-
-/*
- * The drafter's pick: the largest of n logits (the first of equals; NaNs passed over) into
- * *pick and its softmax probability, 1 / sum_i exp(l_i - l_max), into *p (-1 and 0 when every
- * logit is NaN or n is 0). Two launches: workgroups that each take a stretch of the logits
- * and leave their part in scratch (RF_QWEN4_TOP_PROB_SCRATCH floats), and one that merges them.
- */
-enum {
-    RF_QWEN4_TOP_PROB_SCRATCH = 3 * 64
-};
-
-[[nodiscard]] hipError_t rf_qwen4_top_prob(const float *logits, uint32_t n, float *scratch,
-                                           int32_t *pick, float *p, hipStream_t stream);
 
 /*
  * The k largest of each row's n logits, the largest first (of equals the lower index first;

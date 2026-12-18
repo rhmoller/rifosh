@@ -432,10 +432,9 @@ static void hc_mix(struct rf_qwen4_forward *f, const struct rf_qwen4_hc *hc, int
 
 /* A recurrent state's ring (slots of stride floats from base), the pass starting at the
  * sequence's slot. */
-static struct rf_qwen4_ring ring(const struct rf_qwen4_forward *f, float *base, size_t stride)
+static struct rf_ring ring(const struct rf_qwen4_forward *f, float *base, size_t stride)
 {
-    return (struct rf_qwen4_ring){
-        .base = base, .stride = stride, .slots = f->slots, .from = f->sq->slot};
+    return (struct rf_ring){.base = base, .stride = stride, .slots = f->slots, .from = f->sq->slot};
 }
 
 /* q or k of the convolution's output (at x), L2-normed per head: rms_norm with eps / 128,
@@ -1131,8 +1130,8 @@ static void mtp_pass(struct rf_qwen4_forward *f, const int32_t *tokens, uint32_t
         trace(f, "result_norm", -1, 0, s->mixed, HIDDEN);
         product(f, &f->m->output, s->mixed, s->out_logits);
         trace(f, "result_output", -1, 0, s->out_logits, RF_QWEN4_VOCAB);
-        LAUNCH(f, rf_qwen4_top_prob(s->out_logits, RF_QWEN4_VOCAB, s->top_parts, s->argmax,
-                                    s->top_p, f->stream));
+        LAUNCH(f, rf_top_prob(s->out_logits, RF_QWEN4_VOCAB, s->top_parts, s->argmax, s->top_p,
+                              f->stream));
     }
     f->sq->pos = model_pos;
 }

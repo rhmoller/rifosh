@@ -10,6 +10,7 @@
 
 #include "rf_gpu.h"
 #include "rf_kernels.h"
+#include "rf_ops.h"
 #include "rf_qwen4.h"
 #include "rf_qwen4_dflash.h"
 #include "rf_qwen4_dflash_walk.h"
@@ -212,7 +213,7 @@ static void carve_scratch(struct rf_qwen4_forward *f, struct rf_carver *c)
     s->out_logits = FLOATS(c, (size_t)RF_QWEN4_VOCAB * BATCH);
     s->argmax = (int32_t *)rf_carve(c, BATCH * sizeof(int32_t));
     s->top_p = FLOATS(c, 1);
-    s->top_parts = FLOATS(c, RF_QWEN4_TOP_PROB_SCRATCH);
+    s->top_parts = FLOATS(c, RF_TOP_PROB_SCRATCH);
     if (mtp_drafts(f)) {
         f->h_draft = FLOATS(c, WIDTH);
     }

@@ -105,7 +105,7 @@ struct scratch {
     float *out_logits;
     int32_t *argmax;
     float *top_p;     /* the drafter's pick's probability */
-    float *top_parts; /* rf_qwen4_top_prob's scratch */
+    float *top_parts; /* rf_top_prob's scratch */
     struct dflash_scratch df;
 };
 
@@ -130,7 +130,7 @@ struct sequence {
     bool ok;
     uint32_t pos; /* the batch's first position */
     /* The recurrent states (convolution histories, delta rule) are rings of f->slots (1, or
-     * BATCH + 1 with o.rewind: rf_qwen4_ring); the sequence's are in slot `slot`. */
+     * BATCH + 1 with o.rewind: rf_ring); the sequence's are in slot `slot`. */
     uint32_t slot;
     /* the last pass, while it can be taken back (fewer tokens than slots, nothing since) */
     bool rewindable;

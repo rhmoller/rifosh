@@ -700,3 +700,98 @@ extern "C" hipError_t rf_softcap(float *x, uint32_t n, float cap, hipStream_t st
     softcap_kernel<<<groups_for(n, threads), threads, 0, stream>>>(x, n, 1.0f / cap, cap);
     return hipGetLastError();
 }
+
+// --- A drafter's pick -----------------------------------------------------------------------
+
+namespace
+{
+
+// rf_top_prob: top_groups workgroups each take a stretch of the logits, a thread every
+// threads-th of it, and leave their part; one more workgroup merges the parts.
+constexpr unsigned top_groups = RF_TOP_PROB_SCRATCH / 3;
+
+// The largest logit seen (the first of equals), its index and the sum of exp(l - max) over the
+// logits seen: kept online as the logits go by, merged across threads.
+struct top_sum {
+    float max;
+    float sum; // 0: nothing seen
+    uint32_t index;
+};
+
+__device__ top_sum merge(top_sum a, top_sum b)
+{
+    if (b.sum == 0.0f) {
+        return a;
+    }
+    if (a.sum == 0.0f) {
+        return b;
+    }
+    const bool b_first = b.max > a.max || (b.max == a.max && b.index < a.index);
+    const top_sum &hi = b_first ? b : a;
+    const top_sum &lo = b_first ? a : b;
+    return top_sum{hi.max, hi.sum + lo.sum * expf(lo.max - hi.max), hi.index};
+}
+
+static_assert(sizeof(top_sum) == 3 * sizeof(float));
+
+// The workgroup's threads' parts into one (part: one a thread, `count` of them a power of 2).
+__device__ top_sum merge_all(top_sum *part, unsigned count)
+{
+    __syncthreads();
+    for (unsigned half = count / 2; half > 0; half /= 2) {
+        if (threadIdx.x < half) {
+            part[threadIdx.x] = merge(part[threadIdx.x], part[threadIdx.x + half]);
+        }
+        __syncthreads();
+    }
+    return part[0];
+}
+
+__global__ __launch_bounds__(threads) void top_part_kernel(const float *logits, uint32_t n,
+                                                           uint32_t stretch, top_sum *parts)
+{
+    __shared__ top_sum part[threads];
+    const uint32_t from = blockIdx.x * stretch;
+    const uint32_t to = from + stretch < n ? from + stretch : n;
+    top_sum mine{0.0f, 0.0f, 0};
+    for (uint32_t i = from + threadIdx.x; i < to; i += threads) {
+        const float v = logits[i];
+        if (!(v == v)) {
+            continue; // NaN
+        }
+        mine = merge(mine, top_sum{v, 1.0f, i});
+    }
+    part[threadIdx.x] = mine;
+    const top_sum all = merge_all(part, threads);
+    if (threadIdx.x == 0) {
+        parts[blockIdx.x] = all;
+    }
+}
+
+__global__ __launch_bounds__(top_groups) void top_prob_kernel(const top_sum *parts, int32_t *pick,
+                                                              float *p)
+{
+    __shared__ top_sum part[top_groups];
+    part[threadIdx.x] = parts[threadIdx.x];
+    const top_sum all = merge_all(part, top_groups);
+    if (threadIdx.x == 0) {
+        *pick = all.sum > 0.0f ? static_cast<int32_t>(all.index) : -1;
+        *p = all.sum > 0.0f ? 1.0f / all.sum : 0.0f;
+    }
+}
+
+} // namespace
+
+extern "C" hipError_t rf_top_prob(const float *logits, uint32_t n, float *scratch, int32_t *pick,
+                                  float *p, hipStream_t stream)
+{
+    static_assert((top_groups & (top_groups - 1)) == 0 && (threads & (threads - 1)) == 0);
+    auto *parts = reinterpret_cast<top_sum *>(scratch);
+    const uint32_t stretch = (n + top_groups - 1) / top_groups;
+    top_part_kernel<<<top_groups, threads, 0, stream>>>(logits, n, stretch, parts);
+    if (const hipError_t err = hipGetLastError(); err != hipSuccess) {
+        return err;
+    }
+    top_prob_kernel<<<1, top_groups, 0, stream>>>(parts, pick, p);
+    return hipGetLastError();
+}

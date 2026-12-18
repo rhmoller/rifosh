@@ -88,6 +88,33 @@ enum {
     RF_MATVEC_SEGMENTS_MAX = 8
 };
 
+/*
+ * A drafter's pick: the largest of n logits (the first of equals; NaNs passed over) into
+ * *pick and its softmax probability, 1 / sum_i exp(l_i - l_max), into *p (-1 and 0 when every
+ * logit is NaN or n is 0). Two launches: workgroups that each take a stretch of the logits
+ * and leave their part in scratch (RF_TOP_PROB_SCRATCH floats), and one that merges them.
+ */
+enum {
+    RF_TOP_PROB_SCRATCH = 3 * 64
+};
+
+[[nodiscard]] hipError_t rf_top_prob(const float *logits, uint32_t n, float *scratch, int32_t *pick,
+                                     float *p, hipStream_t stream);
+
+/*
+ * A recurrent state (a convolution's history, the delta rule's state) kept as a ring of `slots`
+ * copies, `stride` floats apart from base, so that a pass can be taken back: the pass starts
+ * from slot `from`; the state after its last token goes to slot (from + tokens) % slots and,
+ * when tokens < slots, the state after each token t to slot (from + 1 + t) % slots. With one
+ * slot (or 0) the state is updated in place.
+ */
+struct rf_ring {
+    float *base;
+    size_t stride;
+    uint32_t slots;
+    uint32_t from;
+};
+
 /* A matrix of rf_matvec_q8_0_segments: its rows, and where token t's outputs go (y + t *
  * y_stride). */
 struct rf_matvec_segment {
