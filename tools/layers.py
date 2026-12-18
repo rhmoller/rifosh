@@ -6,8 +6,8 @@ matches wins), and a module may include only the modules ALLOWED names for it. A
 no pattern matches is an error too, so a new file gets a module when it is written. Also
 fails on any cycle of includes between files, which header guards would otherwise hide.
 
-The rules say what the code already is, so that it stays that way: the two models know
-nothing of each other, the shared code knows neither (only the engine's one file a model,
+The rules say what the code already is, so that it stays that way: the models know
+nothing of each other, the shared code knows none of them (only the engine's one file a model,
 rf_engine_<model>.c, joins them), the server reaches a model only through the engine, and
 the command line names the families (rf_families.c) and no more of them than that. Tests,
 benchmarks and fuzz targets may include anything.
@@ -34,6 +34,8 @@ MODULES = [
     ("inkling", ["rf_inkling*"]),
     # Qwen4: the model, its forward pass and state, the MTP drafter.
     ("qwen4", ["rf_qwen4*"]),
+    # NemoChonk Nano: the model and its forward pass.
+    ("nemochonk", ["rf_nemochonk*"]),
     # Each model behind the engine: the one place a model meets the shared code above it.
     ("engine_inkling", ["rf_engine_inkling.[ch]"]),
     ("engine_qwen4", ["rf_engine_qwen4.[ch]"]),
@@ -47,6 +49,7 @@ MODULES = [
     # products), which launch for either model and know neither.
     ("kernels_inkling", ["kernels/inkling*"]),
     ("kernels_qwen4", ["kernels/qwen4*"]),
+    ("kernels_nemochonk", ["kernels/nemochonk*"]),
     ("kernels", ["kernels/*"]),
     # Everything no one model owns: files, GGUF, quant formats, tokenizer, JSON, HTTP,
     # sampling, the speculative loop, the GPU runtime, and the launchers of rf_ops.h and
@@ -59,6 +62,7 @@ ALLOWED = {
     "chat": {"core", "chat"},
     "inkling": {"core", "inkling"},
     "qwen4": {"core", "qwen4"},
+    "nemochonk": {"core", "nemochonk"},
     "engine": {"core", "chat", "engine"},
     "engine_inkling": {"core", "chat", "engine", "engine_inkling", "inkling"},
     "engine_qwen4": {"core", "chat", "engine", "engine_qwen4", "qwen4"},
@@ -67,6 +71,7 @@ ALLOWED = {
     "kernels": {"core", "kernels"},
     "kernels_inkling": {"core", "inkling", "kernels", "kernels_inkling"},
     "kernels_qwen4": {"core", "qwen4", "kernels", "kernels_qwen4"},
+    "kernels_nemochonk": {"core", "nemochonk", "kernels", "kernels_nemochonk"},
 }
 
 # Known violations, each with why it stands: a ratchet. A new one fails; one that is gone

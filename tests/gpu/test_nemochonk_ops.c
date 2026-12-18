@@ -1,0 +1,689 @@
+/*
+ * GPU tier: NemoChonk kernels (rf_nemochonk_ops.h) against CPU references written here, on
+ * awkward sizes: head counts and widths the model does not have, attention over more
+ * positions than a workgroup has threads, ties among the router's experts, and the limits.
+ */
+
+#include "rf_gpu.h"
+#include "rf_half.h"
+#include "rf_nemochonk_ops.h"
+#include "rf_test.h"
+
+#include <hip/hip_runtime_api.h>
+
+#include <math.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static uint64_t splitmix64(uint64_t *state)
+{
+    uint64_t x = (*state += 0x9e3779b97f4a7c15ULL);
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    return x ^ (x >> 31);
+}
+
+/* Uniform in [-scale, scale). */
+static float random_float(uint64_t *state, float scale)
+{
+    const double unit = (double)(splitmix64(state) >> 11) / 9007199254740992.0;
+    return (float)((2.0 * unit - 1.0) * (double)scale);
+}
+
+static void fill(float *x, size_t n, uint64_t seed, float scale)
+{
+    for (size_t i = 0; i < n; i++) {
+        x[i] = random_float(&seed, scale);
+    }
+}
+
+/* Zeroed host memory; a test cannot go on without it, so failure aborts. */
+static void *zalloc(size_t bytes)
+{
+    void *p = calloc(1, bytes > 0 ? bytes : 1);
+    if (p == nullptr) {
+        (void)fputs("test_nemochonk_ops: out of memory\n", stderr);
+        abort();
+    }
+    return p;
+}
+
+static void require_gpu(void)
+{
+    if (!rf_gpu_available()) {
+        RF_SKIP("no GPU");
+    }
+}
+
+/* A device copy of host bytes (or zeroed device memory, host null). Failure aborts. */
+static void *upload(const void *host, size_t bytes)
+{
+    void *device = nullptr;
+    if (!RF_HIP_CHECK(hipMalloc(&device, bytes > 0 ? bytes : 1)) ||
+        (host != nullptr && bytes > 0 &&
+         !RF_HIP_CHECK(hipMemcpy(device, host, bytes, hipMemcpyHostToDevice))) ||
+        (host == nullptr && !RF_HIP_CHECK(hipMemset(device, 0, bytes > 0 ? bytes : 1)))) {
+        (void)fputs("test_nemochonk_ops: cannot upload to the GPU\n", stderr);
+        abort();
+    }
+    return device;
+}
+
+static bool download(void *host, const void *device, size_t bytes)
+{
+    return RF_CHECK(RF_HIP_CHECK(hipDeviceSynchronize())) &&
+           RF_CHECK(RF_HIP_CHECK(hipMemcpy(host, device, bytes, hipMemcpyDeviceToHost)));
+}
+
+static void release(void *device)
+{
+    (void)RF_HIP_CHECK(hipFree(device));
+}
+
+/* The largest |got - want| / max(|want|, floor) over n values. */
+static double worst_error(const float *got, const double *want, size_t n, double floor)
+{
+    double worst = 0.0;
+    for (size_t i = 0; i < n; i++) {
+        const double scale = fabs(want[i]) > floor ? fabs(want[i]) : floor;
+        const double e = fabs((double)got[i] - want[i]) / scale;
+        worst = e > worst || isnan(e) ? e : worst;
+    }
+    return worst;
+}
+
+static double sigmoid(double x)
+{
+    return 1.0 / (1.0 + exp(-x));
+}
+
+static double silu(double x)
+{
+    return x * sigmoid(x);
+}
+
+/* --- the wide residual ------------------------------------------------------------------- */
+
+RF_TEST(residual_read_and_write_match_the_reference_bit_for_bit)
+{
+    require_gpu();
+    enum : size_t {
+        N = 1000
+    };
+    float *streams = zalloc(3 * N * sizeof(float));
+    float *update = zalloc(N * sizeof(float));
+    float *got = zalloc(3 * N * sizeof(float));
+    float *want = zalloc(3 * N * sizeof(float));
+    float weights[3];
+    float write[3];
+    uint16_t mix[9];
+    fill(streams, 3 * N, 1, 4.0f);
+    fill(update, N, 2, 2.0f);
+    fill(weights, 3, 3, 1.5f);
+    fill(write, 3, 4, 1.5f);
+    uint64_t seed = 5;
+    for (size_t i = 0; i < 9; i++) {
+        mix[i] = rf_float_to_half(random_float(&seed, 1.2f));
+    }
+    float *d_streams = upload(streams, 3 * N * sizeof(float));
+    float *d_out = upload(nullptr, N * sizeof(float));
+    float *d_weights = upload(weights, sizeof weights);
+    float *d_write = upload(write, sizeof write);
+    uint16_t *d_mix = upload(mix, sizeof mix);
+    float *d_update = upload(update, N * sizeof(float));
+
+    /* the read: float, the second and third products fused */
+    if (RF_CHECK(RF_HIP_CHECK(rf_nemochonk_hc_read(d_streams, d_weights, N, d_out, nullptr))) &&
+        download(got, d_out, N * sizeof(float))) {
+        size_t wrong = 0;
+        for (size_t i = 0; i < N; i++) {
+            float sum = weights[0] * streams[3 * i];
+            sum = fmaf(weights[1], streams[3 * i + 1], sum);
+            sum = fmaf(weights[2], streams[3 * i + 2], sum);
+            wrong += !rf_test_same_float(got[i], sum);
+        }
+        RF_CHECK_UINT_EQ(wrong, 0);
+    }
+
+    /* the write: the mix added in double, then the update's product */
+    for (size_t i = 0; i < N; i++) {
+        for (size_t r = 0; r < 3; r++) {
+            double sum = 0.0;
+            for (size_t c = 0; c < 3; c++) {
+                sum += (double)(rf_half_to_float(mix[3 * r + c]) * streams[3 * i + c]);
+            }
+            const float product = write[r] * update[i]; /* rounded: not fused into the add */
+            want[3 * i + r] = (float)sum + product;
+        }
+    }
+    if (RF_CHECK(
+            RF_HIP_CHECK(rf_nemochonk_hc_write(d_streams, d_mix, d_write, d_update, N, nullptr))) &&
+        download(got, d_streams, 3 * N * sizeof(float))) {
+        size_t wrong = 0;
+        for (size_t i = 0; i < 3 * N; i++) {
+            wrong += !rf_test_same_float(got[i], want[i]);
+        }
+        RF_CHECK_UINT_EQ(wrong, 0);
+    }
+    RF_CHECK(RF_HIP_CHECK(rf_nemochonk_hc_read(d_streams, d_weights, 0, d_out, nullptr)));
+    RF_CHECK(RF_HIP_CHECK(rf_nemochonk_hc_write(d_streams, d_mix, d_write, d_update, 0, nullptr)));
+    release(d_update);
+    release(d_mix);
+    release(d_write);
+    release(d_weights);
+    release(d_out);
+    release(d_streams);
+    free(want);
+    free(got);
+    free(update);
+    free(streams);
+}
+
+/* --- GDP --------------------------------------------------------------------------------- */
+
+RF_TEST(convolution_matches_the_reference_and_moves_its_history)
+{
+    require_gpu();
+    enum : size_t {
+        C = 1000
+    };
+    float *x = zalloc(C * sizeof(float));
+    float *weight = zalloc(4 * C * sizeof(float));
+    float *history = zalloc(3 * C * sizeof(float));
+    float *got = zalloc(3 * C * sizeof(float));
+    double *want = zalloc(C * sizeof(double));
+    fill(x, C, 11, 2.0f);
+    fill(weight, 4 * C, 12, 1.0f);
+    fill(history, 3 * C, 13, 2.0f);
+    for (size_t c = 0; c < C; c++) {
+        const double w[4] = {(double)history[3 * c], (double)history[3 * c + 1],
+                             (double)history[3 * c + 2], (double)x[c]};
+        double sum = 0.0;
+        for (size_t j = 0; j < 4; j++) {
+            sum += (double)weight[4 * c + j] * w[j];
+        }
+        want[c] = silu(sum);
+    }
+    float *d_x = upload(x, C * sizeof(float));
+    float *d_weight = upload(weight, 4 * C * sizeof(float));
+    float *d_history = upload(history, 3 * C * sizeof(float));
+    float *d_out = upload(nullptr, C * sizeof(float));
+    if (RF_CHECK(RF_HIP_CHECK(rf_nemochonk_conv(d_x, d_weight, d_history, C, d_out, nullptr))) &&
+        download(got, d_out, C * sizeof(float))) {
+        RF_CHECK(worst_error(got, want, C, 1e-3) < 1e-5);
+    }
+    if (download(got, d_history, 3 * C * sizeof(float))) {
+        size_t wrong = 0;
+        for (size_t c = 0; c < C; c++) {
+            wrong += got[3 * c] != history[3 * c + 1] || got[3 * c + 1] != history[3 * c + 2] ||
+                     got[3 * c + 2] != x[c];
+        }
+        RF_CHECK_UINT_EQ(wrong, 0);
+    }
+    release(d_out);
+    release(d_history);
+    release(d_weight);
+    release(d_x);
+    free(want);
+    free(got);
+    free(history);
+    free(weight);
+    free(x);
+}
+
+enum : size_t {
+    D = RF_NEMOCHONK_DELTA_DIM,
+    V = RF_NEMOCHONK_DELTA_VALUE,
+    STEPS = RF_NEMOCHONK_DELTA_STEPS
+};
+
+/* x / ||x||, as ggml_rms_norm(eps / n) and the scale by 1 / sqrt(n) give it. */
+static void l2_normalize(const float *x, double *y)
+{
+    double sum = 0.0;
+    for (size_t i = 0; i < D; i++) {
+        sum += (double)x[i] * (double)x[i];
+    }
+    const double n = D;
+    const double scale = 1.0 / sqrt(sum / n + 1e-6 / n) / sqrt(n);
+    for (size_t i = 0; i < D; i++) {
+        y[i] = (double)x[i] * scale;
+    }
+}
+
+/* One delta update of a head's state (D x V): each column j moves toward v[j] along k. */
+static void delta_update(double *state, const double *k, const float *v, double beta)
+{
+    for (size_t j = 0; j < V; j++) {
+        double sum = 0.0;
+        for (size_t i = 0; i < D; i++) {
+            sum += state[i * V + j] * k[i];
+        }
+        const double d = ((double)v[j] - sum) * beta;
+        for (size_t i = 0; i < D; i++) {
+            state[i * V + j] += k[i] * d;
+        }
+    }
+}
+
+/* One token of the delta rule for `heads` heads, in double: state (heads x D x V) in place. */
+static void delta_reference(const float *mixed, const float *alpha, const float *beta,
+                            const float *dt, const float *a, size_t heads, double *state,
+                            double *out)
+{
+    const float *values = mixed + heads * D * (1 + STEPS);
+    for (size_t h = 0; h < heads; h++) {
+        double q[D];
+        double k[D];
+        double *head = state + h * D * V;
+        const double gx = (double)alpha[h] + (double)dt[h];
+        const double g = (gx > 20.0 ? gx : log1p(exp(gx))) * (double)a[h];
+        for (size_t i = 0; i < D * V; i++) {
+            head[i] *= exp(g); /* the decay, before the first step only */
+        }
+        for (size_t s = 0; s < STEPS; s++) {
+            l2_normalize(mixed + heads * D * (1 + s) + h * D, k);
+            delta_update(head, k, values + (s * heads + h) * V,
+                         sigmoid((double)beta[s * heads + h]));
+        }
+        l2_normalize(mixed + h * D, q);
+        for (size_t j = 0; j < V; j++) {
+            double sum = 0.0;
+            for (size_t i = 0; i < D; i++) {
+                sum += head[i * V + j] * q[i];
+            }
+            out[h * V + j] = sum / sqrt((double)D);
+        }
+    }
+}
+
+/* Two tokens on 5 heads, the second from the state the first left. */
+RF_TEST(delta_rule_matches_the_reference_over_two_tokens)
+{
+    require_gpu();
+    enum : size_t {
+        H = 5,
+        MIXED = H * D * (1 + STEPS) + STEPS * H * V,
+        STATE = H * D * V
+    };
+    float *mixed = zalloc(MIXED * sizeof(float));
+    float *state = zalloc(STATE * sizeof(float));
+    double *want_state = zalloc(STATE * sizeof(double));
+    float *got_state = zalloc(STATE * sizeof(float));
+    double want[H * V];
+    float got[H * V];
+    float alpha[H];
+    float beta[STEPS * H];
+    float dt[H];
+    float a[H];
+    fill(state, STATE, 21, 0.5f);
+    for (size_t i = 0; i < STATE; i++) {
+        want_state[i] = (double)state[i];
+    }
+    fill(dt, H, 22, 1.0f);
+    fill(a, H, 23, 1.0f);
+    for (size_t h = 0; h < H; h++) {
+        a[h] = -fabsf(a[h]) - 0.1f; /* a decay */
+    }
+    float *d_mixed = upload(nullptr, MIXED * sizeof(float));
+    float *d_alpha = upload(nullptr, sizeof alpha);
+    float *d_beta = upload(nullptr, sizeof beta);
+    float *d_dt = upload(dt, sizeof dt);
+    float *d_a = upload(a, sizeof a);
+    float *d_state = upload(state, STATE * sizeof(float));
+    float *d_out = upload(nullptr, sizeof got);
+    for (uint64_t token = 0; token < 2; token++) {
+        fill(mixed, MIXED, 30 + token, 1.0f);
+        fill(alpha, H, 40 + token, 3.0f);
+        fill(beta, STEPS * H, 50 + token, 3.0f);
+        if (token == 1) {
+            alpha[0] = 25.0f; /* softplus past 20: x itself */
+        }
+        delta_reference(mixed, alpha, beta, dt, a, H, want_state, want);
+        if (!RF_CHECK(RF_HIP_CHECK(
+                hipMemcpy(d_mixed, mixed, MIXED * sizeof(float), hipMemcpyHostToDevice))) ||
+            !RF_CHECK(
+                RF_HIP_CHECK(hipMemcpy(d_alpha, alpha, sizeof alpha, hipMemcpyHostToDevice))) ||
+            !RF_CHECK(RF_HIP_CHECK(hipMemcpy(d_beta, beta, sizeof beta, hipMemcpyHostToDevice)))) {
+            break;
+        }
+        if (RF_CHECK(RF_HIP_CHECK(rf_nemochonk_delta(d_mixed, d_alpha, d_beta, d_dt, d_a, H,
+                                                     d_state, d_out, nullptr))) &&
+            download(got, d_out, sizeof got) &&
+            download(got_state, d_state, STATE * sizeof(float))) {
+            RF_CHECK(worst_error(got, want, H * V, 1e-2) < 1e-5);
+            RF_CHECK(worst_error(got_state, want_state, STATE, 1e-2) < 1e-5);
+        }
+    }
+    RF_CHECK(RF_HIP_CHECK(
+        rf_nemochonk_delta(d_mixed, d_alpha, d_beta, d_dt, d_a, 0, d_state, d_out, nullptr)));
+    release(d_out);
+    release(d_state);
+    release(d_a);
+    release(d_dt);
+    release(d_beta);
+    release(d_alpha);
+    release(d_mixed);
+    free(got_state);
+    free(want_state);
+    free(state);
+    free(mixed);
+}
+
+RF_TEST(gated_norm_matches_the_reference)
+{
+    require_gpu();
+    const uint32_t dims[] = {64, 100, 1, 256};
+    for (size_t t = 0; t < sizeof dims / sizeof dims[0]; t++) {
+        const uint32_t heads = 7;
+        const uint32_t dim = dims[t];
+        const size_t n = (size_t)heads * dim;
+        float *x = zalloc(n * sizeof(float));
+        float *gate = zalloc(n * sizeof(float));
+        float *weight = zalloc(n * sizeof(float));
+        float *got = zalloc(n * sizeof(float));
+        double *want = zalloc(n * sizeof(double));
+        fill(x, n, 60 + t, 2.0f);
+        fill(gate, n, 70 + t, 3.0f);
+        fill(weight, n, 80 + t, 1.5f);
+        const float eps = 1e-5f;
+        for (size_t h = 0; h < heads; h++) {
+            double sum = 0.0;
+            for (size_t d = 0; d < dim; d++) {
+                const double y = (double)x[h * dim + d] * silu((double)gate[h * dim + d]);
+                want[h * dim + d] = y;
+                sum += y * y;
+            }
+            const double scale = 1.0 / sqrt(sum / dim + (double)eps);
+            for (size_t d = 0; d < dim; d++) {
+                want[h * dim + d] *= scale * (double)weight[h * dim + d];
+            }
+        }
+        float *d_x = upload(x, n * sizeof(float));
+        float *d_gate = upload(gate, n * sizeof(float));
+        float *d_weight = upload(weight, n * sizeof(float));
+        if (RF_CHECK(RF_HIP_CHECK(
+                rf_nemochonk_gate_norm(d_x, d_gate, d_weight, heads, dim, eps, nullptr))) &&
+            download(got, d_x, n * sizeof(float))) {
+            if (!RF_CHECK(worst_error(got, want, n, 1e-2) < 1e-5)) {
+                printf("    dim %u\n", dim);
+            }
+        }
+        release(d_weight);
+        release(d_gate);
+        release(d_x);
+        free(want);
+        free(got);
+        free(weight);
+        free(gate);
+        free(x);
+    }
+}
+
+/* --- attention --------------------------------------------------------------------------- */
+
+/* Attention with one KV head, in double: scores is scratch of `positions`. */
+static void attention_reference(const float *q, const uint16_t *k, const uint16_t *v,
+                                size_t positions, size_t heads, size_t dim, float scale,
+                                double *scores, double *out)
+{
+    for (size_t h = 0; h < heads; h++) {
+        double most = -(double)INFINITY;
+        for (size_t p = 0; p < positions; p++) {
+            double dot = 0.0;
+            for (size_t d = 0; d < dim; d++) {
+                dot += (double)q[h * dim + d] * (double)rf_half_to_float(k[p * dim + d]);
+            }
+            scores[p] = dot * (double)scale;
+            most = scores[p] > most ? scores[p] : most;
+        }
+        double total = 0.0;
+        for (size_t p = 0; p < positions; p++) {
+            scores[p] = exp(scores[p] - most);
+            total += scores[p];
+        }
+        for (size_t d = 0; d < dim; d++) {
+            double acc = 0.0;
+            for (size_t p = 0; p < positions; p++) {
+                acc += scores[p] * (double)rf_half_to_float(v[p * dim + d]);
+            }
+            out[h * dim + d] = acc / total;
+        }
+    }
+}
+
+RF_TEST(attention_matches_the_reference)
+{
+    require_gpu();
+    enum : size_t {
+        HEADS = 3,
+        DIM = 200,
+        MAX_POSITIONS = 300 /* more than a workgroup's threads */
+    };
+    const uint32_t counts[] = {1, 37, MAX_POSITIONS};
+    float q[HEADS * DIM];
+    uint16_t *k = zalloc((size_t)MAX_POSITIONS * DIM * sizeof(uint16_t));
+    uint16_t *v = zalloc((size_t)MAX_POSITIONS * DIM * sizeof(uint16_t));
+    float got[HEADS * DIM];
+    double want[HEADS * DIM];
+    double *scores = zalloc(MAX_POSITIONS * sizeof(double));
+    fill(q, HEADS * DIM, 90, 1.0f);
+    uint64_t seed = 91;
+    for (size_t i = 0; i < (size_t)MAX_POSITIONS * DIM; i++) {
+        k[i] = rf_float_to_half(random_float(&seed, 1.0f));
+        v[i] = rf_float_to_half(random_float(&seed, 2.0f));
+    }
+    const float scale = 1.0f / sqrtf((float)DIM);
+    float *d_q = upload(q, sizeof q);
+    uint16_t *d_k = upload(k, (size_t)MAX_POSITIONS * DIM * sizeof(uint16_t));
+    uint16_t *d_v = upload(v, (size_t)MAX_POSITIONS * DIM * sizeof(uint16_t));
+    float *d_scores = upload(nullptr, (size_t)HEADS * MAX_POSITIONS * sizeof(float));
+    float *d_out = upload(nullptr, sizeof got);
+    for (size_t c = 0; c < sizeof counts / sizeof counts[0]; c++) {
+        const uint32_t positions = counts[c];
+        attention_reference(q, k, v, positions, HEADS, DIM, scale, scores, want);
+        if (RF_CHECK(RF_HIP_CHECK(rf_nemochonk_attention(d_q, d_k, d_v, positions, HEADS, DIM,
+                                                         scale, d_scores, d_out, nullptr))) &&
+            download(got, d_out, sizeof got)) {
+            if (!RF_CHECK(worst_error(got, want, HEADS * DIM, 1e-2) < 1e-5)) {
+                printf("    %u positions\n", positions);
+            }
+        }
+    }
+    release(d_out);
+    release(d_scores);
+    release(d_v);
+    release(d_k);
+    release(d_q);
+    free(scores);
+    free(v);
+    free(k);
+}
+
+/* --- the router -------------------------------------------------------------------------- */
+
+/* The `used` largest selection values, largest first, the lower index first among equals. */
+static void top_k(const float *selection, uint32_t experts, uint32_t used, int32_t *ids)
+{
+    bool taken[RF_NEMOCHONK_ROUTE_EXPERTS_MAX] = {0};
+    for (uint32_t i = 0; i < used && i < experts; i++) {
+        uint32_t best = experts;
+        for (uint32_t e = 0; e < experts; e++) {
+            if (!taken[e] && (best == experts || selection[e] > selection[best])) {
+                best = e;
+            }
+        }
+        taken[best] = true;
+        ids[i] = (int32_t)best;
+    }
+}
+
+static void check_route(uint32_t experts, uint32_t used, bool bias_on_logits, uint64_t seed)
+{
+    float *logits = zalloc(experts * sizeof(float));
+    float *bias = zalloc(experts * sizeof(float));
+    float *probs = zalloc(experts * sizeof(float));
+    float *selection = zalloc(experts * sizeof(float));
+    fill(logits, experts, seed, 4.0f);
+    fill(bias, experts, seed + 1, 0.1f); /* small: the ties below stay on top */
+    /* ties: equal values at both ends of the range, so the lower index must come first */
+    logits[experts - 1] = logits[0] = 9.0f;
+    bias[experts - 1] = bias[0] = 0.25f;
+    logits[experts / 2] = logits[1] = 8.0f;
+    bias[experts / 2] = bias[1] = 0.25f;
+    for (uint32_t e = 0; e < experts; e++) {
+        probs[e] = 1.0f / (1.0f + expf(-logits[e]));
+    }
+    float *d_logits = upload(logits, experts * sizeof(float));
+    float *d_bias = upload(bias, experts * sizeof(float));
+    float *d_probs = upload(nullptr, experts * sizeof(float));
+    int32_t *d_ids = upload(nullptr, used * sizeof(int32_t));
+    float *got = zalloc(experts * sizeof(float));
+    int32_t ids[RF_NEMOCHONK_ROUTE_USED_MAX];
+    if (RF_CHECK(RF_HIP_CHECK(rf_nemochonk_route(d_logits, d_bias, experts, used, bias_on_logits,
+                                                 d_probs, d_ids, nullptr))) &&
+        download(got, d_probs, experts * sizeof(float)) &&
+        download(ids, d_ids, used * sizeof(int32_t))) {
+        /* the selection from the GPU's probabilities: the order must follow them exactly */
+        for (uint32_t e = 0; e < experts; e++) {
+            RF_CHECK(fabsf(got[e] - probs[e]) <= 1e-6f);
+            selection[e] = (bias_on_logits ? logits[e] : got[e]) + bias[e];
+        }
+        int32_t want[RF_NEMOCHONK_ROUTE_USED_MAX];
+        top_k(selection, experts, used, want);
+        RF_CHECK_MEM_EQ(ids, want, used * sizeof(int32_t));
+        RF_CHECK(ids[0] == 0 && ids[1] == (int32_t)experts - 1); /* the tie, lower first */
+    }
+    release(d_ids);
+    release(d_probs);
+    release(d_bias);
+    release(d_logits);
+    free(got);
+    free(selection);
+    free(probs);
+    free(bias);
+    free(logits);
+}
+
+RF_TEST(router_picks_the_largest_lower_index_first)
+{
+    require_gpu();
+    check_route(300, 7, false, 100);
+    check_route(300, 7, true, 110);
+    check_route(RF_NEMOCHONK_ROUTE_EXPERTS_MAX, RF_NEMOCHONK_ROUTE_USED_MAX, false, 120);
+    check_route(512, 10, false, 130);
+}
+
+RF_TEST(router_weights_are_normalized_and_scaled)
+{
+    require_gpu();
+    enum : size_t {
+        EXPERTS = 40,
+        USED = 9
+    };
+    float probs[EXPERTS];
+    fill(probs, EXPERTS, 140, 1.0f);
+    for (size_t e = 0; e < EXPERTS; e++) {
+        probs[e] = fabsf(probs[e]);
+    }
+    const int32_t ids[USED] = {39, 0, 7, 3, 21, 22, 5, 11, 30};
+    const float scale = 3.16f;
+    float *d_probs = upload(probs, sizeof probs);
+    int32_t *d_ids = upload(ids, sizeof ids);
+    float *d_weights = upload(nullptr, USED * sizeof(float));
+    float got[USED];
+    for (int tiny = 0; tiny < 2; tiny++) {
+        if (tiny) { /* a sum under 2^-14 is clamped to it */
+            for (size_t e = 0; e < EXPERTS; e++) {
+                probs[e] = 1e-7f;
+            }
+            RF_CHECK(RF_HIP_CHECK(hipMemcpy(d_probs, probs, sizeof probs, hipMemcpyHostToDevice)));
+        }
+        double sum = 0.0;
+        for (size_t i = 0; i < USED; i++) {
+            sum += (double)probs[ids[i]];
+        }
+        const float total = fmaxf((float)sum, 6.103515625e-5f);
+        if (RF_CHECK(RF_HIP_CHECK(
+                rf_nemochonk_route_weights(d_probs, d_ids, USED, scale, d_weights, nullptr))) &&
+            download(got, d_weights, sizeof got)) {
+            for (size_t i = 0; i < USED; i++) {
+                RF_CHECK(rf_test_same_float(got[i], probs[ids[i]] / total * scale));
+            }
+        }
+    }
+    release(d_weights);
+    release(d_ids);
+    release(d_probs);
+}
+
+/* --- the FFN activation ------------------------------------------------------------------ */
+
+RF_TEST(clamped_relu_squared_matches_the_reference)
+{
+    require_gpu();
+    enum : size_t {
+        N = 1001
+    };
+    float x[N];
+    float got[N];
+    double want[N];
+    fill(x, N, 150, 60.0f);
+    x[0] = 0.0f;
+    x[1] = -0.0f;
+    x[2] = 1e-30f;
+    const double limit = 16.0;
+    for (size_t i = 0; i < N; i++) {
+        const double y = tanh((double)x[i] / limit) * limit;
+        want[i] = y > 0.0 ? y * y : 0.0;
+    }
+    float *d_x = upload(x, sizeof x);
+    if (RF_CHECK(RF_HIP_CHECK(rf_nemochonk_relu2(d_x, N, (float)limit, nullptr))) &&
+        download(got, d_x, sizeof got)) {
+        RF_CHECK(worst_error(got, want, N, 1e-6) < 1e-5);
+        RF_CHECK(got[0] == 0.0f && got[1] == 0.0f);
+    }
+    release(d_x);
+}
+
+/* --- limits ------------------------------------------------------------------------------ */
+
+static void expect_invalid(hipError_t e)
+{
+    RF_CHECK_INT_EQ(e, hipErrorInvalidValue);
+}
+
+RF_TEST(bad_arguments_are_rejected)
+{
+    require_gpu();
+    float *f = upload(nullptr, 4096 * sizeof(float));
+    uint16_t *h = upload(nullptr, 4096 * sizeof(uint16_t));
+    int32_t *ids = upload(nullptr, 64 * sizeof(int32_t));
+    expect_invalid(rf_nemochonk_gate_norm(f, f, f, 1, 0, 1e-5f, nullptr));
+    expect_invalid(
+        rf_nemochonk_gate_norm(f, f, f, 1, RF_NEMOCHONK_GATE_DIM_MAX + 1, 1e-5f, nullptr));
+    expect_invalid(rf_nemochonk_attention(f, h, h, 1, 1, RF_NEMOCHONK_ATTENTION_DIM_MAX + 1, 1.0f,
+                                          f, f, nullptr));
+    expect_invalid(rf_nemochonk_attention(f, h, h, 1, 1, 0, 1.0f, f, f, nullptr));
+    expect_invalid(rf_nemochonk_attention(f, h, h, 0, 1, 8, 1.0f, f, f, nullptr));
+    expect_invalid(
+        rf_nemochonk_route(f, f, RF_NEMOCHONK_ROUTE_EXPERTS_MAX + 1, 1, false, f, ids, nullptr));
+    expect_invalid(
+        rf_nemochonk_route(f, f, 64, RF_NEMOCHONK_ROUTE_USED_MAX + 1, false, f, ids, nullptr));
+    expect_invalid(rf_nemochonk_route(f, f, 4, 5, false, f, ids, nullptr));
+    expect_invalid(
+        rf_nemochonk_route_weights(f, ids, RF_NEMOCHONK_ROUTE_USED_MAX + 1, 1.0f, f, nullptr));
+    /* nothing to do is no error */
+    RF_CHECK(RF_HIP_CHECK(rf_nemochonk_attention(f, h, h, 1, 0, 8, 1.0f, f, f, nullptr)));
+    RF_CHECK(RF_HIP_CHECK(rf_nemochonk_route(f, f, 0, 0, false, f, ids, nullptr)));
+    RF_CHECK(RF_HIP_CHECK(rf_nemochonk_route_weights(f, ids, 0, 1.0f, f, nullptr)));
+    RF_CHECK(RF_HIP_CHECK(rf_nemochonk_gate_norm(f, f, f, 0, 8, 1e-5f, nullptr)));
+    RF_CHECK(RF_HIP_CHECK(rf_nemochonk_conv(f, f, f, 0, f, nullptr)));
+    RF_CHECK(RF_HIP_CHECK(rf_nemochonk_relu2(f, 0, 16.0f, nullptr)));
+    release(ids);
+    release(h);
+    release(f);
+}
