@@ -304,6 +304,10 @@ RF_TEST(round_input_matches_cpu_bit_for_bit)
     for (size_t i = 512; i < 544; i++) {
         x[i] = (float)(i % 4) * 0.5f - 0.75f; /* halves: ties to even */
     }
+    /* subnormals (squares of tiny values) and zeros: 127 / amax is inf, the scale 0 */
+    for (size_t i = 768; i < 1024; i++) {
+        x[i] = i % 3 == 0 ? 0.0f : 1e-42f * (float)(i % 7) * (i % 2 == 0 ? 1.0f : -1.0f);
+    }
     const enum rf_qtype types[] = {RF_Q4_K, RF_Q6_K, RF_Q8_0, RF_Q5_0};
     float *d_x = upload(x, sizeof x);
     float *d_out = upload(got, sizeof got);
@@ -312,10 +316,13 @@ RF_TEST(round_input_matches_cpu_bit_for_bit)
         if (RF_CHECK(RF_HIP_CHECK(rf_round_input(types[t], d_x, K, d_out, nullptr))) &&
             download(got, d_out, sizeof got)) {
             size_t wrong = 0;
+            size_t nonzero = 0;
             for (size_t i = 0; i < K; i++) {
                 wrong += !rf_test_same_float(got[i], want[i]);
+                nonzero += i >= 768 && i < 1024 && want[i] != 0.0f;
             }
             RF_CHECK_UINT_EQ(wrong, 0);
+            RF_CHECK_UINT_EQ(nonzero, 0);
         }
     }
     release(d_out);

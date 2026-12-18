@@ -236,9 +236,9 @@ __global__ void round_q8_k_kernel(const float *x, uint32_t blocks, float *out)
         return;
     }
     const float iscale = -127.0f / max;
-    const float scale = 1.0f / iscale;
+    const float scale = 1.0f / iscale; // as rf_ggml_round_input: 0 when iscale is inf, zeros
     for (unsigned j = 0; j < 256; j++) {
-        o[j] = scale * fminf(127.0f, rintf(iscale * in[j]));
+        o[j] = scale != 0.0f ? scale * fminf(127.0f, rintf(iscale * in[j])) : 0.0f;
     }
 }
 
@@ -255,10 +255,11 @@ __global__ void round_q8_0_kernel(const float *x, uint32_t blocks, float *out)
     for (unsigned j = 0; j < 32; j++) {
         amax = fmaxf(amax, fabsf(in[j]));
     }
+    // as rf_ggml_round_input: a block whose scale rounds to 0 is zeros (127 / amax may be inf)
     const float scale = half_bits_to_float(float_to_half_bits(amax / 127.0f));
     const float inverse = amax != 0.0f ? 127.0f / amax : 0.0f;
     for (unsigned j = 0; j < 32; j++) {
-        o[j] = scale * rintf(in[j] * inverse);
+        o[j] = scale != 0.0f ? scale * rintf(in[j] * inverse) : 0.0f;
     }
 }
 

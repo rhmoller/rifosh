@@ -301,14 +301,16 @@ static void round_q8_k(const float *x, float *out)
         return;
     }
     const float iscale = -127.0f / max;
-    const float scale = 1.0f / iscale;
+    const float scale = 1.0f / iscale; /* 0 when iscale is inf (max under ~4e-37): zeros */
     for (size_t j = 0; j < 256; j++) {
         const float q = fminf(127.0f, rintf(iscale * x[j]));
-        out[j] = scale * q;
+        out[j] = scale != 0.0f ? scale * q : 0.0f;
     }
 }
 
-/* ggml's Q8_0 of 32 inputs as x86 computes it (quantize_row_q8_0, AVX), dequantized. */
+/* ggml's Q8_0 of 32 inputs as x86 computes it (quantize_row_q8_0, AVX), dequantized. A block
+ * whose scale rounds to 0 in f16 is zeros: its quants do not matter then, and for an amax
+ * under ~4e-37 (subnormal squares) 127 / amax is inf, and 0 * inf would be NaN. */
 static void round_q8_0(const float *x, float *out)
 {
     float amax = 0.0f;
@@ -318,7 +320,7 @@ static void round_q8_0(const float *x, float *out)
     const float scale = rf_half_to_float(rf_float_to_half(amax / 127.0f));
     const float inverse = amax != 0.0f ? 127.0f / amax : 0.0f;
     for (size_t j = 0; j < 32; j++) {
-        out[j] = scale * rintf(x[j] * inverse);
+        out[j] = scale != 0.0f ? scale * rintf(x[j] * inverse) : 0.0f;
     }
 }
 

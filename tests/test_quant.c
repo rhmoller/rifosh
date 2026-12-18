@@ -366,6 +366,17 @@ RF_TEST(ggml_round_input_q8_k)
     out[7] = 1.0f;
     RF_REQUIRE(rf_ggml_round_input(RF_Q4_K, x, 256, out));
     RF_CHECK(out[7] == 0.0f);
+
+    /* subnormals: iscale is -inf and the scale -0, so zeros, not NaN */
+    for (size_t i = 0; i < 256; i++) {
+        x[i] = i % 3 == 0 ? 0.0f : 1e-42f * (i % 2 == 0 ? 1.0f : -1.0f);
+    }
+    RF_REQUIRE(rf_ggml_round_input(RF_Q4_K, x, 256, out));
+    bad = 0;
+    for (size_t i = 0; i < 256; i++) {
+        bad += out[i] != 0.0f;
+    }
+    RF_CHECK_UINT_EQ(bad, 0);
 }
 
 /* Q8_0 as x86 does it: quants from 127 / amax in f32, the scale amax / 127 rounded to f16. */
@@ -390,6 +401,15 @@ RF_TEST(ggml_round_input_q8_0)
     float out_mxfp4[64];
     RF_REQUIRE(rf_ggml_round_input(RF_MXFP4, x, 64, out_mxfp4)); /* and so do MXFP4 weights */
     RF_CHECK_MEM_EQ(out_mxfp4, out, sizeof out);
+
+    /* a block of subnormals: 127 / amax is inf and the f16 scale 0, so zeros, not NaN */
+    for (size_t j = 32; j < 64; j++) {
+        x[j] = j % 2 == 0 ? 0.0f : -1e-42f;
+    }
+    RF_REQUIRE(rf_ggml_round_input(RF_Q8_0, x, 64, out));
+    for (size_t j = 32; j < 64; j++) {
+        RF_CHECK(out[j] == 0.0f);
+    }
 
     RF_CHECK(!rf_ggml_round_input(RF_Q8_0, x, 48, out));
     RF_CHECK(!rf_ggml_round_input(RF_Q4_K, x, 64, out));
