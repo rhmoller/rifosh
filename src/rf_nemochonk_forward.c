@@ -64,7 +64,7 @@ struct scratch {
     float *gates;  /* GDP's alpha and beta */
     float *inner;  /* GDP's output, SSM_INNER; attention's, ATTENTION */
     float *gate;   /* GDP's gate */
-    float *scores; /* HEADS x max_context */
+    float *scores; /* rf_nemochonk_attention's, for RF_BATCH_MAX tokens */
     float *router, *probs, *weights; /* EXPERTS, EXPERTS, USED */
     int32_t *ids;                    /* USED */
     float *latent, *routed;          /* LATENT */
@@ -229,6 +229,12 @@ static void gdp(struct rf_nemochonk_forward *f, const struct rf_nemochonk_layer 
     product(f, &y->o, s->inner, s->out);
 }
 
+/* Whether a pass's attention goes on the matrix instructions: as gemm_product. */
+static bool flash_attention(const struct rf_nemochonk_forward *f)
+{
+    return f->n > RF_BATCH_MAX && !f->o.llama_rounding;
+}
+
 /* MQA attention over the positions so far: x into f->s.out. q for the pass's tokens, then
  * each token's k and v side by side. */
 static void attention(struct rf_nemochonk_forward *f, const struct rf_nemochonk_layer *y,
@@ -245,9 +251,20 @@ static void attention(struct rf_nemochonk_forward *f, const struct rf_nemochonk_
     product_rounded(f, &y->v, in, v, (size_t)2 * dim);
     LAUNCH(f, rf_to_f16(k, (size_t)2 * dim, f->n, dim, st->k + at, dim, f->stream));
     LAUNCH(f, rf_to_f16(v, (size_t)2 * dim, f->n, dim, st->v + at, dim, f->stream));
-    LAUNCH(f,
-           rf_nemochonk_attention(s->qkv, st->k, st->v, f->position + 1, RF_NEMOCHONK_HEADS, dim,
-                                  f->n, 1.0f / sqrtf((float)dim), s->scores, s->inner, f->stream));
+    const float scale = 1.0f / sqrtf((float)dim);
+    if (flash_attention(f)) {
+        LAUNCH(f, rf_nemochonk_attention_prefill(s->qkv, st->k, st->v, f->position + 1,
+                                                 RF_NEMOCHONK_HEADS, dim, f->n, scale, s->inner,
+                                                 f->stream));
+    } else {
+        for (uint32_t t0 = 0; t0 < f->n; t0 += RF_BATCH_MAX) {
+            const uint32_t n = f->n - t0 < RF_BATCH_MAX ? f->n - t0 : RF_BATCH_MAX;
+            LAUNCH(f,
+                   rf_nemochonk_attention(s->qkv + (size_t)t0 * ATTENTION, st->k, st->v,
+                                          f->position + 1 + t0, RF_NEMOCHONK_HEADS, dim, n, scale,
+                                          s->scores, s->inner + (size_t)t0 * ATTENTION, f->stream));
+        }
+    }
     trace(f, "kqv_out", layer, s->inner, ATTENTION, f->n);
     product(f, &y->o, s->inner, s->out);
 }
@@ -626,7 +643,9 @@ static void lay_out(struct rf_nemochonk_forward *f, struct carve *c)
     s->gates = take(c, tokens * SSM_GATES, sizeof(float));
     s->inner = take(c, tokens * ATTENTION, sizeof(float));
     s->gate = take(c, tokens * RF_NEMOCHONK_SSM_INNER, sizeof(float));
-    s->scores = take(c, tokens * RF_NEMOCHONK_HEADS * context, sizeof(float));
+    s->scores = take(
+        c, rf_nemochonk_attention_scratch(RF_NEMOCHONK_HEADS, RF_NEMOCHONK_HEAD_DIM, RF_BATCH_MAX),
+        sizeof(float));
     s->router = take(c, tokens * RF_NEMOCHONK_EXPERTS, sizeof(float));
     s->probs = take(c, tokens * RF_NEMOCHONK_EXPERTS, sizeof(float));
     s->weights = take(c, tokens * USED, sizeof(float));

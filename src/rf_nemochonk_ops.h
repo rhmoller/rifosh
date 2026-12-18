@@ -31,6 +31,10 @@ enum {
     RF_NEMOCHONK_DELTA_STEPS = 3,  /* delta updates a token */
     RF_NEMOCHONK_GATE_DIM_MAX = 256,
     RF_NEMOCHONK_ATTENTION_DIM_MAX = 256,
+    RF_NEMOCHONK_ATTENTION_HEADS_MAX = 16,
+    RF_NEMOCHONK_ATTENTION_TILE = 64,    /* positions */
+    RF_NEMOCHONK_ATTENTION_SPLITS = 128, /* the most runs of tiles a token's are split into */
+    RF_NEMOCHONK_ATTENTION_PREFILL_DIM = 256,
     RF_NEMOCHONK_ROUTE_EXPERTS_MAX = 1024,
     RF_NEMOCHONK_ROUTE_USED_MAX = 16,
 };
@@ -101,14 +105,36 @@ enum {
  *   out[h dim + d] = sum_p softmax_p(scale q_h . k_p) v_p[d], in f32.
  * k and v hold dim f16 values a position, as llama.cpp's cache keeps them; q stays f32, as in
  * its CPU flash attention (rounding it to f16 put kqv_out 1.6e-4 off its dump, where f32 is
- * 2.7e-5). q and out hold heads x dim values a token; dim at most 256. scores is scratch of
- * heads x tokens x (positions + tokens - 1) floats.
+ * 2.7e-5). q and out hold heads x dim values a token; heads at most 16, dim a multiple of 8 up
+ * to 256; q, k and v 16-byte aligned. A token's positions are split into runs, by its count of
+ * them alone, and summed in two launches; scratch holds rf_nemochonk_attention_scratch(heads,
+ * dim, tokens) floats.
  */
 [[nodiscard]] hipError_t rf_nemochonk_attention(const float *q, const uint16_t *k,
                                                 const uint16_t *v, uint32_t positions,
                                                 uint32_t heads, uint32_t dim, uint32_t tokens,
-                                                float scale, float *scores, float *out,
+                                                float scale, float *scratch, float *out,
                                                 hipStream_t stream);
+
+static inline size_t rf_nemochonk_attention_scratch(uint32_t heads, uint32_t dim, uint32_t tokens)
+{
+    size_t floats = tokens; /* no cast: C++ includes this too */
+    floats *= RF_NEMOCHONK_ATTENTION_SPLITS;
+    floats *= heads;
+    return floats * (dim + 2U);
+}
+
+/*
+ * rf_nemochonk_attention for a prefill pass, on the f16 matrix instructions: q and the softmax
+ * weights rounded to f16 on the way into the products, sums in f32 (~1e-3 relative). Not
+ * batch invariant. dim RF_NEMOCHONK_ATTENTION_PREFILL_DIM, heads a multiple of 4; q, k and v
+ * 16-byte aligned. No scratch.
+ */
+[[nodiscard]] hipError_t rf_nemochonk_attention_prefill(const float *q, const uint16_t *k,
+                                                        const uint16_t *v, uint32_t positions,
+                                                        uint32_t heads, uint32_t dim,
+                                                        uint32_t tokens, float scale, float *out,
+                                                        hipStream_t stream);
 
 /*
  * The router's choice ("ffn_moe_probs", "ffn_moe_topk"): probs = sigmoid(logits); the `used`

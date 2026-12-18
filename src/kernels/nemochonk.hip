@@ -1,7 +1,7 @@
 // The NemoChonk kernels (rf_nemochonk_ops.h): the wide residual's read and write, GDP's
-// convolution, delta rule and gated norm, attention with one KV head, the router and the
-// FFNs' clamped ReLU^2. A launch runs a pass of one token or more; a token's arithmetic is the
-// same in any pass.
+// convolution, delta rule and gated norm, the router and the FFNs' clamped ReLU^2 (attention
+// is kernels/nemochonk_attention.hip). A launch runs a pass of one token or more; a token's
+// arithmetic is the same in any pass.
 
 #include "prim/math.h"
 #include "prim/reduce.h"
@@ -249,57 +249,6 @@ __global__ void gate_norm_kernel(float *x, const float *gate, const float *weigh
     }
 }
 
-// --- attention -------------------------------------------------------------------------------
-
-// Workgroup (h, t): query head h of token t, which sees `seen` + t positions. Its waves score
-// the positions, then each thread sums one value dimension over them.
-__global__ void attention_kernel(const float *q, const uint16_t *k, const uint16_t *v,
-                                 uint32_t seen, uint32_t dim, float scale, size_t score_row,
-                                 float *scores, float *out)
-{
-    __shared__ float query[RF_NEMOCHONK_ATTENTION_DIM_MAX];
-    const size_t row = static_cast<size_t>(blockIdx.y) * gridDim.x + blockIdx.x;
-    const uint32_t positions = seen + blockIdx.y;
-    const unsigned lane = threadIdx.x % wave;
-    float *score = scores + row * score_row;
-    if (threadIdx.x < dim) {
-        query[threadIdx.x] = q[row * dim + threadIdx.x];
-    }
-    __syncthreads();
-    for (uint32_t pos = threadIdx.x / wave; pos < positions; pos += waves_per_group) {
-        const uint16_t *key = k + static_cast<size_t>(pos) * dim;
-        float dot = 0.0f;
-        for (unsigned d = lane; d < dim; d += wave) {
-            dot += query[d] * half_bits_to_float(key[d]);
-        }
-        dot = wave_sum(dot);
-        if (lane == 0) {
-            score[pos] = dot * scale;
-        }
-    }
-    __syncthreads();
-    float most = -INFINITY;
-    for (uint32_t pos = threadIdx.x; pos < positions; pos += threads) {
-        most = fmaxf(most, score[pos]);
-    }
-    most = group_max(most);
-    float total = 0.0f;
-    for (uint32_t pos = threadIdx.x; pos < positions; pos += threads) {
-        const float e = expf(score[pos] - most);
-        score[pos] = e;
-        total += e;
-    }
-    total = group_sum(total);
-    if (threadIdx.x < dim) {
-        float acc = 0.0f;
-        for (uint32_t pos = 0; pos < positions; pos++) {
-            acc = fmaf(half_bits_to_float(v[static_cast<size_t>(pos) * dim + threadIdx.x]),
-                       score[pos], acc);
-        }
-        out[row * dim + threadIdx.x] = acc * (1.0f / total);
-    }
-}
-
 // --- the router ------------------------------------------------------------------------------
 
 constexpr unsigned route_per_thread = RF_NEMOCHONK_ROUTE_EXPERTS_MAX / threads;
@@ -455,24 +404,6 @@ extern "C" hipError_t rf_nemochonk_gate_norm(float *x, const float *gate, const 
         return hipSuccess;
     }
     gate_norm_kernel<<<heads * tokens, threads, 0, stream>>>(x, gate, weight, heads, dim, eps);
-    return hipGetLastError();
-}
-
-extern "C" hipError_t rf_nemochonk_attention(const float *q, const uint16_t *k, const uint16_t *v,
-                                             uint32_t positions, uint32_t heads, uint32_t dim,
-                                             uint32_t tokens, float scale, float *scores,
-                                             float *out, hipStream_t stream)
-{
-    if (dim > RF_NEMOCHONK_ATTENTION_DIM_MAX || dim == 0 || positions == 0) {
-        return hipErrorInvalidValue;
-    }
-    static_assert(RF_NEMOCHONK_ATTENTION_DIM_MAX <= threads);
-    if (heads == 0 || tokens == 0) {
-        return hipSuccess;
-    }
-    const size_t score_row = static_cast<size_t>(positions) + tokens - 1;
-    attention_kernel<<<dim3(heads, tokens), threads, 0, stream>>>(q, k, v, positions, dim, scale,
-                                                                  score_row, scores, out);
     return hipGetLastError();
 }
 

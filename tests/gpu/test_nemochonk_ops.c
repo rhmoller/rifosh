@@ -425,7 +425,8 @@ RF_TEST(gated_norm_matches_the_reference)
 
 /* --- attention --------------------------------------------------------------------------- */
 
-/* Attention with one KV head, in double: scores is scratch of `positions`. */
+/* Attention with one KV head, in double, for one token that sees `positions`: scores is
+ * scratch of `positions`. */
 static void attention_reference(const float *q, const uint16_t *k, const uint16_t *v,
                                 size_t positions, size_t heads, size_t dim, float scale,
                                 double *scores, double *out)
@@ -455,52 +456,141 @@ static void attention_reference(const float *q, const uint16_t *k, const uint16_
     }
 }
 
+/* A KV cache of n positions of dim values, and q of heads x dim a token for `tokens` tokens. */
+struct attention_case {
+    uint32_t heads, dim, tokens, positions;
+    float *q;
+    uint16_t *k, *v;
+    float *d_q, *d_out;
+    uint16_t *d_k, *d_v;
+    double *want, *scores;
+    float *got;
+};
+
+static bool attention_case_open(struct attention_case *c, uint32_t heads, uint32_t dim,
+                                uint32_t tokens, uint32_t positions, uint64_t seed)
+{
+    *c = (struct attention_case){
+        .heads = heads, .dim = dim, .tokens = tokens, .positions = positions};
+    const size_t values = (size_t)(positions + tokens) * dim;
+    const size_t queries = (size_t)tokens * heads * dim;
+    c->q = zalloc(queries * sizeof(float));
+    c->k = zalloc(values * sizeof(uint16_t));
+    c->v = zalloc(values * sizeof(uint16_t));
+    c->want = zalloc(queries * sizeof(double));
+    c->scores = zalloc((positions + tokens) * sizeof(double));
+    c->got = zalloc(queries * sizeof(float));
+    fill(c->q, queries, seed, 1.0f);
+    for (size_t i = 0; i < values; i++) {
+        c->k[i] = rf_float_to_half(random_float(&seed, 1.0f));
+        c->v[i] = rf_float_to_half(random_float(&seed, 2.0f));
+    }
+    const float scale = 1.0f / sqrtf((float)dim);
+    for (uint32_t t = 0; t < tokens; t++) {
+        attention_reference(c->q + (size_t)t * heads * dim, c->k, c->v, positions + t, heads, dim,
+                            scale, c->scores, c->want + (size_t)t * heads * dim);
+    }
+    c->d_q = upload(c->q, queries * sizeof(float));
+    c->d_k = upload(c->k, values * sizeof(uint16_t));
+    c->d_v = upload(c->v, values * sizeof(uint16_t));
+    c->d_out = upload(nullptr, queries * sizeof(float));
+    return c->d_q != nullptr && c->d_k != nullptr && c->d_v != nullptr && c->d_out != nullptr;
+}
+
+static void attention_case_close(struct attention_case *c)
+{
+    release(c->d_out);
+    release(c->d_v);
+    release(c->d_k);
+    release(c->d_q);
+    free(c->got);
+    free(c->scores);
+    free(c->want);
+    free(c->v);
+    free(c->k);
+    free(c->q);
+}
+
+/* Head counts and widths the model does not have; one tile, several, and more tiles than a
+ * token's runs (8192 positions is 128 tiles); a pass of 3 tokens, each token the bits it gets
+ * alone. */
 RF_TEST(attention_matches_the_reference)
 {
     require_gpu();
-    enum : size_t {
-        HEADS = 3,
-        DIM = 200,
-        MAX_POSITIONS = 300 /* more than a workgroup's threads */
-    };
-    const uint32_t counts[] = {1, 37, MAX_POSITIONS};
-    float q[HEADS * DIM];
-    uint16_t *k = zalloc((size_t)MAX_POSITIONS * DIM * sizeof(uint16_t));
-    uint16_t *v = zalloc((size_t)MAX_POSITIONS * DIM * sizeof(uint16_t));
-    float got[HEADS * DIM];
-    double want[HEADS * DIM];
-    double *scores = zalloc(MAX_POSITIONS * sizeof(double));
-    fill(q, HEADS * DIM, 90, 1.0f);
-    uint64_t seed = 91;
-    for (size_t i = 0; i < (size_t)MAX_POSITIONS * DIM; i++) {
-        k[i] = rf_float_to_half(random_float(&seed, 1.0f));
-        v[i] = rf_float_to_half(random_float(&seed, 2.0f));
+    /* errors relative to the output, or to floor where it is smaller: values reach 2, so an f32
+     * sum is good to ~1e-7, and the model's shape's 16 heads x 3 tokens have an output of
+     * -0.008 that 1e-2 would hold to 1.1e-5 (two of the terms' units in the last place) */
+    const struct {
+        uint32_t heads, dim;
+        double floor;
+    } shapes[] = {{3, 200, 1e-2}, {16, 256, 1e-1}};
+    const uint32_t counts[] = {1, 37, 300, 9001};
+    for (size_t sh = 0; sh < sizeof shapes / sizeof shapes[0]; sh++) {
+        const uint32_t heads = shapes[sh].heads;
+        const uint32_t dim = shapes[sh].dim;
+        const float scale = 1.0f / sqrtf((float)dim);
+        enum : uint32_t {
+            TOKENS = 3
+        };
+        float *d_scratch =
+            upload(nullptr, rf_nemochonk_attention_scratch(heads, dim, TOKENS) * sizeof(float));
+        for (size_t c = 0; c < sizeof counts / sizeof counts[0]; c++) {
+            struct attention_case a;
+            if (!RF_CHECK(attention_case_open(&a, heads, dim, TOKENS, counts[c], 90 + c))) {
+                attention_case_close(&a);
+                continue;
+            }
+            const size_t row = (size_t)heads * dim;
+            float *alone = zalloc(row * sizeof(float));
+            if (RF_CHECK(RF_HIP_CHECK(rf_nemochonk_attention(a.d_q, a.d_k, a.d_v, counts[c], heads,
+                                                             dim, TOKENS, scale, d_scratch, a.d_out,
+                                                             nullptr))) &&
+                download(a.got, a.d_out, row * TOKENS * sizeof(float))) {
+                if (!RF_CHECK(worst_error(a.got, a.want, row * TOKENS, shapes[sh].floor) < 1e-5)) {
+                    printf("    %u heads of %u, %u positions\n", heads, dim, counts[c]);
+                }
+            }
+            for (uint32_t t = 0; t < TOKENS; t++) {
+                if (RF_CHECK(RF_HIP_CHECK(
+                        rf_nemochonk_attention(a.d_q + t * row, a.d_k, a.d_v, counts[c] + t, heads,
+                                               dim, 1, scale, d_scratch, a.d_out, nullptr))) &&
+                    download(alone, a.d_out, row * sizeof(float))) {
+                    RF_CHECK(memcmp(alone, a.got + t * row, row * sizeof(float)) == 0);
+                }
+            }
+            free(alone);
+            attention_case_close(&a);
+        }
+        release(d_scratch);
     }
-    const float scale = 1.0f / sqrtf((float)DIM);
-    float *d_q = upload(q, sizeof q);
-    uint16_t *d_k = upload(k, (size_t)MAX_POSITIONS * DIM * sizeof(uint16_t));
-    uint16_t *d_v = upload(v, (size_t)MAX_POSITIONS * DIM * sizeof(uint16_t));
-    float *d_scores = upload(nullptr, (size_t)HEADS * MAX_POSITIONS * sizeof(float));
-    float *d_out = upload(nullptr, sizeof got);
-    for (size_t c = 0; c < sizeof counts / sizeof counts[0]; c++) {
-        const uint32_t positions = counts[c];
-        attention_reference(q, k, v, positions, HEADS, DIM, scale, scores, want);
-        if (RF_CHECK(RF_HIP_CHECK(rf_nemochonk_attention(d_q, d_k, d_v, positions, HEADS, DIM, 1,
-                                                         scale, d_scores, d_out, nullptr))) &&
-            download(got, d_out, sizeof got)) {
-            if (!RF_CHECK(worst_error(got, want, HEADS * DIM, 1e-2) < 1e-5)) {
-                printf("    %u positions\n", positions);
+}
+
+/* The prefill kernel on the matrix instructions: tokens short of its tiles of 16, a cache
+ * before the pass or none, against the reference (f16 q and weights: ~1e-3). */
+RF_TEST(attention_prefill_matches_the_reference)
+{
+    require_gpu();
+    const struct {
+        uint32_t heads, tokens, positions;
+    } cases[] = {{4, 1, 1}, {8, 37, 1}, {4, 50, 300}, {16, 70, 1000}};
+    const uint32_t dim = RF_NEMOCHONK_ATTENTION_PREFILL_DIM;
+    const float scale = 1.0f / sqrtf((float)dim);
+    for (size_t c = 0; c < sizeof cases / sizeof cases[0]; c++) {
+        struct attention_case a;
+        if (RF_CHECK(attention_case_open(&a, cases[c].heads, dim, cases[c].tokens,
+                                         cases[c].positions, 190 + c)) &&
+            RF_CHECK(RF_HIP_CHECK(rf_nemochonk_attention_prefill(a.d_q, a.d_k, a.d_v, a.positions,
+                                                                 a.heads, dim, a.tokens, scale,
+                                                                 a.d_out, nullptr))) &&
+            download(a.got, a.d_out, (size_t)a.tokens * a.heads * dim * sizeof(float))) {
+            const double worst = worst_error(a.got, a.want, (size_t)a.tokens * a.heads * dim, 1e-1);
+            if (!RF_CHECK(worst < 5e-3)) {
+                printf("    %u heads, %u tokens after %u: %.3g\n", a.heads, a.tokens, a.positions,
+                       worst);
             }
         }
+        attention_case_close(&a);
     }
-    release(d_out);
-    release(d_scores);
-    release(d_v);
-    release(d_k);
-    release(d_q);
-    free(scores);
-    free(v);
-    free(k);
 }
 
 /* --- the router -------------------------------------------------------------------------- */
@@ -669,6 +759,14 @@ RF_TEST(bad_arguments_are_rejected)
                                           1.0f, f, f, nullptr));
     expect_invalid(rf_nemochonk_attention(f, h, h, 1, 1, 0, 1, 1.0f, f, f, nullptr));
     expect_invalid(rf_nemochonk_attention(f, h, h, 0, 1, 8, 1, 1.0f, f, f, nullptr));
+    expect_invalid(rf_nemochonk_attention(f, h, h, 1, 1, 12, 1, 1.0f, f, f, nullptr));
+    expect_invalid(rf_nemochonk_attention(f, h, h, 1, RF_NEMOCHONK_ATTENTION_HEADS_MAX + 1, 8, 1,
+                                          1.0f, f, f, nullptr));
+    expect_invalid(rf_nemochonk_attention(f + 1, h, h, 1, 1, 8, 1, 1.0f, f, f, nullptr));
+    expect_invalid(rf_nemochonk_attention_prefill(f, h, h, 0, 4, 256, 1, 1.0f, f, nullptr));
+    expect_invalid(rf_nemochonk_attention_prefill(f, h, h, 1, 4, 128, 1, 1.0f, f, nullptr));
+    expect_invalid(rf_nemochonk_attention_prefill(f, h, h, 1, 6, 256, 1, 1.0f, f, nullptr));
+    expect_invalid(rf_nemochonk_attention_prefill(f, h + 1, h, 1, 4, 256, 1, 1.0f, f, nullptr));
     expect_invalid(
         rf_nemochonk_route(f, f, RF_NEMOCHONK_ROUTE_EXPERTS_MAX + 1, 1, false, 1, f, ids, nullptr));
     expect_invalid(
@@ -679,6 +777,7 @@ RF_TEST(bad_arguments_are_rejected)
     /* nothing to do is no error */
     RF_CHECK(RF_HIP_CHECK(rf_nemochonk_attention(f, h, h, 1, 0, 8, 1, 1.0f, f, f, nullptr)));
     RF_CHECK(RF_HIP_CHECK(rf_nemochonk_attention(f, h, h, 1, 1, 8, 0, 1.0f, f, f, nullptr)));
+    RF_CHECK(RF_HIP_CHECK(rf_nemochonk_attention_prefill(f, h, h, 1, 4, 256, 0, 1.0f, f, nullptr)));
     RF_CHECK(RF_HIP_CHECK(rf_nemochonk_route(f, f, 0, 0, false, 1, f, ids, nullptr)));
     RF_CHECK(RF_HIP_CHECK(rf_nemochonk_route(f, f, 4, 1, false, 0, f, ids, nullptr)));
     RF_CHECK(RF_HIP_CHECK(rf_nemochonk_route_weights(f, 64, ids, 0, 1, 1.0f, f, nullptr)));
