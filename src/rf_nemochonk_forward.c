@@ -77,16 +77,27 @@ struct scratch {
     int32_t *argmax;              /* RF_BATCH_MAX */
 };
 
+/* The recurrent states at a position (rf_nemochonk_forward_save), UINT32_MAX for none. */
+struct snapshot {
+    uint32_t position;
+    void *state; /* state_bytes */
+};
+
 struct rf_nemochonk_forward {
     const struct rf_nemochonk_model *m;
     struct rf_nemochonk_forward_options o;
     hipStream_t stream;
-    bool ok; /* false after a HIP error: every later call fails */
+    bool ok; /* false after a HIP error: every later call fails until a reset */
     uint32_t position;
     uint32_t n;   /* the pass's tokens */
     void *device; /* one allocation for everything below */
     size_t device_size;
     struct layer_state layers[RF_NEMOCHONK_LAYERS];
+    /* GDP's states, every block's conv and delta, in one span: what a reset zeroes and a
+     * snapshot keeps (the caches are by position and need neither) */
+    void *state;
+    size_t state_bytes;
+    struct snapshot snaps[RF_NEMOCHONK_SNAPSHOTS];
     struct scratch s;
     float *host_embd; /* HIDDEN */
     float *host_wide; /* WIDE x scratch tokens */
@@ -482,6 +493,88 @@ bool rf_nemochonk_forward_prefill(struct rf_nemochonk_forward *f, const int32_t 
     return run(f, tokens, n, false, logits, argmax);
 }
 
+bool rf_nemochonk_forward_prompt(struct rf_nemochonk_forward *f, const int32_t *tokens, size_t n,
+                                 float *logits, int32_t *argmax)
+{
+    if (n == 0) {
+        return false;
+    }
+    for (size_t at = 0; at < n;) {
+        const size_t left = n - at;
+        const uint32_t take = left < f->s.tokens ? (uint32_t)left : f->s.tokens;
+        const bool last = take == left;
+        if (!run(f, tokens + at, take, false, last ? logits : nullptr, last ? argmax : nullptr)) {
+            return false;
+        }
+        at += take;
+    }
+    return true;
+}
+
+/* ------------------------------------------------------------------- state */
+
+uint32_t rf_nemochonk_forward_position(const struct rf_nemochonk_forward *f)
+{
+    return f->position;
+}
+
+bool rf_nemochonk_forward_reset(struct rf_nemochonk_forward *f)
+{
+    /* after a failed call too: nothing of what it left is kept */
+    f->ok = RF_HIP_CHECK(hipMemsetAsync(f->state, 0, f->state_bytes, f->stream)) &&
+            RF_HIP_CHECK(hipStreamSynchronize(f->stream));
+    f->position = 0;
+    for (int k = 0; k < RF_NEMOCHONK_SNAPSHOTS; k++) {
+        f->snaps[k].position = UINT32_MAX;
+    }
+    return f->ok;
+}
+
+/* The states to snapshot sn (to_snapshot) or back from it. */
+static void copy_snapshot(struct rf_nemochonk_forward *f, const struct snapshot *sn,
+                          bool to_snapshot)
+{
+    void *to = to_snapshot ? sn->state : f->state;
+    const void *from = to_snapshot ? f->state : sn->state;
+    LAUNCH(f, hipMemcpyAsync(to, from, f->state_bytes, hipMemcpyDeviceToDevice, f->stream));
+    LAUNCH(f, hipStreamSynchronize(f->stream));
+}
+
+bool rf_nemochonk_forward_save(struct rf_nemochonk_forward *f, uint32_t snapshot)
+{
+    if (!f->ok || snapshot >= RF_NEMOCHONK_SNAPSHOTS) {
+        return false;
+    }
+    struct snapshot *sn = &f->snaps[snapshot];
+    copy_snapshot(f, sn, true);
+    sn->position = f->ok ? f->position : UINT32_MAX;
+    return f->ok;
+}
+
+bool rf_nemochonk_forward_restore(struct rf_nemochonk_forward *f, uint32_t snapshot)
+{
+    if (!f->ok || snapshot >= RF_NEMOCHONK_SNAPSHOTS) {
+        return false;
+    }
+    const struct snapshot *sn = &f->snaps[snapshot];
+    if (sn->position == UINT32_MAX || sn->position > f->position) {
+        return false;
+    }
+    copy_snapshot(f, sn, false);
+    f->position = sn->position;
+    for (int k = 0; k < RF_NEMOCHONK_SNAPSHOTS; k++) { /* those after it are of what went */
+        if (f->snaps[k].position != UINT32_MAX && f->snaps[k].position > f->position) {
+            f->snaps[k].position = UINT32_MAX;
+        }
+    }
+    return f->ok;
+}
+
+uint32_t rf_nemochonk_forward_saved(const struct rf_nemochonk_forward *f, uint32_t snapshot)
+{
+    return snapshot < RF_NEMOCHONK_SNAPSHOTS ? f->snaps[snapshot].position : UINT32_MAX;
+}
+
 /* ------------------------------------------------------------------- setup */
 
 /* Hands out device memory from one allocation: a first pass with base null only counts. */
@@ -502,14 +595,24 @@ static void lay_out(struct rf_nemochonk_forward *f, struct carve *c)
     const size_t context = f->o.max_context;
     struct scratch *s = &f->s;
     const size_t tokens = s->tokens;
+    const size_t state_at = (c->used + 255) & ~(size_t)255; /* take's alignment */
+    for (int i = 0; i < RF_NEMOCHONK_LAYERS; i++) {
+        struct layer_state *st = &f->layers[i];
+        if (!f->m->layers[i].attention) {
+            st->conv = take(c, CONV_STATE, sizeof(float));
+            st->delta = take(c, DELTA_STATE, sizeof(float));
+        }
+    }
+    f->state = c->base != nullptr ? c->base + state_at : nullptr;
+    f->state_bytes = c->used - state_at;
+    for (int k = 0; k < RF_NEMOCHONK_SNAPSHOTS; k++) {
+        f->snaps[k].state = take(c, f->state_bytes, 1);
+    }
     for (int i = 0; i < RF_NEMOCHONK_LAYERS; i++) {
         struct layer_state *st = &f->layers[i];
         if (f->m->layers[i].attention) {
             st->k = take(c, context * RF_NEMOCHONK_HEAD_DIM, sizeof(uint16_t));
             st->v = take(c, context * RF_NEMOCHONK_HEAD_DIM, sizeof(uint16_t));
-        } else {
-            st->conv = take(c, CONV_STATE, sizeof(float));
-            st->delta = take(c, DELTA_STATE, sizeof(float));
         }
     }
     s->streams = take(c, tokens * WIDE, sizeof(float));
@@ -562,7 +665,7 @@ bool rf_nemochonk_forward_create(const struct rf_nemochonk_model *model,
     lay_out(f, &c);
     f->device_size = c.used;
     if (f->host_embd == nullptr || f->host_wide == nullptr ||
-        !RF_HIP_CHECK(hipStreamCreateWithFlags(&f->stream, hipStreamNonBlocking)) ||
+        !RF_HIP_CHECK(hipStreamCreate(&f->stream)) ||
         !RF_HIP_CHECK(hipMalloc(&f->device, f->device_size)) ||
         !RF_HIP_CHECK(hipMemsetAsync(f->device, 0, f->device_size, f->stream)) ||
         !RF_HIP_CHECK(hipStreamSynchronize(f->stream))) {
@@ -571,6 +674,9 @@ bool rf_nemochonk_forward_create(const struct rf_nemochonk_model *model,
     }
     c = (struct carve){.base = f->device};
     lay_out(f, &c);
+    for (int k = 0; k < RF_NEMOCHONK_SNAPSHOTS; k++) {
+        f->snaps[k].position = UINT32_MAX;
+    }
     *out = f;
     return true;
 }

@@ -76,4 +76,43 @@ void rf_nemochonk_forward_free(struct rf_nemochonk_forward *f);
                                                 const int32_t *tokens, uint32_t n, float *logits,
                                                 int32_t *argmax);
 
+/* A prompt of any length (at least 1 token) in passes of rf_nemochonk_forward_prefill; logits
+ * and argmax for its last token, as there. */
+[[nodiscard]] bool rf_nemochonk_forward_prompt(struct rf_nemochonk_forward *f,
+                                               const int32_t *tokens, size_t n, float *logits,
+                                               int32_t *argmax);
+
+/* The position the next token takes. */
+[[nodiscard]] uint32_t rf_nemochonk_forward_position(const struct rf_nemochonk_forward *f);
+
+/* Back to position 0, the states zeroed and the snapshots gone; after a failed call too. False
+ * on a HIP error. */
+[[nodiscard]] bool rf_nemochonk_forward_reset(struct rf_nemochonk_forward *f);
+
+/*
+ * Snapshots, each kept until it is replaced, a reset, or a restore to an earlier one: GDP's
+ * states at a position (~25 MiB; the caches are by position and need none). Two, for a caller's
+ * two kinds of place (rf_engine: where the model's reply starts, and where the prompt's first
+ * message ends).
+ */
+enum {
+    RF_NEMOCHONK_SNAPSHOTS = 2
+};
+
+/* Keeps snapshot `snapshot` (below RF_NEMOCHONK_SNAPSHOTS) at the position. False for no such
+ * snapshot, after a failed call, or on a HIP error. */
+[[nodiscard]] bool rf_nemochonk_forward_save(struct rf_nemochonk_forward *f, uint32_t snapshot);
+
+/*
+ * Goes back to snapshot `snapshot`: the position becomes its position, and the model goes on
+ * from there as if nothing had run since; snapshots past it go. Only while the position is at
+ * or past it and there was no reset since; the tokens before it must be the ones it saw, which
+ * the caller knows. False otherwise, and nothing changes.
+ */
+[[nodiscard]] bool rf_nemochonk_forward_restore(struct rf_nemochonk_forward *f, uint32_t snapshot);
+
+/* Snapshot `snapshot`'s position, or UINT32_MAX for none. */
+[[nodiscard]] uint32_t rf_nemochonk_forward_saved(const struct rf_nemochonk_forward *f,
+                                                  uint32_t snapshot);
+
 #endif
