@@ -68,10 +68,13 @@ struct scratch {
     float *router, *probs, *weights; /* EXPERTS, EXPERTS, USED */
     int32_t *ids;                    /* USED */
     float *latent, *routed;          /* LATENT */
-    float *ff;                       /* UP_ROWS: the experts' up, or a dense FFN's */
-    float *rounded;                  /* ROUNDED_MAX */
-    float *logits;                   /* VOCAB, for RF_BATCH_MAX tokens */
-    int32_t *argmax;                 /* RF_BATCH_MAX */
+    float *picked; /* USED x LATENT: a prefill chunk's down products, a pick's each */
+    struct rf_moe_sorted *sorted; /* a prefill's picks by expert (one, not a token's) */
+    float *ff;                    /* UP_ROWS: the experts' up, or a dense FFN's */
+    float *rounded;               /* ROUNDED_MAX */
+    uint16_t *x16;                /* a GEMM's input as f16, ROUNDED_MAX */
+    float *logits;                /* VOCAB, for RF_BATCH_MAX tokens */
+    int32_t *argmax;              /* RF_BATCH_MAX */
 };
 
 struct rf_nemochonk_forward {
@@ -122,11 +125,33 @@ static const float *product_input(struct rf_nemochonk_forward *f, enum rf_qtype 
     return f->s.rounded;
 }
 
+/* Whether a product goes on the matrix instructions: a prefill pass (more than RF_BATCH_MAX
+ * tokens) of Q8_0 weights, not rounding as llama.cpp does (the GEMM takes f16 inputs). F32
+ * weights (the router) then take a tiled F32 product: other bits too, the sums in another
+ * order. */
+static bool gemm_product(const struct rf_nemochonk_forward *f, const struct rf_weight *w)
+{
+    return f->n > RF_BATCH_MAX && w->type == RF_Q8_0 && w->k % 256 == 0 && w->k <= ROUNDED_MAX &&
+           !f->o.llama_rounding;
+}
+
 /* y = W x of inputs already rounded (product_input) for the pass's tokens, w->k apart, each
  * token's output y_stride floats after the last's. */
 static void product_rounded(struct rf_nemochonk_forward *f, const struct rf_weight *w,
                             const float *in, float *y, size_t y_stride)
 {
+    if (gemm_product(f, w)) {
+        LAUNCH(f, rf_to_f16(in, w->k, f->n, w->k, f->s.x16, w->k, f->stream));
+        const struct rf_q4_k_segment segment = {
+            .weights = w->data, .x16 = f->s.x16, .y = y, .rows = w->rows, .y_stride = y_stride};
+        LAUNCH(f, rf_gemm_q8_0(&segment, w->k, f->n, f->stream));
+        return;
+    }
+    if (f->n > RF_BATCH_MAX && w->type == RF_F32 && y_stride == w->rows && !f->o.llama_rounding) {
+        LAUNCH(f, rf_gemm_f32((const float *)(const void *)w->data, w->rows, nullptr, w->k, in,
+                              f->n, y, nullptr, f->stream));
+        return;
+    }
     for (uint32_t t0 = 0; t0 < f->n; t0 += RF_BATCH_MAX) {
         const uint32_t tile = f->n - t0 < RF_BATCH_MAX ? f->n - t0 : RF_BATCH_MAX;
         const float *x = in + (size_t)t0 * w->k;
@@ -216,10 +241,64 @@ static void attention(struct rf_nemochonk_forward *f, const struct rf_nemochonk_
     product(f, &y->o, s->inner, s->out);
 }
 
+/* Whether a pass's experts go on the matrix instructions: as gemm_product. */
+static bool gemm_experts(const struct rf_nemochonk_forward *f)
+{
+    return f->n > RF_BATCH_MAX && !f->o.llama_rounding;
+}
+
+/* Sorts the picks of the chunk of n tokens from t0 by expert, into s->sorted. */
+static void sort_chunk(struct rf_nemochonk_forward *f, uint32_t t0, uint32_t n)
+{
+    LAUNCH(f, rf_moe_sort(f->s.ids + (size_t)t0 * USED, n * USED, RF_NEMOCHONK_EXPERTS, f->s.sorted,
+                          f->stream));
+}
+
+/* The experts of a prefill pass, in chunks of as many tokens as the sort takes picks: the
+ * picks sorted by expert, up and down a tile of picks at a time (all the chunks' up, then
+ * relu^2, then their down), then each token's weighted sum. */
+static void experts_gemm(struct rf_nemochonk_forward *f, const struct rf_nemochonk_layer *y,
+                         int layer)
+{
+    struct scratch *s = &f->s;
+    const uint32_t latent = RF_NEMOCHONK_LATENT;
+    const uint32_t ff = RF_NEMOCHONK_EXPERT_FF;
+    const uint32_t most = RF_MOE_SORT_MAX_PICKS / USED;
+    const size_t up_stride = (size_t)ff * rf_qtype_row_bytes(RF_MXFP4, latent);
+    const size_t down_stride = (size_t)latent * rf_qtype_row_bytes(RF_MXFP4, ff);
+    for (uint32_t t0 = 0; t0 < f->n; t0 += most) {
+        const uint32_t n = f->n - t0 < most ? f->n - t0 : most;
+        sort_chunk(f, t0, n);
+        LAUNCH(f, rf_to_f16(s->latent + (size_t)t0 * latent, latent, n, latent, s->x16, latent,
+                            f->stream));
+        LAUNCH(f, rf_moe_gemm_mxfp4(y->up_exps.data, up_stride, ff, latent, s->sorted, n * USED,
+                                    USED, s->x16, s->ff + (size_t)t0 * UP_ROWS, f->stream));
+    }
+    trace(f, "ffn_moe_up", layer, s->ff, UP_ROWS, f->n);
+    LAUNCH(f, rf_nemochonk_relu2(s->ff, UP_ROWS * f->n, RF_NEMOCHONK_RELU_CLAMP, f->stream));
+    trace(f, "ffn_moe_relu_sqr", layer, s->ff, UP_ROWS, f->n);
+    for (uint32_t t0 = 0; t0 < f->n; t0 += most) {
+        const uint32_t n = f->n - t0 < most ? f->n - t0 : most;
+        if (f->n > most) {
+            sort_chunk(f, t0, n);
+        }
+        LAUNCH(f, rf_to_f16(s->ff + (size_t)t0 * UP_ROWS, ff, n * USED, ff, s->x16, ff, f->stream));
+        LAUNCH(f, rf_moe_gemm_mxfp4(y->down_exps.data, down_stride, latent, ff, s->sorted, n * USED,
+                                    1, s->x16, s->picked, f->stream));
+        LAUNCH(f, rf_moe_weighted_sum(s->picked, s->weights + (size_t)t0 * USED, USED, latent, n,
+                                      s->routed + (size_t)t0 * latent, f->stream));
+    }
+    trace(f, "ffn_moe_out", layer, s->routed, latent, f->n);
+}
+
 /* The routed experts of the pass's tokens, a token at a time: up of s->latent into s->ff,
  * relu^2, and down with the router's weighted sum into s->routed. */
 static void experts(struct rf_nemochonk_forward *f, const struct rf_nemochonk_layer *y, int layer)
 {
+    if (gemm_experts(f)) {
+        experts_gemm(f, y, layer);
+        return;
+    }
     struct scratch *s = &f->s;
     const uint32_t latent = RF_NEMOCHONK_LATENT;
     const uint32_t ff = RF_NEMOCHONK_EXPERT_FF;
@@ -451,8 +530,13 @@ static void lay_out(struct rf_nemochonk_forward *f, struct carve *c)
     s->ids = take(c, tokens * USED, sizeof(int32_t));
     s->latent = take(c, tokens * RF_NEMOCHONK_LATENT, sizeof(float));
     s->routed = take(c, tokens * RF_NEMOCHONK_LATENT, sizeof(float));
+    const size_t chunk = RF_MOE_SORT_MAX_PICKS / USED; /* experts_gemm's */
+    s->picked =
+        take(c, (tokens < chunk ? tokens : chunk) * USED * RF_NEMOCHONK_LATENT, sizeof(float));
+    s->sorted = take(c, 1, sizeof(struct rf_moe_sorted));
     s->ff = take(c, tokens * UP_ROWS, sizeof(float));
     s->rounded = take(c, tokens * ROUNDED_MAX, sizeof(float));
+    s->x16 = take(c, tokens * ROUNDED_MAX, sizeof(uint16_t));
     s->logits = take(c, (size_t)RF_BATCH_MAX * RF_NEMOCHONK_VOCAB, sizeof(float));
     s->argmax = take(c, RF_BATCH_MAX, sizeof(int32_t));
 }

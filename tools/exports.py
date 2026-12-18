@@ -51,6 +51,8 @@ KEPT = {
     "rf_nemochonk_forward_create": NEMOCHONK,
     "rf_nemochonk_forward_free": NEMOCHONK,
     "rf_nemochonk_forward_token": NEMOCHONK,
+    "rf_nemochonk_forward_batch": NEMOCHONK,
+    "rf_nemochonk_forward_prefill": NEMOCHONK,
     "rf_inkling_forward_seek": BENCH,
     "rf_inkling_draft_seek": BENCH,
     "rf_inkling_forward_set_tier_top": BENCH,

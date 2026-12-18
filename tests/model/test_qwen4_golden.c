@@ -407,31 +407,6 @@ static bool prompt_logits(const struct rf_qwen4_model *m, const int32_t *tokens,
     return ok;
 }
 
-/* KL(p || q) of the softmaxes of logits p and q (n each), in doubles. */
-static double kl_divergence(const float *p, const float *q, size_t n)
-{
-    double max_p = (double)p[0];
-    double max_q = (double)q[0];
-    for (size_t i = 1; i < n; i++) {
-        max_p = (double)p[i] > max_p ? (double)p[i] : max_p;
-        max_q = (double)q[i] > max_q ? (double)q[i] : max_q;
-    }
-    double sum_p = exp((double)p[0] - max_p); /* each sum has a term of 1, the max's */
-    double sum_q = exp((double)q[0] - max_q);
-    for (size_t i = 1; i < n; i++) {
-        sum_p += exp((double)p[i] - max_p);
-        sum_q += exp((double)q[i] - max_q);
-    }
-    const double log_p = max_p + log(sum_p);
-    const double log_q = max_q + log(sum_q);
-    double kl = 0.0;
-    for (size_t i = 0; i < n; i++) {
-        const double lp = (double)p[i] - log_p;
-        kl += exp(lp) * (lp - ((double)q[i] - log_q));
-    }
-    return kl;
-}
-
 /*
  * A prompt in prefill passes against batches of RF_QWEN4_BATCH_MAX: the last token's argmax
  * the same, its distribution within KL divergence `bound` (prefill's products take f16

@@ -380,8 +380,9 @@ static bool logits_of(const struct rf_nemochonk_model *m, const int32_t *tokens,
         return false;
     }
     bool ok = true;
-    if (batch == 0) {
-        ok = rf_nemochonk_forward_prefill(f, tokens, n,
+    if (batch == 0) { /* n - 1 tokens at most RF_BATCH_MAX: a batch's bits */
+        ok = rf_nemochonk_forward_prefill(f, tokens, n - 1, nullptr, nullptr) &&
+             rf_nemochonk_forward_prefill(f, tokens + n - 1, 1,
                                           logits + (size_t)(n - 1) * RF_NEMOCHONK_VOCAB, nullptr);
     }
     for (uint32_t t0 = 0; t0 < n && batch > 0 && ok; t0 += batch) {
@@ -394,7 +395,8 @@ static bool logits_of(const struct rf_nemochonk_model *m, const int32_t *tokens,
 }
 
 /* A batch gives each token the bits it gets in a pass of its own, as speculative decoding's
- * check of a draft needs; so does a prefill pass, for its last token. In f32, the default. */
+ * check of a draft needs; so does a prefill pass of up to RF_BATCH_MAX tokens, for its last
+ * token. In f32, the default. */
 RF_TEST(a_batch_gives_each_token_the_bits_it_gets_alone)
 {
     const struct rf_nemochonk_model *m = load_model();
@@ -409,6 +411,7 @@ RF_TEST(a_batch_gives_each_token_the_bits_it_gets_alone)
     float *other = calloc(1, bytes);
     RF_REQUIRE(alone != nullptr && other != nullptr);
     if (logits_of(m, tokens, N, 1, alone)) {
+        /* 0: a prefill of the first RF_BATCH_MAX, the last token alone */
         const uint32_t batches[] = {RF_BATCH_MAX, 3, 0};
         for (size_t b = 0; b < sizeof batches / sizeof batches[0]; b++) {
             memset(other, 0, bytes);
@@ -427,4 +430,61 @@ RF_TEST(a_batch_gives_each_token_the_bits_it_gets_alone)
     }
     free(other);
     free(alone);
+}
+
+/*
+ * A prefill pass of more than RF_BATCH_MAX tokens, on the matrix instructions, against batches
+ * of RF_BATCH_MAX: the last token's argmax the same, its distribution within KL divergence
+ * PREFILL_KL (the GEMMs take f16 inputs, and sum in another order). The prompt: the golden
+ * one, then the model's own greedy tokens, PREFILL_TOKENS in all.
+ */
+RF_TEST(a_prefill_pass_matches_batches)
+{
+    const struct rf_nemochonk_model *m = load_model();
+    RF_REQUIRE(m != nullptr);
+    enum : uint32_t {
+        PROMPT = 6,
+        PREFILL_TOKENS = 40
+    };
+    /* 9.4e-9 seen (logits within 0.006), the next token the same; a wrong decode, an expert
+     * picked otherwise, is orders of magnitude more */
+    static const double PREFILL_KL = 1e-6;
+    int32_t tokens[PREFILL_TOKENS] = {1, 2599, 9056, 1398, 10188, 1460};
+    const struct rf_nemochonk_forward_options o = {.max_context = 64, .max_tokens = PREFILL_TOKENS};
+    struct rf_nemochonk_forward *f = nullptr;
+    RF_REQUIRE(RF_CHECK(rf_nemochonk_forward_create(m, &o, &f)));
+    /* the greedy tokens: each a token's argmax, one pass a token */
+    bool ok = rf_nemochonk_forward_prefill(f, tokens, PROMPT, nullptr, &tokens[PROMPT]);
+    for (uint32_t t = PROMPT; t + 1 < PREFILL_TOKENS && ok; t++) {
+        ok = rf_nemochonk_forward_token(f, tokens[t], nullptr, &tokens[t + 1]);
+    }
+    rf_nemochonk_forward_free(f);
+    RF_REQUIRE(RF_CHECK(ok));
+    float *want = calloc((size_t)PREFILL_TOKENS * RF_NEMOCHONK_VOCAB, sizeof *want);
+    float *got = calloc(RF_NEMOCHONK_VOCAB, sizeof *got);
+    RF_REQUIRE(want != nullptr && got != nullptr);
+    int32_t want_next = -1;
+    int32_t got_next = -2;
+    if (logits_of(m, tokens, PREFILL_TOKENS, RF_BATCH_MAX, want) &&
+        RF_CHECK(rf_nemochonk_forward_create(m, &o, &f))) {
+        ok = RF_CHECK(rf_nemochonk_forward_prefill(f, tokens, PREFILL_TOKENS, got, &got_next));
+        rf_nemochonk_forward_free(f);
+        const float *last = want + (size_t)(PREFILL_TOKENS - 1) * RF_NEMOCHONK_VOCAB;
+        double worst = 0.0;
+        want_next = 0;
+        for (size_t i = 0; i < RF_NEMOCHONK_VOCAB; i++) {
+            const double d = fabs((double)got[i] - (double)last[i]);
+            worst = d > worst ? d : worst;
+            want_next = last[i] > last[want_next] ? (int32_t)i : want_next;
+        }
+        const double kl = kl_divergence(last, got, RF_NEMOCHONK_VOCAB);
+        printf("  prefill of %u tokens against batches: KL divergence %.3g, logits max "
+               "|difference| %.3g, next %d / %d\n",
+               PREFILL_TOKENS, kl, worst, got_next, want_next);
+        RF_CHECK(ok);
+        RF_CHECK_INT_EQ(got_next, want_next);
+        RF_CHECK(kl <= PREFILL_KL);
+    }
+    free(got);
+    free(want);
 }

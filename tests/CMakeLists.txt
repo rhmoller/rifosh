@@ -165,7 +165,7 @@ endif()
 # environment variables, and report "Not Run" without it. Label: model.
 add_library(rf_golden STATIC model/golden.c model/inkling_golden.c)
 target_include_directories(rf_golden PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/model")
-target_link_libraries(rf_golden PUBLIC rf_tensor_file PRIVATE rifosh_core rf_test rifosh_options)
+target_link_libraries(rf_golden PUBLIC rf_tensor_file PRIVATE rifosh_core rf_test rifosh_options m)
 
 # rifosh_add_model_test(<name> <source>) registers a model-tier test.
 function(rifosh_add_model_test name source)

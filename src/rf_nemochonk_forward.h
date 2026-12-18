@@ -66,8 +66,12 @@ void rf_nemochonk_forward_free(struct rf_nemochonk_forward *f);
 [[nodiscard]] bool rf_nemochonk_forward_batch(struct rf_nemochonk_forward *f, const int32_t *tokens,
                                               uint32_t n, float *logits, int32_t *argmax);
 
-/* Runs n tokens (1 to max_tokens) at the next n positions, for the last one's logits and argmax
- * (each if not null). */
+/*
+ * Runs n tokens (1 to max_tokens) at the next n positions, for the last one's logits and argmax
+ * (each if not null). Up to RF_BATCH_MAX tokens with a batch's bits; more on the matrix
+ * instructions, unless llama_rounding: the Q8_0 products and the experts' with f16 inputs, so
+ * other bits (close: the tests bound the difference).
+ */
 [[nodiscard]] bool rf_nemochonk_forward_prefill(struct rf_nemochonk_forward *f,
                                                 const int32_t *tokens, uint32_t n, float *logits,
                                                 int32_t *argmax);

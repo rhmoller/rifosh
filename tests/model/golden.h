@@ -78,4 +78,7 @@ const struct entry *golden_find_nth(const struct golden *g, int step, const char
 /* Loads an entry's tensor; on failure, fails the test and returns false. */
 bool golden_load(const struct golden *g, const struct entry *e, struct rf_tensor *t);
 
+/* KL(p || q) of the softmaxes of logits p and q (n each), in doubles. */
+double kl_divergence(const float *p, const float *q, size_t n);
+
 #endif
