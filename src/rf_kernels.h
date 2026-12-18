@@ -166,6 +166,13 @@ struct rf_q4_k_segment {
                                       uint32_t tokens, hipStream_t stream);
 
 /*
+ * The same for one Q8_0 matrix (segment->weights: rows of k / 32 blocks of 34 bytes, k a
+ * multiple of 256, 2-byte aligned).
+ */
+[[nodiscard]] hipError_t rf_gemm_q8_0(const struct rf_q4_k_segment *segment, uint32_t k,
+                                      uint32_t tokens, hipStream_t stream);
+
+/*
  * The same for one BF16 matrix (segment->weights: rows of k bf16 values, 16-byte aligned), the
  * weights as f16 (exact in f16's normal range). With splits > 1 (up to k / 256), k is cut into
  * that many parts, each summed by its own workgroups into partial (splits x tokens x rows

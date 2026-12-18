@@ -329,6 +329,54 @@ class q6_k_block
     float d;
 };
 
+// 256 Q8_0 weights of a row: 8 blocks of 34 bytes, d then 32 signed bytes, 2-byte aligned. A
+// lane decodes a whole fragment, 16 weights of one block, as q8_0_format (gemm.hip) does half:
+// (1024 + q + 128) - 1152 = q exactly, times d rounded once to f16.
+class q8_0_block
+{
+  public:
+    __device__ explicit q8_0_block(const uint8_t *block)
+        : p(reinterpret_cast<const uint16_t *>(block))
+    {
+    }
+
+    template <typename F> __device__ void each2(const q8_0_block &other, F f) const
+    {
+#pragma unroll
+        for (unsigned j = 0; j < 16; j++) {
+            f(fragment(j), other.fragment(j), 16 * j);
+        }
+    }
+
+    static constexpr unsigned bytes = 272;
+    static constexpr bool ragged = false;
+
+  private:
+    // weights 16 j .. 16 j + 15: half j % 2 of block j / 2 (17 halfwords a block)
+    [[nodiscard]] __device__ half16 fragment(unsigned j) const
+    {
+        const unsigned block = 17 * (j / 2);
+        const unsigned q = block + 1 + 8 * (j % 2);
+        const half2 d = splat(half_to_float(p[block]));
+        half16 a = {};
+#pragma unroll
+        for (unsigned w = 0; w < 4; w++) {
+            const uint32_t word = (static_cast<uint32_t>(p[q + 2 * w]) |
+                                   static_cast<uint32_t>(p[q + 2 * w + 1]) << 16) ^
+                                  0x80808080U;
+#pragma unroll
+            for (unsigned pair = 0; pair < 2; pair++) {
+                const half2 v = (plus_1024(word, pair) - half2{1152.0f16, 1152.0f16}) * d;
+                a[4 * w + 2 * pair] = v.x;
+                a[4 * w + 2 * pair + 1] = v.y;
+            }
+        }
+        return a;
+    }
+
+    const uint16_t *p;
+};
+
 // 256 BF16 weights of a row (Qwen4's mixers), as f16: exact within f16's normal range (BF16
 // keeps 8 bits of mantissa, f16 11), tiny weights rounded to f16's subnormals.
 class bf16_block

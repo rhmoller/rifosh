@@ -805,6 +805,12 @@ extern "C" hipError_t rf_gemm_q6_k(const rf_q4_k_segment *segment, uint32_t k, u
     return launch_gemm<q6_k_block>(segment, 1, k, tokens, false, stream);
 }
 
+extern "C" hipError_t rf_gemm_q8_0(const rf_q4_k_segment *segment, uint32_t k, uint32_t tokens,
+                                   hipStream_t stream)
+{
+    return launch_gemm<q8_0_block>(segment, 1, k, tokens, false, stream);
+}
+
 extern "C" hipError_t rf_gemm_bf16(const rf_q4_k_segment *segment, uint32_t k, uint32_t tokens,
                                    uint32_t splits, float *partial, hipStream_t stream)
 {

@@ -299,6 +299,63 @@ static uint8_t *random_blocks(size_t blocks, size_t block_bytes, bool q4_k, uint
     return w;
 }
 
+static void check_gemm_q8_0(size_t rows, size_t k, size_t tokens)
+{
+    const size_t row_bytes = (k / 32) * 34;
+    uint8_t *w = random_blocks(rows * (k / 32), 34, false, 91);
+    uint8_t *odd_host = host_alloc(rows * row_bytes + 2);
+    memcpy(odd_host + 2, w, rows * row_bytes); /* 2-byte aligned only, as in a GGUF */
+    float *x = random_host(tokens * k, 5, 2.0f);
+    uint8_t *dw = to_device(odd_host, rows * row_bytes + 2);
+    float *dx = to_device(x, tokens * k * sizeof(float));
+    uint16_t *dx16 = to_device(nullptr, tokens * k * sizeof(uint16_t));
+    RF_CHECK(RF_HIP_CHECK(rf_to_f16(dx, k, (uint32_t)tokens, (uint32_t)k, dx16, k, nullptr)));
+    float *dy = to_device(nullptr, tokens * rows * sizeof(float));
+    const struct rf_q4_k_segment seg = {
+        .weights = dw + 2, .x16 = dx16, .y = dy, .rows = (uint32_t)rows};
+    RF_CHECK(RF_HIP_CHECK(rf_gemm_q8_0(&seg, (uint32_t)k, (uint32_t)tokens, nullptr)));
+    float *y = host_alloc(tokens * rows * sizeof *y);
+    from_device(y, dy, tokens * rows * sizeof *y);
+    float *row = host_alloc(k * sizeof *row);
+    size_t misses = 0;
+    for (size_t r = 0; r < rows; r++) {
+        RF_CHECK(rf_dequantize(RF_Q8_0, w + r * row_bytes, (uint32_t)(k / 32), row));
+        for (size_t t = 0; t < tokens; t++) {
+            double want = 0.0;
+            double size = 0.0;
+            for (size_t i = 0; i < k; i++) {
+                want += (double)row[i] * (double)x[t * k + i];
+                size += fabs((double)row[i] * (double)x[t * k + i]);
+            }
+            misses += fabs((double)y[t * rows + r] - want) > 1e-3 * size;
+        }
+    }
+    RF_CHECK_UINT_EQ(misses, 0);
+    struct rf_q4_k_segment odd = seg;
+    odd.weights = dw + 1; /* not even 2-byte aligned */
+    RF_CHECK_INT_EQ(rf_gemm_q8_0(&odd, (uint32_t)k, (uint32_t)tokens, nullptr),
+                    hipErrorInvalidValue);
+    RF_CHECK_INT_EQ(rf_gemm_q8_0(&seg, 288, (uint32_t)tokens, nullptr), hipErrorInvalidValue);
+    release(dw);
+    release(dx16);
+    release(dx);
+    release(dy);
+    free(odd_host);
+    free(w);
+    free(x);
+    free(y);
+    free(row);
+}
+
+/* Rows past a tile (300: 256 and 44), a single block of k, tokens past a tile (48) and few. */
+RF_TEST(q8_0_gemm_matches_the_dequantized_product)
+{
+    require_gpu();
+    check_gemm_q8_0(300, 768, 70);
+    check_gemm_q8_0(24, 256, 9);
+    check_gemm_q8_0(256, 1536, 1);
+}
+
 /* Pick p of `tokens` tokens: expert (p * 5 + p / 7) % EXPERTS, so some experts get many. */
 static int32_t *picks_for(uint32_t tokens)
 {
