@@ -41,6 +41,7 @@ if(RIFOSH_HIP)
         rf_inkling_model.c
         rf_nemochonk.c
         rf_nemochonk_forward.c
+        rf_nemochonk_spec.c
         rf_qwen4.c
         rf_qwen4_dflash.c
         rf_qwen4_forward.c

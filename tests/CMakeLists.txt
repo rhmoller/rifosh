@@ -208,6 +208,9 @@ if(RIFOSH_HIP)
     target_compile_definitions(test_nemochonk_mtp PRIVATE NEMOCHONK_MTP)
     target_link_libraries(test_nemochonk_mtp PRIVATE rifosh_gpu)
     set_tests_properties(test_nemochonk_mtp PROPERTIES LABELS "model;gpu")
+    rifosh_add_model_test(test_nemochonk_spec model/test_nemochonk_spec.c)
+    target_link_libraries(test_nemochonk_spec PRIVATE rifosh_gpu)
+    set_tests_properties(test_nemochonk_spec PROPERTIES LABELS "model;gpu")
     rifosh_add_model_test(test_qwen4_golden model/test_qwen4_golden.c)
     target_link_libraries(test_qwen4_golden PRIVATE rifosh_gpu)
     set_tests_properties(test_qwen4_golden PROPERTIES LABELS "model;gpu")
@@ -252,7 +255,7 @@ if(RIFOSH_HIP)
         WRONG_MODEL_FILE="${CMAKE_CURRENT_BINARY_DIR}/wrong_model.gguf"
         _POSIX_C_SOURCE=200809L) # ftruncate
     set_tests_properties(test_wrong_model PROPERTIES LABELS "model;gpu")
-    # the family suite (family_suite.h), a build a model and drafter (NemoChonk: none yet)
+    # the family suite (family_suite.h), a build a model and drafter
     rifosh_add_family_suite(test_family_inkling model/suite_inkling.c model/suite_fail.c)
     rifosh_add_family_suite(test_family_qwen4 model/suite_qwen4.c model/suite_fail.c)
     rifosh_add_family_suite(test_family_qwen4_dflash model/suite_qwen4.c model/suite_fail.c)

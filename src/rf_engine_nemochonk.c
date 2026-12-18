@@ -3,7 +3,7 @@
 // only use its handles take a const one, though they change what the handles point to)
 /*
  * NemoChonk behind the engine (rf_engine_model.h): rf_nemochonk_forward, one sequence and its
- * snapshots. No drafter yet: the MTP head is a file of its own, not loaded.
+ * snapshots, with the MTP drafter (a file of its own) if one is given.
  */
 #include "rf_engine_nemochonk.h"
 
@@ -13,6 +13,7 @@
 #include "rf_chat.h"
 #include "rf_nemochonk.h"
 #include "rf_nemochonk_forward.h"
+#include "rf_nemochonk_spec.h"
 #include "rf_spec.h"
 #include "rf_tokenizer.h"
 
@@ -71,15 +72,15 @@ static bool open_model(struct rf_engine *e, char *error, size_t error_size)
     if (e->o.tier_top != 0 || e->o.tier_tail) {
         return fail(error, error_size, "NemoChonk runs without tiers");
     }
-    if (e->o.draft != nullptr) {
-        return fail(error, error_size, "NemoChonk has no drafter yet");
-    }
     struct nemochonk *n = calloc(1, sizeof *n);
     if (n == nullptr) {
         return fail(error, error_size, "out of memory");
     }
     e->impl = n;
     if (!rf_nemochonk_load(e->o.model, &n->m, error, error_size)) {
+        return false;
+    }
+    if (e->o.draft != nullptr && !rf_nemochonk_load_drafter(n->m, e->o.draft, error, error_size)) {
         return false;
     }
     e->gguf = &n->m->gguf;
@@ -90,13 +91,19 @@ static bool open_model(struct rf_engine *e, char *error, size_t error_size)
     if (!specials(e)) {
         return fail(error, error_size, "the model's chat tokens are missing");
     }
+    const bool drafter = n->m->mtp != nullptr;
     const struct rf_nemochonk_forward_options fo = {.max_context = e->o.context,
                                                     .max_tokens = PREFILL_TOKENS,
-                                                    .llama_rounding = e->o.llama_rounding};
+                                                    .llama_rounding = e->o.llama_rounding,
+                                                    .rewind = drafter,
+                                                    .drafter = drafter,
+                                                    .draft_vocab = RF_NEMOCHONK_SPEC_VOCAB};
     if (!rf_nemochonk_forward_create(n->m, &fo, &n->f)) {
         return fail(error, error_size, "cannot set up the forward pass");
     }
     e->eos = e->specials.turn_ends[0]; /* </s> */
+    e->drafter = drafter;
+    e->sample_rows = drafter ? RF_SPEC_BATCH_MAX : 0;
     e->snapshots = true;
     e->sequences = 1;
     e->reply_header = find(&e->tokenizer, "[/INST]");
@@ -138,9 +145,7 @@ static bool step(void *impl, int32_t token, float *logits, int32_t *argmax)
 
 static bool spec(void *impl, struct rf_spec_model *m)
 {
-    (void)impl;
-    (void)m;
-    return false; /* (no drafter) */
+    return rf_nemochonk_spec_model(of(impl)->f, m);
 }
 
 static_assert((unsigned)RF_SNAPSHOT_HEAD < (unsigned)RF_NEMOCHONK_SNAPSHOTS,
@@ -161,8 +166,14 @@ static uint32_t saved(const void *impl, enum rf_engine_snapshot which)
     return rf_nemochonk_forward_saved(of(impl)->f, (uint32_t)which);
 }
 
+/* the command line's limit (rf_engine.h) */
+static_assert((uint32_t)RF_NEMOCHONK_DRAFT_MAX <= (uint32_t)RF_ENGINE_DRAFT_MAX);
+
 const struct rf_engine_model rf_engine_nemochonk = {
     .architecture = "nemochonk",
+    .n_draft = RF_NEMOCHONK_SPEC_N_DRAFT,
+    .p_min = RF_NEMOCHONK_SPEC_P_MIN,
+    .n_draft_max = RF_NEMOCHONK_DRAFT_MAX,
     .open = open_model,
     .close = close_model,
     .position = position,

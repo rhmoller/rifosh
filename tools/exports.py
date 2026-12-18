@@ -46,7 +46,6 @@ KEPT = {
     "rf_inkling_forward_token": SINGLE,
     "rf_qwen4_forward_token": SINGLE,
     "rf_qwen4_forward_prefill": SINGLE,
-    "rf_nemochonk_forward_batch": NEMOCHONK,
     "rf_nemochonk_forward_prefill": NEMOCHONK,
     "rf_inkling_forward_seek": BENCH,
     "rf_inkling_draft_seek": BENCH,

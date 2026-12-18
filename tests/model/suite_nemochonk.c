@@ -1,6 +1,6 @@
 /*
- * The family suite (family_suite.h) for NemoChonk, which has no drafter yet: plain decoding,
- * its snapshots and a failed pass. Needs RIFOSH_NEMOCHONK and a GPU. Labels: model, gpu.
+ * The family suite (family_suite.h) for NemoChonk with its MTP drafter. Needs RIFOSH_NEMOCHONK,
+ * RIFOSH_NEMOCHONK_MTP and a GPU. Labels: model, gpu.
  */
 #include "family_suite.h"
 #include "rf_engine.h"
@@ -17,11 +17,16 @@ static const char *model(void)
     return getenv("RIFOSH_NEMOCHONK");
 }
 
+static const char *draft(void)
+{
+    return getenv("RIFOSH_NEMOCHONK_MTP");
+}
+
 const struct suite_family suite_family = {
     .families = families,
     .model = model,
-    .draft = nullptr, /* (none) */
-    .needs = "RIFOSH_NEMOCHONK is not set",
+    .draft = draft,
+    .needs = "RIFOSH_NEMOCHONK or RIFOSH_NEMOCHONK_MTP is not set",
     .available = rf_gpu_available,
     .prompt = "def quicksort(arr):\n    \"\"\"Sort a list of numbers in ascending order using "
               "quicksort.\"\"\"\n",
