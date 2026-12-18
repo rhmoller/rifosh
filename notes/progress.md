@@ -607,6 +607,14 @@ launches a token), is kept in [the entry](2026-12-11-architecture-leftovers.md#4
   the up 188 to 195.5 (a tile without a second round). Inkling's kernels unchanged. Decode
   29.8 to 29.1-29.5 ms a token (34.3 tok/s), drafted 57.5-57.9 on code, 54.6-54.9 on prose,
   46.0 on a chat story. [Entry](2026-12-18-nemochonk-expert-kernels.md).
+- **A faster sampler, and the context's tokens among NemoChonk's drafts** (branch
+  `nemochonk`): a draw over 262144 tokens took 1.22 ms, 0.94 of it libm's `exp`; an `exp` of
+  the sampler's own in loops that vectorize, and no gather without filters: 0.16 ms. Sampled
+  decode through the server 32.8 to 34.1 tok/s plain, 50.0 to 55.4 drafted on code at
+  temperature 0.7. The drafter also picks from the output rows of the context's tokens past
+  its 32768 (up to 8192, copied as they come): greedy drafted 57.9 to 62.1 tok/s on code,
+  54.9 to 58.3 on prose, chat 46.0 to 45.3; the same text.
+  [Entry](2026-12-18-sampler-and-drafts.md).
 
 ## Next
 

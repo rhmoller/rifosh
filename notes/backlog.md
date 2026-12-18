@@ -106,8 +106,9 @@ Marks: **not tried**; **bounded** (measured, the most it can give is known, not 
 - At short depth an attention span call is ~32 µs where the old kernel took ~24: not chased
   (0.3 ms a token at most). ([Qwen4](2026-12-05-qwen4.md))
 - **Sampled decoding.** ~0.4 ms a token between sampling and the greedy path was not found.
-  Temperature alone still takes ~1.3 ms a token (a double `exp` over the vocabulary): a
-  vectorized `exp`, or the softmax on the GPU, **not tried**. A drafted batch's rows are all
+  Temperature alone took ~1.3 ms a token (a double `exp` over the vocabulary): the sampler's
+  own `exp`, vectorized, makes a draw over NemoChonk's vocabulary 0.16 ms. **Done**
+  ([sampler](2026-12-18-sampler-and-drafts.md)); Qwen4 not measured again. A drafted batch's rows are all
   copied to the host (1 MiB each) though the picks may stop at the first (as the note has
   it; not checked in the code again). ([Qwen4](2026-12-05-qwen4.md), [server](2026-12-05-server.md))
 
@@ -300,9 +301,14 @@ The plan is [2026-12-17](2026-12-17-nemochonk-nano-plan.md); what is done, in
   ([expert kernels](2026-12-18-nemochonk-expert-kernels.md)). Left: the F32 router a launch a
   token (~0.3 ms a token of a batch). **Not tried.**
   ([batch experts](2026-12-18-nemochonk-batch-experts.md#open))
-- **Context tokens in the drafter's short vocabulary** (the first 32768 ids cover 80-87% of
-  tokens, with the prompt's own 93-97%), and the drafter on sampled and agent requests.
-  **Not tried.** ([drafter](2026-12-18-nemochonk-drafter.md#open))
+- **Context tokens in the drafter's short vocabulary**: up to 8192 rows of the context's
+  tokens past 32768; code 57.9 to 62.1 tok/s, prose 54.9 to 58.3, chat 46.0 to 45.3 (more
+  first drafts under p_min). **Done** ([sampler and drafts](2026-12-18-sampler-and-drafts.md)).
+  Left: chat's p_min with them; the drafter on agent requests. **Not tried.**
+- **The MoE layer's other kernels at short context**: the shared expert at 174 GB/s (~0.9 ms
+  a token), the F32 router at 141 GB/s (~0.45 ms), the latent products at 135 (~0.4), by GPU
+  events around each part. **Not tried.**
+  ([sampler and drafts](2026-12-18-sampler-and-drafts.md#where-a-plain-token-goes))
 - **The GGUF's chat template is a stub**; rifosh's chat format follows llama.cpp's
   `mistralai-NemoChonk.jinja`. **Done** ([engine](2026-12-18-nemochonk-engine.md#the-chat-template)).
 - **`rifosh generate` adds no BOS**, where the file asks for one (`add_bos_token`): a prompt
