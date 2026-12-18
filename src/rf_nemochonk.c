@@ -12,6 +12,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 /* The types the forward pass multiplies by: the file's matrices are Q8_0, the router F32 and
  * the experts MXFP4. */
@@ -75,7 +76,8 @@ static void check_layout(struct rf_loader *l, struct rf_nemochonk_model *m)
     }
 }
 
-static void check_architecture(struct rf_loader *l, struct rf_nemochonk_model *m)
+/* The keys the model and its drafter share. */
+static void check_shared_keys(struct rf_loader *l)
 {
     rf_loader_check_architecture(l);
     if (!l->ok) {
@@ -85,7 +87,6 @@ static void check_architecture(struct rf_loader *l, struct rf_nemochonk_model *m
         const char *key;
         uint64_t value;
     } fixed[] = {
-        {"block_count", RF_NEMOCHONK_LAYERS},
         {"embedding_length", RF_NEMOCHONK_HIDDEN},
         {"vocab_size", RF_NEMOCHONK_VOCAB},
         {"attention.head_count", RF_NEMOCHONK_HEADS},
@@ -109,6 +110,30 @@ static void check_architecture(struct rf_loader *l, struct rf_nemochonk_model *m
         rf_loader_expect_uint(l, fixed[i].key, fixed[i].value);
     }
     (void)rf_loader_uint(l, "attention.indexer.top_k"); /* dense attention: used from DSA on */
+}
+
+/* Whether the router's bias is added to the logits (key router_bias_space: "logit"), not the
+ * scores ("score"). */
+static bool bias_on_logits(struct rf_loader *l)
+{
+    char full[96];
+    struct rf_gguf_string bias = {0};
+    (void)snprintf(full, sizeof full, "%s.router_bias_space", l->arch);
+    if (l->ok && !rf_gguf_get_string(l->g, full, &bias)) {
+        rf_loader_fail(l, "key %s is missing", full);
+    } else if (l->ok && !rf_gguf_string_eq(bias, "score") && !rf_gguf_string_eq(bias, "logit")) {
+        rf_loader_fail(l, "key %s is neither score nor logit", full);
+    }
+    return l->ok && rf_gguf_string_eq(bias, "logit");
+}
+
+static void check_architecture(struct rf_loader *l, struct rf_nemochonk_model *m)
+{
+    check_shared_keys(l);
+    rf_loader_expect_uint(l, "block_count", RF_NEMOCHONK_LAYERS);
+    if (!l->ok) {
+        return;
+    }
     m->rms_eps = rf_loader_float(l, "attention.layer_norm_rms_epsilon");
     m->norm_eps = rf_loader_float(l, "attention.layer_norm_epsilon");
     m->expert_scale = rf_loader_float(l, "expert_weights_scale");
@@ -121,14 +146,7 @@ static void check_architecture(struct rf_loader *l, struct rf_nemochonk_model *m
     if (l->ok && rf_gguf_find_kv(l->g, full) != nullptr) {
         rf_loader_fail(l, "key %s is not supported", full);
     }
-    struct rf_gguf_string bias = {0};
-    (void)snprintf(full, sizeof full, "%s.router_bias_space", l->arch);
-    if (l->ok && !rf_gguf_get_string(l->g, full, &bias)) {
-        rf_loader_fail(l, "key %s is missing", full);
-    } else if (l->ok && !rf_gguf_string_eq(bias, "score") && !rf_gguf_string_eq(bias, "logit")) {
-        rf_loader_fail(l, "key %s is neither score nor logit", full);
-    }
-    m->bias_on_logits = l->ok && rf_gguf_string_eq(bias, "logit");
+    m->bias_on_logits = bias_on_logits(l);
 
     check_layout(l, m);
 }
@@ -165,7 +183,9 @@ static void load_gdp(struct rf_loader *l, uint32_t i, struct rf_nemochonk_layer 
     y->ssm_norm = rf_loader_vector(l, NAME("ssm_norm.weight"), RF_NEMOCHONK_SSM_INNER, 1, false);
 }
 
-static void load_attention(struct rf_loader *l, uint32_t i, struct rf_nemochonk_layer *y)
+/* index_proj: the indexer's weights' type (the model's Q8_0, the drafter's F32). */
+static void load_attention(struct rf_loader *l, uint32_t i, struct rf_nemochonk_layer *y,
+                           enum rf_qtype index_proj)
 {
     char name[96];
     const uint64_t h = RF_NEMOCHONK_HIDDEN;
@@ -178,13 +198,33 @@ static void load_attention(struct rf_loader *l, uint32_t i, struct rf_nemochonk_
     y->index_q = matrix(l, NAME("indexer.attn_q_b.weight"), h, index_q, 1, RF_Q8_0);
     y->index_k = matrix(l, NAME("indexer.attn_k.weight"), h, RF_NEMOCHONK_INDEXER_DIM, 1, RF_Q8_0);
     y->index_proj =
-        matrix(l, NAME("indexer.proj.weight"), h, RF_NEMOCHONK_INDEXER_HEADS, 1, RF_Q8_0);
+        matrix(l, NAME("indexer.proj.weight"), h, RF_NEMOCHONK_INDEXER_HEADS, 1, index_proj);
     y->index_q_norm = rf_loader_vector(l, NAME("indexer.q_norm.weight"), h, 1, false);
     y->index_q_bias = rf_loader_vector(l, NAME("indexer.q_norm.bias"), h, 1, false);
     y->index_k_norm =
         rf_loader_vector(l, NAME("indexer.k_norm.weight"), RF_NEMOCHONK_INDEXER_DIM, 1, false);
     y->index_k_bias =
         rf_loader_vector(l, NAME("indexer.k_norm.bias"), RF_NEMOCHONK_INDEXER_DIM, 1, false);
+}
+
+/* The latent MoE's tensors but the stream read. */
+static void load_moe(struct rf_loader *l, uint32_t i, struct rf_nemochonk_layer *y)
+{
+    char name[96];
+    const uint64_t h = RF_NEMOCHONK_HIDDEN;
+    const uint64_t ff = RF_NEMOCHONK_EXPERT_FF;
+    const uint64_t latent = RF_NEMOCHONK_LATENT;
+    y->up = matrix(l, NAME("ffn_up_shexp.weight"), h, ff, 1, RF_Q8_0);
+    y->down = matrix(l, NAME("ffn_down_shexp.weight"), ff, h, 1, RF_Q8_0);
+    y->pre_exp_norm = rf_loader_vector(l, NAME("ffn_pre_exp_norm.weight"), h, 1, false);
+    y->router = matrix(l, NAME("ffn_gate_inp.weight"), h, RF_NEMOCHONK_EXPERTS, 1, RF_F32);
+    y->router_bias = rf_loader_vector(l, NAME("exp_probs_b.bias"), RF_NEMOCHONK_EXPERTS, 1, false);
+    y->latent_down = matrix(l, NAME("ffn_latent_down.weight"), h, latent, 1, RF_Q8_0);
+    y->latent_up = matrix(l, NAME("ffn_latent_up.weight"), latent, h, 1, RF_Q8_0);
+    y->routed_norm = rf_loader_vector(l, NAME("ffn_routed_norm.weight"), latent, 1, false);
+    y->up_exps = matrix(l, NAME("ffn_up_exps.weight"), latent, ff, RF_NEMOCHONK_EXPERTS, RF_MXFP4);
+    y->down_exps =
+        matrix(l, NAME("ffn_down_exps.weight"), ff, latent, RF_NEMOCHONK_EXPERTS, RF_MXFP4);
 }
 
 static void load_ffn(struct rf_loader *l, uint32_t i, struct rf_nemochonk_layer *y)
@@ -198,21 +238,9 @@ static void load_ffn(struct rf_loader *l, uint32_t i, struct rf_nemochonk_layer 
         y->down = matrix(l, NAME("ffn_down.weight"), RF_NEMOCHONK_DENSE_FF, h, 1, RF_Q8_0);
         return;
     }
-    const uint64_t ff = RF_NEMOCHONK_EXPERT_FF;
-    const uint64_t latent = RF_NEMOCHONK_LATENT;
-    y->up = matrix(l, NAME("ffn_up_shexp.weight"), h, ff, 1, RF_Q8_0);
-    y->down = matrix(l, NAME("ffn_down_shexp.weight"), ff, h, 1, RF_Q8_0);
     y->hc_moe_read =
         rf_loader_vector(l, NAME("hc_moe_read.weight"), RF_NEMOCHONK_STREAMS, 1, false);
-    y->pre_exp_norm = rf_loader_vector(l, NAME("ffn_pre_exp_norm.weight"), h, 1, false);
-    y->router = matrix(l, NAME("ffn_gate_inp.weight"), h, RF_NEMOCHONK_EXPERTS, 1, RF_F32);
-    y->router_bias = rf_loader_vector(l, NAME("exp_probs_b.bias"), RF_NEMOCHONK_EXPERTS, 1, false);
-    y->latent_down = matrix(l, NAME("ffn_latent_down.weight"), h, latent, 1, RF_Q8_0);
-    y->latent_up = matrix(l, NAME("ffn_latent_up.weight"), latent, h, 1, RF_Q8_0);
-    y->routed_norm = rf_loader_vector(l, NAME("ffn_routed_norm.weight"), latent, 1, false);
-    y->up_exps = matrix(l, NAME("ffn_up_exps.weight"), latent, ff, RF_NEMOCHONK_EXPERTS, RF_MXFP4);
-    y->down_exps =
-        matrix(l, NAME("ffn_down_exps.weight"), ff, latent, RF_NEMOCHONK_EXPERTS, RF_MXFP4);
+    load_moe(l, i, y);
 }
 
 #undef NAME
@@ -239,7 +267,7 @@ static void load_tensors(struct rf_loader *l, struct rf_nemochonk_model *m)
         y->attn_norm = rf_loader_vector(l, name, RF_NEMOCHONK_HIDDEN, 1, false);
         load_hc(l, i, "attn", &y->hc_attn);
         if (y->attention) {
-            load_attention(l, i, y);
+            load_attention(l, i, y, RF_Q8_0);
         } else {
             load_gdp(l, i, y);
         }
@@ -248,8 +276,129 @@ static void load_tensors(struct rf_loader *l, struct rf_nemochonk_model *m)
         }
     }
     if (l->ok && rf_gguf_find_tensor(l->g, "blk.40.attn_norm.weight") != nullptr) {
-        rf_loader_fail(l, "the file has an MTP block, which rifosh does not run yet");
+        rf_loader_fail(l, "the file has an MTP block: rifosh loads the drafter from a file of "
+                          "its own");
     }
+}
+
+/* ------------------------------------------------------------------- the drafter */
+
+enum {
+    MTP_LAYER = RF_NEMOCHONK_LAYERS /* the drafter's block, after the model's */
+};
+
+/* Whether two floats have the same bits. */
+static bool same_float(float a, float b)
+{
+    uint32_t x = 0;
+    uint32_t y = 0;
+    memcpy(&x, &a, sizeof x);
+    memcpy(&y, &b, sizeof y);
+    return x == y;
+}
+
+static void check_mtp_architecture(struct rf_loader *l, const struct rf_nemochonk_model *m)
+{
+    check_shared_keys(l);
+    rf_loader_expect_uint(l, "block_count", MTP_LAYER + 1);
+    rf_loader_expect_uint(l, "nextn_predict_layers", 1);
+    uint64_t kv_heads[MTP_LAYER + 1] = {0};
+    uint64_t ff[MTP_LAYER + 1] = {0};
+    uint64_t expert_ff[MTP_LAYER + 1] = {0};
+    rf_loader_uint_array(l, "attention.head_count_kv", MTP_LAYER + 1, kv_heads);
+    rf_loader_uint_array(l, "feed_forward_length", MTP_LAYER + 1, ff);
+    rf_loader_uint_array(l, "expert_feed_forward_length", MTP_LAYER + 1, expert_ff);
+    if (l->ok && (kv_heads[MTP_LAYER] != 1 || ff[MTP_LAYER] != 0 ||
+                  expert_ff[MTP_LAYER] != RF_NEMOCHONK_EXPERT_FF)) {
+        rf_loader_fail(l, "the drafter's block is not MQA and the latent MoE as rifosh expects");
+    }
+    const float eps = rf_loader_float(l, "attention.layer_norm_rms_epsilon");
+    const float scale = rf_loader_float(l, "expert_weights_scale");
+    if (l->ok && (!same_float(eps, m->rms_eps) || !same_float(scale, m->expert_scale) ||
+                  bias_on_logits(l) != m->bias_on_logits)) {
+        rf_loader_fail(l, "the drafter's norm epsilon, experts' scale or router bias is not the "
+                          "model's");
+    }
+}
+
+static void load_mtp_tensors(struct rf_loader *l, const struct rf_nemochonk_model *m,
+                             struct rf_nemochonk_mtp *d)
+{
+    const uint64_t embd_ne[2] = {RF_NEMOCHONK_HIDDEN, RF_NEMOCHONK_VOCAB};
+    const struct rf_gguf_tensor *embd = rf_loader_find(l, "token_embd.weight", 2, embd_ne, false);
+    const struct rf_gguf_tensor *out = rf_loader_find(l, "output.weight", 2, embd_ne, false);
+    if (!l->ok || embd == nullptr || out == nullptr) {
+        return;
+    }
+    if (embd->type != RF_Q8_0 || out->type != m->output.type) {
+        rf_loader_fail(l,
+                       "the drafter's token_embd.weight or output.weight is not the model's type");
+        return;
+    }
+    l->host[0] = embd; /* the model's are used: these stay in the file */
+    l->host[1] = out;
+    const uint32_t i = MTP_LAYER;
+    struct rf_nemochonk_layer *y = &d->layer;
+    *y = (struct rf_nemochonk_layer){.attention = true, .ffn = RF_NEMOCHONK_FFN_MOE};
+    char name[96];
+    const uint64_t h = RF_NEMOCHONK_HIDDEN;
+#define NAME(suffix) ((void)snprintf(name, sizeof name, "blk.%u." suffix, i), name)
+    y->attn_norm = rf_loader_vector(l, NAME("attn_norm.weight"), h, 1, false);
+    load_attention(l, i, y, RF_F32);
+    y->ffn_norm = rf_loader_vector(l, NAME("ffn_norm.weight"), h, 1, false);
+    load_moe(l, i, y);
+    d->enorm = rf_loader_vector(l, NAME("nextn.enorm.weight"), h, 1, false);
+    d->hnorm = rf_loader_vector(l, NAME("nextn.hnorm.weight"), h, 1, false);
+    d->head_norm = rf_loader_vector(l, NAME("nextn.shared_head_norm.weight"), h, 1, false);
+    d->eh_proj = matrix(l, NAME("nextn.eh_proj.weight"), 2 * h, h, 1, RF_Q8_0);
+#undef NAME
+}
+
+static void free_mtp(struct rf_nemochonk_model *m)
+{
+    if (m->mtp == nullptr) {
+        return;
+    }
+    if (m->mtp->device != nullptr) {
+        (void)RF_HIP_CHECK(hipFree(m->mtp->device));
+    }
+    rf_gguf_free(&m->mtp->gguf);
+    free(m->mtp);
+    m->mtp = nullptr;
+}
+
+bool rf_nemochonk_load_drafter(struct rf_nemochonk_model *model, const char *path, char *error,
+                               size_t error_size)
+{
+    free_mtp(model);
+    struct rf_nemochonk_mtp *d = calloc(1, sizeof *d);
+    struct rf_loader l = {.g = d != nullptr ? &d->gguf : nullptr,
+                          .arch = "nemochonk",
+                          .error = error,
+                          .error_size = error_size,
+                          .ok = true};
+    if (d == nullptr) {
+        rf_loader_fail(&l, "out of memory");
+        return false;
+    }
+    if (!rf_gguf_open(path, &d->gguf, error, error_size)) {
+        free(d);
+        return false;
+    }
+    model->mtp = d;
+    check_mtp_architecture(&l, model);
+    if (l.ok) {
+        load_mtp_tensors(&l, model, d); /* the checking pass, which names the host tensors */
+    }
+    if (l.ok && rf_loader_copy(&l, &d->device_size)) {
+        load_mtp_tensors(&l, model, d);
+    }
+    d->device = l.device;
+    if (!l.ok) {
+        free_mtp(model);
+        return false;
+    }
+    return true;
 }
 
 bool rf_nemochonk_load(const char *path, struct rf_nemochonk_model **out, char *error,
@@ -295,6 +444,7 @@ void rf_nemochonk_free(struct rf_nemochonk_model *model)
     if (model == nullptr) {
         return;
     }
+    free_mtp(model);
     if (model->device != nullptr) {
         (void)RF_HIP_CHECK(hipFree(model->device));
     }

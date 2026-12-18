@@ -11,6 +11,10 @@
  * ReLU^2 FFN, or the latent MoE (512 MXFP4 experts in a 768-wide latent, top 10, and a shared
  * expert). Every block reads and writes 3 residual streams through fixed weights (wide
  * residuals).
+ *
+ * The MTP drafter is a file of its own (llama.cpp's convert_hf_to_gguf.py --mtp): block 40, an
+ * MQA and latent MoE block on a plain residual, and the token's embedding and the model's
+ * last hidden state joined in front of it (rf_nemochonk_load_drafter).
  */
 
 #include "rf_gguf.h"
@@ -106,6 +110,19 @@ struct rf_nemochonk_layer {
     struct rf_weight up_exps, down_exps; /* MXFP4, per expert */
 };
 
+/* The MTP drafter's own tensors, on the device; its file's token_embd and output are the
+ * model's (checked) and stay unread. */
+struct rf_nemochonk_mtp {
+    struct rf_gguf gguf; /* the mapped file */
+    uint8_t *device;     /* its tensors, on the device */
+    size_t device_size;
+    struct rf_nemochonk_layer layer; /* MQA and the latent MoE; no wide residual */
+    const float *enorm;              /* HIDDEN: the token's embedding's norm */
+    const float *hnorm;              /* HIDDEN: the model's hidden state's */
+    const float *head_norm;          /* HIDDEN: before the output */
+    struct rf_weight eh_proj;        /* Q8_0, (embedding, hidden state) 2 HIDDEN -> HIDDEN */
+};
+
 struct rf_nemochonk_model {
     struct rf_gguf gguf; /* the mapped file */
     uint8_t *device;     /* the tensors copied, on the device */
@@ -121,6 +138,7 @@ struct rf_nemochonk_model {
     const float *output_norm;  /* HIDDEN */
     struct rf_weight output;   /* Q8_0, HIDDEN -> VOCAB */
     struct rf_nemochonk_layer layers[RF_NEMOCHONK_LAYERS];
+    struct rf_nemochonk_mtp *mtp; /* rf_nemochonk_load_drafter's, or null */
 };
 
 /*
@@ -131,6 +149,15 @@ struct rf_nemochonk_model {
 [[nodiscard]] bool rf_nemochonk_load(const char *path, struct rf_nemochonk_model **out, char *error,
                                      size_t error_size);
 
+/*
+ * Loads the MTP drafter's file for the model: checked against the model's shapes, its block's
+ * tensors copied to the device. False with a message in error on failure, and the model has
+ * no drafter.
+ */
+[[nodiscard]] bool rf_nemochonk_load_drafter(struct rf_nemochonk_model *model, const char *path,
+                                             char *error, size_t error_size);
+
+/* Frees the model and its drafter. */
 void rf_nemochonk_free(struct rf_nemochonk_model *model);
 
 #endif
