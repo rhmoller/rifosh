@@ -96,10 +96,12 @@ struct segment_table {
 //   prefetch  the next block's weights are loaded before this block's tokens are computed;
 //   barrier   a sched_barrier after this many tokens keeps the next tokens' input loads from
 //           being hoisted (8 tokens' loads took 256 VGPRs and spilled).
-// The register allocation, and so the speed, changes erratically with each choice; the table
-// is the best measured for each T (bench in the note). {1, false, false, 4} is the original
-// kernel. It stays in one piece: with the token loop in an inlined helper the bits hold, but
-// the sched_barrier no longer keeps the loads back (256 VGPRs at T = 8, and scratch).
+// The register allocation, and so the speed, changes erratically with each choice, and with
+// the compiler; the table is the best of 32 plans measured for each T under ROCm's clang 24
+// (notes/2026-12-18-clang24.md; clang 22's, in notes/2026-12-04-batch-segments.md, were up
+// to 37% slower there). {1, false, false, 4} is the original kernel. It stays in one piece:
+// with the token loop in an inlined helper the bits hold, but the sched_barrier no longer
+// keeps the loads back (256 VGPRs at T = 8, and scratch).
 struct segment_plan {
     unsigned rows;
     bool sums;
@@ -111,12 +113,12 @@ constexpr segment_plan segment_plans[RF_Q4_K_MAX_TOKENS + 1] = {
     {1, false, false, 4}, // (T = 0, unused)
     {1, false, false, 4}, // T = 1 has its own path
     {1, false, false, 4}, // T = 2: the original is best
-    {2, true, true, 2},   // T = 3
-    {2, true, true, 4},   // T = 4
-    {2, true, false, 2},  // T = 5
-    {2, true, false, 2},  // T = 6
-    {2, true, false, 4},  // T = 7
-    {2, true, false, 2},  // T = 8: barrier 4 is 3% faster but spills under clang 23
+    {1, true, false, 2},  // T = 3
+    {2, true, true, 2},   // T = 4
+    {2, true, false, 4},  // T = 5
+    {2, true, false, 4},  // T = 6
+    {2, true, false, 8},  // T = 7
+    {1, true, false, 2},  // T = 8
 };
 
 // One function on purpose: segment_plans were scanned on this shape, and the register
