@@ -540,6 +540,9 @@ launches a token), is kept in [the entry](2026-12-11-architecture-leftovers.md#4
 - **Two explainers**: `docs/architecture.md` (the theory of an inference engine, and rifosh's
   code around it) and `docs/hip.md` (HIP, with rifosh's kernels as the examples), with Mermaid
   diagrams and four SVG figures; the README links both. [Entry](2026-12-12-explainers.md).
+- **The gate stops when only docs changed**: `tools/check.sh` (quick and commit) exits at once
+  when every uncommitted change is to docs/, notes/, a top-level `*.md` or LICENSE.
+  [Entry](2026-12-12-gate-docs-only.md).
 - **The server refuses web pages** (a request with an `Origin`, 403) unless `--cors` names
   theirs; between a reply's tokens it waits for no client (one that read nothing stopped a
   reply 30 s and more); it answers `Expect: 100-continue` (curl's bodies past 1 MiB waited

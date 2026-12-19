@@ -22,6 +22,9 @@
 #             (tools/mutate.py) and the benchmark comparison: 20 minutes and more, the model's
 #             tests holding the GPU (stop a running server first). At most once a week, or
 #             when asked for; never a condition for committing or merging.
+#
+#   quick and commit do nothing when every uncommitted change is to docs/, notes/, a
+#   top-level *.md file or LICENSE: none of those is an input to any check.
 #   --changed     run only the tests whose inputs changed since they last passed in that
 #                 preset (tools/changed_tests.py). Builds and static checks still run in full.
 #                 The commit tier's default.
@@ -92,6 +95,37 @@ done
 
 if ((changed < 0)); then
     changed=$([[ $tier == commit ]] && echo 1 || echo 0)
+fi
+
+# A path no check, build or test reads: the docs, the notebook, the top-level Markdown files
+# and the license.
+not_checked() {
+    case $1 in
+    docs/* | notes/* | LICENSE) return 0 ;;
+    */*) return 1 ;;
+    *.md) return 0 ;;
+    esac
+    return 1
+}
+
+# True when the tree has changes and all of them are paths no check reads (a rename counts
+# with both its names). A clean tree is checked as it is.
+only_unchecked_changes() {
+    local entry n=0
+    while IFS= read -r -d '' entry; do
+        not_checked "${entry:3}" || return 1
+        if [[ ${entry:0:1} == [RC] ]]; then
+            IFS= read -r -d '' entry
+            not_checked "$entry" || return 1
+        fi
+        n=$((n + 1))
+    done < <(git status --porcelain=v1 -z --untracked-files=all)
+    ((n > 0))
+}
+
+if [[ $tier != full ]] && only_unchecked_changes; then
+    echo "Nothing the gate checks changed (only docs/, notes/, top-level *.md or LICENSE): no run."
+    exit 0
 fi
 
 if ((snapshot)); then
