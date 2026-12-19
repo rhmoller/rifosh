@@ -78,6 +78,10 @@ draft = ~/models/qwen4-35b-a3b/mtp-1207/mtp-Qwen4-35B-A3B-Q4_K_M.gguf
 [inkling]
 model = ~/models/Inkling-2-Mini-Q4_K_M.gguf
 draft = ~/models/dspark-Inkling-2-Mini-Q8_0.gguf
+
+[nemochonk]
+model = ~/models/nemochonk/NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE.gguf
+draft = ~/models/nemochonk/mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf
 ```
 
 Then the name is enough:
