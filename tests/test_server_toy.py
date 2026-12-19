@@ -1660,6 +1660,91 @@ def test_stops_during_a_generation(binary, model):
           f"SIGTERM during a reply stops the server before the reply's end ({took:.1f} s)")
 
 
+def test_during_a_long_prefill(binary, model):
+    """
+    A long prefill runs in chunks (PREFILL_STEP): a stream gets `: prefill done/total`
+    comments, GET /health is answered between chunks, a client that leaves stops the
+    prefill promptly, and SIGTERM stops it too.
+    """
+    s = Server(binary, free_port(), model, None, context=32768, env={"TOY_PASS_MS": "200"})
+    try:
+        # 1. Streaming prefill sends `: prefill done/total` comments and answers GET /health.
+        sock = socket.create_connection(("127.0.0.1", s.port))
+        body = json.dumps(dict(GREEDY, messages=[user("x" * 10000 + " say: ok")],
+                               max_tokens=16, stream=True,
+                               stream_options={"include_usage": True})).encode()
+        sock.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nConnection: close\r\n"
+                     b"Content-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body)
+        sock.settimeout(30)
+        raw_reply = b""
+        health_checked = False
+        health_status = 0
+        health_took = 99.0
+        while True:
+            piece = sock.recv(65536)
+            if not piece:
+                break
+            raw_reply += piece
+            if not health_checked and b": prefill " in raw_reply:
+                health_checked = True
+                t0 = time.time()
+                health_status, _ = s.request("GET", "/health")
+                health_took = time.time() - t0
+        sock.close()
+        progress = [tuple(int(x) for x in m.groups())
+                    for m in re.finditer(rb": prefill (\d+)/(\d+)\n\n", raw_reply)]
+        check(len(progress) >= 4 and
+              all(0 < d < tot for d, tot in progress) and
+              all(progress[i][0] < progress[i + 1][0] for i in range(len(progress) - 1)) and
+              len({tot for _, tot in progress}) == 1 and
+              b"data: [DONE]\n\n" in raw_reply,
+              f"long streaming prefill emits increasing : prefill comments ({progress[:4]})")
+        check(health_checked and health_status == 200 and health_took < 1.0,
+              f"GET /health answered during long prefill ({health_took:.2f} s)")
+
+        # 2. A client that leaves mid-prefill stops the prefill promptly (30000 tokens ~= 3 s).
+        gone = socket.create_connection(("127.0.0.1", s.port))
+        long_body = json.dumps(dict(GREEDY, messages=[user("y" * 30000)],
+                                    max_tokens=16, stream=True)).encode()
+        gone.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nConnection: close\r\n"
+                     b"Content-Length: " + str(len(long_body)).encode() + b"\r\n\r\n" + long_body)
+        gone.settimeout(20)
+        seen = b""
+        while b": prefill " not in seen:
+            piece = gone.recv(4096)
+            if not piece:
+                break
+            seen += piece
+        gone.close()
+        t0 = time.time()
+        next_status, _ = s.post(CHAT, dict(GREEDY, messages=[user(say("hi"))], max_tokens=16))
+        after_leave = time.time() - t0
+        check(next_status == 200 and after_leave < 1.5,
+              f"after client leaves mid-prefill, next POST runs promptly ({after_leave:.2f} s)")
+
+        # 3. SIGTERM during a non-streaming long prefill stops promptly.
+        def slow_prefill():
+            try:
+                s.request("POST", TEXT, dict(GREEDY, prompt="z" * 30000, max_tokens=16))
+            except OSError:
+                pass
+        worker = threading.Thread(target=slow_prefill)
+        worker.start()
+        time.sleep(0.5)
+        t0 = time.time()
+        code, log = s.stop(timeout=30)
+        stop_took = time.time() - t0
+        worker.join()
+    except Exception:
+        s.stop(timeout=10)
+        raise
+    lines = [line for line in log.splitlines() if " generated in " in line]
+    check(any(line.endswith(", the client left") for line in lines),
+          "aborted prefill is logged as client left: " + repr(lines))
+    check(code == 0 and stop_took < 1.5 and "stopping" in log,
+          f"SIGTERM during long prefill stops promptly ({stop_took:.2f} s)")
+
+
 def test_connections_under_load(binary, model):
     test_request_during_a_generation(binary, model)
     test_stops_while_a_client_does_not_read(binary, model)
@@ -1674,6 +1759,7 @@ def test_connections_under_load(binary, model):
     test_timings(binary, model, None)
     test_timings(binary, model, model)
     test_stops_during_a_generation(binary, model)
+    test_during_a_long_prefill(binary, model)
 
 
 GROUPS = {"requests": test_requests, "caches": test_caches, "failures": test_failures,

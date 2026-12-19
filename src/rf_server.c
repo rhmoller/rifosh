@@ -32,6 +32,7 @@ enum {
     MAX_STOP = 16,
     MAX_CONNECTIONS = 64,
     KEPT_BYTES = 1024 * 1024, /* of a connection's read buffer, between requests */
+    PREFILL_STEP = 2048,      /* prompt tokens a pass, so long prefills stay responsive */
     TIMEOUT_SECONDS = 120
 };
 
@@ -345,6 +346,8 @@ typedef bool (*token_fn)(void *ctx, int32_t token);
 
 struct generation {
     struct server *s;
+    struct conn *c;    /* null when none */
+    bool stream;       /* send SSE prefill progress comments between prefill chunks */
     uint32_t n_prompt; /* s->m->seq holds the prompt */
     /* a chat prompt's: where its head ends and the reply's turn begins (rf_chat_prompt), as
      * tokens; 0: a raw prompt, where the family's reply header marks both */
@@ -364,6 +367,7 @@ struct generation {
 };
 
 static bool between_tokens(struct server *s);
+static void stream_prefill(struct conn *c, uint32_t done, uint32_t total);
 
 static const double between_seconds = 0.05; /* between_tokens looks this often, at most */
 
@@ -503,15 +507,50 @@ static uint32_t reuse_or_reset(struct server *s, uint32_t n_prompt)
     return rf_engine_reset(&s->m->e) ? 0 : UINT32_MAX;
 }
 
-/* The prompt from `from` to `to` into the sequence (to >= from), timed. False on an error. */
-static bool prefill_to(struct generation *g, uint32_t from, uint32_t to)
+/* The prompt from `from` to `to` into the sequence (to >= from), in steps of PREFILL_STEP so
+ * that other requests are answered, a client that left stops it, and a stream gets progress.
+ * False on an engine error; *stopped is true if the client left or the server is stopping. */
+static bool prefill_to(struct generation *g, uint32_t from, uint32_t to, bool *stopped)
 {
     struct server *s = g->s;
-    const double start = now();
-    if (to > from && !rf_engine_prefill(&s->m->e, s->m->seq + from, to - from, nullptr, nullptr)) {
+    while (from < to) {
+        if (g_stopping || !between_tokens(s) || (g->c != nullptr && g->c->gone)) {
+            *stopped = true;
+            return true;
+        }
+        const uint32_t step = to - from > PREFILL_STEP ? PREFILL_STEP : to - from;
+        const double start = now();
+        if (!rf_engine_prefill(&s->m->e, s->m->seq + from, step, nullptr, nullptr)) {
+            return false;
+        }
+        g->prompt_seconds += now() - start;
+        from += step;
+        if (g->stream && g->c != nullptr && g->n_prompt - g->n_reused > PREFILL_STEP &&
+            from < g->n_prompt) {
+            stream_prefill(g->c, from, g->n_prompt);
+        }
+        if (g_stopping || !between_tokens(s) || (g->c != nullptr && g->c->gone)) {
+            *stopped = true;
+            return true;
+        }
+    }
+    return true;
+}
+
+/* Prefills up to `target` and saves `which`; false on an engine error. */
+static bool save_one(struct generation *g, uint32_t *from, uint32_t target,
+                     enum rf_engine_snapshot which, bool *stopped)
+{
+    if (!prefill_to(g, *from, target, stopped)) {
         return false;
     }
-    g->prompt_seconds += now() - start;
+    if (*stopped) {
+        return true;
+    }
+    if (!rf_engine_save(&g->s->m->e, which)) {
+        return false;
+    }
+    *from = target;
     return true;
 }
 
@@ -522,7 +561,7 @@ static bool prefill_to(struct generation *g, uint32_t from, uint32_t to)
  * header), which a request sending this turn back otherwise than the model writes it, or the
  * same prompt again, shares. The position the rest goes on from, or UINT32_MAX on an error.
  */
-static uint32_t save_points(struct generation *g, uint32_t from)
+static uint32_t save_points(struct generation *g, uint32_t from, bool *stopped)
 {
     struct server *s = g->s;
     uint32_t head = g->head;
@@ -544,17 +583,13 @@ static uint32_t save_points(struct generation *g, uint32_t from)
     if (!s->m->e.snapshots) {
         return from;
     }
-    if (head >= from && head < g->n_prompt && rf_engine_saved(&s->m->e, RF_SNAPSHOT_HEAD) != head) {
-        if (!prefill_to(g, from, head) || !rf_engine_save(&s->m->e, RF_SNAPSHOT_HEAD)) {
-            return UINT32_MAX;
-        }
-        from = head;
+    if (head >= from && head < g->n_prompt && rf_engine_saved(&s->m->e, RF_SNAPSHOT_HEAD) != head &&
+        !save_one(g, &from, head, RF_SNAPSHOT_HEAD, stopped)) {
+        return UINT32_MAX;
     }
-    if (reply < g->n_prompt && reply > 0 && reply >= from) {
-        if (!prefill_to(g, from, reply) || !rf_engine_save(&s->m->e, RF_SNAPSHOT_REPLY)) {
-            return UINT32_MAX;
-        }
-        from = reply;
+    if (!*stopped && reply < g->n_prompt && reply > 0 && reply >= from &&
+        !save_one(g, &from, reply, RF_SNAPSHOT_REPLY, stopped)) {
+        return UINT32_MAX;
     }
     return from;
 }
@@ -623,18 +658,32 @@ static bool generate(struct generation *g)
         s->m->e.drafter && (rf_sampler_greedy(&g->sampler) || s->m->e.sample_rows > 0);
     g->drafted = drafting;
     const uint32_t reused = reuse_or_reset(s, g->n_prompt);
-    const uint32_t from = reused != UINT32_MAX ? save_points(g, reused) : UINT32_MAX;
-    if (from == UINT32_MAX) {
+    if (reused == UINT32_MAX) {
         if (s->cache != nullptr) {
             s->cache->n = 0;
         }
         return false;
     }
     g->n_reused = reused;
+    bool stopped = false;
+    uint32_t from = save_points(g, reused, &stopped);
+    if (from == UINT32_MAX) {
+        s->cache->n = 0;
+        return false;
+    }
+    if (!stopped && g->n_prompt > from && g->n_prompt - from > PREFILL_STEP) {
+        const uint32_t tail = (g->n_prompt - from - 1) % PREFILL_STEP + 1;
+        const uint32_t to = g->n_prompt - tail;
+        if (!prefill_to(g, from, to, &stopped)) {
+            s->cache->n = 0;
+            return false;
+        }
+        from = to;
+    }
     if (g->max_tokens == 0 || g->max_tokens > s->m->o->context - g->n_prompt) {
         g->max_tokens = s->m->o->context - g->n_prompt;
     }
-    const bool ok = drafting ? speculate(g, from) : decode(g, from);
+    const bool ok = stopped || (drafting ? speculate(g, from) : decode(g, from));
     const uint32_t pos = rf_engine_position(&s->m->e);
     if (!ok || pos > g->n_prompt + g->n_generated) {
         s->cache->n = 0; /* unknown: start over next time */
@@ -696,6 +745,15 @@ static void stream_start(struct conn *c)
         (void)send_all(c, rf_buf_str(&head), head.length);
     }
     rf_buf_free(&head);
+}
+
+static void stream_prefill(struct conn *c, uint32_t done, uint32_t total)
+{
+    char line[64];
+    const int n = snprintf(line, sizeof line, ": prefill %u/%u\n\n", done, total);
+    if (n > 0) {
+        (void)send_all(c, line, (size_t)n);
+    }
 }
 
 static void stream_event(struct conn *c, const struct rf_buf *json)
@@ -996,6 +1054,8 @@ static void chat_run(struct chat *ch, uint32_t n_prompt, bool *keep_alive)
 {
     struct server *s = ch->s;
     struct generation g = {.s = s,
+                           .c = ch->c,
+                           .stream = ch->p->stream,
                            .n_prompt = n_prompt,
                            .head = ch->head,
                            .reply = ch->reply,
@@ -1216,6 +1276,8 @@ static void handle_completion(struct server *s, struct conn *c, const struct rf_
     (void)snprintf(k.id, sizeof k.id, "cmpl-%llx%llx", (unsigned long long)time(nullptr),
                    (unsigned long long)s->requests);
     struct generation g = {.s = s,
+                           .c = c,
+                           .stream = p.stream,
                            .n_prompt = n_prompt,
                            .max_tokens = p.max_tokens > 0 ? p.max_tokens : 16,
                            .on_token = completion_token,
