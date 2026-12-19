@@ -618,6 +618,13 @@ launches a token), is kept in [the entry](2026-12-11-architecture-leftovers.md#4
   its 32768 (up to 8192, copied as they come): greedy drafted 57.9 to 62.1 tok/s on code,
   54.9 to 58.3 on prose, chat 46.0 to 45.3; the same text.
   [Entry](2026-12-18-sampler-and-drafts.md).
+- **Responsive long prefills and multiple NemoChonk sequences**: `rf_server` runs long prefills
+  in chunks of 2048 tokens (`PREFILL_STEP`), answering `GET`s, emitting `: prefill done/total`
+  SSE progress comments on streams, and cancelling promptly when the client disconnects or
+  SIGTERM arrives (preserving the partial prefix in the cache). NemoChonk's forward pass now
+  supports multiple sequences (`--slots`, `use`, `clone`), keeping per-sequence KV caches, GDP
+  rings, snapshots and drafter state apart from the shared scratch.
+  [Entry](2026-12-19-prefill-cancel-and-nemochonk-slots.md).
 
 ## Next
 

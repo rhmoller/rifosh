@@ -124,12 +124,13 @@ models, read their answers or push the cached conversations out. `--cors ORIGIN`
 pages of one origin call (`https://host:port`, or `*` for any), and only then do answers
 carry CORS headers. Clients that are not browsers send no `Origin` and are not affected.
 
-Requests run one at a time; between the tokens of one the server answers the others' `GET`s
-(a client that has no room left for its answer waits until the reply ends: the reply waits
-for no client), and stops the reply if its client has left. The server keeps several conversations cached (`--slots`, default
+Requests run one at a time; between the tokens of a reply and between the chunks of a long
+prefill the server answers the others' `GET`s (a client that has no room left for its answer
+waits until the reply ends: the reply waits for no client), sends `: prefill done/total`
+progress comments on streams, and stops if its client has left. The server keeps several conversations cached (`--slots`, default
 2): a request that continues one of them (the next turn) reuses
 it, as does one that resends or edits its last reply, and a new one takes the slot used
-longest ago. A Qwen4 slot at `--context 65536` takes ~2.4 GiB with the drafter, and the scratch they share 1.7 GiB; an Inkling slot 3.55 GiB with its drafter. NemoChonk holds one conversation for now, whatever `--slots` says. With a
+longest ago. A Qwen4 slot at `--context 65536` takes ~2.4 GiB with the drafter, and the scratch they share 1.7 GiB; an Inkling slot 3.55 GiB with its drafter; a NemoChonk slot ~1.5 GiB at `--context 131072` with its drafter. With a
 drafter loaded, every request drafts, sampled ones too (the same tokens as without it, more
 of them a pass). Options: `--host`, `--port`
 (default 127.0.0.1:8080), `--context` (default 131072), `--alias` (the model's id in the API),

@@ -296,7 +296,8 @@ The plan is [2026-12-17](2026-12-17-nemochonk-nano-plan.md); what is done, in
   one keeps all; the indexer's tensors are loaded and checked, not used. Needs a long golden
   dump. **Not tried.**
 - **One sequence**: the server caches one NemoChonk conversation whatever `--slots` says; a
-  sequence is its KV caches (1 GiB at 131072) and states. **Not tried.**
+  sequence is its KV caches (1 GiB at 131072) and states. **Done**
+  ([entry](2026-12-19-prefill-cancel-and-nemochonk-slots.md)).
 - **GDP's delta rule runs a pass's tokens in order**: with the convolution 0.078 s of a
   512-token prefill. The q and k norms and the gates do not depend on the state and could be
   computed for all tokens first; a chunked delta rule would go further. **Not tried.**
