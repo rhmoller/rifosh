@@ -146,6 +146,24 @@ Marks: **not tried**; **bounded** (measured, the most it can give is known, not 
 
 All but the last from [DFlash2](2026-12-10-dflash2.md#open-questions-and-next-steps).
 
+## Qwen4: the KV cache (f16, as llama.cpp's)
+
+- **A smaller cache, as vLLM's recipe has it.** Qwen trained the model with an NVFP4 K/V
+  cache (quantization-aware), and vLLM keeps the QSA indexer's cache in FP8
+  (`--kv-cache-dtype nvfp4`, `--attention-config.indexer_kv_dtype fp8`). Ours, by arithmetic,
+  not measured: K/V 20 KiB a token in f16, 5.6 in NVFP4 (4.5 bits a value); the indexer's
+  raw and pooled keys 3.1 KiB, 1.6 in FP8. A slot at 1M is ~23 GiB, ~7 so. A gain in memory
+  (1M context, more slots in `rifosh serve`); for speed it is small: attention reads at most
+  2051 positions, ~41 MB a token of ~2.7 GB, so NVFP4 K/V saves ~0.12 ms (guess). The
+  indexer reads every pooled key, ~84 MB a token at 128K, ~670 MB at 1M: there FP8 is the
+  half that pays (guess). Open: the format (the recipe and the model card give no block
+  size or scales; vLLM's NVFP4 is E2M1 with an E4M3 scale per 16 and an f32 scale per
+  tensor), and whether the checkpoint has learned K/V scales that the GGUF drops.
+  rf_quant.c decodes NVFP4 already (Inkling's requants). It would be opt-in, measured as
+  two-tier KV was (KLD and top-1 against f16); the golden tests stay on f16. **Not tried.**
+  ([vLLM recipe](https://recipes.vllm.ai/Qwen/Qwen4-35B-A3B), read 2026-12-12;
+  [two-tier](2026-12-04-two-tier-kv.md))
+
 ## Server
 
 - **Not implemented:** `logprobs`, `tool_choice` other than `"auto"` and `"none"`,
@@ -215,10 +233,9 @@ All but the last from [DFlash2](2026-12-10-dflash2.md#open-questions-and-next-st
   gcc both use ROCm's clang)?
 - Which of `-ffp-contract=fast` and `on` drifts less from llama.cpp free running: the long
   dumps that could say exist now; not compared. ([fp-contract](2026-12-04-fp-contract.md))
-- **Code quality, from the survey**: a ratchet on per-function metrics (fail only a changed
-  function that got worse); a fixed set of 5-10 change requests run by an agent now and then,
-  recording turns, tokens and diff size; pairwise judgments of this repo's code to see which
-  metrics agree; the primary papers behind the 2026 claims.
+- **Code quality, from the survey**: a fixed set of 5-10 change requests run by an agent now
+  and then, recording turns, tokens and diff size; pairwise judgments of this repo's code to
+  see which metrics agree; the primary papers behind the 2026 claims.
   ([metrics](2026-12-05-code-quality-metrics.md))
 
 ## Architecture

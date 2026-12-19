@@ -153,6 +153,14 @@ whether the project is actually getting harder to evolve.
 this machine; `tools/mutate.py` does its job for host C ([checks](2026-12-07-checks.md)). The
 ratchet, the change requests and the papers are open ([backlog](backlog.md)).
 
+*Since (2026-12-15):* the ratchet on per-function metrics is decided against, and has left
+the backlog. Lizard on 2026-12-14 (`lizard src -l c -l cpp`, `main` at 9c5fc1f; 890 functions
+of host C and the kernels' headers, the `.hip` files not read): the median function is 13
+lines, the 90th percentile 36, the longest 94 (`experts_tile`); the largest cyclomatic
+complexity is 30 (`rf_qwen4_forward_draft`). With lengths like these a ratchet would catch
+little, and it would invite splitting a function to pass it (point 5 above). The change
+requests, the pairwise judgments and the papers stay open.
+
 ## Sources
 
 - [Code Red: The Business Impact of Code Quality](https://ar5iv.labs.arxiv.org/html/2203.04374)
