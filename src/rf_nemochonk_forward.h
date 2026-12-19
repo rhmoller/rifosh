@@ -50,6 +50,9 @@ struct rf_nemochonk_forward_options {
     /* And up to draft_context more (draft_vocab + draft_context at most RF_NEMOCHONK_VOCAB):
      * the context's tokens past draft_vocab, as they come, until a reset. 0: none. */
     uint32_t draft_context;
+    /* Independent conversations (each its KV caches, states and snapshots); 0 means 1.
+     * Weights, scratch and stream are shared. */
+    uint32_t sequences;
     rf_nemochonk_trace_fn trace; /* may be null */
     void *trace_ctx;
 };
@@ -63,6 +66,20 @@ struct rf_nemochonk_forward;
                                                struct rf_nemochonk_forward **out);
 
 void rf_nemochonk_forward_free(struct rf_nemochonk_forward *f);
+
+/*
+ * Makes sequence `sequence` (below options.sequences) the current one: the calls after are about
+ * it. The other sequences are untouched. False if out of range.
+ */
+[[nodiscard]] bool rf_nemochonk_forward_use(struct rf_nemochonk_forward *f, uint32_t sequence);
+[[nodiscard]] uint32_t rf_nemochonk_forward_sequences(const struct rf_nemochonk_forward *f);
+
+/*
+ * Copies sequence `from` (its caches, states, snapshots and drafter state) into the current
+ * sequence; after it the two go on independently. A sequence a call failed on starts again
+ * here. False if `from` is out of range, failed, or on a HIP error.
+ */
+[[nodiscard]] bool rf_nemochonk_forward_clone(struct rf_nemochonk_forward *f, uint32_t from);
 
 /*
  * Runs one token at the next position. logits, if not null, receives RF_NEMOCHONK_VOCAB

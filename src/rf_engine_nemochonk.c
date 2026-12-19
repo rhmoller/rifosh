@@ -2,8 +2,8 @@
 // (the calls take the family's state as the engine's void *impl; cppcheck would have those that
 // only use its handles take a const one, though they change what the handles point to)
 /*
- * NemoChonk behind the engine (rf_engine_model.h): rf_nemochonk_forward, one sequence and its
- * snapshots, with the MTP drafter (a file of its own) if one is given.
+ * NemoChonk behind the engine (rf_engine_model.h): rf_nemochonk_forward, its sequences
+ * (o.sequences) and snapshots, with the MTP drafter (a file of its own) if one is given.
  */
 #include "rf_engine_nemochonk.h"
 
@@ -98,7 +98,8 @@ static bool open_model(struct rf_engine *e, char *error, size_t error_size)
                                                     .rewind = drafter,
                                                     .drafter = drafter,
                                                     .draft_vocab = RF_NEMOCHONK_SPEC_VOCAB,
-                                                    .draft_context = RF_NEMOCHONK_SPEC_CONTEXT};
+                                                    .draft_context = RF_NEMOCHONK_SPEC_CONTEXT,
+                                                    .sequences = e->o.sequences};
     if (!rf_nemochonk_forward_create(n->m, &fo, &n->f)) {
         return fail(error, error_size, "cannot set up the forward pass");
     }
@@ -106,7 +107,7 @@ static bool open_model(struct rf_engine *e, char *error, size_t error_size)
     e->drafter = drafter;
     e->sample_rows = drafter ? RF_SPEC_BATCH_MAX : 0;
     e->snapshots = true;
-    e->sequences = 1;
+    e->sequences = rf_nemochonk_forward_sequences(n->f);
     e->reply_header = find(&e->tokenizer, "[/INST]");
     if (e->reply_header < 0) {
         return fail(error, error_size, "the model's chat tokens are missing");
@@ -149,6 +150,11 @@ static bool spec(void *impl, struct rf_spec_model *m)
     return rf_nemochonk_spec_model(of(impl)->f, m);
 }
 
+static bool use(void *impl, uint32_t i)
+{
+    return rf_nemochonk_forward_use(of(impl)->f, i);
+}
+
 static_assert((unsigned)RF_SNAPSHOT_HEAD < (unsigned)RF_NEMOCHONK_SNAPSHOTS,
               "a NemoChonk sequence keeps each kind");
 
@@ -167,6 +173,11 @@ static uint32_t saved(const void *impl, enum rf_engine_snapshot which)
     return rf_nemochonk_forward_saved(of(impl)->f, (uint32_t)which);
 }
 
+static bool clone(void *impl, uint32_t from)
+{
+    return rf_nemochonk_forward_clone(of(impl)->f, from);
+}
+
 /* the command line's limit (rf_engine.h) */
 static_assert((uint32_t)RF_NEMOCHONK_DRAFT_MAX <= (uint32_t)RF_ENGINE_DRAFT_MAX);
 
@@ -182,7 +193,9 @@ const struct rf_engine_model rf_engine_nemochonk = {
     .prefill = prefill,
     .step = step,
     .spec = spec,
+    .use = use,
     .save = save,
     .restore = restore,
     .saved = saved,
+    .clone = clone,
 };
