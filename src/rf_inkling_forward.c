@@ -1223,6 +1223,15 @@ static const float *embed(struct rf_inkling_forward *f, const int32_t *tokens, u
     return x;
 }
 
+/* Precomputed embedding rows (e.g. encoded image patches) enter without token_embd_norm. */
+static const float *embed_rows(struct rf_inkling_forward *f, const float *embd, uint32_t n)
+{
+    float *x = scratch(f, (size_t)n * RF_INKLING_HIDDEN);
+    LAUNCH(f, hipMemcpyAsync(x, embd, (size_t)n * RF_INKLING_HIDDEN * sizeof(float),
+                             hipMemcpyHostToDevice, f->stream));
+    return x;
+}
+
 /* The drafter's target features: visit `visit`'s input (or the final norm) of the batch. */
 static void feature(struct rf_inkling_forward *f, uint32_t at, const float *x)
 {
@@ -1305,18 +1314,26 @@ static bool arena_for(struct rf_inkling_forward *f, uint32_t n)
     return true;
 }
 
-/* n tokens; the output (logits and argmax, either may be null) of the last n_out. */
-static bool run(struct rf_inkling_forward *f, const int32_t *tokens, uint32_t n, uint32_t n_out,
-                float *logits, int32_t *argmax)
+static bool tokens_valid(const int32_t *tokens, uint32_t n)
 {
-    if (refused(f) || n == 0 || n > RF_INKLING_PREFILL_MAX || n > f->o.max_context - f->pos ||
-        (n > RF_BATCH_MAX && f->o.trace != nullptr)) {
-        return false;
-    }
     for (uint32_t t = 0; t < n; t++) {
         if (tokens[t] < 0 || tokens[t] >= RF_INKLING_VOCAB_PADDED) {
             return false;
         }
+    }
+    return true;
+}
+
+/* n tokens or raw embedding rows; the output (logits and argmax, either may be null) of the last
+ * n_out. Exactly one of tokens and embd must be non-null. */
+static bool run(struct rf_inkling_forward *f, const int32_t *tokens, const float *embd, uint32_t n,
+                uint32_t n_out, float *logits, int32_t *argmax)
+{
+    if (refused(f) || (tokens == nullptr) == (embd == nullptr) || n == 0 ||
+        n > RF_INKLING_PREFILL_MAX || n > f->o.max_context - f->pos ||
+        (n > RF_BATCH_MAX && f->o.trace != nullptr) ||
+        (tokens != nullptr && !tokens_valid(tokens, n))) {
+        return false;
     }
     if (!arena_for(f, n)) {
         return false;
@@ -1344,7 +1361,8 @@ static bool run(struct rf_inkling_forward *f, const int32_t *tokens, uint32_t n,
         f->tau_window = window;
     }
     struct blocks blocks = {0};
-    const float *cur = layers(f, embed(f, tokens, n), &blocks, tau);
+    const float *inp = tokens != nullptr ? embed(f, tokens, n) : embed_rows(f, embd, n);
+    const float *cur = layers(f, inp, &blocks, tau);
 
     float *h = mix_then(f, &blocks, cur, m->output_res_query, 1, &m->output_norm, 1, nullptr);
     feature(f, RF_INKLING_VISITS, h);
@@ -1376,8 +1394,8 @@ static bool run(struct rf_inkling_forward *f, const int32_t *tokens, uint32_t n,
     LAUNCH(f, hipStreamSynchronize(f->stream));
     if (f->ok) {
         f->pos += n;
-        /* a prefill batch keeps no backups (each tile overwrote the last's) */
-        f->last_batch = n <= RF_BATCH_MAX ? n : 0;
+        /* a prefill or embedding batch keeps no rewind backup */
+        f->last_batch = tokens != nullptr && n <= RF_BATCH_MAX ? n : 0;
     } else {
         f->last_batch = 0;
     }
@@ -1387,13 +1405,19 @@ static bool run(struct rf_inkling_forward *f, const int32_t *tokens, uint32_t n,
 bool rf_inkling_forward_batch(struct rf_inkling_forward *f, const int32_t *tokens, uint32_t n,
                               float *logits, int32_t *argmax)
 {
-    return n <= RF_BATCH_MAX && run(f, tokens, n, n, logits, argmax);
+    return n <= RF_BATCH_MAX && run(f, tokens, nullptr, n, n, logits, argmax);
 }
 
 bool rf_inkling_forward_prefill(struct rf_inkling_forward *f, const int32_t *tokens, uint32_t n,
                                 float *logits, int32_t *argmax)
 {
-    return run(f, tokens, n, 1, logits, argmax);
+    return run(f, tokens, nullptr, n, 1, logits, argmax);
+}
+
+bool rf_inkling_forward_embd(struct rf_inkling_forward *f, const float *embd, uint32_t n,
+                             float *logits, int32_t *argmax)
+{
+    return run(f, nullptr, embd, n, 1, logits, argmax);
 }
 
 bool rf_inkling_forward_token(struct rf_inkling_forward *f, int32_t token, float *logits)

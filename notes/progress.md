@@ -663,6 +663,19 @@ launches a token), is kept in [the entry](2026-12-11-architecture-leftovers.md#4
   `1.8e-3` / cos `0.999998`; all 3 greedy tokens and MTP drafting match llama.cpp). End-to-end
   at 1540×1174 (cap 2116, release, 2026-12-20): 2.67 s encode + 2.39 s prefill = 5.06 s TTFT
   against llama.cpp's 9.33 s (1.84×). [Entry](2026-12-20-nemochonk-vision.md).
+- **Vision Phase 4 (Inkling 2 Mini end-to-end)**: `rf_inkling_vision` loads the 0.60 GiB
+  `inkling2v` mmproj (422 tensors) and runs the 23-layer ViT (CLS token, bilinear-interpolated
+  32×32 positions, non-interleaved 2D RoPE `w/h`, LayerNorm + bias, layer scale, erf-GELU,
+  2×2 spatial merge, 4096→4096→2304 erf-GELU projector) with stepped progress/cancel;
+  `rf_inkling_forward_embd` bypasses `token_embd_norm`, `rf_inkling_spec_embd` injects DSpark
+  target features over image rows, wired into `rf_engine_inkling`; all Phase 2 vision kernels
+  are now live (removed from `tools/exports.py` `KEPT`). Verified on `cpu-vision-exact` and
+  `cpu-vision-resize` (teacher-forced `patch` `2.1–2.4e-6`, `embeddings` `1.0–3.6e-9`, worst
+  layer `0.9–1.2e-3`, `projected` `1.7e-3` / cos `0.999999`; LLM prefill KL `2.7–7.8e-4`, all 3
+  greedy tokens and DSpark drafting match llama.cpp). End-to-end (`rifosh generate`, release,
+  2026-12-20): 640×488 encode **73 ms** (vs 168 ms, 2.30×), 1540×1174 cap 1024 **291 ms** (vs
+  454 ms, 1.56×), 3080×2349 cap 4096 **1831 ms** encode + 2513 ms prompt = **4.34 s TTFT** (vs
+  7.57 s, 1.74×). [Entry](2026-12-20-inkling-vision.md).
 
 ## Next
 

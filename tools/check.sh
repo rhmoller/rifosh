@@ -171,6 +171,10 @@ model_default RIFOSH_GOLDEN_LONG_DIR -d "$inkling/golden/long"
 model_default RIFOSH_MODEL -f \
     "$HOME/.lmstudio/models/lmstudio-community/Inkling-2-Mini-GGUF/Inkling-2-Mini-Q4_K_M.gguf"
 model_default RIFOSH_DRAFT -f "$inkling/dspark/dspark-Inkling-2-Mini-Q8_0.gguf"
+model_default RIFOSH_INKLING_MMPROJ -f \
+    "$HOME/.lmstudio/models/lmstudio-community/Inkling-2-Mini-GGUF/mmproj-Inkling-2-Mini-BF16.gguf"
+model_default RIFOSH_INKLING_VISION_EXACT_DIR -d "$inkling/golden/cpu-vision-exact"
+model_default RIFOSH_INKLING_VISION_RESIZE_DIR -d "$inkling/golden/cpu-vision-resize"
 model_default RIFOSH_QWEN4 -f "$qwen4/Qwen4-35B-A3B-Q4_K_M.gguf"
 model_default RIFOSH_QWEN4_MTP -f "$qwen4/mtp-Qwen4-35B-A3B-Q4_K_M.gguf"
 model_default RIFOSH_QWEN4_GOLDEN_DIR -d "$qwen4/golden/cpu-france"

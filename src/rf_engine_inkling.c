@@ -12,11 +12,13 @@
 #include "rf_engine_model.h"
 
 #include "rf_chat.h"
+#include "rf_image.h"
 #include "rf_inkling_draft.h"
 #include "rf_inkling_forward.h"
 #include "rf_inkling_model.h"
 #include "rf_inkling_ops.h"
 #include "rf_inkling_spec.h"
+#include "rf_inkling_vision.h"
 #include "rf_quant.h"
 #include "rf_spec.h"
 #include "rf_tokenizer.h"
@@ -30,6 +32,7 @@
 struct inkling {
     struct rf_inkling_model *m;
     struct rf_inkling_draft_model *dm; /* the drafter, if given */
+    struct rf_inkling_vision *v;       /* the vision encoder, if given */
     struct rf_inkling_draft **drafts;  /* one a sequence, with dm */
     uint32_t n_drafts;
     struct rf_inkling_spec live; /* the model, and the current sequence's drafter */
@@ -92,6 +95,10 @@ static bool open_model(struct rf_engine *e, char *error, size_t error_size)
         !rf_inkling_draft_model_load(e->o.draft, &k->dm, error, error_size)) {
         return false;
     }
+    if (e->o.mmproj != nullptr &&
+        !rf_inkling_vision_load(e->o.mmproj, e->o.image_max_tokens, &k->v, error, error_size)) {
+        return false;
+    }
     const struct rf_inkling_forward_options fo = {.max_context = e->o.context,
                                                   .llama_rounding = e->o.llama_rounding,
                                                   .tier_top = e->o.tier_top,
@@ -125,6 +132,8 @@ static bool open_model(struct rf_engine *e, char *error, size_t error_size)
     e->sample_rows = e->drafter ? RF_SPEC_BATCH_MAX : 0;
     e->reply_header = e->specials.header;
     e->snapshots = true;
+    e->vision = k->v != nullptr;
+    e->vision_embd = k->v != nullptr ? RF_INKLING_HIDDEN : 0;
     return true;
 }
 
@@ -136,6 +145,7 @@ static void close_model(void *impl)
             rf_inkling_draft_free(k->drafts[i]);
         }
         free((void *)k->drafts);
+        rf_inkling_vision_free(k->v);
         rf_inkling_forward_free(k->live.f);
         rf_inkling_draft_model_free(k->dm);
         rf_inkling_model_free(k->m);
@@ -218,6 +228,48 @@ static bool clone(void *impl, uint32_t from)
             rf_inkling_draft_copy(k->live.d, k->drafts[from]));
 }
 
+static bool encode_image(void *impl, const struct rf_image_rgb *img, rf_encode_progress_fn progress,
+                         void *ctx, struct rf_vision_image *out, bool *cancelled)
+{
+    const struct inkling *k = of(impl);
+    if (k->v == nullptr) {
+        return false;
+    }
+    bool did_cancel = false;
+    if (!rf_inkling_vision_encode(k->v, img, progress, ctx, nullptr, nullptr, &out->embd,
+                                  &out->n_tokens, &did_cancel)) {
+        return false;
+    }
+    if (did_cancel) {
+        if (cancelled != nullptr) {
+            *cancelled = true;
+        }
+        return true;
+    }
+    out->embd_dim = RF_INKLING_HIDDEN;
+    out->n_pos = out->n_tokens;
+    return true;
+}
+
+static bool prefill_chunks(void *impl, const struct rf_prefill_chunk *chunks, size_t n_chunks,
+                           float *logits, int32_t *argmax)
+{
+    struct inkling *k = impl;
+    for (size_t i = 0; i < n_chunks; i++) {
+        const bool last = i + 1 == n_chunks;
+        float *lo = last ? logits : nullptr;
+        int32_t *am = last ? argmax : nullptr;
+        const bool ok =
+            chunks[i].embd != nullptr
+                ? rf_inkling_spec_embd(&k->live, chunks[i].embd, chunks[i].n, lo, am)
+                : rf_inkling_spec_prompt(&k->live, chunks[i].tokens, chunks[i].n, lo, am);
+        if (!ok) {
+            return false;
+        }
+    }
+    return true;
+}
+
 /* the command line's limits (rf_engine.h) are this family's */
 static_assert((uint32_t)RF_ENGINE_CONTEXT_MAX == (uint32_t)RF_INKLING_ATTENTION_MAX_KEYS);
 static_assert((uint32_t)RF_ENGINE_DRAFT_MAX == (uint32_t)RF_INKLING_DRAFT_BLOCK - 1);
@@ -239,4 +291,6 @@ const struct rf_engine_model rf_engine_inkling = {
     .restore = restore,
     .saved = saved,
     .clone = clone,
+    .encode_image = encode_image,
+    .prefill_chunks = prefill_chunks,
 };

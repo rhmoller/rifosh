@@ -14,16 +14,22 @@ static_assert(RF_BATCH_MAX + 0 == RF_SPEC_BATCH_MAX + 0 &&
                   RF_INKLING_DRAFT_BLOCK + 0 <= RF_BATCH_MAX + 0,
               "a round must fit in one batch");
 
+static bool sync_drafter(struct rf_inkling_spec *k)
+{
+    if (k->d == nullptr) {
+        return true;
+    }
+    if (rf_inkling_forward_position(k->f) == 0) {
+        rf_inkling_draft_reset(k->d);
+        return true;
+    }
+    return rf_inkling_draft_position(k->d) == rf_inkling_forward_position(k->f);
+}
+
 bool rf_inkling_spec_prompt(struct rf_inkling_spec *k, const int32_t *tokens, size_t n_tokens,
                             float *logits, int32_t *next)
 {
-    if (k->d != nullptr && rf_inkling_forward_position(k->f) == 0) {
-        rf_inkling_draft_reset(k->d);
-    } else if (k->d != nullptr &&
-               rf_inkling_draft_position(k->d) != rf_inkling_forward_position(k->f)) {
-        return false;
-    }
-    if (n_tokens == 0) {
+    if (!sync_drafter(k) || n_tokens == 0) {
         return false;
     }
     for (size_t at = 0; at < n_tokens;) {
@@ -32,6 +38,29 @@ bool rf_inkling_spec_prompt(struct rf_inkling_spec *k, const int32_t *tokens, si
         const bool last = n == left;
         if (!rf_inkling_forward_prefill(k->f, tokens + at, n, last ? logits : nullptr,
                                         last ? next : nullptr)) {
+            return false;
+        }
+        if (k->d != nullptr &&
+            !rf_inkling_draft_inject(k->d, rf_inkling_forward_features(k->f), n)) {
+            return false;
+        }
+        at += n;
+    }
+    return true;
+}
+
+bool rf_inkling_spec_embd(struct rf_inkling_spec *k, const float *embd, size_t n_rows,
+                          float *logits, int32_t *next)
+{
+    if (!sync_drafter(k) || embd == nullptr || n_rows == 0) {
+        return false;
+    }
+    for (size_t at = 0; at < n_rows;) {
+        const size_t left = n_rows - at;
+        const uint32_t n = left < RF_INKLING_PREFILL_MAX ? (uint32_t)left : RF_INKLING_PREFILL_MAX;
+        const bool last = n == left;
+        if (!rf_inkling_forward_embd(k->f, embd + at * RF_INKLING_HIDDEN, n,
+                                     last ? logits : nullptr, last ? next : nullptr)) {
             return false;
         }
         if (k->d != nullptr &&

@@ -37,6 +37,7 @@ if(RIFOSH_HIP)
         rf_engine_qwen4.c
         rf_engine_nemochonk.c
         rf_inkling_forward.c
+        rf_inkling_vision.c
         rf_gpu.c
         rf_linear.c
         rf_inkling_spec.c

@@ -43,4 +43,12 @@ struct rf_inkling_spec {
 [[nodiscard]] bool rf_inkling_spec_prompt(struct rf_inkling_spec *k, const int32_t *tokens,
                                           size_t n, float *logits, int32_t *next);
 
+/*
+ * Like rf_inkling_spec_prompt for n precomputed embedding rows (each RF_INKLING_HIDDEN floats,
+ * host memory), bypassing token_embd_norm and injecting each pass's target features into the
+ * DSpark drafter when present.
+ */
+[[nodiscard]] bool rf_inkling_spec_embd(struct rf_inkling_spec *k, const float *embd, size_t n,
+                                        float *logits, int32_t *next);
+
 #endif

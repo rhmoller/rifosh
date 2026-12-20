@@ -185,6 +185,15 @@ enum {
                                               uint32_t n, float *logits, int32_t *argmax);
 
 /*
+ * Runs n precomputed embedding rows (1 to RF_INKLING_PREFILL_MAX, each RF_INKLING_HIDDEN floats,
+ * host memory) at the next n positions, bypassing token_embd_norm as llama.cpp does for vision
+ * embeddings. logits and argmax (either may be null) receive the last row's output only. Not
+ * rewound. Populates rf_inkling_forward_features when options.features is set.
+ */
+[[nodiscard]] bool rf_inkling_forward_embd(struct rf_inkling_forward *f, const float *embd,
+                                           uint32_t n, float *logits, int32_t *argmax);
+
+/*
  * Keeps only the first `keep` tokens of the last batch: the position goes back to just after
  * them, and the convolution histories to what they were then. (Their KV rows past it are
  * left; the next batch overwrites them.) False if keep is more than the last batch had, or
