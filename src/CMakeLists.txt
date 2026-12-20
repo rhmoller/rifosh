@@ -73,7 +73,9 @@ if(RIFOSH_HIP)
         kernels/qwen4_prefill.hip
         kernels/qwen4_dflash.hip
         kernels/nemochonk.hip
-        kernels/nemochonk_attention.hip)
+        kernels/nemochonk_attention.hip
+        kernels/vision_attention.hip
+        kernels/vision_ops.hip)
     target_include_directories(rifosh_gpu PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
     target_link_libraries(rifosh_gpu PUBLIC rifosh_core hip::host PRIVATE rifosh_options)
 endif()

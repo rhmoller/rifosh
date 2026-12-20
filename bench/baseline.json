@@ -235,6 +235,36 @@
             "value": 238.41,
             "unit": "GB/s",
             "better": "higher"
+        },
+        "vision.inkling_16061.attn_ms": {
+            "value": 839.6,
+            "unit": "ms",
+            "better": "lower"
+        },
+        "vision.inkling_16061.ms": {
+            "value": 1545.5,
+            "unit": "ms",
+            "better": "lower"
+        },
+        "vision.nemochonk_8320.attn_ms": {
+            "value": 634.1,
+            "unit": "ms",
+            "better": "lower"
+        },
+        "vision.nemochonk_8320.ms": {
+            "value": 2452.9,
+            "unit": "ms",
+            "better": "lower"
+        },
+        "vision.qwen4_16060.attn_ms": {
+            "value": 1273.1,
+            "unit": "ms",
+            "better": "lower"
+        },
+        "vision.qwen4_16060.ms": {
+            "value": 2096.0,
+            "unit": "ms",
+            "better": "lower"
         }
     }
 }

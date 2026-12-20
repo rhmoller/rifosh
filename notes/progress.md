@@ -646,6 +646,14 @@ launches a token), is kept in [the entry](2026-12-11-architecture-leftovers.md#4
   prefill, and `rf_server` image validation, SHA-256 embedding/prefix caching, and `: encode`
   progress/cancel tested end-to-end on `toy_family`.
   [Entry](2026-12-20-vision-plumbing.md).
+- **Vision Phase 2 (shared GPU encoder kernels)**: non-causal WMMA flash attention
+  (`rf_vision_attention`, dims 64/80/128, V-swizzled LDS, 26.6–29.0 TFLOP/s, zero scratch),
+  BF16 GEMM optional bias and f16 output, padded patch im2col, `pair_sum` RMSNorm and
+  LayerNorm with f16 output, tanh/erf GELU, SwiGLU, layer scale and 2D RoPE (interleaved and
+  non-interleaved), all tested against CPU references (`test_vision_ops`, `test_gemm`).
+  `bench_vision` (`tools/bench.sh`, release, 2026-12-20): NemoChonk 8320 patches 2449 ms
+  (llama.cpp 3013, 1.23×), Inkling 16061 patches 1546 ms (llama.cpp 3416, 2.21×), Qwen4 16060
+  patches 2096 ms (llama.cpp 3370, 1.61×). [Entry](2026-12-20-vision-kernels.md).
 
 ## Next
 
