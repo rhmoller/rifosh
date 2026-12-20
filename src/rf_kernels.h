@@ -134,10 +134,12 @@ struct rf_q4_k_segment {
     const uint8_t *weights;
     const float *x;
     const uint16_t *x16; /* rf_gemm_*: the input as f16 (rf_to_f16) in place of x */
-    float *y;
+    float *y;            /* rf_gemm_bf16: may be null when y16 is set */
     uint32_t rows;
-    size_t x_stride; /* values from one token's input to the next; 0: k (a multiple of 4) */
-    size_t y_stride; /* the same for outputs; 0: rows */
+    size_t x_stride;   /* values from one token's input to the next; 0: k (a multiple of 4) */
+    size_t y_stride;   /* the same for outputs; 0: rows */
+    const float *bias; /* rf_gemm_bf16: optional rows floats added to each output row */
+    uint16_t *y16;     /* rf_gemm_bf16: optional output as f16 (with or in place of y) */
 };
 
 /*
@@ -184,9 +186,11 @@ struct rf_q4_k_segment {
 
 /*
  * The same for one BF16 matrix (segment->weights: rows of k bf16 values, 16-byte aligned), the
- * weights as f16 (exact in f16's normal range). With splits > 1 (up to k / 256), k is cut into
- * that many parts, each summed by its own workgroups into partial (splits x tokens x rows
- * floats), and the parts added in order: for few rows, which alone make few workgroups.
+ * weights as f16 (exact in f16's normal range). segment->bias (if not null, `rows` floats) is
+ * added to each output row; outputs go to segment->y (f32) and/or segment->y16 (f16), at least
+ * one non-null. With splits > 1 (up to k / 256), k is cut into that many parts, each summed by
+ * its own workgroups into partial (splits x tokens x rows floats), and the parts added in order:
+ * for few rows, which alone make few workgroups.
  */
 [[nodiscard]] hipError_t rf_gemm_bf16(const struct rf_q4_k_segment *segment, uint32_t k,
                                       uint32_t tokens, uint32_t splits, float *partial,

@@ -325,7 +325,125 @@ RF_TEST(gemm_refuses_bad_arguments)
     seg.x_stride = 0;
     seg.x16 = x16 + 1; /* misaligned */
     RF_CHECK(rf_gemm_q4_k_segments(&seg, 1, 256, 1, nullptr) == hipErrorInvalidValue);
+    seg.x16 = x16;
+    seg.bias = x; /* bias is BF16-only */
+    RF_CHECK(rf_gemm_q4_k_segments(&seg, 1, 256, 1, nullptr) == hipErrorInvalidValue);
     release(x);
+    release(w);
+}
+
+static uint16_t float_to_bf16_bits(float v)
+{
+    uint32_t u = 0;
+    memcpy(&u, &v, sizeof u);
+    return (uint16_t)((u + 0x7FFFU + ((u >> 16) & 1U)) >> 16);
+}
+
+static float bf16_bits_to_float(uint16_t b)
+{
+    const uint32_t u = (uint32_t)b << 16;
+    float f = 0.0f;
+    memcpy(&f, &u, sizeof f);
+    return f;
+}
+
+static size_t count_bf16_misses(const float *wf, const float *x, const float *bias, uint32_t rows,
+                                uint32_t k, uint32_t tokens, size_t y_stride, const float *y,
+                                const uint16_t *y16)
+{
+    size_t misses = 0;
+    for (uint32_t t = 0; t < tokens; t++) {
+        for (uint32_t r = 0; r < rows; r++) {
+            double want = bias != nullptr ? (double)bias[r] : 0.0;
+            double size = bias != nullptr ? fabs((double)bias[r]) : 0.0;
+            for (uint32_t i = 0; i < k; i++) {
+                const double term = (double)wf[(size_t)r * k + i] * (double)x[(size_t)t * k + i];
+                want += term;
+                size += fabs(term);
+            }
+            const size_t at = (size_t)t * y_stride + r;
+            if (y != nullptr) {
+                misses += fabs((double)y[at] - want) > 1e-3 * size + 1e-4;
+            }
+            if (y16 != nullptr) {
+                const float got16 = rf_half_to_float(y16[at]);
+                misses += fabs((double)got16 - want) > 2e-3 * size + 1e-2;
+            }
+        }
+    }
+    return misses;
+}
+
+/* BF16 GEMM with optional bias and f16 output, single and multi-split. */
+static void check_gemm_bf16_epilogue(uint32_t rows, uint32_t k, uint32_t tokens, uint32_t splits,
+                                     bool with_bias, bool want_f32, bool want_f16)
+{
+    const size_t wn = (size_t)rows * k;
+    const size_t xn = (size_t)tokens * k;
+    const size_t y_stride = (size_t)rows + 5;
+    float *wf = random_host(wn, 800 + rows, 1.0f);
+    uint16_t *wb = host_alloc(wn * sizeof *wb);
+    for (size_t i = 0; i < wn; i++) {
+        wb[i] = float_to_bf16_bits(wf[i]);
+        wf[i] = bf16_bits_to_float(wb[i]);
+    }
+    float *x = random_host(xn, 801 + tokens, 1.0f);
+    float *bias = random_host(rows, 802 + rows, 2.0f);
+    uint16_t *dw = to_device(wb, wn * sizeof *wb);
+    float *dx = to_device(x, xn * sizeof *x);
+    uint16_t *dx16 = to_device(nullptr, xn * sizeof(uint16_t));
+    RF_CHECK(RF_HIP_CHECK(rf_to_f16(dx, k, tokens, k, dx16, k, nullptr)));
+    float *dbias = with_bias ? to_device(bias, rows * sizeof *bias) : nullptr;
+    float *dy = want_f32 ? to_device(nullptr, (size_t)tokens * y_stride * sizeof(float)) : nullptr;
+    uint16_t *dy16 =
+        want_f16 ? to_device(nullptr, (size_t)tokens * y_stride * sizeof(uint16_t)) : nullptr;
+    float *dpart =
+        splits > 1 ? to_device(nullptr, (size_t)splits * tokens * rows * sizeof(float)) : nullptr;
+    const struct rf_q4_k_segment seg = {.weights = (const uint8_t *)dw,
+                                        .x16 = dx16,
+                                        .y = dy,
+                                        .rows = rows,
+                                        .y_stride = y_stride,
+                                        .bias = dbias,
+                                        .y16 = dy16};
+    RF_CHECK(RF_HIP_CHECK(rf_gemm_bf16(&seg, k, tokens, splits, dpart, nullptr)));
+    float *y = want_f32 ? host_alloc((size_t)tokens * y_stride * sizeof *y) : nullptr;
+    uint16_t *y16 = want_f16 ? host_alloc((size_t)tokens * y_stride * sizeof *y16) : nullptr;
+    if (want_f32) {
+        from_device(y, dy, (size_t)tokens * y_stride * sizeof *y);
+    }
+    if (want_f16) {
+        from_device(y16, dy16, (size_t)tokens * y_stride * sizeof *y16);
+    }
+    RF_CHECK_UINT_EQ(
+        count_bf16_misses(wf, x, with_bias ? bias : nullptr, rows, k, tokens, y_stride, y, y16), 0);
+    free(y16);
+    free(y);
+    release(dpart);
+    release(dy16);
+    release(dy);
+    release(dbias);
+    release(dx16);
+    release(dx);
+    release(dw);
+    free(bias);
+    free(x);
+    free(wb);
+    free(wf);
+}
+
+RF_TEST(bf16_gemm_supports_bias_and_f16_output)
+{
+    require_gpu();
+    check_gemm_bf16_epilogue(300, 512, 65, 1, true, true, true);
+    check_gemm_bf16_epilogue(130, 256, 17, 1, true, false, true);
+    check_gemm_bf16_epilogue(64, 768, 9, 3, true, true, true);
+    check_gemm_bf16_epilogue(260, 512, 50, 2, false, false, true);
+    uint8_t *w = to_device(nullptr, 512);
+    uint16_t *x16 = to_device(nullptr, 256 * sizeof(uint16_t));
+    const struct rf_q4_k_segment no_out = {.weights = w, .x16 = x16, .rows = 4};
+    RF_CHECK(rf_gemm_bf16(&no_out, 256, 1, 1, nullptr, nullptr) == hipErrorInvalidValue);
+    release(x16);
     release(w);
 }
 

@@ -52,7 +52,59 @@ struct segment_table {
 // from KLD mean 0.00162 / max 0.00697 to 0.00269 / 0.0254 (top-1 100% -> 95%), for 0.5%.
 constexpr unsigned dense_tile_rows = 16 * dense_groups * waves;
 
-template <typename Block>
+__device__ void write_gemm_epilogue(const rf_q4_k_segment &s,
+                                    const float8 (&acc)[dense_groups][token_tiles], unsigned row0,
+                                    uint32_t tok0, uint32_t tokens, unsigned lane, size_t y_stride)
+{
+    auto *y16 = reinterpret_cast<_Float16 *>(s.y16);
+#pragma unroll
+    for (unsigned grp = 0; grp < dense_groups; grp++) {
+#pragma unroll
+        for (unsigned v = 0; v < 8; v++) {
+            const unsigned r = row0 + 16 * grp + 2 * v + lane / 16;
+            if (r >= s.rows) {
+                continue;
+            }
+            const float b = s.bias != nullptr ? s.bias[r] : 0.0f;
+#pragma unroll
+            for (unsigned t = 0; t < token_tiles; t++) {
+                const uint32_t token = tok0 + 16 * t + lane % 16;
+                if (token >= tokens) {
+                    continue;
+                }
+                const float val = acc[grp][t][v] + b;
+                if (s.y != nullptr) {
+                    s.y[token * y_stride + r] = val;
+                }
+                if (y16 != nullptr) {
+                    y16[token * y_stride + r] = static_cast<_Float16>(val);
+                }
+            }
+        }
+    }
+}
+
+__device__ void write_gemm_plain(float *y, const float8 (&acc)[dense_groups][token_tiles],
+                                 unsigned row0, uint32_t rows, uint32_t tok0, uint32_t tokens,
+                                 unsigned lane, size_t y_stride)
+{
+#pragma unroll
+    for (unsigned grp = 0; grp < dense_groups; grp++) {
+#pragma unroll
+        for (unsigned t = 0; t < token_tiles; t++) {
+            const uint32_t token = tok0 + 16 * t + lane % 16;
+#pragma unroll
+            for (unsigned v = 0; v < 8; v++) {
+                const unsigned r = row0 + 16 * grp + 2 * v + lane / 16;
+                if (token < tokens && r < rows) {
+                    y[token * y_stride + r] = acc[grp][t][v];
+                }
+            }
+        }
+    }
+}
+
+template <typename Block, bool Epilogue = false>
 __global__ __launch_bounds__(threads) void gemm_kernel(segment_table table)
 {
     __shared__ __attribute__((aligned(16))) _Float16 xs[tile_tokens][x_row];
@@ -96,29 +148,22 @@ __global__ __launch_bounds__(threads) void gemm_kernel(segment_table table)
         });
     }
     const bool split = table.splits > 1;
-    float *y =
-        split ? table.partial + static_cast<size_t>(blockIdx.z) * table.tokens * s.rows : s.y;
     const size_t y_stride = s.y_stride != 0 && !split ? s.y_stride : s.rows;
-#pragma unroll
-    for (unsigned grp = 0; grp < dense_groups; grp++) {
-#pragma unroll
-        for (unsigned t = 0; t < token_tiles; t++) {
-            const uint32_t token = tok0 + 16 * t + lane % 16;
-#pragma unroll
-            for (unsigned v = 0; v < 8; v++) {
-                const unsigned r = row0 + 16 * grp + 2 * v + lane / 16;
-                if (token < table.tokens && r < s.rows) {
-                    y[token * y_stride + r] = acc[grp][t][v];
-                }
-            }
-        }
+    if constexpr (Epilogue) {
+        write_gemm_epilogue(s, acc, row0, tok0, table.tokens, lane, y_stride);
+    } else {
+        float *y =
+            split ? table.partial + static_cast<size_t>(blockIdx.z) * table.tokens * s.rows : s.y;
+        write_gemm_plain(y, acc, row0, s.rows, tok0, table.tokens, lane, y_stride);
     }
 }
 
-// y[t * y_stride + r] = the sum over z of partial[z][t][r], z in order: thread a value.
+// y[t * y_stride + r] = the sum over z of partial[z][t][r] (plus optional bias[r]), z in order:
+// thread a value, into y and/or y16.
 __global__ __launch_bounds__(threads) void sum_splits_kernel(const float *partial, uint32_t splits,
                                                              uint32_t rows, uint32_t tokens,
-                                                             float *y, size_t y_stride)
+                                                             const float *bias, float *y,
+                                                             _Float16 *y16, size_t y_stride)
 {
     const size_t i = static_cast<size_t>(blockIdx.x) * threads + threadIdx.x;
     const size_t n = static_cast<size_t>(rows) * tokens;
@@ -129,7 +174,17 @@ __global__ __launch_bounds__(threads) void sum_splits_kernel(const float *partia
     for (uint32_t z = 1; z < splits; z++) {
         sum += partial[z * n + i];
     }
-    y[(i / rows) * y_stride + i % rows] = sum;
+    const size_t r = i % rows;
+    if (bias != nullptr) {
+        sum += bias[r];
+    }
+    const size_t at = (i / rows) * y_stride + r;
+    if (y != nullptr) {
+        y[at] = sum;
+    }
+    if (y16 != nullptr) {
+        y16[at] = static_cast<_Float16>(sum);
+    }
 }
 
 // --- experts ----------------------------------------------------------------------------------
@@ -836,7 +891,20 @@ extern "C" hipError_t rf_moe_gemm_q6_k(const uint8_t *weights, size_t expert_str
 namespace
 {
 
-template <typename Block>
+template <bool AllowEpilogue>
+bool valid_gemm_segment(const rf_q4_k_segment &s, uint32_t k, bool aligned_rows)
+{
+    const bool weights_aligned =
+        aligned_rows ? aligned16(s.weights) : reinterpret_cast<uintptr_t>(s.weights) % 2 == 0;
+    const bool has_out = AllowEpilogue ? (s.y != nullptr || s.y16 != nullptr) : s.y != nullptr;
+    const bool has_epilogue = s.bias != nullptr || s.y16 != nullptr;
+    return s.weights != nullptr && s.x16 != nullptr && has_out &&
+           (AllowEpilogue || !has_epilogue) && weights_aligned && aligned8(s.x16) &&
+           s.x_stride % 4 == 0 && (s.x_stride == 0 || s.x_stride >= k) &&
+           (s.y_stride == 0 || s.y_stride >= s.rows);
+}
+
+template <typename Block, bool AllowEpilogue = false>
 hipError_t launch_gemm(const rf_q4_k_segment *segments, uint32_t count, uint32_t k, uint32_t tokens,
                        bool aligned_rows, hipStream_t stream, uint32_t splits = 1,
                        float *partial = nullptr)
@@ -853,15 +921,13 @@ hipError_t launch_gemm(const rf_q4_k_segment *segments, uint32_t count, uint32_t
     table.splits = splits;
     table.partial = partial;
     uint32_t tiles = 0;
+    bool epilogue = false;
     for (uint32_t i = 0; i < count; i++) {
         const rf_q4_k_segment &s = segments[i];
-        const bool weights_aligned =
-            aligned_rows ? aligned16(s.weights) : reinterpret_cast<uintptr_t>(s.weights) % 2 == 0;
-        if (s.weights == nullptr || s.x16 == nullptr || s.y == nullptr || !weights_aligned ||
-            !aligned8(s.x16) || s.x_stride % 4 != 0 || (s.x_stride != 0 && s.x_stride < k) ||
-            (s.y_stride != 0 && s.y_stride < s.rows)) {
+        if (!valid_gemm_segment<AllowEpilogue>(s, k, aligned_rows)) {
             return hipErrorInvalidValue;
         }
+        epilogue = epilogue || s.bias != nullptr || s.y16 != nullptr;
         table.seg[i] = s;
         table.first_tile[i] = tiles;
         tiles += (s.rows + dense_tile_rows - 1) / dense_tile_rows;
@@ -871,12 +937,19 @@ hipError_t launch_gemm(const rf_q4_k_segment *segments, uint32_t count, uint32_t
         return hipSuccess;
     }
     const dim3 grid(tiles, (tokens + tile_tokens - 1) / tile_tokens, splits);
-    gemm_kernel<Block><<<grid, threads, 0, stream>>>(table);
+    if constexpr (AllowEpilogue) {
+        if (splits == 1 && epilogue) {
+            gemm_kernel<Block, true><<<grid, threads, 0, stream>>>(table);
+            return hipGetLastError();
+        }
+    }
+    gemm_kernel<Block, false><<<grid, threads, 0, stream>>>(table);
     if (splits > 1) {
         const rf_q4_k_segment &s = segments[0];
         const size_t n = static_cast<size_t>(s.rows) * tokens;
         sum_splits_kernel<<<static_cast<uint32_t>((n + threads - 1) / threads), threads, 0,
-                            stream>>>(partial, splits, s.rows, tokens, s.y,
+                            stream>>>(partial, splits, s.rows, tokens, s.bias, s.y,
+                                      reinterpret_cast<_Float16 *>(s.y16),
                                       s.y_stride != 0 ? s.y_stride : s.rows);
     }
     return hipGetLastError();
@@ -905,5 +978,5 @@ extern "C" hipError_t rf_gemm_q8_0(const rf_q4_k_segment *segment, uint32_t k, u
 extern "C" hipError_t rf_gemm_bf16(const rf_q4_k_segment *segment, uint32_t k, uint32_t tokens,
                                    uint32_t splits, float *partial, hipStream_t stream)
 {
-    return launch_gemm<bf16_block>(segment, 1, k, tokens, true, stream, splits, partial);
+    return launch_gemm<bf16_block, true>(segment, 1, k, tokens, true, stream, splits, partial);
 }
