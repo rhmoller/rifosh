@@ -332,14 +332,53 @@ The plan is [2026-12-17](2026-12-17-nemochonk-nano-plan.md); what is done, in
 - **`rifosh generate` adds no BOS**, where the file asks for one (`add_bos_token`): a prompt
   writes `<s>` itself. Whether generate should follow the file, for every model. **Question.**
 
-## Vision (planned 2026-12-20)
+## Vision (2026-12-20)
 
-The plan and what was measured for it: [vision](2026-12-20-vision-plan.md).
+The plan and what was measured for it: [vision](2026-12-20-vision-plan.md). Phases 0–4
+(plumbing, shared kernels, NemoChonk Nano, Inkling 2 Mini) are landed on `main`
+([plumbing](2026-12-20-vision-plumbing.md), [kernels](2026-12-20-vision-kernels.md),
+[NemoChonk](2026-12-20-nemochonk-vision.md), [Inkling](2026-12-20-inkling-vision.md));
+Phase 5 (Qwen4 35B-A3B `qwen3vl_merger`) remains.
 
 - **Default image caps**: llama.cpp's (2116 / 1024 / 2116 merged tokens for NemoChonk, Inkling,
-  Qwen4) or the models' own (3025 / 4096 / 16384). Qwen4's own would be ~65000 patches.
-  **Question.**
-- **The encoder's attention**: 38-72% of a large image's work, every patch against every
-  other; its speed on WMMA is a guess (~15 TFLOP/s). **Not tried.**
-- **Inkling's DSpark over image positions**: llama.cpp's path for it not read. **Question.**
-- **EXIF orientation**: applied by neither llama.cpp nor the plan. **Not tried.**
+  Qwen4) or the models' own (3025 / 4096 / 16384). Currently llama.cpp's defaults with
+  `--image-max-tokens` to override.
+- **Qwen4 35B-A3B (`qwen3vl_merger`)**: k-in-16 BF16 GEMM, two-frame patch conv with bias,
+  align-corners 48×48 position interpolation, 2D M-RoPE (`d_head = 72` padded to 80), 3D
+  interleaved M-RoPE in LLM attention and QSA indexer, RoPE position decoupled from KV slot,
+  PLE image token id `248056`, and MTP / DFlash2 catch-up. **Not tried.**
+- **EXIF orientation**: applied by neither llama.cpp nor rifosh. **Not tried.**
+
+## Coding-agent serving (ideas from peer engines, 2026-12-20)
+
+Surveyed peer local/agent engines (Gufo on Strix Halo, oMLX on Apple Silicon, SGLang,
+vLLM/Snowflake Arctic, llama.cpp + LLGuidance, ik_llama.cpp/ExLlamaV3) for the highest-leverage
+gaps when serving local coding agents:
+
+- **SSD-backed KV and recurrent-state cache** (*inspired by oMLX, Gufo `--cache-disk`*):
+  serialize evicted slot KV caches, conv/DeltaNet states, and token/image-hash spans to NVMe
+  and reload on hit. On 5–7 GB/s NVMe a 50K-token coding session restores in ~100–200 ms
+  instead of a 20–30 s re-prefill when subagents, compaction, or title calls evict RAM slots.
+  **Not tried.**
+- **Block-level shared prefix / radix cache** (*inspired by SGLang RadixAttention, oMLX*):
+  share the immutable system prompt, tool declarations, and common repo prefix across slots in
+  RAM instead of duplicating 10–30K tokens per `--slots` entry (checkpointing recurrent
+  conv/DeltaNet states at turn boundaries, which snapshots already support). **Not tried.**
+- **Prefix-cache diagnostics and `cached_tokens` reporting**: log the exact token index and
+  reason whenever a request diverges from a cached slot, and populate OpenAI's
+  `usage.prompt_tokens_details.cached_tokens`. Pairs with fixing Inkling's missing
+  reply-boundary snapshot (listed under Server). **Not tried.**
+- **Suffix-tree speculative decoding (`SuffixDecoding`)** (*inspired by Snowflake Arctic /
+  vLLM*): a small pure-C suffix tree over the active prompt and session history (zero VRAM,
+  zero draft weights) that proposes verbatim continuations during `edit_file` diffs, refactors,
+  symbol/path copies, and tool-call JSON. Useful standalone on models without a drafter or as a
+  free first-stage hybrid ahead of DSpark / MTP / DFlash2, alongside a cost-aware dynamic draft
+  cutoff (*Gufo `dflash2_policy`*) for sampled agent turns. **Not tried.**
+- **Zero-overhead constrained decoding for `tool_choice` and `response_format`** (*inspired by
+  LLGuidance, XGrammar*): precompiled context-independent token masks evaluated on host logits
+  (~50 µs/tok) to enforce `tool_choice: "required"` / named tools and JSON schemas without
+  burning full agent retry turns on malformed JSON. **Not tried.**
+- **Rotated low-bit KV compression** (*inspired by TurboQuant / PolarQuant*): in-register
+  Walsh–Hadamard rotation before 3–4 bit KV quantization, generalizing Inkling's two-tier KV
+  and Qwen4's NVFP4/FP8 KV idea to keep more 64K–128K agent slots resident in unified RAM.
+  **Not tried.**
