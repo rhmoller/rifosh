@@ -68,6 +68,7 @@ include(cmake/Analysis.cmake)
 
 enable_testing()
 
+add_subdirectory(third_party/wuffs)
 add_subdirectory(src)
 add_subdirectory(tests)
 add_subdirectory(fuzz)

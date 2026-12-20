@@ -29,6 +29,8 @@ function(rifosh_add_fuzzer name)
 endfunction()
 
 rifosh_add_fuzzer(cursor)
+rifosh_add_fuzzer(base64)
+rifosh_add_fuzzer(image)
 rifosh_add_fuzzer(tensor_file rf_tensor_file)
 rifosh_add_fuzzer(gguf)
 rifosh_add_fuzzer(tokenize)

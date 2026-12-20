@@ -51,6 +51,7 @@ if(CPPCHECK_EXE)
             "--cppcheck-build-dir=${PROJECT_BINARY_DIR}/cppcheck"
             # C only: cppcheck does not understand HIP.
             "--file-filter=*.c"
+            "-i${PROJECT_SOURCE_DIR}/third_party"
             --enable=warning,style,performance,portability
             --check-level=exhaustive
             --inline-suppr

@@ -64,6 +64,9 @@ KEPT = {
     "rf_byte_level_decode": UNIT,
     "rf_spec_backoff_ask": UNIT,
     "rf_spec_backoff_made": UNIT,
+    "rf_image_prep": ("vision image preprocessing for the three models' encoders (Phases 3-5); "
+                      "tested against llama.cpp's inp_raw in Phase 1"),
+    "rf_image_f32_free": ("frees rf_image_prep's output (Phases 3-5); tested in Phase 1"),
 }
 
 # Symbols the toolchain makes, not the source.

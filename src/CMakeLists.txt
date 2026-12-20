@@ -1,4 +1,5 @@
 add_library(rifosh_core STATIC
+    rf_base64.c
     rf_buf.c
     rf_chat.c
     rf_chat_inkling.c
@@ -10,17 +11,19 @@ add_library(rifosh_core STATIC
     rf_file.c
     rf_gguf.c
     rf_http.c
+    rf_image.c
     rf_json.c
     rf_moe.c
     rf_quant.c
     rf_qwen4_dflash_walk.c
     rf_sample.c
     rf_server.c
+    rf_sha256.c
     rf_spec.c
     rf_vocab.c
     rf_tokenizer.c)
 target_include_directories(rifosh_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
-target_link_libraries(rifosh_core PUBLIC m PRIVATE rifosh_options)
+target_link_libraries(rifosh_core PUBLIC m PRIVATE rf_wuffs rifosh_options)
 # rf_gguf.c maps files (mmap, fstat) and lets go of their pages: madvise is not POSIX, and
 # glibc's posix_madvise(POSIX_MADV_DONTNEED) does nothing. rf_server.c and rf_spec.c time
 # their work (clock_gettime).

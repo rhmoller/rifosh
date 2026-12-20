@@ -21,7 +21,7 @@ for binary in "${binaries[@]:1}"; do
     objects+=(-object "$binary")
 done
 
-common=(-instr-profile="$build/coverage.profdata" -ignore-filename-regex='/(tests|fuzz)/')
+common=(-instr-profile="$build/coverage.profdata" -ignore-filename-regex='/(tests|fuzz|third_party)/')
 
 echo
 llvm-cov report "${objects[@]}" "${common[@]}"

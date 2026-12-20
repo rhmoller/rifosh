@@ -20,6 +20,9 @@ function(rifosh_add_test name)
 endfunction()
 
 rifosh_add_test(test_rf_test test_rf_test.c)
+rifosh_add_test(test_base64 test_base64.c)
+rifosh_add_test(test_sha256 test_sha256.c)
+rifosh_add_test(test_image test_image.c)
 rifosh_add_test(test_cursor test_cursor.c)
 rifosh_add_test(test_tensor_file test_tensor_file.c)
 rifosh_add_test(test_quant test_quant.c)
@@ -88,7 +91,7 @@ add_dependencies(test_engine_toy toy_model)
 # server's own logic, in every preset. A test a group, so that they run side by side.
 find_package(Python3 COMPONENTS Interpreter)
 if(Python3_FOUND)
-    foreach(group requests caches failures connections)
+    foreach(group requests caches failures connections vision)
         add_test(NAME test_server_toy.${group} COMMAND Python3::Interpreter
             ${CMAKE_CURRENT_SOURCE_DIR}/test_server_toy.py $<TARGET_FILE:rifosh_toy>
             "${TOY_MODEL_FILE}" ${group})
