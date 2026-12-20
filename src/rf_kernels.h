@@ -185,12 +185,12 @@ struct rf_q4_k_segment {
                                      hipStream_t stream);
 
 /*
- * The same for one BF16 matrix (segment->weights: rows of k bf16 values, 16-byte aligned), the
- * weights as f16 (exact in f16's normal range). segment->bias (if not null, `rows` floats) is
- * added to each output row; outputs go to segment->y (f32) and/or segment->y16 (f16), at least
- * one non-null. With splits > 1 (up to k / 256), k is cut into that many parts, each summed by
- * its own workgroups into partial (splits x tokens x rows floats), and the parts added in order:
- * for few rows, which alone make few workgroups.
+ * The same for one BF16 matrix (segment->weights: rows of k bf16 values, k a multiple of 16,
+ * 16-byte aligned), the weights as f16 (exact in f16's normal range). segment->bias (if not null,
+ * `rows` floats) is added to each output row; outputs go to segment->y (f32) and/or segment->y16
+ * (f16), at least one non-null. With splits > 1 (up to ceil(k / 256)), k is cut into that many
+ * parts, each summed by its own workgroups into partial (splits x tokens x rows floats), and the
+ * parts added in order: for few rows, which alone make few workgroups.
  */
 [[nodiscard]] hipError_t rf_gemm_bf16(const struct rf_q4_k_segment *segment, uint32_t k,
                                       uint32_t tokens, uint32_t splits, float *partial,

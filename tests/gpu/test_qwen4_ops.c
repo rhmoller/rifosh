@@ -2783,3 +2783,84 @@ RF_TEST(ple_gate_scores_each_stream_and_gates_the_value)
     free(query);
     free(gated);
 }
+
+RF_TEST(mrope_matches_interleaved_3d_reference)
+{
+    require_gpu();
+    enum {
+        HEADS = 4,
+        DIM = 256,
+        ROPE_DIMS = 64,
+        TOKENS = 6,
+        SEC_Y = 11,
+        SEC_X = 10,
+        TOTAL = TOKENS * HEADS * DIM
+    };
+    const float base = 10000000.0f;
+    uint64_t state = 91;
+    float *x = zalloc(TOTAL * sizeof *x);
+    for (size_t i = 0; i < TOTAL; i++) {
+        x[i] = random_float(&state, 2.0f);
+    }
+    const struct rf_qwen4_mpos mpos[TOKENS] = {{4, 4, 4}, {4, 4, 5}, {4, 4, 6},
+                                               {4, 5, 4}, {4, 5, 5}, {7, 7, 7}};
+    float *dx = upload(x, TOTAL * sizeof *x);
+    struct rf_qwen4_mpos *dmpos = upload(mpos, sizeof mpos);
+    RF_CHECK(RF_HIP_CHECK(
+        rf_qwen4_mrope(dx, HEADS, DIM, ROPE_DIMS, dmpos, SEC_Y, SEC_X, TOKENS, base, nullptr)));
+    float *got = zalloc(TOTAL * sizeof *got);
+    if (download(got, dx, TOTAL * sizeof *got)) {
+        double *want = zalloc(TOTAL * sizeof *want);
+        const double theta_scale = pow((double)base, -2.0 / (double)ROPE_DIMS);
+        for (size_t t = 0; t < TOKENS; t++) {
+            for (size_t h = 0; h < HEADS; h++) {
+                const size_t base_i = (t * HEADS + h) * DIM;
+                for (size_t d = 0; d < DIM; d++) {
+                    want[base_i + d] = (double)x[base_i + d];
+                }
+                for (uint32_t i = 0; i < ROPE_DIMS / 2; i++) {
+                    uint32_t p = mpos[t].t;
+                    if (i % 3 == 1) {
+                        p = mpos[t].y;
+                    } else if (i % 3 == 2 && i < 3 * SEC_X) {
+                        p = mpos[t].x;
+                    }
+                    const double ang = (double)p * pow(theta_scale, (double)i);
+                    const double c = cos(ang);
+                    const double s = sin(ang);
+                    const double x0 = (double)x[base_i + i];
+                    const double x1 = (double)x[base_i + i + ROPE_DIMS / 2];
+                    want[base_i + i] = x0 * c - x1 * s;
+                    want[base_i + i + ROPE_DIMS / 2] = x0 * s + x1 * c;
+                }
+            }
+        }
+        RF_CHECK(near_doubles(got, want, TOTAL));
+        free(want);
+    }
+    /* When t == y == x, rf_qwen4_mrope matches rf_qwen4_rope bit-for-bit */
+    const struct rf_qwen4_mpos diag[2] = {{13, 13, 13}, {14, 14, 14}};
+    float *d1 = upload(x, (size_t)2 * HEADS * DIM * sizeof *x);
+    float *d2 = upload(x, (size_t)2 * HEADS * DIM * sizeof *x);
+    struct rf_qwen4_mpos *ddiag = upload(diag, sizeof diag);
+    RF_CHECK(RF_HIP_CHECK(rf_qwen4_rope(d1, HEADS, DIM, ROPE_DIMS, 13, 1, 2, base, nullptr)));
+    RF_CHECK(RF_HIP_CHECK(
+        rf_qwen4_mrope(d2, HEADS, DIM, ROPE_DIMS, ddiag, SEC_Y, SEC_X, 2, base, nullptr)));
+    float *g1 = zalloc((size_t)2 * HEADS * DIM * sizeof *g1);
+    float *g2 = zalloc((size_t)2 * HEADS * DIM * sizeof *g2);
+    if (download(g1, d1, (size_t)2 * HEADS * DIM * sizeof *g1) &&
+        download(g2, d2, (size_t)2 * HEADS * DIM * sizeof *g2)) {
+        RF_CHECK_MEM_EQ(g1, g2, (size_t)2 * HEADS * DIM * sizeof *g1);
+    }
+    RF_CHECK(rf_qwen4_mrope(nullptr, HEADS, DIM, ROPE_DIMS, dmpos, SEC_Y, SEC_X, TOKENS, base,
+                            nullptr) == hipErrorInvalidValue);
+    free(g2);
+    free(g1);
+    release(ddiag);
+    release(d2);
+    release(d1);
+    free(got);
+    release(dmpos);
+    release(dx);
+    free(x);
+}

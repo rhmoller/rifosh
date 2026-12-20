@@ -51,12 +51,47 @@ __device__ void rope_row(float *row, uint32_t dims, uint32_t pos, float theta_sc
     row[i + half] = x0 * s + x1 * c;
 }
 
+// 3D interleaved M-RoPE (GGML_ROPE_TYPE_IMROPE) on a head's row in place.
+__device__ void mrope_row(float *row, uint32_t dims, rf_qwen4_mpos mp, uint32_t sec_y,
+                          uint32_t sec_x, float theta_scale)
+{
+    const unsigned i = threadIdx.x;
+    const unsigned half = dims / 2;
+    if (i >= half) {
+        return;
+    }
+    uint32_t pos = mp.t;
+    if (i % 3 == 1 && i < 3 * sec_y) {
+        pos = mp.y;
+    } else if (i % 3 == 2 && i < 3 * sec_x) {
+        pos = mp.x;
+    }
+    float theta = static_cast<float>(pos);
+    for (unsigned t = 0; t < i; t++) {
+        theta *= theta_scale;
+    }
+    const float c = cosf(theta);
+    const float s = sinf(theta);
+    const float x0 = row[i];
+    const float x1 = row[i + half];
+    row[i] = x0 * c - x1 * s;
+    row[i + half] = x0 * s + x1 * c;
+}
+
 // Workgroup (head, token).
 __global__ void rope_kernel(float *x, uint32_t heads, uint32_t head_dim, uint32_t dims,
                             uint32_t pos, uint32_t pos_step, float theta_scale)
 {
     rope_row(x + (static_cast<size_t>(blockIdx.y) * heads + blockIdx.x) * head_dim, dims,
              pos + blockIdx.y * pos_step, theta_scale);
+}
+
+__global__ void mrope_kernel(float *x, uint32_t heads, uint32_t head_dim, uint32_t dims,
+                             const rf_qwen4_mpos *mpos, uint32_t sec_y, uint32_t sec_x,
+                             float theta_scale)
+{
+    mrope_row(x + (static_cast<size_t>(blockIdx.y) * heads + blockIdx.x) * head_dim, dims,
+              mpos[blockIdx.y], sec_y, sec_x, theta_scale);
 }
 
 // rf_qwen4_attention_prep. Workgroup (row, token), a thread a dimension: the query heads, then
@@ -89,7 +124,11 @@ __global__ __launch_bounds__(threads) void attention_prep_kernel(rf_qwen4_attent
     }
     norm_values(v, a.dim, key ? a.k_norm : a.q_norm, a.eps, 1.0f, out);
     __syncthreads();
-    rope_row(out, a.rope_dims, a.pos + static_cast<uint32_t>(t), theta_scale);
+    if (a.mpos != nullptr) {
+        mrope_row(out, a.rope_dims, a.mpos[t], a.mrope_sec_y, a.mrope_sec_x, theta_scale);
+    } else {
+        rope_row(out, a.rope_dims, a.pos + static_cast<uint32_t>(t), theta_scale);
+    }
     if (!key) {
         return;
     }
@@ -653,6 +692,22 @@ extern "C" hipError_t rf_qwen4_rope(float *x, uint32_t heads, uint32_t head_dim,
     const float theta_scale = powf(base, -2.0f / static_cast<float>(dims));
     rope_kernel<<<dim3(heads, tokens), threads, 0, stream>>>(x, heads, head_dim, dims, pos,
                                                              pos_step, theta_scale);
+    return hipGetLastError();
+}
+
+extern "C" hipError_t rf_qwen4_mrope(float *x, uint32_t heads, uint32_t head_dim, uint32_t dims,
+                                     const rf_qwen4_mpos *mpos, uint32_t sec_y, uint32_t sec_x,
+                                     uint32_t tokens, float base, hipStream_t stream)
+{
+    if (x == nullptr || mpos == nullptr || dims % 2 != 0 || dims > head_dim || dims > 2 * threads) {
+        return hipErrorInvalidValue;
+    }
+    if (heads == 0 || dims == 0 || tokens == 0) {
+        return hipSuccess;
+    }
+    const float theta_scale = powf(base, -2.0f / static_cast<float>(dims));
+    mrope_kernel<<<dim3(heads, tokens), threads, 0, stream>>>(x, heads, head_dim, dims, mpos, sec_y,
+                                                              sec_x, theta_scale);
     return hipGetLastError();
 }
 

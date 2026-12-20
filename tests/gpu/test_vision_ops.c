@@ -721,3 +721,179 @@ RF_TEST(vision_rope_2d_matches_reference)
     release(dp);
     release(dx);
 }
+
+static size_t check_im2col_2x2_row(const float *chw, const uint16_t *got, uint32_t width,
+                                   uint32_t height, uint32_t patch, uint32_t k_pad, uint32_t row,
+                                   uint32_t py, uint32_t px)
+{
+    const uint32_t k_real = 3 * patch * patch;
+    const size_t plane = (size_t)width * height;
+    size_t bad = 0;
+    for (uint32_t i = 0; i < k_pad; i++) {
+        float want = 0.0f;
+        if (i < k_real) {
+            const uint32_t c = i / (patch * patch);
+            const uint32_t rem = i % (patch * patch);
+            const size_t y = (size_t)py * patch + rem / patch;
+            const size_t x = (size_t)px * patch + rem % patch;
+            want = chw[c * plane + y * width + x];
+        }
+        bad += got[(size_t)row * k_pad + i] != rf_float_to_half(want);
+    }
+    return bad;
+}
+
+RF_TEST(vision_im2col_2x2_matches_reference)
+{
+    require_gpu();
+    const uint32_t patch = 16;
+    const uint32_t nx = 6;
+    const uint32_t ny = 4;
+    const uint32_t width = nx * patch;
+    const uint32_t height = ny * patch;
+    const uint32_t k_pad = 784;
+    const size_t chw_n = (size_t)3 * width * height;
+    const uint32_t n_patches = nx * ny;
+    float *chw = random_f32(chw_n, 811, 2.0f);
+    float *d_chw = to_device(chw, chw_n * sizeof *chw);
+    uint16_t *d_out = to_device(nullptr, (size_t)n_patches * k_pad * sizeof(uint16_t));
+    RF_CHECK(
+        RF_HIP_CHECK(rf_vision_im2col_2x2_f16(d_chw, width, height, patch, k_pad, d_out, nullptr)));
+    uint16_t *got = zalloc((size_t)n_patches * k_pad * sizeof *got);
+    from_device(got, d_out, (size_t)n_patches * k_pad * sizeof *got);
+    size_t bad = 0;
+    const uint32_t pw = nx / 2;
+    const uint32_t ph = ny / 2;
+    for (uint32_t ty = 0; ty < ph; ty++) {
+        for (uint32_t tx = 0; tx < pw; tx++) {
+            for (uint32_t dy = 0; dy < 2; dy++) {
+                for (uint32_t dx = 0; dx < 2; dx++) {
+                    const uint32_t row = ((ty * pw + tx) * 2 + dy) * 2 + dx;
+                    bad += check_im2col_2x2_row(chw, got, width, height, patch, k_pad, row,
+                                                ty * 2 + dy, tx * 2 + dx);
+                }
+            }
+        }
+    }
+    RF_CHECK_UINT_EQ(bad, 0);
+    expect_refused(rf_vision_im2col_2x2_f16(d_chw, patch, height, patch, k_pad, d_out, nullptr));
+    free(got);
+    release(d_out);
+    release(d_chw);
+    free(chw);
+}
+
+static size_t check_qkv_rope_head(const float *src, size_t embd, int32_t py, int32_t px,
+                                  uint32_t dim, uint32_t dim_pad, double theta_scale,
+                                  const uint16_t *gq, const uint16_t *gk, const uint16_t *gv,
+                                  const uint16_t *gu)
+{
+    const uint32_t half = dim / 2;
+    const uint32_t quarter = half / 2;
+    size_t bad = 0;
+    for (uint32_t d = 0; d < dim_pad; d++) {
+        if (d >= dim) {
+            bad += gq[d] != 0 || gk[d] != 0 || gv[d] != 0;
+            continue;
+        }
+        const uint16_t wv = rf_float_to_half(src[2 * embd + d]);
+        bad += gv[d] != wv || gu[d] != wv;
+        const bool upper = d >= half;
+        const uint32_t ic = upper ? d - half : d;
+        const bool use_x = ic >= quarter;
+        const uint32_t p = use_x ? ic - quarter : ic;
+        const double ang = (double)(use_x ? px : py) * pow(theta_scale, (double)p);
+        const double c = cos(ang);
+        const double s = sin(ang);
+        const double wq = upper ? (double)src[ic] * s + (double)src[ic + half] * c
+                                : (double)src[ic] * c - (double)src[ic + half] * s;
+        const double wk = upper ? (double)src[embd + ic] * s + (double)src[embd + ic + half] * c
+                                : (double)src[embd + ic] * c - (double)src[embd + ic + half] * s;
+        bad += fabs((double)rf_half_to_float(gq[d]) - wq) > 2e-3;
+        bad += fabs((double)rf_half_to_float(gk[d]) - wk) > 2e-3;
+    }
+    return bad;
+}
+
+RF_TEST(vision_qkv_rope_pad_and_unpad_match_reference)
+{
+    require_gpu();
+    const uint32_t tokens = 24;
+    const uint32_t heads = 16;
+    const uint32_t dim = 72;
+    const uint32_t dim_pad = 80;
+    const float theta = 10000.0f;
+    const size_t embd = (size_t)heads * dim;
+    const size_t qkv_n = (size_t)tokens * 3 * embd;
+    const size_t pad_n = (size_t)tokens * heads * dim_pad;
+    float *qkv = random_f32(qkv_n, 821, 2.0f);
+    int32_t *pos_y = zalloc(tokens * sizeof *pos_y);
+    int32_t *pos_x = zalloc(tokens * sizeof *pos_x);
+    for (uint32_t t = 0; t < tokens; t++) {
+        pos_y[t] = (int32_t)(t / 6);
+        pos_x[t] = (int32_t)(t % 6);
+    }
+    float *d_qkv = to_device(qkv, qkv_n * sizeof *qkv);
+    int32_t *d_py = to_device(pos_y, tokens * sizeof *pos_y);
+    int32_t *d_px = to_device(pos_x, tokens * sizeof *pos_x);
+    uint16_t *d_q16 = to_device(nullptr, pad_n * sizeof(uint16_t));
+    uint16_t *d_k16 = to_device(nullptr, pad_n * sizeof(uint16_t));
+    uint16_t *d_v16 = to_device(nullptr, pad_n * sizeof(uint16_t));
+    uint16_t *d_unpad = to_device(nullptr, (size_t)tokens * embd * sizeof(uint16_t));
+    const struct rf_vision_qkv_rope_pad_args args = {
+        .qkv = d_qkv,
+        .pos_y = d_py,
+        .pos_x = d_px,
+        .tokens = tokens,
+        .heads = heads,
+        .dim = dim,
+        .dim_pad = dim_pad,
+        .theta = theta,
+        .q16 = d_q16,
+        .k16 = d_k16,
+        .v16 = d_v16,
+    };
+    RF_CHECK(RF_HIP_CHECK(rf_vision_qkv_rope_pad_f16(&args, nullptr)));
+    RF_CHECK(
+        RF_HIP_CHECK(rf_vision_unpad_f16(d_v16, tokens * heads, dim_pad, dim, d_unpad, nullptr)));
+    uint16_t *got_q = zalloc(pad_n * sizeof *got_q);
+    uint16_t *got_k = zalloc(pad_n * sizeof *got_k);
+    uint16_t *got_v = zalloc(pad_n * sizeof *got_v);
+    uint16_t *got_u = zalloc((size_t)tokens * embd * sizeof *got_u);
+    from_device(got_q, d_q16, pad_n * sizeof *got_q);
+    from_device(got_k, d_k16, pad_n * sizeof *got_k);
+    from_device(got_v, d_v16, pad_n * sizeof *got_v);
+    from_device(got_u, d_unpad, (size_t)tokens * embd * sizeof *got_u);
+
+    const double theta_scale = pow((double)theta, -4.0 / (double)dim);
+    size_t bad = 0;
+    for (uint32_t t = 0; t < tokens; t++) {
+        for (uint32_t h = 0; h < heads; h++) {
+            const float *src = qkv + (size_t)t * 3 * embd + (size_t)h * dim;
+            const size_t dst = ((size_t)t * heads + h) * dim_pad;
+            const size_t udst = ((size_t)t * heads + h) * dim;
+            bad += check_qkv_rope_head(src, embd, pos_y[t], pos_x[t], dim, dim_pad, theta_scale,
+                                       got_q + dst, got_k + dst, got_v + dst, got_u + udst);
+        }
+    }
+    RF_CHECK_UINT_EQ(bad, 0);
+    expect_refused(rf_vision_unpad_f16(d_v16, tokens * heads, 64, 72, d_unpad, nullptr));
+    struct rf_vision_qkv_rope_pad_args bad_args = args;
+    bad_args.dim = 70;
+    expect_refused(rf_vision_qkv_rope_pad_f16(&bad_args, nullptr));
+
+    free(got_u);
+    free(got_v);
+    free(got_k);
+    free(got_q);
+    release(d_unpad);
+    release(d_v16);
+    release(d_k16);
+    release(d_q16);
+    release(d_px);
+    release(d_py);
+    release(d_qkv);
+    free(pos_x);
+    free(pos_y);
+    free(qkv);
+}

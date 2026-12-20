@@ -31,15 +31,26 @@ uint32_t groups_for(uint32_t n)
 // --- Padded patch im2col ---------------------------------------------------------------------
 
 // One workgroup per patch: copies 3 x patch x patch from planar CHW into f16, zero-padded to
-// k_padded.
+// k_padded. When block_2x2 is true, row p is mapped to patch (ty*2+dy, tx*2+dx) in 2x2 block order.
+template <bool block_2x2>
 __global__ __launch_bounds__(threads) void im2col_f16_kernel(const float *chw, uint32_t width,
                                                              uint32_t height, uint32_t patch,
                                                              uint32_t k_padded, _Float16 *out16)
 {
     const uint32_t nx = width / patch;
     const uint32_t p = blockIdx.x;
-    const uint32_t py = p / nx;
-    const uint32_t px = p % nx;
+    uint32_t py = 0;
+    uint32_t px = 0;
+    if constexpr (block_2x2) {
+        const uint32_t pw = nx / 2;
+        const uint32_t blk = p / 4;
+        const uint32_t sub = p % 4;
+        py = (blk / pw) * 2 + (sub / 2);
+        px = (blk % pw) * 2 + (sub & 1U);
+    } else {
+        py = p / nx;
+        px = p % nx;
+    }
     const uint32_t pp = patch * patch;
     const uint32_t k_real = 3 * pp;
     const size_t plane = static_cast<size_t>(width) * height;
@@ -369,6 +380,69 @@ __global__ __launch_bounds__(threads) void rope_2d_kernel(const float *x, const 
     }
 }
 
+// Fused QKV unpack + 2D NeoX vision M-RoPE + dim->dim_pad f16 output (one thread per head dim_pad).
+__global__ __launch_bounds__(threads) void qkv_rope_pad_f16_kernel(rf_vision_qkv_rope_pad_args a,
+                                                                   float theta_scale)
+{
+    const size_t total = static_cast<size_t>(a.tokens) * a.heads * a.dim_pad;
+    const size_t idx = static_cast<size_t>(blockIdx.x) * threads + threadIdx.x;
+    if (idx >= total) {
+        return;
+    }
+    const uint32_t d = static_cast<uint32_t>(idx % a.dim_pad);
+    const size_t row = idx / a.dim_pad;
+    const uint32_t token = static_cast<uint32_t>(row / a.heads);
+    const uint32_t head = static_cast<uint32_t>(row % a.heads);
+    auto *q16 = reinterpret_cast<_Float16 *>(a.q16);
+    auto *k16 = reinterpret_cast<_Float16 *>(a.k16);
+    auto *v16 = reinterpret_cast<_Float16 *>(a.v16);
+    if (d >= a.dim) {
+        q16[idx] = 0.0f16;
+        k16[idx] = 0.0f16;
+        v16[idx] = 0.0f16;
+        return;
+    }
+    const size_t embd = static_cast<size_t>(a.heads) * a.dim;
+    const float *base =
+        a.qkv + static_cast<size_t>(token) * 3 * embd + static_cast<size_t>(head) * a.dim;
+    v16[idx] = static_cast<_Float16>(base[2 * embd + d]);
+
+    const uint32_t half = a.dim / 2;
+    const uint32_t quarter = half / 2;
+    const bool upper = d >= half;
+    const uint32_t ic = upper ? d - half : d;
+    const bool use_x = ic >= quarter;
+    const uint32_t p = use_x ? ic - quarter : ic;
+    float angle = static_cast<float>(use_x ? a.pos_x[token] : a.pos_y[token]);
+    for (uint32_t step = 0; step < p; step++) {
+        angle *= theta_scale;
+    }
+    const float c = cosf(angle);
+    const float s = sinf(angle);
+
+    const float q0 = base[ic];
+    const float q1 = base[ic + half];
+    q16[idx] = static_cast<_Float16>(upper ? q0 * s + q1 * c : q0 * c - q1 * s);
+
+    const float k0 = base[embd + ic];
+    const float k1 = base[embd + ic + half];
+    k16[idx] = static_cast<_Float16>(upper ? k0 * s + k1 * c : k0 * c - k1 * s);
+}
+
+__global__ __launch_bounds__(threads) void unpad_f16_kernel(const uint16_t *src, uint32_t rows,
+                                                            uint32_t dim_pad, uint32_t dim,
+                                                            uint16_t *dst)
+{
+    const size_t total = static_cast<size_t>(rows) * dim;
+    const size_t idx = static_cast<size_t>(blockIdx.x) * threads + threadIdx.x;
+    if (idx >= total) {
+        return;
+    }
+    const size_t r = idx / dim;
+    const uint32_t c = static_cast<uint32_t>(idx % dim);
+    dst[idx] = src[r * dim_pad + c];
+}
+
 } // namespace
 
 extern "C" hipError_t rf_vision_im2col_f16(const float *chw, uint32_t width, uint32_t height,
@@ -387,7 +461,29 @@ extern "C" hipError_t rf_vision_im2col_f16(const float *chw, uint32_t width, uin
     if (n_patches > grid_max) {
         return hipErrorInvalidValue;
     }
-    im2col_f16_kernel<<<static_cast<uint32_t>(n_patches), threads, 0, stream>>>(
+    im2col_f16_kernel<false><<<static_cast<uint32_t>(n_patches), threads, 0, stream>>>(
+        chw, width, height, patch, k_padded, reinterpret_cast<_Float16 *>(out16));
+    return hipGetLastError();
+}
+
+extern "C" hipError_t rf_vision_im2col_2x2_f16(const float *chw, uint32_t width, uint32_t height,
+                                               uint32_t patch, uint32_t k_padded, uint16_t *out16,
+                                               hipStream_t stream)
+{
+    if (chw == nullptr || out16 == nullptr || patch == 0 || width == 0 || height == 0 ||
+        width % (2 * patch) != 0 || height % (2 * patch) != 0 || k_padded % 4 != 0 ||
+        !aligned8(out16)) {
+        return hipErrorInvalidValue;
+    }
+    const size_t k_real = static_cast<size_t>(3) * patch * patch;
+    if (k_padded < k_real) {
+        return hipErrorInvalidValue;
+    }
+    const size_t n_patches = static_cast<size_t>(width / patch) * (height / patch);
+    if (n_patches > grid_max) {
+        return hipErrorInvalidValue;
+    }
+    im2col_f16_kernel<true><<<static_cast<uint32_t>(n_patches), threads, 0, stream>>>(
         chw, width, height, patch, k_padded, reinterpret_cast<_Float16 *>(out16));
     return hipGetLastError();
 }
@@ -533,5 +629,47 @@ extern "C" hipError_t rf_rope_2d(const float *x, const int32_t *pos_a, const int
     rope_2d_kernel<<<static_cast<uint32_t>(blocks), threads, 0, stream>>>(
         x, pos_a, pos_b, tokens, heads, dim, theta_scale, freq_scale_odd, y,
         reinterpret_cast<_Float16 *>(y16));
+    return hipGetLastError();
+}
+
+extern "C" hipError_t rf_vision_qkv_rope_pad_f16(const rf_vision_qkv_rope_pad_args *args,
+                                                 hipStream_t stream)
+{
+    if (args == nullptr || args->qkv == nullptr || args->pos_y == nullptr ||
+        args->pos_x == nullptr || args->q16 == nullptr || args->k16 == nullptr ||
+        args->v16 == nullptr || args->heads == 0 || args->dim == 0 || args->dim % 4 != 0 ||
+        args->dim_pad < args->dim || !(args->theta > 0.0f)) {
+        return hipErrorInvalidValue;
+    }
+    if (args->tokens == 0) {
+        return hipSuccess;
+    }
+    const size_t total = static_cast<size_t>(args->tokens) * args->heads * args->dim_pad;
+    const size_t blocks = (total + threads - 1) / threads;
+    if (blocks > UINT32_MAX) {
+        return hipErrorInvalidValue;
+    }
+    const float theta_scale = powf(args->theta, -4.0f / static_cast<float>(args->dim));
+    qkv_rope_pad_f16_kernel<<<static_cast<uint32_t>(blocks), threads, 0, stream>>>(*args,
+                                                                                   theta_scale);
+    return hipGetLastError();
+}
+
+extern "C" hipError_t rf_vision_unpad_f16(const uint16_t *src, uint32_t rows, uint32_t dim_pad,
+                                          uint32_t dim, uint16_t *dst, hipStream_t stream)
+{
+    if (src == nullptr || dst == nullptr || dim == 0 || dim_pad < dim) {
+        return hipErrorInvalidValue;
+    }
+    if (rows == 0) {
+        return hipSuccess;
+    }
+    const size_t total = static_cast<size_t>(rows) * dim;
+    const size_t blocks = (total + threads - 1) / threads;
+    if (blocks > UINT32_MAX) {
+        return hipErrorInvalidValue;
+    }
+    unpad_f16_kernel<<<static_cast<uint32_t>(blocks), threads, 0, stream>>>(src, rows, dim_pad, dim,
+                                                                            dst);
     return hipGetLastError();
 }

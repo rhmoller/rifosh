@@ -57,6 +57,16 @@ struct rf_vision_attention_args {
                                               hipStream_t stream);
 
 /*
+ * Same as rf_vision_im2col_f16, but emits patch rows in 2x2 spatial-block order (matching
+ * qwen3vl's temporal-merge + spatial-merge layout): row ((ty * (nx / 2) + tx) * 2 + dy) * 2 + dx
+ * holds patch (py = ty * 2 + dy, px = tx * 2 + dx). width and height must be positive multiples
+ * of 2 * patch.
+ */
+[[nodiscard]] hipError_t rf_vision_im2col_2x2_f16(const float *chw, uint32_t width, uint32_t height,
+                                                  uint32_t patch, uint32_t k_padded,
+                                                  uint16_t *out16, hipStream_t stream);
+
+/*
  * Spatial 2x2 merge of an (ny * nx) x dim f32 grid into ((ny / 2) * (nx / 2)) x (4 * dim) f16
  * rows. nx and ny must be positive even integers; dim > 0.
  * - channel_first = true (Pixtral F.unfold): column (c * 2 + dy) * 2 + dx
@@ -134,6 +144,37 @@ struct rf_vision_attention_args {
 [[nodiscard]] hipError_t rf_rope_2d(const float *x, const int32_t *pos_a, const int32_t *pos_b,
                                     uint32_t tokens, uint32_t heads, uint32_t dim, float theta,
                                     bool interleaved, float *y, uint16_t *y16, hipStream_t stream);
+
+/*
+ * Unpacks fused QKV (tokens x 3 x heads x dim f32), applies 2D NeoX vision M-RoPE
+ * (GGML_ROPE_TYPE_VISION: pairs (ic, ic + dim/2), first quarter [0, dim/4) by pos_y, second
+ * quarter [dim/4, dim/2) by pos_x, independent frequencies theta^(-4*p/dim)) to Q and K, and
+ * writes Q, K, V as f16 into (tokens x heads x dim_pad) with [dim, dim_pad) zeroed.
+ * dim must be a positive multiple of 4; dim_pad >= dim; theta > 0.
+ */
+struct rf_vision_qkv_rope_pad_args {
+    const float *qkv;
+    const int32_t *pos_y;
+    const int32_t *pos_x;
+    uint32_t tokens;
+    uint32_t heads;
+    uint32_t dim;
+    uint32_t dim_pad;
+    float theta;
+    uint16_t *q16;
+    uint16_t *k16;
+    uint16_t *v16;
+};
+
+[[nodiscard]] hipError_t rf_vision_qkv_rope_pad_f16(const struct rf_vision_qkv_rope_pad_args *args,
+                                                    hipStream_t stream);
+
+/*
+ * Unpads `rows` f16 rows from stride `dim_pad` down to contiguous stride `dim` (dim <= dim_pad).
+ * Used after rf_vision_attention on padded head dims (e.g. Qwen4 ViT 80 -> 72).
+ */
+[[nodiscard]] hipError_t rf_vision_unpad_f16(const uint16_t *src, uint32_t rows, uint32_t dim_pad,
+                                             uint32_t dim, uint16_t *dst, hipStream_t stream);
 
 #ifdef __cplusplus
 }

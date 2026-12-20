@@ -439,10 +439,18 @@ RF_TEST(bf16_gemm_supports_bias_and_f16_output)
     check_gemm_bf16_epilogue(130, 256, 17, 1, true, false, true);
     check_gemm_bf16_epilogue(64, 768, 9, 3, true, true, true);
     check_gemm_bf16_epilogue(260, 512, 50, 2, false, false, true);
+    /* k in multiples of 16 (not 256): Qwen4 ViT shapes and awkward sizes */
+    check_gemm_bf16_epilogue(33, 16, 5, 1, true, true, true);
+    check_gemm_bf16_epilogue(64, 48, 17, 1, true, false, true);
+    check_gemm_bf16_epilogue(130, 240, 49, 1, false, true, false);
+    check_gemm_bf16_epilogue(260, 272, 50, 2, true, true, true);
+    check_gemm_bf16_epilogue(144, 1152, 52, 1, true, true, false);
+    check_gemm_bf16_epilogue(64, 4304, 19, 2, true, true, true);
     uint8_t *w = to_device(nullptr, 512);
     uint16_t *x16 = to_device(nullptr, 256 * sizeof(uint16_t));
     const struct rf_q4_k_segment no_out = {.weights = w, .x16 = x16, .rows = 4};
     RF_CHECK(rf_gemm_bf16(&no_out, 256, 1, 1, nullptr, nullptr) == hipErrorInvalidValue);
+    RF_CHECK(rf_gemm_bf16(&no_out, 24, 1, 1, nullptr, nullptr) == hipErrorInvalidValue);
     release(x16);
     release(w);
 }

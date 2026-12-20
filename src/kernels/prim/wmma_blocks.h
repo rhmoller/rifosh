@@ -394,6 +394,15 @@ class bf16_block
         }
     }
 
+    // First n_frags (<= 16) fragments of 16 weights each, for BF16 k in multiples of 16.
+    template <typename F>
+    __device__ void each2_n(const bf16_block &other, unsigned n_frags, F f) const
+    {
+        for (unsigned j = 0; j < n_frags; j++) {
+            f(fragment(j), other.fragment(j), 16 * j);
+        }
+    }
+
     static constexpr unsigned bytes = 512;
     // Qwen4's mixers' down has 260 rows, 4 in its second tile: waves past the rows skip their
     // products. Not for the other formats, whose rows fill their tiles (and with the branch

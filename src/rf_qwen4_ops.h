@@ -273,6 +273,27 @@ struct rf_qwen4_delta_args {
                                        uint32_t pos, uint32_t pos_step, uint32_t tokens, float base,
                                        hipStream_t stream);
 
+/* 3D M-RoPE position (temporal, height/y, width/x) for a token or QSA pooled block. */
+struct rf_qwen4_mpos {
+    uint32_t t;
+    uint32_t y;
+    uint32_t x;
+};
+
+/*
+ * 3D interleaved M-RoPE (GGML_ROPE_TYPE_IMROPE, sections [11, 11, 10, 0] for Qwen4), in place
+ * on the first dims (even, up to 256) of `heads` heads of head_dim, token t at mpos[t].
+ * For pair i < dims / 2:
+ *   i % 3 == 1 && i < 3 * sec_y -> mpos[t].y
+ *   i % 3 == 2 && i < 3 * sec_x -> mpos[t].x
+ *   otherwise                   -> mpos[t].t
+ * When mpos[t].t == mpos[t].y == mpos[t].x, identical to rf_qwen4_rope.
+ */
+[[nodiscard]] hipError_t rf_qwen4_mrope(float *x, uint32_t heads, uint32_t head_dim, uint32_t dims,
+                                        const struct rf_qwen4_mpos *mpos, uint32_t sec_y,
+                                        uint32_t sec_x, uint32_t tokens, float base,
+                                        hipStream_t stream);
+
 /*
  * What a pass's attention needs of its projections, in one launch, with the bits of the calls
  * it stands for. For token t, at position pos + t:
@@ -299,6 +320,9 @@ struct rf_qwen4_attention_prep_args {
     uint32_t dim;
     uint32_t rope_dims;
     uint32_t pos;
+    const struct rf_qwen4_mpos *mpos; /* optional: 3D interleaved M-RoPE positions (tokens) */
+    uint32_t mrope_sec_y;
+    uint32_t mrope_sec_x;
     uint32_t tokens;
     float eps;
     float rope_base;
