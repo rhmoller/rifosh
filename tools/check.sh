@@ -182,6 +182,10 @@ model_default RIFOSH_NEMOCHONK -f "$nemochonk/NemoChonk-Nano-95B-A7B-Preview-MXF
 model_default RIFOSH_NEMOCHONK_GOLDEN_DIR -d "$nemochonk/golden/cpu-france"
 model_default RIFOSH_NEMOCHONK_MTP -f "$nemochonk/mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf"
 model_default RIFOSH_NEMOCHONK_MTP_GOLDEN_DIR -d "$nemochonk/golden/cpu-france-mtp"
+model_default RIFOSH_NEMOCHONK_MMPROJ -f \
+    "$nemochonk/mmproj/mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf"
+model_default RIFOSH_NEMOCHONK_VISION_EXACT_DIR -d "$nemochonk/golden/cpu-vision-exact"
+model_default RIFOSH_NEMOCHONK_VISION_RESIZE_DIR -d "$nemochonk/golden/cpu-vision-resize"
 
 results=()
 failed=0

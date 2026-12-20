@@ -11,9 +11,11 @@
 #include "rf_engine_model.h"
 
 #include "rf_chat.h"
+#include "rf_image.h"
 #include "rf_nemochonk.h"
 #include "rf_nemochonk_forward.h"
 #include "rf_nemochonk_spec.h"
+#include "rf_nemochonk_vision.h"
 #include "rf_spec.h"
 #include "rf_tokenizer.h"
 
@@ -33,6 +35,7 @@ enum {
 struct nemochonk {
     struct rf_nemochonk_model *m;
     struct rf_nemochonk_forward *f;
+    struct rf_nemochonk_vision *v;
 };
 
 /* The family's state, the engine's impl: its handles (pointers) are used, never replaced. */
@@ -83,6 +86,10 @@ static bool open_model(struct rf_engine *e, char *error, size_t error_size)
     if (e->o.draft != nullptr && !rf_nemochonk_load_drafter(n->m, e->o.draft, error, error_size)) {
         return false;
     }
+    if (e->o.mmproj != nullptr &&
+        !rf_nemochonk_vision_load(e->o.mmproj, e->o.image_max_tokens, &n->v, error, error_size)) {
+        return false;
+    }
     e->gguf = &n->m->gguf;
     e->vocab = RF_NEMOCHONK_VOCAB;
     if (!rf_tokenizer_load(e->gguf, &e->tokenizer, error, error_size)) {
@@ -108,6 +115,8 @@ static bool open_model(struct rf_engine *e, char *error, size_t error_size)
     e->sample_rows = drafter ? RF_SPEC_BATCH_MAX : 0;
     e->snapshots = true;
     e->sequences = rf_nemochonk_forward_sequences(n->f);
+    e->vision = n->v != nullptr;
+    e->vision_embd = n->v != nullptr ? RF_NEMOCHONK_HIDDEN : 0;
     e->reply_header = find(&e->tokenizer, "[/INST]");
     if (e->reply_header < 0) {
         return fail(error, error_size, "the model's chat tokens are missing");
@@ -119,6 +128,7 @@ static void close_model(void *impl)
 {
     struct nemochonk *n = impl;
     if (n != nullptr) {
+        rf_nemochonk_vision_free(n->v);
         rf_nemochonk_forward_free(n->f);
         rf_nemochonk_free(n->m);
         free(n);
@@ -178,6 +188,48 @@ static bool clone(void *impl, uint32_t from)
     return rf_nemochonk_forward_clone(of(impl)->f, from);
 }
 
+static bool encode_image(void *impl, const struct rf_image_rgb *img, rf_encode_progress_fn progress,
+                         void *ctx, struct rf_vision_image *out, bool *cancelled)
+{
+    const struct nemochonk *n = of(impl);
+    if (n->v == nullptr) {
+        return false;
+    }
+    bool did_cancel = false;
+    if (!rf_nemochonk_vision_encode(n->v, img, progress, ctx, nullptr, nullptr, &out->embd,
+                                    &out->n_tokens, &did_cancel)) {
+        return false;
+    }
+    if (did_cancel) {
+        if (cancelled != nullptr) {
+            *cancelled = true;
+        }
+        return true;
+    }
+    out->embd_dim = RF_NEMOCHONK_HIDDEN;
+    out->n_pos = out->n_tokens;
+    return true;
+}
+
+static bool prefill_chunks(void *impl, const struct rf_prefill_chunk *chunks, size_t n_chunks,
+                           float *logits, int32_t *argmax)
+{
+    const struct nemochonk *n = of(impl);
+    for (size_t i = 0; i < n_chunks; i++) {
+        const bool last = i + 1 == n_chunks;
+        float *lo = last ? logits : nullptr;
+        int32_t *am = last ? argmax : nullptr;
+        const bool ok =
+            chunks[i].embd != nullptr
+                ? rf_nemochonk_forward_embd(n->f, chunks[i].embd, chunks[i].n, lo, am)
+                : rf_nemochonk_forward_prompt(n->f, chunks[i].tokens, chunks[i].n, lo, am);
+        if (!ok) {
+            return false;
+        }
+    }
+    return true;
+}
+
 /* the command line's limit (rf_engine.h) */
 static_assert((uint32_t)RF_NEMOCHONK_DRAFT_MAX <= (uint32_t)RF_ENGINE_DRAFT_MAX);
 
@@ -198,4 +250,6 @@ const struct rf_engine_model rf_engine_nemochonk = {
     .restore = restore,
     .saved = saved,
     .clone = clone,
+    .encode_image = encode_image,
+    .prefill_chunks = prefill_chunks,
 };

@@ -112,6 +112,12 @@ void rf_nemochonk_forward_free(struct rf_nemochonk_forward *f);
                                                const int32_t *tokens, size_t n, float *logits,
                                                int32_t *argmax);
 
+/* Runs n pre-computed embedding rows (each RF_NEMOCHONK_HIDDEN floats, e.g. from the vision
+ * encoder) in passes of up to max_tokens; logits and argmax for the last row, each if not null.
+ * With a drafter, the MTP head catches up over the same rows immediately. */
+[[nodiscard]] bool rf_nemochonk_forward_embd(struct rf_nemochonk_forward *f, const float *embd,
+                                             size_t n, float *logits, int32_t *argmax);
+
 /* Whether f drafts (options.drafter). */
 [[nodiscard]] bool rf_nemochonk_forward_drafts(const struct rf_nemochonk_forward *f);
 

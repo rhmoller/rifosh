@@ -34,7 +34,7 @@ UNIT = "part of a small module's interface that its unit test calls directly"
 NEMOCHONK = ("NemoChonk's passes of several tokens, which its golden test holds to the "
              "one-token pass (a batch's bits, a prefill's bound); the engine runs tokens and "
              "prompts (rf_nemochonk_forward_prompt)")
-VISION_PHASE2 = ("shared vision encoder kernel for the three models' ViTs (Phases 3-5); "
+VISION_PHASE4 = ("shared vision encoder kernel for Inkling and Qwen4 ViTs (Phases 4-5); "
                  "tested in test_vision_ops and benchmarked in bench_vision")
 KEPT = {
     "rf_dequantize": CODEC,
@@ -66,18 +66,9 @@ KEPT = {
     "rf_byte_level_decode": UNIT,
     "rf_spec_backoff_ask": UNIT,
     "rf_spec_backoff_made": UNIT,
-    "rf_image_prep": ("vision image preprocessing for the three models' encoders (Phases 3-5); "
-                      "tested against llama.cpp's inp_raw in Phase 1"),
-    "rf_image_f32_free": ("frees rf_image_prep's output (Phases 3-5); tested in Phase 1"),
-    "rf_vision_attention": VISION_PHASE2,
-    "rf_vision_im2col_f16": VISION_PHASE2,
-    "rf_vision_rms_norm": VISION_PHASE2,
-    "rf_layer_norm": VISION_PHASE2,
-    "rf_gelu_tanh": VISION_PHASE2,
-    "rf_gelu_erf": VISION_PHASE2,
-    "rf_swiglu": VISION_PHASE2,
-    "rf_layer_scale_add": VISION_PHASE2,
-    "rf_rope_2d": VISION_PHASE2,
+    "rf_layer_norm": VISION_PHASE4,
+    "rf_gelu_erf": VISION_PHASE4,
+    "rf_layer_scale_add": VISION_PHASE4,
 }
 
 # Symbols the toolchain makes, not the source.

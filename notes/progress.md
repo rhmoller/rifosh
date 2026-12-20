@@ -654,6 +654,15 @@ launches a token), is kept in [the entry](2026-12-11-architecture-leftovers.md#4
   `bench_vision` (`tools/bench.sh`, release, 2026-12-20): NemoChonk 8320 patches 2449 ms
   (llama.cpp 3013, 1.23×), Inkling 16061 patches 1546 ms (llama.cpp 3416, 2.21×), Qwen4 16060
   patches 2096 ms (llama.cpp 3370, 1.61×). [Entry](2026-12-20-vision-kernels.md).
+- **Vision Phase 3 (NemoChonk Nano end-to-end)**: `rf_nemochonk_vision` loads the 3.14 GiB
+  `pixtral` mmproj and runs the 30-layer ViT, 2×2 `F.unfold` merger (`rf_vision_merge_2x2_f16`),
+  tanh-GELU projector and `[IMG_BREAK]` insertion with stepped per-layer progress/cancel;
+  `rf_nemochonk_forward_embd` feeds embedding rows into the 3 residual streams and updates the
+  MTP drafter in place; wired into `rf_engine_nemochonk`. Verified on `cpu-vision-exact` and
+  `cpu-vision-resize` (teacher-forced `pre_ln` `6–7e-7`, worst layer `1.7–2.3e-3`, projector
+  `1.8e-3` / cos `0.999998`; all 3 greedy tokens and MTP drafting match llama.cpp). End-to-end
+  at 1540×1174 (cap 2116, release, 2026-12-20): 2.67 s encode + 2.39 s prefill = 5.06 s TTFT
+  against llama.cpp's 9.33 s (1.84×). [Entry](2026-12-20-nemochonk-vision.md).
 
 ## Next
 

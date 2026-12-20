@@ -153,7 +153,7 @@ static bool content_part(struct rf_chat_prompt *p, const struct rf_json *part, b
 }
 
 /* The content macro: the message's content, a string or a list of parts, after "\n\n" if the
- * run had text before. Images are refused (no vision), where the template writes [IMG]. */
+ * run had text before. User and tool messages may carry image_url parts (followed by [IMG_END]). */
 static bool content(struct rf_chat_prompt *p, const struct rf_json *m, bool *text, char *error,
                     size_t error_size)
 {

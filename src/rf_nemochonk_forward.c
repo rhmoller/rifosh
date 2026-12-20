@@ -590,6 +590,22 @@ static bool embed(struct rf_nemochonk_forward *f, const int32_t *tokens)
     return true;
 }
 
+/* Copies pre-computed embedding rows (f->n x HIDDEN) into all 3 residual streams on device. */
+static void embed_from_rows(struct rf_nemochonk_forward *f, const float *embd)
+{
+    for (uint32_t t = 0; t < f->n; t++) {
+        const float *src = embd + (size_t)t * HIDDEN;
+        float *wide = f->host_wide + (size_t)t * WIDE;
+        for (size_t i = 0; i < HIDDEN; i++) {
+            for (size_t s = 0; s < RF_NEMOCHONK_STREAMS; s++) {
+                wide[i * RF_NEMOCHONK_STREAMS + s] = src[i];
+            }
+        }
+    }
+    LAUNCH(f, hipMemcpyAsync(f->s.streams, f->host_wide, (size_t)f->n * WIDE * sizeof(float),
+                             hipMemcpyHostToDevice, f->stream));
+}
+
 /* The tokens' embeddings, a row each, into y (on the device). */
 static bool embed_rows(struct rf_nemochonk_forward *f, const int32_t *tokens, uint32_t n, float *y)
 {
@@ -648,8 +664,8 @@ static void norm_rows(struct rf_nemochonk_forward *f, const float *x, const floa
  * hidden state into h_draft, and its most likely next token of the output's first draft_vocab
  * rows and that token's probability (among them) into s.argmax[0] and s.top_p.
  */
-static void mtp_pass(struct rf_nemochonk_forward *f, const int32_t *tokens, uint32_t n,
-                     uint32_t pos, float *h, bool pick)
+static void mtp_pass(struct rf_nemochonk_forward *f, const int32_t *tokens, const float *embd,
+                     uint32_t n, uint32_t pos, float *h, bool pick)
 {
     const struct rf_nemochonk_mtp *d = f->m->mtp;
     const struct rf_nemochonk_layer *y = &d->layer;
@@ -659,7 +675,10 @@ static void mtp_pass(struct rf_nemochonk_forward *f, const int32_t *tokens, uint
     q->position = pos;
     f->n = n;
     trace(f, "mtp_h_input", -1, h, HIDDEN, n);
-    if (!embed_rows(f, tokens, n, s->x)) {
+    if (embd != nullptr) {
+        LAUNCH(f, hipMemcpyAsync(s->x, embd, (size_t)n * HIDDEN * sizeof(float),
+                                 hipMemcpyHostToDevice, f->stream));
+    } else if (!embed_rows(f, tokens, n, s->x)) {
         q->ok = false;
     }
     norm_rows(f, s->x, d->enorm, n, s->x);
@@ -728,7 +747,7 @@ static void catch_up(struct rf_nemochonk_forward *f)
     while (f->o.drafter && q->ok && q->mpos < q->position) {
         const uint32_t left = q->position - q->mpos;
         const uint32_t c = left < f->s.tokens ? left : f->s.tokens;
-        mtp_pass(f, q->tokens + q->mpos, c, q->mpos, q->h_rows, false);
+        mtp_pass(f, q->tokens + q->mpos, nullptr, c, q->mpos, q->h_rows, false);
         took(f, c);
     }
 }
@@ -770,10 +789,10 @@ bool rf_nemochonk_forward_draft(struct rf_nemochonk_forward *f, int32_t next, ui
             const uint32_t w = q->position - q->mpos;
             memcpy(f->pending, q->tokens + q->mpos, w * sizeof *f->pending);
             f->pending[w] = next;
-            mtp_pass(f, f->pending, w + 1, q->mpos, q->h_rows, true);
+            mtp_pass(f, f->pending, nullptr, w + 1, q->mpos, q->h_rows, true);
             took(f, w); /* next is the model's to take: the drafter takes it again after */
         } else {
-            mtp_pass(f, &token, 1, q->position + i, f->h_draft, true);
+            mtp_pass(f, &token, nullptr, 1, q->position + i, f->h_draft, true);
         }
         int32_t pick = -1;
         float p = 0.0f;
@@ -888,6 +907,68 @@ bool rf_nemochonk_forward_prompt(struct rf_nemochonk_forward *f, const int32_t *
         const uint32_t take = left < f->s.tokens ? (uint32_t)left : f->s.tokens;
         const bool last = take == left;
         if (!run(f, tokens + at, take, false, last ? logits : nullptr, last ? argmax : nullptr)) {
+            return false;
+        }
+        at += take;
+    }
+    return true;
+}
+
+/* n pre-computed embedding rows at the next positions; output for the last. */
+static bool run_embd(struct rf_nemochonk_forward *f, const float *embd, uint32_t n, float *logits,
+                     int32_t *argmax)
+{
+    struct sequence *q = f->sq;
+    if (!q->ok || embd == nullptr || n == 0 || n > f->s.tokens ||
+        n > f->o.max_context - q->position) {
+        return false;
+    }
+    if (f->o.drafter) {
+        catch_up(f);
+        if (!q->ok) {
+            return false;
+        }
+    }
+    f->n = n;
+    embed_from_rows(f, embd);
+    for (int layer = 0; layer < RF_NEMOCHONK_LAYERS; layer++) {
+        block(f, layer);
+    }
+    if (f->o.drafter) {
+        const struct rf_nemochonk_read read = {
+            .weights = f->m->hc_head_read, .norm = f->m->output_norm, .y = q->h_rows + HIDDEN};
+        read_streams(f, f->s.streams, n, &read, 1);
+    }
+    output(f, 1, logits, argmax);
+    if (f->o.drafter) {
+        mtp_pass(f, nullptr, embd, n, q->position, q->h_rows, false);
+        LAUNCH(f, hipMemcpyAsync(q->h_rows, q->h_rows + (size_t)n * HIDDEN, HIDDEN * sizeof(float),
+                                 hipMemcpyDeviceToDevice, f->stream));
+    }
+    LAUNCH(f, hipStreamSynchronize(f->stream));
+    if (q->ok) {
+        q->rewindable = false;
+        q->position += n;
+        q->slot = (q->slot + n) % f->slots;
+        if (f->o.drafter) {
+            q->mpos = q->position;
+        }
+    }
+    return q->ok;
+}
+
+bool rf_nemochonk_forward_embd(struct rf_nemochonk_forward *f, const float *embd, size_t n,
+                               float *logits, int32_t *argmax)
+{
+    if (embd == nullptr || n == 0) {
+        return false;
+    }
+    for (size_t at = 0; at < n;) {
+        const size_t left = n - at;
+        const uint32_t take = left < f->s.tokens ? (uint32_t)left : f->s.tokens;
+        const bool last = take == left;
+        if (!run_embd(f, embd + at * HIDDEN, take, last ? logits : nullptr,
+                      last ? argmax : nullptr)) {
             return false;
         }
         at += take;
