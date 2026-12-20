@@ -168,8 +168,8 @@ All but the last from [DFlash2](2026-12-10-dflash2.md#open-questions-and-next-st
 
 - **Not implemented:** `logprobs`, `tool_choice` other than `"auto"` and `"none"`,
   `response_format` other than text, and `n` other than 1: refused with a 400 (since
-  2026-12-11; they were ignored). The plan calls `n > 1`, `logprobs`, grammars and images not
-  planned.
+  2026-12-11; they were ignored). The plan calls `n > 1`, `logprobs` and grammars not
+  planned. Images are planned ([vision](2026-12-20-vision-plan.md)).
   ([server](2026-12-05-server.md), [looked into](2026-12-11-server-backlog.md#5-parameters-ignored-or-refused))
 - **No key, and a log that takes a request's text as it came**: with `--host` other than
   loopback anyone on the network can call (web pages cannot, since 2026-12-12); a request's
@@ -331,3 +331,15 @@ The plan is [2026-12-17](2026-12-17-nemochonk-nano-plan.md); what is done, in
   `mistralai-NemoChonk.jinja`. **Done** ([engine](2026-12-18-nemochonk-engine.md#the-chat-template)).
 - **`rifosh generate` adds no BOS**, where the file asks for one (`add_bos_token`): a prompt
   writes `<s>` itself. Whether generate should follow the file, for every model. **Question.**
+
+## Vision (planned 2026-12-20)
+
+The plan and what was measured for it: [vision](2026-12-20-vision-plan.md).
+
+- **Default image caps**: llama.cpp's (2116 / 1024 / 2116 merged tokens for NemoChonk, Inkling,
+  Qwen4) or the models' own (3025 / 4096 / 16384). Qwen4's own would be ~65000 patches.
+  **Question.**
+- **The encoder's attention**: 38-72% of a large image's work, every patch against every
+  other; its speed on WMMA is a guess (~15 TFLOP/s). **Not tried.**
+- **Inkling's DSpark over image positions**: llama.cpp's path for it not read. **Question.**
+- **EXIF orientation**: applied by neither llama.cpp nor the plan. **Not tried.**

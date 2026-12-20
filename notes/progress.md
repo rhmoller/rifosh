@@ -630,6 +630,13 @@ launches a token), is kept in [the entry](2026-12-11-architecture-leftovers.md#4
   (NemoChonk, Qwen4 string parameters, Inkling) instead of buffering a whole tool call until
   its closing tag, preventing client idle timeouts on large file edits and showing live
   progress. [Entry](2026-12-20-stream-tool-calls.md).
+- **Vision planned, and measured in llama.cpp**: the three projectors read (NemoChonk's 3.14
+  GiB, Inkling's 0.60, Qwen4's 0.84), llama.cpp's encode timed on the box: 0.15 to 3.4 s an
+  image, NemoChonk 3.0 s at 1540 px (2119 image tokens, then 6.3 s of prefill). Attention is
+  38-72% of a large image's work. `rf_gemm_bf16` runs the encoders' linear layers at 16-19
+  TFLOP/s (llama.cpp's whole encoder 10-15). llama.cpp decodes with Wuffs; stb differs on 1-6%
+  of JPEG bytes, so Wuffs is vendored. Qwen4's PLE takes 248056 on image positions.
+  [Plan](2026-12-20-vision-plan.md).
 
 ## Next
 
