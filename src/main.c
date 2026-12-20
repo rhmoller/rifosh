@@ -3,6 +3,7 @@
 #include "rf_families.h"
 #include "rf_file.h"
 #include "rf_gguf.h"
+#include "rf_image.h"
 #include "rf_server.h"
 #include "rf_spec.h"
 #include "rf_tokenizer.h"
@@ -16,7 +17,10 @@
 #include <time.h>
 
 enum {
-    MAX_PROMPT = RF_ENGINE_CONTEXT_MAX /* generate_args is static: 4 MB of ids */
+    MAX_PROMPT = RF_ENGINE_CONTEXT_MAX, /* generate_args is static: 4 MB of ids */
+    MAX_GEN_IMAGES = 16,
+    MAX_BODY_MIN = 1024,
+    MAX_BODY_MAX = 1024 * 1024 * 1024 /* 1 GiB */
 };
 
 struct generate_args {
@@ -25,6 +29,10 @@ struct generate_args {
     size_t prompt_count;
     const char *text;      /* -p: the prompt as text, tokenized once the model is loaded */
     const char *text_file; /* -f: the same from a file */
+    const char *mmproj;    /* --mmproj: vision projector, or null */
+    const char *images[MAX_GEN_IMAGES];
+    size_t n_images;
+    uint32_t image_max_tokens;
     long steps;
     uint32_t context;
     bool llama_rounding;
@@ -80,6 +88,44 @@ static bool parse_probability(const char *s, float *out)
     return true;
 }
 
+static int generate_flag(struct generate_args *a, const char *flag, const char *value)
+{
+    long v = 0;
+    if (strcmp(flag, "--llama-rounding") == 0) {
+        a->llama_rounding = true;
+        return 1;
+    }
+    if (strcmp(flag, "--tier-tail") == 0) {
+        a->tier_tail = true;
+        return 1;
+    }
+    if (value == nullptr) {
+        return 0;
+    }
+    if (strcmp(flag, "-n") == 0 && parse_long(value, 0, 1 << 20, &v)) {
+        a->steps = v;
+    } else if (strcmp(flag, "--draft") == 0) {
+        a->draft = value;
+    } else if (strcmp(flag, "--mmproj") == 0) {
+        a->mmproj = value;
+    } else if (strcmp(flag, "--image") == 0 && a->n_images < MAX_GEN_IMAGES) {
+        a->images[a->n_images++] = value;
+    } else if (strcmp(flag, "--image-max-tokens") == 0 && parse_long(value, 1, 65536, &v)) {
+        a->image_max_tokens = (uint32_t)v;
+    } else if (strcmp(flag, "--draft-n") == 0 && parse_long(value, 1, RF_ENGINE_DRAFT_MAX, &v)) {
+        a->n_draft = (uint32_t)v;
+    } else if (strcmp(flag, "--draft-p-min") == 0 && parse_probability(value, &a->p_min)) {
+        /* parsed into a->p_min */
+    } else if (strcmp(flag, "--tier-top") == 0 && parse_long(value, 1, RF_ENGINE_CONTEXT_MAX, &v)) {
+        a->tier_top = (uint32_t)v;
+    } else if (strcmp(flag, "--context") == 0 && parse_long(value, 1, RF_ENGINE_CONTEXT_MAX, &v)) {
+        a->context = (uint32_t)v;
+    } else {
+        return 0;
+    }
+    return 2;
+}
+
 static bool parse_generate(int argc, char **argv, struct generate_args *a)
 {
     *a = (struct generate_args){.steps = 32, .context = 4096, .p_min = -1.0f};
@@ -98,37 +144,14 @@ static bool parse_generate(int argc, char **argv, struct generate_args *a)
         return false;
     }
     for (; i < argc; i++) {
-        long value = 0;
-        if (strcmp(argv[i], "--llama-rounding") == 0) {
-            a->llama_rounding = true;
-        } else if (strcmp(argv[i], "-n") == 0 && i + 1 < argc &&
-                   parse_long(argv[i + 1], 0, 1 << 20, &value)) {
-            a->steps = value;
-            i++;
-        } else if (strcmp(argv[i], "--draft") == 0 && i + 1 < argc) {
-            a->draft = argv[++i];
-        } else if (strcmp(argv[i], "--draft-n") == 0 && i + 1 < argc &&
-                   parse_long(argv[i + 1], 1, RF_ENGINE_DRAFT_MAX, &value)) {
-            a->n_draft = (uint32_t)value;
-            i++;
-        } else if (strcmp(argv[i], "--draft-p-min") == 0 && i + 1 < argc &&
-                   parse_probability(argv[i + 1], &a->p_min)) {
-            i++;
-        } else if (strcmp(argv[i], "--tier-top") == 0 && i + 1 < argc &&
-                   parse_long(argv[i + 1], 1, RF_ENGINE_CONTEXT_MAX, &value)) {
-            a->tier_top = (uint32_t)value;
-            i++;
-        } else if (strcmp(argv[i], "--tier-tail") == 0) {
-            a->tier_tail = true;
-        } else if (strcmp(argv[i], "--context") == 0 && i + 1 < argc &&
-                   parse_long(argv[i + 1], 1, RF_ENGINE_CONTEXT_MAX, &value)) {
-            a->context = (uint32_t)value;
-            i++;
-        } else {
+        const int took = generate_flag(a, argv[i], i + 1 < argc ? argv[i + 1] : nullptr);
+        if (took == 0) {
             return false;
         }
+        i += took - 1;
     }
-    return a->tier_top > 0 || !a->tier_tail; /* the tail goes with the tier */
+    return (a->tier_top > 0 || !a->tier_tail) && /* the tail goes with the tier */
+           (a->n_images == 0 || a->mmproj != nullptr);
 }
 
 static double now(void)
@@ -261,11 +284,89 @@ static bool prompt_tokens(struct generate_args *a, const struct rf_engine *e)
     return true;
 }
 
+/* Greedy decoding with one or more --image inputs prepended before the text prompt. */
+static bool decode_images(struct rf_engine *e, const struct generate_args *a,
+                          const struct rf_vocab *vocab)
+{
+    struct rf_vision_image enc[MAX_GEN_IMAGES] = {0};
+    struct rf_prefill_chunk chunks[MAX_GEN_IMAGES + 1] = {0};
+    size_t n_chunks = 0;
+    size_t total_tokens = 0;
+    bool ok = true;
+    const double enc_start = now();
+
+    for (size_t i = 0; i < a->n_images && ok; i++) {
+        uint8_t *raw = nullptr;
+        size_t raw_len = 0;
+        struct rf_image_rgb rgb = {0};
+        char err[160] = "";
+        bool cancelled = false;
+        if (!rf_read_file(a->images[i], &raw, &raw_len)) {
+            (void)fprintf(stderr, "rifosh: cannot read %s\n", a->images[i]);
+            ok = false;
+        } else if (!rf_image_decode(raw, raw_len, &rgb, err, sizeof err)) {
+            (void)fprintf(stderr, "rifosh: %s: %s\n", a->images[i], err);
+            ok = false;
+        } else if (!rf_engine_encode_image(e, &rgb, nullptr, nullptr, &enc[i], &cancelled) ||
+                   cancelled) {
+            (void)fprintf(stderr, "rifosh: %s: image encoding failed\n", a->images[i]);
+            ok = false;
+        } else {
+            chunks[n_chunks++] = (struct rf_prefill_chunk){.embd = enc[i].embd,
+                                                           .n = enc[i].n_tokens,
+                                                           .grid_w = enc[i].grid_w,
+                                                           .grid_h = enc[i].grid_h,
+                                                           .n_pos = enc[i].n_pos};
+            total_tokens += enc[i].n_tokens;
+        }
+        rf_image_rgb_free(&rgb);
+        free(raw);
+    }
+
+    const double enc_done = now();
+    if (ok) {
+        chunks[n_chunks++] =
+            (struct rf_prefill_chunk){.tokens = a->prompt, .n = (uint32_t)a->prompt_count};
+        total_tokens += a->prompt_count;
+        int32_t next = 0;
+        const double prefill_start = now();
+        ok = rf_engine_prefill_chunks(e, chunks, n_chunks, nullptr, &next);
+        const double prefill_done = now();
+        long generated = 0;
+        for (; generated < a->steps && ok; generated++) {
+            print_token(vocab, next);
+            ok = rf_engine_step(e, next, nullptr, &next);
+        }
+        const double end = now();
+        (void)putchar('\n');
+        if (ok) {
+            (void)fprintf(stderr, "encode: %zu image(s) in %.3f s\n", a->n_images,
+                          enc_done - enc_start);
+            (void)fprintf(stderr, "prompt: %zu tokens in %.3f s (%.2f tok/s)\n", total_tokens,
+                          prefill_done - prefill_start,
+                          (double)total_tokens / (prefill_done - prefill_start));
+            if (generated > 0) {
+                (void)fprintf(stderr, "decode: %ld tokens in %.3f s (%.2f tok/s, %.2f ms/token)\n",
+                              generated, end - prefill_done,
+                              (double)generated / (end - prefill_done),
+                              1e3 * (end - prefill_done) / (double)generated);
+            }
+        }
+    }
+
+    for (size_t i = 0; i < a->n_images; i++) {
+        rf_vision_image_free(&enc[i]);
+    }
+    return ok;
+}
+
 /* Loads the model behind the engine, as the server does, and generates greedily. */
 static int generate(struct generate_args *a)
 {
     const struct rf_engine_options o = {.model = a->model,
                                         .draft = a->draft,
+                                        .mmproj = a->mmproj,
+                                        .image_max_tokens = a->image_max_tokens,
                                         .context = a->context,
                                         .n_draft = a->n_draft,
                                         .p_min = a->p_min,
@@ -286,7 +387,11 @@ static int generate(struct generate_args *a)
         for (size_t i = 0; i < a->prompt_count; i++) {
             print_token(vocab, a->prompt[i]);
         }
-        ok = e.drafter ? decode_drafted(&e, a, vocab) : decode(&e, a, vocab);
+        if (a->n_images > 0) {
+            ok = decode_images(&e, a, vocab);
+        } else {
+            ok = e.drafter ? decode_drafted(&e, a, vocab) : decode(&e, a, vocab);
+        }
         if (!ok) {
             (void)fputs("rifosh: the forward pass failed\n", stderr);
         }
@@ -324,11 +429,17 @@ static int serve_flag(struct rf_serve_options *o, struct rf_serve_model *m, cons
         m->draft = nullptr;
         return 1;
     }
+    if (strcmp(flag, "--no-mmproj") == 0) {
+        m->mmproj = nullptr;
+        return 1;
+    }
     if (value == nullptr) {
         return 0;
     }
     if (strcmp(flag, "--draft") == 0) {
         m->draft = value;
+    } else if (strcmp(flag, "--mmproj") == 0) {
+        m->mmproj = value;
     } else if (strcmp(flag, "--host") == 0) {
         o->host = value;
     } else if (strcmp(flag, "--cors") == 0 && is_origin(value)) {
@@ -337,6 +448,11 @@ static int serve_flag(struct rf_serve_options *o, struct rf_serve_model *m, cons
         m->alias = value;
     } else if (strcmp(flag, "--port") == 0 && parse_long(value, 1, 65535, &v)) {
         o->port = (uint16_t)v;
+    } else if (strcmp(flag, "--max-body") == 0 &&
+               parse_long(value, MAX_BODY_MIN, MAX_BODY_MAX, &v)) {
+        o->max_body = (size_t)v;
+    } else if (strcmp(flag, "--image-max-tokens") == 0 && parse_long(value, 1, 65536, &v)) {
+        m->image_max_tokens = (uint32_t)v;
     } else if (strcmp(flag, "--context") == 0 && parse_long(value, 2, RF_ENGINE_CONTEXT_MAX, &v)) {
         m->context = (uint32_t)v;
     } else if (strcmp(flag, "--slots") == 0 && parse_long(value, 1, 64, &v)) {
@@ -356,7 +472,7 @@ struct named {
     struct rf_config config;
     bool read;
     char path[1024]; /* the models file's */
-    char paths[2 * SERVE_MODELS_MAX][1024];
+    char paths[3 * SERVE_MODELS_MAX][1024];
     size_t n_paths;
 };
 
@@ -452,8 +568,10 @@ struct serve_setup {
     struct rf_serve_options o;
     struct rf_serve_model models[SERVE_MODELS_MAX];
     struct named named;
-    /* the --host, --port and --cors of the models file, and the model whose settings gave them */
-    const char *host, *port, *cors, *host_from, *port_from, *cors_from;
+    /* the --host, --port, --cors and --max-body of the models file, and the model whose settings
+     * gave them */
+    const char *host, *port, *cors, *max_body;
+    const char *host_from, *port_from, *cors_from, *max_body_from;
 };
 
 /* A model's host, port or cors setting, which another model's must not contradict. */
@@ -492,14 +610,17 @@ static bool apply_named(struct serve_setup *u, const char *name, struct rf_serve
     }
     for (size_t i = 0; i < c->n_settings; i++) {
         const struct rf_config_setting *s = &c->settings[i];
-        const bool file = strcmp(s->key, "model") == 0 || strcmp(s->key, "draft") == 0;
+        const bool file = strcmp(s->key, "model") == 0 || strcmp(s->key, "draft") == 0 ||
+                          strcmp(s->key, "mmproj") == 0;
         const char *value = file ? keep_path(n, s->value) : s->value;
         char flag[64];
         (void)snprintf(flag, sizeof flag, "--%s", s->key);
         if (value == nullptr ||
             (strcmp(s->key, "host") == 0 && !server_setting(name, s, &u->host, &u->host_from)) ||
             (strcmp(s->key, "port") == 0 && !server_setting(name, s, &u->port, &u->port_from)) ||
-            (strcmp(s->key, "cors") == 0 && !server_setting(name, s, &u->cors, &u->cors_from))) {
+            (strcmp(s->key, "cors") == 0 && !server_setting(name, s, &u->cors, &u->cors_from)) ||
+            (strcmp(s->key, "max-body") == 0 &&
+             !server_setting(name, s, &u->max_body, &u->max_body_from))) {
             return false;
         }
         if (strcmp(s->key, "model") == 0) {
@@ -553,7 +674,8 @@ static bool serve_words(int argc, char **argv, const char **names, size_t *n_nam
                           argv[i], value != nullptr ? " " : "", value != nullptr ? value : "");
             return false;
         }
-        if (strcmp(argv[i], "--draft") == 0 || strcmp(argv[i], "--alias") == 0) {
+        if (strcmp(argv[i], "--draft") == 0 || strcmp(argv[i], "--mmproj") == 0 ||
+            strcmp(argv[i], "--alias") == 0) {
             *one_only = argv[i];
         }
         i += took - 1;
@@ -632,7 +754,8 @@ static int list_models(void)
         (void)printf("  %s\n", m->name);
         for (size_t k = 0; k < m->n_settings; k++) {
             const struct rf_config_setting *s = &m->settings[k];
-            const bool file = strcmp(s->key, "model") == 0 || strcmp(s->key, "draft") == 0;
+            const bool file = strcmp(s->key, "model") == 0 || strcmp(s->key, "draft") == 0 ||
+                              strcmp(s->key, "mmproj") == 0;
             char path[1024];
             const bool whole = file && config_relative(s->value, n.path, path, sizeof path);
             (void)printf("    %s = %s%s\n", s->key, whole ? path : s->value,
@@ -692,6 +815,7 @@ static const char usage[] =
 static const char usage_models[] =
     "       rifosh generate MODEL (TOKEN,TOKEN,... | -p TEXT | -f FILE) [-n STEPS] [--context N]\n"
     "                       [--llama-rounding] [--draft DRAFTER [--draft-n N] [--draft-p-min P]]\n"
+    "                       [--mmproj MMPROJ [--image FILE]... [--image-max-tokens N]]\n"
     "                       [--tier-top K [--tier-tail]]\n"
     "         greedy decoding from a prompt of token ids, or of text tokenized as\n"
     "         llama.cpp does (special tokens such as <|end_message|> included); with a\n"
@@ -705,7 +829,8 @@ static const char usage_models[] =
     "       rifosh serve [NAME | MODEL]... [--host ADDR] [--port N] [--context N] [--slots N]\n"
     "                    [--alias NAME] [--draft DRAFTER [--draft-n N] [--draft-p-min P] | "
     "--no-draft]\n"
-    "                    [--cors ORIGIN]\n"
+    "                    [--mmproj MMPROJ | --no-mmproj] [--image-max-tokens N]\n"
+    "                    [--max-body BYTES] [--cors ORIGIN]\n"
     "         the OpenAI API (/v1/chat/completions, /v1/completions, /v1/models) on\n"
     "         http://ADDR:N (default 127.0.0.1:8080), with a context of 131072 tokens and 2\n"
     "         conversations cached by default; with a drafter every request is drafted,\n"

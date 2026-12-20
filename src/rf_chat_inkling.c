@@ -260,6 +260,7 @@ static bool tool_call(const struct rf_json *message, const struct rf_json *tc,
 struct head {
     struct rf_buf text;
     size_t name;
+    bool can_image;
 };
 
 /* The header into the prompt, its names marked plain. */
@@ -284,6 +285,7 @@ static bool header(const struct rf_json *messages, const struct rf_json *message
     }
     rf_buf_append_str(out, token);
     h->name = out->length; /* (0 if there was no memory for the token) */
+    h->can_image = string_is(role, "user") || string_is(role, "tool");
     const struct rf_json *name = rf_json_get(message, "name");
     const struct rf_json *id = rf_json_get(message, "tool_call_id");
     if ((string_is(role, "tool") || string_is(role, "assistant")) && truthy(name)) {
@@ -329,9 +331,20 @@ static bool content_part(const struct rf_json *part, const struct head *head,
         rf_buf_append_str(out, end_message);
         return true;
     }
-    if (string_is(type, "image") || string_is(type, "input_image") ||
-        string_is(type, "image_url")) {
-        return fail(error, error_size, "images are not supported");
+    if (string_is(type, "image_url")) {
+        if (!head->can_image) {
+            return fail(error, error_size, "images are only supported in user and tool messages");
+        }
+        append_head(p, head);
+        rf_buf_append_str(out, "<|content_image|>");
+        if (!rf_chat_image_url(p, part, error, error_size)) {
+            return false;
+        }
+        rf_buf_append_str(out, end_message);
+        return true;
+    }
+    if (string_is(type, "image") || string_is(type, "input_image")) {
+        return fail(error, error_size, "images must use image_url with a base64 data: URI");
     }
     if (string_is(type, "audio") || string_is(type, "input_audio") ||
         string_is(type, "audio_url")) {

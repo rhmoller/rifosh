@@ -18,10 +18,17 @@ const struct rf_span *rf_chat_prompt_plain(const struct rf_chat_prompt *p, size_
     return (const struct rf_span *)(const void *)p->plain.data; /* (from malloc: aligned) */
 }
 
+const struct rf_chat_image *rf_chat_prompt_images(const struct rf_chat_prompt *p, size_t *count)
+{
+    *count = p->images.length / sizeof(struct rf_chat_image);
+    return (const struct rf_chat_image *)(const void *)p->images.data; /* (from malloc: aligned) */
+}
+
 void rf_chat_prompt_free(struct rf_chat_prompt *p)
 {
     rf_buf_free(&p->text);
     rf_buf_free(&p->plain);
+    rf_buf_free(&p->images);
 }
 
 void rf_chat_plain_end(struct rf_chat_prompt *p, size_t from)
@@ -30,6 +37,28 @@ void rf_chat_plain_end(struct rf_chat_prompt *p, size_t from)
         const struct rf_span span = {from, p->text.length - from};
         rf_buf_append(&p->plain, (const char *)&span, sizeof span);
     }
+}
+
+bool rf_chat_image_url(struct rf_chat_prompt *p, const struct rf_json *part, char *error,
+                       size_t error_size)
+{
+    if (!p->allow_images) {
+        return fail(error, error_size, "images are not supported (no vision projector loaded)");
+    }
+    const struct rf_json *iu = rf_json_get(part, "image_url");
+    const struct rf_json *url = nullptr;
+    if (iu != nullptr && iu->type == RF_JSON_OBJECT) {
+        url = rf_json_get(iu, "url");
+    } else if (is_string(iu)) {
+        url = iu;
+    }
+    if (!is_string(url) || url->length == 0) {
+        return fail(error, error_size, "image_url must contain a non-empty url string");
+    }
+    const struct rf_chat_image img = {
+        .offset = p->text.length, .url = url->text, .url_len = url->length};
+    rf_buf_append(&p->images, (const char *)&img, sizeof img);
+    return !p->images.failed;
 }
 
 /* ---------------------------------------------------------------- UTF-8 */

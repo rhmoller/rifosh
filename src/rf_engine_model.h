@@ -48,6 +48,11 @@ struct rf_engine_model {
     bool (*restore)(void *impl, enum rf_engine_snapshot which);
     uint32_t (*saved)(const void *impl, enum rf_engine_snapshot which);
     bool (*clone)(void *impl, uint32_t from);
+    /* Vision: stepped image encoding and multimodal chunked prefill (null if unsupported). */
+    bool (*encode_image)(void *impl, const struct rf_image_rgb *img, rf_encode_progress_fn progress,
+                         void *ctx, struct rf_vision_image *out, bool *cancelled);
+    bool (*prefill_chunks)(void *impl, const struct rf_prefill_chunk *chunks, size_t n_chunks,
+                           float *logits, int32_t *argmax);
 };
 
 #endif

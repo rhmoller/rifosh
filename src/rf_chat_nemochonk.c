@@ -101,7 +101,8 @@ static void close_with(struct rf_chat_prompt *p, struct state *st, const char *t
 
 /* A part of a list content: text (after sep, the first), or an assistant's thinking. */
 static bool content_part(struct rf_chat_prompt *p, const struct rf_json *part, bool assistant,
-                         const char **sep, bool *text, char *error, size_t error_size)
+                         bool can_image, const char **sep, bool *text, char *error,
+                         size_t error_size)
 {
     const struct rf_json *type = rf_json_get(part, "type");
     if (string_is(type, "text")) {
@@ -118,8 +119,20 @@ static bool content_part(struct rf_chat_prompt *p, const struct rf_json *part, b
         *text = true;
         return true;
     }
-    if (string_is(type, "image") || string_is(type, "image_url")) {
-        return fail(error, error_size, "images are not supported");
+    if (string_is(type, "image_url")) {
+        if (!can_image) {
+            return fail(error, error_size, "images are only supported in user and tool messages");
+        }
+        if (!rf_chat_image_url(p, part, error, error_size)) {
+            return false;
+        }
+        rf_buf_append_str(&p->text, "[IMG_END]");
+        *sep = "";
+        *text = false;
+        return true;
+    }
+    if (string_is(type, "image")) {
+        return fail(error, error_size, "images must use image_url with a base64 data: URI");
     }
     if (!string_is(type, "thinking") || !assistant) {
         return fail(error, error_size, "Unsupported content part");
@@ -145,7 +158,9 @@ static bool content(struct rf_chat_prompt *p, const struct rf_json *m, bool *tex
                     size_t error_size)
 {
     const struct rf_json *c = rf_json_get(m, "content");
-    const bool assistant = string_is(rf_json_get(m, "role"), "assistant");
+    const struct rf_json *role = rf_json_get(m, "role");
+    const bool assistant = string_is(role, "assistant");
+    const bool can_image = string_is(role, "user") || string_is(role, "tool");
     const char *sep = *text ? "\n\n" : "";
     if (is_string(c) && c->length > 0) {
         rf_buf_append_str(&p->text, sep);
@@ -160,7 +175,7 @@ static bool content(struct rf_chat_prompt *p, const struct rf_json *m, bool *tex
         return fail(error, error_size, "message content must be a string or a list of parts");
     }
     for (const struct rf_json *part = c->first; part != nullptr; part = part->next) {
-        if (!content_part(p, part, assistant, &sep, text, error, error_size)) {
+        if (!content_part(p, part, assistant, can_image, &sep, text, error, error_size)) {
             return false;
         }
     }

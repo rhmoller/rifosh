@@ -85,9 +85,18 @@ enum rf_chat_format {
  * (rf_tokenize_marked takes them): what a client writes in a message cannot end the turn or
  * open another. Zero it before rf_chat_render; free it after.
  */
+/* An image part placed in the prompt text (rf_chat_prompt_images). */
+struct rf_chat_image {
+    size_t offset;   /* byte offset in prompt->text where the image rows go */
+    const char *url; /* points into the request JSON string (not owned) */
+    size_t url_len;
+};
+
 struct rf_chat_prompt {
     struct rf_buf text;
-    struct rf_buf plain; /* struct rf_span items: rf_chat_prompt_plain */
+    struct rf_buf plain;  /* struct rf_span items: rf_chat_prompt_plain */
+    struct rf_buf images; /* struct rf_chat_image items: rf_chat_prompt_images */
+    bool allow_images;    /* set before rf_chat_render when the model has a vision projector */
     /*
      * Where in text the request's first message begins, after what the template writes before
      * them (Qwen4: its system line and the tools; Inkling: the tools): what another conversation
@@ -103,6 +112,9 @@ struct rf_chat_prompt {
 /* The prompt's plain stretches, none empty, in order and not overlapping, and how many. */
 [[nodiscard]] const struct rf_span *rf_chat_prompt_plain(const struct rf_chat_prompt *p,
                                                          size_t *count);
+/* The prompt's images, in order of offset, and how many. */
+[[nodiscard]] const struct rf_chat_image *rf_chat_prompt_images(const struct rf_chat_prompt *p,
+                                                                size_t *count);
 void rf_chat_prompt_free(struct rf_chat_prompt *p);
 
 /*

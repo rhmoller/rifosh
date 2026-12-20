@@ -373,6 +373,47 @@ RF_TEST(prompts_short_of_memory_are_refused)
     a_prompt_short_of_memory_is_refused(RF_CHAT_NEMOCHONK);
 }
 
+RF_TEST(vision_image_url_rendering)
+{
+    static const char req_json[] =
+        "{\"messages\":[{\"role\":\"user\",\"content\":["
+        "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,Zm9v\"}},"
+        "{\"type\":\"text\",\"text\":\"hi\"}]}]}";
+    struct rf_json_doc doc;
+    char error[256] = "";
+    RF_REQUIRE(rf_json_parse(req_json, sizeof req_json - 1, &doc, error, sizeof error));
+
+    const enum rf_chat_format fmts[3] = {RF_CHAT_NEMOCHONK, RF_CHAT_INKLING, RF_CHAT_QWEN4};
+    for (size_t i = 0; i < 3; i++) {
+        /* Default allow_images = false refuses image_url. */
+        struct rf_chat_prompt denied = {0};
+        RF_CHECK(!rf_chat_render(fmts[i], doc.root, &denied, error, sizeof error));
+        rf_chat_prompt_free(&denied);
+
+        /* allow_images = true places one image slot with the expected markers. */
+        struct rf_chat_prompt p = {.allow_images = true};
+        RF_REQUIRE(rf_chat_render(fmts[i], doc.root, &p, error, sizeof error));
+        size_t n_imgs = 0;
+        const struct rf_chat_image *imgs = rf_chat_prompt_images(&p, &n_imgs);
+        RF_REQUIRE(RF_CHECK_UINT_EQ(n_imgs, 1));
+        RF_CHECK_MEM_EQ(imgs[0].url, "data:image/png;base64,Zm9v", imgs[0].url_len);
+        const char *text = rf_buf_str(&p.text);
+        if (fmts[i] == RF_CHAT_NEMOCHONK) {
+            RF_CHECK(strncmp(text + imgs[0].offset, "[IMG_END]hi", 11) == 0);
+        } else if (fmts[i] == RF_CHAT_INKLING) {
+            RF_CHECK(imgs[0].offset >= 17 &&
+                     memcmp(text + imgs[0].offset - 17, "<|content_image|>", 17) == 0);
+            RF_CHECK(strncmp(text + imgs[0].offset, "<|end_message|>", 15) == 0);
+        } else {
+            RF_CHECK(imgs[0].offset >= 16 &&
+                     memcmp(text + imgs[0].offset - 16, "<|vision_start|>", 16) == 0);
+            RF_CHECK(strncmp(text + imgs[0].offset, "<|vision_end|>hi", 16) == 0);
+        }
+        rf_chat_prompt_free(&p);
+    }
+    rf_json_free(&doc);
+}
+
 /* ------------------------------------------------ the output stream */
 
 enum {

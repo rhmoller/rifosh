@@ -33,8 +33,10 @@
 /* One model to serve, and how. */
 struct rf_serve_model {
     const char *model;
-    const char *draft; /* or null */
-    const char *alias; /* the model's id in the API; default the file name without .gguf */
+    const char *draft;         /* or null */
+    const char *mmproj;        /* or null: vision projector */
+    uint32_t image_max_tokens; /* 0: the family's default cap */
+    const char *alias;         /* the model's id in the API; default the file name without .gguf */
     uint32_t context;
     uint32_t n_draft;
     float p_min;
@@ -50,7 +52,8 @@ struct rf_serve_options {
     /* the origin whose web pages may call ("*": any), with the CORS headers that let them;
      * null: none, and a request that names an Origin (a page's) is refused with a 403 */
     const char *cors;
-    bool quiet; /* no log on stderr */
+    size_t max_body; /* max HTTP request body in bytes; 0: default (32 MiB) */
+    bool quiet;      /* no log on stderr */
 };
 
 /* Serves until SIGINT or SIGTERM. Returns the process exit status. */

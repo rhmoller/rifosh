@@ -201,9 +201,10 @@ static bool part_text(const struct rf_json *item, struct rf_buf *out, char *erro
 }
 
 /* render_content(content) */
-static bool render_content(const struct rf_json *content, struct rf_buf *out, char *error,
-                           size_t error_size)
+static bool render_content(const struct rf_json *content, struct rf_chat_prompt *p,
+                           size_t *plain_from, char *error, size_t error_size)
 {
+    struct rf_buf *out = &p->text;
     if (is_none(content)) {
         return true;
     }
@@ -215,8 +216,7 @@ static bool render_content(const struct rf_json *content, struct rf_buf *out, ch
         tojson(out, content); /* a mapping, number or boolean */
         return true;
     }
-    static const char *const media[] = {"image",     "image_url", "video",
-                                        "video_url", "audio",     "audio_url"};
+    static const char *const media[] = {"video", "video_url", "audio", "audio_url"};
     for (const struct rf_json *item = content->first; item != nullptr; item = item->next) {
         const struct rf_json *type = rf_json_get(item, "type");
         if (is_string(item)) {
@@ -232,9 +232,22 @@ static bool render_content(const struct rf_json *content, struct rf_buf *out, ch
             }
             continue;
         }
+        if (string_is(type, "image_url")) {
+            rf_chat_plain_end(p, *plain_from);
+            rf_buf_append_str(out, "<|vision_start|>");
+            if (!rf_chat_image_url(p, item, error, error_size)) {
+                return false;
+            }
+            rf_buf_append_str(out, "<|vision_end|>");
+            *plain_from = plain_begin(p);
+            continue;
+        }
+        if (string_is(type, "image")) {
+            return fail(error, error_size, "images must use image_url with a base64 data: URI");
+        }
         for (size_t i = 0; i < sizeof media / sizeof media[0]; i++) {
             if (string_is(type, media[i])) {
-                return fail(error, error_size, "images, video and audio are not supported");
+                return fail(error, error_size, "video and audio are not supported");
             }
         }
         return fail(error, error_size,
@@ -566,8 +579,8 @@ static bool render_assistant(const struct rf_json *m, bool keep_reasoning, struc
     /* with effort off and no reasoning the template closes the block outside its generation
      * mask, otherwise inside: the same text either way */
     rf_buf_append_str(out, "</think>");
-    const size_t content_at = plain_begin(p);
-    if (!render_content(rf_json_get(m, "content"), out, error, error_size)) {
+    size_t content_at = plain_begin(p);
+    if (!render_content(rf_json_get(m, "content"), p, &content_at, error, error_size)) {
         return false;
     }
     trim_from(out, content_at);
@@ -584,8 +597,8 @@ static bool render_assistant(const struct rf_json *m, bool keep_reasoning, struc
 static bool render_plain_content(const struct rf_json *content, struct rf_chat_prompt *p,
                                  char *error, size_t error_size)
 {
-    const size_t from = plain_begin(p);
-    const bool ok = render_content(content, &p->text, error, error_size);
+    size_t from = plain_begin(p);
+    const bool ok = render_content(content, p, &from, error, error_size);
     rf_chat_plain_end(p, from);
     return ok;
 }

@@ -14,6 +14,7 @@
 
 #include "rf_chat.h"
 #include "rf_gguf.h"
+#include "rf_image.h"
 #include "rf_spec.h"
 #include "rf_tokenizer.h"
 
@@ -29,8 +30,10 @@ enum {
 
 struct rf_engine_options {
     const char *model;
-    const char *draft; /* or null: the family's drafter */
-    uint32_t context;  /* tokens */
+    const char *draft;         /* or null: the family's drafter */
+    const char *mmproj;        /* or null: the family's vision projector */
+    uint32_t image_max_tokens; /* 0: the family's default cap */
+    uint32_t context;          /* tokens */
     /* drafts a round, at most, and the drafter's least probability for one: 0 and below 0
      * for the drafter's defaults, the best measured (each family's rf_engine_model); n_draft is
      * cut to the family's most and its drafter's */
@@ -60,6 +63,8 @@ struct rf_engine {
      * many rows of logits; 0 if it may not (no drafter). */
     uint32_t sample_rows;
     bool snapshots;       /* rf_engine_save keeps them */
+    bool vision;          /* an mmproj is loaded: rf_engine_encode_image works */
+    uint32_t vision_embd; /* floats per encoded image row (0 without vision) */
     uint32_t sequences;   /* held at once: rf_engine_use's choice */
     int32_t reply_header; /* the token that opens the model's turn in a chat prompt */
     /* private */
@@ -113,6 +118,46 @@ enum rf_engine_snapshot {
  * (e->vocab floats) or argmax out, each if not null. */
 [[nodiscard]] bool rf_engine_prefill(struct rf_engine *e, const int32_t *tokens, uint32_t n,
                                      float *logits, int32_t *argmax);
+
+/* Encoded image rows from rf_engine_encode_image. */
+struct rf_vision_image {
+    float *embd;       /* n_tokens * embd_dim floats, owned (rf_vision_image_free) */
+    uint32_t n_tokens; /* embedding rows produced */
+    uint32_t embd_dim; /* floats per row (e->vision_embd) */
+    uint32_t grid_w;   /* merged grid width (for 3D M-RoPE; 0 if 1D/NoPE) */
+    uint32_t grid_h;   /* merged grid height */
+    uint32_t n_pos;    /* position advance (max(grid_w, grid_h) for M-RoPE, else n_tokens) */
+};
+
+void rf_vision_image_free(struct rf_vision_image *img);
+
+/* Called between encoding steps (done of total). Return false to cancel encoding. */
+typedef bool (*rf_encode_progress_fn)(void *ctx, uint32_t done, uint32_t total);
+
+/*
+ * Encodes a decoded RGB image with the loaded vision projector (e->vision) in steps, calling
+ * progress (if non-null) between them. Returns true with *cancelled set if progress asked to
+ * stop (then *out is empty); false on an encoding error.
+ */
+[[nodiscard]] bool rf_engine_encode_image(struct rf_engine *e, const struct rf_image_rgb *img,
+                                          rf_encode_progress_fn progress, void *ctx,
+                                          struct rf_vision_image *out, bool *cancelled);
+
+/* One chunk of a multimodal prefill: either text token ids or encoded image embedding rows. */
+struct rf_prefill_chunk {
+    const int32_t *tokens; /* text chunk: n token ids (non-null iff embd == nullptr) */
+    const float *embd;     /* image chunk: n rows of e->vision_embd floats */
+    uint32_t n;            /* tokens or rows (>= 1) */
+    uint32_t grid_w;       /* image grid width (0 for text or 1D/NoPE) */
+    uint32_t grid_h;       /* image grid height */
+    uint32_t n_pos;        /* position advance (0 means n) */
+};
+
+/* Prefills a sequence of text and/or image-embedding chunks, returning the last token's logits
+ * or argmax (each if non-null). */
+[[nodiscard]] bool rf_engine_prefill_chunks(struct rf_engine *e,
+                                            const struct rf_prefill_chunk *chunks, size_t n_chunks,
+                                            float *logits, int32_t *argmax);
 
 /* One token: rf_engine_prefill of one, without the batching. */
 [[nodiscard]] bool rf_engine_step(struct rf_engine *e, int32_t token, float *logits,

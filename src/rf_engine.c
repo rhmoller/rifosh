@@ -6,12 +6,14 @@
 #include "rf_engine_model.h"
 
 #include "rf_gguf.h"
+#include "rf_image.h"
 #include "rf_spec.h"
 #include "rf_tokenizer.h"
 
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 /* The family of this architecture among the list's (it ends with a null), or null. */
@@ -97,6 +99,12 @@ bool rf_engine_open(const struct rf_engine_model *const *families,
     if (e->model == nullptr) {
         return false;
     }
+    if (o->mmproj != nullptr && e->model->encode_image == nullptr) {
+        (void)snprintf(error, error_size, "architecture %s does not support vision yet",
+                       e->model->architecture);
+        e->model = nullptr;
+        return false;
+    }
     if (!e->model->open(e, error, error_size)) {
         rf_engine_close(e);
         return false;
@@ -158,6 +166,62 @@ bool rf_engine_prefill(struct rf_engine *e, const int32_t *tokens, uint32_t n, f
                        int32_t *argmax)
 {
     return n > 0 && e->model->prefill(e->impl, tokens, n, logits, argmax);
+}
+
+void rf_vision_image_free(struct rf_vision_image *img)
+{
+    free(img->embd);
+    *img = (struct rf_vision_image){0};
+}
+
+bool rf_engine_encode_image(struct rf_engine *e, const struct rf_image_rgb *img,
+                            rf_encode_progress_fn progress, void *ctx, struct rf_vision_image *out,
+                            bool *cancelled)
+{
+    if (out != nullptr) {
+        *out = (struct rf_vision_image){0};
+    }
+    if (cancelled != nullptr) {
+        *cancelled = false;
+    }
+    if (!e->vision || e->model->encode_image == nullptr || img == nullptr || out == nullptr) {
+        return false;
+    }
+    return e->model->encode_image(e->impl, img, progress, ctx, out, cancelled);
+}
+
+bool rf_engine_prefill_chunks(struct rf_engine *e, const struct rf_prefill_chunk *chunks,
+                              size_t n_chunks, float *logits, int32_t *argmax)
+{
+    if (chunks == nullptr || n_chunks == 0) {
+        return false;
+    }
+    bool any_embd = false;
+    for (size_t i = 0; i < n_chunks; i++) {
+        if (chunks[i].n == 0 || (chunks[i].tokens == nullptr) == (chunks[i].embd == nullptr)) {
+            return false;
+        }
+        if (chunks[i].embd != nullptr) {
+            any_embd = true;
+        }
+    }
+    if (!any_embd && n_chunks == 1) {
+        return e->model->prefill(e->impl, chunks[0].tokens, chunks[0].n, logits, argmax);
+    }
+    if (e->model->prefill_chunks != nullptr) {
+        return e->model->prefill_chunks(e->impl, chunks, n_chunks, logits, argmax);
+    }
+    if (any_embd) {
+        return false;
+    }
+    for (size_t i = 0; i < n_chunks; i++) {
+        const bool last = i + 1 == n_chunks;
+        if (!e->model->prefill(e->impl, chunks[i].tokens, chunks[i].n, last ? logits : nullptr,
+                               last ? argmax : nullptr)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 bool rf_engine_step(struct rf_engine *e, int32_t token, float *logits, int32_t *argmax)
