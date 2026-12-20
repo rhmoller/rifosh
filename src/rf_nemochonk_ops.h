@@ -156,29 +156,116 @@ static inline size_t rf_nemochonk_attention_scratch(uint32_t heads, uint32_t dim
                                                         uint32_t tokens, float scale, float *out,
                                                         hipStream_t stream);
 
+enum {
+    RF_NEMOCHONK_INDEXER_HEADS_MAX = 8,
+    RF_NEMOCHONK_INDEXER_DIM_MAX = 128,
+};
+
 /*
- * The router's choice ("ffn_moe_probs", "ffn_moe_topk"): probs = sigmoid(logits); the `used`
- * largest of probs + bias (or of logits + bias, bias_on_logits) into ids, largest first, the
- * lower index first among equals. experts at most 1024, used at most 16. logits and probs
- * hold experts values a token, ids used.
+ * DSA lightning indexer scores ("indexer_score"): token t sees positions + t keys (0 ..
+ * positions + t - 1); for each key p < positions + t,
+ *   scores[t * score_stride + p] = sum_{h < heads} max(0, q[t, h] . keys[p]) * weights[t, h] *
+ * scale,
+ * and -INFINITY for positions + t <= p < score_stride. keys holds dim f16 values a position
+ * (16-byte aligned); dim a multiple of 8 up to RF_NEMOCHONK_INDEXER_DIM_MAX; heads 1 to
+ * RF_NEMOCHONK_INDEXER_HEADS_MAX.
+ */
+[[nodiscard]] hipError_t rf_nemochonk_indexer_score(const float *q, const uint16_t *keys,
+                                                    const float *weights, uint32_t positions,
+                                                    uint32_t heads, uint32_t dim, uint32_t tokens,
+                                                    float scale, size_t score_stride, float *scores,
+                                                    hipStream_t stream);
+
+/*
+ * DSA top-k selection ("indexer_top_k"): for each token t (seeing n_kv = positions + t keys),
+ * selects the top_k largest scores (signed IEEE-754 order, ties broken by lower index) and
+ * writes their indices in ascending position order into visible[t * top_k ..] (when n_kv <=
+ * top_k, writes 0 .. n_kv - 1).
+ */
+[[nodiscard]] hipError_t rf_nemochonk_indexer_select(const float *scores, uint32_t positions,
+                                                     uint32_t top_k, uint32_t tokens,
+                                                     size_t score_stride, uint32_t *visible,
+                                                     hipStream_t stream);
+
+static inline uint32_t rf_nemochonk_attention_sparse_runs(uint32_t top_k)
+{
+    const uint32_t tiles = (top_k + RF_NEMOCHONK_ATTENTION_TILE - 1U) / RF_NEMOCHONK_ATTENTION_TILE;
+    const uint32_t limit = RF_NEMOCHONK_ATTENTION_SPLITS;
+    const uint32_t per = (tiles + limit - 1U) / limit;
+    return per == 0U ? 0U : (tiles + per - 1U) / per;
+}
+
+static inline size_t rf_nemochonk_attention_sparse_scratch(uint32_t heads, uint32_t dim,
+                                                           uint32_t tokens, uint32_t top_k)
+{
+    size_t floats = tokens;
+    floats *= rf_nemochonk_attention_sparse_runs(top_k);
+    floats *= heads;
+    return floats * (dim + 2U);
+}
+
+/*
+ * Sparse MQA attention (DSA): token t attends to min(positions + t, top_k) positions listed in
+ * visible[t * top_k ..], in f32 (batch-invariant). scratch holds
+ * rf_nemochonk_attention_sparse_scratch(heads, dim, tokens, top_k) floats.
+ */
+[[nodiscard]] hipError_t rf_nemochonk_attention_sparse(const float *q, const uint16_t *k,
+                                                       const uint16_t *v, const uint32_t *visible,
+                                                       uint32_t positions, uint32_t top_k,
+                                                       uint32_t heads, uint32_t dim,
+                                                       uint32_t tokens, float scale, float *scratch,
+                                                       float *out, hipStream_t stream);
+
+/*
+ * The router's choice ("ffn_moe_probs", "ffn_moe_topk", "ffn_moe_weights_scaled"):
+ * probs = sigmoid(logits); the `used` largest of probs + bias (or of logits + bias,
+ * bias_on_logits) into ids, largest first, the lower index first among equals. When weights is
+ * not null, also computes w_i = probs[ids[i]] / max(sum, 2^-14) * scale (sum in double) in the
+ * same launch. experts at most 1024, used at most 16.
  */
 [[nodiscard]] hipError_t rf_nemochonk_route(const float *logits, const float *bias,
                                             uint32_t experts, uint32_t used, bool bias_on_logits,
-                                            uint32_t tokens, float *probs, int32_t *ids,
-                                            hipStream_t stream);
-
-/*
- * The chosen experts' weights ("ffn_moe_weights_scaled"): w_i = probs[ids[i]] / max(sum,
- * 2^-14) * scale, the sum of the used weights added in double. used at most 16. probs hold
- * experts values a token, ids and weights used.
- */
-[[nodiscard]] hipError_t rf_nemochonk_route_weights(const float *probs, uint32_t experts,
-                                                    const int32_t *ids, uint32_t used,
-                                                    uint32_t tokens, float scale, float *weights,
-                                                    hipStream_t stream);
+                                            uint32_t tokens, float scale, float *probs,
+                                            int32_t *ids, float *weights, hipStream_t stream);
 
 /* The FFNs' activation, in place: x = relu(limit * tanh(x * (1 / limit)))^2. */
 [[nodiscard]] hipError_t rf_nemochonk_relu2(float *x, uint32_t n, float limit, hipStream_t stream);
+
+/*
+ * Fused Q8_0 matvec + clamped ReLU^2 epilogue for 1 to RF_BATCH_MAX tokens (shared expert up
+ * and dense FFN up): y = relu(limit * tanh((W x) / limit))^2, bit-identical to
+ * rf_matvec_q8_0_tokens followed by rf_nemochonk_relu2. k a multiple of 32; x 16-byte aligned.
+ */
+[[nodiscard]] hipError_t rf_nemochonk_q8_0_relu2(const uint8_t *weights, uint32_t rows, uint32_t k,
+                                                 const float *x, size_t x_stride, float limit,
+                                                 float *y, size_t y_stride, uint32_t tokens,
+                                                 hipStream_t stream);
+
+/*
+ * Fused MoE tail for 1 to RF_BATCH_MAX tokens:
+ *   update = down_w * shared_x + latent_w * routed_x
+ * (both Q8_0, down_k and latent_k multiples of 32, inputs 16-byte aligned). When streams is not
+ * null, applies the wide-residual write (hc_mix, hc_write) directly into streams in place;
+ * otherwise writes update to out (for MTP). Bit-identical to separate Q8_0 products, rf_add, and
+ * rf_nemochonk_hc_write.
+ */
+struct rf_nemochonk_moe_tail_args {
+    const uint8_t *down_w;
+    const float *shared_x;
+    uint32_t down_k;
+    const uint8_t *latent_w;
+    const float *routed_x;
+    uint32_t latent_k;
+    uint32_t rows;
+    uint32_t tokens;
+    float *streams;
+    const uint16_t *hc_mix;
+    const float *hc_write;
+    float *out;
+};
+
+[[nodiscard]] hipError_t rf_nemochonk_moe_tail(const struct rf_nemochonk_moe_tail_args *a,
+                                               hipStream_t stream);
 
 #ifdef __cplusplus
 }

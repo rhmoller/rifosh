@@ -21,18 +21,85 @@ using rf_device::matvec_f32_row;
 
 // --- Dense matvecs ---------------------------------------------------------------------------
 
-// One wave per row.
-__global__ __launch_bounds__(threads) void matvec_f32_kernel(const float *weights, uint32_t rows,
-                                                             uint32_t k, const float *x, float *y)
+constexpr unsigned f32_waves = 4;
+constexpr unsigned f32_threads = f32_waves * wave;
+constexpr unsigned f32_batch_waves = 2;
+constexpr unsigned f32_batch_rows = 2;
+constexpr unsigned f32_batch_threads = f32_batch_waves * wave;
+
+// One wave per row (T == 1, 4 waves/WG = 128 threads), or 2 rows per wave (T > 1, 2 waves/WG =
+// 64 threads = 128 WGs on 512-row routers) so each input float4 is reused across 2 rows while
+// keeping exact lane arithmetic.
+template <unsigned T>
+__global__
+__launch_bounds__(T == 1 ? f32_threads : f32_batch_threads) void matvec_f32_tokens_kernel(
+    const float *weights, uint32_t rows, uint32_t k, const float *x, size_t x_stride, float *y,
+    size_t y_stride)
 {
-    const unsigned row = blockIdx.x * waves_per_group + threadIdx.x / wave;
     const unsigned lane = threadIdx.x % wave;
-    if (row >= rows) {
+    if constexpr (T == 1) {
+        const unsigned row = blockIdx.x * f32_waves + threadIdx.x / wave;
+        if (row >= rows) {
+            return;
+        }
+        const float acc = matvec_f32_row(weights, k, x, row, lane);
+        if (lane == 0) {
+            y[row] = acc;
+        }
         return;
     }
-    const float acc = matvec_f32_row(weights, k, x, row, lane);
-    if (lane == 0) {
-        y[row] = acc;
+    const unsigned first = blockIdx.x * f32_batch_waves * f32_batch_rows + threadIdx.x / wave;
+    if (first >= rows) {
+        return;
+    }
+    const float4 *wr[f32_batch_rows];
+#pragma unroll
+    for (unsigned r = 0; r < f32_batch_rows; r++) {
+        const unsigned row =
+            first + r * f32_batch_waves < rows ? first + r * f32_batch_waves : first;
+        wr[r] = reinterpret_cast<const float4 *>(weights + static_cast<size_t>(row) * k);
+    }
+    float acc[f32_batch_rows][T] = {};
+#pragma unroll 2
+    for (unsigned i = lane; i < k / 4; i += wave) {
+        float4 a[f32_batch_rows];
+#pragma unroll
+        for (unsigned r = 0; r < f32_batch_rows; r++) {
+            a[r] = wr[r][i];
+        }
+#pragma unroll
+        for (unsigned t = 0; t < T; t++) {
+            const float4 b = reinterpret_cast<const float4 *>(x + t * x_stride)[i];
+#pragma unroll
+            for (unsigned r = 0; r < f32_batch_rows; r++) {
+                acc[r][t] += a[r].x * b.x + a[r].y * b.y + a[r].z * b.z + a[r].w * b.w;
+            }
+        }
+    }
+#pragma unroll
+    for (unsigned r = 0; r < f32_batch_rows; r++) {
+        const unsigned row = first + r * f32_batch_waves;
+#pragma unroll
+        for (unsigned t = 0; t < T; t++) {
+            const float sum = wave_sum(acc[r][t]);
+            if (lane == 0 && row < rows) {
+                y[t * y_stride + row] = sum;
+            }
+        }
+    }
+}
+
+template <unsigned T>
+void launch_f32(const float *weights, uint32_t rows, uint32_t k, const float *x, size_t x_stride,
+                float *y, size_t y_stride, hipStream_t stream)
+{
+    if constexpr (T == 1) {
+        matvec_f32_tokens_kernel<1><<<groups_for(rows, f32_waves), f32_threads, 0, stream>>>(
+            weights, rows, k, x, x_stride, y, y_stride);
+    } else {
+        matvec_f32_tokens_kernel<T>
+            <<<groups_for(rows, f32_batch_waves * f32_batch_rows), f32_batch_threads, 0, stream>>>(
+                weights, rows, k, x, x_stride, y, y_stride);
     }
 }
 
@@ -139,14 +206,14 @@ template <unsigned T> constexpr unsigned q8_0_rows = q8_0_rows_by_tokens[T];
 
 // A wave per row (R rows): lane l takes weights 4 * (l % 8) .. + 3 of every fourth block from
 // l / 8. Workgroup `group` of the matrix's.
-template <unsigned T>
+template <unsigned T, unsigned W = waves_per_group>
 __device__ __forceinline__ void q8_0_group(const uint8_t *w, uint32_t rows, uint32_t k,
                                            const float *x, size_t x_stride, float *y,
                                            size_t y_stride, uint32_t group)
 {
     constexpr unsigned wave_rows = q8_0_rows<T>;
     const unsigned lane = threadIdx.x % wave;
-    const uint32_t first = group * waves_per_group * wave_rows + threadIdx.x / wave;
+    const uint32_t first = group * W * wave_rows + threadIdx.x / wave;
     if (first >= rows) {
         return;
     }
@@ -155,8 +222,7 @@ __device__ __forceinline__ void q8_0_group(const uint8_t *w, uint32_t rows, uint
 #pragma unroll
     for (unsigned r = 0; r < wave_rows; r++) {
         // a row past the end reads the first and writes nothing
-        const uint32_t row =
-            first + r * waves_per_group < rows ? first + r * waves_per_group : first;
+        const uint32_t row = first + r * W < rows ? first + r * W : first;
         wr[r] = w + static_cast<size_t>(row) * blocks * q8_bytes;
     }
     const unsigned sub = lane % q8_lanes_per_block;
@@ -190,7 +256,7 @@ __device__ __forceinline__ void q8_0_group(const uint8_t *w, uint32_t rows, uint
     }
 #pragma unroll
     for (unsigned r = 0; r < wave_rows; r++) {
-        const uint32_t row = first + r * waves_per_group;
+        const uint32_t row = first + r * W;
 #pragma unroll
         for (unsigned t = 0; t < T; t++) {
             const float sum = wave_sum(acc[r][t]);
@@ -201,13 +267,13 @@ __device__ __forceinline__ void q8_0_group(const uint8_t *w, uint32_t rows, uint
     }
 }
 
-template <unsigned T>
-__global__ __launch_bounds__(threads) void matvec_q8_0_kernel(const uint8_t *w, uint32_t rows,
+template <unsigned T, unsigned W = waves_per_group>
+__global__ __launch_bounds__(W *wave) void matvec_q8_0_kernel(const uint8_t *w, uint32_t rows,
                                                               uint32_t k, const float *x,
                                                               size_t x_stride, float *y,
                                                               size_t y_stride)
 {
-    q8_0_group<T>(w, rows, k, x, x_stride, y, y_stride, blockIdx.x);
+    q8_0_group<T, W>(w, rows, k, x, x_stride, y, y_stride, blockIdx.x);
 }
 
 // Several matrices of one k on the same inputs: workgroups first[i] .. first[i + 1] - 1 are
@@ -235,6 +301,15 @@ template <unsigned T>
 void launch_q8_0(const uint8_t *w, uint32_t rows, uint32_t k, const float *x, size_t x_stride,
                  float *y, size_t y_stride, hipStream_t stream)
 {
+    if constexpr (T == 1) {
+        if (rows <= 1024) {
+            constexpr unsigned small_waves = 4;
+            matvec_q8_0_kernel<1, small_waves>
+                <<<groups_for(rows, small_waves), small_waves * wave, 0, stream>>>(
+                    w, rows, k, x, x_stride, y, y_stride);
+            return;
+        }
+    }
     matvec_q8_0_kernel<T><<<groups_for(rows, waves_per_group * q8_0_rows<T>), threads, 0, stream>>>(
         w, rows, k, x, x_stride, y, y_stride);
 }
@@ -378,14 +453,46 @@ extern "C" hipError_t rf_rms_norm(const float *x, const float *weight, uint32_t 
 extern "C" hipError_t rf_matvec_f32(const float *weights, uint32_t rows, uint32_t k, const float *x,
                                     float *y, hipStream_t stream)
 {
-    if (k % 4 != 0 || !aligned16(weights) || !aligned16(x)) {
+    return rf_matvec_f32_tokens(weights, rows, k, x, k, y, rows, 1, stream);
+}
+
+extern "C" hipError_t rf_matvec_f32_tokens(const float *weights, uint32_t rows, uint32_t k,
+                                           const float *x, size_t x_stride, float *y,
+                                           size_t y_stride, uint32_t tokens, hipStream_t stream)
+{
+    if (k % 4 != 0 || tokens == 0 || tokens > RF_BATCH_MAX || !aligned16(weights) ||
+        !aligned16(x) || (tokens > 1 && (x_stride < k || x_stride % 4 != 0 || y_stride < rows))) {
         return hipErrorInvalidValue;
     }
     if (rows == 0) {
         return hipSuccess;
     }
-    matvec_f32_kernel<<<groups_for(rows, waves_per_group), threads, 0, stream>>>(weights, rows, k,
-                                                                                 x, y);
+    switch (tokens) {
+    case 1:
+        launch_f32<1>(weights, rows, k, x, x_stride, y, y_stride, stream);
+        break;
+    case 2:
+        launch_f32<2>(weights, rows, k, x, x_stride, y, y_stride, stream);
+        break;
+    case 3:
+        launch_f32<3>(weights, rows, k, x, x_stride, y, y_stride, stream);
+        break;
+    case 4:
+        launch_f32<4>(weights, rows, k, x, x_stride, y, y_stride, stream);
+        break;
+    case 5:
+        launch_f32<5>(weights, rows, k, x, x_stride, y, y_stride, stream);
+        break;
+    case 6:
+        launch_f32<6>(weights, rows, k, x, x_stride, y, y_stride, stream);
+        break;
+    case 7:
+        launch_f32<7>(weights, rows, k, x, x_stride, y, y_stride, stream);
+        break;
+    default:
+        launch_f32<8>(weights, rows, k, x, x_stride, y, y_stride, stream);
+        break;
+    }
     return hipGetLastError();
 }
 

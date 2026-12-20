@@ -21,6 +21,12 @@
 #include "rf_nemochonk.h"
 #include "rf_nemochonk_forward.h"
 #include "rf_ops.h"
+#ifdef NEMOCHONK_DSA
+#include "rf_kernels.h"
+#include "rf_nemochonk_ops.h"
+#include "rf_quant.h"
+#include "rf_vision_ops.h"
+#endif
 #include "rf_tensor_file.h"
 #include "rf_test.h"
 
@@ -32,6 +38,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#ifndef NEMOCHONK_DSA
 
 enum {
     MAX_NAMES = 16
@@ -193,7 +201,9 @@ static void print_stats(const char *title, const struct run *r)
     }
 }
 
-#ifndef NEMOCHONK_MTP
+#endif
+
+#if !defined(NEMOCHONK_MTP) && !defined(NEMOCHONK_DSA)
 
 /* Feeds the dump's steps, a token a pass or (prefill) a step a pass; checks every step's greedy
  * token. */
@@ -533,6 +543,471 @@ RF_TEST(free_running_drafter_drafts_llama_cpp_tokens)
 {
     drafter_against_llama_cpp(false, false, true);
     drafter_against_llama_cpp(false, false, false);
+}
+
+#elifdef NEMOCHONK_DSA
+
+/* ---- DSA (>2048 tokens) against llama.cpp's CPU backend (RIFOSH_NEMOCHONK_DSA_GOLDEN_DIR) */
+
+static const struct golden *load_golden(void)
+{
+    return require_golden_from("RIFOSH_NEMOCHONK_DSA_GOLDEN_DIR",
+                               "a >2048-token dump of NemoChonk Nano by tools/golden.sh (cpu-dsa)");
+}
+
+struct dsa_run {
+    const struct golden *g;
+    int step;
+    float *host;
+    size_t score_compared;
+    double score_worst;
+    size_t topk_compared;
+    size_t topk_mismatches;
+    size_t topk_total;
+    size_t attn_compared;
+    double attn_worst;
+};
+
+static double dsa_kl(const float *want, const float *got, size_t n)
+{
+    if (want == nullptr || got == nullptr || n == 0) {
+        return 0.0;
+    }
+    double mw = -(double)INFINITY;
+    double mg = -(double)INFINITY;
+    for (size_t i = 0; i < n; i++) {
+        mw = (double)want[i] > mw ? (double)want[i] : mw;
+        mg = (double)got[i] > mg ? (double)got[i] : mg;
+    }
+    double zw = 0.0;
+    double zg = 0.0;
+    for (size_t i = 0; i < n; i++) {
+        zw += exp((double)want[i] - mw);
+        zg += exp((double)got[i] - mg);
+    }
+    if (!(zw > 0.0) || !(zg > 0.0)) {
+        return 0.0;
+    }
+    const double lzw = mw + log(zw);
+    const double lzg = mg + log(zg);
+    double kl = 0.0;
+    for (size_t i = 0; i < n; i++) {
+        const double lp = (double)want[i] - lzw;
+        const double lq = (double)got[i] - lzg;
+        kl += exp(lp) * (lp - lq);
+    }
+    return kl;
+}
+
+static double dsa_rel_l2(const float *got, const float *ref, size_t count)
+{
+    double err2 = 0.0;
+    double ref2 = 0.0;
+    for (size_t i = 0; i < count; i++) {
+        const double d = (double)got[i] - (double)ref[i];
+        err2 += d * d;
+        ref2 += (double)ref[i] * (double)ref[i];
+    }
+    return sqrt(err2 / (ref2 > 0.0 ? ref2 : 1.0));
+}
+
+static size_t dsa_topk_misses(const uint32_t *got, const int32_t *ref, size_t count)
+{
+    uint32_t max_pos = 0;
+    for (size_t i = 0; i < count; i++) {
+        if (ref[i] >= 0 && (uint32_t)ref[i] > max_pos) {
+            max_pos = (uint32_t)ref[i];
+        }
+        if (got[i] > max_pos) {
+            max_pos = got[i];
+        }
+    }
+    uint8_t *seen = calloc((size_t)max_pos + 1, 1);
+    if (seen == nullptr) {
+        return count;
+    }
+    for (size_t i = 0; i < count; i++) {
+        seen[got[i]] = 1;
+    }
+    size_t misses = 0;
+    for (size_t i = 0; i < count; i++) {
+        if (ref[i] < 0 || seen[ref[i]] == 0) {
+            misses++;
+        }
+    }
+    free(seen);
+    return misses;
+}
+
+static void dsa_trace(void *ctx, const char *name, int layer, void *data, size_t count,
+                      uint32_t tokens)
+{
+    struct dsa_run *dr = ctx;
+    if (dr->step <= 0 || tokens != 1 || layer < 0) {
+        return; /* compare decode steps (1 token, n_kv > 2048) tensor by tensor */
+    }
+    char full[96];
+    (void)snprintf(full, sizeof full, "%s-%d", name, layer);
+    const struct entry *e = golden_find(dr->g, dr->step, full);
+    if (e == nullptr) {
+        return;
+    }
+    struct rf_tensor t = {0};
+    if (!golden_load(dr->g, e, &t)) {
+        return;
+    }
+    if (strcmp(name, "indexer_score") == 0 && t.dtype == RF_DTYPE_F32 && count <= t.count &&
+        RF_HIP_CHECK(hipMemcpy(dr->host, data, count * sizeof(float), hipMemcpyDeviceToHost))) {
+        const double rel = dsa_rel_l2(dr->host, t.data, count);
+        dr->score_worst = rel > dr->score_worst ? rel : dr->score_worst;
+        dr->score_compared++;
+    } else if (strcmp(name, "indexer_top_k") == 0 && t.dtype == RF_DTYPE_I32 &&
+               count == RF_NEMOCHONK_INDEXER_TOP_K && t.count == count &&
+               RF_HIP_CHECK(
+                   hipMemcpy(dr->host, data, count * sizeof(uint32_t), hipMemcpyDeviceToHost))) {
+        const uint32_t *got = (const uint32_t *)(const void *)dr->host;
+        dr->topk_mismatches += dsa_topk_misses(got, t.data, count);
+        dr->topk_total += count;
+        dr->topk_compared++;
+    } else if (strcmp(name, "kqv_out") == 0 && t.dtype == RF_DTYPE_F32 && t.count == count &&
+               RF_HIP_CHECK(
+                   hipMemcpy(dr->host, data, count * sizeof(float), hipMemcpyDeviceToHost))) {
+        const double rel = dsa_rel_l2(dr->host, t.data, count);
+        dr->attn_worst = rel > dr->attn_worst ? rel : dr->attn_worst;
+        dr->attn_compared++;
+    }
+    rf_tensor_free(&t);
+}
+
+static void compare_dsa_layer_tail(int layer, uint32_t n, uint32_t t0, uint32_t tail,
+                                   size_t ref_stride, const struct rf_tensor *sc_t,
+                                   const struct rf_tensor *tk_t, const struct rf_tensor *out_t,
+                                   const float *h_sc, const uint32_t *h_vis, const float *h_out)
+{
+    const uint32_t attn_w = RF_NEMOCHONK_HEADS * RF_NEMOCHONK_HEAD_DIM;
+    const uint32_t top_k = RF_NEMOCHONK_INDEXER_TOP_K;
+    double sc_err2 = 0.0;
+    double sc_ref2 = 0.0;
+    double out_err2 = 0.0;
+    double out_ref2 = 0.0;
+    size_t misses = 0;
+    for (uint32_t dt = 0; dt < tail; dt++) {
+        const uint32_t pos = t0 + dt;
+        const float *rs = (const float *)sc_t->data + (size_t)pos * ref_stride;
+        const float *gs = h_sc + (size_t)dt * n;
+        for (uint32_t p = 0; p <= pos; p++) {
+            const double d = (double)gs[p] - (double)rs[p];
+            sc_err2 += d * d;
+            sc_ref2 += (double)rs[p] * (double)rs[p];
+        }
+        uint8_t *seen = calloc(n, 1);
+        const uint32_t *gv = h_vis + (size_t)dt * top_k;
+        const int32_t *rv = (const int32_t *)tk_t->data + (size_t)pos * top_k;
+        if (seen != nullptr) {
+            for (uint32_t i = 0; i < top_k; i++) {
+                seen[gv[i]] = 1;
+            }
+            for (uint32_t i = 0; i < top_k; i++) {
+                misses += rv[i] < 0 || seen[rv[i]] == 0;
+            }
+            free(seen);
+        }
+        const float *ro = (const float *)out_t->data + (size_t)pos * attn_w;
+        const float *go = h_out + (size_t)dt * attn_w;
+        for (uint32_t i = 0; i < attn_w; i++) {
+            const double d = (double)go[i] - (double)ro[i];
+            out_err2 += d * d;
+            out_ref2 += (double)ro[i] * (double)ro[i];
+        }
+    }
+    const double sc_rel = sqrt(sc_err2 / (sc_ref2 > 0.0 ? sc_ref2 : 1.0));
+    const double out_rel = sqrt(out_err2 / (out_ref2 > 0.0 ? out_ref2 : 1.0));
+    printf("    layer %d (tail %u of %u): score rel err %.3g, top_k %zu/%u misses, kqv_out "
+           "rel err %.3g\n",
+           layer, tail, n, sc_rel, misses, tail * top_k, out_rel);
+    RF_CHECK(sc_rel < 1e-5);
+    RF_CHECK(misses == 0);
+    RF_CHECK(out_rel < 1e-5);
+}
+
+static void check_dsa_layer_ops(const struct rf_nemochonk_model *m, const struct golden *g,
+                                int layer)
+{
+    char name[64];
+    struct rf_tensor x_t = {0};
+    struct rf_tensor sc_t = {0};
+    struct rf_tensor tk_t = {0};
+    struct rf_tensor out_t = {0};
+    (void)snprintf(name, sizeof name, "attn_norm-%d", layer);
+    const struct entry *ex = golden_find(g, 0, name);
+    (void)snprintf(name, sizeof name, "indexer_score-%d", layer);
+    const struct entry *es = golden_find(g, 0, name);
+    (void)snprintf(name, sizeof name, "indexer_top_k-%d", layer);
+    const struct entry *et = golden_find(g, 0, name);
+    (void)snprintf(name, sizeof name, "kqv_out-%d", layer);
+    const struct entry *eo = golden_find(g, 0, name);
+    if (!RF_CHECK(ex != nullptr && es != nullptr && et != nullptr && eo != nullptr) ||
+        !golden_load(g, ex, &x_t) || !golden_load(g, es, &sc_t) || !golden_load(g, et, &tk_t) ||
+        !golden_load(g, eo, &out_t)) {
+        rf_tensor_free(&out_t);
+        rf_tensor_free(&tk_t);
+        rf_tensor_free(&sc_t);
+        rf_tensor_free(&x_t);
+        return;
+    }
+    const struct rf_nemochonk_layer *y = &m->layers[layer];
+    const uint32_t n = (uint32_t)g->input_tokens[0];
+    const uint32_t hidden = RF_NEMOCHONK_HIDDEN;
+    const uint32_t dim = RF_NEMOCHONK_HEAD_DIM;
+    const uint32_t attn_w = RF_NEMOCHONK_HEADS * dim;
+    const uint32_t idx_h = RF_NEMOCHONK_INDEXER_HEADS;
+    const uint32_t idx_d = RF_NEMOCHONK_INDEXER_DIM;
+    const uint32_t idx_q = idx_h * idx_d;
+    const uint32_t top_k = RF_NEMOCHONK_INDEXER_TOP_K;
+    const uint32_t tail = 16;
+    const uint32_t t0 = n - tail;
+    const size_t ref_stride = sc_t.count / n;
+
+    float *d_x = nullptr;
+    float *d_xr = nullptr;
+    float *d_q = nullptr;
+    float *d_kf = nullptr;
+    float *d_vf = nullptr;
+    float *d_ikf = nullptr;
+    float *d_iqin = nullptr;
+    float *d_iq = nullptr;
+    float *d_iw = nullptr;
+    float *d_sc = nullptr;
+    float *d_out = nullptr;
+    float *d_scratch = nullptr;
+    uint16_t *d_k16 = nullptr;
+    uint16_t *d_v16 = nullptr;
+    uint16_t *d_ik16 = nullptr;
+    uint32_t *d_vis = nullptr;
+    bool ok =
+        RF_HIP_CHECK(hipMalloc((void **)&d_x, (size_t)n * hidden * sizeof(float))) &&
+        RF_HIP_CHECK(hipMalloc((void **)&d_xr, (size_t)n * hidden * sizeof(float))) &&
+        RF_HIP_CHECK(hipMalloc((void **)&d_q, (size_t)tail * attn_w * sizeof(float))) &&
+        RF_HIP_CHECK(hipMalloc((void **)&d_kf, (size_t)n * dim * sizeof(float))) &&
+        RF_HIP_CHECK(hipMalloc((void **)&d_vf, (size_t)n * dim * sizeof(float))) &&
+        RF_HIP_CHECK(hipMalloc((void **)&d_ikf, (size_t)n * idx_d * sizeof(float))) &&
+        RF_HIP_CHECK(hipMalloc((void **)&d_iqin, (size_t)tail * hidden * sizeof(float))) &&
+        RF_HIP_CHECK(hipMalloc((void **)&d_iq, (size_t)tail * idx_q * sizeof(float))) &&
+        RF_HIP_CHECK(hipMalloc((void **)&d_iw, (size_t)tail * idx_h * sizeof(float))) &&
+        RF_HIP_CHECK(hipMalloc((void **)&d_sc, (size_t)tail * n * sizeof(float))) &&
+        RF_HIP_CHECK(hipMalloc((void **)&d_out, (size_t)tail * attn_w * sizeof(float))) &&
+        RF_HIP_CHECK(hipMalloc((void **)&d_scratch, rf_nemochonk_attention_sparse_scratch(
+                                                        RF_NEMOCHONK_HEADS, dim, tail, top_k) *
+                                                        sizeof(float))) &&
+        RF_HIP_CHECK(hipMalloc((void **)&d_k16, (size_t)n * dim * sizeof(uint16_t))) &&
+        RF_HIP_CHECK(hipMalloc((void **)&d_v16, (size_t)n * dim * sizeof(uint16_t))) &&
+        RF_HIP_CHECK(hipMalloc((void **)&d_ik16, (size_t)n * idx_d * sizeof(uint16_t))) &&
+        RF_HIP_CHECK(hipMalloc((void **)&d_vis, (size_t)tail * top_k * sizeof(uint32_t))) &&
+        RF_HIP_CHECK(
+            hipMemcpy(d_x, x_t.data, (size_t)n * hidden * sizeof(float), hipMemcpyHostToDevice)) &&
+        RF_HIP_CHECK(rf_round_input(RF_Q8_0, d_x, n * hidden, d_xr, nullptr));
+    for (uint32_t i = 0; ok && i < n; i += RF_BATCH_MAX) {
+        const uint32_t b = n - i < RF_BATCH_MAX ? n - i : RF_BATCH_MAX;
+        const float *in = d_xr + (size_t)i * hidden;
+        ok = RF_HIP_CHECK(rf_matvec_q8_0_tokens(y->k.data, dim, hidden, in, hidden,
+                                                d_kf + (size_t)i * dim, dim, b, nullptr)) &&
+             RF_HIP_CHECK(rf_matvec_q8_0_tokens(y->v.data, dim, hidden, in, hidden,
+                                                d_vf + (size_t)i * dim, dim, b, nullptr)) &&
+             RF_HIP_CHECK(rf_matvec_q8_0_tokens(y->index_k.data, idx_d, hidden, in, hidden,
+                                                d_ikf + (size_t)i * idx_d, idx_d, b, nullptr));
+    }
+    ok = ok && RF_HIP_CHECK(rf_to_f16(d_kf, dim, n, dim, d_k16, dim, nullptr)) &&
+         RF_HIP_CHECK(rf_to_f16(d_vf, dim, n, dim, d_v16, dim, nullptr)) &&
+         RF_HIP_CHECK(rf_layer_norm(d_ikf, y->index_k_norm, y->index_k_bias, n, idx_d, m->norm_eps,
+                                    nullptr, d_ik16, nullptr)) &&
+         RF_HIP_CHECK(rf_layer_norm(d_x + (size_t)t0 * hidden, y->index_q_norm, y->index_q_bias,
+                                    tail, hidden, m->norm_eps, d_iqin, nullptr, nullptr)) &&
+         RF_HIP_CHECK(rf_round_input(RF_Q8_0, d_iqin, tail * hidden, d_iqin, nullptr));
+    for (uint32_t i = 0; ok && i < tail; i += RF_BATCH_MAX) {
+        const uint32_t b = tail - i < RF_BATCH_MAX ? tail - i : RF_BATCH_MAX;
+        const float *in = d_xr + (size_t)(t0 + i) * hidden;
+        ok = RF_HIP_CHECK(rf_matvec_q8_0_tokens(y->q.data, attn_w, hidden, in, hidden,
+                                                d_q + (size_t)i * attn_w, attn_w, b, nullptr)) &&
+             RF_HIP_CHECK(rf_matvec_q8_0_tokens(y->index_proj.data, idx_h, hidden, in, hidden,
+                                                d_iw + (size_t)i * idx_h, idx_h, b, nullptr)) &&
+             RF_HIP_CHECK(rf_matvec_q8_0_tokens(y->index_q.data, idx_q, hidden,
+                                                d_iqin + (size_t)i * hidden, hidden,
+                                                d_iq + (size_t)i * idx_q, idx_q, b, nullptr));
+    }
+    ok = ok &&
+         RF_HIP_CHECK(rf_nemochonk_indexer_score(d_iq, d_ik16, d_iw, t0 + 1, idx_h, idx_d, tail,
+                                                 1.0f / sqrtf((float)idx_q), n, d_sc, nullptr)) &&
+         RF_HIP_CHECK(rf_nemochonk_indexer_select(d_sc, t0 + 1, top_k, tail, n, d_vis, nullptr)) &&
+         RF_HIP_CHECK(rf_nemochonk_attention_sparse(
+             d_q, d_k16, d_v16, d_vis, t0 + 1, top_k, RF_NEMOCHONK_HEADS, dim, tail,
+             1.0f / sqrtf((float)dim), d_scratch, d_out, nullptr));
+    float *h_sc = calloc((size_t)tail * n, sizeof(float));
+    uint32_t *h_vis = calloc((size_t)tail * top_k, sizeof(uint32_t));
+    float *h_out = calloc((size_t)tail * attn_w, sizeof(float));
+    if (RF_CHECK(ok && h_sc != nullptr && h_vis != nullptr && h_out != nullptr) &&
+        RF_HIP_CHECK(
+            hipMemcpy(h_sc, d_sc, (size_t)tail * n * sizeof(float), hipMemcpyDeviceToHost)) &&
+        RF_HIP_CHECK(hipMemcpy(h_vis, d_vis, (size_t)tail * top_k * sizeof(uint32_t),
+                               hipMemcpyDeviceToHost)) &&
+        RF_HIP_CHECK(hipMemcpy(h_out, d_out, (size_t)tail * attn_w * sizeof(float),
+                               hipMemcpyDeviceToHost))) {
+        compare_dsa_layer_tail(layer, n, t0, tail, ref_stride, &sc_t, &tk_t, &out_t, h_sc, h_vis,
+                               h_out);
+    }
+    free(h_out);
+    free(h_vis);
+    free(h_sc);
+    void *const all[] = {d_x,  d_xr, d_q,   d_kf,  d_vf,  d_ikf,  d_iqin, d_iq,
+                         d_iw, d_sc, d_out, d_k16, d_v16, d_ik16, d_vis,  d_scratch};
+    for (size_t i = 0; i < sizeof all / sizeof *all; i++) {
+        if (all[i] != nullptr) {
+            (void)RF_HIP_CHECK(hipFree(all[i]));
+        }
+    }
+    rf_tensor_free(&out_t);
+    rf_tensor_free(&tk_t);
+    rf_tensor_free(&sc_t);
+    rf_tensor_free(&x_t);
+}
+
+RF_TEST(dsa_ops_match_llama_cpp)
+{
+    const struct golden *g = load_golden();
+    const struct rf_nemochonk_model *m = load_model();
+    if (m == nullptr || g == nullptr) {
+        return;
+    }
+    printf("  DSA ops on llama.cpp's exact attn_norm inputs:\n");
+    check_dsa_layer_ops(m, g, 3);
+    check_dsa_layer_ops(m, g, 36);
+}
+
+RF_TEST(dsa_long_prompt_matches_llama_cpp)
+{
+    const struct golden *g = load_golden();
+    const struct rf_nemochonk_model *m = load_model();
+    if (m == nullptr || g == nullptr) {
+        return;
+    }
+    const size_t prompt_n = g->input_tokens[0];
+    RF_REQUIRE(prompt_n > RF_NEMOCHONK_INDEXER_TOP_K);
+    const uint32_t ctx = (uint32_t)prompt_n + (uint32_t)g->steps + 16;
+    struct dsa_run dr = {.g = g, .host = calloc(RF_NEMOCHONK_VOCAB, sizeof(float))};
+    float *logits = calloc(RF_NEMOCHONK_VOCAB, sizeof(float));
+    struct rf_nemochonk_forward *f = nullptr;
+    const struct rf_nemochonk_forward_options o = {
+        .max_context = ctx,
+        .max_tokens = RF_BATCH_MAX,
+        .llama_rounding = true,
+        .trace = dsa_trace,
+        .trace_ctx = &dr,
+    };
+    if (!RF_CHECK(dr.host != nullptr && logits != nullptr &&
+                  rf_nemochonk_forward_create(m, &o, &f))) {
+        free(logits);
+        free(dr.host);
+        return;
+    }
+    /* Step 0: prefill prompt in RF_BATCH_MAX batches with llama_rounding. */
+    dr.step = 0;
+    int32_t next = -1;
+    for (size_t t0 = 0; t0 < prompt_n; t0 += RF_BATCH_MAX) {
+        const uint32_t n = prompt_n - t0 < RF_BATCH_MAX ? (uint32_t)(prompt_n - t0) : RF_BATCH_MAX;
+        const bool last = t0 + n == prompt_n;
+        int32_t argmax[RF_BATCH_MAX] = {0};
+        if (!RF_CHECK(rf_nemochonk_forward_batch(f, g->tokens[0] + t0, n, nullptr,
+                                                 last ? argmax : nullptr))) {
+            goto done;
+        }
+        if (last) {
+            next = argmax[n - 1];
+        }
+    }
+    RF_CHECK_INT_EQ(next, g->next_token[0]);
+    printf("  step 0 (%zu prompt tokens): next %d (llama.cpp %lld)\n", prompt_n, next,
+           g->next_token[0]);
+    /* Steps 1..N: decode steps past 2048, comparing indexer scores, top-2048 picks, kqv_out
+     * and logits against llama.cpp. */
+    for (int step = 1; step < g->steps; step++) {
+        dr.step = step;
+        const int32_t tok = g->tokens[step][0];
+        if (!RF_CHECK(rf_nemochonk_forward_token(f, tok, logits, &next))) {
+            goto done;
+        }
+        RF_CHECK_INT_EQ(next, g->next_token[step]);
+        struct rf_tensor ref_t = {0};
+        const struct entry *e = golden_find(g, step, "result_output");
+        if (RF_CHECK(e != nullptr) && golden_load(g, e, &ref_t)) {
+            const double kl = dsa_kl(ref_t.data, logits, RF_NEMOCHONK_VOCAB);
+            printf("  step %d (pos %u): next %d (llama.cpp %lld), KL %.3g\n", step,
+                   rf_nemochonk_forward_position(f), next, g->next_token[step], kl);
+            RF_CHECK(kl < 1e-2);
+            rf_tensor_free(&ref_t);
+        }
+    }
+    printf("  DSA decode traces: indexer_score %zu (worst %.3g), indexer_top_k %zu (%zu/%zu "
+           "mismatches), kqv_out %zu (worst %.3g)\n",
+           dr.score_compared, dr.score_worst, dr.topk_compared, dr.topk_mismatches, dr.topk_total,
+           dr.attn_compared, dr.attn_worst);
+    /* Free-running 40-layer drift over 2285 tokens (exact op agreement is < 6e-6 and 0 misses
+     * in dsa_ops_match_llama_cpp above). */
+    RF_CHECK(dr.score_compared > 0 && dr.score_worst < 0.1);
+    RF_CHECK(dr.topk_compared > 0 && (double)dr.topk_mismatches < 0.01 * (double)dr.topk_total);
+    RF_CHECK(dr.attn_compared > 0 && dr.attn_worst < 0.1);
+done:
+    rf_nemochonk_forward_free(f);
+    free(logits);
+    free(dr.host);
+}
+
+RF_TEST(dsa_prefill_matches_batches)
+{
+    const struct golden *g = load_golden();
+    const struct rf_nemochonk_model *m = load_model();
+    if (m == nullptr || g == nullptr) {
+        return;
+    }
+    const size_t prompt_n = g->input_tokens[0];
+    const uint32_t ctx = (uint32_t)prompt_n + 16;
+    float *logits_batch = calloc(RF_NEMOCHONK_VOCAB, sizeof(float));
+    float *logits_prefill = calloc(RF_NEMOCHONK_VOCAB, sizeof(float));
+    struct rf_nemochonk_forward *f = nullptr;
+    const struct rf_nemochonk_forward_options o = {.max_context = ctx, .max_tokens = 512};
+    if (!RF_CHECK(logits_batch != nullptr && logits_prefill != nullptr &&
+                  rf_nemochonk_forward_create(m, &o, &f))) {
+        free(logits_prefill);
+        free(logits_batch);
+        return;
+    }
+    /* Batches of RF_BATCH_MAX (f32) */
+    int32_t next_b = -1;
+    int32_t next_p = -1;
+    bool ok = true;
+    for (size_t t0 = 0; ok && t0 < prompt_n; t0 += RF_BATCH_MAX) {
+        const uint32_t n = prompt_n - t0 < RF_BATCH_MAX ? (uint32_t)(prompt_n - t0) : RF_BATCH_MAX;
+        const bool last = t0 + n == prompt_n;
+        ok = RF_CHECK(rf_nemochonk_forward_prefill(
+            f, g->tokens[0] + t0, n, last ? logits_batch : nullptr, last ? &next_b : nullptr));
+    }
+    /* Prefill in chunks of 512 (GEMM + DSA) */
+    ok = ok && RF_CHECK(rf_nemochonk_forward_reset(f));
+    for (size_t t0 = 0; ok && t0 < prompt_n; t0 += 512) {
+        const uint32_t n = prompt_n - t0 < 512 ? (uint32_t)(prompt_n - t0) : 512;
+        const bool last = t0 + n == prompt_n;
+        ok = RF_CHECK(rf_nemochonk_forward_prefill(
+            f, g->tokens[0] + t0, n, last ? logits_prefill : nullptr, last ? &next_p : nullptr));
+    }
+    if (ok) {
+        const double kl = dsa_kl(logits_batch, logits_prefill, RF_NEMOCHONK_VOCAB);
+        printf("  DSA prefill (%zu tokens) vs batches: KL %.3g, next %d / %d (llama.cpp %lld)\n",
+               prompt_n, kl, next_p, next_b, g->next_token[0]);
+        RF_CHECK_INT_EQ(next_p, next_b);
+        RF_CHECK_INT_EQ(next_p, g->next_token[0]);
+        RF_CHECK(kl < 1e-3);
+    }
+    rf_nemochonk_forward_free(f);
+    free(logits_prefill);
+    free(logits_batch);
 }
 
 #else

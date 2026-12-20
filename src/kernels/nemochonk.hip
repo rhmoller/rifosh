@@ -317,11 +317,15 @@ __device__ uint64_t route_key(float value, unsigned expert)
 
 // Workgroup t: token t.
 __global__ void route_kernel(const float *logits, const float *bias, uint32_t experts,
-                             uint32_t used, bool bias_on_logits, float *probs, int32_t *ids)
+                             uint32_t used, bool bias_on_logits, float scale, float *probs,
+                             int32_t *ids, float *weights)
 {
     logits += static_cast<size_t>(blockIdx.x) * experts;
     probs += static_cast<size_t>(blockIdx.x) * experts;
     ids += static_cast<size_t>(blockIdx.x) * used;
+    if (weights != nullptr) {
+        weights += static_cast<size_t>(blockIdx.x) * used;
+    }
     uint64_t keys[route_per_thread];
     for (unsigned n = 0; n < route_per_thread; n++) {
         const unsigned e = n * threads + threadIdx.x;
@@ -346,40 +350,177 @@ __global__ void route_kernel(const float *logits, const float *bias, uint32_t ex
             keys[expert / threads] = 0;
         }
     }
+    if (weights != nullptr && threadIdx.x == 0) {
+#pragma clang fp contract(off)
+        double sum = 0.0;
+        for (uint32_t i = 0; i < used; i++) {
+            sum += static_cast<double>(probs[ids[i]]);
+        }
+        const float total = fmaxf(static_cast<float>(sum), 6.103515625e-5f);
+        for (uint32_t i = 0; i < used; i++) {
+            weights[i] = probs[ids[i]] / total * scale;
+        }
+    }
 }
 
-// Thread t: token t.
-__global__ void route_weights_kernel(const float *probs, uint32_t experts, const int32_t *ids,
-                                     uint32_t used, uint32_t tokens, float scale, float *weights)
+__device__ float clamped_relu2(float x, float limit)
 {
 #pragma clang fp contract(off)
-    const size_t t = static_cast<size_t>(blockIdx.x) * threads + threadIdx.x;
-    if (t >= tokens) {
-        return;
-    }
-    probs += t * experts;
-    ids += t * used;
-    weights += t * used;
-    double sum = 0.0;
-    for (uint32_t i = 0; i < used; i++) {
-        sum += static_cast<double>(probs[ids[i]]);
-    }
-    const float total = fmaxf(static_cast<float>(sum), 6.103515625e-5f);
-    for (uint32_t i = 0; i < used; i++) {
-        weights[i] = probs[ids[i]] / total * scale;
-    }
+    float y = tanhf(x * (1.0f / limit)) * limit;
+    y = y > 0.0f ? y : 0.0f;
+    return y * y;
 }
 
 __global__ void relu2_kernel(float *x, uint32_t n, float limit)
 {
-#pragma clang fp contract(off)
     const size_t i = static_cast<size_t>(blockIdx.x) * threads + threadIdx.x;
     if (i >= n) {
         return;
     }
-    float y = tanhf(x[i] * (1.0f / limit)) * limit;
-    y = y > 0.0f ? y : 0.0f;
-    x[i] = y * y;
+    x[i] = clamped_relu2(x[i], limit);
+}
+
+// --- Fused Q8_0 + ReLU^2 and MoE tail --------------------------------------------------------
+
+constexpr unsigned q8_block = 32;
+constexpr unsigned q8_bytes = 34;
+constexpr unsigned q8_lanes_per_block = 8;
+constexpr unsigned q8_rows_by_tokens[RF_BATCH_MAX + 1] = {1, 1, 3, 3, 3, 3, 3, 3, 3};
+template <unsigned T> constexpr unsigned q8_rows = q8_rows_by_tokens[T];
+
+template <unsigned T, unsigned R>
+__device__ __forceinline__ void q8_0_accum(const uint8_t *w, uint32_t first, uint32_t rows,
+                                           uint32_t k, const float *x, size_t x_stride,
+                                           unsigned lane, float (&acc)[R][T])
+{
+    const uint32_t blocks = k / q8_block;
+    const uint8_t *wr[R];
+#pragma unroll
+    for (unsigned r = 0; r < R; r++) {
+        const uint32_t row =
+            first + r * waves_per_group < rows ? first + r * waves_per_group : first;
+        wr[r] = w + static_cast<size_t>(row) * blocks * q8_bytes;
+    }
+    const unsigned sub = lane % q8_lanes_per_block;
+    for (uint32_t b = lane / q8_lanes_per_block; b < blocks; b += wave / q8_lanes_per_block) {
+        float d[R];
+        float wv[R][4];
+#pragma unroll
+        for (unsigned r = 0; r < R; r++) {
+            const uint8_t *blk = wr[r] + static_cast<size_t>(b) * q8_bytes;
+            d[r] = half_bits_to_float(*reinterpret_cast<const uint16_t *>(blk));
+            const auto *qs =
+                reinterpret_cast<const uint16_t *>(blk + 2 + static_cast<size_t>(4) * sub);
+            const uint16_t q01 = qs[0];
+            const uint16_t q23 = qs[1];
+            wv[r][0] = static_cast<float>(static_cast<int8_t>(q01 & 0xFFU));
+            wv[r][1] = static_cast<float>(static_cast<int8_t>(q01 >> 8));
+            wv[r][2] = static_cast<float>(static_cast<int8_t>(q23 & 0xFFU));
+            wv[r][3] = static_cast<float>(static_cast<int8_t>(q23 >> 8));
+        }
+        const size_t e = static_cast<size_t>(b) * q8_block + static_cast<size_t>(4) * sub;
+#pragma unroll
+        for (unsigned t = 0; t < T; t++) {
+            const float4 xv = *reinterpret_cast<const float4 *>(x + t * x_stride + e);
+#pragma unroll
+            for (unsigned r = 0; r < R; r++) {
+                acc[r][t] +=
+                    d[r] * (wv[r][0] * xv.x + wv[r][1] * xv.y + wv[r][2] * xv.z + wv[r][3] * xv.w);
+            }
+        }
+    }
+}
+
+template <unsigned T>
+__global__ __launch_bounds__(threads) void q8_0_relu2_kernel(const uint8_t *w, uint32_t rows,
+                                                             uint32_t k, const float *x,
+                                                             size_t x_stride, float limit, float *y,
+                                                             size_t y_stride)
+{
+    constexpr unsigned rows_per_wave = q8_rows<T>;
+    const unsigned lane = threadIdx.x % wave;
+    const uint32_t first = blockIdx.x * waves_per_group * rows_per_wave + threadIdx.x / wave;
+    if (first >= rows) {
+        return;
+    }
+    float acc[rows_per_wave][T] = {};
+    q8_0_accum<T, rows_per_wave>(w, first, rows, k, x, x_stride, lane, acc);
+#pragma unroll
+    for (unsigned r = 0; r < rows_per_wave; r++) {
+        const uint32_t row = first + r * waves_per_group;
+#pragma unroll
+        for (unsigned t = 0; t < T; t++) {
+            const float sum = wave_sum(acc[r][t]);
+            if (lane == 0 && row < rows) {
+                y[t * y_stride + row] = clamped_relu2(sum, limit);
+            }
+        }
+    }
+}
+
+__device__ void hc_write_one(float *io, const uint16_t *mix, const float *write, size_t idx,
+                             float update)
+{
+#pragma clang fp contract(off)
+    float s[streams];
+    for (unsigned c = 0; c < streams; c++) {
+        s[c] = io[idx * streams + c];
+    }
+    for (unsigned r = 0; r < streams; r++) {
+        double sum = 0.0;
+        for (unsigned c = 0; c < streams; c++) {
+            sum += static_cast<double>(half_bits_to_float(mix[r * streams + c]) * s[c]);
+        }
+        io[idx * streams + r] = static_cast<float>(sum) + write[r] * update;
+    }
+}
+
+template <unsigned T>
+__global__ __launch_bounds__(threads) void moe_tail_kernel(rf_nemochonk_moe_tail_args a)
+{
+    constexpr unsigned rows_per_wave = q8_rows<T>;
+    const unsigned lane = threadIdx.x % wave;
+    const uint32_t first = blockIdx.x * waves_per_group * rows_per_wave + threadIdx.x / wave;
+    if (first >= a.rows) {
+        return;
+    }
+    float acc_down[rows_per_wave][T] = {};
+    float acc_lat[rows_per_wave][T] = {};
+    q8_0_accum<T, rows_per_wave>(a.down_w, first, a.rows, a.down_k, a.shared_x, a.down_k, lane,
+                                 acc_down);
+    q8_0_accum<T, rows_per_wave>(a.latent_w, first, a.rows, a.latent_k, a.routed_x, a.latent_k,
+                                 lane, acc_lat);
+#pragma unroll
+    for (unsigned r = 0; r < rows_per_wave; r++) {
+        const uint32_t row = first + r * waves_per_group;
+#pragma unroll
+        for (unsigned t = 0; t < T; t++) {
+            const float sd = wave_sum(acc_down[r][t]);
+            const float sl = wave_sum(acc_lat[r][t]);
+            if (lane == 0 && row < a.rows) {
+                const float update = sd + sl;
+                const size_t idx = static_cast<size_t>(t) * a.rows + row;
+                if (a.streams != nullptr) {
+                    hc_write_one(a.streams, a.hc_mix, a.hc_write, idx, update);
+                } else {
+                    a.out[idx] = update;
+                }
+            }
+        }
+    }
+}
+
+template <unsigned T>
+void launch_q8_0_relu2(const uint8_t *w, uint32_t rows, uint32_t k, const float *x, size_t x_stride,
+                       float limit, float *y, size_t y_stride, hipStream_t stream)
+{
+    q8_0_relu2_kernel<T><<<groups_for(rows, waves_per_group * q8_rows<T>), threads, 0, stream>>>(
+        w, rows, k, x, x_stride, limit, y, y_stride);
+}
+
+template <unsigned T> void launch_moe_tail(const rf_nemochonk_moe_tail_args &a, hipStream_t stream)
+{
+    moe_tail_kernel<T><<<groups_for(a.rows, waves_per_group * q8_rows<T>), threads, 0, stream>>>(a);
 }
 
 } // namespace
@@ -456,7 +597,8 @@ extern "C" hipError_t rf_nemochonk_gate_norm(float *x, const float *gate, const 
 
 extern "C" hipError_t rf_nemochonk_route(const float *logits, const float *bias, uint32_t experts,
                                          uint32_t used, bool bias_on_logits, uint32_t tokens,
-                                         float *probs, int32_t *ids, hipStream_t stream)
+                                         float scale, float *probs, int32_t *ids, float *weights,
+                                         hipStream_t stream)
 {
     if (experts > RF_NEMOCHONK_ROUTE_EXPERTS_MAX || used > RF_NEMOCHONK_ROUTE_USED_MAX ||
         used > experts) {
@@ -465,23 +607,8 @@ extern "C" hipError_t rf_nemochonk_route(const float *logits, const float *bias,
     if (experts == 0 || tokens == 0) {
         return hipSuccess;
     }
-    route_kernel<<<tokens, threads, 0, stream>>>(logits, bias, experts, used, bias_on_logits, probs,
-                                                 ids);
-    return hipGetLastError();
-}
-
-extern "C" hipError_t rf_nemochonk_route_weights(const float *probs, uint32_t experts,
-                                                 const int32_t *ids, uint32_t used, uint32_t tokens,
-                                                 float scale, float *weights, hipStream_t stream)
-{
-    if (used > RF_NEMOCHONK_ROUTE_USED_MAX) {
-        return hipErrorInvalidValue;
-    }
-    if (used == 0 || tokens == 0) {
-        return hipSuccess;
-    }
-    route_weights_kernel<<<groups(tokens), threads, 0, stream>>>(probs, experts, ids, used, tokens,
-                                                                 scale, weights);
+    route_kernel<<<tokens, threads, 0, stream>>>(logits, bias, experts, used, bias_on_logits, scale,
+                                                 probs, ids, weights);
     return hipGetLastError();
 }
 
@@ -491,5 +618,84 @@ extern "C" hipError_t rf_nemochonk_relu2(float *x, uint32_t n, float limit, hipS
         return hipSuccess;
     }
     relu2_kernel<<<groups(n), threads, 0, stream>>>(x, n, limit);
+    return hipGetLastError();
+}
+
+extern "C" hipError_t rf_nemochonk_q8_0_relu2(const uint8_t *weights, uint32_t rows, uint32_t k,
+                                              const float *x, size_t x_stride, float limit,
+                                              float *y, size_t y_stride, uint32_t tokens,
+                                              hipStream_t stream)
+{
+    if (weights == nullptr || x == nullptr || y == nullptr || rows == 0 || k == 0 ||
+        k % q8_block != 0 || !(limit > 0.0f) || tokens == 0 || tokens > RF_BATCH_MAX ||
+        !aligned16(x) || (tokens > 1 && (x_stride < k || x_stride % 4 != 0 || y_stride < rows))) {
+        return hipErrorInvalidValue;
+    }
+    switch (tokens) {
+    case 1:
+        launch_q8_0_relu2<1>(weights, rows, k, x, x_stride, limit, y, y_stride, stream);
+        break;
+    case 2:
+        launch_q8_0_relu2<2>(weights, rows, k, x, x_stride, limit, y, y_stride, stream);
+        break;
+    case 3:
+        launch_q8_0_relu2<3>(weights, rows, k, x, x_stride, limit, y, y_stride, stream);
+        break;
+    case 4:
+        launch_q8_0_relu2<4>(weights, rows, k, x, x_stride, limit, y, y_stride, stream);
+        break;
+    case 5:
+        launch_q8_0_relu2<5>(weights, rows, k, x, x_stride, limit, y, y_stride, stream);
+        break;
+    case 6:
+        launch_q8_0_relu2<6>(weights, rows, k, x, x_stride, limit, y, y_stride, stream);
+        break;
+    case 7:
+        launch_q8_0_relu2<7>(weights, rows, k, x, x_stride, limit, y, y_stride, stream);
+        break;
+    default:
+        launch_q8_0_relu2<8>(weights, rows, k, x, x_stride, limit, y, y_stride, stream);
+        break;
+    }
+    return hipGetLastError();
+}
+
+extern "C" hipError_t rf_nemochonk_moe_tail(const struct rf_nemochonk_moe_tail_args *a,
+                                            hipStream_t stream)
+{
+    if (a == nullptr || a->down_w == nullptr || a->shared_x == nullptr || a->latent_w == nullptr ||
+        a->routed_x == nullptr || a->rows == 0 || a->down_k == 0 || a->down_k % q8_block != 0 ||
+        a->latent_k == 0 || a->latent_k % q8_block != 0 || a->tokens == 0 ||
+        a->tokens > RF_BATCH_MAX || !aligned16(a->shared_x) || !aligned16(a->routed_x) ||
+        (a->streams != nullptr ? (a->hc_mix == nullptr || a->hc_write == nullptr)
+                               : a->out == nullptr)) {
+        return hipErrorInvalidValue;
+    }
+    switch (a->tokens) {
+    case 1:
+        launch_moe_tail<1>(*a, stream);
+        break;
+    case 2:
+        launch_moe_tail<2>(*a, stream);
+        break;
+    case 3:
+        launch_moe_tail<3>(*a, stream);
+        break;
+    case 4:
+        launch_moe_tail<4>(*a, stream);
+        break;
+    case 5:
+        launch_moe_tail<5>(*a, stream);
+        break;
+    case 6:
+        launch_moe_tail<6>(*a, stream);
+        break;
+    case 7:
+        launch_moe_tail<7>(*a, stream);
+        break;
+    default:
+        launch_moe_tail<8>(*a, stream);
+        break;
+    }
     return hipGetLastError();
 }

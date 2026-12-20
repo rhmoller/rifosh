@@ -1502,6 +1502,9 @@ RF_TEST(bad_arguments_are_rejected)
     float *f = mem;
     expect_invalid(rf_matvec_f32(f, 4, 6, f, f, nullptr));     /* k % 4 */
     expect_invalid(rf_matvec_f32(f + 1, 4, 8, f, f, nullptr)); /* alignment */
+    expect_invalid(rf_matvec_f32_tokens(f, 4, 8, f, 8, f, 4, 0, nullptr));
+    expect_invalid(rf_matvec_f32_tokens(f, 4, 8, f, 8, f, 4, RF_BATCH_MAX + 1, nullptr));
+    expect_invalid(rf_matvec_f32_tokens(f, 4, 8, f, 10, f, 4, 2, nullptr)); /* x_stride % 4 */
     expect_invalid(rf_matvec_q6_k_tokens(mem, 4, 100, f, 100, f, 4, 1, nullptr));
     expect_invalid(rf_round_input(RF_F32, f, 256, f, nullptr));
     expect_invalid(rf_round_input(RF_Q4_K, f, 128, f, nullptr));
@@ -1693,4 +1696,66 @@ RF_TEST(top_prob_is_the_first_largest_and_its_softmax)
     check_top(l, 9); /* nothing to pick: -1 and 0 */
     check_top(l, 0);
     free(l);
+}
+
+/* Multi-token F32 matvec gives every token the exact bits of rf_matvec_f32 across T = 1..8. */
+RF_TEST(matvec_f32_tokens_matches_single_token)
+{
+    require_gpu();
+    enum : uint32_t {
+        ROWS = 513,
+        K = 384,
+        X_STRIDE = K + 4,
+        Y_STRIDE = ROWS + 3
+    };
+    float *w = zalloc((size_t)ROWS * K * sizeof *w);
+    float *x = zalloc((size_t)RF_BATCH_MAX * X_STRIDE * sizeof *x);
+    float *got = zalloc((size_t)RF_BATCH_MAX * Y_STRIDE * sizeof *got);
+    float *want = zalloc((size_t)RF_BATCH_MAX * Y_STRIDE * sizeof *want);
+    uint64_t seed = 4242;
+    for (size_t i = 0; i < (size_t)ROWS * K; i++) {
+        w[i] = random_float(&seed, 0.5f);
+    }
+    for (size_t i = 0; i < (size_t)RF_BATCH_MAX * X_STRIDE; i++) {
+        x[i] = random_float(&seed, 1.0f);
+    }
+    float *dw = nullptr;
+    float *dx = nullptr;
+    float *dy = nullptr;
+    float *d1 = nullptr;
+    RF_REQUIRE(RF_HIP_CHECK(hipMalloc((void **)&dw, (size_t)ROWS * K * sizeof *w)));
+    RF_REQUIRE(RF_HIP_CHECK(hipMalloc((void **)&dx, (size_t)RF_BATCH_MAX * X_STRIDE * sizeof *x)));
+    RF_REQUIRE(RF_HIP_CHECK(hipMalloc((void **)&dy, (size_t)RF_BATCH_MAX * Y_STRIDE * sizeof *dy)));
+    RF_REQUIRE(RF_HIP_CHECK(hipMalloc((void **)&d1, (size_t)RF_BATCH_MAX * Y_STRIDE * sizeof *d1)));
+    RF_REQUIRE(RF_HIP_CHECK(hipMemcpy(dw, w, (size_t)ROWS * K * sizeof *w, hipMemcpyHostToDevice)));
+    RF_REQUIRE(RF_HIP_CHECK(
+        hipMemcpy(dx, x, (size_t)RF_BATCH_MAX * X_STRIDE * sizeof *x, hipMemcpyHostToDevice)));
+    for (uint32_t t = 0; t < RF_BATCH_MAX; t++) {
+        RF_REQUIRE(RF_HIP_CHECK(rf_matvec_f32(dw, ROWS, K, dx + (size_t)t * X_STRIDE,
+                                              d1 + (size_t)t * Y_STRIDE, nullptr)));
+    }
+    RF_REQUIRE(RF_HIP_CHECK(hipMemcpy(want, d1, (size_t)RF_BATCH_MAX * Y_STRIDE * sizeof *want,
+                                      hipMemcpyDeviceToHost)));
+    for (uint32_t toks = 1; toks <= RF_BATCH_MAX; toks++) {
+        RF_REQUIRE(RF_HIP_CHECK(
+            rf_matvec_f32_tokens(dw, ROWS, K, dx, X_STRIDE, dy, Y_STRIDE, toks, nullptr)));
+        RF_REQUIRE(RF_HIP_CHECK(
+            hipMemcpy(got, dy, (size_t)toks * Y_STRIDE * sizeof *got, hipMemcpyDeviceToHost)));
+        for (uint32_t t = 0; t < toks; t++) {
+            bool exact = true;
+            for (uint32_t r = 0; r < ROWS && exact; r++) {
+                exact = rf_test_same_float(got[(size_t)t * Y_STRIDE + r],
+                                           want[(size_t)t * Y_STRIDE + r]);
+            }
+            RF_CHECK(exact);
+        }
+    }
+    (void)RF_HIP_CHECK(hipFree(d1));
+    (void)RF_HIP_CHECK(hipFree(dy));
+    (void)RF_HIP_CHECK(hipFree(dx));
+    (void)RF_HIP_CHECK(hipFree(dw));
+    free(want);
+    free(got);
+    free(x);
+    free(w);
 }

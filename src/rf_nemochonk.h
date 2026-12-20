@@ -34,6 +34,7 @@ enum {
     RF_NEMOCHONK_HEAD_DIM = 256,
     RF_NEMOCHONK_INDEXER_HEADS = 4,
     RF_NEMOCHONK_INDEXER_DIM = 128,
+    RF_NEMOCHONK_INDEXER_TOP_K = 2048,
 
     /* GDP: per head a 128-row state, values of 64, three delta updates a token */
     RF_NEMOCHONK_SSM_HEADS = 24,

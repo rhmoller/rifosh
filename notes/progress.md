@@ -720,6 +720,14 @@ launches a token), is kept in [the entry](2026-12-11-architecture-leftovers.md#4
   destructive cross-slot turn forking, and consistent leading-system `head_end` across Qwen4,
   Inkling, and NemoChonk (`18.7×–33.2×` faster shared-base TTFT after full slot eviction at
   131K/4 slots, release, 2026-12-20). [Entry](2026-12-20-shared-prefix-slots.md).
+- **NemoChonk DSA (>2048) and MoE tail / router fusion**: full lightning-indexer DSA (`score`,
+  signed IEEE-754 radix `select` top-2048, sparse f32 split-merge MQA) on trunk and MTP
+  (`0/65536` top-k misses and `< 6e-6` rel err on exact llama.cpp inputs, `4/4` greedy tokens
+  on 2282-token `cpu-dsa` dump, `1.64×` faster than dense MQA at 16K in `bench_nemochonk`);
+  fused `rf_nemochonk_route`, `rf_nemochonk_q8_0_relu2`, `rf_nemochonk_moe_tail` (`183.6 GB/s`,
+  `-145` launches/tok), and multi-token `rf_matvec_f32_tokens` (`3.3×` faster 4-token router),
+  lifting NemoChonk plain decode from `30.57` to `33.84 tok/s` (`+10.7%`, release, 2026-12-20).
+  [Entry](2026-12-20-nemochonk-dsa-moe.md).
 
 ## Next
 

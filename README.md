@@ -190,9 +190,9 @@ dives into the internals, see [How rifosh works](docs/architecture.md),
   each kernel is measured against the bytes it must read, and no HIP kernel may use scratch
   (private) memory in any build (`tools/no_scratch.sh`).
 - **Exactness.** Every model's forward pass and vision encoder is verified tensor-by-tensor
-  against llama.cpp's CPU backend on golden dumps, and every GPU kernel is verified against a
-  CPU reference on awkward sizes and grids. NemoChonk's attention is dense (agreeing with
-  llama.cpp up to 2048 tokens where llama.cpp keeps every position).
+  against llama.cpp's CPU backend on golden dumps (including Qwen4 QSA and NemoChonk DSA
+  sparse attention past 2048 tokens), and every GPU kernel is verified against a CPU reference
+  on awkward sizes and grids.
 - **Minimal dependencies.** Host code is C23; GPU kernels are HIP; image decoding uses vendored
   single-file Wuffs (`third_party/wuffs`). No external runtime dependencies beyond ROCm.
 - **Isolated model families.** Models know nothing of each other, shared code knows none of

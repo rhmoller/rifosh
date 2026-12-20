@@ -94,6 +94,7 @@ static void check_shared_keys(struct rf_loader *l)
         {"attention.value_length", RF_NEMOCHONK_HEAD_DIM},
         {"attention.indexer.head_count", RF_NEMOCHONK_INDEXER_HEADS},
         {"attention.indexer.key_length", RF_NEMOCHONK_INDEXER_DIM},
+        {"attention.indexer.top_k", RF_NEMOCHONK_INDEXER_TOP_K},
         {"expert_count", RF_NEMOCHONK_EXPERTS},
         {"expert_used_count", RF_NEMOCHONK_EXPERTS_USED},
         {"expert_shared_count", 1},
@@ -109,7 +110,6 @@ static void check_shared_keys(struct rf_loader *l)
     for (size_t i = 0; i < sizeof fixed / sizeof fixed[0]; i++) {
         rf_loader_expect_uint(l, fixed[i].key, fixed[i].value);
     }
-    (void)rf_loader_uint(l, "attention.indexer.top_k"); /* dense attention: used from DSA on */
 }
 
 /* Whether the router's bias is added to the logits (key router_bias_space: "logit"), not the

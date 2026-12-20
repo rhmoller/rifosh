@@ -285,14 +285,16 @@ The plan is [2026-12-17](2026-12-17-nemochonk-nano-plan.md); what is done, in
 - **Decode at short context**, where its ~5.5 GB of weights take ~25 ms at 220 GB/s: the
   streams' reads with their norms, and GDP's and MQA's products of one input, each in one
   launch: 1037 launches a token to 732, 31.4-31.8 ms to 29.8. **Done**
-  ([launches](2026-12-18-nemochonk-launches.md)). Left: the MoE block's tail at ~150 GB/s
-  (the routed norm, the shared expert's relu^2 and the add before the write are launches of
-  their own), the F32 router as 64 workgroups. **Not tried.**
-  ([launches](2026-12-18-nemochonk-launches.md#open)) The routed experts' kernels: 166-188
-  to 195-200 GB/s. **Done** ([expert kernels](2026-12-18-nemochonk-expert-kernels.md))
-- **DSA**: past 2048 positions llama.cpp's attention keeps the indexer's top 2048 and this
-  one keeps all; the indexer's tensors are loaded and checked, not used. Needs a long golden
-  dump. **Not tried.**
+  ([launches](2026-12-18-nemochonk-launches.md)). MoE tail (`q8_0_relu2`, fused `down +
+  latent_up + add + hc_write`, `183.6 GB/s`), fused `route + weights`, and multi-token F32
+  router (`rf_matvec_f32_tokens`, 128 WGs): `-145` launches/tok, plain decode `30.57 -> 33.84
+  tok/s` (`+10.7%`). **Done** ([DSA + MoE tail](2026-12-20-nemochonk-dsa-moe.md)). The routed
+  experts' kernels: 166-188 to 195-200 GB/s. **Done**
+  ([expert kernels](2026-12-18-nemochonk-expert-kernels.md))
+- ~~**DSA**~~: past 2048 positions lightning-indexer scoring, signed radix top-2048 selection,
+  and sparse MQA run on trunk and MTP (`0/65536` misses and `< 6e-6` rel err on llama.cpp's
+  inputs; `1.64×` faster than dense MQA at 16K). **Done**
+  ([DSA + MoE tail](2026-12-20-nemochonk-dsa-moe.md)).
 - **One sequence**: the server caches one NemoChonk conversation whatever `--slots` says; a
   sequence is its KV caches (1 GiB at 131072) and states. **Done**
   ([entry](2026-12-19-prefill-cancel-and-nemochonk-slots.md)).
@@ -314,17 +316,16 @@ The plan is [2026-12-17](2026-12-17-nemochonk-nano-plan.md); what is done, in
 - **The drafted round**: profiled; the drafter is ~1.5 ms a step, the rest the model's batch,
   where the routed experts were 13.6 of the 16.3 ms 3 more tokens add. Grouped: a batch of 4
   41.8 ms, code 55.3 tok/s; its kernel by row, 189.7 GB/s, code 57.5-57.9
-  ([expert kernels](2026-12-18-nemochonk-expert-kernels.md)). Left: the F32 router a launch a
-  token (~0.3 ms a token of a batch). **Not tried.**
-  ([batch experts](2026-12-18-nemochonk-batch-experts.md#open))
+  ([expert kernels](2026-12-18-nemochonk-expert-kernels.md)). Multi-token F32 router
+  (`rf_matvec_f32_tokens`, `3.3×` faster 4-token router) **Done**
+  ([DSA + MoE tail](2026-12-20-nemochonk-dsa-moe.md)).
 - **Context tokens in the drafter's short vocabulary**: up to 8192 rows of the context's
   tokens past 32768; code 57.9 to 62.1 tok/s, prose 54.9 to 58.3, chat 46.0 to 45.3 (more
   first drafts under p_min). **Done** ([sampler and drafts](2026-12-18-sampler-and-drafts.md)).
   Left: chat's p_min with them; the drafter on agent requests. **Not tried.**
-- **The MoE layer's other kernels at short context**: the shared expert at 174 GB/s (~0.9 ms
-  a token), the F32 router at 141 GB/s (~0.45 ms), the latent products at 135 (~0.4), by GPU
-  events around each part. **Not tried.**
-  ([sampler and drafts](2026-12-18-sampler-and-drafts.md#where-a-plain-token-goes))
+- **The MoE layer's other kernels at short context**: shared expert + `latent_up` + `hc_write`
+  fused (`183.6 GB/s`), F32 router (`154 GB/s` T=1, `3.3×` faster T=4), small-row Q8_0 4-wave
+  launch (`latent_down`). **Done** ([DSA + MoE tail](2026-12-20-nemochonk-dsa-moe.md)).
 - **The GGUF's chat template is a stub**; rifosh's chat format follows llama.cpp's
   `mistralai-NemoChonk.jinja`. **Done** ([engine](2026-12-18-nemochonk-engine.md#the-chat-template)).
 - **`rifosh generate` adds no BOS**, where the file asks for one (`add_bos_token`): a prompt
