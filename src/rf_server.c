@@ -121,7 +121,9 @@ struct model {
     const struct rf_serve_model *o;
     struct rf_engine e;
     struct rf_vocab_index vocab_index;
-    struct cache *caches;  /* one an engine sequence */
+    struct cache *caches;  /* active conversation slots [0..n_slots) + optional base_slot */
+    uint32_t n_slots;      /* active conversation slots (user-facing --slots) */
+    uint32_t base_slot;    /* pinned shared-prefix base sequence, or UINT32_MAX */
     int32_t *cache_tokens; /* theirs, context each, in one allocation */
     int32_t *seq;          /* a request's prompt, then what it generates */
     float *logits;
@@ -489,16 +491,51 @@ static void cache_truncate_images(struct cache *c, uint32_t n)
     c->n_images = keep;
 }
 
+/* Copies [0..n) tokens and image spans from current request m into cache dst. */
+static void cache_store_prefix(struct cache *dst, const struct model *m, uint32_t n)
+{
+    memcpy(dst->tokens, m->seq, (size_t)n * sizeof *dst->tokens);
+    dst->n = n;
+    dst->n_images = 0;
+    for (size_t i = 0; i < m->n_req_images && dst->n_images < MAX_REQUEST_IMAGES; i++) {
+        if (m->req_images[i].span.start + m->req_images[i].span.count <= n) {
+            dst->images[dst->n_images++] = m->req_images[i].span;
+        }
+    }
+}
+
+/* Turn-boundary snapshots (a 3-slot rolling ring alongside RF_SNAPSHOT_HEAD). */
+static const enum rf_engine_snapshot turn_snaps[3] = {
+    RF_SNAPSHOT_REPLY,
+    RF_SNAPSHOT_TURN0,
+    RF_SNAPSHOT_TURN1,
+};
+
+/* Deepest saved turn snapshot in the current engine sequence (0 if none). */
+static uint32_t latest_turn_pos(const struct rf_engine *e)
+{
+    uint32_t latest = 0;
+    for (size_t k = 0; k < sizeof turn_snaps / sizeof turn_snaps[0]; k++) {
+        const uint32_t p = rf_engine_saved(e, turn_snaps[k]);
+        if (p != UINT32_MAX && p > latest) {
+            latest = p;
+        }
+    }
+    return latest;
+}
+
 /*
- * Where cache i lets the prompt go on from (0: nowhere), its sequence made the engine's
- * current one: the end of the cache if the prompt goes on past it (the next turn), or the
- * snapshot if the prompt leaves the cache after it (a reply sent back otherwise than the model
- * wrote it, or the same prompt again): *restore then.
+ * Where cache i lets the prompt go on from in-place (0: nowhere), its sequence made the engine's
+ * current one: the end of the cache (live continuation, *snap_out = -1), or its deepest matching
+ * turn snapshot (*snap_out >= 0). *older_turn is true when restoring an earlier turn snapshot
+ * strictly before cache i's latest turn (which a caller with a free slot may fork instead).
  */
-static uint32_t usable(struct server *s, uint32_t i, uint32_t n_prompt, bool *restore)
+static uint32_t usable(struct server *s, uint32_t i, uint32_t n_prompt, int *snap_out,
+                       bool *older_turn)
 {
     const struct cache *c = &s->m->caches[i];
-    *restore = false;
+    *snap_out = -1;
+    *older_turn = false;
     const uint32_t same = common_prefix(c, s->m, n_prompt);
     if (same == 0 || !rf_engine_use(&s->m->e, i)) {
         return 0;
@@ -506,38 +543,74 @@ static uint32_t usable(struct server *s, uint32_t i, uint32_t n_prompt, bool *re
     if (same == c->n && same < n_prompt && rf_engine_position(&s->m->e) == same) {
         return same;
     }
-    const uint32_t saved = rf_engine_saved(&s->m->e, RF_SNAPSHOT_REPLY);
-    *restore = saved != UINT32_MAX && saved > 0 && saved <= same && saved < n_prompt;
-    return *restore ? saved : 0;
+    uint32_t best_pos = 0;
+    int best_snap = -1;
+    for (size_t k = 0; k < sizeof turn_snaps / sizeof turn_snaps[0]; k++) {
+        const uint32_t saved = rf_engine_saved(&s->m->e, turn_snaps[k]);
+        if (saved != UINT32_MAX && saved > best_pos && saved <= same && saved < n_prompt) {
+            best_pos = saved;
+            best_snap = (int)turn_snaps[k];
+        }
+    }
+    if (best_pos == 0) {
+        return 0;
+    }
+    *snap_out = best_snap;
+    *older_turn = best_pos < latest_turn_pos(&s->m->e);
+    return best_pos;
 }
 
 enum {
-    /* a head shorter than this is prefilled again rather than copied from another cache (a
-     * sequence's state is ~2 GiB at a 65536-token context: ~10 ms to copy) */
+    /* a prefix shorter than this is prefilled again rather than cloned from another slot */
     HEAD_MIN = 64
 };
 
-/* Where cache i's head snapshot is, if the prompt starts with the tokens before it (a new
- * conversation with the same first message: Qwen4's holds the tools); 0 otherwise. */
-static uint32_t head_of(struct server *s, uint32_t i, uint32_t n_prompt)
+/* Deepest forkable prefix in sequence `i` (active slot or pinned base_slot) of at least HEAD_MIN
+ * tokens that matches the prompt: checks HEAD, turn checkpoints, and (for active slots) the
+ * live end. Returns 0 if none; *snap_out is the snapshot to restore (-1 for live end). */
+static uint32_t fork_of(struct server *s, uint32_t i, uint32_t n_prompt, int *snap_out)
 {
     const struct cache *c = &s->m->caches[i];
-    if (!rf_engine_use(&s->m->e, i)) {
+    *snap_out = -1;
+    if (c->n < HEAD_MIN || !rf_engine_use(&s->m->e, i)) {
         return 0;
+    }
+    const uint32_t same = common_prefix(c, s->m, n_prompt);
+    if (same < HEAD_MIN) {
+        return 0;
+    }
+    uint32_t best = 0;
+    int best_snap = -1;
+    const bool is_base = i == s->m->base_slot;
+    if (!is_base && same == c->n && same < n_prompt && rf_engine_position(&s->m->e) == same) {
+        best = same;
+        best_snap = -1;
     }
     const uint32_t head = rf_engine_saved(&s->m->e, RF_SNAPSHOT_HEAD);
-    if (head == UINT32_MAX || head < HEAD_MIN || head >= n_prompt || head > c->n) {
-        return 0;
+    if (head != UINT32_MAX && head >= HEAD_MIN && head <= same && head < n_prompt && head > best) {
+        best = head;
+        best_snap = RF_SNAPSHOT_HEAD;
     }
-    return common_prefix(c, s->m, head) == head ? head : 0;
+    if (!is_base) {
+        for (size_t k = 0; k < sizeof turn_snaps / sizeof turn_snaps[0]; k++) {
+            const uint32_t p = rf_engine_saved(&s->m->e, turn_snaps[k]);
+            if (p != UINT32_MAX && p >= HEAD_MIN && p <= same && p < n_prompt && p > best) {
+                best = p;
+                best_snap = (int)turn_snaps[k];
+            }
+        }
+    }
+    *snap_out = best_snap;
+    return best;
 }
 
 /*
- * A new conversation into the cache used longest ago, `oldest`: from cache `donor`'s head
- * snapshot at `head`, copied over, or else from nothing. The position it goes on from, or
- * UINT32_MAX on an error.
+ * A new conversation into the cache used longest ago, `oldest`: forked from `donor` (at
+ * `donor_snap`, or live end when < 0) at `fork_pos`, or else from nothing. The position it goes
+ * on from, or UINT32_MAX on an error.
  */
-static uint32_t start_conversation(struct server *s, uint32_t oldest, uint32_t donor, uint32_t head)
+static uint32_t start_conversation(struct server *s, uint32_t oldest, uint32_t donor,
+                                   int donor_snap, uint32_t fork_pos)
 {
     s->cache = &s->m->caches[oldest];
     if (!rf_engine_use(&s->m->e, oldest)) {
@@ -548,10 +621,21 @@ static uint32_t start_conversation(struct server *s, uint32_t oldest, uint32_t d
     }
     s->cache->n = 0;
     s->cache->n_images = 0;
-    if (head > 0 && rf_engine_clone(&s->m->e, donor) &&
-        rf_engine_restore(&s->m->e, RF_SNAPSHOT_HEAD)) {
-        say("cache %u: from cache %u's first message, %u tokens", oldest, donor, head);
-        return head; /* (generate() says what the cache holds, when it is through) */
+    if (fork_pos > 0) {
+        const bool cloned = donor == oldest || rf_engine_clone(&s->m->e, donor);
+        const bool restored =
+            donor_snap < 0 || rf_engine_restore(&s->m->e, (enum rf_engine_snapshot)donor_snap);
+        if (cloned && restored) {
+            cache_store_prefix(s->cache, s->m, fork_pos);
+            if (donor == s->m->base_slot) {
+                say("cache %u: from shared base's first message, %u tokens", oldest, fork_pos);
+            } else if (donor_snap == RF_SNAPSHOT_HEAD) {
+                say("cache %u: from cache %u's first message, %u tokens", oldest, donor, fork_pos);
+            } else {
+                say("cache %u: forked from cache %u at token %u", oldest, donor, fork_pos);
+            }
+            return fork_pos;
+        }
     }
     return rf_engine_reset(&s->m->e) ? 0 : UINT32_MAX;
 }
@@ -628,52 +712,72 @@ static uint32_t reuse_or_reset(struct server *s, uint32_t n_prompt)
 {
     uint32_t best = 0;
     uint32_t from = 0;
-    bool restore = false;
+    int best_snap = -1;
+    bool best_older = false;
     uint32_t oldest = 0;
     uint32_t donor = 0;
-    uint32_t head = 0;
+    int donor_snap = -1;
+    uint32_t fork_pos = 0;
     uint32_t closest = UINT32_MAX;
     uint32_t closest_same = 0;
-    for (uint32_t i = 0; i < s->m->e.sequences; i++) {
+    for (uint32_t i = 0; i < s->m->n_slots; i++) {
         const struct cache *c = &s->m->caches[i];
         const uint32_t same = common_prefix(c, s->m, n_prompt);
         if (c->n > 0 && (closest == UINT32_MAX || same > closest_same)) {
             closest = i;
             closest_same = same;
         }
-        bool back = false;
-        const uint32_t here = usable(s, i, n_prompt, &back);
+        int snap = -1;
+        bool older = false;
+        const uint32_t here = usable(s, i, n_prompt, &snap, &older);
         if (here > from) {
             best = i;
             from = here;
-            restore = back;
+            best_snap = snap;
+            best_older = older;
         }
-        const uint32_t its_head = head_of(s, i, n_prompt);
-        if (its_head > head) {
+        int fsnap = -1;
+        const uint32_t its_fork = fork_of(s, i, n_prompt, &fsnap);
+        if (its_fork > fork_pos) {
             donor = i;
-            head = its_head;
+            donor_snap = fsnap;
+            fork_pos = its_fork;
         }
         if (c->used < s->m->caches[oldest].used) {
             oldest = i;
         }
+    }
+    if (s->m->base_slot != UINT32_MAX) {
+        int bsnap = -1;
+        const uint32_t base_fork = fork_of(s, s->m->base_slot, n_prompt, &bsnap);
+        if (base_fork > fork_pos) {
+            donor = s->m->base_slot;
+            donor_snap = bsnap;
+            fork_pos = base_fork;
+        }
+    }
+    /* When matching an earlier turn snapshot (before slot `best`'s latest turn) and another slot
+     * is available, fork into `oldest` so `best`'s longer conversation stays resident. */
+    if (from > 0 && best_older && oldest != best && fork_pos >= from) {
+        from = 0;
     }
     s->m->caches[from > 0 ? best : oldest].used = ++s->clock;
     if (from == 0) {
         if (closest != UINT32_MAX) {
             log_divergence(s, closest, closest_same, n_prompt);
         }
-        return start_conversation(s, oldest, donor, head);
+        return start_conversation(s, oldest, donor, donor_snap, fork_pos);
     }
     s->cache = &s->m->caches[best];
     if (!rf_engine_use(&s->m->e, best)) {
         return UINT32_MAX;
     }
-    if (!restore) {
+    if (best_snap < 0) {
         return from;
     }
     log_divergence(s, best, common_prefix(s->cache, s->m, n_prompt), n_prompt);
     say("cache %u: back to its snapshot at token %u of %u", best, from, s->cache->n);
-    if (rf_engine_restore(&s->m->e, RF_SNAPSHOT_REPLY)) {
+    if (rf_engine_restore(&s->m->e, (enum rf_engine_snapshot)best_snap)) {
         s->cache->n = from;
         cache_truncate_images(s->cache, from);
         return from;
@@ -796,6 +900,49 @@ static bool save_one(struct generation *g, uint32_t *from, uint32_t target,
  * header), which a request sending this turn back otherwise than the model writes it, or the
  * same prompt again, shares. The position the rest goes on from, or UINT32_MAX on an error.
  */
+/* Pins the current sequence's newly saved HEAD (at position `head`) into the dedicated
+ * base_slot so it survives full eviction of active conversation slots. */
+static void pin_shared_base(struct server *s, uint32_t head)
+{
+    struct model *m = s->m;
+    if (m->base_slot == UINT32_MAX || head < HEAD_MIN) {
+        return;
+    }
+    struct cache *base = &m->caches[m->base_slot];
+    if (base->n == head && common_prefix(base, m, head) == head) {
+        return;
+    }
+    const uint32_t cur = (uint32_t)(s->cache - m->caches);
+    if (rf_engine_use(&m->e, m->base_slot) && rf_engine_clone(&m->e, cur) &&
+        rf_engine_restore(&m->e, RF_SNAPSHOT_HEAD)) {
+        cache_store_prefix(base, m, head);
+    }
+    (void)rf_engine_use(&m->e, cur);
+}
+
+/* Picks which turn snapshot slot to save `reply` into (returns false if already saved there). */
+static bool pick_turn_snap(const struct rf_engine *e, uint32_t reply, enum rf_engine_snapshot *out)
+{
+    enum rf_engine_snapshot victim = RF_SNAPSHOT_REPLY;
+    uint32_t oldest_pos = UINT32_MAX;
+    for (size_t k = 0; k < sizeof turn_snaps / sizeof turn_snaps[0]; k++) {
+        const uint32_t p = rf_engine_saved(e, turn_snaps[k]);
+        if (p == reply) {
+            return false;
+        }
+        if (p == UINT32_MAX) {
+            *out = turn_snaps[k];
+            return true;
+        }
+        if (p < oldest_pos) {
+            oldest_pos = p;
+            victim = turn_snaps[k];
+        }
+    }
+    *out = victim;
+    return true;
+}
+
 static uint32_t save_points(struct generation *g, uint32_t from, bool *stopped)
 {
     struct server *s = g->s;
@@ -819,13 +966,18 @@ static uint32_t save_points(struct generation *g, uint32_t from, bool *stopped)
         return from;
     }
     if (head > 0 && head >= from && head < g->n_prompt &&
-        rf_engine_saved(&s->m->e, RF_SNAPSHOT_HEAD) != head &&
-        !save_one(g, &from, head, RF_SNAPSHOT_HEAD, stopped)) {
-        return UINT32_MAX;
+        rf_engine_saved(&s->m->e, RF_SNAPSHOT_HEAD) != head) {
+        if (!save_one(g, &from, head, RF_SNAPSHOT_HEAD, stopped)) {
+            return UINT32_MAX;
+        }
+        if (!*stopped) {
+            pin_shared_base(s, head);
+        }
     }
+    enum rf_engine_snapshot turn_slot = RF_SNAPSHOT_REPLY;
     if (!*stopped && reply < g->n_prompt && reply > 0 && reply >= from &&
-        rf_engine_saved(&s->m->e, RF_SNAPSHOT_REPLY) != reply &&
-        !save_one(g, &from, reply, RF_SNAPSHOT_REPLY, stopped)) {
+        pick_turn_snap(&s->m->e, reply, &turn_slot) &&
+        !save_one(g, &from, reply, turn_slot, stopped)) {
         return UINT32_MAX;
     }
     return from;
@@ -2561,7 +2713,7 @@ static bool open_engine(const struct server *s, struct model *m, char *error, si
                                          .context = m->o->context,
                                          .n_draft = m->o->n_draft,
                                          .p_min = m->o->p_min,
-                                         .sequences = m->o->slots};
+                                         .sequences = m->o->slots + 1};
     return rf_engine_open(s->o->families, &eo, &m->e, error, error_size);
 }
 
@@ -2613,10 +2765,12 @@ static bool load_model(struct server *s, struct model *m)
     for (uint32_t i = 0; i < m->e.sequences; i++) {
         m->caches[i] = (struct cache){.tokens = m->cache_tokens + (size_t)i * context};
     }
+    m->n_slots = m->e.snapshots && m->e.sequences > m->o->slots ? m->o->slots : m->e.sequences;
+    m->base_slot = m->e.snapshots && m->e.sequences > m->n_slots ? m->n_slots : UINT32_MAX;
     m->defaults = sampling_defaults(m->e.gguf);
     m->loaded = true;
     say("rifosh: %s loaded in %.1f s: %u cache slot%s of %u tokens%s%s", m->id, now() - start,
-        m->e.sequences, m->e.sequences == 1 ? "" : "s", context, m->e.drafter ? ", drafter on" : "",
+        m->n_slots, m->n_slots == 1 ? "" : "s", context, m->e.drafter ? ", drafter on" : "",
         m->e.vision ? ", vision on" : "");
     return true;
 }

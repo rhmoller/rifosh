@@ -661,9 +661,18 @@ static bool render_messages(const struct rf_json *messages, bool preserve_thinki
                 any_user = true;
             }
         }
+        bool leading_system = true;
         for (size_t i = 0; i < n && ok; i++) {
             const bool keep = preserve_thinking || !any_user || i >= last_user;
             ok = render_message(order[i], keep, p, error, error_size);
+            if (ok && leading_system) {
+                const struct rf_json *role = rf_json_get(order[i], "role");
+                if (string_is(role, "system") || string_is(role, "developer")) {
+                    p->head_end = p->text.length;
+                } else {
+                    leading_system = false;
+                }
+            }
         }
     }
     free((void *)order);

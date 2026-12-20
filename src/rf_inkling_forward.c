@@ -57,7 +57,9 @@ static struct view dense(const float *p)
 /* A sequence's own state (rf_inkling_forward_use); the current one's buffers and position are
  * also in rf_inkling_forward's kv, history, tier and pos, which the passes use. */
 struct sequence {
-    uint16_t *kv;
+    void *fixed_block; /* history, optional tier, snapshots */
+    uint16_t *kv;      /* rings (RING_ROWS) + growable non-ring layers (kv_cap rows) */
+    uint32_t kv_cap;
     float *history;
     uint32_t *tier; /* keys, then values; null without the tier */
     float *saved_history[RF_INKLING_SNAPSHOTS];
@@ -92,8 +94,7 @@ struct rf_inkling_forward {
     struct sequence *seqs;
     uint32_t n_seqs;
     uint32_t current;
-    void *seq_block; /* every sequence's buffers, seq_bytes each, one after the other */
-    size_t seq_bytes;
+    size_t seq_bytes; /* fixed_block bytes per sequence */
     size_t tier_key_words;
     float *attn_scratch; /* rf_inkling_attention's */
     size_t attn_scratch_floats;
@@ -1324,6 +1325,8 @@ static bool tokens_valid(const int32_t *tokens, uint32_t n)
     return true;
 }
 
+static bool ensure_kv_cap(struct rf_inkling_forward *f, uint32_t need);
+
 /* n tokens or raw embedding rows; the output (logits and argmax, either may be null) of the last
  * n_out. Exactly one of tokens and embd must be non-null. */
 static bool run(struct rf_inkling_forward *f, const int32_t *tokens, const float *embd, uint32_t n,
@@ -1335,7 +1338,7 @@ static bool run(struct rf_inkling_forward *f, const int32_t *tokens, const float
         (tokens != nullptr && !tokens_valid(tokens, n))) {
         return false;
     }
-    if (!arena_for(f, n)) {
+    if (!arena_for(f, n) || !ensure_kv_cap(f, f->pos + n)) {
         return false;
     }
     f->ok = true;
@@ -1474,7 +1477,7 @@ bool rf_inkling_forward_set_tier_tail(struct rf_inkling_forward *f, bool on)
 
 bool rf_inkling_forward_seek(struct rf_inkling_forward *f, uint32_t pos)
 {
-    if (refused(f) || pos >= f->o.max_context) {
+    if (refused(f) || pos >= f->o.max_context || !ensure_kv_cap(f, pos + 1)) {
         return false;
     }
     f->pos = pos;
@@ -1488,8 +1491,17 @@ bool rf_inkling_forward_seek(struct rf_inkling_forward *f, uint32_t pos)
 /* A window layer's ring: its window and a prefill batch (whose keys all go in before its
  * attention). */
 enum {
-    RING_ROWS = RF_INKLING_WINDOW + RF_INKLING_PREFILL_MAX
+    RING_ROWS = RF_INKLING_WINDOW + RF_INKLING_PREFILL_MAX,
+    KV_INIT_CAP = 4096 /* initial non-ring KV rows per sequence; grows up to max_context */
 };
+
+static uint32_t initial_kv_cap(const struct rf_inkling_forward *f)
+{
+    if (f->o.tier_top > 0 || f->o.max_context < KV_INIT_CAP) {
+        return f->o.max_context;
+    }
+    return KV_INIT_CAP;
+}
 
 /* Layer of visit slot (core_slot's inverse). */
 static int slot_layer(int slot)
@@ -1500,27 +1512,140 @@ static int slot_layer(int slot)
                      (slot - RF_INKLING_LAYERS) % (RF_INKLING_CORE_END - RF_INKLING_CORE_FIRST);
 }
 
-/* Each slot's rows: all of max_context for a global layer, a ring for a window layer. */
-static void plan_kv(struct rf_inkling_forward *f)
+static bool slot_is_ring(const struct rf_inkling_forward *f, int slot)
+{
+    return !f->m->layers[slot_layer(slot)].global && !f->o.full_window_caches &&
+           f->o.max_context > RING_ROWS;
+}
+
+static void record_kv_slot(int slot, uint32_t r, uint32_t ring, size_t *first,
+                           size_t first_out[RF_INKLING_VISITS],
+                           uint32_t rows_out[RF_INKLING_VISITS],
+                           uint32_t ring_out[RF_INKLING_VISITS])
+{
+    if (rows_out != nullptr) {
+        rows_out[slot] = r;
+    }
+    if (ring_out != nullptr) {
+        ring_out[slot] = ring;
+    }
+    if (first_out != nullptr) {
+        first_out[slot] = *first;
+    }
+    *first += 2 * (size_t)r;
+}
+
+/* Each slot's rows for a sequence of `cap` non-ring rows: a ring for a window layer, cap for
+ * a global layer (or all layers when full_window_caches / short context). */
+static size_t layout_kv_for(const struct rf_inkling_forward *f, uint32_t cap,
+                            size_t first_out[RF_INKLING_VISITS],
+                            uint32_t rows_out[RF_INKLING_VISITS],
+                            uint32_t ring_out[RF_INKLING_VISITS], uint32_t *ring_slots_out)
 {
     size_t first = 0;
-    f->ring_slots = 0;
+    uint32_t rings = 0;
     /* the rings first, so that a snapshot copies their rows in one go (copy_window) */
-    for (int pass = 0; pass < 2; pass++) {
-        for (int slot = 0; slot < RF_INKLING_VISITS; slot++) {
-            const bool ring = !f->m->layers[slot_layer(slot)].global && !f->o.full_window_caches &&
-                              f->o.max_context > RING_ROWS;
-            if (ring != (pass == 0)) {
-                continue;
-            }
-            f->kv_rows[slot] = ring ? RING_ROWS : f->o.max_context;
-            f->kv_ring[slot] = ring ? RING_ROWS : 0;
-            f->kv_first[slot] = first;
-            first += 2 * (size_t)f->kv_rows[slot];
-            f->ring_slots += ring ? 1 : 0;
+    for (int slot = 0; slot < RF_INKLING_VISITS; slot++) {
+        if (slot_is_ring(f, slot)) {
+            record_kv_slot(slot, RING_ROWS, RING_ROWS, &first, first_out, rows_out, ring_out);
+            rings++;
         }
     }
-    f->kv_total = first;
+    for (int slot = 0; slot < RF_INKLING_VISITS; slot++) {
+        if (!slot_is_ring(f, slot)) {
+            record_kv_slot(slot, cap, 0, &first, first_out, rows_out, ring_out);
+        }
+    }
+    if (ring_slots_out != nullptr) {
+        *ring_slots_out = rings;
+    }
+    return first;
+}
+
+static void plan_kv(struct rf_inkling_forward *f, uint32_t cap)
+{
+    f->kv_total = layout_kv_for(f, cap, f->kv_first, f->kv_rows, f->kv_ring, &f->ring_slots);
+}
+
+/* Copies ring rows + live non-ring rows [0..n_rows) from src_kv (cap src_cap) into dst_kv
+ * (cap dst_cap). */
+static bool copy_kv_rows(struct rf_inkling_forward *f, uint16_t *dst_kv, uint32_t dst_cap,
+                         const uint16_t *src_kv, uint32_t src_cap, uint32_t n_rows)
+{
+    size_t src_first[RF_INKLING_VISITS] = {0};
+    size_t dst_first[RF_INKLING_VISITS] = {0};
+    uint32_t rings = 0;
+    (void)layout_kv_for(f, src_cap, src_first, nullptr, nullptr, &rings);
+    (void)layout_kv_for(f, dst_cap, dst_first, nullptr, nullptr, nullptr);
+    const size_t row_bytes = RF_INKLING_KV_WIDTH * sizeof(uint16_t);
+    bool ok = true;
+    if (rings > 0) {
+        const size_t ring_bytes = 2 * (size_t)rings * RING_ROWS * row_bytes;
+        ok = RF_HIP_CHECK(
+            hipMemcpyAsync(dst_kv, src_kv, ring_bytes, hipMemcpyDeviceToDevice, f->stream));
+    }
+    if (ok && n_rows > 0) {
+        const size_t live_bytes = (size_t)n_rows * row_bytes;
+        for (int slot = 0; ok && slot < RF_INKLING_VISITS; slot++) {
+            if (slot_is_ring(f, slot)) {
+                continue;
+            }
+            const uint16_t *sk = src_kv + src_first[slot] * RF_INKLING_KV_WIDTH;
+            const uint16_t *sv = sk + (size_t)src_cap * RF_INKLING_KV_WIDTH;
+            uint16_t *dk = dst_kv + dst_first[slot] * RF_INKLING_KV_WIDTH;
+            uint16_t *dv = dk + (size_t)dst_cap * RF_INKLING_KV_WIDTH;
+            ok = RF_HIP_CHECK(
+                     hipMemcpyAsync(dk, sk, live_bytes, hipMemcpyDeviceToDevice, f->stream)) &&
+                 RF_HIP_CHECK(
+                     hipMemcpyAsync(dv, sv, live_bytes, hipMemcpyDeviceToDevice, f->stream));
+        }
+    }
+    return ok && RF_HIP_CHECK(hipStreamSynchronize(f->stream));
+}
+
+static bool ensure_kv_cap(struct rf_inkling_forward *f, uint32_t need)
+{
+    struct sequence *q = &f->seqs[f->current];
+    if (q->failed) {
+        return false;
+    }
+    if (need <= q->kv_cap) {
+        return true;
+    }
+    if (need > f->o.max_context) {
+        return false;
+    }
+    uint32_t cap = q->kv_cap > 0 ? q->kv_cap : initial_kv_cap(f);
+    while (cap < need) {
+        cap = cap <= f->o.max_context / 2 ? cap * 2 : f->o.max_context;
+    }
+    const size_t total_rows = layout_kv_for(f, cap, nullptr, nullptr, nullptr, nullptr);
+    const size_t bytes = total_rows * RF_INKLING_KV_WIDTH * sizeof(uint16_t);
+    uint16_t *next_kv = nullptr;
+    if (!RF_HIP_CHECK(hipMalloc((void **)&next_kv, bytes))) {
+        q->failed = true;
+        return false;
+    }
+    bool ok = true;
+    if (q->kv != nullptr && (f->pos > 0 || f->ring_slots > 0)) {
+        ok = copy_kv_rows(f, next_kv, cap, q->kv, q->kv_cap, f->pos);
+    } else {
+        ok = RF_HIP_CHECK(hipMemsetAsync(next_kv, 0, bytes, f->stream)) &&
+             RF_HIP_CHECK(hipStreamSynchronize(f->stream));
+    }
+    if (!ok) {
+        (void)RF_HIP_CHECK(hipFree(next_kv));
+        q->failed = true;
+        return false;
+    }
+    if (q->kv != nullptr) {
+        (void)RF_HIP_CHECK(hipFree(q->kv));
+    }
+    q->kv = next_kv;
+    q->kv_cap = cap;
+    f->kv = q->kv;
+    plan_kv(f, cap);
+    return true;
 }
 
 /* Each global slot's place in the tier (tier_first), and the tier's size: keys, then values
@@ -1615,6 +1740,9 @@ static void load_sequence(struct rf_inkling_forward *f, uint32_t i)
     const struct sequence *q = &f->seqs[i];
     f->current = i;
     f->kv = q->kv;
+    if (q->kv_cap > 0) {
+        plan_kv(f, q->kv_cap);
+    }
     f->history = q->history;
     f->tier.keys = q->tier;
     f->tier.values = q->tier != nullptr ? q->tier + f->tier_key_words : nullptr;
@@ -1698,13 +1826,19 @@ bool rf_inkling_forward_clone(struct rf_inkling_forward *f, uint32_t from)
     }
     const struct sequence *source = &f->seqs[from];
     struct sequence *q = &f->seqs[f->current];
-    if (!RF_HIP_CHECK(hipMemcpy((uint8_t *)f->seq_block + f->current * f->seq_bytes,
-                                (const uint8_t *)f->seq_block + from * f->seq_bytes, f->seq_bytes,
-                                hipMemcpyDeviceToDevice))) {
+    q->failed = false; /* whatever a failed call left in it is written over */
+    f->pos = 0;
+    q->pos = 0;
+    if (source->pos > 0 && !ensure_kv_cap(f, source->pos)) {
         return settle(f, false);
     }
-    q->failed = false; /* whatever a failed call left in it is written over */
+    if (!RF_HIP_CHECK(hipMemcpyAsync(q->fixed_block, source->fixed_block, f->seq_bytes,
+                                     hipMemcpyDeviceToDevice, f->stream)) ||
+        !copy_kv_rows(f, q->kv, q->kv_cap, source->kv, source->kv_cap, source->pos)) {
+        return settle(f, false);
+    }
     f->pos = source->pos;
+    q->pos = source->pos;
     f->last_batch = 0;
     for (uint32_t i = 0; i < RF_INKLING_SNAPSHOTS; i++) {
         q->saved[i] = source->saved[i];
@@ -1746,11 +1880,10 @@ static void carve_buffers(struct rf_inkling_forward *f, const struct sizes *z, s
     }
 }
 
-/* Sequence q's buffers, from c (rf_carver). */
+/* Sequence q's fixed buffers (conv history, optional tier, snapshots), from c (rf_carver). */
 static void carve_sequence(const struct rf_inkling_forward *f, const struct sizes *z,
                            struct sequence *q, struct rf_carver *c)
 {
-    q->kv = rf_carve(c, kv_bytes(f));
     q->history = rf_carve(c, history_bytes());
     q->tier = z->tiers ? rf_carve(c, z->tier_words * sizeof(uint32_t)) : nullptr;
     for (uint32_t i = 0; i < RF_INKLING_SNAPSHOTS; i++) {
@@ -1760,7 +1893,7 @@ static void carve_sequence(const struct rf_inkling_forward *f, const struct size
     }
 }
 
-/* Every sequence's buffers, in one allocation; sequence 0 current. */
+/* Every sequence's buffers (fixed block + growable initial KV); sequence 0 current. */
 static bool create_sequences(struct rf_inkling_forward *f, const struct sizes *z)
 {
     f->n_seqs = f->o.sequences > 0 ? f->o.sequences : 1;
@@ -1771,18 +1904,16 @@ static bool create_sequences(struct rf_inkling_forward *f, const struct sizes *z
     struct rf_carver count = {0};
     carve_sequence(f, z, &f->seqs[0], &count);
     f->seq_bytes = count.used;
-    void *block = nullptr;
-    if (!RF_HIP_CHECK(hipMalloc(&block, f->seq_bytes * f->n_seqs))) {
-        return false;
-    }
-    f->seq_block = block;
-    for (uint32_t i = 0; i < f->n_seqs; i++) {
-        struct rf_carver c = {.base = (uint8_t *)block + i * f->seq_bytes};
-        carve_sequence(f, z, &f->seqs[i], &c);
-    }
+    const uint32_t init_cap = initial_kv_cap(f);
     for (uint32_t i = f->n_seqs; i-- > 0;) { /* each starts empty; 0 is left current */
+        struct sequence *q = &f->seqs[i];
+        if (!RF_HIP_CHECK(hipMalloc(&q->fixed_block, f->seq_bytes))) {
+            return false;
+        }
+        struct rf_carver c = {.base = q->fixed_block};
+        carve_sequence(f, z, q, &c);
         load_sequence(f, i);
-        if (!rf_inkling_forward_reset(f)) {
+        if (!ensure_kv_cap(f, init_cap) || !rf_inkling_forward_reset(f)) {
             return false;
         }
     }
@@ -1807,7 +1938,7 @@ bool rf_inkling_forward_create(const struct rf_inkling_model *model,
     }
     f->m = model;
     f->o = *options;
-    plan_kv(f);
+    plan_kv(f, initial_kv_cap(f));
     /* a batch at any position (prefill attention takes none) */
     f->attn_scratch_floats =
         rf_inkling_attention_scratch(RF_INKLING_HEADS, options->max_context, RF_BATCH_MAX);
@@ -1857,7 +1988,17 @@ void rf_inkling_forward_free(struct rf_inkling_forward *f)
     if (f == nullptr) {
         return;
     }
-    void *buffers[] = {f->block, f->arena, f->seq_block};
+    if (f->seqs != nullptr) {
+        for (uint32_t i = 0; i < f->n_seqs; i++) {
+            if (f->seqs[i].fixed_block != nullptr) {
+                (void)RF_HIP_CHECK(hipFree(f->seqs[i].fixed_block));
+            }
+            if (f->seqs[i].kv != nullptr) {
+                (void)RF_HIP_CHECK(hipFree(f->seqs[i].kv));
+            }
+        }
+    }
+    void *buffers[] = {f->block, f->arena};
     for (size_t i = 0; i < sizeof buffers / sizeof buffers[0]; i++) {
         if (buffers[i] != nullptr) {
             (void)RF_HIP_CHECK(hipFree(buffers[i]));

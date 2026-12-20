@@ -136,7 +136,7 @@ void rf_qwen4_forward_free(struct rf_qwen4_forward *f);
  * (rf_engine: where the model's reply starts, and where the prompt's first message ends).
  */
 enum {
-    RF_QWEN4_SNAPSHOTS = 2
+    RF_QWEN4_SNAPSHOTS = 4
 };
 
 /* Keeps snapshot `snapshot` (below RF_QWEN4_SNAPSHOTS) at the position. False without the

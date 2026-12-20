@@ -713,6 +713,13 @@ launches a token), is kept in [the entry](2026-12-11-architecture-leftovers.md#4
   nemochonk}` with family-clustered GPU `COST` scheduling, and fast-first CPU/GPU-overlapped
   `tools/check.sh` (warm no-op `3 s`, Inkling-chat edit selects `14/89` tests skipping all Qwen4
   and NemoChonk tests). [Entry](2026-12-20-fast-gate.md).
+- **Shared-prefix base, multi-turn checkpoints, and grow-on-demand KV slots**: per-slot KV
+  caches (and Inkling DSpark) start at 4096 tokens and double on demand up to `max_context`
+  with proportional `[0..pos)` `clone`, 4 snapshots per sequence (`HEAD` + 3-turn rolling ring),
+  a dedicated pinned shared-base sequence that survives full active-slot eviction, non-
+  destructive cross-slot turn forking, and consistent leading-system `head_end` across Qwen4,
+  Inkling, and NemoChonk (`18.7×–33.2×` faster shared-base TTFT after full slot eviction at
+  131K/4 slots, release, 2026-12-20). [Entry](2026-12-20-shared-prefix-slots.md).
 
 ## Next
 

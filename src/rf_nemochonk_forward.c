@@ -97,7 +97,9 @@ struct snapshot {
 struct sequence {
     bool ok; /* false after a HIP error: every later call fails until a reset or clone */
     uint32_t position;
-    void *device; /* one allocation for all of this sequence's device buffers */
+    void *device;    /* GDP ring, snapshots, h_rows, context_rows */
+    void *kv_device; /* growable MQA + MTP KV caches for kv_cap tokens */
+    uint32_t kv_cap; /* allocated KV rows (initial <= 4096, grows up to max_context) */
     struct layer_state layers[RF_NEMOCHONK_LAYERS];
     /* GDP's states, every block's conv and delta, in `slots` spans of slot_bytes (a ring,
      * rf_ops.h: the pass starts from span `slot`): what a reset zeroes and a snapshot keeps of
@@ -761,6 +763,10 @@ static void make_room(struct rf_nemochonk_forward *f, uint32_t n)
     }
 }
 
+static bool ensure_kv_cap(struct rf_nemochonk_forward *f, uint32_t need);
+static void copy_kv_rows(struct rf_nemochonk_forward *f, struct sequence *dst,
+                         const struct sequence *src, uint32_t n_main, uint32_t n_mtp);
+
 bool rf_nemochonk_forward_draft(struct rf_nemochonk_forward *f, int32_t next, uint32_t n,
                                 float p_min, int32_t *drafts, uint32_t *made)
 {
@@ -776,6 +782,9 @@ bool rf_nemochonk_forward_draft(struct rf_nemochonk_forward *f, int32_t next, ui
     /* next and the drafts must fit in the context, in the batch that checks them */
     const uint32_t room = q->position < f->o.max_context ? f->o.max_context - q->position - 1 : 0;
     const uint32_t most = n < room ? n : room;
+    if (most > 0 && !ensure_kv_cap(f, q->position + most)) {
+        return false;
+    }
     q->rewindable = false; /* the drafter has taken the model's tokens of its last pass */
     /* The tokens waiting go through the drafter with next, in the first draft's pass: one
      * pass instead of two. Traced, every pass is of the tokens llama.cpp's graph takes. */
@@ -839,6 +848,9 @@ static bool run(struct rf_nemochonk_forward *f, const int32_t *tokens, uint32_t 
     struct sequence *q = f->sq;
     if (!q->ok || n == 0 || n > f->s.tokens || (all && n > RF_BATCH_MAX) ||
         n > f->o.max_context - q->position) {
+        return false;
+    }
+    if (!ensure_kv_cap(f, q->position + n)) {
         return false;
     }
     for (uint32_t t = 0; t < n; t++) {
@@ -921,6 +933,9 @@ static bool run_embd(struct rf_nemochonk_forward *f, const float *embd, uint32_t
     struct sequence *q = f->sq;
     if (!q->ok || embd == nullptr || n == 0 || n > f->s.tokens ||
         n > f->o.max_context - q->position) {
+        return false;
+    }
+    if (!ensure_kv_cap(f, q->position + n)) {
         return false;
     }
     if (f->o.drafter) {
@@ -1110,8 +1125,16 @@ bool rf_nemochonk_forward_clone(struct rf_nemochonk_forward *f, uint32_t from)
         return true;
     }
     dst->ok = true; /* whatever a failed call left in it is written over */
+    dst->position = 0;
+    dst->mpos = 0;
+    const uint32_t src_mtp = f->o.drafter ? src->mpos : 0;
+    const uint32_t need = src->position > src_mtp ? src->position : src_mtp;
+    if (need > 0 && !ensure_kv_cap(f, need)) {
+        return false;
+    }
     LAUNCH(f, hipMemcpyAsync(dst->device, src->device, f->seq_bytes, hipMemcpyDeviceToDevice,
                              f->stream));
+    copy_kv_rows(f, dst, src, src->position, src_mtp);
     LAUNCH(f, hipStreamSynchronize(f->stream));
     dst->position = src->position;
     dst->slot = src->slot;
@@ -1152,10 +1175,18 @@ static void *take(struct carve *c, size_t count, size_t size)
     return c->base != nullptr ? c->base + at : nullptr;
 }
 
-/* One sequence's device buffers: its GDP ring, snapshots, drafter caches and attention caches. */
+enum {
+    KV_INIT_CAP = 4096 /* initial per-sequence KV rows; doubles up to max_context on demand */
+};
+
+static uint32_t initial_kv_cap(uint32_t max_context)
+{
+    return max_context < KV_INIT_CAP ? max_context : KV_INIT_CAP;
+}
+
+/* One sequence's fixed device buffers: its GDP ring, snapshots, and drafter h_rows/context. */
 static void lay_out_sequence(struct rf_nemochonk_forward *f, struct sequence *q, struct carve *c)
 {
-    const size_t context = f->o.max_context;
     /* a slot of the states: each block's conv and delta, take's alignment apart */
     size_t conv_at[RF_NEMOCHONK_LAYERS] = {0};
     size_t delta_at[RF_NEMOCHONK_LAYERS] = {0};
@@ -1180,19 +1211,99 @@ static void lay_out_sequence(struct rf_nemochonk_forward *f, struct sequence *q,
         q->snaps[k].h = f->o.drafter ? take(c, HIDDEN, sizeof(float)) : nullptr;
     }
     if (f->o.drafter) {
-        q->mtp.k = take(c, context * RF_NEMOCHONK_HEAD_DIM, sizeof(uint16_t));
-        q->mtp.v = take(c, context * RF_NEMOCHONK_HEAD_DIM, sizeof(uint16_t));
         q->h_rows = take(c, (size_t)f->h_rows_max * HIDDEN, sizeof(float));
         q->context_rows =
             take(c, f->o.draft_context, rf_qtype_row_bytes(f->m->output.type, f->m->output.k));
     }
+}
+
+static void lay_out_kv(const struct rf_nemochonk_forward *f, struct sequence *q, uint32_t cap,
+                       struct carve *c)
+{
+    if (f->o.drafter) {
+        q->mtp.k = take(c, (size_t)cap * RF_NEMOCHONK_HEAD_DIM, sizeof(uint16_t));
+        q->mtp.v = take(c, (size_t)cap * RF_NEMOCHONK_HEAD_DIM, sizeof(uint16_t));
+    }
     for (int i = 0; i < RF_NEMOCHONK_LAYERS; i++) {
-        struct layer_state *st = &q->layers[i];
         if (f->m->layers[i].attention) {
-            st->k = take(c, context * RF_NEMOCHONK_HEAD_DIM, sizeof(uint16_t));
-            st->v = take(c, context * RF_NEMOCHONK_HEAD_DIM, sizeof(uint16_t));
+            q->layers[i].k = take(c, (size_t)cap * RF_NEMOCHONK_HEAD_DIM, sizeof(uint16_t));
+            q->layers[i].v = take(c, (size_t)cap * RF_NEMOCHONK_HEAD_DIM, sizeof(uint16_t));
         }
     }
+}
+
+static void copy_kv_rows(struct rf_nemochonk_forward *f, struct sequence *dst,
+                         const struct sequence *src, uint32_t n_main, uint32_t n_mtp)
+{
+    const hipMemcpyKind kind = hipMemcpyDeviceToDevice;
+    if (f->o.drafter && n_mtp > 0) {
+        const size_t bytes = (size_t)n_mtp * RF_NEMOCHONK_HEAD_DIM * sizeof(uint16_t);
+        LAUNCH(f, hipMemcpyAsync(dst->mtp.k, src->mtp.k, bytes, kind, f->stream));
+        LAUNCH(f, hipMemcpyAsync(dst->mtp.v, src->mtp.v, bytes, kind, f->stream));
+    }
+    if (n_main > 0) {
+        const size_t bytes = (size_t)n_main * RF_NEMOCHONK_HEAD_DIM * sizeof(uint16_t);
+        for (int i = 0; i < RF_NEMOCHONK_LAYERS; i++) {
+            if (f->m->layers[i].attention) {
+                LAUNCH(f,
+                       hipMemcpyAsync(dst->layers[i].k, src->layers[i].k, bytes, kind, f->stream));
+                LAUNCH(f,
+                       hipMemcpyAsync(dst->layers[i].v, src->layers[i].v, bytes, kind, f->stream));
+            }
+        }
+    }
+}
+
+static bool ensure_kv_cap(struct rf_nemochonk_forward *f, uint32_t need)
+{
+    struct sequence *q = f->sq;
+    if (!q->ok) {
+        return false;
+    }
+    if (need <= q->kv_cap) {
+        return true;
+    }
+    if (need > f->o.max_context) {
+        return false;
+    }
+    uint32_t cap = q->kv_cap > 0 ? q->kv_cap : initial_kv_cap(f->o.max_context);
+    while (cap < need) {
+        cap = cap <= f->o.max_context / 2 ? cap * 2 : f->o.max_context;
+    }
+    struct sequence next = {0};
+    struct carve count = {0};
+    lay_out_kv(f, &next, cap, &count);
+    void *kv_buf = nullptr;
+    if (!RF_HIP_CHECK(hipMalloc(&kv_buf, count.used))) {
+        q->ok = false;
+        return false;
+    }
+    struct carve c = {.base = kv_buf};
+    lay_out_kv(f, &next, cap, &c);
+    const uint32_t n_mtp = f->o.drafter ? q->mpos : 0;
+    if (q->kv_device != nullptr && (q->position > 0 || n_mtp > 0)) {
+        copy_kv_rows(f, &next, q, q->position, n_mtp);
+        LAUNCH(f, hipStreamSynchronize(f->stream));
+    }
+    if (!q->ok) {
+        (void)RF_HIP_CHECK(hipFree(kv_buf));
+        return false;
+    }
+    if (q->kv_device != nullptr) {
+        (void)RF_HIP_CHECK(hipFree(q->kv_device));
+    }
+    q->kv_device = kv_buf;
+    q->kv_cap = cap;
+    if (f->o.drafter) {
+        q->mtp = next.mtp;
+    }
+    for (int i = 0; i < RF_NEMOCHONK_LAYERS; i++) {
+        if (f->m->layers[i].attention) {
+            q->layers[i].k = next.layers[i].k;
+            q->layers[i].v = next.layers[i].v;
+        }
+    }
+    return true;
 }
 
 /* Shared pass scratch, reused across sequences. */
@@ -1258,6 +1369,13 @@ static bool make_sequence(struct rf_nemochonk_forward *f, struct sequence *q)
     struct carve c = {.base = q->device};
     lay_out_sequence(f, q, &c);
     q->ok = true;
+    struct sequence *prev = f->sq;
+    f->sq = q;
+    const bool kv_ok = ensure_kv_cap(f, initial_kv_cap(f->o.max_context));
+    f->sq = prev;
+    if (!kv_ok) {
+        return false;
+    }
     for (int k = 0; k < RF_NEMOCHONK_SNAPSHOTS; k++) {
         q->snaps[k].position = UINT32_MAX;
     }
@@ -1333,6 +1451,9 @@ void rf_nemochonk_forward_free(struct rf_nemochonk_forward *f)
             struct sequence *q = &f->seqs[i];
             if (q->device != nullptr) {
                 (void)RF_HIP_CHECK(hipFree(q->device));
+            }
+            if (q->kv_device != nullptr) {
+                (void)RF_HIP_CHECK(hipFree(q->kv_device));
             }
             free(q->tokens);
             free(q->context_ids);

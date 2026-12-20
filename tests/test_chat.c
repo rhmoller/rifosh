@@ -1099,9 +1099,9 @@ static bool text_at(const struct rf_chat_prompt *p, size_t at, const char *prefi
 }
 
 /*
- * The head ends where the request's first message begins, after the template's own lines,
- * and the reply's turn where the template opens it (Qwen4) or at the end, where the model
- * opens it (Inkling).
+ * The head ends after the template's own lines, tools, and any leading system/developer
+ * messages (right where the first user message begins), and the reply's turn where the
+ * template opens it (Qwen4) or at the closing tag (Inkling, NemoChonk).
  */
 RF_TEST(render_marks_the_head_and_the_reply)
 {
@@ -1111,7 +1111,8 @@ RF_TEST(render_marks_the_head_and_the_reply)
                                   "{\"role\":\"user\",\"content\":\"And @?\"}]}";
     struct rf_chat_prompt q = {0};
     if (render_with(RF_CHAT_QWEN4, request, "brief", &q)) {
-        RF_CHECK(text_at(&q, q.head_end, "<|im_start|>system\nBe brief."));
+        RF_CHECK(text_at(&q, q.head_end, "<|im_start|>user\nHi brief"));
+        RF_CHECK(strstr(rf_buf_str(&q.text), "Be brief") < rf_buf_str(&q.text) + q.head_end);
         RF_CHECK(text_at(&q, 0, "<|im_start|>system\nReasoning effort"));
         RF_CHECK(text_at(&q, q.reply_start, "<|im_start|>assistant\n<think>"));
         RF_CHECK(q.head_end < q.reply_start);
@@ -1120,8 +1121,8 @@ RF_TEST(render_marks_the_head_and_the_reply)
     struct rf_chat_prompt k = {0};
     if (render_with(RF_CHAT_INKLING, request, "brief", &k)) {
         RF_CHECK(k.head_end < k.reply_start);
-        RF_CHECK(text_at(&k, k.head_end, "<|"));
-        RF_CHECK(strstr(rf_buf_str(&k.text) + k.head_end, "Be brief") != nullptr);
+        RF_CHECK(text_at(&k, k.head_end, "<|message_user|>"));
+        RF_CHECK(strstr(rf_buf_str(&k.text), "Be brief") < rf_buf_str(&k.text) + k.head_end);
         RF_CHECK(text_at(&k, k.reply_start, "<|end_message|>"));
         RF_CHECK(k.reply_start + strlen("<|end_message|>") == k.text.length);
     }

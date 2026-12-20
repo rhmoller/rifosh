@@ -152,7 +152,7 @@ enum {
  * as Qwen4's (rf_engine: where the model's reply starts, and where the first message ends).
  */
 enum {
-    RF_INKLING_SNAPSHOTS = 2
+    RF_INKLING_SNAPSHOTS = 4
 };
 
 /* Keeps snapshot `snapshot` (below RF_INKLING_SNAPSHOTS) at the position; the last pass can no

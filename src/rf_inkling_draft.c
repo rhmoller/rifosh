@@ -283,19 +283,22 @@ void rf_inkling_draft_model_free(struct rf_inkling_draft_model *model)
 /* --- the state --------------------------------------------------------------------------- */
 
 enum : size_t {
-    T = RF_INKLING_DRAFT_BLOCK
+    T = RF_INKLING_DRAFT_BLOCK,
+    DRAFT_KV_INIT_CAP = 4096
 };
 
 struct rf_inkling_draft {
     const struct rf_inkling_draft_model *m;
     const struct rf_inkling_model *target;
     hipStream_t stream;
-    void *block; /* every buffer, one allocation (rf_carver) */
+    void *block;    /* fixed scratch + snapshots (rf_carver) */
+    void *kv_block; /* growable KV caches: (kv_cap + T) rows per layer */
     uint32_t max_context;
-    uint32_t pos; /* injected positions */
+    uint32_t kv_cap; /* allocated context capacity (<= max_context) */
+    uint32_t pos;    /* injected positions */
     bool ok;
 
-    uint16_t *k_cache[RF_INKLING_DRAFT_LAYERS]; /* (max_context + T) x RF_INKLING_KV_WIDTH f16 */
+    uint16_t *k_cache[RF_INKLING_DRAFT_LAYERS]; /* (kv_cap + T) x RF_INKLING_KV_WIDTH f16 */
     uint16_t *v_cache[RF_INKLING_DRAFT_LAYERS];
     float *f_rnn; /* of the last injected position */
     float *saved_f_rnn[RF_INKLING_DRAFT_SNAPSHOTS];
@@ -313,14 +316,9 @@ struct rf_inkling_draft {
 
 #define LAUNCH(d, expr) rf_hip_latch(&(d)->ok, (d)->ok ? (expr) : hipSuccess, #expr)
 
-/* Every buffer, from c (rf_carver). */
+/* Fixed scratch and snapshot buffers, from c (rf_carver). */
 static void carve_buffers(struct rf_inkling_draft *d, struct rf_carver *c)
 {
-    const size_t rows = (size_t)d->max_context + T;
-    for (int i = 0; i < RF_INKLING_DRAFT_LAYERS; i++) {
-        d->k_cache[i] = rf_carve(c, rows * RF_INKLING_KV_WIDTH * sizeof(uint16_t));
-        d->v_cache[i] = rf_carve(c, rows * RF_INKLING_KV_WIDTH * sizeof(uint16_t));
-    }
     d->f_rnn = rf_carve(c, RF_INKLING_HIDDEN * sizeof(float));
     for (int i = 0; i < RF_INKLING_DRAFT_SNAPSHOTS; i++) {
         d->saved_f_rnn[i] = rf_carve(c, RF_INKLING_HIDDEN * sizeof(float));
@@ -341,6 +339,80 @@ static void carve_buffers(struct rf_inkling_draft *d, struct rf_carver *c)
     d->state[1] = rf_carve(c, RF_INKLING_DRAFT_RANK * sizeof(float));
     d->markov = rf_carve(c, RF_INKLING_DRAFT_RANK * sizeof(float));
     d->prev = rf_carve(c, (T + 1) * sizeof(int32_t));
+}
+
+static void carve_kv(uint32_t cap, struct rf_carver *c, uint16_t **k_out, uint16_t **v_out)
+{
+    const size_t bytes = ((size_t)cap + T) * RF_INKLING_KV_WIDTH * sizeof(uint16_t);
+    for (int i = 0; i < RF_INKLING_DRAFT_LAYERS; i++) {
+        k_out[i] = rf_carve(c, bytes);
+        v_out[i] = rf_carve(c, bytes);
+    }
+}
+
+static bool alloc_kv(struct rf_inkling_draft *d, uint32_t cap)
+{
+    uint16_t *k_tmp[RF_INKLING_DRAFT_LAYERS];
+    uint16_t *v_tmp[RF_INKLING_DRAFT_LAYERS];
+    struct rf_carver count = {0};
+    carve_kv(cap, &count, k_tmp, v_tmp);
+    void *buf = nullptr;
+    if (!RF_HIP_CHECK(hipMalloc(&buf, count.used)) ||
+        !RF_HIP_CHECK(hipMemset(buf, 0, count.used))) {
+        if (buf != nullptr) {
+            (void)RF_HIP_CHECK(hipFree(buf));
+        }
+        return false;
+    }
+    struct rf_carver c = {.base = buf};
+    carve_kv(cap, &c, d->k_cache, d->v_cache);
+    d->kv_block = buf;
+    d->kv_cap = cap;
+    return true;
+}
+
+static bool ensure_kv_cap(struct rf_inkling_draft *d, uint32_t need)
+{
+    if (need <= d->kv_cap) {
+        return true;
+    }
+    if (need > d->max_context) {
+        return false;
+    }
+    uint32_t cap = d->kv_cap > 0 ? d->kv_cap : 1;
+    while (cap < need) {
+        cap = cap <= d->max_context / 2 ? cap * 2 : d->max_context;
+    }
+    uint16_t *new_k[RF_INKLING_DRAFT_LAYERS];
+    uint16_t *new_v[RF_INKLING_DRAFT_LAYERS];
+    struct rf_carver count = {0};
+    carve_kv(cap, &count, new_k, new_v);
+    void *buf = nullptr;
+    if (!RF_HIP_CHECK(hipMalloc(&buf, count.used))) {
+        return false;
+    }
+    struct rf_carver c = {.base = buf};
+    carve_kv(cap, &c, new_k, new_v);
+    const size_t copy = (size_t)d->pos * RF_INKLING_KV_WIDTH * sizeof(uint16_t);
+    bool ok = true;
+    for (int i = 0; ok && copy > 0 && i < RF_INKLING_DRAFT_LAYERS; i++) {
+        ok = RF_HIP_CHECK(hipMemcpy(new_k[i], d->k_cache[i], copy, hipMemcpyDeviceToDevice)) &&
+             RF_HIP_CHECK(hipMemcpy(new_v[i], d->v_cache[i], copy, hipMemcpyDeviceToDevice));
+    }
+    if (!ok) {
+        (void)RF_HIP_CHECK(hipFree(buf));
+        return false;
+    }
+    if (d->kv_block != nullptr) {
+        (void)RF_HIP_CHECK(hipFree(d->kv_block));
+    }
+    d->kv_block = buf;
+    d->kv_cap = cap;
+    for (int i = 0; i < RF_INKLING_DRAFT_LAYERS; i++) {
+        d->k_cache[i] = new_k[i];
+        d->v_cache[i] = new_v[i];
+    }
+    return true;
 }
 
 bool rf_inkling_draft_create(const struct rf_inkling_draft_model *model,
@@ -372,6 +444,8 @@ bool rf_inkling_draft_create(const struct rf_inkling_draft_model *model,
         struct rf_carver c = {.base = block};
         carve_buffers(d, &c);
     }
+    const uint32_t init_cap = max_context < DRAFT_KV_INIT_CAP ? max_context : DRAFT_KV_INIT_CAP;
+    d->ok = d->ok && alloc_kv(d, init_cap);
     if (!d->ok) {
         rf_inkling_draft_free(d);
         return false;
@@ -385,6 +459,9 @@ void rf_inkling_draft_free(struct rf_inkling_draft *d)
 {
     if (d == nullptr) {
         return;
+    }
+    if (d->kv_block != nullptr) {
+        (void)RF_HIP_CHECK(hipFree(d->kv_block));
     }
     if (d->block != nullptr) {
         (void)RF_HIP_CHECK(hipFree(d->block));
@@ -436,12 +513,12 @@ bool rf_inkling_draft_restore(struct rf_inkling_draft *d, uint32_t snapshot)
 
 bool rf_inkling_draft_copy(struct rf_inkling_draft *d, const struct rf_inkling_draft *from)
 {
-    if (from->m != d->m || from->max_context != d->max_context) {
+    if (from->m != d->m || from->max_context != d->max_context || !ensure_kv_cap(d, from->pos)) {
         return false;
     }
-    const size_t cache = ((size_t)d->max_context + T) * RF_INKLING_KV_WIDTH * sizeof(uint16_t);
+    const size_t cache = (size_t)from->pos * RF_INKLING_KV_WIDTH * sizeof(uint16_t);
     bool ok = true;
-    for (int i = 0; ok && i < RF_INKLING_DRAFT_LAYERS; i++) {
+    for (int i = 0; ok && cache > 0 && i < RF_INKLING_DRAFT_LAYERS; i++) {
         ok = RF_HIP_CHECK(
                  hipMemcpy(d->k_cache[i], from->k_cache[i], cache, hipMemcpyDeviceToDevice)) &&
              RF_HIP_CHECK(
@@ -465,7 +542,7 @@ bool rf_inkling_draft_copy(struct rf_inkling_draft *d, const struct rf_inkling_d
 
 bool rf_inkling_draft_seek(struct rf_inkling_draft *d, uint32_t pos)
 {
-    if (pos > d->max_context) {
+    if (pos > d->max_context || !ensure_kv_cap(d, pos)) {
         return false;
     }
     rf_inkling_draft_reset(d);
@@ -528,7 +605,8 @@ static void inject_kv(struct rf_inkling_draft *d, const float *features, uint32_
 
 bool rf_inkling_draft_inject(struct rf_inkling_draft *d, const float *features, uint32_t n)
 {
-    if (features == nullptr || n == 0 || n > d->max_context - d->pos) {
+    if (features == nullptr || n == 0 || n > d->max_context - d->pos ||
+        !ensure_kv_cap(d, d->pos + n)) {
         return false;
     }
     d->ok = true;
@@ -627,7 +705,7 @@ bool rf_inkling_draft_block(struct rf_inkling_draft *d, int32_t anchor, uint32_t
     const uint32_t tokens = n + 1;
     if (n == 0 || tokens > T || anchor < 0 || anchor >= RF_INKLING_VOCAB || drafts == nullptr ||
         made == nullptr || !(p_min >= 0.0f && p_min <= 1.0f) || d->pos == 0 ||
-        d->pos + tokens > d->max_context + T) {
+        d->pos + tokens > d->max_context + T || !ensure_kv_cap(d, d->pos)) {
         return false;
     }
     d->ok = true;

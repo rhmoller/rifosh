@@ -200,7 +200,7 @@ static bool use(void *impl, uint32_t i)
     return true;
 }
 
-static_assert((unsigned)RF_SNAPSHOT_HEAD < (unsigned)RF_INKLING_SNAPSHOTS &&
+static_assert((unsigned)RF_ENGINE_SNAPSHOTS <= (unsigned)RF_INKLING_SNAPSHOTS &&
                   RF_INKLING_SNAPSHOTS + 0 == RF_INKLING_DRAFT_SNAPSHOTS + 0,
               "an Inkling sequence and its drafter keep each kind");
 

@@ -166,10 +166,10 @@ All but the last from [DFlash2](2026-12-10-dflash2.md#open-questions-and-next-st
 
 ## Server
 
-- **Not implemented:** `logprobs`, `tool_choice` other than `"auto"` and `"none"`,
-  `response_format` other than text, and `n` other than 1: refused with a 400 (since
-  2026-12-11; they were ignored). The plan calls `n > 1`, `logprobs` and grammars not
-  planned. Images are planned ([vision](2026-12-20-vision-plan.md)).
+- **Not implemented:** `logprobs` and `n` other than 1: refused with a 400 (since 2026-12-11;
+  they were ignored). `tool_choice` (`"auto"`, `"none"`, `"required"`, named), `response_format`
+  (`"text"`, `"json_object"`, `"json_schema"`), and vision (`inkling2v`, `pixtral`,
+  `qwen3vl_merger`) are implemented.
   ([server](2026-12-05-server.md), [looked into](2026-12-11-server-backlog.md#5-parameters-ignored-or-refused))
 - **No key, and a log that takes a request's text as it came**: with `--host` other than
   loopback anyone on the network can call (web pages cannot, since 2026-12-12); a request's
@@ -194,12 +194,10 @@ All but the last from [DFlash2](2026-12-10-dflash2.md#open-questions-and-next-st
 - **Inkling's DSpark keeps few sampled tokens**: 56-66 tok/s on code at temperature 1, 49
   without it, where greedy gives 122. The `-w2q8` drafter and `--draft-p-min` not tried.
   ([serve by name](2026-12-11-serve-by-name.md#open))
-- **Inkling has no snapshot at the reply**: its render puts the point at the end of the
-  prompt, where the server keeps none. A reply that comes back as other tokens than the model
-  wrote, or the same prompt again, is prefilled from the tools on: 30 s at 37K tokens, three
-  requests in a row in one pi session. Why they came back different is not known; the server
-  does not log where a prompt leaves its cache.
-  ([entry](2026-12-11-draft-partials.md#also-seen-inkling-has-no-snapshot-at-the-reply))
+- ~~**Inkling has no snapshot at the reply**~~: fixed (`rf_chat_inkling.c` sets `reply_start`
+  before `<|end_message|>`), divergence is logged, and all three families now keep a 3-turn
+  rolling checkpoint ring plus a pinned shared-base sequence with grow-on-demand KV
+  ([entry](2026-12-20-shared-prefix-slots.md)).
 - **A buffer that fails in a request answered during a reply** counts against the reply too
   (`rf_buf_failures` is one count), which then ends as out of memory. Not tested.
 

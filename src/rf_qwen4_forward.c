@@ -1117,18 +1117,18 @@ static void keep_rows(struct rf_qwen4_forward *f)
  * all 4) for each stream, through eh_proj, as the 4 streams of its residual. Either tokens or
  * embd_host (n x HIDDEN floats on host) is provided. */
 static void mtp_input(struct rf_qwen4_forward *f, const int32_t *tokens, const float *embd_host,
-                      float *h)
+                      uint32_t n, float *h)
 {
     const struct rf_qwen4_mtp *d = f->m->mtp;
     struct scratch *s = &f->s;
     if (embd_host != nullptr) {
-        LAUNCH(f, hipMemcpy(s->block, embd_host, (size_t)f->n * HIDDEN * sizeof(float),
+        LAUNCH(f, hipMemcpy(s->block, embd_host, (size_t)n * HIDDEN * sizeof(float),
                             hipMemcpyHostToDevice));
     } else {
-        for (uint32_t t = 0; t < f->n; t++) {
+        for (uint32_t t = 0; t < n; t++) {
             f->rows[t] = (uint32_t)tokens[t];
         }
-        gather(f, f->m->token_embd, RF_Q4_K, f->rows, f->n, HIDDEN, s->block);
+        gather(f, f->m->token_embd, RF_Q4_K, f->rows, n, HIDDEN, s->block);
     }
     trace(f, "mtp_tok_embd", MTP, 0, s->block, HIDDEN);
     norm(f, (struct rf_qwen4_norm_args){.x = s->block,
@@ -1155,11 +1155,10 @@ static void mtp_input(struct rf_qwen4_forward *f, const int32_t *tokens, const f
     trace(f, "mtp_hnorm", MTP, 0, s->xn, WIDTH);
     float *eh = s->q_full; /* HC rows of 2 x HIDDEN a token */
     const size_t row = HIDDEN * sizeof(float);
-    LAUNCH(f, hipMemcpy2DAsync(eh, 2 * row, s->gate, row, row, (size_t)HC * f->n,
+    LAUNCH(f, hipMemcpy2DAsync(eh, 2 * row, s->gate, row, row, (size_t)HC * n,
                                hipMemcpyDeviceToDevice, f->stream));
-    LAUNCH(f, hipMemcpy2DAsync(eh + HIDDEN, 2 * row, s->xn, row, row, (size_t)HC * f->n,
+    LAUNCH(f, hipMemcpy2DAsync(eh + HIDDEN, 2 * row, s->xn, row, row, (size_t)HC * n,
                                hipMemcpyDeviceToDevice, f->stream));
-    const uint32_t n = f->n;
     f->n = HC * n; /* a product input a stream */
     product(f, &d->eh_proj, eh, s->res);
     f->n = n;
@@ -1182,7 +1181,7 @@ static void mtp_pass(struct rf_qwen4_forward *f, const int32_t *tokens, const fl
     f->post_inject = nullptr;
     const uint32_t rope_pos0 = f->sq->has_mrope ? f->sq->slot_mpos[pos].t : pos;
     prepare_pass_mpos(f, pos, n, use_3d, rope_pos0, false);
-    mtp_input(f, tokens, embd_host, h);
+    mtp_input(f, tokens, embd_host, n, h);
     hc_mix(f, &y->hc_attn, MTP, 0, s->inject_attn);
     attention(f, MTP);
     hc_post(f, s->inject_attn, "hc_combine", MTP, 0);
@@ -1271,6 +1270,9 @@ static bool run(struct rf_qwen4_forward *f, const int32_t *tokens, uint32_t n, u
                 bool last, float *logits, int32_t *argmax)
 {
     if (!f->sq->ok || n == 0 || n > most || n > f->o.max_context - f->sq->pos) {
+        return false;
+    }
+    if (!rf_qwen4_ensure_kv(f, f->sq->pos + n)) {
         return false;
     }
     for (uint32_t t = 0; t < n; t++) {
@@ -1387,6 +1389,9 @@ bool rf_qwen4_forward_embd(struct rf_qwen4_forward *f, const float *embd, uint32
         return false;
     }
     const uint32_t total = (uint32_t)total64;
+    if (!rf_qwen4_ensure_kv(f, f->sq->pos + total)) {
+        return false;
+    }
     const bool mtp = mtp_drafts(f);
     const bool dflash = dflash_drafts(f);
     if (mtp && f->sq->mpos < f->sq->pos) {
@@ -1460,6 +1465,12 @@ bool rf_qwen4_forward_token(struct rf_qwen4_forward *f, int32_t token, float *lo
     return rf_qwen4_forward_batch(f, &token, 1, logits, argmax);
 }
 
+static bool draft_args_ok(const struct rf_qwen4_forward *f, int32_t next, uint32_t n, float p_min)
+{
+    return f->o.drafter && f->sq->ok && n > 0 && n <= RF_QWEN4_DRAFT_MAX && next >= 0 &&
+           next < RF_QWEN4_VOCAB && (p_min >= 0.0f && p_min <= 1.0f) && f->sq->pos > 0;
+}
+
 bool rf_qwen4_forward_draft(struct rf_qwen4_forward *f, int32_t next, uint32_t n, float p_min,
                             int32_t *drafts, uint32_t *made)
 {
@@ -1467,8 +1478,7 @@ bool rf_qwen4_forward_draft(struct rf_qwen4_forward *f, int32_t next, uint32_t n
         return false;
     }
     *made = 0;
-    if (!f->o.drafter || !f->sq->ok || n == 0 || n > RF_QWEN4_DRAFT_MAX || next < 0 ||
-        next >= RF_QWEN4_VOCAB || !(p_min >= 0.0f && p_min <= 1.0f) || f->sq->pos == 0) {
+    if (!draft_args_ok(f, next, n, p_min)) {
         return false;
     }
     if (dflash_drafts(f)) {
@@ -1477,6 +1487,9 @@ bool rf_qwen4_forward_draft(struct rf_qwen4_forward *f, int32_t next, uint32_t n
     /* next and the drafts must fit in the caches, in the batch that checks them */
     const uint32_t room = f->sq->pos < f->o.max_context ? f->o.max_context - f->sq->pos - 1 : 0;
     const uint32_t most = n < room ? n : room;
+    if (most > 0 && !rf_qwen4_ensure_kv(f, f->sq->pos + most)) {
+        return false;
+    }
     /* The drafter catches up first. A few tokens behind (a round's) go through its layer with
      * next, in the first draft's pass: one pass instead of two, each token with the bits it
      * gets alone. Traced, every pass is of the tokens llama.cpp's graph takes. (After a draft

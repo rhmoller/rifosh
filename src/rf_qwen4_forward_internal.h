@@ -146,17 +146,19 @@ struct sequence {
     int32_t *tokens;                 /* host: the sequence so far, for the PLE's n-grams */
     struct rf_qwen4_mpos *slot_mpos; /* host: 3D M-RoPE position per KV slot */
 
-    void *state_block; /* everything below, in one allocation of f->state_bytes */
+    void *state_block; /* recurrent rings & h_rows, f->state_bytes */
+    void *kv_block;    /* growable KV + indexer + dflash caches for kv_cap tokens */
+    uint32_t kv_cap;   /* allocated KV rows (initial <= 4096, grows up to max_context) */
     float *conv_history[RF_QWEN4_LAYERS]; /* DeltaNet: `slots` of 8192 x 3 */
     float *ssm_state[RF_QWEN4_LAYERS];    /* DeltaNet: `slots` of 32 x 128 x 128 */
-    /* attention (and the drafter's, at MTP): max_context x 512, f16 */
+    /* attention (and the drafter's, at MTP): kv_cap x 512, f16 */
     uint16_t *k_cache[RF_QWEN4_LAYERS + 1];
     uint16_t *v_cache[RF_QWEN4_LAYERS + 1];
-    uint16_t *idx_raw[RF_QWEN4_LAYERS + 1];    /* QSA: max_context x 128 raw indexer keys, f16 */
-    uint16_t *idx_pooled[RF_QWEN4_LAYERS + 1]; /* and a pooled key a block of 4 (f->pools) */
+    uint16_t *idx_raw[RF_QWEN4_LAYERS + 1];    /* QSA: kv_cap x 128 raw indexer keys, f16 */
+    uint16_t *idx_pooled[RF_QWEN4_LAYERS + 1]; /* and a pooled key a block of 4 */
     float *ple_history;                        /* `slots` of WIDTH x 9 */
     float *h_rows;                             /* the drafter's: (PREFILL + 1) x WIDTH */
-    /* The DFlash2 drafter's caches (dflash_drafts), by position: max_context +
+    /* The DFlash2 drafter's caches (dflash_drafts), by position: kv_cap +
      * RF_QWEN4_DFLASH_BLOCK rows of RF_QWEN4_DFLASH_KV, f16. Row p is what the model's token at
      * p left; a block writes its own rows from the model's position on, and the model's
      * later passes write over them. */
@@ -209,6 +211,9 @@ static inline bool dflash_drafts(const struct rf_qwen4_forward *f)
 {
     return f->o.drafter && f->m->dflash != nullptr;
 }
+
+/* Ensures f->sq's KV cache holds at least `need` rows (up to max_context). */
+[[nodiscard]] bool rf_qwen4_ensure_kv(struct rf_qwen4_forward *f, uint32_t need);
 
 /* Notes a failed call (what: its text) on stderr and fails f's current sequence: every later
  * LAUNCH is skipped, and the call in progress returns false. */

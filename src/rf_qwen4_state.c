@@ -26,17 +26,19 @@
 
 #define FLOATS(c, n) ((float *)rf_carve((c), (size_t)(n) * sizeof(float)))
 
+enum {
+    KV_INIT_CAP = 4096 /* initial per-sequence KV rows; doubles up to max_context on demand */
+};
+
+static uint32_t initial_kv_cap(uint32_t max_context)
+{
+    return max_context < KV_INIT_CAP ? max_context : KV_INIT_CAP;
+}
+
 static void carve_state(struct rf_qwen4_forward *f, struct rf_carver *c)
 {
-    const size_t kv = (size_t)f->o.max_context * KV_WIDTH;
-    const int layers = mtp_drafts(f) ? RF_QWEN4_LAYERS + 1 : RF_QWEN4_LAYERS;
-    for (int il = 0; il < layers; il++) {
-        if (f->m->layers[il].attention) {
-            f->sq->k_cache[il] = rf_carve(c, kv * sizeof(uint16_t));
-            f->sq->v_cache[il] = rf_carve(c, kv * sizeof(uint16_t));
-            f->sq->idx_raw[il] = rf_carve(c, (size_t)f->o.max_context * IDX_DIM * sizeof(uint16_t));
-            f->sq->idx_pooled[il] = rf_carve(c, f->pools * IDX_DIM * sizeof(uint16_t));
-        } else {
+    for (int il = 0; il < RF_QWEN4_LAYERS; il++) {
+        if (!f->m->layers[il].attention) {
             f->sq->conv_history[il] = FLOATS(c, (size_t)CONV_STATE * f->slots);
             f->sq->ssm_state[il] = FLOATS(c, (size_t)SSM_STATE * f->slots);
         }
@@ -45,13 +47,121 @@ static void carve_state(struct rf_qwen4_forward *f, struct rf_carver *c)
     if (mtp_drafts(f)) {
         f->sq->h_rows = FLOATS(c, (size_t)WIDTH * (PREFILL + 1));
     }
-    if (dflash_drafts(f)) {
-        const size_t rows = (size_t)f->o.max_context + RF_QWEN4_DFLASH_BLOCK;
-        for (int il = 0; il < RF_QWEN4_DFLASH_LAYERS; il++) {
-            f->sq->df_k[il] = rf_carve(c, rows * RF_QWEN4_DFLASH_KV * sizeof(uint16_t));
-            f->sq->df_v[il] = rf_carve(c, rows * RF_QWEN4_DFLASH_KV * sizeof(uint16_t));
+}
+
+static void carve_kv(const struct rf_qwen4_forward *f, struct sequence *q, uint32_t cap,
+                     struct rf_carver *c)
+{
+    const size_t kv = (size_t)cap * KV_WIDTH;
+    const size_t pools = (size_t)cap / RF_QWEN4_KPOOL + 1;
+    const int layers = mtp_drafts(f) ? RF_QWEN4_LAYERS + 1 : RF_QWEN4_LAYERS;
+    for (int il = 0; il < layers; il++) {
+        if (f->m->layers[il].attention) {
+            q->k_cache[il] = rf_carve(c, kv * sizeof(uint16_t));
+            q->v_cache[il] = rf_carve(c, kv * sizeof(uint16_t));
+            q->idx_raw[il] = rf_carve(c, (size_t)cap * IDX_DIM * sizeof(uint16_t));
+            q->idx_pooled[il] = rf_carve(c, pools * IDX_DIM * sizeof(uint16_t));
         }
     }
+    if (dflash_drafts(f)) {
+        const size_t rows = (size_t)cap + RF_QWEN4_DFLASH_BLOCK;
+        for (int il = 0; il < RF_QWEN4_DFLASH_LAYERS; il++) {
+            q->df_k[il] = rf_carve(c, rows * RF_QWEN4_DFLASH_KV * sizeof(uint16_t));
+            q->df_v[il] = rf_carve(c, rows * RF_QWEN4_DFLASH_KV * sizeof(uint16_t));
+        }
+    }
+}
+
+/* Copies live KV/indexer/DFlash2 rows [0..n_main) (and [0..n_mtp) for MTP) from src to dst. */
+static void copy_kv_rows(struct rf_qwen4_forward *f, struct sequence *dst,
+                         const struct sequence *src, uint32_t n_main, uint32_t n_mtp)
+{
+    const hipMemcpyKind kind = hipMemcpyDeviceToDevice;
+    const int layers = mtp_drafts(f) ? RF_QWEN4_LAYERS + 1 : RF_QWEN4_LAYERS;
+    for (int il = 0; il < layers; il++) {
+        if (!f->m->layers[il].attention) {
+            continue;
+        }
+        const uint32_t rows = il == MTP ? n_mtp : n_main;
+        if (rows == 0) {
+            continue;
+        }
+        const size_t kv_bytes = (size_t)rows * KV_WIDTH * sizeof(uint16_t);
+        LAUNCH(f, hipMemcpyAsync(dst->k_cache[il], src->k_cache[il], kv_bytes, kind, f->stream));
+        LAUNCH(f, hipMemcpyAsync(dst->v_cache[il], src->v_cache[il], kv_bytes, kind, f->stream));
+        LAUNCH(f, hipMemcpyAsync(dst->idx_raw[il], src->idx_raw[il],
+                                 (size_t)rows * IDX_DIM * sizeof(uint16_t), kind, f->stream));
+        const uint32_t pools = rows / RF_QWEN4_KPOOL;
+        if (pools > 0) {
+            LAUNCH(f, hipMemcpyAsync(dst->idx_pooled[il], src->idx_pooled[il],
+                                     (size_t)pools * IDX_DIM * sizeof(uint16_t), kind, f->stream));
+        }
+    }
+    if (dflash_drafts(f) && n_main > 0) {
+        const size_t df_bytes = (size_t)n_main * RF_QWEN4_DFLASH_KV * sizeof(uint16_t);
+        for (int il = 0; il < RF_QWEN4_DFLASH_LAYERS; il++) {
+            LAUNCH(f, hipMemcpyAsync(dst->df_k[il], src->df_k[il], df_bytes, kind, f->stream));
+            LAUNCH(f, hipMemcpyAsync(dst->df_v[il], src->df_v[il], df_bytes, kind, f->stream));
+        }
+    }
+}
+
+bool rf_qwen4_ensure_kv(struct rf_qwen4_forward *f, uint32_t need)
+{
+    struct sequence *q = f->sq;
+    if (!q->ok) {
+        return false;
+    }
+    if (need <= q->kv_cap) {
+        return true;
+    }
+    if (need > f->o.max_context) {
+        return false;
+    }
+    uint32_t cap = q->kv_cap > 0 ? q->kv_cap : initial_kv_cap(f->o.max_context);
+    while (cap < need) {
+        cap = cap <= f->o.max_context / 2 ? cap * 2 : f->o.max_context;
+    }
+    struct sequence next = {0};
+    struct rf_carver count = {0};
+    carve_kv(f, &next, cap, &count);
+    void *block = nullptr;
+    if (!RF_HIP_CHECK(hipMalloc(&block, count.used))) {
+        q->ok = false;
+        return false;
+    }
+    struct rf_carver c = {.base = block};
+    carve_kv(f, &next, cap, &c);
+    const uint32_t n_mtp = mtp_drafts(f) ? q->mpos : 0;
+    if (q->kv_block != nullptr && (q->pos > 0 || n_mtp > 0)) {
+        copy_kv_rows(f, &next, q, q->pos, n_mtp);
+        LAUNCH(f, hipStreamSynchronize(f->stream));
+    }
+    if (!q->ok) {
+        (void)RF_HIP_CHECK(hipFree(block));
+        return false;
+    }
+    if (q->kv_block != nullptr) {
+        (void)RF_HIP_CHECK(hipFree(q->kv_block));
+    }
+    q->kv_block = block;
+    q->kv_cap = cap;
+    const int layers = mtp_drafts(f) ? RF_QWEN4_LAYERS + 1 : RF_QWEN4_LAYERS;
+    for (int il = 0; il < layers; il++) {
+        if (f->m->layers[il].attention) {
+            q->k_cache[il] = next.k_cache[il];
+            q->v_cache[il] = next.v_cache[il];
+            q->idx_raw[il] = next.idx_raw[il];
+            q->idx_pooled[il] = next.idx_pooled[il];
+        }
+    }
+    if (dflash_drafts(f)) {
+        for (int il = 0; il < RF_QWEN4_DFLASH_LAYERS; il++) {
+            q->df_k[il] = next.df_k[il];
+            q->df_v[il] = next.df_v[il];
+        }
+    }
+    return true;
 }
 
 static void carve_snapshots(struct rf_qwen4_forward *f, struct rf_carver *c)
@@ -345,8 +455,16 @@ bool rf_qwen4_forward_clone(struct rf_qwen4_forward *f, uint32_t from)
         return true;
     }
     dst->ok = true; /* whatever a failed call left in it is written over */
+    dst->pos = 0;
+    dst->mpos = 0;
+    const uint32_t src_mtp = mtp_drafts(f) ? src->mpos : 0;
+    const uint32_t need = src->pos > src_mtp ? src->pos : src_mtp;
+    if (need > 0 && !rf_qwen4_ensure_kv(f, need)) {
+        return false;
+    }
     const hipMemcpyKind kind = hipMemcpyDeviceToDevice;
     LAUNCH(f, hipMemcpyAsync(dst->state_block, src->state_block, f->state_bytes, kind, f->stream));
+    copy_kv_rows(f, dst, src, src->pos, src_mtp);
     if (f->snap_bytes > 0) {
         LAUNCH(f, hipMemcpyAsync(dst->snap_block, src->snap_block, f->snap_bytes, kind, f->stream));
     }
@@ -385,6 +503,10 @@ static bool make_sequence(struct rf_qwen4_forward *f)
     }
     struct rf_carver state = {.base = q->state_block};
     carve_state(f, &state);
+    q->ok = true;
+    if (!rf_qwen4_ensure_kv(f, initial_kv_cap(f->o.max_context))) {
+        return false;
+    }
     if (f->o.snapshot) {
         if (!RF_HIP_CHECK(hipMalloc(&q->snap_block, f->snap_bytes))) {
             return false;
@@ -457,6 +579,9 @@ void rf_qwen4_forward_free(struct rf_qwen4_forward *f)
         struct sequence *q = &f->seqs[i];
         if (q->state_block != nullptr) {
             (void)RF_HIP_CHECK(hipFree(q->state_block));
+        }
+        if (q->kv_block != nullptr) {
+            (void)RF_HIP_CHECK(hipFree(q->kv_block));
         }
         if (q->snap_block != nullptr) {
             (void)RF_HIP_CHECK(hipFree(q->snap_block));

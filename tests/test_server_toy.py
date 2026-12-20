@@ -856,9 +856,102 @@ def test_web_pages(binary, model):
               f"--cors {value!r} is not an origin: " + err.strip())
 
 
+def test_shared_base_and_turn_forks(binary, model):
+    """
+    A pinned shared base survives full eviction of active slots (even with 1 slot); a 3-turn
+    rolling checkpoint ring lets a subagent fork an earlier turn into a free slot without
+    evicting the longer conversation, and lets a single slot roll back 2 turns.
+    """
+    # 1) Shared base survives full eviction on both 2-slot and 1-slot servers.
+    for slots in (2, 1):
+        s = Server(binary, free_port(), model, model, slots=slots, env=DRAFTER)
+        try:
+            d1 = chat(s, [user(say("apple"))], tools=TOOLS, reasoning_effort="none")
+            # Evict all active slots with unrelated conversations (no tools).
+            for i in range(slots + 1):
+                chat(s, [user(say(f"other {i}"))], reasoning_effort="none")
+            e1 = chat(s, [user(say("carrot"))], tools=TOOLS, reasoning_effort="none")
+        finally:
+            code, log = s.stop()
+        check(code == 0 and message_of(d1).get("content") == "apple" and
+              message_of(e1).get("content") == "carrot",
+              f"shared base ({slots} slots): answers match after eviction")
+        check(0 < cached(e1) < e1["usage"]["prompt_tokens"] and
+              "from shared base's first message" in log,
+              f"shared base ({slots} slots): survives full eviction "
+              f"({cached(e1)} of {e1['usage']['prompt_tokens']} tokens reused)")
+
+    # 2) 3-turn conversation on 2 slots: branching from turn 2 forks into slot 1 while keeping
+    #    turn 3's conversation intact on slot 0.
+    s = Server(binary, free_port(), model, model, slots=2, env=DRAFTER)
+    try:
+        msgs = [user(say("t1"))]
+        r1 = chat(s, msgs, tools=TOOLS, reasoning_effort="none")
+        msgs.append({"role": "assistant", "content": message_of(r1)["content"]})
+        msgs.append(user(say("t2")))
+        r2 = chat(s, msgs, tools=TOOLS, reasoning_effort="none")
+        t2_prefix = list(msgs)
+        msgs.append({"role": "assistant", "content": message_of(r2)["content"]})
+        msgs.append(user(say("t3")))
+        r3 = chat(s, msgs, tools=TOOLS, reasoning_effort="none")
+        r3_held = r3["usage"]["prompt_tokens"] + r3["usage"]["completion_tokens"] - 1
+
+        # Fork from turn 2's boundary (edited t2 reply -> restores turn 2 snapshot in a fork).
+        branch_msgs = t2_prefix + [{"role": "assistant", "content": "alt-t2"},
+                                   user(say("branch-t3"))]
+        rb = chat(s, branch_msgs, tools=TOOLS, reasoning_effort="none")
+        rb_held = rb["usage"]["prompt_tokens"] + rb["usage"]["completion_tokens"] - 1
+
+        # Original conversation continues from r3 with a full live cache hit!
+        msgs.append({"role": "assistant", "content": message_of(r3)["content"]})
+        msgs.append(user(say("t4")))
+        r4 = chat(s, msgs, tools=TOOLS, reasoning_effort="none")
+
+        # Forked branch also continues from rb with a full live cache hit!
+        branch_msgs.append({"role": "assistant", "content": message_of(rb)["content"]})
+        branch_msgs.append(user(say("branch-t4")))
+        rb4 = chat(s, branch_msgs, tools=TOOLS, reasoning_effort="none")
+    finally:
+        code, log = s.stop()
+    check(code == 0 and message_of(rb).get("content") == "branch-t3" and
+          message_of(r4).get("content") == "t4" and
+          message_of(rb4).get("content") == "branch-t4",
+          "turn fork: original and forked branches give exact answers")
+    check(cached(rb) == r2["usage"]["prompt_tokens"] - HEADER_TOKENS - 1 and
+          "forked from cache 0 at token" in log,
+          f"turn fork: branched at turn 2 snapshot ({cached(rb)} tokens reused)")
+    check(cached(r4) == r3_held and cached(rb4) == rb_held,
+          f"turn fork: both main ({cached(r4)}/{r3_held}) and branch ({cached(rb4)}/{rb_held}) "
+          "stay hot")
+
+    # 3) Single slot: rolling back 2 turns restores turn 1's snapshot from the 3-slot turn ring.
+    s = Server(binary, free_port(), model, model, slots=1, env=DRAFTER)
+    try:
+        msgs = [user(say("t1"))]
+        r1 = chat(s, msgs, tools=TOOLS, reasoning_effort="none")
+        t1_prefix = list(msgs)
+        msgs.append({"role": "assistant", "content": message_of(r1)["content"]})
+        msgs.append(user(say("t2")))
+        r2 = chat(s, msgs, tools=TOOLS, reasoning_effort="none")
+        msgs.append({"role": "assistant", "content": message_of(r2)["content"]})
+        msgs.append(user(say("t3")))
+        chat(s, msgs, tools=TOOLS, reasoning_effort="none")
+        # Now roll back 2 turns (send edited t1 reply).
+        rb1 = chat(s, t1_prefix + [{"role": "assistant", "content": "edited-t1"},
+                                   user(say("after-rollback"))],
+                   tools=TOOLS, reasoning_effort="none")
+    finally:
+        code, log = s.stop()
+    check(code == 0 and message_of(rb1).get("content") == "after-rollback" and
+          cached(rb1) == r1["usage"]["prompt_tokens"] - HEADER_TOKENS - 1 and
+          "back to its snapshot" in log,
+          f"1-slot rollback 2 turns: restored turn 1 snapshot ({cached(rb1)} tokens reused)")
+
+
 def test_caches(binary, model):
     test_slots(binary, model)
     test_which_slot_gives_way(binary, model)
+    test_shared_base_and_turn_forks(binary, model)
     test_limits(binary, model, model)
     test_limits(binary, model, None)
     test_snapshot_edges(binary, model, model)

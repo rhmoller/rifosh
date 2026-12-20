@@ -97,10 +97,13 @@ void rf_engine_close(struct rf_engine *e);
 /* Back to position 0; the snapshot goes. */
 [[nodiscard]] bool rf_engine_reset(struct rf_engine *e);
 
-/* The snapshots a sequence keeps (e->snapshots), for the server's two kinds of place. */
+/* The snapshots a sequence keeps (e->snapshots): head (system + tools) plus a 3-slot turn ring. */
 enum rf_engine_snapshot {
-    RF_SNAPSHOT_REPLY, /* where the model's reply starts */
-    RF_SNAPSHOT_HEAD   /* where the prompt's first message (system prompt and tools) ends */
+    RF_SNAPSHOT_REPLY, /* where the model's latest reply starts */
+    RF_SNAPSHOT_HEAD,  /* where the prompt's first message (system prompt and tools) ends */
+    RF_SNAPSHOT_TURN0, /* rolling earlier turn boundary */
+    RF_SNAPSHOT_TURN1, /* rolling earlier turn boundary */
+    RF_ENGINE_SNAPSHOTS
 };
 
 /*

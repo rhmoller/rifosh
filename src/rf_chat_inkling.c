@@ -454,6 +454,7 @@ static bool render_inkling(const struct rf_json *request, struct rf_chat_prompt 
         if (!effort_emitted && !string_is(rf_json_get(m, "role"), "system")) {
             ok = effort_message(eff, out, error, error_size);
             effort_emitted = true;
+            p->head_end = out->length;
         }
         rf_buf_truncate(&head.text, 0);
         ok = ok && header(messages, m, &head, error, error_size) &&
@@ -461,6 +462,7 @@ static bool render_inkling(const struct rf_json *request, struct rf_chat_prompt 
     }
     if (ok && !effort_emitted) {
         ok = effort_message(eff, out, error, error_size);
+        p->head_end = out->length;
     }
     /* The model opens its turn itself; place the reply snapshot right before the closing
      * control token (as NemoChonk does before [/INST]) so an edited reply or a resent prompt

@@ -161,7 +161,7 @@ static bool use(void *impl, uint32_t i)
     return rf_qwen4_forward_use(of(impl)->f, i);
 }
 
-static_assert((unsigned)RF_SNAPSHOT_HEAD < (unsigned)RF_QWEN4_SNAPSHOTS,
+static_assert((unsigned)RF_ENGINE_SNAPSHOTS <= (unsigned)RF_QWEN4_SNAPSHOTS,
               "a Qwen4 sequence keeps each kind");
 
 static bool save(void *impl, enum rf_engine_snapshot which)

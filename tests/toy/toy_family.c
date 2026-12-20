@@ -25,7 +25,7 @@
 #include <time.h>
 
 enum {
-    SNAPSHOTS = 2,
+    SNAPSHOTS = 4,
     TOKEN_TEXT_MAX = 16 /* bytes a token of the toy's vocabulary spells, at most */
 };
 
@@ -515,7 +515,8 @@ static bool use(void *impl, uint32_t i)
     return true;
 }
 
-static_assert((unsigned)RF_SNAPSHOT_HEAD < (unsigned)SNAPSHOTS, "a toy sequence keeps each kind");
+static_assert((unsigned)RF_ENGINE_SNAPSHOTS <= (unsigned)SNAPSHOTS,
+              "a toy sequence keeps each kind");
 
 static bool save(void *impl, enum rf_engine_snapshot which)
 {

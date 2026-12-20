@@ -379,6 +379,50 @@ RF_TEST(a_snapshot_forgets_what_came_after_it)
     must(rf_engine_reset(e), "reset");
 }
 
+/* All four snapshot slots hold independent checkpoints; restoring an earlier one drops later
+ * checkpoints while preserving earlier ones. */
+RF_TEST(four_snapshots_keep_independent_checkpoints)
+{
+    const int32_t *want = reference();
+    struct rf_engine *e = engine();
+    if (!e->snapshots) {
+        return;
+    }
+    const uint32_t head = n_prompt / 2;
+    must(rf_engine_reset(e), "reset");
+    int32_t next = -1;
+    must(rf_engine_prefill(e, prompt, head, nullptr, nullptr), "head");
+    must(rf_engine_save(e, RF_SNAPSHOT_HEAD), "save head");
+    must(rf_engine_prefill(e, prompt + head, n_prompt - head, nullptr, &next), "rest");
+    RF_CHECK_INT_EQ(next, want[0]);
+    must(rf_engine_save(e, RF_SNAPSHOT_REPLY), "save reply");
+    follows(e, 0, 4);
+    must(rf_engine_save(e, RF_SNAPSHOT_TURN0), "save turn0");
+    follows(e, 4, 8);
+    must(rf_engine_save(e, RF_SNAPSHOT_TURN1), "save turn1");
+    follows(e, 8, 12);
+
+    RF_CHECK_UINT_EQ(rf_engine_saved(e, RF_SNAPSHOT_HEAD), head);
+    RF_CHECK_UINT_EQ(rf_engine_saved(e, RF_SNAPSHOT_REPLY), n_prompt);
+    RF_CHECK_UINT_EQ(rf_engine_saved(e, RF_SNAPSHOT_TURN0), n_prompt + 4);
+    RF_CHECK_UINT_EQ(rf_engine_saved(e, RF_SNAPSHOT_TURN1), n_prompt + 8);
+
+    must(rf_engine_restore(e, RF_SNAPSHOT_TURN0), "restore turn0");
+    RF_CHECK_UINT_EQ(rf_engine_position(e), n_prompt + 4);
+    RF_CHECK_UINT_EQ(rf_engine_saved(e, RF_SNAPSHOT_HEAD), head);
+    RF_CHECK_UINT_EQ(rf_engine_saved(e, RF_SNAPSHOT_REPLY), n_prompt);
+    RF_CHECK_UINT_EQ(rf_engine_saved(e, RF_SNAPSHOT_TURN0), n_prompt + 4);
+    RF_CHECK_UINT_EQ(rf_engine_saved(e, RF_SNAPSHOT_TURN1), UINT32_MAX);
+    follows(e, 4, 12);
+
+    must(rf_engine_restore(e, RF_SNAPSHOT_REPLY), "restore reply");
+    RF_CHECK_UINT_EQ(rf_engine_position(e), n_prompt);
+    RF_CHECK_UINT_EQ(rf_engine_saved(e, RF_SNAPSHOT_HEAD), head);
+    RF_CHECK_UINT_EQ(rf_engine_saved(e, RF_SNAPSHOT_TURN0), UINT32_MAX);
+    follows(e, 0, 8);
+    must(rf_engine_reset(e), "reset");
+}
+
 /* A sequence goes on as if the other had not run in between. */
 RF_TEST(sequences_do_not_see_each_other)
 {

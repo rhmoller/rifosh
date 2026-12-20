@@ -167,7 +167,7 @@ enum {
  * message ends).
  */
 enum {
-    RF_NEMOCHONK_SNAPSHOTS = 2
+    RF_NEMOCHONK_SNAPSHOTS = 4
 };
 
 /* Keeps snapshot `snapshot` (below RF_NEMOCHONK_SNAPSHOTS) at the position. False for no such

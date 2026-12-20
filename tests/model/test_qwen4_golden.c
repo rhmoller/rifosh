@@ -865,6 +865,69 @@ RF_TEST(qsa_prefill_matches_batches)
     check_prefill(m, g->tokens[0], g->input_tokens[0], 0.02);
 }
 
+/* Grow-on-demand KV across the 4096 initial cap + proportional clone from a grown slot into
+ * an ungrown slot: both slots must decode identical greedy tokens after crossing 4096. */
+RF_TEST(kv_growth_and_clone_across_4096)
+{
+    const struct rf_qwen4_model *m = model();
+    const struct golden *g = golden();
+    if (m == nullptr || g == nullptr) {
+        return;
+    }
+    enum {
+        PROMPT_LEN = 4150,
+        CHUNK = 512,
+        DECODE = 4
+    };
+    const struct rf_qwen4_forward_options o = {
+        .max_context = 8192, .sequences = 2, .snapshot = true};
+    struct rf_qwen4_forward *f = nullptr;
+    if (!RF_CHECK(rf_qwen4_forward_create(m, &o, &f))) {
+        return;
+    }
+    int32_t *seq = malloc(PROMPT_LEN * sizeof *seq);
+    if (seq == nullptr) {
+        rf_test_fail(__FILE__, __LINE__, "out of memory");
+        rf_qwen4_forward_free(f);
+        return;
+    }
+    const size_t src_n = g->input_tokens[0];
+    for (uint32_t i = 0; i < PROMPT_LEN; i++) {
+        seq[i] = g->tokens[0][i % src_n];
+    }
+    int32_t next0 = -1;
+    bool ok = true;
+    for (uint32_t at = 0; ok && at < PROMPT_LEN;) {
+        const uint32_t n = PROMPT_LEN - at < CHUNK ? PROMPT_LEN - at : CHUNK;
+        ok = RF_CHECK(rf_qwen4_forward_prefill(f, seq + at, n, nullptr,
+                                               at + n == PROMPT_LEN ? &next0 : nullptr));
+        at += n;
+    }
+    int32_t want[DECODE] = {next0};
+    if (ok) {
+        RF_CHECK_UINT_EQ(rf_qwen4_forward_position(f), PROMPT_LEN);
+        ok = RF_CHECK(rf_qwen4_forward_save(f, 2));
+    }
+    for (int i = 1; ok && i < DECODE; i++) {
+        ok = RF_CHECK(rf_qwen4_forward_token(f, want[i - 1], nullptr, &want[i]));
+    }
+    if (ok && RF_CHECK(rf_qwen4_forward_use(f, 1)) && RF_CHECK(rf_qwen4_forward_clone(f, 0)) &&
+        RF_CHECK(rf_qwen4_forward_restore(f, 2))) {
+        RF_CHECK_UINT_EQ(rf_qwen4_forward_position(f), PROMPT_LEN);
+        int32_t cur = want[0];
+        for (int i = 1; i < DECODE; i++) {
+            int32_t got = -1;
+            if (!RF_CHECK(rf_qwen4_forward_token(f, cur, nullptr, &got))) {
+                break;
+            }
+            RF_CHECK_INT_EQ(got, want[i]);
+            cur = got;
+        }
+    }
+    free(seq);
+    rf_qwen4_forward_free(f);
+}
+
 #elifdef QWEN4_MTP
 
 /* ---- the drafter (RIFOSH_QWEN4_MTP) against llama.cpp's draft-mtp passes */

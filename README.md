@@ -87,8 +87,10 @@ build/release/src/rifosh serve path/to/model.gguf --context 32768 --draft lookup
 
 When serving multiple models, the first loads at startup and others load on first request,
 staying resident while unified memory allows (evicting the least-recently-used model if memory
-runs short). At 131072 context, a slot uses ~4.0 GiB on Qwen4+MTP (4.2 with DFlash2), ~6.3 GiB
-on Inkling+DSpark, and ~1.5 GiB on NemoChonk+MTP.
+runs short). Slot KV caches grow on demand from 4096 tokens (doubling up to `--context`), so
+idle or short slots stay compact (~100–200 MiB KV + fixed recurrent state) and only long slots
+grow toward the full 131072 footprint (~4.0 GiB on Qwen4+MTP, ~6.3 GiB on Inkling+DSpark,
+~1.5 GiB on NemoChonk+MTP).
 
 ### API
 
@@ -112,8 +114,11 @@ on Inkling+DSpark, and ~1.5 GiB on NemoChonk+MTP.
 
 ### Caching, responsiveness & security
 
-- **Prefix caching (`--slots`, default 2)**: reuses matching prefixes across turns, resends,
-  and edited last replies on all three model families. Responses report
+- **Prefix caching & shared base (`--slots`, default 2)**: reuses matching prefixes across
+  turns, resends, edited replies, and multi-turn rollbacks (3-turn rolling checkpoint ring) on
+  all three model families. A dedicated pinned shared-base sequence keeps the system prompt and
+  tools warm even after active slots are evicted, and branching from an earlier turn forks into
+  a free slot without evicting the longer conversation. Responses report
   `usage.prompt_tokens_details.cached_tokens`, and cache misses log the divergence offset and
   tokens to stderr.
 - **Responsive prefill & cancellation**: long prefills and vision encodes run in chunks,
@@ -133,7 +138,7 @@ on Inkling+DSpark, and ~1.5 GiB on NemoChonk+MTP.
 | `--alias NAME` | filename / section | Model id reported in `/v1/models` |
 | `--draft FILE\|lookup`, `--no-draft` | none | Neural drafter GGUF, or zero-VRAM `lookup` |
 | `--draft-n N`, `--draft-p-min P` | model default | Max draft length (up to 7) and probability threshold |
-| `--mmproj FILE`, `--no-mmproj` | none | Vision projector GGUF (`inkling2v` or `pixtral`) |
+| `--mmproj FILE`, `--no-mmproj` | none | Vision projector GGUF (`inkling2v`, `pixtral`, or `qwen3vl_merger`) |
 | `--image-max-tokens N` | model default | Vision token budget per image |
 | `--max-body BYTES` | `64 MiB` | Max HTTP request body size |
 | `--cors ORIGIN` | disabled | Allow browser requests from `ORIGIN` (or `*`) |
