@@ -45,9 +45,13 @@ struct toy_controls {
     bool fail_prefill;   /* the next prefill fails (once) */
     /* In that pass a buffer fails (rf_buf_fail), as without memory; the pass itself works. */
     uint32_t fail_buffer;
-    uint32_t pass_ms; /* every pass sleeps this long */
+    uint32_t pass_ms;      /* every pass sleeps this long */
+    uint32_t encode_ms;    /* every image encoding step sleeps this long */
+    uint32_t encode_steps; /* steps per encode_image call (0: default 4) */
+    bool fail_encode;      /* the next encode_image fails (once) */
     /* what the toy counted, since it was opened */
     uint32_t passes;
+    uint32_t encodes;
     uint32_t draft_calls;
     uint32_t drafts;
 };
@@ -58,7 +62,8 @@ struct toy_controls {
 enum {
     TOY_CONTEXT_MAX = 1 << 16, /* tokens a sequence holds, at most */
     TOY_N_DRAFT = 4,           /* the drafter's defaults, and its most a round */
-    TOY_DRAFT_MAX = 7
+    TOY_DRAFT_MAX = 7,
+    TOY_VISION_EMBD = 4 /* floats per encoded image row */
 };
 
 #endif

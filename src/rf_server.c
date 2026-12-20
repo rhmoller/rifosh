@@ -1,12 +1,15 @@
 #include "rf_server.h"
 
+#include "rf_base64.h"
 #include "rf_buf.h"
 #include "rf_chat.h"
 #include "rf_engine.h"
 #include "rf_gguf.h"
 #include "rf_http.h"
+#include "rf_image.h"
 #include "rf_json.h"
 #include "rf_sample.h"
+#include "rf_sha256.h"
 #include "rf_spec.h"
 #include "rf_tokenizer.h"
 #include "rf_vocab.h"
@@ -31,6 +34,8 @@ enum {
     MAX_BODY = 32 * 1024 * 1024,
     MAX_STOP = 16,
     MAX_CONNECTIONS = 64,
+    MAX_REQUEST_IMAGES = 64,
+    EMBD_CACHE_SLOTS = 8,
     KEPT_BYTES = 1024 * 1024, /* of a connection's read buffer, between requests */
     PREFILL_STEP = 2048,      /* prompt tokens a pass, so long prefills stay responsive */
     TIMEOUT_SECONDS = 120
@@ -76,10 +81,35 @@ static double now(void)
 
 /* ---------------------------------------------------------------- the server's state */
 
-/* What an engine sequence holds: n tokens, and when a request last used it. */
+/* One image placed inside a prompt or cache slot: its span and content hash. */
+struct image_span {
+    uint32_t start;
+    uint32_t count;
+    uint8_t sha256[RF_SHA256_BYTES];
+};
+
+/* Cached vision encoder output keyed by raw image file SHA-256. */
+struct embd_entry {
+    bool used;
+    bool pinned; /* referenced by the current request: do not evict */
+    uint8_t sha256[RF_SHA256_BYTES];
+    struct rf_vision_image img;
+    uint64_t last_used;
+};
+
+/* One image in the current request: its token span and encoded embeddings. */
+struct req_image {
+    struct image_span span;
+    const struct rf_vision_image *img; /* points into embd_cache or owned */
+    struct rf_vision_image owned;      /* populated when embd_cache is full of pinned entries */
+};
+
+/* What an engine sequence holds: n tokens, its image spans, and when a request last used it. */
 struct cache {
     int32_t *tokens;
     uint32_t n;
+    struct image_span images[MAX_REQUEST_IMAGES];
+    size_t n_images;
     uint64_t used; /* 0: never */
 };
 
@@ -93,6 +123,10 @@ struct model {
     int32_t *cache_tokens; /* theirs, context each, in one allocation */
     int32_t *seq;          /* a request's prompt, then what it generates */
     float *logits;
+    struct embd_entry embd_cache[EMBD_CACHE_SLOTS];
+    uint64_t embd_clock;
+    struct req_image req_images[MAX_REQUEST_IMAGES];
+    size_t n_req_images;
     struct rf_sample_params defaults;
     uint64_t used; /* the server's clock when a request last chose it */
     bool loaded;
@@ -105,6 +139,7 @@ struct server {
     struct model *models; /* o->n_models */
     struct model *m;      /* the current request's */
     struct cache *cache;  /* the current request's: the engine's current sequence */
+    size_t max_body;      /* max request body in bytes */
     uint64_t clock;       /* requests that chose a cache or a model */
     uint64_t requests;
     /* How long a connection may idle, and a client take nothing of a response:
@@ -368,6 +403,7 @@ struct generation {
 
 static bool between_tokens(struct server *s);
 static void stream_prefill(struct conn *c, uint32_t done, uint32_t total);
+static void stream_encode(struct conn *c, uint32_t done, uint32_t total);
 
 static const double between_seconds = 0.05; /* between_tokens looks this often, at most */
 
@@ -388,6 +424,67 @@ static bool emit(void *ctx, int32_t token)
     return more;
 }
 
+/* Finds the image span starting at `pos`, or null. */
+static const struct image_span *cache_image_at(const struct cache *c, uint32_t pos)
+{
+    for (size_t i = 0; i < c->n_images; i++) {
+        if (c->images[i].start == pos) {
+            return &c->images[i];
+        }
+    }
+    return nullptr;
+}
+
+static const struct req_image *req_image_at(const struct model *m, uint32_t pos)
+{
+    for (size_t i = 0; i < m->n_req_images; i++) {
+        if (m->req_images[i].span.start == pos) {
+            return &m->req_images[i];
+        }
+    }
+    return nullptr;
+}
+
+/* Length of the matching prefix of cache `c` and the current prompt in `m->seq`, comparing
+ * image spans by SHA-256 and count so two different images of one size never match and a match
+ * never splits an image. */
+static uint32_t common_prefix(const struct cache *c, const struct model *m, uint32_t n_prompt)
+{
+    uint32_t same = 0;
+    while (same < c->n && same < n_prompt) {
+        const int32_t ct = c->tokens[same];
+        const int32_t mt = m->seq[same];
+        if (ct >= 0 && mt >= 0) {
+            if (ct != mt) {
+                break;
+            }
+            same++;
+        } else if (ct < 0 && mt < 0) {
+            const struct image_span *ci = cache_image_at(c, same);
+            const struct req_image *ri = req_image_at(m, same);
+            if (ci == nullptr || ri == nullptr || ci->count != ri->span.count ||
+                same + ci->count > c->n || same + ri->span.count > n_prompt ||
+                memcmp(ci->sha256, ri->span.sha256, RF_SHA256_BYTES) != 0) {
+                break;
+            }
+            same += ci->count;
+        } else {
+            break;
+        }
+    }
+    return same;
+}
+
+/* Drops cached image spans that extend past `n`. */
+static void cache_truncate_images(struct cache *c, uint32_t n)
+{
+    size_t keep = 0;
+    while (keep < c->n_images && c->images[keep].start + c->images[keep].count <= n) {
+        keep++;
+    }
+    c->n_images = keep;
+}
+
 /*
  * Where cache i lets the prompt go on from (0: nowhere), its sequence made the engine's
  * current one: the end of the cache if the prompt goes on past it (the next turn), or the
@@ -398,10 +495,7 @@ static uint32_t usable(struct server *s, uint32_t i, uint32_t n_prompt, bool *re
 {
     const struct cache *c = &s->m->caches[i];
     *restore = false;
-    uint32_t same = 0;
-    while (same < c->n && same < n_prompt && c->tokens[same] == s->m->seq[same]) {
-        same++;
-    }
+    const uint32_t same = common_prefix(c, s->m, n_prompt);
     if (same == 0 || !rf_engine_use(&s->m->e, i)) {
         return 0;
     }
@@ -431,7 +525,7 @@ static uint32_t head_of(struct server *s, uint32_t i, uint32_t n_prompt)
     if (head == UINT32_MAX || head < HEAD_MIN || head >= n_prompt || head > c->n) {
         return 0;
     }
-    return memcmp(c->tokens, s->m->seq, head * sizeof *s->m->seq) == 0 ? head : 0;
+    return common_prefix(c, s->m, head) == head ? head : 0;
 }
 
 /*
@@ -449,6 +543,7 @@ static uint32_t start_conversation(struct server *s, uint32_t oldest, uint32_t d
         say("cache %u: starts over (it held %u tokens)", oldest, s->cache->n);
     }
     s->cache->n = 0;
+    s->cache->n_images = 0;
     if (head > 0 && rf_engine_clone(&s->m->e, donor) &&
         rf_engine_restore(&s->m->e, RF_SNAPSHOT_HEAD)) {
         say("cache %u: from cache %u's first message, %u tokens", oldest, donor, head);
@@ -501,35 +596,96 @@ static uint32_t reuse_or_reset(struct server *s, uint32_t n_prompt)
     say("cache %u: back to its snapshot at token %u of %u", best, from, s->cache->n);
     if (rf_engine_restore(&s->m->e, RF_SNAPSHOT_REPLY)) {
         s->cache->n = from;
+        cache_truncate_images(s->cache, from);
         return from;
     }
     s->cache->n = 0;
+    s->cache->n_images = 0;
     return rf_engine_reset(&s->m->e) ? 0 : UINT32_MAX;
+}
+
+/* Prefills [from, to) of s->m->seq (which may contain image embedding spans) into the engine. */
+static bool prefill_range(struct server *s, uint32_t from, uint32_t to, float *logits,
+                          int32_t *argmax)
+{
+    struct model *m = s->m;
+    if (m->n_req_images == 0) {
+        return rf_engine_prefill(&m->e, m->seq + from, to - from, logits, argmax);
+    }
+    struct rf_prefill_chunk chunks[2 * MAX_REQUEST_IMAGES + 1];
+    size_t n_chunks = 0;
+    uint32_t pos = from;
+    while (pos < to) {
+        if (m->seq[pos] < 0) {
+            const struct req_image *ri = req_image_at(m, pos);
+            if (ri == nullptr || pos + ri->span.count > to ||
+                n_chunks == sizeof chunks / sizeof chunks[0]) {
+                return false;
+            }
+            chunks[n_chunks++] = (struct rf_prefill_chunk){.embd = ri->img->embd,
+                                                           .n = ri->span.count,
+                                                           .grid_w = ri->img->grid_w,
+                                                           .grid_h = ri->img->grid_h,
+                                                           .n_pos = ri->img->n_pos};
+            pos += ri->span.count;
+        } else {
+            uint32_t end = pos;
+            while (end < to && m->seq[end] >= 0) {
+                end++;
+            }
+            if (n_chunks == sizeof chunks / sizeof chunks[0]) {
+                return false;
+            }
+            chunks[n_chunks++] = (struct rf_prefill_chunk){.tokens = m->seq + pos, .n = end - pos};
+            pos = end;
+        }
+    }
+    return rf_engine_prefill_chunks(&m->e, chunks, n_chunks, logits, argmax);
+}
+
+/* Next prefill step boundary from `from` toward `to` without splitting an image span. */
+static uint32_t prefill_step_end(const struct model *m, uint32_t from, uint32_t to)
+{
+    uint32_t end = to - from > PREFILL_STEP ? from + PREFILL_STEP : to;
+    for (size_t i = 0; i < m->n_req_images; i++) {
+        const struct image_span *sp = &m->req_images[i].span;
+        if (sp->start < end && end < sp->start + sp->count) {
+            end = sp->start > from ? sp->start : sp->start + sp->count;
+            return end > to ? to : end;
+        }
+    }
+    return end;
+}
+
+static bool client_stopped(struct server *s, const struct conn *c)
+{
+    return g_stopping || !between_tokens(s) || (c != nullptr && c->gone);
 }
 
 /* The prompt from `from` to `to` into the sequence (to >= from), in steps of PREFILL_STEP so
  * that other requests are answered, a client that left stops it, and a stream gets progress.
- * False on an engine error; *stopped is true if the client left or the server is stopping. */
+ * Never splits an image span across steps. False on an engine error; *stopped is true if the
+ * client left or the server is stopping. */
 static bool prefill_to(struct generation *g, uint32_t from, uint32_t to, bool *stopped)
 {
     struct server *s = g->s;
     while (from < to) {
-        if (g_stopping || !between_tokens(s) || (g->c != nullptr && g->c->gone)) {
+        if (client_stopped(s, g->c)) {
             *stopped = true;
             return true;
         }
-        const uint32_t step = to - from > PREFILL_STEP ? PREFILL_STEP : to - from;
+        const uint32_t end = prefill_step_end(s->m, from, to);
         const double start = now();
-        if (!rf_engine_prefill(&s->m->e, s->m->seq + from, step, nullptr, nullptr)) {
+        if (!prefill_range(s, from, end, nullptr, nullptr)) {
             return false;
         }
         g->prompt_seconds += now() - start;
-        from += step;
+        from = end;
         if (g->stream && g->c != nullptr && g->n_prompt - g->n_reused > PREFILL_STEP &&
             from < g->n_prompt) {
             stream_prefill(g->c, from, g->n_prompt);
         }
-        if (g_stopping || !between_tokens(s) || (g->c != nullptr && g->c->gone)) {
+        if (client_stopped(s, g->c)) {
             *stopped = true;
             return true;
         }
@@ -602,8 +758,7 @@ static bool decode(struct generation *g, uint32_t from)
     float *logits = greedy ? nullptr : s->m->logits;
     int32_t next = 0;
     const double start = now();
-    if (!rf_engine_prefill(&s->m->e, s->m->seq + from, g->n_prompt - from, logits,
-                           greedy ? &next : nullptr)) {
+    if (!prefill_range(s, from, g->n_prompt, logits, greedy ? &next : nullptr)) {
         return false;
     }
     const double prompt = now() - start;
@@ -650,32 +805,82 @@ static bool speculate(struct generation *g, uint32_t from)
     return ok; /* (emit() has said whether the limit ended it, as for decode()) */
 }
 
+/* End of the last image span strictly before n_prompt, or `from` if none lies past `from`. */
+static uint32_t last_image_end(const struct model *m, uint32_t from, uint32_t n_prompt)
+{
+    uint32_t img_end = from;
+    for (size_t i = 0; i < m->n_req_images; i++) {
+        const uint32_t end = m->req_images[i].span.start + m->req_images[i].span.count;
+        if (end > img_end && end < n_prompt) {
+            img_end = end;
+        }
+    }
+    return img_end;
+}
+
+static bool has_image_after(const struct model *m, uint32_t from)
+{
+    for (size_t i = 0; i < m->n_req_images; i++) {
+        const struct image_span *sp = &m->req_images[i].span;
+        if (sp->start + sp->count > from) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void cache_clear(struct cache *c)
+{
+    if (c != nullptr) {
+        c->n = 0;
+        c->n_images = 0;
+    }
+}
+
+static void cache_save(struct cache *c, const struct model *m, uint32_t pos)
+{
+    memcpy(c->tokens, m->seq, pos * sizeof *c->tokens);
+    c->n = pos;
+    c->n_images = 0;
+    for (size_t i = 0; i < m->n_req_images; i++) {
+        const struct image_span *sp = &m->req_images[i].span;
+        if (sp->start + sp->count <= pos) {
+            c->images[c->n_images++] = *sp;
+        }
+    }
+}
+
 /* Generates after the prompt in s->m->seq; afterwards s->cache holds what its sequence does. */
 static bool generate(struct generation *g)
 {
     struct server *s = g->s;
     const bool drafting =
         s->m->e.drafter && (rf_sampler_greedy(&g->sampler) || s->m->e.sample_rows > 0);
-    g->drafted = drafting;
     const uint32_t reused = reuse_or_reset(s, g->n_prompt);
     if (reused == UINT32_MAX) {
-        if (s->cache != nullptr) {
-            s->cache->n = 0;
-        }
+        cache_clear(s->cache);
         return false;
     }
     g->n_reused = reused;
     bool stopped = false;
     uint32_t from = save_points(g, reused, &stopped);
     if (from == UINT32_MAX) {
-        s->cache->n = 0;
+        cache_clear(s->cache);
         return false;
+    }
+    const uint32_t img_end = last_image_end(s->m, from, g->n_prompt);
+    if (!stopped && img_end > from) {
+        if (!prefill_to(g, from, img_end, &stopped)) {
+            cache_clear(s->cache);
+            return false;
+        }
+        from = img_end;
     }
     if (!stopped && g->n_prompt > from && g->n_prompt - from > PREFILL_STEP) {
         const uint32_t tail = (g->n_prompt - from - 1) % PREFILL_STEP + 1;
         const uint32_t to = g->n_prompt - tail;
         if (!prefill_to(g, from, to, &stopped)) {
-            s->cache->n = 0;
+            cache_clear(s->cache);
             return false;
         }
         from = to;
@@ -683,14 +888,14 @@ static bool generate(struct generation *g)
     if (g->max_tokens == 0 || g->max_tokens > s->m->o->context - g->n_prompt) {
         g->max_tokens = s->m->o->context - g->n_prompt;
     }
-    const bool ok = stopped || (drafting ? speculate(g, from) : decode(g, from));
+    g->drafted = drafting && !has_image_after(s->m, from);
+    const bool ok = stopped || (g->drafted ? speculate(g, from) : decode(g, from));
     const uint32_t pos = rf_engine_position(&s->m->e);
     if (!ok || pos > g->n_prompt + g->n_generated) {
-        s->cache->n = 0; /* unknown: start over next time */
+        cache_clear(s->cache);
         return ok;
     }
-    memcpy(s->cache->tokens, s->m->seq, pos * sizeof *s->cache->tokens);
-    s->cache->n = pos;
+    cache_save(s->cache, s->m, pos);
     return true;
 }
 
@@ -751,6 +956,15 @@ static void stream_prefill(struct conn *c, uint32_t done, uint32_t total)
 {
     char line[64];
     const int n = snprintf(line, sizeof line, ": prefill %u/%u\n\n", done, total);
+    if (n > 0) {
+        (void)send_all(c, line, (size_t)n);
+    }
+}
+
+static void stream_encode(struct conn *c, uint32_t done, uint32_t total)
+{
+    char line[64];
+    const int n = snprintf(line, sizeof line, ": encode %u/%u\n\n", done, total);
     if (n > 0) {
         (void)send_all(c, line, (size_t)n);
     }
@@ -907,6 +1121,7 @@ struct chat {
     uint32_t calls_sent;
     uint32_t head; /* the prompt's marks (struct generation) */
     uint32_t reply;
+    bool stream_started; /* stream_start() already sent before image encoding */
 };
 
 /* One streamed chunk with a delta; field is "content" or "reasoning_content". */
@@ -1082,6 +1297,361 @@ static void chat_finish(struct chat *ch)
     rf_buf_free(&rest);
 }
 
+/* Releases the current request's image references and unpins embd_cache entries. */
+static void clear_req_images(struct model *m)
+{
+    for (size_t i = 0; i < m->n_req_images; i++) {
+        rf_vision_image_free(&m->req_images[i].owned);
+    }
+    m->n_req_images = 0;
+    for (size_t i = 0; i < EMBD_CACHE_SLOTS; i++) {
+        m->embd_cache[i].pinned = false;
+    }
+}
+
+/* Finds a cached vision embedding by SHA-256 and pins it for the current request, or null. */
+static const struct rf_vision_image *embd_cache_get(struct model *m,
+                                                    const uint8_t sha[RF_SHA256_BYTES])
+{
+    for (size_t i = 0; i < EMBD_CACHE_SLOTS; i++) {
+        struct embd_entry *e = &m->embd_cache[i];
+        if (e->used && memcmp(e->sha256, sha, RF_SHA256_BYTES) == 0) {
+            e->last_used = ++m->embd_clock;
+            e->pinned = true;
+            return &e->img;
+        }
+    }
+    return nullptr;
+}
+
+/* Inserts *img (taking ownership of its embd) into embd_cache and pins it; returns a pointer to
+ * the cached entry, or null if all slots are pinned by the current request (caller keeps *img). */
+static const struct rf_vision_image *
+embd_cache_put(struct model *m, const uint8_t sha[RF_SHA256_BYTES], struct rf_vision_image *img)
+{
+    size_t victim = EMBD_CACHE_SLOTS;
+    for (size_t i = 0; i < EMBD_CACHE_SLOTS; i++) {
+        if (!m->embd_cache[i].used) {
+            victim = i;
+            break;
+        }
+        if (!m->embd_cache[i].pinned &&
+            (victim == EMBD_CACHE_SLOTS ||
+             m->embd_cache[i].last_used < m->embd_cache[victim].last_used)) {
+            victim = i;
+        }
+    }
+    if (victim == EMBD_CACHE_SLOTS) {
+        return nullptr;
+    }
+    struct embd_entry *e = &m->embd_cache[victim];
+    rf_vision_image_free(&e->img);
+    e->used = true;
+    e->pinned = true;
+    memcpy(e->sha256, sha, RF_SHA256_BYTES);
+    e->img = *img;
+    *img = (struct rf_vision_image){0};
+    e->last_used = ++m->embd_clock;
+    return &e->img;
+}
+
+struct encode_ctx {
+    struct server *s;
+    struct conn *c;
+    bool stream;
+};
+
+// cppcheck-suppress constParameterCallback ; an rf_encode_progress_fn
+static bool on_encode_progress(void *ctx, uint32_t done, uint32_t total)
+{
+    const struct encode_ctx *ec = ctx;
+    if (g_stopping || !between_tokens(ec->s) || ec->c->gone) {
+        return false;
+    }
+    if (ec->stream) {
+        stream_encode(ec->c, done, total);
+    }
+    return !g_stopping && !ec->c->gone && between_tokens(ec->s);
+}
+
+struct decoded_images {
+    struct rf_image_rgb rgb[MAX_REQUEST_IMAGES];
+    uint8_t hashes[MAX_REQUEST_IMAGES][RF_SHA256_BYTES];
+    bool need_encode[MAX_REQUEST_IMAGES];
+    bool any_encode;
+    size_t n;
+};
+
+static bool hash_seen_before(const struct decoded_images *d, size_t idx)
+{
+    for (size_t j = 0; j < idx; j++) {
+        if (memcmp(d->hashes[j], d->hashes[idx], RF_SHA256_BYTES) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Phase 1: parse data URIs, base64-decode, hash, check embd_cache, and Wuffs-decode misses. */
+static bool decode_chat_images(struct server *s, const struct rf_chat_image *images,
+                               size_t n_images, struct decoded_images *d, char *message,
+                               size_t message_size, int *status)
+{
+    d->n = n_images;
+    for (size_t i = 0; i < n_images; i++) {
+        const char *b64 = nullptr;
+        size_t b64_len = 0;
+        if (!rf_data_uri_parse(images[i].url, images[i].url_len, &b64, &b64_len, message,
+                               message_size)) {
+            *status = 400;
+            return false;
+        }
+        uint8_t *raw = nullptr;
+        size_t raw_len = 0;
+        if (!rf_base64_decode(b64, b64_len, s->max_body, &raw, &raw_len) || raw_len == 0) {
+            free(raw);
+            (void)snprintf(message, message_size, "malformed base64 image payload");
+            *status = 400;
+            return false;
+        }
+        rf_sha256(raw, raw_len, d->hashes[i]);
+        const struct rf_vision_image *cached = embd_cache_get(s->m, d->hashes[i]);
+        if (cached != nullptr) {
+            s->m->req_images[i].img = cached;
+        } else if (!hash_seen_before(d, i)) {
+            if (!rf_image_decode(raw, raw_len, &d->rgb[i], message, message_size)) {
+                free(raw);
+                *status = 400;
+                return false;
+            }
+            d->need_encode[i] = true;
+            d->any_encode = true;
+        }
+        free(raw);
+    }
+    return true;
+}
+
+/* Resolves duplicate images within one request to their already-encoded embedding. */
+static void link_duplicate_images(struct model *m, const struct decoded_images *d)
+{
+    for (size_t i = 0; i < d->n; i++) {
+        if (m->req_images[i].img != nullptr) {
+            continue;
+        }
+        for (size_t j = 0; j < i; j++) {
+            if (memcmp(d->hashes[j], d->hashes[i], RF_SHA256_BYTES) == 0 &&
+                m->req_images[j].img != nullptr) {
+                m->req_images[i].img = m->req_images[j].img;
+                break;
+            }
+        }
+    }
+}
+
+/* Phase 2: encode cache misses in steps, emitting ": encode i/n" when streaming. */
+static bool encode_chat_images(struct server *s, struct conn *c, const struct params *p,
+                               const struct decoded_images *d, bool *stream_started,
+                               bool *cancelled, char *message, size_t message_size, int *status)
+{
+    if (!d->any_encode) {
+        link_duplicate_images(s->m, d);
+        return true;
+    }
+    if (p->stream && !*stream_started) {
+        stream_start(c);
+        *stream_started = true;
+    }
+    struct encode_ctx ec = {.s = s, .c = c, .stream = p->stream};
+    for (size_t i = 0; i < d->n; i++) {
+        if (!d->need_encode[i]) {
+            continue;
+        }
+        struct rf_vision_image enc = {0};
+        bool stop_now = false;
+        if (!rf_engine_encode_image(&s->m->e, &d->rgb[i], on_encode_progress, &ec, &enc,
+                                    &stop_now)) {
+            (void)snprintf(message, message_size, "image encoding failed");
+            *status = 500;
+            return false;
+        }
+        if (stop_now) {
+            rf_vision_image_free(&enc);
+            *cancelled = true;
+            return false;
+        }
+        const struct rf_vision_image *cached = embd_cache_put(s->m, d->hashes[i], &enc);
+        if (cached != nullptr) {
+            s->m->req_images[i].img = cached;
+        } else {
+            s->m->req_images[i].owned = enc;
+            s->m->req_images[i].img = &s->m->req_images[i].owned;
+        }
+    }
+    link_duplicate_images(s->m, d);
+    return true;
+}
+
+/* Next byte boundary for multimodal tokenization (next image offset or cut). */
+static size_t next_multimodal_stop(size_t pos_byte, size_t text_len,
+                                   const struct rf_chat_image *images, size_t n_images,
+                                   size_t img_i, const size_t cuts[2], const bool mark_set[2])
+{
+    size_t stop = text_len;
+    if (img_i < n_images && images[img_i].offset < stop) {
+        stop = images[img_i].offset;
+    }
+    for (int m = 0; m < 2; m++) {
+        if (!mark_set[m] && cuts[m] > pos_byte && cuts[m] < stop) {
+            stop = cuts[m];
+        }
+    }
+    return stop;
+}
+
+/* Places one image span of negative ids into s->m->seq at token offset *k. */
+static bool place_image_tokens(struct server *s, size_t img_i, const uint8_t sha[RF_SHA256_BYTES],
+                               size_t *k, char *message, size_t message_size, int *status)
+{
+    const uint32_t nt = s->m->req_images[img_i].img->n_tokens;
+    if (*k + nt >= s->m->o->context) {
+        (void)snprintf(message, message_size,
+                       "the prompt is at least %zu tokens; the context holds %u", *k + nt,
+                       s->m->o->context - 1);
+        *status = 400;
+        return false;
+    }
+    const int32_t neg_id = -(int32_t)(img_i + 1);
+    for (uint32_t t = 0; t < nt; t++) {
+        s->m->seq[*k + t] = neg_id;
+    }
+    s->m->req_images[img_i].span = (struct image_span){.start = (uint32_t)*k, .count = nt};
+    memcpy(s->m->req_images[img_i].span.sha256, sha, RF_SHA256_BYTES);
+    *k += nt;
+    return true;
+}
+
+static void update_marks(size_t pos_byte, size_t k, const size_t cuts[2], bool mark_set[2],
+                         uint32_t *marks, bool force)
+{
+    const uint32_t tok = k < UINT32_MAX ? (uint32_t)k : UINT32_MAX;
+    for (int m = 0; m < 2; m++) {
+        if (!mark_set[m] && (force || pos_byte == cuts[m])) {
+            marks[m] = tok;
+            mark_set[m] = true;
+        }
+    }
+}
+
+static bool tokenize_slice(struct server *s, const char *text, size_t from, size_t to,
+                           const struct rf_span *plain, size_t n_plain, struct rf_span *moved,
+                           size_t *k, char *message, size_t message_size, int *status)
+{
+    const size_t part = tokenize_part(s, text, from, to, plain, n_plain, moved, *k);
+    if (part == SIZE_MAX || *k + part < *k) {
+        (void)snprintf(message, message_size, "out of memory");
+        *status = 500;
+        return false;
+    }
+    if (*k + part >= s->m->o->context) {
+        (void)snprintf(message, message_size, "the prompt is %zu tokens; the context holds %u",
+                       *k + part, s->m->o->context - 1);
+        *status = 400;
+        return false;
+    }
+    *k += part;
+    return true;
+}
+
+/* Phase 3: tokenize text slices between images and place negative ids on image spans. */
+static bool assemble_chat_multimodal(struct server *s, const struct rf_chat_prompt *prompt,
+                                     const struct rf_chat_image *images,
+                                     const struct decoded_images *d, uint32_t *marks,
+                                     uint32_t *n_prompt, char *message, size_t message_size,
+                                     int *status)
+{
+    const char *text = rf_buf_str(&prompt->text);
+    const size_t text_len = prompt->text.length;
+    size_t n_plain = 0;
+    const struct rf_span *plain = rf_chat_prompt_plain(prompt, &n_plain);
+    struct rf_span *moved = n_plain > 0 ? malloc(n_plain * sizeof *moved) : nullptr;
+    if (n_plain > 0 && moved == nullptr) {
+        (void)snprintf(message, message_size, "out of memory");
+        *status = 500;
+        return false;
+    }
+    const size_t cuts[2] = {prompt->head_end < text_len ? prompt->head_end : text_len,
+                            prompt->reply_start < text_len ? prompt->reply_start : text_len};
+    bool mark_set[2] = {false, false};
+    size_t pos_byte = 0;
+    size_t k = 0;
+    size_t img_i = 0;
+    bool ok = true;
+    while (ok && (pos_byte < text_len || img_i < d->n)) {
+        update_marks(pos_byte, k, cuts, mark_set, marks, false);
+        if (img_i < d->n && images[img_i].offset == pos_byte) {
+            ok = place_image_tokens(s, img_i, d->hashes[img_i], &k, message, message_size, status);
+            img_i++;
+            continue;
+        }
+        const size_t next_stop =
+            next_multimodal_stop(pos_byte, text_len, images, d->n, img_i, cuts, mark_set);
+        ok = tokenize_slice(s, text, pos_byte, next_stop, plain, n_plain, moved, &k, message,
+                            message_size, status);
+        pos_byte = next_stop;
+    }
+    free(moved);
+    if (!ok) {
+        return false;
+    }
+    update_marks(pos_byte, k, cuts, mark_set, marks, true);
+    if (k == 0) {
+        (void)snprintf(message, message_size, "the prompt is empty");
+        *status = 400;
+        return false;
+    }
+    s->m->n_req_images = d->n;
+    *n_prompt = (uint32_t)k;
+    return true;
+}
+
+/*
+ * Decodes and encodes the chat prompt's images, then builds s->m->seq (negative ids on image
+ * positions), s->m->req_images, and marks[0..1] (head_end, reply_start).
+ * All image validation and CPU decoding happens before stream_start so bad images get a 400.
+ */
+static bool prepare_chat_multimodal(struct server *s, struct conn *c, const struct params *p,
+                                    const struct rf_chat_prompt *prompt, uint32_t *marks,
+                                    uint32_t *n_prompt, bool *stream_started, bool *cancelled,
+                                    char *message, size_t message_size, int *status)
+{
+    *cancelled = false;
+    size_t n_images = 0;
+    const struct rf_chat_image *images = rf_chat_prompt_images(prompt, &n_images);
+    if (n_images > MAX_REQUEST_IMAGES) {
+        (void)snprintf(message, message_size, "at most %d images per request", MAX_REQUEST_IMAGES);
+        *status = 400;
+        return false;
+    }
+    struct decoded_images d = {0};
+    bool ok = decode_chat_images(s, images, n_images, &d, message, message_size, status);
+    if (ok) {
+        ok = encode_chat_images(s, c, p, &d, stream_started, cancelled, message, message_size,
+                                status);
+    }
+    for (size_t i = 0; i < n_images; i++) {
+        rf_image_rgb_free(&d.rgb[i]);
+    }
+    if (ok) {
+        ok = assemble_chat_multimodal(s, prompt, images, &d, marks, n_prompt, message, message_size,
+                                      status);
+    }
+    if (!ok) {
+        clear_req_images(s->m);
+    }
+    return ok;
+}
+
 /* Runs a chat request whose prompt is in s->m->seq, and answers it: the reply, or an error. */
 static void chat_run(struct chat *ch, uint32_t n_prompt, bool *keep_alive)
 {
@@ -1096,12 +1666,19 @@ static void chat_run(struct chat *ch, uint32_t n_prompt, bool *keep_alive)
                            .on_token = chat_token,
                            .ctx = ch};
     if (!rf_sampler_init(&g.sampler, s->m->e.vocab, ch->p->sample, ch->p->seed)) {
-        send_error(ch->c, 500, "out of memory", *keep_alive);
+        if (ch->stream_started) {
+            stream_failed(ch->c, "out of memory");
+            *keep_alive = false;
+        } else {
+            send_error(ch->c, 500, "out of memory", *keep_alive);
+        }
         return;
     }
     if (ch->p->stream) {
         ch->out.stream_calls = true;
-        stream_start(ch->c);
+        if (!ch->stream_started) {
+            stream_start(ch->c);
+        }
         chunk(ch, "{\"role\":\"assistant\",\"content\":\"\"}");
         *keep_alive = false;
     }
@@ -1133,26 +1710,44 @@ static void handle_chat(struct server *s, struct conn *c, const struct rf_json *
     struct params p;
     const char *error = nullptr;
     char message[256] = "";
-    struct rf_chat_prompt prompt = {0};
+    struct rf_chat_prompt prompt = {.allow_images = s->m->e.vision};
     uint32_t n_prompt = 0;
     uint32_t marks[2] = {0, 0};
+    bool stream_started = false;
+    bool cancelled = false;
     if (!read_params(s, req, &p, &error)) {
         send_error(c, 400, error, *keep_alive);
         return;
     }
+    clear_req_images(s->m);
     int status = 400;
     /* the template's control tokens are tokens; one a client spelled in a message is text */
     bool ok = rf_chat_render(s->m->e.specials.format, req, &prompt, message, sizeof message);
     if (ok) {
-        size_t n_plain = 0;
-        const struct rf_span *plain = rf_chat_prompt_plain(&prompt, &n_plain);
-        const size_t cuts[2] = {prompt.head_end, prompt.reply_start};
-        ok = tokenize_prompt(s, rf_buf_str(&prompt.text), prompt.text.length, plain, n_plain, cuts,
-                             marks, &n_prompt, message, sizeof message, &status);
+        size_t n_images = 0;
+        (void)rf_chat_prompt_images(&prompt, &n_images);
+        if (n_images > 0) {
+            ok = prepare_chat_multimodal(s, c, &p, &prompt, marks, &n_prompt, &stream_started,
+                                         &cancelled, message, sizeof message, &status);
+        } else {
+            size_t n_plain = 0;
+            const struct rf_span *plain = rf_chat_prompt_plain(&prompt, &n_plain);
+            const size_t cuts[2] = {prompt.head_end, prompt.reply_start};
+            ok = tokenize_prompt(s, rf_buf_str(&prompt.text), prompt.text.length, plain, n_plain,
+                                 cuts, marks, &n_prompt, message, sizeof message, &status);
+        }
     }
     rf_chat_prompt_free(&prompt);
     if (!ok) {
-        send_error(c, status, message, *keep_alive);
+        clear_req_images(s->m);
+        if (cancelled) {
+            *keep_alive = false;
+        } else if (stream_started) {
+            stream_failed(c, message);
+            *keep_alive = false;
+        } else {
+            send_error(c, status, message, *keep_alive);
+        }
         return;
     }
     struct chat ch = {.s = s,
@@ -1160,11 +1755,13 @@ static void handle_chat(struct server *s, struct conn *c, const struct rf_json *
                       .p = &p,
                       .stop = {.words = p.stop, .n_words = p.n_stop},
                       .head = marks[0],
-                      .reply = marks[1]};
+                      .reply = marks[1],
+                      .stream_started = stream_started};
     (void)snprintf(ch.id, sizeof ch.id, "chatcmpl-%llx%llx", (unsigned long long)time(nullptr),
                    (unsigned long long)s->requests);
     rf_chat_stream_init(&ch.out, &s->m->e.specials, req);
     chat_run(&ch, n_prompt, keep_alive);
+    clear_req_images(s->m);
     rf_chat_stream_free(&ch.out);
     rf_stop_free(&ch.stop);
     rf_buf_free(&ch.content);
@@ -1619,11 +2216,11 @@ enum next {
 
 /* The first request in c->in: whole (NEXT_READY), still coming, or refused and answered
  * (NEXT_CLOSE). */
-static enum next next_request(struct conn *c, struct rf_http_request *req)
+static enum next next_request(const struct server *s, struct conn *c, struct rf_http_request *req)
 {
     const enum rf_http_result r = rf_http_parse(rf_buf_str(&c->in), c->in.length, req);
     /* refused by the length it announces, before it comes */
-    const bool too_large = r == RF_HTTP_OK && req->content_length > MAX_BODY;
+    const bool too_large = r == RF_HTTP_OK && req->content_length > s->max_body;
     if (r == RF_HTTP_INCOMPLETE ||
         (r == RF_HTTP_OK && !too_large && c->in.length < req->head_length + req->content_length)) {
         /* a client that asked (curl does, past 1 MiB) waits for this before its body; without
@@ -1642,7 +2239,14 @@ static enum next next_request(struct conn *c, struct rf_http_request *req)
     c->what[0] = '\0';
     c->failures = rf_buf_failures();
     if (too_large) {
-        send_error(c, 413, "the body is larger than 32 MiB", false);
+        static constexpr size_t mib = (size_t)1024 * 1024;
+        char msg[96];
+        if (s->max_body % mib == 0) {
+            (void)snprintf(msg, sizeof msg, "the body is larger than %zu MiB", s->max_body / mib);
+        } else {
+            (void)snprintf(msg, sizeof msg, "the body is larger than %zu bytes", s->max_body);
+        }
+        send_error(c, 413, msg, false);
     } else {
         send_error(c, status_of(r), "malformed request", false);
     }
@@ -1670,7 +2274,7 @@ static bool answer_buffered(struct server *s, struct conn *c)
 {
     while (!g_stopping) {
         struct rf_http_request req;
-        const enum next n = next_request(c, &req);
+        const enum next n = next_request(s, c, &req);
         if (n != NEXT_READY) {
             return n == NEXT_WAIT;
         }
@@ -1697,7 +2301,7 @@ static bool answer_light(struct server *s, struct conn *c)
 {
     while (!g_stopping) {
         struct rf_http_request req;
-        const enum next n = next_request(c, &req);
+        const enum next n = next_request(s, c, &req);
         if (n != NEXT_READY) {
             return n == NEXT_WAIT;
         }
@@ -1748,6 +2352,11 @@ static void model_ids(struct model *m)
 /* What the server keeps for a loaded model, and its engine, let go. */
 static void unload_model(struct model *m)
 {
+    clear_req_images(m);
+    for (size_t i = 0; i < EMBD_CACHE_SLOTS; i++) {
+        rf_vision_image_free(&m->embd_cache[i].img);
+        m->embd_cache[i].used = false;
+    }
     free(m->cache_tokens);
     free(m->caches);
     free(m->seq);
@@ -1767,6 +2376,8 @@ static bool open_engine(const struct server *s, struct model *m, char *error, si
 {
     const struct rf_engine_options eo = {.model = m->o->model,
                                          .draft = m->o->draft,
+                                         .mmproj = m->o->mmproj,
+                                         .image_max_tokens = m->o->image_max_tokens,
                                          .context = m->o->context,
                                          .n_draft = m->o->n_draft,
                                          .p_min = m->o->p_min,
@@ -1824,9 +2435,9 @@ static bool load_model(struct server *s, struct model *m)
     }
     m->defaults = sampling_defaults(m->e.gguf);
     m->loaded = true;
-    say("rifosh: %s loaded in %.1f s: %u cache slot%s of %u tokens%s", m->id, now() - start,
-        m->e.sequences, m->e.sequences == 1 ? "" : "s", context,
-        m->e.drafter ? ", drafter on" : "");
+    say("rifosh: %s loaded in %.1f s: %u cache slot%s of %u tokens%s%s", m->id, now() - start,
+        m->e.sequences, m->e.sequences == 1 ? "" : "s", context, m->e.drafter ? ", drafter on" : "",
+        m->e.vision ? ", vision on" : "");
     return true;
 }
 
@@ -1848,6 +2459,7 @@ static bool start(struct server *s)
 {
     g_quiet = s->o->quiet;
     g_cors = s->o->cors;
+    s->max_body = s->o->max_body > 0 ? s->o->max_body : MAX_BODY;
     const char *idle = getenv("RIFOSH_IDLE_SECONDS");
     s->idle_seconds = TIMEOUT_SECONDS;
     if (idle != nullptr && strtod(idle, nullptr) > 0.0) {
@@ -1872,6 +2484,9 @@ static bool start(struct server *s)
         const char *missing = can_read(m->o->model) ? nullptr : m->o->model;
         if (missing == nullptr && m->o->draft != nullptr && !can_read(m->o->draft)) {
             missing = m->o->draft;
+        }
+        if (missing == nullptr && m->o->mmproj != nullptr && !can_read(m->o->mmproj)) {
+            missing = m->o->mmproj;
         }
         if (i > 0 && missing != nullptr) {
             say("rifosh: %s: cannot read %s", m->id, missing);

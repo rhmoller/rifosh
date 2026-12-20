@@ -12,6 +12,7 @@
 #include "rf_engine.h"
 #include "rf_engine_model.h"
 #include "rf_gguf.h"
+#include "rf_image.h"
 #include "rf_spec.h"
 #include "rf_tokenizer.h"
 #include "rf_vocab.h"
@@ -63,6 +64,8 @@ struct toy {
     uint32_t context;
     int32_t end; /* <|im_end|> */
     bool drafter;
+    bool vision;
+    uint32_t image_max_tokens;
     struct sequence *sequences;
     uint32_t n_sequences;
     struct sequence *seq; /* the current one */
@@ -171,6 +174,14 @@ static int32_t next_of(struct toy *k, const int32_t *tokens, uint32_t n, int32_t
 {
     size_t size = 0;
     for (uint32_t i = 0; i < n; i++) {
+        if (tokens[i] < 0) {
+            const uint32_t tag = (uint32_t)(-(tokens[i] + 1));
+            const int w = snprintf(k->text + size, TOKEN_TEXT_MAX, "[I%08x]", tag);
+            if (w > 0) {
+                size += (size_t)w < TOKEN_TEXT_MAX ? (size_t)w : TOKEN_TEXT_MAX - 1;
+            }
+            continue;
+        }
         const size_t spelled =
             rf_vocab_decode(&k->tokenizer.vocab, tokens[i], k->text + size, TOKEN_TEXT_MAX);
         size += spelled < TOKEN_TEXT_MAX ? spelled : TOKEN_TEXT_MAX;
@@ -272,6 +283,112 @@ static bool pass(struct toy *k, const int32_t *tokens, uint32_t n, float *logits
 static bool prefill(void *impl, const int32_t *tokens, uint32_t n, float *logits, int32_t *argmax)
 {
     return pass(of(impl), tokens, n, logits, argmax, false, true);
+}
+
+static int32_t embd_row_id(const float *row)
+{
+    const uint64_t h = hash_of((const char *)row, TOY_VISION_EMBD * sizeof(float));
+    return -(int32_t)(h & 0x3FFFFFFFu) - 1;
+}
+
+static bool encode_image(void *impl, const struct rf_image_rgb *img, rf_encode_progress_fn progress,
+                         void *ctx, struct rf_vision_image *out, bool *cancelled)
+{
+    struct toy *k = of(impl);
+    if (!k->vision || img == nullptr || img->pixels == nullptr || img->width == 0 ||
+        img->height == 0 || out == nullptr) {
+        return false;
+    }
+    if (k->c.fail_encode) {
+        k->c.fail_encode = false;
+        return false;
+    }
+    const uint32_t steps = k->c.encode_steps > 0 ? k->c.encode_steps : 4;
+    for (uint32_t step = 0; step < steps; step++) {
+        nap(k->c.encode_ms);
+        if (progress != nullptr && !progress(ctx, step + 1, steps)) {
+            if (cancelled != nullptr) {
+                *cancelled = true;
+            }
+            return true;
+        }
+    }
+    uint32_t gw = (img->width + 15u) / 16u;
+    uint32_t gh = (img->height + 15u) / 16u;
+    uint32_t n_tokens = gw * gh;
+    if (n_tokens == 0) {
+        n_tokens = 1;
+    }
+    if (k->image_max_tokens > 0 && n_tokens > k->image_max_tokens) {
+        n_tokens = k->image_max_tokens;
+    }
+    float *embd = malloc((size_t)n_tokens * TOY_VISION_EMBD * sizeof *embd);
+    if (embd == nullptr) {
+        return false;
+    }
+    const size_t n_bytes = (size_t)img->width * (size_t)img->height * 3;
+    const uint64_t h = hash_of((const char *)img->pixels, n_bytes);
+    for (uint32_t t = 0; t < n_tokens; t++) {
+        const uint64_t rh = h ^ ((uint64_t)(t + 1) * 0x9E3779B97F4A7C15ULL);
+        for (uint32_t d = 0; d < TOY_VISION_EMBD; d++) {
+            const uint32_t v = (uint32_t)((rh >> (d * 16u)) & 0xFFFFu);
+            embd[(size_t)t * TOY_VISION_EMBD + d] = (float)v / 65535.0f;
+        }
+    }
+    k->c.encodes++;
+    *out = (struct rf_vision_image){.embd = embd,
+                                    .n_tokens = n_tokens,
+                                    .embd_dim = TOY_VISION_EMBD,
+                                    .grid_w = gw,
+                                    .grid_h = gh,
+                                    .n_pos = n_tokens};
+    return true;
+}
+
+static bool prefill_chunks(void *impl, const struct rf_prefill_chunk *chunks, size_t n_chunks,
+                           float *logits, int32_t *argmax)
+{
+    struct toy *k = of(impl);
+    struct sequence *q = k->seq;
+    if (q->failed || chunks == nullptr || n_chunks == 0) {
+        return false;
+    }
+    uint32_t total = 0;
+    for (size_t c = 0; c < n_chunks; c++) {
+        if (chunks[c].n == 0 || (chunks[c].tokens == nullptr) == (chunks[c].embd == nullptr) ||
+            chunks[c].n > k->context - q->n - total) {
+            return false;
+        }
+        if (chunks[c].tokens != nullptr) {
+            for (uint32_t i = 0; i < chunks[c].n; i++) {
+                if (chunks[c].tokens[i] < 0 || (uint32_t)chunks[c].tokens[i] >= k->vocab) {
+                    return false;
+                }
+            }
+        } else if (!k->vision) {
+            return false;
+        }
+        total += chunks[c].n;
+    }
+    if (pass_fails(k, true)) {
+        return false;
+    }
+    nap(k->c.pass_ms);
+    uint32_t at = q->n;
+    for (size_t c = 0; c < n_chunks; c++) {
+        if (chunks[c].tokens != nullptr) {
+            memcpy(q->tokens + at, chunks[c].tokens, chunks[c].n * sizeof *q->tokens);
+        } else {
+            for (uint32_t i = 0; i < chunks[c].n; i++) {
+                q->tokens[at + i] = embd_row_id(chunks[c].embd + (size_t)i * TOY_VISION_EMBD);
+            }
+        }
+        at += chunks[c].n;
+    }
+    q->n = at;
+    q->last_n = 0;
+    outputs(k, q->tokens, q->n, logits, argmax);
+    return true;
 }
 
 static bool step(void *impl, int32_t token, float *logits, int32_t *argmax)
@@ -557,10 +674,15 @@ static bool open_toy(struct rf_engine *e, char *error, size_t error_size)
     if (e->o.draft != nullptr && !is_toy(e->o.draft, error, error_size)) {
         return false;
     }
+    if (e->o.mmproj != nullptr && !is_toy(e->o.mmproj, error, error_size)) {
+        return false;
+    }
     k->vocab = (uint32_t)e->tokenizer.vocab.count;
     k->context = e->o.context;
     k->end = e->specials.turn_ends[0];
     k->drafter = e->o.draft != nullptr;
+    k->vision = e->o.mmproj != nullptr;
+    k->image_max_tokens = e->o.image_max_tokens > 0 ? e->o.image_max_tokens : 64;
     if (!allocate(k, e->o.sequences)) {
         return fail(error, error_size, "out of memory");
     }
@@ -570,12 +692,16 @@ static bool open_toy(struct rf_engine *e, char *error, size_t error_size)
                                  .fail_pass = from_environment("TOY_FAIL_PASS"),
                                  .fail_prefill = from_environment("TOY_FAIL_PREFILL") != 0,
                                  .fail_buffer = from_environment("TOY_FAIL_BUFFER"),
-                                 .pass_ms = from_environment("TOY_PASS_MS")};
+                                 .pass_ms = from_environment("TOY_PASS_MS"),
+                                 .encode_ms = from_environment("TOY_ENCODE_MS"),
+                                 .encode_steps = from_environment("TOY_ENCODE_STEPS")};
     e->vocab = k->vocab;
     e->eos = k->end;
     e->drafter = k->drafter;
     e->sample_rows = k->drafter ? RF_SPEC_BATCH_MAX : 0;
     e->snapshots = true;
+    e->vision = k->vision;
+    e->vision_embd = k->vision ? TOY_VISION_EMBD : 0;
     e->sequences = k->n_sequences;
     e->reply_header = e->specials.turn_ends[2]; /* <|im_start|> */
     return true;
@@ -623,4 +749,6 @@ const struct rf_engine_model toy_family = {
     .restore = restore,
     .saved = saved,
     .clone = clone,
+    .encode_image = encode_image,
+    .prefill_chunks = prefill_chunks,
 };

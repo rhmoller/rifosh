@@ -20,17 +20,21 @@ text that is a function of everything before it, so every expectation here is ex
 Usage: test_server_toy.py RIFOSH_TOY_BINARY TOY_MODEL_FILE [GROUP...] (default: every group).
 """
 
+import base64
 import copy
 import json
 import os
 import re
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import urllib.request
+import zlib
 
 from serving import (FAILURES, Server, TOOLS, check, exchange, flood_without_reading,
                      free_port, test_connections, test_endpoints, test_errors)
@@ -1777,8 +1781,246 @@ def test_connections_under_load(binary, model):
     test_during_a_long_prefill(binary, model)
 
 
+def make_png(w, h, rgb):
+    """Builds a minimal valid RGB PNG of dimensions w x h filled with color rgb=(r,g,b)."""
+    def chunk(tag, data):
+        crc = zlib.crc32(tag + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", crc)
+    row = b"\x00" + bytes(rgb) * w
+    raw = zlib.compress(row * h)
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", raw) + chunk(b"IEND", b"")
+
+
+def img_uri(data, mime="image/png"):
+    return f"data:{mime};base64," + base64.b64encode(data).decode("ascii")
+
+
+def img_part(url):
+    return {"type": "image_url", "image_url": {"url": url}}
+
+
+def test_vision(binary, model):
+    """
+    Vision plumbing on the toy model: no-mmproj refusal, image_url parsing, bad/oversized/WebP
+    images (400), KV prefix cache hit on same image and miss on different image of the same
+    size, embedding cache hit, stepped encoding progress/GET/cancel, --max-body, and generate
+    --image.
+    """
+    png_red = make_png(32, 32, (200, 10, 10))
+    png_blue = make_png(32, 32, (10, 10, 200))
+    png_green = make_png(48, 32, (10, 200, 10))
+    # 20000x20000 header (exceeds RF_IMAGE_MAX_DIM and RF_IMAGE_MAX_PIXELS)
+    def png_chunk(tag, data):
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+    png_huge = (b"\x89PNG\r\n\x1a\n" +
+                png_chunk(b"IHDR", struct.pack(">IIBBBBB", 20000, 20000, 8, 2, 0, 0, 0)) +
+                png_chunk(b"IDAT", zlib.compress(b"\x00")) + png_chunk(b"IEND", b""))
+    webp_bytes = b"RIFF\x1a\x00\x00\x00WEBPVP8 \x0e\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+
+    # 1. Without --mmproj, image_url is refused with 400.
+    s = Server(binary, free_port(), model, None)
+    try:
+        r = chat(s, [user([img_part(img_uri(png_red)), {"type": "text", "text": "what?"}])])
+        check(r.get("status") == 400, f"image_url without mmproj returns 400: {r}")
+    finally:
+        s.stop(timeout=30)
+
+    # 2. With --mmproj (and drafter), valid images work; bad/oversized/remote/WebP get 400;
+    #    KV cache hits on same image and misses on a different image of the exact same size.
+    s = Server(binary, free_port(), model, model,
+               args=("--mmproj", model, "--image-max-tokens", "16"))
+    try:
+        # Bad inputs all return 400
+        bad_urls = [
+            ("https://example.com/a.png", "remote https URL"),
+            ("http://example.com/a.png", "remote http URL"),
+            ("data:text/plain;base64,aGk=", "non-image MIME"),
+            ("data:image/png,notbase64", "non-base64 data URI"),
+            ("data:image/png;base64,!!!not-b64!!!", "invalid base64"),
+            ("data:image/png;base64,", "empty base64"),
+            (img_uri(b"not an image at all"), "corrupt image bytes"),
+            (img_uri(webp_bytes, "image/webp"), "WebP MIME"),
+            (img_uri(webp_bytes, "image/png"), "WebP bytes disguised as PNG"),
+            (img_uri(png_huge), "oversized 20000x20000 PNG"),
+        ]
+        for url, label in bad_urls:
+            r = chat(s, [user([img_part(url), {"type": "text", "text": "hi"}])])
+            check(r.get("status") == 400, f"{label} returns 400: {r.get('status')}")
+
+        # Video/audio remain refused
+        for mtype in ("video_url", "audio_url"):
+            r = chat(s, [user([{"type": mtype, mtype: {"url": img_uri(png_red)}}])])
+            check(r.get("status") == 400, f"{mtype} returns 400: {r.get('status')}")
+
+        # Valid image request (non-streaming, scripted & unscripted)
+        r1 = chat(s, [user([img_part(img_uri(png_red)), {"type": "text", "text": say("red ok")}])])
+        check("status" not in r1 and message_of(r1).get("content") == "red ok",
+              f"valid image chat succeeds: {r1}")
+        p1 = r1["usage"]["prompt_tokens"]
+
+        # Follow-up turn with the SAME image: KV cache hit covers the image and first turn!
+        r2 = chat(s, [
+            user([img_part(img_uri(png_red)), {"type": "text", "text": say("red ok")}]),
+            {"role": "assistant", "content": "red ok"},
+            user(say("second turn")),
+        ])
+        check("status" not in r2 and cached(r2) >= p1 and
+              message_of(r2).get("content") == "second turn",
+              f"same image hits KV cache (cached={cached(r2)}, prev={p1})")
+
+        # Unscripted outputs on two different 32x32 images (same size, same token count!)
+        u_red = chat(s, [user([img_part(img_uri(png_red)), {"type": "text", "text": "describe"}])],
+                     max_tokens=12, reasoning_effort="none")
+        u_red_again = chat(s, [
+            user([img_part(img_uri(png_red)), {"type": "text", "text": "describe"}]),
+            {"role": "assistant", "content": message_of(u_red).get("content", "")},
+            user("more"),
+        ], max_tokens=12, reasoning_effort="none")
+        u_blue = chat(s, [user([img_part(img_uri(png_blue)), {"type": "text", "text": "describe"}])],
+                      max_tokens=12, reasoning_effort="none")
+        check(u_red["usage"]["prompt_tokens"] == u_blue["usage"]["prompt_tokens"],
+              "same-dimension images produce the same prompt token count")
+        check(cached(u_red_again) >= u_red["usage"]["prompt_tokens"] - HEADER_TOKENS,
+              f"same image reuses KV cache ({cached(u_red_again)} of {u_red['usage']['prompt_tokens']})")
+        check(cached(u_blue) < u_red["usage"]["prompt_tokens"] - 4,
+              f"different image of same size does NOT match cached image ({cached(u_blue)})")
+        check(message_of(u_red).get("content") != message_of(u_blue).get("content"),
+              "different images of same size produce different model outputs")
+
+        # Token count scales with image dimensions
+        u_green = chat(s, [user([img_part(img_uri(png_green)), {"type": "text", "text": "describe"}])],
+                       max_tokens=8)
+        check(u_green["usage"]["prompt_tokens"] > u_red["usage"]["prompt_tokens"],
+              f"larger image produces more tokens ({u_green['usage']['prompt_tokens']} > "
+              f"{u_red['usage']['prompt_tokens']})")
+    finally:
+        s.stop(timeout=30)
+
+    # 3. Stepped encoding: `: encode i/n` comments, GET /health during encode, cancel on
+    #    disconnect, and embedding cache hit skips encoding when text before image changes.
+    s = Server(binary, free_port(), model, None,
+               args=("--mmproj", model),
+               env={"TOY_ENCODE_MS": "150", "TOY_ENCODE_STEPS": "4"})
+    try:
+        sock = socket.create_connection(("127.0.0.1", s.port))
+        body = json.dumps(dict(GREEDY,
+                               messages=[user([img_part(img_uri(png_red)),
+                                               {"type": "text", "text": say("streamed")}])],
+                               max_tokens=16, stream=True)).encode()
+        sock.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nConnection: close\r\n"
+                     b"Content-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body)
+        sock.settimeout(30)
+        raw_reply = b""
+        health_checked = False
+        health_status = 0
+        health_took = 99.0
+        while True:
+            piece = sock.recv(65536)
+            if not piece:
+                break
+            raw_reply += piece
+            if not health_checked and b": encode " in raw_reply:
+                health_checked = True
+                t0 = time.time()
+                health_status, _ = s.request("GET", "/health")
+                health_took = time.time() - t0
+        sock.close()
+        enc_progress = [tuple(int(x) for x in m.groups())
+                        for m in re.finditer(rb": encode (\d+)/(\d+)\n\n", raw_reply)]
+        check(enc_progress == [(1, 4), (2, 4), (3, 4), (4, 4)] and b"data: [DONE]\n\n" in raw_reply,
+              f"streaming image emits : encode 1/4..4/4 progress ({enc_progress})")
+        check(health_checked and health_status == 200 and health_took < 0.8,
+              f"GET /health answered during encoding ({health_took:.2f} s)")
+
+        # Same image with DIFFERENT prefix text -> KV miss, but embedding cache HIT (fast, no
+        # : encode comments!)
+        t0 = time.time()
+        st, raw_hit = s.request("POST", CHAT, dict(
+            GREEDY,
+            messages=[user([{"type": "text", "text": "different prefix "},
+                            img_part(img_uri(png_red)),
+                            {"type": "text", "text": say("cached embd")}])],
+            max_tokens=16, stream=True))
+        hit_took = time.time() - t0
+        check(st == 200 and ": encode " not in raw_hit and hit_took < 0.3,
+              f"embedding cache hit skips encoder ({hit_took:.2f} s)")
+
+        # Client disconnects mid-encoding on a new (uncached) image -> cancelled promptly.
+        gone = socket.create_connection(("127.0.0.1", s.port))
+        cancel_body = json.dumps(dict(GREEDY,
+                                      messages=[user([img_part(img_uri(png_blue)),
+                                                      {"type": "text", "text": "x"}])],
+                                      max_tokens=16, stream=True)).encode()
+        gone.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nConnection: close\r\n"
+                     b"Content-Length: " + str(len(cancel_body)).encode() + b"\r\n\r\n" +
+                     cancel_body)
+        gone.settimeout(20)
+        seen = b""
+        while b": encode 1/4" not in seen:
+            piece = gone.recv(4096)
+            if not piece:
+                break
+            seen += piece
+        gone.close()
+        t0 = time.time()
+        st_after, _ = s.post(CHAT, dict(GREEDY, messages=[user(say("after"))], max_tokens=16))
+        after_cancel = time.time() - t0
+        check(st_after == 200 and after_cancel < 0.45,
+              f"disconnecting mid-encode cancels promptly ({after_cancel:.2f} s)")
+    finally:
+        s.stop(timeout=30)
+
+    # 4. --max-body option enforces custom body cap (413).
+    s = Server(binary, free_port(), model, None, args=("--max-body", "4096"))
+    try:
+        big = json.dumps(dict(GREEDY, messages=[user("a" * 5000)]))
+        st, body = s.request_raw(CHAT, big)
+        check(st == 413 and "4096" in body, f"--max-body 4096 refuses 5000-byte body: {st} {body}")
+    finally:
+        s.stop(timeout=30)
+
+    # 5. CLI `generate --mmproj ... --image ...` and models.conf `mmproj =` work end-to-end.
+    with tempfile.TemporaryDirectory() as tmp:
+        img_path = os.path.join(tmp, "red.png")
+        with open(img_path, "wb") as f:
+            f.write(png_red)
+        proc = subprocess.run(
+            [binary, "generate", model, "-p", "hello", "--mmproj", model,
+             "--image", img_path, "--image-max-tokens", "8", "-n", "4"],
+            capture_output=True, text=True, timeout=30)
+        check(proc.returncode == 0 and "encode: 1 image(s)" in proc.stderr,
+              f"generate --mmproj --image works: rc={proc.returncode} err={proc.stderr!r}")
+
+        abs_model = os.path.abspath(model)
+        conf_path = os.path.join(tmp, "models.conf")
+        with open(conf_path, "w") as f:
+            f.write(f"[toyv]\nmodel = {abs_model}\nmmproj = {abs_model}\n"
+                    f"context = 4096\nimage-max-tokens = 12\nmax-body = 65536\n")
+        port = free_port()
+        cfg_proc = subprocess.Popen(
+            [binary, "serve", "toyv", "--port", str(port)],
+            stderr=subprocess.PIPE, text=True,
+            env=dict(os.environ, RIFOSH_CONFIG=conf_path))
+        try:
+            deadline = time.time() + 30
+            up = False
+            while time.time() < deadline and cfg_proc.poll() is None:
+                try:
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=2) as r:
+                        if r.status == 200:
+                            up = True
+                            break
+                except OSError:
+                    time.sleep(0.05)
+            check(up, "serve with models.conf mmproj/image-max-tokens/max-body starts")
+        finally:
+            cfg_proc.terminate()
+            cfg_proc.wait(timeout=30)
+
+
 GROUPS = {"requests": test_requests, "caches": test_caches, "failures": test_failures,
-          "connections": test_connections_under_load}
+          "connections": test_connections_under_load, "vision": test_vision}
 
 
 def main():

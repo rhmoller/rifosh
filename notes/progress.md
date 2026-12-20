@@ -637,6 +637,15 @@ launches a token), is kept in [the entry](2026-12-11-architecture-leftovers.md#4
   TFLOP/s (llama.cpp's whole encoder 10-15). llama.cpp decodes with Wuffs; stb differs on 1-6%
   of JPEG bytes, so Wuffs is vendored. Qwen4's PLE takes 248056 on image positions.
   [Plan](2026-12-20-vision-plan.md).
+- **Vision Phases 0 and 1 (golden dumps and plumbing)**: `rf_golden_dump` dumps multimodal
+  runs via `mtmd` (`rgb.bin`, `inp_raw`, ViT layers, `projected_embd`, prefill logits), with
+  exact and resized NemoChonk Nano CPU dumps generated. Vendored Wuffs (`third_party/wuffs/`),
+  added `rf_base64`, `rf_sha256`, `rf_image` (matching NemoChonk's `rgb.bin` bit-for-bit and
+  `inp_raw` within `1e-6`), `fuzz_base64`/`fuzz_image`, `mmproj`/`--image`/`--image-max-tokens`/
+  `--max-body` config and CLI, `rf_chat` image slots, `rf_engine` stepped encode and chunked
+  prefill, and `rf_server` image validation, SHA-256 embedding/prefix caching, and `: encode`
+  progress/cancel tested end-to-end on `toy_family`.
+  [Entry](2026-12-20-vision-plumbing.md).
 
 ## Next
 
