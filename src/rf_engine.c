@@ -229,6 +229,12 @@ bool rf_engine_step(struct rf_engine *e, int32_t token, float *logits, int32_t *
     return e->model->step(e->impl, token, logits, argmax);
 }
 
+void rf_engine_set_lookup_history(struct rf_engine *e, const int32_t *tokens, size_t n)
+{
+    e->lookup_tokens = tokens;
+    e->n_lookup_tokens = n;
+}
+
 /* rf_spec_run over the family's model and drafter, with at most its drafter's drafts a round. */
 static bool speculate(struct rf_engine *e, const int32_t *prompt, size_t n_prompt, uint32_t steps,
                       const struct rf_spec_sampler *sampler, rf_emit_fn emit, void *ctx,
@@ -236,8 +242,19 @@ static bool speculate(struct rf_engine *e, const int32_t *prompt, size_t n_promp
 {
     struct rf_spec_model m;
     *stats = (struct rf_spec_stats){0};
+    const int32_t *hist = e->lookup_tokens;
+    const size_t n_hist = e->n_lookup_tokens;
+    e->lookup_tokens = nullptr;
+    e->n_lookup_tokens = 0;
     if (!e->model->spec(e->impl, &m)) {
         return false;
+    }
+    if (hist != nullptr && n_hist > 0) {
+        m.lookup_tokens = hist;
+        m.n_lookup_tokens = n_hist;
+    } else if (n_prompt >= 4) {
+        m.lookup_tokens = prompt;
+        m.n_lookup_tokens = n_prompt;
     }
     const uint32_t n_draft = e->o.n_draft < m.n_draft_max ? e->o.n_draft : m.n_draft_max;
     return rf_spec_run(&m, prompt, n_prompt, steps, n_draft, e->o.p_min, sampler, emit, ctx, stats);

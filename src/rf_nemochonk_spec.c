@@ -41,3 +41,15 @@ bool rf_nemochonk_spec_model(struct rf_nemochonk_forward *f, struct rf_spec_mode
                                 .keep = keep};
     return rf_nemochonk_forward_drafts(f);
 }
+
+bool rf_nemochonk_lookup_spec_model(struct rf_nemochonk_forward *f, struct rf_spec_model *m)
+{
+    *m = (struct rf_spec_model){.ctx = f,
+                                .vocab = RF_NEMOCHONK_VOCAB,
+                                .n_draft_max = RF_SPEC_BATCH_MAX - 1,
+                                .prompt = feed,
+                                .draft = nullptr,
+                                .batch = batch,
+                                .keep = keep};
+    return f != nullptr;
+}

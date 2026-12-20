@@ -36,6 +36,7 @@ struct nemochonk {
     struct rf_nemochonk_model *m;
     struct rf_nemochonk_forward *f;
     struct rf_nemochonk_vision *v;
+    bool lookup_only;
 };
 
 /* The family's state, the engine's impl: its handles (pointers) are used, never replaced. */
@@ -83,8 +84,13 @@ static bool open_model(struct rf_engine *e, char *error, size_t error_size)
     if (!rf_nemochonk_load(e->o.model, &n->m, error, error_size)) {
         return false;
     }
-    if (e->o.draft != nullptr && !rf_nemochonk_load_drafter(n->m, e->o.draft, error, error_size)) {
+    n->lookup_only = e->o.draft != nullptr && strcmp(e->o.draft, "lookup") == 0;
+    if (e->o.draft != nullptr && !n->lookup_only &&
+        !rf_nemochonk_load_drafter(n->m, e->o.draft, error, error_size)) {
         return false;
+    }
+    if (n->lookup_only && e->o.n_draft == 0) {
+        e->o.n_draft = RF_SPEC_BATCH_MAX - 1;
     }
     if (e->o.mmproj != nullptr &&
         !rf_nemochonk_vision_load(e->o.mmproj, e->o.image_max_tokens, &n->v, error, error_size)) {
@@ -102,7 +108,7 @@ static bool open_model(struct rf_engine *e, char *error, size_t error_size)
     const struct rf_nemochonk_forward_options fo = {.max_context = e->o.context,
                                                     .max_tokens = PREFILL_TOKENS,
                                                     .llama_rounding = e->o.llama_rounding,
-                                                    .rewind = drafter,
+                                                    .rewind = drafter || n->lookup_only,
                                                     .drafter = drafter,
                                                     .draft_vocab = RF_NEMOCHONK_SPEC_VOCAB,
                                                     .draft_context = RF_NEMOCHONK_SPEC_CONTEXT,
@@ -111,8 +117,8 @@ static bool open_model(struct rf_engine *e, char *error, size_t error_size)
         return fail(error, error_size, "cannot set up the forward pass");
     }
     e->eos = e->specials.turn_ends[0]; /* </s> */
-    e->drafter = drafter;
-    e->sample_rows = drafter ? RF_SPEC_BATCH_MAX : 0;
+    e->drafter = drafter || n->lookup_only;
+    e->sample_rows = e->drafter ? RF_SPEC_BATCH_MAX : 0;
     e->snapshots = true;
     e->sequences = rf_nemochonk_forward_sequences(n->f);
     e->vision = n->v != nullptr;
@@ -157,7 +163,9 @@ static bool step(void *impl, int32_t token, float *logits, int32_t *argmax)
 
 static bool spec(void *impl, struct rf_spec_model *m)
 {
-    return rf_nemochonk_spec_model(of(impl)->f, m);
+    const struct nemochonk *n = of(impl);
+    return n->lookup_only ? rf_nemochonk_lookup_spec_model(n->f, m)
+                          : rf_nemochonk_spec_model(n->f, m);
 }
 
 static bool use(void *impl, uint32_t i)

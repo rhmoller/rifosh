@@ -26,6 +26,7 @@
 struct qwen4 {
     struct rf_qwen4_model *m;
     struct rf_qwen4_forward *f;
+    bool lookup_only;
 };
 
 /* The family's state, the engine's impl: its handles (pointers) are used, never replaced. */
@@ -73,10 +74,12 @@ static bool open_model(struct rf_engine *e, char *error, size_t error_size)
     if (!rf_qwen4_load(e->o.model, &q->m, error, error_size)) {
         return false;
     }
-    if (e->o.draft != nullptr && !rf_qwen4_load_drafter(q->m, e->o.draft, error, error_size)) {
+    q->lookup_only = e->o.draft != nullptr && strcmp(e->o.draft, "lookup") == 0;
+    if (e->o.draft != nullptr && !q->lookup_only &&
+        !rf_qwen4_load_drafter(q->m, e->o.draft, error, error_size)) {
         return false;
     }
-    if (q->m->dflash != nullptr) { /* its own defaults in place of the MTP drafter's */
+    if (q->m->dflash != nullptr || q->lookup_only) {
         e->o.n_draft = e->o.n_draft == 0 ? RF_QWEN4_SPEC_DFLASH_N_DRAFT : e->o.n_draft;
         e->o.p_min = e->o.p_min < 0.0f ? RF_QWEN4_SPEC_DFLASH_P_MIN : e->o.p_min;
     }
@@ -92,15 +95,15 @@ static bool open_model(struct rf_engine *e, char *error, size_t error_size)
     const struct rf_qwen4_forward_options fo = {.max_context = e->o.context,
                                                 .llama_rounding = e->o.llama_rounding,
                                                 .drafter = drafter,
-                                                .rewind = drafter,
+                                                .rewind = drafter || q->lookup_only,
                                                 .snapshot = true,
                                                 .sequences = e->o.sequences};
     if (!rf_qwen4_forward_create(q->m, &fo, &q->f)) {
         return fail(error, error_size, "cannot set up the forward pass");
     }
     e->eos = e->specials.turn_ends[0]; /* <|im_end|> */
-    e->drafter = drafter;
-    e->sample_rows = drafter ? RF_SPEC_BATCH_MAX : 0;
+    e->drafter = drafter || q->lookup_only;
+    e->sample_rows = e->drafter ? RF_SPEC_BATCH_MAX : 0;
     e->snapshots = true;
     e->sequences = rf_qwen4_forward_sequences(q->f);
     e->reply_header = e->specials.turn_ends[2]; /* <|im_start|> */
@@ -139,7 +142,8 @@ static bool step(void *impl, int32_t token, float *logits, int32_t *argmax)
 
 static bool spec(void *impl, struct rf_spec_model *m)
 {
-    return rf_qwen4_spec_model(of(impl)->f, m);
+    const struct qwen4 *q = of(impl);
+    return q->lookup_only ? rf_qwen4_lookup_spec_model(q->f, m) : rf_qwen4_spec_model(q->f, m);
 }
 
 static bool use(void *impl, uint32_t i)

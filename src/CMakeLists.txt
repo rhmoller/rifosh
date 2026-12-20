@@ -2,6 +2,7 @@ add_library(rifosh_core STATIC
     rf_base64.c
     rf_buf.c
     rf_chat.c
+    rf_chat_constraint.c
     rf_chat_inkling.c
     rf_chat_nemochonk.c
     rf_chat_qwen4.c
@@ -13,6 +14,7 @@ add_library(rifosh_core STATIC
     rf_http.c
     rf_image.c
     rf_json.c
+    rf_lookup.c
     rf_moe.c
     rf_quant.c
     rf_qwen4_dflash_walk.c

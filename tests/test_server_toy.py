@@ -113,8 +113,8 @@ def test_chat(s):
 
 
 def test_tool_choice(s):
-    """tool_choice "auto" is what it was; "none" offers no tools (the prompt is the one without
-    them); anything else, and a response_format but text, is refused rather than ignored."""
+    """tool_choice auto/none/required/named and response_format text/json_object/json_schema work,
+    while invalid values are refused with 400."""
     msgs = [user(say("Fine."))]
     plain = chat(s, msgs)["usage"]["prompt_tokens"]
     tools = chat(s, msgs, tools=TOOLS)["usage"]["prompt_tokens"]
@@ -128,22 +128,50 @@ def test_tool_choice(s):
     status, text = s.request_raw(CHAT, body[:-1] + ', "tools": ' + json.dumps(TOOLS) + "}")
     check(status == 200 and json.loads(text)["usage"]["prompt_tokens"] == plain,
           "none drops the tools a body names twice too")
-    for more, what in (({"tool_choice": "required"}, "required"),
-                       ({"tool_choice": {"type": "function", "function": {"name": "f"}}},
-                        "a named function"),
-                       ({"tool_choice": 1}, "a number")):
-        r = chat(s, msgs, tools=TOOLS, **more)
-        check(r.get("status") == 400 and
-              r["error"]["message"] == 'tool_choice must be "auto" or "none"',
-              f"tool_choice {what} is refused: {r.get('status')}")
-    for fmt in ({"type": "json_object"}, {"type": "json_schema", "json_schema": {}}, "text"):
+    # Invalid tool_choice / missing or unknown tools are refused with 400
+    for extra, tool_arg, what in (
+            ({"tool_choice": 1}, TOOLS, "a number"),
+            ({"tool_choice": "required"}, None, "required without tools"),
+            ({"tool_choice": {"type": "function", "function": {"name": "nope"}}}, TOOLS,
+             "unknown function")):
+        kw = dict(extra)
+        if tool_arg is not None:
+            kw["tools"] = tool_arg
+        r = chat(s, msgs, **kw)
+        check(r.get("status") == 400, f"tool_choice {what} is refused: {r}")
+    for fmt in ({"type": "json_schema", "json_schema": {}}, {"type": "xml"}, "text"):
         r = chat(s, msgs, response_format=fmt)
-        check(r.get("status") == 400 and
-              r["error"]["message"] == 'response_format must be {"type": "text"}',
-              f"response_format {fmt} is refused: {r.get('status')}")
+        check(r.get("status") == 400, f"response_format {fmt} is refused: {r}")
     for fmt in ({"type": "text"}, None):
         check(message_of(chat(s, msgs, response_format=fmt)).get("content") == "Fine.",
               f"response_format {fmt} is answered")
+    # response_format json_object and json_schema constrain output to valid JSON
+    jobj = chat(s, [user(say('{"city":"Oslo"}'))], response_format={"type": "json_object"})
+    check(json.loads(message_of(jobj).get("content", "")) == {"city": "Oslo"},
+          "response_format json_object returns valid JSON: " + repr(jobj))
+    schema = {"type": "object", "properties": {"ok": {"type": "boolean"}},
+              "required": ["ok"], "additionalProperties": False}
+    jschema = chat(s, [user(say('{"ok":true}'))],
+                   response_format={"type": "json_schema",
+                                    "json_schema": {"name": "flag", "schema": schema}})
+    check(json.loads(message_of(jschema).get("content", "")) == {"ok": True},
+          "response_format json_schema returns schema-valid JSON: " + repr(jschema))
+    # Even if the model wants to emit plain text, json_schema forces a valid JSON object
+    forced_j = chat(s, [user(say("Fine."))], max_tokens=40,
+                    response_format={"type": "json_schema",
+                                     "json_schema": {"name": "flag", "schema": schema}})
+    parsed = json.loads(message_of(forced_j).get("content", ""))
+    check(isinstance(parsed, dict) and isinstance(parsed.get("ok"), bool) and set(parsed) == {"ok"},
+          "response_format json_schema overrides non-JSON logits: " + repr(parsed))
+    # tool_choice required and named function work on tool calls
+    call = ("<tool_call>\n<function=get_weather>\n<parameter=city>\nOslo\n</parameter>\n"
+            "</function>\n</tool_call>")
+    for choice in ("required", {"type": "function", "function": {"name": "get_weather"}}):
+        tc = chat(s, [user(say(call))], tools=TOOLS, tool_choice=choice)
+        calls = message_of(tc).get("tool_calls") or []
+        check(len(calls) == 1 and calls[0]["function"]["name"] == "get_weather" and
+              json.loads(calls[0]["function"]["arguments"]) == {"city": "Oslo"},
+              f"tool_choice {choice!r} returns forced tool call: {tc}")
 
 
 def test_tools(s):
@@ -552,9 +580,10 @@ def test_slots(binary, model):
     check(cached(last) >= mixed["a3"]["prompt"] and len(message_of(last).get("content", "")) > 0,
           f"2 slots: the conversation's next turn goes on from all of it ({cached(last)} tokens)")
     # the reply sent back otherwise than the model wrote it: the snapshot at its header holds
-    # the prompt before it
+    # the prompt before it, and the log records where the prompt diverged
     check(cached(back) == mixed["b2"]["prompt"] - HEADER_TOKENS - 1 and
-          "back to its snapshot" in log and message_of(back).get("content") == "yes",
+          "back to its snapshot" in log and "diverged at token" in log and
+          message_of(back).get("content") == "yes",
           f"a reply sent back edited goes back to the snapshot at its header "
           f"({cached(back)} of the {mixed['b2']['prompt']} tokens before it)")
     return message_of(last).get("content")

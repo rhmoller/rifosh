@@ -364,20 +364,17 @@ gaps when serving local coding agents:
   share the immutable system prompt, tool declarations, and common repo prefix across slots in
   RAM instead of duplicating 10–30K tokens per `--slots` entry (checkpointing recurrent
   conv/DeltaNet states at turn boundaries, which snapshots already support). **Not tried.**
-- **Prefix-cache diagnostics and `cached_tokens` reporting**: log the exact token index and
-  reason whenever a request diverges from a cached slot, and populate OpenAI's
-  `usage.prompt_tokens_details.cached_tokens`. Pairs with fixing Inkling's missing
-  reply-boundary snapshot (listed under Server). **Not tried.**
+- **Prefix-cache diagnostics and `cached_tokens` reporting**: **Done**
+  ([entry](2026-12-20-coding-agent-serving.md)): divergence offset + escaped token snippets
+  logged on snapshot restore/miss; Inkling reply-boundary snapshot fixed.
 - **Suffix-tree speculative decoding (`SuffixDecoding`)** (*inspired by Snowflake Arctic /
-  vLLM*): a small pure-C suffix tree over the active prompt and session history (zero VRAM,
-  zero draft weights) that proposes verbatim continuations during `edit_file` diffs, refactors,
-  symbol/path copies, and tool-call JSON. Useful standalone on models without a drafter or as a
-  free first-stage hybrid ahead of DSpark / MTP / DFlash2, alongside a cost-aware dynamic draft
-  cutoff (*Gufo `dflash2_policy`*) for sampled agent turns. **Not tried.**
+  vLLM*): **Done** ([entry](2026-12-20-coding-agent-serving.md)): `rf_lookup` hybrid +
+  `--draft lookup` standalone across all three families, plus sampled adaptive draft length and
+  zero-acceptance backoff in `rf_spec.c`.
 - **Zero-overhead constrained decoding for `tool_choice` and `response_format`** (*inspired by
-  LLGuidance, XGrammar*): precompiled context-independent token masks evaluated on host logits
-  (~50 µs/tok) to enforce `tool_choice: "required"` / named tools and JSON schemas without
-  burning full agent retry turns on malformed JSON. **Not tried.**
+  LLGuidance, XGrammar*): **Done** ([entry](2026-12-20-coding-agent-serving.md)):
+  `rf_constraint` supports `tool_choice` (`"required"` and named function) and
+  `response_format` (`json_object`, `json_schema`).
 - **Rotated low-bit KV compression** (*inspired by TurboQuant / PolarQuant*): in-register
   Walsh–Hadamard rotation before 3–4 bit KV quantization, generalizing Inkling's two-tier KV
   and Qwen4's NVFP4/FP8 KV idea to keep more 64K–128K agent slots resident in unified RAM.

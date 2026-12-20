@@ -35,6 +35,7 @@ struct inkling {
     struct rf_inkling_vision *v;       /* the vision encoder, if given */
     struct rf_inkling_draft **drafts;  /* one a sequence, with dm */
     uint32_t n_drafts;
+    bool lookup_only; /* --draft lookup: suffix-lookup drafting without a neural drafter */
     struct rf_inkling_spec live; /* the model, and the current sequence's drafter */
 };
 
@@ -91,7 +92,8 @@ static bool open_model(struct rf_engine *e, char *error, size_t error_size)
     if (!specials(e)) {
         return fail(error, error_size, "the model's chat tokens are missing");
     }
-    if (e->o.draft != nullptr &&
+    k->lookup_only = e->o.draft != nullptr && strcmp(e->o.draft, "lookup") == 0;
+    if (e->o.draft != nullptr && !k->lookup_only &&
         !rf_inkling_draft_model_load(e->o.draft, &k->dm, error, error_size)) {
         return false;
     }
@@ -128,7 +130,7 @@ static bool open_model(struct rf_engine *e, char *error, size_t error_size)
         k->live.d = k->drafts[0];
     }
     e->eos = e->specials.eos;
-    e->drafter = k->dm != nullptr;
+    e->drafter = k->dm != nullptr || k->lookup_only;
     e->sample_rows = e->drafter ? RF_SPEC_BATCH_MAX : 0;
     e->reply_header = e->specials.header;
     e->snapshots = true;
@@ -184,7 +186,8 @@ static bool step(void *impl, int32_t token, float *logits, int32_t *argmax)
 static bool spec(void *impl, struct rf_spec_model *m)
 {
     struct inkling *k = impl;
-    return rf_inkling_spec_model(&k->live, m);
+    return k->lookup_only ? rf_inkling_lookup_spec_model(&k->live, m)
+                          : rf_inkling_spec_model(&k->live, m);
 }
 
 static bool use(void *impl, uint32_t i)

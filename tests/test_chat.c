@@ -1122,7 +1122,8 @@ RF_TEST(render_marks_the_head_and_the_reply)
         RF_CHECK(k.head_end < k.reply_start);
         RF_CHECK(text_at(&k, k.head_end, "<|"));
         RF_CHECK(strstr(rf_buf_str(&k.text) + k.head_end, "Be brief") != nullptr);
-        RF_CHECK(k.reply_start == k.text.length);
+        RF_CHECK(text_at(&k, k.reply_start, "<|end_message|>"));
+        RF_CHECK(k.reply_start + strlen("<|end_message|>") == k.text.length);
     }
     rf_chat_prompt_free(&k);
     /* NemoChonk: the system prompt and the settings, up to the first [INST]; the model opens

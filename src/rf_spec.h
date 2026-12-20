@@ -38,10 +38,12 @@ enum {
 };
 
 struct rf_spec_stats {
-    uint32_t rounds;   /* passes of the model after the prompt */
-    uint32_t skipped;  /* of them, without asking the drafter */
-    uint32_t drafted;  /* tokens proposed (up to n_draft a round, fewer under p_min) */
-    uint32_t accepted; /* of them, kept */
+    uint32_t rounds;          /* passes of the model after the prompt */
+    uint32_t skipped;         /* of them, without asking the drafter */
+    uint32_t drafted;         /* tokens proposed (up to n_draft a round, fewer under p_min) */
+    uint32_t accepted;        /* of them, kept */
+    uint32_t lookup_drafted;  /* of drafted, proposed by prompt/suffix lookup */
+    uint32_t lookup_accepted; /* of accepted, from prompt/suffix lookup */
     double prompt_seconds;
 };
 
@@ -77,7 +79,8 @@ struct rf_spec_model {
     bool (*prompt)(void *ctx, const int32_t *tokens, size_t n, float *logits, int32_t *next);
 
     /* Up to `most` drafts to follow `next`, the token at the next position, stopping before
-     * one the drafter gives less than p_min: *made of them (0 is fine). */
+     * one the drafter gives less than p_min: *made of them (0 is fine). May be null for
+     * lookup-only drafting (rf_lookup). */
     bool (*draft)(void *ctx, int32_t next, uint32_t most, float p_min, int32_t *drafts,
                   uint32_t *made);
 
@@ -89,6 +92,12 @@ struct rf_spec_model {
     /* Of the last batch's n tokens the first `keep` (1 to n) stay, in the model and for the
      * drafter; the others are taken back. */
     bool (*keep)(void *ctx, uint32_t keep, uint32_t n);
+
+    /* Optional conversation/prompt token history for suffix-lookup drafting (non-null enables
+     * hybrid lookup ahead of `draft`, or lookup-only when `draft` is null; if `draft` is null
+     * and lookup_tokens is null, `prompt` itself seeds the lookup). */
+    const int32_t *lookup_tokens;
+    size_t n_lookup_tokens;
 };
 
 /*

@@ -28,4 +28,8 @@ enum {
  * every emitted token but the last. */
 [[nodiscard]] bool rf_nemochonk_spec_model(struct rf_nemochonk_forward *f, struct rf_spec_model *m);
 
+/* Lookup-only rf_spec_model (m->draft == nullptr; requires options.rewind). */
+[[nodiscard]] bool rf_nemochonk_lookup_spec_model(struct rf_nemochonk_forward *f,
+                                                  struct rf_spec_model *m);
+
 #endif

@@ -85,12 +85,13 @@ static bool batch(void *ctx, const int32_t *tokens, uint32_t n, float *logits, i
     return rf_inkling_forward_batch(k->f, tokens, n, logits, picks);
 }
 
-/* The target goes back to the tokens kept, and the drafter takes their features. */
+/* The target goes back to the tokens kept, and the drafter (if any) takes their features. */
 static bool keep(void *ctx, uint32_t kept, uint32_t n)
 {
     const struct rf_inkling_spec *k = ctx;
     return (kept == n || rf_inkling_forward_rewind(k->f, kept)) &&
-           rf_inkling_draft_inject(k->d, rf_inkling_forward_features(k->f), kept);
+           (k->d == nullptr ||
+            rf_inkling_draft_inject(k->d, rf_inkling_forward_features(k->f), kept));
 }
 
 static bool feed(void *ctx, const int32_t *tokens, size_t n, float *logits, int32_t *next)
@@ -108,4 +109,16 @@ bool rf_inkling_spec_model(struct rf_inkling_spec *k, struct rf_spec_model *m)
                                 .batch = batch,
                                 .keep = keep};
     return k->d != nullptr && rf_inkling_forward_features(k->f) != nullptr;
+}
+
+bool rf_inkling_lookup_spec_model(struct rf_inkling_spec *k, struct rf_spec_model *m)
+{
+    *m = (struct rf_spec_model){.ctx = k,
+                                .vocab = RF_INKLING_VOCAB,
+                                .n_draft_max = RF_SPEC_BATCH_MAX - 1,
+                                .prompt = feed,
+                                .draft = nullptr,
+                                .batch = batch,
+                                .keep = keep};
+    return k->f != nullptr;
 }

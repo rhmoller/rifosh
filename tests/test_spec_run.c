@@ -5,6 +5,7 @@
  * the model holding all of them but the last.
  */
 
+#include "rf_lookup.h"
 #include "rf_spec.h"
 #include "rf_test.h"
 
@@ -409,4 +410,112 @@ RF_TEST(rounds_back_off_from_a_drafter_that_makes_nothing)
     RF_CHECK_UINT_EQ(st.drafted, 0);
     RF_CHECK_UINT_EQ(st.skipped + k.draft_calls, st.rounds);
     RF_CHECK(st.skipped > st.rounds * 3 / 4);
+}
+
+RF_TEST(lookup_finds_longest_most_recent_match_and_skips_images)
+{
+    /* Two occurrences of [10, 11, 12]: an earlier 4-token match [9, 10, 11, 12] -> [50, 51, 52],
+     * and a later 3-token match [8, 10, 11, 12] -> [60, 61], plus an image span (-1) right after
+     * a match that must not be proposed. */
+    const int32_t hist[] = {9, 10, 11, 12, 50, 51, 52, 8,  10, 11, 12, 60, 61,
+                            7, 10, 11, 12, -1, 70, 8,  10, 11, 12, 80, 81};
+    struct rf_lookup l = {0};
+    RF_REQUIRE(rf_lookup_init(&l, hist, sizeof hist / sizeof hist[0]));
+
+    /* End with [9, 10, 11, 12]: longest match is length 4 -> [50, 51, 52] */
+    rf_lookup_push(&l, 9);
+    rf_lookup_push(&l, 10);
+    rf_lookup_push(&l, 11);
+    rf_lookup_push(&l, 12);
+    int32_t out[7] = {0};
+    uint32_t mlen = 0;
+    const uint32_t n4 = rf_lookup_propose(&l, 5, 4, out, &mlen);
+    RF_CHECK_UINT_EQ(mlen, 4);
+    RF_CHECK_UINT_EQ(n4, 4);
+    RF_CHECK_INT_EQ(out[0], 50);
+    RF_CHECK_INT_EQ(out[1], 51);
+    RF_CHECK_INT_EQ(out[2], 52);
+
+    /* End with [8, 10, 11, 12]: two length-4 matches exist; most recent wins -> [80, 81] */
+    rf_lookup_push(&l, 8);
+    rf_lookup_push(&l, 10);
+    rf_lookup_push(&l, 11);
+    rf_lookup_push(&l, 12);
+    const uint32_t n_rec = rf_lookup_propose(&l, 2, 4, out, &mlen);
+    RF_CHECK_UINT_EQ(mlen, 4);
+    RF_CHECK_UINT_EQ(n_rec, 2);
+    RF_CHECK_INT_EQ(out[0], 80);
+    RF_CHECK_INT_EQ(out[1], 81);
+
+    /* End with [7, 10, 11, 12] on a fresh index: that occurrence is followed by image token -1,
+     * so it is skipped and falls back to the most recent 3-gram [10, 11, 12] -> [80, 81]. */
+    rf_lookup_free(&l);
+    RF_REQUIRE(rf_lookup_init(&l, hist, sizeof hist / sizeof hist[0]));
+    rf_lookup_push(&l, 7);
+    rf_lookup_push(&l, 10);
+    rf_lookup_push(&l, 11);
+    rf_lookup_push(&l, 12);
+    RF_CHECK_UINT_EQ(rf_lookup_propose(&l, 5, 4, out, &mlen), 0);
+    const uint32_t n3 = rf_lookup_propose(&l, 5, 3, out, &mlen);
+    RF_CHECK_UINT_EQ(mlen, 3);
+    RF_CHECK(n3 >= 2 && n3 <= 3);
+    RF_CHECK_INT_EQ(out[0], 80);
+    rf_lookup_free(&l);
+}
+
+/* Lookup-only drafting (m.draft == nullptr) and hybrid drafting (lookup ahead of m.draft)
+ * both match plain decoding bit-for-bit, and sampled adaptive drafting shrinks wasted drafts
+ * when the sampler disagrees with the drafter. */
+RF_TEST(lookup_and_sampled_policy_match_plain_and_save_work)
+{
+    int32_t want[STEPS] = {0};
+    plain(false, want);
+    /* Build a history containing the exact target sequence after a 4-token prefix. */
+    int32_t history[PROMPT + STEPS];
+    memcpy(history, prompt, PROMPT * sizeof history[0]);
+    memcpy(history + PROMPT, want, STEPS * sizeof history[0]);
+
+    /* 1. Lookup-only (m.draft == nullptr) */
+    struct fake k_only = {0};
+    struct rf_spec_model m_only = model_of(&k_only);
+    m_only.draft = nullptr;
+    m_only.lookup_tokens = history;
+    m_only.n_lookup_tokens = PROMPT + STEPS;
+    struct collected got_only = {.stop_after = never};
+    struct rf_spec_stats st_only = {0};
+    RF_CHECK(rf_spec_run(&m_only, prompt, PROMPT, STEPS, 5, 0.0f, nullptr, collect, &got_only,
+                         &st_only));
+    check_tokens(&got_only, want, STEPS, 5);
+    RF_CHECK_UINT_EQ(k_only.draft_calls, 0);
+    RF_CHECK(st_only.lookup_drafted > 0);
+    RF_CHECK_UINT_EQ(st_only.lookup_accepted, st_only.lookup_drafted);
+
+    /* 2. Hybrid (lookup + neural drafter): lookup pre-empts neural drafter on 4+ matches */
+    struct fake k_hyb = {0};
+    struct rf_spec_model m_hyb = model_of(&k_hyb);
+    m_hyb.lookup_tokens = history;
+    m_hyb.n_lookup_tokens = PROMPT + STEPS;
+    struct collected got_hyb = {.stop_after = never};
+    struct rf_spec_stats st_hyb = {0};
+    RF_CHECK(
+        rf_spec_run(&m_hyb, prompt, PROMPT, STEPS, 5, 0.0f, nullptr, collect, &got_hyb, &st_hyb));
+    check_tokens(&got_hyb, want, STEPS, 5);
+    RF_CHECK(st_hyb.lookup_accepted > STEPS / 2);
+    RF_CHECK(k_hyb.draft_calls < 3);
+
+    /* 3. Sampled adaptive policy: on 0% acceptance, shrinks draft count and skips rounds */
+    int32_t want_s[STEPS] = {0};
+    plain(true, want_s);
+    struct fake k_bad = {.wrong_every = 1};
+    const struct rf_spec_model m_bad = model_of(&k_bad);
+    struct second s = {0};
+    float logits[RF_SPEC_BATCH_MAX * VOCAB] = {0};
+    const struct rf_spec_sampler sampler = {.pick = pick, .ctx = &s, .logits = logits};
+    struct collected got_s = {.stop_after = never};
+    struct rf_spec_stats st_s = {0};
+    RF_CHECK(rf_spec_run(&m_bad, prompt, PROMPT, STEPS, 7, 0.0f, &sampler, collect, &got_s, &st_s));
+    check_tokens(&got_s, want_s, STEPS, 7);
+    RF_CHECK_UINT_EQ(s.picks, STEPS);
+    RF_CHECK(st_s.skipped > 0);
+    RF_CHECK(st_s.drafted < st_s.rounds * 2);
 }

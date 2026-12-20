@@ -41,3 +41,15 @@ bool rf_qwen4_spec_model(struct rf_qwen4_forward *f, struct rf_spec_model *m)
                                 .keep = keep};
     return rf_qwen4_forward_speculates(f);
 }
+
+bool rf_qwen4_lookup_spec_model(struct rf_qwen4_forward *f, struct rf_spec_model *m)
+{
+    *m = (struct rf_spec_model){.ctx = f,
+                                .vocab = RF_QWEN4_VOCAB,
+                                .n_draft_max = RF_QWEN4_BATCH_MAX - 1,
+                                .prompt = feed,
+                                .draft = nullptr,
+                                .batch = batch,
+                                .keep = keep};
+    return f != nullptr;
+}

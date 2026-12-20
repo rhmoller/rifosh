@@ -34,6 +34,9 @@ struct rf_inkling_spec {
  */
 [[nodiscard]] bool rf_inkling_spec_model(struct rf_inkling_spec *k, struct rf_spec_model *m);
 
+/* Lookup-only rf_spec_model (m->draft == nullptr, no neural drafter needed). */
+[[nodiscard]] bool rf_inkling_lookup_spec_model(struct rf_inkling_spec *k, struct rf_spec_model *m);
+
 /*
  * The prompt's n tokens through the target, a prefill pass of up to RF_INKLING_PREFILL_MAX at
  * a time, and each pass's features into the drafter (if there is one): the model's call

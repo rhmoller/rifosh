@@ -71,6 +71,8 @@ struct rf_engine {
     struct rf_engine_options o;
     const struct rf_engine_model *model; /* the family */
     void *impl;                          /* and its own state */
+    const int32_t *lookup_tokens;        /* optional history for the next speculate call */
+    size_t n_lookup_tokens;
 };
 
 /*
@@ -162,6 +164,10 @@ struct rf_prefill_chunk {
 /* One token: rf_engine_prefill of one, without the batching. */
 [[nodiscard]] bool rf_engine_step(struct rf_engine *e, int32_t token, float *logits,
                                   int32_t *argmax);
+
+/* Sets the full conversation token history for suffix-lookup drafting on the next
+ * rf_engine_speculate* call (cleared after that call). */
+void rf_engine_set_lookup_history(struct rf_engine *e, const int32_t *tokens, size_t n);
 
 /* Greedy generation with the drafter (e->drafter): rf_spec_run's contract. */
 [[nodiscard]] bool rf_engine_speculate(struct rf_engine *e, const int32_t *prompt, size_t n_prompt,

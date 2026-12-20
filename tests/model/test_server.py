@@ -159,6 +159,26 @@ def test_inkling(binary):
                      test_reuse_is_exact, test_errors):
             test(s)
         test_client_tokens_are_text(s, "<|end_message|>", "Inkling")
+        # Resending an Inkling chat (no tools, so head_end == 0) or sending back an edited
+        # reply hits the reply snapshot right before the closing <|end_message|> (n_prompt - 1).
+        chat_body = {"messages": [{"role": "user", "content": "Reply with one word: hello."}],
+                     "max_tokens": 8, "temperature": 0, "reasoning_effort": "none"}
+        first = s.post("/v1/chat/completions", chat_body)[1]
+        again = s.post("/v1/chat/completions", chat_body)[1]
+        used = again["usage"]
+        check(used["prompt_tokens_details"]["cached_tokens"] == used["prompt_tokens"] - 1,
+              f"Inkling: resending a chat reuses all but <|end_message|> "
+              f"({used['prompt_tokens_details']['cached_tokens']} of {used['prompt_tokens']})")
+        edited = s.post("/v1/chat/completions", {
+            "messages": [{"role": "user", "content": "Reply with one word: hello."},
+                         {"role": "assistant", "content": "something else entirely"},
+                         {"role": "user", "content": "Now say bye."}],
+            "max_tokens": 8, "temperature": 0, "reasoning_effort": "none"})[1]
+        ed_used = edited["usage"]
+        check(ed_used["prompt_tokens_details"]["cached_tokens"] == first["usage"]["prompt_tokens"] - 1,
+              f"Inkling: an edited reply falls back to the reply snapshot "
+              f"({ed_used['prompt_tokens_details']['cached_tokens']} of "
+              f"{first['usage']['prompt_tokens']})")
         drafted_sample = inkling_sampled(s)
     finally:
         code, log = s.stop()
@@ -358,16 +378,27 @@ def main():
     inkling = "RIFOSH_MODEL" in os.environ and "RIFOSH_DRAFT" in os.environ
     qwen4 = "RIFOSH_QWEN4" in os.environ and "RIFOSH_QWEN4_MTP" in os.environ
     nemochonk = "RIFOSH_NEMOCHONK" in os.environ
-    if len(sys.argv) != 2 or not (inkling or qwen4 or nemochonk):
+    if len(sys.argv) not in (2, 3):
+        print("usage: test_server.py RIFOSH_BINARY [inkling|qwen4|nemochonk]")
+        return 2
+    binary = sys.argv[1]
+    only = sys.argv[2] if len(sys.argv) == 3 else None
+    if only is not None and only not in ("inkling", "qwen4", "nemochonk"):
+        print(f"unknown family: {only}")
+        return 2
+    run_inkling = inkling and (only is None or only == "inkling")
+    run_qwen4 = qwen4 and (only is None or only == "qwen4")
+    run_nemochonk = nemochonk and (only is None or only == "nemochonk")
+    if not (run_inkling or run_qwen4 or run_nemochonk):
         print("skipped: needs RIFOSH_MODEL and RIFOSH_DRAFT, RIFOSH_QWEN4 and RIFOSH_QWEN4_MTP, "
               "or RIFOSH_NEMOCHONK")
         return 77
-    if inkling:
-        test_inkling(sys.argv[1])
-    if qwen4:
-        test_qwen4(sys.argv[1])
-    if nemochonk:
-        test_nemochonk(sys.argv[1])
+    if run_inkling:
+        test_inkling(binary)
+    if run_qwen4:
+        test_qwen4(binary)
+    if run_nemochonk:
+        test_nemochonk(binary)
     print(f"{len(FAILURES)} failure(s)")
     return 1 if FAILURES else 0
 

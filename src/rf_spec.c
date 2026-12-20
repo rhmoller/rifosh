@@ -1,5 +1,8 @@
 #include "rf_spec.h"
 
+#include "rf_lookup.h"
+
+#include <math.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <time.h>
@@ -32,11 +35,51 @@ void rf_spec_backoff_made(struct rf_spec_backoff *b, uint32_t made)
     b->skip = skip < RF_SPEC_MAX_SKIP ? skip : RF_SPEC_MAX_SKIP;
 }
 
+/*
+ * Adaptive draft cap and zero-acceptance backoff for sampled decoding: under sampling a neural
+ * drafter can stay confident (high p_min) while the sampler rejects every draft, wasting a
+ * full verify batch and host logit copy. Shrinking the draft count to follow rolling acceptance
+ * and skipping briefly during zero-acceptance runs avoids losing to plain decoding on high-
+ * entropy turns while keeping full draft length on structured/code spans.
+ */
+struct sampled_policy {
+    float ema;
+    uint32_t zero_streak;
+    uint32_t skip;
+};
+
+static uint32_t sampled_cap(const struct sampled_policy *p, uint32_t most)
+{
+    if (p->ema < 0.4f) {
+        return 1;
+    }
+    const float up = ceilf(p->ema);
+    const uint32_t want = (uint32_t)up + 1U;
+    return want < most ? want : most;
+}
+
+static void sampled_observe(struct sampled_policy *p, uint32_t accepted)
+{
+    p->ema = 0.75f * p->ema + 0.25f * (float)accepted;
+    if (accepted == 0) {
+        if (p->zero_streak < 6) {
+            p->zero_streak++;
+        }
+        if (p->zero_streak >= 3) {
+            const uint32_t s = 1U << (p->zero_streak - 3U);
+            p->skip = s < 4U ? s : 4U;
+        }
+    } else {
+        p->zero_streak = 0;
+    }
+}
+
 /* A round's batch: next, then its drafts. */
 struct spec_round {
     int32_t batch[RF_SPEC_BATCH_MAX];
     uint32_t drafts;
     uint32_t accepted; /* drafts emitted */
+    bool from_lookup;
     bool stop;
 };
 
@@ -46,6 +89,7 @@ struct spec_run {
     const struct rf_spec_sampler *sampler; /* null: greedy */
     rf_emit_fn emit;
     void *ctx;
+    struct rf_lookup *lookup; /* null when lookup drafting is off */
 };
 
 /* The model's token after the batch's first `row + 1`: its greedy pick, or the sampler's. */
@@ -79,6 +123,9 @@ static bool verify(const struct spec_run *run, struct spec_round *r, uint32_t le
             *next = token;
             break;
         }
+        if (run->lookup != nullptr) {
+            rf_lookup_push(run->lookup, token);
+        }
         r->stop = !run->emit(run->ctx, token);
         r->accepted++;
         r->stop = r->stop || r->accepted == left;
@@ -103,56 +150,140 @@ static bool first_token(const struct spec_run *run, const int32_t *prompt, size_
     return true;
 }
 
+struct draft_state {
+    struct rf_spec_backoff backoff;
+    struct sampled_policy sampled;
+    uint32_t lookup_skip;
+};
+
+/* Proposes drafts for r->batch[0], preferring strong suffix-lookup matches when enabled, then
+ * falling back to m->draft with backoff and (when sampled) adaptive draft length. */
+static bool propose_drafts(const struct spec_run *run, struct draft_state *ds, uint32_t most,
+                           float p_min, struct spec_round *r, struct rf_spec_stats *stats)
+{
+    if (most == 0) {
+        stats->skipped++;
+        return true;
+    }
+    const bool has_neural = run->m->draft != nullptr;
+    if (run->lookup != nullptr && ds->lookup_skip == 0) {
+        const uint32_t min_match = has_neural ? 5U : 3U;
+        r->drafts = rf_lookup_propose(run->lookup, most, min_match, r->batch + 1, nullptr);
+        if (r->drafts > 0) {
+            r->from_lookup = true;
+            return true;
+        }
+    } else if (ds->lookup_skip > 0) {
+        ds->lookup_skip--;
+    }
+    if (!has_neural) {
+        stats->skipped++;
+        return true;
+    }
+    if (run->sampler != nullptr && ds->sampled.skip > 0) {
+        ds->sampled.skip--;
+        stats->skipped++;
+        return true;
+    }
+    if (!rf_spec_backoff_ask(&ds->backoff, stats)) {
+        return true;
+    }
+    const uint32_t ask = run->sampler != nullptr ? sampled_cap(&ds->sampled, most) : most;
+    if (!run->m->draft(run->m->ctx, r->batch[0], ask, p_min, r->batch + 1, &r->drafts) ||
+        r->drafts > ask) {
+        return false;
+    }
+    rf_spec_backoff_made(&ds->backoff, r->drafts);
+    return true;
+}
+
+static void record_round(const struct spec_run *run, struct draft_state *ds,
+                         const struct spec_round *r, struct rf_spec_stats *stats)
+{
+    stats->rounds++;
+    stats->drafted += r->drafts;
+    stats->accepted += r->accepted;
+    if (r->from_lookup) {
+        stats->lookup_drafted += r->drafts;
+        stats->lookup_accepted += r->accepted;
+        if (r->accepted == 0 && run->m->draft != nullptr) {
+            ds->lookup_skip = 2;
+        }
+    } else if (run->sampler != nullptr && r->drafts > 0) {
+        sampled_observe(&ds->sampled, r->accepted);
+    }
+}
+
+static bool valid_spec_args(const struct rf_spec_model *m, size_t n_prompt, uint32_t n_draft,
+                            float p_min, const struct rf_spec_sampler *sampler)
+{
+    if (n_prompt == 0 || n_draft == 0 || n_draft > m->n_draft_max || n_draft >= RF_SPEC_BATCH_MAX) {
+        return false;
+    }
+    if (!(p_min >= 0.0f && p_min <= 1.0f)) {
+        return false;
+    }
+    return sampler == nullptr || (sampler->pick != nullptr && sampler->logits != nullptr);
+}
+
+static bool spec_decode_loop(const struct spec_run *run, int32_t next, uint32_t steps,
+                             uint32_t n_draft, float p_min, struct rf_spec_stats *stats)
+{
+    struct draft_state ds = {.sampled = {.ema = n_draft < 3U ? (float)n_draft : 3.0f}};
+    uint32_t emitted = 0;
+    while (emitted < steps) {
+        rf_lookup_push(run->lookup, next);
+        emitted++;
+        if (!run->emit(run->ctx, next) || emitted == steps) {
+            return true;
+        }
+        const uint32_t left = steps - emitted - 1;
+        const uint32_t most = n_draft < left ? n_draft : left;
+        struct spec_round r = {.batch = {next}};
+        if (!propose_drafts(run, &ds, most, p_min, &r, stats) ||
+            !verify(run, &r, steps - emitted, &next)) {
+            return false;
+        }
+        emitted += r.accepted;
+        record_round(run, &ds, &r, stats);
+        if (r.stop) {
+            return true;
+        }
+    }
+    return true;
+}
+
 bool rf_spec_run(const struct rf_spec_model *m, const int32_t *prompt, size_t n_prompt,
                  uint32_t steps, uint32_t n_draft, float p_min,
                  const struct rf_spec_sampler *sampler, rf_emit_fn emit, void *ctx,
                  struct rf_spec_stats *stats)
 {
     *stats = (struct rf_spec_stats){0};
-    if (n_prompt == 0 || n_draft == 0 || n_draft > m->n_draft_max || n_draft >= RF_SPEC_BATCH_MAX ||
-        !(p_min >= 0.0f && p_min <= 1.0f) ||
-        (sampler != nullptr && (sampler->pick == nullptr || sampler->logits == nullptr))) {
+    if (!valid_spec_args(m, n_prompt, n_draft, p_min, sampler)) {
         return false;
     }
-    const struct spec_run run = {.m = m, .sampler = sampler, .emit = emit, .ctx = ctx};
+    struct rf_lookup lookup = {0};
+    const bool use_lookup = m->lookup_tokens != nullptr || m->draft == nullptr;
+    if (use_lookup) {
+        const int32_t *seed = m->lookup_tokens != nullptr ? m->lookup_tokens : prompt;
+        const size_t n_seed = m->lookup_tokens != nullptr ? m->n_lookup_tokens : n_prompt;
+        if (!rf_lookup_init(&lookup, seed, n_seed)) {
+            return false;
+        }
+    }
+    const struct spec_run run = {.m = m,
+                                 .sampler = sampler,
+                                 .emit = emit,
+                                 .ctx = ctx,
+                                 .lookup = use_lookup ? &lookup : nullptr};
     const double start = now();
     int32_t next = 0;
     if (!first_token(&run, prompt, n_prompt, steps, &next)) {
+        rf_lookup_free(&lookup);
         return false;
     }
     stats->prompt_seconds = now() - start;
-    struct rf_spec_backoff b = {0};
-    uint32_t emitted = 0;
-    while (emitted < steps) {
-        emitted++;
-        if (!emit(ctx, next) || emitted == steps) {
-            break;
-        }
-        /* No draft whose row would not be read: a round emits its kept drafts and the token
-         * after them, so steps - emitted - 1 drafts reach the last token wanted. With one
-         * token left the round is a plain pass, and the model holds no more than plain
-         * decoding has it hold. */
-        const uint32_t left = steps - emitted - 1;
-        const uint32_t most = n_draft < left ? n_draft : left;
-        struct spec_round r = {.batch = {next}};
-        if (most == 0) {
-            stats->skipped++; /* (a round without the drafter, as stats count them) */
-        } else if (rf_spec_backoff_ask(&b, stats)) {
-            if (!m->draft(m->ctx, next, most, p_min, r.batch + 1, &r.drafts) || r.drafts > most) {
-                return false;
-            }
-            rf_spec_backoff_made(&b, r.drafts);
-        }
-        if (!verify(&run, &r, steps - emitted, &next)) {
-            return false;
-        }
-        emitted += r.accepted;
-        stats->rounds++;
-        stats->drafted += r.drafts;
-        stats->accepted += r.accepted;
-        if (r.stop) {
-            break;
-        }
-    }
-    return true;
+    const bool ok = spec_decode_loop(&run, next, steps, n_draft, p_min, stats);
+    rf_lookup_free(&lookup);
+    return ok;
 }

@@ -462,7 +462,21 @@ static bool render_inkling(const struct rf_json *request, struct rf_chat_prompt 
     if (ok && !effort_emitted) {
         ok = effort_message(eff, out, error, error_size);
     }
-    p->reply_start = out->length; /* the model opens its turn itself */
+    /* The model opens its turn itself; place the reply snapshot right before the closing
+     * control token (as NemoChonk does before [/INST]) so an edited reply or a resent prompt
+     * reuses the prompt instead of falling back to the head snapshot. */
+    static const char end_sampling[] = "<|content_model_end_sampling|>";
+    const size_t end_len = sizeof end_message - 1;
+    const size_t samp_len = sizeof end_sampling - 1;
+    if (out->length > end_len &&
+        memcmp(rf_buf_str(out) + out->length - end_len, end_message, end_len) == 0) {
+        p->reply_start = out->length - end_len;
+    } else if (out->length > samp_len &&
+               memcmp(rf_buf_str(out) + out->length - samp_len, end_sampling, samp_len) == 0) {
+        p->reply_start = out->length - samp_len;
+    } else {
+        p->reply_start = out->length;
+    }
     const bool failed = head.text.failed || out->failed || p->plain.failed;
     rf_buf_free(&head.text);
     if (ok && failed) {

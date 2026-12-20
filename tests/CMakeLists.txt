@@ -42,6 +42,7 @@ target_link_libraries(test_qwen4_dflash_walk PRIVATE m)
 rifosh_add_test(test_chat test_chat.c)
 # its own malloc and realloc in front of the real ones, to fail a reply's allocations one by one
 target_link_options(test_chat PRIVATE -Wl,--wrap=malloc -Wl,--wrap=realloc)
+rifosh_add_test(test_constraint test_constraint.c)
 target_link_libraries(test_quant PRIVATE m)
 
 # The toy family (toy/toy_family.h): a model behind the engine with no GPU and no weights, for
@@ -281,13 +282,16 @@ if(RIFOSH_HIP)
             -Wl,--wrap=hipStreamSynchronize)
         set_tests_properties(${suite} PROPERTIES LABELS "model;gpu" TIMEOUT 600)
     endforeach()
-    # `rifosh serve` with the models: what only a model shows (the rest: test_server_toy)
+    # `rifosh serve` with the models, split per family so edits to one family skip the others
+    # and each model's tests cluster together while its weights stay hot in page cache.
     if(Python3_FOUND)
-        add_test(NAME test_server COMMAND Python3::Interpreter
-            ${CMAKE_CURRENT_SOURCE_DIR}/model/test_server.py $<TARGET_FILE:rifosh>)
-        set_tests_properties(test_server PROPERTIES LABELS "model;gpu" SKIP_RETURN_CODE 77
-            TIMEOUT 600 ENVIRONMENT
-            "${RIFOSH_TEST_ENV};LSAN_OPTIONS=suppressions=${CMAKE_CURRENT_SOURCE_DIR}/lsan_rocm.supp:print_suppressions=0")
+        foreach(fam inkling qwen4 nemochonk)
+            add_test(NAME test_server.${fam} COMMAND Python3::Interpreter
+                ${CMAKE_CURRENT_SOURCE_DIR}/model/test_server.py $<TARGET_FILE:rifosh> ${fam})
+            set_tests_properties(test_server.${fam} PROPERTIES LABELS "model;gpu;slow"
+                SKIP_RETURN_CODE 77 TIMEOUT 600 ENVIRONMENT
+                "${RIFOSH_TEST_ENV};LSAN_OPTIONS=suppressions=${CMAKE_CURRENT_SOURCE_DIR}/lsan_rocm.supp:print_suppressions=0")
+        endforeach()
     endif()
 endif()
 
@@ -297,9 +301,6 @@ if(RIFOSH_HIP)
     set_property(TEST test_spec test_engine test_forward_batch test_golden_moe_gpu test_qwen4_qsa
         test_qwen4_spec test_qwen4_spec_dflash test_family_inkling test_family_qwen4
         test_family_qwen4_dflash test_family_nemochonk APPEND PROPERTY LABELS slow)
-    if(TEST test_server)
-        set_property(TEST test_server APPEND PROPERTY LABELS slow)
-    endif()
     if(NOT RIFOSH_SANITIZE)
         # long: two minutes of its own, left to the full gate (tools/check.sh)
         set_property(TEST test_forward_long APPEND PROPERTY LABELS slow long)
@@ -307,11 +308,25 @@ if(RIFOSH_HIP)
 endif()
 
 # GPU tests take turns on the one GPU, so `ctest -j` runs only the CPU tests alongside them.
+# Assign COST and family labels so fast GPU unit tests run first and each model family's tests
+# run back-to-back while its 18-55 GB GGUF stays hot in page cache.
 get_property(rifosh_tests DIRECTORY PROPERTY TESTS)
 foreach(test IN LISTS rifosh_tests)
     get_test_property(${test} LABELS labels)
     if("gpu" IN_LIST labels)
         set_property(TEST ${test} PROPERTY RESOURCE_LOCK gpu)
+        if(NOT "model" IN_LIST labels)
+            set_property(TEST ${test} PROPERTY COST 500)
+        elseif(test MATCHES "nemochonk")
+            set_property(TEST ${test} PROPERTY COST 100)
+            set_property(TEST ${test} APPEND PROPERTY LABELS family_nemochonk)
+        elseif(test MATCHES "qwen4")
+            set_property(TEST ${test} PROPERTY COST 200)
+            set_property(TEST ${test} APPEND PROPERTY LABELS family_qwen4)
+        else()
+            set_property(TEST ${test} PROPERTY COST 300)
+            set_property(TEST ${test} APPEND PROPERTY LABELS family_inkling)
+        endif()
     endif()
 endforeach()
 
