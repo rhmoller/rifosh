@@ -468,10 +468,158 @@ enum {
     TOOL,     /* in a tool call's JSON */
 };
 
+enum {
+    I_HEAD = 0,     /* waiting for {"name":"...","args":{ */
+    I_ARGS = 1,     /* streaming the args JSON object while brace depth > 0 */
+    I_DONE = 2,     /* args object closed, ignoring trailing outer } */
+    I_FALLBACK = 3, /* malformed prefix: fall back to content on end_tool */
+};
+
+/* Streams bytes of the inner args JSON object while tracking string/brace depth. */
+static void i_stream_bytes(struct rf_chat_stream *s, const char *p, size_t n)
+{
+    size_t take = 0;
+    for (; take < n && s->call_params > 0; take++) {
+        const char c = p[take];
+        if (s->call_in_str) {
+            if (s->call_escape) {
+                s->call_escape = false;
+            } else if (c == '\\') {
+                s->call_escape = true;
+            } else if (c == '"') {
+                s->call_in_str = false;
+            }
+        } else if (c == '"') {
+            s->call_in_str = true;
+        } else if (c == '{') {
+            s->call_params++;
+        } else if (c == '}') {
+            s->call_params--;
+        }
+    }
+    rf_buf_append(&s->call_args, p, take);
+    if (s->call_params == 0) {
+        s->call_sub = I_DONE;
+    }
+    if (s->call_args.failed) {
+        s->failed = true;
+    }
+}
+
+/* Finds `"args"` followed by optional space, `:`, optional space, `{`; returns `{`'s offset. */
+static size_t find_args_open(const char *p, size_t n)
+{
+    static const char key[] = "\"args\"";
+    const size_t key_len = sizeof key - 1;
+    for (size_t i = 0; i + key_len < n; i++) {
+        if (memcmp(p + i, key, key_len) != 0) {
+            continue;
+        }
+        size_t j = i + key_len;
+        while (j < n && (p[j] == ' ' || p[j] == '\t' || p[j] == '\r' || p[j] == '\n')) {
+            j++;
+        }
+        if (j >= n || p[j] != ':') {
+            continue;
+        }
+        j++;
+        while (j < n && (p[j] == ' ' || p[j] == '\t' || p[j] == '\r' || p[j] == '\n')) {
+            j++;
+        }
+        if (j < n && p[j] == '{') {
+            return j;
+        }
+    }
+    return SIZE_MAX;
+}
+
+static void i_step_head(struct rf_chat_stream *s)
+{
+    const char *p = rf_buf_str(&s->json);
+    const size_t brace = find_args_open(p, s->json.length);
+    if (brace == SIZE_MAX) {
+        if (s->json.length > 512) {
+            s->call_sub = I_FALLBACK;
+        }
+        return;
+    }
+    struct rf_buf probe = {0};
+    rf_buf_append(&probe, p, brace);
+    rf_buf_append_str(&probe, "{}}");
+    struct rf_json_doc doc = {0};
+    const bool ok =
+        !probe.failed && rf_json_parse(rf_buf_str(&probe), probe.length, &doc, nullptr, 0);
+    if (probe.failed || (!ok && doc.out_of_memory)) {
+        s->failed = true;
+    }
+    rf_buf_free(&probe);
+    const struct rf_json *name = ok ? rf_json_get(doc.root, "name") : nullptr;
+    const struct rf_json *args = ok ? rf_json_get(doc.root, "args") : nullptr;
+    if (is_string(name) && args != nullptr && args->type == RF_JSON_OBJECT &&
+        rf_chat_stream_open_call(s, name->text, name->length)) {
+        s->call_params = 1;
+        rf_buf_append_char(&s->call_args, '{');
+        s->call_sub = I_ARGS;
+        const size_t rest = s->json.length - (brace + 1);
+        if (rest > 0) {
+            i_stream_bytes(s, p + brace + 1, rest);
+        }
+        rf_buf_truncate(&s->json, 0);
+    } else {
+        s->call_sub = I_FALLBACK;
+    }
+    if (ok) {
+        rf_json_free(&doc);
+    }
+}
+
+static void stream_tool(struct rf_chat_stream *s, const char *bytes, size_t n)
+{
+    if (s->call_sub == I_DONE) {
+        return;
+    }
+    if (s->call_sub == I_ARGS) {
+        struct rf_buf piece = {0};
+        rf_buf_append(&s->pending, bytes, n);
+        rf_utf8_drain(&s->pending, &piece, false);
+        if (s->pending.failed || piece.failed) {
+            s->failed = true;
+        }
+        i_stream_bytes(s, rf_buf_str(&piece), piece.length);
+        rf_buf_free(&piece);
+        return;
+    }
+    rf_buf_append(&s->pending, bytes, n);
+    rf_utf8_drain(&s->pending, &s->json, false);
+    if (s->pending.failed || s->json.failed) {
+        s->failed = true;
+    }
+    if (s->call_sub == I_HEAD) {
+        i_step_head(s);
+    }
+}
+
 /* A finished tool call's JSON: {"name": NAME, "args": {...}} to a call; anything else is shown
  * as content, as it came. Without the memory to read it, the stream fails. */
 static void end_tool(struct rf_chat_stream *s)
 {
+    if (s->stream_calls) {
+        if (s->call_open) {
+            if (s->call_sub == I_ARGS && s->pending.length > 0) {
+                struct rf_buf tail = {0};
+                rf_utf8_drain(&s->pending, &tail, true);
+                i_stream_bytes(s, rf_buf_str(&tail), tail.length);
+                rf_buf_free(&tail);
+            }
+            s->call_open = false;
+            s->call_sub = I_HEAD;
+            rf_buf_truncate(&s->json, 0);
+            rf_buf_truncate(&s->pending, 0);
+            return;
+        }
+        rf_utf8_drain(&s->pending, &s->json, true);
+        s->call_sub = I_HEAD;
+    }
     struct rf_buf text = {0};
     rf_utf8_drain(&s->json, &text, true);
     struct rf_json_doc doc;
@@ -542,6 +690,7 @@ static bool special(struct rf_chat_stream *s, int32_t id)
             s->state = TEXT;
         } else {
             s->state = TOOL;
+            s->call_sub = I_HEAD;
         }
     } else {
         return false;
@@ -565,7 +714,11 @@ static void inkling_token(struct rf_chat_stream *s, int32_t id, const char *byte
         rf_buf_append(&s->name, bytes, n); /* a tool's name; the JSON names it again */
         break;
     case TOOL:
-        rf_buf_append(&s->json, bytes, n);
+        if (s->stream_calls) {
+            stream_tool(s, bytes, n);
+        } else {
+            rf_buf_append(&s->json, bytes, n);
+        }
         break;
     case THINKING:
         rf_buf_append(&s->pending, bytes, n);
@@ -580,10 +733,15 @@ static void inkling_token(struct rf_chat_stream *s, int32_t id, const char *byte
 
 static void inkling_finish(struct rf_chat_stream *s)
 {
-    if (s->state == TOOL) {
+    if (s->state == TOOL && s->call_open) {
+        end_tool(s);
+    } else if (s->state == TOOL) {
         /* cut short: what there is, as content */
+        rf_utf8_drain(&s->pending, &s->json, true);
         rf_utf8_drain(&s->json, &s->content, true);
         rf_buf_truncate(&s->json, 0);
+        rf_buf_truncate(&s->pending, 0);
+        s->call_sub = I_HEAD;
     } else {
         flush_block(s);
     }

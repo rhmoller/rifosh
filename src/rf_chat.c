@@ -129,6 +129,8 @@ void rf_chat_stream_free(struct rf_chat_stream *s)
     rf_buf_free(&s->pending);
     rf_buf_free(&s->reasoning);
     rf_buf_free(&s->content);
+    rf_buf_free(&s->call_name);
+    rf_buf_free(&s->call_args);
     for (uint32_t i = 0; i < s->n_calls; i++) {
         free(s->calls[i].name);
         free(s->calls[i].arguments);
@@ -159,6 +161,43 @@ void rf_chat_stream_call(struct rf_chat_stream *s, const char *name, size_t name
     }
     s->calls[s->n_calls++] =
         (struct rf_chat_tool_call){.name = its_name, .arguments = its_arguments};
+}
+
+bool rf_chat_stream_open_call(struct rf_chat_stream *s, const char *name, size_t n)
+{
+    if (s->n_calls + s->n_streamed >= RF_CHAT_MAX_TOOL_CALLS) {
+        return false;
+    }
+    rf_buf_truncate(&s->call_name, 0);
+    struct rf_buf tmp = {0};
+    rf_buf_append(&tmp, name, n);
+    rf_utf8_drain(&tmp, &s->call_name, true);
+    if (tmp.failed || s->call_name.failed) {
+        s->failed = true;
+    }
+    rf_buf_free(&tmp);
+    s->call_open = true;
+    s->call_started = true;
+    s->call_index = s->n_streamed++;
+    s->call_params = 0;
+    s->call_in_str = false;
+    s->call_escape = false;
+    return true;
+}
+
+void rf_chat_append_escaped(struct rf_buf *out, const char *text, size_t n)
+{
+    if (n == 0) {
+        return;
+    }
+    struct rf_buf quoted = {0};
+    rf_json_write_string(&quoted, text, n);
+    if (quoted.failed) {
+        rf_buf_fail(out);
+    } else if (quoted.length >= 2) {
+        rf_buf_append(out, rf_buf_str(&quoted) + 1, quoted.length - 2);
+    }
+    rf_buf_free(&quoted);
 }
 
 void rf_chat_stream_token(struct rf_chat_stream *s, int32_t id, const char *bytes, size_t n)

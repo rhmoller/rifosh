@@ -68,6 +68,11 @@ static inline size_t plain_begin(const struct rf_chat_prompt *p)
 
 void rf_chat_plain_end(struct rf_chat_prompt *p, size_t from);
 
+/* Opens a streamed tool call with `name` (raw bytes drained to UTF-8); false past the cap. */
+bool rf_chat_stream_open_call(struct rf_chat_stream *s, const char *name, size_t n);
+/* Appends text[0..n) escaped as JSON string content (without surrounding quotes) to out. */
+void rf_chat_append_escaped(struct rf_buf *out, const char *text, size_t n);
+
 /*
  * A chat format: its template (rf_chat_render) and its part of the output stream
  * (rf_chat_stream_init, _token and _finish). A format is a file of its own, which defines

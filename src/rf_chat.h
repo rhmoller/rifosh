@@ -162,6 +162,21 @@ struct rf_chat_stream {
     struct rf_chat_tool_call calls[RF_CHAT_MAX_TOOL_CALLS];
     uint32_t n_calls;
     uint32_t called;
+    /* Set by the caller for streamed chat responses: tool calls stream their name and
+     * arguments incrementally into call_name / call_args as tokens arrive instead of waiting
+     * for the whole call to finish in calls[]. The caller clears call_started and call_args
+     * as it sends them. */
+    bool stream_calls;
+    bool call_open;
+    bool call_started;
+    int call_sub;
+    uint32_t call_index;
+    uint32_t n_streamed;
+    uint32_t call_params;
+    bool call_in_str;
+    bool call_escape;
+    struct rf_buf call_name;
+    struct rf_buf call_args;
     bool done; /* the turn ended: stop generating */
     /* A tool call was lost to memory: what the stream holds is not the model's whole output,
      * and must not pass for it. */

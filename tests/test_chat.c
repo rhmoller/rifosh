@@ -859,6 +859,142 @@ RF_TEST(nemochonk_odd_calls_reach_the_client_as_text)
     rf_chat_stream_free(&s);
 }
 
+/* Reassembles streamed tool-call deltas (stream_calls = true) into name[] and args[] arrays. */
+struct streamed_calls {
+    struct rf_buf name[4];
+    struct rf_buf args[4];
+    uint32_t chunks[4];
+    uint32_t count;
+};
+
+static void drain_streamed(struct rf_chat_stream *s, struct streamed_calls *out)
+{
+    if (!s->call_started && s->call_args.length == 0) {
+        return;
+    }
+    const uint32_t i = s->call_index;
+    if (i >= 4) {
+        RF_CHECK(i < 4);
+        return;
+    }
+    if (i >= out->count) {
+        out->count = i + 1;
+    }
+    if (s->call_started) {
+        rf_buf_append(&out->name[i], rf_buf_str(&s->call_name), s->call_name.length);
+        s->call_started = false;
+    }
+    if (s->call_args.length > 0) {
+        rf_buf_append(&out->args[i], rf_buf_str(&s->call_args), s->call_args.length);
+        rf_buf_truncate(&s->call_args, 0);
+        out->chunks[i]++;
+    }
+}
+
+static void streamed_calls_free(struct streamed_calls *out)
+{
+    for (uint32_t i = 0; i < 4; i++) {
+        rf_buf_free(&out->name[i]);
+        rf_buf_free(&out->args[i]);
+    }
+}
+
+RF_TEST(stream_calls_emit_arguments_incrementally_in_every_format)
+{
+    /* NemoChonk: opens on '{', streams each token, falls back on non-object */
+    struct rf_chat_stream s;
+    struct streamed_calls got = {0};
+    rf_chat_stream_init(&s, &nemochonk, nullptr);
+    s.stream_calls = true;
+    special(&s, N_CALL);
+    word(&s, "write_file");
+    special(&s, N_ARGS);
+    word(&s, "{\"path\":\"a.html\",");
+    drain_streamed(&s, &got);
+    RF_CHECK_UINT_EQ(got.count, 1);
+    RF_CHECK_STR_EQ(rf_buf_str(&got.name[0]), "write_file");
+    RF_CHECK(got.args[0].length > 0);
+    word(&s, "\"content\":\"hi\"}");
+    drain_streamed(&s, &got);
+    RF_CHECK(got.chunks[0] >= 2);
+    special(&s, N_CALL);
+    drain_streamed(&s, &got);
+    word(&s, "bad");
+    special(&s, N_ARGS);
+    word(&s, "[1,2]");
+    drain_streamed(&s, &got);
+    special(&s, N_CALL);
+    drain_streamed(&s, &got);
+    word(&s, "ping");
+    special(&s, N_ARGS);
+    word(&s, "{}");
+    drain_streamed(&s, &got);
+    special(&s, N_EOS);
+    drain_streamed(&s, &got);
+    RF_CHECK_UINT_EQ(got.count, 2);
+    RF_CHECK_STR_EQ(rf_buf_str(&got.args[0]), "{\"path\":\"a.html\",\"content\":\"hi\"}");
+    RF_CHECK_STR_EQ(rf_buf_str(&got.name[1]), "ping");
+    RF_CHECK_STR_EQ(rf_buf_str(&got.args[1]), "{}");
+    RF_CHECK_STR_EQ(rf_buf_str(&s.content), "[TOOL_CALLS]bad[ARGS][1,2]");
+    rf_chat_stream_free(&s);
+    streamed_calls_free(&got);
+
+    /* Qwen4: streams string parameters token-by-token, parses non-string parameters as JSON */
+    static const char qwen_req[] =
+        "{\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"write_file\","
+        "\"parameters\":{\"type\":\"object\",\"properties\":{"
+        "\"body\":{\"type\":\"string\"},\"n\":{\"type\":\"integer\"}}}}}]}";
+    struct rf_json_doc doc;
+    RF_REQUIRE(rf_json_parse(qwen_req, sizeof qwen_req - 1, &doc, nullptr, 0));
+    got = (struct streamed_calls){0};
+    rf_chat_stream_init(&s, &qwen4, doc.root);
+    s.stream_calls = true;
+    special(&s, Q_THINK_END);
+    special(&s, Q_CALL);
+    word(&s, "\n<function=write_file>\n<parameter=body>\n");
+    drain_streamed(&s, &got);
+    RF_CHECK_UINT_EQ(got.count, 1);
+    RF_CHECK_STR_EQ(rf_buf_str(&got.name[0]), "write_file");
+    word(&s, "line one with \"quotes\" and some padding text\n");
+    drain_streamed(&s, &got);
+    const uint32_t mid_chunks = got.chunks[0];
+    RF_CHECK(mid_chunks >= 2);
+    word(&s, "line two\n</parameter>\n<parameter=n>\n42\n</parameter>\n</function>\n");
+    drain_streamed(&s, &got);
+    special(&s, Q_CALL_END);
+    drain_streamed(&s, &got);
+    special(&s, Q_IM_END);
+    drain_streamed(&s, &got);
+    RF_CHECK_STR_EQ(rf_buf_str(&got.args[0]),
+                    "{\"body\":\"line one with \\\"quotes\\\" and some padding text\\nline two\","
+                    "\"n\":42}");
+    rf_chat_stream_free(&s);
+    rf_json_free(&doc);
+    streamed_calls_free(&got);
+
+    /* Inkling: streams inner args object without trailing outer '}' */
+    got = (struct streamed_calls){0};
+    rf_chat_stream_init(&s, &specials, nullptr);
+    s.stream_calls = true;
+    special(&s, HEADER);
+    word(&s, "edit");
+    special(&s, TOOL);
+    word(&s, "{\"name\":\"edit\",\"args\":{\"a\":\"{hi}\",");
+    drain_streamed(&s, &got);
+    RF_CHECK_UINT_EQ(got.count, 1);
+    RF_CHECK_STR_EQ(rf_buf_str(&got.name[0]), "edit");
+    word(&s, "\"b\":1}}");
+    drain_streamed(&s, &got);
+    special(&s, END);
+    drain_streamed(&s, &got);
+    special(&s, EOS);
+    drain_streamed(&s, &got);
+    RF_CHECK(got.chunks[0] >= 2);
+    RF_CHECK_STR_EQ(rf_buf_str(&got.args[0]), "{\"a\":\"{hi}\",\"b\":1}");
+    rf_chat_stream_free(&s);
+    streamed_calls_free(&got);
+}
+
 /* ------------------------------------------------ stop strings */
 
 static const char *feed_all(struct rf_stop *st, const char *const *pieces, size_t n,

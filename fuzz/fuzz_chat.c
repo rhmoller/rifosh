@@ -90,6 +90,32 @@ static void stream(const uint8_t *data, size_t size, const struct rf_chat_specia
     rf_chat_stream_free(&s);
 }
 
+static void stream_live(const uint8_t *data, size_t size, const struct rf_chat_specials *sp,
+                        const struct rf_json *request)
+{
+    struct rf_chat_stream s;
+    rf_chat_stream_init(&s, sp, request);
+    s.stream_calls = true;
+    size_t reasoning = 0;
+    size_t content = 0;
+    for (size_t i = 0; i < size; i++) {
+        const char byte = (char)data[i];
+        rf_chat_stream_token(&s, data[i] < 8 ? (int32_t)data[i] : 1000, &byte, data[i] < 8 ? 0 : 1);
+        FUZZ_ASSERT(valid_utf8(&s.reasoning, reasoning) && valid_utf8(&s.content, content));
+        FUZZ_ASSERT(valid_utf8(&s.call_name, 0) && valid_utf8(&s.call_args, 0));
+        FUZZ_ASSERT(s.n_streamed <= RF_CHAT_MAX_TOOL_CALLS);
+        reasoning = s.reasoning.length;
+        content = s.content.length;
+        s.call_started = false;
+        rf_buf_truncate(&s.call_args, 0);
+    }
+    rf_chat_stream_finish(&s);
+    FUZZ_ASSERT(valid_utf8(&s.reasoning, reasoning) && valid_utf8(&s.content, content));
+    FUZZ_ASSERT(valid_utf8(&s.call_name, 0) && valid_utf8(&s.call_args, 0));
+    FUZZ_ASSERT(s.n_streamed <= RF_CHAT_MAX_TOOL_CALLS);
+    rf_chat_stream_free(&s);
+}
+
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 {
     static const struct rf_chat_specials inkling = {
@@ -115,8 +141,11 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     render(data, size);
     stream(data, size, &inkling, nullptr);
     stream(data, size, &nemochonk, nullptr);
+    stream_live(data, size, &inkling, nullptr);
+    stream_live(data, size, &nemochonk, nullptr);
     if (rf_json_parse(request, sizeof request - 1, &doc, nullptr, 0)) {
         stream(data, size, &qwen4, doc.root);
+        stream_live(data, size, &qwen4, doc.root);
         rf_json_free(&doc);
     }
     return 0;

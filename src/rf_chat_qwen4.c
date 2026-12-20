@@ -890,9 +890,186 @@ static bool parse_call(struct rf_chat_stream *s, const char *t, size_t n)
     return ok;
 }
 
+enum {
+    Q_HEAD = 0,     /* waiting for <function=NAME> */
+    Q_NEXT = 1,     /* waiting for <parameter=P> or </function> */
+    Q_STR_VAL = 2,  /* streaming a string parameter's value until </parameter> */
+    Q_RAW_VAL = 3,  /* buffering a non-string parameter's value until </parameter> */
+    Q_DONE = 4,     /* saw </function>, waiting for </tool_call> */
+    Q_FALLBACK = 5, /* malformed before <function=...>, fall back to content */
+};
+
+static void consume_buf(struct rf_buf *b, size_t k)
+{
+    if (k == 0 || b->data == nullptr) {
+        return;
+    }
+    const size_t rest = k < b->length ? b->length - k : 0;
+    if (rest > 0) {
+        memmove(b->data, b->data + k, rest);
+    }
+    rf_buf_truncate(b, rest);
+}
+
+static size_t find_tag(const char *p, size_t n, const char *tag)
+{
+    const size_t k = strlen(tag);
+    for (size_t i = 0; i + k <= n; i++) {
+        if (memcmp(p + i, tag, k) == 0) {
+            return i;
+        }
+    }
+    return SIZE_MAX;
+}
+
+static bool q_step_head(struct rf_chat_stream *s)
+{
+    const char *p = rf_buf_str(&s->json);
+    const size_t ws = space_before(p, s->json.length);
+    const size_t rem = s->json.length - ws;
+    static const char open[] = "<function=";
+    const size_t open_len = sizeof open - 1;
+    if (rem == 0) {
+        return false;
+    }
+    if (rem < open_len) {
+        if (memcmp(p + ws, open, rem) != 0) {
+            s->call_sub = Q_FALLBACK;
+        }
+        return false;
+    }
+    if (memcmp(p + ws, open, open_len) != 0) {
+        s->call_sub = Q_FALLBACK;
+        return false;
+    }
+    const size_t gt = find_tag(p + ws + open_len, rem - open_len, ">");
+    if (gt == SIZE_MAX) {
+        return false;
+    }
+    if (!rf_chat_stream_open_call(s, p + ws + open_len, gt)) {
+        s->call_sub = Q_FALLBACK;
+        return false;
+    }
+    rf_buf_append_char(&s->call_args, '{');
+    consume_buf(&s->json, ws + open_len + gt + 1);
+    s->call_sub = Q_NEXT;
+    return true;
+}
+
+static bool q_step_next(struct rf_chat_stream *s)
+{
+    const char *p = rf_buf_str(&s->json);
+    consume_buf(&s->json, space_before(p, s->json.length));
+    p = rf_buf_str(&s->json);
+    const size_t n = s->json.length;
+    if (n == 0) {
+        return false;
+    }
+    static const char end_fn[] = "</function>";
+    if (n >= sizeof end_fn - 1 && memcmp(p, end_fn, sizeof end_fn - 1) == 0) {
+        rf_buf_append_char(&s->call_args, '}');
+        consume_buf(&s->json, sizeof end_fn - 1);
+        s->call_sub = Q_DONE;
+        return false;
+    }
+    static const char open_p[] = "<parameter=";
+    const size_t open_len = sizeof open_p - 1;
+    if (n < open_len || memcmp(p, open_p, open_len) != 0) {
+        return false;
+    }
+    const size_t gt = find_tag(p + open_len, n - open_len, ">");
+    if (gt == SIZE_MAX || open_len + gt + 1 == n) {
+        return false; /* wait for the byte after '>' to drop an optional '\n' */
+    }
+    const char *param = p + open_len;
+    const bool is_str =
+        string_parameter(s->tools, rf_buf_str(&s->call_name), s->call_name.length, param, gt);
+    if (s->call_params++ > 0) {
+        rf_buf_append_char(&s->call_args, ',');
+    }
+    rf_json_write_string(&s->call_args, param, gt);
+    rf_buf_append_char(&s->call_args, ':');
+    const size_t after = open_len + gt + 1;
+    consume_buf(&s->json, after + (p[after] == '\n' ? 1 : 0));
+    if (is_str) {
+        rf_buf_append_char(&s->call_args, '"');
+        s->call_sub = Q_STR_VAL;
+    } else {
+        s->call_sub = Q_RAW_VAL;
+    }
+    return true;
+}
+
+static bool q_step_val(struct rf_chat_stream *s, bool as_string)
+{
+    static const char close_p[] = "</parameter>";
+    const size_t close_len = sizeof close_p - 1;
+    const char *p = rf_buf_str(&s->json);
+    const size_t n = s->json.length;
+    const size_t pos = find_tag(p, n, close_p);
+    if (pos != SIZE_MAX) {
+        const size_t val_len = pos > 0 && p[pos - 1] == '\n' ? pos - 1 : pos;
+        if (as_string) {
+            rf_chat_append_escaped(&s->call_args, p, val_len);
+            rf_buf_append_char(&s->call_args, '"');
+        } else {
+            argument_json(&s->call_args, p, val_len, false);
+        }
+        consume_buf(&s->json, pos + close_len);
+        s->call_sub = Q_NEXT;
+        return true;
+    }
+    const size_t keep = close_len + 1; /* hold back "\n</parameter>" */
+    if (as_string && n > keep) {
+        size_t flush = n - keep;
+        while (flush > 0 && (((unsigned char)p[flush]) & 0xC0u) == 0x80u) {
+            flush--;
+        }
+        rf_chat_append_escaped(&s->call_args, p, flush);
+        consume_buf(&s->json, flush);
+    }
+    return false;
+}
+
+static void q_stream_advance(struct rf_chat_stream *s)
+{
+    bool again = true;
+    while (again) {
+        if (s->call_sub == Q_HEAD) {
+            again = q_step_head(s);
+        } else if (s->call_sub == Q_NEXT) {
+            again = q_step_next(s);
+        } else if (s->call_sub == Q_STR_VAL || s->call_sub == Q_RAW_VAL) {
+            again = q_step_val(s, s->call_sub == Q_STR_VAL);
+        } else {
+            again = false;
+        }
+    }
+    if (s->json.failed || s->pending.failed || s->call_args.failed) {
+        s->failed = true;
+    }
+}
+
 /* A <tool_call> ended (by </tool_call>, or cut short): a call, or its text as content. */
 static void end_call(struct rf_chat_stream *s, bool closed)
 {
+    if (s->stream_calls) {
+        rf_utf8_drain(&s->pending, &s->json, true);
+        if (s->call_open) {
+            if (closed) {
+                q_stream_advance(s);
+            }
+            if (s->json.failed || s->pending.failed || s->call_args.failed) {
+                s->failed = true;
+            }
+            s->call_open = false;
+            s->call_sub = Q_HEAD;
+            rf_buf_truncate(&s->json, 0);
+            rf_buf_truncate(&s->pending, 0);
+            return;
+        }
+        s->call_sub = Q_HEAD;
+    }
     struct rf_buf text = {0};
     rf_utf8_drain(&s->json, &text, true);
     if (!closed || !parse_call(s, rf_buf_str(&text), text.length)) {
@@ -945,6 +1122,7 @@ static void qwen4_token(struct rf_chat_stream *s, int32_t id, const char *bytes,
             s->state = TEXT;
         } else {
             s->state = CALL;
+            s->call_sub = Q_HEAD;
         }
     } else if (id == s->sp.call_end) {
         if (s->state == CALL) {
@@ -952,7 +1130,13 @@ static void qwen4_token(struct rf_chat_stream *s, int32_t id, const char *bytes,
             s->state = TEXT;
         }
     } else if (s->state == CALL) {
-        rf_buf_append(&s->json, bytes, n);
+        if (s->stream_calls) {
+            rf_buf_append(&s->pending, bytes, n);
+            rf_utf8_drain(&s->pending, &s->json, false);
+            q_stream_advance(s);
+        } else {
+            rf_buf_append(&s->json, bytes, n);
+        }
     } else {
         feed_text(s, bytes, n, false);
     }

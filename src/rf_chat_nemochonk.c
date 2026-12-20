@@ -471,6 +471,18 @@ enum {
  * as it came. Without the memory to read it, the stream fails. */
 static void end_call(struct rf_chat_stream *s)
 {
+    if (s->call_open) {
+        rf_utf8_drain(&s->pending, &s->call_args, true);
+        if (s->pending.failed || s->call_args.failed) {
+            s->failed = true;
+        }
+        s->call_open = false;
+        s->call_sub = 0;
+        rf_buf_truncate(&s->name, 0);
+        rf_buf_truncate(&s->json, 0);
+        rf_buf_truncate(&s->pending, 0);
+        return;
+    }
     struct rf_buf text = {0};
     rf_utf8_drain(&s->json, &text, true);
     struct rf_json_doc doc;
@@ -540,10 +552,51 @@ static bool special(struct rf_chat_stream *s, int32_t id)
         }
     } else if (id == s->sp.args && s->state == NAME) {
         s->state = ARGS;
+        s->call_sub = 0;
     } else {
         return false;
     }
     return true;
+}
+
+static bool is_space(char c)
+{
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
+/* Streams NemoChonk ARGS tokens once the first non-space byte proves it is a JSON object. */
+static void stream_args(struct rf_chat_stream *s, const char *bytes, size_t n)
+{
+    if (s->call_open) {
+        rf_buf_append(&s->pending, bytes, n);
+        rf_utf8_drain(&s->pending, &s->call_args, false);
+        if (s->pending.failed || s->call_args.failed) {
+            s->failed = true;
+        }
+        return;
+    }
+    rf_buf_append(&s->json, bytes, n);
+    if (s->call_sub != 0) {
+        return;
+    }
+    const char *p = rf_buf_str(&s->json);
+    size_t i = 0;
+    while (i < s->json.length && is_space(p[i])) {
+        i++;
+    }
+    if (i == s->json.length) {
+        return;
+    }
+    if (p[i] == '{' && rf_chat_stream_open_call(s, rf_buf_str(&s->name), s->name.length)) {
+        rf_buf_append(&s->pending, p + i, s->json.length - i);
+        rf_utf8_drain(&s->pending, &s->call_args, false);
+        if (s->pending.failed || s->call_args.failed) {
+            s->failed = true;
+        }
+        rf_buf_truncate(&s->json, 0);
+    } else {
+        s->call_sub = 1; /* not a JSON object (or past the cap): fall back on end_call */
+    }
 }
 
 static void nemochonk_begin(struct rf_chat_stream *s, const struct rf_json *request)
@@ -562,7 +615,11 @@ static void nemochonk_token(struct rf_chat_stream *s, int32_t id, const char *by
         rf_buf_append(&s->name, bytes, n);
         break;
     case ARGS:
-        rf_buf_append(&s->json, bytes, n);
+        if (s->stream_calls) {
+            stream_args(s, bytes, n);
+        } else {
+            rf_buf_append(&s->json, bytes, n);
+        }
         break;
     case THINK:
         rf_buf_append(&s->pending, bytes, n);
