@@ -390,8 +390,10 @@ RF_TEST(tool_choice_enforces_call_across_all_three_formats)
     rf_constraint_accept(qc, (int32_t)tv.tok_get_weather);
     RF_CHECK(token_allowed(qc, (int32_t)tv.tok_gt_nl));
     rf_constraint_accept(qc, (int32_t)tv.tok_gt_nl);
-    /* In tool body: premature EOS disallowed, body + </tool_call> allowed */
+    /* In tool body: premature EOS and </tool_call> disallowed until required city + </function> */
     RF_CHECK(!token_allowed(qc, SP_IM_END));
+    RF_CHECK(!token_allowed(qc, SP_CALL_END));
+    RF_CHECK(feed_ascii(qc, "<parameter=city>\nOslo\n</parameter>\n</function>\n"));
     RF_CHECK(token_allowed(qc, SP_CALL_END));
     rf_constraint_accept(qc, SP_CALL_END);
     RF_CHECK(token_allowed(qc, SP_IM_END));
@@ -443,5 +445,131 @@ RF_TEST(tool_choice_enforces_call_across_all_three_formats)
     RF_CHECK(bad == nullptr);
 
     rf_json_free(&tdoc);
+    rf_vocab_index_free(&tv.idx);
+}
+
+RF_TEST(qwen4_tool_parameters_enforce_schema_and_roundtrip)
+{
+    struct test_vocab tv;
+    build_test_vocab(&tv);
+    static const char req_text[] =
+        "{\"tools\":["
+        "{\"type\":\"function\",\"function\":{\"name\":\"search\",\"strict\":true,"
+        "\"parameters\":{\"type\":\"object\",\"properties\":{"
+        "\"query\":{\"type\":\"string\"},"
+        "\"mode\":{\"type\":\"string\",\"enum\":[\"fast\",\"slow\"]},"
+        "\"limit\":{\"type\":\"integer\"},"
+        "\"exact\":{\"type\":\"boolean\"},"
+        "\"ids\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"},\"minItems\":1,\"maxItems\":"
+        "2}"
+        "},\"required\":[\"query\",\"mode\",\"limit\"]}}},"
+        "{\"type\":\"function\",\"function\":{\"name\":\"ping\","
+        "\"parameters\":{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}}}"
+        "]}";
+    struct rf_json_doc rdoc = {0};
+    RF_REQUIRE(rf_json_parse(req_text, sizeof req_text - 1, &rdoc, nullptr, 0));
+    const struct rf_json *tools = rf_json_get(rdoc.root, "tools");
+    const struct rf_chat_specials qsp = qwen_sp();
+    char err[128] = "";
+
+    /* 1. Full schema enforcement + round-trip into Qwen4 chat stream parser */
+    struct rf_constraint *c = nullptr;
+    RF_REQUIRE(rf_constraint_create_tool(&tv.idx, &qsp, SP_IM_END, false, tools, "search", 6, &c,
+                                         err, sizeof err));
+    RF_CHECK(token_allowed(c, SP_CALL));
+    rf_constraint_accept(c, SP_CALL);
+    RF_CHECK(feed_ascii(c, "\n<function=search>\n"));
+
+    /* Cannot close function before required params, nor emit unknown param */
+    RF_CHECK(feed_ascii(c, "<"));
+    RF_CHECK(!token_allowed(c, tok_of_char('/'))); /* cannot emit </function> yet */
+    RF_CHECK(feed_ascii(c, "parameter="));
+    RF_CHECK(!token_allowed(c, tok_of_char('z'))); /* unknown param rejected under strict */
+
+    /* String param allows '<' inside value, closes only on </parameter> */
+    RF_CHECK(feed_ascii(c, "query>\na < b & c\n</parameter>\n"));
+
+    /* Duplicate parameter rejected */
+    RF_CHECK(feed_ascii(c, "<parameter="));
+    RF_CHECK(!token_allowed(c, tok_of_char('q')));
+
+    /* String enum enforced unquoted with optional newlines */
+    RF_CHECK(feed_ascii(c, "mode>\n"));
+    RF_CHECK(token_allowed(c, tok_of_char('f')));
+    RF_CHECK(token_allowed(c, tok_of_char('s')));
+    RF_CHECK(!token_allowed(c, tok_of_char('x')));
+    RF_CHECK(feed_ascii(c, "fast\n</parameter>\n"));
+
+    /* Still missing required "limit": cannot close function yet */
+    RF_CHECK(feed_ascii(c, "<"));
+    RF_CHECK(!token_allowed(c, tok_of_char('/')));
+
+    /* Integer parameter: rejects non-digits and floats */
+    RF_CHECK(feed_ascii(c, "parameter=limit>\n"));
+    RF_CHECK(!token_allowed(c, tok_of_char('a')));
+    RF_CHECK(feed_ascii(c, "42"));
+    RF_CHECK(!token_allowed(c, tok_of_char('.'))); /* integer, not float */
+    RF_CHECK(feed_ascii(c, "\n</parameter>\n"));
+
+    /* Optional boolean + bounded array of integers */
+    RF_CHECK(feed_ascii(c, "<parameter=exact>\ntrue\n</parameter>\n"));
+    RF_CHECK(feed_ascii(c, "<parameter=ids>\n[1,2]\n</parameter>\n"));
+
+    /* Close function -> only </tool_call> allowed -> turn end */
+    RF_CHECK(feed_ascii(c, "</function>\n"));
+    RF_CHECK(!token_allowed(c, SP_IM_END));
+    RF_CHECK(token_allowed(c, SP_CALL_END));
+    rf_constraint_accept(c, SP_CALL_END);
+    RF_CHECK(token_allowed(c, SP_IM_END));
+    rf_constraint_free(c);
+
+    /* Verify that exact XML parses back via rf_chat_stream_token into valid typed JSON args */
+    static const char body[] = "\n<function=search>\n"
+                               "<parameter=query>\na < b & c\n</parameter>\n"
+                               "<parameter=mode>\nfast\n</parameter>\n"
+                               "<parameter=limit>\n42\n</parameter>\n"
+                               "<parameter=exact>\ntrue\n</parameter>\n"
+                               "<parameter=ids>\n[1,2]\n</parameter>\n"
+                               "</function>\n";
+    struct rf_chat_stream s = {0};
+    rf_chat_stream_init(&s, &qsp, rdoc.root);
+    rf_chat_stream_token(&s, SP_CALL, "", 0);
+    rf_chat_stream_token(&s, 1000, body, sizeof body - 1);
+    rf_chat_stream_token(&s, SP_CALL_END, "", 0);
+    rf_chat_stream_finish(&s);
+    RF_REQUIRE(s.n_calls == 1);
+    RF_CHECK_STR_EQ(s.calls[0].name, "search");
+    struct rf_json_doc adoc = {0};
+    RF_REQUIRE(
+        rf_json_parse(s.calls[0].arguments, strlen(s.calls[0].arguments), &adoc, nullptr, 0));
+    const struct rf_json *q = rf_json_get(adoc.root, "query");
+    const struct rf_json *md = rf_json_get(adoc.root, "mode");
+    const struct rf_json *lim = rf_json_get(adoc.root, "limit");
+    const struct rf_json *ex = rf_json_get(adoc.root, "exact");
+    const struct rf_json *ids = rf_json_get(adoc.root, "ids");
+    RF_CHECK(q != nullptr && q->type == RF_JSON_STRING && strcmp(q->text, "a < b & c") == 0);
+    RF_CHECK(md != nullptr && md->type == RF_JSON_STRING && strcmp(md->text, "fast") == 0);
+    RF_CHECK(lim != nullptr && lim->type == RF_JSON_NUMBER && lim->number == 42.0);
+    RF_CHECK(ex != nullptr && ex->type == RF_JSON_TRUE);
+    RF_CHECK(ids != nullptr && ids->type == RF_JSON_ARRAY && ids->count == 2);
+    rf_json_free(&adoc);
+    rf_chat_stream_free(&s);
+
+    /* 2. Zero-parameter strict tool: only </function> allowed after header */
+    struct rf_constraint *pc = nullptr;
+    RF_REQUIRE(rf_constraint_create_tool(&tv.idx, &qsp, SP_IM_END, false, tools, "ping", 4, &pc,
+                                         err, sizeof err));
+    rf_constraint_accept(pc, SP_CALL);
+    RF_CHECK(feed_ascii(pc, "\n<function=ping>\n"));
+    RF_CHECK(feed_ascii(pc, "<"));
+    RF_CHECK(!token_allowed(pc, tok_of_char('p'))); /* no parameters allowed */
+    RF_CHECK(token_allowed(pc, tok_of_char('/')));  /* only </function> */
+    RF_CHECK(feed_ascii(pc, "/function>\n"));
+    RF_CHECK(token_allowed(pc, SP_CALL_END));
+    rf_constraint_accept(pc, SP_CALL_END);
+    RF_CHECK(token_allowed(pc, SP_IM_END));
+    rf_constraint_free(pc);
+
+    rf_json_free(&rdoc);
     rf_vocab_index_free(&tv.idx);
 }

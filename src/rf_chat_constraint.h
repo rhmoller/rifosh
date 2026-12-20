@@ -51,7 +51,8 @@ struct rf_constraint;
  * Builds a tool_choice constraint for "required" (forced_name == nullptr) or a specific named
  * function (forced_name != nullptr, forced_len bytes). Validates that `tools` is a non-empty
  * array and (when forced_name is set) contains that tool; compiles each tool's parameters JSON
- * schema for JSON-argument formats (Inkling, NemoChonk). Returns false with a message in error.
+ * schema for every chat format (Inkling JSON wrapper, NemoChonk [ARGS] JSON, and Qwen4 XML
+ * <parameter=NAME>...</parameter> blocks). Returns false with a message in error.
  */
 [[nodiscard]] bool rf_constraint_create_tool(const struct rf_vocab_index *vocab,
                                              const struct rf_chat_specials *sp, int32_t eos,

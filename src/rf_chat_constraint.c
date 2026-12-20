@@ -23,6 +23,7 @@ enum : uint8_t {
     TOK_SPECIAL = 1U << 0,
     TOK_STR_SAFE = 1U << 1, /* non-empty, no '"', no '\\', no byte < 0x20 */
     TOK_WS = 1U << 2,       /* non-empty, every byte is JSON whitespace */
+    TOK_XML_SAFE = 1U << 3, /* non-empty, no '<' */
 };
 
 static bool is_json_ws(unsigned char ch)
@@ -37,6 +38,7 @@ static uint8_t classify_token(const char *s, size_t n)
     }
     bool str_safe = true;
     bool all_ws = true;
+    bool xml_safe = true;
     for (size_t i = 0; i < n; i++) {
         const unsigned char ch = (unsigned char)s[i];
         if (ch < 0x20U || ch == '"' || ch == '\\') {
@@ -45,6 +47,9 @@ static uint8_t classify_token(const char *s, size_t n)
         if (!is_json_ws(ch)) {
             all_ws = false;
         }
+        if (ch == '<') {
+            xml_safe = false;
+        }
     }
     uint8_t f = 0;
     if (str_safe) {
@@ -52,6 +57,9 @@ static uint8_t classify_token(const char *s, size_t n)
     }
     if (all_ws) {
         f |= TOK_WS;
+    }
+    if (xml_safe) {
+        f |= TOK_XML_SAFE;
     }
     return f;
 }
@@ -1272,6 +1280,33 @@ enum wrap_phase : uint8_t {
     WP_END,       /* content complete: allow only turn-end / EOS */
 };
 
+/* ---------------------------------------------------------------- Qwen4 XML parameter NFA */
+
+enum qxml_phase : uint8_t {
+    QX_NEXT = 0,    /* whitespace, then '<' -> QX_OPEN_TAG */
+    QX_OPEN_TAG,    /* matching "<parameter=" or "</function>" after '<' */
+    QX_KEY,         /* reading parameter name until '>' */
+    QX_STR_VAL,     /* free raw text until "</parameter>" */
+    QX_STR_ENUM,    /* unquoted string enum/const literal until optional '\n' + "</parameter>" */
+    QX_JSON_VAL,    /* JSON schema value in jf until optional ws + "</parameter>" */
+    QX_CLOSE_PARAM, /* matching "</parameter>" after '<' */
+    QX_DONE,        /* after "</function>", only whitespace + special </tool_call> */
+};
+
+struct qxml_state {
+    enum qxml_phase phase;
+    uint16_t obj_node; /* SC_OBJECT node of the tool's parameters (0 if unconstrained) */
+    uint16_t val_node; /* current parameter's schema node */
+    uint64_t seen_mask;
+    bool closing;      /* QX_OPEN_TAG: true = "</function>", false = "<parameter=" */
+    bool saw_lead_nl;  /* QX_STR_ENUM: optional '\n' right after '>' */
+    bool saw_trail_nl; /* QX_STR_ENUM: optional '\n' right before "</parameter>" */
+    uint8_t tag_pos;
+    uint8_t key_len;
+    char key_buf[J_MAX_KEY];
+    struct jfrontier jf;
+};
+
 struct tool_spec {
     char name[MAX_TOOL_NAME];
     size_t name_len;
@@ -1289,6 +1324,7 @@ struct rf_constraint {
     struct schema_prog prog;
     uint16_t root_node;
     struct jfrontier jf;
+    struct qxml_state qxml;
 
     struct tool_spec tools[MAX_TOOLS];
     size_t n_tools;
@@ -1489,6 +1525,9 @@ static void add_tool_entry(struct rf_constraint *c, struct compile_ctx *cc, cons
         return;
     }
     const struct rf_json *params = rf_json_get(holder, "parameters");
+    const struct rf_json *strict = rf_json_get(holder, "strict");
+    const bool prev_strict = cc->strict_default;
+    cc->strict_default = strict != nullptr && strict->type == RF_JSON_TRUE;
     cc->root = params;
     uint16_t args_node = 0;
     if (params != nullptr && params->type == RF_JSON_OBJECT) {
@@ -1496,6 +1535,7 @@ static void add_tool_entry(struct rf_constraint *c, struct compile_ctx *cc, cons
     } else {
         args_node = alloc_node(cc, SC_OBJECT);
     }
+    cc->strict_default = prev_strict;
     if (c->sp.format == RF_CHAT_INKLING && cc->ok) {
         args_node = build_inkling_tool_schema(cc, name->text, name->length, args_node);
     }
@@ -1724,10 +1764,444 @@ static void mask_ink_hdr_phase(const struct rf_constraint *c, float *logits)
     }
 }
 
+/* Decodes a JSON string literal ("...") into raw bytes (up to out_cap). False if not a simple
+ * JSON string literal (e.g. non-string, \uXXXX escape, or longer than out_cap). */
+static bool decode_json_string_lit(const char *src, size_t len, char *out, size_t out_cap,
+                                   size_t *out_len)
+{
+    if (len < 2 || src[0] != '"' || src[len - 1] != '"') {
+        return false;
+    }
+    size_t j = 0;
+    for (size_t i = 1; i + 1 < len; i++) {
+        char ch = src[i];
+        if (ch == '\\') {
+            if (i + 2 >= len) {
+                return false;
+            }
+            const char esc = src[++i];
+            switch (esc) {
+            case '"':
+            case '\\':
+            case '/':
+                ch = esc;
+                break;
+            case 'b':
+                ch = '\b';
+                break;
+            case 'f':
+                ch = '\f';
+                break;
+            case 'n':
+                ch = '\n';
+                break;
+            case 'r':
+                ch = '\r';
+                break;
+            case 't':
+                ch = '\t';
+                break;
+            default:
+                return false;
+            }
+        }
+        if (j >= out_cap) {
+            return false;
+        }
+        out[j++] = ch;
+    }
+    *out_len = j;
+    return true;
+}
+
+/* Follows single-branch $ref unions to the underlying schema node. */
+static uint16_t unwrap_single_union(const struct schema_prog *p, uint16_t node)
+{
+    for (uint32_t d = 0; d < J_MAX_DEPTH; d++) {
+        const struct schema_node *nd = &p->nodes[node];
+        if (nd->kind == SC_UNION && nd->child_count == 1) {
+            node = p->children[nd->child_start];
+        } else {
+            break;
+        }
+    }
+    return node;
+}
+
+/* True if node (or any branch of a union) accepts arbitrary raw strings (SC_STRING or SC_ANY). */
+static bool qxml_node_allows_raw_string(const struct schema_prog *p, uint16_t root)
+{
+    uint16_t stack[64];
+    size_t sp = 0;
+    stack[sp++] = root;
+    uint32_t visited = 0;
+    while (sp > 0 && visited < MAX_NODES) {
+        const uint16_t node = stack[--sp];
+        visited++;
+        const struct schema_node *nd = &p->nodes[node];
+        if (nd->kind == SC_ANY || nd->kind == SC_STRING) {
+            return true;
+        }
+        if (nd->kind == SC_UNION) {
+            for (uint16_t i = 0; i < nd->child_count && sp < sizeof stack / sizeof stack[0]; i++) {
+                stack[sp++] = p->children[nd->child_start + i];
+            }
+        }
+    }
+    return false;
+}
+
+/* True if node is a single decodable JSON-string SC_LITERAL or a union of them. */
+static bool qxml_node_is_string_enum(const struct schema_prog *p, uint16_t node)
+{
+    node = unwrap_single_union(p, node);
+    const struct schema_node *nd = &p->nodes[node];
+    char tmp[J_MAX_KEY];
+    size_t len = 0;
+    if (nd->kind == SC_LITERAL) {
+        return decode_json_string_lit(rf_buf_str(&p->strings) + nd->lit_off, nd->lit_len, tmp,
+                                      sizeof tmp, &len);
+    }
+    if (nd->kind != SC_UNION || nd->child_count == 0) {
+        return false;
+    }
+    for (uint16_t i = 0; i < nd->child_count; i++) {
+        const struct schema_node *ch =
+            &p->nodes[unwrap_single_union(p, p->children[nd->child_start + i])];
+        if (ch->kind != SC_LITERAL || !decode_json_string_lit(rf_buf_str(&p->strings) + ch->lit_off,
+                                                              ch->lit_len, tmp, sizeof tmp, &len)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool qxml_str_enum_match(const struct schema_prog *p, uint16_t node, const char *buf,
+                                size_t n, bool *exact)
+{
+    if (exact != nullptr) {
+        *exact = false;
+    }
+    node = unwrap_single_union(p, node);
+    const struct schema_node *nd = &p->nodes[node];
+    uint16_t one = node;
+    const uint16_t *kids = nd->kind == SC_UNION ? &p->children[nd->child_start] : &one;
+    const uint16_t count = nd->kind == SC_UNION ? nd->child_count : 1;
+    bool any = false;
+    for (uint16_t i = 0; i < count; i++) {
+        const struct schema_node *ch = &p->nodes[unwrap_single_union(p, kids[i])];
+        char dec[J_MAX_KEY];
+        size_t dlen = 0;
+        if (!decode_json_string_lit(rf_buf_str(&p->strings) + ch->lit_off, ch->lit_len, dec,
+                                    sizeof dec, &dlen)) {
+            continue;
+        }
+        if (n <= dlen && memcmp(dec, buf, n) == 0) {
+            any = true;
+            if (n == dlen && exact != nullptr) {
+                *exact = true;
+            }
+        }
+    }
+    return any;
+}
+
+static bool qxml_more_params_allowed(const struct schema_prog *p, const struct qxml_state *q)
+{
+    if (q->obj_node == 0) {
+        return true;
+    }
+    const struct schema_node *obj = &p->nodes[q->obj_node];
+    if (obj->addl_node >= 0) {
+        return true;
+    }
+    for (uint16_t i = 0; i < obj->prop_count; i++) {
+        if ((q->seen_mask & (1ULL << i)) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool qxml_can_close_fn(const struct schema_prog *p, const struct qxml_state *q)
+{
+    if (q->obj_node == 0) {
+        return true;
+    }
+    const struct schema_node *obj = &p->nodes[q->obj_node];
+    return (q->seen_mask & obj->req_mask) == obj->req_mask;
+}
+
+static bool qxml_key_prefix_ok(const struct schema_prog *p, const struct qxml_state *q,
+                               const char *buf, size_t n)
+{
+    if (q->obj_node == 0) {
+        return true;
+    }
+    const struct schema_node *obj = &p->nodes[q->obj_node];
+    if (obj->addl_node >= 0) {
+        return true;
+    }
+    const char *pool = rf_buf_str(&p->strings);
+    for (uint16_t i = 0; i < obj->prop_count; i++) {
+        if ((q->seen_mask & (1ULL << i)) != 0) {
+            continue;
+        }
+        const struct schema_prop *pr = &p->props[obj->prop_start + i];
+        if (n <= pr->name_len && memcmp(pool + pr->name_off, buf, n) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void qxml_begin_value(const struct schema_prog *p, struct qxml_state *q, uint16_t val_node)
+{
+    q->val_node = val_node;
+    q->tag_pos = 0;
+    q->key_len = 0;
+    q->saw_lead_nl = false;
+    q->saw_trail_nl = false;
+    if (qxml_node_is_string_enum(p, val_node)) {
+        q->phase = QX_STR_ENUM;
+    } else if (qxml_node_allows_raw_string(p, val_node)) {
+        q->phase = QX_STR_VAL;
+    } else {
+        q->phase = QX_JSON_VAL;
+        q->jf.n = 0;
+        struct jstate init = {.cur_node = val_node, .phase = JP_VALUE};
+        expand_value(p, &init, &q->jf);
+    }
+}
+
+static bool qxml_commit_key(const struct schema_prog *p, struct qxml_state *q)
+{
+    if (q->key_len == 0) {
+        return false;
+    }
+    if (q->obj_node == 0) {
+        qxml_begin_value(p, q, 0);
+        return true;
+    }
+    const struct schema_node *obj = &p->nodes[q->obj_node];
+    const char *pool = rf_buf_str(&p->strings);
+    for (uint16_t i = 0; i < obj->prop_count; i++) {
+        const struct schema_prop *pr = &p->props[obj->prop_start + i];
+        if (pr->name_len == q->key_len &&
+            memcmp(pool + pr->name_off, q->key_buf, q->key_len) == 0) {
+            if ((q->seen_mask & (1ULL << i)) != 0) {
+                return false; /* duplicate parameter */
+            }
+            q->seen_mask |= 1ULL << i;
+            qxml_begin_value(p, q, pr->node);
+            return true;
+        }
+    }
+    if (obj->addl_node >= 0) {
+        qxml_begin_value(p, q, (uint16_t)obj->addl_node);
+        return true;
+    }
+    return false;
+}
+
+static bool qxml_step_open_tag(const struct schema_prog *p, struct qxml_state *q, unsigned char ch)
+{
+    static const char open_p[] = "<parameter=";
+    static const char close_fn[] = "</function>";
+    if (q->tag_pos == 1) {
+        if (ch == 'p' && qxml_more_params_allowed(p, q)) {
+            q->closing = false;
+            q->tag_pos = 2;
+            return true;
+        }
+        if (ch == '/' && qxml_can_close_fn(p, q)) {
+            q->closing = true;
+            q->tag_pos = 2;
+            return true;
+        }
+        return false;
+    }
+    const char *want = q->closing ? close_fn : open_p;
+    if (ch != (unsigned char)want[q->tag_pos]) {
+        return false;
+    }
+    q->tag_pos++;
+    if (q->tag_pos == 11) {
+        q->phase = q->closing ? QX_DONE : QX_KEY;
+        q->tag_pos = 0;
+        q->key_len = 0;
+    }
+    return true;
+}
+
+static bool qxml_step_str_enum(const struct schema_prog *p, struct qxml_state *q, unsigned char ch)
+{
+    if (q->key_len == 0 && !q->saw_lead_nl && ch == '\n') {
+        q->saw_lead_nl = true;
+        return true;
+    }
+    bool exact = false;
+    (void)qxml_str_enum_match(p, q->val_node, q->key_buf, q->key_len, &exact);
+    if (exact && ch == '<') {
+        q->phase = QX_CLOSE_PARAM;
+        q->tag_pos = 1;
+        return true;
+    }
+    if (exact && !q->saw_trail_nl && ch == '\n') {
+        q->saw_trail_nl = true;
+        return true;
+    }
+    if (q->saw_trail_nl || (size_t)q->key_len + 1 >= sizeof q->key_buf) {
+        return false;
+    }
+    q->key_buf[q->key_len] = (char)ch;
+    if (!qxml_str_enum_match(p, q->val_node, q->key_buf, (size_t)q->key_len + 1, nullptr)) {
+        return false;
+    }
+    q->key_len++;
+    return true;
+}
+
+static bool qxml_step_key(const struct schema_prog *p, struct qxml_state *q, unsigned char ch)
+{
+    if (ch == '>') {
+        return qxml_commit_key(p, q);
+    }
+    if (ch < 0x20U || ch == '<' || (size_t)q->key_len + 1 >= sizeof q->key_buf) {
+        return false;
+    }
+    q->key_buf[q->key_len] = (char)ch;
+    if (!qxml_key_prefix_ok(p, q, q->key_buf, (size_t)q->key_len + 1)) {
+        return false;
+    }
+    q->key_len++;
+    return true;
+}
+
+static bool qxml_step_close_param(struct qxml_state *q, unsigned char ch, bool strict)
+{
+    static const char close_p[] = "</parameter>";
+    if (ch == (unsigned char)close_p[q->tag_pos]) {
+        q->tag_pos++;
+        if (q->tag_pos == 12) {
+            q->phase = QX_NEXT;
+            q->tag_pos = 0;
+        }
+        return true;
+    }
+    if (strict) {
+        return false;
+    }
+    q->tag_pos = ch == '<' ? 1 : 0;
+    return true;
+}
+
+static bool qxml_step_byte(const struct schema_prog *p, struct qxml_state *q, unsigned char ch)
+{
+    switch (q->phase) {
+    case QX_NEXT:
+        if (is_json_ws(ch)) {
+            return true;
+        }
+        if (ch == '<' && (qxml_more_params_allowed(p, q) || qxml_can_close_fn(p, q))) {
+            q->phase = QX_OPEN_TAG;
+            q->tag_pos = 1;
+            return true;
+        }
+        return false;
+    case QX_OPEN_TAG:
+        return qxml_step_open_tag(p, q, ch);
+    case QX_KEY:
+        return qxml_step_key(p, q, ch);
+    case QX_STR_VAL:
+        return qxml_step_close_param(q, ch, false);
+    case QX_STR_ENUM:
+        return qxml_step_str_enum(p, q, ch);
+    case QX_JSON_VAL: {
+        if (ch == '<' && frontier_can_finish(&q->jf)) {
+            q->phase = QX_CLOSE_PARAM;
+            q->tag_pos = 1;
+            return true;
+        }
+        const char b = (char)ch;
+        return frontier_step_bytes(p, &q->jf, &b, 1, &q->jf);
+    }
+    case QX_CLOSE_PARAM:
+        return qxml_step_close_param(q, ch, true);
+    case QX_DONE:
+        return is_json_ws(ch);
+    }
+    return false;
+}
+
+static bool qxml_step_bytes(const struct schema_prog *p, const struct qxml_state *in, const char *s,
+                            size_t n, struct qxml_state *out)
+{
+    struct qxml_state cur = *in;
+    for (size_t i = 0; i < n; i++) {
+        if (!qxml_step_byte(p, &cur, (unsigned char)s[i])) {
+            return false;
+        }
+    }
+    if (out != nullptr) {
+        *out = cur;
+    }
+    return true;
+}
+
+static void qxml_first_bytes(const struct schema_prog *p, const struct qxml_state *q,
+                             uint64_t mask[4])
+{
+    if (q->phase == QX_JSON_VAL) {
+        frontier_first_bytes(p, &q->jf, mask);
+        if (frontier_can_finish(&q->jf)) {
+            bit_set(mask, '<');
+        }
+        return;
+    }
+    memset(mask, 0, 4 * sizeof mask[0]);
+    for (uint32_t b = 0; b < 256; b++) {
+        struct qxml_state tmp = *q;
+        if (qxml_step_byte(p, &tmp, (unsigned char)b)) {
+            bit_set(mask, (unsigned char)b);
+        }
+    }
+}
+
+static void start_qxml_tool(struct rf_constraint *c, uint16_t args_node)
+{
+    const uint16_t unwrapped = unwrap_single_union(&c->prog, args_node);
+    const uint16_t obj = c->prog.nodes[unwrapped].kind == SC_OBJECT ? unwrapped : 0;
+    c->qxml = (struct qxml_state){.phase = QX_NEXT, .obj_node = obj};
+    c->phase = WP_TOOL_BODY;
+}
+
 static void mask_tool_body_phase(const struct rf_constraint *c, float *logits)
 {
-    for (uint32_t id = 0; id < c->vocab->n_vocab; id++) {
-        if ((c->vocab->flags[id] & TOK_SPECIAL) != 0 && is_turn_end(c, (int32_t)id)) {
+    const struct rf_vocab_index *v = c->vocab;
+    const struct qxml_state *q = &c->qxml;
+    const bool free_str = q->phase == QX_STR_VAL && q->tag_pos == 0;
+    const bool json_str = q->phase == QX_JSON_VAL && frontier_in_pure_str(&q->jf);
+    uint64_t fb[4];
+    if (!free_str) {
+        qxml_first_bytes(&c->prog, q, fb);
+    }
+    for (uint32_t id = 0; id < v->n_vocab; id++) {
+        const uint8_t fl = v->flags[id];
+        bool ok = false;
+        if ((fl & TOK_SPECIAL) != 0) {
+            ok = q->phase == QX_DONE && (int32_t)id == c->sp.call_end;
+        } else if ((free_str && (fl & TOK_XML_SAFE) != 0) ||
+                   (json_str && (fl & TOK_STR_SAFE) != 0)) {
+            ok = true;
+        } else {
+            const uint32_t start = v->offsets[id];
+            const uint32_t len = v->offsets[id + 1] - start;
+            if (len > 0 && (free_str || bit_test(fb, (unsigned char)v->bytes[start]))) {
+                ok = qxml_step_bytes(&c->prog, q, v->bytes + start, len, nullptr);
+            }
+        }
+        if (!ok) {
             logits[id] = -INFINITY;
         }
     }
@@ -1800,7 +2274,7 @@ static void accept_prefix_token(struct rf_constraint *c, int32_t token)
         c->prefix_len += len;
         if (c->sp.format == RF_CHAT_QWEN4 && exact != SIZE_MAX) {
             c->active_tool = exact;
-            c->phase = WP_TOOL_BODY;
+            start_qxml_tool(c, c->tools[exact].args_node);
         }
     }
 }
@@ -1901,8 +2375,15 @@ void rf_constraint_accept(struct rf_constraint *c, int32_t token)
         accept_json(c, token, is_spec);
         break;
     case WP_TOOL_BODY:
-        if (token == c->sp.call_end) {
-            c->phase = WP_POST_CALL;
+        if (is_spec) {
+            if (token == c->sp.call_end) {
+                c->phase = WP_POST_CALL;
+            }
+        } else {
+            const struct rf_vocab_index *v = c->vocab;
+            const uint32_t st = v->offsets[token];
+            (void)qxml_step_bytes(&c->prog, &c->qxml, v->bytes + st, v->offsets[token + 1] - st,
+                                  &c->qxml);
         }
         break;
     case WP_POST_CALL:

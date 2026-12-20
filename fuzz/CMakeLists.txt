@@ -37,6 +37,7 @@ rifosh_add_fuzzer(tokenize)
 rifosh_add_fuzzer(json)
 rifosh_add_fuzzer(http)
 rifosh_add_fuzzer(chat)
+rifosh_add_fuzzer(constraint)
 rifosh_add_fuzzer(config)
 
 # The whole server on the toy family, which is a test's (tests/toy), and its model file.

@@ -702,9 +702,11 @@ launches a token), is kept in [the entry](2026-12-11-architecture-leftovers.md#4
      plain (**2.59×**); sampled code (`temp=1.0`) **93.8 tok/s** vs 52.5 plain (**1.79×**).
   3. **Constrained decoding**: pure-C JSON / JSON-Schema + `tool_choice` (`"required"` and
      named function) logit masker (`rf_chat_constraint.[ch]`) with pre-decoded `rf_vocab_index`,
-     256-bit first-byte / string-safe fast paths, thinking-block wrappers, and Inkling/NemoChonk
-     tool-argument schema enforcement (`test_constraint`, `test_server_toy`).
-     [Entry](2026-12-20-coding-agent-serving.md).
+     256-bit first-byte / string-safe / XML-safe fast paths, thinking-block wrappers, full tool
+     `parameters` schema enforcement across Inkling, NemoChonk, and Qwen4 XML
+     (`<parameter=NAME>...</parameter>`), and libFuzzer target `fuzz_constraint`
+     (`test_constraint`, `test_server_toy`, `fuzz_corpus.constraint`).
+     [Entry](2026-12-20-coding-agent-serving.md), [Qwen4 schemas & fuzzer](2026-12-20-constraint-qwen4-fuzz.md).
 - **Fast content-addressed commit gate**: ELF64 semantic section hashing + 16-entry pass cache
   and per-family `test_server.<family>` `.o`-slice hashing (`tools/changed_tests.py`),
   header-aware incremental `tidy-hip` (`tools/tidy_hip.py`), split `test_server.{inkling,qwen4,
