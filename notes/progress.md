@@ -625,6 +625,11 @@ launches a token), is kept in [the entry](2026-12-11-architecture-leftovers.md#4
   supports multiple sequences (`--slots`, `use`, `clone`), keeping per-sequence KV caches, GDP
   rings, snapshots and drafter state apart from the shared scratch.
   [Entry](2026-12-19-prefill-cancel-and-nemochonk-slots.md).
+- **Streamed tool-call deltas**: `rf_chat_stream` (`stream_calls = true`) and `rf_server` now
+  emit `delta.tool_calls` incrementally as tokens arrive across all three chat formats
+  (NemoChonk, Qwen4 string parameters, Inkling) instead of buffering a whole tool call until
+  its closing tag, preventing client idle timeouts on large file edits and showing live
+  progress. [Entry](2026-12-20-stream-tool-calls.md).
 
 ## Next
 
