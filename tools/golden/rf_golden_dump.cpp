@@ -29,6 +29,8 @@
 #include "ggml-backend.h"
 #include "ggml.h"
 #include "llama.h"
+#include "mtmd-helper.h"
+#include "mtmd.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -58,6 +60,10 @@ const char *const default_filter =
     "-[0-9]+$|"
     "^(result_norm|result_output)$";
 
+const char *const default_vit_filter =
+    "^(pre_ln|patch_embd|patch_bias|embeddings|inp_pos_emb|encoder_out|projected)$|"
+    "^(layer_out|layer_out_scaled)-[0-9]+$";
+
 struct options {
     std::string model;
     std::string out_dir;
@@ -66,15 +72,20 @@ struct options {
     int threads = 16;
     int ngl = 0;
     std::string filter = default_filter;
+    std::string vit_filter = default_vit_filter;
     int top = 0;
     int ubatch = 0;      // tokens a llama.cpp ubatch; 0: the whole prompt at once
     std::string mtp;     // the MTP drafter's file: dump its passes instead (see run_mtp)
     std::string dflash2; // a DFlash2 drafter's file: dump its passes instead (see run_dflash2)
+    std::string mmproj;  // vision projector file (requires --image and --image-max-tokens)
+    std::string image;   // input image file for --mmproj
+    int image_max_tokens = 0;
 };
 
 struct dump_state {
     std::filesystem::path out_dir;
     std::regex filter;
+    std::regex vit_filter;
     FILE *index = nullptr;
     int step = 0;
     int order = 0;
@@ -82,6 +93,7 @@ struct dump_state {
     std::vector<uint8_t> file;
     size_t files = 0;
     uint64_t bytes = 0;
+    bool dumped_inp_raw = false;
     bool failed = false;
 };
 
@@ -237,6 +249,41 @@ bool eval_callback(ggml_tensor *t, bool ask, void *user_data)
     return true;
 }
 
+bool vit_eval_callback(ggml_tensor *t, bool ask, void *user_data)
+{
+    auto &s = *static_cast<dump_state *>(user_data);
+    // inp_raw is a graph input (leaf), so ggml never calls cb_eval on it directly. Capture it
+    // the first time a computed node reads it as a source.
+    const ggml_tensor *inp_raw = nullptr;
+    if (!s.dumped_inp_raw) {
+        for (const ggml_tensor *src : t->src) {
+            if (src != nullptr && std::strcmp(src->name, "inp_raw") == 0 && dumpable(src->type)) {
+                inp_raw = src;
+                break;
+            }
+        }
+    }
+    const bool wanted = t->name[0] != '\0' && dumpable(t->type) && ggml_nelements(t) > 0 &&
+                        std::regex_search(t->name, s.vit_filter);
+    if (ask) {
+        return wanted || inp_raw != nullptr;
+    }
+    if (inp_raw != nullptr && !s.dumped_inp_raw && !s.failed) {
+        s.dumped_inp_raw = true;
+        if (!write_tensor(s, inp_raw, "inp_raw")) {
+            s.failed = true;
+        }
+        s.order++;
+    }
+    if (wanted && !s.failed) {
+        if (!write_tensor(s, t, t->name)) {
+            s.failed = true;
+        }
+        s.order++;
+    }
+    return true;
+}
+
 bool parse_int(const char *text, int min, int *out)
 {
     char *end = nullptr;
@@ -296,15 +343,36 @@ bool parse_options(int argc, char **argv, options &o)
             }
         } else if (arg == "--filter") {
             o.filter = value;
+        } else if (arg == "--vit-filter") {
+            o.vit_filter = value;
         } else if (arg == "--mtp") {
             o.mtp = value;
         } else if (arg == "--dflash2") {
             o.dflash2 = value;
+        } else if (arg == "--mmproj") {
+            o.mmproj = value;
+        } else if (arg == "--image") {
+            o.image = value;
+        } else if (arg == "--image-max-tokens") {
+            if (!parse_int(value, 1, &o.image_max_tokens)) {
+                return false;
+            }
         } else {
             return false;
         }
     }
-    return !o.model.empty() && !o.out_dir.empty() && (o.mtp.empty() || o.dflash2.empty());
+    if (o.model.empty() || o.out_dir.empty()) {
+        return false;
+    }
+    const int modes =
+        (!o.mtp.empty() ? 1 : 0) + (!o.dflash2.empty() ? 1 : 0) + (!o.mmproj.empty() ? 1 : 0);
+    if (modes > 1) {
+        return false;
+    }
+    if (!o.mmproj.empty()) {
+        return !o.image.empty() && o.image_max_tokens > 0;
+    }
+    return o.image.empty() && o.image_max_tokens == 0;
 }
 
 llama_token argmax(const float *logits, int n)
@@ -724,6 +792,245 @@ int run_dflash2(const options &o, dump_state &s, FILE *meta, llama_model *model,
     return status;
 }
 
+// --mmproj + --image + --image-max-tokens: decodes the image through mtmd (writing raw RGB
+// bytes to rgb.bin), encodes it in step 0 (dumping inp_raw, matching ViT tensors via cb_eval,
+// and the projected rows as projected_embd), evaluates all chunks in step 1 (multimodal
+// prefill), then runs DECODE_STEPS greedy decode steps (steps 2..).
+int run_vision(const options &o, dump_state &s, FILE *meta, llama_model *model)
+{
+    const llama_vocab *vocab = llama_model_get_vocab(model);
+    const int n_vocab = llama_vocab_n_tokens(vocab);
+    const int64_t n_embd_inp = llama_model_n_embd_inp(model);
+
+    mtmd_context_params mparams = mtmd_context_params_default();
+    mparams.use_gpu = o.ngl > 0;
+    mparams.n_threads = o.threads;
+    mparams.warmup = false;
+    mparams.image_max_tokens = o.image_max_tokens;
+    mparams.cb_eval = vit_eval_callback;
+    mparams.cb_eval_user_data = &s;
+
+    mtmd_context *mctx = mtmd_init_from_file(o.mmproj.c_str(), model, mparams);
+    if (mctx == nullptr) {
+        std::fprintf(stderr, "cannot load mmproj %s\n", o.mmproj.c_str());
+        return 1;
+    }
+
+    auto bmp_wrap = mtmd_helper_bitmap_init_from_file(mctx, o.image.c_str(), false,
+                                                      mtmd_helper_init_opt_default());
+    if (bmp_wrap.bitmap == nullptr) {
+        std::fprintf(stderr, "cannot load image %s\n", o.image.c_str());
+        mtmd_free(mctx);
+        return 1;
+    }
+    mtmd::bitmap bmp(bmp_wrap.bitmap);
+    if (bmp_wrap.video_ctx != nullptr) {
+        mtmd_helper_video_free(bmp_wrap.video_ctx);
+    }
+
+    const std::filesystem::path rgb_path = s.out_dir / "rgb.bin";
+    FILE *rgb_file = std::fopen(rgb_path.c_str(), "wb");
+    if (rgb_file == nullptr ||
+        std::fwrite(bmp.data(), 1, bmp.n_bytes(), rgb_file) != bmp.n_bytes() ||
+        std::fclose(rgb_file) != 0) {
+        std::fprintf(stderr, "cannot write %s\n", rgb_path.c_str());
+        mtmd_free(mctx);
+        return 1;
+    }
+
+    std::string prompt = o.prompt;
+    const char *marker = mtmd_default_marker();
+    if (prompt.find(marker) == std::string::npos) {
+        prompt = std::string(marker) + "\n" + prompt;
+    }
+
+    mtmd_input_text inp_text{};
+    inp_text.text = prompt.c_str();
+    inp_text.text_len = prompt.size();
+    inp_text.add_special = true;
+    inp_text.parse_special = true;
+
+    const mtmd_bitmap *bitmaps[1] = {bmp.ptr.get()};
+    mtmd::input_chunks chunks(mtmd_input_chunks_init());
+    if (mtmd_tokenize(mctx, chunks.ptr.get(), &inp_text, bitmaps, 1) != 0) {
+        std::fputs("mtmd_tokenize failed\n", stderr);
+        mtmd_free(mctx);
+        return 1;
+    }
+
+    std::fprintf(meta, "mmproj\t%s\n", o.mmproj.c_str());
+    std::fprintf(meta, "mmproj_bytes\t%llu\n",
+                 static_cast<unsigned long long>(std::filesystem::file_size(o.mmproj)));
+    std::fprintf(meta, "image\t%s\n", o.image.c_str());
+    std::fprintf(meta, "image_bytes\t%llu\n",
+                 static_cast<unsigned long long>(std::filesystem::file_size(o.image)));
+    std::fprintf(meta, "image_nx\t%u\n", bmp.nx());
+    std::fprintf(meta, "image_ny\t%u\n", bmp.ny());
+    std::fprintf(meta, "image_id\t%s\n", bmp.id().c_str());
+    std::fprintf(meta, "image_max_tokens\t%d\n", o.image_max_tokens);
+    std::fprintf(meta, "vit_filter\t%s\n", o.vit_filter.c_str());
+    write_text(meta, "prompt", prompt);
+
+    const size_t n_chunks = chunks.size();
+    std::vector<std::vector<float>> chunk_embds(n_chunks);
+
+    // Step 0: encode image chunk(s) on the ViT.
+    s.step = 0;
+    s.order = 0;
+    std::filesystem::create_directories(s.out_dir / "step-000");
+
+    for (size_t i = 0; i < n_chunks; i++) {
+        const mtmd_input_chunk *chunk = chunks[i];
+        const auto ctype = mtmd_input_chunk_get_type(chunk);
+        if (ctype == MTMD_INPUT_CHUNK_TYPE_TEXT) {
+            size_t nt = 0;
+            const llama_token *toks = mtmd_input_chunk_get_tokens_text(chunk, &nt);
+            std::vector<llama_token> v(toks, toks + nt);
+            write_tokens(meta, "chunk_text", static_cast<int>(i), v);
+        } else if (ctype == MTMD_INPUT_CHUNK_TYPE_IMAGE) {
+            const size_t nt = mtmd_input_chunk_get_n_tokens(chunk);
+            const llama_pos np = mtmd_input_chunk_get_n_pos(chunk);
+            std::fprintf(meta, "chunk_image\t%zu\t%zu\t%d\n", i, nt, static_cast<int>(np));
+            s.dumped_inp_raw = false;
+            if (mtmd_encode_chunk(mctx, chunk) != 0 || s.failed) {
+                std::fprintf(stderr, "mtmd_encode_chunk %zu failed\n", i);
+                mtmd_free(mctx);
+                return 1;
+            }
+            const float *embd = mtmd_get_output_embd(mctx);
+            if (embd == nullptr) {
+                std::fputs("mtmd_get_output_embd returned null\n", stderr);
+                mtmd_free(mctx);
+                return 1;
+            }
+            chunk_embds[i].assign(embd, embd + nt * static_cast<size_t>(n_embd_inp));
+            if (!write_rows(s, "projected_embd", chunk_embds[i].data(), n_embd_inp,
+                            static_cast<int64_t>(nt))) {
+                mtmd_free(mctx);
+                return 1;
+            }
+            std::fprintf(stderr, "step 0 (encode): %zu image tokens, %d tensors\n", nt, s.order);
+        } else {
+            std::fputs("unsupported non-image media chunk\n", stderr);
+            mtmd_free(mctx);
+            return 1;
+        }
+    }
+
+    const llama_pos total_pos = mtmd_helper_get_n_pos(chunks.ptr.get());
+    const size_t total_toks = mtmd_helper_get_n_tokens(chunks.ptr.get());
+    llama_context_params cp = llama_context_default_params();
+    cp.n_ctx = static_cast<uint32_t>(std::max<size_t>(total_toks, static_cast<size_t>(total_pos)) +
+                                     static_cast<size_t>(o.decode_steps) + 64);
+    cp.n_batch = cp.n_ctx;
+    cp.n_ubatch = o.ubatch > 0 ? static_cast<uint32_t>(o.ubatch) : cp.n_ctx;
+    cp.n_threads = o.threads;
+    cp.n_threads_batch = o.threads;
+    cp.op_offload = o.ngl > 0;
+    cp.cb_eval = eval_callback;
+    cp.cb_eval_user_data = &s;
+    std::fprintf(meta, "n_ubatch\t%u\n", cp.n_ubatch);
+
+    llama_context *ctx = llama_init_from_model(model, cp);
+    if (ctx == nullptr) {
+        std::fputs("cannot create context\n", stderr);
+        mtmd_free(mctx);
+        return 1;
+    }
+
+    // Step 1: multimodal prefill across all chunks (using the already-encoded image embeddings).
+    s.step = 1;
+    s.order = 0;
+    std::filesystem::create_directories(s.out_dir / "step-001");
+    llama_pos n_past = 0;
+    int status = 0;
+    for (size_t i = 0; i < n_chunks && status == 0; i++) {
+        const mtmd_input_chunk *chunk = chunks[i];
+        const bool is_last = (i + 1 == n_chunks);
+        int32_t rc = 0;
+        if (mtmd_input_chunk_get_type(chunk) == MTMD_INPUT_CHUNK_TYPE_TEXT) {
+            rc = mtmd_helper_eval_chunk_single(mctx, ctx, chunk, n_past, 0,
+                                               static_cast<int32_t>(cp.n_batch), is_last, &n_past);
+        } else {
+            rc = mtmd_helper_decode_image_chunk(mctx, ctx, chunk, chunk_embds[i].data(), n_past, 0,
+                                                static_cast<int32_t>(cp.n_batch), &n_past, nullptr,
+                                                nullptr);
+        }
+        if (rc != 0 || s.failed) {
+            std::fprintf(stderr, "prefill chunk %zu failed (rc=%d)\n", i, rc);
+            status = 1;
+        }
+    }
+
+    std::string generated;
+    if (status == 0) {
+        const float *logits = llama_get_logits_ith(ctx, -1);
+        if (logits == nullptr) {
+            std::fputs("no logits after multimodal prefill\n", stderr);
+            status = 1;
+        } else {
+            llama_token next = argmax(logits, n_vocab);
+            write_tokens(meta, "next", 1, {next});
+            if (o.top > 0) {
+                write_top(meta, 1, logits, n_vocab, o.top);
+            }
+            char piece[256];
+            const int np = llama_token_to_piece(vocab, next, piece, sizeof piece, 0, false);
+            if (np > 0) {
+                generated.append(piece, static_cast<size_t>(np));
+            }
+            std::fprintf(stderr, "step 1 (prefill): %zu tokens, n_past %d, %d tensors, next %d\n",
+                         total_toks, static_cast<int>(n_past), s.order, next);
+
+            llama_batch_ext *batch = llama_batch_ext_init(ctx);
+            if (batch == nullptr) {
+                status = 1;
+            }
+            for (int d = 0; d < o.decode_steps && status == 0; d++) {
+                s.step = 2 + d;
+                s.order = 0;
+                char step_dir[32];
+                std::snprintf(step_dir, sizeof step_dir, "step-%03d", s.step);
+                std::filesystem::create_directories(s.out_dir / step_dir);
+
+                llama_batch_ext_clear(batch);
+                const int32_t idx = llama_batch_ext_add_token(batch, 0, next);
+                const llama_pos pos[4] = {n_past, n_past, n_past, 0};
+                if (idx < 0 || !llama_batch_ext_set_pos(batch, idx, pos) ||
+                    !llama_batch_ext_set_output_logits(batch, idx, true) ||
+                    llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch) != 0 || s.failed) {
+                    std::fprintf(stderr, "decode step %d failed\n", s.step);
+                    status = 1;
+                    break;
+                }
+                n_past++;
+                const float *dl = llama_get_logits_ith(ctx, idx);
+                const llama_token cur_in = next;
+                next = argmax(dl, n_vocab);
+                write_tokens(meta, "input", s.step, {cur_in});
+                write_tokens(meta, "next", s.step, {next});
+                if (o.top > 0) {
+                    write_top(meta, s.step, dl, n_vocab, o.top);
+                }
+                const int gn = llama_token_to_piece(vocab, next, piece, sizeof piece, 0, false);
+                if (gn > 0) {
+                    generated.append(piece, static_cast<size_t>(gn));
+                }
+                std::fprintf(stderr, "step %d: 1 token in, %d tensors, next token %d\n", s.step,
+                             s.order, next);
+            }
+            if (batch != nullptr) {
+                llama_batch_ext_free(batch);
+            }
+        }
+    }
+
+    write_text(meta, "text", generated);
+    llama_free(ctx);
+    mtmd_free(mctx);
+    return status;
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -733,8 +1040,9 @@ int main(int argc, char **argv)
         std::fputs(
             "usage: rf_golden_dump -m MODEL.gguf -o OUT_DIR [-p PROMPT | -f PROMPT_FILE]\n"
             "                      [-n DECODE_STEPS] [-t THREADS] [--ngl N] [--filter REGEX]\n"
-            "                      [--top K] [--ubatch N] [--mtp MTP.gguf | --dflash2 "
-            "DFLASH2.gguf]\n",
+            "                      [--vit-filter REGEX] [--top K] [--ubatch N]\n"
+            "                      [--mtp MTP.gguf | --dflash2 DFLASH2.gguf |\n"
+            "                       --mmproj MMPROJ.gguf --image FILE --image-max-tokens N]\n",
             stderr);
         return 2;
     }
@@ -743,8 +1051,9 @@ int main(int argc, char **argv)
     s.out_dir = o.out_dir;
     try {
         s.filter = std::regex(o.filter);
+        s.vit_filter = std::regex(o.vit_filter);
     } catch (const std::regex_error &e) {
-        std::fprintf(stderr, "bad --filter: %s\n", e.what());
+        std::fprintf(stderr, "bad filter regex: %s\n", e.what());
         return 2;
     }
     std::error_code ec;
@@ -768,6 +1077,35 @@ int main(int argc, char **argv)
         return 1;
     }
     const llama_vocab *vocab = llama_model_get_vocab(model);
+
+    if (!o.mmproj.empty()) {
+        const std::filesystem::path index_path = s.out_dir / "index.tsv";
+        const std::filesystem::path meta_path = s.out_dir / "meta.tsv";
+        s.index = std::fopen(index_path.c_str(), "w");
+        FILE *meta = std::fopen(meta_path.c_str(), "w");
+        if (s.index == nullptr || meta == nullptr) {
+            std::fprintf(stderr, "cannot write %s\n", o.out_dir.c_str());
+            llama_model_free(model);
+            llama_backend_free();
+            return 1;
+        }
+        std::fputs("step\torder\tname\top\tdtype\tshape\tfile\tsrcs\n", s.index);
+        std::fprintf(meta, "model\t%s\n", o.model.c_str());
+        std::fprintf(meta, "model_bytes\t%llu\n",
+                     static_cast<unsigned long long>(std::filesystem::file_size(o.model)));
+        std::fprintf(meta, "llama_cpp_commit\t%s\n", LLAMA_CPP_COMMIT);
+        std::fprintf(meta, "n_gpu_layers\t%d\n", o.ngl);
+        std::fprintf(meta, "filter\t%s\n", o.filter.c_str());
+        std::fprintf(meta, "n_vocab\t%d\n", llama_vocab_n_tokens(vocab));
+        const int status = run_vision(o, s, meta, model);
+        std::fclose(meta);
+        std::fclose(s.index);
+        std::fprintf(stderr, "%zu tensors, %.1f MiB in %s\n", s.files,
+                     static_cast<double>(s.bytes) / (1 << 20), o.out_dir.c_str());
+        llama_model_free(model);
+        llama_backend_free();
+        return status;
+    }
 
     std::vector<llama_token> tokens(o.prompt.size() + 16);
     const int n_prompt = llama_tokenize(vocab, o.prompt.c_str(), static_cast<int>(o.prompt.size()),

@@ -11,6 +11,7 @@ set(LLAMA_CPP_DIR "$ENV{HOME}/code/3rdparty/llama.cpp" CACHE PATH "llama.cpp sou
 set(LLAMA_CPP_BUILD "${LLAMA_CPP_DIR}/build-hip" CACHE PATH "llama.cpp build tree")
 
 find_library(LLAMA_LIB llama PATHS "${LLAMA_CPP_BUILD}/bin" NO_DEFAULT_PATH REQUIRED)
+find_library(MTMD_LIB mtmd PATHS "${LLAMA_CPP_BUILD}/bin" NO_DEFAULT_PATH REQUIRED)
 find_library(GGML_LIB ggml PATHS "${LLAMA_CPP_BUILD}/bin" NO_DEFAULT_PATH REQUIRED)
 find_library(GGML_BASE_LIB ggml-base PATHS "${LLAMA_CPP_BUILD}/bin" NO_DEFAULT_PATH REQUIRED)
 
@@ -24,8 +25,9 @@ execute_process(
 add_executable(rf_golden_dump rf_golden_dump.cpp)
 target_include_directories(rf_golden_dump PRIVATE
     "${LLAMA_CPP_DIR}/include"
-    "${LLAMA_CPP_DIR}/ggml/include")
+    "${LLAMA_CPP_DIR}/ggml/include"
+    "${LLAMA_CPP_DIR}/tools/mtmd")
 target_compile_definitions(rf_golden_dump PRIVATE LLAMA_CPP_COMMIT="${llama_cpp_commit}")
 target_compile_options(rf_golden_dump PRIVATE -Wall -Wextra -Werror)
-target_link_libraries(rf_golden_dump PRIVATE ${LLAMA_LIB} ${GGML_LIB} ${GGML_BASE_LIB})
+target_link_libraries(rf_golden_dump PRIVATE ${MTMD_LIB} ${LLAMA_LIB} ${GGML_LIB} ${GGML_BASE_LIB})
 set_target_properties(rf_golden_dump PROPERTIES BUILD_RPATH "${LLAMA_CPP_BUILD}/bin")
