@@ -175,16 +175,31 @@ def test_tools(s):
           r["choices"][0]["finish_reason"] == "stop", "the answer after the tool's result")
     check(cached(r) >= first_prompt, "the follow-up goes on from the cached conversation "
           f"({cached(r)} of {r['usage']['prompt_tokens']} tokens)")
-    two = call + "\n" + call.replace("Oslo", "Bergen")
+    two = call + "\n" + call.replace("Oslo", "Bergen and a long description to stream")
     status, events = s.stream(CHAT, dict(GREEDY, messages=[user(say(two))], tools=TOOLS))
     chunks = [json.loads(e) for e in events[:-1]]
     deltas = [d for c in chunks if c["choices"]
               for d in c["choices"][0]["delta"].get("tool_calls") or []]
-    cities = [json.loads(d["function"]["arguments"]).get("city") for d in deltas]
+    assembled = {}
+    counts = {}
+    for d in deltas:
+        idx = d["index"]
+        counts[idx] = counts.get(idx, 0) + 1
+        entry = assembled.setdefault(idx, {"id": None, "name": None, "arguments": ""})
+        if "id" in d:
+            entry["id"] = d["id"]
+        fn = d.get("function") or {}
+        if "name" in fn:
+            entry["name"] = fn["name"]
+        entry["arguments"] += fn.get("arguments") or ""
+    cities = [json.loads(assembled[i]["arguments"]).get("city") for i in sorted(assembled)]
     reasons = [c["choices"][0]["finish_reason"] for c in chunks if c["choices"]]
-    check(status == 200 and cities == ["Oslo", "Bergen"] and [d["index"] for d in deltas] == [0, 1]
-          and reasons[-1] == "tool_calls",
-          "two tool calls in a stream, each whole, with its index: " + repr(cities))
+    check(status == 200 and sorted(assembled) == [0, 1] and
+          cities == ["Oslo", "Bergen and a long description to stream"] and
+          assembled[0]["name"] == "get_weather" and assembled[1]["name"] == "get_weather" and
+          assembled[0]["id"] != assembled[1]["id"] and
+          counts[1] > 2 and reasons[-1] == "tool_calls",
+          "two tool calls in a stream, arguments streamed incrementally: " + repr((cities, counts)))
 
 
 def test_stream(s):

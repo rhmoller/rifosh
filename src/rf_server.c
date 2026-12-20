@@ -953,6 +953,33 @@ static void call_json(struct rf_buf *b, const struct chat *ch, uint32_t i, bool 
     rf_buf_append_str(b, "}}");
 }
 
+static void stream_call_delta(struct chat *ch)
+{
+    if (!ch->p->stream || (!ch->out.call_started && ch->out.call_args.length == 0)) {
+        return;
+    }
+    struct rf_buf d = {0};
+    rf_buf_printf(&d, "{\"tool_calls\":[{\"index\":%u", ch->out.call_index);
+    if (ch->out.call_started) {
+        rf_buf_printf(&d, ",\"id\":\"call_%s_%u\",\"type\":\"function\",\"function\":{\"name\":",
+                      ch->id + 9, ch->out.call_index);
+        rf_json_write_string(&d, rf_buf_str(&ch->out.call_name), ch->out.call_name.length);
+        rf_buf_append_str(&d, ",\"arguments\":");
+        ch->out.call_started = false;
+    } else {
+        rf_buf_append_str(&d, ",\"function\":{\"arguments\":");
+    }
+    rf_json_write_string(&d, rf_buf_str(&ch->out.call_args), ch->out.call_args.length);
+    rf_buf_append_str(&d, "}}]}");
+    rf_buf_truncate(&ch->out.call_args, 0);
+    if (d.failed) {
+        ch->out.failed = true;
+    } else {
+        chunk(ch, rf_buf_str(&d));
+    }
+    rf_buf_free(&d);
+}
+
 /* The new text and calls of the output stream, through the stop strings, to the client. */
 static void flush_chat(struct chat *ch)
 {
@@ -963,12 +990,17 @@ static void flush_chat(struct chat *ch)
     rf_buf_truncate(&ch->out.reasoning, 0);
     text_delta(ch, "content", &content);
     rf_buf_free(&content);
+    stream_call_delta(ch);
     for (; ch->p->stream && ch->calls_sent < ch->out.n_calls; ch->calls_sent++) {
         struct rf_buf d = {0};
         rf_buf_append_str(&d, "{\"tool_calls\":[");
         call_json(&d, ch, ch->calls_sent, true);
         rf_buf_append_str(&d, "]}");
-        chunk(ch, rf_buf_str(&d));
+        if (d.failed) {
+            ch->out.failed = true;
+        } else {
+            chunk(ch, rf_buf_str(&d));
+        }
         rf_buf_free(&d);
     }
 }
@@ -1019,10 +1051,11 @@ static void chat_answer(struct chat *ch, const struct generation *g)
 
 static void chat_stream_end(struct chat *ch, const struct generation *g)
 {
+    const bool has_calls = ch->out.n_calls > 0 || ch->out.n_streamed > 0;
     struct rf_buf b = {0};
     envelope(&b, ch->s, ch->id, "chat.completion.chunk");
     rf_buf_printf(&b, ",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"%s\"}],",
-                  finish_reason(g, ch->out.n_calls > 0));
+                  finish_reason(g, has_calls));
     timings_json(&b, g); /* on the last chunk always, as llama.cpp does */
     rf_buf_append_char(&b, '}');
     stream_event(ch->c, &b);
@@ -1067,6 +1100,7 @@ static void chat_run(struct chat *ch, uint32_t n_prompt, bool *keep_alive)
         return;
     }
     if (ch->p->stream) {
+        ch->out.stream_calls = true;
         stream_start(ch->c);
         chunk(ch, "{\"role\":\"assistant\",\"content\":\"\"}");
         *keep_alive = false;
@@ -1089,7 +1123,8 @@ static void chat_run(struct chat *ch, uint32_t n_prompt, bool *keep_alive)
     } else {
         chat_answer(ch, &g);
     }
-    log_generation("chat", &g, finish_reason(&g, ch->out.n_calls > 0), ok, ch->c);
+    log_generation("chat", &g, finish_reason(&g, ch->out.n_calls > 0 || ch->out.n_streamed > 0), ok,
+                   ch->c);
 }
 
 static void handle_chat(struct server *s, struct conn *c, const struct rf_json *req,
