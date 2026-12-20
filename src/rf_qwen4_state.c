@@ -214,6 +214,8 @@ static void carve_scratch(struct rf_qwen4_forward *f, struct rf_carver *c)
     s->argmax = (int32_t *)rf_carve(c, BATCH * sizeof(int32_t));
     s->top_p = FLOATS(c, 1);
     s->top_parts = FLOATS(c, RF_TOP_PROB_SCRATCH);
+    s->mpos = rf_carve(c, PREFILL * sizeof *s->mpos);
+    s->pool_mpos = rf_carve(c, (PREFILL / RF_QWEN4_KPOOL + 2) * sizeof *s->pool_mpos);
     if (mtp_drafts(f)) {
         f->h_draft = FLOATS(c, WIDTH);
     }
@@ -228,6 +230,8 @@ bool rf_qwen4_forward_reset(struct rf_qwen4_forward *f)
     f->sq->ok = RF_HIP_CHECK(hipMemsetAsync(f->sq->state_block, 0, f->state_bytes, f->stream)) &&
                 RF_HIP_CHECK(hipStreamSynchronize(f->stream));
     f->sq->pos = 0;
+    f->sq->rope_pos = 0;
+    f->sq->has_mrope = false;
     f->sq->mpos = 0;
     f->sq->slot = 0;
     f->sq->rewindable = false;
@@ -281,6 +285,8 @@ bool rf_qwen4_forward_save(struct rf_qwen4_forward *f, uint32_t snapshot)
     /* just after a draft the drafter holds the next position too, with a token that may not
      * be the one that comes: it goes on from the position, whose row 0 it still has */
     sn->pos = f->sq->pos;
+    sn->rope_pos = f->sq->rope_pos;
+    sn->has_mrope = f->sq->has_mrope;
     sn->mpos = f->sq->mpos > f->sq->pos ? f->sq->pos : f->sq->mpos;
     if (!mtp_drafts(f)) { /* no rows to keep: the DFlash2 drafter's state is its caches */
         sn->mpos = sn->pos;
@@ -311,6 +317,8 @@ bool rf_qwen4_forward_restore(struct rf_qwen4_forward *f, uint32_t snapshot)
     }
     copy_snapshot(f, sn, false);
     q->pos = sn->pos;
+    q->rope_pos = sn->rope_pos;
+    q->has_mrope = sn->has_mrope;
     q->mpos = sn->mpos;
     q->rewindable = false;
     for (int k = 0; k < RF_QWEN4_SNAPSHOTS; k++) { /* those after it are of what went */
@@ -344,13 +352,18 @@ bool rf_qwen4_forward_clone(struct rf_qwen4_forward *f, uint32_t from)
     }
     LAUNCH(f, hipStreamSynchronize(f->stream));
     memcpy(dst->tokens, src->tokens, (size_t)src->pos * sizeof *dst->tokens);
+    memcpy(dst->slot_mpos, src->slot_mpos, (size_t)src->pos * sizeof *dst->slot_mpos);
     dst->pos = src->pos;
+    dst->rope_pos = src->rope_pos;
+    dst->has_mrope = src->has_mrope;
     dst->slot = src->slot;
     dst->mpos = src->mpos;
     dst->rewindable = false;
     for (int k = 0; k < RF_QWEN4_SNAPSHOTS; k++) {
         dst->snaps[k].pos = src->snaps[k].pos;
         dst->snaps[k].mpos = src->snaps[k].mpos;
+        dst->snaps[k].rope_pos = src->snaps[k].rope_pos;
+        dst->snaps[k].has_mrope = src->snaps[k].has_mrope;
     }
     return f->sq->ok;
 }
@@ -365,7 +378,9 @@ static bool make_sequence(struct rf_qwen4_forward *f)
 {
     struct sequence *q = f->sq;
     q->tokens = calloc(f->o.max_context, sizeof *q->tokens);
-    if (q->tokens == nullptr || !RF_HIP_CHECK(hipMalloc(&q->state_block, f->state_bytes))) {
+    q->slot_mpos = calloc(f->o.max_context, sizeof *q->slot_mpos);
+    if (q->tokens == nullptr || q->slot_mpos == nullptr ||
+        !RF_HIP_CHECK(hipMalloc(&q->state_block, f->state_bytes))) {
         return false;
     }
     struct rf_carver state = {.base = q->state_block};
@@ -447,6 +462,7 @@ void rf_qwen4_forward_free(struct rf_qwen4_forward *f)
             (void)RF_HIP_CHECK(hipFree(q->snap_block));
         }
         free(q->tokens);
+        free(q->slot_mpos);
     }
     if (f->scratch_block != nullptr) {
         (void)RF_HIP_CHECK(hipFree(f->scratch_block));

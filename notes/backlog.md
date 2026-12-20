@@ -334,19 +334,15 @@ The plan is [2026-12-17](2026-12-17-nemochonk-nano-plan.md); what is done, in
 
 ## Vision (2026-12-20)
 
-The plan and what was measured for it: [vision](2026-12-20-vision-plan.md). Phases 0–4
-(plumbing, shared kernels, NemoChonk Nano, Inkling 2 Mini) are landed on `main`
+The plan and what was measured for it: [vision](2026-12-20-vision-plan.md). All five phases
+(plumbing, shared kernels, NemoChonk Nano, Inkling 2 Mini, Qwen4 35B-A3B) are complete
 ([plumbing](2026-12-20-vision-plumbing.md), [kernels](2026-12-20-vision-kernels.md),
-[NemoChonk](2026-12-20-nemochonk-vision.md), [Inkling](2026-12-20-inkling-vision.md));
-Phase 5 (Qwen4 35B-A3B `qwen3vl_merger`) remains.
+[NemoChonk](2026-12-20-nemochonk-vision.md), [Inkling](2026-12-20-inkling-vision.md),
+[Qwen4](2026-12-20-qwen4-vision.md)).
 
 - **Default image caps**: llama.cpp's (2116 / 1024 / 2116 merged tokens for NemoChonk, Inkling,
   Qwen4) or the models' own (3025 / 4096 / 16384). Currently llama.cpp's defaults with
   `--image-max-tokens` to override.
-- **Qwen4 35B-A3B (`qwen3vl_merger`)**: k-in-16 BF16 GEMM, two-frame patch conv with bias,
-  align-corners 48×48 position interpolation, 2D M-RoPE (`d_head = 72` padded to 80), 3D
-  interleaved M-RoPE in LLM attention and QSA indexer, RoPE position decoupled from KV slot,
-  PLE image token id `248056`, and MTP / DFlash2 catch-up. **Not tried.**
 - **EXIF orientation**: applied by neither llama.cpp nor rifosh. **Not tried.**
 
 ## Coding-agent serving (ideas from peer engines, 2026-12-20)

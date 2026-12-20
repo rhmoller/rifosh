@@ -104,15 +104,18 @@ struct scratch {
     /* output */
     float *out_logits;
     int32_t *argmax;
-    float *top_p;     /* the drafter's pick's probability */
-    float *top_parts; /* rf_top_prob's scratch */
+    float *top_p;                    /* the drafter's pick's probability */
+    float *top_parts;                /* rf_top_prob's scratch */
+    struct rf_qwen4_mpos *mpos;      /* PREFILL 3D M-RoPE positions for the pass */
+    struct rf_qwen4_mpos *pool_mpos; /* QSA pooled-block 3D M-RoPE positions */
     struct dflash_scratch df;
 };
 
 /* A snapshot: its position (UINT32_MAX: none), the drafter's then, and a copy of the
  * sequence's slot of each recurrent state and of the drafter's rows. */
 struct snapshot {
-    uint32_t pos, mpos;
+    uint32_t pos, mpos, rope_pos;
+    bool has_mrope;
     float *conv[RF_QWEN4_LAYERS];
     float *ssm[RF_QWEN4_LAYERS];
     float *ple;
@@ -121,24 +124,27 @@ struct snapshot {
 
 /*
  * A sequence's state (o.sequences of them, the current one f->sq): its positions, caches,
- * recurrent states and the drafter's, all on the device but `tokens`.
+ * recurrent states and the drafter's, all on the device but `tokens` and `slot_mpos`.
  */
 struct sequence {
     /* No call on it has failed since its last reset (or since it became a sound one's clone).
      * A failed call leaves its states half written, so every later call is refused; the
      * other sequences are as they were. */
     bool ok;
-    uint32_t pos; /* the batch's first position */
+    uint32_t pos;      /* the batch's first KV slot */
+    uint32_t rope_pos; /* next 1D RoPE position (diverges from pos after an image) */
+    bool has_mrope;    /* true once any image has been prefilled into this sequence */
     /* The recurrent states (convolution histories, delta rule) are rings of f->slots (1, or
      * BATCH + 1 with o.rewind: rf_ring); the sequence's are in slot `slot`. */
     uint32_t slot;
     /* the last pass, while it can be taken back (fewer tokens than slots, nothing since) */
     bool rewindable;
-    uint32_t last_pos, last_slot, last_n;
+    uint32_t last_pos, last_rope_pos, last_slot, last_n;
     /* The MTP drafter (mtp_drafts) holds positions below mpos (at most pos + 1); h_rows row r is
      * the model's residual at position mpos - 1 + r (r = 0 at position -1: zeros). */
     uint32_t mpos;
-    int32_t *tokens; /* host: the sequence so far, for the PLE's n-grams */
+    int32_t *tokens;                 /* host: the sequence so far, for the PLE's n-grams */
+    struct rf_qwen4_mpos *slot_mpos; /* host: 3D M-RoPE position per KV slot */
 
     void *state_block; /* everything below, in one allocation of f->state_bytes */
     float *conv_history[RF_QWEN4_LAYERS]; /* DeltaNet: `slots` of 8192 x 3 */
@@ -178,6 +184,13 @@ struct rf_qwen4_forward {
      * bits, fewer launches), and a hyper-connection post waits for the next mixer: its inject,
      * or null. Traced, every step runs alone, so that a trace can replace its output. */
     const float *post_inject;
+    /* Current pass's RoPE state: when pass_mpos is non-null, attention and QSA use 3D
+     * interleaved M-RoPE positions from pass_mpos; otherwise 1D positions starting at
+     * pass_rope_pos. pass_mpos_const_t is true on image passes (all tokens share t =
+     * pass_rope_pos). */
+    const struct rf_qwen4_mpos *pass_mpos;
+    uint32_t pass_rope_pos;
+    bool pass_mpos_const_t;
 
     void *scratch_block;
     struct scratch s;

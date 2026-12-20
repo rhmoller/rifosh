@@ -107,13 +107,16 @@ static void check_architecture(struct rf_loader *l, struct rf_qwen4_model *m)
         }
         m->layers[i].attention = attention;
     }
-    /* imrope sections: for text every position component is the same, so this is NEOX rope
-     * on the first RF_QWEN4_ROPE_DIMS dims; the sections only need to cover them */
+    /* imrope sections: [t, y, x, 0], covering the first RF_QWEN4_ROPE_DIMS dims */
     uint64_t sections[4] = {0};
     rf_loader_uint_array(l, "rope.dimension_sections", 4, sections);
-    if (l->ok && sections[0] + sections[1] + sections[2] + sections[3] != RF_QWEN4_ROPE_DIMS / 2) {
+    if (l->ok && (sections[0] + sections[1] + sections[2] + sections[3] != RF_QWEN4_ROPE_DIMS / 2 ||
+                  sections[3] != 0)) {
         rf_loader_fail(l, "rope sections do not cover the rotated dims");
     }
+    m->mrope_sections[0] = (uint32_t)sections[0];
+    m->mrope_sections[1] = (uint32_t)sections[1];
+    m->mrope_sections[2] = (uint32_t)sections[2];
 
     uint64_t ple_layers[1] = {0};
     rf_loader_uint_array(l, "ple.layers", 1, ple_layers);
@@ -128,6 +131,15 @@ static void check_architecture(struct rf_loader *l, struct rf_qwen4_model *m)
         rf_loader_fail(l, "key ple.eos_token_id is out of range");
     }
     m->ple_eos = (int32_t)eos;
+    m->ple_image_token = m->ple_eos;
+    uint64_t img_tok = 0;
+    if (rf_gguf_get_uint(l->g, "qwen4exp.ple.image_token_id", &img_tok) && img_tok != 0) {
+        if (img_tok >= RF_QWEN4_VOCAB) {
+            rf_loader_fail(l, "key ple.image_token_id is out of range");
+        } else {
+            m->ple_image_token = (int32_t)img_tok;
+        }
+    }
 }
 
 static void load_hc(struct rf_loader *l, const char *prefix, bool inject, struct rf_qwen4_hc *hc)

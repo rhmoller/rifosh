@@ -16,7 +16,7 @@
 #include <stdint.h>
 
 enum {
-    RF_LOADER_HOST = 2 /* tensors a file may keep off the device */
+    RF_LOADER_HOST = 3 /* tensors a file may keep off the device */
 };
 
 /* Loading context: the file being read and where to report the first problem. */

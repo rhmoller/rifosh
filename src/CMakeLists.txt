@@ -55,6 +55,7 @@ if(RIFOSH_HIP)
         rf_qwen4_forward_dflash.c
         rf_qwen4_state.c
         rf_qwen4_spec.c
+        rf_qwen4_vision.c
         kernels/inkling_draft.hip
         kernels/inkling_tier.hip
         kernels/gemm.hip

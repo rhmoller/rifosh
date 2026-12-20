@@ -598,8 +598,14 @@ static void index_keys(struct rf_qwen4_forward *f, int il)
                                                          .eps = f->m->rms_eps,
                                                          .post = 1.0f},
                             f->stream));
-    LAUNCH(f, rf_qwen4_rope(s->pooled, 1, IDX_DIM, RF_QWEN4_ROPE_DIMS, first * RF_QWEN4_KPOOL,
-                            RF_QWEN4_KPOOL, blocks, f->m->rope_base, f->stream));
+    if (f->sq->has_mrope) {
+        LAUNCH(f, rf_qwen4_mrope(s->pooled, 1, IDX_DIM, RF_QWEN4_ROPE_DIMS, s->pool_mpos,
+                                 f->m->mrope_sections[1], f->m->mrope_sections[2], blocks,
+                                 f->m->rope_base, f->stream));
+    } else {
+        LAUNCH(f, rf_qwen4_rope(s->pooled, 1, IDX_DIM, RF_QWEN4_ROPE_DIMS, first * RF_QWEN4_KPOOL,
+                                RF_QWEN4_KPOOL, blocks, f->m->rope_base, f->stream));
+    }
     LAUNCH(f, rf_to_f16(s->pooled, IDX_DIM, blocks, IDX_DIM,
                         f->sq->idx_pooled[il] + (size_t)first * IDX_DIM, IDX_DIM, f->stream));
 }
@@ -615,8 +621,14 @@ static bool index_queries(struct rf_qwen4_forward *f, int il)
     const uint32_t dim = IDX_DIM;
     product(f, &y->index_q, s->mixed, s->idx_q);
     head_norm(f, s->idx_q, y->index_q_norm, RF_QWEN4_INDEXER_HEADS, dim, s->idx_q);
-    LAUNCH(f, rf_qwen4_rope(s->idx_q, RF_QWEN4_INDEXER_HEADS, dim, RF_QWEN4_ROPE_DIMS, f->sq->pos,
-                            1, f->n, f->m->rope_base, f->stream));
+    if (f->pass_mpos != nullptr) {
+        LAUNCH(f, rf_qwen4_mrope(s->idx_q, RF_QWEN4_INDEXER_HEADS, dim, RF_QWEN4_ROPE_DIMS,
+                                 f->pass_mpos, f->m->mrope_sections[1], f->m->mrope_sections[2],
+                                 f->n, f->m->rope_base, f->stream));
+    } else {
+        LAUNCH(f, rf_qwen4_rope(s->idx_q, RF_QWEN4_INDEXER_HEADS, dim, RF_QWEN4_ROPE_DIMS,
+                                f->pass_rope_pos, 1, f->n, f->m->rope_base, f->stream));
+    }
     trace(f, "indexer_q", il, 0, s->idx_q, IDX_Q);
     return true;
 }
@@ -715,12 +727,23 @@ static void attention_inputs_traced(struct rf_qwen4_forward *f, int il)
     trace(f, "Vcur", il, 0, s->v, KV_WIDTH);
     head_norm(f, s->k, y->k_norm, RF_QWEN4_KV_HEADS, dim, s->k);
     trace(f, "Kcur_normed", il, 0, s->k, KV_WIDTH);
-    LAUNCH(f, rf_qwen4_rope(s->q, RF_QWEN4_HEADS, dim, RF_QWEN4_ROPE_DIMS, f->sq->pos, 1, f->n,
-                            f->m->rope_base, f->stream));
-    trace(f, "Qcur", il, 0, s->q, Q_WIDTH);
-    LAUNCH(f, rf_qwen4_rope(s->k, RF_QWEN4_KV_HEADS, dim, RF_QWEN4_ROPE_DIMS, f->sq->pos, 1, f->n,
-                            f->m->rope_base, f->stream));
-    trace(f, "Kcur", il, 1, s->k, KV_WIDTH);
+    if (f->pass_mpos != nullptr) {
+        LAUNCH(f, rf_qwen4_mrope(s->q, RF_QWEN4_HEADS, dim, RF_QWEN4_ROPE_DIMS, f->pass_mpos,
+                                 f->m->mrope_sections[1], f->m->mrope_sections[2], f->n,
+                                 f->m->rope_base, f->stream));
+        trace(f, "Qcur", il, 0, s->q, Q_WIDTH);
+        LAUNCH(f, rf_qwen4_mrope(s->k, RF_QWEN4_KV_HEADS, dim, RF_QWEN4_ROPE_DIMS, f->pass_mpos,
+                                 f->m->mrope_sections[1], f->m->mrope_sections[2], f->n,
+                                 f->m->rope_base, f->stream));
+        trace(f, "Kcur", il, 1, s->k, KV_WIDTH);
+    } else {
+        LAUNCH(f, rf_qwen4_rope(s->q, RF_QWEN4_HEADS, dim, RF_QWEN4_ROPE_DIMS, f->pass_rope_pos, 1,
+                                f->n, f->m->rope_base, f->stream));
+        trace(f, "Qcur", il, 0, s->q, Q_WIDTH);
+        LAUNCH(f, rf_qwen4_rope(s->k, RF_QWEN4_KV_HEADS, dim, RF_QWEN4_ROPE_DIMS, f->pass_rope_pos,
+                                1, f->n, f->m->rope_base, f->stream));
+        trace(f, "Kcur", il, 1, s->k, KV_WIDTH);
+    }
     const size_t row = (size_t)f->sq->pos * KV_WIDTH;
     LAUNCH(f, rf_to_f16(s->k, KV_WIDTH, f->n, KV_WIDTH, f->sq->k_cache[il] + row, KV_WIDTH,
                         f->stream));
@@ -752,7 +775,10 @@ static void attention_inputs(struct rf_qwen4_forward *f, int il)
                                                       .kv_heads = RF_QWEN4_KV_HEADS,
                                                       .dim = dim,
                                                       .rope_dims = RF_QWEN4_ROPE_DIMS,
-                                                      .pos = f->sq->pos,
+                                                      .pos = f->pass_rope_pos,
+                                                      .mpos = f->pass_mpos,
+                                                      .mrope_sec_y = f->m->mrope_sections[1],
+                                                      .mrope_sec_x = f->m->mrope_sections[2],
                                                       .tokens = f->n,
                                                       .eps = f->m->rms_eps,
                                                       .rope_base = f->m->rope_base};
@@ -995,14 +1021,9 @@ static void output(struct rf_qwen4_forward *f, float *logits, int32_t *argmax)
 }
 
 /* The batch's embeddings, as 4 streams each. */
-static void embed(struct rf_qwen4_forward *f, const int32_t *tokens)
+static void embed_streams(struct rf_qwen4_forward *f)
 {
     struct scratch *s = &f->s;
-    uint32_t *rows = f->rows;
-    for (uint32_t t = 0; t < f->n; t++) {
-        rows[t] = (uint32_t)tokens[t];
-    }
-    gather(f, f->m->token_embd, RF_Q4_K, rows, f->n, HIDDEN, s->block);
     trace(f, "model.input_embed", -1, 0, s->block, HIDDEN);
     for (uint32_t h = 0; h < HC; h++) {
         LAUNCH(f, hipMemcpy2DAsync(s->res + (size_t)h * HIDDEN, WIDTH * sizeof(float), s->block,
@@ -1010,6 +1031,50 @@ static void embed(struct rf_qwen4_forward *f, const int32_t *tokens)
                                    hipMemcpyDeviceToDevice, f->stream));
     }
     trace(f, "hc_init", -1, 0, s->res, WIDTH);
+}
+
+static void embed(struct rf_qwen4_forward *f, const int32_t *tokens, uint32_t n)
+{
+    uint32_t *rows = f->rows;
+    for (uint32_t t = 0; t < n; t++) {
+        rows[t] = (uint32_t)tokens[t];
+    }
+    gather(f, f->m->token_embd, RF_Q4_K, rows, n, HIDDEN, f->s.block);
+    embed_streams(f);
+}
+
+static void embed_rows(struct rf_qwen4_forward *f, const float *embd)
+{
+    LAUNCH(f, hipMemcpy(f->s.block, embd, (size_t)f->n * HIDDEN * sizeof(float),
+                        hipMemcpyHostToDevice));
+    embed_streams(f);
+}
+
+/* Sets up pass_mpos / pass_rope_pos and uploads QSA pooled-block M-RoPE positions when needed. */
+static void prepare_pass_mpos(struct rf_qwen4_forward *f, uint32_t slot0, uint32_t n, bool use_3d,
+                              uint32_t rope_pos0, bool const_t)
+{
+    f->pass_rope_pos = rope_pos0;
+    f->pass_mpos = nullptr;
+    f->pass_mpos_const_t = const_t;
+    if (!f->sq->has_mrope) {
+        return;
+    }
+    if (use_3d) {
+        LAUNCH(f, hipMemcpy(f->s.mpos, f->sq->slot_mpos + slot0, (size_t)n * sizeof *f->s.mpos,
+                            hipMemcpyHostToDevice));
+        f->pass_mpos = f->s.mpos;
+    }
+    const uint32_t first = slot0 / RF_QWEN4_KPOOL;
+    const uint32_t blocks = (slot0 + n) / RF_QWEN4_KPOOL - first;
+    if (blocks > 0) {
+        struct rf_qwen4_mpos pool_host[PREFILL / RF_QWEN4_KPOOL + 2];
+        for (uint32_t b = 0; b < blocks; b++) {
+            pool_host[b] = f->sq->slot_mpos[(size_t)(first + b) * RF_QWEN4_KPOOL];
+        }
+        LAUNCH(f, hipMemcpy(f->s.pool_mpos, pool_host, (size_t)blocks * sizeof *pool_host,
+                            hipMemcpyHostToDevice));
+    }
 }
 
 void rf_qwen4_forward_product(struct rf_qwen4_forward *f, const struct rf_weight *w, const float *x,
@@ -1049,15 +1114,22 @@ static void keep_rows(struct rf_qwen4_forward *f)
 }
 
 /* The drafter's input: (the token's embedding normed, a stream of the residual h normed over
- * all 4) for each stream, through eh_proj, as the 4 streams of its residual. */
-static void mtp_input(struct rf_qwen4_forward *f, const int32_t *tokens, float *h)
+ * all 4) for each stream, through eh_proj, as the 4 streams of its residual. Either tokens or
+ * embd_host (n x HIDDEN floats on host) is provided. */
+static void mtp_input(struct rf_qwen4_forward *f, const int32_t *tokens, const float *embd_host,
+                      float *h)
 {
     const struct rf_qwen4_mtp *d = f->m->mtp;
     struct scratch *s = &f->s;
-    for (uint32_t t = 0; t < f->n; t++) {
-        f->rows[t] = (uint32_t)tokens[t];
+    if (embd_host != nullptr) {
+        LAUNCH(f, hipMemcpy(s->block, embd_host, (size_t)f->n * HIDDEN * sizeof(float),
+                            hipMemcpyHostToDevice));
+    } else {
+        for (uint32_t t = 0; t < f->n; t++) {
+            f->rows[t] = (uint32_t)tokens[t];
+        }
+        gather(f, f->m->token_embd, RF_Q4_K, f->rows, f->n, HIDDEN, s->block);
     }
-    gather(f, f->m->token_embd, RF_Q4_K, f->rows, f->n, HIDDEN, s->block);
     trace(f, "mtp_tok_embd", MTP, 0, s->block, HIDDEN);
     norm(f, (struct rf_qwen4_norm_args){.x = s->block,
                                         .x_token = HIDDEN,
@@ -1099,8 +1171,8 @@ static void mtp_input(struct rf_qwen4_forward *f, const int32_t *tokens, float *
  * h + t x WIDTH (llama.cpp's graph_mtp). With pick: the last one's residual into h_draft, and
  * its most likely next token and that token's probability into s.argmax[0] and s.top_p.
  */
-static void mtp_pass(struct rf_qwen4_forward *f, const int32_t *tokens, uint32_t n, uint32_t pos,
-                     float *h, bool pick)
+static void mtp_pass(struct rf_qwen4_forward *f, const int32_t *tokens, const float *embd_host,
+                     uint32_t n, uint32_t pos, bool use_3d, float *h, bool pick)
 {
     const struct rf_qwen4_layer *y = &f->m->layers[MTP];
     struct scratch *s = &f->s;
@@ -1108,7 +1180,9 @@ static void mtp_pass(struct rf_qwen4_forward *f, const int32_t *tokens, uint32_t
     f->sq->pos = pos;
     f->n = n;
     f->post_inject = nullptr;
-    mtp_input(f, tokens, h);
+    const uint32_t rope_pos0 = f->sq->has_mrope ? f->sq->slot_mpos[pos].t : pos;
+    prepare_pass_mpos(f, pos, n, use_3d, rope_pos0, false);
+    mtp_input(f, tokens, embd_host, h);
     hc_mix(f, &y->hc_attn, MTP, 0, s->inject_attn);
     attention(f, MTP);
     hc_post(f, s->inject_attn, "hc_combine", MTP, 0);
@@ -1143,8 +1217,8 @@ static void catch_up(struct rf_qwen4_forward *f)
     const uint32_t total = f->sq->pos - f->sq->mpos;
     for (uint32_t done = 0; done < total && f->sq->ok;) {
         const uint32_t n = total - done < MTP_CHUNK ? total - done : MTP_CHUNK;
-        mtp_pass(f, f->sq->tokens + f->sq->mpos + done, n, f->sq->mpos + done,
-                 f->sq->h_rows + (size_t)done * WIDTH, false);
+        mtp_pass(f, f->sq->tokens + f->sq->mpos + done, nullptr, n, f->sq->mpos + done,
+                 f->sq->has_mrope, f->sq->h_rows + (size_t)done * WIDTH, false);
         done += n;
     }
     LAUNCH(f, hipMemcpyAsync(f->sq->h_rows, f->sq->h_rows + (size_t)total * WIDTH,
@@ -1152,32 +1226,26 @@ static void catch_up(struct rf_qwen4_forward *f)
     f->sq->mpos = f->sq->pos;
 }
 
-/* A pass of n tokens (at most `most`); output for each of them, or (last) the last only. */
-static bool run(struct rf_qwen4_forward *f, const int32_t *tokens, uint32_t n, uint32_t most,
-                bool last, float *logits, int32_t *argmax)
+/* Immediate MTP catch-up over a freshly prefilled image chunk of n rows starting at slot0. */
+static void catch_up_embd(struct rf_qwen4_forward *f, const float *embd_host, uint32_t slot0,
+                          uint32_t n)
 {
-    if (!f->sq->ok || n == 0 || n > most || n > f->o.max_context - f->sq->pos) {
-        return false;
+    for (uint32_t done = 0; done < n && f->sq->ok;) {
+        const uint32_t k = n - done < MTP_CHUNK ? n - done : MTP_CHUNK;
+        mtp_pass(f, nullptr, embd_host + (size_t)done * HIDDEN, k, slot0 + done, true,
+                 f->sq->h_rows + (size_t)done * WIDTH, false);
+        done += k;
     }
-    for (uint32_t t = 0; t < n; t++) {
-        if (tokens[t] < 0 || tokens[t] >= RF_QWEN4_VOCAB) {
-            return false;
-        }
-    }
+    LAUNCH(f, hipMemcpyAsync(f->sq->h_rows, f->sq->h_rows + (size_t)n * WIDTH,
+                             WIDTH * sizeof(float), hipMemcpyDeviceToDevice, f->stream));
+    f->sq->mpos = slot0 + n;
+}
+
+static void run_layers(struct rf_qwen4_forward *f)
+{
     const struct rf_qwen4_model *m = f->m;
     struct scratch *s = &f->s;
-    /* the drafter catches up when it drafts, or when more than RF_QWEN4_CATCH_UP tokens would
-     * wait for it: a stream of single tokens without drafts (sampling) pays for it once in a
-     * few hundred tokens, as a pass of them, not once a token */
-    const bool mtp = mtp_drafts(f);
     const bool dflash = dflash_drafts(f);
-    if (mtp && f->sq->mpos < f->sq->pos && f->sq->pos - f->sq->mpos + n > RF_QWEN4_CATCH_UP) {
-        catch_up(f);
-    }
-    memcpy(f->sq->tokens + f->sq->pos, tokens, n * sizeof *tokens);
-    f->n = n;
-    f->post_inject = nullptr;
-    embed(f, tokens);
     for (int il = 0; il < RF_QWEN4_LAYERS && f->sq->ok; il++) {
         if (il == RF_QWEN4_PLE_LAYER) {
             ple(f, il);
@@ -1196,6 +1264,39 @@ static bool run(struct rf_qwen4_forward *f, const int32_t *tokens, uint32_t n, u
         moe(f, il);
         hc_post(f, s->inject_ffn, "l_last", il, 0);
     }
+}
+
+/* A pass of n tokens (at most `most`); output for each of them, or (last) the last only. */
+static bool run(struct rf_qwen4_forward *f, const int32_t *tokens, uint32_t n, uint32_t most,
+                bool last, float *logits, int32_t *argmax)
+{
+    if (!f->sq->ok || n == 0 || n > most || n > f->o.max_context - f->sq->pos) {
+        return false;
+    }
+    for (uint32_t t = 0; t < n; t++) {
+        if (tokens[t] < 0 || tokens[t] >= RF_QWEN4_VOCAB) {
+            return false;
+        }
+    }
+    struct scratch *s = &f->s;
+    /* the drafter catches up when it drafts, or when more than RF_QWEN4_CATCH_UP tokens would
+     * wait for it: a stream of single tokens without drafts (sampling) pays for it once in a
+     * few hundred tokens, as a pass of them, not once a token */
+    const bool mtp = mtp_drafts(f);
+    const bool dflash = dflash_drafts(f);
+    if (mtp && f->sq->mpos < f->sq->pos && f->sq->pos - f->sq->mpos + n > RF_QWEN4_CATCH_UP) {
+        catch_up(f);
+    }
+    memcpy(f->sq->tokens + f->sq->pos, tokens, n * sizeof *tokens);
+    for (uint32_t t = 0; t < n; t++) {
+        const uint32_t rp = f->sq->rope_pos + t;
+        f->sq->slot_mpos[f->sq->pos + t] = (struct rf_qwen4_mpos){rp, rp, rp};
+    }
+    f->n = n;
+    f->post_inject = nullptr;
+    prepare_pass_mpos(f, f->sq->pos, n, false, f->sq->rope_pos, false);
+    embed(f, tokens, n);
+    run_layers(f);
     if (mtp) {
         keep_rows(f);
     }
@@ -1213,9 +1314,11 @@ static bool run(struct rf_qwen4_forward *f, const int32_t *tokens, uint32_t n, u
     if (f->sq->ok) {
         f->sq->rewindable = n < f->slots;
         f->sq->last_pos = f->sq->pos;
+        f->sq->last_rope_pos = f->sq->rope_pos;
         f->sq->last_slot = f->sq->slot;
         f->sq->last_n = n;
         f->sq->pos += n;
+        f->sq->rope_pos += n;
         f->sq->slot = (f->sq->slot + n) % f->slots;
         /* a pass of more than may wait (a prompt's) is caught up with at once: it would be
          * before the next pass or draft anyway */
@@ -1227,12 +1330,94 @@ static bool run(struct rf_qwen4_forward *f, const int32_t *tokens, uint32_t n, u
     return f->sq->ok;
 }
 
+static void run_embd_chunk(struct rf_qwen4_forward *f, const float *embd, uint32_t at, uint32_t k,
+                           uint32_t grid_w, uint32_t p0, bool is_last, bool mtp, bool dflash,
+                           float *logits, int32_t *argmax)
+{
+    const uint32_t slot0 = f->sq->pos;
+    for (uint32_t i = 0; i < k; i++) {
+        const uint32_t idx = at + i;
+        f->sq->tokens[slot0 + i] = f->m->ple_image_token;
+        f->sq->slot_mpos[slot0 + i] =
+            (struct rf_qwen4_mpos){p0, p0 + idx / grid_w, p0 + idx % grid_w};
+    }
+    f->n = k;
+    f->post_inject = nullptr;
+    prepare_pass_mpos(f, slot0, k, true, p0, true);
+    embed_rows(f, embd + (size_t)at * HIDDEN);
+    run_layers(f);
+    if (mtp) {
+        keep_rows(f);
+    }
+    if (dflash) {
+        rf_qwen4_dflash_inject(f);
+    }
+    if (is_last && (logits != nullptr || argmax != nullptr)) {
+        if (k > 1) {
+            flush_post(f);
+            LAUNCH(f, hipMemcpyAsync(f->s.res, f->s.res + (size_t)(k - 1) * WIDTH,
+                                     WIDTH * sizeof(float), hipMemcpyDeviceToDevice, f->stream));
+            f->n = 1;
+        }
+        output(f, logits, argmax);
+    } else {
+        flush_post(f);
+    }
+    LAUNCH(f, hipStreamSynchronize(f->stream));
+    if (!f->sq->ok) {
+        return;
+    }
+    f->sq->rewindable = false;
+    f->sq->pos += k;
+    f->sq->slot = (f->sq->slot + k) % f->slots;
+    if (mtp) {
+        catch_up_embd(f, embd + (size_t)at * HIDDEN, slot0, k);
+        LAUNCH(f, hipStreamSynchronize(f->stream));
+    }
+}
+
+bool rf_qwen4_forward_embd(struct rf_qwen4_forward *f, const float *embd, uint32_t grid_w,
+                           uint32_t grid_h, float *logits, int32_t *argmax)
+{
+    if (f == nullptr || embd == nullptr || !f->sq->ok || grid_w == 0 || grid_h == 0) {
+        return false;
+    }
+    const uint64_t total64 = (uint64_t)grid_w * (uint64_t)grid_h;
+    if (total64 > f->o.max_context - f->sq->pos) {
+        return false;
+    }
+    const uint32_t total = (uint32_t)total64;
+    const bool mtp = mtp_drafts(f);
+    const bool dflash = dflash_drafts(f);
+    if (mtp && f->sq->mpos < f->sq->pos) {
+        catch_up(f);
+        LAUNCH(f, hipStreamSynchronize(f->stream));
+        if (!f->sq->ok) {
+            return false;
+        }
+    }
+
+    const uint32_t p0 = f->sq->rope_pos;
+    const uint32_t n_pos_adv = grid_w > grid_h ? grid_w : grid_h;
+    f->sq->has_mrope = true;
+    for (uint32_t at = 0; at < total && f->sq->ok;) {
+        const uint32_t k = total - at < PREFILL ? total - at : PREFILL;
+        run_embd_chunk(f, embd, at, k, grid_w, p0, at + k == total, mtp, dflash, logits, argmax);
+        at += k;
+    }
+    if (f->sq->ok) {
+        f->sq->rope_pos = p0 + n_pos_adv;
+    }
+    return f->sq->ok;
+}
+
 bool rf_qwen4_forward_rewind(struct rf_qwen4_forward *f, uint32_t keep)
 {
     if (!f->sq->ok || !f->sq->rewindable || keep == 0 || keep > f->sq->last_n) {
         return false;
     }
     f->sq->pos = f->sq->last_pos + keep;
+    f->sq->rope_pos = f->sq->last_rope_pos + keep;
     f->sq->slot = (f->sq->last_slot + keep) % f->slots;
     f->sq->last_n = keep; /* as if it had been a pass of those alone: no rewind takes more */
     return true;
@@ -1304,18 +1489,22 @@ bool rf_qwen4_forward_draft(struct rf_qwen4_forward *f, int32_t next, uint32_t n
     f->sq->rewindable = false; /* the drafter is past the model's last pass */
     int32_t token = next;
     for (uint32_t i = 0; i < most && f->sq->ok; i++) {
+        const uint32_t rp = f->sq->rope_pos + i;
+        f->sq->slot_mpos[f->sq->pos + i] = (struct rf_qwen4_mpos){rp, rp, rp};
         if (i == 0 && together) {
             static_assert(BATCH + 0 <= MTP_CHUNK + 0);
             int32_t tokens[BATCH];
             memcpy(tokens, f->sq->tokens + f->sq->mpos, behind * sizeof *tokens);
             tokens[behind] = next;
-            mtp_pass(f, tokens, behind + 1, f->sq->mpos, f->sq->h_rows, true);
+            mtp_pass(f, tokens, nullptr, behind + 1, f->sq->mpos, f->sq->has_mrope, f->sq->h_rows,
+                     true);
             /* as catch_up leaves the rows: the model's last residual is row 0, for a draft or
              * a snapshot before the model's next pass */
             LAUNCH(f, hipMemcpyAsync(f->sq->h_rows, f->sq->h_rows + (size_t)behind * WIDTH,
                                      WIDTH * sizeof(float), hipMemcpyDeviceToDevice, f->stream));
         } else {
-            mtp_pass(f, &token, 1, f->sq->pos + i, i == 0 ? f->sq->h_rows : f->h_draft, true);
+            mtp_pass(f, &token, nullptr, 1, f->sq->pos + i, false,
+                     i == 0 ? f->sq->h_rows : f->h_draft, true);
         }
         int32_t pick = -1;
         float p = 0.0f;

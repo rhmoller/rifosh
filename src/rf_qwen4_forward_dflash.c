@@ -89,20 +89,22 @@ void rf_qwen4_dflash_feature(struct rf_qwen4_forward *f, int il)
     }
 }
 
-/* The keys and values of f->n tokens at positions from pos, of their projected features g
- * (llama.cpp's build_inject): each layer's own, into its caches. */
-static void inject(struct rf_qwen4_forward *f, uint32_t pos)
+/* The keys and values of f->n tokens at KV slots from slot_pos (with RoPE positions from
+ * rope_pos, step rope_step), of their projected features g (llama.cpp's build_inject): each
+ * layer's own, into its caches. */
+static void inject(struct rf_qwen4_forward *f, uint32_t slot_pos, uint32_t rope_pos,
+                   uint32_t rope_step)
 {
     const struct rf_qwen4_dflash *d = f->m->dflash;
     struct dflash_scratch *s = &f->s.df;
-    const size_t row = (size_t)pos * D_KV;
+    const size_t row = (size_t)slot_pos * D_KV;
     for (int il = 0; il < D_LAYERS; il++) {
         const struct rf_qwen4_dflash_layer *y = &d->layers[il];
         product(f, &y->k, s->g, s->k);
         product(f, &y->v, s->g, s->v);
         norm(f, s->k, y->k_norm, D_KV_HEADS, D_DIM, s->k);
-        LAUNCH(f, rf_qwen4_rope(s->k, D_KV_HEADS, D_DIM, D_DIM, pos, 1, f->n, d->rope_base,
-                                f->stream));
+        LAUNCH(f, rf_qwen4_rope(s->k, D_KV_HEADS, D_DIM, D_DIM, rope_pos, rope_step, f->n,
+                                d->rope_base, f->stream));
         trace(f, "dflash_Kcur_injected", il, s->k, D_KV);
         trace(f, "dflash_Vcur_injected", il, s->v, D_KV);
         LAUNCH(f, rf_to_f16(s->k, D_KV, f->n, D_KV, f->sq->df_k[il] + row, D_KV, f->stream));
@@ -115,13 +117,16 @@ void rf_qwen4_dflash_inject(struct rf_qwen4_forward *f)
     const struct rf_qwen4_dflash *d = f->m->dflash;
     struct dflash_scratch *s = &f->s.df;
     const uint32_t n = f->n;
+    const bool const_t = f->pass_mpos_const_t;
     trace(f, "dflash_features", -1, s->features, FEATURES);
     for (uint32_t t0 = 0; t0 < n && f->sq->ok; t0 += DFLASH_CHUNK) {
         f->n = n - t0 < DFLASH_CHUNK ? n - t0 : DFLASH_CHUNK;
         product(f, &d->fc, s->features + (size_t)t0 * FEATURES, s->g);
         norm(f, s->g, d->enc_norm, 1, HIDDEN, s->g);
         trace(f, "dflash_inp_g_embeddings", -1, s->g, HIDDEN);
-        inject(f, f->sq->pos + t0);
+        const uint32_t rope0 =
+            f->sq->has_mrope ? f->sq->slot_mpos[f->sq->pos + t0].t : f->sq->pos + t0;
+        inject(f, f->sq->pos + t0, rope0, const_t ? 0 : 1);
     }
     f->n = n;
 }
@@ -168,7 +173,7 @@ static void block_attention(struct rf_qwen4_forward *f, int il, uint32_t pos,
                                                       .kv_heads = D_KV_HEADS,
                                                       .dim = D_DIM,
                                                       .rope_dims = D_DIM,
-                                                      .pos = pos,
+                                                      .pos = f->sq->rope_pos,
                                                       .tokens = f->n,
                                                       .eps = d->rms_eps,
                                                       .rope_base = d->rope_base};

@@ -676,6 +676,20 @@ launches a token), is kept in [the entry](2026-12-11-architecture-leftovers.md#4
   2026-12-20): 640×488 encode **73 ms** (vs 168 ms, 2.30×), 1540×1174 cap 1024 **291 ms** (vs
   454 ms, 1.56×), 3080×2349 cap 4096 **1831 ms** encode + 2513 ms prompt = **4.34 s TTFT** (vs
   7.57 s, 1.74×). [Entry](2026-12-20-inkling-vision.md).
+- **Vision Phase 5 (Qwen4 35B-A3B end-to-end)**: extended `rf_gemm_bf16` to `k % 16 == 0`
+  (`gemm_bf16_k16_kernel`, zero scratch), added `rf_vision_im2col_2x2_f16`,
+  `rf_vision_qkv_rope_pad_f16`, `rf_vision_unpad_f16`, `rf_qwen4_mrope` (3D interleaved
+  M-RoPE), and `rf_qwen4_vision` (0.84 GiB `qwen3vl_merger`, temporal-2 patch sum, 48×48
+  align-corners bilinear pos embd, 27-layer ViT with `d_head = 72 → 80` pad, tanh-GELU FFN
+  and 4608→4608→2048 projector, stepped cancellation); added `rf_qwen4_forward_embd` with
+  decoupled `rope_pos`, QSA pooled-key 3D M-RoPE, PLE image token `248056`, and MTP / DFlash2
+  catch-up; wired into `rf_engine_qwen4`. Verified in `test_qwen4_vision` on `cpu-vision-exact`
+  and `cpu-vision-resize` (teacher-forced ViT `projected` `1.54–1.56e-3` / cos `0.999999`,
+  LLM `ple_embd = 0`, `Qcur-3`/`Kcur-3` `1.1e-6`–`1.4e-4`, 3/3 greedy tokens, snapshot/restore
+  and MTP). End-to-end (`rifosh generate`, release, 2026-12-20): 640×488 encode **91 ms** (vs
+  148 ms, 1.63×), 1540×1174 cap 2116 **735 ms** encode + 867 ms prompt = **1.60 s TTFT** (vs
+  2.31 s, 1.44×), 3080×2349 cap 4096 **2452 ms** encode + 2007 ms prompt = **4.46 s TTFT** (vs
+  6.49 s, 1.45×). [Entry](2026-12-20-qwen4-vision.md).
 - **Coding-agent serving improvements**:
   1. **Prefix cache**: Inkling reply-boundary snapshot before `<|end_message|>` (plus explicit
      `chat` flag in `save_points`), and cache-miss divergence logging with token id + escaped

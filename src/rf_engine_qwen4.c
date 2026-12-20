@@ -11,9 +11,11 @@
 #include "rf_engine_model.h"
 
 #include "rf_chat.h"
+#include "rf_image.h"
 #include "rf_qwen4.h"
 #include "rf_qwen4_forward.h"
 #include "rf_qwen4_spec.h"
+#include "rf_qwen4_vision.h"
 #include "rf_spec.h"
 #include "rf_tokenizer.h"
 
@@ -26,6 +28,7 @@
 struct qwen4 {
     struct rf_qwen4_model *m;
     struct rf_qwen4_forward *f;
+    struct rf_qwen4_vision *v;
     bool lookup_only;
 };
 
@@ -79,6 +82,10 @@ static bool open_model(struct rf_engine *e, char *error, size_t error_size)
         !rf_qwen4_load_drafter(q->m, e->o.draft, error, error_size)) {
         return false;
     }
+    if (e->o.mmproj != nullptr &&
+        !rf_qwen4_vision_load(e->o.mmproj, e->o.image_max_tokens, &q->v, error, error_size)) {
+        return false;
+    }
     if (q->m->dflash != nullptr || q->lookup_only) {
         e->o.n_draft = e->o.n_draft == 0 ? RF_QWEN4_SPEC_DFLASH_N_DRAFT : e->o.n_draft;
         e->o.p_min = e->o.p_min < 0.0f ? RF_QWEN4_SPEC_DFLASH_P_MIN : e->o.p_min;
@@ -107,6 +114,8 @@ static bool open_model(struct rf_engine *e, char *error, size_t error_size)
     e->snapshots = true;
     e->sequences = rf_qwen4_forward_sequences(q->f);
     e->reply_header = e->specials.turn_ends[2]; /* <|im_start|> */
+    e->vision = q->v != nullptr;
+    e->vision_embd = q->v != nullptr ? RF_QWEN4_HIDDEN : 0;
     return true;
 }
 
@@ -114,6 +123,7 @@ static void close_model(void *impl)
 {
     struct qwen4 *q = impl;
     if (q != nullptr) {
+        rf_qwen4_vision_free(q->v);
         rf_qwen4_forward_free(q->f);
         rf_qwen4_free(q->m);
         free(q);
@@ -174,6 +184,52 @@ static bool clone(void *impl, uint32_t from)
     return rf_qwen4_forward_clone(of(impl)->f, from);
 }
 
+static bool encode_image(void *impl, const struct rf_image_rgb *img, rf_encode_progress_fn progress,
+                         void *ctx, struct rf_vision_image *out, bool *cancelled)
+{
+    const struct qwen4 *q = of(impl);
+    if (q->v == nullptr) {
+        return false;
+    }
+    bool did_cancel = false;
+    uint32_t gw = 0;
+    uint32_t gh = 0;
+    if (!rf_qwen4_vision_encode(q->v, img, progress, ctx, nullptr, nullptr, &out->embd,
+                                &out->n_tokens, &gw, &gh, &did_cancel)) {
+        return false;
+    }
+    if (did_cancel) {
+        if (cancelled != nullptr) {
+            *cancelled = true;
+        }
+        return true;
+    }
+    out->embd_dim = RF_QWEN4_HIDDEN;
+    out->grid_w = gw;
+    out->grid_h = gh;
+    out->n_pos = gw > gh ? gw : gh;
+    return true;
+}
+
+static bool prefill_chunks(void *impl, const struct rf_prefill_chunk *chunks, size_t n_chunks,
+                           float *logits, int32_t *argmax)
+{
+    const struct qwen4 *q = of(impl);
+    for (size_t i = 0; i < n_chunks; i++) {
+        const bool last = i + 1 == n_chunks;
+        float *lo = last ? logits : nullptr;
+        int32_t *am = last ? argmax : nullptr;
+        const bool ok = chunks[i].embd != nullptr
+                            ? rf_qwen4_forward_embd(q->f, chunks[i].embd, chunks[i].grid_w,
+                                                    chunks[i].grid_h, lo, am)
+                            : rf_qwen4_forward_prompt(q->f, chunks[i].tokens, chunks[i].n, lo, am);
+        if (!ok) {
+            return false;
+        }
+    }
+    return true;
+}
+
 /* the command line's limit (rf_engine.h) */
 static_assert((uint32_t)RF_QWEN4_DRAFT_MAX <= (uint32_t)RF_ENGINE_DRAFT_MAX);
 
@@ -194,4 +250,6 @@ const struct rf_engine_model rf_engine_qwen4 = {
     .restore = restore,
     .saved = saved,
     .clone = clone,
+    .encode_image = encode_image,
+    .prefill_chunks = prefill_chunks,
 };

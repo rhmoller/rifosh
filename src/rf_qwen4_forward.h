@@ -120,6 +120,16 @@ void rf_qwen4_forward_free(struct rf_qwen4_forward *f);
                                            size_t n, float *logits, int32_t *argmax);
 
 /*
+ * Prefills an image's projected embedding rows (grid_w * grid_h rows of RF_QWEN4_HIDDEN floats)
+ * using 3D interleaved M-RoPE (t = p0, y = p0 + row, x = p0 + col; text after resumes at
+ * p0 + max(grid_w, grid_h)) and PLE image token id m->ple_image_token. Updates MTP/DFlash2
+ * drafters over the image rows. logits and argmax are for the last row, each if not null.
+ */
+[[nodiscard]] bool rf_qwen4_forward_embd(struct rf_qwen4_forward *f, const float *embd,
+                                         uint32_t grid_w, uint32_t grid_h, float *logits,
+                                         int32_t *argmax);
+
+/*
  * Snapshots of a sequence (options.snapshot), each kept until it is replaced, the sequence
  * resets, or it goes back to an earlier one: the recurrent states and the drafter's at a
  * position (the caches are by position and need none). Two, for a caller's two kinds of place

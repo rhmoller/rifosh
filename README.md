@@ -25,7 +25,7 @@ rifosh loads stock GGUF files and selects the model family automatically from
 | Model | Files | Decode (single stream) | Prompt | Vision |
 |---|---|---|---|---|
 | **Inkling 2 Mini** | `Inkling-2-Mini-Q4_K_M.gguf`<br>DSpark: `dspark-Inkling-2-Mini-Q8_0.gguf`<br>Vision: `mmproj-Inkling-2-Mini-BF16.gguf` | 51 tok/s plain<br>55–116 greedy (DSpark)<br>94 sampled code (`temp=1.0`)<br>131.5 verbatim edits (`lookup` / hybrid) | ~1740 tok/s | `inkling2v`: 73 ms (640×488), 291 ms (1540×1174, cap 1024) |
-| **Qwen4 35B-A3B** | `Qwen4-35B-A3B-Q4_K_M.gguf`<br>MTP: `mtp-Qwen4-35B-A3B-Q4_K_M.gguf`<br>DFlash2: `Qwen4-35B-A3B-DFlash2-BF16.gguf` | 61 tok/s plain<br>75–103 greedy / 77 agent sampled (MTP)<br>73–115 greedy / 60 agent (DFlash2) | ~1890 tok/s | `qwen3vl_merger` planned |
+| **Qwen4 35B-A3B** | `Qwen4-35B-A3B-Q4_K_M.gguf`<br>MTP: `mtp-Qwen4-35B-A3B-Q4_K_M.gguf`<br>DFlash2: `Qwen4-35B-A3B-DFlash2-BF16.gguf`<br>Vision: `mmproj-Qwen4-35B-A3B-BF16.gguf` | 61 tok/s plain<br>75–103 greedy / 77 agent sampled (MTP)<br>73–115 greedy / 60 agent (DFlash2) | ~1890 tok/s | `qwen3vl_merger`: 91 ms (640×488), 735 ms (1540×1174, cap 2116) |
 | **NemoChonk Nano 95B-A7B Preview** | `NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE.gguf` *(merged via `llama-gguf-split --merge`)*<br>MTP: `mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf`<br>Vision: `mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf` | 34.3 tok/s plain (31.3 at 9K)<br>45.3–62.1 greedy (MTP)<br>40.9–57.7 sampled (`temp=0.7`) | ~1000 tok/s (897 at 9K) | `pixtral`: 247 ms (640×488), 913 ms (1540×1174, cap 2116) |
 
 *Drafter preparation:* Qwen4's MTP head is quantized from the 2026-12-07 head

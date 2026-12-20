@@ -141,6 +141,7 @@ struct rf_qwen4_model {
 
     float rms_eps;
     float rope_base;
+    uint32_t mrope_sections[3]; /* [t, y, x] pairs for 3D interleaved M-RoPE */
 
     /* host, in the mapping */
     const uint8_t *token_embd; /* Q4_K, RF_QWEN4_VOCAB rows of 2048 */
@@ -149,7 +150,8 @@ struct rf_qwen4_model {
     uint64_t ple_multipliers[RF_QWEN4_PLE_NGRAM];
     uint64_t ple_offsets[RF_QWEN4_PLE_HEADS];
     uint64_t ple_vocab[RF_QWEN4_PLE_HEADS];
-    int32_t ple_eos; /* cuts the n-gram window */
+    int32_t ple_eos;         /* cuts the n-gram window */
+    int32_t ple_image_token; /* hashed on image embedding positions (fallback: ple_eos) */
 
     struct rf_qwen4_hc hc_head; /* the final mixer, the output norm (no injection) */
     struct rf_weight output;    /* Q6_K, 2048 -> RF_QWEN4_VOCAB */
