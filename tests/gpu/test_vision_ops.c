@@ -350,6 +350,55 @@ RF_TEST(vision_im2col_matches_reference)
     release(d_chw);
 }
 
+static void check_merge_2x2(uint32_t nx, uint32_t ny, uint32_t dim, bool channel_first)
+{
+    const size_t n = (size_t)nx * ny * dim;
+    float *x = random_f32(n, 150 + nx + dim + (channel_first ? 1U : 0U), 2.0f);
+    float *dx = to_device(x, n * sizeof *x);
+    uint16_t *dout = to_device(nullptr, n * sizeof(uint16_t));
+    RF_CHECK(RF_HIP_CHECK(rf_vision_merge_2x2_f16(dx, nx, ny, dim, channel_first, dout, nullptr)));
+    uint16_t *got = zalloc(n * sizeof *got);
+    from_device(got, dout, n * sizeof *got);
+    const uint32_t mx_n = nx / 2;
+    const uint32_t my_n = ny / 2;
+    const size_t out_cols = (size_t)4 * dim;
+    size_t bad = 0;
+    for (uint32_t my = 0; my < my_n; my++) {
+        for (uint32_t mx = 0; mx < mx_n; mx++) {
+            const size_t row = ((size_t)my * mx_n + mx) * out_cols;
+            for (uint32_t dy = 0; dy < 2; dy++) {
+                for (uint32_t dx_i = 0; dx_i < 2; dx_i++) {
+                    const size_t src = (((size_t)my * 2 + dy) * nx + ((size_t)mx * 2 + dx_i)) * dim;
+                    for (uint32_t c = 0; c < dim; c++) {
+                        const size_t col = channel_first ? ((size_t)c * 2 + dy) * 2 + dx_i
+                                                         : ((size_t)dy * 2 + dx_i) * dim + c;
+                        bad += got[row + col] != rf_float_to_half(x[src + c]);
+                    }
+                }
+            }
+        }
+    }
+    RF_CHECK_UINT_EQ(bad, 0);
+    free(got);
+    release(dout);
+    release(dx);
+    free(x);
+}
+
+RF_TEST(vision_merge_2x2_matches_reference)
+{
+    require_gpu();
+    check_merge_2x2(8, 6, 37, true);   /* Pixtral F.unfold */
+    check_merge_2x2(4, 2, 128, false); /* Inkling / Qwen4 spatial merge */
+    float *dx = to_device(nullptr, 64 * sizeof(float));
+    uint16_t *dout = to_device(nullptr, 64 * sizeof(uint16_t));
+    expect_refused(rf_vision_merge_2x2_f16(dx, 3, 2, 16, true, dout, nullptr)); /* odd nx */
+    expect_refused(rf_vision_merge_2x2_f16(dx, 2, 3, 16, true, dout, nullptr)); /* odd ny */
+    expect_refused(rf_vision_merge_2x2_f16(dx, 2, 2, 0, true, dout, nullptr));
+    release(dout);
+    release(dx);
+}
+
 /* --- RMSNorm and LayerNorm ----------------------------------------------------------------- */
 
 static void check_rms_norm_vision(uint32_t rows, uint32_t n, bool weighted)

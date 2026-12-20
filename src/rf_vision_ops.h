@@ -57,6 +57,16 @@ struct rf_vision_attention_args {
                                               hipStream_t stream);
 
 /*
+ * Spatial 2x2 merge of an (ny * nx) x dim f32 grid into ((ny / 2) * (nx / 2)) x (4 * dim) f16
+ * rows. nx and ny must be positive even integers; dim > 0.
+ * - channel_first = true (Pixtral F.unfold): column (c * 2 + dy) * 2 + dx
+ * - channel_first = false (Inkling / Qwen4): column (dy * 2 + dx) * dim + c
+ */
+[[nodiscard]] hipError_t rf_vision_merge_2x2_f16(const float *x, uint32_t nx, uint32_t ny,
+                                                 uint32_t dim, bool channel_first, uint16_t *out16,
+                                                 hipStream_t stream);
+
+/*
  * RMSNorm of `rows` rows of `n` floats with optional weight and optional f16 output:
  *   r[i] = (x[i] / sqrt(mean(x^2) + eps)) * weight[i]
  * weight may be null; at least one of y (f32) and y16 (f16) must be non-null; y may be x.

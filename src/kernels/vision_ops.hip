@@ -59,6 +59,41 @@ __global__ __launch_bounds__(threads) void im2col_f16_kernel(const float *chw, u
     }
 }
 
+// Spatial 2x2 merge of (ny * nx) x dim f32 into ((ny / 2) * (nx / 2)) x (4 * dim) f16.
+__global__ __launch_bounds__(threads) void merge_2x2_f16_kernel(const float *x, uint32_t nx,
+                                                                uint32_t ny, uint32_t dim,
+                                                                bool channel_first, _Float16 *out16)
+{
+    const uint32_t mx_n = nx / 2;
+    const uint32_t my_n = ny / 2;
+    const uint32_t out_cols = 4 * dim;
+    const size_t total = static_cast<size_t>(mx_n) * my_n * out_cols;
+    const size_t idx = static_cast<size_t>(blockIdx.x) * threads + threadIdx.x;
+    if (idx >= total) {
+        return;
+    }
+    const size_t m = idx / out_cols;
+    const uint32_t col = static_cast<uint32_t>(idx % out_cols);
+    const uint32_t my = static_cast<uint32_t>(m / mx_n);
+    const uint32_t mx = static_cast<uint32_t>(m % mx_n);
+    uint32_t c = 0;
+    uint32_t dy = 0;
+    uint32_t dx = 0;
+    if (channel_first) {
+        c = col / 4;
+        dy = (col / 2) & 1U;
+        dx = col & 1U;
+    } else {
+        const uint32_t q = col / dim;
+        c = col % dim;
+        dy = q / 2;
+        dx = q & 1U;
+    }
+    const size_t src_patch =
+        (static_cast<size_t>(my) * 2 + dy) * nx + (static_cast<size_t>(mx) * 2 + dx);
+    out16[idx] = static_cast<_Float16>(x[src_patch * dim + c]);
+}
+
 // --- Norms (arbitrary width, optional f16 output) --------------------------------------------
 
 // Fast RMSNorm for n <= RF_NORM_MAX_N: row stays in registers, pair_sum for squares.
@@ -354,6 +389,24 @@ extern "C" hipError_t rf_vision_im2col_f16(const float *chw, uint32_t width, uin
     }
     im2col_f16_kernel<<<static_cast<uint32_t>(n_patches), threads, 0, stream>>>(
         chw, width, height, patch, k_padded, reinterpret_cast<_Float16 *>(out16));
+    return hipGetLastError();
+}
+
+extern "C" hipError_t rf_vision_merge_2x2_f16(const float *x, uint32_t nx, uint32_t ny,
+                                              uint32_t dim, bool channel_first, uint16_t *out16,
+                                              hipStream_t stream)
+{
+    if (x == nullptr || out16 == nullptr || nx == 0 || ny == 0 || nx % 2 != 0 || ny % 2 != 0 ||
+        dim == 0) {
+        return hipErrorInvalidValue;
+    }
+    const size_t total = static_cast<size_t>(nx / 2) * (ny / 2) * 4 * dim;
+    const size_t blocks = (total + threads - 1) / threads;
+    if (blocks > UINT32_MAX) {
+        return hipErrorInvalidValue;
+    }
+    merge_2x2_f16_kernel<<<static_cast<uint32_t>(blocks), threads, 0, stream>>>(
+        x, nx, ny, dim, channel_first, reinterpret_cast<_Float16 *>(out16));
     return hipGetLastError();
 }
 
