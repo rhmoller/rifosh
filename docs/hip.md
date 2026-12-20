@@ -325,7 +325,7 @@ acc[b] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(vf, pf, acc[b]);
 ```
 
 The hard part is not the call but the layout. Each lane holds a fixed piece of each tile, and
-the inputs must arrive in that layout. The weights are 4- or 6-bit blocks in memory, so the
+the inputs must arrive in that layout. The weights are 4-, 6- or 8-bit blocks in memory, so the
 prefill GEMM unpacks them straight into the registers the instruction reads
 (`src/kernels/prim/wmma_blocks.h`). That unpacking runs on the same wave as the matrix
 instructions and competes with them for its time, so much of the prefill work in the notes is

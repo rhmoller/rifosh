@@ -2,8 +2,9 @@
 
 What a tool can decide, a tool decides: `tools/check.sh` (the gate, README "The gate") runs the
 formatter, cppcheck, the module boundaries (`tools/layers.py`), unused exports
-(`tools/exports.py`), every compiler and sanitizer, clang-tidy and the tests. Believe it over
-this file. What follows is only what no tool here can check.
+(`tools/exports.py`), launchers' tests (`tools/launchers.py`), every compiler and sanitizer,
+clang-tidy and the tests. Believe it over this file. What follows is only what no tool here
+can check.
 
 ## Before a commit
 
@@ -51,5 +52,5 @@ this file. What follows is only what no tool here can check.
   changes in the same commit. What is settled goes to `notes/LEARNINGS.md`.
 - Commit subject `Area: what changed, in plain words`; the body says why and what was
   measured. Comments, notes and messages in short plain sentences, as the existing ones are.
-- Code that is no one model's stays free of both models (`tools/layers.py` checks the includes;
+- Code that is no one model's stays free of every model (`tools/layers.py` checks the includes;
   names and comments are on you). A model is added as README "Models" says.

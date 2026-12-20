@@ -19,9 +19,9 @@ explains the GPU programming model the kernels are written in.
 
 | Model | File | Speed (single stream) | Status |
 |---|---|---|---|
-| Inkling 2 Mini | `Inkling-2-Mini-Q4_K_M.gguf`, DSpark drafter `dspark-Inkling-2-Mini-Q8_0.gguf` | decode 51 tok/s, 55-116 with the drafter; prompt ~1380 tok/s | tuned |
-| Qwen4 35B-A3B | `Qwen4-35B-A3B-Q4_K_M.gguf`, MTP drafter `mtp-Qwen4-35B-A3B-Q4_K_M.gguf` (the head of 2026-12-07, quantized as [the notes](notes/2026-12-12-qwen4-drafters.md#the-drafters) say) or DFlash2 drafter `Qwen4-35B-A3B-DFlash2-BF16.gguf` | decode 61 tok/s; with the MTP drafter 75-103 greedy, 77 on an agent's sampled requests; with DFlash2 73-115 greedy, 60 on the agent's ([notes](notes/2026-12-12-qwen4-drafters.md)); prompt ~1420 tok/s | tuned ([notes](notes/2026-12-05-qwen4.md)) |
-| NemoChonk Nano 95B-A7B Preview | `NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE.gguf`, its two published files merged with llama.cpp's `llama-gguf-split --merge` | decode 34.3 tok/s, 31.3 at a 9000-token context (not measured again); with its MTP drafter (`mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf`, exported from Mistral's safetensors as [the notes](notes/2026-12-18-nemochonk-drafter.md#the-file) say) 45.3-62.1 greedy (the drafter also picks from the context's tokens); prompt ~1000 tok/s, 897 over 9000 tokens | runs, not tuned ([notes](notes/2026-12-18-nemochonk-engine.md), [attention](notes/2026-12-18-nemochonk-attention.md), [launches](notes/2026-12-18-nemochonk-launches.md), [drafter](notes/2026-12-18-nemochonk-drafter.md), [batches](notes/2026-12-18-nemochonk-batch-experts.md), [expert kernels](notes/2026-12-18-nemochonk-expert-kernels.md), [sampler and drafts](notes/2026-12-18-sampler-and-drafts.md)) |
+| Inkling 2 Mini | `Inkling-2-Mini-Q4_K_M.gguf`, DSpark drafter `dspark-Inkling-2-Mini-Q8_0.gguf` | decode 51 tok/s, 55-116 with the drafter; prompt ~1740 tok/s | tuned |
+| Qwen4 35B-A3B | `Qwen4-35B-A3B-Q4_K_M.gguf`, MTP drafter `mtp-Qwen4-35B-A3B-Q4_K_M.gguf` (the head of 2026-12-07, quantized as [the notes](notes/2026-12-12-qwen4-drafters.md#the-drafters) say) or DFlash2 drafter `Qwen4-35B-A3B-DFlash2-BF16.gguf` | decode 61 tok/s; with the MTP drafter 75-103 greedy, 77 on an agent's sampled requests; with DFlash2 73-115 greedy, 60 on the agent's ([notes](notes/2026-12-12-qwen4-drafters.md)); prompt ~1890 tok/s | tuned ([notes](notes/2026-12-05-qwen4.md)) |
+| NemoChonk Nano 95B-A7B Preview | `NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE.gguf`, its two published files merged with llama.cpp's `llama-gguf-split --merge` | decode 34.3 tok/s, 31.3 at a 9000-token context (not measured again); with its MTP drafter (`mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf`, exported from Mistral's safetensors as [the notes](notes/2026-12-18-nemochonk-drafter.md#the-file) say) 45.3-62.1 greedy, 40.9-57.7 sampled at temperature 0.7 (the drafter also picks from the context's tokens); prompt ~1000 tok/s, 897 over 9000 tokens | tuned ([notes](notes/2026-12-18-nemochonk-engine.md), [attention](notes/2026-12-18-nemochonk-attention.md), [launches](notes/2026-12-18-nemochonk-launches.md), [drafter](notes/2026-12-18-nemochonk-drafter.md), [batches](notes/2026-12-18-nemochonk-batch-experts.md), [expert kernels](notes/2026-12-18-nemochonk-expert-kernels.md), [sampler and drafts](notes/2026-12-18-sampler-and-drafts.md), [slots](notes/2026-12-19-prefill-cancel-and-nemochonk-slots.md)) |
 
 They are the stock GGUF files llama.cpp runs; rifosh picks the model by the file's
 `general.architecture`. Each forward pass is written for its model (Inkling's looped layers
@@ -48,6 +48,7 @@ printing the text and the timing:
 cmake --workflow --preset release
 build/release/src/rifosh generate path/to/Inkling-2-Mini-Q4_K_M.gguf -p "The capital of France is" -n 40
 build/release/src/rifosh generate path/to/Qwen4-35B-A3B-Q4_K_M.gguf -p "The capital of France is" -n 40
+build/release/src/rifosh generate path/to/NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE.gguf -p "<s>The capital of France is" -n 40
 build/release/src/rifosh generate path/to/Inkling-2-Mini-Q4_K_M.gguf 371,151451,149879,151194,149884 -n 40
 ```
 
@@ -59,8 +60,11 @@ NemoChonk (`<s>` written out: nothing is added to a prompt).
 
 `--draft DRAFTER` decodes with a drafter, Inkling's DSpark, Qwen4's MTP head or Qwen4's
 DFlash2 (picked by the file's `general.architecture`), or NemoChonk's MTP head (the same
-tokens, more of them per pass); `--context N` sets the KV cache length (default 4096); `--llama-rounding` rounds every
-matmul input as llama.cpp's CPU backend does, for comparing with its golden dumps.
+tokens, more of them per pass), tuned with `--draft-n N` and `--draft-p-min P`; `--context N`
+sets the KV cache length (default 4096); `--tier-top K` (and `--tier-tail`) turns on Inkling's
+two-tier global attention past ~32K; `--llama-rounding` rounds every matmul input as
+llama.cpp's CPU backend does, for comparing with its golden dumps. `rifosh tokenize MODEL FILE`
+prints `FILE` as comma-separated token ids without touching the GPU.
 
 ## Serving
 
@@ -98,8 +102,9 @@ A setting is a flag of `serve` without its dashes (`context = 65536`, `slots = 4
 `alias = ...`, `draft-n = 5`); a flag on the command line wins over it, and `--no-draft` leaves
 the file's drafter out. `~/` is the home folder and a relative path the models file's folder.
 The name is the model's id in the API. Sampling is the model's own (its file's `general.sampling.*`) unless a request says otherwise.
-At 131072 tokens a slot takes 4.0 GiB for Qwen4 with its MTP head (4.2 with DFlash2) and 6.3 GiB
-for Inkling with DSpark (2 slots: 29.6, 30.2 and 29.4 GiB with the weights, by `rocm-smi`).
+At 131072 tokens a slot takes 4.0 GiB for Qwen4 with its MTP head (4.2 with DFlash2), 6.3 GiB
+for Inkling with DSpark (2 slots: 29.6, 30.2 and 29.4 GiB with the weights, by `rocm-smi`),
+and ~1.5 GiB for NemoChonk with its MTP head.
 
 With several models, `/v1/models` lists them all, and a request's `model` picks one by its id
 or its file's name (none: the first; another: a 404). The first is loaded at the start, each
@@ -113,8 +118,10 @@ and `--alias` name one model's files, so with several they go in the models file
   prompt is the model's own chat template (NemoChonk's: llama.cpp's `mistralai-NemoChonk.jinja`,
   as the file's own has no tools), written out in C and checked byte for byte against
   jinja2's rendering of it; the answer comes back split into `reasoning_content`, `content`
-  and `tool_calls`. `tool_choice` `"auto"` or `"none"` (no tools offered); other values,
-  `response_format` other than text, `logprobs` and `n` above 1 are refused with a 400.
+  and `tool_calls`. When streamed, `delta.tool_calls` are emitted incrementally as tokens
+  arrive across all three formats ([notes](notes/2026-12-20-stream-tool-calls.md)). `tool_choice`
+  `"auto"` or `"none"` (no tools offered); other values, `response_format` other than text,
+  `logprobs` and `n` above 1 are refused with a 400.
 - `POST /v1/completions`: a raw prompt, as text or token ids.
 - `GET /v1/models`, `GET /health`: answered during a reply too.
 
@@ -127,14 +134,15 @@ carry CORS headers. Clients that are not browsers send no `Origin` and are not a
 Requests run one at a time; between the tokens of a reply and between the chunks of a long
 prefill the server answers the others' `GET`s (a client that has no room left for its answer
 waits until the reply ends: the reply waits for no client), sends `: prefill done/total`
-progress comments on streams, and stops if its client has left. The server keeps several conversations cached (`--slots`, default
-2): a request that continues one of them (the next turn) reuses
-it, as does one that resends or edits its last reply, and a new one takes the slot used
-longest ago. A Qwen4 slot at `--context 65536` takes ~2.4 GiB with the drafter, and the scratch they share 1.7 GiB; an Inkling slot 3.55 GiB with its drafter; a NemoChonk slot ~1.5 GiB at `--context 131072` with its drafter. With a
+progress comments on streams, and stops if its client has left (keeping whatever prefix was
+already prefilled in the cache). The server keeps several conversations cached (`--slots`,
+default 2): a request that continues one of them (the next turn) reuses it, as does one that
+resends or edits its last reply, and a new one takes the slot used longest ago. With a
 drafter loaded, every request drafts, sampled ones too (the same tokens as without it, more
-of them a pass). Options: `--host`, `--port`
-(default 127.0.0.1:8080), `--context` (default 131072), `--alias` (the model's id in the API),
-`--cors` (above). The log, with timings for each request, goes to stderr.
+of them a pass). Options: `--host`, `--port` (default 127.0.0.1:8080), `--context` (default
+131072), `--slots` (default 2), `--alias` (the model's id in the API), `--draft`, `--no-draft`,
+`--draft-n`, `--draft-p-min`, `--cors` (above). The log, with timings for each request, goes
+to stderr.
 A reply that fails part way (a forward pass that fails, or no memory for some of it) is a 500;
 streamed, it ends with an `{"error": ...}` event in place of a `finish_reason` and `[DONE]`.
 A connection idle for 120 s is closed, as is a client that takes nothing of a response that long.
@@ -148,18 +156,19 @@ CMake 3.28+, Ninja, clang (with compiler-rt, clang-tidy, clang-format, llvm-cov)
 python3, jq, and ROCm 10.2 or later in `/opt/rocm` (its clang 24 builds everything with GPU
 code; the system clang builds the host-only presets and lends its clang-tidy, clang-format and
 llvm-cov). For golden dumps, a llama.cpp tree that runs the model,
-built with HIP (default `~/code/3rdparty/llama.cpp/build-hip`, with Inkling 2 support; for Qwen4,
-llama.cpp master through `LLAMA_CPP_DIR`).
+built with HIP (default `~/code/3rdparty/llama.cpp/build-hip`, with Inkling 2 support; for
+Qwen4 or NemoChonk, a llama.cpp checkout that supports it through `LLAMA_CPP_DIR`).
 
 ## Layout
 
 | Path | What |
 |---|---|
-| `src/` | The engine. Host C23; kernels go in `.hip` files with small `extern "C"` launchers. Inkling's forward pass is `rf_inkling_forward`, Qwen4's `rf_qwen4_forward`; `rf_engine` puts either behind the server (`rf_server`, `rf_http`, `rf_chat`), through one `rf_engine_<model>.c` each. |
+| `src/` | The engine. Host C23; kernels go in `.hip` files with small `extern "C"` launchers. Inkling's forward pass is `rf_inkling_forward`, Qwen4's `rf_qwen4_forward`, NemoChonk's `rf_nemochonk_forward`; `rf_engine` puts each behind the server (`rf_server`, `rf_http`, `rf_chat`), through one `rf_engine_<model>.c` each. |
 | `tests/` | Unit tests (`rf_test.h` harness) and the golden dumps' reader (`rf_tensor_file.h`); `tests/toy/` a model family without a model or a GPU, which the engine's and the server's tests run on; `tests/gpu/` GPU tests; `tests/model/` model tests. |
 | `fuzz/` | libFuzzer targets for everything that parses bytes, with seed corpora. |
 | `bench/` | Benchmarks, compared against `bench/baseline.json`. |
 | `tools/` | The gate (`check.sh`) and its checks, fuzzing, coverage, mutation, benchmarks (`bench.sh`, `alternate.py`, `budget.py`), and the golden-dump tool. |
+| `docs/` | Explainers: [how rifosh works](docs/architecture.md) and [HIP in rifosh](docs/hip.md). |
 | `notes/` | The notebook: findings and progress, one dated entry per piece of work. |
 
 ## Building and testing
@@ -188,9 +197,10 @@ system clang cannot link ROCm 10.2's device libraries. Its tools that ROCm does 
 (clang-tidy, clang-format, llvm-cov) are the system's.
 
 Warnings are errors in every preset, and any sanitizer report fails the test that produced it.
-The Debug presets (`asan`, `tidy`, `coverage`) leave host code unoptimised but build kernels at
-`-O3`, as release does: there is no device-side sanitizer to help, and -O0 kernels made the model
-tests ~50× slower.
+Every non-Release HIP preset (`asan`, `gcc`, `tidy`, `coverage`) builds kernels at `-O3`, as
+`release` does: there is no device-side sanitizer to help, `-O0` kernels made the model tests
+~50× slower, and `RelWithDebInfo`'s `-O2 -g` put kernels in scratch (`asan` builds host code
+at `-O1 -g3`; `tidy` and `coverage` leave it unoptimised).
 
 Other targets, available in any configured preset:
 
@@ -221,7 +231,8 @@ tools/check.sh [quick|commit|full] [--changed|--all] [--keep-going] [--snapshot]
 ```
 
 runs the checks cheapest first, stops at the first failure, and ends with a pass/fail line and
-the time of each step.
+the time of each step. `quick` and `commit` do nothing and exit 0 when every uncommitted change
+is only to `docs/`, `notes/`, a top-level `*.md` file or `LICENSE`.
 
 | Tier | What | When |
 |---|---|---|
@@ -236,8 +247,8 @@ Three checks keep the shape of `src/`, each a ratchet: what is there now passes,
 exception is a line with its reason, which fails once it is no longer needed.
 
 - **Module boundaries** (`tools/layers.py`, no build needed). Every file of `src/` is in one
-  module, and a module includes only what its rules allow: the two models know nothing of
-  each other, shared code knows neither (a model meets the engine only in its
+  module, and a module includes only what its rules allow: the models know nothing of
+  each other, shared code knows none of them (a model meets the engine only in its
   `rf_engine_<model>.c`), the server and `main.c` reach a model only through the engine, and
   each model's kernels include only shared kernel headers and their own. No include cycles.
   A new file needs a module there; `--graph` prints the module graph.
@@ -269,7 +280,8 @@ Debug presets' included.
 
 ## Golden references
 
-The engine's numbers are checked against llama.cpp running the same model, Inkling or Qwen4. `tools/golden.sh`
+The engine's numbers are checked against llama.cpp running the same model: Inkling, Qwen4 or
+NemoChonk. `tools/golden.sh`
 builds a small dump tool against the llama.cpp tree and runs a prompt through the CPU backend,
 writing every named intermediate (per layer visit: Q, K, V, attention output, router logits and
 choices, expert output, residual stream; then the final norm and logits) as a tensor file:
@@ -286,11 +298,14 @@ decode steps, `-p` for another prompt (`-f` for one from a file; special tokens 
 `<|end_message|>` are parsed) and `--top K` to keep each step's K largest logits.
 
 For Qwen4, point the script at llama.cpp master and the model (`--ubatch N` sets how many tokens
-llama.cpp takes at a time, which changes its own numbers; notes/2026-12-05-qwen4.md):
+llama.cpp takes at a time, which changes its own numbers; notes/2026-12-05-qwen4.md); NemoChonk
+uses a llama.cpp checkout with `nemochonk` support (notes/2026-12-18-nemochonk-start.md):
 
 ```sh
 LLAMA_CPP_DIR=~/code/3rdparty/llama.cpp-master GOLDEN_BUILD=build/golden-master \
     RIFOSH_MODEL=$RIFOSH_QWEN4 tools/golden.sh ~/models/qwen4-35b-a3b/golden/cpu-france --filter .
+GOLDEN_BUILD=build/golden-nemochonk RIFOSH_MODEL=$RIFOSH_NEMOCHONK \
+    tools/golden.sh ~/models/nemochonk/golden/cpu-france --filter . --top 8 -n 3
 ```
 
 `--mtp MTP.gguf` adds the MTP drafter's passes (the prompt's catch-up, then `-n` draft steps)
@@ -339,7 +354,9 @@ as the change that moved it.
 `bench_bandwidth` measures GPU read bandwidth on each kind of memory; run it by hand with
 `--verbose` to see every grid size. `bench_moe` and `bench_ops` replay a decoded Inkling
 token's expert products and small kernels, `bench_qwen4` a Qwen4 token's mixers and MoE blocks
-and a prefill pass's largest products, each on weights of the model's sizes.
+and a prefill pass's largest products, and `bench_nemochonk` NemoChonk's MXFP4 routed experts
+(single token and grouped batch of 4) and MQA attention (16K decode and 8K prefill), each on
+weights of the model's sizes.
 
 Whether a change is faster is not read off one run of each: the machine drifts by more than
 most changes are worth.
@@ -408,9 +425,10 @@ runs and bounds the lengths `rf_gen_length`, `rf_gen_utf8` and the rest pick, so
 failing run is usually a small input (there is no other shrinking). A failure names its seed
 and run: `RIFOSH_SEED=SEED:RUN` runs that input alone, `RIFOSH_SEED=random` searches from a new
 seed, and `RIFOSH_RUNS=K` runs every property K times as often. The properties so far are
-round trips and models: JSON strings, doubles and documents (`test_json`), request heads and
-their prefixes (`test_http`), the cursor against a position in a buffer (`test_cursor`), and
-tokenizing then decoding (`test_tokenizer`).
+round trips and models: JSON strings, doubles and documents (`test_json`), models config files
+(`test_config`), request heads and their prefixes (`test_http`), the cursor against a position
+in a buffer (`test_cursor`), byte-level vocabulary decoding (`test_vocab`), tokenizing then
+decoding (`test_tokenizer`), and DFlash2's lattice walk (`test_qwen4_dflash_walk`).
 
 Every GPU kernel gets a test in `tests/gpu/` that checks its output against a CPU reference
 on awkward sizes and grids. Sanitizers do not reach into kernels (gfx1151 has no xnack, so no
@@ -429,8 +447,8 @@ with the toy as its only family.
 
 - `tests/family_suite.c` is what the engine asks of any family: drafted, stopped, continued,
   restored or cloned, it gives the tokens of plain decoding. `test_family_toy` runs it in
-  every preset; `test_family_inkling`, `test_family_qwen4` and `test_family_qwen4_dflash` on
-  the models (labels `model`, `gpu`, `slow`).
+  every preset; `test_family_inkling`, `test_family_qwen4`, `test_family_qwen4_dflash` and
+  `test_family_nemochonk` on the models (labels `model`, `gpu`, `slow`).
 - `tests/test_engine_toy.c` is the engine itself, with a family that records what it is
   asked.
 - `tests/test_server_toy.py` is `rifosh_toy serve` over HTTP, in four groups that run side by

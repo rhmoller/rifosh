@@ -14,7 +14,7 @@ rifosh's own, measured on that machine; each one links to the note it comes from
   [speculative decoding](#7-speculative-decoding) · [exactness](#8-exactness)
 - **Part 2, the code:** [the layers](#9-the-layers) ·
   [a request, start to finish](#10-a-request-start-to-finish) ·
-  [the engine contract](#11-the-engine-contract) · [the two models](#12-the-two-models) ·
+  [the engine contract](#11-the-engine-contract) · [the three models](#12-the-three-models) ·
   [the kernels](#13-the-kernels) · [where things are](#14-where-things-are) ·
   [how a change is checked](#15-how-a-change-is-checked)
 
@@ -97,38 +97,39 @@ each ([`src/rf_linear.h`](../src/rf_linear.h) picks one for a weight's type and 
 |---|---|---|---|
 | **Decode** | 1 | the bus: every weight read for one token | matrix-vector kernels that read quantized blocks straight from memory and unpack them in registers |
 | **Verify a draft** | 2-8 (`RF_BATCH_MAX`) | still the bus: the weights are read once for all the tokens | the same kernels, each weight block read once and used for up to 8 tokens |
-| **Prefill** | up to 2048 a pass | the arithmetic units | `rf_linear_f16`: inputs as f16, weights unpacked into the matrix instructions' (WMMA) tiles |
+| **Prefill** | up to 2048 a pass (512 for NemoChonk) | the arithmetic units | `rf_linear_f16`: inputs as f16, weights unpacked into the matrix instructions' (WMMA) tiles |
 
 The middle row is the one speculative decoding lives on (section 7): 8 tokens cost little
 more than one, because the weights dominate and are read once.
 
 ## 5. Mixture of experts
 
-Both of rifosh's models are **mixture-of-experts** models. Each layer has many small
+All three of rifosh's models are **mixture-of-experts** models. Each layer has many small
 feed-forward networks (experts), and a router sends each token to a few of them. Most of the
 model's weights are experts, but a token reads only the ones it was sent to.
 
 ```mermaid
 flowchart LR
     X["token's hidden state"] --> R{"router<br/>a score per expert"}
-    R -->|"top 8"| E1["expert 17"]
-    R -->|"top 8"| E2["expert 42"]
-    R -->|"top 8"| E3["… 6 more"]
-    R -.->|"the other 120 or 248:<br/>not read at all"| Z["unused experts"]
-    X --> SH["shared expert<br/>(Qwen4 only)"]
+    R -->|"top 8 or 10"| E1["expert 17"]
+    R -->|"top 8 or 10"| E2["expert 42"]
+    R -->|"top 8 or 10"| E3["… 6 or 8 more"]
+    R -.->|"the other 120, 248 or 502:<br/>not read at all"| Z["unused experts"]
+    X --> SH["shared expert<br/>(Qwen4, NemoChonk)"]
     E1 & E2 & E3 --> W(("weighted<br/>sum"))
     SH --> W
     W --> Y["layer output"]
 ```
 
-| | Inkling 2 Mini | Qwen4 35B-A3B |
-|---|---|---|
-| Experts a layer | 128, 8 used | 256, 8 used, plus a shared one |
-| Share of weights in experts | ~94% | most of 35B; ~3B used a token |
+| | Inkling 2 Mini | Qwen4 35B-A3B | NemoChonk Nano 95B-A7B |
+|---|---|---|---|
+| Experts a layer | 128, 8 used | 256, 8 used, plus a shared one | 512 in a 768-wide latent, 10 used, plus a shared one (28 of 40 layers) |
+| Share of weights in experts | ~94% | most of 35B; ~3B used a token | 44.6 of 49.7 GiB (~90%); ~6B used a token |
 
-In decode this is what makes a 35B model fast: a token reads ~3B weights' worth. In prefill
-the trick is the reverse. Many tokens of a batch pick the same experts, so rifosh sorts the
-picks by expert and reads each expert's weights once for all the tokens that chose it.
+In decode this is what makes a 35B or 95B model fast: a token reads only a few billion weights'
+worth. In prefill the trick is the reverse. Many tokens of a batch pick the same experts, so
+rifosh sorts the picks by expert and reads each expert's weights once for all the tokens that
+chose it.
 
 ## 6. Attention, caches and state
 
@@ -141,10 +142,10 @@ The models cut that cost in different ways:
 
 | Technique | What it saves | Where |
 |---|---|---|
-| **Grouped-query attention** | several query heads share one key/value head: fewer bytes cached | Inkling 3 to 1, Qwen4 8 to 1 |
+| **Grouped- / multi-query attention** | several query heads share one key/value head: fewer bytes cached | Inkling 3 to 1, Qwen4 8 to 1, NemoChonk 16 to 1 (MQA) |
 | **Sliding window** | most layers look back only 1024 tokens | Inkling: 20 of 24 layers |
-| **Linear recurrence** | no cache at all: a fixed 128×128 state per head, updated each token | Qwen4: 30 of 40 layers (Gated DeltaNet) |
-| **Sparse attention** | an indexer picks the 512 best blocks of 4 keys to attend to | Qwen4's 10 attention layers |
+| **Linear recurrence** | no cache at all: a fixed per-head state (128×128 or 128×64), updated each token | Qwen4: 30 of 40 layers (Gated DeltaNet); NemoChonk: 32 of 40 layers (GDP) |
+| **Sparse attention** | an indexer picks the 512 best blocks of 4 keys to attend to | Qwen4's 10 attention layers (NemoChonk's 8 MQA layers are dense in rifosh) |
 | **Two tiers** (opt-in) | a 2-bit copy of the keys picks which full keys to read | Inkling's global layers, past ~32K |
 
 Two kernel ideas recur:
@@ -190,6 +191,7 @@ drafters:
 | Inkling 2 Mini | DSpark (368M, separate file) | a block of up to 7 drafts at once, reading the model's hidden states |
 | Qwen4 | MTP head (one more layer) | one draft a step, 3 a round by default |
 | Qwen4 | DFlash2 (5 layers, separate file) | a block of 7 drafts in one pass, with a candidate selector |
+| NemoChonk | MTP head (one more layer, separate file) | one draft a step, 3 a round by default, over the first 32768 output rows plus up to 8192 context tokens |
 
 How much a drafter wins depends on the text. Code is predictable and drafts well. Prose and
 a model's thinking do not, and sampling at temperature 1 makes guessing harder still. On a
@@ -225,7 +227,7 @@ fails if it breaks.
 ```mermaid
 flowchart TD
     subgraph APP["app: the command line"]
-        main["main.c<br/>generate · serve · models"]
+        main["main.c<br/>generate · serve · models · tokenize"]
         fam["rf_families.c<br/>the list of model families"]
     end
     subgraph SRV["server"]
@@ -240,15 +242,18 @@ flowchart TD
     subgraph JOIN["one file per model joins it to the engine"]
         ei["rf_engine_inkling.c"]
         eq["rf_engine_qwen4.c"]
+        en["rf_engine_nemochonk.c"]
     end
     subgraph MODELS["models: know nothing of each other"]
         ink["rf_inkling_*<br/>load · forward · DSpark"]
         qw["rf_qwen4_*<br/>load · forward · state · MTP · DFlash2"]
+        nm["rf_nemochonk_*<br/>load · forward · MTP"]
     end
     subgraph KER["GPU kernels (HIP)"]
         ki["kernels/inkling_*"]
         kq["kernels/qwen4_*"]
-        ks["kernels/ shared by weight format<br/>gemm · moe_q4_k · ops"]
+        kn["kernels/nemochonk_*"]
+        ks["kernels/ shared by weight format<br/>gemm · gemm_f32 · moe_q4_k · moe_legacy · ops"]
         kp["kernels/prim/<br/>reductions · norms · quant blocks · WMMA tiles"]
     end
     subgraph CORE["core: no one model's"]
@@ -258,26 +263,29 @@ flowchart TD
     main --> server
     main --> engine
     main --> fam
-    fam --> ei & eq
+    fam --> ei & eq & en
     server --> engine
     server --> chat
     engine --> chat
     ei --> engine
     eq --> engine
+    en --> engine
     ei --> ink
     eq --> qw
+    en --> nm
     ki --> ink
     kq --> qw
-    ki & kq --> ks
+    kn --> nm
+    ki & kq & kn --> ks
     ks --> kp
-    ink & qw & engine & server & chat & ks --> core
+    ink & qw & nm & engine & server & chat & ks --> core
 ```
 
 The arrows are "may include". The rules that matter:
 
-- **The two models know nothing of each other.** Inkling's files never include Qwen4's, nor the
-  reverse.
-- **Shared code knows neither model.** The engine, the server and the chat formats reach a
+- **The models know nothing of each other.** Inkling's, Qwen4's and NemoChonk's files never
+  include one another.
+- **Shared code knows none of them.** The engine, the server and the chat formats reach a
   model only through `rf_engine_<model>.c`, the one file where a model meets them.
 - **The command line names the families**, in one list (`rf_families.c`), and nothing else.
 
@@ -307,8 +315,8 @@ sequenceDiagram
     Tk-->>S: token ids
     S->>S: find the slot whose cached tokens<br/>share the longest prefix
     S->>E: restore a snapshot, or clone another<br/>slot's system prompt and tools
-    S->>E: prefill the new tokens only
-    E->>F: prefill (passes of up to 2048)
+    S->>E: prefill the new tokens in chunks of 2048<br/>(answering GETs and sending : prefill progress)
+    E->>F: prefill (passes of 512 or 2048)
     F->>G: matrix-instruction kernels
     loop until a stop token, a stop string or max_tokens
         S->>E: speculate (or step)
@@ -316,7 +324,7 @@ sequenceDiagram
         F->>G: batched decode kernels
         F-->>E: kept tokens
         E-->>S: tokens
-        S->>Ch: tokens → reasoning / content / tool calls
+        S->>Ch: tokens → reasoning / content / tool-call deltas
         S-->>C: SSE chunks
     end
     S->>E: snapshot at the reply's start
@@ -348,9 +356,9 @@ line call through it and never see the model.
 A **toy family** in `tests/toy/` implements the same struct on the CPU, so the engine and the
 server are tested without a model or a GPU.
 
-## 12. The two models
+## 12. The three models
 
-Both are the stock GGUF files llama.cpp runs, each with a forward pass written for it.
+All three are the stock GGUF files llama.cpp runs, each with a forward pass written for it.
 
 **Inkling 2 Mini** ([LEARNINGS 2](../notes/LEARNINGS.md#2-the-model-exactly)): 24 physical
 layers, the middle 12 run three times, so a token makes 48 layer visits.
@@ -390,16 +398,37 @@ Instead of one residual stream it keeps four (**hyper-connections**), mixed befo
 every block. 30 of its 40 token mixers are Gated DeltaNet, whose state does not grow with the
 context; only the 10 attention layers keep keys and values.
 
+**NemoChonk Nano 95B-A7B Preview** ([notes](../notes/2026-12-18-nemochonk-engine.md)): 40
+blocks carrying three static **wide residual** streams, mixing 32 Gated DeltaProduct (GDP)
+linear-recurrence layers with 8 multi-query attention layers (no position encoding).
+
+```mermaid
+flowchart LR
+    emb["embedding<br/>→ 3 residual streams"] --> blk
+    subgraph blk["40 blocks"]
+        direction LR
+        m["32 GDP (3 delta updates)<br/>+ 8 MQA (16:1, dense)"] --> f["4 dense FFN · 28 latent MoE<br/>(512 MXFP4, top 10 + shared)<br/>· 8 mixer-only"]
+    end
+    blk --> out["stream read · norm<br/>→ output head"]
+    out -.->|"drafter reads it"| mtp["MTP head<br/>(block 40: MQA + latent MoE)"]
+```
+
+Each MoE block projects the hidden state down into a 768-wide latent space for its 512 MXFP4
+routed experts (top 10) alongside a full-width shared expert, both with clamped ReLU²
+activations. Only the 8 MQA layers keep a KV cache (1 KV head each, so a 131K slot fits in
+~1.5 GiB with the MTP drafter).
+
 ## 13. The kernels
 
 `src/kernels/` is organised by who may use what:
 
 | Folder or files | What | Used by |
 |---|---|---|
-| `prim/` | building blocks inlined into kernels: wave and block reductions, compensated sums, RMS norm, quantized block decoders, WMMA fragment layouts | every kernel |
-| `ops.hip`, `gemm.hip`, `moe_q4_k.hip`, `moe_legacy.hip` | kernels by weight format, for either model: dense Q4_K/Q6_K matvecs, the prefill GEMM, expert products in Q4_K and in Q8_0/Q5_0 | both models |
+| `prim/` | building blocks inlined into kernels: wave and block reductions, compensated sums, RMS norm, quantized block decoders, WMMA fragment layouts, recurrent state rings | every kernel |
+| `ops.hip`, `gemm.hip`, `gemm_f32.hip`, `moe_q4_k.hip`, `moe_legacy.hip` | kernels by weight format: dense Q4_K/Q6_K/Q8_0 matvecs, prefill GEMMs (Q4_K, Q6_K, Q8_0, F32, MXFP4), expert products in Q4_K, Q8_0, Q5_0 and MXFP4 | all models |
 | `inkling_*.hip` | attention (decode and flash), loop control, depth mix, two-tier keys, DSpark, fused MoE decode | Inkling |
 | `qwen4_*.hip` | DeltaNet, sparse attention, hyper-connections, MoE, prefill, DFlash2 | Qwen4 |
+| `nemochonk.hip`, `nemochonk_attention.hip` | wide residual, GDP, MQA (decode and flash), router, clamped ReLU² | NemoChonk |
 
 The C host code reaches kernels only through small launcher functions declared in
 `rf_ops.h`, `rf_kernels.h` and each model's `*_ops.h`. A host file never sees HIP device
@@ -411,15 +440,16 @@ code, and a kernel never sees host structures.
 |---|---|
 | Command line | `main.c`, `rf_families.c`, `rf_config.c` (the models file) |
 | Serving | `rf_server.c`, `rf_http.c`, `rf_json.c` |
-| Chat formats | `rf_chat.c`, `rf_chat_inkling.c`, `rf_chat_qwen4.c` |
-| Engine | `rf_engine.c`, `rf_engine_model.h`, `rf_engine_inkling.c`, `rf_engine_qwen4.c` |
+| Chat formats | `rf_chat.c`, `rf_chat_inkling.c`, `rf_chat_qwen4.c`, `rf_chat_nemochonk.c` |
+| Engine | `rf_engine.c`, `rf_engine_model.h`, `rf_engine_inkling.c`, `rf_engine_qwen4.c`, `rf_engine_nemochonk.c` |
 | Text | `rf_tokenizer.c` (byte-level BPE, as llama.cpp splits it), `rf_vocab.c` (ids back to text) |
 | Decoding | `rf_sample.c` (penalties, top-k, top-p, min-p, temperature), `rf_spec.c` (the drafting loop) |
 | Model files | `rf_gguf.c` (the format), `rf_loader.c` (checked loading), `rf_quant.c` (block formats) |
 | Inkling | `rf_inkling_model.c`, `rf_inkling_forward.c`, `rf_inkling_draft.c`, `rf_inkling_spec.c` |
 | Qwen4 | `rf_qwen4.c`, `rf_qwen4_forward.c`, `rf_qwen4_state.c`, `rf_qwen4_spec.c`, `rf_qwen4_dflash*.c` |
+| NemoChonk | `rf_nemochonk.c`, `rf_nemochonk_forward.c`, `rf_nemochonk_spec.c` |
 | GPU plumbing | `rf_gpu.c`, `rf_carver.h` (many buffers from one allocation), `rf_linear.c` |
-| Measuring | `bench/` (bandwidth, kernels, engine), `tools/bench.sh`, `tools/budget.py` |
+| Measuring | `bench/` (bandwidth, kernels, engine), `tools/bench.sh`, `tools/alternate.py`, `tools/budget.py` |
 
 ## 15. How a change is checked
 
@@ -433,7 +463,7 @@ flowchart LR
     end
     subgraph builds["seven builds"]
         direction TB
-        rel["release<br/>+ unused exports"]
+        rel["release<br/>+ exports · launchers"]
         san["ASan · MSan · TSan"]
         oth["gcc · clang-tidy · fuzz"]
     end
