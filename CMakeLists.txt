@@ -74,6 +74,15 @@ add_subdirectory(tests)
 add_subdirectory(fuzz)
 add_subdirectory(bench)
 
+if(TARGET tidy-hip)
+    if(TARGET rifosh_gpu)
+        add_dependencies(tidy-hip rifosh_gpu)
+    endif()
+    if(TARGET rf_membench)
+        add_dependencies(tidy-hip rf_membench)
+    endif()
+endif()
+
 # tools/coverage.sh reads this to know which binaries carry coverage data, and
 # tools/bench.sh to know which benchmarks to run.
 foreach(list_name IN ITEMS COVERAGE_BINARIES BENCH_BINARIES)

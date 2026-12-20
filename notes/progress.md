@@ -676,6 +676,27 @@ launches a token), is kept in [the entry](2026-12-11-architecture-leftovers.md#4
   2026-12-20): 640×488 encode **73 ms** (vs 168 ms, 2.30×), 1540×1174 cap 1024 **291 ms** (vs
   454 ms, 1.56×), 3080×2349 cap 4096 **1831 ms** encode + 2513 ms prompt = **4.34 s TTFT** (vs
   7.57 s, 1.74×). [Entry](2026-12-20-inkling-vision.md).
+- **Coding-agent serving improvements**:
+  1. **Prefix cache**: Inkling reply-boundary snapshot before `<|end_message|>` (plus explicit
+     `chat` flag in `save_points`), and cache-miss divergence logging with token id + escaped
+     text snippets (`rf_chat_inkling.c`, `rf_server.c`).
+  2. **Suffix-lookup + sampled drafting**: pure-C 65K-window 3-gram hash-chain suffix lookup
+     (`rf_lookup.[ch]`) used both hybrid ahead of neural drafters and standalone via
+     `--draft lookup` across all three families, plus rolling-acceptance adaptive draft length
+     and zero-streak backoff for sampled decoding (`rf_spec.c`). Measured on Inkling 2 Mini
+     (release, 2026-12-20): verbatim header edit **131.5 tok/s** with `--draft lookup` vs 50.7
+     plain (**2.59×**); sampled code (`temp=1.0`) **93.8 tok/s** vs 52.5 plain (**1.79×**).
+  3. **Constrained decoding**: pure-C JSON / JSON-Schema + `tool_choice` (`"required"` and
+     named function) logit masker (`rf_chat_constraint.[ch]`) with pre-decoded `rf_vocab_index`,
+     256-bit first-byte / string-safe fast paths, thinking-block wrappers, and Inkling/NemoChonk
+     tool-argument schema enforcement (`test_constraint`, `test_server_toy`).
+     [Entry](2026-12-20-coding-agent-serving.md).
+- **Fast content-addressed commit gate**: ELF64 semantic section hashing + 16-entry pass cache
+  and per-family `test_server.<family>` `.o`-slice hashing (`tools/changed_tests.py`),
+  header-aware incremental `tidy-hip` (`tools/tidy_hip.py`), split `test_server.{inkling,qwen4,
+  nemochonk}` with family-clustered GPU `COST` scheduling, and fast-first CPU/GPU-overlapped
+  `tools/check.sh` (warm no-op `3 s`, Inkling-chat edit selects `14/89` tests skipping all Qwen4
+  and NemoChonk tests). [Entry](2026-12-20-fast-gate.md).
 
 ## Next
 

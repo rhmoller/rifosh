@@ -1,74 +1,32 @@
 #!/usr/bin/env bash
-# The local gate, in three tiers. Cheap checks come first, and the gate stops at the first
-# failure unless --keep-going is given.
+# The local gate, in three tiers. Cheap checks come first, builds and CPU/GPU tracks
+# overlap, and tests are selected by semantic content hash (tools/changed_tests.py).
 #
-#   tools/check.sh [quick|commit|full] [--changed|--all] [--keep-going] [--snapshot]
+#   tools/check.sh [quick|commit|full] [--changed|--all] [--keep-going] [--snapshot] [--plan]
 #
-#   quick     format check, cppcheck, the module boundaries (tools/layers.py), the release
-#             build, its unused exports (tools/exports.py), its launchers' tests
-#             (tools/launchers.py) and its tests without the slow ones. For iterating: about
-#             a minute.
-#   commit    (the default) format check, cppcheck and the module boundaries. Then every
-#             preset is built, which includes gcc's -fanalyzer and clang-tidy, and release's
-#             unused exports and launchers' tests are checked. Then release's tests but the
-#             long one
-#             (label long: test_forward_long), asan's, msan's and tsan's but the model tests
-#             (label model: they run in release, and under a sanitizer took 6 of the gate's 12
-#             minutes), and the fuzz corpus replay; of those, only the tests whose inputs
-#             changed (--changed is its default). Before each commit, and all a merge to main
-#             needs: seconds when no test's inputs changed, ~5 minutes at most.
-#   full      every preset's every test, plus gcc's tests, a short fuzz run per target, the
-#             coverage report, the mutants that survive the tests against their baseline
-#             (tools/mutate.py) and the benchmark comparison: 20 minutes and more, the model's
-#             tests holding the GPU (stop a running server first). At most once a week, or
-#             when asked for; never a condition for committing or merging.
+#   quick     format check, cppcheck, module boundaries (tools/layers.py), release build,
+#             unused exports (tools/exports.py), launchers' tests (tools/launchers.py), and
+#             release tests without the slow ones.
+#   commit    (the default) parallel static checks (format-check, layers, cppcheck), then
+#             fast release build + exports + launchers + non-model release tests (fail-fast
+#             in seconds). Then two concurrent tracks:
+#               - CPU track: asan, msan, tsan, gcc (-fanalyzer), tidy (C + incremental
+#                 tidy-hip), fuzz builds, followed by parallel CPU sanitizer/fuzz tests.
+#                 Failing fast aborts the GPU track unless --keep-going is set.
+#               - GPU track: changed release model tests clustered by model family
+#                 (cpu-model -> inkling -> qwen4 -> nemochonk) so each 18-55 GB GGUF stays
+#                 hot in page cache, recording passes after each family batch.
+#             Finally asan's non-model GPU unit tests once the GPU is free.
+#   full      every preset's every test, plus gcc's tests, a short fuzz run per target,
+#             coverage, mutants (tools/mutate.py) and benchmark comparison.
 #
-#   quick and commit do nothing when every uncommitted change is to docs/, notes/, a
-#   top-level *.md file or LICENSE: none of those is an input to any check.
-#   --changed     run only the tests whose inputs changed since they last passed in that
-#                 preset (tools/changed_tests.py). Builds and static checks still run in full.
-#                 The commit tier's default.
-#   --all         run every test of the tier, also in commit: after changing what --changed
-#                 does not see (the environment's models, tests/data).
+#   --changed     run only tests whose semantic input hash changed since they last passed
+#                 (tools/changed_tests.py). Default in commit.
+#   --all         run every test of the tier, also in commit.
 #   --keep-going  run every step even after a failure, then report them all.
 #   --snapshot    run the gate in a separate worktree (RIFOSH_GATE_TREE, default
-#                 ../<repo>-gate) holding the current tree, including uncommitted and
-#                 untracked files. Editing can go on meanwhile. Its build directories persist,
-#                 so later snapshots build incrementally.
-#
-#   RIFOSH_FUZZ_SECONDS=120   fuzz each target for longer (default 10)
-#   RIFOSH_GOLDEN_DIR=DIR     golden dump for the model tier (default
-#                             ~/models/inkling2/golden/q4km-cpu-france when it exists;
-#                             without one the model tests report "Not Run")
-#   RIFOSH_GOLDEN_LONG_DIR=DIR  the long dumps, prompt/ and decode/, for test_forward_long
-#                             (default ~/models/inkling2/golden/long when it exists; see
-#                             notes/2026-12-04-long-golden.md for how to write them)
-#   RIFOSH_MODEL=FILE         the stock model for the model tier (default LM Studio's
-#                             Inkling-2-Mini-Q4_K_M.gguf when it exists)
-#   RIFOSH_DRAFT=FILE         the DSpark drafter for the speculative tests (default
-#                             ~/models/inkling2/dspark/dspark-Inkling-2-Mini-Q8_0.gguf)
-#   RIFOSH_QWEN4=FILE         Qwen4 for its model tests, and RIFOSH_QWEN4_MTP=FILE its drafter
-#                             (defaults Qwen4-35B-A3B-Q4_K_M.gguf and mtp-Qwen4-35B-A3B-
-#                             Q4_K_M.gguf in ~/models/qwen4-35b-a3b, when they exist)
-#   RIFOSH_QWEN4_DFLASH=FILE and RIFOSH_QWEN4_DFLASH_GOLDEN_DIR=DIR
-#                             Qwen4's DFlash2 drafter and its golden dump (defaults
-#                             Qwen4-35B-A3B-DFlash2-BF16.gguf and golden/cpu-dflash2 there)
-#   RIFOSH_QWEN4_GOLDEN_DIR=DIR, RIFOSH_QWEN4_QSA_GOLDEN_DIR=DIR and
-#   RIFOSH_QWEN4_MTP_GOLDEN_DIR=DIR
-#                             Qwen4's golden dumps: a short prompt, a long one and the
-#                             drafter's (defaults cpu-france, cpu-qsa and cpu-mtp in
-#                             ~/models/qwen4-35b-a3b/golden, when they exist; the README says
-#                             how to write them)
-#   RIFOSH_NEMOCHONK=FILE and RIFOSH_NEMOCHONK_GOLDEN_DIR=DIR
-#                             NemoChonk Nano for its model tests, the two files of
-#                             NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE merged into one, and its
-#                             golden dump (defaults the merged .gguf and golden/cpu-france in
-#                             ~/models/nemochonk, when they exist)
-#   RIFOSH_NEMOCHONK_MTP=FILE and RIFOSH_NEMOCHONK_MTP_GOLDEN_DIR=DIR
-#                             its MTP drafter (convert_hf_to_gguf.py --mtp, notes/2026-12-18-
-#                             nemochonk-drafter.md) and its dump (tools/golden.sh --mtp; defaults
-#                             mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf and golden/cpu-france-mtp)
-#   RIFOSH_SKIP_BENCH=1       leave out the benchmark comparison (e.g. on a busy machine)
+#                 ../<repo>-gate) holding the current tree, including uncommitted files.
+#   --plan        show which tests would run and why without building or running tests.
 
 set -uo pipefail
 cd "$(dirname "$0")/.."
@@ -79,6 +37,7 @@ tier=commit
 changed=-1 # unset: the tier's default
 keep_going=0
 snapshot=0
+plan_only=0
 for arg in "$@"; do
     case $arg in
     quick | commit | full) tier=$arg ;;
@@ -86,6 +45,7 @@ for arg in "$@"; do
     --all) changed=0 ;;
     --keep-going) keep_going=1 ;;
     --snapshot) snapshot=1 ;;
+    --plan) plan_only=1 ;;
     *)
         sed -n '2,/^$/s/^# \{0,1\}//p' "$0" >&2
         exit 2
@@ -123,7 +83,7 @@ only_unchecked_changes() {
     ((n > 0))
 }
 
-if [[ $tier != full ]] && only_unchecked_changes; then
+if [[ $tier != full ]] && (( !plan_only )) && only_unchecked_changes; then
     echo "Nothing the gate checks changed (only docs/, notes/, top-level *.md or LICENSE): no run."
     exit 0
 fi
@@ -131,8 +91,6 @@ fi
 if ((snapshot)); then
     repo=$PWD
     gate=${RIFOSH_GATE_TREE:-$(dirname "$repo")/$(basename "$repo")-gate}
-    # A commit of the working tree as it is, untracked files included, without touching
-    # this tree's index or stash.
     index=$(mktemp)
     cp "$(git rev-parse --git-path index)" "$index"
     GIT_INDEX_FILE=$index git add -A
@@ -142,7 +100,6 @@ if ((snapshot)); then
     if [[ ! -e $gate ]]; then
         git worktree add --detach "$gate" "$commit" >/dev/null || exit 1
     fi
-    # Only changed files are rewritten, so the gate tree's builds stay incremental.
     git -C "$gate" checkout --quiet --detach --force "$commit" || exit 1
     git -C "$gate" clean -fdq
     echo "Gate tree: $gate at snapshot $(git rev-parse --short "$commit") of $repo"
@@ -153,9 +110,7 @@ fi
 
 fuzz_seconds=${RIFOSH_FUZZ_SECONDS:-10}
 
-# The models and golden dumps the model tests read, where this machine keeps them: a variable
-# that is not set takes its default if that exists. One left unset is named in the summary,
-# as its tests report "Not Run".
+# The models and golden dumps the model tests read, where this machine keeps them.
 model_variables=()
 model_default() { # VARIABLE -f|-d PATH
     model_variables+=("$1")
@@ -191,15 +146,43 @@ model_default RIFOSH_NEMOCHONK_MMPROJ -f \
 model_default RIFOSH_NEMOCHONK_VISION_EXACT_DIR -d "$nemochonk/golden/cpu-vision-exact"
 model_default RIFOSH_NEMOCHONK_VISION_RESIZE_DIR -d "$nemochonk/golden/cpu-vision-resize"
 
+if ((plan_only)); then
+    for p in release asan msan tsan fuzz; do
+        if [[ -f build/$p/build.ninja ]]; then
+            excl=""
+            [[ $p == release ]] && excl=long
+            [[ $p == asan || $p == msan || $p == tsan ]] && excl=model
+            if [[ -n $excl ]]; then
+                tools/changed_tests.py explain "$p" "build/$p/changed-tests.json" --exclude-label "$excl"
+            else
+                tools/changed_tests.py explain "$p" "build/$p/changed-tests.json"
+            fi
+        fi
+    done
+    exit 0
+fi
+
+tmp_dir=$(mktemp -d)
+bg_pids=()
+cleanup() {
+    local pid
+    for pid in "${bg_pids[@]:-}"; do
+        if [[ -n $pid ]] && kill -0 "$pid" 2>/dev/null; then
+            # Kill the whole background job's process tree (e.g. ctest -> rifosh).
+            pkill -TERM -P "$pid" 2>/dev/null || true
+            kill -TERM "$pid" 2>/dev/null || true
+        fi
+    done
+    rm -rf "$tmp_dir"
+}
+trap cleanup EXIT INT TERM
+
 results=()
 failed=0
 started=$EPOCHREALTIME
-# kernels near the register limit (tools/no_scratch.sh), as the last release run left them
 registers=build/release/kernel-registers.txt
-registers_before=$(cat "$registers" 2>/dev/null)
+registers_before=$(cat "$registers" 2>/dev/null || true)
 
-# The summary's note on those kernels: how many, and which are new since the last run that
-# checked the kernels.
 registers_note() {
     [[ -s $registers ]] || return 0
     printf '  note: %s kernels at 230 or more of 256 VGPRs, near spilling (%s)\n' \
@@ -211,6 +194,10 @@ registers_note() {
             printf '        new: %s (%s VGPRs)\n' "$kernel" "$vgprs"
         fi
     done <"$registers"
+}
+
+seconds_since() {
+    python3 -c "print(f'{$EPOCHREALTIME - $1:.0f}')"
 }
 
 summary() {
@@ -228,8 +215,16 @@ summary() {
     printf '  %s s in all\n' "$(seconds_since "$started")"
 }
 
-seconds_since() {
-    python3 -c "print(f'{$EPOCHREALTIME - $1:.0f}')"
+abort_bg() {
+    local pid
+    for pid in "${bg_pids[@]:-}"; do
+        if [[ -n $pid ]] && kill -0 "$pid" 2>/dev/null; then
+            pkill -TERM -P "$pid" 2>/dev/null || true
+            kill -TERM "$pid" 2>/dev/null || true
+            wait "$pid" 2>/dev/null || true
+        fi
+    done
+    bg_pids=()
 }
 
 step() {
@@ -247,96 +242,242 @@ step() {
         results+=("FAIL  $name (${secs} s)")
         failed=1
         if ((!keep_going)); then
+            abort_bg
             summary
             printf '\nStopped at the first failure (--keep-going runs every step).\n'
             exit 1
         fi
     fi
+    return "$rc"
 }
 
-declare -A built_at
+# Run several named commands concurrently; record each step's result and print logs cleanly.
+# Args: pairs of ("name" "bash command string")
+parallel_steps() {
+    local names=() cmds=() pids=() logs=() t0s=() rc_files=()
+    while (($# >= 2)); do
+        names+=("$1")
+        cmds+=("$2")
+        shift 2
+    done
+    local i
+    for ((i = 0; i < ${#names[@]}; i++)); do
+        local log="$tmp_dir/par_${i}_$RANDOM.log"
+        local rcf="$tmp_dir/par_${i}_$RANDOM.rc"
+        logs+=("$log")
+        rc_files+=("$rcf")
+        t0s+=("$EPOCHREALTIME")
+        (
+            t_start=$EPOCHREALTIME
+            eval "${cmds[$i]}" >"$log" 2>&1
+            rc=$?
+            printf '%d %s\n' "$rc" "$(python3 -c "print(f'{$EPOCHREALTIME - $t_start:.0f}')")" >"$rcf"
+        ) &
+        pids+=($!)
+    done
+    local any_fail=0
+    for ((i = 0; i < ${#names[@]}; i++)); do
+        wait "${pids[$i]}" 2>/dev/null || true
+        local rc=1 secs=0
+        if [[ -f ${rc_files[$i]} ]]; then
+            read -r rc secs <"${rc_files[$i]}"
+        fi
+        printf '\n\033[1m==> %s\033[0m\n' "${names[$i]}"
+        cat "${logs[$i]}"
+        if ((rc == 0)); then
+            results+=("ok    ${names[$i]} (${secs} s)")
+        else
+            results+=("FAIL  ${names[$i]} (${secs} s)")
+            failed=1
+            any_fail=1
+        fi
+    done
+    if ((any_fail && !keep_going)); then
+        abort_bg
+        summary
+        printf '\nStopped at the first failure (--keep-going runs every step).\n'
+        exit 1
+    fi
+    return "$any_fail"
+}
+
+ensure_configured() {
+    local preset=$1
+    if [[ ! -f build/$preset/build.ninja ]]; then
+        cmake --preset "$preset" >/dev/null
+    fi
+}
 
 build() {
     local preset=$1
-    cmake --preset "$preset" >/dev/null && cmake --build --preset "$preset" || return 1
-    built_at[$preset]=$EPOCHREALTIME
+    ensure_configured "$preset" || return 1
+    cmake --build --preset "$preset"
 }
 
-# run_tests <preset> [ctest args]: the preset's tests, or with --changed only those whose inputs
-# changed since they passed. Tests that pass are recorded either way.
+# run_tests <preset> [ctest args]: supports optional -L <label> and -LE <exclude> which are
+# forwarded to both changed_tests.py and ctest so unchanged tests are skipped by content hash.
 run_tests() {
     local preset=$1
     shift
-    local state=build/$preset/changed-tests.json junit=build/$preset/check-junit.xml
+    local state=build/$preset/changed-tests.json
+    local junit="$tmp_dir/junit_${preset}_$RANDOM.xml"
+    local inc_label="" exc_label=""
+    local ctest_args=("$@")
+    local i=0
+    while ((i < ${#ctest_args[@]})); do
+        if [[ ${ctest_args[$i]} == -L && $((i + 1)) -lt ${#ctest_args[@]} ]]; then
+            inc_label=${ctest_args[$((i + 1))]}
+            i=$((i + 2))
+        elif [[ ${ctest_args[$i]} == -LE && $((i + 1)) -lt ${#ctest_args[@]} ]]; then
+            exc_label=${ctest_args[$((i + 1))]}
+            i=$((i + 2))
+        else
+            i=$((i + 1))
+        fi
+    done
     local select=()
     if ((changed)); then
+        local sel_opts=()
+        [[ -n $inc_label ]] && sel_opts+=(--label "$inc_label")
+        [[ -n $exc_label ]] && sel_opts+=(--exclude-label "$exc_label")
         local regex
-        regex=$(tools/changed_tests.py select "$preset" "$state") || return 1
+        regex=$(tools/changed_tests.py select "$preset" "$state" "${sel_opts[@]}") || return 1
         if [[ -z $regex ]]; then
-            echo "No test's inputs changed since it last passed."
+            echo "No test's content changed since it last passed."
             return 0
         fi
-        # the tier's labels may leave out every changed test (test_forward_long never passes in
-        # commit, which leaves it out): nothing to run is a pass then
         select=(-R "$regex" --no-tests=ignore)
     fi
     rm -f "$junit"
-    ctest --preset "$preset" --output-junit "$PWD/$junit" "${select[@]}" "$@"
+    ctest --preset "$preset" --output-junit "$junit" "${select[@]}" "${ctest_args[@]}"
     local rc=$?
-    tools/changed_tests.py record "$state" "$junit" "${built_at[$preset]:-0}"
+    tools/changed_tests.py record "$state" "$junit"
+    rm -f "$junit"
     return $rc
 }
 
-# 1. Seconds: formatting, cppcheck and which file of src/ may include which.
-step "configure" cmake --preset asan
-step "format-check" cmake --build --preset asan --target format-check
-step "cppcheck" cmake --build --preset asan --target cppcheck
-step "layers" tools/layers.py
-
-# 2. Builds: compile errors, warnings, gcc -fanalyzer and clang-tidy, before any test.
-if [[ $tier == quick ]]; then
-    presets=(release)
-else
-    presets=(release asan msan tsan gcc tidy fuzz)
-fi
-for preset in "${presets[@]}"; do
-    step "$preset: build" build "$preset"
-    if [[ $preset == release ]]; then
-        step "release: exports" tools/exports.py build/release
-        step "release: launchers" tools/launchers.py build/release
+# Run release model tests in family-clustered batches (hot page cache + per-batch recording).
+run_release_model_batches() {
+    local exclude_long=()
+    [[ $tier == commit ]] && exclude_long=(-LE long)
+    local overall=0
+    # 1. CPU-only model tests (tokenizers, CPU golden)
+    echo "--- model batch: cpu ---"
+    if ! run_tests release -L model -LE "gpu|long"; then
+        overall=1
+        ((!keep_going)) && return 1
     fi
-done
+    # 2-4. GPU model families back-to-back so each 18-55 GB GGUF loads once from SSD
+    local fam
+    for fam in family_inkling family_qwen4 family_nemochonk; do
+        echo "--- model batch: ${fam#family_} ---"
+        if ! run_tests release -L "$fam" "${exclude_long[@]}"; then
+            overall=1
+            ((!keep_going)) && return 1
+        fi
+    done
+    return "$overall"
+}
 
-# 3. Tests, fastest feedback first. tidy's build is its check: its tests would repeat asan's.
+# 1. Instant static checks in parallel (~1-2 s). format-check and cppcheck share one Ninja
+# invocation so they run side by side without racing on build/asan/.ninja_log.
+ensure_configured asan || exit 1
+parallel_steps \
+    "format-check + cppcheck" "cmake --build --preset asan --target format-check cppcheck" \
+    "layers" "tools/layers.py"
+
+# 2. Fast release feedback: build, exports+launchers in parallel, then fast tests first.
+step "release: build" build release
+parallel_steps \
+    "release: exports" "tools/exports.py build/release" \
+    "release: launchers" "tools/launchers.py build/release"
+
 if [[ $tier == quick ]]; then
     step "release: test (not slow)" run_tests release -LE slow
-elif [[ $tier == commit ]]; then
-    step "release: test (not long)" run_tests release -LE long
-    step "asan: test (not model)" run_tests asan -LE model
-    step "msan: test (not model)" run_tests msan -LE model
-    step "tsan: test (not model)" run_tests tsan -LE model
-    step "fuzz: corpus" run_tests fuzz
-else
-    step "release: test" run_tests release
-    step "asan: test" run_tests asan
-    step "msan: test" run_tests msan
-    step "tsan: test" run_tests tsan
-    step "fuzz: corpus" run_tests fuzz
+    summary
+    exit "$failed"
 fi
 
-# 4. The full gate only.
-if [[ $tier == full ]]; then
-    step "gcc: test" run_tests gcc
-    for source in fuzz/fuzz_*.c; do
-        target=${source#fuzz/fuzz_}
-        target=${target%.c}
-        step "fuzz: $target for ${fuzz_seconds}s" tools/fuzz.sh "$target" "$fuzz_seconds"
+if [[ $tier == commit ]]; then
+    # Fail fast on CPU unit tests, toy server, kernels.no_scratch, and fast GPU kernel tests.
+    step "release: test (fast, not model)" run_tests release -LE model
+
+    # Launch clustered GPU model tests in the background while CPU builds & sanitizers run!
+    gpu_log="$tmp_dir/gpu_model.log"
+    gpu_rcf="$tmp_dir/gpu_model.rc"
+    printf '\n\033[1m==> release: model tests (started in background alongside CPU track)\033[0m\n'
+    (
+        t_gpu=$EPOCHREALTIME
+        run_release_model_batches >"$gpu_log" 2>&1
+        rc=$?
+        printf '%d %s\n' "$rc" "$(python3 -c "print(f'{$EPOCHREALTIME - $t_gpu:.0f}')")" >"$gpu_rcf"
+    ) &
+    gpu_pid=$!
+    bg_pids+=("$gpu_pid")
+
+    # CPU Track: incremental builds (tidy-hip is header-aware cached!)
+    for preset in asan msan tsan gcc tidy fuzz; do
+        step "$preset: build" build "$preset"
     done
-    step "coverage" tools/coverage.sh
-    step "mutants" tools/mutate.py --baseline
-    if [[ -z ${RIFOSH_SKIP_BENCH:-} ]]; then
-        step "bench vs baseline" tools/bench.sh
+
+    # Parallel CPU test suites (overlapping 4x test_server_toy.connections + GPU model track!)
+    parallel_steps \
+        "asan: test (cpu)" "run_tests asan -LE 'model|gpu'" \
+        "msan: test (not model)" "run_tests msan -LE model" \
+        "tsan: test (not model)" "run_tests tsan -LE model" \
+        "fuzz: corpus" "run_tests fuzz"
+
+    # Wait for the GPU model track to finish and report its log cleanly.
+    wait "$gpu_pid" 2>/dev/null || true
+    bg_pids=()
+    gpu_rc=1
+    gpu_secs=0
+    if [[ -f $gpu_rcf ]]; then
+        read -r gpu_rc gpu_secs <"$gpu_rcf"
     fi
+    printf '\n\033[1m==> release: test (model, clustered by family)\033[0m\n'
+    cat "$gpu_log"
+    if ((gpu_rc == 0)); then
+        results+=("ok    release: test (model) (${gpu_secs} s, overlapped)")
+    else
+        results+=("FAIL  release: test (model) (${gpu_secs} s, overlapped)")
+        failed=1
+        if ((!keep_going)); then
+            summary
+            printf '\nStopped at the first failure (--keep-going runs every step).\n'
+            exit 1
+        fi
+    fi
+
+    # GPU is now free: run ASan's fast non-model GPU kernel unit tests (~1-2 s).
+    step "asan: test (gpu, not model)" run_tests asan -L gpu -LE model
+
+    summary
+    exit "$failed"
+fi
+
+# 3. Full tier: every preset, every test, fuzzing, coverage, mutants, bench.
+for preset in asan msan tsan gcc tidy fuzz; do
+    step "$preset: build" build "$preset"
+done
+step "release: test (not model)" run_tests release -LE model
+step "release: test (model)" run_release_model_batches
+step "release: test (long)" run_tests release -L long
+step "asan: test" run_tests asan
+parallel_steps \
+    "msan: test" "run_tests msan" \
+    "tsan: test" "run_tests tsan" \
+    "fuzz: corpus" "run_tests fuzz"
+step "gcc: test" run_tests gcc
+for source in fuzz/fuzz_*.c; do
+    target=${source#fuzz/fuzz_}
+    target=${target%.c}
+    step "fuzz: $target for ${fuzz_seconds}s" tools/fuzz.sh "$target" "$fuzz_seconds"
+done
+step "coverage" tools/coverage.sh
+step "mutants" tools/mutate.py --baseline
+if [[ -z ${RIFOSH_SKIP_BENCH:-} ]]; then
+    step "bench vs baseline" tools/bench.sh
 fi
 
 summary

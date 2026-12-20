@@ -7,15 +7,15 @@ if(RIFOSH_CLANG_TIDY)
     set(CMAKE_C_CLANG_TIDY "${CLANG_TIDY_EXE}")
 
     # CMake has no clang-tidy hook for HIP, so HIP files get their own target, built by the
-    # tidy preset, with the configuration in .clang-tidy-hip.
+    # tidy preset, with the configuration in .clang-tidy-hip. tools/tidy_hip.py hashes each
+    # .hip file and its Ninja-tracked headers so untouched kernels are skipped in ~50 ms.
     if(RIFOSH_HIP)
-        find_program(RUN_CLANG_TIDY_EXE run-clang-tidy REQUIRED)
+        find_package(Python3 COMPONENTS Interpreter REQUIRED)
         add_custom_target(tidy-hip ALL
-            COMMAND "${RUN_CLANG_TIDY_EXE}" -quiet -p "${PROJECT_BINARY_DIR}"
-                -clang-tidy-binary "${CLANG_TIDY_EXE}"
-                "-config-file=${PROJECT_SOURCE_DIR}/.clang-tidy-hip"
-                "${PROJECT_SOURCE_DIR}/.*\\.hip$"
-            COMMENT "Running clang-tidy on HIP sources"
+            COMMAND Python3::Interpreter "${PROJECT_SOURCE_DIR}/tools/tidy_hip.py"
+                "${PROJECT_BINARY_DIR}" "${CLANG_TIDY_EXE}"
+                "${PROJECT_SOURCE_DIR}/.clang-tidy-hip" "${PROJECT_SOURCE_DIR}"
+            COMMENT "Running incremental clang-tidy on HIP sources"
             VERBATIM)
     endif()
 endif()
