@@ -104,6 +104,15 @@ static bool special_type(int32_t type)
     return type == TYPE_CONTROL || type == TYPE_USER_DEFINED || type == TYPE_UNKNOWN;
 }
 
+bool rf_tokenizer_is_control(const struct rf_tokenizer *t, int32_t id)
+{
+    if (id < 0 || (size_t)id >= t->vocab.count || t->types == nullptr) {
+        return false;
+    }
+    const int32_t type = type_of(t, (size_t)id);
+    return type == TYPE_CONTROL || type == TYPE_UNKNOWN;
+}
+
 /* Copies message into error, cut to fit. */
 static bool fail(char *error, size_t size, const char *message)
 {

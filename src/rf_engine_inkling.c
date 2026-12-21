@@ -277,11 +277,15 @@ static bool prefill_chunks(void *impl, const struct rf_prefill_chunk *chunks, si
 static_assert((uint32_t)RF_ENGINE_CONTEXT_MAX == (uint32_t)RF_INKLING_ATTENTION_MAX_KEYS);
 static_assert((uint32_t)RF_ENGINE_DRAFT_MAX == (uint32_t)RF_INKLING_DRAFT_BLOCK - 1);
 
+static const char *const inkling_efforts[] = {"none", "minimal", "low",  "medium",
+                                              "high", "max",     nullptr};
+
 const struct rf_engine_model rf_engine_inkling = {
     .architecture = "inkling2_loop",
     .n_draft = RF_INKLING_SPEC_N_DRAFT,
     .p_min = RF_INKLING_SPEC_P_MIN,
     .n_draft_max = RF_INKLING_DRAFT_BLOCK - 1,
+    .reasoning_efforts = inkling_efforts,
     .open = open_model,
     .close = close_model,
     .position = position,

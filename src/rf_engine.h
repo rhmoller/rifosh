@@ -67,6 +67,8 @@ struct rf_engine {
     uint32_t vision_embd; /* floats per encoded image row (0 without vision) */
     uint32_t sequences;   /* held at once: rf_engine_use's choice */
     int32_t reply_header; /* the token that opens the model's turn in a chat prompt */
+    float default_min_p;  /* family fallback min_p when GGUF omits general.sampling.min_p */
+    const char *const *reasoning_efforts; /* null-terminated effort names, or null */
     /* private */
     struct rf_engine_options o;
     const struct rf_engine_model *model; /* the family */
@@ -84,6 +86,11 @@ struct rf_engine {
                                   const struct rf_engine_options *o, struct rf_engine *e,
                                   char *error, size_t error_size);
 void rf_engine_close(struct rf_engine *e);
+
+/* Probes a GGUF file's general.architecture and returns its family's null-terminated
+ * reasoning_efforts list, or null if the file cannot be matched or lists none. */
+const char *const *rf_engine_probe_efforts(const struct rf_engine_model *const *families,
+                                           const char *path);
 
 /* The position the next token takes; with drafting, whether the drafter is there too. */
 [[nodiscard]] uint32_t rf_engine_position(const struct rf_engine *e);

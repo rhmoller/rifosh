@@ -70,6 +70,9 @@ void rf_tokenizer_free(struct rf_tokenizer *t);
 [[nodiscard]] int32_t rf_tokenizer_find(const struct rf_tokenizer *t, const char *text,
                                         size_t length);
 
+/* Whether token id is a control or unknown special token (suppressed inside plain spans). */
+[[nodiscard]] bool rf_tokenizer_is_control(const struct rf_tokenizer *t, int32_t id);
+
 /*
  * Tokenizes length bytes of text. With parse_special, control tokens written in the text
  * ("<|end_message|>") become those tokens, as llama-tokenize does by default; without, they

@@ -162,7 +162,12 @@ static int32_t scripted(struct toy *k, size_t n)
         char spelled[TOKEN_TEXT_MAX];
         at += rf_vocab_decode(&k->tokenizer.vocab, k->ids[i], spelled, sizeof spelled);
         if (at == so_far_size && i + 1 < made && i + 1 < k->n_ids) {
-            return k->ids[i + 1];
+            const int32_t next = k->ids[i + 1];
+            if (k->c.split_tokens && !rf_tokenizer_is_control(&k->tokenizer, next) &&
+                rf_vocab_decode(&k->tokenizer.vocab, next, spelled, sizeof spelled) > 1) {
+                return (unsigned char)turn[so_far_size];
+            }
+            return next;
         }
     }
     /* at its start; or inside a token (the text so far was not cut at one): a byte on, the
@@ -712,7 +717,12 @@ static bool open_toy(struct rf_engine *e, char *error, size_t error_size)
                                  .encode_ms = from_environment("TOY_ENCODE_MS"),
                                  .encode_steps = from_environment("TOY_ENCODE_STEPS"),
                                  .nan_encode = from_environment("TOY_NAN_ENCODE") != 0,
-                                 .nan_logits = from_environment("TOY_NAN_LOGITS") != 0};
+                                 .nan_logits = from_environment("TOY_NAN_LOGITS") != 0,
+                                 .split_tokens = from_environment("TOY_SPLIT_TOKENS") != 0};
+    const char *min_p_env = getenv("TOY_DEFAULT_MIN_P");
+    if (min_p_env != nullptr) {
+        e->default_min_p = strtof(min_p_env, nullptr);
+    }
     e->vocab = k->vocab;
     e->eos = k->end;
     e->drafter = k->drafter;
@@ -750,11 +760,14 @@ static void close_toy(void *impl)
 static_assert((uint32_t)TOY_DRAFT_MAX <= (uint32_t)RF_ENGINE_DRAFT_MAX);
 static_assert((uint32_t)TOY_DRAFT_MAX < (uint32_t)RF_SPEC_BATCH_MAX);
 
+static const char *const toy_efforts[] = {"off", "low", "high", "xhigh", nullptr};
+
 const struct rf_engine_model toy_family = {
     .architecture = architecture,
     .n_draft = TOY_N_DRAFT,
     .p_min = 0.5f,
     .n_draft_max = TOY_DRAFT_MAX,
+    .reasoning_efforts = toy_efforts,
     .open = open_toy,
     .close = close_toy,
     .position = position,

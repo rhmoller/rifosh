@@ -37,7 +37,7 @@ enum {
     MAX_STOP = 16,
     MAX_CONNECTIONS = 64,
     MAX_REQUEST_IMAGES = 64,
-    EMBD_CACHE_SLOTS = 8,
+    EMBD_CACHE_SLOTS = 16,
     KEPT_BYTES = 1024 * 1024, /* of a connection's read buffer, between requests */
     PREFILL_STEP = 2048,      /* prompt tokens a pass, so long prefills stay responsive */
     TIMEOUT_SECONDS = 120
@@ -99,11 +99,15 @@ struct embd_entry {
     uint64_t last_used;
 };
 
-/* One image in the current request: its token span and encoded embeddings. */
+/* One image in the current request: its token span, encoded embeddings (null while deferred
+ * pending KV-prefix reuse), and raw image bytes kept until deferred encoding runs. */
 struct req_image {
     struct image_span span;
-    const struct rf_vision_image *img; /* points into embd_cache or owned */
+    const struct rf_vision_image *img; /* points into embd_cache or owned; null if deferred */
     struct rf_vision_image owned;      /* populated when embd_cache is full of pinned entries */
+    uint8_t *raw;                      /* owned while img == nullptr (first occurrence) */
+    size_t raw_len;
+    uint32_t known_tokens; /* token count from img or a cached slot's image_span */
 };
 
 /* What an engine sequence holds: n tokens, its image spans, and when a request last used it. */
@@ -133,7 +137,8 @@ struct model {
     struct req_image req_images[MAX_REQUEST_IMAGES];
     size_t n_req_images;
     struct rf_sample_params defaults;
-    uint64_t used; /* the server's clock when a request last chose it */
+    const char *const *reasoning_efforts; /* probed at startup or from e.reasoning_efforts */
+    uint64_t used;                        /* the server's clock when a request last chose it */
     bool loaded;
     char id[128];
     char file_id[128]; /* the file's name without .gguf, which names it too */
@@ -802,7 +807,7 @@ static bool prefill_range(struct server *s, uint32_t from, uint32_t to, float *l
     while (pos < to) {
         if (m->seq[pos] < 0) {
             const struct req_image *ri = req_image_at(m, pos);
-            if (ri == nullptr || pos + ri->span.count > to ||
+            if (ri == nullptr || ri->img == nullptr || pos + ri->span.count > to ||
                 n_chunks == sizeof chunks / sizeof chunks[0]) {
                 return false;
             }
@@ -1111,6 +1116,8 @@ static void cache_save(struct cache *c, const struct model *m, uint32_t pos)
     }
 }
 
+static bool encode_deferred_images(struct generation *g, uint32_t reused, bool *stopped);
+
 /* Generates after the prompt in s->m->seq; afterwards s->cache holds what its sequence does. */
 static bool generate(struct generation *g)
 {
@@ -1124,7 +1131,11 @@ static bool generate(struct generation *g)
     }
     g->n_reused = reused;
     bool stopped = false;
-    uint32_t from = save_points(g, reused, &stopped);
+    if (!encode_deferred_images(g, reused, &stopped)) {
+        cache_clear(s->cache);
+        return false;
+    }
+    uint32_t from = stopped ? reused : save_points(g, reused, &stopped);
     if (from == UINT32_MAX) {
         cache_clear(s->cache);
         return false;
@@ -1306,25 +1317,219 @@ static size_t tokenize_part(struct server *s, const char *text, size_t from, siz
                               room > 0 ? s->m->seq + at : nullptr, room);
 }
 
+static void update_marks(size_t pos_byte, size_t k, const size_t cuts[2], bool mark_set[2],
+                         uint32_t *marks, bool force)
+{
+    const uint32_t tok = k < UINT32_MAX ? (uint32_t)k : UINT32_MAX;
+    for (int m = 0; m < 2; m++) {
+        if (!mark_set[m] && (force || pos_byte == cuts[m])) {
+            marks[m] = tok;
+            mark_set[m] = true;
+        }
+    }
+}
+
+/* Inputs for matching a cached sequence against a rendered chat prompt. */
+struct prefix_prompt {
+    const char *text;
+    size_t text_len;
+    const struct rf_span *plain;
+    size_t n_plain;
+    const struct rf_chat_image *images;
+    const uint8_t (*hashes)[RF_SHA256_BYTES];
+    size_t n_images;
+    size_t cuts[2];
+};
+
+struct prefix_match {
+    size_t byte_pos;
+    size_t img_i;
+    uint32_t marks[2];
+    bool mark_set[2];
+};
+
+/* Advances *plain_i past empty spans and spans ending at or before byte_pos. */
+static void skip_past_plain(const struct prefix_prompt *pp, size_t byte_pos, size_t *plain_i)
+{
+    while (*plain_i < pp->n_plain &&
+           (pp->plain[*plain_i].size == 0 ||
+            pp->plain[*plain_i].start + pp->plain[*plain_i].size <= byte_pos)) {
+        (*plain_i)++;
+    }
+}
+
+/* Verifies that a cached text token at byte_pos matches pp->text and obeys image, cut, and
+ * plain-span boundaries. Returns the token's decoded byte length, or 0 on mismatch. */
+static size_t match_cached_token(const struct rf_tokenizer *t, int32_t tok,
+                                 const struct prefix_prompt *pp, size_t byte_pos, size_t img_i,
+                                 const bool mark_set[2], size_t *plain_i)
+{
+    if (img_i < pp->n_images && pp->images[img_i].offset == byte_pos) {
+        return 0;
+    }
+    char piece[512];
+    const size_t plen = rf_vocab_decode(&t->vocab, tok, piece, sizeof piece);
+    if (plen == 0 || plen > sizeof piece || byte_pos + plen > pp->text_len ||
+        memcmp(pp->text + byte_pos, piece, plen) != 0) {
+        return 0;
+    }
+    if (img_i < pp->n_images && pp->images[img_i].offset < byte_pos + plen) {
+        return 0;
+    }
+    for (int m = 0; m < 2; m++) {
+        if (!mark_set[m] && pp->cuts[m] > byte_pos && pp->cuts[m] < byte_pos + plen) {
+            return 0;
+        }
+    }
+    skip_past_plain(pp, byte_pos, plain_i);
+    if (*plain_i < pp->n_plain && pp->plain[*plain_i].start < byte_pos + plen) {
+        const struct rf_span sp = pp->plain[*plain_i];
+        if (rf_tokenizer_is_control(t, tok) || byte_pos < sp.start ||
+            byte_pos + plen > sp.start + sp.size) {
+            return 0;
+        }
+    }
+    return plen;
+}
+
+/* Checks whether cache slot `c`'s entire token sequence decodes byte-for-byte to a clean prefix
+ * of `pp->text` (strictly shorter than `pp->text_len` and not ending strictly inside a plain
+ * span). Prevents non-canonical BPE splits sampled in a previous assistant reply from breaking
+ * live KV-cache continuation when the reply comes back as text. */
+static bool match_cached_slot(const struct model *m, const struct cache *c,
+                              const struct prefix_prompt *pp, struct prefix_match *out)
+{
+    if (c->n == 0 || c->n >= m->o->context) {
+        return false;
+    }
+    struct prefix_match res = {0};
+    size_t plain_i = 0;
+    uint32_t t = 0;
+    while (t < c->n) {
+        update_marks(res.byte_pos, t, pp->cuts, res.mark_set, res.marks, false);
+        if (c->tokens[t] < 0) {
+            if (res.img_i >= pp->n_images || pp->images[res.img_i].offset != res.byte_pos) {
+                return false;
+            }
+            const struct image_span *ci = cache_image_at(c, t);
+            if (ci == nullptr || t + ci->count > c->n ||
+                ci->count != m->req_images[res.img_i].known_tokens ||
+                memcmp(ci->sha256, pp->hashes[res.img_i], RF_SHA256_BYTES) != 0) {
+                return false;
+            }
+            t += ci->count;
+            res.img_i++;
+        } else {
+            const size_t plen = match_cached_token(&m->e.tokenizer, c->tokens[t], pp, res.byte_pos,
+                                                   res.img_i, res.mark_set, &plain_i);
+            if (plen == 0) {
+                return false;
+            }
+            res.byte_pos += plen;
+            t++;
+        }
+    }
+    if (res.byte_pos >= pp->text_len) {
+        return false;
+    }
+    skip_past_plain(pp, res.byte_pos, &plain_i);
+    if (plain_i < pp->n_plain && res.byte_pos > pp->plain[plain_i].start &&
+        res.byte_pos < pp->plain[plain_i].start + pp->plain[plain_i].size) {
+        return false;
+    }
+    update_marks(res.byte_pos, c->n, pp->cuts, res.mark_set, res.marks, false);
+    *out = res;
+    return true;
+}
+
+/* Copies the longest byte-matching active cache slot's tokens into s->m->seq (re-indexing any
+ * image spans into s->m->req_images) and advances pos_byte/k/img_i past it. */
+static bool adopt_cached_prefix(struct server *s, const struct prefix_prompt *pp, uint32_t *marks,
+                                bool mark_set[2], size_t *pos_byte, size_t *k, size_t *img_i)
+{
+    struct model *m = s->m;
+    uint32_t best = UINT32_MAX;
+    struct prefix_match best_m = {0};
+    for (uint32_t i = 0; i < m->n_slots; i++) {
+        if (best != UINT32_MAX && m->caches[i].n <= m->caches[best].n) {
+            continue;
+        }
+        struct prefix_match cur = {0};
+        if (match_cached_slot(m, &m->caches[i], pp, &cur)) {
+            best = i;
+            best_m = cur;
+        }
+    }
+    if (best == UINT32_MAX) {
+        return false;
+    }
+    const struct cache *c = &m->caches[best];
+    memcpy(m->seq, c->tokens, (size_t)c->n * sizeof *m->seq);
+    size_t placed = 0;
+    for (uint32_t t = 0; t < c->n;) {
+        if (m->seq[t] < 0) {
+            const struct image_span *ci = cache_image_at(c, t);
+            if (ci == nullptr) {
+                return false;
+            }
+            const int32_t neg_id = -(int32_t)(placed + 1);
+            for (uint32_t j = 0; j < ci->count; j++) {
+                m->seq[t + j] = neg_id;
+            }
+            m->req_images[placed].span = *ci;
+            t += ci->count;
+            placed++;
+        } else {
+            t++;
+        }
+    }
+    for (int j = 0; j < 2; j++) {
+        if (best_m.mark_set[j]) {
+            marks[j] = best_m.marks[j];
+            mark_set[j] = true;
+        }
+    }
+    *pos_byte = best_m.byte_pos;
+    *k = c->n;
+    *img_i = placed;
+    return true;
+}
+
 /* The prompt's tokens, a stretch at a time between the cuts (tokenize_prompt); SIZE_MAX for
  * no memory. */
 static size_t tokenize_cut(struct server *s, const char *text, size_t n,
                            const struct rf_span *plain, size_t n_plain, const size_t *cuts,
                            uint32_t *marks)
 {
+    const struct prefix_prompt pp = {
+        .text = text,
+        .text_len = n,
+        .plain = plain,
+        .n_plain = n_plain,
+        .cuts = {cuts[0] < n ? cuts[0] : n, cuts[1] < n ? cuts[1] : n}};
+    bool mark_set[2] = {false, false};
+    size_t pos_byte = 0;
+    size_t k = 0;
+    size_t img_i = 0;
+    (void)adopt_cached_prefix(s, &pp, marks, mark_set, &pos_byte, &k, &img_i);
     struct rf_span *moved = n_plain > 0 ? malloc(n_plain * sizeof *moved) : nullptr;
     if (n_plain > 0 && moved == nullptr) {
         return SIZE_MAX;
     }
-    const size_t bounds[4] = {0, cuts[0] < n ? cuts[0] : n, cuts[1] < n ? cuts[1] : n, n};
-    size_t k = 0;
-    for (size_t i = 0; i < 3 && k != SIZE_MAX; i++) {
-        const size_t from = bounds[i] < bounds[i + 1] ? bounds[i] : bounds[i + 1];
-        const size_t part = tokenize_part(s, text, from, bounds[i + 1], plain, n_plain, moved, k);
-        k = part == SIZE_MAX || k + part < k ? SIZE_MAX : k + part;
-        if (i < 2) {
-            marks[i] = k < UINT32_MAX ? (uint32_t)k : UINT32_MAX;
+    while (pos_byte < n && k != SIZE_MAX) {
+        update_marks(pos_byte, k, pp.cuts, mark_set, marks, false);
+        size_t stop = n;
+        for (int m = 0; m < 2; m++) {
+            if (!mark_set[m] && pp.cuts[m] > pos_byte && pp.cuts[m] < stop) {
+                stop = pp.cuts[m];
+            }
         }
+        const size_t part = tokenize_part(s, text, pos_byte, stop, plain, n_plain, moved, k);
+        k = part == SIZE_MAX || k + part < k ? SIZE_MAX : k + part;
+        pos_byte = stop;
+    }
+    if (k != SIZE_MAX) {
+        update_marks(pos_byte, k, pp.cuts, mark_set, marks, true);
     }
     free(moved);
     return k;
@@ -1559,16 +1764,42 @@ static void chat_finish(struct chat *ch)
     rf_buf_free(&rest);
 }
 
+/* Frees raw bytes retained for deferred image encoding. */
+static void free_deferred_raw(struct model *m)
+{
+    for (size_t i = 0; i < MAX_REQUEST_IMAGES; i++) {
+        free(m->req_images[i].raw);
+        m->req_images[i].raw = nullptr;
+        m->req_images[i].raw_len = 0;
+    }
+}
+
 /* Releases the current request's image references and unpins embd_cache entries. */
 static void clear_req_images(struct model *m)
 {
-    for (size_t i = 0; i < m->n_req_images; i++) {
+    for (size_t i = 0; i < MAX_REQUEST_IMAGES; i++) {
         rf_vision_image_free(&m->req_images[i].owned);
+        free(m->req_images[i].raw);
+        m->req_images[i] = (struct req_image){0};
     }
     m->n_req_images = 0;
     for (size_t i = 0; i < EMBD_CACHE_SLOTS; i++) {
         m->embd_cache[i].pinned = false;
     }
+}
+
+/* Returns the token count of an image already present in any KV cache slot (by SHA-256), or 0. */
+static uint32_t cached_image_tokens(const struct model *m, const uint8_t sha[RF_SHA256_BYTES])
+{
+    for (uint32_t s = 0; s < m->e.sequences; s++) {
+        const struct cache *c = &m->caches[s];
+        for (size_t j = 0; j < c->n_images; j++) {
+            if (memcmp(c->images[j].sha256, sha, RF_SHA256_BYTES) == 0) {
+                return c->images[j].count;
+            }
+        }
+    }
+    return 0;
 }
 
 /* Finds a cached vision embedding by SHA-256 and pins it for the current request, or null. */
@@ -1627,13 +1858,103 @@ struct encode_ctx {
 static bool on_encode_progress(void *ctx, uint32_t done, uint32_t total)
 {
     const struct encode_ctx *ec = ctx;
-    if (g_stopping || !between_tokens(ec->s) || ec->c->gone) {
+    if (g_stopping || !between_tokens(ec->s) || (ec->c != nullptr && ec->c->gone)) {
         return false;
     }
-    if (ec->stream) {
+    if (ec->stream && ec->c != nullptr) {
         stream_encode(ec->c, done, total);
     }
-    return !g_stopping && !ec->c->gone && between_tokens(ec->s);
+    return !g_stopping && (ec->c == nullptr || !ec->c->gone) && between_tokens(ec->s);
+}
+
+/* Finds an already-encoded image in req_images[0..limit) matching sha (when embd_cache was full
+ * of pinned entries), or null. */
+static const struct rf_vision_image *find_req_encoded(const struct model *m, size_t limit,
+                                                      const uint8_t sha[RF_SHA256_BYTES])
+{
+    for (size_t j = 0; j < limit; j++) {
+        if (m->req_images[j].img != nullptr &&
+            memcmp(m->req_images[j].span.sha256, sha, RF_SHA256_BYTES) == 0) {
+            return m->req_images[j].img;
+        }
+    }
+    return nullptr;
+}
+
+/* Finds retained raw bytes for a deferred image by SHA-256 across req_images. */
+static const struct req_image *find_deferred_raw(const struct model *m,
+                                                 const uint8_t sha[RF_SHA256_BYTES])
+{
+    for (size_t j = 0; j < m->n_req_images; j++) {
+        if (m->req_images[j].raw != nullptr &&
+            memcmp(m->req_images[j].span.sha256, sha, RF_SHA256_BYTES) == 0) {
+            return &m->req_images[j];
+        }
+    }
+    return nullptr;
+}
+
+/* Encodes any deferred images (known from KV cache slots, skipped before reuse_or_reset) that
+ * actually fall at or past `reused` and therefore must be prefilled. Images covered by KV reuse
+ * (start + count <= reused) are never decoded or encoded. */
+static bool encode_deferred_images(struct generation *g, uint32_t reused, bool *stopped)
+{
+    struct model *m = g->s->m;
+    struct encode_ctx ec = {.s = g->s, .c = g->c, .stream = g->stream};
+    bool ok = true;
+    for (size_t i = 0; i < m->n_req_images && ok && !*stopped; i++) {
+        struct req_image *ri = &m->req_images[i];
+        if (ri->img != nullptr || ri->span.start + ri->span.count <= reused) {
+            continue;
+        }
+        const struct rf_vision_image *hit = embd_cache_get(m, ri->span.sha256);
+        if (hit == nullptr) {
+            hit = find_req_encoded(m, i, ri->span.sha256);
+        }
+        if (hit != nullptr) {
+            ri->img = hit;
+            continue;
+        }
+        const struct req_image *src = find_deferred_raw(m, ri->span.sha256);
+        if (src == nullptr) {
+            ok = false;
+            break;
+        }
+        struct rf_image_rgb rgb = {0};
+        char err[128] = "";
+        if (!rf_image_decode(src->raw, src->raw_len, &rgb, err, sizeof err)) {
+            ok = false;
+            break;
+        }
+        struct rf_vision_image enc = {0};
+        bool stop_now = false;
+        const bool enc_ok =
+            rf_engine_encode_image(&m->e, &rgb, on_encode_progress, &ec, &enc, &stop_now);
+        rf_image_rgb_free(&rgb);
+        if (!enc_ok) {
+            ok = false;
+            break;
+        }
+        if (stop_now) {
+            rf_vision_image_free(&enc);
+            *stopped = true;
+            break;
+        }
+        if (enc.n_tokens != ri->span.count) {
+            rf_vision_image_free(&enc);
+            ok = false;
+            break;
+        }
+        const struct rf_vision_image *cached = embd_cache_put(m, ri->span.sha256, &enc);
+        if (cached != nullptr) {
+            ri->img = cached;
+        } else {
+            ri->owned = enc;
+            ri->img = &ri->owned;
+        }
+    }
+    free_deferred_raw(m);
+    return ok;
 }
 
 struct decoded_images {
@@ -1680,7 +2001,22 @@ static bool decode_chat_images(struct server *s, const struct rf_chat_image *ima
         const struct rf_vision_image *cached = embd_cache_get(s->m, d->hashes[i]);
         if (cached != nullptr) {
             s->m->req_images[i].img = cached;
-        } else if (!hash_seen_before(d, i)) {
+            s->m->req_images[i].known_tokens = cached->n_tokens;
+            free(raw);
+            continue;
+        }
+        const uint32_t kt = cached_image_tokens(s->m, d->hashes[i]);
+        if (kt > 0) {
+            s->m->req_images[i].known_tokens = kt;
+            if (!hash_seen_before(d, i)) {
+                s->m->req_images[i].raw = raw;
+                s->m->req_images[i].raw_len = raw_len;
+            } else {
+                free(raw);
+            }
+            continue;
+        }
+        if (!hash_seen_before(d, i)) {
             if (!rf_image_decode(raw, raw_len, &d->rgb[i], message, message_size)) {
                 free(raw);
                 *status = 400;
@@ -1698,13 +2034,14 @@ static bool decode_chat_images(struct server *s, const struct rf_chat_image *ima
 static void link_duplicate_images(struct model *m, const struct decoded_images *d)
 {
     for (size_t i = 0; i < d->n; i++) {
-        if (m->req_images[i].img != nullptr) {
+        if (m->req_images[i].img != nullptr || m->req_images[i].known_tokens > 0) {
             continue;
         }
         for (size_t j = 0; j < i; j++) {
             if (memcmp(d->hashes[j], d->hashes[i], RF_SHA256_BYTES) == 0 &&
                 m->req_images[j].img != nullptr) {
                 m->req_images[i].img = m->req_images[j].img;
+                m->req_images[i].known_tokens = m->req_images[j].img->n_tokens;
                 break;
             }
         }
@@ -1749,6 +2086,7 @@ static bool encode_chat_images(struct server *s, struct conn *c, const struct pa
             s->m->req_images[i].owned = enc;
             s->m->req_images[i].img = &s->m->req_images[i].owned;
         }
+        s->m->req_images[i].known_tokens = s->m->req_images[i].img->n_tokens;
     }
     link_duplicate_images(s->m, d);
     return true;
@@ -1775,8 +2113,8 @@ static size_t next_multimodal_stop(size_t pos_byte, size_t text_len,
 static bool place_image_tokens(struct server *s, size_t img_i, const uint8_t sha[RF_SHA256_BYTES],
                                size_t *k, char *message, size_t message_size, int *status)
 {
-    const uint32_t nt = s->m->req_images[img_i].img->n_tokens;
-    if (*k + nt >= s->m->o->context) {
+    const uint32_t nt = s->m->req_images[img_i].known_tokens;
+    if (nt == 0 || *k + nt >= s->m->o->context) {
         (void)snprintf(message, message_size,
                        "the prompt is at least %zu tokens; the context holds %u", *k + nt,
                        s->m->o->context - 1);
@@ -1791,18 +2129,6 @@ static bool place_image_tokens(struct server *s, size_t img_i, const uint8_t sha
     memcpy(s->m->req_images[img_i].span.sha256, sha, RF_SHA256_BYTES);
     *k += nt;
     return true;
-}
-
-static void update_marks(size_t pos_byte, size_t k, const size_t cuts[2], bool mark_set[2],
-                         uint32_t *marks, bool force)
-{
-    const uint32_t tok = k < UINT32_MAX ? (uint32_t)k : UINT32_MAX;
-    for (int m = 0; m < 2; m++) {
-        if (!mark_set[m] && (force || pos_byte == cuts[m])) {
-            marks[m] = tok;
-            mark_set[m] = true;
-        }
-    }
 }
 
 static bool tokenize_slice(struct server *s, const char *text, size_t from, size_t to,
@@ -1842,22 +2168,31 @@ static bool assemble_chat_multimodal(struct server *s, const struct rf_chat_prom
         *status = 500;
         return false;
     }
-    const size_t cuts[2] = {prompt->head_end < text_len ? prompt->head_end : text_len,
-                            prompt->reply_start < text_len ? prompt->reply_start : text_len};
+    const struct prefix_prompt pp = {
+        .text = text,
+        .text_len = text_len,
+        .plain = plain,
+        .n_plain = n_plain,
+        .images = images,
+        .hashes = d->hashes,
+        .n_images = d->n,
+        .cuts = {prompt->head_end < text_len ? prompt->head_end : text_len,
+                 prompt->reply_start < text_len ? prompt->reply_start : text_len}};
     bool mark_set[2] = {false, false};
     size_t pos_byte = 0;
     size_t k = 0;
     size_t img_i = 0;
+    (void)adopt_cached_prefix(s, &pp, marks, mark_set, &pos_byte, &k, &img_i);
     bool ok = true;
     while (ok && (pos_byte < text_len || img_i < d->n)) {
-        update_marks(pos_byte, k, cuts, mark_set, marks, false);
+        update_marks(pos_byte, k, pp.cuts, mark_set, marks, false);
         if (img_i < d->n && images[img_i].offset == pos_byte) {
             ok = place_image_tokens(s, img_i, d->hashes[img_i], &k, message, message_size, status);
             img_i++;
             continue;
         }
         const size_t next_stop =
-            next_multimodal_stop(pos_byte, text_len, images, d->n, img_i, cuts, mark_set);
+            next_multimodal_stop(pos_byte, text_len, images, d->n, img_i, pp.cuts, mark_set);
         ok = tokenize_slice(s, text, pos_byte, next_stop, plain, n_plain, moved, &k, message,
                             message_size, status);
         pos_byte = next_stop;
@@ -1866,7 +2201,7 @@ static bool assemble_chat_multimodal(struct server *s, const struct rf_chat_prom
     if (!ok) {
         return false;
     }
-    update_marks(pos_byte, k, cuts, mark_set, marks, true);
+    update_marks(pos_byte, k, pp.cuts, mark_set, marks, true);
     if (k == 0) {
         (void)snprintf(message, message_size, "the prompt is empty");
         *status = 400;
@@ -2267,6 +2602,22 @@ static bool text_is(const struct rf_json *v, const char *text)
            memcmp(v->text, text, v->length) == 0;
 }
 
+/* Append the optional architecture.reasoning_efforts array for /v1/models. */
+static void append_efforts(struct rf_buf *b, const char *const *efforts)
+{
+    if (efforts == nullptr || efforts[0] == nullptr) {
+        return;
+    }
+    rf_buf_append_str(b, ",\"reasoning_efforts\":[");
+    for (size_t j = 0; efforts[j] != nullptr; j++) {
+        if (j > 0) {
+            rf_buf_append_char(b, ',');
+        }
+        rf_json_write_string(b, efforts[j], strlen(efforts[j]));
+    }
+    rf_buf_append_char(b, ']');
+}
+
 /* Every model served; whether it is loaded now, and with its drafter and vision (or will be). */
 static void handle_models(const struct server *s, struct conn *c, bool keep_alive)
 {
@@ -2278,13 +2629,16 @@ static void handle_models(const struct server *s, struct conn *c, bool keep_aliv
         rf_json_write_string(&b, m->id, strlen(m->id));
         const bool drafter = m->loaded ? m->e.drafter : m->o->draft != nullptr;
         const bool vision = m->loaded ? m->e.vision : m->o->mmproj != nullptr;
+        const char *const *efforts = m->loaded ? m->e.reasoning_efforts : m->reasoning_efforts;
         rf_buf_printf(
             &b,
             ",\"object\":\"model\",\"created\":%lld,\"owned_by\":\"rifosh\","
-            "\"architecture\":{\"input_modalities\":[%s],\"output_modalities\":[\"text\"]},"
-            "\"meta\":{\"n_ctx\":%u,\"drafter\":%s,\"vision\":%s,\"loaded\":%s}}",
-            (long long)time(nullptr), vision ? "\"text\",\"image\"" : "\"text\"", m->o->context,
-            drafter ? "true" : "false", vision ? "true" : "false", m->loaded ? "true" : "false");
+            "\"architecture\":{\"input_modalities\":[%s],\"output_modalities\":[\"text\"]",
+            (long long)time(nullptr), vision ? "\"text\",\"image\"" : "\"text\"");
+        append_efforts(&b, efforts);
+        rf_buf_printf(&b, "},\"meta\":{\"n_ctx\":%u,\"drafter\":%s,\"vision\":%s,\"loaded\":%s}}",
+                      m->o->context, drafter ? "true" : "false", vision ? "true" : "false",
+                      m->loaded ? "true" : "false");
     }
     rf_buf_append_str(&b, "]}");
     send_response(c, 200, "application/json", &b, keep_alive);
@@ -2674,19 +3028,25 @@ static bool answer_light(struct server *s, struct conn *c)
 
 /* ---------------------------------------------------------------- setup */
 
-/* The model's recommended sampling (general.sampling.*), else OpenAI's defaults. */
-static struct rf_sample_params sampling_defaults(const struct rf_gguf *gguf)
+/* The model's recommended sampling (general.sampling.*), else the family's or OpenAI's defaults. */
+static struct rf_sample_params sampling_defaults(const struct rf_engine *e)
 {
     struct rf_sample_params p = rf_sample_defaults();
+    if (e->default_min_p > 0.0f) {
+        p.min_p = e->default_min_p;
+    }
     double v = 0.0;
     uint64_t k = 0;
-    if (rf_gguf_get_float(gguf, "general.sampling.temp", &v)) {
+    if (rf_gguf_get_float(e->gguf, "general.sampling.temp", &v)) {
         p.temperature = (float)v;
     }
-    if (rf_gguf_get_float(gguf, "general.sampling.top_p", &v)) {
+    if (rf_gguf_get_float(e->gguf, "general.sampling.top_p", &v)) {
         p.top_p = (float)v;
     }
-    if (rf_gguf_get_uint(gguf, "general.sampling.top_k", &k)) {
+    if (rf_gguf_get_float(e->gguf, "general.sampling.min_p", &v)) {
+        p.min_p = (float)v;
+    }
+    if (rf_gguf_get_uint(e->gguf, "general.sampling.top_k", &k)) {
         p.top_k = (uint32_t)k;
     }
     return p;
@@ -2791,7 +3151,8 @@ static bool load_model(struct server *s, struct model *m)
     }
     m->n_slots = m->e.snapshots && m->e.sequences > m->o->slots ? m->o->slots : m->e.sequences;
     m->base_slot = m->e.snapshots && m->e.sequences > m->n_slots ? m->n_slots : UINT32_MAX;
-    m->defaults = sampling_defaults(m->e.gguf);
+    m->defaults = sampling_defaults(&m->e);
+    m->reasoning_efforts = m->e.reasoning_efforts;
     m->loaded = true;
     say("rifosh: %s loaded in %.1f s: %u cache slot%s of %u tokens%s%s", m->id, now() - start,
         m->n_slots, m->n_slots == 1 ? "" : "s", context, m->e.drafter ? ", drafter on" : "",
@@ -2807,6 +3168,21 @@ static bool can_read(const char *path)
         (void)fclose(f);
     }
     return f != nullptr;
+}
+
+/* First configured file for a model that cannot be opened for reading, or null. */
+static const char *missing_model_file(const struct rf_serve_model *o)
+{
+    if (!can_read(o->model)) {
+        return o->model;
+    }
+    if (o->draft != nullptr && !can_read(o->draft)) {
+        return o->draft;
+    }
+    if (o->mmproj != nullptr && !can_read(o->mmproj)) {
+        return o->mmproj;
+    }
+    return nullptr;
 }
 
 /*
@@ -2839,16 +3215,13 @@ static bool start(struct server *s)
                 return false;
             }
         }
-        const char *missing = can_read(m->o->model) ? nullptr : m->o->model;
-        if (missing == nullptr && m->o->draft != nullptr && !can_read(m->o->draft)) {
-            missing = m->o->draft;
-        }
-        if (missing == nullptr && m->o->mmproj != nullptr && !can_read(m->o->mmproj)) {
-            missing = m->o->mmproj;
-        }
+        const char *missing = missing_model_file(m->o);
         if (i > 0 && missing != nullptr) {
             say("rifosh: %s: cannot read %s", m->id, missing);
             return false;
+        }
+        if (missing == nullptr) {
+            m->reasoning_efforts = rf_engine_probe_efforts(s->o->families, m->o->model);
         }
     }
     s->m = &s->models[0];

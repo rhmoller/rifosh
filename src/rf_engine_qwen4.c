@@ -233,11 +233,14 @@ static bool prefill_chunks(void *impl, const struct rf_prefill_chunk *chunks, si
 /* the command line's limit (rf_engine.h) */
 static_assert((uint32_t)RF_QWEN4_DRAFT_MAX <= (uint32_t)RF_ENGINE_DRAFT_MAX);
 
+static const char *const qwen4_efforts[] = {"off", "low", "high", "xhigh", nullptr};
+
 const struct rf_engine_model rf_engine_qwen4 = {
     .architecture = "qwen4exp",
     .n_draft = RF_QWEN4_SPEC_N_DRAFT,
     .p_min = RF_QWEN4_SPEC_P_MIN,
     .n_draft_max = RF_QWEN4_DRAFT_MAX,
+    .reasoning_efforts = qwen4_efforts,
     .open = open_model,
     .close = close_model,
     .position = position,

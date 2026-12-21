@@ -51,6 +51,7 @@ struct toy_controls {
     bool fail_encode;      /* the next encode_image fails (once) */
     bool nan_encode;       /* encode_image puts NaN in the embedding (for engine guard tests) */
     bool nan_logits;       /* outputs all-NaN logits / -1 argmax (for server guard tests) */
+    bool split_tokens;     /* emit non-canonical single-byte tokens for merged script text */
     /* what the toy counted, since it was opened */
     uint32_t passes;
     uint32_t encodes;

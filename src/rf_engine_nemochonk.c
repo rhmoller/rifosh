@@ -241,11 +241,15 @@ static bool prefill_chunks(void *impl, const struct rf_prefill_chunk *chunks, si
 /* the command line's limit (rf_engine.h) */
 static_assert((uint32_t)RF_NEMOCHONK_DRAFT_MAX <= (uint32_t)RF_ENGINE_DRAFT_MAX);
 
+static const char *const nemochonk_efforts[] = {"low", "high", "max", nullptr};
+
 const struct rf_engine_model rf_engine_nemochonk = {
     .architecture = "nemochonk",
     .n_draft = RF_NEMOCHONK_SPEC_N_DRAFT,
     .p_min = RF_NEMOCHONK_SPEC_P_MIN,
     .n_draft_max = RF_NEMOCHONK_DRAFT_MAX,
+    .default_min_p = 0.005f, /* Mistral's recommended min_p (omitted in published GGUFs) */
+    .reasoning_efforts = nemochonk_efforts,
     .open = open_model,
     .close = close_model,
     .position = position,

@@ -112,6 +112,10 @@ bool rf_engine_open(const struct rf_engine_model *const *families,
     }
     /* after the family's open, which may have set those of the drafter it found */
     draft_settings(e->model, &e->o.n_draft, &e->o.p_min);
+    if (e->default_min_p == 0.0f) {
+        e->default_min_p = e->model->default_min_p;
+    }
+    e->reasoning_efforts = e->model->reasoning_efforts;
     uint64_t eos = 0;
     if (rf_gguf_get_uint(e->gguf, "tokenizer.ggml.eos_token_id", &eos)) {
         e->eos = (int32_t)eos;
@@ -126,6 +130,17 @@ void rf_engine_close(struct rf_engine *e)
         e->model->close(e->impl);
     }
     *e = (struct rf_engine){0};
+}
+
+const char *const *rf_engine_probe_efforts(const struct rf_engine_model *const *families,
+                                           const char *path)
+{
+    if (families == nullptr || path == nullptr) {
+        return nullptr;
+    }
+    char ignored[128];
+    const struct rf_engine_model *model = model_of(families, path, ignored, sizeof ignored);
+    return model != nullptr ? model->reasoning_efforts : nullptr;
 }
 
 uint32_t rf_engine_position(const struct rf_engine *e)

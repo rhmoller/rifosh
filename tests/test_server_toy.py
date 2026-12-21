@@ -682,7 +682,8 @@ def test_limits(binary, model, draft):
         models = s.get("/v1/models")["data"][0]
         check(models["id"] == "toy" and
               models["architecture"] == {"input_modalities": ["text"],
-                                         "output_modalities": ["text"]} and
+                                         "output_modalities": ["text"],
+                                         "reasoning_efforts": ["off", "low", "high", "xhigh"]} and
               models["meta"] == {"n_ctx": 128, "drafter": bool(draft), "vision": False,
                                  "loaded": True},
               f"{how}: /v1/models names the file and says what it holds: " + repr(models))
@@ -951,10 +952,72 @@ def test_shared_base_and_turn_forks(binary, model):
           f"1-slot rollback 2 turns: restored turn 1 snapshot ({cached(rb1)} tokens reused)")
 
 
+def test_bpe_drift_and_min_p_defaults(binary, model):
+    """
+    1. Non-canonical BPE splits sampled in a previous assistant reply (TOY_SPLIT_TOKENS=1 emits
+       single-byte tokens for merged words like 'hello', 'well', 'wow') are adopted byte-for-byte
+       on the next turn instead of re-tokenizing and rewinding to RF_SNAPSHOT_REPLY.
+    2. Family fallback default_min_p (TOY_DEFAULT_MIN_P=0.5 filters the toy's second choice,
+       whose relative probability is exp(-1)=0.368) applies when a request omits min_p and is
+       overridden when the request explicitly passes min_p=0.
+    """
+    s = Server(binary, free_port(), model, model, slots=2,
+               env=dict(DRAFTER, TOY_SPLIT_TOKENS="1"))
+    try:
+        msgs = [user(say("hello world, well wow hello"))]
+        r1 = chat(s, msgs, tools=TOOLS, reasoning_effort="none")
+        check("status" not in r1 and message_of(r1).get("content") == "hello world, well wow hello",
+              f"bpe drift turn 1 succeeds: {r1}")
+        r1_held = r1["usage"]["prompt_tokens"] + r1["usage"]["completion_tokens"] - 1
+        msgs.append({"role": "assistant", "content": message_of(r1)["content"]})
+        msgs.append(user(say("after split")))
+        r2 = chat(s, msgs, tools=TOOLS, reasoning_effort="none")
+        check("status" not in r2 and message_of(r2).get("content") == "after split" and
+              cached(r2) == r1_held,
+              f"non-canonical BPE reply keeps full live KV cache hit ({cached(r2)}/{r1_held})")
+
+        # Editing the assistant text mid-word must NOT adopt a split boundary inside a plain span.
+        edited = [msgs[0], {"role": "assistant", "content": "hello world, well wow helloworld"},
+                  user(say("edited"))]
+        r3 = chat(s, edited, tools=TOOLS, reasoning_effort="none")
+        check("status" not in r3 and message_of(r3).get("content") == "edited" and
+              cached(r3) < r1_held,
+              f"edited assistant reply falls back to snapshot ({cached(r3)} < {r1_held})")
+    finally:
+        code, log = s.stop()
+    check(code == 0 and "back to its snapshot" not in log.splitlines()[1:2],
+          "bpe drift test server stops cleanly")
+
+    # Family default_min_p=0.5 filters out the toy's second choice (p=0.368) at temperature=1.0;
+    # passing explicit min_p=0 restores sampling diversity.
+    s = Server(binary, free_port(), model, None, env={"TOY_DEFAULT_MIN_P": "0.5"})
+    try:
+        prompt = raw("0123456789abcdef")
+        _, greedy = s.post(TEXT, dict(GREEDY, prompt=prompt, max_tokens=16))
+        greedy_text = greedy["choices"][0]["text"]
+        default_samples = [
+            s.post(TEXT, {"prompt": prompt, "max_tokens": 16, "temperature": 1.0,
+                          "seed": seed})[1]["choices"][0]["text"]
+            for seed in range(1, 9)
+        ]
+        unclipped_samples = [
+            s.post(TEXT, {"prompt": prompt, "max_tokens": 16, "temperature": 1.0,
+                          "min_p": 0.0, "seed": seed})[1]["choices"][0]["text"]
+            for seed in range(1, 9)
+        ]
+        check(all(t == greedy_text for t in default_samples),
+              f"default_min_p=0.5 filters second choice across seeds: {default_samples!r}")
+        check(any(t != greedy_text for t in unclipped_samples),
+              f"explicit min_p=0 overrides family default_min_p: {unclipped_samples!r}")
+    finally:
+        s.stop()
+
+
 def test_caches(binary, model):
     test_slots(binary, model)
     test_which_slot_gives_way(binary, model)
     test_shared_base_and_turn_forks(binary, model)
+    test_bpe_drift_and_min_p_defaults(binary, model)
     test_limits(binary, model, model)
     test_limits(binary, model, None)
     test_snapshot_edges(binary, model, model)
@@ -1950,7 +2013,8 @@ def test_vision(binary, model):
     try:
         m0 = s.get("/v1/models")["data"][0]
         check(m0["architecture"] == {"input_modalities": ["text"],
-                                     "output_modalities": ["text"]} and
+                                     "output_modalities": ["text"],
+                                     "reasoning_efforts": ["off", "low", "high", "xhigh"]} and
               m0["meta"]["vision"] is False,
               f"/v1/models without mmproj reports text-only: {m0}")
         r = chat(s, [user([img_part(img_uri(png_red)), {"type": "text", "text": "what?"}])])
@@ -1966,7 +2030,8 @@ def test_vision(binary, model):
     try:
         m0 = s.get("/v1/models")["data"][0]
         check(m0["architecture"] == {"input_modalities": ["text", "image"],
-                                     "output_modalities": ["text"]} and
+                                     "output_modalities": ["text"],
+                                     "reasoning_efforts": ["off", "low", "high", "xhigh"]} and
               m0["meta"]["vision"] is True,
               f"/v1/models with mmproj advertises vision: {m0}")
         # Bad inputs all return 400
@@ -2159,10 +2224,11 @@ def test_vision(binary, model):
                     listed = json.loads(r.read())["data"]
                 check(
                     [(m["id"], m["meta"]["loaded"], m["meta"]["vision"],
-                      m["architecture"]["input_modalities"]) for m in listed] ==
-                    [("toyv", True, True, ["text", "image"]),
-                     ("toyv2", False, True, ["text", "image"])],
-                    f"/v1/models reports vision for both loaded and unloaded models: {listed}")
+                      m["architecture"]["input_modalities"],
+                      m["architecture"].get("reasoning_efforts")) for m in listed] ==
+                    [("toyv", True, True, ["text", "image"], ["off", "low", "high", "xhigh"]),
+                     ("toyv2", False, True, ["text", "image"], ["off", "low", "high", "xhigh"])],
+                    f"/v1/models reports vision and efforts for loaded and unloaded models: {listed}")
         finally:
             cfg_proc.terminate()
             cfg_proc.wait(timeout=30)
@@ -2207,6 +2273,71 @@ def test_vision(binary, model):
                       f"NaN logits stream ({label}, temp={temp}) emits error event: {raw_s[:160]}")
         finally:
             s.stop(timeout=30)
+
+
+    # 7. Lazy vision encoding past EMBD_CACHE_SLOTS (16): accumulating 18 distinct images in one
+    #    conversation must NOT re-encode KV-cached images on subsequent turns; adding 1 new image
+    #    encodes only that 1 image; changing prefix text (KV miss) encodes evicted images on demand.
+    s = Server(binary, free_port(), model, None,
+               args=("--mmproj", model, "--image-max-tokens", "4"),
+               env={"TOY_ENCODE_MS": "30", "TOY_ENCODE_STEPS": "2"})
+    try:
+        imgs = [make_png(16, 16, (i * 11 % 256, i * 29 % 256, i * 53 % 256)) for i in range(19)]
+        msgs = []
+        # Populate 18 distinct images across 6 turns (exceeds EMBD_CACHE_SLOTS = 16).
+        for turn in range(6):
+            batch = [img_part(img_uri(imgs[turn * 3 + j])) for j in range(3)]
+            batch.append({"type": "text", "text": say(f"ok{turn}")})
+            msgs.append(user(batch))
+            r = chat(s, msgs, reasoning_effort="none")
+            check("status" not in r and message_of(r).get("content") == f"ok{turn}",
+                  f"lazy vision setup turn {turn} succeeds")
+            msgs.append({"role": "assistant", "content": f"ok{turn}"})
+            last_held = r["usage"]["prompt_tokens"] + r["usage"]["completion_tokens"] - 1
+
+        # Turn 7: text-only follow-up with all 18 images in history -> ZERO ViT encodes!
+        msgs.append(user(say("no encode needed")))
+        t0 = time.time()
+        st7, raw7 = s.request("POST", CHAT, dict(
+            GREEDY, messages=msgs, reasoning_effort="none", stream=True,
+            stream_options={"include_usage": True}))
+        took7 = time.time() - t0
+        check(st7 == 200 and ": encode " not in raw7 and took7 < 0.3,
+              f"18 KV-cached images skip ViT encoding completely (took={took7:.2f} s)")
+        usage7 = [json.loads(ln[6:])["usage"] for ln in raw7.splitlines()
+                  if ln.startswith("data: ") and ln != "data: [DONE]" and '"usage"' in ln][-1]
+        check(usage7["prompt_tokens_details"]["cached_tokens"] == last_held,
+              f"18-image conversation stays 100% KV-cached ({usage7})")
+        msgs.append({"role": "assistant", "content": "no encode needed"})
+
+        # Turn 8: append 1 brand-new image (19th) -> ONLY that 1 image is encoded (2 steps, not 38).
+        msgs.append(user([img_part(img_uri(imgs[18])), {"type": "text", "text": say("one new")}]))
+        st8, raw8 = s.request("POST", CHAT, dict(
+            GREEDY, messages=msgs, reasoning_effort="none", stream=True))
+        enc8 = [tuple(int(x) for x in m.groups())
+                for m in re.finditer(r": encode (\d+)/(\d+)\n\n", raw8)]
+        check(st8 == 200 and enc8 == [(1, 2), (2, 2)],
+              f"adding 19th image encodes only the 1 new image (enc={enc8})")
+
+        # Turn 9: change text before image 17 (in KV cache, not in 16-slot embd_cache) -> KV miss
+        # triggers deferred encoding on demand and succeeds with the right content.
+        miss_msgs = [user([{"type": "text", "text": "changed prefix "},
+                           img_part(img_uri(imgs[17])),
+                           {"type": "text", "text": say("re-encoded")}])]
+        st9, raw9 = s.request("POST", CHAT, dict(
+            GREEDY, messages=miss_msgs, reasoning_effort="none", stream=True))
+        enc9 = [tuple(int(x) for x in m.groups())
+                for m in re.finditer(r": encode (\d+)/(\d+)\n\n", raw9)]
+        text9 = "".join(
+            json.loads(ln[6:])["choices"][0]["delta"].get("content", "")
+            for ln in raw9.splitlines()
+            if ln.startswith("data: ") and ln != "data: [DONE]" and json.loads(ln[6:])["choices"]
+        )
+        check(st9 == 200 and enc9 == [(1, 2), (2, 2)] and text9 == "re-encoded",
+              f"KV miss on embd-cache-evicted image runs deferred encoding on demand "
+              f"(enc={enc9}, text={text9!r})")
+    finally:
+        s.stop(timeout=30)
 
 
 GROUPS = {"requests": test_requests, "caches": test_caches, "failures": test_failures,

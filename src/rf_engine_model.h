@@ -22,6 +22,10 @@ struct rf_engine_model {
     uint32_t n_draft;
     float p_min;
     uint32_t n_draft_max;
+    /* Recommended min_p when the GGUF omits general.sampling.min_p (0: none). */
+    float default_min_p;
+    /* Null-terminated list of reasoning_effort strings accepted by the family's chat format. */
+    const char *const *reasoning_efforts;
 
     /*
      * Loads e->o.model (and e->o.draft, if given) and its tokenizer, and sets up the forward
