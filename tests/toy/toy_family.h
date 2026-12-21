@@ -49,6 +49,8 @@ struct toy_controls {
     uint32_t encode_ms;    /* every image encoding step sleeps this long */
     uint32_t encode_steps; /* steps per encode_image call (0: default 4) */
     bool fail_encode;      /* the next encode_image fails (once) */
+    bool nan_encode;       /* encode_image puts NaN in the embedding (for engine guard tests) */
+    bool nan_logits;       /* outputs all-NaN logits / -1 argmax (for server guard tests) */
     /* what the toy counted, since it was opened */
     uint32_t passes;
     uint32_t encodes;

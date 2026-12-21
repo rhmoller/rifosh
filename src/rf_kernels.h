@@ -133,13 +133,14 @@ enum {
 struct rf_q4_k_segment {
     const uint8_t *weights;
     const float *x;
-    const uint16_t *x16; /* rf_gemm_*: the input as f16 (rf_to_f16) in place of x */
+    const uint16_t *x16; /* rf_gemm_*: the input as f16 (or bf16 when x_bf16) in place of x */
     float *y;            /* rf_gemm_bf16: may be null when y16 is set */
+    size_t x_stride;     /* values from one token's input to the next; 0: k (a multiple of 4) */
+    size_t y_stride;     /* the same for outputs; 0: rows */
+    const float *bias;   /* rf_gemm_bf16: optional rows floats added to each output row */
+    uint16_t *y16;       /* rf_gemm_bf16: optional output as f16 (with or in place of y) */
     uint32_t rows;
-    size_t x_stride;   /* values from one token's input to the next; 0: k (a multiple of 4) */
-    size_t y_stride;   /* the same for outputs; 0: rows */
-    const float *bias; /* rf_gemm_bf16: optional rows floats added to each output row */
-    uint16_t *y16;     /* rf_gemm_bf16: optional output as f16 (with or in place of y) */
+    bool x_bf16; /* rf_gemm_bf16: x16 holds BF16 values (native BF16 WMMA) */
 };
 
 /*

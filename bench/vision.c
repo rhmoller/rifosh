@@ -261,7 +261,8 @@ static bool run_ffn(const struct encoder_spec *s, const struct bench_bufs *b)
                                          .rows = s->dim,
                                          .x_stride = s->k_ff,
                                          .y_stride = s->k_dim,
-                                         .bias = bias_d};
+                                         .bias = bias_d,
+                                         .x_bf16 = true};
     return RF_HIP_CHECK(rf_gemm_bf16(&down, s->k_ff, s->patches, 1, nullptr, nullptr));
 }
 

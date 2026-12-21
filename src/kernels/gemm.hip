@@ -259,6 +259,162 @@ __global__ __launch_bounds__(threads) void gemm_bf16_k16_kernel(segment_table ta
     }
 }
 
+// WMMA bf16 takes 16-bit integer vectors (<16 x i16>) across both clang 23 (tidy) and clang 24.
+using bf16_16 = int16_t __attribute__((ext_vector_type(16)));
+using bf16_4 = int16_t __attribute__((ext_vector_type(4)));
+
+// Prefetch of up to 256 bf16 inputs starting at b * 256, zeroing columns >= k when K16.
+template <bool K16> class x_prefetch_bf16
+{
+  public:
+    static constexpr unsigned per_thread = tile_tokens * block_weights / 4 / threads;
+    static_assert(tile_tokens * block_weights / 4 % threads == 0);
+
+    __device__ void load(const rf_q4_k_segment &s, uint32_t k, uint32_t tokens, uint32_t tok0,
+                         uint32_t b)
+    {
+        const size_t stride = s.x_stride != 0 ? s.x_stride : k;
+        const uint32_t k0 = b * block_weights;
+#pragma unroll
+        for (unsigned i = 0; i < per_thread; i++) {
+            const unsigned at = threadIdx.x + i * threads;
+            const unsigned t = min(tok0 + at / (block_weights / 4), tokens - 1);
+            const unsigned c = 4 * (at % (block_weights / 4));
+            if (!K16 || k0 + c < k) {
+                v[i] = *reinterpret_cast<const bf16_4 *>(reinterpret_cast<const int16_t *>(s.x16) +
+                                                         t * stride + k0 + c);
+            } else {
+                v[i] = bf16_4{};
+            }
+        }
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    }
+
+    __device__ void store(uint32_t tokens, uint32_t tok0, int16_t (&xs)[tile_tokens][x_row]) const
+    {
+#pragma unroll
+        for (unsigned i = 0; i < per_thread; i++) {
+            const unsigned at = threadIdx.x + i * threads;
+            const unsigned t = at / (block_weights / 4);
+            const unsigned c = 4 * (at % (block_weights / 4));
+            *reinterpret_cast<bf16_4 *>(&xs[t][c]) = tok0 + t < tokens ? v[i] : bf16_4{};
+        }
+    }
+
+  private:
+    bf16_4 v[per_thread];
+};
+
+// 256 BF16 weights read straight as native BF16 WMMA fragments (no f16 conversion).
+class bf16_raw_block
+{
+  public:
+    __device__ explicit bf16_raw_block(const uint8_t *block)
+        : p(reinterpret_cast<const uint4 *>(block))
+    {
+    }
+
+    template <typename F> __device__ void each2(const bf16_raw_block &other, F f) const
+    {
+#pragma unroll
+        for (unsigned j = 0; j < 16; j++) {
+            f(fragment(j), other.fragment(j), 16 * j);
+        }
+    }
+
+    template <typename F>
+    __device__ void each2_n(const bf16_raw_block &other, unsigned n_frags, F f) const
+    {
+        for (unsigned j = 0; j < n_frags; j++) {
+            f(fragment(j), other.fragment(j), 16 * j);
+        }
+    }
+
+    static constexpr unsigned bytes = 512;
+
+  private:
+    [[nodiscard]] __device__ bf16_16 fragment(unsigned j) const
+    {
+        struct raw32 {
+            uint4 lo;
+            uint4 hi;
+        };
+        const raw32 r = {p[size_t{2} * j], p[size_t{2} * j + 1]};
+        return __builtin_bit_cast(bf16_16, r);
+    }
+
+    const uint4 *p;
+};
+
+__device__ bf16_16 bf16_b_fragment(const int16_t *x)
+{
+    bf16_16 b = {};
+#pragma unroll
+    for (unsigned i = 0; i < 16; i++) {
+        b[i] = x[i];
+    }
+    return b;
+}
+
+// Native BF16 WMMA GEMM: BF16 weights x BF16 inputs -> F32 sums (full FP32 exponent range so
+// large activations like Pixtral layer-29 SwiGLU cannot overflow f16's 65504 ceiling).
+template <bool K16, bool Epilogue = false>
+__global__ __launch_bounds__(threads) void gemm_bf16_native_kernel(segment_table table)
+{
+    __shared__ __attribute__((aligned(16))) int16_t xs[tile_tokens][x_row];
+    const rf_q4_k_segment &s = table.seg[0];
+    const unsigned lane = threadIdx.x % wave;
+    const unsigned row0 = blockIdx.x * dense_tile_rows + threadIdx.x / wave * 16 * dense_groups;
+    const unsigned row_a = min(row0 + lane % 16, s.rows - 1);
+    const unsigned row_b = min(row0 + 16 + lane % 16, s.rows - 1);
+    const uint32_t tok0 = blockIdx.y * tile_tokens;
+    const uint32_t blocks = (table.k + block_weights - 1) / block_weights;
+    const uint32_t b0 = blockIdx.z * (blocks / table.splits);
+    const uint32_t b1 = blockIdx.z + 1 == table.splits ? blocks : b0 + blocks / table.splits;
+    const size_t row_bytes = static_cast<size_t>(table.k) * 2;
+    const uint8_t *w_a = s.weights + static_cast<size_t>(row_a) * row_bytes;
+    const uint8_t *w_b = s.weights + static_cast<size_t>(row_b) * row_bytes;
+    float8 acc[dense_groups][token_tiles] = {};
+    x_prefetch_bf16<K16> next;
+    next.load(s, table.k, table.tokens, tok0, b0);
+    for (uint32_t b = b0; b < b1; b++) {
+        __syncthreads();
+        next.store(table.tokens, tok0, xs);
+        __syncthreads();
+        next.load(s, table.k, table.tokens, tok0, min(b + 1, b1 - 1));
+        if (row0 >= s.rows) {
+            continue;
+        }
+        const uint32_t k0 = b * block_weights;
+        const uint32_t k_len = min(block_weights, table.k - k0);
+        const bf16_raw_block block_a(w_a + static_cast<size_t>(b) * bf16_raw_block::bytes);
+        const bf16_raw_block block_b(w_b + static_cast<size_t>(b) * bf16_raw_block::bytes);
+        const auto run_frag = [&](const bf16_16 &a0, const bf16_16 &a1, unsigned sub_k) {
+#pragma unroll
+            for (unsigned t = 0; t < token_tiles; t++) {
+                const int16_t *x = &xs[16 * t + lane % 16][sub_k];
+                const bf16_16 bf = bf16_b_fragment(x);
+                acc[0][t] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a0, bf, acc[0][t]);
+                acc[1][t] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a1, bf, acc[1][t]);
+            }
+        };
+        if (!K16 || k_len == block_weights) {
+            block_a.each2(block_b, run_frag);
+        } else {
+            block_a.each2_n(block_b, k_len / 16, run_frag);
+        }
+    }
+    const bool split = table.splits > 1;
+    const size_t y_stride = s.y_stride != 0 && !split ? s.y_stride : s.rows;
+    if constexpr (Epilogue) {
+        write_gemm_epilogue(s, acc, row0, tok0, table.tokens, lane, y_stride);
+    } else {
+        float *y =
+            split ? table.partial + static_cast<size_t>(blockIdx.z) * table.tokens * s.rows : s.y;
+        write_gemm_plain(y, acc, row0, s.rows, tok0, table.tokens, lane, y_stride);
+    }
+}
+
 // y[t * y_stride + r] = the sum over z of partial[z][t][r] (plus optional bias[r]), z in order:
 // thread a value, into y and/or y16.
 __global__ __launch_bounds__(threads) void sum_splits_kernel(const float *partial, uint32_t splits,
@@ -998,7 +1154,7 @@ bool valid_gemm_segment(const rf_q4_k_segment &s, uint32_t k, bool aligned_rows)
     const bool weights_aligned =
         aligned_rows ? aligned16(s.weights) : reinterpret_cast<uintptr_t>(s.weights) % 2 == 0;
     const bool has_out = AllowEpilogue ? (s.y != nullptr || s.y16 != nullptr) : s.y != nullptr;
-    const bool has_epilogue = s.bias != nullptr || s.y16 != nullptr;
+    const bool has_epilogue = s.bias != nullptr || s.y16 != nullptr || s.x_bf16;
     return s.weights != nullptr && s.x16 != nullptr && has_out &&
            (AllowEpilogue || !has_epilogue) && weights_aligned && aligned8(s.x16) &&
            s.x_stride % 4 == 0 && (s.x_stride == 0 || s.x_stride >= k) &&
@@ -1079,7 +1235,7 @@ extern "C" hipError_t rf_gemm_q8_0(const rf_q4_k_segment *segment, uint32_t k, u
 extern "C" hipError_t rf_gemm_bf16(const rf_q4_k_segment *segment, uint32_t k, uint32_t tokens,
                                    uint32_t splits, float *partial, hipStream_t stream)
 {
-    if (k != 0 && k % block_weights == 0) {
+    if (segment != nullptr && !segment->x_bf16 && k != 0 && k % block_weights == 0) {
         return launch_gemm<bf16_block, true>(segment, 1, k, tokens, true, stream, splits, partial);
     }
     if (segment == nullptr || k == 0 || k % 16 != 0 || tokens == 0 || splits == 0 ||
@@ -1103,11 +1259,27 @@ extern "C" hipError_t rf_gemm_bf16(const rf_q4_k_segment *segment, uint32_t k, u
     table.first_tile[1] = tiles;
     const bool epilogue = s.bias != nullptr || s.y16 != nullptr;
     const dim3 grid(tiles, (tokens + tile_tokens - 1) / tile_tokens, splits);
-    if (splits == 1 && epilogue) {
+    if (s.x_bf16) {
+        const bool k16 = k % block_weights != 0;
+        if (splits == 1 && epilogue) {
+            if (k16) {
+                gemm_bf16_native_kernel<true, true><<<grid, threads, 0, stream>>>(table);
+            } else {
+                gemm_bf16_native_kernel<false, true><<<grid, threads, 0, stream>>>(table);
+            }
+            return hipGetLastError();
+        }
+        if (k16) {
+            gemm_bf16_native_kernel<true, false><<<grid, threads, 0, stream>>>(table);
+        } else {
+            gemm_bf16_native_kernel<false, false><<<grid, threads, 0, stream>>>(table);
+        }
+    } else if (splits == 1 && epilogue) {
         gemm_bf16_k16_kernel<true><<<grid, threads, 0, stream>>>(table);
         return hipGetLastError();
+    } else {
+        gemm_bf16_k16_kernel<false><<<grid, threads, 0, stream>>>(table);
     }
-    gemm_bf16_k16_kernel<false><<<grid, threads, 0, stream>>>(table);
     if (splits > 1) {
         const size_t n = static_cast<size_t>(s.rows) * tokens;
         sum_splits_kernel<<<static_cast<uint32_t>((n + threads - 1) / threads), threads, 0,

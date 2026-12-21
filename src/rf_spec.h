@@ -18,7 +18,8 @@
 /* Takes the next token; false to stop generating after it. */
 typedef bool (*rf_emit_fn)(void *ctx, int32_t token);
 
-/* Chooses the token at a position from its logits (the vocabulary's, which it may change). */
+/* Chooses the token at a position from its logits (the vocabulary's, which it may change);
+ * returns a value outside [0, vocab) to fail the run (e.g. non-finite logits). */
 typedef int32_t (*rf_pick_fn)(void *ctx, float *logits);
 
 /*

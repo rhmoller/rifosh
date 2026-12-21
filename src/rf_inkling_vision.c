@@ -376,6 +376,14 @@ static bool gemm_bf16(const uint8_t *w, const uint16_t *x16, float *y, uint16_t 
     return RF_HIP_CHECK(rf_gemm_bf16(&seg, k, tokens, 1, nullptr, stream));
 }
 
+static bool gemm_bf16_in(const uint8_t *w, const uint16_t *x_bf16, float *y, const float *bias,
+                         uint32_t rows, uint32_t k, uint32_t tokens, hipStream_t stream)
+{
+    const struct rf_q4_k_segment seg = {
+        .weights = w, .x16 = x_bf16, .y = y, .rows = rows, .bias = bias, .x_bf16 = true};
+    return RF_HIP_CHECK(rf_gemm_bf16(&seg, k, tokens, 1, nullptr, stream));
+}
+
 static bool emit_trace(rf_inkling_vision_trace_fn trace, void *ctx, const char *name, int layer,
                        float *dev, size_t count, hipStream_t stream)
 {
@@ -539,8 +547,7 @@ static bool run_vit_layer(const struct rf_inkling_vision *v, const struct vit_sc
         if (!gemm_bf16(y->up.data, xin, s->ff_up, nullptr, y->up_b, VIT_FF, VIT_DIM, take_p,
                        stream) ||
             !RF_HIP_CHECK(rf_gelu_erf(s->ff_up, take_p * VIT_FF, nullptr, s->ff16, stream)) ||
-            !gemm_bf16(y->down.data, s->ff16, out, nullptr, y->down_b, VIT_DIM, VIT_FF, take_p,
-                       stream) ||
+            !gemm_bf16_in(y->down.data, s->ff16, out, y->down_b, VIT_DIM, VIT_FF, take_p, stream) ||
             !RF_HIP_CHECK(rf_layer_scale_add(res, out, y->ls2, take_p, VIT_DIM, res, stream))) {
             return false;
         }
@@ -600,8 +607,8 @@ static bool run_vit(const struct rf_inkling_vision *v, const struct vit_scratch 
                      VIT_MERGE_DIM, m_tokens, stream) &&
            RF_HIP_CHECK(
                rf_gelu_erf(s->proj_f32, m_tokens * VIT_MERGE_DIM, nullptr, s->x16, stream)) &&
-           gemm_bf16(v->mm_2.data, s->x16, s->proj_f32, nullptr, nullptr, RF_INKLING_HIDDEN,
-                     VIT_MERGE_DIM, m_tokens, stream) &&
+           gemm_bf16_in(v->mm_2.data, s->x16, s->proj_f32, nullptr, RF_INKLING_HIDDEN,
+                        VIT_MERGE_DIM, m_tokens, stream) &&
            RF_HIP_CHECK(hipStreamSynchronize(stream)) &&
            RF_HIP_CHECK(hipMemcpy(out_host, s->proj_f32,
                                   (size_t)m_tokens * RF_INKLING_HIDDEN * sizeof(float),

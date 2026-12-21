@@ -373,6 +373,14 @@ static bool gemm_bf16(const uint8_t *w, const uint16_t *x16, float *y, uint16_t 
     return RF_HIP_CHECK(rf_gemm_bf16(&seg, k, tokens, 1, nullptr, stream));
 }
 
+static bool gemm_bf16_in(const uint8_t *w, const uint16_t *x_bf16, float *y, const float *bias,
+                         uint32_t rows, uint32_t k, uint32_t tokens, hipStream_t stream)
+{
+    const struct rf_q4_k_segment seg = {
+        .weights = w, .x16 = x_bf16, .y = y, .rows = rows, .bias = bias, .x_bf16 = true};
+    return RF_HIP_CHECK(rf_gemm_bf16(&seg, k, tokens, 1, nullptr, stream));
+}
+
 static bool emit_trace(rf_qwen4_vision_trace_fn trace, void *ctx, const char *name, int layer,
                        float *dev, size_t count, hipStream_t stream)
 {
@@ -584,8 +592,7 @@ static bool run_layer(const struct rf_qwen4_vision *v, const struct vit_scratch 
         if (!gemm_bf16(y->up.data, s->x16 + off, s->ff_up, nullptr, y->up_b, VIT_FF, VIT_DIM, c,
                        stream) ||
             !RF_HIP_CHECK(rf_gelu_tanh(s->ff_up, c * VIT_FF, nullptr, s->ff16, stream)) ||
-            !gemm_bf16(y->down.data, s->ff16, s->work, nullptr, y->down_b, VIT_DIM, VIT_FF, c,
-                       stream) ||
+            !gemm_bf16_in(y->down.data, s->ff16, s->work, y->down_b, VIT_DIM, VIT_FF, c, stream) ||
             !RF_HIP_CHECK(rf_add(s->resid + off, s->work, c * VIT_DIM, s->resid + off, stream))) {
             return false;
         }
@@ -628,8 +635,8 @@ static bool run_projector(const struct rf_qwen4_vision *v, const struct vit_scra
                    VIT_MERGE_DIM, m_tokens, stream) ||
         !RF_HIP_CHECK(
             rf_gelu_tanh(s->proj_f32, m_tokens * VIT_MERGE_DIM, nullptr, s->x16, stream)) ||
-        !gemm_bf16(v->mm_2.data, s->x16, s->proj_f32, nullptr, v->mm_2_b, RF_QWEN4_HIDDEN,
-                   VIT_MERGE_DIM, m_tokens, stream)) {
+        !gemm_bf16_in(v->mm_2.data, s->x16, s->proj_f32, v->mm_2_b, RF_QWEN4_HIDDEN, VIT_MERGE_DIM,
+                      m_tokens, stream)) {
         return false;
     }
     const size_t out_floats = (size_t)m_tokens * RF_QWEN4_HIDDEN;

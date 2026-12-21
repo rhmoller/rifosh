@@ -290,7 +290,7 @@ struct gelu_erf_op {
 
 template <typename Op>
 __global__ __launch_bounds__(threads) void unary_act_kernel(const float *x, uint32_t n, float *y,
-                                                            _Float16 *y16, Op op)
+                                                            uint16_t *y16, Op op)
 {
     const uint32_t i = blockIdx.x * threads + threadIdx.x;
     if (i >= n) {
@@ -301,12 +301,12 @@ __global__ __launch_bounds__(threads) void unary_act_kernel(const float *x, uint
         y[i] = r;
     }
     if (y16 != nullptr) {
-        y16[i] = static_cast<_Float16>(r);
+        y16[i] = bf16_bits_of(r);
     }
 }
 
 __global__ __launch_bounds__(threads) void swiglu_kernel(const float *gate, const float *up,
-                                                         uint32_t n, float *y, _Float16 *y16)
+                                                         uint32_t n, float *y, uint16_t *y16)
 {
     const uint32_t i = blockIdx.x * threads + threadIdx.x;
     if (i >= n) {
@@ -318,7 +318,7 @@ __global__ __launch_bounds__(threads) void swiglu_kernel(const float *gate, cons
         y[i] = r;
     }
     if (y16 != nullptr) {
-        y16[i] = static_cast<_Float16>(r);
+        y16[i] = bf16_bits_of(r);
     }
 }
 
@@ -555,8 +555,7 @@ extern "C" hipError_t rf_gelu_tanh(const float *x, uint32_t n, float *y, uint16_
     if (n == 0) {
         return hipSuccess;
     }
-    unary_act_kernel<<<groups_for(n), threads, 0, stream>>>(
-        x, n, y, reinterpret_cast<_Float16 *>(y16), gelu_tanh_op{});
+    unary_act_kernel<<<groups_for(n), threads, 0, stream>>>(x, n, y, y16, gelu_tanh_op{});
     return hipGetLastError();
 }
 
@@ -569,8 +568,7 @@ extern "C" hipError_t rf_gelu_erf(const float *x, uint32_t n, float *y, uint16_t
     if (n == 0) {
         return hipSuccess;
     }
-    unary_act_kernel<<<groups_for(n), threads, 0, stream>>>(
-        x, n, y, reinterpret_cast<_Float16 *>(y16), gelu_erf_op{});
+    unary_act_kernel<<<groups_for(n), threads, 0, stream>>>(x, n, y, y16, gelu_erf_op{});
     return hipGetLastError();
 }
 
@@ -583,8 +581,7 @@ extern "C" hipError_t rf_swiglu(const float *gate, const float *up, uint32_t n, 
     if (n == 0) {
         return hipSuccess;
     }
-    swiglu_kernel<<<groups_for(n), threads, 0, stream>>>(gate, up, n, y,
-                                                         reinterpret_cast<_Float16 *>(y16));
+    swiglu_kernel<<<groups_for(n), threads, 0, stream>>>(gate, up, n, y, y16);
     return hipGetLastError();
 }
 

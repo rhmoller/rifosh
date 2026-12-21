@@ -17,6 +17,7 @@
 #include "rf_tokenizer.h"
 #include "rf_vocab.h"
 
+#include <math.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -201,6 +202,17 @@ static int32_t next_of(struct toy *k, const int32_t *tokens, uint32_t n, int32_t
 /* A token's outputs, each if not null: the logits of the vocabulary, the most likely next. */
 static void outputs(struct toy *k, const int32_t *tokens, uint32_t n, float *logits, int32_t *pick)
 {
+    if (k->c.nan_logits) {
+        if (logits != nullptr) {
+            for (uint32_t v = 0; v < k->vocab; v++) {
+                logits[v] = NAN;
+            }
+        }
+        if (pick != nullptr) {
+            *pick = -1;
+        }
+        return;
+    }
     int32_t second = 0;
     const int32_t next = next_of(k, tokens, n, &second);
     if (logits != nullptr) {
@@ -334,6 +346,9 @@ static bool encode_image(void *impl, const struct rf_image_rgb *img, rf_encode_p
             const uint32_t v = (uint32_t)((rh >> (d * 16u)) & 0xFFFFu);
             embd[(size_t)t * TOY_VISION_EMBD + d] = (float)v / 65535.0f;
         }
+    }
+    if (k->c.nan_encode && n_tokens > 0) {
+        embd[0] = NAN;
     }
     k->c.encodes++;
     *out = (struct rf_vision_image){.embd = embd,
@@ -695,7 +710,9 @@ static bool open_toy(struct rf_engine *e, char *error, size_t error_size)
                                  .fail_buffer = from_environment("TOY_FAIL_BUFFER"),
                                  .pass_ms = from_environment("TOY_PASS_MS"),
                                  .encode_ms = from_environment("TOY_ENCODE_MS"),
-                                 .encode_steps = from_environment("TOY_ENCODE_STEPS")};
+                                 .encode_steps = from_environment("TOY_ENCODE_STEPS"),
+                                 .nan_encode = from_environment("TOY_NAN_ENCODE") != 0,
+                                 .nan_logits = from_environment("TOY_NAN_LOGITS") != 0};
     e->vocab = k->vocab;
     e->eos = k->end;
     e->drafter = k->drafter;

@@ -519,3 +519,59 @@ RF_TEST(lookup_and_sampled_policy_match_plain_and_save_work)
     RF_CHECK(st_s.skipped > 0);
     RF_CHECK(st_s.drafted < st_s.rounds * 2);
 }
+
+static int32_t pick_fail_on(void *ctx, float *logits)
+{
+    uint32_t *left = ctx;
+    if (*left == 0) {
+        return -1;
+    }
+    (*left)--;
+    struct second s = {0};
+    return pick(&s, logits);
+}
+
+static bool greedy_bad_prompt(void *ctx, const int32_t *tokens, size_t n, float *logits,
+                              int32_t *next)
+{
+    if (!fake_prompt(ctx, tokens, n, logits, next)) {
+        return false;
+    }
+    if (next != nullptr) {
+        *next = -1;
+    }
+    return true;
+}
+
+RF_TEST(invalid_token_from_pick_or_greedy_fails_without_emitting)
+{
+    /* Sampler pick returning -1 on first token */
+    struct fake k1 = {0};
+    const struct rf_spec_model m1 = model_of(&k1);
+    uint32_t left1 = 0;
+    float logits[RF_SPEC_BATCH_MAX * VOCAB] = {0};
+    const struct rf_spec_sampler s1 = {.pick = pick_fail_on, .ctx = &left1, .logits = logits};
+    struct collected got1 = {.stop_after = never};
+    struct rf_spec_stats st1 = {0};
+    RF_CHECK(!rf_spec_run(&m1, prompt, PROMPT, STEPS, 3, 0.0f, &s1, collect, &got1, &st1));
+    RF_CHECK_UINT_EQ(got1.n, 0);
+
+    /* Sampler pick returning -1 during verify */
+    struct fake k2 = {0};
+    const struct rf_spec_model m2 = model_of(&k2);
+    uint32_t left2 = 2;
+    const struct rf_spec_sampler s2 = {.pick = pick_fail_on, .ctx = &left2, .logits = logits};
+    struct collected got2 = {.stop_after = never};
+    struct rf_spec_stats st2 = {0};
+    RF_CHECK(!rf_spec_run(&m2, prompt, PROMPT, STEPS, 3, 0.0f, &s2, collect, &got2, &st2));
+    RF_CHECK_UINT_EQ(got2.n, 2);
+
+    /* Greedy prompt returning -1 (e.g. GPU argmax on all-NaN logits) */
+    struct fake k3 = {0};
+    struct rf_spec_model m3 = model_of(&k3);
+    m3.prompt = greedy_bad_prompt;
+    struct collected got3 = {.stop_after = never};
+    struct rf_spec_stats st3 = {0};
+    RF_CHECK(!rf_spec_run(&m3, prompt, PROMPT, STEPS, 3, 0.0f, nullptr, collect, &got3, &st3));
+    RF_CHECK_UINT_EQ(got3.n, 0);
+}

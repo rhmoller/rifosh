@@ -98,25 +98,25 @@ struct rf_vision_attention_args {
                                        uint16_t *y16, hipStream_t stream);
 
 /*
- * Tanh-approximated GELU (ggml_gelu):
+ * Tanh-approximated GELU (ggml_gelu) with optional BF16 output (for rf_gemm_bf16 x_bf16):
  *   r = 0.5 * x * (1 + tanh(sqrt(2 / pi) * (x + 0.044715 * x^3)))
- * At least one of y (f32) and y16 (f16) must be non-null; y may be x.
+ * At least one of y (f32) and y16 (bf16) must be non-null; y may be x.
  */
 [[nodiscard]] hipError_t rf_gelu_tanh(const float *x, uint32_t n, float *y, uint16_t *y16,
                                       hipStream_t stream);
 
 /*
- * Exact erf GELU (ggml_gelu_erf):
+ * Exact erf GELU (ggml_gelu_erf) with optional BF16 output (for rf_gemm_bf16 x_bf16):
  *   r = 0.5 * x * (1 + erf(x / sqrt(2)))
- * At least one of y (f32) and y16 (f16) must be non-null; y may be x.
+ * At least one of y (f32) and y16 (bf16) must be non-null; y may be x.
  */
 [[nodiscard]] hipError_t rf_gelu_erf(const float *x, uint32_t n, float *y, uint16_t *y16,
                                      hipStream_t stream);
 
 /*
- * SwiGLU with optional f16 output:
+ * SwiGLU with optional BF16 output (for rf_gemm_bf16 x_bf16):
  *   r = (gate / (1 + exp(-gate))) * up
- * At least one of y (f32) and y16 (f16) must be non-null; y may be gate or up.
+ * At least one of y (f32) and y16 (bf16) must be non-null; y may be gate or up.
  */
 [[nodiscard]] hipError_t rf_swiglu(const float *gate, const float *up, uint32_t n, float *y,
                                    uint16_t *y16, hipStream_t stream);

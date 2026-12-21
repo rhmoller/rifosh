@@ -134,6 +134,16 @@ namespace
     return __builtin_bit_cast(uint16_t, static_cast<_Float16>(rf_round::f32_rounded(x)));
 }
 
+// x as bf16 bits (round-to-nearest-even, matching ggml_compute_fp32_to_bf16).
+[[maybe_unused]] __device__ uint16_t bf16_bits_of(float x)
+{
+    const uint32_t u = __builtin_bit_cast(uint32_t, x);
+    if ((u & 0x7FFFFFFFU) > 0x7F800000U) {
+        return static_cast<uint16_t>((u >> 16) | 64U);
+    }
+    return static_cast<uint16_t>((u + (0x7FFFU + ((u >> 16) & 1U))) >> 16);
+}
+
 [[maybe_unused]] __device__ float silu(float x)
 {
     return x / (1.0f + expf(-x));

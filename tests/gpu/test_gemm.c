@@ -455,6 +455,94 @@ RF_TEST(bf16_gemm_supports_bias_and_f16_output)
     release(w);
 }
 
+/* Native BF16 WMMA GEMM (x_bf16 = true): full FP32 exponent range on inputs (past f16's 65504). */
+static void check_gemm_bf16_native(uint32_t rows, uint32_t k, uint32_t tokens, uint32_t splits,
+                                   bool with_bias, bool want_f32, bool want_f16, float x_scale)
+{
+    const size_t wn = (size_t)rows * k;
+    const size_t xn = (size_t)tokens * k;
+    const size_t y_stride = (size_t)rows + 5;
+    float *wf = random_host(wn, 900 + rows, 1.0f);
+    uint16_t *wb = host_alloc(wn * sizeof *wb);
+    for (size_t i = 0; i < wn; i++) {
+        wb[i] = float_to_bf16_bits(wf[i]);
+        wf[i] = bf16_bits_to_float(wb[i]);
+    }
+    float *xf = random_host(xn, 901 + tokens, x_scale);
+    uint16_t *xb = host_alloc(xn * sizeof *xb);
+    for (size_t i = 0; i < xn; i++) {
+        xb[i] = float_to_bf16_bits(xf[i]);
+        xf[i] = bf16_bits_to_float(xb[i]);
+    }
+    float *bias = random_host(rows, 902 + rows, 2.0f);
+    uint16_t *dw = to_device(wb, wn * sizeof *wb);
+    uint16_t *dx = to_device(xb, xn * sizeof *xb);
+    float *dbias = with_bias ? to_device(bias, rows * sizeof *bias) : nullptr;
+    float *dy = want_f32 ? to_device(nullptr, (size_t)tokens * y_stride * sizeof(float)) : nullptr;
+    uint16_t *dy16 =
+        want_f16 ? to_device(nullptr, (size_t)tokens * y_stride * sizeof(uint16_t)) : nullptr;
+    float *dpart =
+        splits > 1 ? to_device(nullptr, (size_t)splits * tokens * rows * sizeof(float)) : nullptr;
+    const struct rf_q4_k_segment seg = {.weights = (const uint8_t *)dw,
+                                        .x16 = dx,
+                                        .y = dy,
+                                        .rows = rows,
+                                        .y_stride = y_stride,
+                                        .bias = dbias,
+                                        .y16 = dy16,
+                                        .x_bf16 = true};
+    RF_CHECK(RF_HIP_CHECK(rf_gemm_bf16(&seg, k, tokens, splits, dpart, nullptr)));
+    float *y = want_f32 ? host_alloc((size_t)tokens * y_stride * sizeof *y) : nullptr;
+    uint16_t *y16 = want_f16 ? host_alloc((size_t)tokens * y_stride * sizeof *y16) : nullptr;
+    if (want_f32) {
+        from_device(y, dy, (size_t)tokens * y_stride * sizeof *y);
+    }
+    if (want_f16) {
+        from_device(y16, dy16, (size_t)tokens * y_stride * sizeof *y16);
+    }
+    RF_CHECK_UINT_EQ(
+        count_bf16_misses(wf, xf, with_bias ? bias : nullptr, rows, k, tokens, y_stride, y, y16),
+        0);
+    free(y16);
+    free(y);
+    release(dpart);
+    release(dy16);
+    release(dy);
+    release(dbias);
+    release(dx);
+    release(dw);
+    free(bias);
+    free(xb);
+    free(xf);
+    free(wb);
+    free(wf);
+}
+
+RF_TEST(bf16_gemm_native_bf16_inputs)
+{
+    require_gpu();
+    check_gemm_bf16_native(300, 512, 65, 1, true, true, true, 1.0f);
+    check_gemm_bf16_native(130, 256, 17, 1, false, true, false, 1.0f);
+    check_gemm_bf16_native(64, 768, 9, 3, true, true, true, 1.0f);
+    /* Inputs past f16 max (65504) stay finite and match CPU reference (Pixtral layer 29). */
+    check_gemm_bf16_native(128, 512, 19, 1, false, true, false, 2.0e5f);
+    check_gemm_bf16_native(64, 272, 17, 2, true, true, false, 2.0e5f);
+    /* k in multiples of 16 (Qwen4 ViT down: k = 4304) */
+    check_gemm_bf16_native(33, 16, 5, 1, true, true, true, 1.0f);
+    check_gemm_bf16_native(64, 4304, 19, 1, true, true, false, 1.0f);
+    /* x_bf16 is rejected by non-BF16 GEMMs */
+    uint8_t *w = to_device(nullptr, 1024);
+    uint16_t *x16 = to_device(nullptr, 256 * sizeof(uint16_t));
+    float *y = to_device(nullptr, 16 * sizeof(float));
+    const struct rf_q4_k_segment bad = {
+        .weights = w, .x16 = x16, .y = y, .rows = 4, .x_bf16 = true};
+    RF_CHECK(rf_gemm_q4_k_segments(&bad, 1, 256, 1, nullptr) == hipErrorInvalidValue);
+    RF_CHECK(rf_gemm_q8_0(&bad, 256, 1, nullptr) == hipErrorInvalidValue);
+    release(y);
+    release(x16);
+    release(w);
+}
+
 /* --- experts ------------------------------------------------------------------------------ */
 
 enum {

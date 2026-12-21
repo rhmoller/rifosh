@@ -2177,6 +2177,37 @@ def test_vision(binary, model):
         finally:
             s.stop(timeout=30)
 
+    # 6. Non-finite vision embeddings and non-finite LLM logits fail fast with 500 instead of
+    #    caching NaN embeddings or streaming token 0 forever.
+    s = Server(binary, free_port(), model, None,
+               args=("--mmproj", model), env={"TOY_NAN_ENCODE": "1"})
+    try:
+        r = chat(s, [user([img_part(img_uri(png_red)), {"type": "text", "text": "hi"}])])
+        check(r.get("status") == 500 and "image encoding failed" in repr(r),
+              f"NaN vision embedding fails fast with 500: {r}")
+        # Second identical image must also fail (not cached in embd_cache).
+        r2 = chat(s, [user([img_part(img_uri(png_red)), {"type": "text", "text": "hi"}])])
+        check(r2.get("status") == 500, f"NaN vision embedding is never cached: {r2}")
+    finally:
+        s.stop(timeout=30)
+
+    for draft_arg, label in ((None, "plain"), (model, "drafted")):
+        s = Server(binary, free_port(), model, draft_arg, env={"TOY_NAN_LOGITS": "1"})
+        try:
+            for temp in (0.0, 0.7):
+                status, body = s.post(CHAT, {
+                    "messages": [user("hi")], "max_tokens": 16, "temperature": temp})
+                check(status == 500 and "the forward pass failed" in repr(body),
+                      f"NaN logits ({label}, temp={temp}) returns 500: {status} {body}")
+                st_s, raw_s = s.request("POST", CHAT, {
+                    "messages": [user("hi")], "max_tokens": 16, "temperature": temp,
+                    "stream": True})
+                check(st_s == 200 and '"the forward pass failed"' in raw_s and
+                      "[DONE]" not in raw_s,
+                      f"NaN logits stream ({label}, temp={temp}) emits error event: {raw_s[:160]}")
+        finally:
+            s.stop(timeout=30)
+
 
 GROUPS = {"requests": test_requests, "caches": test_caches, "failures": test_failures,
           "connections": test_connections_under_load, "vision": test_vision}

@@ -127,6 +127,29 @@ static void check_half_bits(const char *what, const uint16_t *got16, const float
     }
 }
 
+static uint16_t float_to_bf16_bits(float v)
+{
+    uint32_t u = 0;
+    memcpy(&u, &v, sizeof u);
+    if ((u & 0x7FFFFFFFU) > 0x7F800000U) {
+        return (uint16_t)((u >> 16) | 64U);
+    }
+    return (uint16_t)((u + 0x7FFFU + ((u >> 16) & 1U)) >> 16);
+}
+
+static void check_bf16_bits(const char *what, const uint16_t *got16, const float *ref_f32, size_t n)
+{
+    size_t bad = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (got16[i] != float_to_bf16_bits(ref_f32[i])) {
+            bad++;
+        }
+    }
+    if (bad > 0) {
+        rf_test_fail(__FILE__, __LINE__, "%s: %zu/%zu bf16 bits differ", what, bad, n);
+    }
+}
+
 /* --- Non-causal flash attention ------------------------------------------------------------ */
 
 static void attention_ref(const float *q, const float *k, const float *v, uint32_t tokens,
@@ -565,19 +588,19 @@ RF_TEST(vision_activations_and_layer_scale_match_reference)
         from_device(got, dy, n * sizeof *got);
         from_device(got16, dy16, n * sizeof *got16);
         check_close("gelu_tanh", got, want_tanh, n, 1e-5);
-        check_half_bits("gelu_tanh y16", got16, got, n);
+        check_bf16_bits("gelu_tanh y16", got16, got, n);
 
         RF_CHECK(RF_HIP_CHECK(rf_gelu_erf(dx, n, dy, dy16, nullptr)));
         from_device(got, dy, n * sizeof *got);
         from_device(got16, dy16, n * sizeof *got16);
         check_close("gelu_erf", got, want_erf, n, 1e-5);
-        check_half_bits("gelu_erf y16", got16, got, n);
+        check_bf16_bits("gelu_erf y16", got16, got, n);
 
         RF_CHECK(RF_HIP_CHECK(rf_swiglu(dx, dup, n, dy, dy16, nullptr)));
         from_device(got, dy, n * sizeof *got);
         from_device(got16, dy16, n * sizeof *got16);
         check_close("swiglu", got, want_swiglu, n, 1e-5);
-        check_half_bits("swiglu y16", got16, got, n);
+        check_bf16_bits("swiglu y16", got16, got, n);
 
         free(got16);
         free(got);
@@ -626,6 +649,38 @@ RF_TEST(vision_activations_and_layer_scale_match_reference)
     expect_refused(rf_gelu_erf(d_x, 4, nullptr, nullptr, nullptr));
     expect_refused(rf_swiglu(d_x, d_x, 4, nullptr, nullptr, nullptr));
     expect_refused(rf_layer_scale_add(d_resid, d_x, d_scale, rows, 0, d_out, nullptr));
+
+    /* Large activations past f16's 65504 ceiling stay finite in BF16 (Pixtral layer 29). */
+    const float big_g[4] = {400.0f, -400.0f, 500.0f, 1.5e5f};
+    const float big_u[4] = {400.0f, 400.0f, -600.0f, 2.0f};
+    float *d_bg = to_device(big_g, sizeof big_g);
+    float *d_bu = to_device(big_u, sizeof big_u);
+    float *d_by = to_device(nullptr, sizeof big_g);
+    uint16_t *d_by16 = to_device(nullptr, 4 * sizeof(uint16_t));
+    float got_big[4] = {0};
+    uint16_t got_big16[4] = {0};
+    RF_CHECK(RF_HIP_CHECK(rf_swiglu(d_bg, d_bu, 4, d_by, d_by16, nullptr)));
+    from_device(got_big, d_by, sizeof got_big);
+    from_device(got_big16, d_by16, sizeof got_big16);
+    check_bf16_bits("swiglu big bf16", got_big16, got_big, 4);
+    for (int i = 0; i < 4; i++) {
+        const uint32_t u = (uint32_t)got_big16[i] << 16;
+        float bf = 0.0f;
+        memcpy(&bf, &u, sizeof bf);
+        RF_CHECK(isfinite(bf));
+    }
+    RF_CHECK(RF_HIP_CHECK(rf_gelu_tanh(d_bg, 4, d_by, d_by16, nullptr)));
+    from_device(got_big, d_by, sizeof got_big);
+    from_device(got_big16, d_by16, sizeof got_big16);
+    check_bf16_bits("gelu_tanh big bf16", got_big16, got_big, 4);
+    RF_CHECK(RF_HIP_CHECK(rf_gelu_erf(d_bg, 4, d_by, d_by16, nullptr)));
+    from_device(got_big, d_by, sizeof got_big);
+    from_device(got_big16, d_by16, sizeof got_big16);
+    check_bf16_bits("gelu_erf big bf16", got_big16, got_big, 4);
+    release(d_by16);
+    release(d_by);
+    release(d_bu);
+    release(d_bg);
 
     free(got);
     release(d_out);

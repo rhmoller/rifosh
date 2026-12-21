@@ -10,6 +10,7 @@
 #include "rf_spec.h"
 #include "rf_tokenizer.h"
 
+#include <math.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -187,7 +188,30 @@ bool rf_engine_encode_image(struct rf_engine *e, const struct rf_image_rgb *img,
     if (!e->vision || e->model->encode_image == nullptr || img == nullptr || out == nullptr) {
         return false;
     }
-    return e->model->encode_image(e->impl, img, progress, ctx, out, cancelled);
+    bool did_cancel = false;
+    if (!e->model->encode_image(e->impl, img, progress, ctx, out, &did_cancel)) {
+        rf_vision_image_free(out);
+        return false;
+    }
+    if (did_cancel) {
+        rf_vision_image_free(out);
+        if (cancelled != nullptr) {
+            *cancelled = true;
+        }
+        return true;
+    }
+    const size_t total = (size_t)out->n_tokens * out->embd_dim;
+    if (out->embd == nullptr || total == 0) {
+        rf_vision_image_free(out);
+        return false;
+    }
+    for (size_t i = 0; i < total; i++) {
+        if (!isfinite(out->embd[i])) {
+            rf_vision_image_free(out);
+            return false;
+        }
+    }
+    return true;
 }
 
 bool rf_engine_prefill_chunks(struct rf_engine *e, const struct rf_prefill_chunk *chunks,

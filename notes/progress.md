@@ -1,6 +1,6 @@
 # Progress
 
-Last updated 2026-12-20.
+Last updated 2026-12-21.
 
 ## Goal
 
@@ -728,6 +728,13 @@ launches a token), is kept in [the entry](2026-12-11-architecture-leftovers.md#4
   `-145` launches/tok), and multi-token `rf_matvec_f32_tokens` (`3.3×` faster 4-token router),
   lifting NemoChonk plain decode from `30.57` to `33.84 tok/s` (`+10.7%`, release, 2026-12-20).
   [Entry](2026-12-20-nemochonk-dsa-moe.md).
+- **Vision BF16 WMMA and non-finite guards**: added native RDNA3 BF16 WMMA (`x_bf16` in
+  `rf_gemm_bf16`, `bf16` outputs on `rf_swiglu`/`rf_gelu_tanh`/`rf_gelu_erf`) for FFN `down`
+  and MLP projector `mm_2` across all three vision encoders, fixing a Pixtral layer-29 FP16
+  overflow (`> 65,504`, `max_abs = 3.77e5` on a `1280×720` screenshot) that produced `NaN`
+  embeddings and infinite `<unk>` streaming; added fail-fast non-finite checks on vision
+  embeddings (`rf_engine_encode_image`) and LLM logits (`rf_server.c`, `rf_spec.c`).
+  [Entry](2026-12-21-vision-bf16-and-nan-guards.md).
 
 ## Next
 

@@ -17,6 +17,7 @@
 
 #include <arpa/inet.h>
 #include <errno.h>
+#include <math.h>
 #include <netinet/in.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -983,6 +984,17 @@ static uint32_t save_points(struct generation *g, uint32_t from, bool *stopped)
     return from;
 }
 
+/* Whether every logit in the vocabulary is finite (catches NaN/Inf before sampling). */
+static bool logits_finite(const float *logits, uint32_t vocab)
+{
+    for (uint32_t i = 0; i < vocab; i++) {
+        if (!isfinite(logits[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
 /* Plain decoding: the argmax, or a sample from the host logits, one token a pass. */
 static bool decode(struct generation *g, uint32_t from)
 {
@@ -998,9 +1010,15 @@ static bool decode(struct generation *g, uint32_t from)
     g->prompt_seconds += prompt;
     for (;;) {
         if (!greedy) {
+            if (!logits_finite(logits, s->m->e.vocab)) {
+                return false;
+            }
             rf_constraint_mask(g->constraint, logits);
         }
         const int32_t token = greedy ? next : rf_sample(&g->sampler, logits);
+        if (token < 0 || (uint32_t)token >= s->m->e.vocab) {
+            return false;
+        }
         rf_sampler_accept(&g->sampler, token);
         rf_constraint_accept(g->constraint, token);
         if (!emit(g, token)) {
@@ -1018,6 +1036,9 @@ static bool decode(struct generation *g, uint32_t from)
 static int32_t pick(void *ctx, float *logits)
 {
     struct generation *g = ctx;
+    if (!logits_finite(logits, g->s->m->e.vocab)) {
+        return -1;
+    }
     rf_constraint_mask(g->constraint, logits);
     const int32_t token = rf_sample(&g->sampler, logits);
     rf_sampler_accept(&g->sampler, token);

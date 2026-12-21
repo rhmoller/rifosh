@@ -119,6 +119,9 @@ static bool verify(const struct spec_run *run, struct spec_round *r, uint32_t le
     r->stop = false;
     while (!r->stop) {
         const int32_t token = token_after(run, picks, r->accepted);
+        if (token < 0 || (size_t)token >= m->vocab) {
+            return false;
+        }
         if (r->accepted == r->drafts || token != r->batch[r->accepted + 1]) {
             *next = token;
             break;
@@ -139,13 +142,17 @@ static bool first_token(const struct spec_run *run, const int32_t *prompt, size_
 {
     const struct rf_spec_model *m = run->m;
     if (run->sampler == nullptr) {
-        return m->prompt(m->ctx, prompt, n_prompt, nullptr, next);
+        if (!m->prompt(m->ctx, prompt, n_prompt, nullptr, next)) {
+            return false;
+        }
+        return steps == 0 || (*next >= 0 && (size_t)*next < m->vocab);
     }
     if (!m->prompt(m->ctx, prompt, n_prompt, run->sampler->logits, nullptr)) {
         return false;
     }
     if (steps > 0) { /* a pick is a token emitted: none for no steps */
         *next = run->sampler->pick(run->sampler->ctx, run->sampler->logits);
+        return *next >= 0 && (size_t)*next < m->vocab;
     }
     return true;
 }
