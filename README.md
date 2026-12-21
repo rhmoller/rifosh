@@ -110,7 +110,8 @@ grow toward the full 131072 footprint (~4.0 GiB on Qwen4+MTP, ~6.3 GiB on Inklin
   - `logprobs`, `n > 1`, and remote `http://`/`https://` image URLs return 400.
 - **`POST /v1/completions`**: raw text or token-id prompts.
 - **`GET /v1/models`**, **`GET /health`**: answered even while a request is prefilling or
-  decoding.
+  decoding. `/v1/models` includes `architecture.input_modalities` (`["text", "image"]` when
+  `mmproj` is configured, else `["text"]`) and `meta` (`n_ctx`, `drafter`, `vision`, `loaded`).
 
 ### Caching, responsiveness & security
 

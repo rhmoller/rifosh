@@ -2246,7 +2246,7 @@ static bool text_is(const struct rf_json *v, const char *text)
            memcmp(v->text, text, v->length) == 0;
 }
 
-/* Every model served; whether it is loaded now, and with its drafter (or will be). */
+/* Every model served; whether it is loaded now, and with its drafter and vision (or will be). */
 static void handle_models(const struct server *s, struct conn *c, bool keep_alive)
 {
     struct rf_buf b = {0};
@@ -2256,11 +2256,14 @@ static void handle_models(const struct server *s, struct conn *c, bool keep_aliv
         rf_buf_append_str(&b, i > 0 ? ",{\"id\":" : "{\"id\":");
         rf_json_write_string(&b, m->id, strlen(m->id));
         const bool drafter = m->loaded ? m->e.drafter : m->o->draft != nullptr;
-        rf_buf_printf(&b,
-                      ",\"object\":\"model\",\"created\":%lld,\"owned_by\":\"rifosh\","
-                      "\"meta\":{\"n_ctx\":%u,\"drafter\":%s,\"loaded\":%s}}",
-                      (long long)time(nullptr), m->o->context, drafter ? "true" : "false",
-                      m->loaded ? "true" : "false");
+        const bool vision = m->loaded ? m->e.vision : m->o->mmproj != nullptr;
+        rf_buf_printf(
+            &b,
+            ",\"object\":\"model\",\"created\":%lld,\"owned_by\":\"rifosh\","
+            "\"architecture\":{\"input_modalities\":[%s],\"output_modalities\":[\"text\"]},"
+            "\"meta\":{\"n_ctx\":%u,\"drafter\":%s,\"vision\":%s,\"loaded\":%s}}",
+            (long long)time(nullptr), vision ? "\"text\",\"image\"" : "\"text\"", m->o->context,
+            drafter ? "true" : "false", vision ? "true" : "false", m->loaded ? "true" : "false");
     }
     rf_buf_append_str(&b, "]}");
     send_response(c, 200, "application/json", &b, keep_alive);

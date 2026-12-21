@@ -681,8 +681,11 @@ def test_limits(binary, model, draft):
         check(status == 400, f"{how}: and not below zero")
         models = s.get("/v1/models")["data"][0]
         check(models["id"] == "toy" and
-              models["meta"] == {"n_ctx": 128, "drafter": bool(draft), "loaded": True},
-              f"{how}: /v1/models names the file and says what it holds: " + repr(models["meta"]))
+              models["architecture"] == {"input_modalities": ["text"],
+                                         "output_modalities": ["text"]} and
+              models["meta"] == {"n_ctx": 128, "drafter": bool(draft), "vision": False,
+                                 "loaded": True},
+              f"{how}: /v1/models names the file and says what it holds: " + repr(models))
     finally:
         code, log = s.stop()
     check(code == 0, f"{how}: the server with a small context stops cleanly")
@@ -1143,14 +1146,16 @@ def test_named_models(binary, model):
             meta = s.get("/v1/models")["data"][0]["meta"]
         finally:
             code, log = s.stop()
-        check(code == 0 and meta == {"n_ctx": 512, "drafter": False, "loaded": True} and
+        check(code == 0 and
+              meta == {"n_ctx": 512, "drafter": False, "vision": False, "loaded": True} and
               "2 cache slots of 512 tokens" in log, "the flags win over the file: " + repr(meta))
         s = Server(binary, free_port(), "plain", None, env=env, context=1024)
         try:
             meta = s.get("/v1/models")["data"][0]["meta"]
         finally:
             code, log = s.stop()
-        check(code == 0 and meta == {"n_ctx": 1024, "drafter": False, "loaded": True} and
+        check(code == 0 and
+              meta == {"n_ctx": 1024, "drafter": False, "vision": False, "loaded": True} and
               "2 cache slots of 1024 tokens" in log, "2 slots without a setting: " + repr(meta))
         s = Server(binary, free_port(), "plain", None, env=env, context=1024)
         try:
@@ -1227,8 +1232,8 @@ def test_several_models(binary, model):
         try:
             models = s.get("/v1/models")["data"]
             check([(m["id"], m["meta"]) for m in models] ==
-                  [("a", {"n_ctx": 256, "drafter": False, "loaded": True}),
-                   ("b", {"n_ctx": 512, "drafter": True, "loaded": False})],
+                  [("a", {"n_ctx": 256, "drafter": False, "vision": False, "loaded": True}),
+                   ("b", {"n_ctx": 512, "drafter": True, "vision": False, "loaded": False})],
                   "/v1/models lists every model, the first loaded: " + repr(models))
             status, r = s.post(TEXT, dict(ask, model="b"))
             check(status == 200 and r["model"] == "b" and loaded(s) == {"a": True, "b": True},
@@ -1940,19 +1945,30 @@ def test_vision(binary, model):
                 png_chunk(b"IDAT", zlib.compress(b"\x00")) + png_chunk(b"IEND", b""))
     webp_bytes = b"RIFF\x1a\x00\x00\x00WEBPVP8 \x0e\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
 
-    # 1. Without --mmproj, image_url is refused with 400.
+    # 1. Without --mmproj, image_url is refused with 400 and /v1/models reports text-only.
     s = Server(binary, free_port(), model, None)
     try:
+        m0 = s.get("/v1/models")["data"][0]
+        check(m0["architecture"] == {"input_modalities": ["text"],
+                                     "output_modalities": ["text"]} and
+              m0["meta"]["vision"] is False,
+              f"/v1/models without mmproj reports text-only: {m0}")
         r = chat(s, [user([img_part(img_uri(png_red)), {"type": "text", "text": "what?"}])])
         check(r.get("status") == 400, f"image_url without mmproj returns 400: {r}")
     finally:
         s.stop(timeout=30)
 
-    # 2. With --mmproj (and drafter), valid images work; bad/oversized/remote/WebP get 400;
-    #    KV cache hits on same image and misses on a different image of the exact same size.
+    # 2. With --mmproj (and drafter), /v1/models advertises image input, valid images work;
+    #    bad/oversized/remote/WebP get 400; KV cache hits on same image and misses on a
+    #    different image of the exact same size.
     s = Server(binary, free_port(), model, model,
                args=("--mmproj", model, "--image-max-tokens", "16"))
     try:
+        m0 = s.get("/v1/models")["data"][0]
+        check(m0["architecture"] == {"input_modalities": ["text", "image"],
+                                     "output_modalities": ["text"]} and
+              m0["meta"]["vision"] is True,
+              f"/v1/models with mmproj advertises vision: {m0}")
         # Bad inputs all return 400
         bad_urls = [
             ("https://example.com/a.png", "remote https URL"),
@@ -2118,10 +2134,12 @@ def test_vision(binary, model):
         conf_path = os.path.join(tmp, "models.conf")
         with open(conf_path, "w") as f:
             f.write(f"[toyv]\nmodel = {abs_model}\nmmproj = {abs_model}\n"
-                    f"context = 4096\nimage-max-tokens = 12\nmax-body = 65536\n")
+                    f"context = 4096\nimage-max-tokens = 12\nmax-body = 65536\n"
+                    f"[toyv2]\nmodel = {abs_model}\nmmproj = {abs_model}\n"
+                    f"context = 4096\n")
         port = free_port()
         cfg_proc = subprocess.Popen(
-            [binary, "serve", "toyv", "--port", str(port)],
+            [binary, "serve", "toyv", "toyv2", "--port", str(port)],
             stderr=subprocess.PIPE, text=True,
             env=dict(os.environ, RIFOSH_CONFIG=conf_path))
         try:
@@ -2136,9 +2154,28 @@ def test_vision(binary, model):
                 except OSError:
                     time.sleep(0.05)
             check(up, "serve with models.conf mmproj/image-max-tokens/max-body starts")
+            if up:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/models", timeout=2) as r:
+                    listed = json.loads(r.read())["data"]
+                check(
+                    [(m["id"], m["meta"]["loaded"], m["meta"]["vision"],
+                      m["architecture"]["input_modalities"]) for m in listed] ==
+                    [("toyv", True, True, ["text", "image"]),
+                     ("toyv2", False, True, ["text", "image"])],
+                    f"/v1/models reports vision for both loaded and unloaded models: {listed}")
         finally:
             cfg_proc.terminate()
             cfg_proc.wait(timeout=30)
+
+        s = Server(binary, free_port(), "toyv", None, context=None,
+                   args=("--no-mmproj",), env={"RIFOSH_CONFIG": conf_path})
+        try:
+            m0 = s.get("/v1/models")["data"][0]
+            check(m0["architecture"]["input_modalities"] == ["text"] and
+                  m0["meta"]["vision"] is False,
+                  f"--no-mmproj clears vision in /v1/models: {m0}")
+        finally:
+            s.stop(timeout=30)
 
 
 GROUPS = {"requests": test_requests, "caches": test_caches, "failures": test_failures,
