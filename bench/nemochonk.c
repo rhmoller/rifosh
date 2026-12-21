@@ -60,10 +60,11 @@ enum {
     HIDDEN = 3072,
     ROUTER_EXPERTS = 512,
     DECODE_POSITIONS = 16384,
-    PREFILL_SEEN = 8192, /* positions before the pass */
+    LONG_POSITIONS = 98304, /* 96K context for long-context DSA decode/prefill */
+    PREFILL_SEEN = 8192,    /* positions before the pass */
     PREFILL_TOKENS = 512,
-    CACHE = PREFILL_SEEN + PREFILL_TOKENS > DECODE_POSITIONS ? PREFILL_SEEN + PREFILL_TOKENS
-                                                             : DECODE_POSITIONS,
+    DSA_BENCH_CHUNK = 64,
+    CACHE = LONG_POSITIONS + PREFILL_TOKENS,
 };
 
 struct buffers {
@@ -89,7 +90,7 @@ struct buffers {
     float *q;                                /* PREFILL_TOKENS x HEADS x HEAD_DIM */
     float *heads_out;                        /* as q */
     float *scratch;                          /* rf_nemochonk_attention's, a token */
-    float *idx_q, *idx_w, *idx_scores;       /* DSA 1-token scratch */
+    float *idx_q, *idx_w, *idx_scores; /* DSA scratch (up to PREFILL_TOKENS / DSA_BENCH_CHUNK) */
     uint32_t *idx_vis;
     /* Router + MoE tail benchmarks (across 28 layers, weights cold per token) */
     float *router_w[LAYERS];    /* ROUTER_EXPERTS x HIDDEN F32 */
@@ -180,11 +181,14 @@ static bool setup_attention(struct buffers *b, uint64_t *state)
     }
     return ok && zeros(&b->q, (size_t)PREFILL_TOKENS * HEADS * HEAD_DIM) &&
            zeros(&b->heads_out, (size_t)PREFILL_TOKENS * HEADS * HEAD_DIM) &&
-           zeros(&b->scratch, rf_nemochonk_attention_scratch(HEADS, HEAD_DIM, 1)) &&
-           rand_floats(&b->idx_q, (size_t)IDX_HEADS * IDX_DIM, state) &&
-           rand_floats(&b->idx_w, IDX_HEADS, state) && zeros(&b->idx_scores, DECODE_POSITIONS) &&
-           RF_HIP_CHECK(hipMalloc((void **)&b->idx_vis, IDX_TOP_K * sizeof(uint32_t))) &&
-           RF_HIP_CHECK(hipMemset(b->idx_vis, 0, IDX_TOP_K * sizeof(uint32_t)));
+           zeros(&b->scratch, rf_nemochonk_attention_scratch(HEADS, HEAD_DIM, 8)) &&
+           rand_floats(&b->idx_q, (size_t)PREFILL_TOKENS * IDX_HEADS * IDX_DIM, state) &&
+           rand_floats(&b->idx_w, (size_t)PREFILL_TOKENS * IDX_HEADS, state) &&
+           zeros(&b->idx_scores, (size_t)DSA_BENCH_CHUNK * CACHE) &&
+           RF_HIP_CHECK(hipMalloc((void **)&b->idx_vis,
+                                  (size_t)DSA_BENCH_CHUNK * IDX_TOP_K * sizeof(uint32_t))) &&
+           RF_HIP_CHECK(
+               hipMemset(b->idx_vis, 0, (size_t)DSA_BENCH_CHUNK * IDX_TOP_K * sizeof(uint32_t)));
 }
 
 static bool setup_tail(struct buffers *b, uint64_t *state)
@@ -360,6 +364,66 @@ static bool dsa_16k(const struct buffers *b, unsigned token)
     return ok;
 }
 
+static bool dsa_96k_t1(const struct buffers *b, unsigned token)
+{
+    (void)token;
+    bool ok = true;
+    for (int l = 0; ok && l < MQA_LAYERS; l++) {
+        ok = RF_HIP_CHECK(rf_nemochonk_indexer_score(
+                 b->idx_q, b->idx_k[l], b->idx_w, LONG_POSITIONS, IDX_HEADS, IDX_DIM, 1,
+                 0.0441941738f, LONG_POSITIONS, b->idx_scores, nullptr)) &&
+             RF_HIP_CHECK(rf_nemochonk_indexer_select(b->idx_scores, LONG_POSITIONS, IDX_TOP_K, 1,
+                                                      LONG_POSITIONS, b->idx_vis, nullptr)) &&
+             RF_HIP_CHECK(rf_nemochonk_attention_sparse(
+                 b->q, b->k[l], b->v[l], b->idx_vis, LONG_POSITIONS, IDX_TOP_K, HEADS, HEAD_DIM, 1,
+                 0.0625f, b->scratch, b->heads_out, nullptr));
+    }
+    return ok;
+}
+
+static bool dsa_96k_t4(const struct buffers *b, unsigned token)
+{
+    (void)token;
+    bool ok = true;
+    const size_t stride = LONG_POSITIONS + BATCH - 1;
+    for (int l = 0; ok && l < MQA_LAYERS; l++) {
+        ok = RF_HIP_CHECK(rf_nemochonk_indexer_score(
+                 b->idx_q, b->idx_k[l], b->idx_w, LONG_POSITIONS, IDX_HEADS, IDX_DIM, BATCH,
+                 0.0441941738f, stride, b->idx_scores, nullptr)) &&
+             RF_HIP_CHECK(rf_nemochonk_indexer_select(b->idx_scores, LONG_POSITIONS, IDX_TOP_K,
+                                                      BATCH, stride, b->idx_vis, nullptr)) &&
+             RF_HIP_CHECK(rf_nemochonk_attention_sparse(
+                 b->q, b->k[l], b->v[l], b->idx_vis, LONG_POSITIONS, IDX_TOP_K, HEADS, HEAD_DIM,
+                 BATCH, 0.0625f, b->scratch, b->heads_out, nullptr));
+    }
+    return ok;
+}
+
+static bool dsa_prefill_96k(const struct buffers *b, unsigned token)
+{
+    (void)token;
+    bool ok = true;
+    for (int l = 0; ok && l < MQA_LAYERS; l++) {
+        for (uint32_t t0 = 0; ok && t0 < PREFILL_TOKENS; t0 += DSA_BENCH_CHUNK) {
+            const uint32_t n =
+                PREFILL_TOKENS - t0 < DSA_BENCH_CHUNK ? PREFILL_TOKENS - t0 : DSA_BENCH_CHUNK;
+            const uint32_t p0 = LONG_POSITIONS + 1 + t0;
+            const size_t stride = (size_t)p0 + n - 1;
+            ok = RF_HIP_CHECK(rf_nemochonk_indexer_score_prefill(
+                     b->idx_q + (size_t)t0 * IDX_HEADS * IDX_DIM, b->idx_k[l],
+                     b->idx_w + (size_t)t0 * IDX_HEADS, p0, IDX_HEADS, IDX_DIM, n, 0.0441941738f,
+                     stride, b->idx_scores, nullptr)) &&
+                 RF_HIP_CHECK(rf_nemochonk_indexer_select(b->idx_scores, p0, IDX_TOP_K, n, stride,
+                                                          b->idx_vis, nullptr)) &&
+                 RF_HIP_CHECK(rf_nemochonk_attention_sparse_prefill(
+                     b->q + (size_t)t0 * HEADS * HEAD_DIM, b->k[l], b->v[l], b->idx_vis, p0,
+                     IDX_TOP_K, HEADS, HEAD_DIM, n, 0.0625f,
+                     b->heads_out + (size_t)t0 * HEADS * HEAD_DIM, nullptr));
+        }
+    }
+    return ok;
+}
+
 static bool router_t1(const struct buffers *b, unsigned token)
 {
     (void)token;
@@ -515,6 +579,10 @@ int main(int argc, char **argv)
         (double)((size_t)MQA_LAYERS *
                  ((size_t)DECODE_POSITIONS * IDX_DIM + (size_t)2 * IDX_TOP_K * HEAD_DIM) *
                  sizeof(uint16_t));
+    const double dsa_96k_bytes =
+        (double)((size_t)MQA_LAYERS *
+                 ((size_t)LONG_POSITIONS * IDX_DIM + (size_t)2 * IDX_TOP_K * HEAD_DIM) *
+                 sizeof(uint16_t));
     struct part parts[] = {
         {"moe_up", moe_up, (double)((size_t)LAYERS * USED * b.up_stride), 0.0, false},
         {"moe_down_sum", moe_down_sum, (double)((size_t)LAYERS * USED * b.down_stride), 0.0, false},
@@ -527,6 +595,9 @@ int main(int argc, char **argv)
          (double)((size_t)MQA_LAYERS * 2 * DECODE_POSITIONS * HEAD_DIM * sizeof(uint16_t)), 0.0,
          false},
         {"dsa_16k", dsa_16k, dsa_bytes, 0.0, false},
+        {"dsa_96k_t1", dsa_96k_t1, dsa_96k_bytes, 0.0, false},
+        {"dsa_96k_t4", dsa_96k_t4, dsa_96k_bytes, 0.0, true},
+        {"dsa_pref_96k", dsa_prefill_96k, 0.0, 0.0, true},
         {"prefill_8k", prefill_8k, 0.0, 0.0, false},
     };
     for (size_t i = 0; i < sizeof parts / sizeof parts[0]; i++) {

@@ -13,9 +13,10 @@
 #include "rf_nemochonk_forward.h"
 #include "rf_spec.h"
 
-/* The defaults (guesses until measured, notes/2026-12-18-nemochonk-drafter.md): the head was
- * trained for 3 steps; its picks from the vocabulary's first 32768 tokens, an eighth of the
- * output's rows to read a step. */
+/* The defaults (measured greedy in notes/2026-12-18-nemochonk-drafter.md and sampled on real
+ * agent turns 2026-12-21, where 3/0.5 is 51.1 tok/s gmean vs 51.6 for 4/0.5 and 32.8 plain):
+ * the head was trained for 3 steps; its picks come from the vocabulary's first 32768 tokens,
+ * an eighth of the output's rows to read a step. */
 enum {
     RF_NEMOCHONK_SPEC_N_DRAFT = 3,
     RF_NEMOCHONK_SPEC_VOCAB = 32768,

@@ -177,6 +177,19 @@ enum {
                                                     hipStream_t stream);
 
 /*
+ * Prefill variant of rf_nemochonk_indexer_score using F16 WMMA (64 tokens x 32 keys per WG):
+ * rounds q to f16 on the way into the products, accumulates in f32. Requires dim ==
+ * RF_NEMOCHONK_INDEXER_DIM_MAX (128), heads 1..RF_NEMOCHONK_INDEXER_HEADS_MAX, keys 16-byte
+ * aligned. Not batch invariant: for prefill only.
+ */
+[[nodiscard]] hipError_t rf_nemochonk_indexer_score_prefill(const float *q, const uint16_t *keys,
+                                                            const float *weights,
+                                                            uint32_t positions, uint32_t heads,
+                                                            uint32_t dim, uint32_t tokens,
+                                                            float scale, size_t score_stride,
+                                                            float *scores, hipStream_t stream);
+
+/*
  * DSA top-k selection ("indexer_top_k"): for each token t (seeing n_kv = positions + t keys),
  * selects the top_k largest scores (signed IEEE-754 order, ties broken by lower index) and
  * writes their indices in ascending position order into visible[t * top_k ..] (when n_kv <=
@@ -215,6 +228,17 @@ static inline size_t rf_nemochonk_attention_sparse_scratch(uint32_t heads, uint3
                                                        uint32_t heads, uint32_t dim,
                                                        uint32_t tokens, float scale, float *scratch,
                                                        float *out, hipStream_t stream);
+
+/*
+ * Prefill variant of rf_nemochonk_attention_sparse using F16 WMMA (all 16 query heads x 16
+ * selected keys per tile, 4 waves per token, no scratch). Requires heads == 16, dim ==
+ * RF_NEMOCHONK_ATTENTION_PREFILL_DIM (256), q/k/v 16-byte aligned. Not batch invariant.
+ */
+[[nodiscard]] hipError_t
+rf_nemochonk_attention_sparse_prefill(const float *q, const uint16_t *k, const uint16_t *v,
+                                      const uint32_t *visible, uint32_t positions, uint32_t top_k,
+                                      uint32_t heads, uint32_t dim, uint32_t tokens, float scale,
+                                      float *out, hipStream_t stream);
 
 /*
  * The router's choice ("ffn_moe_probs", "ffn_moe_topk", "ffn_moe_weights_scaled"):

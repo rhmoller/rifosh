@@ -36,7 +36,8 @@ enum {
     IDX_DIM = RF_NEMOCHONK_INDEXER_DIM,
     IDX_Q = IDX_HEADS * IDX_DIM,
     IDX_TOP_K = RF_NEMOCHONK_INDEXER_TOP_K,
-    DSA_CHUNK = 16,                         /* tokens per DSA score/select/sparse-attn chunk */
+    DSA_CHUNK = 64,                         /* tokens per DSA prefill chunk (WMMA) */
+    DSA_BATCH_CHUNK = 16,                   /* tokens per non-flash DSA chunk (uses s->scores) */
     MTP_LAYER = RF_NEMOCHONK_LAYERS,        /* the drafter's block, for the traces */
     GROUP_TOKENS = RF_MOE_MAX_PICKS / USED, /* the tokens of one rf_moe_group */
 };
@@ -50,7 +51,7 @@ static_assert(UP_ROWS + 0 >= RF_NEMOCHONK_DENSE_FF + 0); /* scratch.ff holds eit
 static_assert(ATTENTION + 2 * RF_NEMOCHONK_HEAD_DIM + IDX_DIM + IDX_HEADS <=
               RF_NEMOCHONK_SSM_CHANNELS + 0);
 static_assert(HIDDEN + IDX_Q <= RF_NEMOCHONK_SSM_CHANNELS + 0);
-static_assert((size_t)DSA_CHUNK *
+static_assert((size_t)DSA_BATCH_CHUNK *
                   ((IDX_TOP_K + RF_NEMOCHONK_ATTENTION_TILE - 1) / RF_NEMOCHONK_ATTENTION_TILE) <=
               (size_t)RF_BATCH_MAX * RF_NEMOCHONK_ATTENTION_SPLITS);
 static_assert(RF_NEMOCHONK_EXPERTS + 0 <= RF_NEMOCHONK_ROUTE_EXPERTS_MAX + 0 &&
@@ -359,21 +360,36 @@ static void attention_sparse(struct rf_nemochonk_forward *f, const struct rf_nem
                             idx_q_in, nullptr, f->stream));
     product(f, &y->index_q, idx_q_in, idx_q);
     const float idx_scale = 1.0f / sqrtf((float)IDX_Q);
-    for (uint32_t t0 = 0; t0 < f->n; t0 += DSA_CHUNK) {
-        const uint32_t n = f->n - t0 < DSA_CHUNK ? f->n - t0 : DSA_CHUNK;
+    const bool wmma = flash_attention(f);
+    const uint32_t chunk = wmma ? DSA_CHUNK : DSA_BATCH_CHUNK;
+    for (uint32_t t0 = 0; t0 < f->n; t0 += chunk) {
+        const uint32_t n = f->n - t0 < chunk ? f->n - t0 : chunk;
         const uint32_t p0 = f->sq->position + 1 + t0;
         const size_t stride = (size_t)p0 + n - 1;
-        LAUNCH(f, rf_nemochonk_indexer_score(idx_q + (size_t)t0 * IDX_Q, st->idx_k,
-                                             idx_w + (size_t)t0 * IDX_HEADS, p0, IDX_HEADS, IDX_DIM,
-                                             n, idx_scale, stride, s->idx_scores, f->stream));
+        if (wmma) {
+            LAUNCH(f, rf_nemochonk_indexer_score_prefill(
+                          idx_q + (size_t)t0 * IDX_Q, st->idx_k, idx_w + (size_t)t0 * IDX_HEADS, p0,
+                          IDX_HEADS, IDX_DIM, n, idx_scale, stride, s->idx_scores, f->stream));
+        } else {
+            LAUNCH(f, rf_nemochonk_indexer_score(
+                          idx_q + (size_t)t0 * IDX_Q, st->idx_k, idx_w + (size_t)t0 * IDX_HEADS, p0,
+                          IDX_HEADS, IDX_DIM, n, idx_scale, stride, s->idx_scores, f->stream));
+        }
         trace(f, "indexer_score", layer, s->idx_scores, stride, n);
         LAUNCH(f, rf_nemochonk_indexer_select(s->idx_scores, p0, IDX_TOP_K, n, stride,
                                               s->idx_visible, f->stream));
         trace(f, "indexer_top_k", layer, s->idx_visible, IDX_TOP_K, n);
-        LAUNCH(f, rf_nemochonk_attention_sparse(s->qkv + (size_t)t0 * ATTENTION, st->k, st->v,
-                                                s->idx_visible, p0, IDX_TOP_K, RF_NEMOCHONK_HEADS,
-                                                RF_NEMOCHONK_HEAD_DIM, n, scale, s->scores,
-                                                s->inner + (size_t)t0 * ATTENTION, f->stream));
+        if (wmma) {
+            LAUNCH(f, rf_nemochonk_attention_sparse_prefill(
+                          s->qkv + (size_t)t0 * ATTENTION, st->k, st->v, s->idx_visible, p0,
+                          IDX_TOP_K, RF_NEMOCHONK_HEADS, RF_NEMOCHONK_HEAD_DIM, n, scale,
+                          s->inner + (size_t)t0 * ATTENTION, f->stream));
+        } else {
+            LAUNCH(f, rf_nemochonk_attention_sparse(
+                          s->qkv + (size_t)t0 * ATTENTION, st->k, st->v, s->idx_visible, p0,
+                          IDX_TOP_K, RF_NEMOCHONK_HEADS, RF_NEMOCHONK_HEAD_DIM, n, scale, s->scores,
+                          s->inner + (size_t)t0 * ATTENTION, f->stream));
+        }
     }
 }
 

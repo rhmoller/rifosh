@@ -1359,11 +1359,17 @@ RF_TEST(dsa_indexer_and_sparse_attention_match_reference)
     /* Bad arguments rejected cleanly. */
     RF_CHECK(rf_nemochonk_indexer_score(d_qi, d_ki, d_wi, 0, IDX_HEADS, IDX_DIM, 1, idx_scale,
                                         stride, d_sc, nullptr) == hipErrorInvalidValue);
+    RF_CHECK(rf_nemochonk_indexer_score_prefill(d_qi, d_ki, d_wi, 0, IDX_HEADS, IDX_DIM, 1,
+                                                idx_scale, stride, d_sc,
+                                                nullptr) == hipErrorInvalidValue);
     RF_CHECK(rf_nemochonk_indexer_select(d_sc, POSITIONS, 0, 1, stride, d_vis, nullptr) ==
              hipErrorInvalidValue);
     RF_CHECK(rf_nemochonk_attention_sparse(d_q, d_k, d_v, d_vis, POSITIONS, 0, HEADS, DIM, 1,
                                            attn_scale, d_scratch, d_out0,
                                            nullptr) == hipErrorInvalidValue);
+    RF_CHECK(rf_nemochonk_attention_sparse_prefill(d_q, d_k, d_v, d_vis, POSITIONS, 0, HEADS, DIM,
+                                                   1, attn_scale, d_out0,
+                                                   nullptr) == hipErrorInvalidValue);
 
     release(d_out1);
     release(d_out0);
@@ -1376,6 +1382,155 @@ RF_TEST(dsa_indexer_and_sparse_attention_match_reference)
     release(d_ki);
     release(d_wi);
     release(d_qi);
+    free(got_attn);
+    free(want_attn);
+    free(v);
+    free(k);
+    free(q);
+    free(vis);
+    free(got_sc);
+    free(want_sc);
+    free(k_idx);
+    free(w_idx);
+    free(q_idx);
+}
+
+/* WMMA DSA prefill kernels (indexer_score_prefill, attention_sparse_prefill) and the DRAM
+ * fallback path of indexer_select (> 5120 equal-bucket elements) against CPU double references. */
+RF_TEST(dsa_prefill_wmma_and_select_fallback_match_reference)
+{
+    require_gpu();
+    enum : uint32_t {
+        IDX_HEADS = 4,
+        IDX_DIM = 128,
+        HEADS = 16,
+        DIM = 256,
+        TOKENS = 67,     /* > 64: exercises multiple 64-token tiles + partial tail */
+        POSITIONS = 317, /* non-multiple of 32 */
+        TOP_K = 211,     /* > 64: exercises 4-wave merge + partial tail */
+        FALLBACK_N = 6000,
+    };
+    const size_t n_keys = POSITIONS + TOKENS - 1;
+    const size_t stride = n_keys + 5;
+    uint64_t seed = 9501;
+    float *q_idx = zalloc((size_t)TOKENS * IDX_HEADS * IDX_DIM * sizeof(float));
+    float *w_idx = zalloc((size_t)TOKENS * IDX_HEADS * sizeof(float));
+    uint16_t *k_idx = zalloc(n_keys * IDX_DIM * sizeof(uint16_t));
+    double *want_sc = zalloc((size_t)TOKENS * stride * sizeof(double));
+    float *got_sc = zalloc((size_t)TOKENS * stride * sizeof(float));
+    fill(q_idx, (size_t)TOKENS * IDX_HEADS * IDX_DIM, seed + 1, 1.0f);
+    fill(w_idx, (size_t)TOKENS * IDX_HEADS, seed + 2, 2.0f);
+    for (size_t i = 0; i < n_keys * IDX_DIM; i++) {
+        k_idx[i] = rf_float_to_half(random_float(&seed, 1.0f));
+    }
+    const float idx_scale = 1.0f / sqrtf((float)(IDX_HEADS * IDX_DIM));
+    reference_indexer_score(q_idx, k_idx, w_idx, POSITIONS, IDX_HEADS, IDX_DIM, TOKENS, idx_scale,
+                            stride, want_sc);
+
+    float *d_qi = upload(q_idx, (size_t)TOKENS * IDX_HEADS * IDX_DIM * sizeof(float));
+    float *d_wi = upload(w_idx, (size_t)TOKENS * IDX_HEADS * sizeof(float));
+    uint16_t *d_ki = upload(k_idx, n_keys * IDX_DIM * sizeof(uint16_t));
+    float *d_sc = upload(nullptr, (size_t)TOKENS * stride * sizeof(float));
+    uint32_t *d_vis = upload(nullptr, (size_t)TOKENS * TOP_K * sizeof(uint32_t));
+    RF_REQUIRE(RF_HIP_CHECK(rf_nemochonk_indexer_score_prefill(d_qi, d_ki, d_wi, POSITIONS,
+                                                               IDX_HEADS, IDX_DIM, TOKENS,
+                                                               idx_scale, stride, d_sc, nullptr)));
+    RF_REQUIRE(RF_HIP_CHECK(
+        hipMemcpy(got_sc, d_sc, (size_t)TOKENS * stride * sizeof(float), hipMemcpyDeviceToHost)));
+    double worst_sc = 0.0;
+    for (uint32_t t = 0; t < TOKENS; t++) {
+        for (size_t p = 0; p < stride; p++) {
+            const float g = got_sc[t * stride + p];
+            if (p >= POSITIONS + t) {
+                RF_CHECK(isinf(g) && g < 0.0f);
+            } else {
+                const double e = fabs((double)g - want_sc[t * stride + p]);
+                worst_sc = e > worst_sc ? e : worst_sc;
+            }
+        }
+    }
+    RF_CHECK(worst_sc < 5e-3);
+
+    RF_REQUIRE(RF_HIP_CHECK(
+        rf_nemochonk_indexer_select(d_sc, POSITIONS, TOP_K, TOKENS, stride, d_vis, nullptr)));
+    uint32_t *vis = zalloc((size_t)TOKENS * TOP_K * sizeof(uint32_t));
+    RF_REQUIRE(RF_HIP_CHECK(
+        hipMemcpy(vis, d_vis, (size_t)TOKENS * TOP_K * sizeof(uint32_t), hipMemcpyDeviceToHost)));
+    for (uint32_t t = 0; t < TOKENS; t++) {
+        check_indexer_selection(got_sc + t * stride, vis + (size_t)t * TOP_K, POSITIONS + t, TOP_K);
+    }
+
+    /* Sparse prefill WMMA attention: multi-wave merge (TOP_K = 211) and single-wave (top_k = 11).
+     */
+    const size_t kv_n = n_keys * DIM;
+    const size_t q_n = (size_t)TOKENS * HEADS * DIM;
+    float *q = zalloc(q_n * sizeof(float));
+    uint16_t *k = zalloc(kv_n * sizeof(uint16_t));
+    uint16_t *v = zalloc(kv_n * sizeof(uint16_t));
+    double *want_attn = zalloc(q_n * sizeof(double));
+    float *got_attn = zalloc(q_n * sizeof(float));
+    fill(q, q_n, seed + 10, 1.0f);
+    for (size_t i = 0; i < kv_n; i++) {
+        k[i] = rf_float_to_half(random_float(&seed, 1.0f));
+        v[i] = rf_float_to_half(random_float(&seed, 2.0f));
+    }
+    const float attn_scale = 1.0f / sqrtf((float)DIM);
+    for (uint32_t t = 0; t < TOKENS; t++) {
+        reference_sparse_attention(q + (size_t)t * HEADS * DIM, k, v, vis + (size_t)t * TOP_K,
+                                   TOP_K, HEADS, DIM, attn_scale,
+                                   want_attn + (size_t)t * HEADS * DIM);
+    }
+    float *d_q = upload(q, q_n * sizeof(float));
+    uint16_t *d_k = upload(k, kv_n * sizeof(uint16_t));
+    uint16_t *d_v = upload(v, kv_n * sizeof(uint16_t));
+    float *d_out = upload(nullptr, q_n * sizeof(float));
+    RF_REQUIRE(RF_HIP_CHECK(rf_nemochonk_attention_sparse_prefill(
+        d_q, d_k, d_v, d_vis, POSITIONS, TOP_K, HEADS, DIM, TOKENS, attn_scale, d_out, nullptr)));
+    RF_REQUIRE(
+        RF_HIP_CHECK(hipMemcpy(got_attn, d_out, q_n * sizeof(float), hipMemcpyDeviceToHost)));
+    RF_CHECK(worst_error(got_attn, want_attn, q_n, 1e-1) < 3e-3);
+
+    /* Single-wave path (count <= 16). */
+    const uint32_t tiny_k = 11;
+    uint32_t tiny_vis[11] = {0, 3, 7, 11, 20, 40, 80, 100, 150, 200, 300};
+    uint32_t *d_tvis = upload(tiny_vis, sizeof tiny_vis);
+    reference_sparse_attention(q, k, v, tiny_vis, tiny_k, HEADS, DIM, attn_scale, want_attn);
+    RF_REQUIRE(RF_HIP_CHECK(rf_nemochonk_attention_sparse_prefill(
+        d_q, d_k, d_v, d_tvis, POSITIONS, tiny_k, HEADS, DIM, 1, attn_scale, d_out, nullptr)));
+    RF_REQUIRE(RF_HIP_CHECK(
+        hipMemcpy(got_attn, d_out, (size_t)HEADS * DIM * sizeof(float), hipMemcpyDeviceToHost)));
+    RF_CHECK(worst_error(got_attn, want_attn, (size_t)HEADS * DIM, 1e-1) < 3e-3);
+
+    /* Indexer select DRAM fallback path (> 5120 elements in the winning top-11-bit bucket). */
+    float *flat_sc = zalloc(FALLBACK_N * sizeof(float));
+    for (uint32_t p = 0; p < FALLBACK_N; p++) {
+        flat_sc[p] = 1.0f;
+    }
+    flat_sc[5999] = 2.0f;
+    flat_sc[4000] = 2.0f;
+    float *d_flat = upload(flat_sc, FALLBACK_N * sizeof(float));
+    uint32_t *d_fvis = upload(nullptr, TOP_K * sizeof(uint32_t));
+    uint32_t *fvis = zalloc(TOP_K * sizeof(uint32_t));
+    RF_REQUIRE(RF_HIP_CHECK(
+        rf_nemochonk_indexer_select(d_flat, FALLBACK_N, TOP_K, 1, FALLBACK_N, d_fvis, nullptr)));
+    RF_REQUIRE(
+        RF_HIP_CHECK(hipMemcpy(fvis, d_fvis, TOP_K * sizeof(uint32_t), hipMemcpyDeviceToHost)));
+    check_indexer_selection(flat_sc, fvis, FALLBACK_N, TOP_K);
+
+    release(d_fvis);
+    release(d_flat);
+    release(d_tvis);
+    release(d_out);
+    release(d_v);
+    release(d_k);
+    release(d_q);
+    release(d_vis);
+    release(d_sc);
+    release(d_ki);
+    release(d_wi);
+    release(d_qi);
+    free(fvis);
+    free(flat_sc);
     free(got_attn);
     free(want_attn);
     free(v);
