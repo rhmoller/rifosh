@@ -385,20 +385,23 @@ __global__ void relu2_kernel(float *x, uint32_t n, float limit)
 constexpr unsigned q8_block = 32;
 constexpr unsigned q8_bytes = 34;
 constexpr unsigned q8_lanes_per_block = 8;
-constexpr unsigned q8_rows_by_tokens[RF_BATCH_MAX + 1] = {1, 1, 3, 3, 3, 3, 3, 3, 3};
-template <unsigned T> constexpr unsigned q8_rows = q8_rows_by_tokens[T];
+constexpr unsigned q8_waves = 4; // 128 threads/WG -> high occupancy across 3072/4096 rows
+constexpr unsigned q8_threads = q8_waves * wave;
+constexpr unsigned q8_relu2_rows_by_tokens[RF_BATCH_MAX + 1] = {1, 2, 2, 2, 2, 2, 2, 2, 2};
+constexpr unsigned q8_tail_rows_by_tokens[RF_BATCH_MAX + 1] = {1, 4, 4, 4, 4, 3, 3, 3, 3};
+template <unsigned T> constexpr unsigned q8_relu2_rows = q8_relu2_rows_by_tokens[T];
+template <unsigned T> constexpr unsigned q8_tail_rows = q8_tail_rows_by_tokens[T];
 
 template <unsigned T, unsigned R>
-__device__ __forceinline__ void q8_0_accum(const uint8_t *w, uint32_t first, uint32_t rows,
-                                           uint32_t k, const float *x, size_t x_stride,
-                                           unsigned lane, float (&acc)[R][T])
+__device__ __forceinline__ void q8_0_accum(const uint8_t *__restrict__ w, uint32_t first,
+                                           uint32_t rows, uint32_t k, const float *__restrict__ x,
+                                           size_t x_stride, unsigned lane, float (&acc)[R][T])
 {
     const uint32_t blocks = k / q8_block;
     const uint8_t *wr[R];
 #pragma unroll
     for (unsigned r = 0; r < R; r++) {
-        const uint32_t row =
-            first + r * waves_per_group < rows ? first + r * waves_per_group : first;
+        const uint32_t row = first + r * q8_waves < rows ? first + r * q8_waves : first;
         wr[r] = w + static_cast<size_t>(row) * blocks * q8_bytes;
     }
     const unsigned sub = lane % q8_lanes_per_block;
@@ -432,28 +435,36 @@ __device__ __forceinline__ void q8_0_accum(const uint8_t *w, uint32_t first, uin
 }
 
 template <unsigned T>
-__global__ __launch_bounds__(threads) void q8_0_relu2_kernel(const uint8_t *w, uint32_t rows,
-                                                             uint32_t k, const float *x,
-                                                             size_t x_stride, float limit, float *y,
-                                                             size_t y_stride)
+__global__ __launch_bounds__(q8_threads) void q8_0_relu2_kernel(
+    const uint8_t *__restrict__ w, uint32_t rows, uint32_t k, const float *__restrict__ x,
+    size_t x_stride, float limit, float *__restrict__ y, size_t y_stride)
 {
-    constexpr unsigned rows_per_wave = q8_rows<T>;
+    constexpr unsigned rows_per_wave = q8_relu2_rows<T>;
+    static_assert(rows_per_wave * T <= wave);
     const unsigned lane = threadIdx.x % wave;
-    const uint32_t first = blockIdx.x * waves_per_group * rows_per_wave + threadIdx.x / wave;
+    const uint32_t first = blockIdx.x * q8_waves * rows_per_wave + threadIdx.x / wave;
     if (first >= rows) {
         return;
     }
     float acc[rows_per_wave][T] = {};
     q8_0_accum<T, rows_per_wave>(w, first, rows, k, x, x_stride, lane, acc);
+    float my_sum = 0.0f;
 #pragma unroll
     for (unsigned r = 0; r < rows_per_wave; r++) {
-        const uint32_t row = first + r * waves_per_group;
 #pragma unroll
         for (unsigned t = 0; t < T; t++) {
             const float sum = wave_sum(acc[r][t]);
-            if (lane == 0 && row < rows) {
-                y[t * y_stride + row] = clamped_relu2(sum, limit);
+            if (lane == r * T + t) {
+                my_sum = sum;
             }
+        }
+    }
+    if (lane < rows_per_wave * T) {
+        const unsigned r = lane / T;
+        const unsigned t = lane % T;
+        const uint32_t row = first + r * q8_waves;
+        if (row < rows) {
+            y[t * y_stride + row] = clamped_relu2(my_sum, limit);
         }
     }
 }
@@ -476,35 +487,54 @@ __device__ void hc_write_one(float *io, const uint16_t *mix, const float *write,
 }
 
 template <unsigned T>
-__global__ __launch_bounds__(threads) void moe_tail_kernel(rf_nemochonk_moe_tail_args a)
+__global__ __launch_bounds__(q8_threads) void moe_tail_kernel(rf_nemochonk_moe_tail_args a)
 {
-    constexpr unsigned rows_per_wave = q8_rows<T>;
+    constexpr unsigned rows_per_wave = q8_tail_rows<T>;
+    static_assert(rows_per_wave * T <= wave);
     const unsigned lane = threadIdx.x % wave;
-    const uint32_t first = blockIdx.x * waves_per_group * rows_per_wave + threadIdx.x / wave;
+    const uint32_t first = blockIdx.x * q8_waves * rows_per_wave + threadIdx.x / wave;
     if (first >= a.rows) {
         return;
     }
-    float acc_down[rows_per_wave][T] = {};
-    float acc_lat[rows_per_wave][T] = {};
+    float acc[rows_per_wave][T] = {};
     q8_0_accum<T, rows_per_wave>(a.down_w, first, a.rows, a.down_k, a.shared_x, a.down_k, lane,
-                                 acc_down);
-    q8_0_accum<T, rows_per_wave>(a.latent_w, first, a.rows, a.latent_k, a.routed_x, a.latent_k,
-                                 lane, acc_lat);
+                                 acc);
+    float my_sd = 0.0f;
 #pragma unroll
     for (unsigned r = 0; r < rows_per_wave; r++) {
-        const uint32_t row = first + r * waves_per_group;
 #pragma unroll
         for (unsigned t = 0; t < T; t++) {
-            const float sd = wave_sum(acc_down[r][t]);
-            const float sl = wave_sum(acc_lat[r][t]);
-            if (lane == 0 && row < a.rows) {
-                const float update = sd + sl;
-                const size_t idx = static_cast<size_t>(t) * a.rows + row;
-                if (a.streams != nullptr) {
-                    hc_write_one(a.streams, a.hc_mix, a.hc_write, idx, update);
-                } else {
-                    a.out[idx] = update;
-                }
+            const float sd = wave_sum(acc[r][t]);
+            if (lane == r * T + t) {
+                my_sd = sd;
+            }
+            acc[r][t] = 0.0f;
+        }
+    }
+    q8_0_accum<T, rows_per_wave>(a.latent_w, first, a.rows, a.latent_k, a.routed_x, a.latent_k,
+                                 lane, acc);
+    float my_sl = 0.0f;
+#pragma unroll
+    for (unsigned r = 0; r < rows_per_wave; r++) {
+#pragma unroll
+        for (unsigned t = 0; t < T; t++) {
+            const float sl = wave_sum(acc[r][t]);
+            if (lane == r * T + t) {
+                my_sl = sl;
+            }
+        }
+    }
+    if (lane < rows_per_wave * T) {
+        const unsigned r = lane / T;
+        const unsigned t = lane % T;
+        const uint32_t row = first + r * q8_waves;
+        if (row < a.rows) {
+            const float update = my_sd + my_sl;
+            const size_t idx = static_cast<size_t>(t) * a.rows + row;
+            if (a.streams != nullptr) {
+                hc_write_one(a.streams, a.hc_mix, a.hc_write, idx, update);
+            } else {
+                a.out[idx] = update;
             }
         }
     }
@@ -514,13 +544,14 @@ template <unsigned T>
 void launch_q8_0_relu2(const uint8_t *w, uint32_t rows, uint32_t k, const float *x, size_t x_stride,
                        float limit, float *y, size_t y_stride, hipStream_t stream)
 {
-    q8_0_relu2_kernel<T><<<groups_for(rows, waves_per_group * q8_rows<T>), threads, 0, stream>>>(
+    q8_0_relu2_kernel<T><<<groups_for(rows, q8_waves * q8_relu2_rows<T>), q8_threads, 0, stream>>>(
         w, rows, k, x, x_stride, limit, y, y_stride);
 }
 
 template <unsigned T> void launch_moe_tail(const rf_nemochonk_moe_tail_args &a, hipStream_t stream)
 {
-    moe_tail_kernel<T><<<groups_for(a.rows, waves_per_group * q8_rows<T>), threads, 0, stream>>>(a);
+    moe_tail_kernel<T>
+        <<<groups_for(a.rows, q8_waves * q8_tail_rows<T>), q8_threads, 0, stream>>>(a);
 }
 
 } // namespace

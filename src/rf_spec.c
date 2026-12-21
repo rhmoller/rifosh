@@ -166,7 +166,8 @@ struct draft_state {
 /* Proposes drafts for r->batch[0], preferring strong suffix-lookup matches when enabled, then
  * falling back to m->draft with backoff and (when sampled) adaptive draft length. */
 static bool propose_drafts(const struct spec_run *run, struct draft_state *ds, uint32_t most,
-                           float p_min, struct spec_round *r, struct rf_spec_stats *stats)
+                           uint32_t lookup_most, float p_min, struct spec_round *r,
+                           struct rf_spec_stats *stats)
 {
     if (most == 0) {
         stats->skipped++;
@@ -175,7 +176,8 @@ static bool propose_drafts(const struct spec_run *run, struct draft_state *ds, u
     const bool has_neural = run->m->draft != nullptr;
     if (run->lookup != nullptr && ds->lookup_skip == 0) {
         const uint32_t min_match = has_neural ? 5U : 3U;
-        r->drafts = rf_lookup_propose(run->lookup, most, min_match, r->batch + 1, nullptr);
+        const uint32_t cap = has_neural ? lookup_most : most;
+        r->drafts = rf_lookup_propose(run->lookup, cap, min_match, r->batch + 1, nullptr);
         if (r->drafts > 0) {
             r->from_lookup = true;
             return true;
@@ -246,8 +248,15 @@ static bool spec_decode_loop(const struct spec_run *run, int32_t next, uint32_t 
         }
         const uint32_t left = steps - emitted - 1;
         const uint32_t most = n_draft < left ? n_draft : left;
+        /* Strong suffix-lookup hits (>= 5 matching tokens) skip the neural drafter entirely, so
+         * let them burst up to 5 drafts (6 tokens, staying inside one NemoChonk MoE group) even
+         * when neural n_draft is smaller (e.g. 3 for MTP). */
+        const uint32_t lookup_want = n_draft > 5U ? n_draft : 5U;
+        const uint32_t lookup_cap =
+            lookup_want < run->m->n_draft_max ? lookup_want : run->m->n_draft_max;
+        const uint32_t lookup_most = lookup_cap < left ? lookup_cap : left;
         struct spec_round r = {.batch = {next}};
-        if (!propose_drafts(run, &ds, most, p_min, &r, stats) ||
+        if (!propose_drafts(run, &ds, most, lookup_most, p_min, &r, stats) ||
             !verify(run, &r, steps - emitted, &next)) {
             return false;
         }

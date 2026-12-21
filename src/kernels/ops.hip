@@ -23,68 +23,42 @@ using rf_device::matvec_f32_row;
 
 constexpr unsigned f32_waves = 4;
 constexpr unsigned f32_threads = f32_waves * wave;
-constexpr unsigned f32_batch_waves = 2;
-constexpr unsigned f32_batch_rows = 2;
-constexpr unsigned f32_batch_threads = f32_batch_waves * wave;
 
-// One wave per row (T == 1, 4 waves/WG = 128 threads), or 2 rows per wave (T > 1, 2 waves/WG =
-// 64 threads = 128 WGs on 512-row routers) so each input float4 is reused across 2 rows while
-// keeping exact lane arithmetic.
+// One wave per row (4 waves/WG = 128 threads = 128 WGs on 512-row routers), unrolled to keep
+// several float4 loads in flight per wave while preserving exact matvec_f32_row lane order.
 template <unsigned T>
-__global__
-__launch_bounds__(T == 1 ? f32_threads : f32_batch_threads) void matvec_f32_tokens_kernel(
-    const float *weights, uint32_t rows, uint32_t k, const float *x, size_t x_stride, float *y,
-    size_t y_stride)
+__global__ __launch_bounds__(f32_threads) void matvec_f32_tokens_kernel(
+    const float *__restrict__ weights, uint32_t rows, uint32_t k, const float *__restrict__ x,
+    size_t x_stride, float *__restrict__ y, size_t y_stride)
 {
     const unsigned lane = threadIdx.x % wave;
+    const unsigned row = blockIdx.x * f32_waves + threadIdx.x / wave;
+    if (row >= rows) {
+        return;
+    }
     if constexpr (T == 1) {
-        const unsigned row = blockIdx.x * f32_waves + threadIdx.x / wave;
-        if (row >= rows) {
-            return;
-        }
         const float acc = matvec_f32_row(weights, k, x, row, lane);
         if (lane == 0) {
             y[row] = acc;
         }
         return;
     }
-    const unsigned first = blockIdx.x * f32_batch_waves * f32_batch_rows + threadIdx.x / wave;
-    if (first >= rows) {
-        return;
-    }
-    const float4 *wr[f32_batch_rows];
-#pragma unroll
-    for (unsigned r = 0; r < f32_batch_rows; r++) {
-        const unsigned row =
-            first + r * f32_batch_waves < rows ? first + r * f32_batch_waves : first;
-        wr[r] = reinterpret_cast<const float4 *>(weights + static_cast<size_t>(row) * k);
-    }
-    float acc[f32_batch_rows][T] = {};
-#pragma unroll 2
+    const auto *wr = reinterpret_cast<const float4 *>(weights + static_cast<size_t>(row) * k);
+    float acc[T] = {};
+#pragma unroll 6
     for (unsigned i = lane; i < k / 4; i += wave) {
-        float4 a[f32_batch_rows];
-#pragma unroll
-        for (unsigned r = 0; r < f32_batch_rows; r++) {
-            a[r] = wr[r][i];
-        }
+        const float4 a = wr[i];
 #pragma unroll
         for (unsigned t = 0; t < T; t++) {
             const float4 b = reinterpret_cast<const float4 *>(x + t * x_stride)[i];
-#pragma unroll
-            for (unsigned r = 0; r < f32_batch_rows; r++) {
-                acc[r][t] += a[r].x * b.x + a[r].y * b.y + a[r].z * b.z + a[r].w * b.w;
-            }
+            acc[t] += a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
         }
     }
 #pragma unroll
-    for (unsigned r = 0; r < f32_batch_rows; r++) {
-        const unsigned row = first + r * f32_batch_waves;
-#pragma unroll
-        for (unsigned t = 0; t < T; t++) {
-            const float sum = wave_sum(acc[r][t]);
-            if (lane == 0 && row < rows) {
-                y[t * y_stride + row] = sum;
-            }
+    for (unsigned t = 0; t < T; t++) {
+        const float sum = wave_sum(acc[t]);
+        if (lane == 0) {
+            y[t * y_stride + row] = sum;
         }
     }
 }
@@ -93,14 +67,8 @@ template <unsigned T>
 void launch_f32(const float *weights, uint32_t rows, uint32_t k, const float *x, size_t x_stride,
                 float *y, size_t y_stride, hipStream_t stream)
 {
-    if constexpr (T == 1) {
-        matvec_f32_tokens_kernel<1><<<groups_for(rows, f32_waves), f32_threads, 0, stream>>>(
-            weights, rows, k, x, x_stride, y, y_stride);
-    } else {
-        matvec_f32_tokens_kernel<T>
-            <<<groups_for(rows, f32_batch_waves * f32_batch_rows), f32_batch_threads, 0, stream>>>(
-                weights, rows, k, x, x_stride, y, y_stride);
-    }
+    matvec_f32_tokens_kernel<T><<<groups_for(rows, f32_waves), f32_threads, 0, stream>>>(
+        weights, rows, k, x, x_stride, y, y_stride);
 }
 
 // One wave per row; lane l takes, in each block, weights 128n + l + 32i for n = 0, 1 and
@@ -206,32 +174,31 @@ template <unsigned T> constexpr unsigned q8_0_rows = q8_0_rows_by_tokens[T];
 
 // A wave per row (R rows): lane l takes weights 4 * (l % 8) .. + 3 of every fourth block from
 // l / 8. Workgroup `group` of the matrix's.
-template <unsigned T, unsigned W = waves_per_group>
+template <unsigned T, unsigned W = waves_per_group, unsigned R = q8_0_rows<T>>
 __device__ __forceinline__ void q8_0_group(const uint8_t *w, uint32_t rows, uint32_t k,
                                            const float *x, size_t x_stride, float *y,
                                            size_t y_stride, uint32_t group)
 {
-    constexpr unsigned wave_rows = q8_0_rows<T>;
     const unsigned lane = threadIdx.x % wave;
-    const uint32_t first = group * W * wave_rows + threadIdx.x / wave;
+    const uint32_t first = group * W * R + threadIdx.x / wave;
     if (first >= rows) {
         return;
     }
     const uint32_t blocks = k / q8_block;
-    const uint8_t *wr[wave_rows];
+    const uint8_t *wr[R];
 #pragma unroll
-    for (unsigned r = 0; r < wave_rows; r++) {
+    for (unsigned r = 0; r < R; r++) {
         // a row past the end reads the first and writes nothing
         const uint32_t row = first + r * W < rows ? first + r * W : first;
         wr[r] = w + static_cast<size_t>(row) * blocks * q8_bytes;
     }
     const unsigned sub = lane % q8_lanes_per_block;
-    float acc[wave_rows][T] = {};
+    float acc[R][T] = {};
     for (uint32_t b = lane / q8_lanes_per_block; b < blocks; b += wave / q8_lanes_per_block) {
-        float d[wave_rows];
-        float wv[wave_rows][4];
+        float d[R];
+        float wv[R][4];
 #pragma unroll
-        for (unsigned r = 0; r < wave_rows; r++) {
+        for (unsigned r = 0; r < R; r++) {
             const uint8_t *blk = wr[r] + static_cast<size_t>(b) * q8_bytes;
             d[r] = half_bits_to_float(*reinterpret_cast<const uint16_t *>(blk));
             const auto *qs =
@@ -248,14 +215,14 @@ __device__ __forceinline__ void q8_0_group(const uint8_t *w, uint32_t rows, uint
         for (unsigned t = 0; t < T; t++) {
             const float4 xv = *reinterpret_cast<const float4 *>(x + t * x_stride + e);
 #pragma unroll
-            for (unsigned r = 0; r < wave_rows; r++) {
+            for (unsigned r = 0; r < R; r++) {
                 acc[r][t] +=
                     d[r] * (wv[r][0] * xv.x + wv[r][1] * xv.y + wv[r][2] * xv.z + wv[r][3] * xv.w);
             }
         }
     }
 #pragma unroll
-    for (unsigned r = 0; r < wave_rows; r++) {
+    for (unsigned r = 0; r < R; r++) {
         const uint32_t row = first + r * W;
 #pragma unroll
         for (unsigned t = 0; t < T; t++) {
@@ -267,13 +234,13 @@ __device__ __forceinline__ void q8_0_group(const uint8_t *w, uint32_t rows, uint
     }
 }
 
-template <unsigned T, unsigned W = waves_per_group>
+template <unsigned T, unsigned W = waves_per_group, unsigned R = q8_0_rows<T>>
 __global__ __launch_bounds__(W *wave) void matvec_q8_0_kernel(const uint8_t *w, uint32_t rows,
                                                               uint32_t k, const float *x,
                                                               size_t x_stride, float *y,
                                                               size_t y_stride)
 {
-    q8_0_group<T, W>(w, rows, k, x, x_stride, y, y_stride, blockIdx.x);
+    q8_0_group<T, W, R>(w, rows, k, x, x_stride, y, y_stride, blockIdx.x);
 }
 
 // Several matrices of one k on the same inputs: workgroups first[i] .. first[i + 1] - 1 are
@@ -301,14 +268,12 @@ template <unsigned T>
 void launch_q8_0(const uint8_t *w, uint32_t rows, uint32_t k, const float *x, size_t x_stride,
                  float *y, size_t y_stride, hipStream_t stream)
 {
-    if constexpr (T == 1) {
-        if (rows <= 1024) {
-            constexpr unsigned small_waves = 4;
-            matvec_q8_0_kernel<1, small_waves>
-                <<<groups_for(rows, small_waves), small_waves * wave, 0, stream>>>(
-                    w, rows, k, x, x_stride, y, y_stride);
-            return;
-        }
+    if (rows <= 1024) {
+        constexpr unsigned small_waves = 4;
+        matvec_q8_0_kernel<T, small_waves, 1>
+            <<<groups_for(rows, small_waves), small_waves * wave, 0, stream>>>(
+                w, rows, k, x, x_stride, y, y_stride);
+        return;
     }
     matvec_q8_0_kernel<T><<<groups_for(rows, waves_per_group * q8_0_rows<T>), threads, 0, stream>>>(
         w, rows, k, x, x_stride, y, y_stride);

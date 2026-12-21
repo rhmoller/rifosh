@@ -490,7 +490,8 @@ RF_TEST(lookup_and_sampled_policy_match_plain_and_save_work)
     RF_CHECK(st_only.lookup_drafted > 0);
     RF_CHECK_UINT_EQ(st_only.lookup_accepted, st_only.lookup_drafted);
 
-    /* 2. Hybrid (lookup + neural drafter): lookup pre-empts neural drafter on 4+ matches */
+    /* 2. Hybrid (lookup + neural drafter): lookup pre-empts neural drafter on 5+ matches,
+     * and bursts up to 5 drafts per round even when neural n_draft is smaller (3). */
     struct fake k_hyb = {0};
     struct rf_spec_model m_hyb = model_of(&k_hyb);
     m_hyb.lookup_tokens = history;
@@ -498,10 +499,11 @@ RF_TEST(lookup_and_sampled_policy_match_plain_and_save_work)
     struct collected got_hyb = {.stop_after = never};
     struct rf_spec_stats st_hyb = {0};
     RF_CHECK(
-        rf_spec_run(&m_hyb, prompt, PROMPT, STEPS, 5, 0.0f, nullptr, collect, &got_hyb, &st_hyb));
-    check_tokens(&got_hyb, want, STEPS, 5);
+        rf_spec_run(&m_hyb, prompt, PROMPT, STEPS, 3, 0.0f, nullptr, collect, &got_hyb, &st_hyb));
+    check_tokens(&got_hyb, want, STEPS, 3);
     RF_CHECK(st_hyb.lookup_accepted > STEPS / 2);
     RF_CHECK(k_hyb.draft_calls < 3);
+    RF_CHECK(st_hyb.rounds < STEPS / 4); /* > 4 tokens/round proves lookup burst past n_draft=3 */
 
     /* 3. Sampled adaptive policy: on 0% acceptance, shrinks draft count and skips rounds */
     int32_t want_s[STEPS] = {0};
