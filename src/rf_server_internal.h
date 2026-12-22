@@ -134,7 +134,7 @@ struct server {
 
 /* A connection, with what has been read from it but not yet handled. */
 struct conn {
-    const struct server *s;
+    struct server *s;
     double last; /* when it last sent something */
     /* seconds it may take nothing of a response before it is dropped; 0 while the server
      * answers it between the tokens of another's reply, which waits for no client */

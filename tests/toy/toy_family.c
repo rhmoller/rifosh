@@ -701,6 +701,7 @@ static bool allocate(struct toy *k, uint32_t sequences)
 
 /* Toys open now: TOY_OPEN_MAX, if set, is how many fit in "memory" at once. */
 static uint32_t g_open;
+static uint32_t g_open_calls;
 
 static bool open_toy(struct rf_engine *e, char *error, size_t error_size)
 {
@@ -713,6 +714,10 @@ static bool open_toy(struct rf_engine *e, char *error, size_t error_size)
     const uint32_t most = from_environment("TOY_OPEN_MAX");
     if (most > 0 && g_open >= most) {
         return fail(error, error_size, "out of memory: TOY_OPEN_MAX toys are open");
+    }
+    g_open_calls++;
+    if (g_open_calls > 1) {
+        nap(from_environment("TOY_OPEN_SECOND_MS"));
     }
     struct toy *k = calloc(1, sizeof *k);
     if (k == nullptr) {

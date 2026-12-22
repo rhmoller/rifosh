@@ -134,9 +134,10 @@ grow toward the full 131072 footprint (~4.0 GiB on Qwen4+MTP, ~6.3 GiB on Inklin
   tokens to stderr. Pass `--cache-dir DIR` (and optional `--cache-max-gb N`, default 32 GiB)
   to persist KV caches and recurrent states across slot evictions, model unloads, and server
   restarts (all four model families + drafters).
-- **Responsive prefill & cancellation**: long prefills and vision encodes run in chunks,
-  answering `GET` requests, emitting `: prefill done/total` SSE progress comments, and stopping
-  promptly if the client disconnects (keeping the already-prefilled prefix in cache).
+- **Responsive prefill, model loads & cancellation**: long prefills, vision encodes, secondary
+  model loads (on a background worker thread), and stalled slow-client writes all keep `GET
+  /health` and `GET /v1/models` responsive, emit `: prefill done/total` SSE progress comments,
+  and stop promptly if the client disconnects (keeping the already-prefilled prefix in cache).
 - **Browser protection**: requests with an `Origin` header are refused with 403 by default so
   websites cannot call local models. Pass `--cors https://host:port` (or `--cors '*'`) to allow
   browser origins.

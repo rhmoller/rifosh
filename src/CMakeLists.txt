@@ -32,8 +32,9 @@ add_library(rifosh_core STATIC
     rf_video.c
     rf_vocab.c
     rf_tokenizer.c)
+find_package(Threads REQUIRED)
 target_include_directories(rifosh_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
-target_link_libraries(rifosh_core PUBLIC m PRIVATE rf_wuffs rifosh_options)
+target_link_libraries(rifosh_core PUBLIC m Threads::Threads PRIVATE rf_wuffs rifosh_options)
 # rf_gguf.c maps files (mmap, fstat) and lets go of their pages: madvise is not POSIX, and
 # glibc's posix_madvise(POSIX_MADV_DONTNEED) does nothing. rf_server.c and rf_spec.c time
 # their work (clock_gettime).

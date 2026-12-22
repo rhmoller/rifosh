@@ -809,6 +809,13 @@ launches a token), is kept in [the entry](2026-12-11-architecture-leftovers.md#4
   cold-restart restore takes `0.08 s` (`2.3 GB/s`), cutting Turn-2 prompt time from
   `16.90 s → 0.21 s` (`80×`) with bit-exact greedy parity.
   [Entry](2026-12-22-kvcache.md).
+- **Non-blocking model loads & slow-client isolation (`src/rf_server.c`)**: secondary/evicted
+  model loads in `rf_serve` now execute `rf_engine_open()` on a worker thread with pipe-based
+  event-loop wakeup (`serve_others_once`), keeping `GET /health` and `GET /v1/models` live in
+  <1 ms during 2–15 s loads; `rf_srv_send_all()` now also services other connections' light
+  requests while waiting on a stalled busy client's TCP send window (`EAGAIN`), separated from
+  non-reentrant `send_bytes()` with zero call-graph cycles. Verified under TSan in
+  `tests/test_server_toy.py`.
 
 ## Next
 

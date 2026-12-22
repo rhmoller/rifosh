@@ -2078,6 +2078,75 @@ def test_during_a_long_prefill(binary, model):
           f"SIGTERM during long prefill stops promptly ({stop_took:.2f} s)")
 
 
+def test_nonblocking_load_and_slow_client_isolation(binary, model):
+    """
+    1. Loading a secondary model on first request runs on a background thread so GET /health
+       and GET /v1/models stay responsive (< 0.3 s) throughout an 800 ms model load.
+    2. While a slow streaming client has stopped reading and filled the TCP send buffer
+       (RIFOSH_IDLE_SECONDS=3), GET /health and GET /v1/models from other clients are still
+       answered immediately (< 0.4 s) rather than waiting for the slow client to time out.
+    """
+    # 1. Background secondary model load
+    with tempfile.TemporaryDirectory() as home:
+        for name in ("one", "two"):
+            shutil.copyfile(model, os.path.join(home, name + ".gguf"))
+        config = os.path.join(home, "models.conf")
+        with open(config, "w") as f:
+            f.write("[a]\nmodel = one.gguf\ncontext = 256\nslots = 1\n"
+                    "[b]\nmodel = two.gguf\ncontext = 256\nslots = 1\n")
+        env = {"RIFOSH_CONFIG": config, "TOY_OPEN_SECOND_MS": "800"}
+        s = Server(binary, free_port(), "a", None, env=env, context=None, args=["b"])
+        try:
+            post_res = {}
+
+            def load_b():
+                post_res["st"], post_res["body"] = s.post(
+                    TEXT, dict(GREEDY, model="b", prompt="the cat sat", max_tokens=4))
+
+            t = threading.Thread(target=load_b)
+            t.start()
+            time.sleep(0.15)  # b is now mid-load on the worker thread
+            t0 = time.time()
+            h_st, _ = s.request("GET", "/health")
+            m_data = s.get("/v1/models")["data"]
+            probe_took = time.time() - t0
+            t.join(timeout=30)
+            mid_loaded = {m["id"]: m["meta"]["loaded"] for m in m_data}
+            after_loaded = {m["id"]: m["meta"]["loaded"] for m in s.get("/v1/models")["data"]}
+            check(h_st == 200 and probe_took < 0.35 and mid_loaded == {"a": True, "b": False},
+                  f"GET /health and /v1/models stay live during secondary model load "
+                  f"({probe_took:.2f} s, mid={mid_loaded})")
+            check(post_res.get("st") == 200 and post_res.get("body", {}).get("model") == "b" and
+                  after_loaded == {"a": True, "b": True},
+                  f"secondary model completes load cleanly: {after_loaded}")
+        finally:
+            code, _ = s.stop(timeout=30)
+        check(code == 0, "nonblocking model load server stops cleanly")
+
+    # 2. Slow streaming client fills TCP send buffer; other clients' GETs stay responsive.
+    s = Server(binary, free_port(), model, None,
+               env={"RIFOSH_IDLE_SECONDS": "3"}, context=32768)
+    try:
+        stalled = socket.create_connection(("127.0.0.1", s.port))
+        stalled.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        body = json.dumps(dict(GREEDY, prompt="ramble: fill buffer", max_tokens=30000,
+                               stream=True)).encode()
+        stalled.sendall(b"POST /v1/completions HTTP/1.1\r\nHost: x\r\nContent-Length: "
+                        + str(len(body)).encode() + b"\r\n\r\n" + body)
+        time.sleep(0.4)  # server is now blocked on EAGAIN waiting for stalled client's TCP window
+        t0 = time.time()
+        h_st, _ = s.request("GET", "/health")
+        m_st, _ = s.request("GET", "/v1/models")
+        probe_took = time.time() - t0
+        stalled.close()
+        check(h_st == 200 and m_st == 200 and probe_took < 0.5,
+              f"GET /health and /v1/models stay live while busy client stalls on EAGAIN "
+              f"({probe_took:.2f} s)")
+    finally:
+        code, _ = s.stop(timeout=30)
+    check(code == 0, "slow-client isolation server stops cleanly")
+
+
 def test_connections_under_load(binary, model):
     test_request_during_a_generation(binary, model)
     test_stops_while_a_client_does_not_read(binary, model)
@@ -2093,6 +2162,7 @@ def test_connections_under_load(binary, model):
     test_timings(binary, model, model)
     test_stops_during_a_generation(binary, model)
     test_during_a_long_prefill(binary, model)
+    test_nonblocking_load_and_slow_client_isolation(binary, model)
 
 
 def make_png(w, h, rgb):

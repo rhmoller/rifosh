@@ -19,6 +19,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <netinet/in.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stddef.h>
@@ -80,11 +81,43 @@ static const char *cors_of(const struct conn *c)
 
 static const double between_seconds = 0.05; /* rf_srv_between_tokens looks this often, at most */
 
+static void serve_others(struct server *s);
+
+/* Non-reentrant socket writer (never calls serve_others): used by light responses and error
+ * paths that may execute inside serve_others(). */
+static bool send_bytes(struct conn *c, const char *p, size_t n)
+{
+    double waiting_since = -1.0;
+    while (n > 0 && !c->gone) {
+        const ssize_t k = send(c->fd, p, n, MSG_NOSIGNAL | MSG_DONTWAIT);
+        if (k > 0) {
+            p += k;
+            n -= (size_t)k;
+            waiting_since = -1.0;
+        } else if (k < 0 && errno == EAGAIN) {
+            const double now = rf_srv_now();
+            if (waiting_since < 0.0) {
+                waiting_since = now;
+            }
+            if (g_stopping || c->patience <= 0.0 || now - waiting_since > c->patience) {
+                c->gone = true;
+            } else {
+                struct pollfd room = {.fd = c->fd, .events = POLLOUT};
+                (void)poll(&room, 1, 100);
+            }
+        } else if (k >= 0 || errno != EINTR) {
+            c->gone = true;
+        }
+    }
+    return !c->gone;
+}
+
 /*
  * Sends all of it, waiting while the client's buffer is full. The client is gone (false) if a
  * write fails, if it takes nothing for c->patience seconds (with a patience of 0, at once), or
  * if the server is told to stop while it waits: a client that does not read holds up neither
- * the others for long nor the stop at all.
+ * the others for long nor the stop at all. While waiting for a stalled busy client's TCP
+ * window, other connections' light requests (GET /health, /v1/models) keep being served.
  */
 bool rf_srv_send_all(struct conn *c, const char *p, size_t n)
 {
@@ -96,14 +129,20 @@ bool rf_srv_send_all(struct conn *c, const char *p, size_t n)
             n -= (size_t)k;
             waiting_since = -1.0;
         } else if (k < 0 && errno == EAGAIN) { /* (Linux: EWOULDBLOCK is the same number) */
+            const double now = rf_srv_now();
             if (waiting_since < 0.0) {
-                waiting_since = rf_srv_now();
+                waiting_since = now;
             }
-            if (g_stopping || c->patience <= 0.0 || rf_srv_now() - waiting_since > c->patience) {
+            if (g_stopping || c->patience <= 0.0 || now - waiting_since > c->patience) {
                 c->gone = true;
             } else {
+                if (c->s != nullptr && c == c->s->busy && c->s->conns != nullptr &&
+                    now - c->s->checked >= between_seconds) {
+                    c->s->checked = now;
+                    serve_others(c->s);
+                }
                 struct pollfd room = {.fd = c->fd, .events = POLLOUT};
-                (void)poll(&room, 1, 100); /* or a signal: then g_stopping says so */
+                (void)poll(&room, 1, 50); /* or a signal: then g_stopping says so */
             }
         } else if (k >= 0 || errno != EINTR) {
             c->gone = true;
@@ -133,12 +172,27 @@ static bool cut_short(struct conn *c, bool streaming)
                                        "Content-Type: application/json\r\n"
                                        "Content-Length: %zu\r\nConnection: close\r\n\r\n",
                                        sizeof out_of_memory - 1);
-    if (n > 0 && rf_srv_send_all(c, head, (size_t)n) &&
-        rf_srv_send_all(c, out_of_memory, sizeof out_of_memory - 1) && streaming) {
-        (void)rf_srv_send_all(c, "\n\n", 2);
+    if (n > 0 && send_bytes(c, head, (size_t)n) &&
+        send_bytes(c, out_of_memory, sizeof out_of_memory - 1) && streaming) {
+        (void)send_bytes(c, "\n\n", 2);
     }
     c->gone = true;
     return true;
+}
+
+static void send_response_plain(struct conn *c, int status, const char *type,
+                                const struct rf_buf *body, bool keep_alive)
+{
+    struct rf_buf head = {0};
+    rf_http_response_head(&head, status, type, body != nullptr ? body->length : 0, keep_alive,
+                          cors_of(c));
+    if (!cut_short(c, false)) {
+        (void)send_bytes(c, rf_buf_str(&head), head.length);
+        if (body != nullptr) {
+            (void)send_bytes(c, rf_buf_str(body), body->length);
+        }
+    }
+    rf_buf_free(&head);
 }
 
 void rf_srv_send_response(struct conn *c, int status, const char *type, const struct rf_buf *body,
@@ -164,6 +218,14 @@ static void error_json(struct rf_buf *body, const struct conn *c, int status, co
     rf_json_write_string(body, message, strlen(message));
     rf_buf_printf(body, ",\"type\":\"%s\",\"code\":%d}}",
                   status < 500 ? "invalid_request_error" : "server_error", status);
+}
+
+static void send_error_plain(struct conn *c, int status, const char *message, bool keep_alive)
+{
+    struct rf_buf body = {0};
+    error_json(&body, c, status, message);
+    send_response_plain(c, status, "application/json", &body, keep_alive);
+    rf_buf_free(&body);
 }
 
 void rf_srv_send_error(struct conn *c, int status, const char *message, bool keep_alive)
@@ -476,7 +538,7 @@ static void handle_models(const struct server *s, struct conn *c, bool keep_aliv
                       video ? "true" : "false", m->loaded ? "true" : "false");
     }
     rf_buf_append_str(&b, "]}");
-    rf_srv_send_response(c, 200, "application/json", &b, keep_alive);
+    send_response_plain(c, 200, "application/json", &b, keep_alive);
     rf_buf_free(&b);
 }
 
@@ -661,11 +723,11 @@ static bool refused_origin(struct conn *c, const struct rf_http_request *req, bo
                                                         rf_http_span_is(*origin, cors_of(c))))) {
         return false;
     }
-    rf_srv_send_error(c, 403,
-                      cors_of(c) == nullptr
-                          ? "a web page's request (it names an Origin) is refused: see serve --cors"
-                          : "a request from another origin than --cors names is refused",
-                      keep_alive);
+    send_error_plain(c, 403,
+                     cors_of(c) == nullptr
+                         ? "a web page's request (it names an Origin) is refused: see serve --cors"
+                         : "a request from another origin than --cors names is refused",
+                     keep_alive);
     return true;
 }
 
@@ -677,18 +739,18 @@ static void route_light(struct server *s, struct conn *c, const struct rf_http_r
     if (refused_origin(c, req, keep_alive)) {
         /* answered */
     } else if (rf_http_span_is(req->method, "OPTIONS")) {
-        rf_srv_send_response(c, 204, nullptr, nullptr, keep_alive);
+        send_response_plain(c, 204, nullptr, nullptr, keep_alive);
     } else if (rf_http_span_is(req->method, "GET") && (rf_http_span_is(req->path, "/health") ||
                                                        rf_http_span_is(req->path, "/v1/health"))) {
         struct rf_buf b = {0};
         rf_buf_append_str(&b, "{\"status\":\"ok\"}");
-        rf_srv_send_response(c, 200, "application/json", &b, keep_alive);
+        send_response_plain(c, 200, "application/json", &b, keep_alive);
         rf_buf_free(&b);
     } else if (rf_http_span_is(req->method, "GET") && (rf_http_span_is(req->path, "/v1/models") ||
                                                        rf_http_span_is(req->path, "/models"))) {
         handle_models(s, c, keep_alive);
     } else {
-        rf_srv_send_error(c, 404, "no such endpoint", keep_alive);
+        send_error_plain(c, 404, "no such endpoint", keep_alive);
     }
 }
 
@@ -773,7 +835,7 @@ static enum next next_request(const struct server *s, struct conn *c, struct rf_
         static const char go_on[] = "HTTP/1.1 100 Continue\r\n\r\n";
         if (r == RF_HTTP_OK && req->expect_continue && !c->continued) {
             c->continued = true;
-            (void)rf_srv_send_all(c, go_on, sizeof go_on - 1);
+            (void)send_bytes(c, go_on, sizeof go_on - 1);
         }
         return c->gone ? NEXT_CLOSE : NEXT_WAIT;
     }
@@ -791,9 +853,9 @@ static enum next next_request(const struct server *s, struct conn *c, struct rf_
         } else {
             (void)snprintf(msg, sizeof msg, "the body is larger than %zu bytes", s->max_body);
         }
-        rf_srv_send_error(c, 413, msg, false);
+        send_error_plain(c, 413, msg, false);
     } else {
-        rf_srv_send_error(c, status_of(r), "malformed request", false);
+        send_error_plain(c, status_of(r), "malformed request", false);
     }
     return NEXT_CLOSE;
 }
@@ -936,8 +998,31 @@ static void unload_model(const struct server *s, struct model *m)
     m->loaded = false;
 }
 
-/* The engine of m, opened. False with the reason in error. */
-static bool open_engine(const struct server *s, struct model *m, char *error, size_t error_size)
+static bool serve_others_once(struct server *s, int wake_fd, int timeout_ms);
+
+struct load_job {
+    const struct rf_engine_model *const *families;
+    struct rf_engine_options eo;
+    struct rf_engine e;
+    char error[256];
+    int notify_fd;
+    bool ok;
+};
+
+static void *load_worker(void *arg)
+{
+    struct load_job *job = arg;
+    job->ok = rf_engine_open(job->families, &job->eo, &job->e, job->error, sizeof job->error);
+    const char done = 'x';
+    while (write(job->notify_fd, &done, 1) < 0 && errno == EINTR) {
+        /* retry until wake byte is written */
+    }
+    return nullptr;
+}
+
+/* The engine of m, opened: synchronously at startup / single-connection mode, or on a worker
+ * thread while serving so GET /health and /v1/models stay responsive during 2-15 s loads. */
+static bool open_engine(struct server *s, struct model *m, char *error, size_t error_size)
 {
     const struct rf_engine_options eo = {.model = m->o->model,
                                          .draft = m->o->draft,
@@ -947,7 +1032,39 @@ static bool open_engine(const struct server *s, struct model *m, char *error, si
                                          .n_draft = m->o->n_draft,
                                          .p_min = m->o->p_min,
                                          .sequences = m->o->slots + 1};
-    return rf_engine_open(s->o->families, &eo, &m->e, error, error_size);
+    if (s->conns == nullptr) {
+        return rf_engine_open(s->o->families, &eo, &m->e, error, error_size);
+    }
+    int notify[2] = {-1, -1};
+    if (pipe(notify) != 0) {
+        return rf_engine_open(s->o->families, &eo, &m->e, error, error_size);
+    }
+    struct load_job job = {.families = s->o->families, .eo = eo, .notify_fd = notify[1]};
+    pthread_t th;
+    if (pthread_create(&th, nullptr, load_worker, &job) != 0) {
+        (void)close(notify[0]);
+        (void)close(notify[1]);
+        return rf_engine_open(s->o->families, &eo, &m->e, error, error_size);
+    }
+    while (!serve_others_once(s, notify[0], 100)) {
+        /* keep answering GET /health and /v1/models until the worker finishes */
+    }
+    (void)pthread_join(th, nullptr);
+    (void)close(notify[0]);
+    (void)close(notify[1]);
+    if (g_stopping) {
+        if (job.ok) {
+            rf_engine_close(&job.e);
+        }
+        (void)snprintf(error, error_size, "server is stopping");
+        return false;
+    }
+    if (!job.ok) {
+        (void)snprintf(error, error_size, "%s", job.error);
+        return false;
+    }
+    m->e = job.e;
+    return true;
 }
 
 /* The loaded model other than m used longest ago, or null. */
@@ -1136,7 +1253,7 @@ static void on_signals(void)
 }
 
 /* A new connection into a free slot; with none free, the longest idle one makes room. */
-static void admit(const struct server *s, struct conn *conns, int listener)
+static void admit(struct server *s, struct conn *conns, int listener)
 {
     const int fd = accept(listener, nullptr, nullptr);
     if (fd < 0) {
@@ -1199,17 +1316,23 @@ static bool client_left(const struct conn *c)
     return n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR);
 }
 
-/* During a reply: what the other connections sent, answered up to their first POST, and new
- * connections taken. Nothing waits. */
-static void serve_others(struct server *s)
+/* During a reply or background model load: what the other connections sent, answered up to
+ * their first POST, and new connections taken. If wake_fd >= 0, also watches wake_fd with
+ * timeout_ms and returns true once wake_fd is readable or hung up. */
+static bool serve_others_once(struct server *s, int wake_fd, int timeout_ms)
 {
     if (s->conns == nullptr) {
-        return;
+        return wake_fd >= 0;
     }
-    struct pollfd fds[MAX_CONNECTIONS + 1];
-    size_t index[MAX_CONNECTIONS + 1];
+    struct pollfd fds[MAX_CONNECTIONS + 2];
+    size_t index[MAX_CONNECTIONS + 2];
     nfds_t n = 0;
+    if (wake_fd >= 0) {
+        fds[n++] = (struct pollfd){.fd = wake_fd, .events = POLLIN};
+    }
+    const nfds_t listen_idx = n;
     fds[n++] = (struct pollfd){.fd = s->listener, .events = POLLIN};
+    const nfds_t first_conn = n;
     for (size_t i = 0; i < MAX_CONNECTIONS; i++) {
         const struct conn *c = &s->conns[i];
         if (c->fd >= 0 && c != s->busy && !c->held) {
@@ -1217,11 +1340,11 @@ static void serve_others(struct server *s)
             fds[n++] = (struct pollfd){.fd = c->fd, .events = POLLIN};
         }
     }
-    if (poll(fds, n, 0) <= 0) {
-        return;
+    if (poll(fds, n, timeout_ms) <= 0) {
+        return false;
     }
     const size_t before = rf_buf_failures();
-    for (nfds_t k = 1; k < n; k++) {
+    for (nfds_t k = first_conn; k < n; k++) {
         struct conn *c = &s->conns[index[k]];
         c->patience = 0.0; /* an answer that does not fit at once drops it (answer_light) */
         const bool keep = fds[k].revents == 0 || (take_in(c) && answer_light(s, c));
@@ -1233,9 +1356,15 @@ static void serve_others(struct server *s)
     if (s->busy != nullptr) {
         s->busy->failures += rf_buf_failures() - before;
     }
-    if (fds[0].revents != 0) {
+    if (fds[listen_idx].revents != 0) {
         admit(s, s->conns, s->listener);
     }
+    return wake_fd >= 0 && fds[0].revents != 0;
+}
+
+static void serve_others(struct server *s)
+{
+    (void)serve_others_once(s, -1, 0);
 }
 
 /* Between two tokens of a reply, every between_seconds at most: whether its client left, and the
