@@ -8,6 +8,7 @@
 #include "rf_carver.h"
 #include "rf_dflash_ops.h"
 #include "rf_gpu.h"
+#include "rf_kvcache.h"
 #include "rf_muse.h"
 #include "rf_muse_dflash.h"
 
@@ -569,4 +570,107 @@ bool rf_muse_forward_use(struct rf_muse_forward *f, uint32_t sequence)
 uint32_t rf_muse_forward_sequences(const struct rf_muse_forward *f)
 {
     return f->n_seqs;
+}
+
+struct muse_state_hdr {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t pos;
+    uint32_t has_dflash;
+};
+
+static constexpr uint32_t muse_state_magic = 0x4D554B56u; /* "MUKV" */
+
+static bool muse_io_kv_arrays(struct rf_muse_forward *f, struct rf_kvcache_io *io,
+                              uint16_t *const *k_arr, uint16_t *const *v_arr, uint32_t n_layers,
+                              size_t bytes, bool save)
+{
+    for (uint32_t i = 0; i < n_layers; i++) {
+        const bool ok = save ? (rf_gpu_save_device(io, k_arr[i], bytes, f->stream) &&
+                                rf_gpu_save_device(io, v_arr[i], bytes, f->stream))
+                             : (rf_gpu_load_device(io, k_arr[i], bytes, f->stream) &&
+                                rf_gpu_load_device(io, v_arr[i], bytes, f->stream));
+        if (!ok) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool muse_io_body(struct rf_muse_forward *f, struct rf_kvcache_io *io,
+                         struct muse_sequence *q, uint32_t pos, bool save)
+{
+    const uint32_t swa_rows = pos < MUSE_SWA_RING ? pos : MUSE_SWA_RING;
+    const size_t swa_bytes = (size_t)swa_rows * MUSE_KV * sizeof(uint16_t);
+    const size_t glob_bytes = (size_t)pos * MUSE_KV * sizeof(uint16_t);
+    if (!muse_io_kv_arrays(f, io, q->swa_k, q->swa_v, RF_MUSE_SWA_LAYERS, swa_bytes, save) ||
+        !muse_io_kv_arrays(f, io, q->glob_k, q->glob_v, RF_MUSE_GLOBAL_LAYERS, glob_bytes, save)) {
+        return false;
+    }
+    if (!muse_dflash_active(f)) {
+        return true;
+    }
+    const uint32_t df_rows = pos < MUSE_DFLASH_RING ? pos : MUSE_DFLASH_RING;
+    const size_t df_bytes = (size_t)df_rows * RF_MUSE_DFLASH_KV * sizeof(uint16_t);
+    const size_t tok_bytes = (size_t)pos * sizeof *q->tokens;
+    const bool tok_ok = pos == 0 || (save ? rf_kvcache_write(io, q->tokens, tok_bytes)
+                                          : rf_kvcache_read(io, q->tokens, tok_bytes));
+    return muse_io_kv_arrays(f, io, q->df_k, q->df_v, RF_MUSE_DFLASH_LAYERS, df_bytes, save) &&
+           tok_ok;
+}
+
+bool rf_muse_forward_save_state(struct rf_muse_forward *f, struct rf_kvcache_io *io)
+{
+    struct muse_sequence *q = f->sq;
+    if (!q->ok || io == nullptr) {
+        return false;
+    }
+    if (muse_dflash_active(f)) {
+        rf_muse_dflash_flush(f);
+        MUSE_LAUNCH(f, hipStreamSynchronize(f->stream));
+        if (!q->ok) {
+            return false;
+        }
+    }
+    const struct muse_state_hdr hdr = {
+        .magic = muse_state_magic,
+        .version = 1u,
+        .pos = q->pos,
+        .has_dflash = muse_dflash_active(f) ? 1u : 0u,
+    };
+    return rf_kvcache_write(io, &hdr, sizeof hdr) && muse_io_body(f, io, q, q->pos, true);
+}
+
+bool rf_muse_forward_load_state(struct rf_muse_forward *f, struct rf_kvcache_io *io,
+                                uint32_t *pos_out)
+{
+    if (io == nullptr || pos_out == nullptr) {
+        return false;
+    }
+    struct muse_state_hdr hdr = {0};
+    if (!rf_kvcache_read(io, &hdr, sizeof hdr) || hdr.magic != muse_state_magic ||
+        hdr.version != 1u || hdr.pos > f->o.max_context ||
+        hdr.has_dflash != (muse_dflash_active(f) ? 1u : 0u)) {
+        return false;
+    }
+    struct muse_sequence *q = f->sq;
+    (void)rf_muse_forward_reset(f);
+    if (hdr.pos > 0 && !rf_muse_ensure_kv(f, hdr.pos)) {
+        return false;
+    }
+    if (!muse_io_body(f, io, q, hdr.pos, false)) {
+        (void)rf_muse_forward_reset(f);
+        return false;
+    }
+    q->pos = hdr.pos;
+    q->df_injected = hdr.pos;
+    q->rewindable = false;
+    if (muse_dflash_active(f) && q->tokens != nullptr) {
+        for (uint32_t i = 0; i < hdr.pos; i++) {
+            rf_muse_active_note(q, q->tokens[i]);
+        }
+        q->active_scanned = hdr.pos;
+    }
+    *pos_out = hdr.pos;
+    return true;
 }

@@ -566,6 +566,28 @@ static bool is_origin(const char *s)
  * --cors) or m (the rest): how many of the two it took (1 or 2), or 0 if it is not one of
  * serve's flags or its value is wrong.
  */
+static bool serve_server_flag(struct rf_serve_options *o, const char *flag, const char *value)
+{
+    long v = 0;
+    if (strcmp(flag, "--host") == 0) {
+        o->host = value;
+    } else if (strcmp(flag, "--cors") == 0 && is_origin(value)) {
+        o->cors = value;
+    } else if (strcmp(flag, "--cache-dir") == 0 && value[0] != '\0') {
+        o->cache_dir = value;
+    } else if (strcmp(flag, "--cache-max-gb") == 0 && parse_long(value, 1, 16384, &v)) {
+        o->cache_max_bytes = (uint64_t)v * 1024ULL * 1024ULL * 1024ULL;
+    } else if (strcmp(flag, "--port") == 0 && parse_long(value, 1, 65535, &v)) {
+        o->port = (uint16_t)v;
+    } else if (strcmp(flag, "--max-body") == 0 &&
+               parse_long(value, MAX_BODY_MIN, MAX_BODY_MAX, &v)) {
+        o->max_body = (size_t)v;
+    } else {
+        return false;
+    }
+    return true;
+}
+
 static int serve_flag(struct rf_serve_options *o, struct rf_serve_model *m, const char *flag,
                       const char *value)
 {
@@ -581,21 +603,15 @@ static int serve_flag(struct rf_serve_options *o, struct rf_serve_model *m, cons
     if (value == nullptr) {
         return 0;
     }
+    if (serve_server_flag(o, flag, value)) {
+        return 2;
+    }
     if (strcmp(flag, "--draft") == 0) {
         m->draft = value;
     } else if (strcmp(flag, "--mmproj") == 0) {
         m->mmproj = value;
-    } else if (strcmp(flag, "--host") == 0) {
-        o->host = value;
-    } else if (strcmp(flag, "--cors") == 0 && is_origin(value)) {
-        o->cors = value;
     } else if (strcmp(flag, "--alias") == 0) {
         m->alias = value;
-    } else if (strcmp(flag, "--port") == 0 && parse_long(value, 1, 65535, &v)) {
-        o->port = (uint16_t)v;
-    } else if (strcmp(flag, "--max-body") == 0 &&
-               parse_long(value, MAX_BODY_MIN, MAX_BODY_MAX, &v)) {
-        o->max_body = (size_t)v;
     } else if (strcmp(flag, "--image-max-tokens") == 0 && parse_long(value, 1, 65536, &v)) {
         m->image_max_tokens = (uint32_t)v;
     } else if (strcmp(flag, "--context") == 0 && parse_long(value, 2, RF_ENGINE_CONTEXT_MAX, &v)) {
@@ -617,7 +633,7 @@ struct named {
     struct rf_config config;
     bool read;
     char path[1024]; /* the models file's */
-    char paths[3 * SERVE_MODELS_MAX][1024];
+    char paths[4 * SERVE_MODELS_MAX][1024];
     size_t n_paths;
 };
 
@@ -713,10 +729,10 @@ struct serve_setup {
     struct rf_serve_options o;
     struct rf_serve_model models[SERVE_MODELS_MAX];
     struct named named;
-    /* the --host, --port, --cors and --max-body of the models file, and the model whose settings
-     * gave them */
-    const char *host, *port, *cors, *max_body;
-    const char *host_from, *port_from, *cors_from, *max_body_from;
+    /* the server-wide settings of the models file, and the model whose settings gave them */
+    const char *host, *port, *cors, *max_body, *cache_dir, *cache_max_gb;
+    const char *host_from, *port_from, *cors_from, *max_body_from, *cache_dir_from,
+        *cache_max_gb_from;
 };
 
 /* A model's host, port or cors setting, which another model's must not contradict. */
@@ -756,6 +772,7 @@ static bool apply_named(struct serve_setup *u, const char *name, struct rf_serve
     for (size_t i = 0; i < c->n_settings; i++) {
         const struct rf_config_setting *s = &c->settings[i];
         const bool file = strcmp(s->key, "model") == 0 || strcmp(s->key, "mmproj") == 0 ||
+                          strcmp(s->key, "cache-dir") == 0 ||
                           (strcmp(s->key, "draft") == 0 && strcmp(s->value, "lookup") != 0);
         const char *value = file ? keep_path(n, s->value) : s->value;
         char flag[64];
@@ -765,7 +782,11 @@ static bool apply_named(struct serve_setup *u, const char *name, struct rf_serve
             (strcmp(s->key, "port") == 0 && !server_setting(name, s, &u->port, &u->port_from)) ||
             (strcmp(s->key, "cors") == 0 && !server_setting(name, s, &u->cors, &u->cors_from)) ||
             (strcmp(s->key, "max-body") == 0 &&
-             !server_setting(name, s, &u->max_body, &u->max_body_from))) {
+             !server_setting(name, s, &u->max_body, &u->max_body_from)) ||
+            (strcmp(s->key, "cache-dir") == 0 &&
+             !server_setting(name, s, &u->cache_dir, &u->cache_dir_from)) ||
+            (strcmp(s->key, "cache-max-gb") == 0 &&
+             !server_setting(name, s, &u->cache_max_gb, &u->cache_max_gb_from))) {
             return false;
         }
         if (strcmp(s->key, "model") == 0) {
@@ -979,6 +1000,7 @@ static const char usage_models[] =
     "                    [--alias NAME] [--draft DRAFTER [--draft-n N] [--draft-p-min P] | "
     "--no-draft]\n"
     "                    [--mmproj MMPROJ | --no-mmproj] [--image-max-tokens N]\n"
+    "                    [--cache-dir DIR [--cache-max-gb N]]\n"
     "                    [--max-body BYTES] [--cors ORIGIN]\n"
     "         the OpenAI API (/v1/chat/completions, /v1/completions, /v1/models) on\n"
     "         http://ADDR:N (default 127.0.0.1:8080), with a context of 131072 tokens and 2\n"

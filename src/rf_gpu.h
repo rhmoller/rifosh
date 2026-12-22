@@ -35,6 +35,14 @@ void rf_hip_latch(bool *ok, hipError_t err, const char *what);
 /* True when at least one HIP device is visible; says why on stderr when not. */
 [[nodiscard]] bool rf_gpu_available(void);
 
+struct rf_kvcache_io;
+
+/* Streams `bytes` between device memory and an NVMe KV-cache I/O stream in staging chunks. */
+[[nodiscard]] bool rf_gpu_save_device(struct rf_kvcache_io *io, const void *dev_ptr, size_t bytes,
+                                      hipStream_t stream);
+[[nodiscard]] bool rf_gpu_load_device(struct rf_kvcache_io *io, void *dev_ptr, size_t bytes,
+                                      hipStream_t stream);
+
 #ifdef __cplusplus
 }
 #endif

@@ -218,6 +218,9 @@ static inline bool dflash_drafts(const struct rf_qwen4_forward *f)
 /* Ensures f->sq's KV cache holds at least `need` rows (up to max_context). */
 [[nodiscard]] bool rf_qwen4_ensure_kv(struct rf_qwen4_forward *f, uint32_t need);
 
+/* Catches up the MTP drafter to f->sq->pos and synchronizes the stream. */
+void rf_qwen4_mtp_catch_up(struct rf_qwen4_forward *f);
+
 /* Notes a failed call (what: its text) on stderr and fails f's current sequence: every later
  * LAUNCH is skipped, and the call in progress returns false. */
 #define LAUNCH(f, expr) rf_hip_latch(&(f)->sq->ok, (f)->sq->ok ? (expr) : hipSuccess, #expr)

@@ -200,4 +200,12 @@ enum {
 [[nodiscard]] uint32_t rf_nemochonk_forward_saved(const struct rf_nemochonk_forward *f,
                                                   uint32_t snapshot);
 
+struct rf_kvcache_io;
+
+/* Serializes or restores the current sequence's KV caches, GDP state, and MTP drafter state. */
+[[nodiscard]] bool rf_nemochonk_forward_save_state(struct rf_nemochonk_forward *f,
+                                                   struct rf_kvcache_io *io);
+[[nodiscard]] bool rf_nemochonk_forward_load_state(struct rf_nemochonk_forward *f,
+                                                   struct rf_kvcache_io *io, uint32_t *pos_out);
+
 #endif

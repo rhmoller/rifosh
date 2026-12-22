@@ -185,6 +185,16 @@ static bool clone(void *impl, uint32_t from)
     return rf_qwen4_forward_clone(of(impl)->f, from);
 }
 
+static bool save_state(void *impl, struct rf_kvcache_io *io)
+{
+    return rf_qwen4_forward_save_state(of(impl)->f, io);
+}
+
+static bool load_state(void *impl, struct rf_kvcache_io *io, uint32_t *pos_out)
+{
+    return rf_qwen4_forward_load_state(of(impl)->f, io, pos_out);
+}
+
 static bool encode_image(void *impl, const struct rf_image_rgb *img, rf_encode_progress_fn progress,
                          void *ctx, struct rf_vision_image *out, bool *cancelled)
 {
@@ -289,4 +299,6 @@ const struct rf_engine_model rf_engine_qwen4 = {
     .encode_image = encode_image,
     .encode_video_pair = encode_video_pair,
     .prefill_chunks = prefill_chunks,
+    .save_state = save_state,
+    .load_state = load_state,
 };

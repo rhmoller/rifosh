@@ -799,6 +799,16 @@ launches a token), is kept in [the entry](2026-12-11-architecture-leftovers.md#4
   `rf_server.c` (4 files) along internal boundaries, removed `g_quiet`/`g_cors` globals, and
   isolated `s->busy->failures` across concurrent `GET` requests in `serve_others()`.
   [Entry](2026-12-22-vgpr-video-modularity.md).
+- **NVMe / disk KV+state cache persistence (`--cache-dir`, `--cache-max-gb`)**: added
+  `rf_kvcache.{h,c}` (atomic `RFKV0001` store, model+draft SHA-256 fingerprinting, 128-bit
+  streaming integrity verification, LRU eviction, corrupt-file auto-unlink) and chunked GPU
+  streaming (`rf_gpu_save_device` / `rf_gpu_load_device`) across all five model families
+  (NemoChonk+MTP, Qwen4+MTP/DFlash2, Muse+DFlash2, Inkling+DSpark, Toy), persisting
+  `RF_SNAPSHOT_HEAD`/`RF_SNAPSHOT_REPLY` checkpoints as well as evicted and unloaded slots.
+  On NemoChonk-95B (`14,258` tokens, `187 MiB`), saves take `0.05 s` (`3.7 GB/s`) and
+  cold-restart restore takes `0.08 s` (`2.3 GB/s`), cutting Turn-2 prompt time from
+  `16.90 s → 0.21 s` (`80×`) with bit-exact greedy parity.
+  [Entry](2026-12-22-kvcache.md).
 
 ## Next
 

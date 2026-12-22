@@ -7,6 +7,7 @@
 #include "rf_inkling_draft_ops.h"
 #include "rf_inkling_forward.h"
 #include "rf_inkling_model.h"
+#include "rf_kvcache.h"
 #include "rf_loader.h"
 #include "rf_ops.h"
 #include "rf_quant.h"
@@ -553,6 +554,65 @@ bool rf_inkling_draft_seek(struct rf_inkling_draft *d, uint32_t pos)
 uint32_t rf_inkling_draft_position(const struct rf_inkling_draft *d)
 {
     return d->pos;
+}
+
+struct inkling_draft_state_hdr {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t pos;
+};
+
+static constexpr uint32_t inkling_draft_magic = 0x49444B56u; /* "IDKV" */
+
+bool rf_inkling_draft_save_state(struct rf_inkling_draft *d, struct rf_kvcache_io *io)
+{
+    if (d == nullptr || io == nullptr) {
+        return false;
+    }
+    const struct inkling_draft_state_hdr hdr = {
+        .magic = inkling_draft_magic, .version = 1u, .pos = d->pos};
+    if (!rf_kvcache_write(io, &hdr, sizeof hdr) ||
+        !rf_gpu_save_device(io, d->f_rnn, RF_INKLING_HIDDEN * sizeof(float), d->stream)) {
+        return false;
+    }
+    const size_t bytes = (size_t)d->pos * RF_INKLING_KV_WIDTH * sizeof(uint16_t);
+    for (int i = 0; i < RF_INKLING_DRAFT_LAYERS; i++) {
+        if (!rf_gpu_save_device(io, d->k_cache[i], bytes, d->stream) ||
+            !rf_gpu_save_device(io, d->v_cache[i], bytes, d->stream)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool rf_inkling_draft_load_state(struct rf_inkling_draft *d, struct rf_kvcache_io *io,
+                                 uint32_t *pos_out)
+{
+    if (d == nullptr || io == nullptr || pos_out == nullptr) {
+        return false;
+    }
+    struct inkling_draft_state_hdr hdr = {0};
+    if (!rf_kvcache_read(io, &hdr, sizeof hdr) || hdr.magic != inkling_draft_magic ||
+        hdr.version != 1u || hdr.pos > d->max_context) {
+        return false;
+    }
+    rf_inkling_draft_reset(d);
+    if ((hdr.pos > 0 && !ensure_kv_cap(d, hdr.pos)) ||
+        !rf_gpu_load_device(io, d->f_rnn, RF_INKLING_HIDDEN * sizeof(float), d->stream)) {
+        rf_inkling_draft_reset(d);
+        return false;
+    }
+    const size_t bytes = (size_t)hdr.pos * RF_INKLING_KV_WIDTH * sizeof(uint16_t);
+    for (int i = 0; i < RF_INKLING_DRAFT_LAYERS; i++) {
+        if (!rf_gpu_load_device(io, d->k_cache[i], bytes, d->stream) ||
+            !rf_gpu_load_device(io, d->v_cache[i], bytes, d->stream)) {
+            rf_inkling_draft_reset(d);
+            return false;
+        }
+    }
+    d->pos = hdr.pos;
+    *pos_out = hdr.pos;
+    return true;
 }
 
 /* y (tokens x w->rows, dense) = w x (tokens x w->k, dense). */

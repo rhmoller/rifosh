@@ -102,4 +102,12 @@ enum {
 [[nodiscard]] bool rf_inkling_draft_block(struct rf_inkling_draft *d, int32_t anchor, uint32_t n,
                                           float p_min, int32_t *drafts, uint32_t *made);
 
+struct rf_kvcache_io;
+
+/* Serializes or restores the drafter's KV caches and Markov context feature. */
+[[nodiscard]] bool rf_inkling_draft_save_state(struct rf_inkling_draft *d,
+                                               struct rf_kvcache_io *io);
+[[nodiscard]] bool rf_inkling_draft_load_state(struct rf_inkling_draft *d, struct rf_kvcache_io *io,
+                                               uint32_t *pos_out);
+
 #endif

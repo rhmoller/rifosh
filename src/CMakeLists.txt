@@ -18,6 +18,7 @@ add_library(rifosh_core STATIC
     rf_http.c
     rf_image.c
     rf_json.c
+    rf_kvcache.c
     rf_lookup.c
     rf_moe.c
     rf_quant.c

@@ -6,6 +6,7 @@
 
 #include "rf_chat_constraint.h"
 #include "rf_engine.h"
+#include "rf_kvcache.h"
 #include "rf_sample.h"
 #include "rf_sha256.h"
 #include "rf_spec.h"
@@ -131,6 +132,155 @@ static void cache_store_prefix(struct cache *dst, const struct model *m, uint32_
     cache_store_spans(dst, m, n);
 }
 
+static bool engine_save_cb(void *ctx, struct rf_kvcache_io *io)
+{
+    return rf_engine_save_state(ctx, io);
+}
+
+static void save_slot_to_disk(const struct server *s, struct model *m, uint32_t slot)
+{
+    if (s->o->cache_dir == nullptr || !m->loaded || !m->e.state_io || m->caches == nullptr ||
+        slot >= m->e.sequences) {
+        return;
+    }
+    const struct cache *c = &m->caches[slot];
+    if (c->n < s->kvcache_min_tokens || !rf_engine_use(&m->e, slot) ||
+        rf_engine_position(&m->e) != c->n) {
+        return;
+    }
+    struct rf_kvcache_span *spans = c->n_images > 0 ? malloc(c->n_images * sizeof *spans) : nullptr;
+    if (c->n_images > 0 && spans == nullptr) {
+        return;
+    }
+    for (size_t i = 0; i < c->n_images; i++) {
+        spans[i].start = c->images[i].start;
+        spans[i].count = c->images[i].count;
+        memcpy(spans[i].sha256, c->images[i].sha256, RF_SHA256_BYTES);
+    }
+    const double t0 = rf_srv_now();
+    uint64_t written = 0;
+    const bool ok =
+        rf_kvcache_save(s->o->cache_dir, s->o->cache_max_bytes, m->fingerprint, c->tokens, c->n,
+                        spans, c->n_images, engine_save_cb, &m->e, &written);
+    free(spans);
+    if (ok) {
+        rf_srv_say(s, "cache %u: saved %u tokens to disk (%.1f MiB in %.2f s)", slot, c->n,
+                   (double)written / (1024.0 * 1024.0), rf_srv_now() - t0);
+    }
+}
+
+static void save_prefix_to_disk(const struct server *s, struct model *m, uint32_t slot,
+                                uint32_t pos)
+{
+    if (s->o->cache_dir == nullptr || !m->loaded || !m->e.state_io || pos < s->kvcache_min_tokens ||
+        rf_engine_position(&m->e) != pos) {
+        return;
+    }
+    size_t n_spans = 0;
+    for (size_t i = 0; i < m->n_req_images; i++) {
+        if (m->req_images[i].span.start + m->req_images[i].span.count <= pos) {
+            n_spans++;
+        }
+    }
+    struct rf_kvcache_span *spans = n_spans > 0 ? malloc(n_spans * sizeof *spans) : nullptr;
+    if (n_spans > 0 && spans == nullptr) {
+        return;
+    }
+    size_t k = 0;
+    for (size_t i = 0; i < m->n_req_images && k < n_spans; i++) {
+        if (m->req_images[i].span.start + m->req_images[i].span.count <= pos) {
+            spans[k].start = m->req_images[i].span.start;
+            spans[k].count = m->req_images[i].span.count;
+            memcpy(spans[k].sha256, m->req_images[i].span.sha256, RF_SHA256_BYTES);
+            k++;
+        }
+    }
+    const double t0 = rf_srv_now();
+    uint64_t written = 0;
+    const bool ok = rf_kvcache_save(s->o->cache_dir, s->o->cache_max_bytes, m->fingerprint, m->seq,
+                                    pos, spans, k, engine_save_cb, &m->e, &written);
+    free(spans);
+    if (ok) {
+        rf_srv_say(s, "cache %u: saved checkpoint %u tokens to disk (%.1f MiB in %.2f s)", slot,
+                   pos, (double)written / (1024.0 * 1024.0), rf_srv_now() - t0);
+    }
+}
+
+void rf_srv_save_model_to_disk(const struct server *s, struct model *m)
+{
+    if (s->o->cache_dir == nullptr || !m->loaded || !m->e.state_io || m->caches == nullptr) {
+        return;
+    }
+    for (uint32_t i = 0; i < m->n_slots; i++) {
+        save_slot_to_disk(s, m, i);
+    }
+    if (m->base_slot != UINT32_MAX) {
+        save_slot_to_disk(s, m, m->base_slot);
+    }
+}
+
+struct disk_load_ctx {
+    struct server *s;
+    uint32_t slot;
+};
+
+// cppcheck-suppress constParameterCallback ; an rf_kvcache_load_fn
+static bool disk_load_cb(void *ctx, struct rf_kvcache_io *io, uint32_t *pos_out)
+{
+    const struct disk_load_ctx *lc = ctx;
+    struct server *s = lc->s;
+    save_slot_to_disk(s, s->m, lc->slot);
+    if (!rf_engine_use(&s->m->e, lc->slot)) {
+        return false;
+    }
+    return rf_engine_load_state(&s->m->e, io, pos_out);
+}
+
+/* Attempts to restore a longer prefix from NVMe cache into `target_slot`. Returns > 0 on hit,
+ * 0 on miss, or UINT32_MAX if a corrupt candidate failed mid-load (leaving target_slot reset). */
+static uint32_t try_restore_from_disk(struct server *s, uint32_t target_slot, uint32_t n_prompt,
+                                      uint32_t min_tokens)
+{
+    struct model *m = s->m;
+    if (s->o->cache_dir == nullptr || !m->e.state_io || n_prompt <= min_tokens + 1u) {
+        return 0;
+    }
+    struct rf_kvcache_span *spans =
+        m->n_req_images > 0 ? malloc(m->n_req_images * sizeof *spans) : nullptr;
+    if (m->n_req_images > 0 && spans == nullptr) {
+        return 0;
+    }
+    for (size_t i = 0; i < m->n_req_images; i++) {
+        spans[i].start = m->req_images[i].span.start;
+        spans[i].count = m->req_images[i].span.count;
+        memcpy(spans[i].sha256, m->req_images[i].span.sha256, RF_SHA256_BYTES);
+    }
+    struct disk_load_ctx lc = {.s = s, .slot = target_slot};
+    uint32_t restored = 0;
+    const double t0 = rf_srv_now();
+    const bool ok =
+        rf_kvcache_restore_best(s->o->cache_dir, m->fingerprint, m->seq, n_prompt, spans,
+                                m->n_req_images, min_tokens, disk_load_cb, &lc, &restored);
+    free(spans);
+    if (!ok) {
+        m->caches[target_slot].n = 0;
+        m->caches[target_slot].n_images = 0;
+        if (rf_engine_use(&m->e, target_slot)) {
+            (void)rf_engine_reset(&m->e);
+        }
+        rf_srv_say(s, "cache %u: disk restore failed (corrupted cache removed)", target_slot);
+        return UINT32_MAX;
+    }
+    if (restored > 0) {
+        s->cache = &m->caches[target_slot];
+        s->cache->used = ++s->clock;
+        cache_store_prefix(s->cache, m, restored);
+        rf_srv_say(s, "cache %u: restored %u tokens from disk in %.2f s", target_slot, restored,
+                   rf_srv_now() - t0);
+    }
+    return restored;
+}
+
 /* Turn-boundary snapshots (a 3-slot rolling ring alongside RF_SNAPSHOT_HEAD). */
 static const enum rf_engine_snapshot turn_snaps[3] = {
     RF_SNAPSHOT_REPLY,
@@ -244,6 +394,7 @@ static uint32_t start_conversation(struct server *s, uint32_t oldest, uint32_t d
         return UINT32_MAX;
     }
     if (s->cache->n > 0) {
+        save_slot_to_disk(s, s->m, oldest);
         rf_srv_say(s, "cache %u: starts over (it held %u tokens)", oldest, s->cache->n);
     }
     s->cache->n = 0;
@@ -334,6 +485,61 @@ static void log_divergence(const struct server *s, uint32_t slot, uint32_t same,
                pr);
 }
 
+struct slot_match {
+    uint32_t best;
+    uint32_t from;
+    int best_snap;
+    bool best_older;
+    uint32_t oldest;
+    uint32_t donor;
+    int donor_snap;
+    uint32_t fork_pos;
+    uint32_t closest;
+    uint32_t closest_same;
+};
+
+static struct slot_match scan_in_memory_slots(struct server *s, uint32_t n_prompt)
+{
+    struct slot_match m = {.best_snap = -1, .donor_snap = -1, .closest = UINT32_MAX};
+    for (uint32_t i = 0; i < s->m->n_slots; i++) {
+        const struct cache *c = &s->m->caches[i];
+        const uint32_t same = common_prefix(c, s->m, n_prompt);
+        if (c->n > 0 && (m.closest == UINT32_MAX || same > m.closest_same)) {
+            m.closest = i;
+            m.closest_same = same;
+        }
+        int snap = -1;
+        bool older = false;
+        const uint32_t here = usable(s, i, n_prompt, &snap, &older);
+        if (here > m.from) {
+            m.best = i;
+            m.from = here;
+            m.best_snap = snap;
+            m.best_older = older;
+        }
+        int fsnap = -1;
+        const uint32_t its_fork = fork_of(s, i, n_prompt, &fsnap);
+        if (its_fork > m.fork_pos) {
+            m.donor = i;
+            m.donor_snap = fsnap;
+            m.fork_pos = its_fork;
+        }
+        if (c->used < s->m->caches[m.oldest].used) {
+            m.oldest = i;
+        }
+    }
+    if (s->m->base_slot != UINT32_MAX) {
+        int bsnap = -1;
+        const uint32_t base_fork = fork_of(s, s->m->base_slot, n_prompt, &bsnap);
+        if (base_fork > m.fork_pos) {
+            m.donor = s->m->base_slot;
+            m.donor_snap = bsnap;
+            m.fork_pos = base_fork;
+        }
+    }
+    return m;
+}
+
 /*
  * The cache the prompt goes on from furthest, or else the one used longest ago (an empty one
  * first), which starts over: s->cache, and its sequence the engine's current one. The position
@@ -341,77 +547,45 @@ static void log_divergence(const struct server *s, uint32_t slot, uint32_t same,
  */
 static uint32_t reuse_or_reset(struct server *s, uint32_t n_prompt)
 {
-    uint32_t best = 0;
-    uint32_t from = 0;
-    int best_snap = -1;
-    bool best_older = false;
-    uint32_t oldest = 0;
-    uint32_t donor = 0;
-    int donor_snap = -1;
-    uint32_t fork_pos = 0;
-    uint32_t closest = UINT32_MAX;
-    uint32_t closest_same = 0;
-    for (uint32_t i = 0; i < s->m->n_slots; i++) {
-        const struct cache *c = &s->m->caches[i];
-        const uint32_t same = common_prefix(c, s->m, n_prompt);
-        if (c->n > 0 && (closest == UINT32_MAX || same > closest_same)) {
-            closest = i;
-            closest_same = same;
-        }
-        int snap = -1;
-        bool older = false;
-        const uint32_t here = usable(s, i, n_prompt, &snap, &older);
-        if (here > from) {
-            best = i;
-            from = here;
-            best_snap = snap;
-            best_older = older;
-        }
-        int fsnap = -1;
-        const uint32_t its_fork = fork_of(s, i, n_prompt, &fsnap);
-        if (its_fork > fork_pos) {
-            donor = i;
-            donor_snap = fsnap;
-            fork_pos = its_fork;
-        }
-        if (c->used < s->m->caches[oldest].used) {
-            oldest = i;
-        }
-    }
-    if (s->m->base_slot != UINT32_MAX) {
-        int bsnap = -1;
-        const uint32_t base_fork = fork_of(s, s->m->base_slot, n_prompt, &bsnap);
-        if (base_fork > fork_pos) {
-            donor = s->m->base_slot;
-            donor_snap = bsnap;
-            fork_pos = base_fork;
-        }
-    }
+    struct slot_match m = scan_in_memory_slots(s, n_prompt);
     /* When matching an earlier turn snapshot (before slot `best`'s latest turn) and another slot
      * is available, fork into `oldest` so `best`'s longer conversation stays resident. */
-    if (from > 0 && best_older && oldest != best && fork_pos >= from) {
-        from = 0;
+    if (m.from > 0 && m.best_older && m.oldest != m.best && m.fork_pos >= m.from) {
+        m.from = 0;
     }
-    s->m->caches[from > 0 ? best : oldest].used = ++s->clock;
-    if (from == 0) {
-        if (closest != UINT32_MAX) {
-            log_divergence(s, closest, closest_same, n_prompt);
+    const uint32_t in_mem_best = m.from > m.fork_pos ? m.from : m.fork_pos;
+    const uint32_t disk_pos = try_restore_from_disk(s, m.oldest, n_prompt, in_mem_best);
+    if (disk_pos > 0 && disk_pos != UINT32_MAX) {
+        return disk_pos;
+    }
+    if (disk_pos == UINT32_MAX) {
+        if (m.oldest == m.best) {
+            m.from = 0;
         }
-        return start_conversation(s, oldest, donor, donor_snap, fork_pos);
+        if (m.oldest == m.donor) {
+            m.fork_pos = 0;
+        }
     }
-    s->cache = &s->m->caches[best];
-    if (!rf_engine_use(&s->m->e, best)) {
+    s->m->caches[m.from > 0 ? m.best : m.oldest].used = ++s->clock;
+    if (m.from == 0) {
+        if (m.closest != UINT32_MAX) {
+            log_divergence(s, m.closest, m.closest_same, n_prompt);
+        }
+        return start_conversation(s, m.oldest, m.donor, m.donor_snap, m.fork_pos);
+    }
+    s->cache = &s->m->caches[m.best];
+    if (!rf_engine_use(&s->m->e, m.best)) {
         return UINT32_MAX;
     }
-    if (best_snap < 0) {
-        return from;
+    if (m.best_snap < 0) {
+        return m.from;
     }
-    log_divergence(s, best, common_prefix(s->cache, s->m, n_prompt), n_prompt);
-    rf_srv_say(s, "cache %u: back to its snapshot at token %u of %u", best, from, s->cache->n);
-    if (rf_engine_restore(&s->m->e, (enum rf_engine_snapshot)best_snap)) {
-        s->cache->n = from;
-        cache_truncate_images(s->cache, from);
-        return from;
+    log_divergence(s, m.best, common_prefix(s->cache, s->m, n_prompt), n_prompt);
+    rf_srv_say(s, "cache %u: back to its snapshot at token %u of %u", m.best, m.from, s->cache->n);
+    if (rf_engine_restore(&s->m->e, (enum rf_engine_snapshot)m.best_snap)) {
+        s->cache->n = m.from;
+        cache_truncate_images(s->cache, m.from);
+        return m.from;
     }
     s->cache->n = 0;
     s->cache->n_images = 0;
@@ -585,6 +759,15 @@ static bool pick_turn_snap(const struct rf_engine *e, uint32_t reply, enum rf_en
     return true;
 }
 
+static void maybe_save_checkpoint(const struct generation *g, uint32_t pos, bool stopped)
+{
+    const struct server *s = g->s;
+    const uint32_t save_thresh = s->kvcache_min_tokens < 2048u ? s->kvcache_min_tokens : 2048u;
+    if (!stopped && pos > g->n_reused && pos - g->n_reused >= save_thresh) {
+        save_prefix_to_disk(s, s->m, (uint32_t)(s->cache - s->m->caches), pos);
+    }
+}
+
 static uint32_t save_points(struct generation *g, uint32_t from, bool *stopped)
 {
     struct server *s = g->s;
@@ -614,13 +797,16 @@ static uint32_t save_points(struct generation *g, uint32_t from, bool *stopped)
         }
         if (!*stopped) {
             pin_shared_base(s, head);
+            maybe_save_checkpoint(g, head, *stopped);
         }
     }
     enum rf_engine_snapshot turn_slot = RF_SNAPSHOT_REPLY;
     if (!*stopped && reply < g->n_prompt && reply > 0 && reply >= from &&
-        pick_turn_snap(&s->m->e, reply, &turn_slot) &&
-        !save_one(g, &from, reply, turn_slot, stopped)) {
-        return UINT32_MAX;
+        pick_turn_snap(&s->m->e, reply, &turn_slot)) {
+        if (!save_one(g, &from, reply, turn_slot, stopped)) {
+            return UINT32_MAX;
+        }
+        maybe_save_checkpoint(g, reply, *stopped);
     }
     return from;
 }
@@ -822,6 +1008,10 @@ bool rf_srv_generate(struct generation *g)
         return ok;
     }
     cache_save(s->cache, s->m, pos);
+    const uint32_t save_thresh = s->kvcache_min_tokens < 2048u ? s->kvcache_min_tokens : 2048u;
+    if (!stopped && g->n_prompt > g->n_reused && g->n_prompt - g->n_reused >= save_thresh) {
+        save_slot_to_disk(s, s->m, (uint32_t)(s->cache - s->m->caches));
+    }
     return true;
 }
 

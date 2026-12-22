@@ -52,8 +52,10 @@ struct rf_serve_options {
     /* the origin whose web pages may call ("*": any), with the CORS headers that let them;
      * null: none, and a request that names an Origin (a page's) is refused with a 403 */
     const char *cors;
-    size_t max_body; /* max HTTP request body in bytes; 0: default (32 MiB) */
-    bool quiet;      /* no log on stderr */
+    const char *cache_dir;    /* optional NVMe KV+state cache directory; null disables */
+    uint64_t cache_max_bytes; /* disk cache budget in bytes; 0: default (32 GiB) */
+    size_t max_body;          /* max HTTP request body in bytes; 0: default (32 MiB) */
+    bool quiet;               /* no log on stderr */
 };
 
 /* Serves until SIGINT or SIGTERM. Returns the process exit status. */

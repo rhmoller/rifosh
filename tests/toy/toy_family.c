@@ -13,6 +13,7 @@
 #include "rf_engine_model.h"
 #include "rf_gguf.h"
 #include "rf_image.h"
+#include "rf_kvcache.h"
 #include "rf_spec.h"
 #include "rf_tokenizer.h"
 #include "rf_video.h"
@@ -603,6 +604,34 @@ static bool clone(void *impl, uint32_t from)
     return true;
 }
 
+static bool save_state(void *impl, struct rf_kvcache_io *io)
+{
+    const struct sequence *q = of(impl)->seq;
+    if (q->failed) {
+        return false;
+    }
+    return rf_kvcache_write(io, &q->n, sizeof q->n) &&
+           (q->n == 0 || rf_kvcache_write(io, q->tokens, (size_t)q->n * sizeof *q->tokens));
+}
+
+static bool load_state(void *impl, struct rf_kvcache_io *io, uint32_t *pos_out)
+{
+    struct toy *k = of(impl);
+    struct sequence *q = k->seq;
+    uint32_t n = 0;
+    if (!rf_kvcache_read(io, &n, sizeof n) || n > k->context) {
+        return false;
+    }
+    start_over(q);
+    if (n > 0 && !rf_kvcache_read(io, q->tokens, (size_t)n * sizeof *q->tokens)) {
+        start_over(q);
+        return false;
+    }
+    q->n = n;
+    *pos_out = n;
+    return true;
+}
+
 /* ---------------------------------------------------------------- opening */
 
 static uint32_t from_environment(const char *name)
@@ -801,4 +830,6 @@ const struct rf_engine_model toy_family = {
     .encode_image = encode_image,
     .encode_video_pair = encode_video_pair,
     .prefill_chunks = prefill_chunks,
+    .save_state = save_state,
+    .load_state = load_state,
 };

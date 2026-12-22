@@ -131,7 +131,9 @@ grow toward the full 131072 footprint (~4.0 GiB on Qwen4+MTP, ~6.3 GiB on Inklin
   tools warm even after active slots are evicted, and branching from an earlier turn forks into
   a free slot without evicting the longer conversation. Responses report
   `usage.prompt_tokens_details.cached_tokens`, and cache misses log the divergence offset and
-  tokens to stderr.
+  tokens to stderr. Pass `--cache-dir DIR` (and optional `--cache-max-gb N`, default 32 GiB)
+  to persist KV caches and recurrent states across slot evictions, model unloads, and server
+  restarts (all four model families + drafters).
 - **Responsive prefill & cancellation**: long prefills and vision encodes run in chunks,
   answering `GET` requests, emitting `: prefill done/total` SSE progress comments, and stopping
   promptly if the client disconnects (keeping the already-prefilled prefix in cache).
@@ -151,6 +153,7 @@ grow toward the full 131072 footprint (~4.0 GiB on Qwen4+MTP, ~6.3 GiB on Inklin
 | `--draft-n N`, `--draft-p-min P` | model default | Max draft length (up to 15) and probability threshold |
 | `--mmproj FILE`, `--no-mmproj` | none | Vision projector GGUF (`inkling2v`, `pixtral`, `qwen3vl_merger`, or `muse_glimmer`) |
 | `--image-max-tokens N` | model default | Vision token budget per image |
+| `--cache-dir DIR`, `--cache-max-gb N` | disabled, `32` | Persist KV+recurrent state cache to disk (NVMe) with LRU budget in GiB |
 | `--max-body BYTES` | `32 MiB` | Max HTTP request body size |
 | `--cors ORIGIN` | disabled | Allow browser requests from `ORIGIN` (or `*`) |
 

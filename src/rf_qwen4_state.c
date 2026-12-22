@@ -11,6 +11,7 @@
 #include "rf_dflash_ops.h"
 #include "rf_gpu.h"
 #include "rf_kernels.h"
+#include "rf_kvcache.h"
 #include "rf_ops.h"
 #include "rf_qwen4.h"
 #include "rf_qwen4_dflash.h"
@@ -614,4 +615,156 @@ bool rf_qwen4_forward_use(struct rf_qwen4_forward *f, uint32_t sequence)
 uint32_t rf_qwen4_forward_sequences(const struct rf_qwen4_forward *f)
 {
     return f->n_seqs;
+}
+
+struct qwen4_state_hdr {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t pos;
+    uint32_t rope_pos;
+    uint32_t has_mrope;
+    uint32_t drafter_kind; /* 0: none, 1: MTP, 2: DFlash2 */
+};
+
+static constexpr uint32_t qwen4_state_magic = 0x51344B56u; /* "Q4KV" */
+
+static uint32_t qwen4_drafter_kind(const struct rf_qwen4_forward *f)
+{
+    if (mtp_drafts(f)) {
+        return 1u;
+    }
+    if (dflash_drafts(f)) {
+        return 2u;
+    }
+    return 0u;
+}
+
+static bool qwen4_io_device(struct rf_kvcache_io *io, void *ptr, size_t bytes, hipStream_t stream,
+                            bool save)
+{
+    return save ? rf_gpu_save_device(io, ptr, bytes, stream)
+                : rf_gpu_load_device(io, ptr, bytes, stream);
+}
+
+static bool qwen4_io_recurrent(struct rf_qwen4_forward *f, struct rf_kvcache_io *io,
+                               struct sequence *q, uint32_t slot, bool save)
+{
+    for (int il = 0; il < RF_QWEN4_LAYERS; il++) {
+        if (f->m->layers[il].attention) {
+            continue;
+        }
+        float *conv = q->conv_history[il] + (size_t)slot * CONV_STATE;
+        float *ssm = q->ssm_state[il] + (size_t)slot * SSM_STATE;
+        if (!qwen4_io_device(io, conv, CONV_STATE * sizeof(float), f->stream, save) ||
+            !qwen4_io_device(io, ssm, SSM_STATE * sizeof(float), f->stream, save)) {
+            return false;
+        }
+    }
+    const size_t ple_floats = (size_t)WIDTH * RF_QWEN4_PLE_HISTORY;
+    float *ple = q->ple_history + (size_t)slot * ple_floats;
+    return qwen4_io_device(io, ple, ple_floats * sizeof(float), f->stream, save);
+}
+
+static bool qwen4_io_attn_layer(struct rf_qwen4_forward *f, struct rf_kvcache_io *io,
+                                struct sequence *q, int il, uint32_t pos, bool save)
+{
+    const size_t kv_bytes = (size_t)pos * KV_WIDTH * sizeof(uint16_t);
+    const size_t idx_bytes = (size_t)pos * IDX_DIM * sizeof(uint16_t);
+    const size_t pool_bytes = (size_t)(pos / RF_QWEN4_KPOOL) * IDX_DIM * sizeof(uint16_t);
+    return qwen4_io_device(io, q->k_cache[il], kv_bytes, f->stream, save) &&
+           qwen4_io_device(io, q->v_cache[il], kv_bytes, f->stream, save) &&
+           qwen4_io_device(io, q->idx_raw[il], idx_bytes, f->stream, save) &&
+           qwen4_io_device(io, q->idx_pooled[il], pool_bytes, f->stream, save);
+}
+
+static bool qwen4_io_body(struct rf_qwen4_forward *f, struct rf_kvcache_io *io, struct sequence *q,
+                          uint32_t pos, uint32_t slot, bool save)
+{
+    const size_t tok_bytes = (size_t)pos * sizeof *q->tokens;
+    const size_t mpos_bytes = (size_t)pos * sizeof *q->slot_mpos;
+    if (pos > 0) {
+        const bool host_ok = save ? (rf_kvcache_write(io, q->tokens, tok_bytes) &&
+                                     rf_kvcache_write(io, q->slot_mpos, mpos_bytes))
+                                  : (rf_kvcache_read(io, q->tokens, tok_bytes) &&
+                                     rf_kvcache_read(io, q->slot_mpos, mpos_bytes));
+        if (!host_ok) {
+            return false;
+        }
+    }
+    if (!qwen4_io_recurrent(f, io, q, slot, save)) {
+        return false;
+    }
+    for (int il = 0; il < RF_QWEN4_LAYERS; il++) {
+        if (f->m->layers[il].attention && !qwen4_io_attn_layer(f, io, q, il, pos, save)) {
+            return false;
+        }
+    }
+    if (mtp_drafts(f)) {
+        if (!qwen4_io_device(io, q->h_rows, WIDTH * sizeof(float), f->stream, save) ||
+            !qwen4_io_attn_layer(f, io, q, MTP, pos, save)) {
+            return false;
+        }
+    } else if (dflash_drafts(f)) {
+        const size_t df_bytes = (size_t)pos * RF_QWEN4_DFLASH_KV * sizeof(uint16_t);
+        for (int il = 0; il < RF_QWEN4_DFLASH_LAYERS; il++) {
+            if (!qwen4_io_device(io, q->df_k[il], df_bytes, f->stream, save) ||
+                !qwen4_io_device(io, q->df_v[il], df_bytes, f->stream, save)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool rf_qwen4_forward_save_state(struct rf_qwen4_forward *f, struct rf_kvcache_io *io)
+{
+    struct sequence *q = f->sq;
+    if (!q->ok || io == nullptr) {
+        return false;
+    }
+    if (mtp_drafts(f)) {
+        rf_qwen4_mtp_catch_up(f);
+        if (!q->ok) {
+            return false;
+        }
+    }
+    const struct qwen4_state_hdr hdr = {
+        .magic = qwen4_state_magic,
+        .version = 1u,
+        .pos = q->pos,
+        .rope_pos = q->rope_pos,
+        .has_mrope = q->has_mrope ? 1u : 0u,
+        .drafter_kind = qwen4_drafter_kind(f),
+    };
+    return rf_kvcache_write(io, &hdr, sizeof hdr) && qwen4_io_body(f, io, q, q->pos, q->slot, true);
+}
+
+bool rf_qwen4_forward_load_state(struct rf_qwen4_forward *f, struct rf_kvcache_io *io,
+                                 uint32_t *pos_out)
+{
+    if (io == nullptr || pos_out == nullptr) {
+        return false;
+    }
+    struct qwen4_state_hdr hdr = {0};
+    if (!rf_kvcache_read(io, &hdr, sizeof hdr) || hdr.magic != qwen4_state_magic ||
+        hdr.version != 1u || hdr.pos > f->o.max_context ||
+        hdr.drafter_kind != qwen4_drafter_kind(f)) {
+        return false;
+    }
+    struct sequence *q = f->sq;
+    if (!rf_qwen4_forward_reset(f) || (hdr.pos > 0 && !rf_qwen4_ensure_kv(f, hdr.pos))) {
+        return false;
+    }
+    if (!qwen4_io_body(f, io, q, hdr.pos, 0u, false)) {
+        (void)rf_qwen4_forward_reset(f);
+        return false;
+    }
+    q->pos = hdr.pos;
+    q->rope_pos = hdr.rope_pos;
+    q->has_mrope = hdr.has_mrope != 0u;
+    q->mpos = mtp_drafts(f) ? hdr.pos : 0u;
+    q->slot = 0u;
+    q->rewindable = false;
+    *pos_out = hdr.pos;
+    return true;
 }

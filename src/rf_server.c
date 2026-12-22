@@ -12,6 +12,7 @@
 #include "rf_gguf.h"
 #include "rf_http.h"
 #include "rf_json.h"
+#include "rf_kvcache.h"
 #include "rf_sample.h"
 #include "rf_video.h"
 
@@ -900,8 +901,9 @@ static void model_ids(struct model *m)
 }
 
 /* What the server keeps for a loaded model, and its engine, let go. */
-static void unload_model(struct model *m)
+static void unload_model(const struct server *s, struct model *m)
 {
+    rf_srv_save_model_to_disk(s, m);
     rf_srv_clear_req_images(m);
     free(m->req_images);
     m->req_images = nullptr;
@@ -973,7 +975,7 @@ static bool load_model(struct server *s, struct model *m)
     for (struct model *k = longest_unused(s, m); !opened && k != nullptr;
          k = longest_unused(s, m)) {
         rf_srv_say(s, "rifosh: %s unloaded to make room for %s (%s)", k->id, m->id, error);
-        unload_model(k);
+        unload_model(s, k);
         opened = open_engine(s, m, error, sizeof error);
     }
     if (!opened) {
@@ -990,7 +992,7 @@ static bool load_model(struct server *s, struct model *m)
     if (m->caches == nullptr || m->cache_tokens == nullptr || m->seq == nullptr ||
         m->logits == nullptr || !rf_vocab_index_init(&m->vocab_index, &m->e.tokenizer)) {
         rf_srv_say(s, "rifosh: %s: out of memory", m->id);
-        unload_model(m);
+        unload_model(s, m);
         return false;
     }
     for (uint32_t i = 0; i < m->e.sequences; i++) {
@@ -1003,6 +1005,8 @@ static bool load_model(struct server *s, struct model *m)
         .reasoning = m->e.reasoning,
         .video_template = m->e.video ? m->e.video_template : RF_VIDEO_NONE,
     };
+    rf_kvcache_fingerprint(m->e.architecture, m->o->model, m->o->draft, m->e.o.llama_rounding,
+                           m->e.o.tier_top, m->e.o.tier_tail, m->fingerprint);
     m->loaded = true;
     const char *vision_tag = "";
     if (m->e.video) {
@@ -1048,6 +1052,17 @@ static const char *missing_model_file(const struct rf_serve_model *o)
 static bool start(struct server *s)
 {
     s->max_body = s->o->max_body > 0 ? s->o->max_body : MAX_BODY;
+    s->kvcache_min_tokens = RF_KVCACHE_MIN_TOKENS_DEFAULT;
+    const char *kv_min = getenv("RIFOSH_KVCACHE_MIN_TOKENS");
+    if (kv_min != nullptr && strtoul(kv_min, nullptr, 10) > 0) {
+        s->kvcache_min_tokens = (uint32_t)strtoul(kv_min, nullptr, 10);
+    }
+    if (s->o->cache_dir != nullptr) {
+        const uint64_t budget =
+            s->o->cache_max_bytes > 0 ? s->o->cache_max_bytes : RF_KVCACHE_DEFAULT_MAX_BYTES;
+        rf_srv_say(s, "rifosh: disk KV cache at %s (budget %.1f GiB)", s->o->cache_dir,
+                   (double)budget / (1024.0 * 1024.0 * 1024.0));
+    }
     const char *idle = getenv("RIFOSH_IDLE_SECONDS");
     s->idle_seconds = TIMEOUT_SECONDS;
     if (idle != nullptr && strtod(idle, nullptr) > 0.0) {
@@ -1086,7 +1101,7 @@ static bool start(struct server *s)
 static void stop(struct server *s)
 {
     for (size_t i = 0; s->models != nullptr && i < s->o->n_models; i++) {
-        unload_model(&s->models[i]);
+        unload_model(s, &s->models[i]);
     }
     free(s->models);
     s->models = nullptr;

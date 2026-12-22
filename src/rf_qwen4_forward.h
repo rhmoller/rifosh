@@ -204,4 +204,12 @@ enum {
 [[nodiscard]] bool rf_qwen4_forward_token(struct rf_qwen4_forward *f, int32_t token, float *logits,
                                           int32_t *argmax);
 
+struct rf_kvcache_io;
+
+/* Serializes or restores the current sequence's KV caches, recurrent states, and drafter state. */
+[[nodiscard]] bool rf_qwen4_forward_save_state(struct rf_qwen4_forward *f,
+                                               struct rf_kvcache_io *io);
+[[nodiscard]] bool rf_qwen4_forward_load_state(struct rf_qwen4_forward *f, struct rf_kvcache_io *io,
+                                               uint32_t *pos_out);
+
 #endif

@@ -15,6 +15,7 @@
 #include "rf_chat.h"
 #include "rf_gguf.h"
 #include "rf_image.h"
+#include "rf_kvcache.h"
 #include "rf_spec.h"
 #include "rf_tokenizer.h"
 #include "rf_video.h"
@@ -69,8 +70,9 @@ struct rf_engine_caps {
 
 struct rf_engine {
     /* read-only for the caller */
-    uint32_t vocab; /* token ids are below it; logits hold this many */
-    int32_t eos;    /* tokenizer.ggml.eos_token_id: the end of a completion */
+    const char *architecture; /* general.architecture of the loaded family */
+    uint32_t vocab;           /* token ids are below it; logits hold this many */
+    int32_t eos;              /* tokenizer.ggml.eos_token_id: the end of a completion */
     const struct rf_gguf *gguf;
     struct rf_tokenizer tokenizer;
     struct rf_chat_specials specials;
@@ -79,6 +81,7 @@ struct rf_engine {
      * many rows of logits; 0 if it may not (no drafter). */
     uint32_t sample_rows;
     bool snapshots; /* rf_engine_save keeps them */
+    bool state_io;  /* rf_engine_save_state / rf_engine_load_state supported */
     bool vision;    /* an mmproj is loaded: rf_engine_encode_image works */
     bool video;     /* mmproj loaded + family supports video: encode_video_pair works */
     enum rf_video_template video_template;
@@ -143,6 +146,11 @@ enum rf_engine_snapshot {
 /* Makes the current sequence a copy of sequence `from` (e->snapshots): its tokens, state and
  * snapshots. */
 [[nodiscard]] bool rf_engine_clone(struct rf_engine *e, uint32_t from);
+
+/* Serializes or restores the current sequence's KV cache and recurrent state (e->state_io). */
+[[nodiscard]] bool rf_engine_save_state(struct rf_engine *e, struct rf_kvcache_io *io);
+[[nodiscard]] bool rf_engine_load_state(struct rf_engine *e, struct rf_kvcache_io *io,
+                                        uint32_t *pos_out);
 
 /* n >= 1 tokens at the next positions, in as many passes as it takes; the last one's logits
  * (e->vocab floats) or argmax out, each if not null. */

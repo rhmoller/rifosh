@@ -19,6 +19,7 @@
 #include "rf_inkling_ops.h"
 #include "rf_inkling_spec.h"
 #include "rf_inkling_vision.h"
+#include "rf_kvcache.h"
 #include "rf_ops.h"
 #include "rf_quant.h"
 #include "rf_spec.h"
@@ -232,6 +233,37 @@ static bool clone(void *impl, uint32_t from)
             rf_inkling_draft_copy(k->live.d, k->drafts[from]));
 }
 
+static bool save_state(void *impl, struct rf_kvcache_io *io)
+{
+    const struct inkling *k = of(impl);
+    const uint8_t has_draft = k->live.d != nullptr ? 1u : 0u;
+    return rf_kvcache_write(io, &has_draft, sizeof has_draft) &&
+           rf_inkling_forward_save_state(k->live.f, io) &&
+           (k->live.d == nullptr || rf_inkling_draft_save_state(k->live.d, io));
+}
+
+static bool load_state(void *impl, struct rf_kvcache_io *io, uint32_t *pos_out)
+{
+    const struct inkling *k = of(impl);
+    uint8_t has_draft = 0;
+    uint32_t fwd_pos = 0;
+    if (!rf_kvcache_read(io, &has_draft, sizeof has_draft) ||
+        has_draft != (k->live.d != nullptr ? 1u : 0u) ||
+        !rf_inkling_forward_load_state(k->live.f, io, &fwd_pos)) {
+        return false;
+    }
+    if (k->live.d != nullptr) {
+        uint32_t draft_pos = 0;
+        if (!rf_inkling_draft_load_state(k->live.d, io, &draft_pos) || draft_pos != fwd_pos) {
+            (void)rf_inkling_forward_reset(k->live.f);
+            rf_inkling_draft_reset(k->live.d);
+            return false;
+        }
+    }
+    *pos_out = fwd_pos;
+    return true;
+}
+
 static bool encode_image(void *impl, const struct rf_image_rgb *img, rf_encode_progress_fn progress,
                          void *ctx, struct rf_vision_image *out, bool *cancelled)
 {
@@ -304,4 +336,6 @@ const struct rf_engine_model rf_engine_inkling = {
     .clone = clone,
     .encode_image = encode_image,
     .prefill_chunks = prefill_chunks,
+    .save_state = save_state,
+    .load_state = load_state,
 };

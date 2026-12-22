@@ -84,39 +84,78 @@ static void compress(uint32_t h[8], const uint8_t block[64])
     h[7] += t;
 }
 
-void rf_sha256(const uint8_t *data, size_t len, uint8_t out[RF_SHA256_BYTES])
+void rf_sha256_init(struct rf_sha256_ctx *ctx)
 {
-    uint32_t h[8] = {
-        0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
-        0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u,
+    *ctx = (struct rf_sha256_ctx){
+        .h =
+            {
+                0x6a09e667u,
+                0xbb67ae85u,
+                0x3c6ef372u,
+                0xa54ff53au,
+                0x510e527fu,
+                0x9b05688cu,
+                0x1f83d9abu,
+                0x5be0cd19u,
+            },
     };
+}
 
-    size_t off = 0;
-    while (len - off >= 64) {
-        compress(h, data + off);
-        off += 64;
+void rf_sha256_update(struct rf_sha256_ctx *ctx, const void *data, size_t len)
+{
+    const uint8_t *p = data;
+    ctx->total += (uint64_t)len;
+    if (ctx->used > 0) {
+        const size_t need = 64u - ctx->used;
+        const size_t take = len < need ? len : need;
+        memcpy(ctx->buf + ctx->used, p, take);
+        ctx->used += take;
+        p += take;
+        len -= take;
+        if (ctx->used == 64u) {
+            compress(ctx->h, ctx->buf);
+            ctx->used = 0;
+        }
     }
+    while (len >= 64u) {
+        compress(ctx->h, p);
+        p += 64u;
+        len -= 64u;
+    }
+    if (len > 0) {
+        memcpy(ctx->buf, p, len);
+        ctx->used = len;
+    }
+}
 
+void rf_sha256_final(struct rf_sha256_ctx *ctx, uint8_t out[RF_SHA256_BYTES])
+{
     uint8_t tail[128] = {0};
-    const size_t rem = len - off;
-    if (rem > 0) {
-        memcpy(tail, data + off, rem);
+    if (ctx->used > 0) {
+        memcpy(tail, ctx->buf, ctx->used);
     }
-    tail[rem] = 0x80u;
+    tail[ctx->used] = 0x80u;
 
-    const size_t pad_blocks = rem >= 56 ? 2 : 1;
-    const uint64_t bits = (uint64_t)len * 8u;
-    const size_t len_off = pad_blocks * 64 - 8;
-    for (size_t i = 0; i < 8; i++) {
+    const size_t pad_blocks = ctx->used >= 56u ? 2u : 1u;
+    const uint64_t bits = ctx->total * 8u;
+    const size_t len_off = pad_blocks * 64u - 8u;
+    for (size_t i = 0; i < 8u; i++) {
         tail[len_off + i] = (uint8_t)(bits >> (56u - 8u * i));
     }
 
-    compress(h, tail);
-    if (pad_blocks == 2) {
-        compress(h, tail + 64);
+    compress(ctx->h, tail);
+    if (pad_blocks == 2u) {
+        compress(ctx->h, tail + 64u);
     }
+    for (size_t i = 0; i < 8u; i++) {
+        store_be32(out + i * 4u, ctx->h[i]);
+    }
+}
 
-    for (size_t i = 0; i < 8; i++) {
-        store_be32(out + i * 4, h[i]);
-    }
+void rf_sha256(const uint8_t *data, size_t len, uint8_t out[RF_SHA256_BYTES])
+{
+    struct rf_sha256_ctx ctx;
+    rf_sha256_init(&ctx);
+    rf_sha256_update(&ctx, data, len);
+    rf_sha256_final(&ctx, out);
 }

@@ -1018,11 +1018,103 @@ def test_bpe_drift_and_min_p_defaults(binary, model):
         s.stop()
 
 
+def test_disk_kvcache(binary, model):
+    """
+    NVMe / disk KV+state cache persistence (--cache-dir, --cache-max-gb):
+    1. Evicting a 1-slot conversation saves it to disk; returning to it restores the prefix from
+       disk with exact greedy parity.
+    2. Stopping and restarting the server persists active slots to disk and restores them on the
+       first request after restart.
+    3. Corrupted .rfkv files are detected, removed, and recovered cleanly without failing the request.
+    4. Invalid --cache-max-gb values are rejected at CLI parse time.
+    """
+    # Invalid --cache-max-gb rejected.
+    bad = subprocess.run([binary, "serve", model, "--cache-max-gb", "0"],
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=15)
+    check(bad.returncode != 0, f"--cache-max-gb 0 rejected (rc={bad.returncode})")
+
+    with tempfile.TemporaryDirectory(prefix="rifosh-toy-kv-") as cache_dir:
+        env = dict(DRAFTER, RIFOSH_KVCACHE_MIN_TOKENS="8")
+        args = ("--cache-dir", cache_dir, "--cache-max-gb", "1")
+
+        # 1. Single slot: conversation A -> evicted by conversation B -> A returns from disk.
+        s = Server(binary, free_port(), model, model, slots=1, env=env, args=args)
+        try:
+            msgs_a = [user(say("alpha one"))]
+            ra1 = chat(s, msgs_a, reasoning_effort="none")
+            check(message_of(ra1).get("content") == "alpha one", "disk kv: A1 succeeds")
+            a1_held = ra1["usage"]["prompt_tokens"] + ra1["usage"]["completion_tokens"] - 1
+            msgs_a.append({"role": "assistant", "content": "alpha one"})
+
+            # Conversation B evicts A from the 1 in-memory slot (saving A to disk).
+            msgs_b = [user(say("beta one"))]
+            rb1 = chat(s, msgs_b, reasoning_effort="none")
+            check(message_of(rb1).get("content") == "beta one", "disk kv: B1 succeeds")
+            b1_held = rb1["usage"]["prompt_tokens"] + rb1["usage"]["completion_tokens"] - 1
+            msgs_b.append({"role": "assistant", "content": "beta one"})
+
+            # Return to A (turn 2): must restore A1 from disk!
+            msgs_a.append(user("ramble: continue alpha"))
+            ra2 = chat(s, msgs_a, reasoning_effort="none", max_tokens=20)
+            a2_text = message_of(ra2).get("content") or ""
+            check(cached(ra2) == a1_held and len(a2_text) > 0,
+                  f"disk kv: evicted A restored from disk ({cached(ra2)}/{a1_held} tokens)")
+        finally:
+            code, log1 = s.stop()
+        check(code == 0 and "saved " in log1 and "restored " in log1,
+              f"disk kv: first server stopped cleanly and logged save+restore")
+
+        # 2. Brand-new server restart: B2 restores B1 from disk (saved on eviction/shutdown).
+        s2 = Server(binary, free_port(), model, model, slots=1, env=env, args=args)
+        try:
+            msgs_b.append(user(say("beta two after restart")))
+            rb2 = chat(s2, msgs_b, reasoning_effort="none")
+            check(message_of(rb2).get("content") == "beta two after restart" and
+                  cached(rb2) == b1_held,
+                  f"disk kv: B2 restored across server restart ({cached(rb2)}/{b1_held} tokens)")
+
+            # Also verify A2 matches a cold baseline (exact greedy continuation parity).
+            s_cold = Server(binary, free_port(), model, model, slots=1, env=DRAFTER)
+            try:
+                ra2_cold = chat(s_cold, msgs_a, reasoning_effort="none", max_tokens=20)
+                check(message_of(ra2_cold).get("content") == a2_text,
+                      "disk kv: restored greedy continuation matches cold run byte-for-byte")
+            finally:
+                s_cold.stop()
+        finally:
+            code2, log2 = s2.stop()
+        check(code2 == 0 and "restored " in log2,
+              "disk kv: restarted server restored from disk and stopped cleanly")
+
+        # 3. Corrupt all .rfkv files on disk -> server detects corruption, removes file, succeeds.
+        rfkv_files = [os.path.join(cache_dir, fn) for fn in os.listdir(cache_dir)
+                      if fn.endswith(".rfkv")]
+        check(len(rfkv_files) >= 1, f"disk kv: expected saved .rfkv files, found {rfkv_files}")
+        for path in rfkv_files:
+            with open(path, "r+b") as f:
+                f.seek(-1, os.SEEK_END)
+                b = f.read(1)
+                f.seek(-1, os.SEEK_END)
+                f.write(bytes([b[0] ^ 0xFF]))
+
+        s3 = Server(binary, free_port(), model, model, slots=1, env=env, args=args)
+        try:
+            msgs_b2 = msgs_b[:-1] + [user(say("after corrupt"))]
+            rb_c = chat(s3, msgs_b2, reasoning_effort="none")
+            check(message_of(rb_c).get("content") == "after corrupt" and cached(rb_c) == 0,
+                  f"disk kv: corrupt cache recovers cleanly (cached={cached(rb_c)})")
+        finally:
+            code3, log3 = s3.stop()
+        check(code3 == 0 and "corrupted cache removed" in log3,
+              "disk kv: corruption logged and server stopped cleanly")
+
+
 def test_caches(binary, model):
     test_slots(binary, model)
     test_which_slot_gives_way(binary, model)
     test_shared_base_and_turn_forks(binary, model)
     test_bpe_drift_and_min_p_defaults(binary, model)
+    test_disk_kvcache(binary, model)
     test_limits(binary, model, model)
     test_limits(binary, model, None)
     test_snapshot_edges(binary, model, model)

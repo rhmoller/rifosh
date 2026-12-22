@@ -17,15 +17,20 @@
 
 #include "family_suite.h"
 #include "rf_engine.h"
+#include "rf_kvcache.h"
 #include "rf_sample.h"
+#include "rf_sha256.h"
 #include "rf_spec.h"
 #include "rf_test.h"
 #include "rf_tokenizer.h"
 
+#include <dirent.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 enum {
     STEPS = 40,
@@ -543,4 +548,99 @@ RF_TEST(a_failed_pass_costs_its_sequence_until_a_reset)
     RF_CHECK(got.n >= 1 && got.n < STEPS);
     (void)same_tokens(got.tokens, want, got.n < STEPS ? got.n : STEPS, "before the failure");
     must(rf_engine_reset(e), "reset");
+}
+
+static bool suite_save_cb(void *ctx, struct rf_kvcache_io *io)
+{
+    return rf_engine_save_state(ctx, io);
+}
+
+static bool suite_load_cb(void *ctx, struct rf_kvcache_io *io, uint32_t *pos_out)
+{
+    return rf_engine_load_state(ctx, io, pos_out);
+}
+
+static void remove_temp_kv_dir(const char *dir)
+{
+    DIR *d = opendir(dir);
+    if (d != nullptr) {
+        const struct dirent *de = nullptr;
+        while ((de = readdir(d)) != nullptr) {
+            if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) {
+                continue;
+            }
+            char full[512];
+            (void)snprintf(full, sizeof full, "%s/%s", dir, de->d_name);
+            (void)unlink(full);
+        }
+        (void)closedir(d);
+    }
+    (void)rmdir(dir);
+}
+
+/* NVMe state persistence: saving mid-sequence, resetting, and restoring reproduces exact plain
+ * and (when present) drafted continuation tokens. */
+RF_TEST(state_io_roundtrip_gives_the_same_tokens)
+{
+    const int32_t *want = reference();
+    struct rf_engine *e = engine();
+    RF_REQUIRE(e->state_io);
+
+    char dir[256];
+    (void)snprintf(dir, sizeof dir, "/tmp/rifosh-suite-kv-XXXXXX");
+    RF_REQUIRE(mkdtemp(dir) != nullptr);
+
+    must(rf_engine_use(e, 0), "use");
+    must(rf_engine_reset(e), "reset");
+    int32_t next = -1;
+    must(rf_engine_prefill(e, prompt, n_prompt, nullptr, &next), "prefill");
+    RF_CHECK_INT_EQ(next, want[0]);
+    const uint32_t split = 6;
+    follows(e, 0, split); /* sequence now holds prompt[0..n_prompt) + want[0..split) */
+
+    const uint32_t saved_n = n_prompt + split;
+    int32_t full_seq[PROMPT_MAX + STEPS];
+    memcpy(full_seq, prompt, (size_t)n_prompt * sizeof *full_seq);
+    memcpy(full_seq + n_prompt, want, (size_t)(split + 1) * sizeof *full_seq);
+
+    uint8_t fp[RF_SHA256_BYTES];
+    rf_kvcache_fingerprint(e->architecture, suite_family.model(),
+                           suite_family.draft != nullptr ? suite_family.draft() : nullptr, false, 0,
+                           false, fp);
+    uint64_t written = 0;
+    const bool saved_ok =
+        rf_kvcache_save(dir, 0, fp, full_seq, saved_n, nullptr, 0, suite_save_cb, e, &written);
+    RF_CHECK(saved_ok && written > 0);
+
+    must(rf_engine_reset(e), "reset");
+    RF_CHECK_UINT_EQ(rf_engine_position(e), 0);
+
+    uint32_t restored = 0;
+    const bool loaded_ok = rf_kvcache_restore_best(dir, fp, full_seq, saved_n + 1, nullptr, 0, 1,
+                                                   suite_load_cb, e, &restored);
+    RF_CHECK(loaded_ok);
+    RF_CHECK_UINT_EQ(restored, saved_n);
+    RF_CHECK_UINT_EQ(rf_engine_position(e), saved_n);
+    if (loaded_ok && restored == saved_n) {
+        follows(e, split, STEPS);
+    }
+
+    if (e->drafter && loaded_ok && restored == saved_n) {
+        must(rf_engine_reset(e), "reset");
+        restored = 0;
+        const bool reloaded = rf_kvcache_restore_best(dir, fp, full_seq, saved_n + 1, nullptr, 0, 1,
+                                                      suite_load_cb, e, &restored);
+        RF_CHECK(reloaded && restored == saved_n);
+        if (reloaded && restored == saved_n) {
+            struct collected got = {0};
+            struct rf_spec_stats stats;
+            must(rf_engine_speculate(e, &want[split], 1, STEPS - split - 1, collect, &got, &stats),
+                 "speculate after disk restore");
+            RF_CHECK_UINT_EQ(got.n, STEPS - split - 1);
+            (void)same_tokens(got.tokens, want + split + 1, STEPS - split - 1,
+                              "drafted after disk restore");
+        }
+    }
+    must(rf_engine_reset(e), "reset");
+    remove_temp_kv_dir(dir);
 }

@@ -96,4 +96,11 @@ void rf_muse_forward_free(struct rf_muse_forward *f);
                                                 int32_t *drafts, struct rf_draft_dist *dists,
                                                 uint32_t *made);
 
+struct rf_kvcache_io;
+
+/* Serializes or restores the current sequence's SWA rings, Global KV, and DFlash-2 state. */
+[[nodiscard]] bool rf_muse_forward_save_state(struct rf_muse_forward *f, struct rf_kvcache_io *io);
+[[nodiscard]] bool rf_muse_forward_load_state(struct rf_muse_forward *f, struct rf_kvcache_io *io,
+                                              uint32_t *pos_out);
+
 #endif

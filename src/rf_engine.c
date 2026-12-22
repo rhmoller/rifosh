@@ -7,6 +7,7 @@
 
 #include "rf_gguf.h"
 #include "rf_image.h"
+#include "rf_kvcache.h"
 #include "rf_spec.h"
 #include "rf_tokenizer.h"
 #include "rf_video.h"
@@ -111,6 +112,7 @@ bool rf_engine_open(const struct rf_engine_model *const *families,
         rf_engine_close(e);
         return false;
     }
+    e->architecture = e->model->architecture;
     /* after the family's open, which may have set those of the drafter it found */
     draft_settings(e->model, &e->o.n_draft, &e->o.p_min);
     if (e->default_min_p == 0.0f) {
@@ -120,6 +122,7 @@ bool rf_engine_open(const struct rf_engine_model *const *families,
     e->video_template = e->model->video_template;
     e->video =
         e->vision && e->model->encode_video_pair != nullptr && e->video_template != RF_VIDEO_NONE;
+    e->state_io = e->model->save_state != nullptr && e->model->load_state != nullptr;
     uint64_t eos = 0;
     if (rf_gguf_get_uint(e->gguf, "tokenizer.ggml.eos_token_id", &eos)) {
         e->eos = (int32_t)eos;
@@ -187,6 +190,17 @@ uint32_t rf_engine_saved(const struct rf_engine *e, enum rf_engine_snapshot whic
 bool rf_engine_clone(struct rf_engine *e, uint32_t from)
 {
     return e->model->clone != nullptr && e->model->clone(e->impl, from);
+}
+
+bool rf_engine_save_state(struct rf_engine *e, struct rf_kvcache_io *io)
+{
+    return e->state_io && io != nullptr && e->model->save_state(e->impl, io);
+}
+
+bool rf_engine_load_state(struct rf_engine *e, struct rf_kvcache_io *io, uint32_t *pos_out)
+{
+    return e->state_io && io != nullptr && pos_out != nullptr &&
+           e->model->load_state(e->impl, io, pos_out);
 }
 
 bool rf_engine_prefill(struct rf_engine *e, const int32_t *tokens, uint32_t n, float *logits,

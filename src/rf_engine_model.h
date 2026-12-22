@@ -63,6 +63,10 @@ struct rf_engine_model {
                               void *ctx, struct rf_vision_image *out, bool *cancelled);
     bool (*prefill_chunks)(void *impl, const struct rf_prefill_chunk *chunks, size_t n_chunks,
                            float *logits, int32_t *argmax);
+    /* NVMe / disk persistence of the current sequence's KV cache and recurrent state (null if
+     * unsupported). */
+    bool (*save_state)(void *impl, struct rf_kvcache_io *io);
+    bool (*load_state)(void *impl, struct rf_kvcache_io *io, uint32_t *pos_out);
 };
 
 #endif

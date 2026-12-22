@@ -8,6 +8,7 @@
 #include "rf_inkling_ops.h"
 #include "rf_inkling_tier.h"
 #include "rf_kernels.h"
+#include "rf_kvcache.h"
 #include "rf_ops.h"
 #include "rf_quant.h"
 #include "rf_weight.h"
@@ -1843,6 +1844,78 @@ bool rf_inkling_forward_clone(struct rf_inkling_forward *f, uint32_t from)
     for (uint32_t i = 0; i < RF_INKLING_SNAPSHOTS; i++) {
         q->saved[i] = source->saved[i];
     }
+    return true;
+}
+
+struct inkling_state_hdr {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t pos;
+    uint32_t ring_slots;
+};
+
+static constexpr uint32_t inkling_state_magic = 0x494B4B56u; /* "IKKV" */
+
+static bool inkling_io_kv(struct rf_inkling_forward *f, struct rf_kvcache_io *io, uint32_t pos,
+                          bool save)
+{
+    const size_t row_bytes = RF_INKLING_KV_WIDTH * sizeof(uint16_t);
+    for (int slot = 0; slot < RF_INKLING_VISITS; slot++) {
+        const uint32_t rows =
+            f->kv_ring[slot] > 0 && pos > f->kv_ring[slot] ? f->kv_ring[slot] : pos;
+        const size_t bytes = (size_t)rows * row_bytes;
+        uint16_t *k = f->kv + f->kv_first[slot] * RF_INKLING_KV_WIDTH;
+        uint16_t *v = k + (size_t)f->kv_rows[slot] * RF_INKLING_KV_WIDTH;
+        const bool ok = save ? (rf_gpu_save_device(io, k, bytes, f->stream) &&
+                                rf_gpu_save_device(io, v, bytes, f->stream))
+                             : (rf_gpu_load_device(io, k, bytes, f->stream) &&
+                                rf_gpu_load_device(io, v, bytes, f->stream));
+        if (!ok) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool rf_inkling_forward_save_state(struct rf_inkling_forward *f, struct rf_kvcache_io *io)
+{
+    if (refused(f) || io == nullptr || f->tier.keys != nullptr) {
+        return false;
+    }
+    const struct inkling_state_hdr hdr = {
+        .magic = inkling_state_magic,
+        .version = 1u,
+        .pos = f->pos,
+        .ring_slots = f->ring_slots,
+    };
+    return rf_kvcache_write(io, &hdr, sizeof hdr) &&
+           rf_gpu_save_device(io, f->history, history_bytes(), f->stream) &&
+           inkling_io_kv(f, io, f->pos, true);
+}
+
+bool rf_inkling_forward_load_state(struct rf_inkling_forward *f, struct rf_kvcache_io *io,
+                                   uint32_t *pos_out)
+{
+    if (io == nullptr || pos_out == nullptr || f->tier.keys != nullptr) {
+        return false;
+    }
+    struct inkling_state_hdr hdr = {0};
+    if (!rf_kvcache_read(io, &hdr, sizeof hdr) || hdr.magic != inkling_state_magic ||
+        hdr.version != 1u || hdr.pos > f->o.max_context || hdr.ring_slots != f->ring_slots) {
+        return false;
+    }
+    if (!rf_inkling_forward_reset(f) || (hdr.pos > 0 && !ensure_kv_cap(f, hdr.pos))) {
+        return false;
+    }
+    if (!rf_gpu_load_device(io, f->history, history_bytes(), f->stream) ||
+        !inkling_io_kv(f, io, hdr.pos, false)) {
+        (void)rf_inkling_forward_reset(f);
+        return false;
+    }
+    f->pos = hdr.pos;
+    f->seqs[f->current].pos = hdr.pos;
+    f->last_batch = 0;
+    *pos_out = hdr.pos;
     return true;
 }
 

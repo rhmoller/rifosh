@@ -1241,6 +1241,20 @@ static void catch_up(struct rf_qwen4_forward *f)
     f->sq->mpos = f->sq->pos;
 }
 
+void rf_qwen4_mtp_catch_up(struct rf_qwen4_forward *f)
+{
+    if (!mtp_drafts(f) || !f->sq->ok) {
+        return;
+    }
+    if (f->sq->mpos > f->sq->pos) {
+        f->sq->mpos = f->sq->pos;
+    }
+    if (f->sq->mpos < f->sq->pos) {
+        catch_up(f);
+        LAUNCH(f, hipStreamSynchronize(f->stream));
+    }
+}
+
 /* Immediate MTP catch-up over a freshly prefilled image chunk of n rows starting at slot0. */
 static void catch_up_embd(struct rf_qwen4_forward *f, const float *embd_host, uint32_t slot0,
                           uint32_t n)

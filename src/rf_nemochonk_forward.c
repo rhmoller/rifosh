@@ -7,6 +7,7 @@
 #include "rf_dflash_ops.h"
 #include "rf_gpu.h"
 #include "rf_kernels.h"
+#include "rf_kvcache.h"
 #include "rf_nemochonk.h"
 #include "rf_nemochonk_ops.h"
 #include "rf_ops.h"
@@ -1354,6 +1355,140 @@ bool rf_nemochonk_forward_clone(struct rf_nemochonk_forward *f, uint32_t from)
         dst->n_context = src->n_context;
     }
     return dst->ok;
+}
+
+struct nemochonk_state_hdr {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t pos;
+    uint32_t n_context;
+    uint32_t has_drafter;
+    uint32_t draft_vocab;
+    uint32_t draft_context;
+};
+
+static constexpr uint32_t nemochonk_state_magic = 0x4E434B56u; /* "NCKV" */
+
+static bool io_device(struct rf_kvcache_io *io, void *ptr, size_t bytes, hipStream_t stream,
+                      bool save)
+{
+    return save ? rf_gpu_save_device(io, ptr, bytes, stream)
+                : rf_gpu_load_device(io, ptr, bytes, stream);
+}
+
+static bool nemochonk_io_kv(struct rf_nemochonk_forward *f, struct rf_kvcache_io *io,
+                            struct sequence *q, uint32_t pos, bool save)
+{
+    const size_t kv_bytes = (size_t)pos * RF_NEMOCHONK_HEAD_DIM * sizeof(uint16_t);
+    const size_t idx_bytes = (size_t)pos * IDX_DIM * sizeof(uint16_t);
+    for (int i = 0; i < RF_NEMOCHONK_LAYERS; i++) {
+        if (!f->m->layers[i].attention) {
+            continue;
+        }
+        if (!io_device(io, q->layers[i].k, kv_bytes, f->stream, save) ||
+            !io_device(io, q->layers[i].v, kv_bytes, f->stream, save) ||
+            !io_device(io, q->layers[i].idx_k, idx_bytes, f->stream, save)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool nemochonk_io_mtp(struct rf_nemochonk_forward *f, struct rf_kvcache_io *io,
+                             struct sequence *q, uint32_t pos, uint32_t n_context, bool save)
+{
+    const size_t row_bytes = rf_qtype_row_bytes(f->m->output.type, f->m->output.k);
+    const size_t kv_bytes = (size_t)pos * RF_NEMOCHONK_HEAD_DIM * sizeof(uint16_t);
+    const size_t idx_bytes = (size_t)pos * IDX_DIM * sizeof(uint16_t);
+    const bool tok_ok = save ? rf_kvcache_write(io, q->tokens, (size_t)pos * sizeof *q->tokens)
+                             : rf_kvcache_read(io, q->tokens, (size_t)pos * sizeof *q->tokens);
+    const bool ctx_ok =
+        n_context == 0 ||
+        (save ? rf_kvcache_write(io, q->context_ids, (size_t)n_context * sizeof *q->context_ids)
+              : rf_kvcache_read(io, q->context_ids, (size_t)n_context * sizeof *q->context_ids));
+    return io_device(io, q->h_rows, HIDDEN * sizeof(float), f->stream, save) && tok_ok && ctx_ok &&
+           io_device(io, q->context_rows, (size_t)n_context * row_bytes, f->stream, save) &&
+           io_device(io, q->mtp.k, kv_bytes, f->stream, save) &&
+           io_device(io, q->mtp.v, kv_bytes, f->stream, save) &&
+           io_device(io, q->mtp.idx_k, idx_bytes, f->stream, save);
+}
+
+bool rf_nemochonk_forward_save_state(struct rf_nemochonk_forward *f, struct rf_kvcache_io *io)
+{
+    struct sequence *q = f->sq;
+    if (!q->ok || io == nullptr) {
+        return false;
+    }
+    if (f->o.drafter) {
+        if (q->mpos > q->position) {
+            q->mpos = q->position;
+        }
+        catch_up(f);
+        LAUNCH(f, hipStreamSynchronize(f->stream));
+        if (!q->ok) {
+            return false;
+        }
+    }
+    const struct nemochonk_state_hdr hdr = {
+        .magic = nemochonk_state_magic,
+        .version = 1u,
+        .pos = q->position,
+        .n_context = f->o.drafter ? q->n_context : 0u,
+        .has_drafter = f->o.drafter ? 1u : 0u,
+        .draft_vocab = f->o.draft_vocab,
+        .draft_context = f->o.draft_context,
+    };
+    return rf_kvcache_write(io, &hdr, sizeof hdr) &&
+           io_device(io, state_slot(f), f->slot_bytes, f->stream, true) &&
+           nemochonk_io_kv(f, io, q, q->position, true) &&
+           (!f->o.drafter || nemochonk_io_mtp(f, io, q, q->position, q->n_context, true));
+}
+
+bool rf_nemochonk_forward_load_state(struct rf_nemochonk_forward *f, struct rf_kvcache_io *io,
+                                     uint32_t *pos_out)
+{
+    if (io == nullptr || pos_out == nullptr) {
+        return false;
+    }
+    struct nemochonk_state_hdr hdr = {0};
+    if (!rf_kvcache_read(io, &hdr, sizeof hdr) || hdr.magic != nemochonk_state_magic ||
+        hdr.version != 1u || hdr.pos > f->o.max_context ||
+        hdr.has_drafter != (f->o.drafter ? 1u : 0u)) {
+        return false;
+    }
+    if (f->o.drafter &&
+        (hdr.draft_vocab != f->o.draft_vocab || hdr.draft_context != f->o.draft_context ||
+         hdr.n_context > f->o.draft_context)) {
+        return false;
+    }
+    struct sequence *q = f->sq;
+    if (!rf_nemochonk_forward_reset(f) || (hdr.pos > 0 && !ensure_kv_cap(f, hdr.pos))) {
+        return false;
+    }
+    bool ok = io_device(io, q->state, f->slot_bytes, f->stream, false) &&
+              nemochonk_io_kv(f, io, q, hdr.pos, false) &&
+              (!f->o.drafter || nemochonk_io_mtp(f, io, q, hdr.pos, hdr.n_context, false));
+    if (ok && f->o.drafter) {
+        for (uint32_t i = 0; i < hdr.n_context; i++) {
+            const int32_t id = q->context_ids[i];
+            if (id < 0 || id >= RF_NEMOCHONK_VOCAB) {
+                ok = false;
+                break;
+            }
+            q->in_context[id] = true;
+        }
+        q->n_context = ok ? hdr.n_context : 0u;
+    }
+    if (!ok) {
+        (void)rf_nemochonk_forward_reset(f);
+        return false;
+    }
+    q->position = hdr.pos;
+    q->mpos = f->o.drafter ? hdr.pos : 0u;
+    q->slot = 0;
+    q->rewindable = false;
+    *pos_out = hdr.pos;
+    return true;
 }
 
 /* ------------------------------------------------------------------- setup */

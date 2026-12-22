@@ -103,8 +103,9 @@ struct model {
     size_t n_req_images;
     size_t cap_req_images;
     struct rf_sample_params defaults;
-    struct rf_engine_caps caps; /* probed at startup or from e */
-    uint64_t used;              /* the server's clock when a request last chose it */
+    struct rf_engine_caps caps;           /* probed at startup or from e */
+    uint8_t fingerprint[RF_SHA256_BYTES]; /* NVMe KV cache identity for loaded model+draft */
+    uint64_t used;                        /* the server's clock when a request last chose it */
     bool loaded;
     char id[128];
     char file_id[128]; /* the file's name without .gguf, which names it too */
@@ -112,11 +113,12 @@ struct model {
 
 struct server {
     const struct rf_serve_options *o;
-    struct model *models; /* o->n_models */
-    struct model *m;      /* the current request's */
-    struct cache *cache;  /* the current request's: the engine's current sequence */
-    size_t max_body;      /* max request body in bytes */
-    uint64_t clock;       /* requests that chose a cache or a model */
+    struct model *models;        /* o->n_models */
+    struct model *m;             /* the current request's */
+    struct cache *cache;         /* the current request's: the engine's current sequence */
+    size_t max_body;             /* max request body in bytes */
+    uint32_t kvcache_min_tokens; /* minimum sequence length eligible for disk KV save */
+    uint64_t clock;              /* requests that chose a cache or a model */
     uint64_t requests;
     /* How long a connection may idle, and a client take nothing of a response:
      * TIMEOUT_SECONDS, or for the server's tests RIFOSH_IDLE_SECONDS. */
@@ -217,6 +219,7 @@ void rf_srv_log_generation(const char *kind, const struct generation *g, const c
 
 /* Prefix cache, slots, prefill, and generation (rf_server_cache.c). */
 const struct image_span *rf_srv_cache_image_at(const struct cache *c, uint32_t pos);
+void rf_srv_save_model_to_disk(const struct server *s, struct model *m);
 bool rf_srv_generate(struct generation *g);
 
 /* Vision/video caches, deferred encoding, and prompt tokenization (rf_server_media.c). */
