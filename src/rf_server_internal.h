@@ -234,10 +234,15 @@ bool rf_srv_prepare_chat_multimodal(struct server *s, struct conn *c, const stru
                                     uint32_t *n_prompt, bool *stream_started, bool *cancelled,
                                     char *message, size_t message_size, int *status);
 
-/* POST endpoints (rf_server_endpoints.c). */
+/* POST endpoints (rf_server_endpoints.c, rf_server_anthropic.c). */
+bool rf_srv_build_chat_constraint(struct server *s, const struct rf_json *req,
+                                  const struct rf_chat_prompt *prompt, struct rf_constraint **out,
+                                  char *message, size_t message_size);
 void rf_srv_handle_chat(struct server *s, struct conn *c, const struct rf_json *req,
                         bool *keep_alive);
 void rf_srv_handle_completion(struct server *s, struct conn *c, const struct rf_json *req,
                               bool *keep_alive);
+void rf_srv_handle_messages(struct server *s, struct conn *c, const struct rf_json *req,
+                            bool *keep_alive);
 
 #endif

@@ -418,15 +418,20 @@ static bool message_body(const struct rf_json *message, const struct head *head,
     return true;
 }
 
-/* The reasoning_effort a request gives: top level, or in chat_template_kwargs as llama.cpp's
- * server takes it. */
+/* The reasoning_effort a request gives: top level, chat_template_kwargs, or nested
+ * reasoning.{effort,enabled}. */
 static const struct rf_json *effort_of(const struct rf_json *request)
 {
-    const struct rf_json *eff = rf_json_get(request, "reasoning_effort");
-    if (eff == nullptr) {
-        eff = rf_json_get(rf_json_get(request, "chat_template_kwargs"), "reasoning_effort");
+    const struct rf_json *eff = rf_chat_reasoning_effort(request);
+    if (eff != nullptr) {
+        return eff;
     }
-    return eff;
+    const struct rf_json *en = rf_chat_enable_thinking(request);
+    if (en != nullptr && en->type == RF_JSON_FALSE) {
+        static const struct rf_json zero = {.type = RF_JSON_NUMBER, .number = 0.0};
+        return &zero;
+    }
+    return nullptr;
 }
 
 static bool render_inkling(const struct rf_json *request, struct rf_chat_prompt *p, char *error,

@@ -253,7 +253,7 @@ static bool first_user(const struct rf_json *request, struct rf_chat_prompt *p, 
     if (truthy(tools) && !render_tools(tools, p, error, error_size)) {
         return false;
     }
-    const char *effort = effort_name(setting(request, "reasoning_effort"));
+    const char *effort = effort_name(rf_chat_reasoning_effort(request));
     if (effort == nullptr) {
         return fail(error, error_size, "reasoning_effort must be low, high or max");
     }

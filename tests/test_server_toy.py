@@ -769,8 +769,216 @@ def answers(binary, model, draft):
     return got, log
 
 
+def test_api_and_cli_ergonomics(binary, model):
+    """
+    1. OpenRouter nested `reasoning: {effort, enabled, exclude}` request handling.
+    2. `--api-key` / `RIFOSH_API_KEY` authentication via Bearer and x-api-key headers.
+    3. Anthropic `POST /v1/messages` (non-streaming, SSE streaming, tools, tool_result,
+       system prompt, thinking, vision base64 image, KV cache hit, error format).
+    4. CLI `rifosh generate` sampling flags (`--temp`, `--top-p`, `--top-k`, `--min-p`, `--seed`).
+    """
+    # 1 + 2. Auth (--api-key) + OpenRouter nested reasoning
+    secret = "sk-test-secret-42"
+    s = Server(binary, free_port(), model, model,
+               args=("--api-key", secret, "--mmproj", model, "--image-max-tokens", "4"))
+    try:
+        # Unauthenticated /health and OPTIONS stay open
+        h_st, _ = s.request("GET", "/health")
+        o_st, _ = s.request("OPTIONS", "/v1/models")
+        check(h_st == 200 and o_st == 204,
+              f"auth: /health ({h_st}) and OPTIONS ({o_st}) bypass auth")
+
+        # Missing or wrong key gets 401 on /v1/models, /v1/chat/completions, /v1/messages
+        for meth, path, payload in (
+            ("GET", "/v1/models", b""),
+            ("POST", CHAT, json.dumps({"messages": [user("hi")]}).encode()),
+            ("POST", "/v1/messages", json.dumps({"max_tokens": 8, "messages": [user("hi")]}).encode()),
+        ):
+            st_no, _, _ = ask(s.port, f"{meth} {path} HTTP/1.1\r\nHost: x", payload)
+            st_bad, _, _ = ask(s.port, f"{meth} {path} HTTP/1.1\r\nHost: x\r\n"
+                                       f"Authorization: Bearer wrong", payload)
+            check(st_no == 401 and st_bad == 401,
+                  f"auth: {meth} {path} rejects missing ({st_no}) and wrong ({st_bad}) key")
+
+        # Valid Bearer and x-api-key both succeed
+        st_b, _, _ = ask(s.port, f"GET /v1/models HTTP/1.1\r\nHost: x\r\n"
+                                 f"Authorization: Bearer {secret}")
+        st_x, _, _ = ask(s.port, f"GET /v1/models HTTP/1.1\r\nHost: x\r\n"
+                                 f"x-api-key: {secret}")
+        check(st_b == 200 and st_x == 200,
+              f"auth: Bearer ({st_b}) and x-api-key ({st_x}) succeed")
+
+        def auth_post(path, obj, header_name="Authorization", header_val=f"Bearer {secret}"):
+            raw_b = json.dumps(obj).encode()
+            st, _, body = ask(
+                s.port,
+                f"POST {path} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
+                f"{header_name}: {header_val}",
+                raw_b,
+            )
+            return st, body.decode("utf-8", errors="replace")
+
+        # OpenRouter nested reasoning: exclude=True hides reasoning_content while keeping content
+        st_r, body_r = auth_post(CHAT, {
+            "messages": [user(say("visible reply", "secret thought"))],
+            "temperature": 0.0,
+            "reasoning": {"effort": "low", "exclude": True},
+        })
+        rj = json.loads(body_r)
+        msg_r = rj["choices"][0]["message"]
+        check(st_r == 200 and msg_r.get("content") == "visible reply" and
+              "reasoning_content" not in msg_r,
+              f"reasoning.exclude=true omits reasoning_content: {msg_r}")
+
+        st_rs, body_rs = auth_post(CHAT, {
+            "messages": [user(say("shown", "hidden"))],
+            "temperature": 0.0,
+            "stream": True,
+            "reasoning": {"effort": "low", "exclude": True},
+        })
+        stream_content = "".join(
+            json.loads(line[6:])["choices"][0]["delta"].get("content", "")
+            for line in body_rs.splitlines()
+            if line.startswith("data: ") and line != "data: [DONE]"
+            and json.loads(line[6:]).get("choices")
+        )
+        check(st_rs == 200 and '"reasoning_content"' not in body_rs and stream_content == "shown",
+              f"reasoning.exclude=true omits reasoning_content in stream ({stream_content!r})")
+
+        st_bad_r, _ = auth_post(CHAT, {"messages": [user("hi")], "reasoning": "high"})
+        check(st_bad_r == 400, f"non-object reasoning returns 400 ({st_bad_r})")
+
+        # 3. Anthropic POST /v1/messages
+        st_m0, body_m0 = auth_post("/v1/messages", {"messages": [user("hi")]},
+                                   "x-api-key", secret)
+        check(st_m0 == 400 and json.loads(body_m0).get("type") == "error",
+              f"/v1/messages missing max_tokens returns Anthropic 400: {body_m0[:120]}")
+
+        # Non-streaming with system + thinking + text
+        st_m1, body_m1 = auth_post("/v1/messages", {
+            "system": "Be brief.",
+            "max_tokens": 64,
+            "temperature": 0.0,
+            "thinking": {"type": "enabled", "budget_tokens": 1024},
+            "messages": [user(say("final answer", "plan here"))],
+        }, "x-api-key", secret)
+        m1 = json.loads(body_m1)
+        check(st_m1 == 200 and m1.get("type") == "message" and m1.get("id", "").startswith("msg_")
+              and m1.get("stop_reason") == "end_turn" and
+              m1.get("content") == [{"type": "thinking", "thinking": "plan here"},
+                                    {"type": "text", "text": "final answer"}],
+              f"/v1/messages non-streaming thinking+text: {m1}")
+
+        # Streaming Anthropic SSE
+        st_ms, body_ms = auth_post("/v1/messages", {
+            "system": [{"type": "text", "text": "Be brief."}],
+            "max_tokens": 64,
+            "temperature": 0.0,
+            "stream": True,
+            "thinking": {"type": "enabled", "budget_tokens": 1024},
+            "messages": [user(say("streamed hi", "step 1"))],
+        }, "x-api-key", secret)
+        check(st_ms == 200 and "event: message_start" in body_ms and
+              "event: content_block_start" in body_ms and
+              '"thinking_delta"' in body_ms and '"text_delta"' in body_ms and
+              "event: content_block_stop" in body_ms and
+              "event: message_delta" in body_ms and "event: message_stop" in body_ms,
+              f"/v1/messages SSE emits full Anthropic event sequence")
+
+        # Tool use + tool_result roundtrip & KV cache hit
+        anth_tools = [{
+            "name": "get_weather",
+            "description": "Weather lookup",
+            "input_schema": {"type": "object",
+                             "properties": {"city": {"type": "string"}},
+                             "required": ["city"]},
+        }]
+        tool_call_script = (
+            "<tool_call>\n<function=get_weather>\n"
+            "<parameter=city>\nOslo\n</parameter>\n</function>\n</tool_call>"
+        )
+        st_mt1, body_mt1 = auth_post("/v1/messages", {
+            "max_tokens": 128,
+            "temperature": 0.0,
+            "thinking": {"type": "disabled"},
+            "tools": anth_tools,
+            "messages": [user(say(tool_call_script))],
+        }, "x-api-key", secret)
+        mt1 = json.loads(body_mt1)
+        tu = next((b for b in mt1.get("content", []) if b.get("type") == "tool_use"), None)
+        check(st_mt1 == 200 and mt1.get("stop_reason") == "tool_use" and tu is not None and
+              tu.get("name") == "get_weather" and tu.get("input") == {"city": "Oslo"},
+              f"/v1/messages tool_use parsed as object: {mt1}")
+
+        # Follow-up with tool_result -> verifies translation + KV cache hit!
+        st_mt2, body_mt2 = auth_post("/v1/messages", {
+            "max_tokens": 64,
+            "temperature": 0.0,
+            "thinking": {"type": "disabled"},
+            "tools": anth_tools,
+            "messages": [
+                user(say(tool_call_script)),
+                {"role": "assistant", "content": mt1["content"]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": tu["id"], "content": "5C rainy"},
+                    {"type": "text", "text": say("It is 5C in Oslo.")},
+                ]},
+            ],
+        }, "x-api-key", secret)
+        mt2 = json.loads(body_mt2)
+        check(st_mt2 == 200 and mt2.get("content") == [{"type": "text", "text": "It is 5C in Oslo."}]
+              and mt2.get("usage", {}).get("cache_read_input_tokens", 0) > 0,
+              f"/v1/messages tool_result roundtrip + cache_read_input_tokens: {mt2}")
+
+        # Vision base64 image block via /v1/messages
+        png_b64 = base64.b64encode(make_png(16, 16, (20, 180, 40))).decode("ascii")
+        st_mv, body_mv = auth_post("/v1/messages", {
+            "max_tokens": 32,
+            "temperature": 0.0,
+            "thinking": {"type": "disabled"},
+            "messages": [{"role": "user", "content": [
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png",
+                                             "data": png_b64}},
+                {"type": "text", "text": say("green square")},
+            ]}],
+        }, "x-api-key", secret)
+        mv = json.loads(body_mv)
+        check(st_mv == 200 and mv.get("content") == [{"type": "text", "text": "green square"}],
+              f"/v1/messages base64 image block succeeds: {mv}")
+    finally:
+        code, _ = s.stop()
+    check(code == 0, "auth + /v1/messages server stops cleanly")
+
+    # RIFOSH_API_KEY env fallback
+    s_env = Server(binary, free_port(), model, None, env={"RIFOSH_API_KEY": "env-secret"})
+    try:
+        st_no, _, _ = ask(s_env.port, "GET /v1/models HTTP/1.1\r\nHost: x")
+        st_ok, _, _ = ask(s_env.port, "GET /v1/models HTTP/1.1\r\nHost: x\r\n"
+                                      "Authorization: Bearer env-secret")
+        check(st_no == 401 and st_ok == 200,
+              f"RIFOSH_API_KEY env enforces auth ({st_no}, {st_ok})")
+    finally:
+        s_env.stop()
+
+    # 4. CLI `rifosh generate` sampling flags (plain and drafted, reproducible by seed)
+    def run_gen(*extra):
+        return subprocess.run(
+            [binary, "generate", model, "-p", "ramble: sampling test", "-n", "24", *extra],
+            capture_output=True, text=True, timeout=30)
+
+    g1 = run_gen("--temp", "0.9", "--top-p", "0.95", "--top-k", "40", "--min-p", "0.0", "--seed", "7")
+    g1_again = run_gen("--temp", "0.9", "--top-p", "0.95", "--top-k", "40", "--min-p", "0.0", "--seed", "7")
+    g2 = run_gen("--temp", "0.9", "--top-p", "0.95", "--top-k", "40", "--min-p", "0.0", "--seed", "8")
+    gd = run_gen("--draft", model, "--temp", "0.9", "--top-p", "0.95", "--top-k", "40", "--seed", "7")
+    check(g1.returncode == 0 and g1_again.returncode == 0 and g2.returncode == 0 and
+          gd.returncode == 0 and g1.stdout == g1_again.stdout and g1.stdout != g2.stdout and
+          len(gd.stdout) > len("ramble: sampling test"),
+          f"CLI generate sampling flags work plain & drafted and repeat by seed")
+
+
 def test_requests(binary, model):
     test_web_pages(binary, model)
+    test_api_and_cli_ergonomics(binary, model)
     drafted, log = answers(binary, model, model)
     plain, plain_log = answers(binary, model, None)
     for what in drafted:

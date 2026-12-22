@@ -74,6 +74,11 @@ bool rf_chat_image_url(struct rf_chat_prompt *p, const struct rf_json *part, cha
 bool rf_chat_video_url(struct rf_chat_prompt *p, const struct rf_json *part, char *error,
                        size_t error_size);
 
+/* Resolves reasoning_effort from top-level, chat_template_kwargs, or nested reasoning.effort. */
+const struct rf_json *rf_chat_reasoning_effort(const struct rf_json *request);
+/* Resolves enable_thinking from top-level, chat_template_kwargs, or nested reasoning.enabled. */
+const struct rf_json *rf_chat_enable_thinking(const struct rf_json *request);
+
 /* Opens a streamed tool call with `name` (raw bytes drained to UTF-8); false past the cap. */
 bool rf_chat_stream_open_call(struct rf_chat_stream *s, const char *name, size_t n);
 /* Appends text[0..n) escaped as JSON string content (without surrounding quotes) to out. */

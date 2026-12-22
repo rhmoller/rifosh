@@ -149,8 +149,8 @@ struct settings {
 static bool read_settings(const struct rf_json *request, struct settings *out, char *error,
                           size_t error_size)
 {
-    const struct rf_json *enable = setting(request, "enable_thinking");
-    const struct rf_json *eff = setting(request, "reasoning_effort");
+    const struct rf_json *enable = rf_chat_enable_thinking(request);
+    const struct rf_json *eff = rf_chat_reasoning_effort(request);
     const struct rf_json *preserve = setting(request, "preserve_thinking");
     const char *named = is_none(eff) ? nullptr : effort_name(eff);
     if (!is_none(enable) && enable->type != RF_JSON_TRUE && enable->type != RF_JSON_FALSE) {

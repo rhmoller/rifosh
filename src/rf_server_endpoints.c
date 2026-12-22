@@ -30,7 +30,8 @@ struct chat {
     uint32_t head; /* the prompt's marks (struct generation) */
     uint32_t reply;
     struct rf_constraint *constraint;
-    bool stream_started; /* rf_srv_stream_start() already sent before image encoding */
+    bool stream_started;    /* rf_srv_stream_start() already sent before image encoding */
+    bool exclude_reasoning; /* reasoning: {exclude: true} omits reasoning_content */
 };
 
 /* One streamed chunk with a delta; field is "content" or "reasoning_content". */
@@ -46,7 +47,7 @@ static void chunk(struct chat *ch, const char *delta_json)
 
 static void text_delta(struct chat *ch, const char *field, const struct rf_buf *text)
 {
-    if (text->length == 0) {
+    if (text->length == 0 || (ch->exclude_reasoning && strcmp(field, "reasoning_content") == 0)) {
         return;
     }
     if (!ch->p->stream) {
@@ -263,7 +264,7 @@ static void chat_run(struct chat *ch, uint32_t n_prompt, bool *keep_alive)
 
 /* Builds a constraint for tool_choice ("required"/named) or response_format (json_object /
  * json_schema), if requested; leaves *out null when unconstrained. */
-static bool build_chat_constraint(struct server *s, const struct rf_json *req,
+bool rf_srv_build_chat_constraint(struct server *s, const struct rf_json *req,
                                   const struct rf_chat_prompt *prompt, struct rf_constraint **out,
                                   char *message, size_t message_size)
 {
@@ -329,7 +330,7 @@ void rf_srv_handle_chat(struct server *s, struct conn *c, const struct rf_json *
     /* the template's control tokens are tokens; one a client spelled in a message is text */
     bool ok = rf_chat_render(s->m->e.specials.format, req, &prompt, message, sizeof message);
     if (ok) {
-        ok = build_chat_constraint(s, req, &prompt, &constraint, message, sizeof message);
+        ok = rf_srv_build_chat_constraint(s, req, &prompt, &constraint, message, sizeof message);
     }
     if (ok) {
         size_t n_images = 0;
@@ -368,7 +369,8 @@ void rf_srv_handle_chat(struct server *s, struct conn *c, const struct rf_json *
                       .head = marks[0],
                       .reply = marks[1],
                       .constraint = constraint,
-                      .stream_started = stream_started};
+                      .stream_started = stream_started,
+                      .exclude_reasoning = rf_chat_reasoning_excluded(req)};
     (void)snprintf(ch.id, sizeof ch.id, "chatcmpl-%llx%llx", (unsigned long long)time(nullptr),
                    (unsigned long long)s->requests);
     rf_chat_stream_init(&ch.out, &s->m->e.specials, req);

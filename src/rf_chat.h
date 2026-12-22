@@ -137,6 +137,10 @@ void rf_chat_prompt_free(struct rf_chat_prompt *p);
 [[nodiscard]] bool rf_chat_render(enum rf_chat_format format, const struct rf_json *request,
                                   struct rf_chat_prompt *out, char *error, size_t error_size);
 
+/* True when the request asks to omit reasoning_content from the response
+ * (OpenRouter-style `reasoning: {"exclude": true}`). */
+[[nodiscard]] bool rf_chat_reasoning_excluded(const struct rf_json *request);
+
 /* The token ids the output parser watches for. */
 struct rf_chat_specials {
     enum rf_chat_format format;

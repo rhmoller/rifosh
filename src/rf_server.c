@@ -216,8 +216,13 @@ static void error_json(struct rf_buf *body, const struct conn *c, int status, co
     rf_srv_say(c->s, "error %d%s%s: %s", status, c->what[0] != '\0' ? " " : "", c->what, message);
     rf_buf_append_str(body, "{\"error\":{\"message\":");
     rf_json_write_string(body, message, strlen(message));
-    rf_buf_printf(body, ",\"type\":\"%s\",\"code\":%d}}",
-                  status < 500 ? "invalid_request_error" : "server_error", status);
+    const char *type = "server_error";
+    if (status == 401) {
+        type = "authentication_error";
+    } else if (status < 500) {
+        type = "invalid_request_error";
+    }
+    rf_buf_printf(body, ",\"type\":\"%s\",\"code\":%d}}", type, status);
 }
 
 static void send_error_plain(struct conn *c, int status, const char *message, bool keep_alive)
@@ -636,9 +641,27 @@ static bool valid_response_format(const struct rf_json *format)
     return false;
 }
 
+static bool valid_reasoning_obj(const struct rf_json *r)
+{
+    if (r == nullptr || r->type == RF_JSON_NULL) {
+        return true;
+    }
+    if (r->type != RF_JSON_OBJECT) {
+        return false;
+    }
+    const struct rf_json *ex = rf_json_get(r, "exclude");
+    const struct rf_json *en = rf_json_get(r, "enabled");
+    const bool ex_ok = ex == nullptr || ex->type == RF_JSON_NULL || ex->type == RF_JSON_TRUE ||
+                       ex->type == RF_JSON_FALSE;
+    const bool en_ok = en == nullptr || en->type == RF_JSON_NULL || en->type == RF_JSON_TRUE ||
+                       en->type == RF_JSON_FALSE;
+    return ex_ok && en_ok;
+}
+
 /*
- * A chat's tool_choice and response_format: what is not done is refused (the error, or null),
- * not answered otherwise. tool_choice "none" offers no tools: they leave the request.
+ * A chat's tool_choice, response_format, and OpenRouter reasoning object: what is not done is
+ * refused (the error, or null), not answered otherwise. tool_choice "none" offers no tools:
+ * they leave the request.
  */
 static const char *chat_options(struct rf_json *req)
 {
@@ -651,6 +674,9 @@ static const char *chat_options(struct rf_json *req)
     }
     if (!valid_response_format(format)) {
         return "response_format must be text, json_object, or json_schema";
+    }
+    if (!valid_reasoning_obj(rf_json_get(req, "reasoning"))) {
+        return "reasoning must be an object with optional effort, enabled, and exclude";
     }
     if (rf_srv_text_is(choice, "none")) { /* every "tools" key: the last is the one read */
         for (struct rf_json **at = &req->first; *at != nullptr;) {
@@ -672,7 +698,9 @@ static void handle_post(struct server *s, struct conn *c, const struct rf_http_r
                       rf_http_span_is(req->path, "/chat/completions");
     const bool completion =
         rf_http_span_is(req->path, "/v1/completions") || rf_http_span_is(req->path, "/completions");
-    if (!chat && !completion) {
+    const bool messages =
+        rf_http_span_is(req->path, "/v1/messages") || rf_http_span_is(req->path, "/messages");
+    if (!chat && !completion && !messages) {
         rf_srv_send_error(c, 404, "no such endpoint", *keep_alive);
         return;
     }
@@ -694,6 +722,8 @@ static void handle_post(struct server *s, struct conn *c, const struct rf_http_r
         /* answered */
     } else if (chat) {
         rf_srv_handle_chat(s, c, doc.root, keep_alive);
+    } else if (messages) {
+        rf_srv_handle_messages(s, c, doc.root, keep_alive);
     } else {
         rf_srv_handle_completion(s, c, doc.root, keep_alive);
     }
@@ -731,23 +761,71 @@ static bool refused_origin(struct conn *c, const struct rf_http_request *req, bo
     return true;
 }
 
+/* Constant-time secret equality to prevent timing leaks on --api-key checks. */
+static bool secret_matches(const char *a, size_t an, const char *b)
+{
+    const size_t bn = strlen(b);
+    if (an != bn) {
+        return false;
+    }
+    unsigned char diff = 0;
+    for (size_t i = 0; i < bn; i++) {
+        diff |= (unsigned char)((unsigned char)a[i] ^ (unsigned char)b[i]);
+    }
+    return diff == 0;
+}
+
+static bool has_valid_api_key(const struct server *s, const struct rf_http_request *req)
+{
+    const char *key = s->o != nullptr ? s->o->api_key : nullptr;
+    if (key == nullptr || key[0] == '\0') {
+        return true;
+    }
+    const struct rf_http_span *auth = rf_http_header(req, "authorization");
+    if (auth != nullptr && auth->n > 7u &&
+        (memcmp(auth->p, "Bearer ", 7u) == 0 || memcmp(auth->p, "bearer ", 7u) == 0) &&
+        secret_matches(auth->p + 7u, auth->n - 7u, key)) {
+        return true;
+    }
+    const struct rf_http_span *xkey = rf_http_header(req, "x-api-key");
+    return xkey != nullptr && secret_matches(xkey->p, xkey->n, key);
+}
+
+static bool refused_auth(const struct server *s, struct conn *c, const struct rf_http_request *req,
+                         bool keep_alive)
+{
+    if (has_valid_api_key(s, req)) {
+        return false;
+    }
+    send_error_plain(c, 401, "invalid or missing API key", keep_alive);
+    return true;
+}
+
 /* What needs no model: everything but a POST, which may be answered during another's reply. */
 static void route_light(struct server *s, struct conn *c, const struct rf_http_request *req,
                         bool keep_alive)
 {
     name_request(s, c, req);
     if (refused_origin(c, req, keep_alive)) {
-        /* answered */
-    } else if (rf_http_span_is(req->method, "OPTIONS")) {
+        return;
+    }
+    if (rf_http_span_is(req->method, "OPTIONS")) {
         send_response_plain(c, 204, nullptr, nullptr, keep_alive);
-    } else if (rf_http_span_is(req->method, "GET") && (rf_http_span_is(req->path, "/health") ||
-                                                       rf_http_span_is(req->path, "/v1/health"))) {
+        return;
+    }
+    if (rf_http_span_is(req->method, "GET") &&
+        (rf_http_span_is(req->path, "/health") || rf_http_span_is(req->path, "/v1/health"))) {
         struct rf_buf b = {0};
         rf_buf_append_str(&b, "{\"status\":\"ok\"}");
         send_response_plain(c, 200, "application/json", &b, keep_alive);
         rf_buf_free(&b);
-    } else if (rf_http_span_is(req->method, "GET") && (rf_http_span_is(req->path, "/v1/models") ||
-                                                       rf_http_span_is(req->path, "/models"))) {
+        return;
+    }
+    if (refused_auth(s, c, req, keep_alive)) {
+        return;
+    }
+    if (rf_http_span_is(req->method, "GET") &&
+        (rf_http_span_is(req->path, "/v1/models") || rf_http_span_is(req->path, "/models"))) {
         handle_models(s, c, keep_alive);
     } else {
         send_error_plain(c, 404, "no such endpoint", keep_alive);
@@ -762,7 +840,7 @@ static void route(struct server *s, struct conn *c, const struct rf_http_request
         return;
     }
     name_request(s, c, req);
-    if (refused_origin(c, req, *keep_alive)) {
+    if (refused_origin(c, req, *keep_alive) || refused_auth(s, c, req, *keep_alive)) {
         return;
     }
     s->busy = c;
@@ -1429,8 +1507,12 @@ int rf_serve(const struct rf_serve_options *o)
         return EXIT_FAILURE;
     }
     on_signals();
-    rf_srv_say(&s, "rifosh: ready in %.1f s on http://%s:%u", rf_srv_now() - began, o->host,
-               o->port);
+    rf_srv_say(&s, "rifosh: ready in %.1f s on http://%s:%u%s", rf_srv_now() - began, o->host,
+               o->port, o->api_key != nullptr && o->api_key[0] != '\0' ? " (auth on)" : "");
+    if (strcmp(o->host, "127.0.0.1") != 0 && (o->api_key == nullptr || o->api_key[0] == '\0')) {
+        rf_srv_say(&s, "rifosh: warning: listening on %s without --api-key (unauthenticated)",
+                   o->host);
+    }
     for (size_t i = 1; i < o->n_models; i++) {
         rf_srv_say(&s, "rifosh: %s loads at its first request", s.models[i].id);
     }

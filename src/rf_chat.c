@@ -39,6 +39,61 @@ void rf_chat_plain_end(struct rf_chat_prompt *p, size_t from)
     }
 }
 
+static bool json_non_null(const struct rf_json *v)
+{
+    return v != nullptr && v->type != RF_JSON_NULL;
+}
+
+const struct rf_json *rf_chat_reasoning_effort(const struct rf_json *request)
+{
+    const struct rf_json *v = rf_json_get(request, "reasoning_effort");
+    if (json_non_null(v)) {
+        return v;
+    }
+    v = rf_json_get(rf_json_get(request, "chat_template_kwargs"), "reasoning_effort");
+    if (json_non_null(v)) {
+        return v;
+    }
+    const struct rf_json *r = rf_json_get(request, "reasoning");
+    if (r != nullptr && r->type == RF_JSON_OBJECT) {
+        v = rf_json_get(r, "effort");
+        if (json_non_null(v)) {
+            return v;
+        }
+    }
+    return nullptr;
+}
+
+const struct rf_json *rf_chat_enable_thinking(const struct rf_json *request)
+{
+    const struct rf_json *v = rf_json_get(request, "enable_thinking");
+    if (json_non_null(v)) {
+        return v;
+    }
+    v = rf_json_get(rf_json_get(request, "chat_template_kwargs"), "enable_thinking");
+    if (json_non_null(v)) {
+        return v;
+    }
+    const struct rf_json *r = rf_json_get(request, "reasoning");
+    if (r != nullptr && r->type == RF_JSON_OBJECT) {
+        v = rf_json_get(r, "enabled");
+        if (json_non_null(v)) {
+            return v;
+        }
+    }
+    return nullptr;
+}
+
+bool rf_chat_reasoning_excluded(const struct rf_json *request)
+{
+    const struct rf_json *r = rf_json_get(request, "reasoning");
+    if (r == nullptr || r->type != RF_JSON_OBJECT) {
+        return false;
+    }
+    const struct rf_json *ex = rf_json_get(r, "exclude");
+    return ex != nullptr && ex->type == RF_JSON_TRUE;
+}
+
 bool rf_chat_image_url(struct rf_chat_prompt *p, const struct rf_json *part, char *error,
                        size_t error_size)
 {

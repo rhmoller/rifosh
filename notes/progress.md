@@ -816,6 +816,13 @@ launches a token), is kept in [the entry](2026-12-11-architecture-leftovers.md#4
   requests while waiting on a stalled busy client's TCP send window (`EAGAIN`), separated from
   non-reentrant `send_bytes()` with zero call-graph cycles. Verified under TSan in
   `tests/test_server_toy.py`.
+- **API & CLI ergonomics**: added OpenRouter nested `reasoning: {"effort", "enabled", "exclude"}`
+  support across all four chat formats (`src/rf_chat.c`, `src/rf_server_endpoints.c`), constant-time
+  `--api-key` / `RIFOSH_API_KEY` authentication (`Authorization: Bearer` + `x-api-key`, warning on
+  unauthenticated non-loopback `--host`), native Anthropic Messages API (`POST /v1/messages` in
+  `src/rf_server_anthropic.c` with system/thinking/vision/tools/tool_result/SSE streaming and KV
+  prefix reuse), and CLI `rifosh generate` sampling flags (`--temp`, `--top-p`, `--top-k`,
+  `--min-p`, `--seed`, plain and rejection-sampled speculative decoding).
 
 ## Next
 

@@ -101,7 +101,8 @@ grow toward the full 131072 footprint (~4.0 GiB on Qwen4+MTP, ~6.3 GiB on Inklin
 ### API
 
 - **`POST /v1/chat/completions`**: `messages`, `tools`, `tool_choice`, `response_format`,
-  `reasoning_effort`, streaming and non-streaming.
+  `reasoning_effort`, and OpenRouter nested `reasoning: {"effort", "enabled", "exclude"}`,
+  streaming and non-streaming.
   - Parses replies into `reasoning_content`, `content`, and `tool_calls`, streaming
     `delta.tool_calls` incrementally as tokens arrive.
   - **Structured outputs & forced tool calls**: supports `tool_choice` (`"auto"`, `"none"`,
@@ -117,6 +118,9 @@ grow toward the full 131072 footprint (~4.0 GiB on Qwen4+MTP, ~6.3 GiB on Inklin
     embeddings across turns.
   - `logprobs`, `n > 1`, and remote `http://`/`https://` media URLs return 400.
 - **`POST /v1/completions`**: raw text or token-id prompts.
+- **`POST /v1/messages`**: Anthropic Messages API (`system`, `messages` with `text`/`image`/
+  `thinking`/`tool_use`/`tool_result` blocks, `tools`, `tool_choice`, `thinking`, `stop_sequences`,
+  non-streaming JSON and Anthropic SSE streaming, `cache_read_input_tokens`).
 - **`GET /v1/models`**, **`GET /health`**: answered even while a request is prefilling or
   decoding. `/v1/models` includes `architecture` (`input_modalities`, `output_modalities`,
   `reasoning_efforts`), OpenRouter-style `reasoning` (`default_effort`, `default_enabled`,
@@ -138,9 +142,11 @@ grow toward the full 131072 footprint (~4.0 GiB on Qwen4+MTP, ~6.3 GiB on Inklin
   model loads (on a background worker thread), and stalled slow-client writes all keep `GET
   /health` and `GET /v1/models` responsive, emit `: prefill done/total` SSE progress comments,
   and stop promptly if the client disconnects (keeping the already-prefilled prefix in cache).
-- **Browser protection**: requests with an `Origin` header are refused with 403 by default so
-  websites cannot call local models. Pass `--cors https://host:port` (or `--cors '*'`) to allow
-  browser origins.
+- **Browser protection & API auth**: requests with an `Origin` header are refused with 403 by
+  default so websites cannot call local models (pass `--cors https://host:port` or `--cors '*'`
+  to allow browser origins). Pass `--api-key KEY` (or set `RIFOSH_API_KEY`) to require
+  `Authorization: Bearer KEY` or `x-api-key: KEY` on all endpoints except `/health` and
+  `OPTIONS` preflight (recommended whenever binding non-loopback `--host`).
 
 ### Common `serve` flags
 
@@ -155,12 +161,14 @@ grow toward the full 131072 footprint (~4.0 GiB on Qwen4+MTP, ~6.3 GiB on Inklin
 | `--mmproj FILE`, `--no-mmproj` | none | Vision projector GGUF (`inkling2v`, `pixtral`, `qwen3vl_merger`, or `muse_glimmer`) |
 | `--image-max-tokens N` | model default | Vision token budget per image |
 | `--cache-dir DIR`, `--cache-max-gb N` | disabled, `32` | Persist KV+recurrent state cache to disk (NVMe) with LRU budget in GiB |
+| `--api-key KEY` | disabled / `$RIFOSH_API_KEY` | Require `Authorization: Bearer KEY` or `x-api-key: KEY` (except `/health` & `OPTIONS`) |
 | `--max-body BYTES` | `32 MiB` | Max HTTP request body size |
 | `--cors ORIGIN` | disabled | Allow browser requests from `ORIGIN` (or `*`) |
 
 ## Command line
 
-Run greedy generation directly from the terminal with `rifosh generate`:
+Run greedy (default) or sampled (`--temp`, `--top-p`, `--top-k`, `--min-p`, `--seed`) generation
+directly from the terminal with `rifosh generate`:
 
 ```sh
 # Text prompt

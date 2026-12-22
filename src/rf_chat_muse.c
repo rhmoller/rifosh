@@ -517,7 +517,7 @@ static bool render_atem_call(const struct rf_json *tc, struct rf_chat_prompt *p,
 static bool effort_strength(const struct rf_json *request, int *strength, char *error,
                             size_t error_size)
 {
-    const struct rf_json *v = setting(request, "reasoning_effort");
+    const struct rf_json *v = rf_chat_reasoning_effort(request);
     if (is_none(v) || (is_string(v) && v->length == 0)) {
         *strength = 512; /* default: xhigh */
         return true;

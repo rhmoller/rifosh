@@ -4,6 +4,7 @@
 #include "rf_file.h"
 #include "rf_gguf.h"
 #include "rf_image.h"
+#include "rf_sample.h"
 #include "rf_server.h"
 #include "rf_spec.h"
 #include "rf_tokenizer.h"
@@ -43,6 +44,8 @@ struct generate_args {
     float p_min;
     uint32_t tier_top; /* 0: exact attention; else two-tier, this many keys a query */
     bool tier_tail;
+    struct rf_sample_params sample;
+    uint64_t seed;
 };
 
 static bool parse_long(const char *text, long min, long max, long *out)
@@ -78,16 +81,45 @@ static bool parse_tokens(const char *text, struct generate_args *a)
     return a->prompt_count > 0;
 }
 
-/* A probability, 0 to 1. */
-static bool parse_probability(const char *s, float *out)
+/* A float in [lo, hi]. */
+static bool parse_float_in(const char *s, double lo, double hi, float *out)
 {
     char *end = nullptr;
     const double v = strtod(s, &end);
-    if (end == s || *end != '\0' || !(v >= 0.0 && v <= 1.0)) {
+    if (end == s || *end != '\0' || !(v >= lo && v <= hi)) {
         return false;
     }
     *out = (float)v;
     return true;
+}
+
+/* A probability, 0 to 1. */
+static bool parse_probability(const char *s, float *out)
+{
+    return parse_float_in(s, 0.0, 1.0, out);
+}
+
+static bool generate_sample_flag(struct generate_args *a, const char *flag, const char *value)
+{
+    long v = 0;
+    if (strcmp(flag, "--temp") == 0 && parse_float_in(value, 0.0, 100.0, &a->sample.temperature)) {
+        return true;
+    }
+    if (strcmp(flag, "--top-p") == 0 && parse_probability(value, &a->sample.top_p)) {
+        return true;
+    }
+    if (strcmp(flag, "--min-p") == 0 && parse_probability(value, &a->sample.min_p)) {
+        return true;
+    }
+    if (strcmp(flag, "--top-k") == 0 && parse_long(value, 0, 1 << 20, &v)) {
+        a->sample.top_k = (uint32_t)v;
+        return true;
+    }
+    if (strcmp(flag, "--seed") == 0 && parse_long(value, 0, INT64_MAX, &v)) {
+        a->seed = (uint64_t)v;
+        return true;
+    }
+    return false;
 }
 
 static int generate_flag(struct generate_args *a, const char *flag, const char *value)
@@ -103,6 +135,9 @@ static int generate_flag(struct generate_args *a, const char *flag, const char *
     }
     if (value == nullptr) {
         return 0;
+    }
+    if (generate_sample_flag(a, flag, value)) {
+        return 2;
     }
     if (strcmp(flag, "-n") == 0 && parse_long(value, 0, 1 << 20, &v)) {
         a->steps = v;
@@ -132,7 +167,12 @@ static int generate_flag(struct generate_args *a, const char *flag, const char *
 
 static bool parse_generate(int argc, char **argv, struct generate_args *a)
 {
-    *a = (struct generate_args){.steps = 32, .context = 4096, .p_min = -1.0f};
+    *a = (struct generate_args){
+        .steps = 32,
+        .context = 4096,
+        .p_min = -1.0f,
+        .sample = {.temperature = 0.0f, .top_p = 1.0f, .min_p = 0.0f, .top_k = 0},
+        .seed = 1u};
     if (argc < 4) {
         return false;
     }
@@ -207,21 +247,61 @@ static void print_spec_stats(const struct generate_args *a, const struct rf_spec
     }
 }
 
-/* Greedy decoding: the prompt in prefill passes, then a token a pass; prints the text and the
- * timing. False if a pass failed. */
+static int32_t cli_pick(void *ctx, float *logits)
+{
+    struct rf_sampler *sp = ctx;
+    const int32_t tok = rf_sample(sp, logits);
+    rf_sampler_accept(sp, tok);
+    return tok;
+}
+
+static int32_t cli_verify(void *ctx, float *logits, int32_t draft, const struct rf_draft_dist *q,
+                          bool *accepted)
+{
+    struct rf_sampler *sp = ctx;
+    const int32_t tok = rf_sample_verify(sp, logits, draft, q, accepted);
+    rf_sampler_accept(sp, tok);
+    return tok;
+}
+
+static double cli_uniform(void *ctx)
+{
+    return rf_sampler_uniform(ctx);
+}
+
+/* Plain decoding (greedy when temperature == 0, sampled otherwise): the prompt in prefill
+ * passes, then a token a pass; prints the text and the timing. False if a pass failed. */
 static bool decode(struct rf_engine *e, const struct generate_args *a, const struct rf_vocab *vocab)
 {
+    const bool sampled = a->sample.temperature > 0.0f;
+    struct rf_sampler sampler;
+    float *logits = nullptr;
+    if (sampled) {
+        logits = malloc((size_t)e->vocab * sizeof *logits);
+        if (logits == nullptr || !rf_sampler_init(&sampler, e->vocab, a->sample, a->seed)) {
+            free(logits);
+            return false;
+        }
+    }
     const double start = now();
     int32_t next = 0;
-    bool ok = rf_engine_prefill(e, a->prompt, (uint32_t)a->prompt_count, nullptr, &next);
+    bool ok = rf_engine_prefill(e, a->prompt, (uint32_t)a->prompt_count, logits,
+                                sampled ? nullptr : &next);
     const double prompt_done = now();
     long generated = 0;
     for (; generated < a->steps && ok; generated++) {
+        if (sampled) {
+            next = cli_pick(&sampler, logits);
+        }
         print_token(vocab, next);
-        ok = rf_engine_step(e, next, nullptr, &next);
+        ok = rf_engine_step(e, next, logits, sampled ? nullptr : &next);
     }
     const double end = now();
     (void)putchar('\n');
+    if (sampled) {
+        rf_sampler_free(&sampler);
+        free(logits);
+    }
     if (!ok) {
         return false;
     }
@@ -235,17 +315,45 @@ static bool decode(struct rf_engine *e, const struct generate_args *a, const str
     return true;
 }
 
-/* Greedy decoding with the drafter: the same text, more tokens per target pass. */
+/* Speculative decoding with the drafter (greedy or lossless rejection-sampled). */
 static bool decode_drafted(struct rf_engine *e, const struct generate_args *a,
                            const struct rf_vocab *vocab)
 {
-    const double start = now();
     struct rf_spec_stats s;
     struct printer printer = {vocab};
-    const bool ok = rf_engine_speculate(e, a->prompt, a->prompt_count, (uint32_t)a->steps,
-                                        print_emitted, &printer, &s);
+    if (a->sample.temperature <= 0.0f) {
+        const double start = now();
+        const bool ok = rf_engine_speculate(e, a->prompt, a->prompt_count, (uint32_t)a->steps,
+                                            print_emitted, &printer, &s);
+        const double end = now();
+        (void)putchar('\n');
+        if (ok) {
+            print_spec_stats(a, &s, end - start);
+        }
+        return ok;
+    }
+    if (e->sample_rows == 0) {
+        return decode(e, a, vocab);
+    }
+    struct rf_sampler sampler;
+    float *logits = malloc((size_t)e->sample_rows * e->vocab * sizeof *logits);
+    if (logits == nullptr || !rf_sampler_init(&sampler, e->vocab, a->sample, a->seed)) {
+        free(logits);
+        return false;
+    }
+    const double start = now();
+    const struct rf_spec_sampler sp = {.pick = cli_pick,
+                                       .verify = cli_verify,
+                                       .uniform = cli_uniform,
+                                       .p = a->sample,
+                                       .ctx = &sampler,
+                                       .logits = logits};
+    const bool ok = rf_engine_speculate_sampled(e, a->prompt, a->prompt_count, (uint32_t)a->steps,
+                                                &sp, print_emitted, &printer, &s);
     const double end = now();
     (void)putchar('\n');
+    rf_sampler_free(&sampler);
+    free(logits);
     if (ok) {
         print_spec_stats(a, &s, end - start);
     }
@@ -573,6 +681,8 @@ static bool serve_server_flag(struct rf_serve_options *o, const char *flag, cons
         o->host = value;
     } else if (strcmp(flag, "--cors") == 0 && is_origin(value)) {
         o->cors = value;
+    } else if (strcmp(flag, "--api-key") == 0 && value[0] != '\0') {
+        o->api_key = value;
     } else if (strcmp(flag, "--cache-dir") == 0 && value[0] != '\0') {
         o->cache_dir = value;
     } else if (strcmp(flag, "--cache-max-gb") == 0 && parse_long(value, 1, 16384, &v)) {
@@ -730,8 +840,8 @@ struct serve_setup {
     struct rf_serve_model models[SERVE_MODELS_MAX];
     struct named named;
     /* the server-wide settings of the models file, and the model whose settings gave them */
-    const char *host, *port, *cors, *max_body, *cache_dir, *cache_max_gb;
-    const char *host_from, *port_from, *cors_from, *max_body_from, *cache_dir_from,
+    const char *host, *port, *cors, *api_key, *max_body, *cache_dir, *cache_max_gb;
+    const char *host_from, *port_from, *cors_from, *api_key_from, *max_body_from, *cache_dir_from,
         *cache_max_gb_from;
 };
 
@@ -781,6 +891,8 @@ static bool apply_named(struct serve_setup *u, const char *name, struct rf_serve
             (strcmp(s->key, "host") == 0 && !server_setting(name, s, &u->host, &u->host_from)) ||
             (strcmp(s->key, "port") == 0 && !server_setting(name, s, &u->port, &u->port_from)) ||
             (strcmp(s->key, "cors") == 0 && !server_setting(name, s, &u->cors, &u->cors_from)) ||
+            (strcmp(s->key, "api-key") == 0 &&
+             !server_setting(name, s, &u->api_key, &u->api_key_from)) ||
             (strcmp(s->key, "max-body") == 0 &&
              !server_setting(name, s, &u->max_body, &u->max_body_from)) ||
             (strcmp(s->key, "cache-dir") == 0 &&
@@ -893,6 +1005,12 @@ static bool parse_serve(int argc, char **argv, struct serve_setup *u)
             }
         }
     }
+    if (u->o.api_key == nullptr) {
+        const char *env_key = getenv("RIFOSH_API_KEY");
+        if (env_key != nullptr && env_key[0] != '\0') {
+            u->o.api_key = env_key;
+        }
+    }
     u->o.models = u->models;
     u->o.n_models = n;
     return true;
@@ -981,11 +1099,13 @@ static const char usage[] =
 /* And what a build with model families has (rf_families.h). */
 static const char usage_models[] =
     "       rifosh generate MODEL (TOKEN,TOKEN,... | -p TEXT | -f FILE) [-n STEPS] [--context N]\n"
+    "                       [--temp F] [--top-p F] [--top-k N] [--min-p F] [--seed N]\n"
     "                       [--llama-rounding] [--draft DRAFTER [--draft-n N] [--draft-p-min P]]\n"
     "                       [--mmproj MMPROJ [--image FILE]... [--video FILE]\n"
     "                        [--image-max-tokens N]]\n"
     "                       [--tier-top K [--tier-tail]]\n"
-    "         greedy decoding from a prompt of token ids, or of text tokenized as\n"
+    "         greedy (default) or sampled (--temp > 0) decoding from a prompt of token ids, or\n"
+    "         of text tokenized as\n"
     "         llama.cpp does (special tokens such as <|end_message|> included); with a\n"
     "         drafter (Inkling-2's DSpark, Qwen4's MTP head or DFlash2, NemoChonk's MTP\n"
     "         head, Muse Glimmer's DFlash2, or 'lookup' for zero-VRAM suffix lookup), up\n"
@@ -1000,9 +1120,10 @@ static const char usage_models[] =
     "                    [--alias NAME] [--draft DRAFTER [--draft-n N] [--draft-p-min P] | "
     "--no-draft]\n"
     "                    [--mmproj MMPROJ | --no-mmproj] [--image-max-tokens N]\n"
-    "                    [--cache-dir DIR [--cache-max-gb N]]\n"
+    "                    [--cache-dir DIR [--cache-max-gb N]] [--api-key KEY]\n"
     "                    [--max-body BYTES] [--cors ORIGIN]\n"
-    "         the OpenAI API (/v1/chat/completions, /v1/completions, /v1/models) on\n"
+    "         the OpenAI (/v1/chat/completions, /v1/completions, /v1/models) and Anthropic\n"
+    "         (/v1/messages) APIs on\n"
     "         http://ADDR:N (default 127.0.0.1:8080), with a context of 131072 tokens and 2\n"
     "         conversations cached by default; with a drafter every request is drafted,\n"
     "         sampled ones too. NAME is a model of the models file, whose settings are these\n"

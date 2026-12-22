@@ -1247,3 +1247,57 @@ RF_TEST(muse_reasoning_content_and_calls)
     rf_chat_stream_free(&s);
     rf_json_free(&doc);
 }
+
+RF_TEST(openrouter_nested_reasoning)
+{
+    static const char q_low[] = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],"
+                                "\"reasoning\":{\"effort\":\"low\"}}";
+    static const char q_off[] =
+        "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"reasoning\":{\"enabled\":false}}";
+    static const char q_exc[] = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],"
+                                "\"reasoning\":{\"effort\":\"low\",\"exclude\":true}}";
+
+    struct rf_json_doc d_low = {0};
+    struct rf_json_doc d_off = {0};
+    struct rf_json_doc d_exc = {0};
+    RF_REQUIRE(rf_json_parse(q_low, sizeof q_low - 1, &d_low, nullptr, 0));
+    RF_REQUIRE(rf_json_parse(q_off, sizeof q_off - 1, &d_off, nullptr, 0));
+    RF_REQUIRE(rf_json_parse(q_exc, sizeof q_exc - 1, &d_exc, nullptr, 0));
+
+    RF_CHECK(!rf_chat_reasoning_excluded(d_low.root));
+    RF_CHECK(rf_chat_reasoning_excluded(d_exc.root));
+
+    /* Qwen4: reasoning.effort="low" and reasoning.enabled=false */
+    struct rf_chat_prompt p = {0};
+    char err[128] = "";
+    RF_REQUIRE(rf_chat_render(RF_CHAT_QWEN4, d_low.root, &p, err, sizeof err));
+    RF_CHECK(strstr(rf_buf_str(&p.text), "Reasoning effort is set to low.") != nullptr);
+    rf_chat_prompt_free(&p);
+
+    p = (struct rf_chat_prompt){0};
+    RF_REQUIRE(rf_chat_render(RF_CHAT_QWEN4, d_off.root, &p, err, sizeof err));
+    RF_CHECK(strstr(rf_buf_str(&p.text), "<think></think>") != nullptr);
+    rf_chat_prompt_free(&p);
+
+    /* NemoChonk: reasoning.effort="low" */
+    p = (struct rf_chat_prompt){0};
+    RF_REQUIRE(rf_chat_render(RF_CHAT_NEMOCHONK, d_low.root, &p, err, sizeof err));
+    RF_CHECK(strstr(rf_buf_str(&p.text), "\"reasoning_effort\": \"low\"") != nullptr);
+    rf_chat_prompt_free(&p);
+
+    /* Muse: reasoning.effort="low" -> Reasoning strength: 8. */
+    p = (struct rf_chat_prompt){0};
+    RF_REQUIRE(rf_chat_render(RF_CHAT_MUSE, d_low.root, &p, err, sizeof err));
+    RF_CHECK(strstr(rf_buf_str(&p.text), "Reasoning strength: 8.") != nullptr);
+    rf_chat_prompt_free(&p);
+
+    /* Inkling: reasoning.enabled=false -> Thinking effort level: 0 */
+    p = (struct rf_chat_prompt){0};
+    RF_REQUIRE(rf_chat_render(RF_CHAT_INKLING, d_off.root, &p, err, sizeof err));
+    RF_CHECK(strstr(rf_buf_str(&p.text), "Thinking effort level: 0") != nullptr);
+    rf_chat_prompt_free(&p);
+
+    rf_json_free(&d_low);
+    rf_json_free(&d_off);
+    rf_json_free(&d_exc);
+}

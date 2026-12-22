@@ -24,6 +24,7 @@ add_library(rifosh_core STATIC
     rf_quant.c
     rf_sample.c
     rf_server.c
+    rf_server_anthropic.c
     rf_server_cache.c
     rf_server_endpoints.c
     rf_server_media.c
