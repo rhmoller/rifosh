@@ -790,6 +790,15 @@ launches a token), is kept in [the entry](2026-12-11-architecture-leftovers.md#4
   MTP (3-seed avg, `temp=1.0, min_p=0.005`) `thinking` `41.1 → 50.4 tok/s` (`+22.6%`, 97% of
   greedy) and `code` `50.9 → 56.2 tok/s` (`+10.4%`).
   [Entry](2026-12-22-rejection-sampling.md).
+- **VGPR headroom, video selection/cancellation, and server/constraint splits**: reclaimed 27–135
+  VGPRs across all five ≥241-VGPR kernels in `nemochonk_attention.hip` (`256→229`, `256→205`,
+  `252→117`) and `vision_attention.hip` (`252→223`, `241→195`, 0 scratch), cutting `qwen4_16060`
+  vision attention `1286.0 → 1149.0 ms` (`+11.9%`, `31.0 TFLOP/s`) and `nemochonk_8320`
+  `698.0 → 655.7 ms` (`+6.5%`); added balanced-tree `ffmpeg` `select` + `-frames:v` + mid-stream
+  client-disconnect cancellation in `rf_video.{h,c}`; split `rf_chat_constraint.c` (3 files) and
+  `rf_server.c` (4 files) along internal boundaries, removed `g_quiet`/`g_cors` globals, and
+  isolated `s->busy->failures` across concurrent `GET` requests in `serve_others()`.
+  [Entry](2026-12-22-vgpr-video-modularity.md).
 
 ## Next
 

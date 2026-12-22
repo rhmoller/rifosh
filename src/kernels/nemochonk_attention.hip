@@ -407,6 +407,9 @@ class softmax_sum
         for (unsigned b = 0; b < flash_dim / 16; b++) {
             const half16 vf = *reinterpret_cast<const half16 *>(&v[size_t{16} * b + lane % 16][0]);
             acc[b] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(vf, pf, acc[b]);
+            if ((b & 3U) == 3U) {
+                __builtin_amdgcn_sched_barrier(0);
+            }
         }
     }
 
@@ -641,6 +644,7 @@ constexpr unsigned idx_pre_heads_lds = 4;         // all 4 NemoChonk indexer hea
 struct idx_pre_lds {
     _Float16 q[idx_pre_heads_lds][idx_pre_t_tile][idx_pre_row]; // 4 * 32 * 136 * 2 = 34,816 B
     _Float16 k[idx_pre_k_step][idx_pre_row];                    // 32 * 136 * 2 = 8,704 B
+    float w[idx_pre_heads_lds][idx_pre_t_tile];                 // 4 * 32 * 4 = 512 B
 };
 
 __device__ void idx_pre_load_q_head(const float *q, uint32_t wg_t0, uint32_t tokens, uint32_t heads,
@@ -684,7 +688,7 @@ __device__ float8 idx_pre_wmma_head(const _Float16 q_lds[idx_pre_t_tile][idx_pre
                                     unsigned kw, unsigned col)
 {
     float8 d = {};
-#pragma unroll
+#pragma unroll 2
     for (unsigned c = 0; c < idx_pre_dim / 16; c++) {
         const half16 qf = *reinterpret_cast<const half16 *>(&q_lds[tw * 16 + col][size_t{16} * c]);
         const half16 kf = *reinterpret_cast<const half16 *>(&k_lds[kw * 16 + col][size_t{16} * c]);
@@ -777,13 +781,12 @@ __global__ __launch_bounds__(idx_pre_threads) void index_score_prefill_kernel(
     }
 
     const unsigned q_heads_in_lds = heads < idx_pre_heads_lds ? heads : idx_pre_heads_lds;
-    float w_reg[idx_pre_heads_lds][8] = {};
     for (unsigned h = 0; h < q_heads_in_lds; h++) {
         idx_pre_load_q_head(q, wg_t0, tokens, heads, h, s.q[h]);
-#pragma unroll
-        for (unsigned i = 0; i < 8; i++) {
-            const uint32_t t = t_base + 2 * i + half;
-            w_reg[h][i] = t < tokens ? weights[static_cast<size_t>(t) * heads + h] * scale : 0.0f;
+        if (threadIdx.x < idx_pre_t_tile) {
+            const uint32_t t = wg_t0 + threadIdx.x;
+            s.w[h][threadIdx.x] =
+                t < tokens ? weights[static_cast<size_t>(t) * heads + h] * scale : 0.0f;
         }
     }
 
@@ -802,11 +805,12 @@ __global__ __launch_bounds__(idx_pre_threads) void index_score_prefill_kernel(
         __syncthreads();
 
         float sum[8] = {};
+#pragma unroll 1
         for (unsigned h = 0; h < q_heads_in_lds; h++) {
             const float8 d = idx_pre_wmma_head(s.q[h], s.k, tw, kw, col);
 #pragma unroll
             for (unsigned i = 0; i < 8; i++) {
-                sum[i] = fmaf(fmaxf(d[i], 0.0f), w_reg[h][i], sum[i]);
+                sum[i] = fmaf(fmaxf(d[i], 0.0f), s.w[h][tw * 16 + 2 * i + half], sum[i]);
             }
         }
         if (heads > q_heads_in_lds) {
@@ -1105,6 +1109,9 @@ __device__ void sparse_pre_tile(const uint16_t *k, const uint16_t *v, const uint
         const half16 kf = *reinterpret_cast<const half16 *>(&k_lds[h_lane][size_t{16} * c]);
         const half16 qf = *reinterpret_cast<const half16 *>(&q_lds[h_lane][size_t{16} * c]);
         sc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(kf, qf, sc);
+        if ((c & 1U) == 1U) {
+            __builtin_amdgcn_sched_barrier(0);
+        }
     }
     float l[8];
 #pragma unroll

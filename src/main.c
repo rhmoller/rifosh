@@ -444,7 +444,8 @@ static bool decode_video(struct rf_engine *e, const struct generate_args *a,
     struct rf_video_frames vf = {0};
     char err[160] = "";
     const double enc_start = now();
-    if (!rf_video_decode_file(a->video, e->video_template, 0, &vf, err, sizeof err)) {
+    if (!rf_video_decode_file(a->video, e->video_template, 0, nullptr, nullptr, &vf, err,
+                              sizeof err)) {
         (void)fprintf(stderr, "rifosh: %s: %s\n", a->video, err);
         return false;
     }

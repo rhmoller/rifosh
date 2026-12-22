@@ -46,7 +46,7 @@ MODULES = [
     ("engine", ["rf_engine.[ch]", "rf_engine_model.h"]),
     # The chat templates (Qwen4's is text, not the model: it needs nothing of rf_qwen4*).
     ("chat", ["rf_chat*"]),
-    ("server", ["rf_server.[ch]"]),
+    ("server", ["rf_server*.[ch]"]),
     # The command line, and the list of families it hands to the engine and the server.
     ("app", ["main.c", "rf_families.[ch]"]),
     # Kernels. Those of one model; then those shared by weight format (gemm, the MoE

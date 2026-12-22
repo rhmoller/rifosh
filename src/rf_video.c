@@ -1,5 +1,6 @@
 #include "rf_video.h"
 
+#include "rf_buf.h"
 #include "rf_image.h"
 
 #include <errno.h>
@@ -493,15 +494,20 @@ static void finish_child(struct child_pipe *cp, bool terminate)
     }
 }
 
-static ssize_t read_deadline(int fd, void *buf, size_t n, double deadline)
+static ssize_t read_deadline(int fd, void *buf, size_t n, double deadline,
+                             rf_video_cancel_fn cancel, void *cancel_ctx)
 {
     for (;;) {
+        if (cancel != nullptr && cancel(cancel_ctx)) {
+            errno = ECANCELED;
+            return -1;
+        }
         const double rem = deadline - monotonic_now();
         if (rem <= 0.0) {
             errno = ETIMEDOUT;
             return -1;
         }
-        const int wait_ms = rem > 1.0 ? 1000 : (int)(rem * 1000.0) + 1;
+        const int wait_ms = rem > 0.1 ? 100 : (int)(rem * 1000.0) + 1;
         struct pollfd p = {.fd = fd, .events = POLLIN};
         const int pr = poll(&p, 1, wait_ms);
         if (pr < 0) {
@@ -521,11 +527,12 @@ static ssize_t read_deadline(int fd, void *buf, size_t n, double deadline)
     }
 }
 
-static bool read_exact(int fd, uint8_t *buf, size_t n, double deadline)
+static bool read_exact(int fd, uint8_t *buf, size_t n, double deadline, rf_video_cancel_fn cancel,
+                       void *cancel_ctx)
 {
     size_t got = 0;
     while (got < n) {
-        const ssize_t r = read_deadline(fd, buf + got, n - got, deadline);
+        const ssize_t r = read_deadline(fd, buf + got, n - got, deadline, cancel, cancel_ctx);
         if (r > 0) {
             got += (size_t)r;
         } else {
@@ -549,8 +556,12 @@ static char *file_input_arg(const char *path)
     return uri;
 }
 
-static bool probe_file(const char *path, struct rf_video_info *info, char *error, size_t error_size)
+static bool probe_file(const char *path, rf_video_cancel_fn cancel, void *cancel_ctx,
+                       struct rf_video_info *info, char *error, size_t error_size)
 {
+    if (cancel != nullptr && cancel(cancel_ctx)) {
+        return fail(error, error_size, "video decoding cancelled");
+    }
     static const char probe_entries[] =
         "stream=width,height,sample_aspect_ratio,r_frame_rate,nb_frames,duration:"
         "stream_side_data=rotation:format=duration";
@@ -585,16 +596,22 @@ static bool probe_file(const char *path, struct rf_video_info *info, char *error
     char buf[8192];
     size_t used = 0;
     while (used + 1 < sizeof buf) {
-        const ssize_t r = read_deadline(cp.fd, buf + used, sizeof buf - 1 - used, deadline);
+        const ssize_t r =
+            read_deadline(cp.fd, buf + used, sizeof buf - 1 - used, deadline, cancel, cancel_ctx);
         if (r > 0) {
             used += (size_t)r;
         } else if (r == 0) {
             break;
         } else {
-            const bool timed_out = errno == ETIMEDOUT;
+            const int err_no = errno;
             finish_child(&cp, true);
-            return fail(error, error_size,
-                        timed_out ? "ffprobe timed out" : "failed reading ffprobe output");
+            const char *msg = "failed reading ffprobe output";
+            if (err_no == ECANCELED) {
+                msg = "video decoding cancelled";
+            } else if (err_no == ETIMEDOUT) {
+                msg = "ffprobe timed out";
+            }
+            return fail(error, error_size, msg);
         }
     }
     buf[used] = '\0';
@@ -605,21 +622,107 @@ static bool probe_file(const char *path, struct rf_video_info *info, char *error
     return true;
 }
 
-static bool spawn_ffmpeg_rgb(const char *path, const struct rf_video_info *info, uint32_t out_w,
-                             uint32_t out_h, struct child_pipe *cp)
+struct frame_run {
+    int32_t first;
+    int32_t last;
+};
+
+struct select_op {
+    size_t lo;
+    size_t hi;
+    uint8_t kind; /* 0: emit range [lo..hi), 1: emit '+', 2: emit ')' */
+};
+
+/* Emits a balanced binary tree of '+' over runs[0..n_runs) iteratively so ffmpeg's expression
+ * parser stays at O(log N) recursion depth even for 768 non-contiguous frame indices. */
+static void append_select_tree(struct rf_buf *b, const struct frame_run *runs, size_t n_runs)
+{
+    struct select_op stack[64];
+    size_t sp = 0;
+    stack[sp++] = (struct select_op){.lo = 0, .hi = n_runs, .kind = 0};
+    while (sp > 0) {
+        const struct select_op op = stack[--sp];
+        if (op.kind == 1u) {
+            rf_buf_append_char(b, '+');
+        } else if (op.kind == 2u) {
+            rf_buf_append_char(b, ')');
+        } else if (op.lo + 1u == op.hi) {
+            if (runs[op.lo].first == runs[op.lo].last) {
+                rf_buf_printf(b, "eq(n,%d)", runs[op.lo].first);
+            } else {
+                rf_buf_printf(b, "between(n,%d,%d)", runs[op.lo].first, runs[op.lo].last);
+            }
+        } else if (sp + 4u <= sizeof stack / sizeof stack[0]) {
+            const size_t mid = op.lo + (op.hi - op.lo) / 2u;
+            rf_buf_append_char(b, '(');
+            stack[sp++] = (struct select_op){.kind = 2u};
+            stack[sp++] = (struct select_op){.lo = mid, .hi = op.hi, .kind = 0u};
+            stack[sp++] = (struct select_op){.kind = 1u};
+            stack[sp++] = (struct select_op){.lo = op.lo, .hi = mid, .kind = 0u};
+        } else {
+            rf_buf_fail(b);
+            return;
+        }
+    }
+}
+
+/* Builds ffmpeg's -vf graph: select only the unique planned source frames before any RGB
+ * conversion or bicubic scaling, so unselected frames never incur scale/pipe work. */
+static bool build_vf_graph(const struct rf_video_plan *plan, const struct rf_video_info *info,
+                           uint32_t out_w, uint32_t out_h, struct rf_buf *vf,
+                           uint32_t *n_unique_out)
+{
+    *n_unique_out = 0;
+    struct frame_run *runs = malloc(plan->n_frames * sizeof *runs);
+    if (runs == nullptr) {
+        return false;
+    }
+    size_t n_runs = 0;
+    uint32_t n_unique = 0;
+    for (uint32_t i = 0; i < plan->n_frames; i++) {
+        const int32_t idx = plan->frame_indices[i];
+        if (i > 0 && idx == plan->frame_indices[i - 1]) {
+            continue;
+        }
+        n_unique++;
+        if (n_runs > 0 && idx == runs[n_runs - 1].last + 1) {
+            runs[n_runs - 1].last = idx;
+        } else {
+            runs[n_runs++] = (struct frame_run){.first = idx, .last = idx};
+        }
+    }
+    rf_buf_append_str(vf, "select='");
+    append_select_tree(vf, runs, n_runs);
+    rf_buf_append_char(vf, '\'');
+    free(runs);
+    if (out_w != info->stored_width || out_h != info->stored_height) {
+        rf_buf_printf(vf,
+                      ",format=rgb24,scale=%u:%u:flags=bicubic+accurate_rnd+full_chroma_int:"
+                      "param0=0:param1=0.5",
+                      out_w, out_h);
+    }
+    *n_unique_out = n_unique;
+    return !vf->failed && n_unique > 0;
+}
+
+static bool spawn_ffmpeg_rgb(const char *path, const struct rf_video_info *info,
+                             const struct rf_video_plan *plan, uint32_t out_w, uint32_t out_h,
+                             struct child_pipe *cp)
 {
     char *uri = file_input_arg(path);
     if (uri == nullptr) {
         return false;
     }
-    char vf[160] = "";
-    if (out_w != info->stored_width || out_h != info->stored_height) {
-        (void)snprintf(vf, sizeof vf,
-                       "format=rgb24,scale=%u:%u:flags=bicubic+accurate_rnd+full_chroma_int:param0="
-                       "0:param1=0.5",
-                       out_w, out_h);
+    struct rf_buf vf = {0};
+    uint32_t n_unique = 0;
+    if (!build_vf_graph(plan, info, out_w, out_h, &vf, &n_unique)) {
+        rf_buf_free(&vf);
+        free(uri);
+        return false;
     }
-    const char *argv[24];
+    char frames_arg[16];
+    (void)snprintf(frames_arg, sizeof frames_arg, "%u", n_unique);
+    const char *argv[26];
     size_t ac = 0;
     argv[ac++] = "ffmpeg";
     argv[ac++] = "-nostdin";
@@ -627,12 +730,12 @@ static bool spawn_ffmpeg_rgb(const char *path, const struct rf_video_info *info,
     argv[ac++] = "file,pipe";
     argv[ac++] = "-i";
     argv[ac++] = uri;
-    if (vf[0] != '\0') {
-        argv[ac++] = "-vf";
-        argv[ac++] = vf;
-    }
+    argv[ac++] = "-vf";
+    argv[ac++] = rf_buf_str(&vf);
     argv[ac++] = info->has_fps_mode ? "-fps_mode" : "-vsync";
     argv[ac++] = "passthrough";
+    argv[ac++] = "-frames:v";
+    argv[ac++] = frames_arg;
     argv[ac++] = "-f";
     argv[ac++] = "rawvideo";
     argv[ac++] = "-pix_fmt";
@@ -642,28 +745,24 @@ static bool spawn_ffmpeg_rgb(const char *path, const struct rf_video_info *info,
     argv[ac++] = "error";
     argv[ac] = nullptr;
     const bool ok = spawn_stdout(argv, cp);
+    rf_buf_free(&vf);
     free(uri);
     return ok;
 }
 
 static bool read_planned_frames(int fd, const struct rf_video_plan *plan, uint32_t out_w,
                                 uint32_t out_h, size_t frame_bytes, double deadline,
+                                rf_video_cancel_fn cancel, void *cancel_ctx,
                                 struct rf_image_rgb *frames)
 {
     uint8_t *cur_buf = malloc(frame_bytes);
     if (cur_buf == nullptr) {
         return false;
     }
-    int32_t src_frame = 0;
     bool ok = true;
     for (uint32_t i = 0; i < plan->n_frames && ok; i++) {
-        const int32_t want = plan->frame_indices[i];
-        while (src_frame <= want) {
-            if (!read_exact(fd, cur_buf, frame_bytes, deadline)) {
-                ok = false;
-                break;
-            }
-            src_frame++;
+        if (i == 0 || plan->frame_indices[i] != plan->frame_indices[i - 1]) {
+            ok = read_exact(fd, cur_buf, frame_bytes, deadline, cancel, cancel_ctx);
         }
         if (ok) {
             uint8_t *pix = malloc(frame_bytes);
@@ -680,7 +779,8 @@ static bool read_planned_frames(int fd, const struct rf_video_plan *plan, uint32
 }
 
 bool rf_video_decode_file(const char *path, enum rf_video_template tmpl, uint32_t max_frames,
-                          struct rf_video_frames *out, char *error, size_t error_size)
+                          rf_video_cancel_fn cancel, void *cancel_ctx, struct rf_video_frames *out,
+                          char *error, size_t error_size)
 {
     if (out == nullptr) {
         return false;
@@ -692,7 +792,7 @@ bool rf_video_decode_file(const char *path, enum rf_video_template tmpl, uint32_
 
     struct rf_video_info info = {0};
     struct rf_video_plan plan = {0};
-    if (!probe_file(path, &info, error, error_size) ||
+    if (!probe_file(path, cancel, cancel_ctx, &info, error, error_size) ||
         !rf_video_plan_frames(tmpl, &info, max_frames, &plan, error, error_size)) {
         return false;
     }
@@ -707,8 +807,12 @@ bool rf_video_decode_file(const char *path, enum rf_video_template tmpl, uint32_
     }
     const size_t frame_bytes = (size_t)frame_bytes64;
 
+    if (cancel != nullptr && cancel(cancel_ctx)) {
+        rf_video_plan_free(&plan);
+        return fail(error, error_size, "video decoding cancelled");
+    }
     struct child_pipe cp = {0};
-    if (!spawn_ffmpeg_rgb(path, &info, out_w, out_h, &cp)) {
+    if (!spawn_ffmpeg_rgb(path, &info, &plan, out_w, out_h, &cp)) {
         rf_video_plan_free(&plan);
         return fail(error, error_size, "failed to launch ffmpeg");
     }
@@ -719,10 +823,11 @@ bool rf_video_decode_file(const char *path, enum rf_video_template tmpl, uint32_
     bool ok = frames != nullptr && timestamps != nullptr;
     if (ok) {
         memcpy(timestamps, plan.pair_timestamps, plan.n_pairs * sizeof *timestamps);
-        ok = read_planned_frames(cp.fd, &plan, out_w, out_h, frame_bytes, deadline, frames);
+        ok = read_planned_frames(cp.fd, &plan, out_w, out_h, frame_bytes, deadline, cancel,
+                                 cancel_ctx, frames);
     }
-    const bool timed_out = !ok && errno == ETIMEDOUT;
-    finish_child(&cp, true);
+    const int err_no = ok ? 0 : errno;
+    finish_child(&cp, !ok);
 
     if (!ok) {
         for (uint32_t i = 0; frames != nullptr && i < plan.n_frames; i++) {
@@ -731,8 +836,13 @@ bool rf_video_decode_file(const char *path, enum rf_video_template tmpl, uint32_
         free(frames);
         free(timestamps);
         rf_video_plan_free(&plan);
-        return fail(error, error_size,
-                    timed_out ? "video decoding timed out" : "failed to decode video frames");
+        const char *msg = "failed to decode video frames";
+        if (err_no == ECANCELED) {
+            msg = "video decoding cancelled";
+        } else if (err_no == ETIMEDOUT) {
+            msg = "video decoding timed out";
+        }
+        return fail(error, error_size, msg);
     }
 
     out->frames = frames;
@@ -769,8 +879,8 @@ static void make_temp_template(char *out, size_t size)
 }
 
 bool rf_video_decode_memory(const uint8_t *bytes, size_t len, enum rf_video_template tmpl,
-                            uint32_t max_frames, struct rf_video_frames *out, char *error,
-                            size_t error_size)
+                            uint32_t max_frames, rf_video_cancel_fn cancel, void *cancel_ctx,
+                            struct rf_video_frames *out, char *error, size_t error_size)
 {
     if (out == nullptr) {
         return false;
@@ -778,6 +888,9 @@ bool rf_video_decode_memory(const uint8_t *bytes, size_t len, enum rf_video_temp
     *out = (struct rf_video_frames){0};
     if (bytes == nullptr || len == 0) {
         return fail(error, error_size, "video data is empty");
+    }
+    if (cancel != nullptr && cancel(cancel_ctx)) {
+        return fail(error, error_size, "video decoding cancelled");
     }
     char tmp[512];
     make_temp_template(tmp, sizeof tmp);
@@ -799,7 +912,8 @@ bool rf_video_decode_memory(const uint8_t *bytes, size_t len, enum rf_video_temp
     if (close(fd) != 0) {
         wrote = false;
     }
-    const bool ok = wrote ? rf_video_decode_file(tmp, tmpl, max_frames, out, error, error_size)
+    const bool ok = wrote ? rf_video_decode_file(tmp, tmpl, max_frames, cancel, cancel_ctx, out,
+                                                 error, error_size)
                           : fail(error, error_size, "cannot write temporary video file");
     (void)unlink(tmp);
     return ok;

@@ -208,6 +208,9 @@ __device__ void step_key_block(const _Float16 (&ks)[TileKeys][KRow],
         if constexpr (QBlocks > 1) {
             s[1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(kf, q1.fragment(c), s[1]);
         }
+        if ((c & 1U) == 1U) {
+            __builtin_amdgcn_sched_barrier(0);
+        }
     }
     half16 pf[QBlocks];
     const bool full = j0 + 16 <= tokens;
@@ -227,6 +230,9 @@ __device__ void step_key_block(const _Float16 (&ks)[TileKeys][KRow],
 #pragma unroll
         for (unsigned qb = 0; qb < QBlocks; qb++) {
             out[qb].mma_v(b, vf, pf[qb]);
+        }
+        if ((b & 1U) == 1U) {
+            __builtin_amdgcn_sched_barrier(0);
         }
     }
 }

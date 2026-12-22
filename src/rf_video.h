@@ -68,15 +68,20 @@ struct rf_video_frames {
 
 void rf_video_plan_free(struct rf_video_plan *plan);
 
+/* Optional cancellation callback checked while polling ffprobe/ffmpeg: return true to abort. */
+typedef bool (*rf_video_cancel_fn)(void *ctx);
+
 /* Decodes a video file on disk via ffprobe + ffmpeg into *out. */
 [[nodiscard]] bool rf_video_decode_file(const char *path, enum rf_video_template tmpl,
-                                        uint32_t max_frames, struct rf_video_frames *out,
-                                        char *error, size_t error_size);
+                                        uint32_t max_frames, rf_video_cancel_fn cancel,
+                                        void *cancel_ctx, struct rf_video_frames *out, char *error,
+                                        size_t error_size);
 
 /* Decodes an in-memory video container (MP4, WebM, MKV, MOV, etc.) via a temporary file (in
  * $TMPDIR or /tmp, unlinked on return) and ffprobe + ffmpeg into *out. */
 [[nodiscard]] bool rf_video_decode_memory(const uint8_t *bytes, size_t len,
                                           enum rf_video_template tmpl, uint32_t max_frames,
+                                          rf_video_cancel_fn cancel, void *cancel_ctx,
                                           struct rf_video_frames *out, char *error,
                                           size_t error_size);
 

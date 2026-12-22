@@ -473,8 +473,8 @@ structures.
 | Area | Files |
 |---|---|
 | Command line | `main.c`, `rf_families.c`, `rf_config.c` (the models file) |
-| Serving | `rf_server.c`, `rf_http.c`, `rf_json.c` |
-| Chat & constraints | `rf_chat.c`, `rf_chat_inkling.c`, `rf_chat_qwen4.c`, `rf_chat_nemochonk.c`, `rf_chat_muse.c`, `rf_chat_constraint.c` |
+| Serving | `rf_server.c`, `rf_server_cache.c`, `rf_server_media.c`, `rf_server_endpoints.c`, `rf_http.c`, `rf_json.c` |
+| Chat & constraints | `rf_chat.c`, `rf_chat_inkling.c`, `rf_chat_qwen4.c`, `rf_chat_nemochonk.c`, `rf_chat_muse.c`, `rf_chat_constraint*.c` |
 | Multimodal I/O | `rf_base64.c`, `rf_sha256.c`, `rf_image.c` (Wuffs + resize), `rf_video.c` (ffprobe/ffmpeg) |
 | Engine | `rf_engine.c`, `rf_engine_model.h`, `rf_engine_inkling.c`, `rf_engine_qwen4.c`, `rf_engine_nemochonk.c`, `rf_engine_muse.c` |
 | Text | `rf_tokenizer.c` (byte-level BPE, as llama.cpp splits it), `rf_vocab.c` (ids back to text) |

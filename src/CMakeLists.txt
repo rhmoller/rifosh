@@ -3,6 +3,8 @@ add_library(rifosh_core STATIC
     rf_buf.c
     rf_chat.c
     rf_chat_constraint.c
+    rf_chat_constraint_nfa.c
+    rf_chat_constraint_schema.c
     rf_chat_inkling.c
     rf_chat_muse.c
     rf_chat_nemochonk.c
@@ -21,6 +23,9 @@ add_library(rifosh_core STATIC
     rf_quant.c
     rf_sample.c
     rf_server.c
+    rf_server_cache.c
+    rf_server_endpoints.c
+    rf_server_media.c
     rf_sha256.c
     rf_spec.c
     rf_video.c

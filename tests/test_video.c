@@ -198,6 +198,12 @@ static bool write_bytes(const char *path, const uint8_t *buf, size_t sz)
     return fclose(f) == 0 && ok;
 }
 
+static bool cancel_after_one(void *ctx)
+{
+    uint32_t *calls = ctx;
+    return (*calls)++ >= 1u;
+}
+
 RF_TEST(video_decode_ffmpeg_roundtrip)
 {
     char path[] = "/tmp/rifosh-test-vid-XXXXXX.mp4";
@@ -211,7 +217,8 @@ RF_TEST(video_decode_ffmpeg_roundtrip)
 
     char err[160] = "";
     struct rf_video_frames vf = {0};
-    RF_REQUIRE(rf_video_decode_file(path, RF_VIDEO_QWEN3VL, 0, &vf, err, sizeof err));
+    RF_REQUIRE(
+        rf_video_decode_file(path, RF_VIDEO_QWEN3VL, 0, nullptr, nullptr, &vf, err, sizeof err));
     RF_CHECK(vf.n_frames == 4u);
     RF_CHECK(vf.n_pairs == 2u);
     RF_CHECK(vf.frames[0].width == 64u);
@@ -226,7 +233,8 @@ RF_TEST(video_decode_ffmpeg_roundtrip)
     RF_REQUIRE(rf_read_file(path, &buf, &sz) && sz > 0);
     (void)unlink(path);
 
-    RF_REQUIRE(rf_video_decode_memory(buf, sz, RF_VIDEO_MUSE_GLIMMER, 0, &vf, err, sizeof err));
+    RF_REQUIRE(rf_video_decode_memory(buf, sz, RF_VIDEO_MUSE_GLIMMER, 0, nullptr, nullptr, &vf, err,
+                                      sizeof err));
     RF_CHECK(vf.n_frames == 4u);
     RF_CHECK(vf.n_pairs == 2u);
     RF_CHECK(vf.frames[0].width == 64u);
@@ -234,9 +242,17 @@ RF_TEST(video_decode_ffmpeg_roundtrip)
     RF_CHECK_NEAR(vf.pair_timestamps[0], 0.0, 1e-6, 1e-6);
     rf_video_frames_free(&vf);
 
+    /* Cancellation callback aborts mid-decode cleanly */
+    uint32_t cancel_calls = 0;
+    RF_CHECK(!rf_video_decode_memory(buf, sz, RF_VIDEO_MUSE_GLIMMER, 0, cancel_after_one,
+                                     &cancel_calls, &vf, err, sizeof err));
+    RF_CHECK(strstr(err, "cancelled") != nullptr);
+    RF_CHECK(cancel_calls >= 2u);
+
     /* Corrupt bytes fail cleanly */
     const uint8_t junk[] = "not a video file at all";
-    RF_CHECK(!rf_video_decode_memory(junk, sizeof junk, RF_VIDEO_QWEN3VL, 0, &vf, err, sizeof err));
+    RF_CHECK(!rf_video_decode_memory(junk, sizeof junk, RF_VIDEO_QWEN3VL, 0, nullptr, nullptr, &vf,
+                                     err, sizeof err));
 
     /* Leading '-' and ':' in local filenames are protected by file: prefix and whitelist */
     char dir[] = "/tmp/rifosh-vid-dir-XXXXXX";
@@ -244,7 +260,8 @@ RF_TEST(video_decode_ffmpeg_roundtrip)
     char weird[256];
     (void)snprintf(weird, sizeof weird, "%s/-weird:clip.mp4", dir);
     RF_REQUIRE(write_bytes(weird, buf, sz));
-    RF_REQUIRE(rf_video_decode_file(weird, RF_VIDEO_QWEN3VL, 0, &vf, err, sizeof err));
+    RF_REQUIRE(
+        rf_video_decode_file(weird, RF_VIDEO_QWEN3VL, 0, nullptr, nullptr, &vf, err, sizeof err));
     RF_CHECK(vf.n_frames == 4u);
     rf_video_frames_free(&vf);
     (void)unlink(weird);
@@ -256,7 +273,8 @@ RF_TEST(video_decode_ffmpeg_roundtrip)
         (void)snprintf(saved_tmp, sizeof saved_tmp, "%s", old_tmp);
     }
     RF_REQUIRE(setenv("TMPDIR", dir, 1) == 0);
-    RF_REQUIRE(rf_video_decode_memory(buf, sz, RF_VIDEO_MUSE_GLIMMER, 0, &vf, err, sizeof err));
+    RF_REQUIRE(rf_video_decode_memory(buf, sz, RF_VIDEO_MUSE_GLIMMER, 0, nullptr, nullptr, &vf, err,
+                                      sizeof err));
     RF_CHECK(vf.n_frames == 4u);
     rf_video_frames_free(&vf);
     if (old_tmp != nullptr) {
