@@ -106,6 +106,9 @@ struct scratch {
     int32_t *argmax;
     float *top_p;                    /* the drafter's pick's probability */
     float *top_parts;                /* rf_top_prob's scratch */
+    float *mtp_top;                  /* rf_top_k's scratch for sampled MTP drafting */
+    int32_t *mtp_ids;                /* RF_TOP_K_MAX candidate token ids */
+    float *mtp_vals;                 /* RF_TOP_K_MAX candidate logits */
     struct rf_qwen4_mpos *mpos;      /* PREFILL 3D M-RoPE positions for the pass */
     struct rf_qwen4_mpos *pool_mpos; /* QSA pooled-block 3D M-RoPE positions */
     struct dflash_scratch df;

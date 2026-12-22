@@ -7,6 +7,7 @@
 #include "rf_linear.h"
 #include "rf_qwen4_forward_internal.h"
 
+#include "rf_dflash_ops.h"
 #include "rf_kernels.h"
 #include "rf_ops.h"
 #include "rf_quant.h"
@@ -31,6 +32,8 @@ static_assert(RF_QWEN4_EXPERTS_USED + 0 <= RF_QWEN4_ROUTE_MAX_USED + 0);
 static_assert(RF_QWEN4_BATCH_MAX + 0 <= RF_QWEN4_TOKENS_MAX + 0 &&
               RF_QWEN4_BATCH_MAX + 0 <= RF_Q4_K_MAX_TOKENS + 0 &&
               RF_QWEN4_BATCH_MAX + 0 <= RF_BATCH_MAX + 0);
+static_assert(RF_QWEN4_VOCAB + 0 <= RF_TOP_K_MAX_N + 0 &&
+              RF_TOP_K_MAX + 0 <= RF_DRAFT_DIST_MAX + 0);
 
 /* count: one token's values; the batch's are traced together. */
 static void trace(struct rf_qwen4_forward *f, const char *name, int layer, int nth, void *data,
@@ -1166,13 +1169,20 @@ static void mtp_input(struct rf_qwen4_forward *f, const int32_t *tokens, const f
     trace(f, "mtp_eh_proj", MTP, 0, s->res, WIDTH);
 }
 
+enum mtp_pick {
+    MTP_NO_PICK = 0,
+    MTP_TOP1,
+    MTP_TOPK
+};
+
 /*
  * The drafter on n tokens (up to MTP_CHUNK) at positions from pos, token t with the residual
- * h + t x WIDTH (llama.cpp's graph_mtp). With pick: the last one's residual into h_draft, and
- * its most likely next token and that token's probability into s.argmax[0] and s.top_p.
+ * h + t x WIDTH (llama.cpp's graph_mtp). With MTP_TOP1: the last one's residual into h_draft,
+ * and its most likely next token and probability into s.argmax[0] and s.top_p. With MTP_TOPK:
+ * its top RF_TOP_K_MAX candidate ids and logits into s.mtp_ids and s.mtp_vals.
  */
 static void mtp_pass(struct rf_qwen4_forward *f, const int32_t *tokens, const float *embd_host,
-                     uint32_t n, uint32_t pos, bool use_3d, float *h, bool pick)
+                     uint32_t n, uint32_t pos, bool use_3d, float *h, enum mtp_pick pick)
 {
     const struct rf_qwen4_layer *y = &f->m->layers[MTP];
     struct scratch *s = &f->s;
@@ -1191,7 +1201,7 @@ static void mtp_pass(struct rf_qwen4_forward *f, const int32_t *tokens, const fl
     hc_post(f, s->inject_ffn, "hc_combine", MTP, 1);
     flush_post(f);
     trace(f, "h_nextn", MTP, 0, s->res, WIDTH);
-    if (pick) {
+    if (pick != MTP_NO_PICK) {
         const float *last = s->res + (size_t)(n - 1) * WIDTH;
         LAUNCH(f, hipMemcpyAsync(f->h_draft, last, WIDTH * sizeof(float), hipMemcpyDeviceToDevice,
                                  f->stream));
@@ -1204,8 +1214,13 @@ static void mtp_pass(struct rf_qwen4_forward *f, const int32_t *tokens, const fl
         trace(f, "result_norm", -1, 0, s->mixed, HIDDEN);
         product(f, &f->m->output, s->mixed, s->out_logits);
         trace(f, "result_output", -1, 0, s->out_logits, RF_QWEN4_VOCAB);
-        LAUNCH(f, rf_top_prob(s->out_logits, RF_QWEN4_VOCAB, s->top_parts, s->argmax, s->top_p,
-                              f->stream));
+        if (pick == MTP_TOPK) {
+            LAUNCH(f, rf_top_k(s->out_logits, RF_QWEN4_VOCAB, 1, RF_QWEN4_VOCAB, RF_TOP_K_MAX,
+                               s->mtp_top, s->mtp_ids, s->mtp_vals, f->stream));
+        } else {
+            LAUNCH(f, rf_top_prob(s->out_logits, RF_QWEN4_VOCAB, s->top_parts, s->argmax, s->top_p,
+                                  f->stream));
+        }
     }
     f->sq->pos = model_pos;
 }
@@ -1218,7 +1233,7 @@ static void catch_up(struct rf_qwen4_forward *f)
     for (uint32_t done = 0; done < total && f->sq->ok;) {
         const uint32_t n = total - done < MTP_CHUNK ? total - done : MTP_CHUNK;
         mtp_pass(f, f->sq->tokens + f->sq->mpos + done, nullptr, n, f->sq->mpos + done,
-                 f->sq->has_mrope, f->sq->h_rows + (size_t)done * WIDTH, false);
+                 f->sq->has_mrope, f->sq->h_rows + (size_t)done * WIDTH, MTP_NO_PICK);
         done += n;
     }
     LAUNCH(f, hipMemcpyAsync(f->sq->h_rows, f->sq->h_rows + (size_t)total * WIDTH,
@@ -1233,7 +1248,7 @@ static void catch_up_embd(struct rf_qwen4_forward *f, const float *embd_host, ui
     for (uint32_t done = 0; done < n && f->sq->ok;) {
         const uint32_t k = n - done < MTP_CHUNK ? n - done : MTP_CHUNK;
         mtp_pass(f, nullptr, embd_host + (size_t)done * HIDDEN, k, slot0 + done, true,
-                 f->sq->h_rows + (size_t)done * WIDTH, false);
+                 f->sq->h_rows + (size_t)done * WIDTH, MTP_NO_PICK);
         done += k;
     }
     LAUNCH(f, hipMemcpyAsync(f->sq->h_rows, f->sq->h_rows + (size_t)n * WIDTH,
@@ -1472,20 +1487,48 @@ static bool draft_args_ok(const struct rf_qwen4_forward *f, int32_t next, uint32
            next < RF_QWEN4_VOCAB && (p_min >= 0.0f && p_min <= 1.0f) && f->sq->pos > 0;
 }
 
-bool rf_qwen4_forward_draft(struct rf_qwen4_forward *f, int32_t next, uint32_t n, float p_min,
-                            int32_t *drafts, uint32_t *made)
+static bool mtp_read_pick(struct rf_qwen4_forward *f, float p_min,
+                          const struct rf_sample_params *sp, rf_uniform_fn uniform, void *rng_ctx,
+                          int32_t *pick_out, struct rf_draft_dist *dist_out)
 {
-    if (drafts == nullptr || made == nullptr) {
+    if (sp != nullptr && sp->temperature > 0.0f && uniform != nullptr) {
+        int32_t ids[RF_TOP_K_MAX] = {0};
+        float vals[RF_TOP_K_MAX] = {0};
+        LAUNCH(f, hipMemcpyAsync(ids, f->s.mtp_ids, sizeof ids, hipMemcpyDeviceToHost, f->stream));
+        LAUNCH(f,
+               hipMemcpyAsync(vals, f->s.mtp_vals, sizeof vals, hipMemcpyDeviceToHost, f->stream));
+        LAUNCH(f, hipStreamSynchronize(f->stream));
+        if (!f->sq->ok) {
+            return false;
+        }
+        int32_t pick = -1;
+        if (!rf_sample_topk_draft(ids, vals, RF_TOP_K_MAX, p_min, sp, uniform, rng_ctx, &pick,
+                                  dist_out) ||
+            pick < 0 || pick >= RF_QWEN4_VOCAB) {
+            return false;
+        }
+        *pick_out = pick;
+        return true;
+    }
+    int32_t pick = -1;
+    float p = 0.0f;
+    LAUNCH(f, hipMemcpyAsync(&pick, f->s.argmax, sizeof pick, hipMemcpyDeviceToHost, f->stream));
+    LAUNCH(f, hipMemcpyAsync(&p, f->s.top_p, sizeof p, hipMemcpyDeviceToHost, f->stream));
+    LAUNCH(f, hipStreamSynchronize(f->stream));
+    if (!f->sq->ok || pick < 0 || p < p_min) {
         return false;
     }
-    *made = 0;
-    if (!draft_args_ok(f, next, n, p_min)) {
-        return false;
+    *pick_out = pick;
+    if (dist_out != nullptr) {
+        *dist_out = (struct rf_draft_dist){.ids = {pick}, .probs = {1.0f}, .count = 1};
     }
-    if (dflash_drafts(f)) {
-        return rf_qwen4_dflash_draft(f, next, n, p_min, nullptr, nullptr, nullptr, drafts, nullptr,
-                                     made);
-    }
+    return true;
+}
+
+static bool mtp_draft(struct rf_qwen4_forward *f, int32_t next, uint32_t n, float p_min,
+                      const struct rf_sample_params *sp, rf_uniform_fn uniform, void *rng_ctx,
+                      int32_t *drafts, struct rf_draft_dist *dists, uint32_t *made)
+{
     /* next and the drafts must fit in the caches, in the batch that checks them */
     const uint32_t room = f->sq->pos < f->o.max_context ? f->o.max_context - f->sq->pos - 1 : 0;
     const uint32_t most = n < room ? n : room;
@@ -1502,6 +1545,8 @@ bool rf_qwen4_forward_draft(struct rf_qwen4_forward *f, int32_t next, uint32_t n
         catch_up(f);
     }
     f->sq->rewindable = false; /* the drafter is past the model's last pass */
+    const enum mtp_pick mode =
+        (sp != nullptr && sp->temperature > 0.0f && uniform != nullptr) ? MTP_TOPK : MTP_TOP1;
     int32_t token = next;
     for (uint32_t i = 0; i < most && f->sq->ok; i++) {
         const uint32_t rp = f->sq->rope_pos + i;
@@ -1512,22 +1557,18 @@ bool rf_qwen4_forward_draft(struct rf_qwen4_forward *f, int32_t next, uint32_t n
             memcpy(tokens, f->sq->tokens + f->sq->mpos, behind * sizeof *tokens);
             tokens[behind] = next;
             mtp_pass(f, tokens, nullptr, behind + 1, f->sq->mpos, f->sq->has_mrope, f->sq->h_rows,
-                     true);
+                     mode);
             /* as catch_up leaves the rows: the model's last residual is row 0, for a draft or
              * a snapshot before the model's next pass */
             LAUNCH(f, hipMemcpyAsync(f->sq->h_rows, f->sq->h_rows + (size_t)behind * WIDTH,
                                      WIDTH * sizeof(float), hipMemcpyDeviceToDevice, f->stream));
         } else {
             mtp_pass(f, &token, nullptr, 1, f->sq->pos + i, false,
-                     i == 0 ? f->sq->h_rows : f->h_draft, true);
+                     i == 0 ? f->sq->h_rows : f->h_draft, mode);
         }
         int32_t pick = -1;
-        float p = 0.0f;
-        LAUNCH(f,
-               hipMemcpyAsync(&pick, f->s.argmax, sizeof pick, hipMemcpyDeviceToHost, f->stream));
-        LAUNCH(f, hipMemcpyAsync(&p, f->s.top_p, sizeof p, hipMemcpyDeviceToHost, f->stream));
-        LAUNCH(f, hipStreamSynchronize(f->stream));
-        if (!f->sq->ok || pick < 0 || p < p_min) {
+        if (!mtp_read_pick(f, p_min, sp, uniform, rng_ctx, &pick,
+                           dists != nullptr ? &dists[i] : nullptr)) {
             break;
         }
         drafts[i] = pick;
@@ -1542,9 +1583,21 @@ bool rf_qwen4_forward_draft(struct rf_qwen4_forward *f, int32_t next, uint32_t n
     return f->sq->ok;
 }
 
-bool rf_qwen4_forward_has_dflash(const struct rf_qwen4_forward *f)
+bool rf_qwen4_forward_draft(struct rf_qwen4_forward *f, int32_t next, uint32_t n, float p_min,
+                            int32_t *drafts, uint32_t *made)
 {
-    return f != nullptr && dflash_drafts(f);
+    if (drafts == nullptr || made == nullptr) {
+        return false;
+    }
+    *made = 0;
+    if (!draft_args_ok(f, next, n, p_min)) {
+        return false;
+    }
+    if (dflash_drafts(f)) {
+        return rf_qwen4_dflash_draft(f, next, n, p_min, nullptr, nullptr, nullptr, drafts, nullptr,
+                                     made);
+    }
+    return mtp_draft(f, next, n, p_min, nullptr, nullptr, nullptr, drafts, nullptr, made);
 }
 
 bool rf_qwen4_forward_draft_sample(struct rf_qwen4_forward *f, int32_t next, uint32_t n,
@@ -1553,9 +1606,12 @@ bool rf_qwen4_forward_draft_sample(struct rf_qwen4_forward *f, int32_t next, uin
                                    struct rf_draft_dist *dists, uint32_t *made)
 {
     if (drafts == nullptr || made == nullptr || sp == nullptr || uniform == nullptr ||
-        dists == nullptr || !draft_args_ok(f, next, n, p_min) || !dflash_drafts(f)) {
+        dists == nullptr || !draft_args_ok(f, next, n, p_min)) {
         return false;
     }
     *made = 0;
-    return rf_qwen4_dflash_draft(f, next, n, p_min, sp, uniform, rng_ctx, drafts, dists, made);
+    if (dflash_drafts(f)) {
+        return rf_qwen4_dflash_draft(f, next, n, p_min, sp, uniform, rng_ctx, drafts, dists, made);
+    }
+    return mtp_draft(f, next, n, p_min, sp, uniform, rng_ctx, drafts, dists, made);
 }

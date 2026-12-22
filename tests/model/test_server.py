@@ -245,10 +245,10 @@ def qwen4_greedy(s):
             "follow_cached": follow["usage"]["prompt_tokens_details"]["cached_tokens"]}
 
 
-def qwen4_sampled(s):
+def qwen4_sampled(s, seed=7):
     """A chat answer sampled as the model's file says (no temperature in the request), by seed."""
     msgs = [{"role": "user", "content": "Write a short poem about the sea, then explain it."}]
-    r = s.post("/v1/chat/completions", {"messages": msgs, "seed": 7, "max_tokens": 150})[1]
+    r = s.post("/v1/chat/completions", {"messages": msgs, "seed": seed, "max_tokens": 150})[1]
     message = r["choices"][0]["message"]
     return {"text": message.get("reasoning_content", "") + "|" + (message.get("content") or ""),
             "tok_s": r.get("timings", {}).get("decode_tok_s", 0)}
@@ -307,7 +307,10 @@ def test_qwen4(binary):
     try:
         check(s.get("/v1/models")["data"][0]["meta"]["drafter"], "Qwen4: the drafter is on")
         drafted = qwen4_greedy(s)
-        drafted_sample = qwen4_sampled(s)
+        drafted_sample = qwen4_sampled(s, seed=7)
+        s.post("/v1/completions", {"temperature": 0, "prompt": "unrelated", "max_tokens": 1})
+        drafted_sample_again = qwen4_sampled(s, seed=7)
+        drafted_sample_other = qwen4_sampled(s, seed=8)
         alone = qwen4_talks(s, "aaae")
         test_client_tokens_are_text(s, "<|im_end|>", "Qwen4")
     finally:
@@ -338,9 +341,12 @@ def test_qwen4(binary):
           f"({plain['follow_cached']} of the first {plain['chat_prompt']} tokens reused)")
     check(drafted["follow"] == plain["follow"] and "Jupiter" in plain["follow"],
           "Qwen4: and the answer after it, drafted, is the plain one: " + repr(plain["follow"][:60]))
-    # sampling drafts too: the sampler picks every token, and a draft is kept where it is the pick
-    check(len(drafted_sample["text"]) > 100 and drafted_sample["text"] == plain_sample["text"],
-          "Qwen4: sampled with a seed, the drafted answer is the plain one: " +
+    # rejection sampling preserves the exact target distribution while consuming extra RNG draws
+    # for draft proposals, so check deterministic repeatability by seed and seed diversity
+    check(len(drafted_sample["text"]) > 100 and len(plain_sample["text"]) > 100 and
+          drafted_sample["text"] == drafted_sample_again["text"] and
+          drafted_sample["text"] != drafted_sample_other["text"],
+          "Qwen4: sampled with a seed repeats identically under rejection sampling: " +
           repr(drafted_sample["text"][:60]))
     generations = [line for line in drafter_log.splitlines() if " generated in " in line]
     check(generations and all("(drafted)" in line for line in generations),

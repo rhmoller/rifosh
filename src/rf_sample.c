@@ -582,3 +582,91 @@ int32_t rf_sample_verify(struct rf_sampler *s, float *logits, int32_t draft,
     }
     return verify_filtered(s, logits, max, best, draft, q, q_draft, accepted);
 }
+
+static uint32_t sort_valid_topk(const int32_t *ids, const float *logits, uint32_t count,
+                                struct rf_sample_candidate *out)
+{
+    uint32_t n = 0;
+    for (uint32_t c = 0; c < count; c++) {
+        if (ids[c] < 0 || !isfinite(logits[c])) {
+            continue;
+        }
+        const struct rf_sample_candidate cur = {.logit = logits[c], .id = ids[c]};
+        uint32_t j = n++;
+        while (j > 0 && (cur.logit > out[j - 1].logit ||
+                         (cur.logit == out[j - 1].logit && cur.id < out[j - 1].id))) {
+            out[j] = out[j - 1];
+            j--;
+        }
+        out[j] = cur;
+    }
+    return n;
+}
+
+static uint32_t filter_topk(const struct rf_sample_candidate *cands, uint32_t n, float p_min,
+                            const struct rf_sample_params *sp)
+{
+    const float max_s = cands[0].logit;
+    if (p_min > 0.0f) {
+        double raw_z = 0.0;
+        for (uint32_t i = 0; i < n; i++) {
+            raw_z += exp_nonpositive((double)(cands[i].logit - max_s));
+        }
+        if (!(raw_z > 0.0) || !(1.0 / raw_z >= (double)p_min)) {
+            return 0;
+        }
+    }
+    if (sp->top_k > 0 && sp->top_k < n) {
+        n = sp->top_k;
+    }
+    if (sp->top_p < 1.0f && n > 1) {
+        double z = 0.0;
+        for (uint32_t i = 0; i < n; i++) {
+            z += exp_nonpositive((double)(cands[i].logit - max_s));
+        }
+        if (z > 0.0) {
+            n = top_p_cut(cands, n, max_s, z, sp->top_p);
+        }
+    }
+    return sp->min_p > 0.0f && n > 1 ? min_p_cut(cands, n, max_s, sp->min_p) : n;
+}
+
+bool rf_sample_topk_draft(const int32_t *ids, const float *logits, uint32_t count, float p_min,
+                          const struct rf_sample_params *sp, rf_uniform_fn uniform, void *rng_ctx,
+                          int32_t *pick_out, struct rf_draft_dist *dist_out)
+{
+    if (ids == nullptr || logits == nullptr || count == 0 || count > RF_DRAFT_DIST_MAX ||
+        sp == nullptr || sp->temperature <= 0.0f || uniform == nullptr || pick_out == nullptr) {
+        return false;
+    }
+    struct rf_sample_candidate cands[RF_DRAFT_DIST_MAX] = {0};
+    uint32_t n = sort_valid_topk(ids, logits, count, cands);
+    if (n == 0) {
+        return false;
+    }
+    n = filter_topk(cands, n, p_min, sp);
+    if (n == 0) {
+        return false;
+    }
+    const float max_s = cands[0].logit;
+    const double t = (double)sp->temperature;
+    double w[RF_DRAFT_DIST_MAX] = {0};
+    double z = 0.0;
+    for (uint32_t i = 0; i < n; i++) {
+        w[i] = exp_nonpositive((double)(cands[i].logit - max_s) / t);
+        z += w[i];
+    }
+    if (!(z > 0.0) || !isfinite(z)) {
+        return false;
+    }
+    struct rf_draft_dist dist = {.count = n};
+    for (uint32_t i = 0; i < n; i++) {
+        dist.ids[i] = cands[i].id;
+        dist.probs[i] = (float)(w[i] / z);
+    }
+    *pick_out = pick_cand_weights(cands, w, n, z, uniform(rng_ctx));
+    if (dist_out != nullptr) {
+        *dist_out = dist;
+    }
+    return true;
+}

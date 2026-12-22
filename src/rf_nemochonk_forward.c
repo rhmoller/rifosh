@@ -4,12 +4,14 @@
  */
 #include "rf_nemochonk_forward.h"
 
+#include "rf_dflash_ops.h"
 #include "rf_gpu.h"
 #include "rf_kernels.h"
 #include "rf_nemochonk.h"
 #include "rf_nemochonk_ops.h"
 #include "rf_ops.h"
 #include "rf_quant.h"
+#include "rf_sample.h"
 #include "rf_vision_ops.h"
 #include "rf_weight.h"
 
@@ -56,6 +58,8 @@ static_assert((size_t)DSA_BATCH_CHUNK *
               (size_t)RF_BATCH_MAX * RF_NEMOCHONK_ATTENTION_SPLITS);
 static_assert(RF_NEMOCHONK_EXPERTS + 0 <= RF_NEMOCHONK_ROUTE_EXPERTS_MAX + 0 &&
               USED + 0 <= RF_NEMOCHONK_ROUTE_USED_MAX + 0);
+static_assert(RF_NEMOCHONK_VOCAB + 0 <= RF_TOP_K_MAX_N + 0 &&
+              RF_TOP_K_MAX + 0 <= RF_DRAFT_DIST_MAX + 0);
 
 /* A block's state: GDP's convolution history and delta state (in slot 0 of the states'
  * ring), or attention's caches. */
@@ -95,10 +99,13 @@ struct scratch {
     float *logits;                /* VOCAB, for RF_BATCH_MAX tokens */
     int32_t *argmax;              /* RF_BATCH_MAX */
     /* the drafter's: its input, (embedding, hidden state) normed side by side (2 HIDDEN); its
-     * residual before and after the attention (HIDDEN each); its pick's probability and
-     * rf_top_prob's scratch */
+     * residual before and after the attention (HIDDEN each); its pick's probability,
+     * rf_top_prob's scratch, and rf_top_k's scratch/outputs for sampled MTP drafting */
     float *eh, *resid, *resid2;
     float *top_p, *top_parts;
+    float *mtp_top;
+    int32_t *mtp_ids;
+    float *mtp_vals;
 };
 
 /* The recurrent states at a position (rf_nemochonk_forward_save), UINT32_MAX for none. */
@@ -781,14 +788,21 @@ static void norm_rows(struct rf_nemochonk_forward *f, const float *x, const floa
     LAUNCH(f, rf_rms_norm(x, weight, rows, HIDDEN, f->m->rms_eps, y, f->stream));
 }
 
+enum mtp_pick {
+    MTP_NO_PICK = 0,
+    MTP_TOP1,
+    MTP_TOPK
+};
+
 /*
  * The drafter on n tokens (up to the scratch's) at positions from pos, token t with the
- * model's hidden state h + t x HIDDEN (llama.cpp's build_mtp). With pick: the last one's own
- * hidden state into h_draft, and its most likely next token of the output's first draft_vocab
- * rows and that token's probability (among them) into s.argmax[0] and s.top_p.
+ * model's hidden state h + t x HIDDEN (llama.cpp's build_mtp). With MTP_TOP1: the last one's
+ * own hidden state into h_draft, and its most likely next token of the output's first
+ * draft_vocab + n_context rows and that token's probability into s.argmax[0] and s.top_p. With
+ * MTP_TOPK: its top RF_TOP_K_MAX row indices and logits into s.mtp_ids and s.mtp_vals.
  */
 static void mtp_pass(struct rf_nemochonk_forward *f, const int32_t *tokens, const float *embd,
-                     uint32_t n, uint32_t pos, float *h, bool pick)
+                     uint32_t n, uint32_t pos, float *h, enum mtp_pick pick)
 {
     const struct rf_nemochonk_mtp *d = f->m->mtp;
     const struct rf_nemochonk_layer *y = &d->layer;
@@ -819,7 +833,7 @@ static void mtp_pass(struct rf_nemochonk_forward *f, const int32_t *tokens, cons
     norm_rows(f, s->resid, y->pre_exp_norm, n, s->shortcut); /* the experts read the input */
     moe(f, y, MTP_LAYER, nullptr);
     LAUNCH(f, rf_add(s->resid2, s->out, HIDDEN * n, s->resid2, f->stream));
-    if (pick) {
+    if (pick != MTP_NO_PICK) {
         norm_rows(f, s->resid2 + (size_t)(n - 1) * HIDDEN, d->head_norm, 1, f->h_draft);
         trace(f, "result_norm", -1, f->h_draft, HIDDEN, 1);
         struct rf_weight out = f->m->output;
@@ -835,8 +849,13 @@ static void mtp_pass(struct rf_nemochonk_forward *f, const int32_t *tokens, cons
             products(f, product_input(f, out.type, out.k, f->h_draft, 1), outs, 2);
         }
         trace(f, "result_output", -1, s->logits, out.rows, 1);
-        LAUNCH(f, rf_top_prob(s->logits, out.rows + q->n_context, s->top_parts, s->argmax, s->top_p,
-                              f->stream));
+        const uint32_t n_rows = out.rows + q->n_context;
+        if (pick == MTP_TOPK) {
+            LAUNCH(f, rf_top_k(s->logits, n_rows, 1, n_rows, RF_TOP_K_MAX, s->mtp_top, s->mtp_ids,
+                               s->mtp_vals, f->stream));
+        } else {
+            LAUNCH(f, rf_top_prob(s->logits, n_rows, s->top_parts, s->argmax, s->top_p, f->stream));
+        }
     }
     q->position = model_position;
 }
@@ -870,7 +889,7 @@ static void catch_up(struct rf_nemochonk_forward *f)
     while (f->o.drafter && q->ok && q->mpos < q->position) {
         const uint32_t left = q->position - q->mpos;
         const uint32_t c = left < f->s.tokens ? left : f->s.tokens;
-        mtp_pass(f, q->tokens + q->mpos, nullptr, c, q->mpos, q->h_rows, false);
+        mtp_pass(f, q->tokens + q->mpos, nullptr, c, q->mpos, q->h_rows, MTP_NO_PICK);
         took(f, c);
     }
 }
@@ -888,13 +907,58 @@ static bool ensure_kv_cap(struct rf_nemochonk_forward *f, uint32_t need);
 static void copy_kv_rows(struct rf_nemochonk_forward *f, struct sequence *dst,
                          const struct sequence *src, uint32_t n_main, uint32_t n_mtp);
 
-bool rf_nemochonk_forward_draft(struct rf_nemochonk_forward *f, int32_t next, uint32_t n,
-                                float p_min, int32_t *drafts, uint32_t *made)
+static bool mtp_read_pick(struct rf_nemochonk_forward *f, float p_min,
+                          const struct rf_sample_params *sp, rf_uniform_fn uniform, void *rng_ctx,
+                          int32_t *pick_out, struct rf_draft_dist *dist_out)
 {
-    if (drafts == nullptr || made == nullptr) {
+    struct sequence *q = f->sq;
+    if (sp != nullptr && sp->temperature > 0.0f && uniform != nullptr) {
+        int32_t ids[RF_TOP_K_MAX] = {0};
+        float vals[RF_TOP_K_MAX] = {0};
+        LAUNCH(f, hipMemcpyAsync(ids, f->s.mtp_ids, sizeof ids, hipMemcpyDeviceToHost, f->stream));
+        LAUNCH(f,
+               hipMemcpyAsync(vals, f->s.mtp_vals, sizeof vals, hipMemcpyDeviceToHost, f->stream));
+        LAUNCH(f, hipStreamSynchronize(f->stream));
+        if (!q->ok) {
+            return false;
+        }
+        for (uint32_t c = 0; c < RF_TOP_K_MAX; c++) {
+            if (ids[c] >= (int32_t)f->o.draft_vocab) {
+                const uint32_t ci = (uint32_t)ids[c] - f->o.draft_vocab;
+                ids[c] = ci < q->n_context ? q->context_ids[ci] : -1;
+            }
+        }
+        int32_t pick = -1;
+        if (!rf_sample_topk_draft(ids, vals, RF_TOP_K_MAX, p_min, sp, uniform, rng_ctx, &pick,
+                                  dist_out) ||
+            pick < 0 || pick >= RF_NEMOCHONK_VOCAB) {
+            return false;
+        }
+        *pick_out = pick;
+        return true;
+    }
+    int32_t pick = -1;
+    float p = 0.0f;
+    LAUNCH(f, hipMemcpyAsync(&pick, f->s.argmax, sizeof pick, hipMemcpyDeviceToHost, f->stream));
+    LAUNCH(f, hipMemcpyAsync(&p, f->s.top_p, sizeof p, hipMemcpyDeviceToHost, f->stream));
+    LAUNCH(f, hipStreamSynchronize(f->stream));
+    if (!q->ok || pick < 0 || p < p_min) {
         return false;
     }
-    *made = 0;
+    if ((uint32_t)pick >= f->o.draft_vocab) { /* one of the context's */
+        pick = q->context_ids[(uint32_t)pick - f->o.draft_vocab];
+    }
+    *pick_out = pick;
+    if (dist_out != nullptr) {
+        *dist_out = (struct rf_draft_dist){.ids = {pick}, .probs = {1.0f}, .count = 1};
+    }
+    return true;
+}
+
+static bool mtp_draft(struct rf_nemochonk_forward *f, int32_t next, uint32_t n, float p_min,
+                      const struct rf_sample_params *sp, rf_uniform_fn uniform, void *rng_ctx,
+                      int32_t *drafts, struct rf_draft_dist *dists, uint32_t *made)
+{
     struct sequence *q = f->sq;
     if (!f->o.drafter || !q->ok || n == 0 || n > RF_NEMOCHONK_DRAFT_MAX || next < 0 ||
         next >= RF_NEMOCHONK_VOCAB || !(p_min >= 0.0f && p_min <= 1.0f) || q->position == 0) {
@@ -913,34 +977,52 @@ bool rf_nemochonk_forward_draft(struct rf_nemochonk_forward *f, int32_t next, ui
     if (waiting + 1 > f->s.tokens || f->o.trace != nullptr) {
         catch_up(f);
     }
+    const enum mtp_pick mode =
+        (sp != nullptr && sp->temperature > 0.0f && uniform != nullptr) ? MTP_TOPK : MTP_TOP1;
     int32_t token = next;
     for (uint32_t i = 0; i < most && q->ok; i++) {
         if (i == 0) {
             const uint32_t w = q->position - q->mpos;
             memcpy(f->pending, q->tokens + q->mpos, w * sizeof *f->pending);
             f->pending[w] = next;
-            mtp_pass(f, f->pending, nullptr, w + 1, q->mpos, q->h_rows, true);
+            mtp_pass(f, f->pending, nullptr, w + 1, q->mpos, q->h_rows, mode);
             took(f, w); /* next is the model's to take: the drafter takes it again after */
         } else {
-            mtp_pass(f, &token, nullptr, 1, q->position + i, f->h_draft, true);
+            mtp_pass(f, &token, nullptr, 1, q->position + i, f->h_draft, mode);
         }
         int32_t pick = -1;
-        float p = 0.0f;
-        LAUNCH(f,
-               hipMemcpyAsync(&pick, f->s.argmax, sizeof pick, hipMemcpyDeviceToHost, f->stream));
-        LAUNCH(f, hipMemcpyAsync(&p, f->s.top_p, sizeof p, hipMemcpyDeviceToHost, f->stream));
-        LAUNCH(f, hipStreamSynchronize(f->stream));
-        if (!q->ok || pick < 0 || p < p_min) {
+        if (!mtp_read_pick(f, p_min, sp, uniform, rng_ctx, &pick,
+                           dists != nullptr ? &dists[i] : nullptr)) {
             break;
-        }
-        if ((uint32_t)pick >= f->o.draft_vocab) { /* one of the context's */
-            pick = q->context_ids[(uint32_t)pick - f->o.draft_vocab];
         }
         drafts[i] = pick;
         (*made)++;
         token = pick;
     }
     return q->ok;
+}
+
+bool rf_nemochonk_forward_draft(struct rf_nemochonk_forward *f, int32_t next, uint32_t n,
+                                float p_min, int32_t *drafts, uint32_t *made)
+{
+    if (drafts == nullptr || made == nullptr) {
+        return false;
+    }
+    *made = 0;
+    return mtp_draft(f, next, n, p_min, nullptr, nullptr, nullptr, drafts, nullptr, made);
+}
+
+bool rf_nemochonk_forward_draft_sample(struct rf_nemochonk_forward *f, int32_t next, uint32_t n,
+                                       float p_min, const struct rf_sample_params *sp,
+                                       rf_uniform_fn uniform, void *rng_ctx, int32_t *drafts,
+                                       struct rf_draft_dist *dists, uint32_t *made)
+{
+    if (drafts == nullptr || made == nullptr || sp == nullptr || uniform == nullptr ||
+        dists == nullptr) {
+        return false;
+    }
+    *made = 0;
+    return mtp_draft(f, next, n, p_min, sp, uniform, rng_ctx, drafts, dists, made);
 }
 
 /* The drafter picks from the output rows of the context's tokens past draft_vocab too: those
@@ -1077,7 +1159,7 @@ static bool run_embd(struct rf_nemochonk_forward *f, const float *embd, uint32_t
     }
     output(f, 1, logits, argmax);
     if (f->o.drafter) {
-        mtp_pass(f, nullptr, embd, n, q->position, q->h_rows, false);
+        mtp_pass(f, nullptr, embd, n, q->position, q->h_rows, MTP_NO_PICK);
         LAUNCH(f, hipMemcpyAsync(q->h_rows, q->h_rows + (size_t)n * HIDDEN, HIDDEN * sizeof(float),
                                  hipMemcpyDeviceToDevice, f->stream));
     }
@@ -1447,6 +1529,9 @@ static void lay_out_scratch(struct rf_nemochonk_forward *f, struct carve *c)
         s->resid2 = take(c, tokens * HIDDEN, sizeof(float));
         s->top_p = take(c, 1, sizeof(float));
         s->top_parts = take(c, RF_TOP_PROB_SCRATCH, sizeof(float));
+        s->mtp_top = take(c, RF_TOP_K_SCRATCH, sizeof(float));
+        s->mtp_ids = take(c, RF_TOP_K_MAX, sizeof(int32_t));
+        s->mtp_vals = take(c, RF_TOP_K_MAX, sizeof(float));
     }
     s->streams = take(c, tokens * WIDE, sizeof(float));
     s->x = take(c, tokens * HIDDEN, sizeof(float));

@@ -14,6 +14,7 @@
 
 #include "rf_nemochonk.h"
 #include "rf_ops.h"
+#include "rf_sample.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -155,6 +156,19 @@ enum {
 [[nodiscard]] bool rf_nemochonk_forward_draft(struct rf_nemochonk_forward *f, int32_t next,
                                               uint32_t n, float p_min, int32_t *drafts,
                                               uint32_t *made);
+
+/*
+ * Like rf_nemochonk_forward_draft, but samples each draft from the MTP drafter's top-16
+ * candidates shaped by `sp` (including remapped context rows past draft_vocab) and writes each
+ * step's sparse proposal distribution to `dists[0 .. *made)` for lossless rejection sampling
+ * (rf_sample_verify).
+ */
+[[nodiscard]] bool rf_nemochonk_forward_draft_sample(struct rf_nemochonk_forward *f, int32_t next,
+                                                     uint32_t n, float p_min,
+                                                     const struct rf_sample_params *sp,
+                                                     rf_uniform_fn uniform, void *rng_ctx,
+                                                     int32_t *drafts, struct rf_draft_dist *dists,
+                                                     uint32_t *made);
 
 /* Back to position 0, the states zeroed and the snapshots gone; after a failed call too. False
  * on a HIP error. */

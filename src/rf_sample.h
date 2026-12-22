@@ -85,6 +85,19 @@ int32_t rf_sample(struct rf_sampler *s, float *logits);
 [[nodiscard]] int32_t rf_sample_verify(struct rf_sampler *s, float *logits, int32_t draft,
                                        const struct rf_draft_dist *q, bool *accepted);
 
+/*
+ * Shapes up to RF_DRAFT_DIST_MAX candidate (id, logit) pairs through top-k, top-p, min-p, and
+ * temperature (in llama.cpp's order, skipping invalid ids < 0 or non-finite logits), builds the
+ * normalized sparse draft distribution *dist_out (if non-null), and draws one token into
+ * *pick_out using `uniform(rng_ctx)`. Returns false if no valid candidate remains, if p_min > 0
+ * and the top raw (unfiltered, T=1) probability among the valid candidates is below p_min, or
+ * on invalid arguments.
+ */
+[[nodiscard]] bool rf_sample_topk_draft(const int32_t *ids, const float *logits, uint32_t count,
+                                        float p_min, const struct rf_sample_params *sp,
+                                        rf_uniform_fn uniform, void *rng_ctx, int32_t *pick_out,
+                                        struct rf_draft_dist *dist_out);
+
 /* Records a generated token for the penalties. */
 void rf_sampler_accept(struct rf_sampler *s, int32_t token);
 

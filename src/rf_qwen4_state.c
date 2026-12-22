@@ -328,6 +328,9 @@ static void carve_scratch(struct rf_qwen4_forward *f, struct rf_carver *c)
     s->pool_mpos = rf_carve(c, (PREFILL / RF_QWEN4_KPOOL + 2) * sizeof *s->pool_mpos);
     if (mtp_drafts(f)) {
         f->h_draft = FLOATS(c, WIDTH);
+        s->mtp_top = FLOATS(c, RF_TOP_K_SCRATCH);
+        s->mtp_ids = (int32_t *)rf_carve(c, RF_TOP_K_MAX * sizeof(int32_t));
+        s->mtp_vals = FLOATS(c, RF_TOP_K_MAX);
     }
     if (dflash_drafts(f)) {
         carve_dflash(f, c);

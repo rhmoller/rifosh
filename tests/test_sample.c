@@ -534,3 +534,61 @@ RF_TEST(verify_rejection_sampling_is_lossless)
     RF_CHECK(!acc);
     rf_sampler_free(&sg);
 }
+
+static double sampler_uniform_cb(void *ctx)
+{
+    return rf_sampler_uniform(ctx);
+}
+
+RF_TEST(topk_draft_shapes_filters_and_skips_padding)
+{
+    struct rf_sampler rng = {0};
+    RF_REQUIRE(rf_sampler_init(&rng, 1, rf_sample_defaults(), 77));
+
+    /* Unsorted candidates with rf_top_k padding (-1 / -INFINITY) and NaN. */
+    const int32_t ids[6] = {10, -1, 4, 2, 7, 9};
+    const float logits[6] = {1.0f, -INFINITY, 3.0f, 3.0f, NAN, -5.0f};
+    const struct rf_sample_params sp = {
+        .temperature = 1.0f, .top_p = 0.95f, .top_k = 3, .min_p = 0.05f};
+    int32_t pick = -1;
+    struct rf_draft_dist dist = {0};
+    RF_REQUIRE(
+        rf_sample_topk_draft(ids, logits, 6, 0.0f, &sp, sampler_uniform_cb, &rng, &pick, &dist));
+    /* Valid finite entries: (2, 3.0), (4, 3.0), (10, 1.0), (9, -5.0).
+     * Tie-break puts id 2 before id 4; top_k=3 drops id 9; min_p=0.05 keeps exp(-2)=0.135. */
+    RF_CHECK_UINT_EQ(dist.count, 3);
+    RF_CHECK_INT_EQ(dist.ids[0], 2);
+    RF_CHECK_INT_EQ(dist.ids[1], 4);
+    RF_CHECK_INT_EQ(dist.ids[2], 10);
+    double sum = 0.0;
+    for (uint32_t i = 0; i < dist.count; i++) {
+        sum += (double)dist.probs[i];
+    }
+    RF_CHECK_NEAR(sum, 1.0, 1e-5, 0.0);
+    RF_CHECK(pick == 2 || pick == 4 || pick == 10);
+
+    /* p_min above top probability (~0.468) stops drafting. */
+    RF_CHECK(
+        !rf_sample_topk_draft(ids, logits, 6, 0.6f, &sp, sampler_uniform_cb, &rng, &pick, &dist));
+    /* All padded/invalid or greedy temperature returns false. */
+    const int32_t bad_ids[2] = {-1, -1};
+    const float bad_logits[2] = {-INFINITY, -INFINITY};
+    RF_CHECK(!rf_sample_topk_draft(bad_ids, bad_logits, 2, 0.0f, &sp, sampler_uniform_cb, &rng,
+                                   &pick, &dist));
+    const struct rf_sample_params greedy = {.temperature = 0.0f, .top_p = 1.0f};
+    RF_CHECK(!rf_sample_topk_draft(ids, logits, 6, 0.0f, &greedy, sampler_uniform_cb, &rng, &pick,
+                                   &dist));
+
+    /* End-to-end with rf_sample_verify: top-4 draft logits from a 6-token target distribution
+     * preserve the exact target distribution under min_p=0.05. */
+    const float target_logits[6] = {2.5f, 2.2f, 1.6f, 0.9f, 0.2f, -0.5f};
+    const struct rf_sample_params mp = {.temperature = 1.0f, .top_p = 1.0f, .min_p = 0.05f};
+    const int32_t top4_ids[4] = {0, 1, 2, 3};
+    const float top4_logits[4] = {2.5f, 2.2f, 1.6f, 0.9f};
+    struct rf_draft_dist q = {0};
+    RF_REQUIRE(rf_sample_topk_draft(top4_ids, top4_logits, 4, 0.0f, &mp, sampler_uniform_cb, &rng,
+                                    &pick, &q));
+    check_verify_distribution(target_logits, 6, mp, &q, false);
+
+    rf_sampler_free(&rng);
+}

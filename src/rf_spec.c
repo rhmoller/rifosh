@@ -214,10 +214,13 @@ static bool propose_drafts(const struct spec_run *run, struct draft_state *ds, u
         return true;
     }
     const uint32_t ask = adapt_sampled ? sampled_cap(&ds->sampled, most) : most;
+    /* Dense models (cheap_verify) verify a full batch for the cost of one token, so keep all
+     * drafts; MoE models pay routed-expert reads per extra draft token, so honour p_min. */
+    const float sample_p_min = run->m->cheap_verify ? 0.0f : p_min;
     const bool ok =
-        use_reject ? run->m->draft_sample(run->m->ctx, r->batch[0], ask, 0.0f, &run->sampler->p,
-                                          run->sampler->uniform, run->sampler->ctx, r->batch + 1,
-                                          r->dists, &r->drafts)
+        use_reject ? run->m->draft_sample(run->m->ctx, r->batch[0], ask, sample_p_min,
+                                          &run->sampler->p, run->sampler->uniform,
+                                          run->sampler->ctx, r->batch + 1, r->dists, &r->drafts)
                    : run->m->draft(run->m->ctx, r->batch[0], ask, p_min, r->batch + 1, &r->drafts);
     if (!ok || r->drafts > ask) {
         return false;

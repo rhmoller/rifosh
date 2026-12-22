@@ -188,8 +188,11 @@ enum {
 [[nodiscard]] bool rf_qwen4_forward_draft(struct rf_qwen4_forward *f, int32_t next, uint32_t n,
                                           float p_min, int32_t *drafts, uint32_t *made);
 
-[[nodiscard]] bool rf_qwen4_forward_has_dflash(const struct rf_qwen4_forward *f);
-
+/*
+ * Like rf_qwen4_forward_draft, but samples each draft from the drafter's top-16 candidates
+ * shaped by `sp` (MTP or DFlash2) and writes each step's sparse proposal distribution to
+ * `dists[0 .. *made)` for lossless rejection sampling (rf_sample_verify).
+ */
 [[nodiscard]] bool rf_qwen4_forward_draft_sample(struct rf_qwen4_forward *f, int32_t next,
                                                  uint32_t n, float p_min,
                                                  const struct rf_sample_params *sp,

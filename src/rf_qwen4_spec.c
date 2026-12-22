@@ -46,8 +46,7 @@ bool rf_qwen4_spec_model(struct rf_qwen4_forward *f, struct rf_spec_model *m)
                                 .n_draft_max = RF_QWEN4_DRAFT_MAX,
                                 .prompt = feed,
                                 .draft = draft,
-                                .draft_sample =
-                                    rf_qwen4_forward_has_dflash(f) ? draft_sample : nullptr,
+                                .draft_sample = draft_sample,
                                 .batch = batch,
                                 .keep = keep};
     return rf_qwen4_forward_speculates(f);
