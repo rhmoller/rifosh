@@ -8,6 +8,7 @@ add_library(rifosh_core STATIC
     rf_chat_qwen4.c
     rf_config.c
     rf_cursor.c
+    rf_dflash_walk.c
     rf_engine.c
     rf_file.c
     rf_gguf.c
@@ -17,7 +18,6 @@ add_library(rifosh_core STATIC
     rf_lookup.c
     rf_moe.c
     rf_quant.c
-    rf_qwen4_dflash_walk.c
     rf_sample.c
     rf_server.c
     rf_sha256.c
@@ -56,6 +56,7 @@ if(RIFOSH_HIP)
         rf_qwen4_state.c
         rf_qwen4_spec.c
         rf_qwen4_vision.c
+        kernels/dflash.hip
         kernels/inkling_draft.hip
         kernels/inkling_tier.hip
         kernels/gemm.hip

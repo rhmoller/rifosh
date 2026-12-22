@@ -1,6 +1,6 @@
 # Progress
 
-Last updated 2026-12-21.
+Last updated 2026-12-22.
 
 ## Goal
 
@@ -735,6 +735,20 @@ launches a token), is kept in [the entry](2026-12-11-architecture-leftovers.md#4
   embeddings and infinite `<unk>` streaming; added fail-fast non-finite checks on vision
   embeddings (`rf_engine_encode_image`) and LLM logits (`rf_server.c`, `rf_spec.c`).
   [Entry](2026-12-21-vision-bf16-and-nan-guards.md).
+- **Muse Glimmer 1.5 research, Strix Halo kernel experiments, and prerequisite refactorings**:
+  benchmarked `gfx1151` microkernels for 30B dense `n_embd=6656` (`WMMA16` flat `81.0–81.8 ms`
+  across `T=1..16` vs scalar matvec collapsing at `T=8`; branchless FP16 UE4M3 + joined
+  half-wave `NVFP4` matching `Q4_K` at `185.6 GB/s` verify and `28.5–29.5 TFLOP/s` prefill;
+  zero-scratch WMMA Shared-KV Split-K 16:1 GQA cutting 128K `T=8` from `163.8` to `13.44 ms`;
+  5L 4-bit DFlash-2 with pruned 40K head at `8.07 ms`) and landed four model-agnostic
+  prerequisites gated cleanly by `tools/check.sh commit` with identical existing kernel hashes:
+  1. `RF_NVFP4 = 40` CPU reference codec (`rf_quant.[ch]`, `test_quant.c`).
+  2. Wide `rf_rms_norm` for `n > 3072` (`ops.hip`, `test_ops.c`, zero scratch).
+  3. `RF_SPEC_BATCH_MAX = 16` / `RF_ENGINE_DRAFT_MAX = 15`, decoupled MoE `sample_rows`, and
+     dense `cheap_verify` policy (`rf_spec.[ch]`, `rf_engine_*.c`, `test_spec_run.c`).
+  4. Shared `rf_dflash_walk.[ch]` (with optional `softcap`) and `kernels/dflash.hip`
+     (`rf_top_k`, `rf_dflash_conv`, `test_dflash_walk.c`).
+  [Plan & experiments](2026-12-22-muse-glimmer-plan.md).
 
 ## Next
 

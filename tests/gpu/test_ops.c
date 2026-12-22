@@ -196,6 +196,9 @@ RF_TEST(rms_norm_matches_ggml_bit_for_bit)
             check_rms_norm(8, 128, false, magnitude, outlier); /* the per-head V norm */
             check_rms_norm(1, 100, true, magnitude, outlier);  /* fewer values than threads */
             check_rms_norm(2, 3000, false, magnitude, outlier);
+            check_rms_norm(2, RF_NORM_MAX_N + 1, true, magnitude, outlier); /* wide path */
+            check_rms_norm(2, 6656, false, magnitude, outlier);             /* wide unweighted */
+            check_rms_norm(2, 6656, true, magnitude, outlier);              /* wide weighted */
         }
     }
 }
@@ -1511,7 +1514,6 @@ RF_TEST(bad_arguments_are_rejected)
     expect_invalid(rf_round_input(RF_Q8_0, f, 48, f, nullptr));
     struct rf_inkling_mix_states none = {.count = 0};
     expect_invalid(rf_inkling_mix(none, f, 1, 16, 1e-6f, 1.0f, f, nullptr));
-    expect_invalid(rf_rms_norm(f, nullptr, 1, RF_NORM_MAX_N + 1, 1e-6f, f, nullptr));
     struct rf_inkling_loop_controller_args ctrl = {.cur = f,
                                                    .message = f,
                                                    .down = f,

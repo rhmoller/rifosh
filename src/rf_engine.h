@@ -25,7 +25,7 @@
  * holds, and n_draft is cut to its own most. */
 enum {
     RF_ENGINE_CONTEXT_MAX = 1 << 20, /* tokens */
-    RF_ENGINE_DRAFT_MAX = 7          /* drafts a round */
+    RF_ENGINE_DRAFT_MAX = 15         /* drafts a round */
 };
 
 struct rf_engine_options {

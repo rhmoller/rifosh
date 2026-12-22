@@ -16,6 +16,7 @@
 #include "rf_nemochonk_forward.h"
 #include "rf_nemochonk_spec.h"
 #include "rf_nemochonk_vision.h"
+#include "rf_ops.h"
 #include "rf_spec.h"
 #include "rf_tokenizer.h"
 
@@ -90,7 +91,7 @@ static bool open_model(struct rf_engine *e, char *error, size_t error_size)
         return false;
     }
     if (n->lookup_only && e->o.n_draft == 0) {
-        e->o.n_draft = RF_SPEC_BATCH_MAX - 1;
+        e->o.n_draft = RF_BATCH_MAX - 1;
     }
     if (e->o.mmproj != nullptr &&
         !rf_nemochonk_vision_load(e->o.mmproj, e->o.image_max_tokens, &n->v, error, error_size)) {
@@ -118,7 +119,7 @@ static bool open_model(struct rf_engine *e, char *error, size_t error_size)
     }
     e->eos = e->specials.turn_ends[0]; /* </s> */
     e->drafter = drafter || n->lookup_only;
-    e->sample_rows = e->drafter ? RF_SPEC_BATCH_MAX : 0;
+    e->sample_rows = e->drafter ? RF_BATCH_MAX : 0;
     e->snapshots = true;
     e->sequences = rf_nemochonk_forward_sequences(n->f);
     e->vision = n->v != nullptr;

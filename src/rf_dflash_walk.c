@@ -1,4 +1,4 @@
-#include "rf_qwen4_dflash_walk.h"
+#include "rf_dflash_walk.h"
 
 #include "rf_quant.h"
 
@@ -7,8 +7,7 @@
 #include <stdint.h>
 
 /* The row of token id in a table, as floats; false for a token the table does not have. */
-static bool table_row(const struct rf_qwen4_dflash_tables *t, const uint8_t *rows, int32_t id,
-                      float *out)
+static bool table_row(const struct rf_dflash_tables *t, const uint8_t *rows, int32_t id, float *out)
 {
     if (id < 0 || (uint32_t)id >= t->vocab) {
         return false;
@@ -18,10 +17,11 @@ static bool table_row(const struct rf_qwen4_dflash_tables *t, const uint8_t *row
 
 /* The scores of a position's candidates after the token whose row, times the position's gate,
  * is cond; false if a candidate is no token. */
-static bool scores(const struct rf_qwen4_dflash_tables *t, const float *cond, const int32_t *ids,
+static bool scores(const struct rf_dflash_tables *t, const float *cond, const int32_t *ids,
                    const float *unary, float *score)
 {
-    float next[RF_QWEN4_DFLASH_RANK];
+    float next[RF_DFLASH_RANK_MAX];
+    const float inv_cap = t->softcap > 0.0f ? 1.0f / t->softcap : 0.0f;
     for (uint32_t c = 0; c < t->top_k; c++) {
         if (!table_row(t, t->next, ids[c], next)) {
             return false;
@@ -30,24 +30,28 @@ static bool scores(const struct rf_qwen4_dflash_tables *t, const float *cond, co
         for (uint32_t r = 0; r < t->rank; r++) {
             sum += next[r] * cond[r];
         }
-        score[c] = sum + unary[c];
+        float s = sum + unary[c];
+        if (t->softcap > 0.0f) {
+            s = tanhf(s * inv_cap) * t->softcap;
+        }
+        score[c] = s;
     }
     return true;
 }
 
-uint32_t rf_qwen4_dflash_walk(const struct rf_qwen4_dflash_tables *t, int32_t anchor,
-                              const int32_t *ids, const float *unary, const float *gate,
-                              uint32_t rows, float p_min, int32_t *drafts, float *p)
+uint32_t rf_dflash_walk(const struct rf_dflash_tables *t, int32_t anchor, const int32_t *ids,
+                        const float *unary, const float *gate, uint32_t rows, float p_min,
+                        int32_t *drafts, float *p)
 {
-    if (t->rank == 0 || t->rank > RF_QWEN4_DFLASH_RANK || t->top_k == 0 ||
-        t->top_k > RF_QWEN4_DFLASH_TOP_K) {
+    if (t->rank == 0 || t->rank > RF_DFLASH_RANK_MAX || t->top_k == 0 ||
+        t->top_k > RF_DFLASH_TOP_K_MAX) {
         return 0;
     }
     int32_t before = anchor;
     uint32_t made = 0;
     for (uint32_t i = 0; i < rows; i++) {
-        float cond[RF_QWEN4_DFLASH_RANK];
-        float score[RF_QWEN4_DFLASH_TOP_K];
+        float cond[RF_DFLASH_RANK_MAX];
+        float score[RF_DFLASH_TOP_K_MAX];
         if (!table_row(t, t->prev, before, cond)) {
             break;
         }

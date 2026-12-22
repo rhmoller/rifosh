@@ -38,7 +38,8 @@ enum {
  * RMS norm of `rows` rows of n floats (ggml_rms_norm, then ggml_mul by weight):
  *   y = (x * (1 / sqrt(mean(x^2) + eps))) * weight
  * The squares are summed as exactly as ggml's double sum (the mean rounds to the same float).
- * weight may be null (no multiply). y may be x. Invalid value for n over RF_NORM_MAX_N.
+ * weight may be null (no multiply). y may be x. Up to RF_NORM_MAX_N keeps a row in registers;
+ * wider rows (e.g. hidden 6656) run a streaming two-pass kernel with the same precision.
  */
 [[nodiscard]] hipError_t rf_rms_norm(const float *x, const float *weight, uint32_t rows, uint32_t n,
                                      float eps, float *y, hipStream_t stream);

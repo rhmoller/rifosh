@@ -69,7 +69,7 @@ struct dflash_scratch {
     float *spans;      /* rf_qwen4_attention's partial */
     uint32_t *visible; /* DFLASH_VISIBLE a token */
     /* the selector's inputs, a position after the block's first: its candidates, their logits,
-     * its gate; and rf_qwen4_top_k's scratch */
+     * its gate; and rf_top_k's scratch */
     int32_t *ids;
     float *unary, *sel_gate, *top;
 };

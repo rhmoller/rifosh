@@ -74,7 +74,7 @@ size_t rf_qtype_row_bytes(enum rf_qtype type, uint64_t k)
 bool rf_qtype_supported(enum rf_qtype type)
 {
     return type == RF_F32 || type == RF_BF16 || type == RF_Q4_K || type == RF_Q6_K ||
-           type == RF_Q8_0 || type == RF_Q5_0 || type == RF_MXFP4;
+           type == RF_Q8_0 || type == RF_Q5_0 || type == RF_MXFP4 || type == RF_NVFP4;
 }
 
 static void q4_k_scale_min(const uint8_t *scales, unsigned j, unsigned *sc, unsigned *m)
@@ -171,14 +171,45 @@ static float e8m0_half(uint8_t e)
     return d;
 }
 
+static const int8_t e2m1_doubled[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+
 static void dequantize_mxfp4(const uint8_t *block, float *out)
 {
-    static const int8_t values[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
     const float d = e8m0_half(block[0]);
     const uint8_t *qs = block + 1;
     for (unsigned i = 0; i < 16; i++) {
-        out[i] = (float)values[qs[i] & 15U] * d;
-        out[16 + i] = (float)values[qs[i] >> 4] * d;
+        out[i] = (float)e2m1_doubled[qs[i] & 15U] * d;
+        out[16 + i] = (float)e2m1_doubled[qs[i] >> 4] * d;
+    }
+}
+
+/* ggml_ue4m3_to_fp32: unsigned E4M3 scale halved (the E2M1 table holds doubled values). */
+static float ue4m3_half(uint8_t x)
+{
+    if (x == 0 || x == 0x7FU) {
+        return 0.0f;
+    }
+    const uint32_t u = x & 0x7FU;
+    if (u < 8U) {
+        return (float)u * (1.0f / 1024.0f);
+    }
+    const uint32_t bits = (u << 20) + (119U << 23);
+    float d = 0.0f;
+    memcpy(&d, &bits, sizeof d);
+    return d;
+}
+
+static void dequantize_nvfp4(const uint8_t *block, float *out)
+{
+    const uint8_t *qs = block + 4;
+    for (size_t s = 0; s < 4; s++) {
+        const float d = ue4m3_half(block[s]);
+        const uint8_t *sq = qs + s * 8;
+        float *y = out + s * RF_NVFP4_SUB_WEIGHTS;
+        for (size_t j = 0; j < 8; j++) {
+            y[j] = (float)e2m1_doubled[sq[j] & 15U] * d;
+            y[8 + j] = (float)e2m1_doubled[sq[j] >> 4] * d;
+        }
     }
 }
 
@@ -235,6 +266,8 @@ bool rf_dequantize(enum rf_qtype type, const uint8_t *src, size_t blocks, float 
         one = dequantize_bf16;
     } else if (type == RF_MXFP4) {
         one = dequantize_mxfp4;
+    } else if (type == RF_NVFP4) {
+        one = dequantize_nvfp4;
     }
     if (one == nullptr) {
         return false;
@@ -331,7 +364,8 @@ bool rf_ggml_round_input(enum rf_qtype weight_type, const float *x, size_t k, fl
     if (weight_type == RF_Q4_K || weight_type == RF_Q6_K) {
         block = 256;
         round_block = round_q8_k;
-    } else if (weight_type == RF_Q8_0 || weight_type == RF_Q5_0 || weight_type == RF_MXFP4) {
+    } else if (weight_type == RF_Q8_0 || weight_type == RF_Q5_0 || weight_type == RF_MXFP4 ||
+               weight_type == RF_NVFP4) {
         block = 32;
         round_block = round_q8_0;
     } else if (weight_type == RF_BF16) {

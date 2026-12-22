@@ -219,7 +219,7 @@ RF_TEST(sampled_drafting_gives_the_sampled_tokens)
     if (!e->drafter) {
         return;
     }
-    RF_REQUIRE(e->sample_rows >= RF_SPEC_BATCH_MAX);
+    RF_REQUIRE(e->sample_rows >= e->o.n_draft + 1);
     float *logits = malloc((size_t)e->sample_rows * e->vocab * sizeof *logits);
     must(logits != nullptr, "malloc");
     for (uint64_t seed = 1; seed <= 3; seed++) {

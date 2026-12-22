@@ -189,7 +189,8 @@ static bool propose_drafts(const struct spec_run *run, struct draft_state *ds, u
         stats->skipped++;
         return true;
     }
-    if (run->sampler != nullptr && ds->sampled.skip > 0) {
+    const bool adapt_sampled = run->sampler != nullptr && !run->m->cheap_verify;
+    if (adapt_sampled && ds->sampled.skip > 0) {
         ds->sampled.skip--;
         stats->skipped++;
         return true;
@@ -197,7 +198,7 @@ static bool propose_drafts(const struct spec_run *run, struct draft_state *ds, u
     if (!rf_spec_backoff_ask(&ds->backoff, stats)) {
         return true;
     }
-    const uint32_t ask = run->sampler != nullptr ? sampled_cap(&ds->sampled, most) : most;
+    const uint32_t ask = adapt_sampled ? sampled_cap(&ds->sampled, most) : most;
     if (!run->m->draft(run->m->ctx, r->batch[0], ask, p_min, r->batch + 1, &r->drafts) ||
         r->drafts > ask) {
         return false;
@@ -218,7 +219,7 @@ static void record_round(const struct spec_run *run, struct draft_state *ds,
         if (r->accepted == 0 && run->m->draft != nullptr) {
             ds->lookup_skip = 2;
         }
-    } else if (run->sampler != nullptr && r->drafts > 0) {
+    } else if (run->sampler != nullptr && !run->m->cheap_verify && r->drafts > 0) {
         sampled_observe(&ds->sampled, r->accepted);
     }
 }
@@ -250,8 +251,10 @@ static bool spec_decode_loop(const struct spec_run *run, int32_t next, uint32_t 
         const uint32_t most = n_draft < left ? n_draft : left;
         /* Strong suffix-lookup hits (>= 5 matching tokens) skip the neural drafter entirely, so
          * let them burst up to 5 drafts (6 tokens, staying inside one NemoChonk MoE group) even
-         * when neural n_draft is smaller (e.g. 3 for MTP). */
-        const uint32_t lookup_want = n_draft > 5U ? n_draft : 5U;
+         * when neural n_draft is smaller (e.g. 3 for MTP); on dense models with cheap_verify,
+         * burst all the way to n_draft_max since the full batch costs the same weight read. */
+        const uint32_t moe_want = n_draft > 5U ? n_draft : 5U;
+        const uint32_t lookup_want = run->m->cheap_verify ? run->m->n_draft_max : moe_want;
         const uint32_t lookup_cap =
             lookup_want < run->m->n_draft_max ? lookup_want : run->m->n_draft_max;
         const uint32_t lookup_most = lookup_cap < left ? lookup_cap : left;

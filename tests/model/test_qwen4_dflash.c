@@ -9,7 +9,7 @@
  *
  * Teacher-forced (each replaced by llama.cpp's as it goes, the model's features first) with
  * llama.cpp's input rounding: every tensor of the drafter within 1e-3, its drafts llama.cpp's,
- * and llama.cpp's own lattice, walked by rf_qwen4_dflash_walk with our gates, gives its drafts
+ * and llama.cpp's own lattice, walked by rf_dflash_walk with our gates, gives its drafts
  * and their probabilities.
  *
  * Free-running, with the rounding and in f32 as rifosh runs by default, the prompt in batches
@@ -27,11 +27,11 @@
  */
 
 #include "golden.h"
+#include "rf_dflash_walk.h"
 #include "rf_gguf.h"
 #include "rf_gpu.h"
 #include "rf_qwen4.h"
 #include "rf_qwen4_dflash.h"
-#include "rf_qwen4_dflash_walk.h"
 #include "rf_qwen4_forward.h"
 #include "rf_tensor_file.h"
 #include "rf_test.h"
@@ -237,7 +237,7 @@ static const struct golden *golden(void)
 }
 
 /*
- * llama.cpp's lattice of the block at `step`, walked by rf_qwen4_dflash_walk: its candidates
+ * llama.cpp's lattice of the block at `step`, walked by rf_dflash_walk: its candidates
  * in its order, their logits from its own, and our gates (r->gate, of the block just run).
  * The picks and their probabilities must be its own.
  */
@@ -271,16 +271,16 @@ static void walk_llama_lattice(const struct rf_qwen4_model *m, const struct run 
             }
         }
         const struct rf_qwen4_dflash *d = m->dflash;
-        const struct rf_qwen4_dflash_tables tables = {.prev = d->sel_prev,
-                                                      .next = d->sel_next,
-                                                      .type = d->sel_type,
-                                                      .rank = RANK,
-                                                      .top_k = TOP_K,
-                                                      .vocab = RF_QWEN4_VOCAB};
+        const struct rf_dflash_tables tables = {.prev = d->sel_prev,
+                                                .next = d->sel_next,
+                                                .type = d->sel_type,
+                                                .rank = RANK,
+                                                .top_k = TOP_K,
+                                                .vocab = RF_QWEN4_VOCAB};
         int32_t drafts[AFTER] = {0};
         float p[AFTER] = {0};
-        const uint32_t made = ok ? rf_qwen4_dflash_walk(&tables, g->tokens[step][0], ids, unary,
-                                                        r->gate, AFTER, 0.0f, drafts, p)
+        const uint32_t made = ok ? rf_dflash_walk(&tables, g->tokens[step][0], ids, unary, r->gate,
+                                                  AFTER, 0.0f, drafts, p)
                                  : 0;
         RF_CHECK_UINT_EQ(made, AFTER);
         for (uint32_t i = 0; i < made; i++) {

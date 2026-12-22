@@ -2,12 +2,14 @@
 
 #include "rf_nemochonk.h"
 #include "rf_nemochonk_forward.h"
+#include "rf_ops.h"
 #include "rf_spec.h"
 
 #include <stddef.h>
 #include <stdint.h>
 
-static_assert(RF_NEMOCHONK_DRAFT_MAX + 1 <= RF_SPEC_BATCH_MAX + 0);
+static_assert(RF_NEMOCHONK_DRAFT_MAX + 1 <= RF_BATCH_MAX + 0 &&
+              RF_BATCH_MAX + 0 <= RF_SPEC_BATCH_MAX + 0);
 
 static bool feed(void *ctx, const int32_t *tokens, size_t n, float *logits, int32_t *next)
 {
@@ -46,7 +48,7 @@ bool rf_nemochonk_lookup_spec_model(struct rf_nemochonk_forward *f, struct rf_sp
 {
     *m = (struct rf_spec_model){.ctx = f,
                                 .vocab = RF_NEMOCHONK_VOCAB,
-                                .n_draft_max = RF_SPEC_BATCH_MAX - 1,
+                                .n_draft_max = RF_BATCH_MAX - 1,
                                 .prompt = feed,
                                 .draft = nullptr,
                                 .batch = batch,

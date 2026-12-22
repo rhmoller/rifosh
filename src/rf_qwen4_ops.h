@@ -590,48 +590,6 @@ struct rf_qwen4_ple_conv_args {
                                            hipStream_t stream);
 
 /*
- * The k largest of each row's n logits, the largest first (of equals the lower index first;
- * NaNs passed over): row r's indices into ids + r * k and the logits themselves into
- * values + r * k, -1 and -inf where the row has fewer than k numbers. Rows are row_stride
- * apart. k up to RF_QWEN4_TOP_K_MAX, n up to RF_QWEN4_TOP_K_MAX_N. Two launches: workgroups that
- * each take a stretch of a row and leave its k largest in scratch (RF_QWEN4_TOP_K_SCRATCH
- * floats a row), and one a row that merges them.
- */
-enum {
-    RF_QWEN4_TOP_K_MAX = 16,
-    RF_QWEN4_TOP_K_STRETCH = 4096,
-    RF_QWEN4_TOP_K_PARTS = 64,
-    RF_QWEN4_TOP_K_MAX_N = RF_QWEN4_TOP_K_PARTS * RF_QWEN4_TOP_K_STRETCH,
-    RF_QWEN4_TOP_K_SCRATCH = 2 * RF_QWEN4_TOP_K_PARTS * RF_QWEN4_TOP_K_MAX
-};
-
-[[nodiscard]] hipError_t rf_qwen4_top_k(const float *logits, uint32_t n, uint32_t rows,
-                                        size_t row_stride, uint32_t k, float *scratch, int32_t *ids,
-                                        float *values, hipStream_t stream);
-
-/*
- * The DFlash2 drafter's convolution over a block's positions (llama.cpp's build_dflash2_conv),
- * of 2 taps: for position t of the block and channel c, of group g = c / group,
- *   out[t][c] = (coef[t][side][0][g] + base[side][0][c]) * x[t][c]
- *             + (coef[t][side][1][g] + base[side][1][c]) * x[t - 1][c]      (the last for t > 0)
- * x and out: channels a position. coef: 2 sides x 2 taps x (channels / group) a position. base:
- * 2 sides x 2 taps x channels. out must not be x.
- */
-struct rf_qwen4_dflash_conv_args {
-    const float *x;
-    const float *coef;
-    const float *base;
-    float *out;
-    uint32_t channels;
-    uint32_t group; /* channels a group: divides channels */
-    uint32_t tokens;
-    uint32_t side; /* 0 or 1 */
-};
-
-[[nodiscard]] hipError_t rf_qwen4_dflash_conv(const struct rf_qwen4_dflash_conv_args *args,
-                                              hipStream_t stream);
-
-/*
  * What the queries of a causal attention with a window see, as rf_qwen4_attention's visible:
  * query t, at position pos + t, sees the positions up to its own, the last `window` of them.
  * At visible + t * stride: their count, then the positions, ascending. stride > window > 0.

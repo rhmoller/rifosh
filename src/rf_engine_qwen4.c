@@ -110,7 +110,7 @@ static bool open_model(struct rf_engine *e, char *error, size_t error_size)
     }
     e->eos = e->specials.turn_ends[0]; /* <|im_end|> */
     e->drafter = drafter || q->lookup_only;
-    e->sample_rows = e->drafter ? RF_SPEC_BATCH_MAX : 0;
+    e->sample_rows = e->drafter ? RF_QWEN4_BATCH_MAX : 0;
     e->snapshots = true;
     e->sequences = rf_qwen4_forward_sequences(q->f);
     e->reply_header = e->specials.turn_ends[2]; /* <|im_start|> */

@@ -4,7 +4,7 @@
 /*
  * The DFlash2 drafter for Qwen4 35B-A3B (GGUF architecture "dflash" with a candidate
  * selector, notes/2026-12-10-dflash2.md): its file, checked against the shapes below and copied
- * to the device. The selector's greedy walk runs on the host (rf_qwen4_dflash_walk.h).
+ * to the device. The selector's greedy walk runs on the host (rf_dflash_walk.h).
  *
  * The drafter is a small transformer of its own (RF_QWEN4_DFLASH_LAYERS layers). It reads the
  * model through an attention cache: each token the model takes leaves keys and values there,
@@ -15,10 +15,10 @@
  * makes logits with the model's own tables.
  */
 
+#include "rf_dflash_walk.h"
 #include "rf_gguf.h"
 #include "rf_quant.h"
 #include "rf_qwen4.h"
-#include "rf_qwen4_dflash_walk.h"
 #include "rf_weight.h"
 
 #include <stddef.h>
@@ -41,6 +41,8 @@ enum {
     RF_QWEN4_DFLASH_TAPS = 2,
     RF_QWEN4_DFLASH_GROUP = 16,
     RF_QWEN4_DFLASH_COEF = 2 * RF_QWEN4_DFLASH_TAPS * (RF_QWEN4_HIDDEN / RF_QWEN4_DFLASH_GROUP),
+    RF_QWEN4_DFLASH_RANK = RF_DFLASH_RANK_MAX,
+    RF_QWEN4_DFLASH_TOP_K = RF_DFLASH_TOP_K_MAX,
 };
 
 /* One layer. Float vectors are device pointers. */

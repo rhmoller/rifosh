@@ -8,6 +8,7 @@
 
 #include "rf_engine.h"
 #include "rf_engine_inkling.h"
+#include "rf_engine_model.h"
 #include "rf_gpu.h"
 #include "rf_spec.h"
 #include "rf_test.h"
@@ -75,7 +76,7 @@ RF_TEST(drafts_a_round_are_cut_to_the_familys_most)
 {
     const struct rf_engine *e = engine();
     RF_CHECK(e->drafter);
-    RF_CHECK_UINT_EQ(e->o.n_draft, RF_ENGINE_DRAFT_MAX);
+    RF_CHECK_UINT_EQ(e->o.n_draft, rf_engine_inkling.n_draft_max);
 }
 
 RF_TEST(a_prefill_of_nothing_is_refused)

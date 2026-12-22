@@ -19,6 +19,7 @@
 #include "rf_inkling_ops.h"
 #include "rf_inkling_spec.h"
 #include "rf_inkling_vision.h"
+#include "rf_ops.h"
 #include "rf_quant.h"
 #include "rf_spec.h"
 #include "rf_tokenizer.h"
@@ -131,7 +132,7 @@ static bool open_model(struct rf_engine *e, char *error, size_t error_size)
     }
     e->eos = e->specials.eos;
     e->drafter = k->dm != nullptr || k->lookup_only;
-    e->sample_rows = e->drafter ? RF_SPEC_BATCH_MAX : 0;
+    e->sample_rows = e->drafter ? RF_BATCH_MAX : 0;
     e->reply_header = e->specials.header;
     e->snapshots = true;
     e->vision = k->v != nullptr;
@@ -273,9 +274,9 @@ static bool prefill_chunks(void *impl, const struct rf_prefill_chunk *chunks, si
     return true;
 }
 
-/* the command line's limits (rf_engine.h) are this family's */
+/* the command line's limits (rf_engine.h) fit this family's */
 static_assert((uint32_t)RF_ENGINE_CONTEXT_MAX == (uint32_t)RF_INKLING_ATTENTION_MAX_KEYS);
-static_assert((uint32_t)RF_ENGINE_DRAFT_MAX == (uint32_t)RF_INKLING_DRAFT_BLOCK - 1);
+static_assert((uint32_t)RF_INKLING_DRAFT_BLOCK - 1 <= (uint32_t)RF_ENGINE_DRAFT_MAX);
 
 static const char *const inkling_efforts[] = {"none", "minimal", "low",  "medium",
                                               "high", "max",     nullptr};

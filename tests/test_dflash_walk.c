@@ -1,10 +1,10 @@
 /*
- * The DFlash2 drafter's selector walk (rf_qwen4_dflash_walk.h) against the whole lattice that
+ * The DFlash2 drafter's selector walk (rf_dflash_walk.h) against the whole lattice that
  * llama.cpp scores and then walks, on generated tables, candidates and gates.
  */
 
+#include "rf_dflash_walk.h"
 #include "rf_quant.h"
-#include "rf_qwen4_dflash_walk.h"
 #include "rf_test.h"
 
 #include <math.h>
@@ -26,7 +26,7 @@ static void *zalloc(size_t bytes)
 {
     void *p = calloc(1, bytes > 0 ? bytes : 1);
     if (p == nullptr) {
-        (void)fputs("test_qwen4_dflash_walk: out of memory\n", stderr);
+        (void)fputs("test_dflash_walk: out of memory\n", stderr);
         abort();
     }
     return p;
@@ -35,14 +35,14 @@ static void *zalloc(size_t bytes)
 enum {
     WALK_VOCAB = 40,
     WALK_ROWS = 7,
-    MAX_K = RF_QWEN4_DFLASH_TOP_K,
-    MAX_RANK = RF_QWEN4_DFLASH_RANK,
+    MAX_K = RF_DFLASH_TOP_K_MAX,
+    MAX_RANK = RF_DFLASH_RANK_MAX,
 };
 
 /* A walk's inputs: tables of WALK_VOCAB rows of rank (f32, bf16 or q8_0), and the positions'
  * candidates (distinct tokens), logits and gates. */
 struct walk_case {
-    struct rf_qwen4_dflash_tables t;
+    struct rf_dflash_tables t;
     float prev[WALK_VOCAB][MAX_RANK]; /* the tables' values, as floats */
     float next[WALK_VOCAB][MAX_RANK];
     uint8_t prev_bytes[(size_t)WALK_VOCAB * MAX_RANK * sizeof(float)];
@@ -96,12 +96,13 @@ static void store_table(struct walk_case *w, float rows[WALK_VOCAB][MAX_RANK], u
 static void make_walk_case(struct rf_gen *gen, struct walk_case *w)
 {
     static const enum rf_qtype types[] = {RF_F32, RF_BF16, RF_Q8_0};
-    w->t = (struct rf_qwen4_dflash_tables){.prev = w->prev_bytes,
-                                           .next = w->next_bytes,
-                                           .type = types[rf_gen_below(gen, 3)],
-                                           .rank = 1 + (uint32_t)rf_gen_below(gen, 24),
-                                           .top_k = 1 + (uint32_t)rf_gen_below(gen, MAX_K),
-                                           .vocab = WALK_VOCAB};
+    w->t = (struct rf_dflash_tables){.prev = w->prev_bytes,
+                                     .next = w->next_bytes,
+                                     .type = types[rf_gen_below(gen, 3)],
+                                     .rank = 1 + (uint32_t)rf_gen_below(gen, 24),
+                                     .top_k = 1 + (uint32_t)rf_gen_below(gen, MAX_K),
+                                     .vocab = WALK_VOCAB,
+                                     .softcap = rf_gen_chance(gen, 4) ? 30.0f : 0.0f};
     if (w->t.type == RF_Q8_0) { /* whole blocks */
         w->t.rank = Q8_BLOCK * (1 + (uint32_t)rf_gen_below(gen, 3));
     }
@@ -130,6 +131,19 @@ static void make_walk_case(struct rf_gen *gen, struct walk_case *w)
     }
 }
 
+static float lattice_score(const struct walk_case *w, uint32_t row, int32_t token, uint32_t cand)
+{
+    const uint32_t k = w->t.top_k;
+    const uint32_t rank = w->t.rank;
+    float sum = 0.0f;
+    for (uint32_t r = 0; r < rank; r++) {
+        const float cond = w->prev[token][r] * w->gate[row * rank + r];
+        sum += w->next[w->ids[row * k + cand]][r] * cond;
+    }
+    const float s = sum + w->unary[row * k + cand];
+    return w->t.softcap > 0.0f ? tanhf(s / w->t.softcap) * w->t.softcap : s;
+}
+
 /*
  * The walk as llama.cpp does it: every score of a position first, for each token that could
  * come before it (the anchor, or the candidates of the position before), then the walk over
@@ -138,7 +152,6 @@ static void make_walk_case(struct rf_gen *gen, struct walk_case *w)
 static void lattice_walk(const struct walk_case *w, int32_t *drafts, float *p)
 {
     const uint32_t k = w->t.top_k;
-    const uint32_t rank = w->t.rank;
     uint32_t before = 0; /* the index, in the lattice's rows, of the pick before */
     for (uint32_t i = 0; i < WALK_ROWS; i++) {
         float lattice[MAX_K][MAX_K]; /* [the token before][candidate] */
@@ -146,12 +159,7 @@ static void lattice_walk(const struct walk_case *w, int32_t *drafts, float *p)
         for (uint32_t b = 0; b < n_before; b++) {
             const int32_t token = i == 0 ? w->anchor : w->ids[(i - 1) * k + b];
             for (uint32_t c = 0; c < k; c++) {
-                float sum = 0.0f;
-                for (uint32_t r = 0; r < rank; r++) {
-                    const float cond = w->prev[token][r] * w->gate[i * rank + r];
-                    sum += w->next[w->ids[i * k + c]][r] * cond;
-                }
-                lattice[b][c] = sum + w->unary[i * k + c];
+                lattice[b][c] = lattice_score(w, i, token, c);
             }
         }
         const float *row = lattice[i == 0 ? 0 : before];
@@ -180,7 +188,7 @@ RF_PROPERTY(the_walk_is_llama_cpp_walk_of_the_whole_lattice, 400)
     int32_t drafts[WALK_ROWS] = {0};
     float p[WALK_ROWS] = {0};
     const uint32_t made =
-        rf_qwen4_dflash_walk(&w->t, w->anchor, w->ids, w->unary, w->gate, rows, 0.0f, drafts, p);
+        rf_dflash_walk(&w->t, w->anchor, w->ids, w->unary, w->gate, rows, 0.0f, drafts, p);
     RF_CHECK_UINT_EQ(made, rows);
     for (uint32_t i = 0; i < made; i++) {
         RF_CHECK_INT_EQ(drafts[i], want[i]);
@@ -195,8 +203,8 @@ RF_PROPERTY(the_walk_is_llama_cpp_walk_of_the_whole_lattice, 400)
     }
     int32_t cut[WALK_ROWS + 1];
     memset(cut, 0x55, sizeof cut);
-    const uint32_t cut_made = rf_qwen4_dflash_walk(&w->t, w->anchor, w->ids, w->unary, w->gate,
-                                                   rows, p_min, cut, nullptr);
+    const uint32_t cut_made =
+        rf_dflash_walk(&w->t, w->anchor, w->ids, w->unary, w->gate, rows, p_min, cut, nullptr);
     RF_CHECK_UINT_EQ(cut_made, want_made);
     RF_CHECK_MEM_EQ(cut, want, cut_made * sizeof *cut);
     RF_CHECK_INT_EQ(cut[cut_made], 0x55555555); /* nothing written past them */
@@ -216,13 +224,13 @@ RF_PROPERTY(the_walk_stops_at_what_is_no_token, 200)
     static const int32_t no_token[] = {-1, WALK_VOCAB, INT32_MAX, INT32_MIN};
     w->ids[bad] = no_token[rf_gen_below(gen, 4)];
     int32_t drafts[WALK_ROWS] = {0};
-    const uint32_t made = rf_qwen4_dflash_walk(&w->t, w->anchor, w->ids, w->unary, w->gate,
-                                               WALK_ROWS, 0.0f, drafts, nullptr);
+    const uint32_t made = rf_dflash_walk(&w->t, w->anchor, w->ids, w->unary, w->gate, WALK_ROWS,
+                                         0.0f, drafts, nullptr);
     RF_CHECK_UINT_EQ(made, bad_row);
     RF_CHECK_MEM_EQ(drafts, want, made * sizeof *drafts);
     /* an anchor that is no token: no pick at all */
-    RF_CHECK_UINT_EQ(rf_qwen4_dflash_walk(&w->t, no_token[rf_gen_below(gen, 4)], w->ids, w->unary,
-                                          w->gate, WALK_ROWS, 0.0f, drafts, nullptr),
+    RF_CHECK_UINT_EQ(rf_dflash_walk(&w->t, no_token[rf_gen_below(gen, 4)], w->ids, w->unary,
+                                    w->gate, WALK_ROWS, 0.0f, drafts, nullptr),
                      0);
     free(w);
 }
@@ -236,6 +244,7 @@ RF_TEST(equal_scores_pick_the_first_and_a_probability_at_the_cut_is_kept)
     do {
         make_walk_case(&gen, w);
     } while (w->t.top_k < 3);
+    w->t.softcap = 0.0f;
     const uint32_t a = 1; /* not the first candidate: a scan from it must still move to a */
     const uint32_t b = 2;
     memcpy(w->next[w->ids[b]], w->next[w->ids[a]], sizeof w->next[0]);
@@ -245,12 +254,42 @@ RF_TEST(equal_scores_pick_the_first_and_a_probability_at_the_cut_is_kept)
     int32_t draft = -1;
     float p = 0.0f;
     RF_CHECK_UINT_EQ(
-        rf_qwen4_dflash_walk(&w->t, w->anchor, w->ids, w->unary, w->gate, 1, 0.5f, &draft, &p), 1);
+        rf_dflash_walk(&w->t, w->anchor, w->ids, w->unary, w->gate, 1, 0.5f, &draft, &p), 1);
     RF_CHECK_INT_EQ(draft, w->ids[a]);
     RF_CHECK(p == 0.5f);
-    RF_CHECK_UINT_EQ(rf_qwen4_dflash_walk(&w->t, w->anchor, w->ids, w->unary, w->gate, 1,
-                                          nextafterf(0.5f, 1.0f), &draft, &p),
+    RF_CHECK_UINT_EQ(rf_dflash_walk(&w->t, w->anchor, w->ids, w->unary, w->gate, 1,
+                                    nextafterf(0.5f, 1.0f), &draft, &p),
                      0);
+    free(w);
+}
+
+/* Post-correction softcap compresses large score gaps into lower softmax confidence. */
+RF_TEST(softcap_compresses_large_score_gaps)
+{
+    struct rf_gen gen = {.state = 9, .size = 100};
+    struct walk_case *w = zalloc(sizeof *w);
+    make_walk_case(&gen, w);
+    w->t.top_k = 2;
+    w->t.rank = 4;
+    w->t.type = RF_F32;
+    memset(w->prev, 0, sizeof w->prev);
+    memset(w->next, 0, sizeof w->next);
+    store_table(w, w->prev, w->prev_bytes);
+    store_table(w, w->next, w->next_bytes);
+    w->unary[0] = 60.0f;
+    w->unary[1] = 50.0f;
+    int32_t draft = -1;
+    float p_uncapped = 0.0f;
+    float p_capped = 0.0f;
+    w->t.softcap = 0.0f;
+    RF_CHECK_UINT_EQ(
+        rf_dflash_walk(&w->t, w->anchor, w->ids, w->unary, w->gate, 1, 0.0f, &draft, &p_uncapped),
+        1);
+    w->t.softcap = 20.0f;
+    RF_CHECK_UINT_EQ(
+        rf_dflash_walk(&w->t, w->anchor, w->ids, w->unary, w->gate, 1, 0.0f, &draft, &p_capped), 1);
+    /* Without cap: gap=10 -> p ~ 0.99995; with cap=20: 20*(tanh(3)-tanh(2.5)) ~ 0.17 -> p ~ 0.54 */
+    RF_CHECK(p_uncapped > 0.999f && p_capped > 0.52f && p_capped < 0.58f);
     free(w);
 }
 
@@ -260,35 +299,30 @@ RF_TEST(the_walk_refuses_tables_it_cannot_hold_and_stops_at_nan)
     struct walk_case *w = zalloc(sizeof *w);
     make_walk_case(&gen, w);
     int32_t drafts[WALK_ROWS] = {0};
-    struct rf_qwen4_dflash_tables t = w->t;
+    struct rf_dflash_tables t = w->t;
     t.rank = 0;
     RF_CHECK_UINT_EQ(
-        rf_qwen4_dflash_walk(&t, w->anchor, w->ids, w->unary, w->gate, 3, 0.0f, drafts, nullptr),
-        0);
+        rf_dflash_walk(&t, w->anchor, w->ids, w->unary, w->gate, 3, 0.0f, drafts, nullptr), 0);
     t.rank = MAX_RANK + 1;
     RF_CHECK_UINT_EQ(
-        rf_qwen4_dflash_walk(&t, w->anchor, w->ids, w->unary, w->gate, 3, 0.0f, drafts, nullptr),
-        0);
+        rf_dflash_walk(&t, w->anchor, w->ids, w->unary, w->gate, 3, 0.0f, drafts, nullptr), 0);
     t = w->t;
     t.top_k = 0;
     RF_CHECK_UINT_EQ(
-        rf_qwen4_dflash_walk(&t, w->anchor, w->ids, w->unary, w->gate, 3, 0.0f, drafts, nullptr),
-        0);
+        rf_dflash_walk(&t, w->anchor, w->ids, w->unary, w->gate, 3, 0.0f, drafts, nullptr), 0);
     t.top_k = MAX_K + 1;
     RF_CHECK_UINT_EQ(
-        rf_qwen4_dflash_walk(&t, w->anchor, w->ids, w->unary, w->gate, 3, 0.0f, drafts, nullptr),
-        0);
+        rf_dflash_walk(&t, w->anchor, w->ids, w->unary, w->gate, 3, 0.0f, drafts, nullptr), 0);
     t = w->t;
     t.type = RF_Q4_K; /* a type whose rows are not of this rank */
     t.rank = 8;
     RF_CHECK_UINT_EQ(
-        rf_qwen4_dflash_walk(&t, w->anchor, w->ids, w->unary, w->gate, 3, 0.0f, drafts, nullptr),
-        0);
+        rf_dflash_walk(&t, w->anchor, w->ids, w->unary, w->gate, 3, 0.0f, drafts, nullptr), 0);
     /* a NaN among a position's scores makes its probability one: the walk ends there, even
      * with no cut */
     w->unary[w->t.top_k] = NAN;
-    RF_CHECK_UINT_EQ(rf_qwen4_dflash_walk(&w->t, w->anchor, w->ids, w->unary, w->gate, WALK_ROWS,
-                                          0.0f, drafts, nullptr),
+    RF_CHECK_UINT_EQ(rf_dflash_walk(&w->t, w->anchor, w->ids, w->unary, w->gate, WALK_ROWS, 0.0f,
+                                    drafts, nullptr),
                      1);
     free(w);
 }

@@ -520,6 +520,37 @@ RF_TEST(lookup_and_sampled_policy_match_plain_and_save_work)
     RF_CHECK_UINT_EQ(s.picks, STEPS);
     RF_CHECK(st_s.skipped > 0);
     RF_CHECK(st_s.drafted < st_s.rounds * 2);
+
+    /* 4. cheap_verify (dense models): keeps full n_draft under sampling without shrinking
+     * (only the final 1-token round with left == 0 skips drafting). */
+    struct fake k_dense = {.wrong_every = 1};
+    struct rf_spec_model m_dense = model_of(&k_dense);
+    m_dense.cheap_verify = true;
+    struct second s_dense = {0};
+    const struct rf_spec_sampler sampler_dense = {.pick = pick, .ctx = &s_dense, .logits = logits};
+    struct collected got_dense = {.stop_after = never};
+    struct rf_spec_stats st_dense = {0};
+    RF_CHECK(rf_spec_run(&m_dense, prompt, PROMPT, STEPS, 15, 0.0f, &sampler_dense, collect,
+                         &got_dense, &st_dense));
+    check_tokens(&got_dense, want_s, STEPS, 15);
+    RF_CHECK_UINT_EQ(s_dense.picks, STEPS);
+    RF_CHECK_UINT_EQ(st_dense.skipped, 1);
+    RF_CHECK(st_dense.drafted > st_dense.rounds * 8);
+
+    /* 5. cheap_verify + hybrid lookup: strong lookup hits burst all the way to n_draft_max (15)
+     * even when neural n_draft is smaller (7). */
+    struct fake k_dburst = {0};
+    struct rf_spec_model m_dburst = model_of(&k_dburst);
+    m_dburst.cheap_verify = true;
+    m_dburst.lookup_tokens = history;
+    m_dburst.n_lookup_tokens = PROMPT + STEPS;
+    struct collected got_dburst = {.stop_after = never};
+    struct rf_spec_stats st_dburst = {0};
+    RF_CHECK(rf_spec_run(&m_dburst, prompt, PROMPT, STEPS, 7, 0.0f, nullptr, collect, &got_dburst,
+                         &st_dburst));
+    check_tokens(&got_dburst, want, STEPS, 7);
+    RF_CHECK(st_dburst.lookup_accepted > STEPS * 2 / 3);
+    RF_CHECK(st_dburst.rounds <= 6); /* > 10 tokens/round proves burst past n_draft=7 up to 15 */
 }
 
 static int32_t pick_fail_on(void *ctx, float *logits)

@@ -7,11 +7,12 @@
 #include "rf_qwen4_forward.h"
 #include "rf_qwen4_forward_internal.h"
 
+#include "rf_dflash_ops.h"
+#include "rf_dflash_walk.h"
 #include "rf_kernels.h"
 #include "rf_ops.h"
 #include "rf_qwen4.h"
 #include "rf_qwen4_dflash.h"
-#include "rf_qwen4_dflash_walk.h"
 #include "rf_qwen4_ops.h"
 #include "rf_weight.h"
 
@@ -39,8 +40,7 @@ enum {
 };
 
 static_assert(BLOCK + 0 <= RF_QWEN4_TOKENS_MAX + 0 && BLOCK - 1 == RF_QWEN4_DRAFT_MAX + 0);
-static_assert(TOP_K + 0 <= RF_QWEN4_TOP_K_MAX + 0 &&
-              RF_QWEN4_VOCAB + 0 <= RF_QWEN4_TOP_K_MAX_N + 0);
+static_assert(TOP_K + 0 <= RF_TOP_K_MAX + 0 && RF_QWEN4_VOCAB + 0 <= RF_TOP_K_MAX_N + 0);
 static_assert(D_Q + 0 == HIDDEN + 0);
 
 static void product(struct rf_qwen4_forward *f, const struct rf_weight *w, const float *x, float *y)
@@ -136,15 +136,15 @@ void rf_qwen4_dflash_inject(struct rf_qwen4_forward *f)
 static void conv(struct rf_qwen4_forward *f, const float *x, const float *base, uint32_t side,
                  float *out)
 {
-    const struct rf_qwen4_dflash_conv_args a = {.x = x,
-                                                .coef = f->s.df.coef,
-                                                .base = base,
-                                                .out = out,
-                                                .channels = HIDDEN,
-                                                .group = RF_QWEN4_DFLASH_GROUP,
-                                                .tokens = f->n,
-                                                .side = side};
-    LAUNCH(f, rf_qwen4_dflash_conv(&a, f->stream));
+    const struct rf_dflash_conv_args a = {.x = x,
+                                          .coef = f->s.df.coef,
+                                          .base = base,
+                                          .out = out,
+                                          .channels = HIDDEN,
+                                          .group = RF_QWEN4_DFLASH_GROUP,
+                                          .tokens = f->n,
+                                          .side = side};
+    LAUNCH(f, rf_dflash_conv(&a, f->stream));
 }
 
 /* A layer's attention of the block at positions from pos, s->conv to s->out: the block's own
@@ -266,8 +266,8 @@ static void block(struct rf_qwen4_forward *f, int32_t next, uint32_t rows)
     f->n = rows - 1;
     product(f, &f->m->output, s->xn + HIDDEN, f->s.out_logits);
     trace(f, "dflash_result_output", -1, f->s.out_logits, RF_QWEN4_VOCAB);
-    LAUNCH(f, rf_qwen4_top_k(f->s.out_logits, RF_QWEN4_VOCAB, f->n, RF_QWEN4_VOCAB, TOP_K, s->top,
-                             s->ids, s->unary, f->stream));
+    LAUNCH(f, rf_top_k(f->s.out_logits, RF_QWEN4_VOCAB, f->n, RF_QWEN4_VOCAB, TOP_K, s->top, s->ids,
+                       s->unary, f->stream));
     product(f, &d->sel_hidden, s->xn + HIDDEN, s->sel_gate);
     trace(f, "dflash_selector_gate", -1, s->sel_gate, SEL_RANK);
 }
@@ -298,12 +298,12 @@ bool rf_qwen4_dflash_draft(struct rf_qwen4_forward *f, int32_t next, uint32_t n,
     if (!f->sq->ok) {
         return false;
     }
-    const struct rf_qwen4_dflash_tables tables = {.prev = d->sel_prev,
-                                                  .next = d->sel_next,
-                                                  .type = d->sel_type,
-                                                  .rank = SEL_RANK,
-                                                  .top_k = TOP_K,
-                                                  .vocab = RF_QWEN4_VOCAB};
-    *made = rf_qwen4_dflash_walk(&tables, next, ids, unary, gate, most, p_min, drafts, nullptr);
+    const struct rf_dflash_tables tables = {.prev = d->sel_prev,
+                                            .next = d->sel_next,
+                                            .type = d->sel_type,
+                                            .rank = SEL_RANK,
+                                            .top_k = TOP_K,
+                                            .vocab = RF_QWEN4_VOCAB};
+    *made = rf_dflash_walk(&tables, next, ids, unary, gate, most, p_min, drafts, nullptr);
     return true;
 }

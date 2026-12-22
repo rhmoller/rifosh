@@ -269,6 +269,70 @@ RF_TEST(mxfp4_dequantize_is_exact)
     }
 }
 
+/* NVFP4: 4 sub-blocks of 16 E2M1 weights with UE4M3 scales (exact, incl. subnormal and 0x7F). */
+RF_TEST(nvfp4_dequantize_is_exact)
+{
+    static const float codes[16] = {0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
+                                    -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f};
+    /* Four sub-blocks cover zero (0x00), subnormal (0x05 -> 5 * 2^-9), normal (0x38 -> 1.0),
+     * max normal (0x7E -> 448.0), and a second block checks NaN/0x7F -> 0 and high-bit ignored. */
+    uint8_t blocks[2][RF_NVFP4_BLOCK_BYTES] = {0};
+    blocks[0][0] = 0x00;
+    blocks[0][1] = 0x05;
+    blocks[0][2] = 0x38;
+    blocks[0][3] = 0x7E;
+    blocks[1][0] = 0x7F;
+    blocks[1][1] = 0x08;
+    blocks[1][2] = 0x3C; /* exp=7, man=4 -> 1.5 */
+    blocks[1][3] = 0xB8; /* bit 7 ignored in ggml_ue4m3_to_fp32 -> same as 0x38 -> 1.0 */
+    const float scales[2][4] = {
+        {0.0f, 5.0f * 0x1p-9f, 1.0f, 448.0f},
+        {0.0f, 0x1p-6f, 1.5f, 1.0f},
+    };
+    for (unsigned b = 0; b < 2; b++) {
+        for (unsigned s = 0; s < 4; s++) {
+            for (unsigned j = 0; j < 8; j++) {
+                const unsigned lo = (s * 4 + j) & 15U;
+                const unsigned hi = (15U - lo) & 15U;
+                blocks[b][4 + s * 8 + j] = (uint8_t)(lo | (hi << 4));
+            }
+        }
+    }
+    float out[2 * RF_NVFP4_BLOCK_WEIGHTS] = {0};
+    RF_REQUIRE(rf_dequantize(RF_NVFP4, blocks[0], 2, out));
+    unsigned wrong = 0;
+    for (size_t b = 0; b < 2; b++) {
+        for (size_t s = 0; s < 4; s++) {
+            const float *sub = out + b * RF_NVFP4_BLOCK_WEIGHTS + s * RF_NVFP4_SUB_WEIGHTS;
+            for (size_t j = 0; j < 8; j++) {
+                const unsigned lo = (unsigned)((s * 4 + j) & 15U);
+                const unsigned hi = (15U - lo) & 15U;
+                wrong += sub[j] != codes[lo] * scales[b][s];
+                wrong += sub[8 + j] != codes[hi] * scales[b][s];
+            }
+        }
+    }
+    RF_CHECK_UINT_EQ(wrong, 0);
+
+    float x[2 * RF_NVFP4_BLOCK_WEIGHTS];
+    for (size_t i = 0; i < sizeof x / sizeof x[0]; i++) {
+        x[i] = (float)((int)(i * 19 % 31) - 15) / 16.0f;
+    }
+    float y = 0.0f;
+    double mag = 0.0;
+    RF_REQUIRE(
+        rf_matvec_ref(RF_NVFP4, blocks[0], 1, (size_t)2 * RF_NVFP4_BLOCK_WEIGHTS, x, &y, &mag));
+    double ref = 0.0;
+    double ref_mag = 0.0;
+    for (size_t i = 0; i < sizeof x / sizeof x[0]; i++) {
+        const double t = (double)out[i] * (double)x[i];
+        ref += t;
+        ref_mag += fabs(t);
+    }
+    RF_CHECK_NEAR(y, ref, 1e-6 * ref_mag, 0.0);
+    RF_CHECK_NEAR(mag, ref_mag, 0.0, 1e-12);
+}
+
 RF_TEST(f32_dequantize_copies)
 {
     const float values[3] = {1.5f, -0.0f, 3e38f};
@@ -401,6 +465,9 @@ RF_TEST(ggml_round_input_q8_0)
     float out_mxfp4[64];
     RF_REQUIRE(rf_ggml_round_input(RF_MXFP4, x, 64, out_mxfp4)); /* and so do MXFP4 weights */
     RF_CHECK_MEM_EQ(out_mxfp4, out, sizeof out);
+    float out_nvfp4[64];
+    RF_REQUIRE(rf_ggml_round_input(RF_NVFP4, x, 64, out_nvfp4)); /* and NVFP4 weights */
+    RF_CHECK_MEM_EQ(out_nvfp4, out, sizeof out);
 
     /* a block of subnormals: 127 / amax is inf and the f16 scale 0, so zeros, not NaN */
     for (size_t j = 32; j < 64; j++) {
@@ -486,7 +553,7 @@ RF_TEST(dequantize_row_is_its_rows_blocks)
     for (size_t b = 0; b < sizeof table; b++) {
         table[b] = (uint8_t)(b * 37U + 11U);
     }
-    const enum rf_qtype types[] = {RF_Q4_K, RF_Q8_0, RF_Q5_0, RF_Q6_K, RF_MXFP4};
+    const enum rf_qtype types[] = {RF_Q4_K, RF_Q8_0, RF_Q5_0, RF_Q6_K, RF_MXFP4, RF_NVFP4};
     for (size_t i = 0; i < sizeof types / sizeof types[0]; i++) {
         const size_t row_bytes = rf_qtype_row_bytes(types[i], N);
         RF_CHECK(row_bytes > 0 && row_bytes <= MOST_ROW_BYTES);

@@ -5,7 +5,6 @@
 #include "rf_loader.h"
 #include "rf_quant.h"
 #include "rf_qwen4.h"
-#include "rf_qwen4_dflash_walk.h"
 
 #include <hip/hip_runtime_api.h>
 

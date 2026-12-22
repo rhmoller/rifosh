@@ -10,7 +10,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-static_assert(RF_BATCH_MAX + 0 == RF_SPEC_BATCH_MAX + 0 &&
+static_assert(RF_BATCH_MAX + 0 <= RF_SPEC_BATCH_MAX + 0 &&
                   RF_INKLING_DRAFT_BLOCK + 0 <= RF_BATCH_MAX + 0,
               "a round must fit in one batch");
 
@@ -115,7 +115,7 @@ bool rf_inkling_lookup_spec_model(struct rf_inkling_spec *k, struct rf_spec_mode
 {
     *m = (struct rf_spec_model){.ctx = k,
                                 .vocab = RF_INKLING_VOCAB,
-                                .n_draft_max = RF_SPEC_BATCH_MAX - 1,
+                                .n_draft_max = RF_BATCH_MAX - 1,
                                 .prompt = feed,
                                 .draft = nullptr,
                                 .batch = batch,

@@ -8,12 +8,12 @@
 
 #include "rf_carver.h"
 
+#include "rf_dflash_ops.h"
 #include "rf_gpu.h"
 #include "rf_kernels.h"
 #include "rf_ops.h"
 #include "rf_qwen4.h"
 #include "rf_qwen4_dflash.h"
-#include "rf_qwen4_dflash_walk.h"
 #include "rf_qwen4_ops.h"
 
 #include <hip/hip_runtime_api.h>
@@ -286,7 +286,7 @@ static void carve_dflash(struct rf_qwen4_forward *f, struct rf_carver *c)
     s->ids = (int32_t *)rf_carve(c, (size_t)RF_QWEN4_DFLASH_TOP_K * AFTER * sizeof(int32_t));
     s->unary = FLOATS(c, RF_QWEN4_DFLASH_TOP_K * AFTER);
     s->sel_gate = FLOATS(c, RF_QWEN4_DFLASH_RANK * AFTER);
-    s->top = FLOATS(c, RF_QWEN4_TOP_K_SCRATCH * AFTER);
+    s->top = FLOATS(c, RF_TOP_K_SCRATCH * AFTER);
 }
 
 static void carve_scratch(struct rf_qwen4_forward *f, struct rf_carver *c)

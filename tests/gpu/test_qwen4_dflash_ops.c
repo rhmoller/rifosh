@@ -4,6 +4,7 @@
  * references written here, on awkward sizes.
  */
 
+#include "rf_dflash_ops.h"
 #include "rf_gpu.h"
 #include "rf_qwen4.h"
 #include "rf_qwen4_dflash.h"
@@ -110,23 +111,23 @@ enum {
     TOP_ROWS = 3 /* the most rows a case here asks for */
 };
 
-/* rf_qwen4_top_k of `rows` rows of n logits, stride apart, against the scan. */
+/* rf_top_k of `rows` rows of n logits, stride apart, against the scan. */
 static void check_top_k(const float *l, uint32_t n, uint32_t rows, size_t stride, uint32_t k)
 {
-    RF_REQUIRE(rows <= TOP_ROWS && k <= RF_QWEN4_TOP_K_MAX);
-    int32_t ids[TOP_ROWS * RF_QWEN4_TOP_K_MAX] = {0};
-    float values[TOP_ROWS * RF_QWEN4_TOP_K_MAX] = {0};
+    RF_REQUIRE(rows <= TOP_ROWS && k <= RF_TOP_K_MAX);
+    int32_t ids[TOP_ROWS * RF_TOP_K_MAX] = {0};
+    float values[TOP_ROWS * RF_TOP_K_MAX] = {0};
     float *d_l = upload(l, (rows > 0 ? (rows - 1) * stride + n : 0) * sizeof *l);
-    float *d_scratch = upload(nullptr, (size_t)RF_QWEN4_TOP_K_SCRATCH * rows * sizeof(float));
+    float *d_scratch = upload(nullptr, (size_t)RF_TOP_K_SCRATCH * rows * sizeof(float));
     int32_t *d_ids = upload(nullptr, (size_t)rows * k * sizeof(int32_t));
     float *d_values = upload(nullptr, (size_t)rows * k * sizeof(float));
-    if (RF_CHECK(RF_HIP_CHECK(
-            rf_qwen4_top_k(d_l, n, rows, stride, k, d_scratch, d_ids, d_values, nullptr))) &&
+    if (RF_CHECK(
+            RF_HIP_CHECK(rf_top_k(d_l, n, rows, stride, k, d_scratch, d_ids, d_values, nullptr))) &&
         download(ids, d_ids, (size_t)rows * k * sizeof *ids) &&
         download(values, d_values, (size_t)rows * k * sizeof *values)) {
         for (uint32_t r = 0; r < rows; r++) {
-            int32_t want_ids[RF_QWEN4_TOP_K_MAX];
-            float want[RF_QWEN4_TOP_K_MAX];
+            int32_t want_ids[RF_TOP_K_MAX];
+            float want[RF_TOP_K_MAX];
             scan_top_k(l + r * stride, n, k, want_ids, want);
             for (uint32_t u = 0; u < k; u++) {
                 const size_t at = (size_t)r * k + u;
@@ -197,8 +198,8 @@ RF_TEST(top_k_is_the_largest_in_order_the_lower_index_first)
     }
     check_top_k(l, 12, 1, STRIDE, 16);
     /* the most it takes: every stretch whole */
-    static_assert((size_t)RF_QWEN4_TOP_K_MAX_N <= (size_t)ROWS * STRIDE);
-    check_top_k(l, RF_QWEN4_TOP_K_MAX_N, 1, STRIDE, 16);
+    static_assert((size_t)RF_TOP_K_MAX_N <= (size_t)ROWS * STRIDE);
+    check_top_k(l, RF_TOP_K_MAX_N, 1, STRIDE, 16);
     free(l);
 }
 
@@ -206,14 +207,14 @@ RF_TEST(top_k_refuses_what_it_cannot_hold)
 {
     require_gpu();
     float *d = upload(nullptr, 64 * sizeof(float));
-    float *d_scratch = upload(nullptr, (size_t)RF_QWEN4_TOP_K_SCRATCH * sizeof(float));
+    float *d_scratch = upload(nullptr, (size_t)RF_TOP_K_SCRATCH * sizeof(float));
     int32_t *d_ids = upload(nullptr, 64 * sizeof(int32_t));
-    RF_CHECK(rf_qwen4_top_k(d, 64, 1, 64, 0, d_scratch, d_ids, d, nullptr) == hipErrorInvalidValue);
-    RF_CHECK(rf_qwen4_top_k(d, 64, 1, 64, RF_QWEN4_TOP_K_MAX + 1, d_scratch, d_ids, d, nullptr) ==
+    RF_CHECK(rf_top_k(d, 64, 1, 64, 0, d_scratch, d_ids, d, nullptr) == hipErrorInvalidValue);
+    RF_CHECK(rf_top_k(d, 64, 1, 64, RF_TOP_K_MAX + 1, d_scratch, d_ids, d, nullptr) ==
              hipErrorInvalidValue);
-    RF_CHECK(rf_qwen4_top_k(d, RF_QWEN4_TOP_K_MAX_N + 1, 1, 64, 4, d_scratch, d_ids, d, nullptr) ==
+    RF_CHECK(rf_top_k(d, RF_TOP_K_MAX_N + 1, 1, 64, 4, d_scratch, d_ids, d, nullptr) ==
              hipErrorInvalidValue);
-    RF_CHECK(rf_qwen4_top_k(d, 64, 0, 64, 4, d_scratch, d_ids, d, nullptr) == hipSuccess);
+    RF_CHECK(rf_top_k(d, 64, 0, 64, 4, d_scratch, d_ids, d, nullptr) == hipSuccess);
     release(d);
     release(d_scratch);
     release(d_ids);
@@ -222,7 +223,7 @@ RF_TEST(top_k_refuses_what_it_cannot_hold)
 /* ------------------------------------------------ the block's convolution */
 
 /* As llama.cpp's build_dflash2_conv computes it: each weight, each tap's term, then the sum. */
-static void conv_reference(const struct rf_qwen4_dflash_conv_args *a, float *out)
+static void conv_reference(const struct rf_dflash_conv_args *a, float *out)
 {
     const uint32_t groups = a->channels / a->group;
     for (uint32_t t = 0; t < a->tokens; t++) {
@@ -267,20 +268,20 @@ static void check_conv(struct rf_gen *gen, uint32_t channels, uint32_t group, ui
     float *d_base = upload(base, n_base * sizeof *base);
     float *d_out = upload(nullptr, n_x * sizeof *got);
     for (uint32_t side = 0; side < 2; side++) {
-        const struct rf_qwen4_dflash_conv_args host = {.x = x,
-                                                       .coef = coef,
-                                                       .base = base,
-                                                       .channels = channels,
-                                                       .group = group,
-                                                       .tokens = tokens,
-                                                       .side = side};
-        struct rf_qwen4_dflash_conv_args device = host;
+        const struct rf_dflash_conv_args host = {.x = x,
+                                                 .coef = coef,
+                                                 .base = base,
+                                                 .channels = channels,
+                                                 .group = group,
+                                                 .tokens = tokens,
+                                                 .side = side};
+        struct rf_dflash_conv_args device = host;
         device.x = d_x;
         device.coef = d_coef;
         device.base = d_base;
         device.out = d_out;
         conv_reference(&host, want);
-        if (RF_CHECK(RF_HIP_CHECK(rf_qwen4_dflash_conv(&device, nullptr))) &&
+        if (RF_CHECK(RF_HIP_CHECK(rf_dflash_conv(&device, nullptr))) &&
             download(got, d_out, n_x * sizeof *got)) {
             if (!RF_CHECK_MEM_EQ(got, want, n_x * sizeof *got)) {
                 printf("  channels %u group %u tokens %u side %u\n", channels, group, tokens, side);
@@ -316,19 +317,19 @@ RF_TEST(the_block_convolution_refuses_bad_shapes)
     require_gpu();
     float *d = upload(nullptr, 256 * sizeof(float));
     float *d_out = upload(nullptr, 256 * sizeof(float));
-    struct rf_qwen4_dflash_conv_args a = {
+    struct rf_dflash_conv_args a = {
         .x = d, .coef = d, .base = d, .out = d_out, .channels = 32, .group = 16, .tokens = 1};
-    RF_CHECK(rf_qwen4_dflash_conv(&a, nullptr) == hipSuccess);
+    RF_CHECK(rf_dflash_conv(&a, nullptr) == hipSuccess);
     a.group = 5; /* does not divide the channels */
-    RF_CHECK(rf_qwen4_dflash_conv(&a, nullptr) == hipErrorInvalidValue);
+    RF_CHECK(rf_dflash_conv(&a, nullptr) == hipErrorInvalidValue);
     a.group = 0;
-    RF_CHECK(rf_qwen4_dflash_conv(&a, nullptr) == hipErrorInvalidValue);
+    RF_CHECK(rf_dflash_conv(&a, nullptr) == hipErrorInvalidValue);
     a.group = 16;
     a.side = 2;
-    RF_CHECK(rf_qwen4_dflash_conv(&a, nullptr) == hipErrorInvalidValue);
+    RF_CHECK(rf_dflash_conv(&a, nullptr) == hipErrorInvalidValue);
     a.side = 1;
     a.out = d; /* in place: a position reads the one before it */
-    RF_CHECK(rf_qwen4_dflash_conv(&a, nullptr) == hipErrorInvalidValue);
+    RF_CHECK(rf_dflash_conv(&a, nullptr) == hipErrorInvalidValue);
     RF_CHECK(RF_HIP_CHECK(hipDeviceSynchronize()));
     release(d);
     release(d_out);

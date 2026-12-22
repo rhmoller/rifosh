@@ -34,8 +34,8 @@ struct rf_spec_sampler {
 };
 
 enum {
-    RF_SPEC_BATCH_MAX = 8, /* a round's batch: the last token and its drafts */
-    RF_SPEC_MAX_SKIP = 8   /* rounds without the drafter, at most, after it made nothing */
+    RF_SPEC_BATCH_MAX = 16, /* a round's batch: the last token and its drafts */
+    RF_SPEC_MAX_SKIP = 8    /* rounds without the drafter, at most, after it made nothing */
 };
 
 struct rf_spec_stats {
@@ -99,6 +99,10 @@ struct rf_spec_model {
      * and lookup_tokens is null, `prompt` itself seeds the lookup). */
     const int32_t *lookup_tokens;
     size_t n_lookup_tokens;
+    /* True for dense models whose batched verify reads weights once at nearly constant cost
+     * across batch sizes: skips MoE's rolling draft-length shrink under sampling while keeping
+     * p_min and zero-draft backoff. */
+    bool cheap_verify;
 };
 
 /*

@@ -7,7 +7,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-static_assert(RF_QWEN4_BATCH_MAX + 0 == RF_SPEC_BATCH_MAX + 0);
+static_assert(RF_QWEN4_BATCH_MAX + 0 <= RF_SPEC_BATCH_MAX + 0);
 
 static bool feed(void *ctx, const int32_t *tokens, size_t n, float *logits, int32_t *next)
 {

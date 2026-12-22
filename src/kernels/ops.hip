@@ -396,21 +396,45 @@ __global__ void softcap_kernel(float *x, uint32_t n, float inv_cap, float cap)
     }
 }
 
+// Streaming two-pass RMSNorm for rows wider than RF_NORM_MAX_N (e.g. hidden 6656), preserving
+// double-equivalent pair_sum precision without spilling registers.
+template <bool weighted>
+__global__ __launch_bounds__(threads) void rms_norm_wide_kernel(const float *x, const float *weight,
+                                                                uint32_t n, float eps, float *y)
+{
+    const size_t at = static_cast<size_t>(blockIdx.x) * n;
+    const float *row = x + at;
+    pair_sum squares[1] = {};
+    for (uint32_t i = threadIdx.x; i < n; i += threads) {
+        squares[0] = add_square(squares[0], row[i]);
+    }
+    group_sum_each(squares);
+    const float scale = 1.0f / sqrtf(divide(squares[0], static_cast<float>(n)) + eps);
+    float *out = y + at;
+    for (uint32_t i = threadIdx.x; i < n; i += threads) {
+        const float s = row[i] * scale;
+        out[i] = weighted ? s * weight[i] : s;
+    }
+}
+
 } // namespace
 
 extern "C" hipError_t rf_rms_norm(const float *x, const float *weight, uint32_t rows, uint32_t n,
                                   float eps, float *y, hipStream_t stream)
 {
-    if (n > RF_NORM_MAX_N) {
-        return hipErrorInvalidValue;
-    }
     if (rows == 0 || n == 0) {
         return hipSuccess;
     }
-    if (weight != nullptr) {
-        rms_norm_kernel<true><<<rows, threads, 0, stream>>>(x, weight, n, eps, y, nullptr);
+    if (n <= RF_NORM_MAX_N) {
+        if (weight != nullptr) {
+            rms_norm_kernel<true><<<rows, threads, 0, stream>>>(x, weight, n, eps, y, nullptr);
+        } else {
+            rms_norm_kernel<false><<<rows, threads, 0, stream>>>(x, weight, n, eps, y, nullptr);
+        }
+    } else if (weight != nullptr) {
+        rms_norm_wide_kernel<true><<<rows, threads, 0, stream>>>(x, weight, n, eps, y);
     } else {
-        rms_norm_kernel<false><<<rows, threads, 0, stream>>>(x, weight, n, eps, y, nullptr);
+        rms_norm_wide_kernel<false><<<rows, threads, 0, stream>>>(x, weight, n, eps, y);
     }
     return hipGetLastError();
 }
