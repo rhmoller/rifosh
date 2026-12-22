@@ -754,8 +754,8 @@ static bool apply_named(struct serve_setup *u, const char *name, struct rf_serve
     }
     for (size_t i = 0; i < c->n_settings; i++) {
         const struct rf_config_setting *s = &c->settings[i];
-        const bool file = strcmp(s->key, "model") == 0 || strcmp(s->key, "draft") == 0 ||
-                          strcmp(s->key, "mmproj") == 0;
+        const bool file = strcmp(s->key, "model") == 0 || strcmp(s->key, "mmproj") == 0 ||
+                          (strcmp(s->key, "draft") == 0 && strcmp(s->value, "lookup") != 0);
         const char *value = file ? keep_path(n, s->value) : s->value;
         char flag[64];
         (void)snprintf(flag, sizeof flag, "--%s", s->key);
@@ -818,8 +818,9 @@ static bool serve_words(int argc, char **argv, const char **names, size_t *n_nam
                           argv[i], value != nullptr ? " " : "", value != nullptr ? value : "");
             return false;
         }
-        if (strcmp(argv[i], "--draft") == 0 || strcmp(argv[i], "--mmproj") == 0 ||
-            strcmp(argv[i], "--alias") == 0) {
+        if ((strcmp(argv[i], "--draft") == 0 &&
+             (value == nullptr || strcmp(value, "lookup") != 0)) ||
+            strcmp(argv[i], "--mmproj") == 0 || strcmp(argv[i], "--alias") == 0) {
             *one_only = argv[i];
         }
         i += took - 1;
@@ -898,8 +899,8 @@ static int list_models(void)
         (void)printf("  %s\n", m->name);
         for (size_t k = 0; k < m->n_settings; k++) {
             const struct rf_config_setting *s = &m->settings[k];
-            const bool file = strcmp(s->key, "model") == 0 || strcmp(s->key, "draft") == 0 ||
-                              strcmp(s->key, "mmproj") == 0;
+            const bool file = strcmp(s->key, "model") == 0 || strcmp(s->key, "mmproj") == 0 ||
+                              (strcmp(s->key, "draft") == 0 && strcmp(s->value, "lookup") != 0);
             char path[1024];
             const bool whole = file && config_relative(s->value, n.path, path, sizeof path);
             (void)printf("    %s = %s%s\n", s->key, whole ? path : s->value,
@@ -965,12 +966,14 @@ static const char usage_models[] =
     "         greedy decoding from a prompt of token ids, or of text tokenized as\n"
     "         llama.cpp does (special tokens such as <|end_message|> included); with a\n"
     "         drafter (Inkling-2's DSpark, Qwen4's MTP head or DFlash2, NemoChonk's MTP\n"
-    "         head), up to N tokens drafted at a time (default 7; the MTP heads 3; at most\n"
-    "         7), stopping at one the drafter gives less than P (default 0.8; Qwen4 and\n"
-    "         NemoChonk 0.5), and checked in one pass: the same text. --tier-top: global\n"
-    "         attention reads each query's K best keys by a 2-bit copy of the keys (and its\n"
-    "         newest 1024), not all of them; --tier-tail adds what the rest would give, from\n"
-    "         the copy. Faster past ~32K, not exact.\n"
+    "         head, Muse Glimmer's DFlash2, or 'lookup' for zero-VRAM suffix lookup), up\n"
+    "         to N tokens drafted at a time (default 7, MTP 3, Muse DFlash2 15; at most\n"
+    "         15), stopping at one the drafter gives less than P (default 0.8; Qwen4 and\n"
+    "         NemoChonk 0.5; Muse 0.0), and checked in one pass: the same text. --image\n"
+    "         and --video supply multimodal inputs for --mmproj (on video-capable models).\n"
+    "         --tier-top: global attention reads each query's K best keys by a 2-bit copy\n"
+    "         of the keys (and its newest 1024), not all of them; --tier-tail adds what\n"
+    "         the rest would give, from the copy. Faster past ~32K, not exact.\n"
     "       rifosh serve [NAME | MODEL]... [--host ADDR] [--port N] [--context N] [--slots N]\n"
     "                    [--alias NAME] [--draft DRAFTER [--draft-n N] [--draft-p-min P] | "
     "--no-draft]\n"

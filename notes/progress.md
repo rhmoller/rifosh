@@ -4,10 +4,10 @@ Last updated 2026-12-22.
 
 ## Goal
 
-Single-stream decode of Inkling 2 Mini on gfx1151 with llama.cpp's output and as many tokens
-per second as the memory bus allows. Decode reads every needed weight once per token, so the
-measure of a kernel is its effective read bandwidth against the ~240 GB/s ceiling
-(LEARNINGS.md 3.1).
+Fast, exact local LLM and VLM inference on Strix Halo (`gfx1151`, 128 GB unified memory) with
+llama.cpp's output and as many tokens per second as the ~240 GB/s memory bus allows
+(LEARNINGS.md 3.1). Currently serves four stock-GGUF model families: Inkling 2 Mini, Qwen4
+35B-A3B, NemoChonk Nano 95B-A7B Preview, and Muse Glimmer 1.5 30B.
 
 ## Decode budget
 
@@ -771,6 +771,14 @@ launches a token), is kept in [the entry](2026-12-11-architecture-leftovers.md#4
   2-pair 224×224 Muse video encode, verified live 2-turn red→blue video inference + 100% KV reuse
   on both Muse Glimmer 1.5 and Qwen4 35B-A3B, 2026-12-22).
   [Plan & audit](2026-12-22-video-support-plan.md).
+- **Quick-wins hardening & doc sync**: fixed `draft = lookup` in `models.conf`, `rifosh models`,
+  and multi-model `rifosh serve` (`src/main.c`, `src/rf_server.c`, `tests/toy/toy_family.c`,
+  `tests/test_server_toy.py`); hardened `src/rf_video.c` with `$TMPDIR`, `file:` input prefix +
+  `-protocol_whitelist`, `poll()` read deadlines with `SIGTERM`→`SIGKILL` teardown, and
+  float-to-int overflow guards; added `fuzz/fuzz_video.c` + seed corpus; synced `README.md`,
+  `docs/architecture.md`, `src/rf_chat.h`, `src/main.c` usage text, and `CMakeLists.txt` with
+  Muse Glimmer 1.5, video, DSA, `n_draft_max = 15`, and `32 MiB` default `max_body`.
+  [Entry](2026-12-22-quick-wins.md).
 
 ## Next
 

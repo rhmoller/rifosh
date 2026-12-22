@@ -13,11 +13,26 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/poll.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 extern char **environ;
+
+enum {
+    PROBE_TIMEOUT_MS = 10000,
+    DECODE_TIMEOUT_MS = 60000,
+    KILL_WAIT_MS = 200
+};
+
+static double monotonic_now(void)
+{
+    struct timespec t;
+    (void)clock_gettime(CLOCK_MONOTONIC, &t); // NOLINT(misc-include-cleaner)
+    return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
+}
 
 static bool fail(char *error, size_t error_size, const char *msg)
 {
@@ -77,7 +92,11 @@ static float parse_rational(const char *s)
         return 0.0f;
     }
     double val = 0.0;
-    return parse_f64_strict(s, &val) ? (float)val : 0.0f;
+    if (!parse_f64_strict(s, &val)) {
+        return 0.0f;
+    }
+    const float f = (float)val;
+    return isfinite(f) ? f : 0.0f;
 }
 
 static bool parse_sar(const char *s, int32_t *num_out, int32_t *den_out)
@@ -141,7 +160,8 @@ static void apply_probe_kv(const char *key, const char *val, struct probe_state 
                parse_i32_strict(val, &iv) && iv > 0) {
         st->info->n_frames = iv;
     } else if (strcmp(key, "duration") == 0 && strcmp(val, "N/A") != 0 &&
-               st->info->duration < 0.0f && parse_f64_strict(val, &dv) && dv > 0.0) {
+               st->info->duration < 0.0f && parse_f64_strict(val, &dv) && dv > 0.0 &&
+               isfinite((float)dv)) {
         st->info->duration = (float)dv;
     } else if (strcmp(key, "sample_aspect_ratio") == 0) {
         if (!parse_sar(val, &st->sar_num, &st->sar_den)) {
@@ -180,13 +200,19 @@ static bool finalize_probe_info(struct probe_state *st)
         out->height = tmp_d;
     }
     if (out->n_frames <= 0 && out->duration > 0.0f) {
-        const long est = lrint((double)out->duration * (double)out->fps);
-        if (est > 0 && est <= INT32_MAX) {
-            out->n_frames = (int32_t)est;
+        const double est_d = (double)out->duration * (double)out->fps;
+        if (isfinite(est_d) && est_d >= 0.5 && est_d <= (double)INT32_MAX) {
+            const long est = lrint(est_d);
+            if (est > 0 && est <= INT32_MAX) {
+                out->n_frames = (int32_t)est;
+            }
         }
     }
     if (out->duration < 0.0f && out->n_frames > 0) {
-        out->duration = (float)((double)out->n_frames / (double)out->fps);
+        const float dur = (float)((double)out->n_frames / (double)out->fps);
+        if (isfinite(dur)) {
+            out->duration = dur;
+        }
     }
     return out->width <= RF_VIDEO_MAX_DIM && out->height <= RF_VIDEO_MAX_DIM &&
            (uint64_t)out->width * out->height <= RF_VIDEO_MAX_PIXELS && out->n_frames > 0;
@@ -266,6 +292,14 @@ static void qwen_video_smart_resize(uint32_t width, uint32_t height, uint32_t n_
     *out_h = (uint32_t)(h_bar > factor ? h_bar : factor);
 }
 
+static int32_t clamp_count(double raw, int32_t lim)
+{
+    if (!isfinite(raw) || raw >= (double)lim) {
+        return lim;
+    }
+    return raw > 0.0 ? (int32_t)raw : 0;
+}
+
 static int32_t plan_frame_count(enum rf_video_template tmpl, const struct rf_video_info *info,
                                 uint32_t max_frames)
 {
@@ -275,11 +309,8 @@ static int32_t plan_frame_count(enum rf_video_template tmpl, const struct rf_vid
         const int32_t cap = max_frames > 0 && max_frames < RF_VIDEO_MAX_FRAMES_MUSE
                                 ? (int32_t)max_frames
                                 : RF_VIDEO_MAX_FRAMES_MUSE;
-        int32_t n = (int32_t)((double)src_n * fps_target / (double)info->fps);
         const int32_t lim = cap < src_n ? cap : src_n;
-        if (n > lim) {
-            n = lim;
-        }
+        int32_t n = clamp_count((double)src_n * fps_target / (double)info->fps, lim);
         n = (n / 2) * 2;
         if (n < 2) {
             n = 2;
@@ -289,14 +320,22 @@ static int32_t plan_frame_count(enum rf_video_template tmpl, const struct rf_vid
     const int32_t cap = max_frames > 0 && max_frames < RF_VIDEO_MAX_FRAMES_QWEN
                             ? (int32_t)max_frames
                             : RF_VIDEO_MAX_FRAMES_QWEN;
-    int32_t n = (int32_t)((double)src_n / (double)info->fps * fps_target);
+    int32_t n = clamp_count((double)src_n / (double)info->fps * fps_target, cap);
     if (n < 4) {
         n = 4;
     }
-    if (n > cap) {
-        n = cap;
-    }
     return n > src_n ? src_n : n;
+}
+
+static int32_t clamp_index(double pos, int32_t last)
+{
+    if (!(pos > 0.0)) {
+        return 0;
+    }
+    if (pos >= (double)last) {
+        return last;
+    }
+    return (int32_t)pos;
 }
 
 static void fill_plan_schedule(enum rf_video_template tmpl, const struct rf_video_info *info,
@@ -311,7 +350,7 @@ static void fill_plan_schedule(enum rf_video_template tmpl, const struct rf_vide
         for (int32_t i = 0; i < n - 1; i++) {
             const float pos_f =
                 i < n / 2 ? (float)i * step : fmaf(-step, (float)(n - 1 - i), (float)last);
-            indices[i] = (int32_t)pos_f;
+            indices[i] = clamp_index((double)pos_f, last);
         }
         indices[n - 1] = last;
         for (uint32_t g = 0; g < np; g++) {
@@ -322,7 +361,7 @@ static void fill_plan_schedule(enum rf_video_template tmpl, const struct rf_vide
     const double step = n > 1 ? (double)last / (double)(n - 1) : 0.0;
     for (int32_t i = 0; i < n; i++) {
         const double pos_d = nearbyint((double)i * step);
-        indices[i] = (int32_t)pos_d;
+        indices[i] = clamp_index(pos_d, last);
     }
     for (uint32_t g = 0; g < np; g++) {
         const size_t first = (size_t)g * 2u;
@@ -390,7 +429,7 @@ struct child_pipe {
 static bool spawn_stdout(const char *const argv[], struct child_pipe *out)
 {
     *out = (struct child_pipe){.pid = -1, .fd = -1};
-    char *cargv[24];
+    char *cargv[28];
     size_t ac = 0;
     while (argv[ac] != nullptr) {
         if (ac + 1 >= sizeof cargv / sizeof cargv[0]) {
@@ -436,28 +475,78 @@ static void finish_child(struct child_pipe *cp, bool terminate)
         cp->fd = -1;
     }
     if (cp->pid > 0) {
+        int status = 0;
         if (terminate) {
             (void)kill(cp->pid, SIGTERM);
+            const double end = monotonic_now() + (double)KILL_WAIT_MS * 1e-3;
+            while (waitpid(cp->pid, &status, WNOHANG) == 0) {
+                if (monotonic_now() >= end) {
+                    (void)kill(cp->pid, SIGKILL);
+                    break;
+                }
+                (void)poll(nullptr, 0, 10);
+            }
         }
-        int status = 0;
         while (waitpid(cp->pid, &status, 0) < 0 && errno == EINTR) {
         }
         cp->pid = -1;
     }
 }
 
-static bool read_exact(int fd, uint8_t *buf, size_t n)
+static ssize_t read_deadline(int fd, void *buf, size_t n, double deadline)
+{
+    for (;;) {
+        const double rem = deadline - monotonic_now();
+        if (rem <= 0.0) {
+            errno = ETIMEDOUT;
+            return -1;
+        }
+        const int wait_ms = rem > 1.0 ? 1000 : (int)(rem * 1000.0) + 1;
+        struct pollfd p = {.fd = fd, .events = POLLIN};
+        const int pr = poll(&p, 1, wait_ms);
+        if (pr < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return -1;
+        }
+        if (pr == 0) {
+            continue;
+        }
+        const ssize_t r = read(fd, buf, n);
+        if (r < 0 && errno == EINTR) {
+            continue;
+        }
+        return r;
+    }
+}
+
+static bool read_exact(int fd, uint8_t *buf, size_t n, double deadline)
 {
     size_t got = 0;
     while (got < n) {
-        const ssize_t r = read(fd, buf + got, n - got);
+        const ssize_t r = read_deadline(fd, buf + got, n - got, deadline);
         if (r > 0) {
             got += (size_t)r;
-        } else if (r == 0 || errno != EINTR) {
+        } else {
             return false;
         }
     }
     return true;
+}
+
+/* Prefixes a local filesystem path with "file:" so ffmpeg/ffprobe never treat a leading '-' as
+ * an option or a ':' as a network/filter protocol. */
+static char *file_input_arg(const char *path)
+{
+    static const char prefix[] = "file:";
+    const size_t len = strlen(path);
+    char *uri = malloc(len + sizeof prefix);
+    if (uri != nullptr) {
+        memcpy(uri, prefix, sizeof prefix);
+        memcpy(uri + sizeof prefix - 1u, path, len + 1u);
+    }
+    return uri;
 }
 
 static bool probe_file(const char *path, struct rf_video_info *info, char *error, size_t error_size)
@@ -465,10 +554,16 @@ static bool probe_file(const char *path, struct rf_video_info *info, char *error
     static const char probe_entries[] =
         "stream=width,height,sample_aspect_ratio,r_frame_rate,nb_frames,duration:"
         "stream_side_data=rotation:format=duration";
+    char *uri = file_input_arg(path);
+    if (uri == nullptr) {
+        return fail(error, error_size, "out of memory");
+    }
     const char *const argv[] = {
         "ffprobe",
         "-v",
         "quiet",
+        "-protocol_whitelist",
+        "file",
         "-show_program_version",
         "-show_entries",
         probe_entries,
@@ -476,24 +571,30 @@ static bool probe_file(const char *path, struct rf_video_info *info, char *error
         "v:0",
         "-of",
         "default=noprint_wrappers=1",
-        path,
+        "-i",
+        uri,
         nullptr,
     };
     struct child_pipe cp = {0};
-    if (!spawn_stdout(argv, &cp)) {
+    const bool spawned = spawn_stdout(argv, &cp);
+    free(uri);
+    if (!spawned) {
         return fail(error, error_size, "failed to launch ffprobe (is ffmpeg installed?)");
     }
+    const double deadline = monotonic_now() + (double)PROBE_TIMEOUT_MS * 1e-3;
     char buf[8192];
     size_t used = 0;
     while (used + 1 < sizeof buf) {
-        const ssize_t r = read(cp.fd, buf + used, sizeof buf - 1 - used);
+        const ssize_t r = read_deadline(cp.fd, buf + used, sizeof buf - 1 - used, deadline);
         if (r > 0) {
             used += (size_t)r;
         } else if (r == 0) {
             break;
-        } else if (errno != EINTR) {
+        } else {
+            const bool timed_out = errno == ETIMEDOUT;
             finish_child(&cp, true);
-            return fail(error, error_size, "failed reading ffprobe output");
+            return fail(error, error_size,
+                        timed_out ? "ffprobe timed out" : "failed reading ffprobe output");
         }
     }
     buf[used] = '\0';
@@ -507,6 +608,10 @@ static bool probe_file(const char *path, struct rf_video_info *info, char *error
 static bool spawn_ffmpeg_rgb(const char *path, const struct rf_video_info *info, uint32_t out_w,
                              uint32_t out_h, struct child_pipe *cp)
 {
+    char *uri = file_input_arg(path);
+    if (uri == nullptr) {
+        return false;
+    }
     char vf[160] = "";
     if (out_w != info->stored_width || out_h != info->stored_height) {
         (void)snprintf(vf, sizeof vf,
@@ -514,12 +619,14 @@ static bool spawn_ffmpeg_rgb(const char *path, const struct rf_video_info *info,
                        "0:param1=0.5",
                        out_w, out_h);
     }
-    const char *argv[20];
+    const char *argv[24];
     size_t ac = 0;
     argv[ac++] = "ffmpeg";
     argv[ac++] = "-nostdin";
+    argv[ac++] = "-protocol_whitelist";
+    argv[ac++] = "file,pipe";
     argv[ac++] = "-i";
-    argv[ac++] = path;
+    argv[ac++] = uri;
     if (vf[0] != '\0') {
         argv[ac++] = "-vf";
         argv[ac++] = vf;
@@ -534,11 +641,14 @@ static bool spawn_ffmpeg_rgb(const char *path, const struct rf_video_info *info,
     argv[ac++] = "-loglevel";
     argv[ac++] = "error";
     argv[ac] = nullptr;
-    return spawn_stdout(argv, cp);
+    const bool ok = spawn_stdout(argv, cp);
+    free(uri);
+    return ok;
 }
 
 static bool read_planned_frames(int fd, const struct rf_video_plan *plan, uint32_t out_w,
-                                uint32_t out_h, size_t frame_bytes, struct rf_image_rgb *frames)
+                                uint32_t out_h, size_t frame_bytes, double deadline,
+                                struct rf_image_rgb *frames)
 {
     uint8_t *cur_buf = malloc(frame_bytes);
     if (cur_buf == nullptr) {
@@ -549,7 +659,7 @@ static bool read_planned_frames(int fd, const struct rf_video_plan *plan, uint32
     for (uint32_t i = 0; i < plan->n_frames && ok; i++) {
         const int32_t want = plan->frame_indices[i];
         while (src_frame <= want) {
-            if (!read_exact(fd, cur_buf, frame_bytes)) {
+            if (!read_exact(fd, cur_buf, frame_bytes, deadline)) {
                 ok = false;
                 break;
             }
@@ -603,13 +713,15 @@ bool rf_video_decode_file(const char *path, enum rf_video_template tmpl, uint32_
         return fail(error, error_size, "failed to launch ffmpeg");
     }
 
+    const double deadline = monotonic_now() + (double)DECODE_TIMEOUT_MS * 1e-3;
     struct rf_image_rgb *frames = calloc(plan.n_frames, sizeof *frames);
     double *timestamps = malloc(plan.n_pairs * sizeof *timestamps);
     bool ok = frames != nullptr && timestamps != nullptr;
     if (ok) {
         memcpy(timestamps, plan.pair_timestamps, plan.n_pairs * sizeof *timestamps);
-        ok = read_planned_frames(cp.fd, &plan, out_w, out_h, frame_bytes, frames);
+        ok = read_planned_frames(cp.fd, &plan, out_w, out_h, frame_bytes, deadline, frames);
     }
+    const bool timed_out = !ok && errno == ETIMEDOUT;
     finish_child(&cp, true);
 
     if (!ok) {
@@ -619,7 +731,8 @@ bool rf_video_decode_file(const char *path, enum rf_video_template tmpl, uint32_
         free(frames);
         free(timestamps);
         rf_video_plan_free(&plan);
-        return fail(error, error_size, "failed to decode video frames");
+        return fail(error, error_size,
+                    timed_out ? "video decoding timed out" : "failed to decode video frames");
     }
 
     out->frames = frames;
@@ -628,6 +741,31 @@ bool rf_video_decode_file(const char *path, enum rf_video_template tmpl, uint32_
     out->n_pairs = plan.n_pairs;
     rf_video_plan_free(&plan);
     return true;
+}
+
+static void make_temp_template(char *out, size_t size)
+{
+    static const char suffix[] = "rifosh-vid-XXXXXX";
+    static const char fallback[] = "/tmp/rifosh-vid-XXXXXX";
+    const char *dir = getenv("TMPDIR");
+    if (dir != nullptr && dir[0] == '/') {
+        size_t len = strlen(dir);
+        while (len > 1 && dir[len - 1] == '/') {
+            len--;
+        }
+        const size_t sep = len == 1 ? 0u : 1u;
+        if (len + sep + sizeof suffix <= size) {
+            for (size_t i = 0; i < len; i++) {
+                out[i] = dir[i];
+            }
+            if (sep > 0) {
+                out[len] = '/';
+            }
+            memcpy(out + len + sep, suffix, sizeof suffix);
+            return;
+        }
+    }
+    memcpy(out, fallback, sizeof fallback);
 }
 
 bool rf_video_decode_memory(const uint8_t *bytes, size_t len, enum rf_video_template tmpl,
@@ -641,7 +779,8 @@ bool rf_video_decode_memory(const uint8_t *bytes, size_t len, enum rf_video_temp
     if (bytes == nullptr || len == 0) {
         return fail(error, error_size, "video data is empty");
     }
-    char tmp[] = "/tmp/rifosh-vid-XXXXXX";
+    char tmp[512];
+    make_temp_template(tmp, sizeof tmp);
     const int fd = mkstemp(tmp);
     if (fd < 0) {
         return fail(error, error_size, "cannot create temporary video file");

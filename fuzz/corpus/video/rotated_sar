@@ -1,0 +1,8 @@
+version=4.4.2
+width=640
+height=480
+sample_aspect_ratio=4:3
+r_frame_rate=24000/1001
+nb_frames=N/A
+rotation=-90
+duration=2.002000

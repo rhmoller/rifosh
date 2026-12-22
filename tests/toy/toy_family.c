@@ -66,6 +66,7 @@ struct toy {
     uint32_t context;
     int32_t end; /* <|im_end|> */
     bool drafter;
+    bool lookup_only;
     bool vision;
     uint32_t image_max_tokens;
     struct sequence *sequences;
@@ -507,7 +508,7 @@ static bool spec(void *impl, struct rf_spec_model *m)
                                 .vocab = k->vocab,
                                 .n_draft_max = TOY_DRAFT_MAX,
                                 .prompt = spec_prompt,
-                                .draft = spec_draft,
+                                .draft = k->lookup_only ? nullptr : spec_draft,
                                 .batch = spec_batch,
                                 .keep = spec_keep};
     return k->drafter;
@@ -703,7 +704,8 @@ static bool open_toy(struct rf_engine *e, char *error, size_t error_size)
     if (!specials(e)) {
         return fail(error, error_size, "the model's chat tokens are missing");
     }
-    if (e->o.draft != nullptr && !is_toy(e->o.draft, error, error_size)) {
+    const bool lookup = e->o.draft != nullptr && strcmp(e->o.draft, "lookup") == 0;
+    if (e->o.draft != nullptr && !lookup && !is_toy(e->o.draft, error, error_size)) {
         return false;
     }
     if (e->o.mmproj != nullptr && !is_toy(e->o.mmproj, error, error_size)) {
@@ -713,6 +715,7 @@ static bool open_toy(struct rf_engine *e, char *error, size_t error_size)
     k->context = e->o.context;
     k->end = e->specials.turn_ends[0];
     k->drafter = e->o.draft != nullptr;
+    k->lookup_only = lookup;
     k->vision = e->o.mmproj != nullptr;
     k->image_max_tokens = e->o.image_max_tokens > 0 ? e->o.image_max_tokens : 64;
     if (!allocate(k, e->o.sequences)) {

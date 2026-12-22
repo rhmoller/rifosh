@@ -3804,7 +3804,7 @@ static const char *missing_model_file(const struct rf_serve_model *o)
     if (!can_read(o->model)) {
         return o->model;
     }
-    if (o->draft != nullptr && !can_read(o->draft)) {
+    if (o->draft != nullptr && strcmp(o->draft, "lookup") != 0 && !can_read(o->draft)) {
         return o->draft;
     }
     if (o->mmproj != nullptr && !can_read(o->mmproj)) {

@@ -185,9 +185,9 @@ All but the last from [DFlash2](2026-12-10-dflash2.md#open-questions-and-next-st
 - **A client that stops reading** holds the others up for up to 120 s, once 2.7 MB of its
   reply are unread (13000 tokens of a stream). Replies queued per connection: **bounded**, not
   built. ([audit](2026-12-06-audit.md#finding-4-a-client-that-stops-reading))
-- **A prefill of several passes does not look whether its client left** between them; a
-  reply does between its tokens (since 2026-12-11).
-  ([built](2026-12-11-server-backlog.md#built-2026-12-11-the-same-day))
+- ~~**A prefill of several passes does not look whether its client left**~~: fixed (`PREFILL_STEP`
+  2048-token chunking checks disconnects between chunks and preserves the partial prefix,
+  [entry](2026-12-19-prefill-cancel-and-nemochonk-slots.md)).
 - **A model's load stalls the server** for its seconds (1.9 s from the page cache, 6.9-8.7
   s from disk), `GET`s too; and eviction cannot tell a lack of memory from another failure.
   ([several models](2026-12-11-serve-several.md#open))

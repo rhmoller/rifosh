@@ -4,16 +4,16 @@
 /*
  * Chat formats: an OpenAI chat request (messages, tools, reasoning_effort) to the prompt text the
  * model's template makes, and the model's tokens back to reasoning, content and tool calls.
- * Three formats: Inkling-2's, Qwen4's and NemoChonk's.
+ * Four formats: Inkling-2's, Qwen4's, NemoChonk's and Muse Glimmer's (ATEM).
  *
  * ---- Inkling-2
  *
  * Inkling-2 (tokenizer.chat_template, Jinja, rendered as transformers renders it) is written out
  * by hand; tests/data/chat_inkling.json, from tools/fixtures/make_chat_fixtures.py, holds the
  * template's own output for the cases the test compares byte for byte. Where the template would
- * refuse a request (raise_exception), so does rf_chat, with the template's message. Two
- * deliberate differences: tool-call arguments may be a JSON string (OpenAI clients send them so;
- * llama.cpp's server parses them before rendering too), and images are refused (no vision).
+ * refuse a request (raise_exception), so does rf_chat, with the template's message. Tool-call
+ * arguments may be a JSON string (OpenAI clients send them so; llama.cpp's server parses them
+ * before rendering too), and images are placed when allow_images is set (refused otherwise).
  *
  * The model answers in blocks, each closed by <|end_message|>:
  *     <|message_model|><|content_thinking|>...       reasoning
@@ -29,10 +29,10 @@
  * out by hand as for Inkling; tests/data/chat_qwen4.json holds the template's own output.
  * The request's reasoning_effort (or chat_template_kwargs' reasoning_effort, enable_thinking
  * and preserve_thinking) sets the system line "Reasoning effort is set to E." and whether the
- * prompt opens a thinking block. Deliberate differences, beyond those of Inkling (string
- * arguments parsed; images, video and audio refused): OpenAI's effort names the template does
- * not know are taken as its nearest ("none" as off, "minimal" as low, "medium" as high, "max"
- * as xhigh), and a text part's text must be a string or null.
+ * prompt opens a thinking block. Images and video are placed when allow_images / allow_videos
+ * are set (audio is refused). OpenAI's effort names the template does not know are taken as its
+ * nearest ("none" as off, "minimal" as low, "medium" as high, "max" as xhigh), and a text part's
+ * text must be a string or null.
  *
  * The prompt ends "<|im_start|>assistant\n<think>" ("...<think></think>" with effort off). The
  * model answers
@@ -53,10 +53,8 @@
  * shorter one, without tools or thinking), written out by hand as for the others;
  * tests/data/chat_nemochonk.json holds the template's own output. The first user message is
  * preceded by the tools ([AVAILABLE_TOOLS]) and "[MODEL_SETTINGS]{"reasoning_effort": E}", E
- * low, high (the default) or max. Deliberate differences, beyond those of the others (string
- * arguments parsed, images refused): OpenAI's effort names are taken as the nearest ("none" and
- * "minimal" as low, "medium" as high, "xhigh" as max), and json_schema is refused, as the
- * server refuses response_format.
+ * low, high (the default) or max. Images are placed when allow_images is set; OpenAI's effort
+ * names are taken as the nearest ("none" and "minimal" as low, "medium" as high, "xhigh" as max).
  *
  * The prompt ends with [/INST] (or [/TOOL_RESULTS]): the model opens its turn itself, so the
  * reply is taken to start before that tag. The head ends before the first [INST], after the
@@ -64,6 +62,18 @@
  *     [THINK]REASONING[/THINK]CONTENT[TOOL_CALLS]NAME[ARGS]{...}...</s>
  * where the bracketed words and </s> are single control tokens. Reasoning and content come out
  * as they are, untrimmed: the template writes them back the same.
+ */
+
+/*
+ * ---- Muse Glimmer (ATEM)
+ *
+ * Muse Glimmer 1.5's ATEM Jinja2 template, written out by hand and verified byte for byte
+ * against tests/data/chat_muse.json. Messages are framed by <|start|>ROLE<|message|>...<|eot|>
+ * (or <|eom|> for tool handoffs); images and video are placed when allow_images / allow_videos
+ * are set. Reasoning effort defaults to xhigh (low, medium, high, xhigh). Assistant turns emit
+ * private reasoning in to=self headers, user replies in to=user headers, and XML tool calls in
+ * <atem:function_calls><atem:invoke name="..."><atem:parameter name="...">...</atem:parameter>
+ * </atem:invoke></atem:function_calls>.
  */
 
 #include "rf_buf.h"

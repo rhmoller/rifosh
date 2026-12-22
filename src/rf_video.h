@@ -73,8 +73,8 @@ void rf_video_plan_free(struct rf_video_plan *plan);
                                         uint32_t max_frames, struct rf_video_frames *out,
                                         char *error, size_t error_size);
 
-/* Decodes an in-memory video container (MP4, WebM, MKV, MOV, etc.) via a temporary unlinked file
- * and ffprobe + ffmpeg into *out. */
+/* Decodes an in-memory video container (MP4, WebM, MKV, MOV, etc.) via a temporary file (in
+ * $TMPDIR or /tmp, unlinked on return) and ffprobe + ffmpeg into *out. */
 [[nodiscard]] bool rf_video_decode_memory(const uint8_t *bytes, size_t len,
                                           enum rf_video_template tmpl, uint32_t max_frames,
                                           struct rf_video_frames *out, char *error,

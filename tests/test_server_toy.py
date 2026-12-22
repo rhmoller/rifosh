@@ -1198,6 +1198,7 @@ def test_named_models(binary, model):
             f.write("# the toy, twice\n"
                     "[toy]\nmodel = m/toy.gguf\ndraft = ~/m/toy.gguf\ncontext = 256\nslots = 1\n"
                     "[plain]\r\nmodel = ~/m/toy.gguf\r\n"
+                    "[look]\nmodel = m/toy.gguf\ndraft = lookup\ncontext = 256\n"
                     "[gone]\nmodel = m/gone.gguf\n")
         env = {"RIFOSH_CONFIG": config, "HOME": home, **DRAFTER}
         s = Server(binary, free_port(), "toy", None, env=env, context=None)
@@ -1247,13 +1248,39 @@ def test_named_models(binary, model):
         want = (f"{config}:\n  toy\n    model = {home}/m/toy.gguf\n"
                 f"    draft = {home}/m/toy.gguf\n    context = 256\n    slots = 1\n"
                 f"  plain\n    model = {home}/m/toy.gguf\n"
+                f"  look\n    model = {home}/m/toy.gguf\n    draft = lookup\n    context = 256\n"
                 f"  gone\n    model = {home}/m/gone.gguf  (missing)\n")
         check(listed.returncode == 0 and listed.stdout == want,
               "`rifosh models` lists the names, their files and what is missing: " +
               repr(listed.stdout))
+        s = Server(binary, free_port(), "look", None, env=env, context=None)
+        try:
+            meta = s.get("/v1/models")["data"][0]["meta"]
+            st, r = s.post(TEXT, {"prompt": "the cat sat", "max_tokens": 4, **GREEDY})
+        finally:
+            code, log = s.stop()
+        check(code == 0 and meta["drafter"] is True and st == 200 and
+              r["choices"][0]["text"] != "",
+              "draft = lookup in models.conf works without path expansion: " + repr(meta))
+        s = Server(binary, free_port(), "plain", None, env=env, context=256, args=["look"])
+        try:
+            st, r = s.post(TEXT, {"model": "look", "prompt": "the cat sat",
+                                  "max_tokens": 4, **GREEDY})
+        finally:
+            code, log = s.stop()
+        check(code == 0 and st == 200 and r["model"] == "look",
+              "secondary model with draft = lookup passes startup check and loads: " + repr(r))
+        s = Server(binary, free_port(), "plain", None, env=env, context=256,
+                   args=["toy", "--draft", "lookup"])
+        try:
+            models_meta = {m["id"]: m["meta"]["drafter"] for m in s.get("/v1/models")["data"]}
+        finally:
+            code, log = s.stop()
+        check(code == 0 and models_meta == {"plain": True, "toy": True},
+              "--draft lookup applies across multiple models: " + repr(models_meta))
         code, err = serve_named(binary, "other", env=env)
         check(code == 1 and err == f"rifosh: other is neither a file nor a model of {config}, "
-              "which names: toy plain gone\n", "a name not in the file is refused: " + err)
+              "which names: toy plain look gone\n", "a name not in the file is refused: " + err)
         code, err = serve_named(binary, "toy", "--slots", "0", env=env)
         check(code == 1 and err == "rifosh: --slots 0: not an option of serve, or a wrong value\n",
               "a wrong flag is named: " + err)

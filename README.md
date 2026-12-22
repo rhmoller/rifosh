@@ -14,19 +14,20 @@ for interactive coding agents.
   hybrid mode ahead of neural drafters) for fast code edits and sampled generation.
 - **Coding-agent & multimodal features** — incremental streaming `tool_calls`, constrained
   decoding for `tool_choice` (`"required"`, named function) and `response_format`
-  (`json_object`, `json_schema`), `reasoning_effort`, and multimodal image inputs (`image_url`
-  data URIs).
+  (`json_object`, `json_schema`), `reasoning_effort`, multimodal image inputs (`image_url`
+  data URIs), and native video inputs (`video_url` / `input_video` on Qwen4 and Muse Glimmer).
 
 ## Models
 
 rifosh loads stock GGUF files and selects the model family automatically from
 `general.architecture`.
 
-| Model | Files | Decode (single stream) | Prompt | Vision |
+| Model | Files | Decode (single stream) | Prompt | Vision / Video |
 |---|---|---|---|---|
 | **Inkling 2 Mini** | `Inkling-2-Mini-Q4_K_M.gguf`<br>DSpark: `dspark-Inkling-2-Mini-Q8_0.gguf`<br>Vision: `mmproj-Inkling-2-Mini-BF16.gguf` | 51 tok/s plain<br>55–116 greedy (DSpark)<br>94 sampled code (`temp=1.0`)<br>131.5 verbatim edits (`lookup` / hybrid) | ~1740 tok/s | `inkling2v`: 73 ms (640×488), 291 ms (1540×1174, cap 1024) |
-| **Qwen4 35B-A3B** | `Qwen4-35B-A3B-Q4_K_M.gguf`<br>MTP: `mtp-Qwen4-35B-A3B-Q4_K_M.gguf`<br>DFlash2: `Qwen4-35B-A3B-DFlash2-BF16.gguf`<br>Vision: `mmproj-Qwen4-35B-A3B-BF16.gguf` | 61 tok/s plain<br>75–103 greedy / 77 agent sampled (MTP)<br>73–115 greedy / 60 agent (DFlash2) | ~1890 tok/s | `qwen3vl_merger`: 91 ms (640×488), 735 ms (1540×1174, cap 2116) |
+| **Qwen4 35B-A3B** | `Qwen4-35B-A3B-Q4_K_M.gguf`<br>MTP: `mtp-Qwen4-35B-A3B-Q4_K_M.gguf`<br>DFlash2: `Qwen4-35B-A3B-DFlash2-BF16.gguf`<br>Vision: `mmproj-Qwen4-35B-A3B-BF16.gguf` | 61 tok/s plain<br>75–103 greedy / 77 agent sampled (MTP)<br>73–115 greedy / 60 agent (DFlash2) | ~1890 tok/s | `qwen3vl_merger`: 91 ms (640×488), 735 ms (1540×1174, cap 2116); native temporal-Conv3d video |
 | **NemoChonk Nano 95B-A7B Preview** | `NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE.gguf` *(merged via `llama-gguf-split --merge`)*<br>MTP: `mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf`<br>Vision: `mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf` | 34.3 tok/s plain (31.3 at 9K)<br>45.3–62.1 greedy (MTP)<br>40.9–57.7 sampled (`temp=0.7`) | ~1000 tok/s (897 at 9K) | `pixtral`: 247 ms (640×488), 913 ms (1540×1174, cap 2116) |
+| **Muse Glimmer 1.5 30B** | `Muse-Glimmer-1.5-30B-NVFP4.gguf`<br>DFlash2: `dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf`<br>Vision: `mmproj-Muse-Glimmer-1.5-30B-BF16.gguf` | 13.8 tok/s plain (~225 GB/s)<br>63.2 greedy code (DFlash2, 6.4 tok/pass)<br>up to 180.7 repeated text (DFlash2) | ~490 tok/s | `ViT-G/14`: 420 ms (640×488); native temporal-Conv3d video (275 ms for 4 frames @ 224×224) |
 
 *Drafter preparation:* Qwen4's MTP head is quantized from the 2026-12-07 head
 ([notes](notes/2026-12-12-qwen4-drafters.md#the-drafters)); NemoChonk's MTP head is exported
@@ -67,6 +68,11 @@ mmproj = ~/models/mmproj-Inkling-2-Mini-BF16.gguf
 model = ~/models/nemochonk/NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE.gguf
 draft = ~/models/nemochonk/mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf
 mmproj = ~/models/nemochonk/mmproj/mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf
+
+[muse]
+model = ~/models/muse-glimmer-1.5/Muse-Glimmer-1.5-30B-NVFP4.gguf
+draft = ~/models/muse-glimmer-1.5/dflash/dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf
+mmproj = ~/models/muse-glimmer-1.5/mmproj-Muse-Glimmer-1.5-30B-BF16.gguf
 ```
 
 Any `serve` flag can be set as a config key without leading dashes (`context = 65536`,
@@ -121,7 +127,7 @@ grow toward the full 131072 footprint (~4.0 GiB on Qwen4+MTP, ~6.3 GiB on Inklin
 
 - **Prefix caching & shared base (`--slots`, default 2)**: reuses matching prefixes across
   turns, resends, edited replies, and multi-turn rollbacks (3-turn rolling checkpoint ring) on
-  all three model families. A dedicated pinned shared-base sequence keeps the system prompt and
+  all four model families. A dedicated pinned shared-base sequence keeps the system prompt and
   tools warm even after active slots are evicted, and branching from an earlier turn forks into
   a free slot without evicting the longer conversation. Responses report
   `usage.prompt_tokens_details.cached_tokens`, and cache misses log the divergence offset and
@@ -142,10 +148,10 @@ grow toward the full 131072 footprint (~4.0 GiB on Qwen4+MTP, ~6.3 GiB on Inklin
 | `--slots N` | `2` | Number of cached conversation slots |
 | `--alias NAME` | filename / section | Model id reported in `/v1/models` |
 | `--draft FILE\|lookup`, `--no-draft` | none | Neural drafter GGUF, or zero-VRAM `lookup` |
-| `--draft-n N`, `--draft-p-min P` | model default | Max draft length (up to 7) and probability threshold |
-| `--mmproj FILE`, `--no-mmproj` | none | Vision projector GGUF (`inkling2v`, `pixtral`, or `qwen3vl_merger`) |
+| `--draft-n N`, `--draft-p-min P` | model default | Max draft length (up to 15) and probability threshold |
+| `--mmproj FILE`, `--no-mmproj` | none | Vision projector GGUF (`inkling2v`, `pixtral`, `qwen3vl_merger`, or `muse_glimmer`) |
 | `--image-max-tokens N` | model default | Vision token budget per image |
-| `--max-body BYTES` | `64 MiB` | Max HTTP request body size |
+| `--max-body BYTES` | `32 MiB` | Max HTTP request body size |
 | `--cors ORIGIN` | disabled | Allow browser requests from `ORIGIN` (or `*`) |
 
 ## Command line
@@ -163,10 +169,14 @@ build/release/src/rifosh generate path/to/Inkling-2-Mini-Q4_K_M.gguf \
 build/release/src/rifosh generate path/to/Inkling-2-Mini-Q4_K_M.gguf \
     -f prompt.txt -n 200 --draft lookup
 
-# Multimodal image prompt (place <__media__> in prompt text; --image repeats up to 16 times)
+# Multimodal image or video prompt (place <__media__> in prompt text; --image repeats up to 16 times)
 build/release/src/rifosh generate path/to/Inkling-2-Mini-Q4_K_M.gguf \
     --mmproj path/to/mmproj-Inkling-2-Mini-BF16.gguf --image photo.png \
     -p "<|message_user|><|content_image|><__media__><|end_message|><|message_user|><|content_text|>Describe this image.<|end_message|><|message_model|><|content_text|>" \
+    -n 120
+build/release/src/rifosh generate path/to/Muse-Glimmer-1.5-30B-NVFP4.gguf \
+    --mmproj path/to/mmproj-Muse-Glimmer-1.5-30B-BF16.gguf --video clip.mp4 \
+    -p "<|start|>user<|message|><__media__>Describe this video.<|eot|><|start|>assistant<|message|>" \
     -n 120
 
 # Raw token IDs or file tokenization (no GPU needed for tokenize)
@@ -218,11 +228,11 @@ GPU code; system clang builds host-only presets and provides `clang-tidy`, `clan
 
 | Path | What |
 |---|---|
-| `src/` | The engine. Host C23; GPU kernels in `src/kernels/*.hip` with small `extern "C"` launchers. Model forward passes & vision encoders (`rf_inkling_*`, `rf_qwen4_*`, `rf_nemochonk_*`) sit behind `rf_engine` via one `rf_engine_<model>.c` adapter each; shared serving (`rf_server`, `rf_http`, `rf_chat*`, `rf_chat_constraint`, `rf_spec`, `rf_lookup`, `rf_image`). |
-| `third_party/` | Vendored single-file Wuffs (`wuffs/`) for safe PNG/JPEG/GIF/WebP/BMP image decoding. |
-| `tests/` | Unit tests (`rf_test.h` harness) and golden-dump reader (`rf_tensor_file.h`); `tests/toy/` no-GPU toy family for testing engine, server, vision plumbing, and constrained decoding; `tests/gpu/` kernel tests; `tests/model/` whole-model and server tests. |
-| `fuzz/` | libFuzzer targets for every byte parser (`json`, `http`, `gguf`, `chat`, `image`, `base64`, `serve`, etc.) with seed corpora. |
-| `bench/` | Benchmarks (`bandwidth`, `moe`, `ops`, `qwen4`, `nemochonk`, `vision`, etc.), compared against `bench/baseline.json`. |
+| `src/` | The engine. Host C23; GPU kernels in `src/kernels/*.hip` with small `extern "C"` launchers. Model forward passes & vision encoders (`rf_inkling_*`, `rf_qwen4_*`, `rf_nemochonk_*`, `rf_muse_*`) sit behind `rf_engine` via one `rf_engine_<model>.c` adapter each; shared serving (`rf_server`, `rf_http`, `rf_chat*`, `rf_chat_constraint`, `rf_spec`, `rf_lookup`, `rf_image`, `rf_video`). |
+| `third_party/` | Vendored single-file Wuffs (`wuffs/`) for safe PNG/JPEG/GIF/BMP image decoding. |
+| `tests/` | Unit tests (`rf_test.h` harness) and golden-dump reader (`rf_tensor_file.h`); `tests/toy/` no-GPU toy family for testing engine, server, vision/video plumbing, and constrained decoding; `tests/gpu/` kernel tests; `tests/model/` whole-model and server tests. |
+| `fuzz/` | libFuzzer targets for every byte parser (`json`, `http`, `gguf`, `chat`, `constraint`, `image`, `video`, `base64`, `serve`, etc.) with seed corpora. |
+| `bench/` | Benchmarks (`bandwidth`, `moe`, `ops`, `qwen4`, `nemochonk`, `muse`, `vision`, etc.), compared against `bench/baseline.json`. |
 | `tools/` | The gate (`check.sh`, `changed_tests.py`, `tidy_hip.py`, `layers.py`, `exports.py`, `launchers.py`, `no_scratch.sh`), fuzzing, coverage, mutation, benchmarks (`bench.sh`, `alternate.py`, `budget.py`), and `golden.sh`. |
 | `docs/` | Explainers: [how rifosh works](docs/architecture.md) and [HIP in rifosh](docs/hip.md). |
 | `notes/` | Engineering notebook: dated entries, findings, and progress. |
@@ -266,7 +276,7 @@ cmake --build --preset asan --target cppcheck       # C only
 |---|---|---|---|
 | Unit | none | every preset | nothing |
 | GPU | `gpu` | presets with GPU code | a visible GPU, else "Not Run" |
-| Model | `model` | every preset | Inkling: `RIFOSH_GOLDEN_DIR`, `RIFOSH_MODEL`, `RIFOSH_DRAFT`, `RIFOSH_GOLDEN_LONG_DIR`, `RIFOSH_INKLING_MMPROJ`, `RIFOSH_INKLING_VISION_EXACT_DIR`, `RIFOSH_INKLING_VISION_RESIZE_DIR`. Qwen4: `RIFOSH_QWEN4`, `RIFOSH_QWEN4_MTP`, `RIFOSH_QWEN4_GOLDEN_DIR`, `RIFOSH_QWEN4_QSA_GOLDEN_DIR`, `RIFOSH_QWEN4_MTP_GOLDEN_DIR`, `RIFOSH_QWEN4_DFLASH`, `RIFOSH_QWEN4_DFLASH_GOLDEN_DIR`. NemoChonk: `RIFOSH_NEMOCHONK`, `RIFOSH_NEMOCHONK_MTP`, `RIFOSH_NEMOCHONK_GOLDEN_DIR`, `RIFOSH_NEMOCHONK_MTP_GOLDEN_DIR`, `RIFOSH_NEMOCHONK_MMPROJ`, `RIFOSH_NEMOCHONK_VISION_EXACT_DIR`, `RIFOSH_NEMOCHONK_VISION_RESIZE_DIR`. Unset variables default to local paths in `tools/check.sh` when present; missing ones report "Not Run". |
+| Model | `model` | every preset | Inkling: `RIFOSH_GOLDEN_DIR`, `RIFOSH_MODEL`, `RIFOSH_DRAFT`, `RIFOSH_GOLDEN_LONG_DIR`, `RIFOSH_INKLING_MMPROJ`, `RIFOSH_INKLING_VISION_EXACT_DIR`, `RIFOSH_INKLING_VISION_RESIZE_DIR`. Qwen4: `RIFOSH_QWEN4`, `RIFOSH_QWEN4_MTP`, `RIFOSH_QWEN4_GOLDEN_DIR`, `RIFOSH_QWEN4_QSA_GOLDEN_DIR`, `RIFOSH_QWEN4_MTP_GOLDEN_DIR`, `RIFOSH_QWEN4_DFLASH`, `RIFOSH_QWEN4_DFLASH_GOLDEN_DIR`, `RIFOSH_QWEN4_MMPROJ`, `RIFOSH_QWEN4_VISION_EXACT_DIR`, `RIFOSH_QWEN4_VISION_RESIZE_DIR`. NemoChonk: `RIFOSH_NEMOCHONK`, `RIFOSH_NEMOCHONK_MTP`, `RIFOSH_NEMOCHONK_GOLDEN_DIR`, `RIFOSH_NEMOCHONK_DSA_GOLDEN_DIR`, `RIFOSH_NEMOCHONK_MTP_GOLDEN_DIR`, `RIFOSH_NEMOCHONK_MMPROJ`, `RIFOSH_NEMOCHONK_VISION_EXACT_DIR`, `RIFOSH_NEMOCHONK_VISION_RESIZE_DIR`. Muse: `RIFOSH_MUSE`, `RIFOSH_MUSE_DFLASH`, `RIFOSH_MUSE_MMPROJ`, `RIFOSH_MUSE_GOLDEN_DIR`, `RIFOSH_MUSE_SWA_GOLDEN_DIR`, `RIFOSH_MUSE_VISION_GOLDEN_DIR`. Unset variables default to local paths in `tools/check.sh` when present; missing ones report "Not Run". |
 | Benchmarks | none (not CTest) | `tools/bench.sh` | the GPU, a quiet machine |
 
 Select by label with CTest, e.g. `ctest --preset asan -L gpu`, `-LE model`, or
@@ -289,7 +299,7 @@ top-level `*.md` file, or `LICENSE`.
 | Tier | What | When |
 |---|---|---|
 | `quick` | parallel `format-check + cppcheck` and `layers`, `release` build, parallel `exports` + `launchers`, and release tests without `slow` | while iterating |
-| `commit` (default) | parallel static checks, `release` build + `exports` + `launchers`, fast non-model release tests first (fail-fast), then two overlapped tracks: **CPU track** (`asan`/`msan`/`tsan`/`gcc`/`tidy`/`fuzz` builds with incremental `tidy-hip`, plus parallel CPU sanitizer & fuzz-corpus tests) alongside **GPU track** (changed release model tests clustered by family `cpu` → `inkling` → `qwen4` → `nemochonk`, excluding `long`, recording passes after each batch), followed by `asan` non-model GPU unit tests | before each commit, and all a merge to `main` needs |
+| `commit` (default) | parallel static checks, `release` build + `exports` + `launchers`, fast non-model release tests first (fail-fast), then all remaining builds (`gcc -fanalyzer`, `tidy` with incremental `tidy-hip`, `asan`, `msan`, `tsan`, `fuzz`) before touching large GGUFs, then two overlapped tracks: **CPU track** (parallel CPU sanitizer & fuzz-corpus tests) alongside **GPU track** (changed release model tests clustered by family `cpu` → `inkling` → `qwen4` → `nemochonk` → `muse`, excluding `long`, recording passes after each batch), followed by `asan` non-model GPU unit tests | before each commit, and all a merge to `main` needs |
 | `full` | every preset's every test, plus `gcc` tests, live fuzzing per target (`RIFOSH_FUZZ_SECONDS`), coverage report, surviving mutants against baseline, and benchmark comparison (`RIFOSH_SKIP_BENCH=1` skips it) | weekly or on request; never required to commit or merge |
 
 Structural ratchets on `src/`:
@@ -382,7 +392,8 @@ the metric.
 - `bench_bandwidth`: GPU read bandwidth (`--verbose` for all grid sizes).
 - `bench_moe`, `bench_ops`: Inkling decode products and small kernels.
 - `bench_qwen4`: Qwen4 mixers, MoE blocks, and prefill GEMMs.
-- `bench_nemochonk`: NemoChonk MXFP4 routed experts (single and batch-4) and MQA attention.
+- `bench_nemochonk`: NemoChonk MXFP4 routed experts (single and batch-4) and MQA/DSA attention.
+- `bench_muse`: Muse Glimmer dense NVFP4 matvec, WMMA16/WMMA48 FFN, and Split-K 16:1 GQA.
 - `bench_vision`: shared vision ViT kernels (im2col, BF16 GEMM, 2D RoPE, flash attention,
   2×2 merge).
 
@@ -440,13 +451,13 @@ The engine and server are tested without a GPU on the toy family (`tests/toy/`, 
 `rifosh_toy`):
 - `tests/family_suite.c`: contract tests for plain, drafted, stopped, continued, restored, and
   cloned runs (`test_family_toy` in every preset; `test_family_{inkling,qwen4,qwen4_dflash,
-  nemochonk}` on real models).
+  nemochonk,muse}` on real models).
 - `tests/test_engine_toy.c`: engine sequencing and recording tests.
 - `tests/test_constraint.c` and `tests/test_spec_run.c`: JSON-Schema / `tool_choice` automaton
   (including adversarial random-logit trials) and suffix-lookup / adaptive drafting tests.
 - `tests/test_server_toy.py`: HTTP server tests in five parallel groups (`requests`, `caches`,
   `failures`, `connections`, `vision`) in every preset. `tests/model/test_server.py` runs
-  per-family live-model server suites (`test_server.{inkling,qwen4,nemochonk}`).
+  per-family live-model server suites (`test_server.{inkling,qwen4,nemochonk,muse}`).
 
 ### Fuzzing
 

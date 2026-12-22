@@ -14,7 +14,7 @@ rifosh's own, measured on that machine; each one links to the note it comes from
   [speculative decoding](#7-speculative-decoding) · [exactness](#8-exactness)
 - **Part 2, the code:** [the layers](#9-the-layers) ·
   [a request, start to finish](#10-a-request-start-to-finish) ·
-  [the engine contract](#11-the-engine-contract) · [the three models](#12-the-three-models) ·
+  [the engine contract](#11-the-engine-contract) · [the four models](#12-the-four-models) ·
   [the kernels](#13-the-kernels) · [where things are](#14-where-things-are) ·
   [how a change is checked](#15-how-a-change-is-checked)
 
@@ -96,15 +96,17 @@ each ([`src/rf_linear.h`](../src/rf_linear.h) picks one for a weight's type and 
 | Regime | Tokens a pass | What limits it | rifosh's path |
 |---|---|---|---|
 | **Decode** | 1 | the bus: every weight read for one token | matrix-vector kernels that read quantized blocks straight from memory and unpack them in registers |
-| **Verify a draft** | 2-8 (`RF_BATCH_MAX`) | still the bus: the weights are read once for all the tokens | the same kernels, each weight block read once and used for up to 8 tokens |
-| **Prefill** | up to 2048 a pass (512 for NemoChonk) | the arithmetic units | `rf_linear_f16`: inputs as f16, weights unpacked into the matrix instructions' (WMMA) tiles |
+| **Verify a draft** | 2-16 (`RF_BATCH_MAX` / `RF_SPEC_BATCH_MAX`) | still the bus: the weights are read once for all the tokens | batched matvec kernels (MoE, up to 8 tokens) or 1-tile WMMA16 (`gemm_dense.hip`, up to 16 tokens for dense NVFP4) |
+| **Prefill** | up to 2048 a pass (512 for NemoChonk and Muse) | the arithmetic units | `rf_linear_f16` / `rf_gemm_nvfp4_segments`: inputs as f16, weights unpacked into the matrix instructions' (WMMA) tiles |
 
-The middle row is the one speculative decoding lives on (section 7): 8 tokens cost little
+The middle row is the one speculative decoding lives on (section 7): 8–16 tokens cost little
 more than one, because the weights dominate and are read once.
 
-## 5. Mixture of experts
+## 5. Mixture of experts (and dense models)
 
-All three of rifosh's models are **mixture-of-experts** models. Each layer has many small
+Three of rifosh's four models are **mixture-of-experts** models; the fourth, Muse Glimmer 1.5
+30B, is a **dense** NVFP4 model that leans on wide 16-token WMMA16 speculative verification to
+amortize its 16 GB per-token weight read. In an MoE model, each layer has many small
 feed-forward networks (experts), and a router sends each token to a few of them. Most of the
 model's weights are experts, but a token reads only the ones it was sent to.
 
@@ -142,10 +144,10 @@ The models cut that cost in different ways:
 
 | Technique | What it saves | Where |
 |---|---|---|
-| **Grouped- / multi-query attention** | several query heads share one key/value head: fewer bytes cached | Inkling 3 to 1, Qwen4 8 to 1, NemoChonk 16 to 1 (MQA) |
-| **Sliding window** | most layers look back only 1024 tokens | Inkling: 20 of 24 layers |
+| **Grouped- / multi-query attention** | several query heads share one key/value head: fewer bytes cached | Inkling 3 to 1, Qwen4 8 to 1, NemoChonk 16 to 1 (MQA), Muse 16 to 1 (32Q/2KV GQA) |
+| **Sliding window** | most layers look back only 1024 or 2048 tokens | Inkling: 20 of 24 layers (1024); Muse: 39 of 52 layers (2048) |
 | **Linear recurrence** | no cache at all: a fixed per-head state (128×128 or 128×64), updated each token | Qwen4: 30 of 40 layers (Gated DeltaNet); NemoChonk: 32 of 40 layers (GDP) |
-| **Sparse attention** | an indexer picks the 512 best blocks of 4 keys to attend to | Qwen4's 10 attention layers (NemoChonk's 8 MQA layers are dense in rifosh) |
+| **Sparse attention** | an indexer picks the top 2048 keys (or 512 blocks of 4) past position 2048 | Qwen4's 10 attention layers (QSA); NemoChonk's 8 MQA layers and MTP head (DSA) |
 | **Two tiers** (opt-in) | a 2-bit copy of the keys picks which full keys to read | Inkling's global layers, past ~32K |
 
 Two kernel ideas recur:
@@ -192,6 +194,8 @@ drafters:
 | Qwen4 | MTP head (one more layer) | one draft a step, 3 a round by default |
 | Qwen4 | DFlash2 (5 layers, separate file) | a block of 7 drafts in one pass, with a candidate selector |
 | NemoChonk | MTP head (one more layer, separate file) | one draft a step, 3 a round by default, over the first 32768 output rows plus up to 8192 context tokens |
+| Muse Glimmer 1.5 | DFlash-2 (5 layers, NVFP4, separate file) | a block of 15 drafts in one pass, with deferred feature injection and a pruned 40K output head |
+| Any family | Suffix lookup (`rf_lookup.c`, `--draft lookup`) | zero-VRAM 65K-window 3-gram hash-chain lookup, running standalone or automatically ahead of neural drafters |
 
 How much a drafter wins depends on the text. Code is predictable and drafts well. Prose and
 a model's thinking do not, and sampling at temperature 1 makes guessing harder still. On a
@@ -243,48 +247,54 @@ flowchart TD
         ei["rf_engine_inkling.c"]
         eq["rf_engine_qwen4.c"]
         en["rf_engine_nemochonk.c"]
+        em["rf_engine_muse.c"]
     end
     subgraph MODELS["models: know nothing of each other"]
-        ink["rf_inkling_*<br/>load · forward · DSpark"]
-        qw["rf_qwen4_*<br/>load · forward · state · MTP · DFlash2"]
-        nm["rf_nemochonk_*<br/>load · forward · MTP"]
+        ink["rf_inkling_*<br/>load · forward · DSpark · vision"]
+        qw["rf_qwen4_*<br/>load · forward · state · MTP · DFlash2 · vision"]
+        nm["rf_nemochonk_*<br/>load · forward · MTP · vision"]
+        mu["rf_muse_*<br/>load · forward · state · DFlash2 · vision"]
     end
     subgraph KER["GPU kernels (HIP)"]
         ki["kernels/inkling_*"]
         kq["kernels/qwen4_*"]
         kn["kernels/nemochonk_*"]
-        ks["kernels/ shared by weight format<br/>gemm · gemm_f32 · moe_q4_k · moe_legacy · ops"]
+        km["kernels/muse_*"]
+        ks["kernels/ shared by format or role<br/>gemm · gemm_dense · gemm_f32 · moe_* · dflash · vision_* · ops"]
         kp["kernels/prim/<br/>reductions · norms · quant blocks · WMMA tiles"]
     end
     subgraph CORE["core: no one model's"]
-        core["GGUF · tokenizer · vocab · sampling · spec loop<br/>quant formats · loader · JSON · HTTP · GPU runtime"]
+        core["GGUF · tokenizer · vocab · sampling · spec/lookup loop<br/>quant formats · loader · image · video · JSON · HTTP · GPU runtime"]
     end
 
     main --> server
     main --> engine
     main --> fam
-    fam --> ei & eq & en
+    fam --> ei & eq & en & em
     server --> engine
     server --> chat
     engine --> chat
     ei --> engine
     eq --> engine
     en --> engine
+    em --> engine
     ei --> ink
     eq --> qw
     en --> nm
+    em --> mu
     ki --> ink
     kq --> qw
     kn --> nm
-    ki & kq & kn --> ks
+    km --> mu
+    ki & kq & kn & km --> ks
     ks --> kp
-    ink & qw & nm & engine & server & chat & ks --> core
+    ink & qw & nm & mu & engine & server & chat & ks --> core
 ```
 
 The arrows are "may include". The rules that matter:
 
-- **The models know nothing of each other.** Inkling's, Qwen4's and NemoChonk's files never
-  include one another.
+- **The models know nothing of each other.** Inkling's, Qwen4's, NemoChonk's and Muse's files
+  never include one another.
 - **Shared code knows none of them.** The engine, the server and the chat formats reach a
   model only through `rf_engine_<model>.c`, the one file where a model meets them.
 - **The command line names the families**, in one list (`rf_families.c`), and nothing else.
@@ -352,13 +362,15 @@ line call through it and never see the model.
 | `prefill`, `step` | many tokens, or one: logits or the argmax out |
 | `spec` | the model and drafter as the shared speculative loop needs them |
 | `use`, `save`, `restore`, `saved`, `clone` | optional: several sequences and their snapshots |
+| `encode_image`, `encode_video_pair`, `prefill_chunks` | optional: stepped vision/video encoding and multimodal chunked prefill |
 
 A **toy family** in `tests/toy/` implements the same struct on the CPU, so the engine and the
 server are tested without a model or a GPU.
 
-## 12. The three models
+## 12. The four models
 
-All three are the stock GGUF files llama.cpp runs, each with a forward pass written for it.
+All four are the stock GGUF files llama.cpp runs, each with a forward pass and vision encoder
+written for it.
 
 **Inkling 2 Mini** ([LEARNINGS 2](../notes/LEARNINGS.md#2-the-model-exactly)): 24 physical
 layers, the middle 12 run three times, so a token makes 48 layer visits.
@@ -407,7 +419,7 @@ flowchart LR
     emb["embedding<br/>→ 3 residual streams"] --> blk
     subgraph blk["40 blocks"]
         direction LR
-        m["32 GDP (3 delta updates)<br/>+ 8 MQA (16:1, dense)"] --> f["4 dense FFN · 28 latent MoE<br/>(512 MXFP4, top 10 + shared)<br/>· 8 mixer-only"]
+        m["32 GDP (3 delta updates)<br/>+ 8 MQA (16:1, DSA >2048)"] --> f["4 dense FFN · 28 latent MoE<br/>(512 MXFP4, top 10 + shared)<br/>· 8 mixer-only"]
     end
     blk --> out["stream read · norm<br/>→ output head"]
     out -.->|"drafter reads it"| mtp["MTP head<br/>(block 40: MQA + latent MoE)"]
@@ -418,6 +430,26 @@ routed experts (top 10) alongside a full-width shared expert, both with clamped 
 activations. Only the 8 MQA layers keep a KV cache (1 KV head each, so a 131K slot fits in
 ~1.5 GiB with the MTP drafter).
 
+**Muse Glimmer 1.5 30B** ([notes](../notes/2026-12-22-muse-glimmer.md)): 52 dense NVFP4 layers
+(hidden 6656, SwiGLU 19968, 32Q/2KV 16:1 GQA), alternating 3 sliding-window layers (window
+2048, interleaved RoPE) with 1 global NoPE layer, paired with a 5-layer NVFP4 DFlash-2 drafter
+and a 50-layer ViT-G/14 sparse-window vision/video encoder.
+
+```mermaid
+flowchart LR
+    emb["embedding"] --> blk
+    subgraph blk["× 13"]
+        direction LR
+        s1["SWA 2048<br/>+ SwiGLU"] --> s2["SWA 2048<br/>+ SwiGLU"] --> s3["SWA 2048<br/>+ SwiGLU"] --> g["Global NoPE<br/>+ SwiGLU"]
+    end
+    blk --> out["norm · output head<br/>· scale + softcap"]
+    out -.->|"drafter reads 5 layers"| df["DFlash-2 (5L NVFP4)<br/>pruned 40K head · 15 drafts"]
+```
+
+Dense 30B plain decode reads ~16 GB a token (~13.8 tok/s at ~225 GB/s), so Muse relies on
+1-tile WMMA16 verification (`gemm_dense.hip`) and Split-K 16:1 GQA (`muse_attention.hip`) to
+verify up to 16 tokens for nearly the same weight read, reaching 63+ tok/s on code.
+
 ## 13. The kernels
 
 `src/kernels/` is organised by who may use what:
@@ -425,14 +457,16 @@ activations. Only the 8 MQA layers keep a KV cache (1 KV head each, so a 131K sl
 | Folder or files | What | Used by |
 |---|---|---|
 | `prim/` | building blocks inlined into kernels: wave and block reductions, compensated sums, RMS norm, quantized block decoders, WMMA fragment layouts, recurrent state rings | every kernel |
-| `ops.hip`, `gemm.hip`, `gemm_f32.hip`, `moe_q4_k.hip`, `moe_legacy.hip` | kernels by weight format: dense Q4_K/Q6_K/Q8_0 matvecs, prefill GEMMs (Q4_K, Q6_K, Q8_0, F32, MXFP4), expert products in Q4_K, Q8_0, Q5_0 and MXFP4 | all models |
+| `ops.hip`, `gemm.hip`, `gemm_dense.hip`, `gemm_f32.hip`, `moe_q4_k.hip`, `moe_legacy.hip`, `dflash.hip`, `vision_ops.hip`, `vision_attention.hip` | shared kernels by format or role: dense Q4_K/Q6_K/Q8_0/NVFP4 matvecs and WMMA16/WMMA48 GEMMs, MoE products (Q4_K, Q8_0, Q5_0, MXFP4), DFlash helpers, and ViT vision ops/attention | all models |
 | `inkling_*.hip` | attention (decode and flash), loop control, depth mix, two-tier keys, DSpark, fused MoE decode | Inkling |
 | `qwen4_*.hip` | DeltaNet, sparse attention, hyper-connections, MoE, prefill, DFlash2 | Qwen4 |
-| `nemochonk.hip`, `nemochonk_attention.hip` | wide residual, GDP, MQA (decode and flash), router, clamped ReLU² | NemoChonk |
+| `nemochonk.hip`, `nemochonk_attention.hip` | wide residual, GDP, MQA + DSA (decode and flash), router, clamped ReLU² | NemoChonk |
+| `muse_ops.hip`, `muse_attention.hip` | QK RMSNorm + RoPE, sigmoid attention gate, post-norm, WMMA Split-K 16:1 GQA, 2×2 video pool | Muse Glimmer |
 
 The C host code reaches kernels only through small launcher functions declared in
-`rf_ops.h`, `rf_kernels.h` and each model's `*_ops.h`. A host file never sees HIP device
-code, and a kernel never sees host structures.
+`rf_ops.h`, `rf_kernels.h`, `rf_dense_ops.h`, `rf_dflash_ops.h`, `rf_vision_ops.h`, and each
+model's `*_ops.h`. A host file never sees HIP device code, and a kernel never sees host
+structures.
 
 ## 14. Where things are
 
@@ -440,14 +474,16 @@ code, and a kernel never sees host structures.
 |---|---|
 | Command line | `main.c`, `rf_families.c`, `rf_config.c` (the models file) |
 | Serving | `rf_server.c`, `rf_http.c`, `rf_json.c` |
-| Chat formats | `rf_chat.c`, `rf_chat_inkling.c`, `rf_chat_qwen4.c`, `rf_chat_nemochonk.c` |
-| Engine | `rf_engine.c`, `rf_engine_model.h`, `rf_engine_inkling.c`, `rf_engine_qwen4.c`, `rf_engine_nemochonk.c` |
+| Chat & constraints | `rf_chat.c`, `rf_chat_inkling.c`, `rf_chat_qwen4.c`, `rf_chat_nemochonk.c`, `rf_chat_muse.c`, `rf_chat_constraint.c` |
+| Multimodal I/O | `rf_base64.c`, `rf_sha256.c`, `rf_image.c` (Wuffs + resize), `rf_video.c` (ffprobe/ffmpeg) |
+| Engine | `rf_engine.c`, `rf_engine_model.h`, `rf_engine_inkling.c`, `rf_engine_qwen4.c`, `rf_engine_nemochonk.c`, `rf_engine_muse.c` |
 | Text | `rf_tokenizer.c` (byte-level BPE, as llama.cpp splits it), `rf_vocab.c` (ids back to text) |
-| Decoding | `rf_sample.c` (penalties, top-k, top-p, min-p, temperature), `rf_spec.c` (the drafting loop) |
+| Decoding | `rf_sample.c` (penalties, top-k, top-p, min-p, temperature), `rf_spec.c` (speculative loop), `rf_lookup.c` (suffix lookup), `rf_dflash_walk.c` |
 | Model files | `rf_gguf.c` (the format), `rf_loader.c` (checked loading), `rf_quant.c` (block formats) |
-| Inkling | `rf_inkling_model.c`, `rf_inkling_forward.c`, `rf_inkling_draft.c`, `rf_inkling_spec.c` |
-| Qwen4 | `rf_qwen4.c`, `rf_qwen4_forward.c`, `rf_qwen4_state.c`, `rf_qwen4_spec.c`, `rf_qwen4_dflash*.c` |
-| NemoChonk | `rf_nemochonk.c`, `rf_nemochonk_forward.c`, `rf_nemochonk_spec.c` |
+| Inkling | `rf_inkling_model.c`, `rf_inkling_forward.c`, `rf_inkling_draft.c`, `rf_inkling_spec.c`, `rf_inkling_vision.c` |
+| Qwen4 | `rf_qwen4.c`, `rf_qwen4_forward.c`, `rf_qwen4_state.c`, `rf_qwen4_spec.c`, `rf_qwen4_dflash*.c`, `rf_qwen4_vision.c` |
+| NemoChonk | `rf_nemochonk.c`, `rf_nemochonk_forward.c`, `rf_nemochonk_spec.c`, `rf_nemochonk_vision.c` |
+| Muse Glimmer | `rf_muse.c`, `rf_muse_forward.c`, `rf_muse_forward_dflash.c`, `rf_muse_state.c`, `rf_muse_dflash.c`, `rf_muse_spec.c`, `rf_muse_vision.c` |
 | GPU plumbing | `rf_gpu.c`, `rf_carver.h` (many buffers from one allocation), `rf_linear.c` |
 | Measuring | `bench/` (bandwidth, kernels, engine), `tools/bench.sh`, `tools/alternate.py`, `tools/budget.py` |
 

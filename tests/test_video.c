@@ -88,6 +88,18 @@ RF_TEST(video_parse_probe_cases)
     RF_CHECK(!rf_video_parse_probe("", 0, &info));
     const char *no_fps = "width=320\nheight=240\nr_frame_rate=0/0\n";
     RF_CHECK(!rf_video_parse_probe(no_fps, strlen(no_fps), &info));
+
+    /* Extreme float values (overflowing float fps/duration or tiny fps) never trigger UB */
+    const char *huge_dur = "width=64\nheight=64\nr_frame_rate=1e-30\nduration=1e300\n";
+    RF_CHECK(!rf_video_parse_probe(huge_dur, strlen(huge_dur), &info));
+    const char *tiny_fps = "width=64\nheight=64\nr_frame_rate=1e-30\nnb_frames=2147483647\n";
+    RF_REQUIRE(rf_video_parse_probe(tiny_fps, strlen(tiny_fps), &info));
+    struct rf_video_plan tp = {0};
+    char terr[64] = "";
+    RF_REQUIRE(rf_video_plan_frames(RF_VIDEO_MUSE_GLIMMER, &info, 0, &tp, terr, sizeof terr));
+    RF_CHECK(tp.n_frames == RF_VIDEO_MAX_FRAMES_MUSE);
+    RF_CHECK(tp.frame_indices[tp.n_frames - 1] == INT32_MAX - 1);
+    rf_video_plan_free(&tp);
 }
 
 RF_TEST(video_plan_qwen_and_muse_match_llama_cpp)
@@ -176,6 +188,16 @@ static bool make_test_mp4(const char *path)
     return WIFEXITED(st) && WEXITSTATUS(st) == 0;
 }
 
+static bool write_bytes(const char *path, const uint8_t *buf, size_t sz)
+{
+    FILE *f = fopen(path, "wb");
+    if (f == nullptr) {
+        return false;
+    }
+    const bool ok = fwrite(buf, 1, sz, f) == sz;
+    return fclose(f) == 0 && ok;
+}
+
 RF_TEST(video_decode_ffmpeg_roundtrip)
 {
     char path[] = "/tmp/rifosh-test-vid-XXXXXX.mp4";
@@ -215,5 +237,33 @@ RF_TEST(video_decode_ffmpeg_roundtrip)
     /* Corrupt bytes fail cleanly */
     const uint8_t junk[] = "not a video file at all";
     RF_CHECK(!rf_video_decode_memory(junk, sizeof junk, RF_VIDEO_QWEN3VL, 0, &vf, err, sizeof err));
+
+    /* Leading '-' and ':' in local filenames are protected by file: prefix and whitelist */
+    char dir[] = "/tmp/rifosh-vid-dir-XXXXXX";
+    RF_REQUIRE(mkdtemp(dir) != nullptr);
+    char weird[256];
+    (void)snprintf(weird, sizeof weird, "%s/-weird:clip.mp4", dir);
+    RF_REQUIRE(write_bytes(weird, buf, sz));
+    RF_REQUIRE(rf_video_decode_file(weird, RF_VIDEO_QWEN3VL, 0, &vf, err, sizeof err));
+    RF_CHECK(vf.n_frames == 4u);
+    rf_video_frames_free(&vf);
+    (void)unlink(weird);
+
+    /* rf_video_decode_memory respects $TMPDIR and cleans up its temp file */
+    const char *old_tmp = getenv("TMPDIR");
+    char saved_tmp[256] = "";
+    if (old_tmp != nullptr) {
+        (void)snprintf(saved_tmp, sizeof saved_tmp, "%s", old_tmp);
+    }
+    RF_REQUIRE(setenv("TMPDIR", dir, 1) == 0);
+    RF_REQUIRE(rf_video_decode_memory(buf, sz, RF_VIDEO_MUSE_GLIMMER, 0, &vf, err, sizeof err));
+    RF_CHECK(vf.n_frames == 4u);
+    rf_video_frames_free(&vf);
+    if (old_tmp != nullptr) {
+        (void)setenv("TMPDIR", saved_tmp, 1);
+    } else {
+        (void)unsetenv("TMPDIR");
+    }
+    RF_CHECK(rmdir(dir) == 0); /* empty: temp file was unlinked inside dir */
     free(buf);
 }
