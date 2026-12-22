@@ -1,0 +1,572 @@
+/*
+ * Muse Glimmer forward pass setup, memory carving, grow-on-demand Global KV, fixed SWA rings,
+ * snapshots, cloning, and active-token tracking for the pruned draft head.
+ */
+#include "rf_muse_forward.h"
+#include "rf_muse_forward_internal.h"
+
+#include "rf_carver.h"
+#include "rf_dflash_ops.h"
+#include "rf_gpu.h"
+#include "rf_muse.h"
+#include "rf_muse_dflash.h"
+
+#include <hip/hip_runtime_api.h>
+
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define FLOATS(c, n) ((float *)rf_carve((c), (size_t)(n) * sizeof(float)))
+#define U16S(c, n) ((uint16_t *)rf_carve((c), (size_t)(n) * sizeof(uint16_t)))
+
+enum {
+    KV_INIT_CAP = 4096,
+    SEEN_BYTES = (MUSE_VOCAB - MUSE_PRUNED_BASE + 7) / 8,
+};
+
+static uint32_t initial_kv_cap(uint32_t max_context)
+{
+    return max_context < KV_INIT_CAP ? max_context : KV_INIT_CAP;
+}
+
+static uint32_t pick_global_kps(uint32_t max_context)
+{
+    uint32_t kps = 128;
+    while (kps < 4096 && (max_context + kps - 1) / kps > 64) {
+        kps *= 2;
+    }
+    return kps;
+}
+
+static void rf_muse_active_reset(struct muse_sequence *q)
+{
+    if (q->active_seen == nullptr) {
+        return;
+    }
+    memset(q->active_seen, 0, SEEN_BYTES);
+    for (uint32_t i = 0; i < MUSE_PRUNED_BASE; i++) {
+        q->active_ids[i] = i;
+    }
+    q->n_active_ids = MUSE_PRUNED_BASE;
+    q->active_scanned = 0;
+    /* Always keep key Muse special tokens in the pruned head. */
+    static const int32_t specials[] = {200000, 200001, 200007, 200008, 200022, 200023};
+    for (size_t i = 0; i < sizeof specials / sizeof specials[0]; i++) {
+        rf_muse_active_note(q, specials[i]);
+    }
+}
+
+void rf_muse_active_note(struct muse_sequence *q, int32_t tok)
+{
+    if (q->active_seen == nullptr || tok < MUSE_PRUNED_BASE || tok >= MUSE_VOCAB ||
+        q->n_active_ids >= MUSE_PRUNED_MAX) {
+        return;
+    }
+    const uint32_t off = (uint32_t)(tok - MUSE_PRUNED_BASE);
+    const uint8_t mask = (uint8_t)(1U << (off & 7U));
+    if ((q->active_seen[off >> 3U] & mask) != 0) {
+        return;
+    }
+    q->active_seen[off >> 3U] |= mask;
+    q->active_ids[q->n_active_ids++] = (uint32_t)tok;
+}
+
+static void carve_state(const struct rf_muse_forward *f, struct muse_sequence *q,
+                        struct rf_carver *c)
+{
+    const size_t swa_elems = (size_t)MUSE_SWA_RING * MUSE_KV;
+    for (uint32_t i = 0; i < RF_MUSE_SWA_LAYERS; i++) {
+        q->swa_k[i] = U16S(c, swa_elems);
+        q->swa_v[i] = U16S(c, swa_elems);
+    }
+    if (muse_dflash_active(f)) {
+        const size_t df_elems = (size_t)MUSE_DFLASH_RING * RF_MUSE_DFLASH_KV;
+        for (uint32_t i = 0; i < RF_MUSE_DFLASH_LAYERS; i++) {
+            q->df_k[i] = U16S(c, df_elems);
+            q->df_v[i] = U16S(c, df_elems);
+        }
+        q->df_pending = FLOATS(c, (size_t)MUSE_BATCH * RF_MUSE_DFLASH_FEATURES);
+    }
+}
+
+static void carve_kv(struct muse_sequence *q, uint32_t cap, struct rf_carver *c)
+{
+    const size_t elems = (size_t)cap * MUSE_KV;
+    for (uint32_t i = 0; i < RF_MUSE_GLOBAL_LAYERS; i++) {
+        q->glob_k[i] = U16S(c, elems);
+        q->glob_v[i] = U16S(c, elems);
+    }
+}
+
+static void carve_snapshots(const struct rf_muse_forward *f, struct muse_sequence *q,
+                            struct rf_carver *c)
+{
+    const size_t swa_elems = (size_t)MUSE_SWA_RING * MUSE_KV;
+    const size_t df_elems = (size_t)MUSE_DFLASH_RING * RF_MUSE_DFLASH_KV;
+    for (uint32_t k = 0; k < RF_MUSE_SNAPSHOTS; k++) {
+        struct muse_snapshot *sn = &q->snaps[k];
+        for (uint32_t i = 0; i < RF_MUSE_SWA_LAYERS; i++) {
+            sn->swa_k[i] = U16S(c, swa_elems);
+            sn->swa_v[i] = U16S(c, swa_elems);
+        }
+        if (muse_dflash_active(f)) {
+            for (uint32_t i = 0; i < RF_MUSE_DFLASH_LAYERS; i++) {
+                sn->df_k[i] = U16S(c, df_elems);
+                sn->df_v[i] = U16S(c, df_elems);
+            }
+        }
+    }
+}
+
+static void carve_dflash_scratch(struct rf_muse_forward *f, struct rf_carver *c)
+{
+    enum {
+        BLOCK = RF_MUSE_DFLASH_BLOCK,
+        AFTER = RF_MUSE_DFLASH_BLOCK - 1
+    };
+    struct muse_dflash_scratch *s = &f->s.df;
+    s->features = FLOATS(c, (size_t)MUSE_PREFILL * RF_MUSE_DFLASH_FEATURES);
+    s->g = FLOATS(c, (size_t)MUSE_DFLASH_CHUNK * MUSE_HIDDEN);
+    const size_t x16_fc = (size_t)MUSE_DFLASH_CHUNK * RF_MUSE_DFLASH_FEATURES;
+    const size_t x16_ff = (size_t)BLOCK * RF_MUSE_DFLASH_FF;
+    s->x16 = U16S(c, x16_fc > x16_ff ? x16_fc : x16_ff);
+    s->k = FLOATS(c, (size_t)MUSE_DFLASH_CHUNK * RF_MUSE_DFLASH_KV);
+    s->v = FLOATS(c, (size_t)MUSE_DFLASH_CHUNK * RF_MUSE_DFLASH_KV);
+    s->x = FLOATS(c, (size_t)BLOCK * MUSE_HIDDEN);
+    s->xn = FLOATS(c, (size_t)BLOCK * MUSE_HIDDEN);
+    s->coef = FLOATS(c, (size_t)BLOCK * RF_MUSE_DFLASH_COEF);
+    s->conv = FLOATS(c, (size_t)BLOCK * MUSE_HIDDEN);
+    s->q = FLOATS(c, (size_t)BLOCK * RF_MUSE_DFLASH_Q);
+    s->attn = FLOATS(c, (size_t)BLOCK * RF_MUSE_DFLASH_Q);
+    s->out = FLOATS(c, (size_t)BLOCK * MUSE_HIDDEN);
+    s->ffn_inp = FLOATS(c, (size_t)BLOCK * MUSE_HIDDEN);
+    s->gate = FLOATS(c, (size_t)BLOCK * RF_MUSE_DFLASH_FF);
+    s->up = FLOATS(c, (size_t)BLOCK * RF_MUSE_DFLASH_FF);
+    s->act = FLOATS(c, (size_t)BLOCK * RF_MUSE_DFLASH_FF);
+    s->act16 = U16S(c, (size_t)BLOCK * RF_MUSE_DFLASH_FF);
+    s->ids = (int32_t *)rf_carve(c, (size_t)AFTER * RF_MUSE_DFLASH_TOP_K * sizeof(int32_t));
+    s->unary = FLOATS(c, (size_t)AFTER * RF_MUSE_DFLASH_TOP_K);
+    s->sel_gate = FLOATS(c, (size_t)AFTER * RF_MUSE_DFLASH_RANK);
+    s->top = FLOATS(c, (size_t)AFTER * RF_TOP_K_SCRATCH);
+    s->row_ids = (uint32_t *)rf_carve(c, (size_t)MUSE_PRUNED_MAX * sizeof(uint32_t));
+}
+
+static void carve_scratch(struct rf_muse_forward *f, struct rf_carver *c)
+{
+    struct muse_scratch *s = &f->s;
+    s->resid = FLOATS(c, (size_t)MUSE_PREFILL * MUSE_HIDDEN);
+    s->xn = FLOATS(c, (size_t)MUSE_PREFILL * MUSE_HIDDEN);
+    s->xn16 = U16S(c, (size_t)MUSE_PREFILL * MUSE_HIDDEN);
+    s->post = FLOATS(c, (size_t)MUSE_PREFILL * MUSE_HIDDEN);
+    s->rounded =
+        f->o.llama_rounding ? FLOATS(c, (size_t)MUSE_BATCH * RF_MUSE_DFLASH_FEATURES) : nullptr;
+    s->sub_out = FLOATS(c, (size_t)MUSE_PREFILL * MUSE_HIDDEN);
+
+    /* Attention buffers and FFN buffers never overlap in lifetime -> share one region. */
+    const size_t shared = c->used;
+
+    s->q = FLOATS(c, (size_t)MUSE_PREFILL * MUSE_Q);
+    s->k = FLOATS(c, (size_t)MUSE_PREFILL * MUSE_KV);
+    s->v = FLOATS(c, (size_t)MUSE_PREFILL * MUSE_KV);
+    s->gate = FLOATS(c, (size_t)MUSE_PREFILL * MUSE_Q);
+    s->q16 = U16S(c, (size_t)MUSE_PREFILL * MUSE_Q);
+    s->attn = FLOATS(c, (size_t)MUSE_PREFILL * MUSE_Q);
+    s->gated = FLOATS(c, (size_t)MUSE_PREFILL * MUSE_Q);
+    s->gated16 = U16S(c, (size_t)MUSE_PREFILL * MUSE_Q);
+    s->part_o = FLOATS(c, (size_t)MUSE_BATCH * RF_MUSE_HEADS * f->max_splits * RF_MUSE_HEAD_DIM);
+    s->part_m = FLOATS(c, (size_t)MUSE_BATCH * RF_MUSE_HEADS * f->max_splits);
+    s->part_l = FLOATS(c, (size_t)MUSE_BATCH * RF_MUSE_HEADS * f->max_splits);
+    const size_t attn_end = c->used;
+
+    c->used = shared;
+    s->ff_gate = FLOATS(c, (size_t)MUSE_PREFILL * MUSE_FF);
+    s->ff_up = FLOATS(c, (size_t)MUSE_PREFILL * MUSE_FF);
+    s->ff_act = FLOATS(c, (size_t)MUSE_PREFILL * MUSE_FF);
+    s->ff_act16 = U16S(c, (size_t)MUSE_PREFILL * MUSE_FF);
+    const size_t ffn_end = c->used;
+
+    c->used = attn_end > ffn_end ? attn_end : ffn_end;
+
+    s->out_logits = FLOATS(c, (size_t)MUSE_BATCH * MUSE_VOCAB);
+    s->argmax = (int32_t *)rf_carve(c, (size_t)MUSE_BATCH * sizeof(int32_t));
+    if (muse_dflash_active(f)) {
+        carve_dflash_scratch(f, c);
+    }
+}
+
+static void copy_global_kv(struct rf_muse_forward *f, struct muse_sequence *dst,
+                           const struct muse_sequence *src, uint32_t rows)
+{
+    if (rows == 0) {
+        return;
+    }
+    const size_t bytes = (size_t)rows * MUSE_KV * sizeof(uint16_t);
+    for (uint32_t i = 0; i < RF_MUSE_GLOBAL_LAYERS; i++) {
+        MUSE_LAUNCH(f, hipMemcpyAsync(dst->glob_k[i], src->glob_k[i], bytes,
+                                      hipMemcpyDeviceToDevice, f->stream));
+        MUSE_LAUNCH(f, hipMemcpyAsync(dst->glob_v[i], src->glob_v[i], bytes,
+                                      hipMemcpyDeviceToDevice, f->stream));
+    }
+}
+
+bool rf_muse_ensure_kv(struct rf_muse_forward *f, uint32_t need)
+{
+    struct muse_sequence *q = f->sq;
+    if (!q->ok) {
+        return false;
+    }
+    if (need <= q->kv_cap) {
+        return true;
+    }
+    if (need > f->o.max_context) {
+        return false;
+    }
+    uint32_t cap = q->kv_cap > 0 ? q->kv_cap : initial_kv_cap(f->o.max_context);
+    while (cap < need) {
+        cap = cap <= f->o.max_context / 2 ? cap * 2 : f->o.max_context;
+    }
+    struct muse_sequence next = {0};
+    struct rf_carver count = {0};
+    carve_kv(&next, cap, &count);
+    void *block = nullptr;
+    if (!RF_HIP_CHECK(hipMalloc(&block, count.used))) {
+        q->ok = false;
+        return false;
+    }
+    struct rf_carver c = {.base = block};
+    carve_kv(&next, cap, &c);
+    if (q->kv_block != nullptr && q->pos > 0) {
+        copy_global_kv(f, &next, q, q->pos);
+        MUSE_LAUNCH(f, hipStreamSynchronize(f->stream));
+    }
+    if (!q->ok) {
+        (void)RF_HIP_CHECK(hipFree(block));
+        return false;
+    }
+    if (q->kv_block != nullptr) {
+        (void)RF_HIP_CHECK(hipFree(q->kv_block));
+    }
+    q->kv_block = block;
+    q->kv_cap = cap;
+    for (uint32_t i = 0; i < RF_MUSE_GLOBAL_LAYERS; i++) {
+        q->glob_k[i] = next.glob_k[i];
+        q->glob_v[i] = next.glob_v[i];
+    }
+    return true;
+}
+
+bool rf_muse_forward_reset(struct rf_muse_forward *f)
+{
+    struct muse_sequence *q = f->sq;
+    q->ok = true;
+    q->pos = 0;
+    q->rewindable = false;
+    q->last_pos = 0;
+    q->last_n = 0;
+    q->df_injected = 0;
+    for (uint32_t k = 0; k < RF_MUSE_SNAPSHOTS; k++) {
+        q->snaps[k].pos = UINT32_MAX;
+    }
+    rf_muse_active_reset(q);
+    return true;
+}
+
+uint32_t rf_muse_forward_position(const struct rf_muse_forward *f)
+{
+    return f->sq->pos;
+}
+
+bool rf_muse_forward_speculates(const struct rf_muse_forward *f)
+{
+    return f->o.drafter && f->o.rewind && f->m->dflash != nullptr;
+}
+
+static void copy_kv_arrays(struct rf_muse_forward *f, uint16_t *const *dst_k,
+                           uint16_t *const *dst_v, uint16_t *const *src_k, uint16_t *const *src_v,
+                           uint32_t n_layers, size_t bytes)
+{
+    if (bytes == 0) {
+        return;
+    }
+    for (uint32_t i = 0; i < n_layers; i++) {
+        MUSE_LAUNCH(f,
+                    hipMemcpyAsync(dst_k[i], src_k[i], bytes, hipMemcpyDeviceToDevice, f->stream));
+        MUSE_LAUNCH(f,
+                    hipMemcpyAsync(dst_v[i], src_v[i], bytes, hipMemcpyDeviceToDevice, f->stream));
+    }
+}
+
+static void copy_snapshot(struct rf_muse_forward *f, const struct muse_snapshot *sn,
+                          bool to_snapshot)
+{
+    const struct muse_sequence *q = f->sq;
+    const uint32_t swa_rows = sn->pos < MUSE_SWA_RING ? sn->pos : MUSE_SWA_RING;
+    const size_t swa_bytes = (size_t)swa_rows * MUSE_KV * sizeof(uint16_t);
+    if (to_snapshot) {
+        copy_kv_arrays(f, sn->swa_k, sn->swa_v, q->swa_k, q->swa_v, RF_MUSE_SWA_LAYERS, swa_bytes);
+    } else {
+        copy_kv_arrays(f, q->swa_k, q->swa_v, sn->swa_k, sn->swa_v, RF_MUSE_SWA_LAYERS, swa_bytes);
+    }
+    if (muse_dflash_active(f)) {
+        const uint32_t df_rows = sn->pos < MUSE_DFLASH_RING ? sn->pos : MUSE_DFLASH_RING;
+        const size_t df_bytes = (size_t)df_rows * RF_MUSE_DFLASH_KV * sizeof(uint16_t);
+        if (to_snapshot) {
+            copy_kv_arrays(f, sn->df_k, sn->df_v, q->df_k, q->df_v, RF_MUSE_DFLASH_LAYERS,
+                           df_bytes);
+        } else {
+            copy_kv_arrays(f, q->df_k, q->df_v, sn->df_k, sn->df_v, RF_MUSE_DFLASH_LAYERS,
+                           df_bytes);
+        }
+    }
+    MUSE_LAUNCH(f, hipStreamSynchronize(f->stream));
+}
+
+bool rf_muse_forward_save(struct rf_muse_forward *f, uint32_t snapshot)
+{
+    if (!f->sq->ok || !f->o.snapshot || snapshot >= RF_MUSE_SNAPSHOTS) {
+        return false;
+    }
+    if (muse_dflash_active(f)) {
+        rf_muse_dflash_flush(f);
+        if (!f->sq->ok) {
+            return false;
+        }
+    }
+    struct muse_snapshot *sn = &f->sq->snaps[snapshot];
+    sn->pos = f->sq->pos;
+    copy_snapshot(f, sn, true);
+    if (!f->sq->ok) {
+        sn->pos = UINT32_MAX;
+    }
+    f->sq->rewindable = false;
+    return f->sq->ok;
+}
+
+bool rf_muse_forward_restore(struct rf_muse_forward *f, uint32_t snapshot)
+{
+    if (!f->sq->ok || !f->o.snapshot || snapshot >= RF_MUSE_SNAPSHOTS) {
+        return false;
+    }
+    struct muse_sequence *q = f->sq;
+    const struct muse_snapshot *sn = &q->snaps[snapshot];
+    if (sn->pos == UINT32_MAX || sn->pos > q->pos) {
+        return false;
+    }
+    copy_snapshot(f, sn, false);
+    if (!q->ok) {
+        return false;
+    }
+    q->pos = sn->pos;
+    q->df_injected = sn->pos;
+    q->rewindable = false;
+    for (uint32_t k = 0; k < RF_MUSE_SNAPSHOTS; k++) {
+        if (q->snaps[k].pos != UINT32_MAX && q->snaps[k].pos > q->pos) {
+            q->snaps[k].pos = UINT32_MAX;
+        }
+    }
+    return true;
+}
+
+uint32_t rf_muse_forward_saved(const struct rf_muse_forward *f, uint32_t snapshot)
+{
+    return snapshot < RF_MUSE_SNAPSHOTS ? f->sq->snaps[snapshot].pos : UINT32_MAX;
+}
+
+bool rf_muse_forward_clone(struct rf_muse_forward *f, uint32_t from)
+{
+    if (from >= f->n_seqs || !f->seqs[from].ok) {
+        return false;
+    }
+    struct muse_sequence *src = &f->seqs[from];
+    struct muse_sequence *dst = f->sq;
+    if (src == dst) {
+        return true;
+    }
+    /* Flush any pending DFlash features on src so df_k/df_v is complete. */
+    if (muse_dflash_active(f) && src->df_injected < src->pos) {
+        f->sq = src;
+        rf_muse_dflash_flush(f);
+        f->sq = dst;
+        if (!src->ok) {
+            return false;
+        }
+    }
+    dst->ok = true;
+    dst->pos = 0;
+    if (src->pos > 0 && !rf_muse_ensure_kv(f, src->pos)) {
+        return false;
+    }
+    /* Copy SWA rings (proportional to min(pos, ring_cap)), Global KV (proportional to pos), and
+     * DFlash rings. */
+    const uint32_t swa_rows = src->pos < MUSE_SWA_RING ? src->pos : MUSE_SWA_RING;
+    copy_kv_arrays(f, dst->swa_k, dst->swa_v, src->swa_k, src->swa_v, RF_MUSE_SWA_LAYERS,
+                   (size_t)swa_rows * MUSE_KV * sizeof(uint16_t));
+    copy_global_kv(f, dst, src, src->pos);
+    if (muse_dflash_active(f)) {
+        const uint32_t df_rows = src->pos < MUSE_DFLASH_RING ? src->pos : MUSE_DFLASH_RING;
+        copy_kv_arrays(f, dst->df_k, dst->df_v, src->df_k, src->df_v, RF_MUSE_DFLASH_LAYERS,
+                       (size_t)df_rows * RF_MUSE_DFLASH_KV * sizeof(uint16_t));
+    }
+    if (f->snap_bytes > 0) {
+        MUSE_LAUNCH(f, hipMemcpyAsync(dst->snap_block, src->snap_block, f->snap_bytes,
+                                      hipMemcpyDeviceToDevice, f->stream));
+    }
+    MUSE_LAUNCH(f, hipStreamSynchronize(f->stream));
+    if (!dst->ok) {
+        return false;
+    }
+    dst->pos = src->pos;
+    dst->df_injected = src->df_injected;
+    dst->rewindable = false;
+    for (uint32_t k = 0; k < RF_MUSE_SNAPSHOTS; k++) {
+        dst->snaps[k].pos = src->snaps[k].pos;
+    }
+    if (dst->tokens != nullptr && src->tokens != nullptr && src->pos > 0) {
+        memcpy(dst->tokens, src->tokens, (size_t)src->pos * sizeof *dst->tokens);
+    }
+    if (dst->active_seen != nullptr && src->active_seen != nullptr) {
+        memcpy(dst->active_seen, src->active_seen, SEEN_BYTES);
+        memcpy(dst->active_ids, src->active_ids, src->n_active_ids * sizeof *dst->active_ids);
+        dst->n_active_ids = src->n_active_ids;
+        dst->active_scanned = src->active_scanned;
+    }
+    return true;
+}
+
+static bool make_sequence(struct rf_muse_forward *f)
+{
+    struct muse_sequence *q = f->sq;
+    if (muse_dflash_active(f)) {
+        q->tokens = calloc(f->o.max_context, sizeof *q->tokens);
+        q->active_seen = calloc(SEEN_BYTES, 1);
+        if (q->tokens == nullptr || q->active_seen == nullptr) {
+            return false;
+        }
+    }
+    if (!RF_HIP_CHECK(hipMalloc(&q->state_block, f->state_bytes))) {
+        return false;
+    }
+    struct rf_carver state = {.base = q->state_block};
+    carve_state(f, q, &state);
+    q->ok = true;
+    if (!rf_muse_ensure_kv(f, initial_kv_cap(f->o.max_context))) {
+        return false;
+    }
+    if (f->o.snapshot) {
+        if (!RF_HIP_CHECK(hipMalloc(&q->snap_block, f->snap_bytes))) {
+            return false;
+        }
+        struct rf_carver snap = {.base = q->snap_block};
+        carve_snapshots(f, q, &snap);
+    }
+    return rf_muse_forward_reset(f);
+}
+
+bool rf_muse_forward_create(const struct rf_muse_model *model,
+                            const struct rf_muse_forward_options *options,
+                            struct rf_muse_forward **out)
+{
+    *out = nullptr;
+    if (model == nullptr || options == nullptr || options->max_context == 0 ||
+        (options->drafter && model->dflash == nullptr)) {
+        return false;
+    }
+    struct rf_muse_forward *f = calloc(1, sizeof *f);
+    if (f == nullptr) {
+        return false;
+    }
+    f->m = model;
+    f->o = *options;
+    f->global_kps = pick_global_kps(options->max_context);
+    const uint32_t swa_splits =
+        (RF_MUSE_SWA_WINDOW - 1 + RF_MUSE_BATCH_MAX - 1 + MUSE_SWA_KPS - 1) / MUSE_SWA_KPS + 1;
+    const uint32_t glob_splits = (options->max_context - 1) / f->global_kps + 1;
+    f->max_splits = swa_splits > glob_splits ? swa_splits : glob_splits;
+
+    f->n_seqs = options->sequences > 0 ? options->sequences : 1;
+    f->seqs = calloc(f->n_seqs, sizeof *f->seqs);
+    f->host_embd = calloc((size_t)MUSE_PREFILL * MUSE_HIDDEN, sizeof(float));
+    if (f->seqs == nullptr || f->host_embd == nullptr) {
+        rf_muse_forward_free(f);
+        return false;
+    }
+    f->sq = &f->seqs[0];
+
+    struct rf_carver state = {0};
+    carve_state(f, f->sq, &state);
+    f->state_bytes = state.used;
+    if (options->snapshot) {
+        struct rf_carver snap = {0};
+        carve_snapshots(f, f->sq, &snap);
+        f->snap_bytes = snap.used;
+    }
+    struct rf_carver scratch = {0};
+    carve_scratch(f, &scratch);
+
+    bool ok = RF_HIP_CHECK(hipStreamCreate(&f->stream));
+    f->stream_made = ok;
+    ok = ok && RF_HIP_CHECK(hipMalloc(&f->scratch_block, scratch.used));
+    if (ok) {
+        scratch = (struct rf_carver){.base = f->scratch_block};
+        carve_scratch(f, &scratch);
+    }
+    for (uint32_t i = 0; i < f->n_seqs && ok; i++) {
+        f->sq = &f->seqs[i];
+        ok = make_sequence(f);
+    }
+    f->sq = &f->seqs[0];
+    if (!ok) {
+        rf_muse_forward_free(f);
+        return false;
+    }
+    *out = f;
+    return true;
+}
+
+void rf_muse_forward_free(struct rf_muse_forward *f)
+{
+    if (f == nullptr) {
+        return;
+    }
+    if (f->seqs != nullptr) {
+        for (uint32_t i = 0; i < f->n_seqs; i++) {
+            struct muse_sequence *q = &f->seqs[i];
+            if (q->state_block != nullptr) {
+                (void)RF_HIP_CHECK(hipFree(q->state_block));
+            }
+            if (q->kv_block != nullptr) {
+                (void)RF_HIP_CHECK(hipFree(q->kv_block));
+            }
+            if (q->snap_block != nullptr) {
+                (void)RF_HIP_CHECK(hipFree(q->snap_block));
+            }
+            free(q->tokens);
+            free(q->active_seen);
+        }
+    }
+    if (f->scratch_block != nullptr) {
+        (void)RF_HIP_CHECK(hipFree(f->scratch_block));
+    }
+    if (f->stream_made) {
+        (void)RF_HIP_CHECK(hipStreamDestroy(f->stream));
+    }
+    free(f->host_embd);
+    free(f->seqs);
+    free(f);
+}
+
+bool rf_muse_forward_use(struct rf_muse_forward *f, uint32_t sequence)
+{
+    if (sequence >= f->n_seqs) {
+        return false;
+    }
+    f->sq = &f->seqs[sequence];
+    return true;
+}
+
+uint32_t rf_muse_forward_sequences(const struct rf_muse_forward *f)
+{
+    return f->n_seqs;
+}
