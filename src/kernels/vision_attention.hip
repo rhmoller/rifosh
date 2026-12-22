@@ -313,6 +313,8 @@ extern "C" hipError_t rf_vision_attention(const struct rf_vision_attention_args 
         return launch_vision_attention<64, 8, 2, 64>(a, stream);
     case 80:
         return launch_vision_attention<80, 8, 2, 64>(a, stream);
+    case 96:
+        return launch_vision_attention<96, 8, 1, 64>(a, stream);
     case 128:
         return launch_vision_attention<128, 8, 1, 64>(a, stream);
     default:

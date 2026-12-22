@@ -23,7 +23,7 @@ extern "C" {
  *
  * q16, k16, v16  tokens x heads x dim f16 values (row-major), 16-byte aligned.
  * tokens         > 0; heads > 0.
- * dim            head dimension: 64, 80 (for 72 padded to 80), or 128.
+ * dim            head dimension: 64, 80 (for 72 padded to 80), 96, or 128.
  * scale          logit scale (typically 1 / sqrt(d_head)).
  * out            optional f32 output (tokens x heads x dim).
  * out16          optional f16 output (tokens x heads x dim). At least one of out, out16 must

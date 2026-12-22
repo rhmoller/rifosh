@@ -273,6 +273,8 @@ RF_TEST(vision_attention_matches_reference)
     check_attention(131, 2, 64, 13);
     check_attention(17, 3, 80, 20);
     check_attention(129, 2, 80, 21);
+    check_attention(17, 4, 96, 25);
+    check_attention(131, 2, 96, 26);
     check_attention(1, 2, 128, 30);
     check_attention(63, 3, 128, 31);
     check_attention(64, 2, 128, 32);
