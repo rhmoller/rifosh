@@ -15,6 +15,7 @@
 #include "rf_muse_ops.h"
 #include "rf_ops.h"
 #include "rf_quant.h"
+#include "rf_sample.h"
 
 #include <hip/hip_runtime_api.h>
 
@@ -719,14 +720,34 @@ bool rf_muse_forward_rewind(struct rf_muse_forward *f, uint32_t keep)
     return true;
 }
 
+static bool muse_draft_args_ok(const struct rf_muse_forward *f, int32_t next, uint32_t n,
+                               float p_min, const int32_t *drafts, const uint32_t *made)
+{
+    return f != nullptr && f->sq->ok && muse_dflash_active(f) && f->sq->pos > 0 && next >= 0 &&
+           next < MUSE_VOCAB && n > 0 && n <= RF_MUSE_DRAFT_MAX && drafts != nullptr &&
+           made != nullptr && (p_min >= 0.0f && p_min <= 1.0f);
+}
+
 bool rf_muse_forward_draft(struct rf_muse_forward *f, int32_t next, uint32_t n, float p_min,
                            int32_t *drafts, uint32_t *made)
 {
-    if (f == nullptr || !f->sq->ok || !muse_dflash_active(f) || f->sq->pos == 0 || next < 0 ||
-        next >= MUSE_VOCAB || n == 0 || n > RF_MUSE_DRAFT_MAX || drafts == nullptr ||
-        made == nullptr || !(p_min >= 0.0f && p_min <= 1.0f)) {
+    if (!muse_draft_args_ok(f, next, n, p_min, drafts, made)) {
         return false;
     }
     *made = 0;
-    return rf_muse_dflash_draft(f, next, n, p_min, drafts, made);
+    return rf_muse_dflash_draft(f, next, n, p_min, nullptr, nullptr, nullptr, drafts, nullptr,
+                                made);
+}
+
+bool rf_muse_forward_draft_sample(struct rf_muse_forward *f, int32_t next, uint32_t n, float p_min,
+                                  const struct rf_sample_params *sp, rf_uniform_fn uniform,
+                                  void *rng_ctx, int32_t *drafts, struct rf_draft_dist *dists,
+                                  uint32_t *made)
+{
+    if (!muse_draft_args_ok(f, next, n, p_min, drafts, made) || sp == nullptr ||
+        uniform == nullptr || dists == nullptr) {
+        return false;
+    }
+    *made = 0;
+    return rf_muse_dflash_draft(f, next, n, p_min, sp, uniform, rng_ctx, drafts, dists, made);
 }

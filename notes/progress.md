@@ -779,6 +779,14 @@ launches a token), is kept in [the entry](2026-12-11-architecture-leftovers.md#4
   `docs/architecture.md`, `src/rf_chat.h`, `src/main.c` usage text, and `CMakeLists.txt` with
   Muse Glimmer 1.5, video, DSA, `n_draft_max = 15`, and `32 MiB` default `max_body`.
   [Entry](2026-12-22-quick-wins.md).
+- **Lossless speculative rejection sampling for DFlash-2 (Muse Glimmer 1.5 & Qwen4)**: added
+  16-candidate Leviathan/Chen rejection sampling (`rf_sample_verify` in `src/rf_sample.{h,c}`,
+  `rf_dflash_walk_sample` in `src/rf_dflash_walk.{h,c}`, `draft_sample`/`verify` hooks in
+  `src/rf_spec.{h,c}`, wired into Muse Glimmer 1.5, Qwen4 DFlash-2, and `rf_server.c`) with
+  zero GPU kernel changes. Measured on Muse Glimmer 1.5 (`temp=1.0, top_p=0.95, top_k=64`,
+  `release`, 2026-12-22): `thinking_temp1` `20.9 → 26.2 tok/s` (`+25.4%`, 89% of greedy),
+  `code_temp1` `41.4 → 57.3 tok/s` (`+38.4%`, reasoning `21.4 → 28.9 tok/s`).
+  [Entry](2026-12-22-rejection-sampling.md).
 
 ## Next
 

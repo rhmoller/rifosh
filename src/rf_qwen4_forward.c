@@ -12,6 +12,7 @@
 #include "rf_quant.h"
 #include "rf_qwen4.h"
 #include "rf_qwen4_ops.h"
+#include "rf_sample.h"
 #include "rf_weight.h"
 
 #include <hip/hip_runtime_api.h>
@@ -1482,7 +1483,8 @@ bool rf_qwen4_forward_draft(struct rf_qwen4_forward *f, int32_t next, uint32_t n
         return false;
     }
     if (dflash_drafts(f)) {
-        return rf_qwen4_dflash_draft(f, next, n, p_min, drafts, made);
+        return rf_qwen4_dflash_draft(f, next, n, p_min, nullptr, nullptr, nullptr, drafts, nullptr,
+                                     made);
     }
     /* next and the drafts must fit in the caches, in the batch that checks them */
     const uint32_t room = f->sq->pos < f->o.max_context ? f->o.max_context - f->sq->pos - 1 : 0;
@@ -1538,4 +1540,22 @@ bool rf_qwen4_forward_draft(struct rf_qwen4_forward *f, int32_t next, uint32_t n
         f->sq->mpos = f->sq->pos + 1;
     }
     return f->sq->ok;
+}
+
+bool rf_qwen4_forward_has_dflash(const struct rf_qwen4_forward *f)
+{
+    return f != nullptr && dflash_drafts(f);
+}
+
+bool rf_qwen4_forward_draft_sample(struct rf_qwen4_forward *f, int32_t next, uint32_t n,
+                                   float p_min, const struct rf_sample_params *sp,
+                                   rf_uniform_fn uniform, void *rng_ctx, int32_t *drafts,
+                                   struct rf_draft_dist *dists, uint32_t *made)
+{
+    if (drafts == nullptr || made == nullptr || sp == nullptr || uniform == nullptr ||
+        dists == nullptr || !draft_args_ok(f, next, n, p_min) || !dflash_drafts(f)) {
+        return false;
+    }
+    *made = 0;
+    return rf_qwen4_dflash_draft(f, next, n, p_min, sp, uniform, rng_ctx, drafts, dists, made);
 }

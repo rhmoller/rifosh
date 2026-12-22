@@ -6,6 +6,7 @@
  */
 
 #include "rf_lookup.h"
+#include "rf_sample.h"
 #include "rf_spec.h"
 #include "rf_test.h"
 
@@ -607,4 +608,177 @@ RF_TEST(invalid_token_from_pick_or_greedy_fails_without_emitting)
     struct rf_spec_stats st3 = {0};
     RF_CHECK(!rf_spec_run(&m3, prompt, PROMPT, STEPS, 3, 0.0f, nullptr, collect, &got3, &st3));
     RF_CHECK_UINT_EQ(got3.n, 0);
+}
+
+/* Rejection-sampling harness: a uniform 4-token target distribution (0..3) where greedy
+ * exact-match accepts only ~25% of drafts, while an exact sampled drafter accepts 100%. */
+struct rej_model {
+    uint32_t pos;
+    uint32_t draft_calls;
+    bool mismatch; /* when true, drafter skews heavily away from target */
+};
+
+static void fill_uniform4(float *logits)
+{
+    for (int i = 0; i < VOCAB; i++) {
+        logits[i] = i < 4 ? 0.0f : -1e9f;
+    }
+}
+
+static bool rej_prompt(void *ctx, const int32_t *tokens, size_t n, float *logits, int32_t *next)
+{
+    (void)tokens;
+    struct rej_model *r = ctx;
+    r->pos += (uint32_t)n;
+    if (logits != nullptr) {
+        fill_uniform4(logits);
+    }
+    if (next != nullptr) {
+        *next = 0;
+    }
+    return true;
+}
+
+static bool rej_batch(void *ctx, const int32_t *tokens, uint32_t n, float *logits, int32_t *picks)
+{
+    (void)tokens;
+    struct rej_model *r = ctx;
+    r->pos += n;
+    for (uint32_t i = 0; i < n; i++) {
+        if (logits != nullptr) {
+            fill_uniform4(logits + (size_t)i * VOCAB);
+        }
+        if (picks != nullptr) {
+            picks[i] = 0;
+        }
+    }
+    return true;
+}
+
+static bool rej_keep(void *ctx, uint32_t kept, uint32_t n)
+{
+    struct rej_model *r = ctx;
+    r->pos -= n - kept;
+    return true;
+}
+
+static bool rej_draft_sample(void *ctx, int32_t next, uint32_t most, float p_min,
+                             const struct rf_sample_params *sp, rf_uniform_fn uniform,
+                             void *rng_ctx, int32_t *drafts, struct rf_draft_dist *dists,
+                             uint32_t *made)
+{
+    (void)next;
+    (void)p_min;
+    (void)sp;
+    struct rej_model *r = ctx;
+    r->draft_calls++;
+    const float probs[4] = {r->mismatch ? 0.85f : 0.25f, r->mismatch ? 0.05f : 0.25f,
+                            r->mismatch ? 0.05f : 0.25f, r->mismatch ? 0.05f : 0.25f};
+    for (uint32_t i = 0; i < most; i++) {
+        dists[i] = (struct rf_draft_dist){
+            .ids = {0, 1, 2, 3}, .probs = {probs[0], probs[1], probs[2], probs[3]}, .count = 4};
+        const double u = uniform(rng_ctx);
+        double cum = 0.0;
+        int32_t pick_id = 3;
+        for (int c = 0; c < 4; c++) {
+            cum += (double)probs[c];
+            if (u < cum) {
+                pick_id = c;
+                break;
+            }
+        }
+        drafts[i] = pick_id;
+    }
+    *made = most;
+    return true;
+}
+
+static int32_t rej_pick(void *ctx, float *logits)
+{
+    return rf_sample(ctx, logits);
+}
+
+static int32_t rej_verify(void *ctx, float *logits, int32_t draft, const struct rf_draft_dist *q,
+                          bool *accepted)
+{
+    return rf_sample_verify(ctx, logits, draft, q, accepted);
+}
+
+static double rej_uniform(void *ctx)
+{
+    return rf_sampler_uniform(ctx);
+}
+
+RF_TEST(rejection_sampling_loop_accepts_exact_drafter_and_preserves_target_distribution)
+{
+    float logits[RF_SPEC_BATCH_MAX * VOCAB] = {0};
+    const struct rf_sample_params sp = {.temperature = 1.0f, .top_p = 1.0f};
+
+    /* 1. Exact drafter (q == p on uniform 4-token target): 100% of drafts accepted across
+     * multiple rounds, and final model position is prompt + steps - 1. */
+    struct rej_model r1 = {0};
+    const struct rf_spec_model m1 = {.ctx = &r1,
+                                     .vocab = VOCAB,
+                                     .n_draft_max = 7,
+                                     .cheap_verify = true,
+                                     .prompt = rej_prompt,
+                                     .draft_sample = rej_draft_sample,
+                                     .batch = rej_batch,
+                                     .keep = rej_keep};
+    struct rf_sampler s1 = {0};
+    RF_REQUIRE(rf_sampler_init(&s1, VOCAB, sp, 77));
+    const struct rf_spec_sampler ss1 = {.pick = rej_pick,
+                                        .verify = rej_verify,
+                                        .uniform = rej_uniform,
+                                        .p = sp,
+                                        .ctx = &s1,
+                                        .logits = logits};
+    struct collected g1 = {.stop_after = never};
+    struct rf_spec_stats st1 = {0};
+    RF_REQUIRE(rf_spec_run(&m1, prompt, PROMPT, 32, 7, 0.0f, &ss1, collect, &g1, &st1));
+    RF_CHECK_UINT_EQ(g1.n, 32);
+    RF_CHECK_UINT_EQ(st1.accepted, st1.drafted);
+    RF_CHECK(st1.drafted >= 24);
+    RF_CHECK_UINT_EQ(r1.pos, PROMPT + 31);
+    rf_sampler_free(&s1);
+
+    /* 2. Skewed drafter (85% on token 0 vs uniform 25% target): rejection + residual sampling
+     * still produces exact uniform 25% frequencies across 4000 emitted tokens (in 100 runs of 40)
+     * and keeps model position exact. */
+    uint32_t hist[4] = {0};
+    struct rf_sampler s2 = {0};
+    RF_REQUIRE(rf_sampler_init(&s2, VOCAB, sp, 101));
+    const struct rf_spec_sampler ss2 = {.pick = rej_pick,
+                                        .verify = rej_verify,
+                                        .uniform = rej_uniform,
+                                        .p = sp,
+                                        .ctx = &s2,
+                                        .logits = logits};
+    for (int run = 0; run < 100; run++) {
+        struct rej_model r2 = {.mismatch = true};
+        const struct rf_spec_model m2 = {.ctx = &r2,
+                                         .vocab = VOCAB,
+                                         .n_draft_max = 7,
+                                         .cheap_verify = true,
+                                         .prompt = rej_prompt,
+                                         .draft_sample = rej_draft_sample,
+                                         .batch = rej_batch,
+                                         .keep = rej_keep};
+        struct collected g2 = {.stop_after = never};
+        struct rf_spec_stats st2 = {0};
+        RF_REQUIRE(rf_spec_run(&m2, prompt, PROMPT, 40, 7, 0.0f, &ss2, collect, &g2, &st2));
+        RF_CHECK_UINT_EQ(g2.n, 40);
+        RF_CHECK_UINT_EQ(r2.pos, PROMPT + 39);
+        for (uint32_t i = 0; i < g2.n; i++) {
+            RF_REQUIRE(g2.tokens[i] >= 0 && g2.tokens[i] < 4);
+            if (g2.tokens[i] >= 0 && g2.tokens[i] < 4) {
+                hist[g2.tokens[i]]++;
+            }
+        }
+    }
+    for (int c = 0; c < 4; c++) {
+        const double p_got = (double)hist[c] / 4000.0;
+        RF_CHECK(fabs(p_got - 0.25) < 0.03);
+    }
+    rf_sampler_free(&s2);
 }

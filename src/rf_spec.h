@@ -12,6 +12,8 @@
  * rf_inkling_spec.h and rf_qwen4_spec.h give it theirs.
  */
 
+#include "rf_sample.h"
+
 #include <stddef.h>
 #include <stdint.h>
 
@@ -22,13 +24,24 @@ typedef bool (*rf_emit_fn)(void *ctx, int32_t token);
  * returns a value outside [0, vocab) to fail the run (e.g. non-finite logits). */
 typedef int32_t (*rf_pick_fn)(void *ctx, float *logits);
 
+/* Verifies a sampled draft token against its sparse draft distribution `q` via lossless
+ * rejection sampling; returns the accepted draft or a residual replacement token (outside
+ * [0, vocab) on error) and sets *accepted accordingly. */
+typedef int32_t (*rf_verify_fn)(void *ctx, float *logits, int32_t draft,
+                                const struct rf_draft_dist *q, bool *accepted);
+
 /*
  * A sampler in the greedy pick's place, for drafting while sampling: `pick` is called once for
- * each token emitted, in their order, as plain sampled decoding calls its sampler. logits is
- * scratch for a round's rows: as many times the vocabulary as a batch has tokens.
+ * each token emitted (or bonus token after all drafts are accepted). When `verify` and `uniform`
+ * are also provided and the model exposes `draft_sample`, rf_spec_run uses lossless speculative
+ * rejection sampling instead of exact-match verification. logits is scratch for a round's rows:
+ * as many times the vocabulary as a batch has tokens.
  */
 struct rf_spec_sampler {
     rf_pick_fn pick;
+    rf_verify_fn verify;       /* optional: lossless rejection sampling (null -> exact match) */
+    rf_uniform_fn uniform;     /* optional: draft RNG in [0, 1) when verify != null */
+    struct rf_sample_params p; /* target sampling params for shaping draft distributions */
     void *ctx;
     float *logits;
 };
@@ -84,6 +97,13 @@ struct rf_spec_model {
      * lookup-only drafting (rf_lookup). */
     bool (*draft)(void *ctx, int32_t next, uint32_t most, float p_min, int32_t *drafts,
                   uint32_t *made);
+
+    /* Optional sampled drafter for lossless rejection sampling: proposes up to `most` drafts
+     * sampled from its distribution shaped by `sp`, writing each position's sparse distribution
+     * to `dists[0..*made)`. Null falls back to `draft` with exact-match verification. */
+    bool (*draft_sample)(void *ctx, int32_t next, uint32_t most, float p_min,
+                         const struct rf_sample_params *sp, rf_uniform_fn uniform, void *rng_ctx,
+                         int32_t *drafts, struct rf_draft_dist *dists, uint32_t *made);
 
     /* n tokens (1 to RF_SPEC_BATCH_MAX) at the next positions; each one's logits (n x vocab
      * floats) or most likely next token out, whichever is not null. Each token must get the

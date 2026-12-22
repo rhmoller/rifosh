@@ -327,7 +327,7 @@ static bool unfiltered(const struct rf_sampler *s)
  * the gather: it weighs only the few it keeps.) The total is summed in LANES running sums, the
  * draw's search in order; the two differ only by the sums' rounding, as before.
  */
-static int32_t draw_unfiltered(struct rf_sampler *s, const float *logits, float max, double u01)
+static double weigh_unfiltered(struct rf_sampler *s, const float *logits, float max)
 {
     const uint32_t n = s->n_vocab;
     const double t = (double)s->p.temperature;
@@ -349,10 +349,15 @@ static int32_t draw_unfiltered(struct rf_sampler *s, const float *logits, float 
     for (uint32_t j = 0; j < LANES; j++) {
         z += lane[j];
     }
+    return z;
+}
+
+static int32_t pick_weighted_array(const double *w, uint32_t n, double z, double u01)
+{
     const double u = u01 * z;
     double cum = 0.0;
     uint32_t last = 0; /* the last token weighed, if rounding takes the draw past them all */
-    for (i = 0; i < n; i++) {
+    for (uint32_t i = 0; i < n; i++) {
         if (w[i] > 0.0) {
             cum += w[i];
             last = i;
@@ -362,6 +367,12 @@ static int32_t draw_unfiltered(struct rf_sampler *s, const float *logits, float 
         }
     }
     return (int32_t)last;
+}
+
+static int32_t draw_unfiltered(struct rf_sampler *s, const float *logits, float max, double u01)
+{
+    const double z = weigh_unfiltered(s, logits, max);
+    return pick_weighted_array(s->weights, s->n_vocab, z, u01);
 }
 
 /*
@@ -435,4 +446,139 @@ int32_t rf_sample(struct rf_sampler *s, float *logits)
         }
     }
     return s->cand[n - 1].id;
+}
+
+static double draft_prob(const struct rf_draft_dist *q, int32_t id)
+{
+    double sum = 0.0;
+    const uint32_t n = q->count <= RF_DRAFT_DIST_MAX ? q->count : RF_DRAFT_DIST_MAX;
+    for (uint32_t i = 0; i < n; i++) {
+        if (q->ids[i] == id && q->probs[i] > 0.0f) {
+            sum += (double)q->probs[i];
+        }
+    }
+    return sum;
+}
+
+static int32_t pick_cand_weights(const struct rf_sample_candidate *cand, const double *w,
+                                 uint32_t n, double z, double u01)
+{
+    const double u = u01 * z;
+    double cum = 0.0;
+    uint32_t last = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        if (w[i] > 0.0) {
+            cum += w[i];
+            last = i;
+            if (u < cum) {
+                return cand[i].id;
+            }
+        }
+    }
+    return cand[last].id;
+}
+
+static int32_t verify_unfiltered(struct rf_sampler *s, const float *logits, float max, int32_t best,
+                                 int32_t draft, const struct rf_draft_dist *q, double q_draft,
+                                 bool *accepted)
+{
+    const double z = weigh_unfiltered(s, logits, max);
+    if (!(z > 0.0)) {
+        *accepted = draft == best;
+        return best;
+    }
+    const double p_draft = draft >= 0 && (uint32_t)draft < s->n_vocab ? s->weights[draft] / z : 0.0;
+    const double u = rf_sampler_uniform(s);
+    if (p_draft > 0.0 && q_draft > 0.0 && (p_draft >= q_draft || u * q_draft < p_draft)) {
+        *accepted = true;
+        return draft;
+    }
+    *accepted = false;
+    double z_res = z;
+    const uint32_t qn = q->count <= RF_DRAFT_DIST_MAX ? q->count : RF_DRAFT_DIST_MAX;
+    for (uint32_t c = 0; c < qn; c++) {
+        const int32_t id = q->ids[c];
+        if (id < 0 || (uint32_t)id >= s->n_vocab || !(q->probs[c] > 0.0f)) {
+            continue;
+        }
+        const double sub = (double)q->probs[c] * z;
+        const double cur = s->weights[id];
+        const double cut = cur < sub ? cur : sub;
+        s->weights[id] = cur - cut;
+        z_res -= cut;
+    }
+    const double u2 = rf_sampler_uniform(s);
+    if (z_res > 1e-15 * z) {
+        return pick_weighted_array(s->weights, s->n_vocab, z_res, u2);
+    }
+    return draw_unfiltered(s, logits, max, u2);
+}
+
+static int32_t verify_filtered(struct rf_sampler *s, const float *logits, float max, int32_t best,
+                               int32_t draft, const struct rf_draft_dist *q, double q_draft,
+                               bool *accepted)
+{
+    const uint32_t n = candidates(s, logits, max);
+    if (n <= 1) {
+        const int32_t only = n == 1 ? s->cand[0].id : best;
+        *accepted = draft == only && q_draft > 0.0;
+        return only;
+    }
+    weigh(s->weights, s->cand, n, max, (double)s->p.temperature);
+    double z = 0.0;
+    double p_draft = 0.0;
+    for (uint32_t i = 0; i < n; i++) {
+        z += s->weights[i];
+        if (s->cand[i].id == draft) {
+            p_draft = s->weights[i];
+        }
+    }
+    if (!(z > 0.0)) {
+        *accepted = draft == best;
+        return best;
+    }
+    p_draft /= z;
+    const double u = rf_sampler_uniform(s);
+    if (p_draft > 0.0 && q_draft > 0.0 && (p_draft >= q_draft || u * q_draft < p_draft)) {
+        *accepted = true;
+        return draft;
+    }
+    *accepted = false;
+    double z_res = 0.0;
+    for (uint32_t i = 0; i < n; i++) {
+        const double pi = s->weights[i] / z;
+        const double qi = draft_prob(q, s->cand[i].id);
+        const double ri = pi > qi ? pi - qi : 0.0;
+        s->weights[i] = ri;
+        z_res += ri;
+    }
+    const double u2 = rf_sampler_uniform(s);
+    if (z_res > 1e-15) {
+        return pick_cand_weights(s->cand, s->weights, n, z_res, u2);
+    }
+    weigh(s->weights, s->cand, n, max, (double)s->p.temperature);
+    return pick_cand_weights(s->cand, s->weights, n, z, u2);
+}
+
+int32_t rf_sample_verify(struct rf_sampler *s, float *logits, int32_t draft,
+                         const struct rf_draft_dist *q, bool *accepted)
+{
+    *accepted = false;
+    if (q == nullptr || q->count == 0) {
+        const int32_t tok = rf_sample(s, logits);
+        *accepted = tok == draft;
+        return tok;
+    }
+    penalize(s, logits);
+    const int32_t best = argmax(logits, s->n_vocab);
+    if (s->p.temperature <= 0.0f) {
+        *accepted = draft == best;
+        return best;
+    }
+    const float max = logits[best];
+    const double q_draft = draft_prob(q, draft);
+    if (unfiltered(s)) {
+        return verify_unfiltered(s, logits, max, best, draft, q, q_draft, accepted);
+    }
+    return verify_filtered(s, logits, max, best, draft, q, q_draft, accepted);
 }

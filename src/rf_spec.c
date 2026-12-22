@@ -1,6 +1,7 @@
 #include "rf_spec.h"
 
 #include "rf_lookup.h"
+#include "rf_sample.h"
 
 #include <math.h>
 #include <stddef.h>
@@ -77,9 +78,11 @@ static void sampled_observe(struct sampled_policy *p, uint32_t accepted)
 /* A round's batch: next, then its drafts. */
 struct spec_round {
     int32_t batch[RF_SPEC_BATCH_MAX];
+    struct rf_draft_dist dists[RF_SPEC_BATCH_MAX];
     uint32_t drafts;
     uint32_t accepted; /* drafts emitted */
     bool from_lookup;
+    bool has_dists;
     bool stop;
 };
 
@@ -117,12 +120,22 @@ static bool verify(const struct spec_run *run, struct spec_round *r, uint32_t le
     }
     r->accepted = 0;
     r->stop = false;
+    const bool reject_sample = sampled && r->has_dists && run->sampler->verify != nullptr;
     while (!r->stop) {
-        const int32_t token = token_after(run, picks, r->accepted);
+        int32_t token = -1;
+        bool accept = false;
+        if (reject_sample && r->accepted < r->drafts) {
+            float *row = run->sampler->logits + (size_t)r->accepted * m->vocab;
+            token = run->sampler->verify(run->sampler->ctx, row, r->batch[r->accepted + 1],
+                                         &r->dists[r->accepted], &accept);
+        } else {
+            token = token_after(run, picks, r->accepted);
+            accept = r->accepted < r->drafts && token == r->batch[r->accepted + 1];
+        }
         if (token < 0 || (size_t)token >= m->vocab) {
             return false;
         }
-        if (r->accepted == r->drafts || token != r->batch[r->accepted + 1]) {
+        if (!accept) {
             *next = token;
             break;
         }
@@ -173,7 +186,9 @@ static bool propose_drafts(const struct spec_run *run, struct draft_state *ds, u
         stats->skipped++;
         return true;
     }
-    const bool has_neural = run->m->draft != nullptr;
+    const bool use_reject = run->sampler != nullptr && run->sampler->verify != nullptr &&
+                            run->sampler->uniform != nullptr && run->m->draft_sample != nullptr;
+    const bool has_neural = use_reject || run->m->draft != nullptr;
     if (run->lookup != nullptr && ds->lookup_skip == 0) {
         const uint32_t min_match = has_neural ? 5U : 3U;
         const uint32_t cap = has_neural ? lookup_most : most;
@@ -199,10 +214,15 @@ static bool propose_drafts(const struct spec_run *run, struct draft_state *ds, u
         return true;
     }
     const uint32_t ask = adapt_sampled ? sampled_cap(&ds->sampled, most) : most;
-    if (!run->m->draft(run->m->ctx, r->batch[0], ask, p_min, r->batch + 1, &r->drafts) ||
-        r->drafts > ask) {
+    const bool ok =
+        use_reject ? run->m->draft_sample(run->m->ctx, r->batch[0], ask, 0.0f, &run->sampler->p,
+                                          run->sampler->uniform, run->sampler->ctx, r->batch + 1,
+                                          r->dists, &r->drafts)
+                   : run->m->draft(run->m->ctx, r->batch[0], ask, p_min, r->batch + 1, &r->drafts);
+    if (!ok || r->drafts > ask) {
         return false;
     }
+    r->has_dists = use_reject && r->drafts > 0;
     rf_spec_backoff_made(&ds->backoff, r->drafts);
     return true;
 }
@@ -216,7 +236,7 @@ static void record_round(const struct spec_run *run, struct draft_state *ds,
     if (r->from_lookup) {
         stats->lookup_drafted += r->drafts;
         stats->lookup_accepted += r->accepted;
-        if (r->accepted == 0 && run->m->draft != nullptr) {
+        if (r->accepted == 0 && (run->m->draft != nullptr || run->m->draft_sample != nullptr)) {
             ds->lookup_skip = 2;
         }
     } else if (run->sampler != nullptr && !run->m->cheap_verify && r->drafts > 0) {
@@ -282,7 +302,8 @@ bool rf_spec_run(const struct rf_spec_model *m, const int32_t *prompt, size_t n_
         return false;
     }
     struct rf_lookup lookup = {0};
-    const bool use_lookup = m->lookup_tokens != nullptr || m->draft == nullptr;
+    const bool use_lookup =
+        m->lookup_tokens != nullptr || (m->draft == nullptr && m->draft_sample == nullptr);
     if (use_lookup) {
         const int32_t *seed = m->lookup_tokens != nullptr ? m->lookup_tokens : prompt;
         const size_t n_seed = m->lookup_tokens != nullptr ? m->n_lookup_tokens : n_prompt;

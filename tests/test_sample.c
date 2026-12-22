@@ -376,3 +376,161 @@ RF_TEST(a_seed_repeats)
     rf_sampler_free(&a);
     rf_sampler_free(&b);
 }
+
+/* Draws a token from a sparse draft distribution q using u01 in [0, 1). */
+static int32_t sample_from_q(const struct rf_draft_dist *q, double u01)
+{
+    const uint32_t n = q->count <= RF_DRAFT_DIST_MAX ? q->count : RF_DRAFT_DIST_MAX;
+    if (n == 0) {
+        return 0;
+    }
+    double cum = 0.0;
+    for (uint32_t i = 0; i < n; i++) {
+        cum += (double)q->probs[i];
+        if (u01 < cum) {
+            return q->ids[i];
+        }
+    }
+    return q->ids[n - 1];
+}
+
+/* Computes exact normalized target probabilities over `logits` (length N) under `p`. */
+static void exact_target_probs(const float *logits, uint32_t n, struct rf_sample_params p,
+                               double *out)
+{
+    struct ref r[16] = {0};
+    for (uint32_t i = 0; i < n; i++) {
+        r[i] = (struct ref){.logit = logits[i], .id = (int32_t)i};
+        out[i] = 0.0;
+    }
+    qsort(r, n, sizeof *r, ref_order);
+    uint32_t m = p.top_k > 0 && p.top_k < n ? p.top_k : n;
+    const float max = r[0].logit;
+    if (p.top_p < 1.0f) {
+        double z = 0.0;
+        for (uint32_t i = 0; i < m; i++) {
+            z += exp((double)(r[i].logit - max));
+        }
+        double cum = 0.0;
+        for (uint32_t i = 0; i < m; i++) {
+            cum += exp((double)(r[i].logit - max)) / z;
+            if (cum >= (double)p.top_p) {
+                m = i + 1;
+                break;
+            }
+        }
+    }
+    if (p.min_p > 0.0f) {
+        const float floor = max + logf(p.min_p);
+        uint32_t keep = 1;
+        while (keep < m && r[keep].logit >= floor) {
+            keep++;
+        }
+        m = keep;
+    }
+    double z = 0.0;
+    for (uint32_t i = 0; i < m; i++) {
+        if (isfinite(r[i].logit)) {
+            out[r[i].id] = exp((double)(r[i].logit - max) / (double)p.temperature);
+            z += out[r[i].id];
+        }
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        out[i] /= z;
+    }
+}
+
+static void check_verify_distribution(const float *logits, uint32_t n, struct rf_sample_params p,
+                                      const struct rf_draft_dist *q, bool expect_all_accept)
+{
+    enum {
+        TRIALS = 80000
+    };
+    double target[16] = {0};
+    exact_target_probs(logits, n, p, target);
+
+    struct rf_sampler s = {0};
+    struct rf_sampler qrng = {0};
+    RF_REQUIRE(rf_sampler_init(&s, n, p, 12345));
+    RF_REQUIRE(rf_sampler_init(&qrng, 1, p, 54321));
+
+    uint32_t counts[16] = {0};
+    uint32_t accepted_n = 0;
+    float work[16];
+    for (int t = 0; t < TRIALS; t++) {
+        const int32_t draft = sample_from_q(q, rf_sampler_uniform(&qrng));
+        memcpy(work, logits, n * sizeof *work);
+        bool acc = false;
+        const int32_t tok = rf_sample_verify(&s, work, draft, q, &acc);
+        RF_REQUIRE(tok >= 0 && (uint32_t)tok < n);
+        if (tok >= 0 && (uint32_t)tok < n) {
+            counts[tok]++;
+        }
+        if (acc) {
+            RF_CHECK_INT_EQ(tok, draft);
+            accepted_n++;
+        }
+    }
+    if (expect_all_accept) {
+        RF_CHECK_UINT_EQ(accepted_n, TRIALS);
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        const double got = (double)counts[i] / (double)TRIALS;
+        if (target[i] == 0.0) {
+            RF_CHECK_UINT_EQ(counts[i], 0);
+        } else {
+            const double se = sqrt(target[i] * (1.0 - target[i]) / (double)TRIALS);
+            const double tol = 4.5 * se + 1e-4;
+            RF_CHECK(fabs(got - target[i]) <= tol);
+        }
+    }
+    rf_sampler_free(&s);
+    rf_sampler_free(&qrng);
+}
+
+RF_TEST(verify_rejection_sampling_is_lossless)
+{
+    /* High-entropy 8-token distribution where greedy exact-match would accept only ~25%. */
+    const float logits[8] = {2.0f, 1.8f, 1.5f, 1.0f, 0.5f, 0.0f, -0.5f, -1.0f};
+    const struct rf_sample_params unfilt = {.temperature = 1.0f, .top_p = 1.0f};
+    const struct rf_sample_params filt = {.temperature = 1.0f, .top_p = 0.9f, .top_k = 5};
+
+    /* 1. Exact drafter (q == p): 100% acceptance and exact marginal distribution. */
+    double p_unfilt[16] = {0};
+    exact_target_probs(logits, 8, unfilt, p_unfilt);
+    struct rf_draft_dist q_exact = {.count = 8};
+    for (uint32_t i = 0; i < 8; i++) {
+        q_exact.ids[i] = (int32_t)i;
+        q_exact.probs[i] = (float)p_unfilt[i];
+    }
+    check_verify_distribution(logits, 8, unfilt, &q_exact, true);
+
+    /* 2. Skewed sparse drafter missing tail tokens (only 4 of 8 tokens in q): both unfiltered
+     * and filtered (top_k=5, top_p=0.9) recover exact target distribution p. */
+    const struct rf_draft_dist q_skew = {
+        .ids = {0, 1, 2, 7},
+        .probs = {0.10f, 0.50f, 0.25f, 0.15f},
+        .count = 4,
+    };
+    check_verify_distribution(logits, 8, unfilt, &q_skew, false);
+    check_verify_distribution(logits, 8, filt, &q_skew, false);
+
+    /* 3. Constrained logits (-INFINITY on tokens 0 and 1, which q heavily proposes): masked
+     * tokens are never accepted or emitted, and surviving tokens follow exact p. */
+    const float masked[8] = {-INFINITY, -INFINITY, 1.5f, 1.0f, 0.5f, 0.0f, -0.5f, -1.0f};
+    check_verify_distribution(masked, 8, unfilt, &q_skew, false);
+    check_verify_distribution(masked, 8, filt, &q_skew, false);
+
+    /* 4. Greedy mode & null/empty q fallback. */
+    struct rf_sampler sg = {0};
+    RF_REQUIRE(rf_sampler_init(&sg, 8, (struct rf_sample_params){.temperature = 0.0f}, 1));
+    float work[8];
+    memcpy(work, logits, sizeof work);
+    bool acc = false;
+    RF_CHECK_INT_EQ(rf_sample_verify(&sg, work, 0, &q_skew, &acc), 0);
+    RF_CHECK(acc);
+    memcpy(work, logits, sizeof work);
+    RF_CHECK_INT_EQ(rf_sample_verify(&sg, work, 3, &q_skew, &acc), 0);
+    RF_CHECK(!acc);
+    rf_sampler_free(&sg);
+}

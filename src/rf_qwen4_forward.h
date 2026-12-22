@@ -17,6 +17,7 @@
  */
 
 #include "rf_qwen4.h"
+#include "rf_sample.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -186,6 +187,15 @@ enum {
  */
 [[nodiscard]] bool rf_qwen4_forward_draft(struct rf_qwen4_forward *f, int32_t next, uint32_t n,
                                           float p_min, int32_t *drafts, uint32_t *made);
+
+[[nodiscard]] bool rf_qwen4_forward_has_dflash(const struct rf_qwen4_forward *f);
+
+[[nodiscard]] bool rf_qwen4_forward_draft_sample(struct rf_qwen4_forward *f, int32_t next,
+                                                 uint32_t n, float p_min,
+                                                 const struct rf_sample_params *sp,
+                                                 rf_uniform_fn uniform, void *rng_ctx,
+                                                 int32_t *drafts, struct rf_draft_dist *dists,
+                                                 uint32_t *made);
 
 /* rf_qwen4_forward_batch of one token. */
 [[nodiscard]] bool rf_qwen4_forward_token(struct rf_qwen4_forward *f, int32_t token, float *logits,

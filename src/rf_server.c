@@ -1104,13 +1104,39 @@ static int32_t pick(void *ctx, float *logits)
     return token;
 }
 
+static int32_t verify_draft(void *ctx, float *logits, int32_t draft, const struct rf_draft_dist *q,
+                            bool *accepted)
+{
+    struct generation *g = ctx;
+    if (!logits_finite(logits, g->s->m->e.vocab)) {
+        return -1;
+    }
+    rf_constraint_mask(g->constraint, logits);
+    const int32_t token = rf_sample_verify(&g->sampler, logits, draft, q, accepted);
+    rf_sampler_accept(&g->sampler, token);
+    rf_constraint_accept(g->constraint, token);
+    return token;
+}
+
+static double sampler_uniform(void *ctx)
+{
+    struct generation *g = ctx;
+    return rf_sampler_uniform(&g->sampler);
+}
+
 /* With the drafter: the tokens decode() would give, several a pass where its drafts are right. */
 static bool speculate(struct generation *g, uint32_t from)
 {
     struct server *s = g->s;
     struct rf_spec_stats stats;
     const uint32_t steps = g->max_tokens; /* (generate() has cut it to the context) */
-    const struct rf_spec_sampler sampler = {.pick = pick, .ctx = g, .logits = s->m->logits};
+    const bool reject = g->sampler.p.temperature > 0.0f;
+    const struct rf_spec_sampler sampler = {.pick = pick,
+                                            .verify = reject ? verify_draft : nullptr,
+                                            .uniform = reject ? sampler_uniform : nullptr,
+                                            .p = g->sampler.p,
+                                            .ctx = g,
+                                            .logits = s->m->logits};
     const double start = now();
     const int32_t *prompt = s->m->seq + from;
     const size_t n_prompt = g->n_prompt - from;

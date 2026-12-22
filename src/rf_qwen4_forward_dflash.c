@@ -14,6 +14,7 @@
 #include "rf_qwen4.h"
 #include "rf_qwen4_dflash.h"
 #include "rf_qwen4_ops.h"
+#include "rf_sample.h"
 #include "rf_weight.h"
 
 #include <hip/hip_runtime_api.h>
@@ -273,7 +274,8 @@ static void block(struct rf_qwen4_forward *f, int32_t next, uint32_t rows)
 }
 
 bool rf_qwen4_dflash_draft(struct rf_qwen4_forward *f, int32_t next, uint32_t n, float p_min,
-                           int32_t *drafts, uint32_t *made)
+                           const struct rf_sample_params *sp, rf_uniform_fn uniform, void *rng_ctx,
+                           int32_t *drafts, struct rf_draft_dist *dists, uint32_t *made)
 {
     const struct rf_qwen4_dflash *d = f->m->dflash;
     struct dflash_scratch *s = &f->s.df;
@@ -304,6 +306,9 @@ bool rf_qwen4_dflash_draft(struct rf_qwen4_forward *f, int32_t next, uint32_t n,
                                             .rank = SEL_RANK,
                                             .top_k = TOP_K,
                                             .vocab = RF_QWEN4_VOCAB};
-    *made = rf_dflash_walk(&tables, next, ids, unary, gate, most, p_min, drafts, nullptr);
+    *made = sp != nullptr
+                ? rf_dflash_walk_sample(&tables, next, ids, unary, gate, most, p_min, sp, uniform,
+                                        rng_ctx, drafts, dists)
+                : rf_dflash_walk(&tables, next, ids, unary, gate, most, p_min, drafts, nullptr);
     return true;
 }

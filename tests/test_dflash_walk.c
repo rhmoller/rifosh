@@ -5,6 +5,7 @@
 
 #include "rf_dflash_walk.h"
 #include "rf_quant.h"
+#include "rf_sample.h"
 #include "rf_test.h"
 
 #include <math.h>
@@ -324,5 +325,67 @@ RF_TEST(the_walk_refuses_tables_it_cannot_hold_and_stops_at_nan)
     RF_CHECK_UINT_EQ(rf_dflash_walk(&w->t, w->anchor, w->ids, w->unary, w->gate, WALK_ROWS, 0.0f,
                                     drafts, nullptr),
                      1);
+    free(w);
+}
+
+static double seq_rng(void *ctx)
+{
+    uint32_t *step = ctx;
+    const double u = (double)((*step * 37u + 13u) % 100u) / 100.0;
+    (*step)++;
+    return u;
+}
+
+RF_TEST(sampled_walk_emits_valid_distributions_and_respects_filters)
+{
+    struct rf_gen gen = {.state = 17, .size = 100};
+    struct walk_case *w = zalloc(sizeof *w);
+    do {
+        make_walk_case(&gen, w);
+    } while (w->t.top_k < 4);
+    w->t.softcap = 0.0f;
+
+    int32_t greedy_ids[WALK_ROWS] = {0};
+    const uint32_t n_greedy = rf_dflash_walk(&w->t, w->anchor, w->ids, w->unary, w->gate, WALK_ROWS,
+                                             0.0f, greedy_ids, nullptr);
+    RF_REQUIRE(n_greedy == WALK_ROWS);
+
+    /* Greedy fallback when sp == nullptr or temperature <= 0 produces point-mass dists. */
+    int32_t fb_ids[WALK_ROWS] = {0};
+    struct rf_draft_dist fb_dists[WALK_ROWS] = {0};
+    RF_CHECK_UINT_EQ(rf_dflash_walk_sample(&w->t, w->anchor, w->ids, w->unary, w->gate, WALK_ROWS,
+                                           0.0f, nullptr, nullptr, nullptr, fb_ids, fb_dists),
+                     WALK_ROWS);
+    RF_CHECK_MEM_EQ(fb_ids, greedy_ids, WALK_ROWS * sizeof *fb_ids);
+    for (uint32_t i = 0; i < WALK_ROWS; i++) {
+        RF_CHECK_UINT_EQ(fb_dists[i].count, 1);
+        RF_CHECK_INT_EQ(fb_dists[i].ids[0], greedy_ids[i]);
+        RF_CHECK_NEAR(fb_dists[i].probs[0], 1.0f, 1e-6, 1e-6);
+    }
+
+    /* Sampled walk with top_k=3 and temp=1.0: distributions have <= 3 entries, sum to 1, and
+     * include the sampled draft token with positive probability. */
+    const struct rf_sample_params sp = {.temperature = 1.0f, .top_p = 0.95f, .top_k = 3};
+    uint32_t rng_step = 0;
+    int32_t s_ids[WALK_ROWS] = {0};
+    struct rf_draft_dist s_dists[WALK_ROWS] = {0};
+    const uint32_t n_s =
+        rf_dflash_walk_sample(&w->t, w->anchor, w->ids, w->unary, w->gate, WALK_ROWS, 0.0f, &sp,
+                              seq_rng, &rng_step, s_ids, s_dists);
+    RF_REQUIRE(n_s == WALK_ROWS);
+    for (uint32_t i = 0; i < n_s; i++) {
+        RF_CHECK(s_dists[i].count >= 1 && s_dists[i].count <= 3);
+        double sum = 0.0;
+        bool found = false;
+        for (uint32_t c = 0; c < s_dists[i].count; c++) {
+            RF_CHECK(s_dists[i].probs[c] >= 0.0f);
+            sum += (double)s_dists[i].probs[c];
+            if (s_dists[i].ids[c] == s_ids[i]) {
+                found = true;
+            }
+        }
+        RF_CHECK(found);
+        RF_CHECK_NEAR(sum, 1.0, 1e-5, 1e-5);
+    }
     free(w);
 }

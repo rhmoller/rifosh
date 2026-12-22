@@ -20,6 +20,7 @@
  */
 
 #include "rf_muse.h"
+#include "rf_sample.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -88,5 +89,11 @@ void rf_muse_forward_free(struct rf_muse_forward *f);
 
 [[nodiscard]] bool rf_muse_forward_draft(struct rf_muse_forward *f, int32_t next, uint32_t n,
                                          float p_min, int32_t *drafts, uint32_t *made);
+
+[[nodiscard]] bool rf_muse_forward_draft_sample(struct rf_muse_forward *f, int32_t next, uint32_t n,
+                                                float p_min, const struct rf_sample_params *sp,
+                                                rf_uniform_fn uniform, void *rng_ctx,
+                                                int32_t *drafts, struct rf_draft_dist *dists,
+                                                uint32_t *made);
 
 #endif

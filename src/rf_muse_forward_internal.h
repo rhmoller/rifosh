@@ -177,6 +177,8 @@ void rf_muse_dflash_inject_buf(struct rf_muse_forward *f, float *features, uint3
                                uint32_t n);
 void rf_muse_dflash_flush(struct rf_muse_forward *f);
 [[nodiscard]] bool rf_muse_dflash_draft(struct rf_muse_forward *f, int32_t next, uint32_t n,
-                                        float p_min, int32_t *drafts, uint32_t *made);
+                                        float p_min, const struct rf_sample_params *sp,
+                                        rf_uniform_fn uniform, void *rng_ctx, int32_t *drafts,
+                                        struct rf_draft_dist *dists, uint32_t *made);
 
 #endif

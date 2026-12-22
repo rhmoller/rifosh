@@ -55,7 +55,6 @@ KEPT = {
     "rf_cursor_read_u8": UNIT,
     "rf_http_reason": UNIT,
     "rf_json_string": UNIT,
-    "rf_sampler_uniform": UNIT,
     "rf_round_bf16": UNIT,
     "rf_byte_level_decode": UNIT,
     "rf_spec_backoff_ask": UNIT,

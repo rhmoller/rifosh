@@ -16,6 +16,24 @@
 #include <stddef.h>
 #include <stdint.h>
 
+enum {
+    RF_DRAFT_DIST_MAX = 16 /* max distinct candidate tokens in a sparse draft distribution */
+};
+
+/*
+ * A sparse draft distribution q over at most RF_DRAFT_DIST_MAX distinct token IDs (probabilities
+ * non-negative and summing to <= 1; unlisted tokens have q = 0), used for lossless speculative
+ * rejection sampling (rf_sample_verify).
+ */
+struct rf_draft_dist {
+    int32_t ids[RF_DRAFT_DIST_MAX];
+    float probs[RF_DRAFT_DIST_MAX];
+    uint32_t count;
+};
+
+/* Returns a uniform double in [0, 1) (e.g. rf_sampler_uniform). */
+typedef double (*rf_uniform_fn)(void *ctx);
+
 struct rf_sample_params {
     float temperature;       /* <= 0: greedy */
     float top_p;             /* 1: off */
@@ -56,6 +74,16 @@ bool rf_sampler_greedy(const struct rf_sampler *s);
 
 /* A token from logits (n_vocab of them; changed: the penalties are applied in place). */
 int32_t rf_sample(struct rf_sampler *s, float *logits);
+
+/*
+ * Lossless speculative rejection sampling (Leviathan et al. / Chen et al.) for a draft token
+ * proposed from sparse distribution `q`: accepts `draft` with probability min(1, p(draft) /
+ * q(draft)) and otherwise draws a replacement from norm(max(0, p - q)). The marginal output
+ * distribution is identical to rf_sample(s, logits) for any `q`, including under top-k, top-p,
+ * min-p, penalties, and logit-masked constraints. Sets *accepted to true iff `draft` was kept.
+ */
+[[nodiscard]] int32_t rf_sample_verify(struct rf_sampler *s, float *logits, int32_t draft,
+                                       const struct rf_draft_dist *q, bool *accepted);
 
 /* Records a generated token for the penalties. */
 void rf_sampler_accept(struct rf_sampler *s, int32_t token);

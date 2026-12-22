@@ -21,6 +21,7 @@
 #include "rf_muse_dflash.h"
 #include "rf_muse_ops.h"
 #include "rf_ops.h"
+#include "rf_sample.h"
 
 #include <hip/hip_runtime_api.h>
 
@@ -333,7 +334,8 @@ static void df_project_head(struct rf_muse_forward *f, const float *draft_h, uin
 }
 
 bool rf_muse_dflash_draft(struct rf_muse_forward *f, int32_t next, uint32_t n, float p_min,
-                          int32_t *drafts, uint32_t *made)
+                          const struct rf_sample_params *sp, rf_uniform_fn uniform, void *rng_ctx,
+                          int32_t *drafts, struct rf_draft_dist *dists, uint32_t *made)
 {
     const struct rf_muse_dflash *d = f->m->dflash;
     struct muse_dflash_scratch *s = &f->s.df;
@@ -414,6 +416,9 @@ bool rf_muse_dflash_draft(struct rf_muse_forward *f, int32_t next, uint32_t n, f
         .vocab = MUSE_VOCAB,
         .softcap = d->softcap_post ? d->final_logit_softcap : 0.0f,
     };
-    *made = rf_dflash_walk(&tables, next, ids, unary, gate, n_draft, p_min, drafts, nullptr);
+    *made = sp != nullptr
+                ? rf_dflash_walk_sample(&tables, next, ids, unary, gate, n_draft, p_min, sp,
+                                        uniform, rng_ctx, drafts, dists)
+                : rf_dflash_walk(&tables, next, ids, unary, gate, n_draft, p_min, drafts, nullptr);
     return true;
 }

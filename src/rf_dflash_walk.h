@@ -7,6 +7,7 @@
  */
 
 #include "rf_quant.h"
+#include "rf_sample.h"
 
 #include <stdint.h>
 
@@ -41,5 +42,19 @@ struct rf_dflash_tables {
 [[nodiscard]] uint32_t rf_dflash_walk(const struct rf_dflash_tables *t, int32_t anchor,
                                       const int32_t *ids, const float *unary, const float *gate,
                                       uint32_t rows, float p_min, int32_t *drafts, float *p);
+
+/*
+ * Sampled variant of rf_dflash_walk for lossless speculative rejection sampling: shapes each
+ * position's top_k candidate scores with `sp` (top_k, top_p, min_p, temperature), records the
+ * resulting sparse distribution in dists[i], samples drafts[i] ~ dists[i] using `uniform`, and
+ * conditions position i + 1 on the sampled token. Falls back to greedy argmax with a point-mass
+ * distribution when sp == nullptr or sp->temperature <= 0 or uniform == nullptr.
+ */
+[[nodiscard]] uint32_t rf_dflash_walk_sample(const struct rf_dflash_tables *t, int32_t anchor,
+                                             const int32_t *ids, const float *unary,
+                                             const float *gate, uint32_t rows, float p_min,
+                                             const struct rf_sample_params *sp,
+                                             rf_uniform_fn uniform, void *rng_ctx, int32_t *drafts,
+                                             struct rf_draft_dist *dists);
 
 #endif
