@@ -25,6 +25,12 @@ static bool emit(void *ctx, int32_t token)
     struct generation *g = ctx;
     struct server *s = g->s;
     s->m->seq[g->n_prompt + g->n_generated++] = token;
+    if (g->n_generated == 1) {
+        s->act.state = SRV_STATE_GENERATING;
+        s->act.prefill_done = g->n_prompt;
+        s->act.decode_started = rf_srv_now();
+    }
+    s->act.generated_tokens = g->n_generated;
     if (rf_srv_stopping() || !rf_srv_between_tokens(s)) {
         return false;
     }
@@ -182,17 +188,20 @@ static void save_prefix_to_disk(const struct server *s, struct model *m, uint32_
             n_spans++;
         }
     }
-    struct rf_kvcache_span *spans = n_spans > 0 ? malloc(n_spans * sizeof *spans) : nullptr;
-    if (n_spans > 0 && spans == nullptr) {
-        return;
-    }
+    struct rf_kvcache_span *spans = nullptr;
     size_t k = 0;
-    for (size_t i = 0; i < m->n_req_images && k < n_spans; i++) {
-        if (m->req_images[i].span.start + m->req_images[i].span.count <= pos) {
-            spans[k].start = m->req_images[i].span.start;
-            spans[k].count = m->req_images[i].span.count;
-            memcpy(spans[k].sha256, m->req_images[i].span.sha256, RF_SHA256_BYTES);
-            k++;
+    if (n_spans > 0) {
+        spans = malloc(n_spans * sizeof *spans);
+        if (spans == nullptr) {
+            return;
+        }
+        for (size_t i = 0; i < m->n_req_images && k < n_spans; i++) {
+            if (m->req_images[i].span.start + m->req_images[i].span.count <= pos) {
+                spans[k].start = m->req_images[i].span.start;
+                spans[k].count = m->req_images[i].span.count;
+                memcpy(spans[k].sha256, m->req_images[i].span.sha256, RF_SHA256_BYTES);
+                k++;
+            }
         }
     }
     const double t0 = rf_srv_now();
@@ -680,6 +689,9 @@ static bool prefill_to(struct generation *g, uint32_t from, uint32_t to, bool *s
         }
         g->prompt_seconds += rf_srv_now() - start;
         from = end;
+        s->act.state = SRV_STATE_PREFILLING;
+        s->act.prefill_done = from;
+        s->act.prefill_seconds = g->prompt_seconds;
         if (g->stream && g->c != nullptr && g->n_prompt - g->n_reused > PREFILL_STEP &&
             from < g->n_prompt) {
             rf_srv_stream_prefill(g->c, from, g->n_prompt);
@@ -958,6 +970,22 @@ static void cache_save(struct cache *c, const struct model *m, uint32_t pos)
     cache_store_spans(c, m, pos);
 }
 
+static void activity_begin(struct server *s, const struct generation *g, uint32_t reused)
+{
+    s->act = (struct server_activity){
+        .state = SRV_STATE_PREFILLING,
+        .slot = s->cache != nullptr ? (int32_t)(s->cache - s->m->caches) : -1,
+        .started = rf_srv_now(),
+        .prompt_tokens = g->n_prompt,
+        .cached_tokens = reused,
+        .prefill_done = reused,
+        .prefill_total = g->n_prompt};
+    (void)snprintf(s->act.model, sizeof s->act.model, "%s", s->m->id);
+    if (g->c != nullptr) {
+        (void)snprintf(s->act.endpoint, sizeof s->act.endpoint, "%s", g->c->what);
+    }
+}
+
 /* Generates after the prompt in s->m->seq; afterwards s->cache holds what its sequence does. */
 bool rf_srv_generate(struct generation *g)
 {
@@ -970,19 +998,24 @@ bool rf_srv_generate(struct generation *g)
         return false;
     }
     g->n_reused = reused;
+    activity_begin(s, g, reused);
     bool stopped = false;
     if (!rf_srv_encode_deferred_images(g, reused, &stopped)) {
+        s->act = (struct server_activity){.slot = -1};
         cache_clear(s->cache);
         return false;
     }
+    s->act.state = SRV_STATE_PREFILLING;
     uint32_t from = stopped ? reused : save_points(g, reused, &stopped);
     if (from == UINT32_MAX) {
+        s->act = (struct server_activity){.slot = -1};
         cache_clear(s->cache);
         return false;
     }
     const uint32_t img_end = last_image_end(s->m, from, g->n_prompt);
     if (!stopped && img_end > from) {
         if (!prefill_to(g, from, img_end, &stopped)) {
+            s->act = (struct server_activity){.slot = -1};
             cache_clear(s->cache);
             return false;
         }
@@ -992,6 +1025,7 @@ bool rf_srv_generate(struct generation *g)
         const uint32_t tail = (g->n_prompt - from - 1) % PREFILL_STEP + 1;
         const uint32_t to = g->n_prompt - tail;
         if (!prefill_to(g, from, to, &stopped)) {
+            s->act = (struct server_activity){.slot = -1};
             cache_clear(s->cache);
             return false;
         }
@@ -1001,7 +1035,12 @@ bool rf_srv_generate(struct generation *g)
         g->max_tokens = s->m->o->context - g->n_prompt;
     }
     g->drafted = drafting && !has_image_after(s->m, from);
+    s->act.drafted = g->drafted;
     const bool ok = stopped || (g->drafted ? speculate(g, from) : decode(g, from));
+    s->prompt_tokens_total += g->n_prompt;
+    s->cached_tokens_total += g->n_reused;
+    s->generated_tokens_total += g->n_generated;
+    s->act = (struct server_activity){.slot = -1};
     const uint32_t pos = rf_engine_position(&s->m->e);
     if (!ok || pos > g->n_prompt + g->n_generated) {
         cache_clear(s->cache);

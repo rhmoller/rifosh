@@ -28,6 +28,7 @@ add_library(rifosh_core STATIC
     rf_server_cache.c
     rf_server_endpoints.c
     rf_server_media.c
+    rf_server_metrics.c
     rf_sha256.c
     rf_spec.c
     rf_video.c

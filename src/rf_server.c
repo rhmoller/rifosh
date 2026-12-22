@@ -801,34 +801,77 @@ static bool refused_auth(const struct server *s, struct conn *c, const struct rf
     return true;
 }
 
+static bool build_metrics_sse(struct server *s, struct rf_buf *frame)
+{
+    rf_buf_append_str(frame, "event: metrics\ndata: ");
+    rf_srv_metrics_json(s, frame);
+    rf_buf_append_str(frame, "\n\n");
+    return !frame->failed;
+}
+
+static void start_metrics_stream(struct server *s, struct conn *c,
+                                 const struct rf_http_request *req, bool *keep_alive)
+{
+    struct rf_buf head = {0};
+    struct rf_buf frame = {0};
+    rf_http_response_head(&head, 200, "text/event-stream", SIZE_MAX, false, cors_of(c));
+    const bool ok = build_metrics_sse(s, &frame) && !cut_short(c, false) &&
+                    send_bytes(c, rf_buf_str(&head), head.length) &&
+                    send_bytes(c, rf_buf_str(&frame), frame.length);
+    rf_buf_free(&head);
+    rf_buf_free(&frame);
+    if (!ok || c->gone || s->conns == nullptr) {
+        *keep_alive = false;
+        return;
+    }
+    const double interval = rf_srv_metrics_interval(req->query);
+    c->metrics_stream = true;
+    c->metrics_interval = interval;
+    c->metrics_next = rf_srv_now() + interval;
+    *keep_alive = true;
+}
+
 /* What needs no model: everything but a POST, which may be answered during another's reply. */
 static void route_light(struct server *s, struct conn *c, const struct rf_http_request *req,
-                        bool keep_alive)
+                        bool *keep_alive)
 {
     name_request(s, c, req);
-    if (refused_origin(c, req, keep_alive)) {
+    if (refused_origin(c, req, *keep_alive)) {
         return;
     }
     if (rf_http_span_is(req->method, "OPTIONS")) {
-        send_response_plain(c, 204, nullptr, nullptr, keep_alive);
+        send_response_plain(c, 204, nullptr, nullptr, *keep_alive);
         return;
     }
     if (rf_http_span_is(req->method, "GET") &&
         (rf_http_span_is(req->path, "/health") || rf_http_span_is(req->path, "/v1/health"))) {
         struct rf_buf b = {0};
         rf_buf_append_str(&b, "{\"status\":\"ok\"}");
-        send_response_plain(c, 200, "application/json", &b, keep_alive);
+        send_response_plain(c, 200, "application/json", &b, *keep_alive);
         rf_buf_free(&b);
         return;
     }
-    if (refused_auth(s, c, req, keep_alive)) {
+    if (rf_http_span_is(req->method, "GET") &&
+        (rf_http_span_is(req->path, "/v1/metrics") || rf_http_span_is(req->path, "/metrics"))) {
+        struct rf_buf b = {0};
+        rf_srv_metrics_json(s, &b);
+        send_response_plain(c, 200, "application/json", &b, *keep_alive);
+        rf_buf_free(&b);
+        return;
+    }
+    if (rf_http_span_is(req->method, "GET") && (rf_http_span_is(req->path, "/v1/metrics/stream") ||
+                                                rf_http_span_is(req->path, "/metrics/stream"))) {
+        start_metrics_stream(s, c, req, keep_alive);
+        return;
+    }
+    if (refused_auth(s, c, req, *keep_alive)) {
         return;
     }
     if (rf_http_span_is(req->method, "GET") &&
         (rf_http_span_is(req->path, "/v1/models") || rf_http_span_is(req->path, "/models"))) {
-        handle_models(s, c, keep_alive);
+        handle_models(s, c, *keep_alive);
     } else {
-        send_error_plain(c, 404, "no such endpoint", keep_alive);
+        send_error_plain(c, 404, "no such endpoint", *keep_alive);
     }
 }
 
@@ -836,7 +879,7 @@ static void route(struct server *s, struct conn *c, const struct rf_http_request
                   const char *body, bool *keep_alive)
 {
     if (!rf_http_span_is(req->method, "POST")) {
-        route_light(s, c, req, *keep_alive);
+        route_light(s, c, req, keep_alive);
         return;
     }
     name_request(s, c, req);
@@ -846,6 +889,7 @@ static void route(struct server *s, struct conn *c, const struct rf_http_request
     s->busy = c;
     s->checked = rf_srv_now();
     handle_post(s, c, req, body, keep_alive);
+    s->act = (struct server_activity){.slot = -1};
     s->busy = nullptr;
 }
 
@@ -968,6 +1012,10 @@ static bool answer_buffered(struct server *s, struct conn *c)
         if (!request_done(c, &req, keep_alive)) {
             return false;
         }
+        if (c->metrics_stream) {
+            rf_buf_truncate(&c->in, 0);
+            return true;
+        }
     }
     return false;
 }
@@ -994,9 +1042,14 @@ static bool answer_light(struct server *s, struct conn *c)
             c->held = true;
             return true;
         }
-        route_light(s, c, &req, req.keep_alive);
-        if (!request_done(c, &req, req.keep_alive)) {
+        bool keep_alive = req.keep_alive;
+        route_light(s, c, &req, &keep_alive);
+        if (!request_done(c, &req, keep_alive)) {
             return false;
+        }
+        if (c->metrics_stream) {
+            rf_buf_truncate(&c->in, 0);
+            return true;
         }
     }
     return false;
@@ -1165,6 +1218,11 @@ static struct model *longest_unused(struct server *s, const struct model *m)
 static bool load_model(struct server *s, struct model *m)
 {
     const double start = rf_srv_now();
+    s->act = (struct server_activity){.state = SRV_STATE_LOADING, .slot = -1, .started = start};
+    (void)snprintf(s->act.model, sizeof s->act.model, "%s", m->id);
+    if (s->busy != nullptr) {
+        (void)snprintf(s->act.endpoint, sizeof s->act.endpoint, "%s", s->busy->what);
+    }
     char error[256] = "";
     bool opened = open_engine(s, m, error, sizeof error);
     for (struct model *k = longest_unused(s, m); !opened && k != nullptr;
@@ -1173,6 +1231,7 @@ static bool load_model(struct server *s, struct model *m)
         unload_model(s, k);
         opened = open_engine(s, m, error, sizeof error);
     }
+    s->act = (struct server_activity){.slot = -1};
     if (!opened) {
         rf_srv_say(s, "rifosh: %s: %s", m->o->model, error);
         return false;
@@ -1246,6 +1305,8 @@ static const char *missing_model_file(const struct rf_serve_model *o)
  */
 static bool start(struct server *s)
 {
+    s->started_at = rf_srv_now();
+    s->act = (struct server_activity){.slot = -1};
     s->max_body = s->o->max_body > 0 ? s->o->max_body : MAX_BODY;
     s->kvcache_min_tokens = RF_KVCACHE_MIN_TOKENS_DEFAULT;
     const char *kv_min = getenv("RIFOSH_KVCACHE_MIN_TOKENS");
@@ -1367,11 +1428,82 @@ static void admit(struct server *s, struct conn *conns, int listener)
  */
 static bool attend(struct server *s, struct conn *c, bool readable, double polled)
 {
+    if (c->metrics_stream) {
+        if (readable) {
+            if (!take_in(c)) {
+                return false;
+            }
+            rf_buf_truncate(&c->in, 0);
+        }
+        return !c->gone;
+    }
     if (readable || c->held) {
         c->held = false;
         return (!readable || take_in(c)) && answer_buffered(s, c);
     }
     return polled - c->last <= s->idle_seconds;
+}
+
+/* Earliest poll timeout in ms needed to service active /v1/metrics/stream subscribers. */
+static int next_metrics_timeout_ms(const struct server *s, int max_ms)
+{
+    if (s->conns == nullptr || max_ms <= 0) {
+        return max_ms;
+    }
+    const double now = rf_srv_now();
+    int best = max_ms;
+    for (size_t i = 0; i < MAX_CONNECTIONS; i++) {
+        const struct conn *c = &s->conns[i];
+        if (c->fd < 0 || !c->metrics_stream) {
+            continue;
+        }
+        const double rem = c->metrics_next - now;
+        if (rem <= 0.001) {
+            return 1;
+        }
+        const int ms = (int)(rem * 1000.0);
+        if (ms < best) {
+            best = ms < 1 ? 1 : ms;
+        }
+    }
+    return best;
+}
+
+/* Pushes an SSE frame to every /v1/metrics/stream subscriber whose deadline has elapsed. */
+static void push_metrics_streams(struct server *s)
+{
+    if (s->conns == nullptr || g_stopping) {
+        return;
+    }
+    const double now = rf_srv_now();
+    struct rf_buf frame = {0};
+    bool built = false;
+    const size_t before = rf_buf_failures();
+    for (size_t i = 0; i < MAX_CONNECTIONS; i++) {
+        struct conn *c = &s->conns[i];
+        if (c->fd < 0 || !c->metrics_stream || now < c->metrics_next) {
+            continue;
+        }
+        if (!built) {
+            built = true;
+            if (!build_metrics_sse(s, &frame)) {
+                break;
+            }
+        }
+        c->patience = s->busy != nullptr ? 0.0 : 1.0;
+        const bool ok = writable(c) && send_bytes(c, rf_buf_str(&frame), frame.length);
+        c->patience = s->idle_seconds;
+        if (!ok || c->gone) {
+            drop(c);
+        } else {
+            c->metrics_next = now + c->metrics_interval;
+            c->last = now;
+        }
+    }
+    rf_buf_free(&frame);
+    if (s->busy != nullptr) {
+        s->busy->failures += rf_buf_failures() - before;
+    }
 }
 
 /*
@@ -1392,6 +1524,24 @@ static bool client_left(const struct conn *c)
     char byte = 0;
     const ssize_t n = recv(c->fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT);
     return n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR);
+}
+
+static void service_other_conn(struct server *s, struct conn *c)
+{
+    if (c->metrics_stream) {
+        if (!take_in(c)) {
+            drop(c);
+        } else {
+            rf_buf_truncate(&c->in, 0);
+        }
+        return;
+    }
+    c->patience = 0.0; /* an answer that does not fit at once drops it (answer_light) */
+    const bool keep = take_in(c) && answer_light(s, c);
+    c->patience = s->idle_seconds;
+    if (!keep) {
+        drop(c);
+    }
 }
 
 /* During a reply or background model load: what the other connections sent, answered up to
@@ -1418,26 +1568,24 @@ static bool serve_others_once(struct server *s, int wake_fd, int timeout_ms)
             fds[n++] = (struct pollfd){.fd = c->fd, .events = POLLIN};
         }
     }
-    if (poll(fds, n, timeout_ms) <= 0) {
-        return false;
-    }
-    const size_t before = rf_buf_failures();
-    for (nfds_t k = first_conn; k < n; k++) {
-        struct conn *c = &s->conns[index[k]];
-        c->patience = 0.0; /* an answer that does not fit at once drops it (answer_light) */
-        const bool keep = fds[k].revents == 0 || (take_in(c) && answer_light(s, c));
-        c->patience = s->idle_seconds;
-        if (!keep) {
-            drop(c);
+    const int wait_ms = wake_fd >= 0 ? next_metrics_timeout_ms(s, timeout_ms) : 0;
+    const int ready = poll(fds, n, wait_ms);
+    if (ready > 0) {
+        const size_t before = rf_buf_failures();
+        for (nfds_t k = first_conn; k < n; k++) {
+            if (fds[k].revents != 0) {
+                service_other_conn(s, &s->conns[index[k]]);
+            }
+        }
+        if (s->busy != nullptr) {
+            s->busy->failures += rf_buf_failures() - before;
+        }
+        if (fds[listen_idx].revents != 0) {
+            admit(s, s->conns, s->listener);
         }
     }
-    if (s->busy != nullptr) {
-        s->busy->failures += rf_buf_failures() - before;
-    }
-    if (fds[listen_idx].revents != 0) {
-        admit(s, s->conns, s->listener);
-    }
-    return wake_fd >= 0 && fds[0].revents != 0;
+    push_metrics_streams(s);
+    return ready > 0 && wake_fd >= 0 && fds[0].revents != 0;
 }
 
 static void serve_others(struct server *s)
@@ -1477,7 +1625,7 @@ static void serve_round(struct server *s, struct conn *conns, int listener)
             held = held || conns[i].held;
         }
     }
-    if (poll(fds, n, held ? 0 : 1000) < 0) {
+    if (poll(fds, n, held ? 0 : next_metrics_timeout_ms(s, 1000)) < 0) {
         return; /* EINTR at a signal */
     }
     const double polled = rf_srv_now();
@@ -1490,6 +1638,7 @@ static void serve_round(struct server *s, struct conn *conns, int listener)
     if (fds[0].revents != 0) {
         admit(s, conns, listener);
     }
+    push_metrics_streams(s);
 }
 
 int rf_serve(const struct rf_serve_options *o)

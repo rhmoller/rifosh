@@ -976,9 +976,127 @@ def test_api_and_cli_ergonomics(binary, model):
           f"CLI generate sampling flags work plain & drafted and repeat by seed")
 
 
+def test_metrics(binary, model):
+    """GET /v1/metrics (JSON) and GET /v1/metrics/stream (SSE): open without auth, live active
+    workload metrics during generation, and clean SSE streaming while idle and busy."""
+    secret = "metrics-auth-secret"
+    s = Server(binary, free_port(), model, None,
+               args=("--api-key", secret, "--cors", "http://dash.local"),
+               env={"TOY_PASS_MS": "40"})
+    try:
+        # 1. /v1/metrics is open (bypasses --api-key) and honors --cors
+        st_bad_o, _, _ = ask(s.port, "GET /v1/metrics HTTP/1.1\r\nHost: x\r\n"
+                                     "Origin: http://evil.example")
+        st_m, hdr_m, body_m = ask(s.port, "GET /v1/metrics HTTP/1.1\r\nHost: x\r\n"
+                                          "Origin: http://dash.local")
+        m0 = json.loads(body_m.decode("utf-8"))
+        check(st_bad_o == 403 and st_m == 200 and
+              "access-control-allow-origin: http://dash.local" in hdr_m.lower(),
+              f"metrics open without auth and respects --cors ({st_bad_o}, {st_m})")
+        check(m0["timestamp_ms"] > 0 and m0["uptime_s"] >= 0 and
+              m0["server"]["state"] == "idle" and m0["active"] is None and
+              len(m0["models"]) == 1 and m0["models"][0]["loaded"] is True and
+              "cpu" in m0["hardware"] and "memory" in m0["hardware"] and
+              "storage" in m0["hardware"],
+              f"metrics idle JSON snapshot shape valid: {m0['server']}")
+
+        # 2. SSE /v1/metrics/stream?interval_ms=100 pushes initial + periodic frames while idle
+        #    AND live 'generating' state during an active POST!
+        sse_sock = socket.create_connection(("127.0.0.1", s.port))
+        sse_sock.settimeout(5)
+        sse_sock.sendall(
+            b"GET /v1/metrics/stream?interval_ms=100 HTTP/1.1\r\n"
+            b"Host: x\r\nOrigin: http://dash.local\r\n\r\n"
+        )
+
+        sse_buf = bytearray()
+        def read_sse_events(need, deadline):
+            events = []
+            while len(events) < need and time.monotonic() < deadline:
+                try:
+                    chunk = sse_sock.recv(8192)
+                except socket.timeout:
+                    continue
+                if not chunk:
+                    break
+                sse_buf.extend(chunk)
+                while b"\n\n" in sse_buf:
+                    raw_ev, _, rest = sse_buf.partition(b"\n\n")
+                    sse_buf[:] = rest
+                    text = raw_ev.decode("utf-8", errors="replace")
+                    if text.startswith("HTTP/1.1"):
+                        continue
+                    for line in text.splitlines():
+                        if line.startswith("data: "):
+                            events.append(json.loads(line[6:]))
+            return events
+
+        # Read 2 idle frames (immediate + 1st interval tick)
+        idle_evs = read_sse_events(2, time.monotonic() + 2.0)
+        check(len(idle_evs) >= 2 and idle_evs[0]["server"]["state"] == "idle" and
+              idle_evs[1]["server"]["metrics_subscribers"] >= 1,
+              f"SSE streams periodic idle metrics ({len(idle_evs)} events)")
+
+        # Start a slow generation in the background (~40 ms * 16 tokens ~ 640 ms)
+        gen_result = {}
+        def run_post():
+            raw_b = json.dumps({
+                "messages": [user(say("0123456789abcdef"))],
+                "temperature": 0.0,
+                "max_tokens": 18,
+            }).encode("utf-8")
+            gen_result["st"], _, gen_result["body"] = ask(
+                s.port,
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\n"
+                f"Authorization: Bearer {secret}\r\nContent-Type: application/json",
+                raw_b,
+            )
+
+        t = threading.Thread(target=run_post)
+        t.start()
+
+        # Poll /v1/metrics once mid-generation + collect SSE events until idle again
+        live_evs = []
+        polled_busy = None
+        deadline = time.monotonic() + 6.0
+        while t.is_alive() and time.monotonic() < deadline:
+            live_evs.extend(read_sse_events(1, time.monotonic() + 0.3))
+            if polled_busy is None:
+                st_p, _, body_p = ask(s.port, "GET /v1/metrics HTTP/1.1\r\nHost: x")
+                if st_p == 200:
+                    pj = json.loads(body_p.decode("utf-8"))
+                    if pj["server"]["state"] in ("prefilling", "generating"):
+                        polled_busy = pj
+        t.join(timeout=5)
+        live_evs.extend(read_sse_events(1, time.monotonic() + 1.0))
+        sse_sock.close()
+
+        saw_sse_busy = any(e["server"]["state"] in ("prefilling", "generating") and
+                           e["active"] is not None for e in live_evs)
+        check(gen_result.get("st") == 200 and (polled_busy is not None or saw_sse_busy),
+              f"metrics captures live busy state during generation "
+              f"(polled={polled_busy is not None}, sse={saw_sse_busy})")
+
+        # Post-generation snapshot reflects updated totals, slot tokens, and 0 subscribers
+        time.sleep(0.05)
+        st_end, _, body_end = ask(s.port, "GET /v1/metrics HTTP/1.1\r\nHost: x")
+        mend = json.loads(body_end.decode("utf-8"))
+        check(st_end == 200 and mend["server"]["state"] == "idle" and
+              mend["server"]["generated_tokens_total"] > 0 and
+              mend["server"]["prompt_tokens_total"] > 0 and
+              mend["models"][0]["slots"][0]["tokens"] > 0 and
+              mend["server"]["metrics_subscribers"] == 0,
+              f"post-generation metrics show totals, KV slot usage, and dropped SSE sub: "
+              f"{mend['server']}, slots={mend['models'][0]['slots']}")
+    finally:
+        code, _ = s.stop()
+    check(code == 0, "metrics server stops cleanly")
+
+
 def test_requests(binary, model):
     test_web_pages(binary, model)
     test_api_and_cli_ergonomics(binary, model)
+    test_metrics(binary, model)
     drafted, log = answers(binary, model, model)
     plain, plain_log = answers(binary, model, None)
     for what in drafted:

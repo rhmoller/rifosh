@@ -833,6 +833,13 @@ launches a token), is kept in [the entry](2026-12-11-architecture-leftovers.md#4
   (`-367` LOC across `rf_*_vision.c`, 0 layer violations across 182 files); fixed `-isystem`
   argument parsing in `tools/mutate.py` and pruned 56 orphaned entries from
   `tests/surviving_mutants.txt`.
+- **Realtime hardware & LLM metrics API (`GET /v1/metrics`, `GET /v1/metrics/stream`)**: added
+  `src/rf_server_metrics.c` + `rf_kvcache_stats()` exposing live server/LLM state (`idle`,
+  `loading`, `encoding`, `prefilling`, `generating`, active prefill/encode/decode progress,
+  live tok/s, queue depth, KV slot usage, NVMe cache size) and Linux Strix Halo CPU/GPU/APU
+  sysfs+`/proc` telemetry (GPU busy/sclk/PPT watts/temp/VRAM/GTT, CPU busy/temp/freq/loadavg,
+  RAM/RSS, NVMe temp) as both one-shot JSON and non-blocking SSE (`interval_ms=100..10000`),
+  open without `--api-key` and respecting `--cors`.
 
 ## Next
 

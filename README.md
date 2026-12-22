@@ -121,11 +121,17 @@ grow toward the full 131072 footprint (~4.0 GiB on Qwen4+MTP, ~6.3 GiB on Inklin
 - **`POST /v1/messages`**: Anthropic Messages API (`system`, `messages` with `text`/`image`/
   `thinking`/`tool_use`/`tool_result` blocks, `tools`, `tool_choice`, `thinking`, `stop_sequences`,
   non-streaming JSON and Anthropic SSE streaming, `cache_read_input_tokens`).
-- **`GET /v1/models`**, **`GET /health`**: answered even while a request is prefilling or
-  decoding. `/v1/models` includes `architecture` (`input_modalities`, `output_modalities`,
+- **`GET /v1/models`**, **`GET /health`**, **`GET /v1/metrics`**, **`GET /v1/metrics/stream`**:
+  answered even while a request is prefilling, encoding, decoding, or loading a model.
+  `/v1/models` includes `architecture` (`input_modalities`, `output_modalities`,
   `reasoning_efforts`), OpenRouter-style `reasoning` (`default_effort`, `default_enabled`,
   `mandatory`, `supported_efforts`), and `meta` (`n_ctx`, `drafter`, `vision`, `video`,
-  `loaded`).
+  `loaded`). `/v1/metrics` (JSON snapshot) and `/v1/metrics/stream?interval_ms=500` (SSE
+  `event: metrics`, `100..10000 ms`) report live server/LLM activity (`state`, queue depth,
+  prefill/encode/decode progress, live tok/s, KV slot occupancy, disk cache usage) alongside
+  Strix Halo CPU/GPU/APU telemetry (`gpu_busy_percent`, `sclk`, PPT power, GPU/CPU/NVMe temps,
+  VRAM/GTT/RAM usage, CPU load/freq). Both `/v1/metrics` endpoints stay open without `--api-key`
+  (like `/health`) while honoring `--cors`.
 
 ### Caching, responsiveness & security
 
@@ -145,8 +151,9 @@ grow toward the full 131072 footprint (~4.0 GiB on Qwen4+MTP, ~6.3 GiB on Inklin
 - **Browser protection & API auth**: requests with an `Origin` header are refused with 403 by
   default so websites cannot call local models (pass `--cors https://host:port` or `--cors '*'`
   to allow browser origins). Pass `--api-key KEY` (or set `RIFOSH_API_KEY`) to require
-  `Authorization: Bearer KEY` or `x-api-key: KEY` on all endpoints except `/health` and
-  `OPTIONS` preflight (recommended whenever binding non-loopback `--host`).
+  `Authorization: Bearer KEY` or `x-api-key: KEY` on all endpoints except `/health`,
+  `/v1/metrics`, `/v1/metrics/stream`, and `OPTIONS` preflight (recommended whenever binding
+  non-loopback `--host`).
 
 ### Common `serve` flags
 

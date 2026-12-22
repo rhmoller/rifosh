@@ -74,4 +74,7 @@ typedef bool (*rf_kvcache_load_fn)(void *ctx, struct rf_kvcache_io *io, uint32_t
                                            rf_kvcache_load_fn load_cb, void *ctx,
                                            uint32_t *restored_out);
 
+/* Counts *.rfkv files and their total byte size in `dir` (zeroes outputs if dir is null/absent). */
+void rf_kvcache_stats(const char *dir, uint32_t *files_out, uint64_t *bytes_out);
+
 #endif

@@ -10,6 +10,7 @@
 #include "rf_chat.h"
 #include "rf_chat_constraint.h"
 #include "rf_engine.h"
+#include "rf_http.h"
 #include "rf_json.h"
 #include "rf_sample.h"
 #include "rf_server.h"
@@ -84,6 +85,51 @@ struct cache {
 
 struct conn;
 
+enum server_state {
+    SRV_STATE_IDLE = 0,
+    SRV_STATE_LOADING,
+    SRV_STATE_ENCODING,
+    SRV_STATE_PREFILLING,
+    SRV_STATE_GENERATING,
+};
+
+/* Cached sysfs paths and CPU delta state for /v1/metrics (rf_server_metrics.c). */
+struct server_hw_cache {
+    bool probed;
+    char gpu_card_dir[128];
+    char gpu_hwmon_dir[160];
+    char cpu_temp_path[160];
+    char nvme_temp_path[160];
+    bool has_cpu_prev;
+    uint64_t prev_cpu_total;
+    uint64_t prev_cpu_idle;
+    double prev_cpu_time;
+    double last_cpu_pct;
+    bool has_cpu_pct;
+    double kv_checked;
+    uint32_t kv_files;
+    uint64_t kv_bytes;
+};
+
+/* Live state of the currently executing request or model load for /v1/metrics. */
+struct server_activity {
+    enum server_state state;
+    char model[128];
+    char endpoint[96];
+    int32_t slot; /* -1 when none */
+    double started;
+    uint32_t prompt_tokens;
+    uint32_t cached_tokens;
+    uint32_t prefill_done;
+    uint32_t prefill_total;
+    double prefill_seconds;
+    uint32_t encode_done;
+    uint32_t encode_total;
+    uint32_t generated_tokens;
+    double decode_started;
+    bool drafted;
+};
+
 /* A model served, and while it is loaded its engine and what the server keeps for it. */
 struct model {
     const struct rf_serve_model *o;
@@ -120,6 +166,12 @@ struct server {
     uint32_t kvcache_min_tokens; /* minimum sequence length eligible for disk KV save */
     uint64_t clock;              /* requests that chose a cache or a model */
     uint64_t requests;
+    double started_at;
+    uint64_t prompt_tokens_total;
+    uint64_t cached_tokens_total;
+    uint64_t generated_tokens_total;
+    struct server_activity act;
+    struct server_hw_cache hw;
     /* How long a connection may idle, and a client take nothing of a response:
      * TIMEOUT_SECONDS, or for the server's tests RIFOSH_IDLE_SECONDS. */
     double idle_seconds;
@@ -146,8 +198,11 @@ struct conn {
     /* a request is in `in` whole, read during another's reply, to answer after it: a POST, or
      * any request once the client has left no room for its answer */
     bool held;
-    bool continued; /* the request in `in` asked for a 100 Continue (Expect), and has it */
-    char what[96];  /* the request being answered, "POST /v1/completions", for the log */
+    bool continued;          /* the request in `in` asked for a 100 Continue (Expect), and has it */
+    bool metrics_stream;     /* GET /v1/metrics/stream SSE subscriber */
+    double metrics_interval; /* push interval in seconds (0.1 .. 10.0) */
+    double metrics_next;     /* next push deadline (rf_srv_now()) */
+    char what[96];           /* the request being answered, "POST /v1/completions", for the log */
 };
 
 struct params {
@@ -233,6 +288,10 @@ bool rf_srv_prepare_chat_multimodal(struct server *s, struct conn *c, const stru
                                     const struct rf_chat_prompt *prompt, uint32_t *marks,
                                     uint32_t *n_prompt, bool *stream_started, bool *cancelled,
                                     char *message, size_t message_size, int *status);
+
+/* Metrics & hardware telemetry (rf_server_metrics.c). */
+void rf_srv_metrics_json(struct server *s, struct rf_buf *out);
+double rf_srv_metrics_interval(struct rf_http_span query);
 
 /* POST endpoints (rf_server_endpoints.c, rf_server_anthropic.c). */
 bool rf_srv_build_chat_constraint(struct server *s, const struct rf_json *req,

@@ -453,6 +453,16 @@ embd_cache_put(struct model *m, const uint8_t sha[RF_SHA256_BYTES], struct rf_vi
 static bool on_encode_progress(void *ctx, uint32_t done, uint32_t total)
 {
     const struct encode_ctx *ec = ctx;
+    ec->s->act.state = SRV_STATE_ENCODING;
+    ec->s->act.encode_done = done;
+    ec->s->act.encode_total = total;
+    if (ec->s->act.model[0] == '\0' && ec->s->m != nullptr) {
+        ec->s->act.started = rf_srv_now();
+        (void)snprintf(ec->s->act.model, sizeof ec->s->act.model, "%s", ec->s->m->id);
+        if (ec->c != nullptr) {
+            (void)snprintf(ec->s->act.endpoint, sizeof ec->s->act.endpoint, "%s", ec->c->what);
+        }
+    }
     if (rf_srv_stopping() || !rf_srv_between_tokens(ec->s) || (ec->c != nullptr && ec->c->gone)) {
         return false;
     }

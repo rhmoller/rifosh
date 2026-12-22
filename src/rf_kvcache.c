@@ -637,3 +637,34 @@ bool rf_kvcache_restore_best(const char *dir, const uint8_t model_fp[RF_SHA256_B
     }
     return true;
 }
+
+void rf_kvcache_stats(const char *dir, uint32_t *files_out, uint64_t *bytes_out)
+{
+    uint32_t files = 0;
+    uint64_t bytes = 0;
+    if (dir != nullptr && dir[0] != '\0') {
+        DIR *d = opendir(dir);
+        if (d != nullptr) {
+            const struct dirent *de = nullptr;
+            while ((de = readdir(d)) != nullptr) {
+                if (!has_rfkv_ext(de->d_name)) {
+                    continue;
+                }
+                char full[512];
+                struct stat st;
+                if (join_path(dir, de->d_name, full, sizeof full) && stat(full, &st) == 0 &&
+                    S_ISREG(st.st_mode)) {
+                    files++;
+                    bytes += (uint64_t)st.st_size;
+                }
+            }
+            (void)closedir(d);
+        }
+    }
+    if (files_out != nullptr) {
+        *files_out = files;
+    }
+    if (bytes_out != nullptr) {
+        *bytes_out = bytes;
+    }
+}
