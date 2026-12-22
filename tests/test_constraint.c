@@ -35,13 +35,17 @@ enum {
     SP_NEMO_ARGS,
     SP_NEMO_THINK,
     SP_NEMO_THINK_END,
+    SP_MUSE_START,
+    SP_MUSE_MSG,
+    SP_MUSE_EOM,
+    SP_MUSE_EOT,
     TEST_VOCAB_N
 };
 
 struct test_vocab {
     struct rf_gguf_string entries[TEST_VOCAB_N];
     char storage[TEST_VOCAB_N][32];
-    int32_t specials[16];
+    int32_t specials[20];
     struct rf_tokenizer tok;
     struct rf_vocab_index idx;
     uint32_t tok_colon_space; /* "\": " */
@@ -120,14 +124,18 @@ static void build_test_vocab(struct test_vocab *tv)
     set_tok(tv, SP_NEMO_ARGS, "[ARGS]");
     set_tok(tv, SP_NEMO_THINK, "[THINK]");
     set_tok(tv, SP_NEMO_THINK_END, "[/THINK]");
+    set_tok(tv, SP_MUSE_START, "<|start|>");
+    set_tok(tv, SP_MUSE_MSG, "<|message|>");
+    set_tok(tv, SP_MUSE_EOM, "<|eom|>");
+    set_tok(tv, SP_MUSE_EOT, "<|eot|>");
 
-    for (size_t i = 0; i < 16; i++) {
+    for (size_t i = 0; i < 20; i++) {
         tv->specials[i] = (int32_t)(SP_IM_END + i);
     }
     tv->tok.vocab.count = TEST_VOCAB_N;
     tv->tok.vocab.tokens = tv->entries;
     tv->tok.special = tv->specials;
-    tv->tok.special_count = 16;
+    tv->tok.special_count = 20;
     RF_REQUIRE(rf_vocab_index_init(&tv->idx, &tv->tok));
 }
 
@@ -570,6 +578,73 @@ RF_TEST(qwen4_tool_parameters_enforce_schema_and_roundtrip)
     RF_CHECK(token_allowed(pc, SP_IM_END));
     rf_constraint_free(pc);
 
+    rf_json_free(&rdoc);
+    rf_vocab_index_free(&tv.idx);
+}
+
+RF_TEST(muse_json_and_atem_tool_choice_enforced)
+{
+    struct test_vocab tv;
+    build_test_vocab(&tv);
+    const struct rf_chat_specials msp = {
+        .format = RF_CHAT_MUSE,
+        .start = SP_MUSE_START,
+        .message = SP_MUSE_MSG,
+        .eom = SP_MUSE_EOM,
+        .eot = SP_MUSE_EOT,
+        .turn_ends = {SP_MUSE_EOT, -1, -1},
+    };
+    char err[128] = "";
+
+    /* 1. JSON schema response_format: optional to=self reasoning, then to=user JSON object. */
+    static const char schema_text[] =
+        "{\"type\":\"object\",\"properties\":{\"ok\":{\"type\":\"boolean\"}},"
+        "\"required\":[\"ok\"],\"additionalProperties\":false}";
+    struct rf_json_doc sdoc = {0};
+    RF_REQUIRE(rf_json_parse(schema_text, sizeof schema_text - 1, &sdoc, nullptr, 0));
+    struct rf_constraint *jc = nullptr;
+    RF_REQUIRE(rf_constraint_create_json(&tv.idx, &msp, SP_MUSE_EOT, false, sdoc.root, false, &jc,
+                                         err, sizeof err));
+    RF_CHECK(feed_ascii(jc, " to=self"));
+    RF_CHECK(token_allowed(jc, SP_MUSE_MSG));
+    rf_constraint_accept(jc, SP_MUSE_MSG);
+    RF_CHECK(token_allowed(jc, tok_of_char('x'))); /* free thinking */
+    rf_constraint_accept(jc, SP_MUSE_EOM);
+    RF_CHECK(token_allowed(jc, SP_MUSE_START));
+    rf_constraint_accept(jc, SP_MUSE_START);
+    RF_CHECK(feed_ascii(jc, "assistant to=user"));
+    RF_CHECK(token_allowed(jc, SP_MUSE_MSG));
+    rf_constraint_accept(jc, SP_MUSE_MSG);
+    RF_CHECK(feed_ascii(jc, "{\"ok\":true}"));
+    RF_CHECK(token_allowed(jc, SP_MUSE_EOT));
+    rf_constraint_free(jc);
+    rf_json_free(&sdoc);
+
+    /* 2. ATEM XML tool_choice=required with strict schema + round-trip through muse parser. */
+    static const char req_text[] =
+        "{\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\","
+        "\"strict\":true,\"parameters\":{\"type\":\"object\",\"properties\":{"
+        "\"city\":{\"type\":\"string\"},\"days\":{\"type\":\"integer\"}},"
+        "\"required\":[\"city\",\"days\"],\"additionalProperties\":false}}}]}";
+    struct rf_json_doc rdoc = {0};
+    RF_REQUIRE(rf_json_parse(req_text, sizeof req_text - 1, &rdoc, nullptr, 0));
+    const struct rf_json *tools = rf_json_get(rdoc.root, "tools");
+    struct rf_constraint *tc = nullptr;
+    RF_REQUIRE(rf_constraint_create_tool(&tv.idx, &msp, SP_MUSE_EOT, false, tools, "get_weather",
+                                         11, &tc, err, sizeof err));
+    RF_CHECK(feed_ascii(tc, " to=get_weather"));
+    RF_CHECK(token_allowed(tc, SP_MUSE_MSG));
+    rf_constraint_accept(tc, SP_MUSE_MSG);
+    RF_CHECK(feed_ascii(tc, "<atem:function_calls>\n<atem:invoke name=\"get_weather\">\n"));
+    /* Cannot close invoke before required params. */
+    RF_CHECK(feed_ascii(tc, "<"));
+    RF_CHECK(!token_allowed(tc, tok_of_char('/')));
+    RF_CHECK(feed_ascii(tc, "atem:parameter name=\"city\">Oslo</atem:parameter>\n"));
+    RF_CHECK(feed_ascii(tc, "<atem:parameter name=\"days\">3</atem:parameter>\n"));
+    RF_CHECK(feed_ascii(tc, "</atem:invoke>\n</atem:function_calls>"));
+    RF_CHECK(token_allowed(tc, SP_MUSE_EOT));
+    RF_CHECK(token_allowed(tc, SP_MUSE_EOM));
+    rf_constraint_free(tc);
     rf_json_free(&rdoc);
     rf_vocab_index_free(&tv.idx);
 }

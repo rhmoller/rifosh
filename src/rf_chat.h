@@ -76,6 +76,7 @@ enum rf_chat_format {
     RF_CHAT_INKLING,
     RF_CHAT_QWEN4,
     RF_CHAT_NEMOCHONK,
+    RF_CHAT_MUSE,
 };
 
 /*
@@ -143,6 +144,11 @@ struct rf_chat_specials {
     int32_t args;      /* [ARGS] */
     /* <|im_end|>, <|endoftext|>, <|im_start|>; </s>, [INST], [TOOL_RESULTS]: the turn is over */
     int32_t turn_ends[3];
+    /* Muse Glimmer / Spark: <|start|>, <|message|>, <|eom|>, <|eot|> */
+    int32_t start;
+    int32_t message;
+    int32_t eom;
+    int32_t eot;
 };
 
 struct rf_chat_tool_call {

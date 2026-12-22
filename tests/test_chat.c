@@ -135,6 +135,15 @@ RF_TEST(nemochonk_prompts_match_the_template)
     RF_CHECK(errors >= 15);
 }
 
+RF_TEST(muse_prompts_match_the_template)
+{
+    unsigned cases = 0;
+    unsigned errors = 0;
+    match_fixtures(RIFOSH_TEST_DATA_DIR "/chat_muse.json", RF_CHAT_MUSE, &cases, &errors);
+    RF_CHECK(cases >= 12);
+    RF_CHECK(errors >= 2);
+}
+
 /* ------------------------------------------------ the request's own text */
 
 /* How often `word` is written in the prompt; with `template_only`, counting only where none of
@@ -1152,4 +1161,89 @@ RF_TEST(render_marks_the_head_and_the_reply)
         RF_CHECK(n.head_end == n.text.length);
     }
     rf_chat_prompt_free(&n);
+    struct rf_chat_prompt mu = {0};
+    if (render_with(RF_CHAT_MUSE, request, "brief", &mu)) {
+        RF_CHECK(text_at(&mu, mu.head_end, "<|start|>user<|message|>Hi brief"));
+        RF_CHECK(strstr(rf_buf_str(&mu.text), "Be brief") < rf_buf_str(&mu.text) + mu.head_end);
+        RF_CHECK(text_at(&mu, mu.reply_start, "<|start|>assistant"));
+        RF_CHECK(mu.reply_start + strlen("<|start|>assistant") == mu.text.length);
+    }
+    rf_chat_prompt_free(&mu);
+}
+
+RF_TEST(muse_reasoning_content_and_calls)
+{
+    enum {
+        MS_START = 200022,
+        MS_MSG = 200023,
+        MS_EOM = 200007,
+        MS_EOT = 200008,
+        MS_EOS = 200001
+    };
+    const struct rf_chat_specials sp = {
+        .format = RF_CHAT_MUSE,
+        .start = MS_START,
+        .message = MS_MSG,
+        .eom = MS_EOM,
+        .eot = MS_EOT,
+        .turn_ends = {MS_EOT, MS_EOS, -1},
+    };
+    static const char req_text[] =
+        "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],"
+        "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"search\","
+        "\"parameters\":{\"type\":\"object\",\"properties\":{"
+        "\"q\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"}}}}}]}";
+    struct rf_json_doc doc = {0};
+    RF_REQUIRE(rf_json_parse(req_text, sizeof req_text - 1, &doc, nullptr, 0));
+
+    /* 1. Non-streaming: to=self reasoning, to=commentary content, to=search ATEM tool call. */
+    struct rf_chat_stream s = {0};
+    rf_chat_stream_init(&s, &sp, doc.root);
+    rf_chat_stream_token(&s, 1, " to=self", 8);
+    rf_chat_stream_token(&s, MS_MSG, "", 0);
+    rf_chat_stream_token(&s, 2, "plan first", 10);
+    rf_chat_stream_token(&s, MS_EOM, "", 0);
+    rf_chat_stream_token(&s, MS_START, "", 0);
+    rf_chat_stream_token(&s, 3, "assistant to=commentary", 23);
+    rf_chat_stream_token(&s, MS_MSG, "", 0);
+    rf_chat_stream_token(&s, 4, "Searching...", 12);
+    rf_chat_stream_token(&s, MS_EOM, "", 0);
+    rf_chat_stream_token(&s, MS_START, "", 0);
+    rf_chat_stream_token(&s, 5, "assistant to=search", 19);
+    rf_chat_stream_token(&s, MS_MSG, "", 0);
+    static const char call_xml[] =
+        "<atem:function_calls>\n<atem:invoke name=\"search\">\n"
+        "<atem:parameter name=\"q\"> hello &amp; world </atem:parameter>\n"
+        "<atem:parameter name=\"limit\">10</atem:parameter>\n"
+        "</atem:invoke>\n</atem:function_calls>";
+    rf_chat_stream_token(&s, 6, call_xml, sizeof call_xml - 1);
+    rf_chat_stream_token(&s, MS_EOT, "", 0);
+    rf_chat_stream_finish(&s);
+
+    RF_CHECK(s.done);
+    RF_CHECK(!s.failed);
+    RF_CHECK_STR_EQ(rf_buf_str(&s.reasoning), "plan first");
+    RF_CHECK_STR_EQ(rf_buf_str(&s.content), "Searching...");
+    RF_REQUIRE(s.n_calls == 1);
+    RF_CHECK_STR_EQ(s.calls[0].name, "search");
+    RF_CHECK_STR_EQ(s.calls[0].arguments, "{\"q\":\" hello &amp; world \",\"limit\":10}");
+    rf_chat_stream_free(&s);
+
+    /* 2. Streaming ATEM tool calls emit arguments incrementally. */
+    rf_chat_stream_init(&s, &sp, doc.root);
+    s.stream_calls = true;
+    rf_chat_stream_token(&s, 1, " to=search", 10);
+    rf_chat_stream_token(&s, MS_MSG, "", 0);
+    for (size_t i = 0; i < sizeof call_xml - 1; i++) {
+        rf_chat_stream_token(&s, 7, call_xml + i, 1);
+    }
+    rf_chat_stream_token(&s, MS_EOT, "", 0);
+    rf_chat_stream_finish(&s);
+    RF_CHECK(s.done);
+    RF_CHECK(!s.failed);
+    RF_CHECK_UINT_EQ(s.n_streamed, 1U);
+    RF_CHECK_STR_EQ(rf_buf_str(&s.call_name), "search");
+    RF_CHECK_STR_EQ(rf_buf_str(&s.call_args), "{\"q\":\" hello &amp; world \",\"limit\":10}");
+    rf_chat_stream_free(&s);
+    rf_json_free(&doc);
 }

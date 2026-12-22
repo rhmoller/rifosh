@@ -749,6 +749,17 @@ launches a token), is kept in [the entry](2026-12-11-architecture-leftovers.md#4
   4. Shared `rf_dflash_walk.[ch]` (with optional `softcap`) and `kernels/dflash.hip`
      (`rf_top_k`, `rf_dflash_conv`, `test_dflash_walk.c`).
   [Plan & experiments](2026-12-22-muse-glimmer-plan.md).
+- **Muse Glimmer 1.5 30B full support** (trunk + 5L DFlash-2 + ATEM chat/constraints + 50L
+  ViT-G/14 vision): shared dense `NVFP4`/`WMMA16`/`WMMA48`/`SwiGLU` kernels (`gemm_dense.hip`,
+  `220.6 GB/s` T=1 FFN, `1.22 ms` T=16 FFN, 0 scratch), zero-scratch WMMA Split-K 16:1 GQA
+  (`0.095 ms` T=16 at 4K), 52-layer hybrid SWA/Global trunk (`KL = 8.68e-13` teacher-forced,
+  `KL = 0.00276` past 2048 SWA eviction, `0/202048` WMMA16 `T=6` vs `T=1` bit diffs), 5-layer
+  DFlash-2 with deferred injection and pruned 40K head (`13.78 tok/s` plain, **`63.22 tok/s`**
+  on Python code at `6.38 tok/pass`, **`180.7 tok/s`** on `bench_engine` 512, **`490.4 tok/s`**
+  prefill, release, 2026-12-22), byte-exact ATEM Jinja2 chat + XML tool parsing + JSON/ATEM
+  logit constraints, and 50-layer ViT-G/14 sparse-window vision encoder (`0.420 s` for
+  `640×488 → 374 tokens`, `KL = 0.0002634` vision+trunk).
+  [Entry](2026-12-22-muse-glimmer.md).
 
 ## Next
 

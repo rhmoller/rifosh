@@ -135,6 +135,7 @@ static const struct rf_chat_ops *const formats[] = {
     [RF_CHAT_INKLING] = &rf_chat_inkling_ops,
     [RF_CHAT_QWEN4] = &rf_chat_qwen4_ops,
     [RF_CHAT_NEMOCHONK] = &rf_chat_nemochonk_ops,
+    [RF_CHAT_MUSE] = &rf_chat_muse_ops,
 };
 
 void rf_chat_stream_init(struct rf_chat_stream *s, const struct rf_chat_specials *sp,

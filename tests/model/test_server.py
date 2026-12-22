@@ -374,24 +374,51 @@ def test_nemochonk(binary):
     check(code == 0 and "stopping" in log, "NemoChonk: SIGTERM stops the server cleanly")
 
 
+def test_muse(binary):
+    model = os.environ["RIFOSH_MUSE"]
+    draft = os.environ.get("RIFOSH_MUSE_DFLASH")
+    s = Server(binary, free_port(), model, draft)
+    try:
+        test_chat_and_tools(s)
+        test_stream(s)
+        body = {"messages": [{"role": "user", "content": "Name the largest planet."}],
+                "reasoning_effort": "low", "temperature": 0, "max_tokens": 256}
+        first = s.post("/v1/chat/completions", body)[1]
+        again = s.post("/v1/chat/completions", body)[1]
+        used = again["usage"]
+        check(used["prompt_tokens_details"]["cached_tokens"] > 0,
+              f"Muse: repeated chat reuses cached prefix "
+              f"({used['prompt_tokens_details']['cached_tokens']} of {used['prompt_tokens']})")
+        check(first["choices"][0]["message"] == again["choices"][0]["message"] and
+              "Jupiter" in (first["choices"][0]["message"]["content"] or ""),
+              "Muse: repeated chat answers the same: " +
+              repr((again["choices"][0]["message"]["content"] or "")[:60]))
+        test_client_tokens_are_text(s, "<|eot|>", "Muse")
+    finally:
+        code, log = s.stop()
+    check(code == 0 and "stopping" in log, "Muse: SIGTERM stops the server cleanly")
+
+
 def main():
     inkling = "RIFOSH_MODEL" in os.environ and "RIFOSH_DRAFT" in os.environ
     qwen4 = "RIFOSH_QWEN4" in os.environ and "RIFOSH_QWEN4_MTP" in os.environ
     nemochonk = "RIFOSH_NEMOCHONK" in os.environ
+    muse = "RIFOSH_MUSE" in os.environ
     if len(sys.argv) not in (2, 3):
-        print("usage: test_server.py RIFOSH_BINARY [inkling|qwen4|nemochonk]")
+        print("usage: test_server.py RIFOSH_BINARY [inkling|qwen4|nemochonk|muse]")
         return 2
     binary = sys.argv[1]
     only = sys.argv[2] if len(sys.argv) == 3 else None
-    if only is not None and only not in ("inkling", "qwen4", "nemochonk"):
+    if only is not None and only not in ("inkling", "qwen4", "nemochonk", "muse"):
         print(f"unknown family: {only}")
         return 2
     run_inkling = inkling and (only is None or only == "inkling")
     run_qwen4 = qwen4 and (only is None or only == "qwen4")
     run_nemochonk = nemochonk and (only is None or only == "nemochonk")
-    if not (run_inkling or run_qwen4 or run_nemochonk):
+    run_muse = muse and (only is None or only == "muse")
+    if not (run_inkling or run_qwen4 or run_nemochonk or run_muse):
         print("skipped: needs RIFOSH_MODEL and RIFOSH_DRAFT, RIFOSH_QWEN4 and RIFOSH_QWEN4_MTP, "
-              "or RIFOSH_NEMOCHONK")
+              "RIFOSH_NEMOCHONK, or RIFOSH_MUSE")
         return 77
     if run_inkling:
         test_inkling(binary)
@@ -399,6 +426,8 @@ def main():
         test_qwen4(binary)
     if run_nemochonk:
         test_nemochonk(binary)
+    if run_muse:
+        test_muse(binary)
     print(f"{len(FAILURES)} failure(s)")
     return 1 if FAILURES else 0
 

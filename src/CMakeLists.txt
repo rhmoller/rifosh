@@ -4,6 +4,7 @@ add_library(rifosh_core STATIC
     rf_chat.c
     rf_chat_constraint.c
     rf_chat_inkling.c
+    rf_chat_muse.c
     rf_chat_nemochonk.c
     rf_chat_qwen4.c
     rf_config.c
@@ -36,6 +37,7 @@ if(RIFOSH_HIP)
     add_library(rifosh_gpu STATIC
         rf_inkling_draft.c
         rf_engine_inkling.c
+        rf_engine_muse.c
         rf_engine_qwen4.c
         rf_engine_nemochonk.c
         rf_inkling_forward.c
@@ -45,6 +47,13 @@ if(RIFOSH_HIP)
         rf_inkling_spec.c
         rf_loader.c
         rf_inkling_model.c
+        rf_muse.c
+        rf_muse_dflash.c
+        rf_muse_forward.c
+        rf_muse_forward_dflash.c
+        rf_muse_spec.c
+        rf_muse_state.c
+        rf_muse_vision.c
         rf_nemochonk.c
         rf_nemochonk_forward.c
         rf_nemochonk_spec.c
@@ -60,6 +69,7 @@ if(RIFOSH_HIP)
         kernels/inkling_draft.hip
         kernels/inkling_tier.hip
         kernels/gemm.hip
+        kernels/gemm_dense.hip
         kernels/gemm_f32.hip
         kernels/inkling_flash.hip
         kernels/inkling_moe_decode.hip
@@ -80,6 +90,8 @@ if(RIFOSH_HIP)
         kernels/qwen4_dflash.hip
         kernels/nemochonk.hip
         kernels/nemochonk_attention.hip
+        kernels/muse_ops.hip
+        kernels/muse_attention.hip
         kernels/vision_attention.hip
         kernels/vision_ops.hip)
     target_include_directories(rifosh_gpu PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")

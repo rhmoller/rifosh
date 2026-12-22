@@ -31,7 +31,8 @@ struct rf_image_f32 {
 enum rf_image_prep_kind {
     RF_IMAGE_PREP_PIXTRAL,
     RF_IMAGE_PREP_INKLING,
-    RF_IMAGE_PREP_QWEN
+    RF_IMAGE_PREP_QWEN,
+    RF_IMAGE_PREP_MUSE
 };
 
 struct rf_image_prep_params {

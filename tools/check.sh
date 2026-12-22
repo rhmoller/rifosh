@@ -121,6 +121,7 @@ model_default() { # VARIABLE -f|-d PATH
 inkling=$HOME/models/inkling2
 qwen4=$HOME/models/qwen4-35b-a3b
 nemochonk=$HOME/models/nemochonk
+muse=$HOME/models/muse-glimmer-1.5
 model_default RIFOSH_GOLDEN_DIR -d "$inkling/golden/q4km-cpu-france"
 model_default RIFOSH_GOLDEN_LONG_DIR -d "$inkling/golden/long"
 model_default RIFOSH_MODEL -f \
@@ -149,6 +150,12 @@ model_default RIFOSH_NEMOCHONK_MMPROJ -f \
     "$nemochonk/mmproj/mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf"
 model_default RIFOSH_NEMOCHONK_VISION_EXACT_DIR -d "$nemochonk/golden/cpu-vision-exact"
 model_default RIFOSH_NEMOCHONK_VISION_RESIZE_DIR -d "$nemochonk/golden/cpu-vision-resize"
+model_default RIFOSH_MUSE -f "$muse/Muse-Glimmer-1.5-30B-NVFP4.gguf"
+model_default RIFOSH_MUSE_DFLASH -f "$muse/dflash/dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf"
+model_default RIFOSH_MUSE_MMPROJ -f "$muse/mmproj-Muse-Glimmer-1.5-30B-BF16.gguf"
+model_default RIFOSH_MUSE_GOLDEN_DIR -d "$muse/golden/cpu"
+model_default RIFOSH_MUSE_SWA_GOLDEN_DIR -d "$muse/golden/cpu-swa"
+model_default RIFOSH_MUSE_VISION_GOLDEN_DIR -d "$muse/golden/cpu-vision-exact"
 
 if ((plan_only)); then
     for p in release asan msan tsan fuzz; do
@@ -373,7 +380,7 @@ run_release_model_batches() {
     fi
     # 2-4. GPU model families back-to-back so each 18-55 GB GGUF loads once from SSD
     local fam
-    for fam in family_inkling family_qwen4 family_nemochonk; do
+    for fam in family_inkling family_qwen4 family_nemochonk family_muse; do
         echo "--- model batch: ${fam#family_} ---"
         if ! run_tests release -L "$fam" "${exclude_long[@]}"; then
             overall=1

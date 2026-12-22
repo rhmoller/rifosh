@@ -92,5 +92,6 @@ struct rf_chat_ops {
 extern const struct rf_chat_ops rf_chat_inkling_ops;   /* rf_chat_inkling.c */
 extern const struct rf_chat_ops rf_chat_qwen4_ops;     /* rf_chat_qwen4.c */
 extern const struct rf_chat_ops rf_chat_nemochonk_ops; /* rf_chat_nemochonk.c */
+extern const struct rf_chat_ops rf_chat_muse_ops;      /* rf_chat_muse.c */
 
 #endif

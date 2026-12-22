@@ -35,6 +35,9 @@ target_link_libraries(bench_qwen4 PRIVATE rifosh_gpu rifosh_core)
 rifosh_add_bench(nemochonk nemochonk.c)
 target_link_libraries(bench_nemochonk PRIVATE rifosh_gpu rifosh_core)
 
+rifosh_add_bench(muse muse.c)
+target_link_libraries(bench_muse PRIVATE rifosh_gpu rifosh_core)
+
 rifosh_add_bench(vision vision.c)
 target_link_libraries(bench_vision PRIVATE rifosh_gpu rifosh_core m)
 

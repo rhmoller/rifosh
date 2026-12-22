@@ -28,14 +28,11 @@ SINGLE = ("the one-token or one-pass form, which the model tests hold to the gol
           "and the batched path to; the engine runs batches")
 BENCH = "for benchmarks and tests: puts a pass at a position or attention mode at will"
 SEAM = "parses from memory, for the fuzz targets and tests; the engine reads files"
-CODEC = ("the block codec rf_dequantize_row and rf_matvec_ref are built on, and the CPU "
-         "reference the GPU tests dequantize their weights with")
 UNIT = "part of a small module's interface that its unit test calls directly"
 NEMOCHONK = ("NemoChonk's passes of several tokens, which its golden test holds to the "
              "one-token pass (a batch's bits, a prefill's bound); the engine runs tokens and "
              "prompts (rf_nemochonk_forward_prompt)")
 KEPT = {
-    "rf_dequantize": CODEC,
     "rf_inkling_clip": REFERENCE,
     "rf_inkling_tier_rotate": REFERENCE,
     "rf_situ": REFERENCE,
@@ -51,7 +48,6 @@ KEPT = {
     "rf_inkling_draft_seek": BENCH,
     "rf_inkling_forward_set_tier_top": BENCH,
     "rf_inkling_forward_set_tier_tail": BENCH,
-    "rf_gpu_available": "tests and benchmarks skip without a GPU; the engine fails to load",
     "rf_gguf_parse": SEAM,
     "rf_serve_connection": ("the server on a connection that is already there, for the fuzz "
                             "target (a socket pair); rf_serve listens and polls many"),

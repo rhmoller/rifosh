@@ -36,10 +36,13 @@ MODULES = [
     ("qwen4", ["rf_qwen4*"]),
     # NemoChonk Nano: the model and its forward pass.
     ("nemochonk", ["rf_nemochonk*"]),
+    # Muse Glimmer: the model, its forward pass, DFlash-2 drafter and ViT-G/14 vision encoder.
+    ("muse", ["rf_muse*"]),
     # Each model behind the engine: the one place a model meets the shared code above it.
     ("engine_inkling", ["rf_engine_inkling.[ch]"]),
     ("engine_qwen4", ["rf_engine_qwen4.[ch]"]),
     ("engine_nemochonk", ["rf_engine_nemochonk.[ch]"]),
+    ("engine_muse", ["rf_engine_muse.[ch]"]),
     ("engine", ["rf_engine.[ch]", "rf_engine_model.h"]),
     # The chat templates (Qwen4's is text, not the model: it needs nothing of rf_qwen4*).
     ("chat", ["rf_chat*"]),
@@ -51,6 +54,7 @@ MODULES = [
     ("kernels_inkling", ["kernels/inkling*"]),
     ("kernels_qwen4", ["kernels/qwen4*"]),
     ("kernels_nemochonk", ["kernels/nemochonk*"]),
+    ("kernels_muse", ["kernels/muse*"]),
     ("kernels", ["kernels/*"]),
     # Everything no one model owns: files, GGUF, quant formats, tokenizer, JSON, HTTP,
     # sampling, the speculative loop, the GPU runtime, and the launchers of rf_ops.h and
@@ -64,16 +68,20 @@ ALLOWED = {
     "inkling": {"core", "inkling"},
     "qwen4": {"core", "qwen4"},
     "nemochonk": {"core", "nemochonk"},
+    "muse": {"core", "muse"},
     "engine": {"core", "chat", "engine"},
     "engine_inkling": {"core", "chat", "engine", "engine_inkling", "inkling"},
     "engine_qwen4": {"core", "chat", "engine", "engine_qwen4", "qwen4"},
     "engine_nemochonk": {"core", "chat", "engine", "engine_nemochonk", "nemochonk"},
+    "engine_muse": {"core", "chat", "engine", "engine_muse", "muse"},
     "server": {"core", "chat", "engine", "server"},
-    "app": {"core", "engine", "server", "app", "engine_inkling", "engine_qwen4", "engine_nemochonk"},
+    "app": {"core", "engine", "server", "app", "engine_inkling", "engine_qwen4", "engine_nemochonk",
+            "engine_muse"},
     "kernels": {"core", "kernels"},
     "kernels_inkling": {"core", "inkling", "kernels", "kernels_inkling"},
     "kernels_qwen4": {"core", "qwen4", "kernels", "kernels_qwen4"},
     "kernels_nemochonk": {"core", "nemochonk", "kernels", "kernels_nemochonk"},
+    "kernels_muse": {"core", "muse", "kernels", "kernels_muse"},
 }
 
 # Known violations, each with why it stands: a ratchet. A new one fails; one that is gone

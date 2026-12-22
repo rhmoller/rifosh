@@ -1,0 +1,11 @@
+# The decode budget's rows for Muse Glimmer 1.5 30B (notes/progress.md), for tools/budget.py --rows.
+# NAME: REGEX, the first that matches a kernel's name.
+Dense NVFP4 matvecs (plain T=1): ^nvfp4_matvec
+Dense WMMA16 projections (speculative T=1..16): ^wmma16_
+Dense WMMA48 prefill projections: ^nvfp4_wmma48
+Fused SwiGLU FFN: ^swiglu_
+16:1 GQA attention (decode and prefill): ^gqa16_
+DFlash-2 attention and conv: ^(dflash_|conv_kernel|top_k_)
+QK-norm, RoPE, gate, post/pre-norm, logits: ^(qk_norm_rope|attn_gate|post_add_pre_norm|logit_scale_cap|rms_norm|to_f16|add_kernel)
+Argmax: ^argmax_
+Runtime fills and copies: ^__amd_rocclr

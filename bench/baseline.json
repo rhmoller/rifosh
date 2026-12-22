@@ -91,6 +91,26 @@
             "unit": "us",
             "better": "lower"
         },
+        "muse.gqa16_t16_4k_ms": {
+            "value": 0.095,
+            "unit": "ms",
+            "better": "lower"
+        },
+        "muse.nvfp4_ffn_t16_ms": {
+            "value": 1.247,
+            "unit": "ms",
+            "better": "lower"
+        },
+        "muse.nvfp4_ffn_t1_bw": {
+            "value": 216.973,
+            "unit": "GB/s",
+            "better": "higher"
+        },
+        "muse.nvfp4_ffn_t512_ms": {
+            "value": 14.489,
+            "unit": "ms",
+            "better": "lower"
+        },
         "nemochonk.attention_16k.gbps": {
             "value": 101.6,
             "unit": "GB/s",

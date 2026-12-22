@@ -315,12 +315,33 @@ static double pillow_bicubic_filter(double x)
     return 0.0;
 }
 
-static bool pillow_weights(int in_size, int out_size, int *ksize_out, int **bounds_out,
-                           int32_t **weights_out)
+static double pillow_sinc(double x)
+{
+    static constexpr double pi = 3.14159265358979323846;
+    if (x == 0.0) {
+        return 1.0;
+    }
+    x *= pi;
+    return sin(x) / x;
+}
+
+static double pillow_lanczos_filter(double x)
+{
+    if (x < 0.0) {
+        x = -x;
+    }
+    if (x < 3.0) {
+        return pillow_sinc(x) * pillow_sinc(x / 3.0);
+    }
+    return 0.0;
+}
+
+static bool pillow_weights(int in_size, int out_size, bool lanczos, int *ksize_out,
+                           int **bounds_out, int32_t **weights_out)
 {
     const double scale = (double)in_size / (double)out_size;
     const double filterscale = scale < 1.0 ? 1.0 : scale;
-    const double support = 2.0 * filterscale;
+    const double support = (lanczos ? 3.0 : 2.0) * filterscale;
     const double sup_ceil = ceil(support);
     const int ksize = (int)sup_ceil * 2 + 1;
 
@@ -349,7 +370,8 @@ static bool pillow_weights(int in_size, int out_size, int *ksize_out, int **boun
 
         double ww = 0.0;
         for (int x = 0; x < xmax; x++) {
-            const double w = pillow_bicubic_filter(((double)(x + xmin) - center + 0.5) * ss);
+            const double arg = ((double)(x + xmin) - center + 0.5) * ss;
+            const double w = lanczos ? pillow_lanczos_filter(arg) : pillow_bicubic_filter(arg);
             pre[(size_t)xx * (size_t)ksize + (size_t)x] = w;
             ww += w;
         }
@@ -444,8 +466,8 @@ static uint8_t *pillow_vert(const uint8_t *src, int in_w, int out_h, int ksize, 
     return out;
 }
 
-/* Matches llama.cpp img_tool::resize_pillow (RESIZE_ALGO_BICUBIC). */
-static uint8_t *resize_pillow_bicubic(const struct rf_image_rgb *src, int dst_w, int dst_h)
+/* Matches llama.cpp img_tool::resize_pillow (RESIZE_ALGO_BICUBIC or RESIZE_ALGO_LANCZOS). */
+static uint8_t *resize_pillow(const struct rf_image_rgb *src, int dst_w, int dst_h, bool lanczos)
 {
     const int src_w = (int)src->width;
     const int src_h = (int)src->height;
@@ -468,10 +490,10 @@ static uint8_t *resize_pillow_bicubic(const struct rf_image_rgb *src, int dst_w,
     int32_t *wv = nullptr;
     bool ok = true;
     if (need_h) {
-        ok = pillow_weights(src_w, dst_w, &kh, &bh, &wh);
+        ok = pillow_weights(src_w, dst_w, lanczos, &kh, &bh, &wh);
     }
     if (ok && need_v) {
-        ok = pillow_weights(src_h, dst_h, &kv, &bv, &wv);
+        ok = pillow_weights(src_h, dst_h, lanczos, &kv, &bv, &wv);
     }
 
     uint8_t *result = nullptr;
@@ -493,6 +515,11 @@ static uint8_t *resize_pillow_bicubic(const struct rf_image_rgb *src, int dst_w,
     free(bv);
     free(wv);
     return result;
+}
+
+static uint8_t *resize_pillow_bicubic(const struct rf_image_rgb *src, int dst_w, int dst_h)
+{
+    return resize_pillow(src, dst_w, dst_h, false);
 }
 
 /* ---------------------------------------------------------------- model preprocessors */
@@ -635,6 +662,83 @@ static bool prep_qwen(const struct rf_image_rgb *src, const struct rf_image_prep
     return true;
 }
 
+/* Matches llama.cpp muse_glimmer_grid_size + RESIZE_ALGO_LANCZOS + normalize. */
+static struct size_2d muse_grid_size(int img_w, int img_h, int patch_hw, int max_tokens)
+{
+    double i_nph = (double)img_h / (double)patch_hw;
+    double i_npw = (double)img_w / (double)patch_hw;
+    const double ratio = i_nph > 0.0 ? i_npw / i_nph : 1.0;
+    if (max_tokens > 0 && i_nph * i_npw > (double)max_tokens) {
+        i_nph = sqrt((double)max_tokens / ratio);
+        i_npw = i_nph * ratio;
+    }
+    const double fh = floor(i_nph);
+    const double ch = ceil(i_nph);
+    const double fw = floor(i_npw);
+    const double cw = ceil(i_npw);
+    const int hs[2] = {(int)fh, (int)ch};
+    const int ws[2] = {(int)fw, (int)cw};
+    const double target_ar = (double)img_h / (double)img_w;
+    int best_nph = -1;
+    int best_npw = -1;
+    double best_d = 0.0;
+    for (int a = 0; a < 2; a++) {
+        for (int b = 0; b < 2; b++) {
+            const int nph = hs[a];
+            const int npw = ws[b];
+            if (nph < 1 || npw < 1 || (max_tokens > 0 && nph * npw > max_tokens)) {
+                continue;
+            }
+            const double d = fabs((double)nph / (double)npw - target_ar);
+            const int n_tok = nph * npw;
+            const int best_tok = best_nph * best_npw;
+            if (best_nph < 0 || d < best_d || (d == best_d && n_tok > best_tok)) {
+                best_nph = nph;
+                best_npw = npw;
+                best_d = d;
+            }
+        }
+    }
+    if (best_nph < 0) {
+        best_nph = imax(1, (int)lround(i_nph));
+        best_npw = imax(1, (int)lround(i_npw));
+    }
+    return (struct size_2d){.width = best_npw * patch_hw, .height = best_nph * patch_hw};
+}
+
+static bool prep_muse(const struct rf_image_rgb *src, const struct rf_image_prep_params *p,
+                      struct rf_image_f32 *out, char *error, size_t error_size)
+{
+    const int patch_hw = (int)(p->patch_size * p->merge);
+    const int max_tokens = p->max_tokens > 0 ? (int)p->max_tokens : 1024;
+    const struct size_2d target =
+        muse_grid_size((int)src->width, (int)src->height, patch_hw, max_tokens);
+    if (target.width <= 0 || target.height <= 0) {
+        return fail(error, error_size, "invalid target image dimensions");
+    }
+    uint8_t *resized = resize_pillow(src, target.width, target.height, true);
+    if (resized == nullptr) {
+        return fail(error, error_size, "out of memory");
+    }
+    const size_t n_pix = (size_t)target.width * (size_t)target.height;
+    float *chw = malloc(n_pix * 3 * sizeof *chw);
+    if (chw == nullptr) {
+        free(resized);
+        return fail(error, error_size, "out of memory");
+    }
+    for (size_t i = 0; i < n_pix; i++) {
+        const uint8_t *px = resized + i * 3;
+        chw[i] = ((float)px[0] / 255.0f - p->mean[0]) / p->std[0];
+        chw[n_pix + i] = ((float)px[1] / 255.0f - p->mean[1]) / p->std[1];
+        chw[2 * n_pix + i] = ((float)px[2] / 255.0f - p->mean[2]) / p->std[2];
+    }
+    free(resized);
+    out->width = (uint32_t)target.width;
+    out->height = (uint32_t)target.height;
+    out->data = chw;
+    return true;
+}
+
 bool rf_image_prep(const struct rf_image_rgb *src, const struct rf_image_prep_params *params,
                    struct rf_image_f32 *out, char *error, size_t error_size)
 {
@@ -659,6 +763,8 @@ bool rf_image_prep(const struct rf_image_rgb *src, const struct rf_image_prep_pa
         return prep_inkling(src, params, out, error, error_size);
     case RF_IMAGE_PREP_QWEN:
         return prep_qwen(src, params, out, error, error_size);
+    case RF_IMAGE_PREP_MUSE:
+        return prep_muse(src, params, out, error, error_size);
     }
     return fail(error, error_size, "unknown image preprocessor");
 }

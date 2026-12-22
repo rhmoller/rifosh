@@ -1270,27 +1270,32 @@ enum wrap_mode : uint8_t {
 };
 
 enum wrap_phase : uint8_t {
-    WP_THINK = 0, /* inside thinking block: free until think_end */
-    WP_OPEN,      /* waiting to open thinking / content / tool_call */
-    WP_INK_HDR,   /* Inkling: after <|message_model|>, expecting content_thinking/text or tool */
-    WP_PREFIX,    /* matching required tool-name prefix (one of tools[0..n_tools]) */
-    WP_JSON,      /* JSON / JSON-Schema constrained body */
-    WP_TOOL_BODY, /* Qwen4 XML tool-call body until </tool_call> */
-    WP_POST_CALL, /* tool call finished: allow another tool call or turn-end */
-    WP_END,       /* content complete: allow only turn-end / EOS */
+    WP_THINK = 0,   /* inside thinking block: free until think_end */
+    WP_OPEN,        /* waiting to open thinking / content / tool_call */
+    WP_INK_HDR,     /* Inkling: after <|message_model|>, expecting content_thinking/text or tool */
+    WP_MUSE_HDR,    /* Muse: header (" to=..." or "assistant to=...") before <|message|> */
+    WP_MUSE_INVOKE, /* Muse: "<atem:function_calls>\n<atem:invoke name=\"...\">\n" */
+    WP_MUSE_NEXT,   /* Muse: after <|eom|>, expecting <|start|> */
+    WP_PREFIX,      /* matching required tool-name prefix (one of tools[0..n_tools]) */
+    WP_JSON,        /* JSON / JSON-Schema constrained body */
+    WP_TOOL_BODY,   /* Qwen4 XML or Muse ATEM tool-call body */
+    WP_POST_CALL,   /* tool call finished: allow another tool call or turn-end */
+    WP_END,         /* content complete: allow only turn-end / EOS */
 };
 
-/* ---------------------------------------------------------------- Qwen4 XML parameter NFA */
+/* ---------------------------------------------------------------- XML/ATEM parameter NFA */
 
 enum qxml_phase : uint8_t {
     QX_NEXT = 0,    /* whitespace, then '<' -> QX_OPEN_TAG */
-    QX_OPEN_TAG,    /* matching "<parameter=" or "</function>" after '<' */
-    QX_KEY,         /* reading parameter name until '>' */
-    QX_STR_VAL,     /* free raw text until "</parameter>" */
-    QX_STR_ENUM,    /* unquoted string enum/const literal until optional '\n' + "</parameter>" */
-    QX_JSON_VAL,    /* JSON schema value in jf until optional ws + "</parameter>" */
-    QX_CLOSE_PARAM, /* matching "</parameter>" after '<' */
-    QX_DONE,        /* after "</function>", only whitespace + special </tool_call> */
+    QX_OPEN_TAG,    /* matching "<parameter=" / "</function>" or ATEM equivalent after '<' */
+    QX_KEY,         /* reading parameter name until '>' (Qwen4) or '"' (Muse ATEM) */
+    QX_KEY_GT,      /* Muse ATEM: expecting '>' after closing '"' of parameter name */
+    QX_STR_VAL,     /* free raw text until "</parameter>" or "</atem:parameter>" */
+    QX_STR_ENUM,    /* unquoted string enum/const literal until closing tag */
+    QX_JSON_VAL,    /* JSON schema value in jf until closing tag */
+    QX_CLOSE_PARAM, /* matching "</parameter>" or "</atem:parameter>" after '<' */
+    QX_CLOSE_CALLS, /* Muse ATEM: whitespace + "</atem:function_calls>" after "</atem:invoke>" */
+    QX_DONE,        /* finished: whitespace + special closer (</tool_call> or <|eot|>/<|eom|>) */
 };
 
 struct qxml_state {
@@ -1298,9 +1303,10 @@ struct qxml_state {
     uint16_t obj_node; /* SC_OBJECT node of the tool's parameters (0 if unconstrained) */
     uint16_t val_node; /* current parameter's schema node */
     uint64_t seen_mask;
-    bool closing;      /* QX_OPEN_TAG: true = "</function>", false = "<parameter=" */
+    bool atem;         /* true: Muse ATEM XML; false: Qwen4 XML */
+    bool closing;      /* QX_OPEN_TAG: true = close invoke/function, false = open param */
     bool saw_lead_nl;  /* QX_STR_ENUM: optional '\n' right after '>' */
-    bool saw_trail_nl; /* QX_STR_ENUM: optional '\n' right before "</parameter>" */
+    bool saw_trail_nl; /* QX_STR_ENUM: optional '\n' right before closing tag */
     uint8_t tag_pos;
     uint8_t key_len;
     char key_buf[J_MAX_KEY];
@@ -1328,9 +1334,10 @@ struct rf_constraint {
 
     struct tool_spec tools[MAX_TOOLS];
     size_t n_tools;
-    char prefix_buf[MAX_TOOL_NAME + 32];
+    char prefix_buf[MAX_TOOL_NAME + 64];
     size_t prefix_len;
     size_t active_tool; /* index in tools[] once prefix matched */
+    bool muse_need_role;
 };
 
 static bool is_turn_end(const struct rf_constraint *c, int32_t id)
@@ -1457,6 +1464,9 @@ static uint16_t build_inkling_tool_schema(struct compile_ctx *cc, const char *na
 static enum wrap_phase initial_phase(const struct rf_chat_specials *sp, enum wrap_mode mode,
                                      bool starts_in_think)
 {
+    if (sp->format == RF_CHAT_MUSE) {
+        return WP_MUSE_HDR;
+    }
     if (starts_in_think) {
         return WP_THINK;
     }
@@ -2004,12 +2014,12 @@ static bool qxml_commit_key(const struct schema_prog *p, struct qxml_state *q)
     return false;
 }
 
-static bool qxml_step_open_tag(const struct schema_prog *p, struct qxml_state *q, unsigned char ch)
+static bool qxml_step_open_tag_impl(const struct schema_prog *p, struct qxml_state *q,
+                                    unsigned char ch, const char *open_p, uint8_t open_len,
+                                    const char *close_p, uint8_t close_len, uint8_t done_phase)
 {
-    static const char open_p[] = "<parameter=";
-    static const char close_fn[] = "</function>";
     if (q->tag_pos == 1) {
-        if (ch == 'p' && qxml_more_params_allowed(p, q)) {
+        if (ch == (unsigned char)open_p[1] && qxml_more_params_allowed(p, q)) {
             q->closing = false;
             q->tag_pos = 2;
             return true;
@@ -2021,17 +2031,32 @@ static bool qxml_step_open_tag(const struct schema_prog *p, struct qxml_state *q
         }
         return false;
     }
-    const char *want = q->closing ? close_fn : open_p;
+    const char *want = q->closing ? close_p : open_p;
+    const uint8_t wlen = q->closing ? close_len : open_len;
     if (ch != (unsigned char)want[q->tag_pos]) {
         return false;
     }
     q->tag_pos++;
-    if (q->tag_pos == 11) {
-        q->phase = q->closing ? QX_DONE : QX_KEY;
+    if (q->tag_pos == wlen) {
+        q->phase = q->closing ? done_phase : QX_KEY;
         q->tag_pos = 0;
         q->key_len = 0;
     }
     return true;
+}
+
+static bool qxml_step_open_tag(const struct schema_prog *p, struct qxml_state *q, unsigned char ch)
+{
+    if (q->atem) {
+        static const char open_p[] = "<atem:parameter name=\"";
+        static const char close_inv[] = "</atem:invoke>";
+        return qxml_step_open_tag_impl(p, q, ch, open_p, (uint8_t)(sizeof open_p - 1), close_inv,
+                                       (uint8_t)(sizeof close_inv - 1), QX_CLOSE_CALLS);
+    }
+    static const char open_p[] = "<parameter=";
+    static const char close_fn[] = "</function>";
+    return qxml_step_open_tag_impl(p, q, ch, open_p, (uint8_t)(sizeof open_p - 1), close_fn,
+                                   (uint8_t)(sizeof close_fn - 1), QX_DONE);
 }
 
 static bool qxml_step_str_enum(const struct schema_prog *p, struct qxml_state *q, unsigned char ch)
@@ -2064,6 +2089,24 @@ static bool qxml_step_str_enum(const struct schema_prog *p, struct qxml_state *q
 
 static bool qxml_step_key(const struct schema_prog *p, struct qxml_state *q, unsigned char ch)
 {
+    if (q->atem) {
+        if (ch == '"') {
+            if (q->key_len == 0) {
+                return false;
+            }
+            q->phase = QX_KEY_GT;
+            return true;
+        }
+        if (ch < 0x20U || ch == '<' || (size_t)q->key_len + 1 >= sizeof q->key_buf) {
+            return false;
+        }
+        q->key_buf[q->key_len] = (char)ch;
+        if (!qxml_key_prefix_ok(p, q, q->key_buf, (size_t)q->key_len + 1)) {
+            return false;
+        }
+        q->key_len++;
+        return true;
+    }
     if (ch == '>') {
         return qxml_commit_key(p, q);
     }
@@ -2080,10 +2123,11 @@ static bool qxml_step_key(const struct schema_prog *p, struct qxml_state *q, uns
 
 static bool qxml_step_close_param(struct qxml_state *q, unsigned char ch, bool strict)
 {
-    static const char close_p[] = "</parameter>";
+    const char *close_p = q->atem ? "</atem:parameter>" : "</parameter>";
+    const uint8_t clen = q->atem ? 17U : 12U;
     if (ch == (unsigned char)close_p[q->tag_pos]) {
         q->tag_pos++;
-        if (q->tag_pos == 12) {
+        if (q->tag_pos == clen) {
             q->phase = QX_NEXT;
             q->tag_pos = 0;
         }
@@ -2093,6 +2137,23 @@ static bool qxml_step_close_param(struct qxml_state *q, unsigned char ch, bool s
         return false;
     }
     q->tag_pos = ch == '<' ? 1 : 0;
+    return true;
+}
+
+static bool qxml_step_close_calls(struct qxml_state *q, unsigned char ch)
+{
+    static const char tag[] = "</atem:function_calls>";
+    if (q->tag_pos == 0 && is_json_ws(ch)) {
+        return true;
+    }
+    if (ch != (unsigned char)tag[q->tag_pos]) {
+        return false;
+    }
+    q->tag_pos++;
+    if (q->tag_pos == sizeof tag - 1) {
+        q->phase = QX_DONE;
+        q->tag_pos = 0;
+    }
     return true;
 }
 
@@ -2113,6 +2174,8 @@ static bool qxml_step_byte(const struct schema_prog *p, struct qxml_state *q, un
         return qxml_step_open_tag(p, q, ch);
     case QX_KEY:
         return qxml_step_key(p, q, ch);
+    case QX_KEY_GT:
+        return ch == '>' && qxml_commit_key(p, q);
     case QX_STR_VAL:
         return qxml_step_close_param(q, ch, false);
     case QX_STR_ENUM:
@@ -2128,6 +2191,8 @@ static bool qxml_step_byte(const struct schema_prog *p, struct qxml_state *q, un
     }
     case QX_CLOSE_PARAM:
         return qxml_step_close_param(q, ch, true);
+    case QX_CLOSE_CALLS:
+        return qxml_step_close_calls(q, ch);
     case QX_DONE:
         return is_json_ws(ch);
     }
@@ -2168,12 +2233,164 @@ static void qxml_first_bytes(const struct schema_prog *p, const struct qxml_stat
     }
 }
 
-static void start_qxml_tool(struct rf_constraint *c, uint16_t args_node)
+static void start_qxml_tool(struct rf_constraint *c, uint16_t args_node, bool atem)
 {
     const uint16_t unwrapped = unwrap_single_union(&c->prog, args_node);
     const uint16_t obj = c->prog.nodes[unwrapped].kind == SC_OBJECT ? unwrapped : 0;
-    c->qxml = (struct qxml_state){.phase = QX_NEXT, .obj_node = obj};
+    c->qxml = (struct qxml_state){.phase = QX_NEXT, .obj_node = obj, .atem = atem};
     c->phase = WP_TOOL_BODY;
+}
+
+static bool match_role_target(const char *role, size_t rlen, const char *target, size_t tlen,
+                              const char *cand, size_t total, bool *exact)
+{
+    char want[MAX_TOOL_NAME + 64];
+    const size_t wlen = rlen + tlen;
+    if (wlen >= sizeof want || total > wlen) {
+        return false;
+    }
+    memcpy(want, role, rlen);
+    memcpy(want + rlen, target, tlen);
+    if (memcmp(want, cand, total) != 0) {
+        return false;
+    }
+    if (total == wlen && exact != nullptr) {
+        *exact = true;
+    }
+    return true;
+}
+
+/* Muse header matching: matches " to=self" (if !saw_think), " to=user" (MODE_JSON), or
+ * " to=<tool>" (MODE_TOOL), prefixed by "assistant" when c->muse_need_role is true. */
+static bool muse_hdr_matches(const struct rf_constraint *c, const char *s, size_t n,
+                             bool *exact_think, bool *exact_user, size_t *exact_tool)
+{
+    if (exact_think != nullptr) {
+        *exact_think = false;
+    }
+    if (exact_user != nullptr) {
+        *exact_user = false;
+    }
+    if (exact_tool != nullptr) {
+        *exact_tool = SIZE_MAX;
+    }
+    const size_t total = c->prefix_len + n;
+    if (total >= sizeof c->prefix_buf) {
+        return false;
+    }
+    char cand[sizeof c->prefix_buf];
+    memcpy(cand, c->prefix_buf, c->prefix_len);
+    memcpy(cand + c->prefix_len, s, n);
+
+    const char *role = c->muse_need_role ? "assistant to=" : " to=";
+    const size_t rlen = strlen(role);
+    bool any = !c->saw_think && match_role_target(role, rlen, "self", 4, cand, total, exact_think);
+
+    if (c->mode == MODE_JSON) {
+        if (match_role_target(role, rlen, "user", 4, cand, total, exact_user)) {
+            any = true;
+        }
+        return any;
+    }
+    for (size_t i = 0; i < c->n_tools; i++) {
+        bool hit = false;
+        if (match_role_target(role, rlen, c->tools[i].name, c->tools[i].name_len, cand, total,
+                              &hit)) {
+            any = true;
+            if (hit && exact_tool != nullptr) {
+                *exact_tool = i;
+            }
+        }
+    }
+    return any;
+}
+
+static size_t format_muse_invoke(const struct tool_spec *t, char *out, size_t cap)
+{
+    static const char p1[] = "<atem:function_calls>\n<atem:invoke name=\"";
+    static const char p2[] = "\">\n";
+    const size_t l1 = sizeof p1 - 1;
+    const size_t l2 = sizeof p2 - 1;
+    if (l1 + t->name_len + l2 >= cap) {
+        return 0;
+    }
+    memcpy(out, p1, l1);
+    memcpy(out + l1, t->name, t->name_len);
+    memcpy(out + l1 + t->name_len, p2, l2);
+    out[l1 + t->name_len + l2] = '\0';
+    return l1 + t->name_len + l2;
+}
+
+static void mask_muse_hdr_phase(const struct rf_constraint *c, float *logits)
+{
+    const struct rf_vocab_index *v = c->vocab;
+    bool ex_think = false;
+    bool ex_user = false;
+    size_t ex_tool = SIZE_MAX;
+    (void)muse_hdr_matches(c, "", 0, &ex_think, &ex_user, &ex_tool);
+    const bool ready = ex_think || ex_user || ex_tool != SIZE_MAX;
+
+    for (uint32_t id = 0; id < v->n_vocab; id++) {
+        const uint8_t fl = v->flags[id];
+        bool ok = false;
+        if ((fl & TOK_SPECIAL) != 0) {
+            ok = ready && (int32_t)id == c->sp.message;
+        } else {
+            const uint32_t start = v->offsets[id];
+            const uint32_t len = v->offsets[id + 1] - start;
+            if (len > 0) {
+                ok = muse_hdr_matches(c, v->bytes + start, len, nullptr, nullptr, nullptr);
+            }
+        }
+        if (!ok) {
+            logits[id] = -INFINITY;
+        }
+    }
+}
+
+static void mask_muse_invoke_phase(const struct rf_constraint *c, float *logits)
+{
+    const struct rf_vocab_index *v = c->vocab;
+    char want[sizeof c->prefix_buf];
+    const size_t wlen = format_muse_invoke(&c->tools[c->active_tool], want, sizeof want);
+    for (uint32_t id = 0; id < v->n_vocab; id++) {
+        const uint8_t fl = v->flags[id];
+        bool ok = false;
+        if ((fl & TOK_SPECIAL) == 0) {
+            const uint32_t start = v->offsets[id];
+            const uint32_t len = v->offsets[id + 1] - start;
+            if (len > 0 && c->prefix_len + len <= wlen &&
+                memcmp(want + c->prefix_len, v->bytes + start, len) == 0) {
+                ok = true;
+            }
+        }
+        if (!ok) {
+            logits[id] = -INFINITY;
+        }
+    }
+}
+
+static bool tool_body_token_ok(const struct rf_constraint *c, const struct qxml_state *q,
+                               const uint64_t fb[4], bool free_str, bool json_str, uint32_t id)
+{
+    const struct rf_vocab_index *v = c->vocab;
+    const uint8_t fl = v->flags[id];
+    if ((fl & TOK_SPECIAL) != 0) {
+        if (q->phase != QX_DONE) {
+            return false;
+        }
+        return q->atem ? ((int32_t)id == c->sp.eom || is_turn_end(c, (int32_t)id))
+                       : (int32_t)id == c->sp.call_end;
+    }
+    if ((free_str && (fl & TOK_XML_SAFE) != 0) || (json_str && (fl & TOK_STR_SAFE) != 0)) {
+        return true;
+    }
+    const uint32_t start = v->offsets[id];
+    const uint32_t len = v->offsets[id + 1] - start;
+    if (len == 0 || (!free_str && !bit_test(fb, (unsigned char)v->bytes[start]))) {
+        return false;
+    }
+    return qxml_step_bytes(&c->prog, q, v->bytes + start, len, nullptr);
 }
 
 static void mask_tool_body_phase(const struct rf_constraint *c, float *logits)
@@ -2187,21 +2404,7 @@ static void mask_tool_body_phase(const struct rf_constraint *c, float *logits)
         qxml_first_bytes(&c->prog, q, fb);
     }
     for (uint32_t id = 0; id < v->n_vocab; id++) {
-        const uint8_t fl = v->flags[id];
-        bool ok = false;
-        if ((fl & TOK_SPECIAL) != 0) {
-            ok = q->phase == QX_DONE && (int32_t)id == c->sp.call_end;
-        } else if ((free_str && (fl & TOK_XML_SAFE) != 0) ||
-                   (json_str && (fl & TOK_STR_SAFE) != 0)) {
-            ok = true;
-        } else {
-            const uint32_t start = v->offsets[id];
-            const uint32_t len = v->offsets[id + 1] - start;
-            if (len > 0 && (free_str || bit_test(fb, (unsigned char)v->bytes[start]))) {
-                ok = qxml_step_bytes(&c->prog, q, v->bytes + start, len, nullptr);
-            }
-        }
-        if (!ok) {
+        if (!tool_body_token_ok(c, q, fb, free_str, json_str, id)) {
             logits[id] = -INFINITY;
         }
     }
@@ -2223,6 +2426,17 @@ void rf_constraint_mask(const struct rf_constraint *c, float *logits)
     case WP_INK_HDR:
         mask_ink_hdr_phase(c, logits);
         break;
+    case WP_MUSE_HDR:
+        mask_muse_hdr_phase(c, logits);
+        break;
+    case WP_MUSE_INVOKE:
+        mask_muse_invoke_phase(c, logits);
+        break;
+    case WP_MUSE_NEXT: {
+        const int32_t allow[1] = {c->sp.start};
+        mask_special_only(c, logits, allow, 1, false);
+        break;
+    }
     case WP_PREFIX:
         mask_prefix_phase(c, logits);
         break;
@@ -2274,13 +2488,20 @@ static void accept_prefix_token(struct rf_constraint *c, int32_t token)
         c->prefix_len += len;
         if (c->sp.format == RF_CHAT_QWEN4 && exact != SIZE_MAX) {
             c->active_tool = exact;
-            start_qxml_tool(c, c->tools[exact].args_node);
+            start_qxml_tool(c, c->tools[exact].args_node, false);
         }
     }
 }
 
 static void accept_think(struct rf_constraint *c, int32_t token)
 {
+    if (c->sp.format == RF_CHAT_MUSE) {
+        if (token == c->sp.eom) {
+            c->saw_think = true;
+            c->phase = WP_MUSE_NEXT;
+        }
+        return;
+    }
     const bool ended = (c->sp.format == RF_CHAT_INKLING && token == c->sp.end) ||
                        (c->sp.format != RF_CHAT_INKLING && token == c->sp.think_end);
     if (!ended) {
@@ -2291,6 +2512,56 @@ static void accept_think(struct rf_constraint *c, int32_t token)
         c->phase = WP_OPEN;
     } else {
         start_json_node(c, c->root_node);
+    }
+}
+
+static void accept_muse_hdr(struct rf_constraint *c, int32_t token, bool is_spec)
+{
+    if (is_spec) {
+        if (token != c->sp.message) {
+            return;
+        }
+        bool ex_think = false;
+        bool ex_user = false;
+        size_t ex_tool = SIZE_MAX;
+        (void)muse_hdr_matches(c, "", 0, &ex_think, &ex_user, &ex_tool);
+        c->prefix_len = 0;
+        if (ex_think) {
+            c->phase = WP_THINK;
+        } else if (ex_user) {
+            start_json_node(c, c->root_node);
+        } else if (ex_tool != SIZE_MAX) {
+            c->active_tool = ex_tool;
+            c->phase = WP_MUSE_INVOKE;
+        }
+        return;
+    }
+    const struct rf_vocab_index *v = c->vocab;
+    const uint32_t start = v->offsets[token];
+    const uint32_t len = v->offsets[token + 1] - start;
+    if (muse_hdr_matches(c, v->bytes + start, len, nullptr, nullptr, nullptr)) {
+        memcpy(c->prefix_buf + c->prefix_len, v->bytes + start, len);
+        c->prefix_len += len;
+    }
+}
+
+static void accept_muse_invoke(struct rf_constraint *c, int32_t token, bool is_spec)
+{
+    if (is_spec) {
+        return;
+    }
+    const struct rf_vocab_index *v = c->vocab;
+    const uint32_t start = v->offsets[token];
+    const uint32_t len = v->offsets[token + 1] - start;
+    char want[sizeof c->prefix_buf];
+    const size_t wlen = format_muse_invoke(&c->tools[c->active_tool], want, sizeof want);
+    if (c->prefix_len + len <= wlen && memcmp(want + c->prefix_len, v->bytes + start, len) == 0) {
+        memcpy(c->prefix_buf + c->prefix_len, v->bytes + start, len);
+        c->prefix_len += len;
+        if (c->prefix_len == wlen) {
+            c->prefix_len = 0;
+            start_qxml_tool(c, c->tools[c->active_tool].args_node, true);
+        }
     }
 }
 
@@ -2368,6 +2639,19 @@ void rf_constraint_accept(struct rf_constraint *c, int32_t token)
             accept_prefix_token(c, token);
         }
         break;
+    case WP_MUSE_HDR:
+        accept_muse_hdr(c, token, is_spec);
+        break;
+    case WP_MUSE_INVOKE:
+        accept_muse_invoke(c, token, is_spec);
+        break;
+    case WP_MUSE_NEXT:
+        if (token == c->sp.start) {
+            c->muse_need_role = true;
+            c->prefix_len = 0;
+            c->phase = WP_MUSE_HDR;
+        }
+        break;
     case WP_PREFIX:
         accept_prefix_token(c, token);
         break;
@@ -2376,7 +2660,14 @@ void rf_constraint_accept(struct rf_constraint *c, int32_t token)
         break;
     case WP_TOOL_BODY:
         if (is_spec) {
-            if (token == c->sp.call_end) {
+            if (c->qxml.atem) {
+                if (token == c->sp.eom) {
+                    c->saw_think = true;
+                    c->phase = WP_MUSE_NEXT;
+                } else if (is_turn_end(c, token)) {
+                    c->phase = WP_END;
+                }
+            } else if (token == c->sp.call_end) {
                 c->phase = WP_POST_CALL;
             }
         } else {
