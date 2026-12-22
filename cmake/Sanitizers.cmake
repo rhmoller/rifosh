@@ -120,7 +120,8 @@ if(RIFOSH_GCC_ANALYZER)
     if(NOT CMAKE_C_COMPILER_ID STREQUAL "GNU")
         message(FATAL_ERROR "RIFOSH_GCC_ANALYZER needs gcc")
     endif()
-    target_compile_options(rifosh_options INTERFACE "$<$<COMPILE_LANGUAGE:C>:-fanalyzer>")
+    # Applied only to production targets in src/CMakeLists.txt (not tests/ where RF_REQUIRE
+    # early returns after allocations trigger exponential analyzer path explosion).
 endif()
 
 # Environment for every CTest test. Options for sanitizers that are not built in are ignored.

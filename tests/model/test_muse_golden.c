@@ -14,19 +14,19 @@
 #ifndef MUSE_SWA
 #include "rf_muse_spec.h"
 #include "rf_spec.h"
+#include <hip/hip_runtime_api.h>
+#include <string.h>
 #endif
 #include "rf_tensor_file.h"
 #include "rf_test.h"
-
-#include <hip/hip_runtime_api.h>
 
 #include <math.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <string.h>
 
+#ifndef MUSE_SWA
 enum {
     MAX_NAMES = 24
 };
@@ -165,6 +165,7 @@ static void print_stats(const char *title, const struct run *r)
         printf("    result_output worst KL(golden || ours): %.3g\n", r->worst_kl);
     }
 }
+#endif
 
 static struct rf_muse_model *g_model = nullptr;
 
@@ -228,8 +229,6 @@ static size_t float_bits_diffs(const float *a, const float *b, size_t n)
     }
     return diffs;
 }
-#endif
-
 static void run_golden_pass(const struct golden *g, const struct rf_muse_model *m, bool force,
                             bool llama_rounding, double max_rel, const char *title)
 {
@@ -291,8 +290,6 @@ static void run_golden_pass(const struct golden *g, const struct rf_muse_model *
     rf_muse_forward_free(f);
     free(host);
 }
-
-#ifndef MUSE_SWA
 
 RF_TEST(golden_teacher_forced)
 {
@@ -476,6 +473,38 @@ RF_TEST(dflash_speculative_equivalence)
 
 #else
 
+static void check_swa_step_logits(const struct golden *g, int step, const float *logits,
+                                  double *worst_rel, double *worst_kl)
+{
+    const struct entry *e = golden_find(g, step, "result_output");
+    if (e == nullptr) {
+        return;
+    }
+    struct rf_tensor t = {0};
+    if (!RF_CHECK(golden_load(g, e, &t))) {
+        return;
+    }
+    if (t.count >= RF_MUSE_VOCAB) {
+        const float *want = (const float *)t.data + (t.count - RF_MUSE_VOCAB);
+        double err2 = 0.0;
+        double ref2 = 0.0;
+        for (size_t i = 0; i < RF_MUSE_VOCAB; i++) {
+            const double d = (double)logits[i] - (double)want[i];
+            err2 += d * d;
+            ref2 += (double)want[i] * (double)want[i];
+        }
+        const double rel = sqrt(err2 / (ref2 > 0.0 ? ref2 : 1.0));
+        const double kl = kl_divergence(want, logits, RF_MUSE_VOCAB);
+        if (rel > *worst_rel) {
+            *worst_rel = rel;
+        }
+        if (kl > *worst_kl) {
+            *worst_kl = kl;
+        }
+    }
+    rf_tensor_free(&t);
+}
+
 RF_TEST(golden_swa_long_prompt)
 {
     const struct golden *g =
@@ -484,7 +513,6 @@ RF_TEST(golden_swa_long_prompt)
     if (g == nullptr || m == nullptr) {
         return;
     }
-    run_golden_pass(g, m, false, true, 1e-1, "SWA long prompt (>2048 tokens, --llama-rounding)");
 
     uint32_t total = 0;
     for (int step = 0; step < g->steps; step++) {
@@ -496,16 +524,29 @@ RF_TEST(golden_swa_long_prompt)
     };
     struct rf_muse_forward *f = nullptr;
     RF_REQUIRE(rf_muse_forward_create(m, &opt, &f));
+
+    float *logits = xcalloc((size_t)RF_MUSE_VOCAB, sizeof *logits);
+    double worst_rel = 0.0;
+    double worst_kl = 0.0;
     for (int step = 0; step < g->steps; step++) {
         int32_t next = -1;
-        if (g->input_tokens[step] == 1) {
-            RF_REQUIRE(rf_muse_forward_token(f, g->tokens[step][0], nullptr, &next));
-        } else {
-            RF_REQUIRE(
-                rf_muse_forward_prompt(f, g->tokens[step], g->input_tokens[step], nullptr, &next));
+        const bool ok =
+            g->input_tokens[step] == 1
+                ? rf_muse_forward_token(f, g->tokens[step][0], logits, &next)
+                : rf_muse_forward_prompt(f, g->tokens[step], g->input_tokens[step], logits, &next);
+        if (!RF_CHECK(ok)) {
+            break;
         }
         RF_CHECK_INT_EQ(next, (int32_t)g->next_token[step]);
+        check_swa_step_logits(g, step, logits, &worst_rel, &worst_kl);
     }
+    printf("  SWA long prompt (>2048 tokens, WMMA prefill+decode): worst rel err %.3g, "
+           "worst KL(golden || ours) %.3g\n",
+           worst_rel, worst_kl);
+    RF_CHECK(worst_rel < 1e-1);
+    RF_CHECK(worst_kl < 5e-2);
+
+    free(logits);
     rf_muse_forward_free(f);
 }
 

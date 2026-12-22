@@ -9,13 +9,13 @@
 #             release tests without the slow ones.
 #   commit    (the default) parallel static checks (format-check, layers, cppcheck), then
 #             fast release build + exports + launchers + non-model release tests (fail-fast
-#             in seconds). Then two concurrent tracks:
-#               - CPU track: asan, msan, tsan, gcc (-fanalyzer), tidy (C + incremental
-#                 tidy-hip), fuzz builds, followed by parallel CPU sanitizer/fuzz tests.
-#                 Failing fast aborts the GPU track unless --keep-going is set.
+#             in seconds), then all remaining builds (gcc -fanalyzer and tidy/tidy-hip first,
+#             then asan, msan, tsan, fuzz) so compiler/static-analysis issues fail in seconds
+#             before touching large GGUFs. Once every build is green, two concurrent tracks:
+#               - CPU track: parallel asan/msan/tsan/fuzz CPU tests.
 #               - GPU track: changed release model tests clustered by model family
-#                 (cpu-model -> inkling -> qwen4 -> nemochonk) so each 18-55 GB GGUF stays
-#                 hot in page cache, recording passes after each family batch.
+#                 (cpu-model -> inkling -> qwen4 -> nemochonk -> muse) so each 15-55 GB GGUF
+#                 stays hot in page cache, recording passes after each family batch.
 #             Finally asan's non-model GPU unit tests once the GPU is free.
 #   full      every preset's every test, plus gcc's tests, a short fuzz run per target,
 #             coverage, mutants (tools/mutate.py) and benchmark comparison.
@@ -413,10 +413,17 @@ if [[ $tier == commit ]]; then
     # Fail fast on CPU unit tests, toy server, kernels.no_scratch, and fast GPU kernel tests.
     step "release: test (fast, not model)" run_tests release -LE model
 
-    # Launch clustered GPU model tests in the background while CPU builds & sanitizers run!
+    # Finish every compiler/analyzer/tidy build BEFORE launching heavy GPU model tests so a
+    # gcc -fanalyzer or clang-tidy/tidy-hip error fails in seconds without wasting minutes on
+    # GGUF loads or invalidating model ELF hashes on a follow-up refactor.
+    for preset in gcc tidy asan msan tsan fuzz; do
+        step "$preset: build" build "$preset"
+    done
+
+    # Launch clustered GPU model tests in the background while CPU sanitizer/fuzz tests run!
     gpu_log="$tmp_dir/gpu_model.log"
     gpu_rcf="$tmp_dir/gpu_model.rc"
-    printf '\n\033[1m==> release: model tests (started in background alongside CPU track)\033[0m\n'
+    printf '\n\033[1m==> release: model tests (started in background alongside CPU tests)\033[0m\n'
     (
         t_gpu=$EPOCHREALTIME
         run_release_model_batches >"$gpu_log" 2>&1
@@ -425,11 +432,6 @@ if [[ $tier == commit ]]; then
     ) &
     gpu_pid=$!
     bg_pids+=("$gpu_pid")
-
-    # CPU Track: incremental builds (tidy-hip is header-aware cached!)
-    for preset in asan msan tsan gcc tidy fuzz; do
-        step "$preset: build" build "$preset"
-    done
 
     # Parallel CPU test suites (overlapping 4x test_server_toy.connections + GPU model track!)
     parallel_steps \
