@@ -215,21 +215,10 @@ void rf_vision_image_free(struct rf_vision_image *img)
     *img = (struct rf_vision_image){0};
 }
 
-bool rf_engine_encode_image(struct rf_engine *e, const struct rf_image_rgb *img,
-                            rf_encode_progress_fn progress, void *ctx, struct rf_vision_image *out,
-                            bool *cancelled)
+static bool finish_vision_encode(bool ok, bool did_cancel, struct rf_vision_image *out,
+                                 bool *cancelled)
 {
-    if (out != nullptr) {
-        *out = (struct rf_vision_image){0};
-    }
-    if (cancelled != nullptr) {
-        *cancelled = false;
-    }
-    if (!e->vision || e->model->encode_image == nullptr || img == nullptr || out == nullptr) {
-        return false;
-    }
-    bool did_cancel = false;
-    if (!e->model->encode_image(e->impl, img, progress, ctx, out, &did_cancel)) {
+    if (!ok) {
         rf_vision_image_free(out);
         return false;
     }
@@ -254,6 +243,24 @@ bool rf_engine_encode_image(struct rf_engine *e, const struct rf_image_rgb *img,
     return true;
 }
 
+bool rf_engine_encode_image(struct rf_engine *e, const struct rf_image_rgb *img,
+                            rf_encode_progress_fn progress, void *ctx, struct rf_vision_image *out,
+                            bool *cancelled)
+{
+    if (out != nullptr) {
+        *out = (struct rf_vision_image){0};
+    }
+    if (cancelled != nullptr) {
+        *cancelled = false;
+    }
+    if (!e->vision || e->model->encode_image == nullptr || img == nullptr || out == nullptr) {
+        return false;
+    }
+    bool did_cancel = false;
+    const bool ok = e->model->encode_image(e->impl, img, progress, ctx, out, &did_cancel);
+    return finish_vision_encode(ok, did_cancel, out, cancelled);
+}
+
 bool rf_engine_encode_video_pair(struct rf_engine *e, const struct rf_image_rgb *frame0,
                                  const struct rf_image_rgb *frame1, rf_encode_progress_fn progress,
                                  void *ctx, struct rf_vision_image *out, bool *cancelled)
@@ -269,29 +276,9 @@ bool rf_engine_encode_video_pair(struct rf_engine *e, const struct rf_image_rgb 
         return false;
     }
     bool did_cancel = false;
-    if (!e->model->encode_video_pair(e->impl, frame0, frame1, progress, ctx, out, &did_cancel)) {
-        rf_vision_image_free(out);
-        return false;
-    }
-    if (did_cancel) {
-        rf_vision_image_free(out);
-        if (cancelled != nullptr) {
-            *cancelled = true;
-        }
-        return true;
-    }
-    const size_t total = (size_t)out->n_tokens * out->embd_dim;
-    if (out->embd == nullptr || total == 0) {
-        rf_vision_image_free(out);
-        return false;
-    }
-    for (size_t i = 0; i < total; i++) {
-        if (!isfinite(out->embd[i])) {
-            rf_vision_image_free(out);
-            return false;
-        }
-    }
-    return true;
+    const bool ok =
+        e->model->encode_video_pair(e->impl, frame0, frame1, progress, ctx, out, &did_cancel);
+    return finish_vision_encode(ok, did_cancel, out, cancelled);
 }
 
 bool rf_engine_prefill_chunks(struct rf_engine *e, const struct rf_prefill_chunk *chunks,
@@ -315,13 +302,17 @@ bool rf_engine_prefill_chunks(struct rf_engine *e, const struct rf_prefill_chunk
     if (e->model->prefill_chunks != nullptr) {
         return e->model->prefill_chunks(e->impl, chunks, n_chunks, logits, argmax);
     }
-    if (any_embd) {
+    if (any_embd && e->model->prefill_embd == nullptr) {
         return false;
     }
     for (size_t i = 0; i < n_chunks; i++) {
         const bool last = i + 1 == n_chunks;
-        if (!e->model->prefill(e->impl, chunks[i].tokens, chunks[i].n, last ? logits : nullptr,
-                               last ? argmax : nullptr)) {
+        float *lo = last ? logits : nullptr;
+        int32_t *am = last ? argmax : nullptr;
+        const bool ok = chunks[i].embd != nullptr
+                            ? e->model->prefill_embd(e->impl, &chunks[i], lo, am)
+                            : e->model->prefill(e->impl, chunks[i].tokens, chunks[i].n, lo, am);
+        if (!ok) {
             return false;
         }
     }

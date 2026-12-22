@@ -22,9 +22,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
-#include <stdio.h>
 #include <stdlib.h>
-#include <string.h>
 
 enum {
     /* the most tokens of a prefill pass: 958 tok/s at 512, 1012 at 1024
@@ -46,46 +44,20 @@ static const struct nemochonk *of(const void *impl)
     return impl;
 }
 
-static int32_t find(const struct rf_tokenizer *t, const char *text)
-{
-    return rf_tokenizer_find(t, text, strlen(text));
-}
-
-static bool specials(struct rf_engine *e)
-{
-    const struct rf_tokenizer *t = &e->tokenizer;
-    struct rf_chat_specials *sp = &e->specials;
-    *sp = (struct rf_chat_specials){
-        .format = RF_CHAT_NEMOCHONK,
-        .think = find(t, "[THINK]"),
-        .think_end = find(t, "[/THINK]"),
-        .call = find(t, "[TOOL_CALLS]"),
-        .args = find(t, "[ARGS]"),
-        .turn_ends = {find(t, "</s>"), find(t, "[INST]"), find(t, "[TOOL_RESULTS]")}};
-    return sp->think >= 0 && sp->think_end >= 0 && sp->call >= 0 && sp->args >= 0 &&
-           sp->turn_ends[0] >= 0 && sp->turn_ends[1] >= 0 && sp->turn_ends[2] >= 0;
-}
-
-static bool fail(char *error, size_t error_size, const char *message)
-{
-    (void)snprintf(error, error_size, "%s", message);
-    return false;
-}
-
 static bool open_model(struct rf_engine *e, char *error, size_t error_size)
 {
     if (e->o.tier_top != 0 || e->o.tier_tail) {
-        return fail(error, error_size, "NemoChonk runs without tiers");
+        return rf_engine_fail(error, error_size, "NemoChonk runs without tiers");
     }
     struct nemochonk *n = calloc(1, sizeof *n);
     if (n == nullptr) {
-        return fail(error, error_size, "out of memory");
+        return rf_engine_fail(error, error_size, "out of memory");
     }
     e->impl = n;
     if (!rf_nemochonk_load(e->o.model, &n->m, error, error_size)) {
         return false;
     }
-    n->lookup_only = e->o.draft != nullptr && strcmp(e->o.draft, "lookup") == 0;
+    n->lookup_only = rf_engine_is_lookup(e->o.draft);
     if (e->o.draft != nullptr && !n->lookup_only &&
         !rf_nemochonk_load_drafter(n->m, e->o.draft, error, error_size)) {
         return false;
@@ -102,8 +74,9 @@ static bool open_model(struct rf_engine *e, char *error, size_t error_size)
     if (!rf_tokenizer_load(e->gguf, &e->tokenizer, error, error_size)) {
         return false;
     }
-    if (!specials(e)) {
-        return fail(error, error_size, "the model's chat tokens are missing");
+    if (!rf_chat_specials_load(RF_CHAT_NEMOCHONK, &e->tokenizer, &e->specials, &e->eos,
+                               &e->reply_header)) {
+        return rf_engine_fail(error, error_size, "the model's chat tokens are missing");
     }
     const bool drafter = n->m->mtp != nullptr;
     const struct rf_nemochonk_forward_options fo = {.max_context = e->o.context,
@@ -115,19 +88,14 @@ static bool open_model(struct rf_engine *e, char *error, size_t error_size)
                                                     .draft_context = RF_NEMOCHONK_SPEC_CONTEXT,
                                                     .sequences = e->o.sequences};
     if (!rf_nemochonk_forward_create(n->m, &fo, &n->f)) {
-        return fail(error, error_size, "cannot set up the forward pass");
+        return rf_engine_fail(error, error_size, "cannot set up the forward pass");
     }
-    e->eos = e->specials.turn_ends[0]; /* </s> */
     e->drafter = drafter || n->lookup_only;
     e->sample_rows = e->drafter ? RF_BATCH_MAX : 0;
     e->snapshots = true;
     e->sequences = rf_nemochonk_forward_sequences(n->f);
     e->vision = n->v != nullptr;
     e->vision_embd = n->v != nullptr ? RF_NEMOCHONK_HIDDEN : 0;
-    e->reply_header = find(&e->tokenizer, "[/INST]");
-    if (e->reply_header < 0) {
-        return fail(error, error_size, "the model's chat tokens are missing");
-    }
     return true;
 }
 
@@ -219,34 +187,13 @@ static bool encode_image(void *impl, const struct rf_image_rgb *img, rf_encode_p
                                     &out->n_tokens, &did_cancel)) {
         return false;
     }
-    if (did_cancel) {
-        if (cancelled != nullptr) {
-            *cancelled = true;
-        }
-        return true;
-    }
-    out->embd_dim = RF_NEMOCHONK_HIDDEN;
-    out->n_pos = out->n_tokens;
-    return true;
+    return rf_engine_vision_done(out, RF_NEMOCHONK_HIDDEN, 0, 0, did_cancel, cancelled);
 }
 
-static bool prefill_chunks(void *impl, const struct rf_prefill_chunk *chunks, size_t n_chunks,
-                           float *logits, int32_t *argmax)
+static bool prefill_embd(void *impl, const struct rf_prefill_chunk *chunk, float *logits,
+                         int32_t *argmax)
 {
-    const struct nemochonk *n = of(impl);
-    for (size_t i = 0; i < n_chunks; i++) {
-        const bool last = i + 1 == n_chunks;
-        float *lo = last ? logits : nullptr;
-        int32_t *am = last ? argmax : nullptr;
-        const bool ok =
-            chunks[i].embd != nullptr
-                ? rf_nemochonk_forward_embd(n->f, chunks[i].embd, chunks[i].n, lo, am)
-                : rf_nemochonk_forward_prompt(n->f, chunks[i].tokens, chunks[i].n, lo, am);
-        if (!ok) {
-            return false;
-        }
-    }
-    return true;
+    return rf_nemochonk_forward_embd(of(impl)->f, chunk->embd, chunk->n, logits, argmax);
 }
 
 /* the command line's limit (rf_engine.h) */
@@ -277,7 +224,7 @@ const struct rf_engine_model rf_engine_nemochonk = {
     .saved = saved,
     .clone = clone,
     .encode_image = encode_image,
-    .prefill_chunks = prefill_chunks,
+    .prefill_embd = prefill_embd,
     .save_state = save_state,
     .load_state = load_state,
 };

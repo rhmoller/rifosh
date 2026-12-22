@@ -9,10 +9,16 @@
 #include "rf_buf.h"
 #include "rf_chat.h"
 #include "rf_json.h"
+#include "rf_tokenizer.h"
 
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+
+static inline int32_t find_token(const struct rf_tokenizer *t, const char *text)
+{
+    return rf_tokenizer_find(t, text, strlen(text));
+}
 
 /* Leaves the message in error and returns false, for `return fail(...)`. */
 static inline bool fail(char *error, size_t error_size, const char *message)
@@ -90,6 +96,9 @@ void rf_chat_append_escaped(struct rf_buf *out, const char *text, size_t n);
  * one of these; rf_chat.c holds them by enum rf_chat_format.
  */
 struct rf_chat_ops {
+    bool (*load_specials)(const struct rf_tokenizer *t, struct rf_chat_specials *sp, int32_t *eos,
+                          int32_t *reply_header);
+    bool (*starts_in_think)(const struct rf_chat_prompt *prompt);
     bool (*render)(const struct rf_json *request, struct rf_chat_prompt *p, char *error,
                    size_t error_size);
     void (*begin)(struct rf_chat_stream *s, const struct rf_json *request);

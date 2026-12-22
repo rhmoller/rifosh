@@ -64,16 +64,47 @@ struct rf_constraint {
     bool muse_need_role;
 };
 
+static const int32_t *turn_ends_of(const struct rf_chat_specials *sp)
+{
+    switch (sp->format) {
+    case RF_CHAT_QWEN4:
+        return sp->qwen4.turn_ends;
+    case RF_CHAT_NEMOCHONK:
+        return sp->nemochonk.turn_ends;
+    case RF_CHAT_MUSE:
+        return sp->muse.turn_ends;
+    case RF_CHAT_INKLING:
+        break;
+    }
+    return nullptr;
+}
+
+static int32_t open_call_token(const struct rf_chat_specials *sp)
+{
+    switch (sp->format) {
+    case RF_CHAT_INKLING:
+        return sp->inkling.header;
+    case RF_CHAT_QWEN4:
+        return sp->qwen4.call;
+    case RF_CHAT_NEMOCHONK:
+        return sp->nemochonk.call;
+    case RF_CHAT_MUSE:
+        return -1;
+    }
+    return -1;
+}
+
 static bool is_turn_end(const struct rf_constraint *c, int32_t id)
 {
     if (id == c->eos) {
         return true;
     }
     if (c->sp.format == RF_CHAT_INKLING) {
-        return id == c->sp.eos;
+        return id == c->sp.inkling.eos;
     }
-    for (size_t i = 0; i < 3; i++) {
-        if (c->sp.turn_ends[i] >= 0 && id == c->sp.turn_ends[i]) {
+    const int32_t *ends = turn_ends_of(&c->sp);
+    for (size_t i = 0; ends != nullptr && i < 3; i++) {
+        if (ends[i] >= 0 && id == ends[i]) {
             return true;
         }
     }
@@ -336,16 +367,16 @@ void rf_constraint_free(struct rf_constraint *c)
 static bool special_allowed_in_open(const struct rf_constraint *c, int32_t id)
 {
     if (c->sp.format == RF_CHAT_INKLING) {
-        return id == c->sp.header;
+        return id == c->sp.inkling.header;
     }
     if (c->sp.format == RF_CHAT_NEMOCHONK) {
-        if (!c->saw_think && id == c->sp.think) {
+        if (!c->saw_think && id == c->sp.nemochonk.think) {
             return true;
         }
-        return c->mode == MODE_TOOL && id == c->sp.call;
+        return c->mode == MODE_TOOL && id == c->sp.nemochonk.call;
     }
     /* Qwen4 */
-    return c->mode == MODE_TOOL && id == c->sp.call;
+    return c->mode == MODE_TOOL && id == c->sp.qwen4.call;
 }
 
 static bool special_allowed_in_json(const struct rf_constraint *c, int32_t id)
@@ -354,9 +385,9 @@ static bool special_allowed_in_json(const struct rf_constraint *c, int32_t id)
         return false;
     }
     if (c->sp.format == RF_CHAT_INKLING) {
-        return id == c->sp.end;
+        return id == c->sp.inkling.end;
     }
-    if (c->sp.format == RF_CHAT_NEMOCHONK && c->mode == MODE_TOOL && id == c->sp.call) {
+    if (c->sp.format == RF_CHAT_NEMOCHONK && c->mode == MODE_TOOL && id == c->sp.nemochonk.call) {
         return true;
     }
     return is_turn_end(c, id);
@@ -400,9 +431,9 @@ static void mask_prefix_phase(const struct rf_constraint *c, float *logits)
     const bool ready = prefix_is_complete(c, &done_tool);
     int32_t sep = -1;
     if (c->sp.format == RF_CHAT_INKLING) {
-        sep = c->sp.tool;
+        sep = c->sp.inkling.tool;
     } else if (c->sp.format == RF_CHAT_NEMOCHONK) {
-        sep = c->sp.args;
+        sep = c->sp.nemochonk.args;
     }
     uint64_t fb[4] = {0};
     for (size_t i = 0; i < c->n_tools; i++) {
@@ -476,25 +507,25 @@ static void mask_open_phase(const struct rf_constraint *c, float *logits)
         mask_json_phase(&tmp, logits, true);
         return;
     }
-    const int32_t allow[2] = {c->sp.format == RF_CHAT_INKLING ? c->sp.header : c->sp.call,
-                              c->sp.format == RF_CHAT_NEMOCHONK && !c->saw_think ? c->sp.think
-                                                                                 : -1};
+    const int32_t allow[2] = {
+        open_call_token(&c->sp),
+        c->sp.format == RF_CHAT_NEMOCHONK && !c->saw_think ? c->sp.nemochonk.think : -1};
     mask_special_only(c, logits, allow, 2, c->sp.format == RF_CHAT_QWEN4);
 }
 
 static void mask_ink_hdr_phase(const struct rf_constraint *c, float *logits)
 {
     if (c->mode == MODE_JSON) {
-        const int32_t allow[2] = {c->sp.text, !c->saw_think ? c->sp.thinking : -1};
+        const int32_t allow[2] = {c->sp.inkling.text, !c->saw_think ? c->sp.inkling.thinking : -1};
         mask_special_only(c, logits, allow, 2, false);
         return;
     }
-    const bool allow_think =
-        !c->saw_think && c->sp.thinking >= 0 && (uint32_t)c->sp.thinking < c->vocab->n_vocab;
-    const float think_logit = allow_think ? logits[c->sp.thinking] : -INFINITY;
+    const bool allow_think = !c->saw_think && c->sp.inkling.thinking >= 0 &&
+                             (uint32_t)c->sp.inkling.thinking < c->vocab->n_vocab;
+    const float think_logit = allow_think ? logits[c->sp.inkling.thinking] : -INFINITY;
     mask_prefix_phase(c, logits);
     if (allow_think) {
-        logits[c->sp.thinking] = think_logit;
+        logits[c->sp.inkling.thinking] = think_logit;
     }
 }
 
@@ -597,7 +628,7 @@ static void mask_muse_hdr_phase(const struct rf_constraint *c, float *logits)
         const uint8_t fl = v->flags[id];
         bool ok = false;
         if ((fl & TOK_SPECIAL) != 0) {
-            ok = ready && (int32_t)id == c->sp.message;
+            ok = ready && (int32_t)id == c->sp.muse.message;
         } else {
             const uint32_t start = v->offsets[id];
             const uint32_t len = v->offsets[id + 1] - start;
@@ -642,8 +673,8 @@ static bool tool_body_token_ok(const struct rf_constraint *c, const struct qxml_
         if (q->phase != QX_DONE) {
             return false;
         }
-        return q->atem ? ((int32_t)id == c->sp.eom || is_turn_end(c, (int32_t)id))
-                       : (int32_t)id == c->sp.call_end;
+        return q->atem ? ((int32_t)id == c->sp.muse.eom || is_turn_end(c, (int32_t)id))
+                       : (int32_t)id == c->sp.qwen4.call_end;
     }
     if ((free_str && (fl & TOK_XML_SAFE) != 0) || (json_str && (fl & TOK_STR_SAFE) != 0)) {
         return true;
@@ -696,7 +727,7 @@ void rf_constraint_mask(const struct rf_constraint *c, float *logits)
         mask_muse_invoke_phase(c, logits);
         break;
     case WP_MUSE_NEXT: {
-        const int32_t allow[1] = {c->sp.start};
+        const int32_t allow[1] = {c->sp.muse.start};
         mask_special_only(c, logits, allow, 1, false);
         break;
     }
@@ -710,17 +741,17 @@ void rf_constraint_mask(const struct rf_constraint *c, float *logits)
         mask_tool_body_phase(c, logits);
         break;
     case WP_POST_CALL: {
-        const int32_t allow[5] = {c->eos,
-                                  c->sp.format == RF_CHAT_INKLING ? c->sp.header : c->sp.call,
-                                  c->sp.format == RF_CHAT_INKLING ? c->sp.eos : c->sp.turn_ends[0],
-                                  c->sp.turn_ends[1], c->sp.turn_ends[2]};
+        const int32_t *ends = turn_ends_of(&c->sp);
+        const int32_t allow[5] = {c->eos, open_call_token(&c->sp),
+                                  ends != nullptr ? ends[0] : c->sp.inkling.eos,
+                                  ends != nullptr ? ends[1] : -1, ends != nullptr ? ends[2] : -1};
         mask_special_only(c, logits, allow, 5, c->sp.format == RF_CHAT_QWEN4);
         break;
     }
     case WP_END: {
-        const int32_t allow[4] = {c->eos,
-                                  c->sp.format == RF_CHAT_INKLING ? c->sp.eos : c->sp.turn_ends[0],
-                                  c->sp.turn_ends[1], c->sp.turn_ends[2]};
+        const int32_t *ends = turn_ends_of(&c->sp);
+        const int32_t allow[4] = {c->eos, ends != nullptr ? ends[0] : c->sp.inkling.eos,
+                                  ends != nullptr ? ends[1] : -1, ends != nullptr ? ends[2] : -1};
         mask_special_only(c, logits, allow, 4, false);
         break;
     }
@@ -759,15 +790,19 @@ static void accept_prefix_token(struct rf_constraint *c, int32_t token)
 static void accept_think(struct rf_constraint *c, int32_t token)
 {
     if (c->sp.format == RF_CHAT_MUSE) {
-        if (token == c->sp.eom) {
+        if (token == c->sp.muse.eom) {
             c->saw_think = true;
             c->phase = WP_MUSE_NEXT;
         }
         return;
     }
-    const bool ended = (c->sp.format == RF_CHAT_INKLING && token == c->sp.end) ||
-                       (c->sp.format != RF_CHAT_INKLING && token == c->sp.think_end);
-    if (!ended) {
+    int32_t end_tok = c->sp.nemochonk.think_end;
+    if (c->sp.format == RF_CHAT_INKLING) {
+        end_tok = c->sp.inkling.end;
+    } else if (c->sp.format == RF_CHAT_QWEN4) {
+        end_tok = c->sp.qwen4.think_end;
+    }
+    if (token != end_tok) {
         return;
     }
     c->saw_think = true;
@@ -781,7 +816,7 @@ static void accept_think(struct rf_constraint *c, int32_t token)
 static void accept_muse_hdr(struct rf_constraint *c, int32_t token, bool is_spec)
 {
     if (is_spec) {
-        if (token != c->sp.message) {
+        if (token != c->sp.muse.message) {
             return;
         }
         bool ex_think = false;
@@ -830,12 +865,12 @@ static void accept_muse_invoke(struct rf_constraint *c, int32_t token, bool is_s
 
 static void accept_open(struct rf_constraint *c, int32_t token, bool is_spec)
 {
-    if (c->sp.format == RF_CHAT_INKLING && token == c->sp.header) {
+    if (c->sp.format == RF_CHAT_INKLING && token == c->sp.inkling.header) {
         c->phase = WP_INK_HDR;
         c->prefix_len = 0;
-    } else if (c->sp.format == RF_CHAT_NEMOCHONK && token == c->sp.think) {
+    } else if (c->sp.format == RF_CHAT_NEMOCHONK && token == c->sp.nemochonk.think) {
         c->phase = WP_THINK;
-    } else if (c->mode == MODE_TOOL && token == c->sp.call) {
+    } else if (c->mode == MODE_TOOL && token == open_call_token(&c->sp)) {
         c->phase = WP_PREFIX;
         c->prefix_len = 0;
     } else if (c->sp.format == RF_CHAT_NEMOCHONK && c->mode == MODE_JSON && !is_spec) {
@@ -856,9 +891,10 @@ static void accept_json(struct rf_constraint *c, int32_t token, bool is_spec)
                                         &c->jf);
         return;
     }
-    if (c->sp.format == RF_CHAT_INKLING && token == c->sp.end) {
+    if (c->sp.format == RF_CHAT_INKLING && token == c->sp.inkling.end) {
         c->phase = c->mode == MODE_TOOL ? WP_POST_CALL : WP_END;
-    } else if (c->sp.format == RF_CHAT_NEMOCHONK && c->mode == MODE_TOOL && token == c->sp.call) {
+    } else if (c->sp.format == RF_CHAT_NEMOCHONK && c->mode == MODE_TOOL &&
+               token == c->sp.nemochonk.call) {
         c->phase = WP_PREFIX;
         c->prefix_len = 0;
     } else {
@@ -868,9 +904,7 @@ static void accept_json(struct rf_constraint *c, int32_t token, bool is_spec)
 
 static void accept_post_call(struct rf_constraint *c, int32_t token)
 {
-    const bool next_call = (c->sp.format == RF_CHAT_INKLING && token == c->sp.header) ||
-                           (c->sp.format != RF_CHAT_INKLING && token == c->sp.call);
-    if (next_call) {
+    if (token == open_call_token(&c->sp)) {
         c->phase = WP_PREFIX;
         c->prefix_len = 0;
     } else if (is_turn_end(c, token)) {
@@ -892,9 +926,9 @@ void rf_constraint_accept(struct rf_constraint *c, int32_t token)
         accept_open(c, token, is_spec);
         break;
     case WP_INK_HDR:
-        if (token == c->sp.thinking) {
+        if (token == c->sp.inkling.thinking) {
             c->phase = WP_THINK;
-        } else if (c->mode == MODE_JSON && token == c->sp.text) {
+        } else if (c->mode == MODE_JSON && token == c->sp.inkling.text) {
             start_json_node(c, c->root_node);
         } else if (c->mode == MODE_TOOL) {
             c->phase = WP_PREFIX;
@@ -909,7 +943,7 @@ void rf_constraint_accept(struct rf_constraint *c, int32_t token)
         accept_muse_invoke(c, token, is_spec);
         break;
     case WP_MUSE_NEXT:
-        if (token == c->sp.start) {
+        if (token == c->sp.muse.start) {
             c->muse_need_role = true;
             c->prefix_len = 0;
             c->phase = WP_MUSE_HDR;
@@ -924,13 +958,13 @@ void rf_constraint_accept(struct rf_constraint *c, int32_t token)
     case WP_TOOL_BODY:
         if (is_spec) {
             if (c->qxml.atem) {
-                if (token == c->sp.eom) {
+                if (token == c->sp.muse.eom) {
                     c->saw_think = true;
                     c->phase = WP_MUSE_NEXT;
                 } else if (is_turn_end(c, token)) {
                     c->phase = WP_END;
                 }
-            } else if (token == c->sp.call_end) {
+            } else if (token == c->sp.qwen4.call_end) {
                 c->phase = WP_POST_CALL;
             }
         } else {

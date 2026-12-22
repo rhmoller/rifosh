@@ -823,6 +823,16 @@ launches a token), is kept in [the entry](2026-12-11-architecture-leftovers.md#4
   `src/rf_server_anthropic.c` with system/thinking/vision/tools/tool_result/SSE streaming and KV
   prefix reuse), and CLI `rifosh generate` sampling flags (`--temp`, `--top-p`, `--top-k`,
   `--min-p`, `--seed`, plain and rejection-sampled speculative decoding).
+- **Modularity & boilerplate cleanup (state-review sections 2–3)**: converted
+  `struct rf_chat_specials` to a per-format tagged union and moved special-token lookup and
+  `starts_in_think` onto `struct rf_chat_ops` (`rf_chat_specials_load`,
+  `rf_chat_starts_in_think`); factored shared family-adapter helpers (`rf_engine_fail`,
+  `rf_engine_is_lookup`, `rf_engine_vision_done`, single-chunk `prefill_embd`) into
+  `rf_engine_model.h` / `rf_engine.c` (`-290` LOC across `rf_engine_*.c` and `toy_family.c`);
+  extracted shared ViT loader/scratch/GEMM/trace/progress helpers into `src/rf_vision_common.{h,c}`
+  (`-367` LOC across `rf_*_vision.c`, 0 layer violations across 182 files); fixed `-isystem`
+  argument parsing in `tools/mutate.py` and pruned 56 orphaned entries from
+  `tests/surviving_mutants.txt`.
 
 ## Next
 

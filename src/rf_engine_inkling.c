@@ -27,9 +27,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
-#include <stdio.h>
 #include <stdlib.h>
-#include <string.h>
 
 struct inkling {
     struct rf_inkling_model *m;
@@ -47,40 +45,11 @@ static const struct inkling *of(const void *impl)
     return impl;
 }
 
-static int32_t find(const struct rf_tokenizer *t, const char *text)
-{
-    return rf_tokenizer_find(t, text, strlen(text));
-}
-
-static bool specials(struct rf_engine *e)
-{
-    const struct rf_tokenizer *t = &e->tokenizer;
-    struct rf_chat_specials *sp = &e->specials;
-    *sp = (struct rf_chat_specials){.format = RF_CHAT_INKLING,
-                                    .header = find(t, "<|message_model|>"),
-                                    .thinking = find(t, "<|content_thinking|>"),
-                                    .text = find(t, "<|content_text|>"),
-                                    .tool = find(t, "<|content_invoke_tool_json|>"),
-                                    .end = find(t, "<|end_message|>"),
-                                    .eos = find(t, "<|content_model_end_sampling|>"),
-                                    .others = {find(t, "<|message_user|>"),
-                                               find(t, "<|message_system|>"),
-                                               find(t, "<|message_tool|>")}};
-    return sp->header >= 0 && sp->thinking >= 0 && sp->text >= 0 && sp->tool >= 0 && sp->end >= 0 &&
-           sp->eos >= 0;
-}
-
-static bool fail(char *error, size_t error_size, const char *message)
-{
-    (void)snprintf(error, error_size, "%s", message);
-    return false;
-}
-
 static bool open_model(struct rf_engine *e, char *error, size_t error_size)
 {
     struct inkling *k = calloc(1, sizeof *k);
     if (k == nullptr) {
-        return fail(error, error_size, "out of memory");
+        return rf_engine_fail(error, error_size, "out of memory");
     }
     e->impl = k;
     if (!rf_inkling_model_load(e->o.model, &k->m, error, error_size)) {
@@ -91,10 +60,11 @@ static bool open_model(struct rf_engine *e, char *error, size_t error_size)
     if (!rf_tokenizer_load(e->gguf, &e->tokenizer, error, error_size)) {
         return false;
     }
-    if (!specials(e)) {
-        return fail(error, error_size, "the model's chat tokens are missing");
+    if (!rf_chat_specials_load(RF_CHAT_INKLING, &e->tokenizer, &e->specials, &e->eos,
+                               &e->reply_header)) {
+        return rf_engine_fail(error, error_size, "the model's chat tokens are missing");
     }
-    k->lookup_only = e->o.draft != nullptr && strcmp(e->o.draft, "lookup") == 0;
+    k->lookup_only = rf_engine_is_lookup(e->o.draft);
     if (e->o.draft != nullptr && !k->lookup_only &&
         !rf_inkling_draft_model_load(e->o.draft, &k->dm, error, error_size)) {
         return false;
@@ -112,29 +82,28 @@ static bool open_model(struct rf_engine *e, char *error, size_t error_size)
                                                   .sequences = e->o.sequences,
                                                   .snapshot = true};
     if (!rf_inkling_forward_create(k->m, &fo, &k->live.f)) {
-        return fail(error, error_size, "cannot set up the forward pass");
+        return rf_engine_fail(error, error_size, "cannot set up the forward pass");
     }
     e->sequences = rf_inkling_forward_sequences(k->live.f);
     if (k->dm != nullptr && k->m->output.type != RF_Q6_K) {
-        return fail(error, error_size, "the drafter reads the model's output.weight as q6_K");
+        return rf_engine_fail(error, error_size,
+                              "the drafter reads the model's output.weight as q6_K");
     }
     if (k->dm != nullptr) {
         k->drafts = (struct rf_inkling_draft **)calloc(e->sequences, sizeof *k->drafts);
         if (k->drafts == nullptr) {
-            return fail(error, error_size, "out of memory");
+            return rf_engine_fail(error, error_size, "out of memory");
         }
         k->n_drafts = e->sequences;
         for (uint32_t i = 0; i < e->sequences; i++) {
             if (!rf_inkling_draft_create(k->dm, k->m, e->o.context, &k->drafts[i])) {
-                return fail(error, error_size, "cannot set up the drafter");
+                return rf_engine_fail(error, error_size, "cannot set up the drafter");
             }
         }
         k->live.d = k->drafts[0];
     }
-    e->eos = e->specials.eos;
     e->drafter = k->dm != nullptr || k->lookup_only;
     e->sample_rows = e->drafter ? RF_BATCH_MAX : 0;
-    e->reply_header = e->specials.header;
     e->snapshots = true;
     e->vision = k->v != nullptr;
     e->vision_embd = k->v != nullptr ? RF_INKLING_HIDDEN : 0;
@@ -276,34 +245,14 @@ static bool encode_image(void *impl, const struct rf_image_rgb *img, rf_encode_p
                                   &out->n_tokens, &did_cancel)) {
         return false;
     }
-    if (did_cancel) {
-        if (cancelled != nullptr) {
-            *cancelled = true;
-        }
-        return true;
-    }
-    out->embd_dim = RF_INKLING_HIDDEN;
-    out->n_pos = out->n_tokens;
-    return true;
+    return rf_engine_vision_done(out, RF_INKLING_HIDDEN, 0, 0, did_cancel, cancelled);
 }
 
-static bool prefill_chunks(void *impl, const struct rf_prefill_chunk *chunks, size_t n_chunks,
-                           float *logits, int32_t *argmax)
+static bool prefill_embd(void *impl, const struct rf_prefill_chunk *chunk, float *logits,
+                         int32_t *argmax)
 {
     struct inkling *k = impl;
-    for (size_t i = 0; i < n_chunks; i++) {
-        const bool last = i + 1 == n_chunks;
-        float *lo = last ? logits : nullptr;
-        int32_t *am = last ? argmax : nullptr;
-        const bool ok =
-            chunks[i].embd != nullptr
-                ? rf_inkling_spec_embd(&k->live, chunks[i].embd, chunks[i].n, lo, am)
-                : rf_inkling_spec_prompt(&k->live, chunks[i].tokens, chunks[i].n, lo, am);
-        if (!ok) {
-            return false;
-        }
-    }
-    return true;
+    return rf_inkling_spec_embd(&k->live, chunk->embd, chunk->n, logits, argmax);
 }
 
 /* the command line's limits (rf_engine.h) fit this family's */
@@ -335,7 +284,7 @@ const struct rf_engine_model rf_engine_inkling = {
     .saved = saved,
     .clone = clone,
     .encode_image = encode_image,
-    .prefill_chunks = prefill_chunks,
+    .prefill_embd = prefill_embd,
     .save_state = save_state,
     .load_state = load_state,
 };

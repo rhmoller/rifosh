@@ -436,13 +436,14 @@ enum {
     WORD = 100
 };
 
-static const struct rf_chat_specials specials = {.header = HEADER,
-                                                 .thinking = THINK,
-                                                 .text = TEXT,
-                                                 .tool = TOOL,
-                                                 .end = END,
-                                                 .eos = EOS,
-                                                 .others = {USER, -1, -1}};
+static const struct rf_chat_specials specials = {.format = RF_CHAT_INKLING,
+                                                 .inkling = {.header = HEADER,
+                                                             .thinking = THINK,
+                                                             .text = TEXT,
+                                                             .tool = TOOL,
+                                                             .end = END,
+                                                             .eos = EOS,
+                                                             .others = {USER, -1, -1}}};
 
 static void special(struct rf_chat_stream *s, int32_t id)
 {
@@ -680,12 +681,13 @@ enum {
     Q_IM_START = 7
 };
 
-static const struct rf_chat_specials qwen4 = {.format = RF_CHAT_QWEN4,
-                                              .think = Q_THINK,
-                                              .think_end = Q_THINK_END,
-                                              .call = Q_CALL,
-                                              .call_end = Q_CALL_END,
-                                              .turn_ends = {Q_IM_END, Q_EOT, Q_IM_START}};
+static const struct rf_chat_specials qwen4 = {
+    .format = RF_CHAT_QWEN4,
+    .qwen4 = {.think = Q_THINK,
+              .think_end = Q_THINK_END,
+              .call = Q_CALL,
+              .call_end = Q_CALL_END,
+              .turn_ends = {Q_IM_END, Q_EOT, Q_IM_START}}};
 
 /* A request for rf_chat_stream_init: its effort and tools. */
 static void qwen4_request(struct rf_json_doc *doc, const char *json)
@@ -809,13 +811,13 @@ enum {
     N_RESULTS = 17
 };
 
-static const struct rf_chat_specials nemochonk = {.format = RF_CHAT_NEMOCHONK,
-                                                  .think = N_THINK,
-                                                  .think_end = N_THINK_END,
-                                                  .call = N_CALL,
-                                                  .call_end = -1,
-                                                  .args = N_ARGS,
-                                                  .turn_ends = {N_EOS, N_INST, N_RESULTS}};
+static const struct rf_chat_specials nemochonk = {
+    .format = RF_CHAT_NEMOCHONK,
+    .nemochonk = {.think = N_THINK,
+                  .think_end = N_THINK_END,
+                  .call = N_CALL,
+                  .args = N_ARGS,
+                  .turn_ends = {N_EOS, N_INST, N_RESULTS}}};
 
 RF_TEST(nemochonk_reasoning_content_and_calls)
 {
@@ -1182,11 +1184,11 @@ RF_TEST(muse_reasoning_content_and_calls)
     };
     const struct rf_chat_specials sp = {
         .format = RF_CHAT_MUSE,
-        .start = MS_START,
-        .message = MS_MSG,
-        .eom = MS_EOM,
-        .eot = MS_EOT,
-        .turn_ends = {MS_EOT, MS_EOS, -1},
+        .muse = {.start = MS_START,
+                 .message = MS_MSG,
+                 .eom = MS_EOM,
+                 .eot = MS_EOT,
+                 .turn_ends = {MS_EOT, MS_EOS, -1}},
     };
     static const char req_text[] =
         "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],"

@@ -22,9 +22,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
-#include <stdio.h>
 #include <stdlib.h>
-#include <string.h>
 
 struct qwen4 {
     struct rf_qwen4_model *m;
@@ -39,46 +37,20 @@ static const struct qwen4 *of(const void *impl)
     return impl;
 }
 
-static int32_t find(const struct rf_tokenizer *t, const char *text)
-{
-    return rf_tokenizer_find(t, text, strlen(text));
-}
-
-static bool specials(struct rf_engine *e)
-{
-    const struct rf_tokenizer *t = &e->tokenizer;
-    struct rf_chat_specials *sp = &e->specials;
-    *sp = (struct rf_chat_specials){
-        .format = RF_CHAT_QWEN4,
-        .think = find(t, "<think>"),
-        .think_end = find(t, "</think>"),
-        .call = find(t, "<tool_call>"),
-        .call_end = find(t, "</tool_call>"),
-        .turn_ends = {find(t, "<|im_end|>"), find(t, "<|endoftext|>"), find(t, "<|im_start|>")}};
-    return sp->think >= 0 && sp->think_end >= 0 && sp->call >= 0 && sp->call_end >= 0 &&
-           sp->turn_ends[0] >= 0 && sp->turn_ends[1] >= 0 && sp->turn_ends[2] >= 0;
-}
-
-static bool fail(char *error, size_t error_size, const char *message)
-{
-    (void)snprintf(error, error_size, "%s", message);
-    return false;
-}
-
 static bool open_model(struct rf_engine *e, char *error, size_t error_size)
 {
     if (e->o.tier_top != 0 || e->o.tier_tail) {
-        return fail(error, error_size, "Qwen4 runs without tiers");
+        return rf_engine_fail(error, error_size, "Qwen4 runs without tiers");
     }
     struct qwen4 *q = calloc(1, sizeof *q);
     if (q == nullptr) {
-        return fail(error, error_size, "out of memory");
+        return rf_engine_fail(error, error_size, "out of memory");
     }
     e->impl = q;
     if (!rf_qwen4_load(e->o.model, &q->m, error, error_size)) {
         return false;
     }
-    q->lookup_only = e->o.draft != nullptr && strcmp(e->o.draft, "lookup") == 0;
+    q->lookup_only = rf_engine_is_lookup(e->o.draft);
     if (e->o.draft != nullptr && !q->lookup_only &&
         !rf_qwen4_load_drafter(q->m, e->o.draft, error, error_size)) {
         return false;
@@ -96,8 +68,9 @@ static bool open_model(struct rf_engine *e, char *error, size_t error_size)
     if (!rf_tokenizer_load(e->gguf, &e->tokenizer, error, error_size)) {
         return false;
     }
-    if (!specials(e)) {
-        return fail(error, error_size, "the model's chat tokens are missing");
+    if (!rf_chat_specials_load(RF_CHAT_QWEN4, &e->tokenizer, &e->specials, &e->eos,
+                               &e->reply_header)) {
+        return rf_engine_fail(error, error_size, "the model's chat tokens are missing");
     }
     const bool drafter = q->m->mtp != nullptr || q->m->dflash != nullptr;
     const struct rf_qwen4_forward_options fo = {.max_context = e->o.context,
@@ -107,14 +80,12 @@ static bool open_model(struct rf_engine *e, char *error, size_t error_size)
                                                 .snapshot = true,
                                                 .sequences = e->o.sequences};
     if (!rf_qwen4_forward_create(q->m, &fo, &q->f)) {
-        return fail(error, error_size, "cannot set up the forward pass");
+        return rf_engine_fail(error, error_size, "cannot set up the forward pass");
     }
-    e->eos = e->specials.turn_ends[0]; /* <|im_end|> */
     e->drafter = drafter || q->lookup_only;
     e->sample_rows = e->drafter ? RF_QWEN4_BATCH_MAX : 0;
     e->snapshots = true;
     e->sequences = rf_qwen4_forward_sequences(q->f);
-    e->reply_header = e->specials.turn_ends[2]; /* <|im_start|> */
     e->vision = q->v != nullptr;
     e->vision_embd = q->v != nullptr ? RF_QWEN4_HIDDEN : 0;
     return true;
@@ -209,17 +180,7 @@ static bool encode_image(void *impl, const struct rf_image_rgb *img, rf_encode_p
                                 &out->n_tokens, &gw, &gh, &did_cancel)) {
         return false;
     }
-    if (did_cancel) {
-        if (cancelled != nullptr) {
-            *cancelled = true;
-        }
-        return true;
-    }
-    out->embd_dim = RF_QWEN4_HIDDEN;
-    out->grid_w = gw;
-    out->grid_h = gh;
-    out->n_pos = gw > gh ? gw : gh;
-    return true;
+    return rf_engine_vision_done(out, RF_QWEN4_HIDDEN, gw, gh, did_cancel, cancelled);
 }
 
 static bool encode_video_pair(void *impl, const struct rf_image_rgb *frame0,
@@ -237,36 +198,14 @@ static bool encode_video_pair(void *impl, const struct rf_image_rgb *frame0,
                                      &out->embd, &out->n_tokens, &gw, &gh, &did_cancel)) {
         return false;
     }
-    if (did_cancel) {
-        if (cancelled != nullptr) {
-            *cancelled = true;
-        }
-        return true;
-    }
-    out->embd_dim = RF_QWEN4_HIDDEN;
-    out->grid_w = gw;
-    out->grid_h = gh;
-    out->n_pos = gw > gh ? gw : gh;
-    return true;
+    return rf_engine_vision_done(out, RF_QWEN4_HIDDEN, gw, gh, did_cancel, cancelled);
 }
 
-static bool prefill_chunks(void *impl, const struct rf_prefill_chunk *chunks, size_t n_chunks,
-                           float *logits, int32_t *argmax)
+static bool prefill_embd(void *impl, const struct rf_prefill_chunk *chunk, float *logits,
+                         int32_t *argmax)
 {
-    const struct qwen4 *q = of(impl);
-    for (size_t i = 0; i < n_chunks; i++) {
-        const bool last = i + 1 == n_chunks;
-        float *lo = last ? logits : nullptr;
-        int32_t *am = last ? argmax : nullptr;
-        const bool ok = chunks[i].embd != nullptr
-                            ? rf_qwen4_forward_embd(q->f, chunks[i].embd, chunks[i].grid_w,
-                                                    chunks[i].grid_h, lo, am)
-                            : rf_qwen4_forward_prompt(q->f, chunks[i].tokens, chunks[i].n, lo, am);
-        if (!ok) {
-            return false;
-        }
-    }
-    return true;
+    return rf_qwen4_forward_embd(of(impl)->f, chunk->embd, chunk->grid_w, chunk->grid_h, logits,
+                                 argmax);
 }
 
 /* the command line's limit (rf_engine.h) */
@@ -298,7 +237,7 @@ const struct rf_engine_model rf_engine_qwen4 = {
     .clone = clone,
     .encode_image = encode_image,
     .encode_video_pair = encode_video_pair,
-    .prefill_chunks = prefill_chunks,
+    .prefill_embd = prefill_embd,
     .save_state = save_state,
     .load_state = load_state,
 };

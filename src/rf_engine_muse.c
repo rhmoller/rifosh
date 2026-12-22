@@ -19,9 +19,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
-#include <stdio.h>
 #include <stdlib.h>
-#include <string.h>
 
 struct muse {
     struct rf_muse_model *m;
@@ -35,51 +33,20 @@ static const struct muse *of(const void *impl)
     return impl;
 }
 
-static int32_t find(const struct rf_tokenizer *t, const char *text)
-{
-    return rf_tokenizer_find(t, text, strlen(text));
-}
-
-static bool specials(struct rf_engine *e)
-{
-    const struct rf_tokenizer *t = &e->tokenizer;
-    struct rf_chat_specials *sp = &e->specials;
-    const int32_t eos = find(t, "<|end_of_text|>");
-    const int32_t eot = find(t, "<|eot|>");
-    const int32_t eom = find(t, "<|eom|>");
-    const int32_t start = find(t, "<|start|>");
-    const int32_t message = find(t, "<|message|>");
-    *sp = (struct rf_chat_specials){
-        .format = RF_CHAT_MUSE,
-        .start = start,
-        .message = message,
-        .eom = eom,
-        .eot = eot,
-        .turn_ends = {eot, eos, -1},
-    };
-    return eos >= 0 && eot >= 0 && eom >= 0 && start >= 0 && message >= 0;
-}
-
-static bool fail(char *error, size_t error_size, const char *message)
-{
-    (void)snprintf(error, error_size, "%s", message);
-    return false;
-}
-
 static bool open_model(struct rf_engine *e, char *error, size_t error_size)
 {
     if (e->o.tier_top != 0 || e->o.tier_tail) {
-        return fail(error, error_size, "Muse Glimmer runs without tiers");
+        return rf_engine_fail(error, error_size, "Muse Glimmer runs without tiers");
     }
     struct muse *mu = calloc(1, sizeof *mu);
     if (mu == nullptr) {
-        return fail(error, error_size, "out of memory");
+        return rf_engine_fail(error, error_size, "out of memory");
     }
     e->impl = mu;
     if (!rf_muse_load(e->o.model, &mu->m, error, error_size)) {
         return false;
     }
-    mu->lookup_only = e->o.draft != nullptr && strcmp(e->o.draft, "lookup") == 0;
+    mu->lookup_only = rf_engine_is_lookup(e->o.draft);
     if (e->o.draft != nullptr && !mu->lookup_only &&
         !rf_muse_load_dflash(mu->m, e->o.draft, error, error_size)) {
         return false;
@@ -96,8 +63,9 @@ static bool open_model(struct rf_engine *e, char *error, size_t error_size)
     if (!rf_tokenizer_load(e->gguf, &e->tokenizer, error, error_size)) {
         return false;
     }
-    if (!specials(e)) {
-        return fail(error, error_size, "the model's chat tokens are missing");
+    if (!rf_chat_specials_load(RF_CHAT_MUSE, &e->tokenizer, &e->specials, &e->eos,
+                               &e->reply_header)) {
+        return rf_engine_fail(error, error_size, "the model's chat tokens are missing");
     }
     const bool drafter = mu->m->dflash != nullptr;
     const struct rf_muse_forward_options fo = {
@@ -109,16 +77,14 @@ static bool open_model(struct rf_engine *e, char *error, size_t error_size)
         .sequences = e->o.sequences,
     };
     if (!rf_muse_forward_create(mu->m, &fo, &mu->f)) {
-        return fail(error, error_size, "cannot set up the forward pass");
+        return rf_engine_fail(error, error_size, "cannot set up the forward pass");
     }
-    e->eos = e->specials.eot;
     e->drafter = drafter || mu->lookup_only;
     e->sample_rows = e->drafter ? RF_MUSE_BATCH_MAX : 0;
     e->snapshots = true;
     e->sequences = rf_muse_forward_sequences(mu->f);
     e->vision = mu->v != nullptr;
     e->vision_embd = mu->v != nullptr ? RF_MUSE_HIDDEN : 0;
-    e->reply_header = e->specials.start;
     return true;
 }
 
@@ -209,15 +175,7 @@ static bool encode_image(void *impl, const struct rf_image_rgb *img, rf_encode_p
                                &out->n_tokens, &did_cancel)) {
         return false;
     }
-    if (did_cancel) {
-        if (cancelled != nullptr) {
-            *cancelled = true;
-        }
-        return true;
-    }
-    out->embd_dim = RF_MUSE_HIDDEN;
-    out->n_pos = out->n_tokens;
-    return true;
+    return rf_engine_vision_done(out, RF_MUSE_HIDDEN, 0, 0, did_cancel, cancelled);
 }
 
 static bool encode_video_pair(void *impl, const struct rf_image_rgb *frame0,
@@ -233,33 +191,13 @@ static bool encode_video_pair(void *impl, const struct rf_image_rgb *frame0,
                                     &out->embd, &out->n_tokens, &did_cancel)) {
         return false;
     }
-    if (did_cancel) {
-        if (cancelled != nullptr) {
-            *cancelled = true;
-        }
-        return true;
-    }
-    out->embd_dim = RF_MUSE_HIDDEN;
-    out->n_pos = out->n_tokens;
-    return true;
+    return rf_engine_vision_done(out, RF_MUSE_HIDDEN, 0, 0, did_cancel, cancelled);
 }
 
-static bool prefill_chunks(void *impl, const struct rf_prefill_chunk *chunks, size_t n_chunks,
-                           float *logits, int32_t *argmax)
+static bool prefill_embd(void *impl, const struct rf_prefill_chunk *chunk, float *logits,
+                         int32_t *argmax)
 {
-    const struct muse *mu = of(impl);
-    for (size_t i = 0; i < n_chunks; i++) {
-        const bool last = i + 1 == n_chunks;
-        float *lo = last ? logits : nullptr;
-        int32_t *am = last ? argmax : nullptr;
-        const bool ok = chunks[i].embd != nullptr
-                            ? rf_muse_forward_embd(mu->f, chunks[i].embd, chunks[i].n, lo, am)
-                            : rf_muse_forward_prompt(mu->f, chunks[i].tokens, chunks[i].n, lo, am);
-        if (!ok) {
-            return false;
-        }
-    }
-    return true;
+    return rf_muse_forward_embd(of(impl)->f, chunk->embd, chunk->n, logits, argmax);
 }
 
 static_assert((uint32_t)RF_MUSE_DRAFT_MAX <= (uint32_t)RF_ENGINE_DRAFT_MAX);
@@ -290,7 +228,7 @@ const struct rf_engine_model rf_engine_muse = {
     .clone = clone,
     .encode_image = encode_image,
     .encode_video_pair = encode_video_pair,
-    .prefill_chunks = prefill_chunks,
+    .prefill_embd = prefill_embd,
     .save_state = save_state,
     .load_state = load_state,
 };

@@ -1134,8 +1134,8 @@ static void end_block(struct rf_chat_stream *s, bool closed)
 
 static bool turn_end(const struct rf_chat_stream *s, int32_t id)
 {
-    for (size_t i = 0; i < sizeof s->sp.turn_ends / sizeof s->sp.turn_ends[0]; i++) {
-        if (s->sp.turn_ends[i] == id) {
+    for (size_t i = 0; i < sizeof s->sp.qwen4.turn_ends / sizeof s->sp.qwen4.turn_ends[0]; i++) {
+        if (s->sp.qwen4.turn_ends[i] == id) {
             return true;
         }
     }
@@ -1150,17 +1150,17 @@ static void qwen4_token(struct rf_chat_stream *s, int32_t id, const char *bytes,
     if (turn_end(s, id)) {
         end_block(s, false);
         s->done = true;
-    } else if (id == s->sp.think || id == s->sp.think_end || id == s->sp.call) {
+    } else if (id == s->sp.qwen4.think || id == s->sp.qwen4.think_end || id == s->sp.qwen4.call) {
         end_block(s, false);
-        if (id == s->sp.think) {
+        if (id == s->sp.qwen4.think) {
             s->state = THINK;
-        } else if (id == s->sp.think_end) {
+        } else if (id == s->sp.qwen4.think_end) {
             s->state = TEXT;
         } else {
             s->state = CALL;
             s->call_sub = Q_HEAD;
         }
-    } else if (id == s->sp.call_end) {
+    } else if (id == s->sp.qwen4.call_end) {
         if (s->state == CALL) {
             end_block(s, true);
             s->state = TEXT;
@@ -1184,7 +1184,35 @@ static void qwen4_finish(struct rf_chat_stream *s)
     s->state = TEXT;
 }
 
+static bool qwen4_load_specials(const struct rf_tokenizer *t, struct rf_chat_specials *sp,
+                                int32_t *eos, int32_t *reply_header)
+{
+    *sp = (struct rf_chat_specials){
+        .format = RF_CHAT_QWEN4,
+        .qwen4 = {.think = find_token(t, "<think>"),
+                  .think_end = find_token(t, "</think>"),
+                  .call = find_token(t, "<tool_call>"),
+                  .call_end = find_token(t, "</tool_call>"),
+                  .turn_ends = {find_token(t, "<|im_end|>"), find_token(t, "<|endoftext|>"),
+                                find_token(t, "<|im_start|>")}}};
+    *eos = sp->qwen4.turn_ends[0];
+    *reply_header = sp->qwen4.turn_ends[2];
+    return sp->qwen4.think >= 0 && sp->qwen4.think_end >= 0 && sp->qwen4.call >= 0 &&
+           sp->qwen4.call_end >= 0 && sp->qwen4.turn_ends[0] >= 0 && sp->qwen4.turn_ends[1] >= 0 &&
+           sp->qwen4.turn_ends[2] >= 0;
+}
+
+static bool qwen4_starts_in_think(const struct rf_chat_prompt *prompt)
+{
+    const char *ptxt = rf_buf_str(&prompt->text);
+    const size_t plen = prompt->text.length;
+    return (plen >= 7 && memcmp(ptxt + plen - 7, "<think>", 7) == 0) ||
+           (plen >= 8 && memcmp(ptxt + plen - 8, "<think>\n", 8) == 0);
+}
+
 const struct rf_chat_ops rf_chat_qwen4_ops = {
+    .load_specials = qwen4_load_specials,
+    .starts_in_think = qwen4_starts_in_think,
     .render = qwen4_render,
     .begin = qwen4_begin,
     .token = qwen4_token,

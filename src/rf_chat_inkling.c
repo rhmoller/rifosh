@@ -697,8 +697,8 @@ static void flush_block(struct rf_chat_stream *s)
 
 static bool is_other_role(const struct rf_chat_stream *s, int32_t id)
 {
-    for (size_t i = 0; i < sizeof s->sp.others / sizeof s->sp.others[0]; i++) {
-        if (s->sp.others[i] == id) {
+    for (size_t i = 0; i < sizeof s->sp.inkling.others / sizeof s->sp.inkling.others[0]; i++) {
+        if (s->sp.inkling.others[i] == id) {
             return true;
         }
     }
@@ -708,19 +708,20 @@ static bool is_other_role(const struct rf_chat_stream *s, int32_t id)
 /* A special token's effect; false if id is none of them. */
 static bool special(struct rf_chat_stream *s, int32_t id)
 {
-    if (id == s->sp.eos || is_other_role(s, id)) {
+    if (id == s->sp.inkling.eos || is_other_role(s, id)) {
         flush_block(s);
         s->state = OUTSIDE;
         s->done = true;
-    } else if (id == s->sp.header || id == s->sp.end) {
+    } else if (id == s->sp.inkling.header || id == s->sp.inkling.end) {
         flush_block(s);
-        s->state = id == s->sp.header ? HEADER : OUTSIDE;
+        s->state = id == s->sp.inkling.header ? HEADER : OUTSIDE;
         rf_buf_truncate(&s->name, 0);
-    } else if (id == s->sp.thinking || id == s->sp.text || id == s->sp.tool) {
+    } else if (id == s->sp.inkling.thinking || id == s->sp.inkling.text ||
+               id == s->sp.inkling.tool) {
         flush_block(s);
-        if (id == s->sp.thinking) {
+        if (id == s->sp.inkling.thinking) {
             s->state = THINKING;
-        } else if (id == s->sp.text) {
+        } else if (id == s->sp.inkling.text) {
             s->state = TEXT;
         } else {
             s->state = TOOL;
@@ -782,7 +783,28 @@ static void inkling_finish(struct rf_chat_stream *s)
     s->state = OUTSIDE;
 }
 
+static bool inkling_load_specials(const struct rf_tokenizer *t, struct rf_chat_specials *sp,
+                                  int32_t *eos, int32_t *reply_header)
+{
+    *sp = (struct rf_chat_specials){
+        .format = RF_CHAT_INKLING,
+        .inkling = {.header = find_token(t, "<|message_model|>"),
+                    .thinking = find_token(t, "<|content_thinking|>"),
+                    .text = find_token(t, "<|content_text|>"),
+                    .tool = find_token(t, "<|content_invoke_tool_json|>"),
+                    .end = find_token(t, "<|end_message|>"),
+                    .eos = find_token(t, "<|content_model_end_sampling|>"),
+                    .others = {find_token(t, "<|message_user|>"),
+                               find_token(t, "<|message_system|>"),
+                               find_token(t, "<|message_tool|>")}}};
+    *eos = sp->inkling.eos;
+    *reply_header = sp->inkling.header;
+    return sp->inkling.header >= 0 && sp->inkling.thinking >= 0 && sp->inkling.text >= 0 &&
+           sp->inkling.tool >= 0 && sp->inkling.end >= 0 && sp->inkling.eos >= 0;
+}
+
 const struct rf_chat_ops rf_chat_inkling_ops = {
+    .load_specials = inkling_load_specials,
     .render = render_inkling,
     .begin = inkling_begin,
     .token = inkling_token,

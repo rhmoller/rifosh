@@ -222,6 +222,28 @@ static const struct rf_chat_ops *const formats[] = {
     [RF_CHAT_MUSE] = &rf_chat_muse_ops,
 };
 
+bool rf_chat_specials_load(enum rf_chat_format format, const struct rf_tokenizer *t,
+                           struct rf_chat_specials *sp, int32_t *eos, int32_t *reply_header)
+{
+    int32_t local_eos = -1;
+    int32_t local_hdr = -1;
+    if (!formats[format]->load_specials(t, sp, &local_eos, &local_hdr)) {
+        return false;
+    }
+    if (eos != nullptr) {
+        *eos = local_eos;
+    }
+    if (reply_header != nullptr) {
+        *reply_header = local_hdr;
+    }
+    return true;
+}
+
+bool rf_chat_starts_in_think(enum rf_chat_format format, const struct rf_chat_prompt *prompt)
+{
+    return formats[format]->starts_in_think != nullptr && formats[format]->starts_in_think(prompt);
+}
+
 void rf_chat_stream_init(struct rf_chat_stream *s, const struct rf_chat_specials *sp,
                          const struct rf_json *request)
 {

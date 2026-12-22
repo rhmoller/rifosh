@@ -82,6 +82,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+struct rf_tokenizer;
+
 enum rf_chat_format {
     RF_CHAT_INKLING,
     RF_CHAT_QWEN4,
@@ -141,31 +143,54 @@ void rf_chat_prompt_free(struct rf_chat_prompt *p);
  * (OpenRouter-style `reasoning: {"exclude": true}`). */
 [[nodiscard]] bool rf_chat_reasoning_excluded(const struct rf_json *request);
 
-/* The token ids the output parser watches for. */
+/* The token ids the output parser watches for, grouped per format in a tagged union. */
 struct rf_chat_specials {
     enum rf_chat_format format;
-    /* Inkling */
-    int32_t header;    /* <|message_model|> */
-    int32_t thinking;  /* <|content_thinking|> */
-    int32_t text;      /* <|content_text|> */
-    int32_t tool;      /* <|content_invoke_tool_json|> */
-    int32_t end;       /* <|end_message|> */
-    int32_t eos;       /* <|content_model_end_sampling|> */
-    int32_t others[3]; /* the other roles' headers: the turn is over */
-    /* Qwen4, and NemoChonk (after the comma) */
-    int32_t think;     /* <think>, [THINK] */
-    int32_t think_end; /* </think>, [/THINK] */
-    int32_t call;      /* <tool_call>, [TOOL_CALLS] */
-    int32_t call_end;  /* </tool_call> */
-    int32_t args;      /* [ARGS] */
-    /* <|im_end|>, <|endoftext|>, <|im_start|>; </s>, [INST], [TOOL_RESULTS]: the turn is over */
-    int32_t turn_ends[3];
-    /* Muse Glimmer / Spark: <|start|>, <|message|>, <|eom|>, <|eot|> */
-    int32_t start;
-    int32_t message;
-    int32_t eom;
-    int32_t eot;
+    union {
+        struct {
+            int32_t header;    /* <|message_model|> */
+            int32_t thinking;  /* <|content_thinking|> */
+            int32_t text;      /* <|content_text|> */
+            int32_t tool;      /* <|content_invoke_tool_json|> */
+            int32_t end;       /* <|end_message|> */
+            int32_t eos;       /* <|content_model_end_sampling|> */
+            int32_t others[3]; /* the other roles' headers: the turn is over */
+        } inkling;
+        struct {
+            int32_t think;        /* <think> */
+            int32_t think_end;    /* </think> */
+            int32_t call;         /* <tool_call> */
+            int32_t call_end;     /* </tool_call> */
+            int32_t turn_ends[3]; /* <|im_end|>, <|endoftext|>, <|im_start|> */
+        } qwen4;
+        struct {
+            int32_t think;        /* [THINK] */
+            int32_t think_end;    /* [/THINK] */
+            int32_t call;         /* [TOOL_CALLS] */
+            int32_t args;         /* [ARGS] */
+            int32_t turn_ends[3]; /* </s>, [INST], [TOOL_RESULTS] */
+        } nemochonk;
+        struct {
+            int32_t start;        /* <|start|> */
+            int32_t message;      /* <|message|> */
+            int32_t eom;          /* <|eom|> */
+            int32_t eot;          /* <|eot|> */
+            int32_t turn_ends[3]; /* <|eot|>, <|end_of_text|>, -1 */
+        } muse;
+    };
 };
+
+/* Looks up format's special control tokens in `t`, filling *sp, *eos (fallback EOS token), and
+ * *reply_header (start of a reply turn; optional, may be null). False if any required token is
+ * absent from the vocabulary. */
+[[nodiscard]] bool rf_chat_specials_load(enum rf_chat_format format, const struct rf_tokenizer *t,
+                                         struct rf_chat_specials *sp, int32_t *eos,
+                                         int32_t *reply_header);
+
+/* True when a rendered prompt ends inside an open thinking block for `format` (e.g. Qwen4's
+ * trailing "<think>" / "<think>\n"). */
+[[nodiscard]] bool rf_chat_starts_in_think(enum rf_chat_format format,
+                                           const struct rf_chat_prompt *prompt);
 
 struct rf_chat_tool_call {
     char *name;

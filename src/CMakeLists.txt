@@ -74,6 +74,7 @@ if(RIFOSH_HIP)
         rf_qwen4_state.c
         rf_qwen4_spec.c
         rf_qwen4_vision.c
+        rf_vision_common.c
         kernels/dflash.hip
         kernels/inkling_draft.hip
         kernels/inkling_tier.hip

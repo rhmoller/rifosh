@@ -104,7 +104,17 @@ def compile_args(build, rel):
     for c in commands:
         if Path(c["file"]).resolve() == (ROOT / rel).resolve():
             args = shlex.split(c["command"]) if "command" in c else c["arguments"]
-            keep = [a for a in args[1:] if a.startswith(("-D", "-I", "-std", "-isystem"))]
+            keep = []
+            i = 1
+            while i < len(args):
+                a = args[i]
+                if a in ("-D", "-I", "-isystem") and i + 1 < len(args):
+                    keep.extend((a, args[i + 1]))
+                    i += 2
+                    continue
+                if a.startswith(("-D", "-I", "-std", "-isystem")):
+                    keep.append(a)
+                i += 1
             resource = subprocess.run(["clang", "-print-resource-dir"], capture_output=True,
                                       text=True, errors="replace", check=True).stdout.strip()
             return keep + ["-resource-dir", resource]

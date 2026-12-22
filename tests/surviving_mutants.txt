@@ -16,31 +16,9 @@ src/rf_http.c: request_line: >= -> >: if (i == target || i >= line.n || line.p[i
 src/rf_engine.c: list_models: < -> <=: const size_t k = n < room ? n : room;  # at n == room both give n
 src/rf_engine.c: model_of: < -> <=: const int shown = arch.size < 64 ? (int)arch.size : 64; /* a name, not the file's bytes */  # at 64 both give 64
 src/rf_engine.c: draft_settings: > -> >=: if (model->n_draft_max != 0 && *n_draft > model->n_draft_max) {  # at the most, it is set to the most
-src/rf_server.c: send_all: > -> >=: if (g_stopping || now() - waiting_since > c->patience) {  # differs only when the wait is the patience exactly, to the clock's last digit
-src/rf_server.c: send_all: >= -> <: } else if (k >= 0 || errno != EINTR) {  # differs only for a send that gives 0 or EINTR, which a non-blocking send of some bytes does not
 src/rf_server.c: cut_short: true -> false: return true;  # the client is gone already: what the caller sends after is not sent (send_all)
-src/rf_server.c: cut_short: > -> >=: if (n > 0 && send_all(c, head, (size_t)n) &&  # snprintf of these heads never gives 0
 src/rf_server.c: cut_short: true #2 -> false: return true;  # c->gone is set: what the caller sends after is not sent (send_all)
-src/rf_server.c: usable: < #2 -> <=: while (same < c->n && same < n_prompt && c->tokens[same] == s->seq[same]) {  # one token past the prompt's end: both uses of same ask for less than n_prompt as well
-src/rf_server.c: usable: > -> >=: *restore = saved != UINT32_MAX && saved > 0 && saved <= same && saved < n_prompt;  # a snapshot at token 0 gives 0, which is nowhere already
-src/rf_server.c: head_of: > -> >=: if (head == UINT32_MAX || head < HEAD_MIN || head >= n_prompt || head > c->n) {  # a cache never holds its head alone: generate() leaves it the prompt, or nothing
-src/rf_server.c: reuse_or_reset: false -> true: bool back = false;  # usable() sets it first
-src/rf_server.c: reuse_or_reset: > -> >=: if (here > from) {  # a tie: either cache holds the prompt as far
-src/rf_server.c: prefill_to: false -> true: return false;  # a sequence refuses every call after a failed pass (the family suite's last case): the request fails at the next one
-src/rf_server.c: save_points: < -> <=: while (head < g->n_prompt && s->seq[head] != header) {  # past the prompt's end either way: a head is used only below n_prompt
-src/rf_server.c: save_points: > -> >=: if (reply < g->n_prompt && reply > 0 && reply >= from) {  # a snapshot at token 0, which usable() never goes back to
-src/rf_server.c: generate: > -> >=: if (g->max_tokens == 0 || g->max_tokens > s->o->context - g->n_prompt) {  # at the room exactly, it is set to the room
 src/rf_server.c: per_second: > -> >=: return seconds > 0 ? (double)n / seconds : 0.0;  # a time of 0 s exactly, which no pass takes
-src/rf_server.c: stream_start: false -> true: rf_http_response_head(&head, 200, "text/event-stream", SIZE_MAX, false);  # without a length the head says close whatever it is told (rf_http_response_head)
-src/rf_server.c: log_generation: - #2 -> (nothing): const long cache = g->s->cache != nullptr ? (long)(g->s->cache - g->s->caches) : -1;  # generate() has chosen a cache whenever a generation is logged
-src/rf_server.c: chat_token: < -> <=: n = n < sizeof bytes ? n : sizeof bytes;  # at the size both give the size
-src/rf_server.c: completion_token: < -> <=: rf_buf_append(&k->pending, bytes, n < sizeof bytes ? n : sizeof bytes);  # at the size both give the size
-src/rf_server.c: route: ++ -> --: s->requests++;  # the count only has to change from request to request (an id, a seed)
-src/rf_server.c: route: < -> <=: (int)(req->method.n < 16 ? req->method.n : 16), req->method.p,  # at 16 both give 16
-src/rf_server.c: route: < -> <=: (int)(req->path.n < 64 ? req->path.n : 64), req->path.p);  # at 64 both give 64
-src/rf_server.c: answer_buffered: && -> ||: if (c->in.data != nullptr && used < c->in.length) {  # differs only by a move of no bytes
-src/rf_server.c: answer_buffered: < -> <=: if (c->in.data != nullptr && used < c->in.length) {  # differs only by a move of no bytes
-src/rf_server.c: answer_buffered: > -> >=: if (c->in.length == 0 && c->in.capacity > KEPT_BYTES) {  # whether an empty buffer's room is kept shows in memory only
 src/rf_server.c: listen_on: < -> <=: if (fd < 0) {  # : if (fd < 0)=differs only for descriptor 0: the standard input, unless the server is started without one, which no test does
 src/rf_server.c: admit: < -> <=: if (fd < 0) {  # differs only for descriptor 0: the standard input, unless the server is started without one, which no test does
 src/rf_server.c: admit: < -> <=: if (conns[i].fd < 0) {  # differs only for descriptor 0: the standard input, unless the server is started without one, which no test does
@@ -91,13 +69,10 @@ src/rf_chat_inkling.c: tool_call: > -> >=: if (is_string(args) && args->length >
 src/rf_chat_inkling.c: header: || -> &&: if (!string_is(role, "tool") || !truthy(id)) {
 src/rf_chat_inkling.c: header: || #2 -> &&: if (!string_is(rf_json_get(prev, "role"), "assistant") || !truthy(calls) ||
 src/rf_chat_inkling.c: header: || -> &&: if (!string_is(rf_json_get(prev, "role"), "assistant") || !truthy(calls) ||
-src/rf_chat_inkling.c: content_part: || -> &&: if (string_is(type, "image") || string_is(type, "input_image") ||
-src/rf_chat_inkling.c: content_part: || #2 -> &&: if (string_is(type, "image") || string_is(type, "input_image") ||
 src/rf_chat_inkling.c: content_part: || -> &&: if (string_is(type, "audio") || string_is(type, "input_audio") ||
 src/rf_chat_inkling.c: content_part: || #2 -> &&: if (string_is(type, "audio") || string_is(type, "input_audio") ||
 src/rf_chat_inkling.c: render_inkling: || -> &&: if (messages == nullptr || messages->type != RF_JSON_ARRAY) {
 src/rf_chat_inkling.c: render_inkling: false -> true: return false;
-src/rf_chat_inkling.c: render_inkling: || -> &&: const bool failed = head.failed || out->failed;
 src/rf_chat.c: sequence: < -> <=: if (c < 0x80) {
 src/rf_chat.c: sequence: & -> |: cp = c & 0x1Fu;
 src/rf_chat.c: sequence: & -> |: cp = c & 0x0Fu;
@@ -113,10 +88,9 @@ src/rf_chat_inkling.c: end_tool: true -> false: rf_utf8_drain(&s->json, &text, t
 src/rf_chat_inkling.c: end_tool: && -> ||: if (is_string(name) && args != nullptr && args->type == RF_JSON_OBJECT &&
 src/rf_chat_inkling.c: end_tool: < -> <=: s->n_calls < RF_CHAT_MAX_TOOL_CALLS) {
 src/rf_chat_inkling.c: flush_block: true -> false: rf_utf8_drain(&s->pending, &s->reasoning, true);
-src/rf_chat_inkling.c: is_other_role: ++ -> --: for (size_t i = 0; i < sizeof s->sp.others / sizeof s->sp.others[0]; i++) {
+src/rf_chat_inkling.c: is_other_role: ++ -> --: for (size_t i = 0; i < sizeof s->sp.inkling.others / sizeof s->sp.inkling.others[0]; i++) {
 src/rf_chat_inkling.c: special: true -> false: return true;
 src/rf_chat_inkling.c: inkling_token: false -> true: rf_utf8_drain(&s->pending, &s->reasoning, false);
-src/rf_chat_inkling.c: inkling_finish: == -> !=: if (s->state == TOOL) {
 src/rf_chat_inkling.c: inkling_finish: true -> false: rf_utf8_drain(&s->json, &s->content, true);
 src/rf_chat.c: partial_suffix: > -> >=: for (size_t k = len > 0 ? len - 1 : 0; k > best; k--) {
 src/rf_chat.c: partial_suffix: - -> +: for (size_t k = len > 0 ? len - 1 : 0; k > best; k--) {
@@ -148,8 +122,6 @@ src/rf_chat_qwen4.c: space_before: - -> +: if (!python_space(code_point((const u
 src/rf_chat_qwen4.c: space_after: - -> +: const bool space = python_space(code_point((const unsigned char *)s + i, n - i, &len));
 src/rf_chat_qwen4.c: trim_from: || -> &&: if (s == nullptr || n == 0) {
 src/rf_chat_qwen4.c: trim_from: - -> +: memmove(s, s + lead, end - lead);
-src/rf_chat_qwen4.c: render_content: < -> >=: for (size_t i = 0; i < sizeof media / sizeof media[0]; i++) {
-src/rf_chat_qwen4.c: render_content: ++ -> --: for (size_t i = 0; i < sizeof media / sizeof media[0]; i++) {
 src/rf_chat_qwen4.c: render_reasoning: false -> true: return false;
 src/rf_chat_qwen4.c: render_tools: != -> ==: if (string_is(rf_json_get(tool, "type"), "function") && fn != nullptr) {
 src/rf_chat_qwen4.c: same_key: == -> !=: return a->key_length == b->key_length && memcmp(a->key, b->key, a->key_length) == 0;
@@ -416,9 +388,7 @@ src/rf_sample.c: min_p_cut: < -> <=: while (keep < n && cand[keep].logit >= floo
 src/rf_sample.c: min_p_cut: >= -> >: while (keep < n && cand[keep].logit >= floor) {
 src/rf_sample.c: min_p_cut: < -> <=: return keep < n ? keep : n;
 src/rf_sample.c: candidates: < -> <=: const bool by_k = s->p.top_k > 0 && s->p.top_k < s->n_vocab;
-src/rf_sample.c: candidates: > -> >=: const float floor = s->p.min_p > 0.0f ? max + logf(s->p.min_p) : -INFINITY;
 src/rf_sample.c: candidates: >= -> >: if (logits[i] >= floor) {
-src/rf_sample.c: candidates: += -> -=: mass[bucket_of(max, logits[i])] += w;
 src/rf_sample.c: candidates: > -> >=: return s->p.min_p > 0.0f ? min_p_cut(s->cand, n, max, s->p.min_p) : n;
 src/rf_sample.c: rf_sample: <= -> <: if (n <= 1) {
 src/rf_sample.c: rf_sample: == -> !=: return n == 1 ? s->cand[0].id : best;
@@ -426,12 +396,8 @@ src/rf_spec.c: now: + -> -: return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
 src/rf_spec.c: now: * -> /: return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
 src/rf_spec.c: rf_spec_backoff_made: < -> <=: } else if (b->misses < 8) {
 src/rf_spec.c: rf_spec_backoff_made: < -> <=: b->skip = skip < RF_SPEC_MAX_SKIP ? skip : RF_SPEC_MAX_SKIP;
-src/rf_sample.c: rf_sample: - -> +: const double w = exp((double)(s->cand[i].logit - max) / t);
 src/rf_spec.c: first_token: false -> true: return false;
-src/rf_spec.c: rf_spec_run: >= -> >: if (n_prompt == 0 || n_draft == 0 || n_draft > m->n_draft_max || n_draft >= RF_SPEC_BATCH_MAX ||
-src/rf_spec.c: rf_spec_run: <= -> <: !(p_min >= 0.0f && p_min <= 1.0f) ||
 src/rf_spec.c: rf_spec_run: - -> +: stats->prompt_seconds = now() - start;
-src/rf_spec.c: rf_spec_run: < -> <=: const uint32_t most = n_draft < steps - emitted ? n_draft : steps - emitted;
 src/rf_sample.c: rf_sample: < #2 -> <=: for (uint32_t i = 0; i < n; i++) {
 src/rf_tokenizer.c: table_size: < -> <=: while (size < 2 * n) {
 src/rf_tokenizer.c: hash_pair: + -> -: return hash_bytes(h * 0x9E3779B97F4A7C15ULL + left_size, right, right_size);
@@ -482,10 +448,6 @@ src/rf_tokenizer.c: contraction: + #3 -> -: if ((ascii_is(p, i + 1, 'r') || asci
 src/rf_tokenizer.c: contraction: + -> -: if (ascii_is(p, i + 1, 'm')) {
 src/rf_tokenizer.c: contraction: + #2 -> -: if (ascii_is(p, i + 1, 'l') && ascii_is(p, i + 2, 'l')) {
 src/rf_tokenizer.c: contraction: + -> -: return ascii_is(p, i + 1, 'd') ? i + 2 : i;
-src/rf_tokenizer.c: match_at: < -> <=: while (e < p->n && (p->cp[e] == '\r' || p->cp[e] == '\n' || p->cp[e] == '/')) {
-src/rf_tokenizer.c: match_at: < -> >=: while (e < p->n && (p->cp[e] == '\r' || p->cp[e] == '\n' || p->cp[e] == '/')) {
-src/rf_tokenizer.c: match_at: || -> &&: while (e < p->n && (p->cp[e] == '\r' || p->cp[e] == '\n' || p->cp[e] == '/')) {
-src/rf_tokenizer.c: match_at: - -> +: if (space_end == p->n || space_end - i < 2) {
 src/rf_tokenizer.c: ascii_lower: >= -> <: return cp >= 'A' && cp <= 'Z' ? cp - 'A' + 'a' : cp;
 src/rf_tokenizer.c: ascii_lower: >= -> >: return cp >= 'A' && cp <= 'Z' ? cp - 'A' + 'a' : cp;
 src/rf_tokenizer.c: ascii_lower: <= -> <: return cp >= 'A' && cp <= 'Z' ? cp - 'A' + 'a' : cp;
@@ -589,25 +551,7 @@ src/rf_vocab.c: utf8_next: >= -> <: *cp = len == 1 && c >= 0x80 ? UINT32_MAX : v
 src/rf_vocab.c: utf8_next: >= -> >: *cp = len == 1 && c >= 0x80 ? UINT32_MAX : value;
 src/rf_vocab.c: rf_byte_level_decode: - -> +: const size_t len = utf8_next(s + i, length - i, &cp);
 src/rf_vocab.c: rf_byte_level_decode: < #2 -> <=: if (written < size) {
-src/rf_server.c: send_all: - -> (nothing): double waiting_since = -1.0;
-src/rf_server.c: send_all: > -> >=: if (k > 0) {
-src/rf_server.c: send_all: < -> <=: } else if (k < 0 && errno == EAGAIN) { /* (Linux: EWOULDBLOCK is the same number) */
-src/rf_server.c: send_all: < -> <=: if (waiting_since < 0.0) {
-src/rf_server.c: send_all: >= -> >: } else if (k >= 0 || errno != EINTR) {
-src/rf_server.c: reuse_or_reset: false -> true: bool restore = false;
-src/rf_server.c: reuse_or_reset: > -> >=: if (its_head > head) {
-src/rf_server.c: decode: false -> true: return false;
-src/rf_server.c: generate: != -> ==: if (s->cache != nullptr) {
-src/rf_server.c: generate: > -> >=: if (!ok || pos > g->n_prompt + g->n_generated) {
-src/rf_server.c: stream_start: false -> true: if (!cut_short(c, false)) {
-src/rf_server.c: tokenize_prompt: false -> true: return false;
-src/rf_server.c: chat_answer: true -> false: send_response(ch->c, 200, "application/json", &b, true);
 src/rf_server.c: take_in: < -> <=: if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
 src/rf_server.c: take_in: true -> false: return true;
-src/rf_server.c: answer_buffered: > -> <=: if (c->in.length == 0 && c->in.capacity > KEPT_BYTES) {
-src/rf_server.c: answer_buffered: false #3 -> true: return false;
-src/rf_server.c: start_engine: || -> &&: if (!ok || s->seq == nullptr || s->logits == nullptr) {
-src/rf_server.c: start_engine: || #2 -> &&: if (!ok || s->seq == nullptr || s->logits == nullptr) {
-src/rf_server.c: start_engine: false #2 -> true: return false;
 src/rf_server.c: listen_on: - -> (nothing): return -1;
 src/rf_server.c: rf_serve: ++ #2 -> --: for (size_t i = 0; i < MAX_CONNECTIONS; i++) {

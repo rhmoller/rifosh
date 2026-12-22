@@ -118,21 +118,20 @@ static void stream_live(const uint8_t *data, size_t size, const struct rf_chat_s
 
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 {
-    static const struct rf_chat_specials inkling = {
-        .header = 0, .thinking = 1, .text = 2, .tool = 3, .end = 4, .eos = 5, .others = {6, 7, -1}};
-    static const struct rf_chat_specials qwen4 = {.format = RF_CHAT_QWEN4,
-                                                  .think = 0,
-                                                  .think_end = 1,
-                                                  .call = 2,
-                                                  .call_end = 3,
-                                                  .turn_ends = {4, 5, 6}};
-    static const struct rf_chat_specials nemochonk = {.format = RF_CHAT_NEMOCHONK,
-                                                      .think = 0,
-                                                      .think_end = 1,
-                                                      .call = 2,
-                                                      .call_end = -1,
-                                                      .args = 3,
-                                                      .turn_ends = {4, 5, 6}};
+    static const struct rf_chat_specials inkling = {.format = RF_CHAT_INKLING,
+                                                    .inkling = {.header = 0,
+                                                                .thinking = 1,
+                                                                .text = 2,
+                                                                .tool = 3,
+                                                                .end = 4,
+                                                                .eos = 5,
+                                                                .others = {6, 7, -1}}};
+    static const struct rf_chat_specials qwen4 = {
+        .format = RF_CHAT_QWEN4,
+        .qwen4 = {.think = 0, .think_end = 1, .call = 2, .call_end = 3, .turn_ends = {4, 5, 6}}};
+    static const struct rf_chat_specials nemochonk = {
+        .format = RF_CHAT_NEMOCHONK,
+        .nemochonk = {.think = 0, .think_end = 1, .call = 2, .args = 3, .turn_ends = {4, 5, 6}}};
     /* Qwen4's parser reads the tools' schemas */
     static const char request[] =
         "{\"tools\":[{\"function\":{\"name\":\"f\",\"parameters\":{\"properties\":"

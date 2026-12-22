@@ -14,6 +14,7 @@
 #include "rf_ops.h"
 #include "rf_quant.h"
 #include "rf_qwen4.h"
+#include "rf_vision_common.h"
 #include "rf_vision_ops.h"
 #include "rf_weight.h"
 
@@ -43,33 +44,6 @@ enum {
 };
 
 /* -------------------------------------------------------------------- loader */
-
-static bool bf16_only(enum rf_qtype type)
-{
-    return type == RF_BF16;
-}
-
-static uint16_t f32_to_bf16(float x)
-{
-    uint32_t u = 0;
-    memcpy(&u, &x, sizeof u);
-    if ((u & 0x7FFFFFFFU) > 0x7F800000U) {
-        return (uint16_t)((u >> 16) | 64U);
-    }
-    return (uint16_t)((u + 0x7FFFU + ((u >> 16) & 1U)) >> 16);
-}
-
-static bool read_f32_array(struct rf_loader *l, const char *key, size_t n, float *out)
-{
-    const struct rf_gguf_kv *kv = rf_gguf_find_kv(l->g, key);
-    if (kv == nullptr || kv->type != RF_GGUF_ARRAY || kv->value.array.type != RF_GGUF_F32 ||
-        kv->value.array.count != n) {
-        rf_loader_fail(l, "key %s must be an array of %zu floats", key, n);
-        return false;
-    }
-    memcpy(out, kv->value.array.data, n * sizeof *out);
-    return true;
-}
 
 static void check_metadata(struct rf_loader *l, struct rf_qwen4_vision *v)
 {
@@ -122,8 +96,8 @@ static void check_metadata(struct rf_loader *l, struct rf_qwen4_vision *v)
     }
     v->eps = rf_loader_float(l, "vision.attention.layer_norm_epsilon");
     v->rope_theta = 10000.0f;
-    (void)read_f32_array(l, "clip.vision.image_mean", 3, v->mean);
-    (void)read_f32_array(l, "clip.vision.image_std", 3, v->std);
+    (void)rf_vision_read_f32_array(l, "clip.vision.image_mean", 3, v->mean);
+    (void)rf_vision_read_f32_array(l, "clip.vision.image_std", 3, v->std);
 }
 
 static void find_layer_tensors(struct rf_loader *l, struct rf_qwen4_vit_layer *y, uint32_t i)
@@ -138,19 +112,19 @@ static void find_layer_tensors(struct rf_loader *l, struct rf_qwen4_vit_layer *y
     (void)snprintf(name, sizeof name, "v.blk.%u.ln2.bias", i);
     y->ln2_b = rf_loader_vector(l, name, VIT_DIM, 1, false);
     (void)snprintf(name, sizeof name, "v.blk.%u.attn_qkv.weight", i);
-    y->qkv = rf_loader_matrix(l, name, VIT_DIM, (uint64_t)3 * VIT_DIM, 1, bf16_only);
+    y->qkv = rf_loader_matrix(l, name, VIT_DIM, (uint64_t)3 * VIT_DIM, 1, rf_vision_bf16_only);
     (void)snprintf(name, sizeof name, "v.blk.%u.attn_qkv.bias", i);
     y->qkv_b = rf_loader_vector(l, name, (uint64_t)3 * VIT_DIM, 1, false);
     (void)snprintf(name, sizeof name, "v.blk.%u.attn_out.weight", i);
-    y->o = rf_loader_matrix(l, name, VIT_DIM, VIT_DIM, 1, bf16_only);
+    y->o = rf_loader_matrix(l, name, VIT_DIM, VIT_DIM, 1, rf_vision_bf16_only);
     (void)snprintf(name, sizeof name, "v.blk.%u.attn_out.bias", i);
     y->o_b = rf_loader_vector(l, name, VIT_DIM, 1, false);
     (void)snprintf(name, sizeof name, "v.blk.%u.ffn_up.weight", i);
-    y->up = rf_loader_matrix(l, name, VIT_DIM, VIT_FF, 1, bf16_only);
+    y->up = rf_loader_matrix(l, name, VIT_DIM, VIT_FF, 1, rf_vision_bf16_only);
     (void)snprintf(name, sizeof name, "v.blk.%u.ffn_up.bias", i);
     y->up_b = rf_loader_vector(l, name, VIT_FF, 1, false);
     (void)snprintf(name, sizeof name, "v.blk.%u.ffn_down.weight", i);
-    y->down = rf_loader_matrix(l, name, VIT_FF, VIT_DIM, 1, bf16_only);
+    y->down = rf_loader_matrix(l, name, VIT_FF, VIT_DIM, 1, rf_vision_bf16_only);
     (void)snprintf(name, sizeof name, "v.blk.%u.ffn_down.bias", i);
     y->down_b = rf_loader_vector(l, name, VIT_DIM, 1, false);
 }
@@ -181,39 +155,16 @@ static void find_tensors(struct rf_loader *l, struct rf_qwen4_vision *v, struct 
     v->patch_bias = rf_loader_vector(l, "v.patch_embd.bias", VIT_DIM, 1, false);
     v->post_ln_w = rf_loader_vector(l, "v.post_ln.weight", VIT_DIM, 1, false);
     v->post_ln_b = rf_loader_vector(l, "v.post_ln.bias", VIT_DIM, 1, false);
-    v->mm_0 = rf_loader_matrix(l, "mm.0.weight", VIT_MERGE_DIM, VIT_MERGE_DIM, 1, bf16_only);
+    v->mm_0 =
+        rf_loader_matrix(l, "mm.0.weight", VIT_MERGE_DIM, VIT_MERGE_DIM, 1, rf_vision_bf16_only);
     v->mm_0_b = rf_loader_vector(l, "mm.0.bias", VIT_MERGE_DIM, 1, false);
-    v->mm_2 = rf_loader_matrix(l, "mm.2.weight", VIT_MERGE_DIM, RF_QWEN4_HIDDEN, 1, bf16_only);
+    v->mm_2 =
+        rf_loader_matrix(l, "mm.2.weight", VIT_MERGE_DIM, RF_QWEN4_HIDDEN, 1, rf_vision_bf16_only);
     v->mm_2_b = rf_loader_vector(l, "mm.2.bias", RF_QWEN4_HIDDEN, 1, false);
 
     for (uint32_t i = 0; i < RF_QWEN4_VIT_LAYERS && l->ok; i++) {
         find_layer_tensors(l, &v->layers[i], i);
     }
-}
-
-/* Converts one F32 patch conv tensor (or the sum of two for still images) to BF16
- * [VIT_DIM x VIT_PATCH_K] on device. */
-static uint8_t *upload_patch_bf16(struct rf_loader *l, const struct rf_gguf_tensor *t0,
-                                  const struct rf_gguf_tensor *t1, const char *name)
-{
-    const size_t total = (size_t)VIT_DIM * VIT_PATCH_K;
-    uint16_t *buf = malloc(total * sizeof *buf);
-    if (buf == nullptr) {
-        rf_loader_fail(l, "out of memory converting patch_embd");
-        return nullptr;
-    }
-    for (size_t i = 0; i < total; i++) {
-        float w0 = 0.0f;
-        float w1 = 0.0f;
-        memcpy(&w0, t0->data + i * sizeof w0, sizeof w0);
-        if (t1 != nullptr) {
-            memcpy(&w1, t1->data + i * sizeof w1, sizeof w1);
-        }
-        buf[i] = f32_to_bf16(w0 + w1);
-    }
-    uint8_t *dev = rf_loader_device_copy(l, buf, total * sizeof *buf, name);
-    free(buf);
-    return dev;
 }
 
 bool rf_qwen4_vision_load(const char *path, uint32_t max_tokens, struct rf_qwen4_vision **out,
@@ -262,9 +213,12 @@ bool rf_qwen4_vision_load(const char *path, uint32_t max_tokens, struct rf_qwen4
     if (l.ok && rf_loader_copy(&l, &v->device_size)) {
         v->device = l.device;
         find_tensors(&l, v, &ht);
-        v->patch_bf16 = upload_patch_bf16(&l, ht.patch0, ht.patch1, "patch_embd");
-        v->patch0_bf16 = upload_patch_bf16(&l, ht.patch0, nullptr, "patch_embd_0");
-        v->patch1_bf16 = upload_patch_bf16(&l, ht.patch1, nullptr, "patch_embd_1");
+        v->patch_bf16 = rf_vision_upload_f32_bf16(&l, ht.patch0, ht.patch1, VIT_DIM, VIT_PATCH_K,
+                                                  VIT_PATCH_K, "patch_embd");
+        v->patch0_bf16 = rf_vision_upload_f32_bf16(&l, ht.patch0, nullptr, VIT_DIM, VIT_PATCH_K,
+                                                   VIT_PATCH_K, "patch_embd_0");
+        v->patch1_bf16 = rf_vision_upload_f32_bf16(&l, ht.patch1, nullptr, VIT_DIM, VIT_PATCH_K,
+                                                   VIT_PATCH_K, "patch_embd_1");
     } else {
         v->device = l.device;
     }
@@ -300,23 +254,6 @@ void rf_qwen4_vision_free(struct rf_qwen4_vision *v)
 
 /* -------------------------------------------------------------------- encoder */
 
-struct carve {
-    uint8_t *base;
-    size_t used;
-};
-
-static size_t align256(size_t n)
-{
-    return (n + 255U) & ~(size_t)255U;
-}
-
-static void *take(struct carve *c, size_t count, size_t elem)
-{
-    const size_t at = align256(c->used);
-    c->used = at + count * elem;
-    return c->base != nullptr ? c->base + at : nullptr;
-}
-
 /* Per-encode device workspace; attention QKV/padded buffers, FFN and projector share `stage`. */
 struct vit_scratch {
     void *device;
@@ -338,28 +275,28 @@ struct vit_scratch {
 };
 
 static void lay_out_scratch(struct vit_scratch *s, size_t chw_elems, uint32_t patches,
-                            uint32_t m_tokens, struct carve *c)
+                            uint32_t m_tokens, struct rf_vision_carve *c)
 {
     const size_t p = patches;
     const size_t chunk = p < FFN_CHUNK ? p : FFN_CHUNK;
-    const size_t qkv_bytes = align256(p * 3 * VIT_DIM * sizeof(float));
-    const size_t pad_bytes = align256(p * VIT_ATTN_PAD * sizeof(uint16_t));
+    const size_t qkv_bytes = rf_vision_align256(p * 3 * VIT_DIM * sizeof(float));
+    const size_t pad_bytes = rf_vision_align256(p * VIT_ATTN_PAD * sizeof(uint16_t));
     const size_t attn_stage = qkv_bytes + 3 * pad_bytes;
-    const size_t ffn_stage =
-        align256(chunk * VIT_FF * sizeof(float)) + align256(chunk * VIT_FF * sizeof(uint16_t));
-    const size_t proj_stage = align256((size_t)m_tokens * VIT_MERGE_DIM * sizeof(float));
+    const size_t ffn_stage = rf_vision_align256(chunk * VIT_FF * sizeof(float)) +
+                             rf_vision_align256(chunk * VIT_FF * sizeof(uint16_t));
+    const size_t proj_stage = rf_vision_align256((size_t)m_tokens * VIT_MERGE_DIM * sizeof(float));
     size_t stage_bytes = attn_stage > ffn_stage ? attn_stage : ffn_stage;
     if (proj_stage > stage_bytes) {
         stage_bytes = proj_stage;
     }
 
-    s->chw = take(c, chw_elems, sizeof(float));
-    s->resid = take(c, p * VIT_DIM, sizeof(float));
-    s->work = take(c, p * VIT_DIM, sizeof(float));
-    s->x16 = take(c, p * VIT_DIM, sizeof(uint16_t));
-    s->stage = take(c, stage_bytes, 1);
-    s->pos_y = take(c, p, sizeof(int32_t));
-    s->pos_x = take(c, p, sizeof(int32_t));
+    s->chw = rf_vision_take(c, chw_elems, sizeof(float));
+    s->resid = rf_vision_take(c, p * VIT_DIM, sizeof(float));
+    s->work = rf_vision_take(c, p * VIT_DIM, sizeof(float));
+    s->x16 = rf_vision_take(c, p * VIT_DIM, sizeof(uint16_t));
+    s->stage = rf_vision_take(c, stage_bytes, 1);
+    s->pos_y = rf_vision_take(c, p, sizeof(int32_t));
+    s->pos_x = rf_vision_take(c, p, sizeof(int32_t));
     if (s->stage != nullptr) {
         uint8_t *base = s->stage;
         s->qkv = (float *)(void *)base;
@@ -367,47 +304,11 @@ static void lay_out_scratch(struct vit_scratch *s, size_t chw_elems, uint32_t pa
         s->q16 = (uint16_t *)(void *)(base + qkv_bytes);
         s->k16 = (uint16_t *)(void *)(base + qkv_bytes + pad_bytes);
         s->v16 = (uint16_t *)(void *)(base + qkv_bytes + 2 * pad_bytes);
-        const size_t ff_step = align256(chunk * VIT_FF * sizeof(float));
+        const size_t ff_step = rf_vision_align256(chunk * VIT_FF * sizeof(float));
         s->ff_up = (float *)(void *)base;
         s->ff16 = (uint16_t *)(void *)(base + ff_step);
         s->proj_f32 = (float *)(void *)base;
     }
-}
-
-static bool gemm_bf16(const uint8_t *w, const uint16_t *x16, float *y, uint16_t *y16,
-                      const float *bias, uint32_t rows, uint32_t k, uint32_t tokens,
-                      hipStream_t stream)
-{
-    const struct rf_q4_k_segment seg = {
-        .weights = w, .x16 = x16, .y = y, .rows = rows, .bias = bias, .y16 = y16};
-    return RF_HIP_CHECK(rf_gemm_bf16(&seg, k, tokens, 1, nullptr, stream));
-}
-
-static bool gemm_bf16_in(const uint8_t *w, const uint16_t *x_bf16, float *y, const float *bias,
-                         uint32_t rows, uint32_t k, uint32_t tokens, hipStream_t stream)
-{
-    const struct rf_q4_k_segment seg = {
-        .weights = w, .x16 = x_bf16, .y = y, .rows = rows, .bias = bias, .x_bf16 = true};
-    return RF_HIP_CHECK(rf_gemm_bf16(&seg, k, tokens, 1, nullptr, stream));
-}
-
-static bool emit_trace(rf_qwen4_vision_trace_fn trace, void *ctx, const char *name, int layer,
-                       float *dev, size_t count, hipStream_t stream)
-{
-    if (trace == nullptr) {
-        return true;
-    }
-    float *host = malloc(count * sizeof *host);
-    if (host == nullptr) {
-        return false;
-    }
-    bool ok = RF_HIP_CHECK(hipStreamSynchronize(stream)) &&
-              RF_HIP_CHECK(hipMemcpy(host, dev, count * sizeof *host, hipMemcpyDeviceToHost));
-    if (ok && trace(ctx, name, layer, host, count)) {
-        ok = RF_HIP_CHECK(hipMemcpy(dev, host, count * sizeof *host, hipMemcpyHostToDevice));
-    }
-    free(host);
-    return ok;
 }
 
 static int32_t clamp_pos(int32_t i)
@@ -537,31 +438,31 @@ static bool run_patch_embed(const struct rf_qwen4_vision *v, const struct vit_sc
         return false;
     }
     if (prep1 == nullptr) {
-        if (!gemm_bf16(v->patch_bf16, s->x16, s->resid, nullptr, v->patch_bias, VIT_DIM,
-                       VIT_PATCH_K, patches, stream)) {
+        if (!rf_vision_gemm_bf16(v->patch_bf16, s->x16, s->resid, nullptr, v->patch_bias, VIT_DIM,
+                                 VIT_PATCH_K, patches, stream)) {
             return false;
         }
     } else {
         const size_t chw_bytes = (size_t)3 * width * height * sizeof(float);
-        if (!gemm_bf16(v->patch0_bf16, s->x16, s->resid, nullptr, v->patch_bias, VIT_DIM,
-                       VIT_PATCH_K, patches, stream) ||
+        if (!rf_vision_gemm_bf16(v->patch0_bf16, s->x16, s->resid, nullptr, v->patch_bias, VIT_DIM,
+                                 VIT_PATCH_K, patches, stream) ||
             !RF_HIP_CHECK(
                 hipMemcpyAsync(s->chw, prep1->data, chw_bytes, hipMemcpyHostToDevice, stream)) ||
             !RF_HIP_CHECK(rf_vision_im2col_2x2_f16(s->chw, width, height, VIT_PATCH, VIT_PATCH_K,
                                                    s->x16, stream)) ||
-            !gemm_bf16(v->patch1_bf16, s->x16, s->qkv, nullptr, nullptr, VIT_DIM, VIT_PATCH_K,
-                       patches, stream) ||
+            !rf_vision_gemm_bf16(v->patch1_bf16, s->x16, s->qkv, nullptr, nullptr, VIT_DIM,
+                                 VIT_PATCH_K, patches, stream) ||
             !RF_HIP_CHECK(rf_add(s->resid, s->qkv, patches * VIT_DIM, s->resid, stream))) {
             return false;
         }
     }
-    if (!emit_trace(trace, trace_ctx, "patch_bias", -1, s->resid, (size_t)patches * VIT_DIM,
-                    stream) ||
+    if (!rf_vision_emit_trace(trace, trace_ctx, "patch_bias", -1, s->resid,
+                              (size_t)patches * VIT_DIM, stream) ||
         !RF_HIP_CHECK(rf_add(s->resid, s->work, patches * VIT_DIM, s->resid, stream))) {
         return false;
     }
-    return emit_trace(trace, trace_ctx, "inp_pos_emb", -1, s->resid, (size_t)patches * VIT_DIM,
-                      stream);
+    return rf_vision_emit_trace(trace, trace_ctx, "inp_pos_emb", -1, s->resid,
+                                (size_t)patches * VIT_DIM, stream);
 }
 
 static bool run_layer(const struct rf_qwen4_vision *v, const struct vit_scratch *s, uint32_t il,
@@ -574,8 +475,8 @@ static bool run_layer(const struct rf_qwen4_vision *v, const struct vit_scratch 
     /* Self-attention */
     if (!RF_HIP_CHECK(rf_layer_norm(s->resid, y->ln1_w, y->ln1_b, patches, VIT_DIM, v->eps, nullptr,
                                     s->x16, stream)) ||
-        !gemm_bf16(y->qkv.data, s->x16, s->qkv, nullptr, y->qkv_b, 3 * VIT_DIM, VIT_DIM, patches,
-                   stream)) {
+        !rf_vision_gemm_bf16(y->qkv.data, s->x16, s->qkv, nullptr, y->qkv_b, 3 * VIT_DIM, VIT_DIM,
+                             patches, stream)) {
         return false;
     }
     const struct rf_vision_qkv_rope_pad_args qr = {
@@ -605,8 +506,8 @@ static bool run_layer(const struct rf_qwen4_vision *v, const struct vit_scratch 
         !RF_HIP_CHECK(rf_vision_attention(&attn, stream)) ||
         !RF_HIP_CHECK(rf_vision_unpad_f16(s->attn_pad16, patches * VIT_HEADS, VIT_HEAD_PAD,
                                           VIT_HEAD_DIM, s->x16, stream)) ||
-        !gemm_bf16(y->o.data, s->x16, s->work, nullptr, y->o_b, VIT_DIM, VIT_DIM, patches,
-                   stream) ||
+        !rf_vision_gemm_bf16(y->o.data, s->x16, s->work, nullptr, y->o_b, VIT_DIM, VIT_DIM, patches,
+                             stream) ||
         !RF_HIP_CHECK(rf_add(s->resid, s->work, patches * VIT_DIM, s->resid, stream))) {
         return false;
     }
@@ -619,16 +520,17 @@ static bool run_layer(const struct rf_qwen4_vision *v, const struct vit_scratch 
     for (uint32_t p0 = 0; p0 < patches; p0 += FFN_CHUNK) {
         const uint32_t c = patches - p0 < FFN_CHUNK ? patches - p0 : FFN_CHUNK;
         const size_t off = (size_t)p0 * VIT_DIM;
-        if (!gemm_bf16(y->up.data, s->x16 + off, s->ff_up, nullptr, y->up_b, VIT_FF, VIT_DIM, c,
-                       stream) ||
+        if (!rf_vision_gemm_bf16(y->up.data, s->x16 + off, s->ff_up, nullptr, y->up_b, VIT_FF,
+                                 VIT_DIM, c, stream) ||
             !RF_HIP_CHECK(rf_gelu_tanh(s->ff_up, c * VIT_FF, nullptr, s->ff16, stream)) ||
-            !gemm_bf16_in(y->down.data, s->ff16, s->work, y->down_b, VIT_DIM, VIT_FF, c, stream) ||
+            !rf_vision_gemm_bf16_in(y->down.data, s->ff16, s->work, y->down_b, VIT_DIM, VIT_FF, c,
+                                    stream) ||
             !RF_HIP_CHECK(rf_add(s->resid + off, s->work, c * VIT_DIM, s->resid + off, stream))) {
             return false;
         }
     }
-    return emit_trace(trace, trace_ctx, "layer_out", (int)il, s->resid, (size_t)patches * VIT_DIM,
-                      stream);
+    return rf_vision_emit_trace(trace, trace_ctx, "layer_out", (int)il, s->resid,
+                                (size_t)patches * VIT_DIM, stream);
 }
 
 static bool run_projector(const struct rf_qwen4_vision *v, const struct vit_scratch *s,
@@ -661,16 +563,17 @@ static bool run_projector(const struct rf_qwen4_vision *v, const struct vit_scra
         }
     }
 
-    if (!gemm_bf16(v->mm_0.data, s->x16, s->proj_f32, nullptr, v->mm_0_b, VIT_MERGE_DIM,
-                   VIT_MERGE_DIM, m_tokens, stream) ||
+    if (!rf_vision_gemm_bf16(v->mm_0.data, s->x16, s->proj_f32, nullptr, v->mm_0_b, VIT_MERGE_DIM,
+                             VIT_MERGE_DIM, m_tokens, stream) ||
         !RF_HIP_CHECK(
             rf_gelu_tanh(s->proj_f32, m_tokens * VIT_MERGE_DIM, nullptr, s->x16, stream)) ||
-        !gemm_bf16_in(v->mm_2.data, s->x16, s->proj_f32, v->mm_2_b, RF_QWEN4_HIDDEN, VIT_MERGE_DIM,
-                      m_tokens, stream)) {
+        !rf_vision_gemm_bf16_in(v->mm_2.data, s->x16, s->proj_f32, v->mm_2_b, RF_QWEN4_HIDDEN,
+                                VIT_MERGE_DIM, m_tokens, stream)) {
         return false;
     }
     const size_t out_floats = (size_t)m_tokens * RF_QWEN4_HIDDEN;
-    if (!emit_trace(trace, trace_ctx, "projected_embd", -1, s->proj_f32, out_floats, stream)) {
+    if (out_floats == 0 || !rf_vision_emit_trace(trace, trace_ctx, "projected_embd", -1,
+                                                 s->proj_f32, out_floats, stream)) {
         return false;
     }
     float *embd = malloc(out_floats * sizeof *embd);
@@ -725,7 +628,7 @@ static bool encode_prepared(const struct rf_qwen4_vision *v, const struct rf_ima
     const size_t chw_elems = (size_t)3 * prep->width * prep->height;
 
     struct vit_scratch s = {0};
-    struct carve c = {0};
+    struct rf_vision_carve c = {0};
     lay_out_scratch(&s, chw_elems, patches, m_tokens, &c);
 
     hipStream_t stream = nullptr;
@@ -734,7 +637,7 @@ static bool encode_prepared(const struct rf_qwen4_vision *v, const struct rf_ima
     }
     bool ok = RF_HIP_CHECK(hipMalloc(&s.device, c.used));
     if (ok) {
-        c = (struct carve){.base = s.device};
+        c = (struct rf_vision_carve){.base = s.device};
         lay_out_scratch(&s, chw_elems, patches, m_tokens, &c);
         ok = upload_inputs(v, &s, prep, nx, ny, stream) &&
              run_patch_embed(v, &s, prep1, nx * VIT_PATCH, ny * VIT_PATCH, patches, trace,

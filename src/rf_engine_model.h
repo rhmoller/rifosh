@@ -13,6 +13,41 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+/* Shared helpers for family adapters (rf_engine_<family>.c). */
+static inline bool rf_engine_fail(char *error, size_t error_size, const char *message)
+{
+    (void)snprintf(error, error_size, "%s", message);
+    return false;
+}
+
+static inline bool rf_engine_is_lookup(const char *draft)
+{
+    return draft != nullptr && strcmp(draft, "lookup") == 0;
+}
+
+/* Finishes a family's encode_image / encode_video_pair call: propagates cancellation or fills
+ * out->{embd_dim, grid_w, grid_h, n_pos}. When grid_w == 0, n_pos = out->n_tokens (1D layout);
+ * otherwise n_pos = max(grid_w, grid_h) (2D M-RoPE layout). */
+static inline bool rf_engine_vision_done(struct rf_vision_image *out, uint32_t embd_dim,
+                                         uint32_t grid_w, uint32_t grid_h, bool did_cancel,
+                                         bool *cancelled)
+{
+    if (did_cancel) {
+        if (cancelled != nullptr) {
+            *cancelled = true;
+        }
+        return true;
+    }
+    out->embd_dim = embd_dim;
+    out->grid_w = grid_w;
+    out->grid_h = grid_h;
+    const uint32_t grid_max = grid_w > grid_h ? grid_w : grid_h;
+    out->n_pos = grid_w > 0 ? grid_max : out->n_tokens;
+    return true;
+}
 
 struct rf_engine_model {
     const char *architecture; /* the file's general.architecture */
@@ -54,13 +89,16 @@ struct rf_engine_model {
     bool (*restore)(void *impl, enum rf_engine_snapshot which);
     uint32_t (*saved)(const void *impl, enum rf_engine_snapshot which);
     bool (*clone)(void *impl, uint32_t from);
-    /* Vision: stepped image/video-pair encoding and multimodal chunked prefill (null if
-     * unsupported). */
+    /* Vision: stepped image/video-pair encoding and multimodal prefill (null if unsupported).
+     * Families with simple per-chunk embedding prefill implement prefill_embd; families needing
+     * atomic multi-chunk validation implement prefill_chunks. */
     bool (*encode_image)(void *impl, const struct rf_image_rgb *img, rf_encode_progress_fn progress,
                          void *ctx, struct rf_vision_image *out, bool *cancelled);
     bool (*encode_video_pair)(void *impl, const struct rf_image_rgb *frame0,
                               const struct rf_image_rgb *frame1, rf_encode_progress_fn progress,
                               void *ctx, struct rf_vision_image *out, bool *cancelled);
+    bool (*prefill_embd)(void *impl, const struct rf_prefill_chunk *chunk, float *logits,
+                         int32_t *argmax);
     bool (*prefill_chunks)(void *impl, const struct rf_prefill_chunk *chunks, size_t n_chunks,
                            float *logits, int32_t *argmax);
     /* NVMe / disk persistence of the current sequence's KV cache and recurrent state (null if

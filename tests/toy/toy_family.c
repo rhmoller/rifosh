@@ -658,26 +658,6 @@ static bool is_toy(const char *path, char *error, size_t error_size)
     return true;
 }
 
-static int32_t find(const struct rf_tokenizer *t, const char *text)
-{
-    return rf_tokenizer_find(t, text, strlen(text));
-}
-
-static bool specials(struct rf_engine *e)
-{
-    const struct rf_tokenizer *t = &e->tokenizer;
-    struct rf_chat_specials *sp = &e->specials;
-    *sp = (struct rf_chat_specials){
-        .format = RF_CHAT_QWEN4, /* ChatML, as text: nothing of that model */
-        .think = find(t, "<think>"),
-        .think_end = find(t, "</think>"),
-        .call = find(t, "<tool_call>"),
-        .call_end = find(t, "</tool_call>"),
-        .turn_ends = {find(t, turn_end), find(t, "<|endoftext|>"), find(t, turn_start)}};
-    return sp->think >= 0 && sp->think_end >= 0 && sp->call >= 0 && sp->call_end >= 0 &&
-           sp->turn_ends[0] >= 0 && sp->turn_ends[1] >= 0 && sp->turn_ends[2] >= 0;
-}
-
 static bool allocate(struct toy *k, uint32_t sequences)
 {
     k->n_sequences = sequences == 0 ? 1 : sequences;
@@ -735,10 +715,11 @@ static bool open_toy(struct rf_engine *e, char *error, size_t error_size)
         return false;
     }
     k->tokenizing = true;
-    if (!specials(e)) {
+    if (!rf_chat_specials_load(RF_CHAT_QWEN4, &e->tokenizer, &e->specials, &e->eos,
+                               &e->reply_header)) {
         return fail(error, error_size, "the model's chat tokens are missing");
     }
-    const bool lookup = e->o.draft != nullptr && strcmp(e->o.draft, "lookup") == 0;
+    const bool lookup = rf_engine_is_lookup(e->o.draft);
     if (e->o.draft != nullptr && !lookup && !is_toy(e->o.draft, error, error_size)) {
         return false;
     }
@@ -747,7 +728,7 @@ static bool open_toy(struct rf_engine *e, char *error, size_t error_size)
     }
     k->vocab = (uint32_t)e->tokenizer.vocab.count;
     k->context = e->o.context;
-    k->end = e->specials.turn_ends[0];
+    k->end = e->eos;
     k->drafter = e->o.draft != nullptr;
     k->lookup_only = lookup;
     k->vision = e->o.mmproj != nullptr;
@@ -772,14 +753,12 @@ static bool open_toy(struct rf_engine *e, char *error, size_t error_size)
         e->default_min_p = strtof(min_p_env, nullptr);
     }
     e->vocab = k->vocab;
-    e->eos = k->end;
     e->drafter = k->drafter;
     e->sample_rows = k->drafter ? RF_SPEC_BATCH_MAX : 0;
     e->snapshots = true;
     e->vision = k->vision;
     e->vision_embd = k->vision ? TOY_VISION_EMBD : 0;
     e->sequences = k->n_sequences;
-    e->reply_header = e->specials.turn_ends[2]; /* <|im_start|> */
     return true;
 }
 

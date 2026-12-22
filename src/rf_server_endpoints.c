@@ -269,11 +269,7 @@ bool rf_srv_build_chat_constraint(struct server *s, const struct rf_json *req,
                                   char *message, size_t message_size)
 {
     *out = nullptr;
-    const char *ptxt = rf_buf_str(&prompt->text);
-    const size_t plen = prompt->text.length;
-    const bool starts_in_think = s->m->e.specials.format == RF_CHAT_QWEN4 &&
-                                 ((plen >= 7 && memcmp(ptxt + plen - 7, "<think>", 7) == 0) ||
-                                  (plen >= 8 && memcmp(ptxt + plen - 8, "<think>\n", 8) == 0));
+    const bool starts_in_think = rf_chat_starts_in_think(s->m->e.specials.format, prompt);
     const struct rf_json *choice = rf_json_get(req, "tool_choice");
     if (rf_srv_text_is(choice, "required")) {
         return rf_constraint_create_tool(&s->m->vocab_index, &s->m->e.specials, s->m->e.eos,

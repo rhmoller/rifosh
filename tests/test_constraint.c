@@ -172,32 +172,33 @@ static bool feed_ascii(struct rf_constraint *c, const char *s)
 static struct rf_chat_specials qwen_sp(void)
 {
     return (struct rf_chat_specials){.format = RF_CHAT_QWEN4,
-                                     .think = SP_THINK,
-                                     .think_end = SP_THINK_END,
-                                     .call = SP_CALL,
-                                     .call_end = SP_CALL_END,
-                                     .turn_ends = {SP_IM_END, -1, -1}};
+                                     .qwen4 = {.think = SP_THINK,
+                                               .think_end = SP_THINK_END,
+                                               .call = SP_CALL,
+                                               .call_end = SP_CALL_END,
+                                               .turn_ends = {SP_IM_END, -1, -1}}};
 }
 
 static struct rf_chat_specials inkling_sp(void)
 {
     return (struct rf_chat_specials){.format = RF_CHAT_INKLING,
-                                     .header = SP_INK_HDR,
-                                     .thinking = SP_INK_THINK,
-                                     .text = SP_INK_TEXT,
-                                     .tool = SP_INK_TOOL,
-                                     .end = SP_INK_END,
-                                     .eos = SP_INK_EOS};
+                                     .inkling = {.header = SP_INK_HDR,
+                                                 .thinking = SP_INK_THINK,
+                                                 .text = SP_INK_TEXT,
+                                                 .tool = SP_INK_TOOL,
+                                                 .end = SP_INK_END,
+                                                 .eos = SP_INK_EOS,
+                                                 .others = {-1, -1, -1}}};
 }
 
 static struct rf_chat_specials nemochonk_sp(void)
 {
     return (struct rf_chat_specials){.format = RF_CHAT_NEMOCHONK,
-                                     .think = SP_NEMO_THINK,
-                                     .think_end = SP_NEMO_THINK_END,
-                                     .call = SP_NEMO_CALL,
-                                     .args = SP_NEMO_ARGS,
-                                     .turn_ends = {SP_NEMO_EOS, -1, -1}};
+                                     .nemochonk = {.think = SP_NEMO_THINK,
+                                                   .think_end = SP_NEMO_THINK_END,
+                                                   .call = SP_NEMO_CALL,
+                                                   .args = SP_NEMO_ARGS,
+                                                   .turn_ends = {SP_NEMO_EOS, -1, -1}}};
 }
 
 RF_TEST(json_object_enforces_strict_rfc8259_and_multibyte_tokens)
@@ -588,11 +589,11 @@ RF_TEST(muse_json_and_atem_tool_choice_enforced)
     build_test_vocab(&tv);
     const struct rf_chat_specials msp = {
         .format = RF_CHAT_MUSE,
-        .start = SP_MUSE_START,
-        .message = SP_MUSE_MSG,
-        .eom = SP_MUSE_EOM,
-        .eot = SP_MUSE_EOT,
-        .turn_ends = {SP_MUSE_EOT, -1, -1},
+        .muse = {.start = SP_MUSE_START,
+                 .message = SP_MUSE_MSG,
+                 .eom = SP_MUSE_EOM,
+                 .eot = SP_MUSE_EOT,
+                 .turn_ends = {SP_MUSE_EOT, -1, -1}},
     };
     char err[128] = "";
 

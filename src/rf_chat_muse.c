@@ -1214,11 +1214,11 @@ static void muse_open_recipient(struct rf_chat_stream *s)
 
 static bool is_muse_turn_end(const struct rf_chat_stream *s, int32_t id)
 {
-    if (id == s->sp.eot) {
+    if (id == s->sp.muse.eot) {
         return true;
     }
-    for (size_t i = 0; i < sizeof s->sp.turn_ends / sizeof s->sp.turn_ends[0]; i++) {
-        if (s->sp.turn_ends[i] >= 0 && s->sp.turn_ends[i] == id) {
+    for (size_t i = 0; i < sizeof s->sp.muse.turn_ends / sizeof s->sp.muse.turn_ends[0]; i++) {
+        if (s->sp.muse.turn_ends[i] >= 0 && s->sp.muse.turn_ends[i] == id) {
             return true;
         }
     }
@@ -1235,19 +1235,19 @@ static void muse_token(struct rf_chat_stream *s, int32_t id, const char *bytes, 
         s->done = true;
         return;
     }
-    if (id == s->sp.eom) {
+    if (id == s->sp.muse.eom) {
         muse_end_block(s, true);
         s->state = M_WAIT;
         rf_buf_truncate(&s->name, 0);
         return;
     }
-    if (id == s->sp.start) {
+    if (id == s->sp.muse.start) {
         muse_end_block(s, false);
         s->state = M_HEADER;
         rf_buf_truncate(&s->name, 0);
         return;
     }
-    if (id == s->sp.message) {
+    if (id == s->sp.muse.message) {
         if (s->state == M_HEADER) {
             muse_open_recipient(s);
         }
@@ -1288,7 +1288,29 @@ static void muse_finish(struct rf_chat_stream *s)
     s->state = M_WAIT;
 }
 
+static bool muse_load_specials(const struct rf_tokenizer *t, struct rf_chat_specials *sp,
+                               int32_t *eos, int32_t *reply_header)
+{
+    const int32_t end_of_text = find_token(t, "<|end_of_text|>");
+    const int32_t eot = find_token(t, "<|eot|>");
+    const int32_t eom = find_token(t, "<|eom|>");
+    const int32_t start = find_token(t, "<|start|>");
+    const int32_t message = find_token(t, "<|message|>");
+    *sp = (struct rf_chat_specials){
+        .format = RF_CHAT_MUSE,
+        .muse = {.start = start,
+                 .message = message,
+                 .eom = eom,
+                 .eot = eot,
+                 .turn_ends = {eot, end_of_text, -1}},
+    };
+    *eos = eot;
+    *reply_header = start;
+    return end_of_text >= 0 && eot >= 0 && eom >= 0 && start >= 0 && message >= 0;
+}
+
 const struct rf_chat_ops rf_chat_muse_ops = {
+    .load_specials = muse_load_specials,
     .render = muse_render,
     .begin = muse_begin,
     .token = muse_token,

@@ -542,8 +542,9 @@ static void flush_block(struct rf_chat_stream *s)
 
 static bool turn_end(const struct rf_chat_stream *s, int32_t id)
 {
-    for (size_t i = 0; i < sizeof s->sp.turn_ends / sizeof s->sp.turn_ends[0]; i++) {
-        if (s->sp.turn_ends[i] == id) {
+    for (size_t i = 0; i < sizeof s->sp.nemochonk.turn_ends / sizeof s->sp.nemochonk.turn_ends[0];
+         i++) {
+        if (s->sp.nemochonk.turn_ends[i] == id) {
             return true;
         }
     }
@@ -557,15 +558,16 @@ static bool special(struct rf_chat_stream *s, int32_t id)
         flush_block(s);
         s->state = TEXT;
         s->done = true;
-    } else if (id == s->sp.think || id == s->sp.think_end || id == s->sp.call) {
+    } else if (id == s->sp.nemochonk.think || id == s->sp.nemochonk.think_end ||
+               id == s->sp.nemochonk.call) {
         flush_block(s);
         s->state = TEXT;
-        if (id == s->sp.think) {
+        if (id == s->sp.nemochonk.think) {
             s->state = THINK;
-        } else if (id == s->sp.call) {
+        } else if (id == s->sp.nemochonk.call) {
             s->state = NAME;
         }
-    } else if (id == s->sp.args && s->state == NAME) {
+    } else if (id == s->sp.nemochonk.args && s->state == NAME) {
         s->state = ARGS;
         s->call_sub = 0;
     } else {
@@ -653,7 +655,26 @@ static void nemochonk_finish(struct rf_chat_stream *s)
     s->state = TEXT;
 }
 
+static bool nemochonk_load_specials(const struct rf_tokenizer *t, struct rf_chat_specials *sp,
+                                    int32_t *eos, int32_t *reply_header)
+{
+    *sp = (struct rf_chat_specials){
+        .format = RF_CHAT_NEMOCHONK,
+        .nemochonk = {.think = find_token(t, "[THINK]"),
+                      .think_end = find_token(t, "[/THINK]"),
+                      .call = find_token(t, "[TOOL_CALLS]"),
+                      .args = find_token(t, "[ARGS]"),
+                      .turn_ends = {find_token(t, "</s>"), find_token(t, "[INST]"),
+                                    find_token(t, "[TOOL_RESULTS]")}}};
+    *eos = sp->nemochonk.turn_ends[0];
+    *reply_header = find_token(t, "[/INST]");
+    return sp->nemochonk.think >= 0 && sp->nemochonk.think_end >= 0 && sp->nemochonk.call >= 0 &&
+           sp->nemochonk.args >= 0 && sp->nemochonk.turn_ends[0] >= 0 &&
+           sp->nemochonk.turn_ends[1] >= 0 && sp->nemochonk.turn_ends[2] >= 0 && *reply_header >= 0;
+}
+
 const struct rf_chat_ops rf_chat_nemochonk_ops = {
+    .load_specials = nemochonk_load_specials,
     .render = nemochonk_render,
     .begin = nemochonk_begin,
     .token = nemochonk_token,
