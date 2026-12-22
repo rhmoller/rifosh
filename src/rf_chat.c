@@ -61,6 +61,35 @@ bool rf_chat_image_url(struct rf_chat_prompt *p, const struct rf_json *part, cha
     return !p->images.failed;
 }
 
+bool rf_chat_video_url(struct rf_chat_prompt *p, const struct rf_json *part, char *error,
+                       size_t error_size)
+{
+    if (!p->allow_videos) {
+        return fail(error, error_size,
+                    "video is not supported (no video-capable vision projector)");
+    }
+    const struct rf_json *vu = rf_json_get(part, "video_url");
+    if (vu == nullptr) {
+        vu = rf_json_get(part, "input_video");
+    }
+    const struct rf_json *url = nullptr;
+    if (vu != nullptr && vu->type == RF_JSON_OBJECT) {
+        url = rf_json_get(vu, "url");
+        if (url == nullptr) {
+            url = rf_json_get(vu, "data");
+        }
+    } else if (is_string(vu)) {
+        url = vu;
+    }
+    if (!is_string(url) || url->length == 0) {
+        return fail(error, error_size, "video_url must contain a non-empty url string");
+    }
+    const struct rf_chat_image vid = {
+        .offset = p->text.length, .url = url->text, .url_len = url->length, .is_video = true};
+    rf_buf_append(&p->images, (const char *)&vid, sizeof vid);
+    return !p->images.failed;
+}
+
 /* ---------------------------------------------------------------- UTF-8 */
 
 /* The length of the complete, valid sequence at s (n bytes there), 0 if it is invalid, or

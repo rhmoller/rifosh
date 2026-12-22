@@ -70,6 +70,9 @@ void rf_chat_plain_end(struct rf_chat_prompt *p, size_t from);
 /* Records an image_url part at p->text.length. Refuses when !p->allow_images or url is invalid. */
 bool rf_chat_image_url(struct rf_chat_prompt *p, const struct rf_json *part, char *error,
                        size_t error_size);
+/* Records a video_url or input_video part at p->text.length. Refuses when !p->allow_videos. */
+bool rf_chat_video_url(struct rf_chat_prompt *p, const struct rf_json *part, char *error,
+                       size_t error_size);
 
 /* Opens a streamed tool call with `name` (raw bytes drained to UTF-8); false past the cap. */
 bool rf_chat_stream_open_call(struct rf_chat_stream *s, const char *name, size_t n);

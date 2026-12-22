@@ -17,6 +17,7 @@
 #include "rf_image.h"
 #include "rf_spec.h"
 #include "rf_tokenizer.h"
+#include "rf_video.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -51,6 +52,21 @@ struct rf_engine_options {
 
 struct rf_engine_model;
 
+/* OpenRouter-style reasoning metadata for /v1/models (supported_efforts == nullptr when the
+ * family does not expose reasoning effort levels). */
+struct rf_engine_reasoning {
+    const char *const *supported_efforts; /* null-terminated effort names, or null */
+    const char *default_effort;           /* default effort name when omitted, or null */
+    bool default_enabled;                 /* reasoning on by default */
+    bool mandatory;                       /* reasoning cannot be disabled */
+};
+
+/* Static family capabilities probed from a GGUF header without loading weights. */
+struct rf_engine_caps {
+    struct rf_engine_reasoning reasoning;
+    enum rf_video_template video_template; /* RF_VIDEO_NONE when video is unsupported */
+};
+
 struct rf_engine {
     /* read-only for the caller */
     uint32_t vocab; /* token ids are below it; logits hold this many */
@@ -62,13 +78,15 @@ struct rf_engine {
     /* Sampled generation may go through rf_engine_speculate_sampled, whose scratch is this
      * many rows of logits; 0 if it may not (no drafter). */
     uint32_t sample_rows;
-    bool snapshots;       /* rf_engine_save keeps them */
-    bool vision;          /* an mmproj is loaded: rf_engine_encode_image works */
+    bool snapshots; /* rf_engine_save keeps them */
+    bool vision;    /* an mmproj is loaded: rf_engine_encode_image works */
+    bool video;     /* mmproj loaded + family supports video: encode_video_pair works */
+    enum rf_video_template video_template;
     uint32_t vision_embd; /* floats per encoded image row (0 without vision) */
     uint32_t sequences;   /* held at once: rf_engine_use's choice */
     int32_t reply_header; /* the token that opens the model's turn in a chat prompt */
     float default_min_p;  /* family fallback min_p when GGUF omits general.sampling.min_p */
-    const char *const *reasoning_efforts; /* null-terminated effort names, or null */
+    struct rf_engine_reasoning reasoning;
     /* private */
     struct rf_engine_options o;
     const struct rf_engine_model *model; /* the family */
@@ -87,9 +105,9 @@ struct rf_engine {
                                   char *error, size_t error_size);
 void rf_engine_close(struct rf_engine *e);
 
-/* Probes a GGUF file's general.architecture and returns its family's null-terminated
- * reasoning_efforts list, or null if the file cannot be matched or lists none. */
-const char *const *rf_engine_probe_efforts(const struct rf_engine_model *const *families,
+/* Probes a GGUF file's general.architecture and returns its family's static capabilities
+ * (reasoning metadata and video template), or a zeroed struct if unmatched. */
+struct rf_engine_caps rf_engine_probe_caps(const struct rf_engine_model *const *families,
                                            const char *path);
 
 /* The position the next token takes; with drafting, whether the drafter is there too. */
@@ -154,6 +172,17 @@ typedef bool (*rf_encode_progress_fn)(void *ctx, uint32_t done, uint32_t total);
 [[nodiscard]] bool rf_engine_encode_image(struct rf_engine *e, const struct rf_image_rgb *img,
                                           rf_encode_progress_fn progress, void *ctx,
                                           struct rf_vision_image *out, bool *cancelled);
+
+/*
+ * Encodes a temporal pair of video frames (frame0, frame1) with the loaded vision projector
+ * (e->video) in steps. Same cancellation and non-finite validation contract as
+ * rf_engine_encode_image.
+ */
+[[nodiscard]] bool rf_engine_encode_video_pair(struct rf_engine *e,
+                                               const struct rf_image_rgb *frame0,
+                                               const struct rf_image_rgb *frame1,
+                                               rf_encode_progress_fn progress, void *ctx,
+                                               struct rf_vision_image *out, bool *cancelled);
 
 /* One chunk of a multimodal prefill: either text token ids or encoded image embedding rows. */
 struct rf_prefill_chunk {

@@ -203,3 +203,52 @@ bool rf_data_uri_parse(const char *uri, size_t uri_len, const char **b64, size_t
     *b64_len = uri_len - (size_t)((comma + 1) - uri);
     return true;
 }
+
+bool rf_video_data_uri_parse(const char *uri, size_t uri_len, const char **b64, size_t *b64_len,
+                             char *error, size_t error_size)
+{
+    *b64 = nullptr;
+    *b64_len = 0;
+    if (uri == nullptr || uri_len == 0) {
+        return fail_uri(error, error_size, "video_url is empty");
+    }
+    if (ci_prefix(uri, uri_len, "http://") || ci_prefix(uri, uri_len, "https://")) {
+        return fail_uri(error, error_size,
+                        "remote video URLs are not supported; use a base64 data: URI");
+    }
+    if (!ci_prefix(uri, uri_len, "data:")) {
+        return fail_uri(error, error_size, "video_url must be a base64 data: URI");
+    }
+
+    const char *comma = memchr(uri + 5, ',', uri_len - 5);
+    if (comma == nullptr) {
+        return fail_uri(error, error_size, "malformed data: URI (missing comma)");
+    }
+    const char *meta = uri + 5;
+    const size_t meta_len = (size_t)(comma - meta);
+
+    const char *semi = memchr(meta, ';', meta_len);
+    if (semi == nullptr) {
+        return fail_uri(error, error_size, "video data: URI must be base64-encoded");
+    }
+    const size_t mime_len = (size_t)(semi - meta);
+    if (!ci_prefix(meta, mime_len, "video/") || mime_len <= 6) {
+        return fail_uri(error, error_size, "data: URI media type must be video/*");
+    }
+
+    const char *last_semi = semi;
+    for (const char *p = semi + 1; p < comma; p++) {
+        if (*p == ';') {
+            last_semi = p;
+        }
+    }
+    const char *enc = last_semi + 1;
+    const size_t enc_len = (size_t)(comma - enc);
+    if (!ci_equals(enc, enc_len, "base64")) {
+        return fail_uri(error, error_size, "video data: URI must be base64-encoded");
+    }
+
+    *b64 = comma + 1;
+    *b64_len = uri_len - (size_t)((comma + 1) - uri);
+    return true;
+}

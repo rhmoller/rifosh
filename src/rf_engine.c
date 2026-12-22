@@ -9,6 +9,7 @@
 #include "rf_image.h"
 #include "rf_spec.h"
 #include "rf_tokenizer.h"
+#include "rf_video.h"
 
 #include <math.h>
 #include <stddef.h>
@@ -115,7 +116,10 @@ bool rf_engine_open(const struct rf_engine_model *const *families,
     if (e->default_min_p == 0.0f) {
         e->default_min_p = e->model->default_min_p;
     }
-    e->reasoning_efforts = e->model->reasoning_efforts;
+    e->reasoning = e->model->reasoning;
+    e->video_template = e->model->video_template;
+    e->video =
+        e->vision && e->model->encode_video_pair != nullptr && e->video_template != RF_VIDEO_NONE;
     uint64_t eos = 0;
     if (rf_gguf_get_uint(e->gguf, "tokenizer.ggml.eos_token_id", &eos)) {
         e->eos = (int32_t)eos;
@@ -132,15 +136,22 @@ void rf_engine_close(struct rf_engine *e)
     *e = (struct rf_engine){0};
 }
 
-const char *const *rf_engine_probe_efforts(const struct rf_engine_model *const *families,
+struct rf_engine_caps rf_engine_probe_caps(const struct rf_engine_model *const *families,
                                            const char *path)
 {
     if (families == nullptr || path == nullptr) {
-        return nullptr;
+        return (struct rf_engine_caps){0};
     }
     char ignored[128];
     const struct rf_engine_model *model = model_of(families, path, ignored, sizeof ignored);
-    return model != nullptr ? model->reasoning_efforts : nullptr;
+    if (model == nullptr) {
+        return (struct rf_engine_caps){0};
+    }
+    return (struct rf_engine_caps){
+        .reasoning = model->reasoning,
+        .video_template =
+            model->encode_video_pair != nullptr ? model->video_template : RF_VIDEO_NONE,
+    };
 }
 
 uint32_t rf_engine_position(const struct rf_engine *e)
@@ -205,6 +216,46 @@ bool rf_engine_encode_image(struct rf_engine *e, const struct rf_image_rgb *img,
     }
     bool did_cancel = false;
     if (!e->model->encode_image(e->impl, img, progress, ctx, out, &did_cancel)) {
+        rf_vision_image_free(out);
+        return false;
+    }
+    if (did_cancel) {
+        rf_vision_image_free(out);
+        if (cancelled != nullptr) {
+            *cancelled = true;
+        }
+        return true;
+    }
+    const size_t total = (size_t)out->n_tokens * out->embd_dim;
+    if (out->embd == nullptr || total == 0) {
+        rf_vision_image_free(out);
+        return false;
+    }
+    for (size_t i = 0; i < total; i++) {
+        if (!isfinite(out->embd[i])) {
+            rf_vision_image_free(out);
+            return false;
+        }
+    }
+    return true;
+}
+
+bool rf_engine_encode_video_pair(struct rf_engine *e, const struct rf_image_rgb *frame0,
+                                 const struct rf_image_rgb *frame1, rf_encode_progress_fn progress,
+                                 void *ctx, struct rf_vision_image *out, bool *cancelled)
+{
+    if (out != nullptr) {
+        *out = (struct rf_vision_image){0};
+    }
+    if (cancelled != nullptr) {
+        *cancelled = false;
+    }
+    if (!e->video || e->model->encode_video_pair == nullptr || frame0 == nullptr ||
+        frame1 == nullptr || out == nullptr) {
+        return false;
+    }
+    bool did_cancel = false;
+    if (!e->model->encode_video_pair(e->impl, frame0, frame1, progress, ctx, out, &did_cancel)) {
         rf_vision_image_free(out);
         return false;
     }

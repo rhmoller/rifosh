@@ -86,11 +86,12 @@ enum rf_chat_format {
  * (rf_tokenize_marked takes them): what a client writes in a message cannot end the turn or
  * open another. Zero it before rf_chat_render; free it after.
  */
-/* An image part placed in the prompt text (rf_chat_prompt_images). */
+/* An image or video part placed in the prompt text (rf_chat_prompt_images). */
 struct rf_chat_image {
-    size_t offset;   /* byte offset in prompt->text where the image rows go */
+    size_t offset;   /* byte offset in prompt->text where the media rows go */
     const char *url; /* points into the request JSON string (not owned) */
     size_t url_len;
+    bool is_video; /* false: still image; true: video container */
 };
 
 struct rf_chat_prompt {
@@ -98,6 +99,7 @@ struct rf_chat_prompt {
     struct rf_buf plain;  /* struct rf_span items: rf_chat_prompt_plain */
     struct rf_buf images; /* struct rf_chat_image items: rf_chat_prompt_images */
     bool allow_images;    /* set before rf_chat_render when the model has a vision projector */
+    bool allow_videos;    /* set before rf_chat_render when the model supports video input */
     /*
      * Where in text the request's first message begins, after what the template writes before
      * them (Qwen4: its system line and the tools; Inkling: the tools): what another conversation

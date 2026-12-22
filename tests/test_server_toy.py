@@ -680,12 +680,17 @@ def test_limits(binary, model, draft):
         status, r = s.post(TEXT, dict(GREEDY, prompt=[-1], max_tokens=1))
         check(status == 400, f"{how}: and not below zero")
         models = s.get("/v1/models")["data"][0]
+        want_reasoning = {"default_effort": "high",
+                          "default_enabled": True,
+                          "mandatory": False,
+                          "supported_efforts": ["off", "low", "high", "xhigh"]}
         check(models["id"] == "toy" and
               models["architecture"] == {"input_modalities": ["text"],
                                          "output_modalities": ["text"],
                                          "reasoning_efforts": ["off", "low", "high", "xhigh"]} and
+              models["reasoning"] == want_reasoning and
               models["meta"] == {"n_ctx": 128, "drafter": bool(draft), "vision": False,
-                                 "loaded": True},
+                                 "video": False, "loaded": True},
               f"{how}: /v1/models names the file and says what it holds: " + repr(models))
     finally:
         code, log = s.stop()
@@ -1210,7 +1215,7 @@ def test_named_models(binary, model):
         finally:
             code, log = s.stop()
         check(code == 0 and
-              meta == {"n_ctx": 512, "drafter": False, "vision": False, "loaded": True} and
+              meta == {"n_ctx": 512, "drafter": False, "vision": False, "video": False, "loaded": True} and
               "2 cache slots of 512 tokens" in log, "the flags win over the file: " + repr(meta))
         s = Server(binary, free_port(), "plain", None, env=env, context=1024)
         try:
@@ -1218,7 +1223,7 @@ def test_named_models(binary, model):
         finally:
             code, log = s.stop()
         check(code == 0 and
-              meta == {"n_ctx": 1024, "drafter": False, "vision": False, "loaded": True} and
+              meta == {"n_ctx": 1024, "drafter": False, "vision": False, "video": False, "loaded": True} and
               "2 cache slots of 1024 tokens" in log, "2 slots without a setting: " + repr(meta))
         s = Server(binary, free_port(), "plain", None, env=env, context=1024)
         try:
@@ -1295,8 +1300,8 @@ def test_several_models(binary, model):
         try:
             models = s.get("/v1/models")["data"]
             check([(m["id"], m["meta"]) for m in models] ==
-                  [("a", {"n_ctx": 256, "drafter": False, "vision": False, "loaded": True}),
-                   ("b", {"n_ctx": 512, "drafter": True, "vision": False, "loaded": False})],
+                  [("a", {"n_ctx": 256, "drafter": False, "vision": False, "video": False, "loaded": True}),
+                   ("b", {"n_ctx": 512, "drafter": True, "vision": False, "video": False, "loaded": False})],
                   "/v1/models lists every model, the first loaded: " + repr(models))
             status, r = s.post(TEXT, dict(ask, model="b"))
             check(status == 200 and r["model"] == "b" and loaded(s) == {"a": True, "b": True},
@@ -2015,7 +2020,7 @@ def test_vision(binary, model):
         check(m0["architecture"] == {"input_modalities": ["text"],
                                      "output_modalities": ["text"],
                                      "reasoning_efforts": ["off", "low", "high", "xhigh"]} and
-              m0["meta"]["vision"] is False,
+              m0["meta"]["vision"] is False and m0["meta"]["video"] is False,
               f"/v1/models without mmproj reports text-only: {m0}")
         r = chat(s, [user([img_part(img_uri(png_red)), {"type": "text", "text": "what?"}])])
         check(r.get("status") == 400, f"image_url without mmproj returns 400: {r}")
@@ -2029,11 +2034,11 @@ def test_vision(binary, model):
                args=("--mmproj", model, "--image-max-tokens", "16"))
     try:
         m0 = s.get("/v1/models")["data"][0]
-        check(m0["architecture"] == {"input_modalities": ["text", "image"],
+        check(m0["architecture"] == {"input_modalities": ["text", "image", "video"],
                                      "output_modalities": ["text"],
                                      "reasoning_efforts": ["off", "low", "high", "xhigh"]} and
-              m0["meta"]["vision"] is True,
-              f"/v1/models with mmproj advertises vision: {m0}")
+              m0["meta"]["vision"] is True and m0["meta"]["video"] is True,
+              f"/v1/models with mmproj advertises vision and video: {m0}")
         # Bad inputs all return 400
         bad_urls = [
             ("https://example.com/a.png", "remote https URL"),
@@ -2222,13 +2227,20 @@ def test_vision(binary, model):
             if up:
                 with urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/models", timeout=2) as r:
                     listed = json.loads(r.read())["data"]
+                want_reasoning = {"default_effort": "high",
+                                  "default_enabled": True,
+                                  "mandatory": False,
+                                  "supported_efforts": ["off", "low", "high", "xhigh"]}
                 check(
-                    [(m["id"], m["meta"]["loaded"], m["meta"]["vision"],
+                    [(m["id"], m["meta"]["loaded"], m["meta"]["vision"], m["meta"]["video"],
                       m["architecture"]["input_modalities"],
-                      m["architecture"].get("reasoning_efforts")) for m in listed] ==
-                    [("toyv", True, True, ["text", "image"], ["off", "low", "high", "xhigh"]),
-                     ("toyv2", False, True, ["text", "image"], ["off", "low", "high", "xhigh"])],
-                    f"/v1/models reports vision and efforts for loaded and unloaded models: {listed}")
+                      m["architecture"].get("reasoning_efforts"),
+                      m.get("reasoning")) for m in listed] ==
+                    [("toyv", True, True, True, ["text", "image", "video"],
+                      ["off", "low", "high", "xhigh"], want_reasoning),
+                     ("toyv2", False, True, True, ["text", "image", "video"],
+                      ["off", "low", "high", "xhigh"], want_reasoning)],
+                    f"/v1/models reports vision, video, and efforts for loaded and unloaded models: {listed}")
         finally:
             cfg_proc.terminate()
             cfg_proc.wait(timeout=30)
@@ -2238,8 +2250,59 @@ def test_vision(binary, model):
         try:
             m0 = s.get("/v1/models")["data"][0]
             check(m0["architecture"]["input_modalities"] == ["text"] and
-                  m0["meta"]["vision"] is False,
-                  f"--no-mmproj clears vision in /v1/models: {m0}")
+                  m0["meta"]["vision"] is False and m0["meta"]["video"] is False,
+                  f"--no-mmproj clears vision and video in /v1/models: {m0}")
+        finally:
+            s.stop(timeout=30)
+
+    # 7. Video input (video_url and input_video) with ffmpeg decoding, KV prefix reuse, and errors.
+    mp4_bytes = None
+    with tempfile.TemporaryDirectory() as vtmp:
+        mp4_path = os.path.join(vtmp, "clip.mp4")
+        gen = subprocess.run(
+            ["ffmpeg", "-y", "-f", "lavfi", "-i", "color=c=blue:s=64x64:d=2:r=10",
+             "-c:v", "libx264", "-pix_fmt", "yuv420p", "-loglevel", "quiet", mp4_path],
+            capture_output=True)
+        if gen.returncode == 0 and os.path.exists(mp4_path):
+            with open(mp4_path, "rb") as vf:
+                mp4_bytes = vf.read()
+    if mp4_bytes is not None:
+        vid_uri = "data:video/mp4;base64," + base64.b64encode(mp4_bytes).decode()
+        # Without --mmproj, video_url returns 400.
+        s = Server(binary, free_port(), model, None)
+        try:
+            r = chat(s, [user([{"type": "video_url", "video_url": {"url": vid_uri}},
+                               {"type": "text", "text": "describe"}])])
+            check(r.get("status") == 400, f"video_url without mmproj returns 400: {r}")
+        finally:
+            s.stop(timeout=30)
+
+        # With --mmproj: video_url and input_video succeed, cache across turns, and reject bad URIs.
+        s = Server(binary, free_port(), model, None, args=("--mmproj", model))
+        try:
+            r1 = chat(s, [user([{"type": "video_url", "video_url": {"url": vid_uri}},
+                                {"type": "text", "text": "describe"}])])
+            check("choices" in r1 and r1["usage"]["prompt_tokens"] > 0,
+                  f"video_url request succeeds: {r1}")
+            r2 = chat(s, [user([{"type": "video_url", "video_url": {"url": vid_uri}},
+                                {"type": "text", "text": "describe"}]),
+                          {"role": "assistant", "content": r1["choices"][0]["message"]["content"]},
+                          user("follow up")])
+            check("choices" in r2 and
+                  r2["usage"]["prompt_tokens_details"]["cached_tokens"] > 0,
+                  f"second turn with same video reuses cached KV prefix: {r2}")
+            r3 = chat(s, [user([{"type": "input_video", "input_video": {"data": vid_uri}},
+                                {"type": "text", "text": "describe"}])])
+            check("choices" in r3, f"input_video alias succeeds: {r3}")
+            for bad_v, label in (
+                ("https://example.com/a.mp4", "remote https video"),
+                ("data:image/png;base64,AAAA", "non-video MIME"),
+                ("data:video/mp4;base64," + base64.b64encode(b"not a video").decode(),
+                 "corrupt video bytes"),
+            ):
+                rb = chat(s, [user([{"type": "video_url", "video_url": {"url": bad_v}},
+                                    {"type": "text", "text": "describe"}])])
+                check(rb.get("status") == 400, f"bad video ({label}) returns 400: {rb}")
         finally:
             s.stop(timeout=30)
 

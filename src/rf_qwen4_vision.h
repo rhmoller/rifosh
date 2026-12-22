@@ -54,7 +54,9 @@ struct rf_qwen4_vision {
     struct rf_gguf gguf;
     uint8_t *device;
     size_t device_size;
-    uint8_t *patch_bf16; /* device: VIT_DIM x VIT_PATCH_K BF16 (patch0 + patch1) */
+    uint8_t *patch_bf16;  /* device: VIT_DIM x VIT_PATCH_K BF16 (patch0 + patch1, still) */
+    uint8_t *patch0_bf16; /* device: VIT_DIM x VIT_PATCH_K BF16 (temporal frame 0) */
+    uint8_t *patch1_bf16; /* device: VIT_DIM x VIT_PATCH_K BF16 (temporal frame 1) */
 
     uint32_t max_tokens; /* merged token cap (0 -> RF_QWEN4_VIT_DEFAULT_MAX_TOKENS) */
     float eps;
@@ -112,5 +114,17 @@ void rf_qwen4_vision_free(struct rf_qwen4_vision *v);
                                           float **embd_out, uint32_t *n_tokens_out,
                                           uint32_t *grid_w_out, uint32_t *grid_h_out,
                                           bool *cancelled);
+
+/*
+ * Encodes a temporal pair of video frames (frame0, frame1) via Conv3d(pt=2) using patch0 and
+ * patch1 separately (matching llama.cpp's qwen3vl build_inp_temporal_merge for n_batch == 2).
+ * Both frames must have the same dimensions (already sized by rf_video_decode_*).
+ */
+[[nodiscard]] bool
+rf_qwen4_vision_encode_pair(const struct rf_qwen4_vision *v, const struct rf_image_rgb *frame0,
+                            const struct rf_image_rgb *frame1, rf_qwen4_vision_progress_fn progress,
+                            void *progress_ctx, rf_qwen4_vision_trace_fn trace, void *trace_ctx,
+                            float **embd_out, uint32_t *n_tokens_out, uint32_t *grid_w_out,
+                            uint32_t *grid_h_out, bool *cancelled);
 
 #endif

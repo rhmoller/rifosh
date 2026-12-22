@@ -662,6 +662,42 @@ static bool prep_qwen(const struct rf_image_rgb *src, const struct rf_image_prep
     return true;
 }
 
+/* Matches llama.cpp mtmd_image_preprocessor_qwen3vl::preprocess_video_frame: snaps each edge to
+ * the nearest multiple of patch_size * merge (usually a no-op when ffmpeg already scaled). */
+static bool prep_qwen_video(const struct rf_image_rgb *src, const struct rf_image_prep_params *p,
+                            struct rf_image_f32 *out, char *error, size_t error_size)
+{
+    const int f = (int)(p->patch_size * p->merge);
+    const double rw = nearbyint((double)src->width / (double)f);
+    const double rh = nearbyint((double)src->height / (double)f);
+    const int tw = imax(f, (int)rw * f);
+    const int th = imax(f, (int)rh * f);
+    if (tw <= 0 || th <= 0 || tw > RF_IMAGE_MAX_DIM || th > RF_IMAGE_MAX_DIM) {
+        return fail(error, error_size, "invalid target image dimensions");
+    }
+    uint8_t *resized = resize_pillow_bicubic(src, tw, th);
+    if (resized == nullptr) {
+        return fail(error, error_size, "out of memory");
+    }
+    const size_t n_pix = (size_t)tw * (size_t)th;
+    float *chw = malloc(n_pix * 3 * sizeof *chw);
+    if (chw == nullptr) {
+        free(resized);
+        return fail(error, error_size, "out of memory");
+    }
+    for (size_t i = 0; i < n_pix; i++) {
+        const uint8_t *px = resized + i * 3;
+        chw[i] = ((float)px[0] / 255.0f - p->mean[0]) / p->std[0];
+        chw[n_pix + i] = ((float)px[1] / 255.0f - p->mean[1]) / p->std[1];
+        chw[2 * n_pix + i] = ((float)px[2] / 255.0f - p->mean[2]) / p->std[2];
+    }
+    free(resized);
+    out->width = (uint32_t)tw;
+    out->height = (uint32_t)th;
+    out->data = chw;
+    return true;
+}
+
 /* Matches llama.cpp muse_glimmer_grid_size + RESIZE_ALGO_LANCZOS + normalize. */
 static struct size_2d muse_grid_size(int img_w, int img_h, int patch_hw, int max_tokens)
 {
@@ -709,7 +745,8 @@ static struct size_2d muse_grid_size(int img_w, int img_h, int patch_hw, int max
 static bool prep_muse(const struct rf_image_rgb *src, const struct rf_image_prep_params *p,
                       struct rf_image_f32 *out, char *error, size_t error_size)
 {
-    const int patch_hw = (int)(p->patch_size * p->merge);
+    const uint32_t pf = p->pool_factor > 0 ? p->pool_factor : 1;
+    const int patch_hw = (int)(p->patch_size * p->merge * pf);
     const int max_tokens = p->max_tokens > 0 ? (int)p->max_tokens : 1024;
     const struct size_2d target =
         muse_grid_size((int)src->width, (int)src->height, patch_hw, max_tokens);
@@ -763,6 +800,8 @@ bool rf_image_prep(const struct rf_image_rgb *src, const struct rf_image_prep_pa
         return prep_inkling(src, params, out, error, error_size);
     case RF_IMAGE_PREP_QWEN:
         return prep_qwen(src, params, out, error, error_size);
+    case RF_IMAGE_PREP_QWEN_VIDEO:
+        return prep_qwen_video(src, params, out, error, error_size);
     case RF_IMAGE_PREP_MUSE:
         return prep_muse(src, params, out, error, error_size);
     }

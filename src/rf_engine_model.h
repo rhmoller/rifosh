@@ -24,8 +24,10 @@ struct rf_engine_model {
     uint32_t n_draft_max;
     /* Recommended min_p when the GGUF omits general.sampling.min_p (0: none). */
     float default_min_p;
-    /* Null-terminated list of reasoning_effort strings accepted by the family's chat format. */
-    const char *const *reasoning_efforts;
+    /* OpenRouter-style reasoning metadata exposed in /v1/models. */
+    struct rf_engine_reasoning reasoning;
+    /* Video template supported by this family's vision encoder (RF_VIDEO_NONE if still-only). */
+    enum rf_video_template video_template;
 
     /*
      * Loads e->o.model (and e->o.draft, if given) and its tokenizer, and sets up the forward
@@ -52,9 +54,13 @@ struct rf_engine_model {
     bool (*restore)(void *impl, enum rf_engine_snapshot which);
     uint32_t (*saved)(const void *impl, enum rf_engine_snapshot which);
     bool (*clone)(void *impl, uint32_t from);
-    /* Vision: stepped image encoding and multimodal chunked prefill (null if unsupported). */
+    /* Vision: stepped image/video-pair encoding and multimodal chunked prefill (null if
+     * unsupported). */
     bool (*encode_image)(void *impl, const struct rf_image_rgb *img, rf_encode_progress_fn progress,
                          void *ctx, struct rf_vision_image *out, bool *cancelled);
+    bool (*encode_video_pair)(void *impl, const struct rf_image_rgb *frame0,
+                              const struct rf_image_rgb *frame1, rf_encode_progress_fn progress,
+                              void *ctx, struct rf_vision_image *out, bool *cancelled);
     bool (*prefill_chunks)(void *impl, const struct rf_prefill_chunk *chunks, size_t n_chunks,
                            float *logits, int32_t *argmax);
 };

@@ -52,15 +52,19 @@ struct rf_muse_vision {
     uint8_t *device;
     size_t device_size;
 
-    bool swap_pos_wh; /* true for muse-glimmer 1.0, false for muse-glimmer-1.5 */
+    bool swap_pos_wh;                /* true for muse-glimmer 1.0, false for muse-glimmer-1.5 */
+    uint32_t video_pool_factor;      /* 2 for 1.5, 1 for 1.0 */
+    uint32_t video_max_frame_tokens; /* 256 for 1.5, 144 for 1.0 */
     uint32_t max_tokens;
     float eps;
     float rope_theta;
     float mean[3];
     float std[3];
 
-    /* Summed temporal patch_embd (weight + weight.1 if present) packed as BF16 [1536, 592]. */
+    /* Summed temporal patch_embd (still) and separate temporal slices (video) [1536, 592] BF16. */
     uint16_t *patch_bf16;
+    uint16_t *patch0_bf16;
+    uint16_t *patch1_bf16; /* null if legacy mmproj has no v.patch_embd.weight.1 */
     /* Host copy of v.position_embd.weight: [1024, 1536] F32. */
     float *pos_embd;
 
@@ -83,5 +87,16 @@ void rf_muse_vision_free(struct rf_muse_vision *v);
                                          rf_muse_vision_progress_fn progress, void *progress_ctx,
                                          rf_muse_vision_trace_fn trace, void *trace_ctx,
                                          float **embd_out, uint32_t *n_tokens_out, bool *cancelled);
+
+/*
+ * Encodes a temporal pair of video frames (frame0, frame1) via Conv3d(pt=2) using patch0 and
+ * patch1 separately, plus Muse Glimmer 1.5's 2x2 post-ViT spatial average pool before
+ * pixel-shuffle downsample.
+ */
+[[nodiscard]] bool
+rf_muse_vision_encode_pair(const struct rf_muse_vision *v, const struct rf_image_rgb *frame0,
+                           const struct rf_image_rgb *frame1, rf_muse_vision_progress_fn progress,
+                           void *progress_ctx, rf_muse_vision_trace_fn trace, void *trace_ctx,
+                           float **embd_out, uint32_t *n_tokens_out, bool *cancelled);
 
 #endif

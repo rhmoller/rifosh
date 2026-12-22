@@ -408,3 +408,39 @@ extern "C" hipError_t rf_muse_gather_rows(const float *src, const float *add, co
     gather_rows_kernel<<<grid, 256U, 0, stream>>>(src, add, idx, cols, out);
     return hipGetLastError();
 }
+
+namespace
+{
+__global__ __launch_bounds__(256) void pool_2x2_kernel(const float *__restrict__ src,
+                                                       uint32_t grid_w, uint32_t dim,
+                                                       float *__restrict__ out)
+{
+    const uint32_t r = blockIdx.y;
+    const uint32_t c = blockIdx.x * 256U + threadIdx.x;
+    if (c >= dim) {
+        return;
+    }
+    const uint32_t pw = grid_w / 2U;
+    const uint32_t py = r / pw;
+    const uint32_t px = r % pw;
+    const size_t y0 = static_cast<size_t>(py) * 2U;
+    const size_t x0 = static_cast<size_t>(px) * 2U;
+    const float s = src[(y0 * grid_w + x0) * dim + c] + src[(y0 * grid_w + (x0 + 1U)) * dim + c] +
+                    src[((y0 + 1U) * grid_w + x0) * dim + c] +
+                    src[((y0 + 1U) * grid_w + (x0 + 1U)) * dim + c];
+    out[static_cast<size_t>(r) * dim + c] = s * 0.25f;
+}
+} // namespace
+
+extern "C" hipError_t rf_muse_pool_2x2(const float *src, uint32_t grid_w, uint32_t grid_h,
+                                       uint32_t dim, float *out, hipStream_t stream)
+{
+    if (src == nullptr || out == nullptr || grid_w == 0 || grid_h == 0 || (grid_w & 1U) != 0 ||
+        (grid_h & 1U) != 0 || dim == 0) {
+        return hipErrorInvalidValue;
+    }
+    const uint32_t out_rows = (grid_w / 2U) * (grid_h / 2U);
+    const dim3 grid((dim + 255U) / 256U, out_rows, 1);
+    pool_2x2_kernel<<<grid, 256U, 0, stream>>>(src, grid_w, dim, out);
+    return hipGetLastError();
+}

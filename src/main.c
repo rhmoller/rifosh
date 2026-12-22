@@ -7,6 +7,7 @@
 #include "rf_server.h"
 #include "rf_spec.h"
 #include "rf_tokenizer.h"
+#include "rf_video.h"
 #include "rf_vocab.h"
 
 #include <errno.h>
@@ -32,6 +33,7 @@ struct generate_args {
     const char *mmproj;    /* --mmproj: vision projector, or null */
     const char *images[MAX_GEN_IMAGES];
     size_t n_images;
+    const char *video; /* --video: video file, or null */
     uint32_t image_max_tokens;
     long steps;
     uint32_t context;
@@ -110,6 +112,8 @@ static int generate_flag(struct generate_args *a, const char *flag, const char *
         a->mmproj = value;
     } else if (strcmp(flag, "--image") == 0 && a->n_images < MAX_GEN_IMAGES) {
         a->images[a->n_images++] = value;
+    } else if (strcmp(flag, "--video") == 0 && a->video == nullptr) {
+        a->video = value;
     } else if (strcmp(flag, "--image-max-tokens") == 0 && parse_long(value, 1, 65536, &v)) {
         a->image_max_tokens = (uint32_t)v;
     } else if (strcmp(flag, "--draft-n") == 0 && parse_long(value, 1, RF_ENGINE_DRAFT_MAX, &v)) {
@@ -151,7 +155,8 @@ static bool parse_generate(int argc, char **argv, struct generate_args *a)
         i += took - 1;
     }
     return (a->tier_top > 0 || !a->tier_tail) && /* the tail goes with the tier */
-           (a->n_images == 0 || a->mmproj != nullptr);
+           (a->n_images == 0 || a->mmproj != nullptr) &&
+           (a->video == nullptr || (a->mmproj != nullptr && a->n_images == 0));
 }
 
 static double now(void)
@@ -360,6 +365,143 @@ static bool decode_images(struct rf_engine *e, const struct generate_args *a,
     return ok;
 }
 
+struct video_chunk_builder {
+    struct rf_engine *e;
+    struct rf_prefill_chunk *chunks;
+    size_t n_chunks;
+    int32_t *tok_buf;
+    size_t tok_used;
+    size_t tok_cap;
+    size_t total_tokens;
+};
+
+static bool video_builder_text(struct video_chunk_builder *b, const char *text)
+{
+    const size_t n = rf_tokenize(&b->e->tokenizer, text, strlen(text), true,
+                                 b->tok_buf + b->tok_used, b->tok_cap - b->tok_used);
+    if (n == SIZE_MAX || b->tok_used + n > b->tok_cap) {
+        return false;
+    }
+    if (n > 0) {
+        b->chunks[b->n_chunks++] =
+            (struct rf_prefill_chunk){.tokens = b->tok_buf + b->tok_used, .n = (uint32_t)n};
+        b->tok_used += n;
+        b->total_tokens += n;
+    }
+    return true;
+}
+
+static bool build_video_chunks(struct video_chunk_builder *b, const struct rf_video_frames *vf,
+                               const char *path, struct rf_vision_image *enc)
+{
+    const bool is_muse = b->e->video_template == RF_VIDEO_MUSE_GLIMMER;
+    if (is_muse && !video_builder_text(b, "<|vid_start|>")) {
+        return false;
+    }
+    for (uint32_t g = 0; g < vf->n_pairs; g++) {
+        const uint32_t i0 = g * 2u;
+        const uint32_t i1 = i0 + 1u < vf->n_frames ? i0 + 1u : vf->n_frames - 1u;
+        bool cancelled = false;
+        if (!rf_engine_encode_video_pair(b->e, &vf->frames[i0], &vf->frames[i1], nullptr, nullptr,
+                                         &enc[g], &cancelled) ||
+            cancelled) {
+            (void)fprintf(stderr, "rifosh: %s: video frame encoding failed\n", path);
+            return false;
+        }
+        char pre[384] = "";
+        if (is_muse) {
+            (void)snprintf(pre, sizeof pre,
+                           g == 0 ? "Time: %.1fs" : "<|vid_frame_separator|>Time: %.1fs",
+                           vf->pair_timestamps[g]);
+        } else {
+            (void)snprintf(pre, sizeof pre, "<%.1f seconds><|vision_start|>",
+                           vf->pair_timestamps[g]);
+        }
+        if (!video_builder_text(b, pre)) {
+            return false;
+        }
+        b->chunks[b->n_chunks++] = (struct rf_prefill_chunk){.embd = enc[g].embd,
+                                                             .n = enc[g].n_tokens,
+                                                             .grid_w = enc[g].grid_w,
+                                                             .grid_h = enc[g].grid_h,
+                                                             .n_pos = enc[g].n_pos};
+        b->total_tokens += enc[g].n_tokens;
+        if (!is_muse && !video_builder_text(b, "<|vision_end|>")) {
+            return false;
+        }
+    }
+    return !is_muse || video_builder_text(b, "<|vid_end|>");
+}
+
+/* Greedy decoding with a --video input prepended before the text prompt. */
+static bool decode_video(struct rf_engine *e, const struct generate_args *a,
+                         const struct rf_vocab *vocab)
+{
+    if (!e->video) {
+        (void)fputs("rifosh: this model does not support video input\n", stderr);
+        return false;
+    }
+    struct rf_video_frames vf = {0};
+    char err[160] = "";
+    const double enc_start = now();
+    if (!rf_video_decode_file(a->video, e->video_template, 0, &vf, err, sizeof err)) {
+        (void)fprintf(stderr, "rifosh: %s: %s\n", a->video, err);
+        return false;
+    }
+    struct rf_vision_image *enc = calloc(vf.n_pairs, sizeof *enc);
+    const size_t max_chunks = (size_t)vf.n_pairs * 3u + 3u;
+    struct rf_prefill_chunk *chunks = calloc(max_chunks, sizeof *chunks);
+    const size_t tok_cap = (size_t)vf.n_pairs * 32u + 32u;
+    int32_t *tok_buf = calloc(tok_cap, sizeof *tok_buf);
+    bool ok = enc != nullptr && chunks != nullptr && tok_buf != nullptr;
+
+    struct video_chunk_builder b = {
+        .e = e, .chunks = chunks, .tok_buf = tok_buf, .tok_cap = tok_cap};
+    if (ok) {
+        ok = build_video_chunks(&b, &vf, a->video, enc);
+    }
+
+    const double enc_done = now();
+    if (ok) {
+        b.chunks[b.n_chunks++] =
+            (struct rf_prefill_chunk){.tokens = a->prompt, .n = (uint32_t)a->prompt_count};
+        b.total_tokens += a->prompt_count;
+        int32_t next = 0;
+        const double prefill_start = now();
+        ok = rf_engine_prefill_chunks(e, b.chunks, b.n_chunks, nullptr, &next);
+        const double prefill_done = now();
+        long generated = 0;
+        for (; generated < a->steps && ok; generated++) {
+            print_token(vocab, next);
+            ok = rf_engine_step(e, next, nullptr, &next);
+        }
+        const double end = now();
+        (void)putchar('\n');
+        if (ok) {
+            (void)fprintf(stderr, "encode: %u video frame(s) (%u pair(s)) in %.3f s\n", vf.n_frames,
+                          vf.n_pairs, enc_done - enc_start);
+            (void)fprintf(stderr, "prompt: %zu tokens in %.3f s (%.2f tok/s)\n", b.total_tokens,
+                          prefill_done - prefill_start,
+                          (double)b.total_tokens / (prefill_done - prefill_start));
+            if (generated > 0) {
+                (void)fprintf(stderr, "decode: %ld tokens in %.3f s (%.2f tok/s, %.2f ms/token)\n",
+                              generated, end - prefill_done,
+                              (double)generated / (end - prefill_done),
+                              1e3 * (end - prefill_done) / (double)generated);
+            }
+        }
+    }
+
+    for (uint32_t g = 0; enc != nullptr && g < vf.n_pairs; g++) {
+        rf_vision_image_free(&enc[g]);
+    }
+    free(tok_buf);
+    free(chunks);
+    free(enc);
+    rf_video_frames_free(&vf);
+    return ok;
+}
+
 /* Loads the model behind the engine, as the server does, and generates greedily. */
 static int generate(struct generate_args *a)
 {
@@ -389,6 +531,8 @@ static int generate(struct generate_args *a)
         }
         if (a->n_images > 0) {
             ok = decode_images(&e, a, vocab);
+        } else if (a->video != nullptr) {
+            ok = decode_video(&e, a, vocab);
         } else {
             ok = e.drafter ? decode_drafted(&e, a, vocab) : decode(&e, a, vocab);
         }
@@ -815,7 +959,8 @@ static const char usage[] =
 static const char usage_models[] =
     "       rifosh generate MODEL (TOKEN,TOKEN,... | -p TEXT | -f FILE) [-n STEPS] [--context N]\n"
     "                       [--llama-rounding] [--draft DRAFTER [--draft-n N] [--draft-p-min P]]\n"
-    "                       [--mmproj MMPROJ [--image FILE]... [--image-max-tokens N]]\n"
+    "                       [--mmproj MMPROJ [--image FILE]... [--video FILE]\n"
+    "                        [--image-max-tokens N]]\n"
     "                       [--tier-top K [--tier-tail]]\n"
     "         greedy decoding from a prompt of token ids, or of text tokenized as\n"
     "         llama.cpp does (special tokens such as <|end_message|> included); with a\n"

@@ -706,3 +706,58 @@ RF_TEST(dflash_neox_rope_and_noncausal_attention)
     free(hcv);
     free(hck);
 }
+
+RF_TEST(pool_2x2_matches_cpu_reference)
+{
+    if (!rf_gpu_available()) {
+        RF_SKIP("no GPU");
+    }
+    const struct {
+        uint32_t gw, gh, dim;
+    } cases[] = {
+        {4, 4, 1536},
+        {6, 10, 257},
+    };
+    uint32_t seed = 0x55AA1234U;
+    for (size_t ci = 0; ci < sizeof cases / sizeof cases[0]; ci++) {
+        const uint32_t gw = cases[ci].gw;
+        const uint32_t gh = cases[ci].gh;
+        const uint32_t dim = cases[ci].dim;
+        const size_t in_n = (size_t)gw * gh * dim;
+        const size_t out_n = (size_t)(gw / 2) * (gh / 2) * dim;
+        float *hin = xcalloc(in_n, sizeof *hin);
+        float *hout = xcalloc(out_n, sizeof *hout);
+        for (size_t i = 0; i < in_n; i++) {
+            hin[i] = rng_f(&seed);
+        }
+        float *din = upload(hin, in_n * sizeof *hin);
+        float *dout = dev_alloc(out_n * sizeof *hout);
+        RF_REQUIRE(rf_muse_pool_2x2(din, gw, gh, dim, dout, nullptr) == hipSuccess);
+        RF_REQUIRE(hipDeviceSynchronize() == hipSuccess);
+        RF_REQUIRE(hipMemcpy(hout, dout, out_n * sizeof *hout, hipMemcpyDeviceToHost) ==
+                   hipSuccess);
+        const uint32_t pw = gw / 2;
+        for (uint32_t py = 0; py < gh / 2; py++) {
+            for (uint32_t px = 0; px < pw; px++) {
+                const uint32_t y0 = py * 2;
+                const uint32_t x0 = px * 2;
+                for (uint32_t c = 0; c < dim; c++) {
+                    const float want = 0.25f * (hin[((size_t)y0 * gw + x0) * dim + c] +
+                                                hin[((size_t)y0 * gw + x0 + 1) * dim + c] +
+                                                hin[((size_t)(y0 + 1) * gw + x0) * dim + c] +
+                                                hin[((size_t)(y0 + 1) * gw + x0 + 1) * dim + c]);
+                    RF_CHECK_NEAR(hout[((size_t)py * pw + px) * dim + c], want, 1e-6, 1e-6);
+                }
+            }
+        }
+        RF_CHECK(hipFree(dout) == hipSuccess);
+        RF_CHECK(hipFree(din) == hipSuccess);
+        free(hout);
+        free(hin);
+    }
+    /* Invalid args rejected */
+    float *dummy = dev_alloc(64);
+    RF_CHECK(rf_muse_pool_2x2(dummy, 3, 4, 16, dummy, nullptr) == hipErrorInvalidValue);
+    RF_CHECK(rf_muse_pool_2x2(dummy, 4, 5, 16, dummy, nullptr) == hipErrorInvalidValue);
+    RF_CHECK(hipFree(dummy) == hipSuccess);
+}

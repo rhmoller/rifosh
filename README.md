@@ -104,14 +104,18 @@ grow toward the full 131072 footprint (~4.0 GiB on Qwen4+MTP, ~6.3 GiB on Inklin
     `required`, `additionalProperties`, `strict`, `items`, `minItems`/`maxItems`, `enum`,
     `const`, `anyOf`/`oneOf`, and local `$defs`/`definitions` `$ref`) in both plain and
     speculative decoding.
-  - **Vision**: accepts multimodal `content` arrays with `image_url` data URIs
-    (`data:image/...;base64,...` for PNG, JPEG, WebP, GIF, BMP) when `mmproj` is loaded,
-    caching encoded image embeddings across turns.
-  - `logprobs`, `n > 1`, and remote `http://`/`https://` image URLs return 400.
+  - **Vision & video**: accepts multimodal `content` arrays with `image_url` data URIs
+    (`data:image/...;base64,...` for PNG, JPEG, GIF, BMP) when `mmproj` is loaded, and
+    `video_url` / `input_video` data URIs (`data:video/...;base64,...`, decoded via `ffmpeg`)
+    on video-capable families (Qwen4 35B-A3B and Muse Glimmer 1.5), caching encoded visual
+    embeddings across turns.
+  - `logprobs`, `n > 1`, and remote `http://`/`https://` media URLs return 400.
 - **`POST /v1/completions`**: raw text or token-id prompts.
 - **`GET /v1/models`**, **`GET /health`**: answered even while a request is prefilling or
-  decoding. `/v1/models` includes `architecture.input_modalities` (`["text", "image"]` when
-  `mmproj` is configured, else `["text"]`) and `meta` (`n_ctx`, `drafter`, `vision`, `loaded`).
+  decoding. `/v1/models` includes `architecture` (`input_modalities`, `output_modalities`,
+  `reasoning_efforts`), OpenRouter-style `reasoning` (`default_effort`, `default_enabled`,
+  `mandatory`, `supported_efforts`), and `meta` (`n_ctx`, `drafter`, `vision`, `video`,
+  `loaded`).
 
 ### Caching, responsiveness & security
 

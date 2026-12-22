@@ -200,6 +200,53 @@ static bool part_text(const struct rf_json *item, struct rf_buf *out, char *erro
     return fail(error, error_size, "a text part's text must be a string");
 }
 
+static bool render_content_item(const struct rf_json *item, struct rf_chat_prompt *p,
+                                struct rf_buf *out, size_t *plain_from, char *error,
+                                size_t error_size)
+{
+    if (is_string(item)) {
+        rf_buf_append(out, item->text, item->length);
+        return true;
+    }
+    if (!is_object(item)) {
+        return fail(error, error_size, "a content part must be a string or an object");
+    }
+    const struct rf_json *type = rf_json_get(item, "type");
+    if (string_is(type, "text")) {
+        return part_text(item, out, error, error_size);
+    }
+    if (string_is(type, "image_url")) {
+        rf_chat_plain_end(p, *plain_from);
+        rf_buf_append_str(out, "<|vision_start|>");
+        if (!rf_chat_image_url(p, item, error, error_size)) {
+            return false;
+        }
+        rf_buf_append_str(out, "<|vision_end|>");
+        *plain_from = plain_begin(p);
+        return true;
+    }
+    if (string_is(type, "image")) {
+        return fail(error, error_size, "images must use image_url with a base64 data: URI");
+    }
+    if (string_is(type, "video_url") || string_is(type, "input_video")) {
+        rf_chat_plain_end(p, *plain_from);
+        if (!rf_chat_video_url(p, item, error, error_size)) {
+            return false;
+        }
+        *plain_from = plain_begin(p);
+        return true;
+    }
+    if (string_is(type, "video")) {
+        return fail(error, error_size, "videos must use video_url with a base64 data: URI");
+    }
+    if (string_is(type, "audio") || string_is(type, "audio_url")) {
+        return fail(error, error_size, "video and audio are not supported");
+    }
+    return fail(error, error_size,
+                "Unexpected content part type. Supported types are text, image, image_url, "
+                "video, video_url, audio and audio_url.");
+}
+
 /* render_content(content) */
 static bool render_content(const struct rf_json *content, struct rf_chat_prompt *p,
                            size_t *plain_from, char *error, size_t error_size)
@@ -216,43 +263,10 @@ static bool render_content(const struct rf_json *content, struct rf_chat_prompt 
         tojson(out, content); /* a mapping, number or boolean */
         return true;
     }
-    static const char *const media[] = {"video", "video_url", "audio", "audio_url"};
     for (const struct rf_json *item = content->first; item != nullptr; item = item->next) {
-        const struct rf_json *type = rf_json_get(item, "type");
-        if (is_string(item)) {
-            rf_buf_append(out, item->text, item->length);
-            continue;
+        if (!render_content_item(item, p, out, plain_from, error, error_size)) {
+            return false;
         }
-        if (!is_object(item)) {
-            return fail(error, error_size, "a content part must be a string or an object");
-        }
-        if (string_is(type, "text")) {
-            if (!part_text(item, out, error, error_size)) {
-                return false;
-            }
-            continue;
-        }
-        if (string_is(type, "image_url")) {
-            rf_chat_plain_end(p, *plain_from);
-            rf_buf_append_str(out, "<|vision_start|>");
-            if (!rf_chat_image_url(p, item, error, error_size)) {
-                return false;
-            }
-            rf_buf_append_str(out, "<|vision_end|>");
-            *plain_from = plain_begin(p);
-            continue;
-        }
-        if (string_is(type, "image")) {
-            return fail(error, error_size, "images must use image_url with a base64 data: URI");
-        }
-        for (size_t i = 0; i < sizeof media / sizeof media[0]; i++) {
-            if (string_is(type, media[i])) {
-                return fail(error, error_size, "video and audio are not supported");
-            }
-        }
-        return fail(error, error_size,
-                    "Unexpected content part type. Supported types are text, image, image_url, "
-                    "video, video_url, audio and audio_url.");
     }
     return true;
 }

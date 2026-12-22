@@ -26,4 +26,11 @@
 [[nodiscard]] bool rf_data_uri_parse(const char *uri, size_t uri_len, const char **b64,
                                      size_t *b64_len, char *error, size_t error_size);
 
+/*
+ * Parses a video data: URI of the form "data:video/<subtype>[;<params>];base64,<payload>".
+ * Refuses remote URLs (http://, https://), non-video media types, and non-base64 data URIs.
+ */
+[[nodiscard]] bool rf_video_data_uri_parse(const char *uri, size_t uri_len, const char **b64,
+                                           size_t *b64_len, char *error, size_t error_size);
+
 #endif

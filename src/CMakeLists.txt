@@ -23,6 +23,7 @@ add_library(rifosh_core STATIC
     rf_server.c
     rf_sha256.c
     rf_spec.c
+    rf_video.c
     rf_vocab.c
     rf_tokenizer.c)
 target_include_directories(rifosh_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")

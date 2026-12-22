@@ -60,6 +60,9 @@ KEPT = {
     "rf_byte_level_decode": UNIT,
     "rf_spec_backoff_ask": UNIT,
     "rf_spec_backoff_made": UNIT,
+    "rf_video_parse_probe": UNIT,
+    "rf_video_plan_frames": UNIT,
+    "rf_video_plan_free": UNIT,
 }
 
 # Symbols the toolchain makes, not the source.

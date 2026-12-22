@@ -213,9 +213,19 @@ static bool render_content_part(const struct rf_json *part, struct rf_chat_promp
         rf_buf_append_str(&p->text, "<|image_end|>");
         return true;
     }
-    if (string_is(type, "video") || string_is(type, "input_video") ||
-        string_is(type, "video_url")) {
-        return fail(error, error_size, "video parts are not supported");
+    if (string_is(type, "video_url") || string_is(type, "input_video")) {
+        if (!can_image || dst != &p->text) {
+            return fail(error, error_size, "videos are only supported in user/tool messages");
+        }
+        rf_buf_append_str(&p->text, "<|vid_start|>");
+        if (!rf_chat_video_url(p, part, error, error_size)) {
+            return false;
+        }
+        rf_buf_append_str(&p->text, "<|vid_end|>");
+        return true;
+    }
+    if (string_is(type, "video")) {
+        return fail(error, error_size, "videos must use video_url with a base64 data: URI");
     }
     return true;
 }

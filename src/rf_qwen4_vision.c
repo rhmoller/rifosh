@@ -191,10 +191,10 @@ static void find_tensors(struct rf_loader *l, struct rf_qwen4_vision *v, struct 
     }
 }
 
-/* Sums the two temporal-2 F32 patch conv weights (still image repeats the frame) and uploads as
- * BF16 [VIT_DIM x VIT_PATCH_K]. */
-static uint8_t *upload_summed_patch_bf16(struct rf_loader *l, const struct rf_gguf_tensor *t0,
-                                         const struct rf_gguf_tensor *t1)
+/* Converts one F32 patch conv tensor (or the sum of two for still images) to BF16
+ * [VIT_DIM x VIT_PATCH_K] on device. */
+static uint8_t *upload_patch_bf16(struct rf_loader *l, const struct rf_gguf_tensor *t0,
+                                  const struct rf_gguf_tensor *t1, const char *name)
 {
     const size_t total = (size_t)VIT_DIM * VIT_PATCH_K;
     uint16_t *buf = malloc(total * sizeof *buf);
@@ -206,10 +206,12 @@ static uint8_t *upload_summed_patch_bf16(struct rf_loader *l, const struct rf_gg
         float w0 = 0.0f;
         float w1 = 0.0f;
         memcpy(&w0, t0->data + i * sizeof w0, sizeof w0);
-        memcpy(&w1, t1->data + i * sizeof w1, sizeof w1);
+        if (t1 != nullptr) {
+            memcpy(&w1, t1->data + i * sizeof w1, sizeof w1);
+        }
         buf[i] = f32_to_bf16(w0 + w1);
     }
-    uint8_t *dev = rf_loader_device_copy(l, buf, total * sizeof *buf, "patch_embd");
+    uint8_t *dev = rf_loader_device_copy(l, buf, total * sizeof *buf, name);
     free(buf);
     return dev;
 }
@@ -260,7 +262,9 @@ bool rf_qwen4_vision_load(const char *path, uint32_t max_tokens, struct rf_qwen4
     if (l.ok && rf_loader_copy(&l, &v->device_size)) {
         v->device = l.device;
         find_tensors(&l, v, &ht);
-        v->patch_bf16 = upload_summed_patch_bf16(&l, ht.patch0, ht.patch1);
+        v->patch_bf16 = upload_patch_bf16(&l, ht.patch0, ht.patch1, "patch_embd");
+        v->patch0_bf16 = upload_patch_bf16(&l, ht.patch0, nullptr, "patch_embd_0");
+        v->patch1_bf16 = upload_patch_bf16(&l, ht.patch1, nullptr, "patch_embd_1");
     } else {
         v->device = l.device;
     }
@@ -276,6 +280,12 @@ void rf_qwen4_vision_free(struct rf_qwen4_vision *v)
 {
     if (v == nullptr) {
         return;
+    }
+    if (v->patch1_bf16 != nullptr) {
+        (void)RF_HIP_CHECK(hipFree(v->patch1_bf16));
+    }
+    if (v->patch0_bf16 != nullptr) {
+        (void)RF_HIP_CHECK(hipFree(v->patch0_bf16));
     }
     if (v->patch_bf16 != nullptr) {
         (void)RF_HIP_CHECK(hipFree(v->patch_bf16));
@@ -518,14 +528,34 @@ static bool upload_inputs(const struct rf_qwen4_vision *v, const struct vit_scra
 }
 
 static bool run_patch_embed(const struct rf_qwen4_vision *v, const struct vit_scratch *s,
-                            uint32_t width, uint32_t height, uint32_t patches,
-                            rf_qwen4_vision_trace_fn trace, void *trace_ctx, hipStream_t stream)
+                            const struct rf_image_f32 *prep1, uint32_t width, uint32_t height,
+                            uint32_t patches, rf_qwen4_vision_trace_fn trace, void *trace_ctx,
+                            hipStream_t stream)
 {
     if (!RF_HIP_CHECK(rf_vision_im2col_2x2_f16(s->chw, width, height, VIT_PATCH, VIT_PATCH_K,
-                                               s->x16, stream)) ||
-        !gemm_bf16(v->patch_bf16, s->x16, s->resid, nullptr, v->patch_bias, VIT_DIM, VIT_PATCH_K,
-                   patches, stream) ||
-        !emit_trace(trace, trace_ctx, "patch_bias", -1, s->resid, (size_t)patches * VIT_DIM,
+                                               s->x16, stream))) {
+        return false;
+    }
+    if (prep1 == nullptr) {
+        if (!gemm_bf16(v->patch_bf16, s->x16, s->resid, nullptr, v->patch_bias, VIT_DIM,
+                       VIT_PATCH_K, patches, stream)) {
+            return false;
+        }
+    } else {
+        const size_t chw_bytes = (size_t)3 * width * height * sizeof(float);
+        if (!gemm_bf16(v->patch0_bf16, s->x16, s->resid, nullptr, v->patch_bias, VIT_DIM,
+                       VIT_PATCH_K, patches, stream) ||
+            !RF_HIP_CHECK(
+                hipMemcpyAsync(s->chw, prep1->data, chw_bytes, hipMemcpyHostToDevice, stream)) ||
+            !RF_HIP_CHECK(rf_vision_im2col_2x2_f16(s->chw, width, height, VIT_PATCH, VIT_PATCH_K,
+                                                   s->x16, stream)) ||
+            !gemm_bf16(v->patch1_bf16, s->x16, s->qkv, nullptr, nullptr, VIT_DIM, VIT_PATCH_K,
+                       patches, stream) ||
+            !RF_HIP_CHECK(rf_add(s->resid, s->qkv, patches * VIT_DIM, s->resid, stream))) {
+            return false;
+        }
+    }
+    if (!emit_trace(trace, trace_ctx, "patch_bias", -1, s->resid, (size_t)patches * VIT_DIM,
                     stream) ||
         !RF_HIP_CHECK(rf_add(s->resid, s->work, patches * VIT_DIM, s->resid, stream))) {
         return false;
@@ -681,10 +711,10 @@ static bool run_vit_layers(const struct rf_qwen4_vision *v, const struct vit_scr
 }
 
 static bool encode_prepared(const struct rf_qwen4_vision *v, const struct rf_image_f32 *prep,
-                            rf_qwen4_vision_progress_fn progress, void *progress_ctx,
-                            rf_qwen4_vision_trace_fn trace, void *trace_ctx, float **embd_out,
-                            uint32_t *n_tokens_out, uint32_t *grid_w_out, uint32_t *grid_h_out,
-                            bool *did_cancel)
+                            const struct rf_image_f32 *prep1, rf_qwen4_vision_progress_fn progress,
+                            void *progress_ctx, rf_qwen4_vision_trace_fn trace, void *trace_ctx,
+                            float **embd_out, uint32_t *n_tokens_out, uint32_t *grid_w_out,
+                            uint32_t *grid_h_out, bool *did_cancel)
 {
     const uint32_t nx = prep->width / VIT_PATCH;
     const uint32_t ny = prep->height / VIT_PATCH;
@@ -707,8 +737,8 @@ static bool encode_prepared(const struct rf_qwen4_vision *v, const struct rf_ima
         c = (struct carve){.base = s.device};
         lay_out_scratch(&s, chw_elems, patches, m_tokens, &c);
         ok = upload_inputs(v, &s, prep, nx, ny, stream) &&
-             run_patch_embed(v, &s, nx * VIT_PATCH, ny * VIT_PATCH, patches, trace, trace_ctx,
-                             stream) &&
+             run_patch_embed(v, &s, prep1, nx * VIT_PATCH, ny * VIT_PATCH, patches, trace,
+                             trace_ctx, stream) &&
              run_vit_layers(v, &s, patches, progress, progress_ctx, trace, trace_ctx, stream,
                             did_cancel);
     }
@@ -774,9 +804,67 @@ bool rf_qwen4_vision_encode(const struct rf_qwen4_vision *v, const struct rf_ima
         return false;
     }
     bool did_cancel = false;
-    const bool ok = encode_prepared(v, &prep, progress, progress_ctx, trace, trace_ctx, embd_out,
-                                    n_tokens_out, grid_w_out, grid_h_out, &did_cancel);
+    const bool ok = encode_prepared(v, &prep, nullptr, progress, progress_ctx, trace, trace_ctx,
+                                    embd_out, n_tokens_out, grid_w_out, grid_h_out, &did_cancel);
     rf_image_f32_free(&prep);
+    if (did_cancel) {
+        if (cancelled != nullptr) {
+            *cancelled = true;
+        }
+        return true;
+    }
+    return ok;
+}
+
+bool rf_qwen4_vision_encode_pair(const struct rf_qwen4_vision *v, const struct rf_image_rgb *frame0,
+                                 const struct rf_image_rgb *frame1,
+                                 rf_qwen4_vision_progress_fn progress, void *progress_ctx,
+                                 rf_qwen4_vision_trace_fn trace, void *trace_ctx, float **embd_out,
+                                 uint32_t *n_tokens_out, uint32_t *grid_w_out, uint32_t *grid_h_out,
+                                 bool *cancelled)
+{
+    if (embd_out != nullptr) {
+        *embd_out = nullptr;
+    }
+    if (n_tokens_out != nullptr) {
+        *n_tokens_out = 0;
+    }
+    if (grid_w_out != nullptr) {
+        *grid_w_out = 0;
+    }
+    if (grid_h_out != nullptr) {
+        *grid_h_out = 0;
+    }
+    if (cancelled != nullptr) {
+        *cancelled = false;
+    }
+    if (v == nullptr || frame0 == nullptr || frame1 == nullptr || embd_out == nullptr ||
+        n_tokens_out == nullptr) {
+        return false;
+    }
+
+    const struct rf_image_prep_params pp = {
+        .kind = RF_IMAGE_PREP_QWEN_VIDEO,
+        .patch_size = VIT_PATCH,
+        .merge = VIT_MERGE,
+        .mean = {v->mean[0], v->mean[1], v->mean[2]},
+        .std = {v->std[0], v->std[1], v->std[2]},
+    };
+    struct rf_image_f32 prep0 = {0};
+    struct rf_image_f32 prep1 = {0};
+    char err[128] = {0};
+    if (!rf_image_prep(frame0, &pp, &prep0, err, sizeof err) ||
+        !rf_image_prep(frame1, &pp, &prep1, err, sizeof err) || prep0.width != prep1.width ||
+        prep0.height != prep1.height) {
+        rf_image_f32_free(&prep0);
+        rf_image_f32_free(&prep1);
+        return false;
+    }
+    bool did_cancel = false;
+    const bool ok = encode_prepared(v, &prep0, &prep1, progress, progress_ctx, trace, trace_ctx,
+                                    embd_out, n_tokens_out, grid_w_out, grid_h_out, &did_cancel);
+    rf_image_f32_free(&prep0);
+    rf_image_f32_free(&prep1);
     if (did_cancel) {
         if (cancelled != nullptr) {
             *cancelled = true;

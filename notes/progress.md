@@ -760,6 +760,17 @@ launches a token), is kept in [the entry](2026-12-11-architecture-leftovers.md#4
   logit constraints, and 50-layer ViT-G/14 sparse-window vision encoder (`0.420 s` for
   `640×488 → 374 tokens`, `KL = 0.0002634` vision+trunk).
   [Entry](2026-12-22-muse-glimmer.md).
+- **OpenRouter-style `/v1/models` reasoning metadata & native video input (Qwen4 + Muse Glimmer
+  1.5)**: added OpenRouter `ModelReasoning` (`default_effort`, `default_enabled`, `mandatory`,
+  `supported_efforts`) and `video` modality announcement in `/v1/models`; implemented
+  `ffprobe`/`ffmpeg` video frame extraction (`rf_video.{h,c}`), temporal Conv3d (`pt=2`) frame-pair
+  encoding on Qwen4 (`rf_qwen4_vision_encode_pair`) and Muse Glimmer 1.5
+  (`rf_muse_vision_encode_pair` + zero-scratch `rf_muse_pool_2x2` `2×2` video spatial pooling),
+  OpenAI `video_url` / `input_video` data-URI support with multi-turn KV prefix reuse and deferred
+  encoding in `rf_server.c`, and CLI `--video` in `rifosh generate` (`0.275 s` for 4-frame /
+  2-pair 224×224 Muse video encode, verified live 2-turn red→blue video inference + 100% KV reuse
+  on both Muse Glimmer 1.5 and Qwen4 35B-A3B, 2026-12-22).
+  [Plan & audit](2026-12-22-video-support-plan.md).
 
 ## Next
 

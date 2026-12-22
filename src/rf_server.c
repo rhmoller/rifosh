@@ -13,6 +13,7 @@
 #include "rf_sha256.h"
 #include "rf_spec.h"
 #include "rf_tokenizer.h"
+#include "rf_video.h"
 #include "rf_vocab.h"
 
 #include <arpa/inet.h>
@@ -37,7 +38,9 @@ enum {
     MAX_STOP = 16,
     MAX_CONNECTIONS = 64,
     MAX_REQUEST_IMAGES = 64,
+    MAX_VISION_SPANS = 512,
     EMBD_CACHE_SLOTS = 16,
+    VIDEO_CACHE_SLOTS = 8,
     KEPT_BYTES = 1024 * 1024, /* of a connection's read buffer, between requests */
     PREFILL_STEP = 2048,      /* prompt tokens a pass, so long prefills stay responsive */
     TIMEOUT_SECONDS = 120
@@ -99,8 +102,18 @@ struct embd_entry {
     uint64_t last_used;
 };
 
-/* One image in the current request: its token span, encoded embeddings (null while deferred
- * pending KV-prefix reuse), and raw image bytes kept until deferred encoding runs. */
+/* Cached video frame-pair metadata keyed by raw video file SHA-256. */
+struct video_entry {
+    bool used;
+    uint8_t sha256[RF_SHA256_BYTES];
+    uint32_t n_pairs;
+    double *pair_timestamps;
+    uint64_t last_used;
+};
+
+/* One image or video-frame-pair span in the current request: its token span, encoded embeddings
+ * (null while deferred pending KV-prefix reuse), and raw media bytes kept until deferred
+ * encoding runs. */
 struct req_image {
     struct image_span span;
     const struct rf_vision_image *img; /* points into embd_cache or owned; null if deferred */
@@ -108,14 +121,19 @@ struct req_image {
     uint8_t *raw;                      /* owned while img == nullptr (first occurrence) */
     size_t raw_len;
     uint32_t known_tokens; /* token count from img or a cached slot's image_span */
+    bool is_video;
+    uint32_t pair_idx;
+    uint8_t video_sha[RF_SHA256_BYTES];
 };
 
-/* What an engine sequence holds: n tokens, its image spans, and when a request last used it. */
+/* What an engine sequence holds: n tokens, its image/video spans, and when a request last used
+ * it. */
 struct cache {
     int32_t *tokens;
     uint32_t n;
-    struct image_span images[MAX_REQUEST_IMAGES];
+    struct image_span *images;
     size_t n_images;
+    size_t cap_images;
     uint64_t used; /* 0: never */
 };
 
@@ -134,11 +152,14 @@ struct model {
     float *logits;
     struct embd_entry embd_cache[EMBD_CACHE_SLOTS];
     uint64_t embd_clock;
-    struct req_image req_images[MAX_REQUEST_IMAGES];
+    struct video_entry video_cache[VIDEO_CACHE_SLOTS];
+    uint64_t video_clock;
+    struct req_image *req_images;
     size_t n_req_images;
+    size_t cap_req_images;
     struct rf_sample_params defaults;
-    const char *const *reasoning_efforts; /* probed at startup or from e.reasoning_efforts */
-    uint64_t used;                        /* the server's clock when a request last chose it */
+    struct rf_engine_caps caps; /* probed at startup or from e */
+    uint64_t used;              /* the server's clock when a request last chose it */
     bool loaded;
     char id[128];
     char file_id[128]; /* the file's name without .gguf, which names it too */
@@ -497,17 +518,38 @@ static void cache_truncate_images(struct cache *c, uint32_t n)
     c->n_images = keep;
 }
 
+/* Copies image/video spans ending at or before `limit` from m into dst. */
+static void cache_store_spans(struct cache *dst, const struct model *m, uint32_t limit)
+{
+    size_t count = 0;
+    for (size_t i = 0; i < m->n_req_images; i++) {
+        if (m->req_images[i].span.start + m->req_images[i].span.count <= limit) {
+            count++;
+        }
+    }
+    if (count > 0 && count > dst->cap_images) {
+        struct image_span *grown = realloc(dst->images, count * sizeof *grown);
+        if (grown == nullptr) {
+            dst->n_images = 0;
+            return;
+        }
+        dst->images = grown;
+        dst->cap_images = count;
+    }
+    dst->n_images = 0;
+    for (size_t i = 0; i < m->n_req_images && dst->n_images < dst->cap_images; i++) {
+        if (m->req_images[i].span.start + m->req_images[i].span.count <= limit) {
+            dst->images[dst->n_images++] = m->req_images[i].span;
+        }
+    }
+}
+
 /* Copies [0..n) tokens and image spans from current request m into cache dst. */
 static void cache_store_prefix(struct cache *dst, const struct model *m, uint32_t n)
 {
     memcpy(dst->tokens, m->seq, (size_t)n * sizeof *dst->tokens);
     dst->n = n;
-    dst->n_images = 0;
-    for (size_t i = 0; i < m->n_req_images && dst->n_images < MAX_REQUEST_IMAGES; i++) {
-        if (m->req_images[i].span.start + m->req_images[i].span.count <= n) {
-            dst->images[dst->n_images++] = m->req_images[i].span;
-        }
-    }
+    cache_store_spans(dst, m, n);
 }
 
 /* Turn-boundary snapshots (a 3-slot rolling ring alongside RF_SNAPSHOT_HEAD). */
@@ -801,15 +843,21 @@ static bool prefill_range(struct server *s, uint32_t from, uint32_t to, float *l
     if (m->n_req_images == 0) {
         return rf_engine_prefill(&m->e, m->seq + from, to - from, logits, argmax);
     }
-    struct rf_prefill_chunk chunks[2 * MAX_REQUEST_IMAGES + 1];
+    const size_t max_chunks = 2u * m->n_req_images + 1u;
+    struct rf_prefill_chunk *chunks = malloc(max_chunks * sizeof *chunks);
+    if (chunks == nullptr) {
+        return false;
+    }
     size_t n_chunks = 0;
     uint32_t pos = from;
+    bool ok = true;
     while (pos < to) {
         if (m->seq[pos] < 0) {
             const struct req_image *ri = req_image_at(m, pos);
             if (ri == nullptr || ri->img == nullptr || pos + ri->span.count > to ||
-                n_chunks == sizeof chunks / sizeof chunks[0]) {
-                return false;
+                n_chunks == max_chunks) {
+                ok = false;
+                break;
             }
             chunks[n_chunks++] = (struct rf_prefill_chunk){.embd = ri->img->embd,
                                                            .n = ri->span.count,
@@ -822,14 +870,19 @@ static bool prefill_range(struct server *s, uint32_t from, uint32_t to, float *l
             while (end < to && m->seq[end] >= 0) {
                 end++;
             }
-            if (n_chunks == sizeof chunks / sizeof chunks[0]) {
-                return false;
+            if (n_chunks == max_chunks) {
+                ok = false;
+                break;
             }
             chunks[n_chunks++] = (struct rf_prefill_chunk){.tokens = m->seq + pos, .n = end - pos};
             pos = end;
         }
     }
-    return rf_engine_prefill_chunks(&m->e, chunks, n_chunks, logits, argmax);
+    if (ok) {
+        ok = rf_engine_prefill_chunks(&m->e, chunks, n_chunks, logits, argmax);
+    }
+    free(chunks);
+    return ok;
 }
 
 /* Next prefill step boundary from `from` toward `to` without splitting an image span. */
@@ -1107,13 +1160,7 @@ static void cache_save(struct cache *c, const struct model *m, uint32_t pos)
 {
     memcpy(c->tokens, m->seq, pos * sizeof *c->tokens);
     c->n = pos;
-    c->n_images = 0;
-    for (size_t i = 0; i < m->n_req_images; i++) {
-        const struct image_span *sp = &m->req_images[i].span;
-        if (sp->start + sp->count <= pos) {
-            c->images[c->n_images++] = *sp;
-        }
-    }
+    cache_store_spans(c, m, pos);
 }
 
 static bool encode_deferred_images(struct generation *g, uint32_t reused, bool *stopped);
@@ -1764,20 +1811,20 @@ static void chat_finish(struct chat *ch)
     rf_buf_free(&rest);
 }
 
-/* Frees raw bytes retained for deferred image encoding. */
+/* Frees raw bytes retained for deferred image/video encoding. */
 static void free_deferred_raw(struct model *m)
 {
-    for (size_t i = 0; i < MAX_REQUEST_IMAGES; i++) {
+    for (size_t i = 0; i < m->cap_req_images; i++) {
         free(m->req_images[i].raw);
         m->req_images[i].raw = nullptr;
         m->req_images[i].raw_len = 0;
     }
 }
 
-/* Releases the current request's image references and unpins embd_cache entries. */
+/* Releases the current request's image/video references and unpins embd_cache entries. */
 static void clear_req_images(struct model *m)
 {
-    for (size_t i = 0; i < MAX_REQUEST_IMAGES; i++) {
+    for (size_t i = 0; i < m->cap_req_images; i++) {
         rf_vision_image_free(&m->req_images[i].owned);
         free(m->req_images[i].raw);
         m->req_images[i] = (struct req_image){0};
@@ -1786,6 +1833,77 @@ static void clear_req_images(struct model *m)
     for (size_t i = 0; i < EMBD_CACHE_SLOTS; i++) {
         m->embd_cache[i].pinned = false;
     }
+}
+
+static bool model_reserve_req_images(struct model *m, size_t need)
+{
+    if (need <= m->cap_req_images) {
+        return true;
+    }
+    struct req_image *grown = realloc(m->req_images, need * sizeof *grown);
+    if (grown == nullptr) {
+        return false;
+    }
+    memset(grown + m->cap_req_images, 0, (need - m->cap_req_images) * sizeof *grown);
+    m->req_images = grown;
+    m->cap_req_images = need;
+    return true;
+}
+
+static void video_pair_sha(const uint8_t vid_sha[RF_SHA256_BYTES], uint32_t pair_idx,
+                           uint8_t out[RF_SHA256_BYTES])
+{
+    uint8_t buf[RF_SHA256_BYTES + 4];
+    memcpy(buf, vid_sha, RF_SHA256_BYTES);
+    buf[RF_SHA256_BYTES] = (uint8_t)(pair_idx & 0xFFu);
+    buf[RF_SHA256_BYTES + 1] = (uint8_t)((pair_idx >> 8) & 0xFFu);
+    buf[RF_SHA256_BYTES + 2] = (uint8_t)((pair_idx >> 16) & 0xFFu);
+    buf[RF_SHA256_BYTES + 3] = (uint8_t)((pair_idx >> 24) & 0xFFu);
+    rf_sha256(buf, sizeof buf, out);
+}
+
+static const struct video_entry *video_cache_get(struct model *m,
+                                                 const uint8_t sha[RF_SHA256_BYTES])
+{
+    for (size_t i = 0; i < VIDEO_CACHE_SLOTS; i++) {
+        struct video_entry *e = &m->video_cache[i];
+        if (e->used && memcmp(e->sha256, sha, RF_SHA256_BYTES) == 0) {
+            e->last_used = ++m->video_clock;
+            return e;
+        }
+    }
+    return nullptr;
+}
+
+static void video_cache_put(struct model *m, const uint8_t sha[RF_SHA256_BYTES], uint32_t n_pairs,
+                            const double *timestamps)
+{
+    if (n_pairs == 0 || timestamps == nullptr) {
+        return;
+    }
+    double *copy = malloc(n_pairs * sizeof *copy);
+    if (copy == nullptr) {
+        return;
+    }
+    memcpy(copy, timestamps, n_pairs * sizeof *copy);
+    size_t victim = 0;
+    for (size_t i = 0; i < VIDEO_CACHE_SLOTS; i++) {
+        if (!m->video_cache[i].used ||
+            memcmp(m->video_cache[i].sha256, sha, RF_SHA256_BYTES) == 0) {
+            victim = i;
+            break;
+        }
+        if (m->video_cache[i].last_used < m->video_cache[victim].last_used) {
+            victim = i;
+        }
+    }
+    struct video_entry *e = &m->video_cache[victim];
+    free(e->pair_timestamps);
+    e->used = true;
+    memcpy(e->sha256, sha, RF_SHA256_BYTES);
+    e->n_pairs = n_pairs;
+    e->pair_timestamps = copy;
+    e->last_used = ++m->video_clock;
 }
 
 /* Returns the token count of an image already present in any KV cache slot (by SHA-256), or 0. */
@@ -1894,9 +2012,88 @@ static const struct req_image *find_deferred_raw(const struct model *m,
     return nullptr;
 }
 
-/* Encodes any deferred images (known from KV cache slots, skipped before reuse_or_reset) that
- * actually fall at or past `reused` and therefore must be prefilled. Images covered by KV reuse
- * (start + count <= reused) are never decoded or encoded. */
+/* Finds retained raw bytes for a deferred video by video SHA-256 across req_images. */
+static const struct req_image *find_deferred_video_raw(const struct model *m,
+                                                       const uint8_t vid_sha[RF_SHA256_BYTES])
+{
+    for (size_t j = 0; j < m->n_req_images; j++) {
+        if (m->req_images[j].is_video && m->req_images[j].raw != nullptr &&
+            memcmp(m->req_images[j].video_sha, vid_sha, RF_SHA256_BYTES) == 0) {
+            return &m->req_images[j];
+        }
+    }
+    return nullptr;
+}
+
+static bool encode_deferred_video(struct model *m, size_t start_i, uint32_t reused,
+                                  struct encode_ctx *ec, bool *stopped)
+{
+    const uint8_t *vid_sha = m->req_images[start_i].video_sha;
+    const struct req_image *src = find_deferred_video_raw(m, vid_sha);
+    if (src == nullptr) {
+        return false;
+    }
+    struct rf_video_frames vf = {0};
+    char err[128] = "";
+    if (!rf_video_decode_memory(src->raw, src->raw_len, m->e.video_template, 0, &vf, err,
+                                sizeof err)) {
+        return false;
+    }
+    bool ok = true;
+    for (size_t j = start_i; j < m->n_req_images && ok && !*stopped; j++) {
+        struct req_image *rj = &m->req_images[j];
+        if (!rj->is_video || rj->img != nullptr || rj->span.start + rj->span.count <= reused ||
+            memcmp(rj->video_sha, vid_sha, RF_SHA256_BYTES) != 0) {
+            continue;
+        }
+        const struct rf_vision_image *hit = embd_cache_get(m, rj->span.sha256);
+        if (hit == nullptr) {
+            hit = find_req_encoded(m, j, rj->span.sha256);
+        }
+        if (hit != nullptr) {
+            rj->img = hit;
+            continue;
+        }
+        const uint32_t g = rj->pair_idx;
+        if (g >= vf.n_pairs) {
+            ok = false;
+            break;
+        }
+        const uint32_t i0 = g * 2u;
+        const uint32_t i1 = i0 + 1u < vf.n_frames ? i0 + 1u : vf.n_frames - 1u;
+        struct rf_vision_image enc = {0};
+        bool stop_now = false;
+        const bool enc_ok = rf_engine_encode_video_pair(&m->e, &vf.frames[i0], &vf.frames[i1],
+                                                        on_encode_progress, ec, &enc, &stop_now);
+        if (!enc_ok) {
+            ok = false;
+            break;
+        }
+        if (stop_now) {
+            rf_vision_image_free(&enc);
+            *stopped = true;
+            break;
+        }
+        if (enc.n_tokens != rj->span.count) {
+            rf_vision_image_free(&enc);
+            ok = false;
+            break;
+        }
+        const struct rf_vision_image *cached = embd_cache_put(m, rj->span.sha256, &enc);
+        if (cached != nullptr) {
+            rj->img = cached;
+        } else {
+            rj->owned = enc;
+            rj->img = &rj->owned;
+        }
+    }
+    rf_video_frames_free(&vf);
+    return ok;
+}
+
+/* Encodes any deferred images/videos (known from KV cache slots, skipped before reuse_or_reset)
+ * that actually fall at or past `reused` and therefore must be prefilled. Spans covered by KV
+ * reuse (start + count <= reused) are never decoded or encoded. */
 static bool encode_deferred_images(struct generation *g, uint32_t reused, bool *stopped)
 {
     struct model *m = g->s->m;
@@ -1913,6 +2110,10 @@ static bool encode_deferred_images(struct generation *g, uint32_t reused, bool *
         }
         if (hit != nullptr) {
             ri->img = hit;
+            continue;
+        }
+        if (ri->is_video) {
+            ok = encode_deferred_video(m, i, reused, &ec, stopped);
             continue;
         }
         const struct req_image *src = find_deferred_raw(m, ri->span.sha256);
@@ -1957,35 +2158,170 @@ static bool encode_deferred_images(struct generation *g, uint32_t reused, bool *
     return ok;
 }
 
-struct decoded_images {
-    struct rf_image_rgb rgb[MAX_REQUEST_IMAGES];
-    uint8_t hashes[MAX_REQUEST_IMAGES][RF_SHA256_BYTES];
-    bool need_encode[MAX_REQUEST_IMAGES];
+/* One decoded media item before video expansion (either a still image or a decoded video). */
+struct decoded_media_item {
+    bool is_video;
+    bool video_deferred; /* video_cache + cached_image_tokens hit: ffmpeg skipped */
+    uint8_t sha[RF_SHA256_BYTES];
+    struct rf_image_rgb rgb; /* still image (if decoded) */
+    struct rf_video_frames vf;
+    const double *cached_ts; /* points into video_cache while video_deferred */
+    uint32_t n_pairs;
+    uint8_t *raw; /* retained for deferred video */
+    size_t raw_len;
+};
+
+struct expanded_span_meta {
+    const struct rf_image_rgb *frame0;
+    const struct rf_image_rgb *frame1; /* non-null iff video pair */
+    bool need_encode;
+};
+
+/* Flat span list (still images + expanded video pairs) ready for encode and assembly. */
+struct expanded_spans {
+    struct rf_chat_image *items; /* offset in prompt text */
+    uint8_t (*hashes)[RF_SHA256_BYTES];
+    struct expanded_span_meta *meta;
     bool any_encode;
     size_t n;
 };
 
-static bool hash_seen_before(const struct decoded_images *d, size_t idx)
+static void expanded_spans_free(struct expanded_spans *es)
+{
+    free(es->items);
+    free(es->hashes);
+    free(es->meta);
+    *es = (struct expanded_spans){0};
+}
+
+static bool span_hash_seen_before(const struct expanded_spans *es, size_t idx)
 {
     for (size_t j = 0; j < idx; j++) {
-        if (memcmp(d->hashes[j], d->hashes[idx], RF_SHA256_BYTES) == 0) {
+        if (memcmp(es->hashes[j], es->hashes[idx], RF_SHA256_BYTES) == 0) {
             return true;
         }
     }
     return false;
 }
 
-/* Phase 1: parse data URIs, base64-decode, hash, check embd_cache, and Wuffs-decode misses. */
-static bool decode_chat_images(struct server *s, const struct rf_chat_image *images,
-                               size_t n_images, struct decoded_images *d, char *message,
-                               size_t message_size, int *status)
+/* Checks whether every pair of a cached video is already in embd_cache or a KV cache slot. */
+static bool video_all_pairs_known(const struct model *m, const uint8_t vid_sha[RF_SHA256_BYTES],
+                                  uint32_t n_pairs)
 {
-    d->n = n_images;
-    for (size_t i = 0; i < n_images; i++) {
+    for (uint32_t g = 0; g < n_pairs; g++) {
+        uint8_t psha[RF_SHA256_BYTES];
+        video_pair_sha(vid_sha, g, psha);
+        bool known = false;
+        for (size_t i = 0; i < EMBD_CACHE_SLOTS; i++) {
+            if (m->embd_cache[i].used &&
+                memcmp(m->embd_cache[i].sha256, psha, RF_SHA256_BYTES) == 0) {
+                known = true;
+                break;
+            }
+        }
+        if (!known && cached_image_tokens(m, psha) == 0) {
+            return false;
+        }
+    }
+    return n_pairs > 0;
+}
+
+static bool media_sha_seen_before(const struct decoded_media_item *items, size_t idx, bool is_video)
+{
+    for (size_t j = 0; j < idx; j++) {
+        if (items[j].is_video == is_video &&
+            memcmp(items[j].sha, items[idx].sha, RF_SHA256_BYTES) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Decodes or defers a single image item; always takes ownership of `raw`. */
+static bool decode_one_image_item(struct server *s, struct decoded_media_item *items, size_t i,
+                                  uint8_t *raw, size_t raw_len, char *message, size_t message_size,
+                                  int *status)
+{
+    items[i].n_pairs = 1;
+    const bool dup = media_sha_seen_before(items, i, false);
+    const bool in_embd = embd_cache_get(s->m, items[i].sha) != nullptr;
+    const uint32_t kt = cached_image_tokens(s->m, items[i].sha);
+    if (!in_embd && kt > 0 && !dup) {
+        items[i].raw = raw;
+        items[i].raw_len = raw_len;
+        return true;
+    }
+    if (!in_embd && kt == 0 && !dup &&
+        !rf_image_decode(raw, raw_len, &items[i].rgb, message, message_size)) {
+        free(raw);
+        *status = 400;
+        return false;
+    }
+    free(raw);
+    return true;
+}
+
+/* Decodes or defers a single video item; always takes ownership of `raw`. */
+static bool decode_one_video_item(struct server *s, struct decoded_media_item *items, size_t i,
+                                  uint8_t *raw, size_t raw_len, char *message, size_t message_size,
+                                  int *status)
+{
+    const bool dup = media_sha_seen_before(items, i, true);
+    const struct video_entry *ve = video_cache_get(s->m, items[i].sha);
+    if (ve != nullptr && video_all_pairs_known(s->m, items[i].sha, ve->n_pairs)) {
+        items[i].video_deferred = true;
+        items[i].n_pairs = ve->n_pairs;
+        items[i].cached_ts = ve->pair_timestamps;
+        if (!dup) {
+            items[i].raw = raw;
+            items[i].raw_len = raw_len;
+            return true;
+        }
+        free(raw);
+        return true;
+    }
+    if (dup) {
+        for (size_t j = 0; j < i; j++) {
+            if (items[j].is_video && memcmp(items[j].sha, items[i].sha, RF_SHA256_BYTES) == 0) {
+                items[i].n_pairs = items[j].n_pairs;
+                items[i].cached_ts =
+                    items[j].video_deferred ? items[j].cached_ts : items[j].vf.pair_timestamps;
+                items[i].video_deferred = items[j].video_deferred;
+                break;
+            }
+        }
+        free(raw);
+        return true;
+    }
+    const bool ok = rf_video_decode_memory(raw, raw_len, s->m->e.video_template, 0, &items[i].vf,
+                                           message, message_size);
+    free(raw);
+    if (!ok) {
+        *status = 400;
+        return false;
+    }
+    video_cache_put(s->m, items[i].sha, items[i].vf.n_pairs, items[i].vf.pair_timestamps);
+    items[i].n_pairs = items[i].vf.n_pairs;
+    return true;
+}
+
+/* Phase 1: validate data URIs, base64-decode, hash, and decode cache-miss images and videos. */
+static bool decode_chat_media(struct server *s, const struct rf_chat_image *media, size_t n_media,
+                              struct decoded_media_item *items, size_t *total_spans, bool *has_vid,
+                              char *message, size_t message_size, int *status)
+{
+    *total_spans = 0;
+    *has_vid = false;
+    for (size_t i = 0; i < n_media; i++) {
+        items[i].is_video = media[i].is_video;
         const char *b64 = nullptr;
         size_t b64_len = 0;
-        if (!rf_data_uri_parse(images[i].url, images[i].url_len, &b64, &b64_len, message,
-                               message_size)) {
+        const bool uri_ok = media[i].is_video
+                                ? rf_video_data_uri_parse(media[i].url, media[i].url_len, &b64,
+                                                          &b64_len, message, message_size)
+                                : rf_data_uri_parse(media[i].url, media[i].url_len, &b64, &b64_len,
+                                                    message, message_size);
+        if (!uri_ok) {
             *status = 400;
             return false;
         }
@@ -1993,52 +2329,259 @@ static bool decode_chat_images(struct server *s, const struct rf_chat_image *ima
         size_t raw_len = 0;
         if (!rf_base64_decode(b64, b64_len, s->max_body, &raw, &raw_len) || raw_len == 0) {
             free(raw);
-            (void)snprintf(message, message_size, "malformed base64 image payload");
+            (void)snprintf(message, message_size, "malformed base64 %s payload",
+                           media[i].is_video ? "video" : "image");
             *status = 400;
             return false;
         }
-        rf_sha256(raw, raw_len, d->hashes[i]);
-        const struct rf_vision_image *cached = embd_cache_get(s->m, d->hashes[i]);
-        if (cached != nullptr) {
-            s->m->req_images[i].img = cached;
-            s->m->req_images[i].known_tokens = cached->n_tokens;
-            free(raw);
-            continue;
+        rf_sha256(raw, raw_len, items[i].sha);
+
+        bool item_ok = false;
+        if (!media[i].is_video) {
+            item_ok =
+                decode_one_image_item(s, items, i, raw, raw_len, message, message_size, status);
+        } else {
+            *has_vid = true;
+            item_ok =
+                decode_one_video_item(s, items, i, raw, raw_len, message, message_size, status);
         }
-        const uint32_t kt = cached_image_tokens(s->m, d->hashes[i]);
-        if (kt > 0) {
-            s->m->req_images[i].known_tokens = kt;
-            if (!hash_seen_before(d, i)) {
-                s->m->req_images[i].raw = raw;
-                s->m->req_images[i].raw_len = raw_len;
-            } else {
-                free(raw);
-            }
-            continue;
+        if (!item_ok) {
+            return false;
         }
-        if (!hash_seen_before(d, i)) {
-            if (!rf_image_decode(raw, raw_len, &d->rgb[i], message, message_size)) {
-                free(raw);
-                *status = 400;
-                return false;
-            }
-            d->need_encode[i] = true;
-            d->any_encode = true;
+        *total_spans += items[i].n_pairs;
+        if (*total_spans > MAX_VISION_SPANS) {
+            (void)snprintf(message, message_size, "at most %d image/video spans per request",
+                           MAX_VISION_SPANS);
+            *status = 400;
+            return false;
         }
-        free(raw);
     }
     return true;
 }
 
-/* Resolves duplicate images within one request to their already-encoded embedding. */
-static void link_duplicate_images(struct model *m, const struct decoded_images *d)
+struct prompt_cursor {
+    const struct rf_chat_prompt *src;
+    const char *src_text;
+    const struct rf_span *src_plain;
+    size_t n_plain;
+    size_t plain_i;
+    size_t src_pos;
+    bool head_set;
+    bool reply_set;
+    struct rf_chat_prompt *dst;
+};
+
+static void prompt_cursor_advance(struct prompt_cursor *pc, size_t off)
 {
-    for (size_t i = 0; i < d->n; i++) {
+    const size_t dst_start = pc->dst->text.length;
+    if (off > pc->src_pos) {
+        rf_buf_append(&pc->dst->text, pc->src_text + pc->src_pos, off - pc->src_pos);
+    }
+    const size_t delta = dst_start - pc->src_pos;
+    while (pc->plain_i < pc->n_plain && pc->src_plain[pc->plain_i].start < off) {
+        const struct rf_span sp = {pc->src_plain[pc->plain_i].start + delta,
+                                   pc->src_plain[pc->plain_i].size};
+        rf_buf_append(&pc->dst->plain, (const char *)&sp, sizeof sp);
+        pc->plain_i++;
+    }
+    if (!pc->head_set && pc->src->head_end >= pc->src_pos && pc->src->head_end <= off) {
+        pc->dst->head_end = pc->src->head_end + delta;
+        pc->head_set = true;
+    }
+    if (!pc->reply_set && pc->src->reply_start >= pc->src_pos && pc->src->reply_start <= off) {
+        pc->dst->reply_start = pc->src->reply_start + delta;
+        pc->reply_set = true;
+    }
+    pc->src_pos = off;
+}
+
+static void prompt_cursor_finish(struct prompt_cursor *pc)
+{
+    const size_t src_len = pc->src->text.length;
+    const size_t dst_start = pc->dst->text.length;
+    if (pc->src_pos < src_len) {
+        rf_buf_append(&pc->dst->text, pc->src_text + pc->src_pos, src_len - pc->src_pos);
+    }
+    const size_t delta = dst_start - pc->src_pos;
+    while (pc->plain_i < pc->n_plain) {
+        const struct rf_span sp = {pc->src_plain[pc->plain_i].start + delta,
+                                   pc->src_plain[pc->plain_i].size};
+        rf_buf_append(&pc->dst->plain, (const char *)&sp, sizeof sp);
+        pc->plain_i++;
+    }
+    if (!pc->head_set) {
+        pc->dst->head_end = pc->src->head_end + delta;
+    }
+    if (!pc->reply_set) {
+        pc->dst->reply_start = pc->src->reply_start + delta;
+    }
+}
+
+static bool expand_one_image_span(struct server *s, const struct rf_chat_image *m,
+                                  struct decoded_media_item *it, bool has_vid,
+                                  const struct rf_chat_prompt *exp_prompt,
+                                  struct expanded_spans *es, size_t *span_i)
+{
+    if (*span_i >= es->n) {
+        return false;
+    }
+    const size_t idx = (*span_i)++;
+    es->items[idx] = *m;
+    if (has_vid) {
+        es->items[idx].offset = exp_prompt->text.length;
+    }
+    memcpy(es->hashes[idx], it->sha, RF_SHA256_BYTES);
+    const struct rf_vision_image *cached = embd_cache_get(s->m, es->hashes[idx]);
+    if (cached != nullptr) {
+        s->m->req_images[idx].img = cached;
+        s->m->req_images[idx].known_tokens = cached->n_tokens;
+        return true;
+    }
+    const uint32_t kt = cached_image_tokens(s->m, es->hashes[idx]);
+    if (kt > 0) {
+        s->m->req_images[idx].known_tokens = kt;
+        if (it->raw != nullptr) {
+            s->m->req_images[idx].raw = it->raw;
+            s->m->req_images[idx].raw_len = it->raw_len;
+            it->raw = nullptr;
+            it->raw_len = 0;
+        }
+    } else if (!span_hash_seen_before(es, idx)) {
+        es->meta[idx].frame0 = &it->rgb;
+        es->meta[idx].need_encode = true;
+        es->any_encode = true;
+    }
+    return true;
+}
+
+static bool expand_one_video_pair(struct server *s, struct decoded_media_item *it, uint32_t g,
+                                  double ts, struct rf_chat_prompt *exp_prompt,
+                                  struct expanded_spans *es, size_t *span_i)
+{
+    if (*span_i >= es->n) {
+        return false;
+    }
+    char pre[384] = "";
+    if (s->m->e.video_template == RF_VIDEO_MUSE_GLIMMER) {
+        (void)snprintf(pre, sizeof pre,
+                       g == 0 ? "Time: %.1fs" : "<|vid_frame_separator|>Time: %.1fs", ts);
+    } else {
+        (void)snprintf(pre, sizeof pre, "<%.1f seconds><|vision_start|>", ts);
+    }
+    rf_buf_append_str(&exp_prompt->text, pre);
+
+    const size_t idx = (*span_i)++;
+    es->items[idx] = (struct rf_chat_image){.offset = exp_prompt->text.length, .is_video = true};
+    video_pair_sha(it->sha, g, es->hashes[idx]);
+    s->m->req_images[idx].is_video = true;
+    s->m->req_images[idx].pair_idx = g;
+    memcpy(s->m->req_images[idx].video_sha, it->sha, RF_SHA256_BYTES);
+
+    const struct rf_vision_image *cached = embd_cache_get(s->m, es->hashes[idx]);
+    if (cached != nullptr) {
+        s->m->req_images[idx].img = cached;
+        s->m->req_images[idx].known_tokens = cached->n_tokens;
+    } else {
+        const uint32_t kt = cached_image_tokens(s->m, es->hashes[idx]);
+        if (kt > 0) {
+            s->m->req_images[idx].known_tokens = kt;
+            if (g == 0 && it->raw != nullptr) {
+                s->m->req_images[idx].raw = it->raw;
+                s->m->req_images[idx].raw_len = it->raw_len;
+                it->raw = nullptr;
+                it->raw_len = 0;
+            }
+        } else if (!span_hash_seen_before(es, idx)) {
+            const uint32_t i0 = g * 2u;
+            const uint32_t i1 = i0 + 1u < it->vf.n_frames ? i0 + 1u : it->vf.n_frames - 1u;
+            es->meta[idx].frame0 = &it->vf.frames[i0];
+            es->meta[idx].frame1 = &it->vf.frames[i1];
+            es->meta[idx].need_encode = true;
+            es->any_encode = true;
+        }
+    }
+    if (s->m->e.video_template == RF_VIDEO_QWEN3VL) {
+        rf_buf_append_str(&exp_prompt->text, "<|vision_end|>");
+    }
+    return true;
+}
+
+/* Expands video parts into model-specific timestamped pair markers and builds the flat span list
+ * + req_images table. */
+static bool expand_media_and_prompt(struct server *s, const struct rf_chat_prompt *src,
+                                    const struct rf_chat_image *media, size_t n_media,
+                                    struct decoded_media_item *items, size_t total_spans,
+                                    bool has_vid, struct rf_chat_prompt *exp_prompt,
+                                    struct expanded_spans *es, char *message, size_t message_size,
+                                    int *status)
+{
+    if (!model_reserve_req_images(s->m, total_spans)) {
+        (void)snprintf(message, message_size, "out of memory");
+        *status = 500;
+        return false;
+    }
+    es->items = calloc(total_spans, sizeof *es->items);
+    es->hashes = calloc(total_spans, sizeof *es->hashes);
+    es->meta = calloc(total_spans, sizeof *es->meta);
+    if (es->items == nullptr || es->hashes == nullptr || es->meta == nullptr) {
+        (void)snprintf(message, message_size, "out of memory");
+        *status = 500;
+        return false;
+    }
+    es->n = total_spans;
+
+    size_t n_plain = 0;
+    const struct rf_span *src_plain = rf_chat_prompt_plain(src, &n_plain);
+    struct prompt_cursor pc = {
+        .src = src,
+        .src_text = rf_buf_str(&src->text),
+        .src_plain = src_plain,
+        .n_plain = n_plain,
+        .dst = exp_prompt,
+    };
+    size_t span_i = 0;
+    for (size_t i = 0; i < n_media; i++) {
+        if (has_vid) {
+            prompt_cursor_advance(&pc, media[i].offset);
+        }
+        if (!items[i].is_video) {
+            if (!expand_one_image_span(s, &media[i], &items[i], has_vid, exp_prompt, es, &span_i)) {
+                (void)snprintf(message, message_size, "internal span mismatch");
+                *status = 500;
+                return false;
+            }
+            continue;
+        }
+        const double *ts =
+            items[i].video_deferred ? items[i].cached_ts : items[i].vf.pair_timestamps;
+        for (uint32_t g = 0; g < items[i].n_pairs; g++) {
+            if (!expand_one_video_pair(s, &items[i], g, ts[g], exp_prompt, es, &span_i)) {
+                (void)snprintf(message, message_size, "internal span mismatch");
+                *status = 500;
+                return false;
+            }
+        }
+    }
+    if (has_vid) {
+        prompt_cursor_finish(&pc);
+        if (exp_prompt->text.failed || exp_prompt->plain.failed) {
+            (void)snprintf(message, message_size, "out of memory");
+            *status = 500;
+            return false;
+        }
+    }
+    return true;
+}
+
+/* Resolves duplicate spans within one request to their already-encoded embedding. */
+static void link_duplicate_images(struct model *m, const struct expanded_spans *es)
+{
+    for (size_t i = 0; i < es->n; i++) {
         if (m->req_images[i].img != nullptr || m->req_images[i].known_tokens > 0) {
             continue;
         }
         for (size_t j = 0; j < i; j++) {
-            if (memcmp(d->hashes[j], d->hashes[i], RF_SHA256_BYTES) == 0 &&
+            if (memcmp(es->hashes[j], es->hashes[i], RF_SHA256_BYTES) == 0 &&
                 m->req_images[j].img != nullptr) {
                 m->req_images[i].img = m->req_images[j].img;
                 m->req_images[i].known_tokens = m->req_images[j].img->n_tokens;
@@ -2050,11 +2593,11 @@ static void link_duplicate_images(struct model *m, const struct decoded_images *
 
 /* Phase 2: encode cache misses in steps, emitting ": encode i/n" when streaming. */
 static bool encode_chat_images(struct server *s, struct conn *c, const struct params *p,
-                               const struct decoded_images *d, bool *stream_started,
+                               const struct expanded_spans *es, bool *stream_started,
                                bool *cancelled, char *message, size_t message_size, int *status)
 {
-    if (!d->any_encode) {
-        link_duplicate_images(s->m, d);
+    if (!es->any_encode) {
+        link_duplicate_images(s->m, es);
         return true;
     }
     if (p->stream && !*stream_started) {
@@ -2062,15 +2605,20 @@ static bool encode_chat_images(struct server *s, struct conn *c, const struct pa
         *stream_started = true;
     }
     struct encode_ctx ec = {.s = s, .c = c, .stream = p->stream};
-    for (size_t i = 0; i < d->n; i++) {
-        if (!d->need_encode[i]) {
+    for (size_t i = 0; i < es->n; i++) {
+        if (!es->meta[i].need_encode) {
             continue;
         }
         struct rf_vision_image enc = {0};
         bool stop_now = false;
-        if (!rf_engine_encode_image(&s->m->e, &d->rgb[i], on_encode_progress, &ec, &enc,
-                                    &stop_now)) {
-            (void)snprintf(message, message_size, "image encoding failed");
+        const bool is_vid = es->meta[i].frame1 != nullptr;
+        const bool enc_ok =
+            is_vid ? rf_engine_encode_video_pair(&s->m->e, es->meta[i].frame0, es->meta[i].frame1,
+                                                 on_encode_progress, &ec, &enc, &stop_now)
+                   : rf_engine_encode_image(&s->m->e, es->meta[i].frame0, on_encode_progress, &ec,
+                                            &enc, &stop_now);
+        if (!enc_ok) {
+            (void)snprintf(message, message_size, "%s encoding failed", is_vid ? "video" : "image");
             *status = 500;
             return false;
         }
@@ -2079,7 +2627,7 @@ static bool encode_chat_images(struct server *s, struct conn *c, const struct pa
             *cancelled = true;
             return false;
         }
-        const struct rf_vision_image *cached = embd_cache_put(s->m, d->hashes[i], &enc);
+        const struct rf_vision_image *cached = embd_cache_put(s->m, es->hashes[i], &enc);
         if (cached != nullptr) {
             s->m->req_images[i].img = cached;
         } else {
@@ -2088,7 +2636,7 @@ static bool encode_chat_images(struct server *s, struct conn *c, const struct pa
         }
         s->m->req_images[i].known_tokens = s->m->req_images[i].img->n_tokens;
     }
-    link_duplicate_images(s->m, d);
+    link_duplicate_images(s->m, es);
     return true;
 }
 
@@ -2151,10 +2699,9 @@ static bool tokenize_slice(struct server *s, const char *text, size_t from, size
     return true;
 }
 
-/* Phase 3: tokenize text slices between images and place negative ids on image spans. */
+/* Phase 3: tokenize text slices between spans and place negative ids on image/video spans. */
 static bool assemble_chat_multimodal(struct server *s, const struct rf_chat_prompt *prompt,
-                                     const struct rf_chat_image *images,
-                                     const struct decoded_images *d, uint32_t *marks,
+                                     const struct expanded_spans *es, uint32_t *marks,
                                      uint32_t *n_prompt, char *message, size_t message_size,
                                      int *status)
 {
@@ -2173,9 +2720,9 @@ static bool assemble_chat_multimodal(struct server *s, const struct rf_chat_prom
         .text_len = text_len,
         .plain = plain,
         .n_plain = n_plain,
-        .images = images,
-        .hashes = d->hashes,
-        .n_images = d->n,
+        .images = es->items,
+        .hashes = es->hashes,
+        .n_images = es->n,
         .cuts = {prompt->head_end < text_len ? prompt->head_end : text_len,
                  prompt->reply_start < text_len ? prompt->reply_start : text_len}};
     bool mark_set[2] = {false, false};
@@ -2184,15 +2731,15 @@ static bool assemble_chat_multimodal(struct server *s, const struct rf_chat_prom
     size_t img_i = 0;
     (void)adopt_cached_prefix(s, &pp, marks, mark_set, &pos_byte, &k, &img_i);
     bool ok = true;
-    while (ok && (pos_byte < text_len || img_i < d->n)) {
+    while (ok && (pos_byte < text_len || img_i < es->n)) {
         update_marks(pos_byte, k, pp.cuts, mark_set, marks, false);
-        if (img_i < d->n && images[img_i].offset == pos_byte) {
-            ok = place_image_tokens(s, img_i, d->hashes[img_i], &k, message, message_size, status);
+        if (img_i < es->n && es->items[img_i].offset == pos_byte) {
+            ok = place_image_tokens(s, img_i, es->hashes[img_i], &k, message, message_size, status);
             img_i++;
             continue;
         }
         const size_t next_stop =
-            next_multimodal_stop(pos_byte, text_len, images, d->n, img_i, pp.cuts, mark_set);
+            next_multimodal_stop(pos_byte, text_len, es->items, es->n, img_i, pp.cuts, mark_set);
         ok = tokenize_slice(s, text, pos_byte, next_stop, plain, n_plain, moved, &k, message,
                             message_size, status);
         pos_byte = next_stop;
@@ -2207,15 +2754,15 @@ static bool assemble_chat_multimodal(struct server *s, const struct rf_chat_prom
         *status = 400;
         return false;
     }
-    s->m->n_req_images = d->n;
+    s->m->n_req_images = es->n;
     *n_prompt = (uint32_t)k;
     return true;
 }
 
 /*
- * Decodes and encodes the chat prompt's images, then builds s->m->seq (negative ids on image
- * positions), s->m->req_images, and marks[0..1] (head_end, reply_start).
- * All image validation and CPU decoding happens before stream_start so bad images get a 400.
+ * Decodes and encodes the chat prompt's images and videos, then builds s->m->seq (negative ids on
+ * vision positions), s->m->req_images, and marks[0..1] (head_end, reply_start).
+ * All validation and CPU decoding happens before stream_start so bad media gets a 400.
  */
 static bool prepare_chat_multimodal(struct server *s, struct conn *c, const struct params *p,
                                     const struct rf_chat_prompt *prompt, uint32_t *marks,
@@ -2223,26 +2770,48 @@ static bool prepare_chat_multimodal(struct server *s, struct conn *c, const stru
                                     char *message, size_t message_size, int *status)
 {
     *cancelled = false;
-    size_t n_images = 0;
-    const struct rf_chat_image *images = rf_chat_prompt_images(prompt, &n_images);
-    if (n_images > MAX_REQUEST_IMAGES) {
-        (void)snprintf(message, message_size, "at most %d images per request", MAX_REQUEST_IMAGES);
+    size_t n_media = 0;
+    const struct rf_chat_image *media = rf_chat_prompt_images(prompt, &n_media);
+    if (n_media > MAX_REQUEST_IMAGES) {
+        (void)snprintf(message, message_size, "at most %d media items per request",
+                       MAX_REQUEST_IMAGES);
         *status = 400;
         return false;
     }
-    struct decoded_images d = {0};
-    bool ok = decode_chat_images(s, images, n_images, &d, message, message_size, status);
+    struct decoded_media_item *items = calloc(n_media, sizeof *items);
+    if (items == nullptr) {
+        (void)snprintf(message, message_size, "out of memory");
+        *status = 500;
+        return false;
+    }
+    size_t total_spans = 0;
+    bool has_vid = false;
+    struct rf_chat_prompt exp_prompt = {0};
+    struct expanded_spans es = {0};
+
+    bool ok = decode_chat_media(s, media, n_media, items, &total_spans, &has_vid, message,
+                                message_size, status);
     if (ok) {
-        ok = encode_chat_images(s, c, p, &d, stream_started, cancelled, message, message_size,
+        ok = expand_media_and_prompt(s, prompt, media, n_media, items, total_spans, has_vid,
+                                     &exp_prompt, &es, message, message_size, status);
+    }
+    if (ok) {
+        ok = encode_chat_images(s, c, p, &es, stream_started, cancelled, message, message_size,
                                 status);
     }
-    for (size_t i = 0; i < n_images; i++) {
-        rf_image_rgb_free(&d.rgb[i]);
+    for (size_t i = 0; i < n_media; i++) {
+        rf_image_rgb_free(&items[i].rgb);
+        rf_video_frames_free(&items[i].vf);
+        free(items[i].raw);
     }
+    free(items);
     if (ok) {
-        ok = assemble_chat_multimodal(s, prompt, images, &d, marks, n_prompt, message, message_size,
+        const struct rf_chat_prompt *use_prompt = has_vid ? &exp_prompt : prompt;
+        ok = assemble_chat_multimodal(s, use_prompt, &es, marks, n_prompt, message, message_size,
                                       status);
     }
+    expanded_spans_free(&es);
+    rf_chat_prompt_free(&exp_prompt);
     if (!ok) {
         clear_req_images(s->m);
     }
@@ -2358,7 +2927,7 @@ static void handle_chat(struct server *s, struct conn *c, const struct rf_json *
     struct params p;
     const char *error = nullptr;
     char message[256] = "";
-    struct rf_chat_prompt prompt = {.allow_images = s->m->e.vision};
+    struct rf_chat_prompt prompt = {.allow_images = s->m->e.vision, .allow_videos = s->m->e.video};
     struct rf_constraint *constraint = nullptr;
     uint32_t n_prompt = 0;
     uint32_t marks[2] = {0, 0};
@@ -2602,20 +3171,45 @@ static bool text_is(const struct rf_json *v, const char *text)
            memcmp(v->text, text, v->length) == 0;
 }
 
+/* Append a JSON array of null-terminated strings. */
+static void append_string_array(struct rf_buf *b, const char *const *items)
+{
+    rf_buf_append_char(b, '[');
+    for (size_t j = 0; items[j] != nullptr; j++) {
+        if (j > 0) {
+            rf_buf_append_char(b, ',');
+        }
+        rf_json_write_string(b, items[j], strlen(items[j]));
+    }
+    rf_buf_append_char(b, ']');
+}
+
 /* Append the optional architecture.reasoning_efforts array for /v1/models. */
 static void append_efforts(struct rf_buf *b, const char *const *efforts)
 {
     if (efforts == nullptr || efforts[0] == nullptr) {
         return;
     }
-    rf_buf_append_str(b, ",\"reasoning_efforts\":[");
-    for (size_t j = 0; efforts[j] != nullptr; j++) {
-        if (j > 0) {
-            rf_buf_append_char(b, ',');
-        }
-        rf_json_write_string(b, efforts[j], strlen(efforts[j]));
+    rf_buf_append_str(b, ",\"reasoning_efforts\":");
+    append_string_array(b, efforts);
+}
+
+/* Append the optional OpenRouter-style top-level reasoning object for /v1/models. */
+static void append_reasoning(struct rf_buf *b, const struct rf_engine_reasoning *r)
+{
+    if (r->supported_efforts == nullptr || r->supported_efforts[0] == nullptr) {
+        return;
     }
-    rf_buf_append_char(b, ']');
+    rf_buf_append_str(b, ",\"reasoning\":{\"default_effort\":");
+    if (r->default_effort != nullptr) {
+        rf_json_write_string(b, r->default_effort, strlen(r->default_effort));
+    } else {
+        rf_buf_append_str(b, "null");
+    }
+    rf_buf_printf(b, ",\"default_enabled\":%s,\"mandatory\":%s,\"supported_efforts\":",
+                  r->default_enabled ? "true" : "false", r->mandatory ? "true" : "false");
+    append_string_array(b, r->supported_efforts);
+    rf_buf_append_char(b, '}');
 }
 
 /* Every model served; whether it is loaded now, and with its drafter and vision (or will be). */
@@ -2629,16 +3223,29 @@ static void handle_models(const struct server *s, struct conn *c, bool keep_aliv
         rf_json_write_string(&b, m->id, strlen(m->id));
         const bool drafter = m->loaded ? m->e.drafter : m->o->draft != nullptr;
         const bool vision = m->loaded ? m->e.vision : m->o->mmproj != nullptr;
-        const char *const *efforts = m->loaded ? m->e.reasoning_efforts : m->reasoning_efforts;
+        const bool video =
+            m->loaded ? m->e.video
+                      : (m->o->mmproj != nullptr && m->caps.video_template != RF_VIDEO_NONE);
+        const struct rf_engine_reasoning *r = m->loaded ? &m->e.reasoning : &m->caps.reasoning;
+        const char *in_mod = "\"text\"";
+        if (video) {
+            in_mod = "\"text\",\"image\",\"video\"";
+        } else if (vision) {
+            in_mod = "\"text\",\"image\"";
+        }
         rf_buf_printf(
             &b,
             ",\"object\":\"model\",\"created\":%lld,\"owned_by\":\"rifosh\","
             "\"architecture\":{\"input_modalities\":[%s],\"output_modalities\":[\"text\"]",
-            (long long)time(nullptr), vision ? "\"text\",\"image\"" : "\"text\"");
-        append_efforts(&b, efforts);
-        rf_buf_printf(&b, "},\"meta\":{\"n_ctx\":%u,\"drafter\":%s,\"vision\":%s,\"loaded\":%s}}",
+            (long long)time(nullptr), in_mod);
+        append_efforts(&b, r->supported_efforts);
+        rf_buf_append_char(&b, '}');
+        append_reasoning(&b, r);
+        rf_buf_printf(&b,
+                      ",\"meta\":{\"n_ctx\":%u,\"drafter\":%s,\"vision\":%s,\"video\":%s,"
+                      "\"loaded\":%s}}",
                       m->o->context, drafter ? "true" : "false", vision ? "true" : "false",
-                      m->loaded ? "true" : "false");
+                      video ? "true" : "false", m->loaded ? "true" : "false");
     }
     rf_buf_append_str(&b, "]}");
     send_response(c, 200, "application/json", &b, keep_alive);
@@ -3068,9 +3675,21 @@ static void model_ids(struct model *m)
 static void unload_model(struct model *m)
 {
     clear_req_images(m);
+    free(m->req_images);
+    m->req_images = nullptr;
+    m->cap_req_images = 0;
     for (size_t i = 0; i < EMBD_CACHE_SLOTS; i++) {
         rf_vision_image_free(&m->embd_cache[i].img);
         m->embd_cache[i].used = false;
+    }
+    for (size_t i = 0; i < VIDEO_CACHE_SLOTS; i++) {
+        free(m->video_cache[i].pair_timestamps);
+        m->video_cache[i] = (struct video_entry){0};
+    }
+    if (m->caches != nullptr) {
+        for (uint32_t i = 0; i < m->e.sequences; i++) {
+            free(m->caches[i].images);
+        }
     }
     free(m->cache_tokens);
     free(m->caches);
@@ -3152,11 +3771,20 @@ static bool load_model(struct server *s, struct model *m)
     m->n_slots = m->e.snapshots && m->e.sequences > m->o->slots ? m->o->slots : m->e.sequences;
     m->base_slot = m->e.snapshots && m->e.sequences > m->n_slots ? m->n_slots : UINT32_MAX;
     m->defaults = sampling_defaults(&m->e);
-    m->reasoning_efforts = m->e.reasoning_efforts;
+    m->caps = (struct rf_engine_caps){
+        .reasoning = m->e.reasoning,
+        .video_template = m->e.video ? m->e.video_template : RF_VIDEO_NONE,
+    };
     m->loaded = true;
+    const char *vision_tag = "";
+    if (m->e.video) {
+        vision_tag = ", vision+video on";
+    } else if (m->e.vision) {
+        vision_tag = ", vision on";
+    }
     say("rifosh: %s loaded in %.1f s: %u cache slot%s of %u tokens%s%s", m->id, now() - start,
         m->n_slots, m->n_slots == 1 ? "" : "s", context, m->e.drafter ? ", drafter on" : "",
-        m->e.vision ? ", vision on" : "");
+        vision_tag);
     return true;
 }
 
@@ -3221,7 +3849,7 @@ static bool start(struct server *s)
             return false;
         }
         if (missing == nullptr) {
-            m->reasoning_efforts = rf_engine_probe_efforts(s->o->families, m->o->model);
+            m->caps = rf_engine_probe_caps(s->o->families, m->o->model);
         }
     }
     s->m = &s->models[0];

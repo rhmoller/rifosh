@@ -32,6 +32,7 @@ enum rf_image_prep_kind {
     RF_IMAGE_PREP_PIXTRAL,
     RF_IMAGE_PREP_INKLING,
     RF_IMAGE_PREP_QWEN,
+    RF_IMAGE_PREP_QWEN_VIDEO,
     RF_IMAGE_PREP_MUSE
 };
 
@@ -39,6 +40,7 @@ struct rf_image_prep_params {
     enum rf_image_prep_kind kind;
     uint32_t patch_size;   /* pixels per patch side (14, 20 or 16) */
     uint32_t merge;        /* spatial merge factor (2) */
+    uint32_t pool_factor;  /* Muse 1.5 video spatial pool factor (0 or 1: none, 2: 2x2 pool) */
     uint32_t longest_edge; /* Pixtral: longest edge cap (1540); 0 otherwise */
     uint32_t min_tokens;   /* merged token lower bound (0: disabled) */
     uint32_t max_tokens;   /* merged token upper bound (0: disabled) */

@@ -18,6 +18,7 @@
 #include "rf_qwen4_vision.h"
 #include "rf_spec.h"
 #include "rf_tokenizer.h"
+#include "rf_video.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -211,6 +212,34 @@ static bool encode_image(void *impl, const struct rf_image_rgb *img, rf_encode_p
     return true;
 }
 
+static bool encode_video_pair(void *impl, const struct rf_image_rgb *frame0,
+                              const struct rf_image_rgb *frame1, rf_encode_progress_fn progress,
+                              void *ctx, struct rf_vision_image *out, bool *cancelled)
+{
+    const struct qwen4 *q = of(impl);
+    if (q->v == nullptr) {
+        return false;
+    }
+    bool did_cancel = false;
+    uint32_t gw = 0;
+    uint32_t gh = 0;
+    if (!rf_qwen4_vision_encode_pair(q->v, frame0, frame1, progress, ctx, nullptr, nullptr,
+                                     &out->embd, &out->n_tokens, &gw, &gh, &did_cancel)) {
+        return false;
+    }
+    if (did_cancel) {
+        if (cancelled != nullptr) {
+            *cancelled = true;
+        }
+        return true;
+    }
+    out->embd_dim = RF_QWEN4_HIDDEN;
+    out->grid_w = gw;
+    out->grid_h = gh;
+    out->n_pos = gw > gh ? gw : gh;
+    return true;
+}
+
 static bool prefill_chunks(void *impl, const struct rf_prefill_chunk *chunks, size_t n_chunks,
                            float *logits, int32_t *argmax)
 {
@@ -240,7 +269,11 @@ const struct rf_engine_model rf_engine_qwen4 = {
     .n_draft = RF_QWEN4_SPEC_N_DRAFT,
     .p_min = RF_QWEN4_SPEC_P_MIN,
     .n_draft_max = RF_QWEN4_DRAFT_MAX,
-    .reasoning_efforts = qwen4_efforts,
+    .reasoning = {.supported_efforts = qwen4_efforts,
+                  .default_effort = "high",
+                  .default_enabled = true,
+                  .mandatory = false},
+    .video_template = RF_VIDEO_QWEN3VL,
     .open = open_model,
     .close = close_model,
     .position = position,
@@ -254,5 +287,6 @@ const struct rf_engine_model rf_engine_qwen4 = {
     .saved = saved,
     .clone = clone,
     .encode_image = encode_image,
+    .encode_video_pair = encode_video_pair,
     .prefill_chunks = prefill_chunks,
 };

@@ -231,6 +231,14 @@ struct rf_muse_dflash_attn_args {
                                              uint32_t rows, uint32_t cols, float *out,
                                              hipStream_t stream);
 
+/*
+ * Contiguous 2x2 spatial average pool on a raster-order [grid_h, grid_w, dim] f32 patch grid,
+ * producing [(grid_h / 2) * (grid_w / 2), dim] f32 rows (Muse Glimmer 1.5 video spatial
+ * compression before pixel-shuffle). grid_w and grid_h must be positive even integers.
+ */
+[[nodiscard]] hipError_t rf_muse_pool_2x2(const float *src, uint32_t grid_w, uint32_t grid_h,
+                                          uint32_t dim, float *out, hipStream_t stream);
+
 #ifdef __cplusplus
 }
 #endif

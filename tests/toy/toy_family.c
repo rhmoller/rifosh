@@ -15,6 +15,7 @@
 #include "rf_image.h"
 #include "rf_spec.h"
 #include "rf_tokenizer.h"
+#include "rf_video.h"
 #include "rf_vocab.h"
 
 #include <math.h>
@@ -363,6 +364,16 @@ static bool encode_image(void *impl, const struct rf_image_rgb *img, rf_encode_p
                                     .grid_h = gh,
                                     .n_pos = n_tokens};
     return true;
+}
+
+static bool encode_video_pair(void *impl, const struct rf_image_rgb *frame0,
+                              const struct rf_image_rgb *frame1, rf_encode_progress_fn progress,
+                              void *ctx, struct rf_vision_image *out, bool *cancelled)
+{
+    if (frame0 == nullptr || frame1 == nullptr) {
+        return false;
+    }
+    return encode_image(impl, frame0, progress, ctx, out, cancelled);
 }
 
 static bool prefill_chunks(void *impl, const struct rf_prefill_chunk *chunks, size_t n_chunks,
@@ -767,7 +778,11 @@ const struct rf_engine_model toy_family = {
     .n_draft = TOY_N_DRAFT,
     .p_min = 0.5f,
     .n_draft_max = TOY_DRAFT_MAX,
-    .reasoning_efforts = toy_efforts,
+    .reasoning = {.supported_efforts = toy_efforts,
+                  .default_effort = "high",
+                  .default_enabled = true,
+                  .mandatory = false},
+    .video_template = RF_VIDEO_QWEN3VL,
     .open = open_toy,
     .close = close_toy,
     .position = position,
@@ -781,5 +796,6 @@ const struct rf_engine_model toy_family = {
     .saved = saved,
     .clone = clone,
     .encode_image = encode_image,
+    .encode_video_pair = encode_video_pair,
     .prefill_chunks = prefill_chunks,
 };

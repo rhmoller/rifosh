@@ -15,6 +15,7 @@
 #include "rf_muse_vision.h"
 #include "rf_spec.h"
 #include "rf_tokenizer.h"
+#include "rf_video.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -209,6 +210,30 @@ static bool encode_image(void *impl, const struct rf_image_rgb *img, rf_encode_p
     return true;
 }
 
+static bool encode_video_pair(void *impl, const struct rf_image_rgb *frame0,
+                              const struct rf_image_rgb *frame1, rf_encode_progress_fn progress,
+                              void *ctx, struct rf_vision_image *out, bool *cancelled)
+{
+    const struct muse *mu = of(impl);
+    if (mu->v == nullptr) {
+        return false;
+    }
+    bool did_cancel = false;
+    if (!rf_muse_vision_encode_pair(mu->v, frame0, frame1, progress, ctx, nullptr, nullptr,
+                                    &out->embd, &out->n_tokens, &did_cancel)) {
+        return false;
+    }
+    if (did_cancel) {
+        if (cancelled != nullptr) {
+            *cancelled = true;
+        }
+        return true;
+    }
+    out->embd_dim = RF_MUSE_HIDDEN;
+    out->n_pos = out->n_tokens;
+    return true;
+}
+
 static bool prefill_chunks(void *impl, const struct rf_prefill_chunk *chunks, size_t n_chunks,
                            float *logits, int32_t *argmax)
 {
@@ -236,7 +261,11 @@ const struct rf_engine_model rf_engine_muse = {
     .n_draft = RF_MUSE_SPEC_DFLASH_N_DRAFT,
     .p_min = (float)RF_MUSE_SPEC_DFLASH_P_MIN_PCT / 100.0f,
     .n_draft_max = RF_MUSE_DRAFT_MAX,
-    .reasoning_efforts = muse_efforts,
+    .reasoning = {.supported_efforts = muse_efforts,
+                  .default_effort = "xhigh",
+                  .default_enabled = true,
+                  .mandatory = true},
+    .video_template = RF_VIDEO_MUSE_GLIMMER,
     .open = open_model,
     .close = close_model,
     .position = position,
@@ -250,5 +279,6 @@ const struct rf_engine_model rf_engine_muse = {
     .saved = saved,
     .clone = clone,
     .encode_image = encode_image,
+    .encode_video_pair = encode_video_pair,
     .prefill_chunks = prefill_chunks,
 };
