@@ -91,7 +91,13 @@ __global__ void hc_write_kernel(float *io, const uint16_t *mix, const float *wri
 
 // --- GDP -------------------------------------------------------------------------------------
 
-// Thread c: channel c, through the pass's tokens in order, its history in registers.
+constexpr unsigned conv_chunk = 64;
+
+// Thread c: channel c, through a chunk of up to conv_chunk tokens in order. When WriteRing is
+// true (single-chunk passes or rings with more slots than tokens), updates the ring per token;
+// multi-chunk passes with tokens >= slots write the final history in conv_save_kernel so chunk 0
+// never races on history.from.
+template <bool WriteRing>
 __global__ void conv_kernel(const float *x, const float *weight, rf_ring history, uint32_t channels,
                             uint32_t tokens, float *out)
 {
@@ -99,12 +105,20 @@ __global__ void conv_kernel(const float *x, const float *weight, rf_ring history
     if (c >= channels) {
         return;
     }
+    const uint32_t t0 = blockIdx.y * conv_chunk;
+    const uint32_t t1 = min(t0 + conv_chunk, tokens);
     const float *h = ring_at(history, history.from, c * 3);
-    float w[4] = {h[0], h[1], h[2], 0.0f};
-    for (uint32_t t = 0; t < tokens; t++) {
+    float w[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+    for (unsigned j = 0; j < 3; j++) {
+        static_assert(conv_chunk >= 3);
+        w[j] = t0 > 0 ? x[static_cast<size_t>(t0 + j - 3) * channels + c] : h[j];
+    }
+    for (uint32_t t = t0; t < t1; t++) {
         const size_t at = static_cast<size_t>(t) * channels + c;
         w[3] = x[at];
         float sum = 0.0f;
+#pragma unroll
         for (unsigned j = 0; j < 4; j++) {
             sum += weight[c * 4 + j] * w[j];
         }
@@ -112,13 +126,29 @@ __global__ void conv_kernel(const float *x, const float *weight, rf_ring history
         w[0] = w[1];
         w[1] = w[2];
         w[2] = w[3];
-        if (ring_keeps(history, t, tokens)) {
-            float *kept = ring_at(history, history.from + 1 + t, c * 3);
-            kept[0] = w[0];
-            kept[1] = w[1];
-            kept[2] = w[2];
+        if constexpr (WriteRing) {
+            if (ring_keeps(history, t, tokens)) {
+                float *kept = ring_at(history, history.from + 1 + t, c * 3);
+                kept[0] = w[0];
+                kept[1] = w[1];
+                kept[2] = w[2];
+            }
         }
     }
+}
+
+// Writes the final 3-tap history after a multi-chunk conv pass (tokens > conv_chunk >= 3).
+__global__ void conv_save_kernel(const float *x, rf_ring history, uint32_t channels,
+                                 uint32_t tokens)
+{
+    const size_t c = static_cast<size_t>(blockIdx.x) * threads + threadIdx.x;
+    if (c >= channels) {
+        return;
+    }
+    float *kept = ring_at(history, history.from + tokens, c * 3);
+    kept[0] = x[static_cast<size_t>(tokens - 3) * channels + c];
+    kept[1] = x[static_cast<size_t>(tokens - 2) * channels + c];
+    kept[2] = x[static_cast<size_t>(tokens - 1) * channels + c];
 }
 
 __device__ float softplus(float x)
@@ -137,109 +167,137 @@ constexpr unsigned delta_rows = delta_dim / delta_parts;
 constexpr unsigned delta_threads = delta_parts * wave;
 static_assert(delta_threads == delta_dim && delta_value % wave == 0);
 
-// The vectors' L2 norms, and the head's normalized q and k into LDS: thread i holds element i
-// of each (delta_threads == delta_dim).
-__device__ void delta_normalize(const float *mixed, uint32_t heads, unsigned h,
-                                float (&qk)[1 + delta_steps][delta_dim])
+struct delta_lds {
+    float qk[1 + delta_steps][delta_dim];
+    pair_sum partial[delta_parts][1 + delta_steps];
+    float sk_sums[delta_steps][delta_parts][wave];
+    float o_sums[delta_parts][wave];
+};
+
+struct delta_in {
+    float v[1 + delta_steps];
+    float val[delta_steps];
+    float beta[delta_steps];
+    float alpha;
+};
+
+__device__ delta_in delta_load(const float *mixed, const float *alpha, const float *beta,
+                               uint32_t heads, unsigned h, unsigned j)
 {
-#pragma clang fp contract(off)
-    __shared__ pair_sum partial[delta_parts][1 + delta_steps];
     const unsigned i = threadIdx.x;
     const size_t head_dim = static_cast<size_t>(heads) * delta_dim;
-    float v[1 + delta_steps];
-    pair_sum sums[1 + delta_steps];
-    v[0] = mixed[h * delta_dim + i];
+    const size_t values = head_dim * (1 + delta_steps);
+    delta_in in;
+    in.v[0] = mixed[static_cast<size_t>(h) * delta_dim + i];
+#pragma unroll
     for (unsigned s = 0; s < delta_steps; s++) {
-        v[1 + s] = mixed[head_dim * (1 + s) + static_cast<size_t>(h) * delta_dim + i];
+        in.v[1 + s] = mixed[head_dim * (1 + s) + static_cast<size_t>(h) * delta_dim + i];
+        in.val[s] = mixed[values + (static_cast<size_t>(s) * heads + h) * delta_value + j];
+        in.beta[s] = beta[static_cast<size_t>(s) * heads + h];
     }
+    in.alpha = alpha[h];
+    return in;
+}
+
+// The vectors' L2 norms from prefetched values into LDS: thread i holds element i of each.
+__device__ void delta_normalize(const float (&v)[1 + delta_steps], delta_lds &lds)
+{
+#pragma clang fp contract(off)
+    const unsigned i = threadIdx.x;
+    pair_sum sums[1 + delta_steps];
+#pragma unroll
     for (unsigned s = 0; s < 1 + delta_steps; s++) {
         sums[s] = add_square(pair_sum{}, v[s]);
     }
     wave_sum_each(sums);
     if (i % wave == 0) {
+#pragma unroll
         for (unsigned s = 0; s < 1 + delta_steps; s++) {
-            partial[i / wave][s] = sums[s];
+            lds.partial[i / wave][s] = sums[s];
         }
     }
     __syncthreads();
     const float eps = 1e-6f / static_cast<float>(delta_dim);
     const float unit = 1.0f / sqrtf(static_cast<float>(delta_dim));
+#pragma unroll
     for (unsigned s = 0; s < 1 + delta_steps; s++) {
         pair_sum total{};
+#pragma unroll
         for (unsigned p = 0; p < delta_parts; p++) {
-            total = total + partial[p][s];
+            total = total + lds.partial[p][s];
         }
         const float scale = 1.0f / sqrtf(divide(total, static_cast<float>(delta_dim)) + eps);
-        qk[s][i] = v[s] * scale * unit;
+        lds.qk[s][i] = v[s] * scale * unit;
     }
     __syncthreads();
 }
 
-// A column's sum over its rows: each part's, then the parts' in order.
-__device__ float delta_column_sum(float partial_sum, float (&lds)[delta_parts][wave])
+// A column's sum over its rows into a dedicated LDS table (one barrier per reduction).
+__device__ float delta_column_sum(float partial_sum, float (&sums)[delta_parts][wave])
 {
     const unsigned c = threadIdx.x % wave;
-    lds[threadIdx.x / wave][c] = partial_sum;
+    sums[threadIdx.x / wave][c] = partial_sum;
     __syncthreads();
-    float sum = lds[0][c];
+    float sum = sums[0][c];
+#pragma unroll
     for (unsigned p = 1; p < delta_parts; p++) {
-        sum += lds[p][c];
+        sum += sums[p][c];
     }
-    __syncthreads();
     return sum;
 }
 
 // One token's three updates of a thread's rows s of its column j, and its share of out.
-__device__ void delta_token(const float *mixed, const float *alpha, const float *beta,
-                            const float *dt_bias, const float *a, uint32_t heads, unsigned j,
-                            float (&s)[delta_rows], float *out,
-                            float (&qk)[1 + delta_steps][delta_dim],
-                            float (&lds)[delta_parts][wave])
+__device__ void delta_token(const delta_in &in, const float *dt_bias, const float *a, unsigned j,
+                            float (&s)[delta_rows], float *out, delta_lds &lds)
 {
 #pragma clang fp contract(off)
     const unsigned h = blockIdx.x;
     const unsigned p = threadIdx.x / wave;
-    delta_normalize(mixed, heads, h, qk);
-    const float g = softplus(alpha[h] + dt_bias[h]) * a[h];
-    const size_t values = static_cast<size_t>(heads) * delta_dim * (1 + delta_steps);
+    const float g = softplus(in.alpha + dt_bias[h]) * a[h];
+    const float decay = expf(g);
+#pragma unroll
     for (unsigned step = 0; step < delta_steps; step++) {
+        const float *k = lds.qk[1 + step] + static_cast<size_t>(p) * delta_rows;
+        float dot = 0.0f;
         if (step == 0) {
-            const float decay = expf(g);
+#pragma unroll
             for (unsigned r = 0; r < delta_rows; r++) {
                 s[r] *= decay;
+                dot = fmaf(s[r], k[r], dot);
+            }
+        } else {
+#pragma unroll
+            for (unsigned r = 0; r < delta_rows; r++) {
+                dot = fmaf(s[r], k[r], dot);
             }
         }
-        const float *k = qk[1 + step] + static_cast<size_t>(p) * delta_rows;
-        float dot = 0.0f;
-        for (unsigned r = 0; r < delta_rows; r++) {
-            dot = fmaf(s[r], k[r], dot);
-        }
-        const float sum = delta_column_sum(dot, lds);
-        const float v = mixed[values + (static_cast<size_t>(step) * heads + h) * delta_value + j];
-        const float d = (v - sum) * sigmoid(beta[step * heads + h]);
+        const float sum = delta_column_sum(dot, lds.sk_sums[step]);
+        const float d = (in.val[step] - sum) * sigmoid(in.beta[step]);
+#pragma unroll
         for (unsigned r = 0; r < delta_rows; r++) {
             s[r] = fmaf(k[r], d, s[r]);
         }
     }
-    const float *q = qk[0] + static_cast<size_t>(p) * delta_rows;
+    const float *q = lds.qk[0] + static_cast<size_t>(p) * delta_rows;
     float dot = 0.0f;
+#pragma unroll
     for (unsigned r = 0; r < delta_rows; r++) {
         dot = fmaf(s[r], q[r], dot);
     }
-    const float sum = delta_column_sum(dot, lds);
+    const float sum = delta_column_sum(dot, lds.o_sums);
     if (p == 0) {
         out[static_cast<size_t>(h) * delta_value + j] =
             sum * (1.0f / sqrtf(static_cast<float>(delta_dim)));
     }
 }
 
+template <bool PerTokenKeep>
 __global__ void __launch_bounds__(delta_threads)
     delta_kernel(const float *mixed, const float *alpha, const float *beta, size_t gate_token,
                  const float *dt_bias, const float *a, uint32_t heads, uint32_t tokens,
                  rf_ring state, float *out)
 {
-    __shared__ float qk[1 + delta_steps][delta_dim]; // q, then each step's k
-    __shared__ float lds[delta_parts][wave];
+    __shared__ delta_lds lds;
     const unsigned h = blockIdx.x;
     const unsigned p = threadIdx.x / wave;
     const unsigned j = blockIdx.y * wave + threadIdx.x % wave;
@@ -248,20 +306,36 @@ __global__ void __launch_bounds__(delta_threads)
                           static_cast<size_t>(p) * delta_rows * delta_value + j;
     float s[delta_rows];
     const float *from = ring_at(state, state.from, column);
+#pragma unroll
     for (unsigned r = 0; r < delta_rows; r++) {
         s[r] = from[static_cast<size_t>(r) * delta_value];
     }
     const size_t mixed_token =
         static_cast<size_t>(heads) * (delta_dim * (1 + delta_steps) + delta_steps * delta_value);
     const size_t out_token = static_cast<size_t>(heads) * delta_value;
+    delta_in next = delta_load(mixed, alpha, beta, heads, h, j);
     for (uint32_t t = 0; t < tokens; t++) {
-        delta_token(mixed + t * mixed_token, alpha + t * gate_token, beta + t * gate_token, dt_bias,
-                    a, heads, j, s, out + t * out_token, qk, lds);
-        if (ring_keeps(state, t, tokens)) {
+        const delta_in in = next;
+        delta_normalize(in.v, lds);
+        if (t + 1 < tokens) {
+            next = delta_load(mixed + (t + 1) * mixed_token, alpha + (t + 1) * gate_token,
+                              beta + (t + 1) * gate_token, heads, h, j);
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        }
+        delta_token(in, dt_bias, a, j, s, out + t * out_token, lds);
+        if constexpr (PerTokenKeep) {
             float *kept = ring_at(state, state.from + 1 + t, column);
+#pragma unroll
             for (unsigned r = 0; r < delta_rows; r++) {
                 kept[static_cast<size_t>(r) * delta_value] = s[r];
             }
+        }
+    }
+    if constexpr (!PerTokenKeep) {
+        float *kept = ring_at(state, state.from + tokens, column);
+#pragma unroll
+        for (unsigned r = 0; r < delta_rows; r++) {
+            kept[static_cast<size_t>(r) * delta_value] = s[r];
         }
     }
 }
@@ -592,8 +666,15 @@ extern "C" hipError_t rf_nemochonk_conv(const float *x, const float *weight, rf_
     if (channels == 0 || tokens == 0) {
         return hipSuccess;
     }
-    conv_kernel<<<groups(channels), threads, 0, stream>>>(x, weight, history, channels, tokens,
-                                                          out);
+    const uint32_t slots = history.slots > 0 ? history.slots : 1;
+    const uint32_t chunks = groups_for(tokens, conv_chunk);
+    const dim3 grid(groups(channels), chunks);
+    if (chunks == 1 || tokens < slots) {
+        conv_kernel<true><<<grid, threads, 0, stream>>>(x, weight, history, channels, tokens, out);
+    } else {
+        conv_kernel<false><<<grid, threads, 0, stream>>>(x, weight, history, channels, tokens, out);
+        conv_save_kernel<<<groups(channels), threads, 0, stream>>>(x, history, channels, tokens);
+    }
     return hipGetLastError();
 }
 
@@ -605,9 +686,15 @@ extern "C" hipError_t rf_nemochonk_delta(const float *mixed, const float *alpha,
     if (heads == 0 || tokens == 0) {
         return hipSuccess;
     }
+    const uint32_t slots = state.slots > 0 ? state.slots : 1;
     const dim3 grid(heads, delta_value / wave);
-    delta_kernel<<<grid, delta_threads, 0, stream>>>(mixed, alpha, beta, gate_token, dt_bias, a,
-                                                     heads, tokens, state, out);
+    if (tokens < slots) {
+        delta_kernel<true><<<grid, delta_threads, 0, stream>>>(
+            mixed, alpha, beta, gate_token, dt_bias, a, heads, tokens, state, out);
+    } else {
+        delta_kernel<false><<<grid, delta_threads, 0, stream>>>(
+            mixed, alpha, beta, gate_token, dt_bias, a, heads, tokens, state, out);
+    }
     return hipGetLastError();
 }
 

@@ -102,10 +102,11 @@ struct rf_nemochonk_layer {
     struct rf_weight up, down; /* the dense FFN's, or the MoE's shared expert's */
 
     /* MoE: the router and the latent down projection read the streams before the mixer */
-    const float *hc_moe_read;  /* STREAMS */
-    const float *pre_exp_norm; /* HIDDEN */
-    struct rf_weight router;   /* F32, HIDDEN -> EXPERTS */
-    const float *router_bias;  /* EXPERTS */
+    const float *hc_moe_read;    /* STREAMS */
+    const float *pre_exp_norm;   /* HIDDEN */
+    struct rf_weight router;     /* F32, HIDDEN -> EXPERTS */
+    const uint16_t *router_bf16; /* BF16 copy of router when all F32 values are exact BF16 */
+    const float *router_bias;    /* EXPERTS */
     struct rf_weight latent_down, latent_up;
     const float *routed_norm;            /* LATENT */
     struct rf_weight up_exps, down_exps; /* MXFP4, per expert */
@@ -117,6 +118,7 @@ struct rf_nemochonk_mtp {
     struct rf_gguf gguf; /* the mapped file */
     uint8_t *device;     /* its tensors, on the device */
     size_t device_size;
+    uint16_t *routers_bf16;          /* BF16 router allocation (null if not exact BF16) */
     struct rf_nemochonk_layer layer; /* MQA and the latent MoE; no wide residual */
     const float *enorm;              /* HIDDEN: the token's embedding's norm */
     const float *hnorm;              /* HIDDEN: the model's hidden state's */
@@ -128,6 +130,7 @@ struct rf_nemochonk_model {
     struct rf_gguf gguf; /* the mapped file */
     uint8_t *device;     /* the tensors copied, on the device */
     size_t device_size;
+    uint16_t *routers_bf16; /* BF16 routers allocation (null if none are exact BF16) */
 
     float rms_eps;
     float norm_eps; /* the indexer's layer norms */

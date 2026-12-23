@@ -61,13 +61,44 @@ inline __device__ float *dynamic_lds()
     return dynamic_shared;
 }
 
+struct identity_act {
+    __device__ float operator()(float x) const
+    {
+        return x;
+    }
+};
+
+class relu2_act
+{
+  public:
+    __host__ __device__ explicit relu2_act(float lim) : limit(lim)
+    {
+    }
+
+    __host__ __device__ float get_limit() const
+    {
+        return limit;
+    }
+
+    __device__ float operator()(float x) const
+    {
+#pragma clang fp contract(off)
+        float y = tanhf(x * (1.0f / limit)) * limit;
+        y = y > 0.0f ? y : 0.0f;
+        return y * y;
+    }
+
+  private:
+    float limit;
+};
+
 // pairs_fixed > 0 fixes the pairs per row at compile time (18: the model's k = 1152); 0 takes
 // pairs_per_row at run time. Dynamic LDS: tile_rows * pairs per row floats.
-template <typename Pair, unsigned pairs_fixed>
+template <typename Pair, unsigned pairs_fixed, typename Act = identity_act>
 __device__ void moe_matvec_pairs_body(unsigned bx, unsigned by, const uint8_t *weights,
                                       size_t expert_stride, uint32_t rows, uint32_t pairs_per_row,
                                       uint32_t tile_rows, const int32_t *ids, const float *x,
-                                      size_t x_stride, float *y)
+                                      size_t x_stride, float *y, Act act = {})
 {
     float *partial = dynamic_lds();
     const unsigned pairs = pairs_fixed > 0 ? pairs_fixed : pairs_per_row;
@@ -99,7 +130,7 @@ __device__ void moe_matvec_pairs_body(unsigned bx, unsigned by, const uint8_t *w
         for (unsigned q = 0; q < pairs; q++) {
             sum += partial[r * pairs + q];
         }
-        y[static_cast<size_t>(selected) * rows + first_row + r] = sum;
+        y[static_cast<size_t>(selected) * rows + first_row + r] = act(sum);
     }
 }
 
@@ -265,9 +296,11 @@ __device__ void tile_partials(const uint32_t *tile_words, unsigned count, unsign
 }
 
 // Each (pick, row) of the tile: its partials added in order, into pick's output row.
+template <typename Act = identity_act>
 inline __device__ void tile_sums(const float *partial, unsigned span, unsigned stride,
                                  unsigned pairs, unsigned tile, const unsigned (&pick)[group_chunk],
-                                 unsigned m, uint32_t rows, unsigned first_row, float *y)
+                                 unsigned m, uint32_t rows, unsigned first_row, float *y,
+                                 Act act = {})
 {
     for (unsigned t = threadIdx.x; t < m * tile; t += threads) {
         const unsigned c = t / tile;
@@ -283,15 +316,16 @@ inline __device__ void tile_sums(const float *partial, unsigned span, unsigned s
         for (unsigned i = 1; i < group_chunk; i++) {
             p = c == i ? pick[i] : p;
         }
-        y[static_cast<size_t>(p) * rows + first_row + r] = sum;
+        y[static_cast<size_t>(p) * rows + first_row + r] = act(sum);
     }
 }
 
-template <typename Pair, unsigned pairs_fixed, typename Inputs = own_inputs>
+template <typename Pair, unsigned pairs_fixed, typename Inputs = own_inputs,
+          typename Act = identity_act>
 __device__ void moe_pairs_grouped_body(unsigned bx, unsigned by, const uint8_t *weights,
                                        size_t expert_stride, uint32_t rows, uint32_t pairs_per_row,
                                        uint32_t tile_rows, const rf_moe_groups *groups,
-                                       const float *x, float *y, Inputs inputs = {})
+                                       const float *x, float *y, Inputs inputs = {}, Act act = {})
 {
     const unsigned u = by;
     if (u >= groups->count) {
@@ -314,7 +348,7 @@ __device__ void moe_pairs_grouped_body(unsigned bx, unsigned by, const uint8_t *
         tile_partials<Pair>(tile_words, count, pairs, tile, k, x, inputs, pick, m, partial);
         __syncthreads();
         const unsigned stride = partial_stride<Pair>(pairs);
-        tile_sums(partial, tile * stride, stride, pairs, tile, pick, m, rows, first_row, y);
+        tile_sums(partial, tile * stride, stride, pairs, tile, pick, m, rows, first_row, y, act);
         __syncthreads();
     }
 }

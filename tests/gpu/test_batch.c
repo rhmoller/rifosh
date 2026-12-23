@@ -432,6 +432,60 @@ RF_TEST(grouped_experts_give_each_token_its_own_bits_mxfp4)
     }
 }
 
+/* Fused MXFP4 up + clamped ReLU^2 matches unfused up + CPU reference, and the grouped variant
+ * matches the single-token variant bit-for-bit across T = 1..RF_BATCH_MAX. */
+RF_TEST(mxfp4_relu2_single_and_grouped_match_reference)
+{
+    require_gpu();
+    enum : uint32_t {
+        UP_ROWS = 100,
+        UP_K = 256,
+        TOKENS = 5
+    };
+    const float limit = 16.0f;
+    const uint32_t picks = TOKENS * USED;
+    const size_t stride = (size_t)UP_ROWS * rf_qtype_row_bytes(RF_MXFP4, UP_K);
+    uint8_t *up = random_weights(RF_MXFP4, (size_t)EXPERTS * UP_ROWS, UP_K, 410);
+    int32_t host_ids[RF_MOE_MAX_PICKS];
+    random_ids(host_ids, TOKENS, 411);
+    int32_t *ids = device_alloc(sizeof host_ids);
+    upload_to(ids, host_ids, picks * sizeof(int32_t));
+    struct rf_moe_groups *groups = device_alloc(sizeof *groups);
+    const size_t x_stride = UP_K + 4;
+    float *x = random_device((size_t)TOKENS * x_stride, 412, 2.0f);
+    float *grouped = device_alloc((size_t)picks * UP_ROWS * sizeof(float));
+    float *one_fused = device_alloc((size_t)USED * UP_ROWS * sizeof(float));
+    float *one_raw = device_alloc((size_t)USED * UP_ROWS * sizeof(float));
+    float h_fused[USED * UP_ROWS] = {0};
+    float h_raw[USED * UP_ROWS] = {0};
+    RF_CHECK(RF_HIP_CHECK(rf_moe_group(ids, picks, groups, nullptr)));
+    RF_CHECK(RF_HIP_CHECK(rf_moe_matvec_mxfp4_grouped_relu2(
+        up, stride, UP_ROWS, UP_K, groups, picks, USED, x, x_stride, limit, grouped, nullptr)));
+    for (uint32_t t = 0; t < TOKENS; t++) {
+        RF_CHECK(RF_HIP_CHECK(
+            rf_moe_matvec_mxfp4_relu2(up, stride, UP_ROWS, UP_K, ids + (size_t)t * USED, USED,
+                                      x + (size_t)t * x_stride, 0, limit, one_fused, nullptr)));
+        same_bits("grouped mxfp4 relu2", t, grouped + (size_t)t * USED * UP_ROWS, one_fused,
+                  (size_t)USED * UP_ROWS * sizeof(float));
+        RF_CHECK(
+            RF_HIP_CHECK(rf_moe_matvec_mxfp4(up, stride, UP_ROWS, UP_K, ids + (size_t)t * USED,
+                                             USED, x + (size_t)t * x_stride, 0, one_raw, nullptr)));
+        RF_CHECK(
+            RF_HIP_CHECK(hipMemcpy(h_fused, one_fused, sizeof h_fused, hipMemcpyDeviceToHost)));
+        RF_CHECK(RF_HIP_CHECK(hipMemcpy(h_raw, one_raw, sizeof h_raw, hipMemcpyDeviceToHost)));
+        for (size_t i = 0; i < (size_t)USED * UP_ROWS; i++) {
+            float y = tanhf(h_raw[i] * (1.0f / limit)) * limit;
+            y = y > 0.0f ? y : 0.0f;
+            const float want = y * y;
+            RF_CHECK(fabsf(h_fused[i] - want) <= 1e-5f * fmaxf(want, 1.0f));
+        }
+    }
+    void *all[] = {up, ids, groups, x, grouped, one_fused, one_raw};
+    for (size_t i = 0; i < sizeof all / sizeof all[0]; i++) {
+        release(all[i]);
+    }
+}
+
 /* Gate+up alone with 160 rows: from 4 tokens on each lane group computes two row groups, and
  * the last workgroup (64 row groups) is half past the end. */
 RF_TEST(grouped_situ_takes_rows_past_the_last_workgroup)
@@ -507,6 +561,9 @@ RF_TEST(grouped_experts_reject_bad_arguments)
         rf_moe_matvec_mxfp4_grouped(w, 0, 2, 128, groups, 4, 1, f, 130, f, nullptr)); /* x_stride */
     expect_invalid(rf_moe_matvec_mxfp4_grouped(w, 0, 2, 128, groups, RF_MOE_MAX_PICKS + 1, 1, f,
                                                128, f, nullptr));
+    expect_invalid(rf_moe_matvec_mxfp4_relu2(w, 0, 2, 128, ids, 1, f, 0, 0.0f, f, nullptr));
+    expect_invalid(
+        rf_moe_matvec_mxfp4_grouped_relu2(w, 0, 2, 128, groups, 4, 1, f, 128, 0.0f, f, nullptr));
     expect_invalid(rf_moe_weighted_sum(f, f, 0, 4, 1, f, nullptr));
     expect_invalid(rf_moe_weighted_sum(f, f, 8, 4, RF_TOKENS_MAX + 1, f, nullptr));
     release(ids);

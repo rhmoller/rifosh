@@ -49,6 +49,16 @@ __global__ __launch_bounds__(threads) void moe_matvec_pairs(
 }
 
 template <typename Pair, unsigned pairs_fixed>
+__global__ __launch_bounds__(threads) void moe_matvec_pairs_relu2(
+    const uint8_t *weights, size_t expert_stride, uint32_t rows, uint32_t pairs_per_row,
+    uint32_t tile_rows, const int32_t *ids, const float *x, size_t x_stride, float limit, float *y)
+{
+    moe_matvec_pairs_body<Pair, pairs_fixed>(blockIdx.x, blockIdx.y, weights, expert_stride, rows,
+                                             pairs_per_row, tile_rows, ids, x, x_stride, y,
+                                             relu2_act{limit});
+}
+
+template <typename Pair, unsigned pairs_fixed>
 __global__ __launch_bounds__(threads) void moe_matvec_sum(const uint8_t *weights,
                                                           size_t expert_stride, uint32_t rows,
                                                           uint32_t pairs_per_row,
@@ -80,12 +90,23 @@ __global__ __launch_bounds__(threads) void moe_pairs_grouped_tokens(
                                               pairs_per_row, tile_rows, groups, x, y, inputs);
 }
 
+template <typename Pair, unsigned pairs_fixed>
+__global__ __launch_bounds__(threads) void moe_pairs_grouped_tokens_relu2(
+    const uint8_t *weights, size_t expert_stride, uint32_t rows, uint32_t pairs_per_row,
+    uint32_t tile_rows, const rf_moe_groups *groups, const float *x, float *y, token_inputs inputs,
+    float limit)
+{
+    moe_pairs_grouped_body<Pair, pairs_fixed>(blockIdx.x, blockIdx.y, weights, expert_stride, rows,
+                                              pairs_per_row, tile_rows, groups, x, y, inputs,
+                                              relu2_act{limit});
+}
+
 // The grouped kernel for the picks' inputs, the pairs per row fixed or not.
 template <typename Pair, unsigned pairs_fixed>
 void launch_grouped_kernel(dim3 grid, size_t lds, hipStream_t stream, const uint8_t *weights,
                            size_t expert_stride, uint32_t rows, uint32_t pairs, uint32_t tile_rows,
                            const rf_moe_groups *groups, const float *x, float *y,
-                           own_inputs /*inputs*/)
+                           own_inputs /*inputs*/, identity_act /*act*/)
 {
     moe_pairs_grouped<Pair, pairs_fixed><<<grid, threads, lds, stream>>>(
         weights, expert_stride, rows, pairs, tile_rows, groups, x, y);
@@ -95,10 +116,20 @@ template <typename Pair, unsigned pairs_fixed>
 void launch_grouped_kernel(dim3 grid, size_t lds, hipStream_t stream, const uint8_t *weights,
                            size_t expert_stride, uint32_t rows, uint32_t pairs, uint32_t tile_rows,
                            const rf_moe_groups *groups, const float *x, float *y,
-                           token_inputs inputs)
+                           token_inputs inputs, identity_act /*act*/)
 {
     moe_pairs_grouped_tokens<Pair, pairs_fixed><<<grid, threads, lds, stream>>>(
         weights, expert_stride, rows, pairs, tile_rows, groups, x, y, inputs);
+}
+
+template <typename Pair, unsigned pairs_fixed>
+void launch_grouped_kernel(dim3 grid, size_t lds, hipStream_t stream, const uint8_t *weights,
+                           size_t expert_stride, uint32_t rows, uint32_t pairs, uint32_t tile_rows,
+                           const rf_moe_groups *groups, const float *x, float *y,
+                           token_inputs inputs, relu2_act act)
+{
+    moe_pairs_grouped_tokens_relu2<Pair, pairs_fixed><<<grid, threads, lds, stream>>>(
+        weights, expert_stride, rows, pairs, tile_rows, groups, x, y, inputs, act.get_limit());
 }
 
 // rf_moe_weighted_sum: one thread per (token, row).
@@ -195,10 +226,10 @@ hipError_t launch_sum(const uint8_t *weights, size_t expert_stride, uint32_t row
 namespace
 {
 
-template <typename Pair, typename Inputs = own_inputs>
+template <typename Pair, typename Inputs = own_inputs, typename Act = identity_act>
 hipError_t launch_grouped(const uint8_t *weights, size_t expert_stride, uint32_t rows, uint32_t k,
                           const rf_moe_groups *groups, uint32_t n_picks, const float *x, float *y,
-                          hipStream_t stream, Inputs inputs = {})
+                          hipStream_t stream, Inputs inputs = {}, Act act = {})
 {
     if (k == 0 || k % Pair::weights != 0 || !aligned(weights, 4) || expert_stride % 4 != 0 ||
         !aligned(x, 16) || n_picks > RF_MOE_MAX_PICKS || groups == nullptr) {
@@ -212,22 +243,22 @@ hipError_t launch_grouped(const uint8_t *weights, size_t expert_stride, uint32_t
     if (rows == 0 || n_picks == 0) {
         return hipSuccess;
     }
-    // as many rows as give the workgroup's threads one pair each: 14 at k = 1152. 16 rows (288
-    // pairs) left the second pass 32 threads, and bench_forward n = 8 ran 48.04 against 47.23
-    // ms; 12, 13 and 7 rows, and two rows per thread (26 or 28 rows), were no faster
-    // (notes/2026-12-04-batch-segments.md).
-    const auto tile_rows = static_cast<uint32_t>(
-        std::min(std::max<size_t>(1, threads / pairs), max_partials / (stride * group_chunk)));
+    // as many rows as give the workgroup's threads one pair each: 14 at k = 1152. For by_row
+    // MXFP4 (k = 4096, pairs = 32), 32 rows aligns all 32 lanes of a wave onto one input segment
+    // instead of straddling 4 segments at 8 rows.
+    const size_t min_rows = by_row<Pair>(static_cast<unsigned>(pairs)) ? wave : 1;
+    const auto tile_rows = static_cast<uint32_t>(std::min(
+        std::max<size_t>(min_rows, threads / pairs), max_partials / (stride * group_chunk)));
     const dim3 grid((rows + tile_rows - 1) / tile_rows, n_picks);
     const size_t lds = size_t{group_chunk} * tile_rows * stride * sizeof(float);
     if (Pair::fixed_pairs != 0 && pairs == Pair::fixed_pairs) {
         launch_grouped_kernel<Pair, Pair::fixed_pairs>(grid, lds, stream, weights, expert_stride,
                                                        rows, static_cast<uint32_t>(pairs),
-                                                       tile_rows, groups, x, y, inputs);
+                                                       tile_rows, groups, x, y, inputs, act);
     } else {
         launch_grouped_kernel<Pair, 0>(grid, lds, stream, weights, expert_stride, rows,
                                        static_cast<uint32_t>(pairs), tile_rows, groups, x, y,
-                                       inputs);
+                                       inputs, act);
     }
     return hipGetLastError();
 }
@@ -279,6 +310,20 @@ extern "C" hipError_t rf_moe_matvec_mxfp4_grouped(const uint8_t *weights, size_t
     }
     return launch_grouped<mxfp4_quad>(weights, expert_stride, rows, k, groups, n_picks, x, y,
                                       stream, token_inputs{n_used, x_stride});
+}
+
+extern "C" hipError_t rf_moe_matvec_mxfp4_grouped_relu2(const uint8_t *weights,
+                                                        size_t expert_stride, uint32_t rows,
+                                                        uint32_t k, const rf_moe_groups *groups,
+                                                        uint32_t n_picks, uint32_t n_used,
+                                                        const float *x, size_t x_stride,
+                                                        float limit, float *y, hipStream_t stream)
+{
+    if (n_used == 0 || x_stride % 4 != 0 || !(limit > 0.0f)) {
+        return hipErrorInvalidValue;
+    }
+    return launch_grouped<mxfp4_quad>(weights, expert_stride, rows, k, groups, n_picks, x, y,
+                                      stream, token_inputs{n_used, x_stride}, relu2_act{limit});
 }
 
 extern "C" hipError_t rf_moe_weighted_sum(const float *y, const float *expert_weights,
@@ -337,6 +382,29 @@ extern "C" hipError_t rf_moe_matvec_mxfp4(const uint8_t *weights, size_t expert_
                                           hipStream_t stream)
 {
     return launch<mxfp4_quad>(weights, expert_stride, rows, k, ids, n_ids, x, x_stride, y, stream);
+}
+
+extern "C" hipError_t rf_moe_matvec_mxfp4_relu2(const uint8_t *weights, size_t expert_stride,
+                                                uint32_t rows, uint32_t k, const int32_t *ids,
+                                                uint32_t n_ids, const float *x, size_t x_stride,
+                                                float limit, float *y, hipStream_t stream)
+{
+    if (!(limit > 0.0f) || k == 0 || k % mxfp4_quad::weights != 0 ||
+        k / mxfp4_quad::weights > max_partials || !aligned(weights, 4) || expert_stride % 4 != 0 ||
+        !aligned(x, 16) || x_stride % 4 != 0) {
+        return hipErrorInvalidValue;
+    }
+    if (rows == 0 || n_ids == 0) {
+        return hipSuccess;
+    }
+    const uint32_t pairs = k / mxfp4_quad::weights;
+    const auto tile_rows = static_cast<uint32_t>(std::min<size_t>(
+        std::max<size_t>(tile_rows_wanted, threads / pairs), max_partials / pairs));
+    const dim3 grid((rows + tile_rows - 1) / tile_rows, n_ids);
+    const size_t lds = static_cast<size_t>(tile_rows) * pairs * sizeof(float);
+    moe_matvec_pairs_relu2<mxfp4_quad, 0><<<grid, threads, lds, stream>>>(
+        weights, expert_stride, rows, pairs, tile_rows, ids, x, x_stride, limit, y);
+    return hipGetLastError();
 }
 
 extern "C" hipError_t rf_moe_matvec_sum_mxfp4(const uint8_t *weights, size_t expert_stride,

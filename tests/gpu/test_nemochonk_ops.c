@@ -1134,6 +1134,79 @@ RF_TEST(a_pass_gives_each_token_the_bits_it_gets_alone)
     pass_route();
 }
 
+/* Multi-chunk prefill (> 64 tokens) for conv and delta matches token-by-token bit-for-bit,
+ * both in-place (slots = 1) and on a ring (slots = 9, wrapping across the pass). */
+RF_TEST(conv_and_delta_prefill_chunks_match_single_tokens)
+{
+    require_gpu();
+    enum : uint32_t {
+        LONG = 150,
+        C = 512,
+        H = 3
+    };
+    const size_t h_floats = (size_t)3 * C;
+    float *cx = random_device((size_t)LONG * C, 300, 2.0f);
+    float *cw = random_device((size_t)4 * C, 301, 1.0f);
+    float *ch0 = random_device(h_floats, 302, 2.0f);
+    float *ch1 = random_device(h_floats, 302, 2.0f);
+    float *cout0 = upload(nullptr, (size_t)LONG * C * sizeof(float));
+    float *cout1 = upload(nullptr, (size_t)LONG * C * sizeof(float));
+    RF_CHECK(RF_HIP_CHECK(rf_nemochonk_conv(cx, cw, in_place(ch0), C, LONG, cout0, nullptr)));
+    for (uint32_t t = 0; t < LONG; t++) {
+        RF_CHECK(RF_HIP_CHECK(rf_nemochonk_conv(cx + (size_t)t * C, cw, in_place(ch1), C, 1,
+                                                cout1 + (size_t)t * C, nullptr)));
+    }
+    RF_CHECK(same_bytes(cout0, cout1, (size_t)LONG * C * sizeof(float)));
+    RF_CHECK(same_bytes(ch0, ch1, h_floats * sizeof(float)));
+    /* ring of 9 slots starting at slot 5: final state lands in (5 + 150) % 9 = 2 */
+    float *cinit = random_device(h_floats, 302, 2.0f);
+    float *cring = ring_with(cinit, h_floats, 9, 5);
+    RF_CHECK(RF_HIP_CHECK(
+        rf_nemochonk_conv(cx, cw, ring_of(cring, h_floats, 9, 5), C, LONG, cout0, nullptr)));
+    RF_CHECK(same_bytes(cout0, cout1, (size_t)LONG * C * sizeof(float)));
+    RF_CHECK(
+        same_bytes(cring + (size_t)((5 + LONG) % 9) * h_floats, ch1, h_floats * sizeof(float)));
+    release(cinit);
+    release(cring);
+    release(cout1);
+    release(cout0);
+    release(ch1);
+    release(ch0);
+    release(cw);
+    release(cx);
+
+    const size_t mixed_tok = H * D * (1 + STEPS) + STEPS * H * V;
+    const size_t gate_tok = H + STEPS * H;
+    const size_t out_tok = H * V;
+    const size_t s_floats = H * D * V;
+    float *dm = random_device((size_t)LONG * mixed_tok, 310, 0.5f);
+    float *dg = random_device((size_t)LONG * gate_tok, 311, 1.5f);
+    float *ddt = random_device(H, 312, 0.5f);
+    float *da = random_device(H, 313, 0.2f);
+    float *ds0 = random_device(s_floats, 314, 0.5f);
+    float *ds1 = random_device(s_floats, 314, 0.5f);
+    float *dout0 = upload(nullptr, (size_t)LONG * out_tok * sizeof(float));
+    float *dout1 = upload(nullptr, (size_t)LONG * out_tok * sizeof(float));
+    RF_CHECK(RF_HIP_CHECK(rf_nemochonk_delta(dm, dg, dg + H, gate_tok, ddt, da, H, LONG,
+                                             in_place(ds0), dout0, nullptr)));
+    for (uint32_t t = 0; t < LONG; t++) {
+        const float *g = dg + (size_t)t * gate_tok;
+        RF_CHECK(RF_HIP_CHECK(rf_nemochonk_delta(dm + (size_t)t * mixed_tok, g, g + H, gate_tok,
+                                                 ddt, da, H, 1, in_place(ds1),
+                                                 dout1 + (size_t)t * out_tok, nullptr)));
+    }
+    RF_CHECK(same_bytes(dout0, dout1, (size_t)LONG * out_tok * sizeof(float)));
+    RF_CHECK(same_bytes(ds0, ds1, s_floats * sizeof(float)));
+    release(dout1);
+    release(dout0);
+    release(ds1);
+    release(ds0);
+    release(da);
+    release(ddt);
+    release(dg);
+    release(dm);
+}
+
 static void reference_indexer_score(const float *q, const uint16_t *keys, const float *weights,
                                     uint32_t positions, uint32_t heads, uint32_t dim,
                                     uint32_t tokens, float scale, size_t stride, double *out)

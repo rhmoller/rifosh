@@ -522,16 +522,27 @@ static void experts_grouped(struct rf_nemochonk_forward *f, const struct rf_nemo
     const size_t up_expert_stride = (size_t)ff * rf_qtype_row_bytes(RF_MXFP4, latent);
     const size_t down_expert_stride = (size_t)latent * rf_qtype_row_bytes(RF_MXFP4, ff);
     const float *in = product_input(f, RF_MXFP4, latent, s->latent, f->n);
+    const bool fused_relu2 = f->o.trace == nullptr;
     for (uint32_t t0 = 0; t0 < f->n; t0 += GROUP_TOKENS) {
         const uint32_t n = f->n - t0 < GROUP_TOKENS ? f->n - t0 : GROUP_TOKENS;
         group_chunk(f, t0, n);
-        LAUNCH(f, rf_moe_matvec_mxfp4_grouped(y->up_exps.data, up_expert_stride, ff, latent,
-                                              s->groups, n * USED, USED, in + (size_t)t0 * latent,
-                                              latent, s->ff + (size_t)t0 * UP_ROWS, f->stream));
+        if (fused_relu2) {
+            LAUNCH(f, rf_moe_matvec_mxfp4_grouped_relu2(
+                          y->up_exps.data, up_expert_stride, ff, latent, s->groups, n * USED, USED,
+                          in + (size_t)t0 * latent, latent, RF_NEMOCHONK_RELU_CLAMP,
+                          s->ff + (size_t)t0 * UP_ROWS, f->stream));
+        } else {
+            LAUNCH(f,
+                   rf_moe_matvec_mxfp4_grouped(y->up_exps.data, up_expert_stride, ff, latent,
+                                               s->groups, n * USED, USED, in + (size_t)t0 * latent,
+                                               latent, s->ff + (size_t)t0 * UP_ROWS, f->stream));
+        }
     }
-    trace(f, "ffn_moe_up", layer, s->ff, UP_ROWS, f->n);
-    LAUNCH(f, rf_nemochonk_relu2(s->ff, UP_ROWS * f->n, RF_NEMOCHONK_RELU_CLAMP, f->stream));
-    trace(f, "ffn_moe_relu_sqr", layer, s->ff, UP_ROWS, f->n);
+    if (!fused_relu2) {
+        trace(f, "ffn_moe_up", layer, s->ff, UP_ROWS, f->n);
+        LAUNCH(f, rf_nemochonk_relu2(s->ff, UP_ROWS * f->n, RF_NEMOCHONK_RELU_CLAMP, f->stream));
+        trace(f, "ffn_moe_relu_sqr", layer, s->ff, UP_ROWS, f->n);
+    }
     in = product_input(f, RF_MXFP4, UP_ROWS, s->ff, f->n);
     for (uint32_t t0 = 0; t0 < f->n; t0 += GROUP_TOKENS) {
         const uint32_t n = f->n - t0 < GROUP_TOKENS ? f->n - t0 : GROUP_TOKENS;
@@ -564,14 +575,24 @@ static void experts(struct rf_nemochonk_forward *f, const struct rf_nemochonk_la
     const size_t up_stride = (size_t)ff * rf_qtype_row_bytes(RF_MXFP4, latent);
     const size_t down_stride = (size_t)latent * rf_qtype_row_bytes(RF_MXFP4, ff);
     const float *in = product_input(f, RF_MXFP4, latent, s->latent, f->n);
+    const bool fused_relu2 = f->o.trace == nullptr;
     for (uint32_t t = 0; t < f->n; t++) {
-        LAUNCH(f, rf_moe_matvec_mxfp4(y->up_exps.data, up_stride, ff, latent,
-                                      s->ids + (size_t)t * USED, USED, in + (size_t)t * latent, 0,
-                                      s->ff + (size_t)t * UP_ROWS, f->stream));
+        if (fused_relu2) {
+            LAUNCH(f, rf_moe_matvec_mxfp4_relu2(y->up_exps.data, up_stride, ff, latent,
+                                                s->ids + (size_t)t * USED, USED,
+                                                in + (size_t)t * latent, 0, RF_NEMOCHONK_RELU_CLAMP,
+                                                s->ff + (size_t)t * UP_ROWS, f->stream));
+        } else {
+            LAUNCH(f, rf_moe_matvec_mxfp4(y->up_exps.data, up_stride, ff, latent,
+                                          s->ids + (size_t)t * USED, USED, in + (size_t)t * latent,
+                                          0, s->ff + (size_t)t * UP_ROWS, f->stream));
+        }
     }
-    trace(f, "ffn_moe_up", layer, s->ff, UP_ROWS, f->n);
-    LAUNCH(f, rf_nemochonk_relu2(s->ff, UP_ROWS * f->n, RF_NEMOCHONK_RELU_CLAMP, f->stream));
-    trace(f, "ffn_moe_relu_sqr", layer, s->ff, UP_ROWS, f->n);
+    if (!fused_relu2) {
+        trace(f, "ffn_moe_up", layer, s->ff, UP_ROWS, f->n);
+        LAUNCH(f, rf_nemochonk_relu2(s->ff, UP_ROWS * f->n, RF_NEMOCHONK_RELU_CLAMP, f->stream));
+        trace(f, "ffn_moe_relu_sqr", layer, s->ff, UP_ROWS, f->n);
+    }
     in = product_input(f, RF_MXFP4, UP_ROWS, s->ff, f->n);
     for (uint32_t t = 0; t < f->n; t++) {
         LAUNCH(f, rf_moe_matvec_sum_mxfp4(y->down_exps.data, down_stride, latent, ff,
@@ -600,6 +621,35 @@ static void up_relu2(struct rf_nemochonk_forward *f, const struct rf_weight *w, 
     }
 }
 
+/* The router's logits: uses exact BF16 copy when available (WMMA on prefill, half-bandwidth
+ * matvec on decode/batch), falling back to F32 otherwise. */
+static void router_logits(struct rf_nemochonk_forward *f, const struct rf_nemochonk_layer *y)
+{
+    struct scratch *s = &f->s;
+    const uint32_t n = f->n;
+    if (y->router_bf16 == nullptr) {
+        product(f, &y->router, s->shortcut, s->router);
+        return;
+    }
+    if (n > RF_BATCH_MAX && !f->o.llama_rounding) {
+        LAUNCH(f, rf_to_f16(s->shortcut, HIDDEN, n, HIDDEN, s->x16, HIDDEN, f->stream));
+        const struct rf_q4_k_segment seg = {.weights = (const uint8_t *)y->router_bf16,
+                                            .x16 = s->x16,
+                                            .y = s->router,
+                                            .rows = RF_NEMOCHONK_EXPERTS,
+                                            .y_stride = RF_NEMOCHONK_EXPERTS};
+        LAUNCH(f, rf_gemm_bf16(&seg, HIDDEN, n, 1, nullptr, f->stream));
+        return;
+    }
+    for (uint32_t t0 = 0; t0 < n; t0 += RF_BATCH_MAX) {
+        const uint32_t tile = n - t0 < RF_BATCH_MAX ? n - t0 : RF_BATCH_MAX;
+        LAUNCH(f, rf_matvec_bf16_tokens(y->router_bf16, RF_NEMOCHONK_EXPERTS, HIDDEN,
+                                        s->shortcut + (size_t)t0 * HIDDEN, HIDDEN,
+                                        s->router + (size_t)t0 * RF_NEMOCHONK_EXPERTS,
+                                        RF_NEMOCHONK_EXPERTS, tile, f->stream));
+    }
+}
+
 /* The latent MoE: experts on shortcut, the shared expert on x. When `hc_ffn` is non-null, writes
  * directly into f->s.streams (fusing down + latent_up + add + hc_write on non-GEMM passes);
  * otherwise writes into f->s.out (for MTP). */
@@ -609,7 +659,7 @@ static void moe(struct rf_nemochonk_forward *f, const struct rf_nemochonk_layer 
     struct scratch *s = &f->s;
     const struct rf_nemochonk_model *m = f->m;
     const uint32_t n = f->n;
-    product(f, &y->router, s->shortcut, s->router);
+    router_logits(f, y);
     LAUNCH(f, rf_nemochonk_route(s->router, y->router_bias, RF_NEMOCHONK_EXPERTS, USED,
                                  m->bias_on_logits, n, m->expert_scale, s->probs, s->ids,
                                  s->weights, f->stream));
@@ -1698,7 +1748,9 @@ static void lay_out_scratch(struct rf_nemochonk_forward *f, struct carve *c)
     s->sorted = take(c, 1, sizeof(struct rf_moe_sorted));
     s->groups = take(c, 1, sizeof(struct rf_moe_groups));
     s->ff = take(c, tokens * UP_ROWS, sizeof(float));
-    s->rounded = take(c, tokens * ROUNDED_MAX, sizeof(float));
+    if (f->o.llama_rounding) {
+        s->rounded = take(c, tokens * ROUNDED_MAX, sizeof(float));
+    }
     s->x16 = take(c, tokens * ROUNDED_MAX, sizeof(uint16_t));
     s->logits = take(c, (size_t)RF_BATCH_MAX * RF_NEMOCHONK_VOCAB, sizeof(float));
     s->argmax = take(c, RF_BATCH_MAX, sizeof(int32_t));

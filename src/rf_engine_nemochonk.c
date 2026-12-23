@@ -25,10 +25,10 @@
 #include <stdlib.h>
 
 enum {
-    /* the most tokens of a prefill pass: 958 tok/s at 512, 1012 at 1024
-     * (notes/2026-12-18-nemochonk-prefill.md); the scratch grows with it, attention's scores
-     * with the context too (4 GiB at 131072) */
-    PREFILL_TOKENS = 512
+    /* the most tokens of a prefill pass: 1536 fits in one rf_moe_sort chunk (15360 <= 16384
+     * picks) and divides 64 (DSA / conv chunks) and 48 (WMMA dense tile), cutting 43 GB MoE
+     * weight reads 3x vs 512 while keeping pass scratch ~0.9 GiB */
+    PREFILL_TOKENS = 1536
 };
 
 struct nemochonk {

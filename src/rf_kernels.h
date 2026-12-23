@@ -57,6 +57,13 @@ extern "C" {
                                              uint32_t n_ids, const float *x, size_t x_stride,
                                              float *y, hipStream_t stream);
 
+/* MXFP4 with clamped ReLU^2 epilogue: relu(limit * tanh(y / limit))^2, bit-identical to
+ * rf_moe_matvec_mxfp4 followed by rf_nemochonk_relu2 (limit > 0). */
+[[nodiscard]] hipError_t rf_moe_matvec_mxfp4_relu2(const uint8_t *weights, size_t expert_stride,
+                                                   uint32_t rows, uint32_t k, const int32_t *ids,
+                                                   uint32_t n_ids, const float *x, size_t x_stride,
+                                                   float limit, float *y, hipStream_t stream);
+
 /*
  * The gate+up product with the SITU activation on its output (rf_moe.h): for each selected
  * expert, rows / 2 values
@@ -349,6 +356,14 @@ rf_moe_matvec_situ_q4_k_grouped(const uint8_t *weights, size_t expert_stride, ui
 rf_moe_matvec_mxfp4_grouped(const uint8_t *weights, size_t expert_stride, uint32_t rows, uint32_t k,
                             const struct rf_moe_groups *groups, uint32_t n_picks, uint32_t n_used,
                             const float *x, size_t x_stride, float *y, hipStream_t stream);
+
+/* Grouped MXFP4 with clamped ReLU^2 epilogue (limit > 0), bit-identical to
+ * rf_moe_matvec_mxfp4_grouped followed by rf_nemochonk_relu2. */
+[[nodiscard]] hipError_t
+rf_moe_matvec_mxfp4_grouped_relu2(const uint8_t *weights, size_t expert_stride, uint32_t rows,
+                                  uint32_t k, const struct rf_moe_groups *groups, uint32_t n_picks,
+                                  uint32_t n_used, const float *x, size_t x_stride, float limit,
+                                  float *y, hipStream_t stream);
 
 /*
  * out[t * rows + r] = sum over j of y[(t * n_used + j) * rows + r] * expert_weights[t * n_used

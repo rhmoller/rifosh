@@ -354,10 +354,57 @@ static void load_mtp_tensors(struct rf_loader *l, const struct rf_nemochonk_mode
 #undef NAME
 }
 
+/* Narrow F32 router weights to BF16 when every weight is an exact BF16 value (bit-identical,
+ * halving router memory traffic on decode/batch and enabling WMMA BF16 GEMM on prefill). */
+static void narrow_routers(struct rf_loader *l, struct rf_nemochonk_layer *layers, uint32_t first,
+                           uint32_t count, uint16_t **device)
+{
+    const size_t weights = (size_t)RF_NEMOCHONK_EXPERTS * RF_NEMOCHONK_HIDDEN;
+    const size_t layer_bytes = weights * sizeof(uint16_t);
+    uint32_t moe_count = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        if (layers[i].ffn == RF_NEMOCHONK_FFN_MOE) {
+            moe_count++;
+        }
+    }
+    if (moe_count == 0) {
+        return;
+    }
+    uint16_t *host = malloc((size_t)moe_count * layer_bytes);
+    if (host == nullptr) {
+        rf_loader_fail(l, "out of memory");
+        return;
+    }
+    uint32_t narrow = 0;
+    bool is_narrow[RF_NEMOCHONK_LAYERS + 1] = {false};
+    for (uint32_t i = 0; i < count; i++) {
+        if (layers[i].ffn != RF_NEMOCHONK_FFN_MOE) {
+            continue;
+        }
+        char name[96];
+        (void)snprintf(name, sizeof name, "blk.%u.ffn_gate_inp.weight", first + i);
+        const struct rf_gguf_tensor *router = rf_gguf_find_tensor(l->g, name);
+        uint16_t *to = host + (size_t)narrow * weights;
+        is_narrow[i] = router != nullptr && rf_f32_as_bf16(router->data, weights, to);
+        narrow += is_narrow[i] ? 1 : 0;
+    }
+    *device = rf_loader_device_copy(l, host, (size_t)narrow * layer_bytes, "the routers");
+    for (uint32_t i = 0, at = 0; i < count && l->ok; i++) {
+        if (is_narrow[i]) {
+            layers[i].router_bf16 = *device + (size_t)at * weights;
+            at++;
+        }
+    }
+    free(host);
+}
+
 static void free_mtp(struct rf_nemochonk_model *m)
 {
     if (m->mtp == nullptr) {
         return;
+    }
+    if (m->mtp->routers_bf16 != nullptr) {
+        (void)RF_HIP_CHECK(hipFree(m->mtp->routers_bf16));
     }
     if (m->mtp->device != nullptr) {
         (void)RF_HIP_CHECK(hipFree(m->mtp->device));
@@ -392,6 +439,7 @@ bool rf_nemochonk_load_drafter(struct rf_nemochonk_model *model, const char *pat
     }
     if (l.ok && rf_loader_copy(&l, &d->device_size)) {
         load_mtp_tensors(&l, model, d);
+        narrow_routers(&l, &d->layer, MTP_LAYER, 1, &d->routers_bf16);
     }
     d->device = l.device;
     if (!l.ok) {
@@ -429,6 +477,7 @@ bool rf_nemochonk_load(const char *path, struct rf_nemochonk_model **out, char *
     }
     if (l.ok && rf_loader_copy(&l, &m->device_size)) {
         load_tensors(&l, m);
+        narrow_routers(&l, m->layers, 0, RF_NEMOCHONK_LAYERS, &m->routers_bf16);
     }
     m->device = l.device;
     if (!l.ok) {
@@ -445,6 +494,9 @@ void rf_nemochonk_free(struct rf_nemochonk_model *model)
         return;
     }
     free_mtp(model);
+    if (model->routers_bf16 != nullptr) {
+        (void)RF_HIP_CHECK(hipFree(model->routers_bf16));
+    }
     if (model->device != nullptr) {
         (void)RF_HIP_CHECK(hipFree(model->device));
     }

@@ -71,6 +71,46 @@ void launch_f32(const float *weights, uint32_t rows, uint32_t k, const float *x,
         weights, rows, k, x, x_stride, y, y_stride);
 }
 
+// One wave per row (4 waves/WG), reading BF16 weights in 4-element uint2 chunks in the exact
+// lane order of matvec_f32_tokens_kernel so exact-BF16 routers produce bit-identical logits.
+template <unsigned T>
+__global__ __launch_bounds__(f32_threads) void matvec_bf16_tokens_kernel(
+    const uint16_t *__restrict__ weights, uint32_t rows, uint32_t k, const float *__restrict__ x,
+    size_t x_stride, float *__restrict__ y, size_t y_stride)
+{
+    const unsigned lane = threadIdx.x % wave;
+    const unsigned row = blockIdx.x * f32_waves + threadIdx.x / wave;
+    if (row >= rows) {
+        return;
+    }
+    const uint16_t *row_w = weights + static_cast<size_t>(row) * k;
+    float acc[T] = {};
+#pragma unroll 6
+    for (unsigned i = lane; i < k / 4; i += wave) {
+        const float4 a = weights4(row_w, true, i);
+#pragma unroll
+        for (unsigned t = 0; t < T; t++) {
+            const float4 b = reinterpret_cast<const float4 *>(x + t * x_stride)[i];
+            acc[t] += a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+        }
+    }
+#pragma unroll
+    for (unsigned t = 0; t < T; t++) {
+        const float sum = wave_sum(acc[t]);
+        if (lane == 0) {
+            y[t * y_stride + row] = sum;
+        }
+    }
+}
+
+template <unsigned T>
+void launch_bf16(const uint16_t *weights, uint32_t rows, uint32_t k, const float *x,
+                 size_t x_stride, float *y, size_t y_stride, hipStream_t stream)
+{
+    matvec_bf16_tokens_kernel<T><<<groups_for(rows, f32_waves), f32_threads, 0, stream>>>(
+        weights, rows, k, x, x_stride, y, y_stride);
+}
+
 // One wave per row; lane l takes, in each block, weights 128n + l + 32i for n = 0, 1 and
 // i = 0..3: the four values one ql/qh byte pair encodes in each half (rf_quant.h). With T
 // tokens, each weight is decoded once and applied to every token, in the same order.
@@ -480,6 +520,46 @@ extern "C" hipError_t rf_matvec_f32_tokens(const float *weights, uint32_t rows, 
         break;
     default:
         launch_f32<8>(weights, rows, k, x, x_stride, y, y_stride, stream);
+        break;
+    }
+    return hipGetLastError();
+}
+
+extern "C" hipError_t rf_matvec_bf16_tokens(const uint16_t *weights, uint32_t rows, uint32_t k,
+                                            const float *x, size_t x_stride, float *y,
+                                            size_t y_stride, uint32_t tokens, hipStream_t stream)
+{
+    if (k % 4 != 0 || tokens == 0 || tokens > RF_BATCH_MAX || !aligned8(weights) || !aligned16(x) ||
+        (tokens > 1 && (x_stride < k || x_stride % 4 != 0 || y_stride < rows))) {
+        return hipErrorInvalidValue;
+    }
+    if (rows == 0) {
+        return hipSuccess;
+    }
+    switch (tokens) {
+    case 1:
+        launch_bf16<1>(weights, rows, k, x, x_stride, y, y_stride, stream);
+        break;
+    case 2:
+        launch_bf16<2>(weights, rows, k, x, x_stride, y, y_stride, stream);
+        break;
+    case 3:
+        launch_bf16<3>(weights, rows, k, x, x_stride, y, y_stride, stream);
+        break;
+    case 4:
+        launch_bf16<4>(weights, rows, k, x, x_stride, y, y_stride, stream);
+        break;
+    case 5:
+        launch_bf16<5>(weights, rows, k, x, x_stride, y, y_stride, stream);
+        break;
+    case 6:
+        launch_bf16<6>(weights, rows, k, x, x_stride, y, y_stride, stream);
+        break;
+    case 7:
+        launch_bf16<7>(weights, rows, k, x, x_stride, y, y_stride, stream);
+        break;
+    default:
+        launch_bf16<8>(weights, rows, k, x, x_stride, y, y_stride, stream);
         break;
     }
     return hipGetLastError();

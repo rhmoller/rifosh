@@ -93,16 +93,17 @@ struct buffers {
     float *idx_q, *idx_w, *idx_scores; /* DSA scratch (up to PREFILL_TOKENS / DSA_BENCH_CHUNK) */
     uint32_t *idx_vis;
     /* Router + MoE tail benchmarks (across 28 layers, weights cold per token) */
-    float *router_w[LAYERS];    /* ROUTER_EXPERTS x HIDDEN F32 */
-    uint8_t *sh_up_w[LAYERS];   /* EXPERT_FF x HIDDEN Q8_0 */
-    uint8_t *sh_down_w[LAYERS]; /* HIDDEN x EXPERT_FF Q8_0 */
-    uint8_t *lat_up_w[LAYERS];  /* HIDDEN x LATENT Q8_0 */
-    float *x_batch;             /* BATCH x HIDDEN */
-    float *router_out;          /* BATCH x ROUTER_EXPERTS */
-    float *sh_ff;               /* BATCH x EXPERT_FF */
-    float *streams;             /* BATCH x 3 x HIDDEN */
-    uint16_t *hc_mix;           /* 3 x 3 F16 */
-    float *hc_write;            /* 3 F32 */
+    float *router_w[LAYERS];         /* ROUTER_EXPERTS x HIDDEN F32 */
+    uint16_t *router_bf16_w[LAYERS]; /* ROUTER_EXPERTS x HIDDEN BF16 */
+    uint8_t *sh_up_w[LAYERS];        /* EXPERT_FF x HIDDEN Q8_0 */
+    uint8_t *sh_down_w[LAYERS];      /* HIDDEN x EXPERT_FF Q8_0 */
+    uint8_t *lat_up_w[LAYERS];       /* HIDDEN x LATENT Q8_0 */
+    float *x_batch;                  /* BATCH x HIDDEN */
+    float *router_out;               /* BATCH x ROUTER_EXPERTS */
+    float *sh_ff;                    /* BATCH x EXPERT_FF */
+    float *streams;                  /* BATCH x 3 x HIDDEN */
+    uint16_t *hc_mix;                /* 3 x 3 F16 */
+    float *hc_write;                 /* 3 F32 */
     hipEvent_t start;
     hipEvent_t stop;
 };
@@ -199,6 +200,7 @@ static bool setup_tail(struct buffers *b, uint64_t *state)
     bool ok = true;
     for (int l = 0; ok && l < LAYERS; l++) {
         ok = zeros(&b->router_w[l], (size_t)ROUTER_EXPERTS * HIDDEN) &&
+             halves(&b->router_bf16_w[l], (size_t)ROUTER_EXPERTS * HIDDEN, state) &&
              RF_HIP_CHECK(hipMalloc((void **)&b->sh_up_w[l], sh_up_bytes)) &&
              RF_HIP_CHECK(hipMemset(b->sh_up_w[l], 0, sh_up_bytes)) &&
              RF_HIP_CHECK(hipMalloc((void **)&b->sh_down_w[l], sh_dn_bytes)) &&
@@ -447,6 +449,30 @@ static bool router_t4(const struct buffers *b, unsigned token)
     return ok;
 }
 
+static bool router_bf16_t1(const struct buffers *b, unsigned token)
+{
+    (void)token;
+    bool ok = true;
+    for (int l = 0; ok && l < LAYERS; l++) {
+        ok = RF_HIP_CHECK(rf_matvec_bf16_tokens(b->router_bf16_w[l], ROUTER_EXPERTS, HIDDEN,
+                                                b->x_batch, HIDDEN, b->router_out, ROUTER_EXPERTS,
+                                                1, nullptr));
+    }
+    return ok;
+}
+
+static bool router_bf16_t4(const struct buffers *b, unsigned token)
+{
+    (void)token;
+    bool ok = true;
+    for (int l = 0; ok && l < LAYERS; l++) {
+        ok = RF_HIP_CHECK(rf_matvec_bf16_tokens(b->router_bf16_w[l], ROUTER_EXPERTS, HIDDEN,
+                                                b->x_batch, HIDDEN, b->router_out, ROUTER_EXPERTS,
+                                                BATCH, nullptr));
+    }
+    return ok;
+}
+
 static bool moe_tail_t1(const struct buffers *b, unsigned token)
 {
     (void)token;
@@ -589,6 +615,8 @@ int main(int argc, char **argv)
         {"moe_batch4", moe_batch4, b.batch_bytes, 0.0, true},
         {"router_t1", router_t1, router_bytes, 0.0, false},
         {"router_t4", router_t4, router_bytes, 0.0, true},
+        {"router_bf16_t1", router_bf16_t1, router_bytes * 0.5, 0.0, false},
+        {"router_bf16_t4", router_bf16_t4, router_bytes * 0.5, 0.0, true},
         {"moe_tail_t1", moe_tail_t1, tail_bytes, 0.0, false},
         {"moe_tail_t4", moe_tail_t4, tail_bytes, 0.0, true},
         {"attention_16k", attention_16k,

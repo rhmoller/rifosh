@@ -13,16 +13,17 @@
 #include "rf_nemochonk_forward.h"
 #include "rf_spec.h"
 
-/* The defaults (measured greedy in notes/2026-12-18-nemochonk-drafter.md and sampled on real
- * agent turns 2026-12-21, where 3/0.5 is 51.1 tok/s gmean vs 51.6 for 4/0.5 and 32.8 plain):
- * the head was trained for 3 steps; its picks come from the vocabulary's first 32768 tokens,
- * an eighth of the output's rows to read a step. */
+/* The defaults (re-swept post-rejection-sampling on 2026-12-23 across greedy code and sampled
+ * temp=1.0 min_p=0.005 thinking/code: 4 / 0.30 lifts mean decode 46.23 -> 50.66 tok/s (+9.6%,
+ * +12.5% sampled) while keeping a full 5-token verify batch inside one MoE group of <= 6 tokens):
+ * the drafter's picks come from the vocabulary's first 32768 tokens plus up to 8192 context rows.
+ */
 enum {
-    RF_NEMOCHONK_SPEC_N_DRAFT = 3,
+    RF_NEMOCHONK_SPEC_N_DRAFT = 4,
     RF_NEMOCHONK_SPEC_VOCAB = 32768,
     RF_NEMOCHONK_SPEC_CONTEXT = 8192 /* and up to this many of the context's tokens past it */
 };
-#define RF_NEMOCHONK_SPEC_P_MIN 0.5f
+#define RF_NEMOCHONK_SPEC_P_MIN 0.3f
 
 /* rf_spec_model's calls on f (m->ctx is f), for rf_spec_run. False if f does not draft
  * (options.drafter). The model goes on from where it is, and after a run holds the prompt and
