@@ -14,11 +14,17 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* The types the forward pass multiplies by: the file's matrices are Q8_0, the router F32 and
- * the experts MXFP4. */
+/* The types the forward pass multiplies by: dense matrices are Q8_0, Q4_K or Q6_K (k a multiple
+ * of 256 for Q4_K/Q6_K), the router F32 and the experts MXFP4. */
 static bool multiplies(enum rf_qtype type)
 {
-    return type == RF_F32 || type == RF_Q8_0 || type == RF_MXFP4;
+    return type == RF_F32 || type == RF_Q8_0 || type == RF_Q4_K || type == RF_Q6_K ||
+           type == RF_MXFP4;
+}
+
+static bool is_dense_type(enum rf_qtype type)
+{
+    return type == RF_Q8_0 || type == RF_Q4_K || type == RF_Q6_K;
 }
 
 static struct rf_weight matrix(struct rf_loader *l, const char *name, uint64_t k, uint64_t rows,
@@ -27,6 +33,19 @@ static struct rf_weight matrix(struct rf_loader *l, const char *name, uint64_t k
     const struct rf_weight w = rf_loader_matrix(l, name, k, rows, experts, multiplies);
     if (l->ok && w.type != type) {
         rf_loader_fail(l, "%s is not of the type rifosh multiplies it as", name);
+    }
+    return w;
+}
+
+static struct rf_weight dense_matrix(struct rf_loader *l, const char *name, uint64_t k,
+                                     uint64_t rows)
+{
+    const struct rf_weight w = rf_loader_matrix(l, name, k, rows, 1, multiplies);
+    if (l->ok && !is_dense_type(w.type)) {
+        rf_loader_fail(l, "%s is not q8_0, q4_K or q6_K", name);
+    }
+    if (l->ok && (w.type == RF_Q4_K || w.type == RF_Q6_K) && k % 256 != 0) {
+        rf_loader_fail(l, "%s has k not a multiple of 256 for %s", name, rf_qtype_name(w.type));
     }
     return w;
 }
@@ -168,14 +187,14 @@ static void load_gdp(struct rf_loader *l, uint32_t i, struct rf_nemochonk_layer 
 {
     char name[96];
     const uint64_t h = RF_NEMOCHONK_HIDDEN;
-    y->q = matrix(l, NAME("attn_q.weight"), h, RF_NEMOCHONK_SSM_Q, 1, RF_Q8_0);
-    y->k = matrix(l, NAME("attn_k.weight"), h, RF_NEMOCHONK_SSM_K, 1, RF_Q8_0);
-    y->v = matrix(l, NAME("attn_v.weight"), h, RF_NEMOCHONK_SSM_V, 1, RF_Q8_0);
-    y->o = matrix(l, NAME("attn_output.weight"), RF_NEMOCHONK_SSM_INNER, h, 1, RF_Q8_0);
-    y->gate = matrix(l, NAME("attn_gate.weight"), h, RF_NEMOCHONK_SSM_INNER, 1, RF_Q8_0);
-    y->alpha = matrix(l, NAME("ssm_alpha.weight"), h, RF_NEMOCHONK_SSM_HEADS, 1, RF_Q8_0);
-    y->beta = matrix(l, NAME("ssm_beta.weight"), h,
-                     (uint64_t)RF_NEMOCHONK_SSM_STEPS * RF_NEMOCHONK_SSM_HEADS, 1, RF_Q8_0);
+    y->q = dense_matrix(l, NAME("attn_q.weight"), h, RF_NEMOCHONK_SSM_Q);
+    y->k = dense_matrix(l, NAME("attn_k.weight"), h, RF_NEMOCHONK_SSM_K);
+    y->v = dense_matrix(l, NAME("attn_v.weight"), h, RF_NEMOCHONK_SSM_V);
+    y->o = dense_matrix(l, NAME("attn_output.weight"), RF_NEMOCHONK_SSM_INNER, h);
+    y->gate = dense_matrix(l, NAME("attn_gate.weight"), h, RF_NEMOCHONK_SSM_INNER);
+    y->alpha = dense_matrix(l, NAME("ssm_alpha.weight"), h, RF_NEMOCHONK_SSM_HEADS);
+    y->beta = dense_matrix(l, NAME("ssm_beta.weight"), h,
+                           (uint64_t)RF_NEMOCHONK_SSM_STEPS * RF_NEMOCHONK_SSM_HEADS);
     y->ssm_conv = rf_loader_vector(l, NAME("ssm_conv1d.weight"), RF_NEMOCHONK_SSM_CONV,
                                    RF_NEMOCHONK_SSM_CHANNELS, false);
     y->ssm_a = rf_loader_vector(l, NAME("ssm_a.weight"), RF_NEMOCHONK_SSM_HEADS, 1, false);
@@ -183,22 +202,24 @@ static void load_gdp(struct rf_loader *l, uint32_t i, struct rf_nemochonk_layer 
     y->ssm_norm = rf_loader_vector(l, NAME("ssm_norm.weight"), RF_NEMOCHONK_SSM_INNER, 1, false);
 }
 
-/* index_proj: the indexer's weights' type (the model's Q8_0, the drafter's F32). */
+/* index_proj: dense on trunk (Q8_0/Q4_K/Q6_K) or F32 on the drafter. */
 static void load_attention(struct rf_loader *l, uint32_t i, struct rf_nemochonk_layer *y,
-                           enum rf_qtype index_proj)
+                           bool index_proj_f32)
 {
     char name[96];
     const uint64_t h = RF_NEMOCHONK_HIDDEN;
     const uint64_t heads = (uint64_t)RF_NEMOCHONK_HEADS * RF_NEMOCHONK_HEAD_DIM;
-    y->q = matrix(l, NAME("attn_q.weight"), h, heads, 1, RF_Q8_0);
-    y->k = matrix(l, NAME("attn_k.weight"), h, RF_NEMOCHONK_HEAD_DIM, 1, RF_Q8_0);
-    y->v = matrix(l, NAME("attn_v.weight"), h, RF_NEMOCHONK_HEAD_DIM, 1, RF_Q8_0);
-    y->o = matrix(l, NAME("attn_output.weight"), heads, h, 1, RF_Q8_0);
+    y->q = dense_matrix(l, NAME("attn_q.weight"), h, heads);
+    y->k = dense_matrix(l, NAME("attn_k.weight"), h, RF_NEMOCHONK_HEAD_DIM);
+    y->v = dense_matrix(l, NAME("attn_v.weight"), h, RF_NEMOCHONK_HEAD_DIM);
+    y->o = dense_matrix(l, NAME("attn_output.weight"), heads, h);
     const uint64_t index_q = (uint64_t)RF_NEMOCHONK_INDEXER_HEADS * RF_NEMOCHONK_INDEXER_DIM;
-    y->index_q = matrix(l, NAME("indexer.attn_q_b.weight"), h, index_q, 1, RF_Q8_0);
-    y->index_k = matrix(l, NAME("indexer.attn_k.weight"), h, RF_NEMOCHONK_INDEXER_DIM, 1, RF_Q8_0);
+    y->index_q = dense_matrix(l, NAME("indexer.attn_q_b.weight"), h, index_q);
+    y->index_k = dense_matrix(l, NAME("indexer.attn_k.weight"), h, RF_NEMOCHONK_INDEXER_DIM);
     y->index_proj =
-        matrix(l, NAME("indexer.proj.weight"), h, RF_NEMOCHONK_INDEXER_HEADS, 1, index_proj);
+        index_proj_f32
+            ? matrix(l, NAME("indexer.proj.weight"), h, RF_NEMOCHONK_INDEXER_HEADS, 1, RF_F32)
+            : dense_matrix(l, NAME("indexer.proj.weight"), h, RF_NEMOCHONK_INDEXER_HEADS);
     y->index_q_norm = rf_loader_vector(l, NAME("indexer.q_norm.weight"), h, 1, false);
     y->index_q_bias = rf_loader_vector(l, NAME("indexer.q_norm.bias"), h, 1, false);
     y->index_k_norm =
@@ -214,13 +235,13 @@ static void load_moe(struct rf_loader *l, uint32_t i, struct rf_nemochonk_layer 
     const uint64_t h = RF_NEMOCHONK_HIDDEN;
     const uint64_t ff = RF_NEMOCHONK_EXPERT_FF;
     const uint64_t latent = RF_NEMOCHONK_LATENT;
-    y->up = matrix(l, NAME("ffn_up_shexp.weight"), h, ff, 1, RF_Q8_0);
-    y->down = matrix(l, NAME("ffn_down_shexp.weight"), ff, h, 1, RF_Q8_0);
+    y->up = dense_matrix(l, NAME("ffn_up_shexp.weight"), h, ff);
+    y->down = dense_matrix(l, NAME("ffn_down_shexp.weight"), ff, h);
     y->pre_exp_norm = rf_loader_vector(l, NAME("ffn_pre_exp_norm.weight"), h, 1, false);
     y->router = matrix(l, NAME("ffn_gate_inp.weight"), h, RF_NEMOCHONK_EXPERTS, 1, RF_F32);
     y->router_bias = rf_loader_vector(l, NAME("exp_probs_b.bias"), RF_NEMOCHONK_EXPERTS, 1, false);
-    y->latent_down = matrix(l, NAME("ffn_latent_down.weight"), h, latent, 1, RF_Q8_0);
-    y->latent_up = matrix(l, NAME("ffn_latent_up.weight"), latent, h, 1, RF_Q8_0);
+    y->latent_down = dense_matrix(l, NAME("ffn_latent_down.weight"), h, latent);
+    y->latent_up = dense_matrix(l, NAME("ffn_latent_up.weight"), latent, h);
     y->routed_norm = rf_loader_vector(l, NAME("ffn_routed_norm.weight"), latent, 1, false);
     y->up_exps = matrix(l, NAME("ffn_up_exps.weight"), latent, ff, RF_NEMOCHONK_EXPERTS, RF_MXFP4);
     y->down_exps =
@@ -234,8 +255,8 @@ static void load_ffn(struct rf_loader *l, uint32_t i, struct rf_nemochonk_layer 
     y->ffn_norm = rf_loader_vector(l, NAME("ffn_norm.weight"), h, 1, false);
     load_hc(l, i, "ffn", &y->hc_ffn);
     if (y->ffn == RF_NEMOCHONK_FFN_DENSE) {
-        y->up = matrix(l, NAME("ffn_up.weight"), h, RF_NEMOCHONK_DENSE_FF, 1, RF_Q8_0);
-        y->down = matrix(l, NAME("ffn_down.weight"), RF_NEMOCHONK_DENSE_FF, h, 1, RF_Q8_0);
+        y->up = dense_matrix(l, NAME("ffn_up.weight"), h, RF_NEMOCHONK_DENSE_FF);
+        y->down = dense_matrix(l, NAME("ffn_down.weight"), RF_NEMOCHONK_DENSE_FF, h);
         return;
     }
     y->hc_moe_read =
@@ -249,17 +270,18 @@ static void load_tensors(struct rf_loader *l, struct rf_nemochonk_model *m)
 {
     const uint64_t embd_ne[2] = {RF_NEMOCHONK_HIDDEN, RF_NEMOCHONK_VOCAB};
     const struct rf_gguf_tensor *embd = rf_loader_find(l, "token_embd.weight", 2, embd_ne, false);
-    if (embd != nullptr && embd->type != RF_Q8_0) {
-        rf_loader_fail(l, "token_embd.weight is not q8_0");
+    if (embd != nullptr && !is_dense_type(embd->type)) {
+        rf_loader_fail(l, "token_embd.weight is not q8_0, q4_K or q6_K");
     }
     if (!l->ok || embd == nullptr) {
         return;
     }
     l->host[0] = embd;
     m->token_embd = embd->data;
+    m->token_embd_type = embd->type;
     m->hc_head_read = rf_loader_vector(l, "hc_head_read.weight", RF_NEMOCHONK_STREAMS, 1, false);
     m->output_norm = rf_loader_vector(l, "output_norm.weight", RF_NEMOCHONK_HIDDEN, 1, false);
-    m->output = matrix(l, "output.weight", RF_NEMOCHONK_HIDDEN, RF_NEMOCHONK_VOCAB, 1, RF_Q8_0);
+    m->output = dense_matrix(l, "output.weight", RF_NEMOCHONK_HIDDEN, RF_NEMOCHONK_VOCAB);
     for (uint32_t i = 0; i < RF_NEMOCHONK_LAYERS && l->ok; i++) {
         struct rf_nemochonk_layer *y = &m->layers[i];
         char name[96];
@@ -267,7 +289,7 @@ static void load_tensors(struct rf_loader *l, struct rf_nemochonk_model *m)
         y->attn_norm = rf_loader_vector(l, name, RF_NEMOCHONK_HIDDEN, 1, false);
         load_hc(l, i, "attn", &y->hc_attn);
         if (y->attention) {
-            load_attention(l, i, y, RF_Q8_0);
+            load_attention(l, i, y, false);
         } else {
             load_gdp(l, i, y);
         }
@@ -330,13 +352,14 @@ static void load_mtp_tensors(struct rf_loader *l, const struct rf_nemochonk_mode
     if (!l->ok || embd == nullptr || out == nullptr) {
         return;
     }
-    if (embd->type != RF_Q8_0 || out->type != m->output.type) {
-        rf_loader_fail(l,
-                       "the drafter's token_embd.weight or output.weight is not the model's type");
+    if (!is_dense_type(embd->type) || !is_dense_type(out->type)) {
+        rf_loader_fail(
+            l, "the drafter's token_embd.weight or output.weight is not q8_0, q4_K or q6_K");
         return;
     }
     l->host[0] = embd; /* the model's are used: these stay in the file */
     l->host[1] = out;
+    (void)m;
     const uint32_t i = MTP_LAYER;
     struct rf_nemochonk_layer *y = &d->layer;
     *y = (struct rf_nemochonk_layer){.attention = true, .ffn = RF_NEMOCHONK_FFN_MOE};
@@ -344,13 +367,13 @@ static void load_mtp_tensors(struct rf_loader *l, const struct rf_nemochonk_mode
     const uint64_t h = RF_NEMOCHONK_HIDDEN;
 #define NAME(suffix) ((void)snprintf(name, sizeof name, "blk.%u." suffix, i), name)
     y->attn_norm = rf_loader_vector(l, NAME("attn_norm.weight"), h, 1, false);
-    load_attention(l, i, y, RF_F32);
+    load_attention(l, i, y, true);
     y->ffn_norm = rf_loader_vector(l, NAME("ffn_norm.weight"), h, 1, false);
     load_moe(l, i, y);
     d->enorm = rf_loader_vector(l, NAME("nextn.enorm.weight"), h, 1, false);
     d->hnorm = rf_loader_vector(l, NAME("nextn.hnorm.weight"), h, 1, false);
     d->head_norm = rf_loader_vector(l, NAME("nextn.shared_head_norm.weight"), h, 1, false);
-    d->eh_proj = matrix(l, NAME("nextn.eh_proj.weight"), 2 * h, h, 1, RF_Q8_0);
+    d->eh_proj = dense_matrix(l, NAME("nextn.eh_proj.weight"), 2 * h, h);
 #undef NAME
 }
 

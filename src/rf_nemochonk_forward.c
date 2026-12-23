@@ -201,19 +201,19 @@ static const float *product_input(struct rf_nemochonk_forward *f, enum rf_qtype 
         f->sq->ok = false;
         return x;
     }
-    /* MXFP4's products take Q8_0 inputs, as Q8_0's do; k is a multiple of 32, so the tokens'
-     * blocks are each a token's */
-    LAUNCH(f, rf_round_input(RF_Q8_0, x, k * tokens, f->s.rounded, f->stream));
+    /* MXFP4's products take Q8_0 inputs; Q4_K and Q6_K take Q8_K inputs */
+    const enum rf_qtype round_type = type == RF_MXFP4 ? RF_Q8_0 : type;
+    LAUNCH(f, rf_round_input(round_type, x, k * tokens, f->s.rounded, f->stream));
     return f->s.rounded;
 }
 
 /* Whether a product goes on the matrix instructions: a prefill pass (more than RF_BATCH_MAX
- * tokens) of Q8_0 weights, not rounding as llama.cpp does (the GEMM takes f16 inputs). F32
- * weights (the router) then take a tiled F32 product: other bits too, the sums in another
- * order. */
+ * tokens) of Q8_0, Q4_K or Q6_K weights, not rounding as llama.cpp does (the GEMM takes f16
+ * inputs). F32 weights (the router fallback) then take a tiled F32 product. */
 static bool gemm_product(const struct rf_nemochonk_forward *f, const struct rf_weight *w)
 {
-    return f->n > RF_BATCH_MAX && w->type == RF_Q8_0 && w->k % 256 == 0 && w->k <= ROUNDED_MAX &&
+    const bool dense = w->type == RF_Q8_0 || w->type == RF_Q4_K || w->type == RF_Q6_K;
+    return f->n > RF_BATCH_MAX && dense && w->k % 256 == 0 && w->k <= ROUNDED_MAX &&
            !f->o.llama_rounding;
 }
 
@@ -226,7 +226,13 @@ static void product_rounded(struct rf_nemochonk_forward *f, const struct rf_weig
         LAUNCH(f, rf_to_f16(in, w->k, f->n, w->k, f->s.x16, w->k, f->stream));
         const struct rf_q4_k_segment segment = {
             .weights = w->data, .x16 = f->s.x16, .y = y, .rows = w->rows, .y_stride = y_stride};
-        LAUNCH(f, rf_gemm_q8_0(&segment, w->k, f->n, f->stream));
+        if (w->type == RF_Q8_0) {
+            LAUNCH(f, rf_gemm_q8_0(&segment, w->k, f->n, f->stream));
+        } else if (w->type == RF_Q4_K) {
+            LAUNCH(f, rf_gemm_q4_k_segments(&segment, 1, w->k, f->n, f->stream));
+        } else {
+            LAUNCH(f, rf_gemm_q6_k(&segment, w->k, f->n, f->stream));
+        }
         return;
     }
     if (f->n > RF_BATCH_MAX && w->type == RF_F32 && y_stride == w->rows && !f->o.llama_rounding) {
@@ -247,6 +253,20 @@ static void product_rounded(struct rf_nemochonk_forward *f, const struct rf_weig
             LAUNCH(f, rf_matvec_q8_0_tokens(w->data, w->rows, w->k, x, w->k, out, y_stride, tile,
                                             f->stream));
             break;
+        case RF_Q4_K: {
+            const struct rf_q4_k_segment seg = {.weights = w->data,
+                                                .x = x,
+                                                .y = out,
+                                                .x_stride = w->k,
+                                                .y_stride = y_stride,
+                                                .rows = w->rows};
+            LAUNCH(f, rf_matvec_q4_k_segments_tokens(&seg, 1, w->k, tile, f->stream));
+            break;
+        }
+        case RF_Q6_K:
+            LAUNCH(f, rf_matvec_q6_k_tokens(w->data, w->rows, w->k, x, w->k, out, y_stride, tile,
+                                            f->stream));
+            break;
         default:
             f->sq->ok = false;
         }
@@ -260,24 +280,11 @@ struct output {
     size_t y_stride;
 };
 
-/* Products of one input already rounded (product_input), as product_rounded each: Q8_0
- * matrices of one k that are not for the GEMM in one launch a tile of RF_BATCH_MAX tokens,
- * each row with the bits it gets alone. */
-static void products(struct rf_nemochonk_forward *f, const float *in, const struct output *outs,
-                     uint32_t count)
+static void products_q8_0(struct rf_nemochonk_forward *f, const float *x, const struct output *outs,
+                          uint32_t count)
 {
-    bool together = count <= RF_MATVEC_SEGMENTS_MAX;
-    for (uint32_t i = 0; i < count && together; i++) {
-        together = outs[i].w->type == RF_Q8_0 && outs[i].w->k == outs[0].w->k &&
-                   !gemm_product(f, outs[i].w);
-    }
-    if (!together) {
-        for (uint32_t i = 0; i < count; i++) {
-            product_rounded(f, outs[i].w, in, outs[i].y, outs[i].y_stride);
-        }
-        return;
-    }
     const uint32_t k = outs[0].w->k;
+    const float *in = product_input(f, RF_Q8_0, k, x, f->n);
     struct rf_matvec_segment segments[RF_MATVEC_SEGMENTS_MAX];
     for (uint32_t t0 = 0; t0 < f->n; t0 += RF_BATCH_MAX) {
         const uint32_t tile = f->n - t0 < RF_BATCH_MAX ? f->n - t0 : RF_BATCH_MAX;
@@ -289,6 +296,69 @@ static void products(struct rf_nemochonk_forward *f, const float *in, const stru
         }
         LAUNCH(f, rf_matvec_q8_0_segments(segments, count, k, in + (size_t)t0 * k, k, tile,
                                           f->stream));
+    }
+}
+
+static void products_q4_k(struct rf_nemochonk_forward *f, const float *x, const struct output *outs,
+                          uint32_t count)
+{
+    const uint32_t k = outs[0].w->k;
+    struct rf_q4_k_segment segments[RF_Q4_K_MAX_SEGMENTS];
+    if (gemm_product(f, outs[0].w)) {
+        LAUNCH(f, rf_to_f16(x, k, f->n, k, f->s.x16, k, f->stream));
+        for (uint32_t i = 0; i < count; i++) {
+            segments[i] = (struct rf_q4_k_segment){.weights = outs[i].w->data,
+                                                   .x16 = f->s.x16,
+                                                   .y = outs[i].y,
+                                                   .y_stride = outs[i].y_stride,
+                                                   .rows = outs[i].w->rows};
+        }
+        LAUNCH(f, rf_gemm_q4_k_segments(segments, count, k, f->n, f->stream));
+        return;
+    }
+    const float *in = product_input(f, RF_Q4_K, k, x, f->n);
+    for (uint32_t t0 = 0; t0 < f->n; t0 += RF_BATCH_MAX) {
+        const uint32_t tile = f->n - t0 < RF_BATCH_MAX ? f->n - t0 : RF_BATCH_MAX;
+        for (uint32_t i = 0; i < count; i++) {
+            segments[i] = (struct rf_q4_k_segment){.weights = outs[i].w->data,
+                                                   .x = in + (size_t)t0 * k,
+                                                   .y = outs[i].y + t0 * outs[i].y_stride,
+                                                   .x_stride = k,
+                                                   .y_stride = outs[i].y_stride,
+                                                   .rows = outs[i].w->rows};
+        }
+        LAUNCH(f, rf_matvec_q4_k_segments_tokens(segments, count, k, tile, f->stream));
+    }
+}
+
+/* Products of one unrounded input x, grouped by type: Q4_K segments (both matvec and prefill
+ * GEMM) and non-GEMM Q8_0 segments fuse into one launch per group, even when a layer mixes Q4_K
+ * projections with Q8_0 small matrices (e.g. alpha/beta or indexer). */
+static void products(struct rf_nemochonk_forward *f, const float *x, const struct output *outs,
+                     uint32_t count)
+{
+    struct output q8[RF_MATVEC_SEGMENTS_MAX];
+    struct output q4[RF_Q4_K_MAX_SEGMENTS];
+    uint32_t n_q8 = 0;
+    uint32_t n_q4 = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        const struct rf_weight *w = outs[i].w;
+        if (w->type == RF_Q8_0 && !gemm_product(f, w) && n_q8 < RF_MATVEC_SEGMENTS_MAX &&
+            (n_q8 == 0 || w->k == q8[0].w->k)) {
+            q8[n_q8++] = outs[i];
+        } else if (w->type == RF_Q4_K && n_q4 < RF_Q4_K_MAX_SEGMENTS &&
+                   (n_q4 == 0 || w->k == q4[0].w->k)) {
+            q4[n_q4++] = outs[i];
+        } else {
+            product_rounded(f, w, product_input(f, w->type, w->k, x, f->n), outs[i].y,
+                            outs[i].y_stride);
+        }
+    }
+    if (n_q4 > 0) {
+        products_q4_k(f, x, q4, n_q4);
+    }
+    if (n_q8 > 0) {
+        products_q8_0(f, x, q8, n_q8);
     }
 }
 
@@ -329,7 +399,6 @@ static void gdp(struct rf_nemochonk_forward *f, const struct rf_nemochonk_layer 
 {
     struct scratch *s = &f->s;
     const uint32_t channels = RF_NEMOCHONK_SSM_CHANNELS;
-    const float *in = product_input(f, RF_Q8_0, HIDDEN, s->x, f->n);
     const struct output outs[] = {
         {&y->q, s->qkv, channels},
         {&y->k, s->qkv + RF_NEMOCHONK_SSM_Q, channels},
@@ -338,7 +407,7 @@ static void gdp(struct rf_nemochonk_forward *f, const struct rf_nemochonk_layer 
         {&y->beta, s->gates + SSM_ALPHA, SSM_GATES},
         {&y->gate, s->gate, RF_NEMOCHONK_SSM_INNER},
     };
-    products(f, in, outs, sizeof outs / sizeof outs[0]);
+    products(f, s->x, outs, sizeof outs / sizeof outs[0]);
     LAUNCH(f, rf_nemochonk_conv(s->qkv, y->ssm_conv, ring(f, st->conv), channels, f->n, s->mixed,
                                 f->stream));
     LAUNCH(f, rf_nemochonk_delta(s->mixed, s->gates, s->gates + SSM_ALPHA, SSM_GATES, y->ssm_dt,
@@ -415,17 +484,12 @@ static void attention(struct rf_nemochonk_forward *f, const struct rf_nemochonk_
     float *v = k + dim;
     float *idx_k = k + (size_t)f->n * 2 * dim;
     float *idx_w = idx_k + (size_t)f->n * IDX_DIM;
-    const float *in = product_input(f, RF_Q8_0, HIDDEN, s->x, f->n);
     const struct output outs[5] = {
         {&y->q, s->qkv, ATTENTION},         {&y->k, k, (size_t)2 * dim},
         {&y->v, v, (size_t)2 * dim},        {&y->index_k, idx_k, IDX_DIM},
         {&y->index_proj, idx_w, IDX_HEADS},
     };
-    const bool fused_proj = sparse && y->index_proj.type == RF_Q8_0;
-    products(f, in, outs, fused_proj ? 5 : 4);
-    if (sparse && !fused_proj) {
-        product(f, &y->index_proj, s->x, idx_w);
-    }
+    products(f, s->x, outs, sparse ? 5 : 4);
     LAUNCH(f, rf_to_f16(k, (size_t)2 * dim, f->n, dim, st->k + at, dim, f->stream));
     LAUNCH(f, rf_to_f16(v, (size_t)2 * dim, f->n, dim, st->v + at, dim, f->stream));
     LAUNCH(f, rf_layer_norm(idx_k, y->index_k_norm, y->index_k_bias, f->n, IDX_DIM, f->m->norm_eps,
@@ -603,11 +667,11 @@ static void experts(struct rf_nemochonk_forward *f, const struct rf_nemochonk_la
     trace(f, "ffn_moe_out", layer, s->routed, latent, f->n);
 }
 
-/* Fused Q8_0 up + clamped ReLU^2 when not on GEMM; GEMM + separate relu2 for prefill. */
+/* Fused Q8_0 up + clamped ReLU^2 when Q8_0 and not on GEMM; product + relu2 otherwise. */
 static void up_relu2(struct rf_nemochonk_forward *f, const struct rf_weight *w, const float *x,
                      float *y)
 {
-    if (gemm_product(f, w)) {
+    if (gemm_product(f, w) || w->type != RF_Q8_0) {
         product(f, w, x, y);
         LAUNCH(f, rf_nemochonk_relu2(y, w->rows * f->n, RF_NEMOCHONK_RELU_CLAMP, f->stream));
         return;
@@ -673,7 +737,7 @@ static void moe(struct rf_nemochonk_forward *f, const struct rf_nemochonk_layer 
                           f->stream));
 
     up_relu2(f, &y->up, s->x, s->ff);
-    if (gemm_product(f, &y->down)) {
+    if (gemm_product(f, &y->down) || y->down.type != RF_Q8_0 || y->latent_up.type != RF_Q8_0) {
         product(f, &y->down, s->ff, s->extra);
         product(f, &y->latent_up, s->routed, s->out);
         LAUNCH(f, rf_add(s->extra, s->out, HIDDEN * n, s->out, f->stream));
@@ -755,7 +819,7 @@ static void block(struct rf_nemochonk_forward *f, int layer)
 static bool embed(struct rf_nemochonk_forward *f, const int32_t *tokens)
 {
     for (uint32_t t = 0; t < f->n; t++) {
-        if (!rf_dequantize_row(RF_Q8_0, f->m->token_embd, (size_t)tokens[t], HIDDEN,
+        if (!rf_dequantize_row(f->m->token_embd_type, f->m->token_embd, (size_t)tokens[t], HIDDEN,
                                f->host_embd)) {
             return false;
         }
@@ -791,7 +855,7 @@ static void embed_from_rows(struct rf_nemochonk_forward *f, const float *embd)
 static bool embed_rows(struct rf_nemochonk_forward *f, const int32_t *tokens, uint32_t n, float *y)
 {
     for (uint32_t t = 0; t < n; t++) {
-        if (!rf_dequantize_row(RF_Q8_0, f->m->token_embd, (size_t)tokens[t], HIDDEN,
+        if (!rf_dequantize_row(f->m->token_embd_type, f->m->token_embd, (size_t)tokens[t], HIDDEN,
                                f->host_wide + (size_t)t * HIDDEN)) {
             return false;
         }
@@ -897,7 +961,7 @@ static void mtp_pass(struct rf_nemochonk_forward *f, const int32_t *tokens, cons
                 .data = q->context_rows, .type = out.type, .rows = q->n_context, .k = out.k};
             const struct output outs[] = {{&out, s->logits, out.rows},
                                           {&context, s->logits + out.rows, context.rows}};
-            products(f, product_input(f, out.type, out.k, f->h_draft, 1), outs, 2);
+            products(f, f->h_draft, outs, 2);
         }
         trace(f, "result_output", -1, s->logits, out.rows, 1);
         const uint32_t n_rows = out.rows + q->n_context;

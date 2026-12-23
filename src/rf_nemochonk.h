@@ -137,10 +137,11 @@ struct rf_nemochonk_model {
     float expert_scale;
     bool bias_on_logits; /* the router's bias is added to the logits, not the scores */
 
-    const uint8_t *token_embd; /* host, in the mapping: Q8_0, VOCAB rows of HIDDEN */
-    const float *hc_head_read; /* STREAMS */
-    const float *output_norm;  /* HIDDEN */
-    struct rf_weight output;   /* Q8_0, HIDDEN -> VOCAB */
+    const uint8_t *token_embd;     /* host, in the mapping: VOCAB rows of HIDDEN */
+    enum rf_qtype token_embd_type; /* RF_Q8_0, RF_Q4_K or RF_Q6_K */
+    const float *hc_head_read;     /* STREAMS */
+    const float *output_norm;      /* HIDDEN */
+    struct rf_weight output;       /* Q8_0 / Q6_K / Q4_K, HIDDEN -> VOCAB */
     struct rf_nemochonk_layer layers[RF_NEMOCHONK_LAYERS];
     struct rf_nemochonk_mtp *mtp; /* rf_nemochonk_load_drafter's, or null */
 };
