@@ -15,7 +15,9 @@
 #include "rf_sample.h"
 #include "rf_server.h"
 #include "rf_sha256.h"
+#include "rf_spec.h"
 
+#include <pthread.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -106,6 +108,17 @@ struct server_hw_cache {
     double prev_cpu_time;
     double last_cpu_pct;
     bool has_cpu_pct;
+    double cpu_freq_checked;
+    double last_cpu_freq_mhz;
+    bool has_cpu_freq;
+    double nvme_checked;
+    int64_t last_nvme_temp;
+    bool has_nvme_temp;
+    bool bg_running;
+    bool bg_stop;
+    pthread_t bg_thread;
+    pthread_mutex_t bg_mu;
+    pthread_cond_t bg_cv;
     double kv_checked;
     uint32_t kv_files;
     uint64_t kv_bytes;
@@ -127,6 +140,8 @@ struct server_activity {
     uint32_t encode_total;
     uint32_t generated_tokens;
     double decode_started;
+    uint32_t spec_rounds;
+    uint32_t spec_accepted;
     bool drafted;
 };
 
@@ -238,6 +253,7 @@ struct generation {
     uint32_t n_reused;
     bool length;  /* ended by max_tokens or the context */
     bool drafted; /* greedy or sampled with the drafter */
+    struct rf_spec_stats spec_stats;
     double prompt_seconds;
     double generate_seconds;
 };
@@ -290,6 +306,8 @@ bool rf_srv_prepare_chat_multimodal(struct server *s, struct conn *c, const stru
                                     char *message, size_t message_size, int *status);
 
 /* Metrics & hardware telemetry (rf_server_metrics.c). */
+void rf_srv_metrics_start(struct server *s);
+void rf_srv_metrics_stop(struct server *s);
 void rf_srv_metrics_json(struct server *s, struct rf_buf *out);
 double rf_srv_metrics_interval(struct rf_http_span query);
 

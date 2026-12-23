@@ -19,6 +19,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -357,9 +358,19 @@ void rf_srv_timings_json(struct rf_buf *b, const struct generation *g)
                   "\"timings\":{\"cache_n\":%u,\"prompt_n\":%u,\"prompt_ms\":%.3f,"
                   "\"prompt_per_second\":%.3f,"
                   "\"predicted_n\":%u,\"predicted_ms\":%.3f,\"predicted_per_second\":%.3f,"
-                  "\"prefill_tok_s\":%.3f,\"decode_tok_s\":%.3f}",
+                  "\"prefill_tok_s\":%.3f,\"decode_tok_s\":%.3f",
                   g->n_reused, fresh, g->prompt_seconds * 1e3, prefill, g->n_generated,
                   g->generate_seconds * 1e3, generating, prefill, generating);
+    if (g->drafted && g->spec_stats.rounds > 0) {
+        const double tpr =
+            (double)(g->spec_stats.rounds + g->spec_stats.accepted) / (double)g->spec_stats.rounds;
+        rf_buf_printf(b,
+                      ",\"draft_rounds\":%u,\"draft_drafted\":%u,\"draft_accepted\":%u,"
+                      "\"draft_skipped\":%u,\"tokens_per_round\":%.2f",
+                      g->spec_stats.rounds, g->spec_stats.drafted, g->spec_stats.accepted,
+                      g->spec_stats.skipped, tpr);
+    }
+    rf_buf_append_char(b, '}');
 }
 
 void rf_srv_usage_json(struct rf_buf *b, const struct generation *g)
@@ -449,14 +460,25 @@ void rf_srv_log_generation(const char *kind, const struct generation *g, const c
         end = "the client left";
     }
     const long cache = g->s->cache != nullptr ? (long)(g->s->cache - g->s->m->caches) : -1;
+    const double tok_s =
+        g->generate_seconds > 0 ? (double)g->n_generated / g->generate_seconds : 0.0;
+    if (g->drafted && g->spec_stats.rounds > 0) {
+        const double tpr =
+            (double)(g->spec_stats.rounds + g->spec_stats.accepted) / (double)g->spec_stats.rounds;
+        rf_srv_say(
+            g->s,
+            "%s: cache %ld, %u prompt tokens (%u reused) in %.2f s, %u generated in %.2f s at %.1f "
+            "tok/s (drafted, %.2f tok/rd), %s",
+            kind, cache, g->n_prompt, g->n_reused, g->prompt_seconds, g->n_generated,
+            g->generate_seconds, tok_s, tpr, end);
+        return;
+    }
     rf_srv_say(
         g->s,
         "%s: cache %ld, %u prompt tokens (%u reused) in %.2f s, %u generated in %.2f s at %.1f "
         "tok/s%s, %s",
         kind, cache, g->n_prompt, g->n_reused, g->prompt_seconds, g->n_generated,
-        g->generate_seconds,
-        g->generate_seconds > 0 ? (double)g->n_generated / g->generate_seconds : 0.0,
-        g->drafted ? " (drafted)" : "", end);
+        g->generate_seconds, tok_s, g->drafted ? " (drafted)" : "", end);
 }
 
 /* Whether v is the string text. */
@@ -548,6 +570,7 @@ static void handle_models(const struct server *s, struct conn *c, bool keep_aliv
 }
 
 static bool load_model(struct server *s, struct model *m);
+static void unload_model(struct server *s, struct model *m);
 
 /* The model a request's "model" names (an id, or a file's name without .gguf; none, the
  * first), or null. */
@@ -691,16 +714,130 @@ static const char *chat_options(struct rf_json *req)
     return nullptr;
 }
 
+static void send_model_state(struct conn *c, const char *id, bool loaded, bool keep_alive)
+{
+    struct rf_buf b = {0};
+    rf_buf_append_str(&b, "{\"success\":true,\"model\":");
+    rf_json_write_string(&b, id, strlen(id));
+    rf_buf_printf(&b, ",\"loaded\":%s}", loaded ? "true" : "false");
+    rf_srv_send_response(c, 200, "application/json", &b, keep_alive);
+    rf_buf_free(&b);
+}
+
+static const struct rf_json *require_model_name(struct conn *c, const struct rf_json *req,
+                                                bool keep_alive)
+{
+    const struct rf_json *name = rf_json_get(req, "model");
+    if (name == nullptr || name->type != RF_JSON_STRING || name->length == 0) {
+        rf_srv_send_error(c, 400, "model must be a non-empty string", keep_alive);
+        return nullptr;
+    }
+    return name;
+}
+
+static void handle_model_load(struct server *s, struct conn *c, const struct rf_json *req,
+                              bool keep_alive)
+{
+    const struct rf_json *name = require_model_name(c, req, keep_alive);
+    if (name == nullptr) {
+        return;
+    }
+    struct model *m = named_model(s, name);
+    if (m == nullptr) {
+        not_served(s, c, name, keep_alive);
+        return;
+    }
+    s->cache = nullptr;
+    if (!m->loaded && !load_model(s, m)) {
+        char message[192];
+        (void)snprintf(message, sizeof message, "the model %s could not be loaded", m->id);
+        rf_srv_send_error(c, 503, message, keep_alive);
+        return;
+    }
+    m->used = ++s->clock;
+    send_model_state(c, m->id, true, keep_alive);
+}
+
+static void unload_all_models(struct server *s, struct conn *c, bool keep_alive)
+{
+    struct rf_buf b = {0};
+    rf_buf_append_str(&b, "{\"success\":true,\"unloaded\":[");
+    size_t count = 0;
+    for (size_t i = 0; i < s->o->n_models; i++) {
+        struct model *m = &s->models[i];
+        if (!m->loaded) {
+            continue;
+        }
+        unload_model(s, m);
+        rf_srv_say(s, "rifosh: %s unloaded", m->id);
+        if (count++ > 0) {
+            rf_buf_append_char(&b, ',');
+        }
+        rf_json_write_string(&b, m->id, strlen(m->id));
+    }
+    rf_buf_append_str(&b, "]}");
+    rf_srv_send_response(c, 200, "application/json", &b, keep_alive);
+    rf_buf_free(&b);
+}
+
+static void handle_model_unload(struct server *s, struct conn *c, const struct rf_json *req,
+                                bool keep_alive)
+{
+    const struct rf_json *name = require_model_name(c, req, keep_alive);
+    if (name == nullptr) {
+        return;
+    }
+    struct model *m = named_model(s, name);
+    if (m == nullptr) {
+        if (rf_srv_text_is(name, "all") || rf_srv_text_is(name, "*")) {
+            unload_all_models(s, c, keep_alive);
+            return;
+        }
+        not_served(s, c, name, keep_alive);
+        return;
+    }
+    if (m->loaded) {
+        unload_model(s, m);
+        rf_srv_say(s, "rifosh: %s unloaded", m->id);
+    }
+    send_model_state(c, m->id, false, keep_alive);
+}
+
+enum post_route {
+    POST_NONE,
+    POST_CHAT,
+    POST_COMPLETION,
+    POST_MESSAGES,
+    POST_MODEL_LOAD,
+    POST_MODEL_UNLOAD,
+};
+
+static enum post_route classify_post(struct rf_http_span path)
+{
+    if (rf_http_span_is(path, "/v1/chat/completions") ||
+        rf_http_span_is(path, "/chat/completions")) {
+        return POST_CHAT;
+    }
+    if (rf_http_span_is(path, "/v1/completions") || rf_http_span_is(path, "/completions")) {
+        return POST_COMPLETION;
+    }
+    if (rf_http_span_is(path, "/v1/messages") || rf_http_span_is(path, "/messages")) {
+        return POST_MESSAGES;
+    }
+    if (rf_http_span_is(path, "/v1/models/load") || rf_http_span_is(path, "/models/load")) {
+        return POST_MODEL_LOAD;
+    }
+    if (rf_http_span_is(path, "/v1/models/unload") || rf_http_span_is(path, "/models/unload")) {
+        return POST_MODEL_UNLOAD;
+    }
+    return POST_NONE;
+}
+
 static void handle_post(struct server *s, struct conn *c, const struct rf_http_request *req,
                         const char *body, bool *keep_alive)
 {
-    const bool chat = rf_http_span_is(req->path, "/v1/chat/completions") ||
-                      rf_http_span_is(req->path, "/chat/completions");
-    const bool completion =
-        rf_http_span_is(req->path, "/v1/completions") || rf_http_span_is(req->path, "/completions");
-    const bool messages =
-        rf_http_span_is(req->path, "/v1/messages") || rf_http_span_is(req->path, "/messages");
-    if (!chat && !completion && !messages) {
+    const enum post_route kind = classify_post(req->path);
+    if (kind == POST_NONE) {
         rf_srv_send_error(c, 404, "no such endpoint", *keep_alive);
         return;
     }
@@ -713,16 +850,20 @@ static void handle_post(struct server *s, struct conn *c, const struct rf_http_r
     const char *refused = nullptr;
     if (doc.root->type != RF_JSON_OBJECT) {
         refused = "the body must be a JSON object";
-    } else if (chat) {
+    } else if (kind == POST_CHAT) {
         refused = chat_options(doc.root);
     }
     if (refused != nullptr) {
         rf_srv_send_error(c, 400, refused, *keep_alive);
+    } else if (kind == POST_MODEL_LOAD) {
+        handle_model_load(s, c, doc.root, *keep_alive);
+    } else if (kind == POST_MODEL_UNLOAD) {
+        handle_model_unload(s, c, doc.root, *keep_alive);
     } else if (!choose_model(s, c, doc.root, *keep_alive)) {
         /* answered */
-    } else if (chat) {
+    } else if (kind == POST_CHAT) {
         rf_srv_handle_chat(s, c, doc.root, keep_alive);
-    } else if (messages) {
+    } else if (kind == POST_MESSAGES) {
         rf_srv_handle_messages(s, c, doc.root, keep_alive);
     } else {
         rf_srv_handle_completion(s, c, doc.root, keep_alive);
@@ -1094,7 +1235,7 @@ static void model_ids(struct model *m)
 }
 
 /* What the server keeps for a loaded model, and its engine, let go. */
-static void unload_model(const struct server *s, struct model *m)
+static void unload_model(struct server *s, struct model *m)
 {
     rf_srv_save_model_to_disk(s, m);
     rf_srv_clear_req_images(m);
@@ -1127,6 +1268,10 @@ static void unload_model(const struct server *s, struct model *m)
     m->seq = nullptr;
     m->logits = nullptr;
     m->loaded = false;
+    if (s->m == m) {
+        s->m = nullptr;
+        s->cache = nullptr;
+    }
 }
 
 static bool serve_others_once(struct server *s, int wake_fd, int timeout_ms);
@@ -1398,6 +1543,8 @@ static void admit(struct server *s, struct conn *conns, int listener)
     if (fd < 0) {
         return; /* a signal, or a connection that went away before it was taken */
     }
+    const int nodelay = 1;
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof nodelay);
     /* a free slot, or the one idle longest; never the one whose reply is generating */
     size_t slot = &conns[0] == s->busy ? 1 : 0;
     for (size_t i = 0; i < MAX_CONNECTIONS; i++) {
@@ -1671,9 +1818,11 @@ int rf_serve(const struct rf_serve_options *o)
     }
     s.conns = conns;
     s.listener = fd;
+    rf_srv_metrics_start(&s);
     while (!g_stopping) {
         serve_round(&s, conns, fd);
     }
+    rf_srv_metrics_stop(&s);
     for (size_t i = 0; i < MAX_CONNECTIONS; i++) {
         if (conns[i].fd >= 0) {
             drop(&conns[i]);

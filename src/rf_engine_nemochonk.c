@@ -207,6 +207,7 @@ const struct rf_engine_model rf_engine_nemochonk = {
     .p_min = RF_NEMOCHONK_SPEC_P_MIN,
     .n_draft_max = RF_NEMOCHONK_DRAFT_MAX,
     .default_min_p = 0.005f, /* Mistral's recommended min_p (omitted in published GGUFs) */
+    .prefill_step = PREFILL_TOKENS,
     .reasoning = {.supported_efforts = nemochonk_efforts,
                   .default_effort = "high",
                   .default_enabled = true,

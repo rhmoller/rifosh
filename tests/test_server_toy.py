@@ -1103,9 +1103,11 @@ def test_requests(binary, model):
         check(drafted[what] == plain[what] and drafted[what],
               f"with the drafter, the {what} answer is the plain one: " + repr(drafted[what])[:60])
     generations = [line for line in log.splitlines() if " generated in " in line]
-    check(generations and all("(drafted)" in line for line in generations),
+    draft_tag = re.compile(r"\(drafted(?:, [0-9.]+ tok/rd)?\)")
+    check(generations and all(draft_tag.search(line) for line in generations) and
+          any("tok/rd)" in line for line in generations),
           f"with the drafter every generation drafts, sampled or greedy ({len(generations)})")
-    check(not any("(drafted)" in line for line in plain_log.splitlines()), "and without it none")
+    check(not any("(drafted" in line for line in plain_log.splitlines()), "and without it none")
     lines = log.splitlines()
     stamped = re.compile(r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{3} ")
     unstamped = [line for line in lines if not stamped.match(line)]
@@ -1836,6 +1838,137 @@ def test_several_models(binary, model):
               "without a name, every model of the file: " + err.strip()[-80:])
 
 
+def test_model_load_unload(binary, model):
+    """POST /v1/models/load and /v1/models/unload (plus /models/load, /models/unload) load and
+    unload models explicitly, flush KV caches to --cache-dir on unload, support "all"/"*",
+    enforce --api-key and Origin checks, and reject invalid requests cleanly."""
+    with tempfile.TemporaryDirectory() as home:
+        for name in ("one", "two"):
+            shutil.copyfile(model, os.path.join(home, name + ".gguf"))
+        cache_dir = os.path.join(home, "kvcache")
+        config = os.path.join(home, "models.conf")
+        with open(config, "w") as f:
+            f.write("[a]\nmodel = one.gguf\ncontext = 256\nslots = 1\n"
+                    "[b]\nmodel = two.gguf\ncontext = 256\nslots = 1\n"
+                    "[big]\nmodel = one.gguf\ncontext = 100000\n")
+        env = {"RIFOSH_CONFIG": config, "RIFOSH_KVCACHE_MIN_TOKENS": "1"}
+
+        def loaded(s):
+            return {m["id"]: m["meta"]["loaded"] for m in s.get("/v1/models")["data"]}
+
+        def metrics_loaded(s):
+            return {m["id"]: m["loaded"] for m in s.get("/v1/metrics")["models"]}
+
+        s = Server(binary, free_port(), "a", None, env=env, context=None,
+                   args=["b", "big", "--cache-dir", cache_dir])
+        try:
+            check(loaded(s) == {"a": True, "b": False, "big": False},
+                  "starts with only first model loaded")
+
+            # Seed KV cache on model a, then unload it: KV state must flush to --cache-dir.
+            seed_msgs = [user(say("cached reply"))]
+            r1 = chat(s, seed_msgs, model="a")
+            check("choices" in r1 and message_of(r1).get("content") == "cached reply",
+                  "seed request on a succeeds: " + repr(r1))
+
+            st, r = s.post("/v1/models/unload", {"model": "a"})
+            check(st == 200 and r == {"success": True, "model": "a", "loaded": False} and
+                  loaded(s) == {"a": False, "b": False, "big": False} and
+                  metrics_loaded(s) == {"a": False, "b": False, "big": False},
+                  "unload a returns 200 and updates /v1/models + /v1/metrics: " + repr(r))
+
+            # Repeat unload is idempotent.
+            st, r = s.post("/models/unload", {"model": "a"})
+            check(st == 200 and r == {"success": True, "model": "a", "loaded": False},
+                  "repeat unload via /models/unload alias is idempotent: " + repr(r))
+
+            # Inference after unload reloads a and restores its persisted KV cache from disk.
+            follow_msgs = seed_msgs + [
+                {"role": "assistant", "content": "cached reply"},
+                user(say("after reload")),
+            ]
+            r2 = chat(s, follow_msgs, model="a")
+            check("choices" in r2 and message_of(r2).get("content") == "after reload" and
+                  cached(r2) > 0 and loaded(s)["a"],
+                  "request after unload reloads a and restores disk KV cache: " + repr(r2))
+
+            # Explicit load of b (via /v1/models/load) and idempotent repeat (via /models/load
+            # with file_id "two").
+            st, r = s.post("/v1/models/load", {"model": "b"})
+            check(st == 200 and r == {"success": True, "model": "b", "loaded": True} and
+                  loaded(s) == {"a": True, "b": True, "big": False},
+                  "load b returns 200 and marks loaded: " + repr(r))
+            st, r = s.post("/models/load", {"model": "two"})
+            check(st == 200 and r == {"success": True, "model": "b", "loaded": True},
+                  "repeat load via /models/load and file_id is idempotent: " + repr(r))
+
+            # Unload all via "all", then reload both and unload all via "*".
+            st, r = s.post("/v1/models/unload", {"model": "all"})
+            check(st == 200 and r == {"success": True, "unloaded": ["a", "b"]} and
+                  loaded(s) == {"a": False, "b": False, "big": False},
+                  'unload "all" unloads every loaded model: ' + repr(r))
+            st, r = s.post("/v1/models/unload", {"model": "*"})
+            check(st == 200 and r == {"success": True, "unloaded": []},
+                  'unload "*" when nothing is loaded returns empty list: ' + repr(r))
+            check(s.post("/v1/models/load", {"model": "a"})[0] == 200, "reload a")
+            st, r = s.post("/v1/models/unload", {"model": "*"})
+            check(st == 200 and r == {"success": True, "unloaded": ["a"]} and not loaded(s)["a"],
+                  'unload "*" unloads loaded models: ' + repr(r))
+
+            # Unloadable model returns 503.
+            st, r = s.post("/v1/models/load", {"model": "big"})
+            check(st == 503 and r["error"]["message"] == "the model big could not be loaded",
+                  "load failure returns 503: " + repr(r))
+
+            # Error cases: missing/empty/non-string model, non-object JSON, invalid JSON, unknown.
+            for path in ("/v1/models/load", "/v1/models/unload"):
+                for body, want_status, label in (
+                    ({}, 400, "empty object"),
+                    ({"model": ""}, 400, "empty model"),
+                    ({"model": 123}, 400, "numeric model"),
+                    (["a"], 400, "array body"),
+                    ({"model": "nope"}, 404, "unknown model"),
+                ):
+                    st, r = s.post(path, body)
+                    check(st == want_status and "error" in r,
+                          f"{path} {label} -> {want_status} (got {st}: {r})")
+                st, raw = s.request_raw(path, "{bad json")
+                check(st == 400 and "error" in json.loads(raw),
+                      f"{path} invalid JSON -> 400 (got {st})")
+        finally:
+            code, log = s.stop()
+        check(code == 0 and "rifosh: a unloaded" in log and "rifosh: b unloaded" in log,
+              "unload logs each unloaded model")
+
+        # Auth (--api-key) and Origin (without --cors) protection on load/unload.
+        s = Server(binary, free_port(), "a", None, env=env, context=None,
+                   args=["b", "--api-key", "topsecret"])
+        try:
+            for path, payload in (("/v1/models/unload", {"model": "a"}),
+                                  ("/v1/models/load", {"model": "b"})):
+                st, _ = s.post(path, payload)
+                check(st == 401, f"{path} without api key is 401 (got {st})")
+
+                def send_with(headers):
+                    req = urllib.request.Request(
+                        s.base + path, json.dumps(payload).encode(),
+                        {"content-type": "application/json", **headers}, method="POST")
+                    try:
+                        with urllib.request.urlopen(req, timeout=30) as resp:
+                            return resp.status, json.loads(resp.read().decode())
+                    except urllib.error.HTTPError as e:
+                        return e.code, json.loads(e.read().decode())
+
+                st_origin, _ = send_with({"Origin": "https://evil.example",
+                                          "Authorization": "Bearer topsecret"})
+                check(st_origin == 403, f"{path} with Origin and no --cors is 403 ({st_origin})")
+                st_ok, body_ok = send_with({"Authorization": "Bearer topsecret"})
+                check(st_ok == 200 and body_ok.get("success") is True,
+                      f"{path} with Bearer key succeeds ({st_ok}: {body_ok})")
+        finally:
+            s.stop()
+
+
 def test_failures(binary, model):
     test_failed_pass(binary, model, None)
     test_failed_pass(binary, model, model)
@@ -1845,6 +1978,7 @@ def test_failures(binary, model):
     test_starting(binary, model)
     test_named_models(binary, model)
     test_several_models(binary, model)
+    test_model_load_unload(binary, model)
 
 
 def test_request_during_a_generation(binary, model):
@@ -2287,6 +2421,13 @@ def test_timings(binary, model, draft):
         want = t[n] / (t[ms] / 1000)
         check(abs(t[rate] - want) <= 0.01 * want and t[other] == t[rate],
               f"{how}: {rate} is {n} over {ms} ({t[rate]:.1f}, {want:.1f})")
+    if draft:
+        check(t.get("draft_rounds", 0) > 0 and t.get("tokens_per_round", 0) >= 1.0 and
+              "draft_accepted" in t and "draft_drafted" in t and "draft_skipped" in t,
+              f"{how}: timings carry speculative draft stats ({t})")
+    else:
+        check("draft_rounds" not in t and "tokens_per_round" not in t,
+              f"{how}: plain timings omit draft stats ({t})")
     line = re.search(r"chat: cache 0, (\d+) prompt tokens \(0 reused\) in ([\d.]+) s, "
                      r"(\d+) generated in ([\d.]+) s at ([\d.]+) tok/s", log)
     check(line is not None and int(line.group(1)) == r["usage"]["prompt_tokens"] and

@@ -59,6 +59,8 @@ struct rf_engine_model {
     uint32_t n_draft_max;
     /* Recommended min_p when the GGUF omits general.sampling.min_p (0: none). */
     float default_min_p;
+    /* Preferred tokens per server prefill step (0: use server default PREFILL_STEP). */
+    uint32_t prefill_step;
     /* OpenRouter-style reasoning metadata exposed in /v1/models. */
     struct rf_engine_reasoning reasoning;
     /* Video template supported by this family's vision encoder (RF_VIDEO_NONE if still-only). */

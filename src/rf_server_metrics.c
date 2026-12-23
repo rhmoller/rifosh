@@ -12,6 +12,7 @@
 
 #include <dirent.h>
 #include <inttypes.h>
+#include <pthread.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -457,10 +458,15 @@ static void write_active_section(const struct server *s, double now, struct rf_b
                   ",\"elapsed_s\":%.2f,\"prompt_tokens\":%u,\"cached_tokens\":%u,"
                   "\"prefill_done\":%u,\"prefill_total\":%u,\"prefill_tok_s\":%.1f,"
                   "\"encode_done\":%u,\"encode_total\":%u,\"generated_tokens\":%u,"
-                  "\"decode_tok_s\":%.1f,\"drafted\":%s}",
+                  "\"decode_tok_s\":%.1f,\"drafted\":%s",
                   elapsed, a->prompt_tokens, a->cached_tokens, a->prefill_done, a->prefill_total,
                   prefill_tps, a->encode_done, a->encode_total, a->generated_tokens, decode_tps,
                   a->drafted ? "true" : "false");
+    if (a->drafted && a->spec_rounds > 0) {
+        const double tpr = (double)(a->spec_rounds + a->spec_accepted) / (double)a->spec_rounds;
+        rf_buf_printf(b, ",\"tokens_per_round\":%.2f", tpr);
+    }
+    rf_buf_append_char(b, '}');
 }
 
 static void write_model_entry(const struct model *m, struct rf_buf *b)
@@ -559,10 +565,17 @@ static void write_cpu_section(struct server_hw_cache *hw, double now, struct rf_
         field_sep(b, &first);
         rf_buf_printf(b, "\"temp_c\":%.1f", (double)temp / 1e3);
     }
-    double mhz = 0.0;
-    if (sample_cpu_freq_mhz(&mhz)) {
+    if (hw->cpu_freq_checked <= 0.0 || now - hw->cpu_freq_checked >= 2.0) {
+        double mhz = 0.0;
+        if (sample_cpu_freq_mhz(&mhz)) {
+            hw->last_cpu_freq_mhz = mhz;
+            hw->has_cpu_freq = true;
+        }
+        hw->cpu_freq_checked = now;
+    }
+    if (hw->has_cpu_freq) {
         field_sep(b, &first);
-        rf_buf_printf(b, "\"freq_mhz\":%.0f", mhz);
+        rf_buf_printf(b, "\"freq_mhz\":%.0f", hw->last_cpu_freq_mhz);
     }
     double load[3] = {0};
     if (sample_loadavg(load)) {
@@ -602,12 +615,106 @@ static void write_memory_section(struct rf_buf *b)
     rf_buf_append_char(b, '}');
 }
 
+/* Background NVMe temperature sampler: reading hwmon nvme temp issues a synchronous SMART
+ * admin command (~38 ms on Strix Halo), which would stall prefill/decode if done on the main
+ * server thread. Samples every 5 s off-thread and wakes immediately on server shutdown. */
+static void *nvme_sampler_worker(void *arg)
+{
+    struct server_hw_cache *hw = arg;
+    for (;;) {
+        int64_t temp = 0;
+        const bool ok = read_i64_file(hw->nvme_temp_path, &temp);
+        (void)pthread_mutex_lock(&hw->bg_mu);
+        if (ok) {
+            hw->last_nvme_temp = temp;
+            hw->has_nvme_temp = true;
+        }
+        if (hw->bg_stop) {
+            (void)pthread_mutex_unlock(&hw->bg_mu);
+            break;
+        }
+        struct timespec deadline = {0};
+        (void)clock_gettime(CLOCK_REALTIME, &deadline); // NOLINT(misc-include-cleaner)
+        deadline.tv_sec += 5;
+        (void)pthread_cond_timedwait(&hw->bg_cv, &hw->bg_mu, &deadline);
+        const bool stop_now = hw->bg_stop;
+        (void)pthread_mutex_unlock(&hw->bg_mu);
+        if (stop_now) {
+            break;
+        }
+    }
+    return nullptr;
+}
+
+void rf_srv_metrics_start(struct server *s)
+{
+    hw_probe_once(&s->hw);
+    if (s->hw.nvme_temp_path[0] == '\0' || s->hw.bg_running) {
+        return;
+    }
+    if (pthread_mutex_init(&s->hw.bg_mu, nullptr) != 0) {
+        return;
+    }
+    if (pthread_cond_init(&s->hw.bg_cv, nullptr) != 0) {
+        (void)pthread_mutex_destroy(&s->hw.bg_mu);
+        return;
+    }
+    s->hw.bg_stop = false;
+    if (pthread_create(&s->hw.bg_thread, nullptr, nvme_sampler_worker, &s->hw) != 0) {
+        (void)pthread_cond_destroy(&s->hw.bg_cv);
+        (void)pthread_mutex_destroy(&s->hw.bg_mu);
+        return;
+    }
+    s->hw.bg_running = true;
+}
+
+void rf_srv_metrics_stop(struct server *s)
+{
+    if (!s->hw.bg_running) {
+        return;
+    }
+    (void)pthread_mutex_lock(&s->hw.bg_mu);
+    s->hw.bg_stop = true;
+    (void)pthread_cond_signal(&s->hw.bg_cv);
+    (void)pthread_mutex_unlock(&s->hw.bg_mu);
+    (void)pthread_join(s->hw.bg_thread, nullptr);
+    (void)pthread_cond_destroy(&s->hw.bg_cv);
+    (void)pthread_mutex_destroy(&s->hw.bg_mu);
+    s->hw.bg_running = false;
+}
+
+static bool sample_nvme_temp(struct server *s, double now, int64_t *temp_out)
+{
+    if (s->hw.nvme_temp_path[0] == '\0') {
+        return false;
+    }
+    if (s->hw.bg_running) {
+        (void)pthread_mutex_lock(&s->hw.bg_mu);
+        const bool ok = s->hw.has_nvme_temp;
+        *temp_out = s->hw.last_nvme_temp;
+        (void)pthread_mutex_unlock(&s->hw.bg_mu);
+        return ok;
+    }
+    /* Single-connection / test path without background thread: sample only when idle, 10 s TTL. */
+    if (s->act.state == SRV_STATE_IDLE &&
+        (s->hw.nvme_checked <= 0.0 || now - s->hw.nvme_checked >= 10.0)) {
+        int64_t temp = 0;
+        if (read_i64_file(s->hw.nvme_temp_path, &temp)) {
+            s->hw.last_nvme_temp = temp;
+            s->hw.has_nvme_temp = true;
+        }
+        s->hw.nvme_checked = now;
+    }
+    *temp_out = s->hw.last_nvme_temp;
+    return s->hw.has_nvme_temp;
+}
+
 static void write_storage_section(struct server *s, double now, struct rf_buf *b)
 {
     rf_buf_append_str(b, "\"storage\":{");
     bool first = true;
     int64_t temp = 0;
-    if (s->hw.nvme_temp_path[0] != '\0' && read_i64_file(s->hw.nvme_temp_path, &temp)) {
+    if (sample_nvme_temp(s, now, &temp)) {
         field_sep(b, &first);
         rf_buf_printf(b, "\"nvme_temp_c\":%.1f", (double)temp / 1e3);
     }

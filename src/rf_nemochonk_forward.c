@@ -667,21 +667,27 @@ static void experts(struct rf_nemochonk_forward *f, const struct rf_nemochonk_la
     trace(f, "ffn_moe_out", layer, s->routed, latent, f->n);
 }
 
-/* Fused Q8_0 up + clamped ReLU^2 when Q8_0 and not on GEMM; product + relu2 otherwise. */
+/* Fused Q8_0 / Q4_K up + clamped ReLU^2 when not on GEMM; product + relu2 otherwise. */
 static void up_relu2(struct rf_nemochonk_forward *f, const struct rf_weight *w, const float *x,
                      float *y)
 {
-    if (gemm_product(f, w) || w->type != RF_Q8_0) {
+    if (gemm_product(f, w) || (w->type != RF_Q8_0 && w->type != RF_Q4_K)) {
         product(f, w, x, y);
         LAUNCH(f, rf_nemochonk_relu2(y, w->rows * f->n, RF_NEMOCHONK_RELU_CLAMP, f->stream));
         return;
     }
-    const float *in = product_input(f, RF_Q8_0, w->k, x, f->n);
+    const float *in = product_input(f, w->type, w->k, x, f->n);
     for (uint32_t t0 = 0; t0 < f->n; t0 += RF_BATCH_MAX) {
         const uint32_t tile = f->n - t0 < RF_BATCH_MAX ? f->n - t0 : RF_BATCH_MAX;
-        LAUNCH(f, rf_nemochonk_q8_0_relu2(w->data, w->rows, w->k, in + (size_t)t0 * w->k, w->k,
-                                          RF_NEMOCHONK_RELU_CLAMP, y + (size_t)t0 * w->rows,
-                                          w->rows, tile, f->stream));
+        if (w->type == RF_Q4_K) {
+            LAUNCH(f, rf_nemochonk_q4_k_relu2(w->data, w->rows, w->k, in + (size_t)t0 * w->k, w->k,
+                                              RF_NEMOCHONK_RELU_CLAMP, y + (size_t)t0 * w->rows,
+                                              w->rows, tile, f->stream));
+        } else {
+            LAUNCH(f, rf_nemochonk_q8_0_relu2(w->data, w->rows, w->k, in + (size_t)t0 * w->k, w->k,
+                                              RF_NEMOCHONK_RELU_CLAMP, y + (size_t)t0 * w->rows,
+                                              w->rows, tile, f->stream));
+        }
     }
 }
 
@@ -737,7 +743,10 @@ static void moe(struct rf_nemochonk_forward *f, const struct rf_nemochonk_layer 
                           f->stream));
 
     up_relu2(f, &y->up, s->x, s->ff);
-    if (gemm_product(f, &y->down) || y->down.type != RF_Q8_0 || y->latent_up.type != RF_Q8_0) {
+    const bool tail_q8 = y->down.type == RF_Q8_0 && y->latent_up.type == RF_Q8_0;
+    const bool tail_q4 =
+        y->down.type == RF_Q4_K && y->latent_up.type == RF_Q8_0 && !f->o.llama_rounding;
+    if (gemm_product(f, &y->down) || (!tail_q8 && !tail_q4)) {
         product(f, &y->down, s->ff, s->extra);
         product(f, &y->latent_up, s->routed, s->out);
         LAUNCH(f, rf_add(s->extra, s->out, HIDDEN * n, s->out, f->stream));
@@ -772,7 +781,11 @@ static void moe(struct rf_nemochonk_forward *f, const struct rf_nemochonk_layer 
             .hc_write = hc_ffn != nullptr ? hc_ffn->write : nullptr,
             .out = hc_ffn == nullptr ? s->out + (size_t)t0 * HIDDEN : nullptr,
         };
-        LAUNCH(f, rf_nemochonk_moe_tail(&tail, f->stream));
+        if (tail_q4) {
+            LAUNCH(f, rf_nemochonk_moe_tail_q4_k(&tail, f->stream));
+        } else {
+            LAUNCH(f, rf_nemochonk_moe_tail(&tail, f->stream));
+        }
     }
 }
 

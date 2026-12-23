@@ -266,6 +266,16 @@ rf_nemochonk_attention_sparse_prefill(const float *q, const uint16_t *k, const u
                                                  hipStream_t stream);
 
 /*
+ * Fused Q4_K matvec + clamped ReLU^2 epilogue for 1 to RF_BATCH_MAX tokens (hybrid-requant
+ * shared expert up and dense FFN up): bit-identical to rf_matvec_q4_k_segments_tokens followed
+ * by rf_nemochonk_relu2. k a multiple of 256; x 16-byte aligned.
+ */
+[[nodiscard]] hipError_t rf_nemochonk_q4_k_relu2(const uint8_t *weights, uint32_t rows, uint32_t k,
+                                                 const float *x, size_t x_stride, float limit,
+                                                 float *y, size_t y_stride, uint32_t tokens,
+                                                 hipStream_t stream);
+
+/*
  * Fused MoE tail for 1 to RF_BATCH_MAX tokens:
  *   update = down_w * shared_x + latent_w * routed_x
  * (both Q8_0, down_k and latent_k multiples of 32, inputs 16-byte aligned). When streams is not
@@ -290,6 +300,14 @@ struct rf_nemochonk_moe_tail_args {
 
 [[nodiscard]] hipError_t rf_nemochonk_moe_tail(const struct rf_nemochonk_moe_tail_args *a,
                                                hipStream_t stream);
+
+/*
+ * Hybrid-requant fused MoE tail for 1 to RF_BATCH_MAX tokens: down_w is Q4_K (down_k a multiple
+ * of 256) and latent_w is Q8_0 (latent_k a multiple of 32). Applies hc_write directly into
+ * streams when streams != nullptr, otherwise writes update to out.
+ */
+[[nodiscard]] hipError_t rf_nemochonk_moe_tail_q4_k(const struct rf_nemochonk_moe_tail_args *a,
+                                                    hipStream_t stream);
 
 #ifdef __cplusplus
 }

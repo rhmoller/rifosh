@@ -380,11 +380,33 @@ static void evict_to_budget(const char *dir, uint64_t max_bytes, const char *kee
 
 static bool ensure_dir(const char *dir)
 {
-    if (mkdir(dir, 0700) == 0 || errno == EEXIST) {
-        struct stat st = {0};
-        return stat(dir, &st) == 0 && S_ISDIR(st.st_mode);
+    if (dir == nullptr || dir[0] == '\0') {
+        return false;
     }
-    return false;
+    struct stat st = {0};
+    if (stat(dir, &st) == 0) {
+        return S_ISDIR(st.st_mode);
+    }
+    char buf[512];
+    const size_t len = strlen(dir);
+    if (len >= sizeof buf) {
+        return false;
+    }
+    memcpy(buf, dir, len + 1u);
+    for (size_t i = 1u; i < len; i++) {
+        if (buf[i] != '/' || buf[i - 1u] == '/') {
+            continue;
+        }
+        buf[i] = '\0';
+        if (mkdir(buf, 0700) != 0 && errno != EEXIST) {
+            return false;
+        }
+        buf[i] = '/';
+    }
+    if (mkdir(buf, 0700) != 0 && errno != EEXIST) {
+        return false;
+    }
+    return stat(buf, &st) == 0 && S_ISDIR(st.st_mode);
 }
 
 static void key_hex_for(const uint8_t model_fp[RF_SHA256_BYTES], const int32_t *tokens,

@@ -194,7 +194,9 @@ def test_inkling(binary):
           "sampled with a seed, the drafted answer is the plain one: " +
           repr(drafted_sample["text"][:60]))
     generations = [line for line in log.splitlines() if " generated in " in line]
-    check(generations and all("(drafted)" in line for line in generations),
+    draft_tag = re.compile(r"\(drafted(?:, [0-9.]+ tok/rd)?\)")
+    check(generations and all(draft_tag.search(line) for line in generations) and
+          any("tok/rd)" in line for line in generations),
           f"with the drafter every generation drafts, sampled or greedy ({len(generations)})")
     print(f"  Inkling sampled: {drafted_sample['tok_s']:.0f} tok/s drafted, "
           f"{plain_sample['tok_s']:.0f} plain")
@@ -349,7 +351,9 @@ def test_qwen4(binary):
           "Qwen4: sampled with a seed repeats identically under rejection sampling: " +
           repr(drafted_sample["text"][:60]))
     generations = [line for line in drafter_log.splitlines() if " generated in " in line]
-    check(generations and all("(drafted)" in line for line in generations),
+    draft_tag = re.compile(r"\(drafted(?:, [0-9.]+ tok/rd)?\)")
+    check(generations and all(draft_tag.search(line) for line in generations) and
+          any("tok/rd)" in line for line in generations),
           f"Qwen4: with the drafter every generation drafts, sampled or greedy ({len(generations)})")
     print(f"  Qwen4 decode: {drafted['timings'].get('decode_tok_s', 0):.0f} tok/s drafted, "
           f"{plain['timings'].get('decode_tok_s', 0):.0f} plain; sampled "

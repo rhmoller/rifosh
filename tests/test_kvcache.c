@@ -259,3 +259,38 @@ RF_TEST(lru_budget_eviction)
 
     remove_rfkv_dir(dir);
 }
+
+RF_TEST(nested_cache_dir_is_created)
+{
+    char root[256];
+    RF_REQUIRE(make_temp_dir(root));
+
+    char nested[320];
+    (void)snprintf(nested, sizeof nested, "%s/a/b/kv", root);
+    uint8_t fp[RF_SHA256_BYTES];
+    rf_kvcache_fingerprint("toy", "nested.gguf", nullptr, false, 0, false, fp);
+
+    const int32_t toks[] = {11, 22, 33};
+    const int32_t prompt[] = {11, 22, 33, 44};
+    uint8_t payload[32];
+    memset(payload, 0x77, sizeof payload);
+    struct blob b = {.pos = 3, .data = payload, .len = sizeof payload};
+    RF_REQUIRE(rf_kvcache_save(nested, 0, fp, toks, 3, nullptr, 0, save_blob, &b, nullptr));
+    RF_CHECK_UINT_EQ(count_rfkv_files(nested), 1u);
+
+    struct blob loaded = {0};
+    uint32_t restored = 0;
+    RF_REQUIRE(rf_kvcache_restore_best(nested, fp, prompt, 4, nullptr, 0, 0, load_blob, &loaded,
+                                       &restored));
+    RF_CHECK_UINT_EQ(restored, 3u);
+    RF_CHECK_MEM_EQ(loaded.data, payload, sizeof payload);
+    free(loaded.data);
+
+    remove_rfkv_dir(nested);
+    char mid[320];
+    (void)snprintf(mid, sizeof mid, "%s/a/b", root);
+    (void)rmdir(mid);
+    (void)snprintf(mid, sizeof mid, "%s/a", root);
+    (void)rmdir(mid);
+    (void)rmdir(root);
+}

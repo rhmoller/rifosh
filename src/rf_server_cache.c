@@ -31,6 +31,10 @@ static bool emit(void *ctx, int32_t token)
         s->act.decode_started = rf_srv_now();
     }
     s->act.generated_tokens = g->n_generated;
+    if (g->drafted) {
+        s->act.spec_rounds = g->spec_stats.rounds;
+        s->act.spec_accepted = g->spec_stats.accepted;
+    }
     if (rf_srv_stopping() || !rf_srv_between_tokens(s)) {
         return false;
     }
@@ -172,6 +176,8 @@ static void save_slot_to_disk(const struct server *s, struct model *m, uint32_t 
     if (ok) {
         rf_srv_say(s, "cache %u: saved %u tokens to disk (%.1f MiB in %.2f s)", slot, c->n,
                    (double)written / (1024.0 * 1024.0), rf_srv_now() - t0);
+    } else {
+        rf_srv_say(s, "cache %u: failed to save %u tokens to %s", slot, c->n, s->o->cache_dir);
     }
 }
 
@@ -212,6 +218,9 @@ static void save_prefix_to_disk(const struct server *s, struct model *m, uint32_
     if (ok) {
         rf_srv_say(s, "cache %u: saved checkpoint %u tokens to disk (%.1f MiB in %.2f s)", slot,
                    pos, (double)written / (1024.0 * 1024.0), rf_srv_now() - t0);
+    } else {
+        rf_srv_say(s, "cache %u: failed to save checkpoint %u tokens to %s", slot, pos,
+                   s->o->cache_dir);
     }
 }
 
@@ -651,10 +660,16 @@ static bool prefill_range(struct server *s, uint32_t from, uint32_t to, float *l
     return ok;
 }
 
+static uint32_t prefill_step_of(const struct model *m)
+{
+    return m->e.prefill_step > 0 ? m->e.prefill_step : PREFILL_STEP;
+}
+
 /* Next prefill step boundary from `from` toward `to` without splitting an image span. */
 static uint32_t prefill_step_end(const struct model *m, uint32_t from, uint32_t to)
 {
-    uint32_t end = to - from > PREFILL_STEP ? from + PREFILL_STEP : to;
+    const uint32_t step = prefill_step_of(m);
+    uint32_t end = to - from > step ? from + step : to;
     for (size_t i = 0; i < m->n_req_images; i++) {
         const struct image_span *sp = &m->req_images[i].span;
         if (sp->start < end && end < sp->start + sp->count) {
@@ -670,13 +685,14 @@ static bool client_stopped(struct server *s, const struct conn *c)
     return rf_srv_stopping() || !rf_srv_between_tokens(s) || (c != nullptr && c->gone);
 }
 
-/* The prompt from `from` to `to` into the sequence (to >= from), in steps of PREFILL_STEP so
- * that other requests are answered, a client that left stops it, and a stream gets progress.
+/* The prompt from `from` to `to` into the sequence (to >= from), in steps of prefill_step_of(m)
+ * so that other requests are answered, a client that left stops it, and a stream gets progress.
  * Never splits an image span across steps. False on an engine error; *stopped is true if the
  * client left or the server is stopping. */
 static bool prefill_to(struct generation *g, uint32_t from, uint32_t to, bool *stopped)
 {
     struct server *s = g->s;
+    const uint32_t step = prefill_step_of(s->m);
     while (from < to) {
         if (client_stopped(s, g->c)) {
             *stopped = true;
@@ -692,7 +708,7 @@ static bool prefill_to(struct generation *g, uint32_t from, uint32_t to, bool *s
         s->act.state = SRV_STATE_PREFILLING;
         s->act.prefill_done = from;
         s->act.prefill_seconds = g->prompt_seconds;
-        if (g->stream && g->c != nullptr && g->n_prompt - g->n_reused > PREFILL_STEP &&
+        if (g->stream && g->c != nullptr && g->n_prompt - g->n_reused > step &&
             from < g->n_prompt) {
             rf_srv_stream_prefill(g->c, from, g->n_prompt);
         }
@@ -814,11 +830,9 @@ static uint32_t save_points(struct generation *g, uint32_t from, bool *stopped)
     }
     enum rf_engine_snapshot turn_slot = RF_SNAPSHOT_REPLY;
     if (!*stopped && reply < g->n_prompt && reply > 0 && reply >= from &&
-        pick_turn_snap(&s->m->e, reply, &turn_slot)) {
-        if (!save_one(g, &from, reply, turn_slot, stopped)) {
-            return UINT32_MAX;
-        }
-        maybe_save_checkpoint(g, reply, *stopped);
+        pick_turn_snap(&s->m->e, reply, &turn_slot) &&
+        !save_one(g, &from, reply, turn_slot, stopped)) {
+        return UINT32_MAX;
     }
     return from;
 }
@@ -909,7 +923,7 @@ static double sampler_uniform(void *ctx)
 static bool speculate(struct generation *g, uint32_t from)
 {
     struct server *s = g->s;
-    struct rf_spec_stats stats;
+    g->spec_stats = (struct rf_spec_stats){0};
     const uint32_t steps = g->max_tokens; /* (rf_srv_generate() has cut it to the context) */
     const bool reject = g->sampler.p.temperature > 0.0f;
     const struct rf_spec_sampler sampler = {.pick = pick,
@@ -923,11 +937,12 @@ static bool speculate(struct generation *g, uint32_t from)
     const size_t n_prompt = g->n_prompt - from;
     rf_engine_set_lookup_history(&s->m->e, s->m->seq, g->n_prompt);
     const bool greedy = rf_sampler_greedy(&g->sampler) && g->constraint == nullptr;
-    const bool ok = greedy ? rf_engine_speculate(&s->m->e, prompt, n_prompt, steps, emit, g, &stats)
-                           : rf_engine_speculate_sampled(&s->m->e, prompt, n_prompt, steps,
-                                                         &sampler, emit, g, &stats);
-    g->prompt_seconds += stats.prompt_seconds;
-    g->generate_seconds = rf_srv_now() - start - stats.prompt_seconds;
+    const bool ok =
+        greedy ? rf_engine_speculate(&s->m->e, prompt, n_prompt, steps, emit, g, &g->spec_stats)
+               : rf_engine_speculate_sampled(&s->m->e, prompt, n_prompt, steps, &sampler, emit, g,
+                                             &g->spec_stats);
+    g->prompt_seconds += g->spec_stats.prompt_seconds;
+    g->generate_seconds = rf_srv_now() - start - g->spec_stats.prompt_seconds;
     return ok; /* (emit() has said whether the limit ended it, as for decode()) */
 }
 
@@ -1021,8 +1036,9 @@ bool rf_srv_generate(struct generation *g)
         }
         from = img_end;
     }
-    if (!stopped && g->n_prompt > from && g->n_prompt - from > PREFILL_STEP) {
-        const uint32_t tail = (g->n_prompt - from - 1) % PREFILL_STEP + 1;
+    const uint32_t step = prefill_step_of(s->m);
+    if (!stopped && g->n_prompt > from && g->n_prompt - from > step) {
+        const uint32_t tail = (g->n_prompt - from - 1) % step + 1;
         const uint32_t to = g->n_prompt - tail;
         if (!prefill_to(g, from, to, &stopped)) {
             s->act = (struct server_activity){.slot = -1};

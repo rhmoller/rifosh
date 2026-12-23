@@ -85,10 +85,11 @@ struct rf_engine {
     bool vision;    /* an mmproj is loaded: rf_engine_encode_image works */
     bool video;     /* mmproj loaded + family supports video: encode_video_pair works */
     enum rf_video_template video_template;
-    uint32_t vision_embd; /* floats per encoded image row (0 without vision) */
-    uint32_t sequences;   /* held at once: rf_engine_use's choice */
-    int32_t reply_header; /* the token that opens the model's turn in a chat prompt */
-    float default_min_p;  /* family fallback min_p when GGUF omits general.sampling.min_p */
+    uint32_t vision_embd;  /* floats per encoded image row (0 without vision) */
+    uint32_t sequences;    /* held at once: rf_engine_use's choice */
+    uint32_t prefill_step; /* preferred tokens per prefill step (0: server default) */
+    int32_t reply_header;  /* the token that opens the model's turn in a chat prompt */
+    float default_min_p;   /* family fallback min_p when GGUF omits general.sampling.min_p */
     struct rf_engine_reasoning reasoning;
     /* private */
     struct rf_engine_options o;

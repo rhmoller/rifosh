@@ -118,6 +118,7 @@ bool rf_engine_open(const struct rf_engine_model *const *families,
     if (e->default_min_p == 0.0f) {
         e->default_min_p = e->model->default_min_p;
     }
+    e->prefill_step = e->model->prefill_step;
     e->reasoning = e->model->reasoning;
     e->video_template = e->model->video_template;
     e->video =

@@ -1,6 +1,6 @@
 # Progress
 
-Last updated 2026-12-22.
+Last updated 2026-12-23.
 
 ## Goal
 
@@ -840,6 +840,16 @@ launches a token), is kept in [the entry](2026-12-11-architecture-leftovers.md#4
   sysfs+`/proc` telemetry (GPU busy/sclk/PPT watts/temp/VRAM/GTT, CPU busy/temp/freq/loadavg,
   RAM/RSS, NVMe temp) as both one-shot JSON and non-blocking SSE (`interval_ms=100..10000`),
   open without `--api-key` and respecting `--cors`.
+- **Botface session analysis fixes (telemetry stall, NVMe KV cache, NemoChonk prefill alignment,
+  fused Q4_K MoE tail, draft telemetry)**: moved the `38.5 ms` NVMe hwmon temp read to a 5 s
+  background thread + 2 s cpufreq cache (`GET /v1/metrics` `40.3 → 0.21 ms` median on host) and
+  set `TCP_NODELAY`; made `rf_kvcache`'s `ensure_dir()` recursive (`mkdir -p`), logged save
+  failures, and dropped the redundant pre-decode `reply` disk checkpoint save; aligned
+  `prefill_step` to the engine (`1536` for NemoChonk instead of `2048`); added fused
+  `rf_nemochonk_q4_k_relu2` and `rf_nemochonk_moe_tail_q4_k` kernels (`moe_tail_q4_t1`:
+  `2341 µs` / `199.3 GB/s`, `moe_tail_q4_t4`: `3319 µs` / `140.6 GB/s`; `nemochonk-q4k` decode
+  `49.2 tok/s` plain / `62.4 tok/s` MTP drafted); exposed `tokens_per_round` and draft stats in
+  `/v1/metrics`, `timings`, and server logs. [Entry](2026-12-23-session-analysis-fixes.md).
 
 ## Next
 

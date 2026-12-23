@@ -6,6 +6,7 @@
 
 #include "rf_gpu.h"
 #include "rf_half.h"
+#include "rf_kernels.h"
 #include "rf_nemochonk_ops.h"
 #include "rf_ops.h"
 #include "rf_test.h"
@@ -1722,6 +1723,154 @@ RF_TEST(q8_0_relu2_and_moe_tail_match_separate_ops)
     RF_CHECK(rf_nemochonk_q8_0_relu2(d_down_w, ROWS, 30, d_shared_x, 30, limit, d_y_got, ROWS, 1,
                                      nullptr) == hipErrorInvalidValue);
     RF_CHECK(rf_nemochonk_moe_tail(nullptr, nullptr) == hipErrorInvalidValue);
+
+    release(d_extra);
+    release(d_y_want);
+    release(d_y_got);
+    release(d_hc_write);
+    release(d_mix);
+    release(d_streams_want);
+    release(d_streams_got);
+    release(d_streams_init);
+    release(d_routed_x);
+    release(d_shared_x);
+    release(d_lat_w);
+    release(d_down_w);
+}
+
+static uint8_t *random_q4_k(uint32_t rows, uint32_t k, uint64_t seed)
+{
+    const size_t blocks = k / 256;
+    const size_t bytes = (size_t)rows * blocks * 144;
+    uint8_t *host = zalloc(bytes);
+    for (size_t r = 0; r < rows; r++) {
+        for (size_t b = 0; b < blocks; b++) {
+            uint8_t *blk = host + (r * blocks + b) * 144;
+            const uint16_t d = rf_float_to_half(random_float(&seed, 0.02f));
+            const uint16_t dmin = rf_float_to_half(random_float(&seed, 0.02f));
+            memcpy(blk, &d, 2);
+            memcpy(blk + 2, &dmin, 2);
+            for (size_t i = 4; i < 144; i++) {
+                blk[i] = (uint8_t)splitmix64(&seed);
+            }
+        }
+    }
+    uint8_t *dev = upload(host, bytes);
+    free(host);
+    return dev;
+}
+
+static double max_device_diff(const float *d_got, const float *d_want, size_t n)
+{
+    if (n == 0 || n > SIZE_MAX / sizeof(float)) {
+        return 0.0;
+    }
+    const size_t bytes = n * sizeof(float);
+    float *got = calloc(n, sizeof(float));
+    float *want = calloc(n, sizeof(float));
+    double worst = 1e9;
+    if (got != nullptr && want != nullptr && download(got, d_got, bytes) &&
+        download(want, d_want, bytes)) {
+        worst = 0.0;
+        for (size_t i = 0; i < n; i++) {
+            const double d = fabs((double)got[i] - (double)want[i]);
+            worst = d > worst || isnan(d) ? d : worst;
+        }
+    }
+    free(want);
+    free(got);
+    return worst;
+}
+
+/* Fused Q4_K + clamped ReLU^2 matches separate ops bit-for-bit, and hybrid Q4_K/Q8_0 MoE tail
+ * (down + latent_up + add + optional hc_write) matches separate ops across T = 1, 3, 4, 5, 8. */
+RF_TEST(q4_k_relu2_and_moe_tail_q4_k_match_separate_ops)
+{
+    require_gpu();
+    enum : uint32_t {
+        ROWS = 307,
+        DOWN_K = 512,
+        LATENT_K = 96,
+        STREAMS = 3,
+    };
+    const float limit = 16.0f;
+    uint8_t *d_down_w = random_q4_k(ROWS, DOWN_K, 8001);
+    uint8_t *d_lat_w = random_q8_0(ROWS, LATENT_K, 8002);
+    float *d_shared_x = random_device((size_t)RF_BATCH_MAX * DOWN_K, 8003, 1.5f);
+    float *d_routed_x = random_device((size_t)RF_BATCH_MAX * LATENT_K, 8004, 1.5f);
+    float *d_streams_init = random_device((size_t)RF_BATCH_MAX * ROWS * STREAMS, 8005, 1.0f);
+    float *d_streams_got = upload(nullptr, (size_t)RF_BATCH_MAX * ROWS * STREAMS * sizeof(float));
+    float *d_streams_want = upload(nullptr, (size_t)RF_BATCH_MAX * ROWS * STREAMS * sizeof(float));
+    uint16_t h_mix[STREAMS * STREAMS];
+    uint64_t seed = 8006;
+    for (size_t i = 0; i < (size_t)STREAMS * STREAMS; i++) {
+        h_mix[i] = rf_float_to_half(random_float(&seed, 1.0f));
+    }
+    uint16_t *d_mix = upload(h_mix, sizeof h_mix);
+    float *d_hc_write = random_device(STREAMS, 8007, 1.0f);
+    float *d_y_got = upload(nullptr, (size_t)RF_BATCH_MAX * ROWS * sizeof(float));
+    float *d_y_want = upload(nullptr, (size_t)RF_BATCH_MAX * ROWS * sizeof(float));
+    float *d_extra = upload(nullptr, (size_t)RF_BATCH_MAX * ROWS * sizeof(float));
+
+    const uint32_t counts[] = {1, 3, 4, 5, RF_BATCH_MAX};
+    for (size_t ci = 0; ci < sizeof counts / sizeof counts[0]; ci++) {
+        const uint32_t tokens = counts[ci];
+        /* 1) rf_nemochonk_q4_k_relu2 vs rf_matvec_q4_k_segments_tokens + rf_nemochonk_relu2 */
+        RF_REQUIRE(RF_HIP_CHECK(rf_nemochonk_q4_k_relu2(d_down_w, ROWS, DOWN_K, d_shared_x, DOWN_K,
+                                                        limit, d_y_got, ROWS, tokens, nullptr)));
+        const struct rf_q4_k_segment seg = {
+            .weights = d_down_w, .x = d_shared_x, .y = d_y_want, .rows = ROWS, .y_stride = ROWS};
+        RF_REQUIRE(RF_HIP_CHECK(rf_matvec_q4_k_segments_tokens(&seg, 1, DOWN_K, tokens, nullptr)));
+        RF_REQUIRE(RF_HIP_CHECK(rf_nemochonk_relu2(d_y_want, ROWS * tokens, limit, nullptr)));
+        RF_CHECK(same_bytes(d_y_got, d_y_want, (size_t)tokens * ROWS * sizeof(float)));
+
+        /* 2) rf_nemochonk_moe_tail_q4_k without hc_write (MTP path) */
+        const struct rf_nemochonk_moe_tail_args mtp_tail = {.down_w = d_down_w,
+                                                            .shared_x = d_shared_x,
+                                                            .down_k = DOWN_K,
+                                                            .latent_w = d_lat_w,
+                                                            .routed_x = d_routed_x,
+                                                            .latent_k = LATENT_K,
+                                                            .rows = ROWS,
+                                                            .tokens = tokens,
+                                                            .out = d_y_got};
+        RF_REQUIRE(RF_HIP_CHECK(rf_nemochonk_moe_tail_q4_k(&mtp_tail, nullptr)));
+        const struct rf_q4_k_segment dseg = {
+            .weights = d_down_w, .x = d_shared_x, .y = d_extra, .rows = ROWS, .y_stride = ROWS};
+        RF_REQUIRE(RF_HIP_CHECK(rf_matvec_q4_k_segments_tokens(&dseg, 1, DOWN_K, tokens, nullptr)));
+        RF_REQUIRE(RF_HIP_CHECK(rf_matvec_q8_0_tokens(d_lat_w, ROWS, LATENT_K, d_routed_x, LATENT_K,
+                                                      d_y_want, ROWS, tokens, nullptr)));
+        RF_REQUIRE(RF_HIP_CHECK(rf_add(d_extra, d_y_want, ROWS * tokens, d_y_want, nullptr)));
+        RF_CHECK(max_device_diff(d_y_got, d_y_want, (size_t)tokens * ROWS) < 1e-4);
+
+        /* 3) rf_nemochonk_moe_tail_q4_k with hc_write directly into streams (trunk path) */
+        const size_t sbytes = (size_t)tokens * ROWS * STREAMS * sizeof(float);
+        RF_REQUIRE(RF_HIP_CHECK(
+            hipMemcpy(d_streams_got, d_streams_init, sbytes, hipMemcpyDeviceToDevice)));
+        RF_REQUIRE(RF_HIP_CHECK(
+            hipMemcpy(d_streams_want, d_streams_init, sbytes, hipMemcpyDeviceToDevice)));
+        const struct rf_nemochonk_moe_tail_args trunk_tail = {.down_w = d_down_w,
+                                                              .shared_x = d_shared_x,
+                                                              .down_k = DOWN_K,
+                                                              .latent_w = d_lat_w,
+                                                              .routed_x = d_routed_x,
+                                                              .latent_k = LATENT_K,
+                                                              .rows = ROWS,
+                                                              .tokens = tokens,
+                                                              .streams = d_streams_got,
+                                                              .hc_mix = d_mix,
+                                                              .hc_write = d_hc_write};
+        RF_REQUIRE(RF_HIP_CHECK(rf_nemochonk_moe_tail_q4_k(&trunk_tail, nullptr)));
+        RF_REQUIRE(RF_HIP_CHECK(rf_nemochonk_hc_write(d_streams_want, d_mix, d_hc_write, d_y_want,
+                                                      ROWS * tokens, nullptr)));
+        RF_CHECK(max_device_diff(d_streams_got, d_streams_want, (size_t)tokens * ROWS * STREAMS) <
+                 1e-4);
+    }
+
+    /* Bad arguments rejected. */
+    RF_CHECK(rf_nemochonk_q4_k_relu2(d_down_w, ROWS, 128, d_shared_x, 128, limit, d_y_got, ROWS, 1,
+                                     nullptr) == hipErrorInvalidValue);
+    RF_CHECK(rf_nemochonk_moe_tail_q4_k(nullptr, nullptr) == hipErrorInvalidValue);
 
     release(d_extra);
     release(d_y_want);
