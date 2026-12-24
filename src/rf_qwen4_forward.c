@@ -578,8 +578,26 @@ static void deltanet(struct rf_qwen4_forward *f, int il)
     const struct rf_qwen4_layer *y = &f->m->layers[il];
     struct scratch *s = &f->s;
     if (y->exl3_qkv.trellis != nullptr) {
-        exl3_linear_run(f, &y->exl3_qkv, s->mixed, s->qkvz, SSM_QKVZ);
-        exl3_linear_run(f, &y->exl3_z, s->mixed, s->qkvz + RF_QWEN4_SSM_QKV, SSM_QKVZ);
+        if (y->exl3_qkv.bits == y->exl3_z.bits && y->exl3_qkv.half_bit == y->exl3_z.half_bit &&
+            y->exl3_qkv.cb == y->exl3_z.cb) {
+            const size_t xh_step = (size_t)f->n * HIDDEN;
+            uint16_t *xh0 = s->x16;
+            uint16_t *xh1 = xh0 + xh_step;
+            const struct rf_exl3_had_seg hsegs[2] = {
+                {.x_f32 = s->mixed, .x_stride = HIDDEN, .suh = y->exl3_qkv.suh, .xh = xh0},
+                {.x_f32 = s->mixed, .x_stride = HIDDEN, .suh = y->exl3_z.suh, .xh = xh1},
+            };
+            const struct rf_exl3_linear_seg lsegs[2] = {
+                {.w = &y->exl3_qkv, .xh = xh0, .y = s->qkvz, .y_stride = SSM_QKVZ},
+                {.w = &y->exl3_z, .xh = xh1, .y = s->qkvz + RF_QWEN4_SSM_QKV, .y_stride = SSM_QKVZ},
+            };
+            const bool inv = (f->o.drafter || f->o.rewind) && f->n <= BATCH;
+            LAUNCH(f, rf_exl3_had128_in_multi(hsegs, 2, HIDDEN, f->n, f->stream));
+            LAUNCH(f, rf_exl3_linear_segments(lsegs, 2, f->n, inv, nullptr, f->stream));
+        } else {
+            exl3_linear_run(f, &y->exl3_qkv, s->mixed, s->qkvz, SSM_QKVZ);
+            exl3_linear_run(f, &y->exl3_z, s->mixed, s->qkvz + RF_QWEN4_SSM_QKV, SSM_QKVZ);
+        }
     } else {
         product(f, &y->qkv_gate, s->mixed, s->qkvz);
     }
@@ -803,9 +821,31 @@ static void attention_inputs(struct rf_qwen4_forward *f, int il)
     struct scratch *s = &f->s;
     const uint32_t dim = RF_QWEN4_HEAD_DIM;
     if (y->exl3_q.trellis != nullptr) {
-        exl3_linear_run(f, &y->exl3_q, s->mixed, s->q_full, 0);
-        exl3_linear_run(f, &y->exl3_k, s->mixed, s->k, 0);
-        exl3_linear_run(f, &y->exl3_v, s->mixed, s->v, 0);
+        if (y->exl3_q.bits == y->exl3_k.bits && y->exl3_q.bits == y->exl3_v.bits &&
+            y->exl3_q.half_bit == y->exl3_k.half_bit && y->exl3_q.half_bit == y->exl3_v.half_bit &&
+            y->exl3_q.cb == y->exl3_k.cb && y->exl3_q.cb == y->exl3_v.cb) {
+            const size_t xh_step = (size_t)f->n * HIDDEN;
+            uint16_t *xh0 = s->x16;
+            uint16_t *xh1 = xh0 + xh_step;
+            uint16_t *xh2 = xh1 + xh_step;
+            const struct rf_exl3_had_seg hsegs[3] = {
+                {.x_f32 = s->mixed, .x_stride = HIDDEN, .suh = y->exl3_q.suh, .xh = xh0},
+                {.x_f32 = s->mixed, .x_stride = HIDDEN, .suh = y->exl3_k.suh, .xh = xh1},
+                {.x_f32 = s->mixed, .x_stride = HIDDEN, .suh = y->exl3_v.suh, .xh = xh2},
+            };
+            const struct rf_exl3_linear_seg lsegs[3] = {
+                {.w = &y->exl3_q, .xh = xh0, .y = s->q_full, .y_stride = 0},
+                {.w = &y->exl3_k, .xh = xh1, .y = s->k, .y_stride = 0},
+                {.w = &y->exl3_v, .xh = xh2, .y = s->v, .y_stride = 0},
+            };
+            const bool inv = (f->o.drafter || f->o.rewind) && f->n <= BATCH;
+            LAUNCH(f, rf_exl3_had128_in_multi(hsegs, 3, HIDDEN, f->n, f->stream));
+            LAUNCH(f, rf_exl3_linear_segments(lsegs, 3, f->n, inv, nullptr, f->stream));
+        } else {
+            exl3_linear_run(f, &y->exl3_q, s->mixed, s->q_full, 0);
+            exl3_linear_run(f, &y->exl3_k, s->mixed, s->k, 0);
+            exl3_linear_run(f, &y->exl3_v, s->mixed, s->v, 0);
+        }
     } else {
         product(f, &y->q, s->mixed, s->q_full);
         product(f, &y->k, s->mixed, s->k);
@@ -964,6 +1004,10 @@ static void moe_exl3(struct rf_qwen4_forward *f, const struct rf_qwen4_layer *y)
         LAUNCH(f, rf_gemm_f32((const float *)(const void *)y->router.data, RF_QWEN4_EXPERTS,
                               y->shared_router, HIDDEN, s->mixed, n, s->logits, s->s_router,
                               f->stream));
+    } else if (y->router_bf16 != nullptr) {
+        LAUNCH(f, rf_qwen4_router_bf16(y->router_bf16, RF_QWEN4_EXPERTS,
+                                       y->router_bf16 + (size_t)RF_QWEN4_EXPERTS * HIDDEN, HIDDEN,
+                                       s->mixed, n, s->logits, s->s_router, f->stream));
     } else {
         LAUNCH(f, rf_qwen4_router((const float *)(const void *)y->router.data, RF_QWEN4_EXPERTS,
                                   y->shared_router, HIDDEN, s->mixed, n, s->logits, s->s_router,
@@ -973,28 +1017,54 @@ static void moe_exl3(struct rf_qwen4_forward *f, const struct rf_qwen4_layer *y)
                              f->stream));
 
     /* Shared expert (EXL3 dense) */
-    exl3_linear_run(f, &y->exl3_shared_gate, s->mixed, s->s_gate, 0);
-    exl3_linear_run(f, &y->exl3_shared_up, s->mixed, s->s_up, 0);
-    LAUNCH(f, rf_silu_mul(s->s_gate, s->s_up, n * RF_QWEN4_SHARED_FF, s->s_act, f->stream));
-    exl3_linear_run(f, &y->exl3_shared_down, s->s_act, s->s_down, 0);
+    const bool inv = (f->o.drafter || f->o.rewind) && n <= BATCH;
+    if (y->exl3_shared_gate.bits == y->exl3_shared_up.bits &&
+        y->exl3_shared_gate.half_bit == y->exl3_shared_up.half_bit &&
+        y->exl3_shared_gate.cb == y->exl3_shared_up.cb) {
+        const size_t xh_step = (size_t)n * HIDDEN;
+        uint16_t *xh_g = s->x16;
+        uint16_t *xh_u = xh_g + xh_step;
+        const struct rf_exl3_had_seg hsegs[2] = {
+            {.x_f32 = s->mixed, .x_stride = HIDDEN, .suh = y->exl3_shared_gate.suh, .xh = xh_g},
+            {.x_f32 = s->mixed, .x_stride = HIDDEN, .suh = y->exl3_shared_up.suh, .xh = xh_u},
+        };
+        const struct rf_exl3_linear_seg lsegs[2] = {
+            {.w = &y->exl3_shared_gate, .xh = xh_g, .y = s->s_gate, .y_stride = 0},
+            {.w = &y->exl3_shared_up, .xh = xh_u, .y = s->s_up, .y_stride = 0},
+        };
+        bool sh_had_done = true;
+        LAUNCH(f, rf_exl3_had128_in_multi(hsegs, 2, HIDDEN, n, f->stream));
+        LAUNCH(f, rf_exl3_linear_segments(lsegs, 2, n, inv, &sh_had_done, f->stream));
+        LAUNCH(f, rf_exl3_swiglu_had128_in(
+                      s->s_gate, s->s_up, sh_had_done ? nullptr : y->exl3_shared_gate.svh,
+                      sh_had_done ? nullptr : y->exl3_shared_up.svh, y->exl3_shared_down.suh,
+                      RF_QWEN4_SHARED_FF, n, s->x16, f->stream));
+        LAUNCH(f, rf_exl3_linear(&y->exl3_shared_down, s->x16, n, s->s_down, 0, nullptr, 0, inv,
+                                 f->stream));
+    } else {
+        exl3_linear_run(f, &y->exl3_shared_gate, s->mixed, s->s_gate, 0);
+        exl3_linear_run(f, &y->exl3_shared_up, s->mixed, s->s_up, 0);
+        LAUNCH(f, rf_silu_mul(s->s_gate, s->s_up, n * RF_QWEN4_SHARED_FF, s->s_act, f->stream));
+        exl3_linear_run(f, &y->exl3_shared_down, s->s_act, s->s_down, 0);
+    }
 
     /* Routed experts (EXL3 MoE) */
-    LAUNCH(f, rf_exl3_moe_had128_in(s->mixed, nullptr, HIDDEN, y->exl3_moe_gate.suh, s->ids, HIDDEN,
-                                    picks, USED, s->exl3_moe_xh_g, f->stream));
-    LAUNCH(f, rf_exl3_moe_had128_in(s->mixed, nullptr, HIDDEN, y->exl3_moe_up.suh, s->ids, HIDDEN,
-                                    picks, USED, s->exl3_moe_xh_u, f->stream));
+    LAUNCH(f, rf_exl3_moe_had128_in_dual(s->mixed, nullptr, HIDDEN, y->exl3_moe_gate.suh,
+                                         y->exl3_moe_up.suh, s->ids, HIDDEN, picks, USED,
+                                         s->exl3_moe_xh_g, s->exl3_moe_xh_u, f->stream));
     if (n > BATCH) {
         LAUNCH(f, rf_moe_sort(s->ids, picks, RF_QWEN4_EXPERTS, s->sorted, f->stream));
-        uint32_t max_tiles = picks / RF_MOE_TILE + RF_QWEN4_EXPERTS;
+        LAUNCH(f, rf_exl3_moe_pack64(s->sorted, f->stream));
+        uint32_t max_tiles = picks / 64U + RF_QWEN4_EXPERTS;
         if (max_tiles > RF_MOE_MAX_TILES) {
             max_tiles = RF_MOE_MAX_TILES;
         }
-        LAUNCH(f, rf_exl3_moe_gemm(&y->exl3_moe_gate, s->exl3_moe_xh_g, s->sorted, max_tiles,
-                                   s->e_gate, f->stream));
-        LAUNCH(f, rf_exl3_moe_gemm(&y->exl3_moe_up, s->exl3_moe_xh_u, s->sorted, max_tiles, s->e_up,
-                                   f->stream));
-        LAUNCH(f, rf_exl3_moe_swiglu_had128_in(s->e_gate, s->e_up, 0.0f, 0.0f, y->exl3_moe_down.suh,
-                                               s->ids, FF, picks, s->e_act16, f->stream));
+        LAUNCH(f, rf_exl3_moe_gemm_dual(&y->exl3_moe_gate, &y->exl3_moe_up, s->exl3_moe_xh_g,
+                                        s->exl3_moe_xh_u, s->sorted, max_tiles, s->e_gate, s->e_up,
+                                        f->stream));
+        LAUNCH(f, rf_exl3_moe_swiglu_had128_in(s->e_gate, s->e_up, nullptr, nullptr, 0.0f, 0.0f,
+                                               y->exl3_moe_down.suh, s->ids, FF, picks, s->e_act16,
+                                               f->stream));
         LAUNCH(f, rf_exl3_moe_gemm(&y->exl3_moe_down, s->e_act16, s->sorted, max_tiles, s->e_down,
                                    f->stream));
     } else {
@@ -1003,12 +1073,14 @@ static void moe_exl3(struct rf_qwen4_forward *f, const struct rf_qwen4_layer *y)
             LAUNCH(f, rf_moe_group(s->ids, picks, s->groups, f->stream));
         }
         const struct rf_moe_groups *grp = use_groups ? s->groups : nullptr;
-        LAUNCH(f, rf_exl3_moe_matvec(&y->exl3_moe_gate, s->exl3_moe_xh_g, s->ids, grp, picks,
-                                     s->e_gate, f->stream));
-        LAUNCH(f, rf_exl3_moe_matvec(&y->exl3_moe_up, s->exl3_moe_xh_u, s->ids, grp, picks, s->e_up,
-                                     f->stream));
-        LAUNCH(f, rf_exl3_moe_swiglu_had128_in(s->e_gate, s->e_up, 0.0f, 0.0f, y->exl3_moe_down.suh,
-                                               s->ids, FF, picks, s->e_act16, f->stream));
+        bool moe_had_done = true;
+        LAUNCH(f, rf_exl3_moe_matvec_dual(&y->exl3_moe_gate, &y->exl3_moe_up, s->exl3_moe_xh_g,
+                                          s->exl3_moe_xh_u, s->ids, grp, picks, s->e_gate, s->e_up,
+                                          &moe_had_done, f->stream));
+        LAUNCH(f, rf_exl3_moe_swiglu_had128_in(
+                      s->e_gate, s->e_up, moe_had_done ? nullptr : y->exl3_moe_gate.svh,
+                      moe_had_done ? nullptr : y->exl3_moe_up.svh, 0.0f, 0.0f, y->exl3_moe_down.suh,
+                      s->ids, FF, picks, s->e_act16, f->stream));
         LAUNCH(f, rf_exl3_moe_matvec(&y->exl3_moe_down, s->e_act16, s->ids, grp, picks, s->e_down,
                                      f->stream));
     }

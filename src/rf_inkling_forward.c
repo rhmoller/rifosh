@@ -835,6 +835,47 @@ static void prep_whole(struct rf_inkling_forward *f, const struct rf_inkling_lay
     }
 }
 
+static void attention_proj_exl3(struct rf_inkling_forward *f, const struct rf_inkling_layer *layer,
+                                const struct view normed[3], float *q, float *rel, float *gate,
+                                float *k, float *v)
+{
+    const struct rf_exl3_weight *ws[5] = {&layer->exl3_q, &layer->exl3_rel, &layer->exl3_gate,
+                                          &layer->exl3_k, &layer->exl3_v};
+    const struct view xs[5] = {normed[0], normed[0], normed[0], normed[1], normed[2]};
+    float *ys[5] = {q, rel, gate, k, v};
+    bool same_rate = true;
+    for (int s = 1; s < 5; s++) {
+        same_rate = same_rate && ws[s]->bits == ws[0]->bits && ws[s]->half_bit == ws[0]->half_bit &&
+                    ws[s]->cb == ws[0]->cb;
+    }
+    if (!same_rate) {
+        for (int s = 0; s < 5; s++) {
+            exl3_linear_run(f, ws[s], xs[s], ys[s]);
+        }
+        return;
+    }
+    const size_t xh_step = (size_t)f->n * RF_INKLING_HIDDEN;
+    uint16_t *xh_all = (uint16_t *)(void *)scratch(f, (5U * xh_step + 1U) / 2U);
+    struct rf_exl3_had_seg hsegs[5];
+    struct rf_exl3_linear_seg lsegs[5];
+    for (int s = 0; s < 5; s++) {
+        uint16_t *xh = xh_all + (size_t)s * xh_step;
+        const bool use_f16 = xs[s].p16 != nullptr;
+        hsegs[s] = (struct rf_exl3_had_seg){
+            .x_f32 = use_f16 ? nullptr : xs[s].p,
+            .x_f16 = use_f16 ? xs[s].p16 : nullptr,
+            .x_stride = use_f16 ? RF_INKLING_HIDDEN : xs[s].stride,
+            .suh = ws[s]->suh,
+            .xh = xh,
+        };
+        lsegs[s] =
+            (struct rf_exl3_linear_seg){.w = ws[s], .xh = xh, .y = ys[s], .y_stride = ws[s]->rows};
+    }
+    const bool inv = (f->o.features || f->o.batch_invariant) && f->n <= RF_BATCH_MAX;
+    LAUNCH(f, rf_exl3_had128_in_multi(hsegs, 5, RF_INKLING_HIDDEN, f->n, f->stream));
+    LAUNCH(f, rf_exl3_linear_segments(lsegs, 5, f->n, inv, nullptr, f->stream));
+}
+
 /* Attention of a visit, from its normalized inputs to attn_out. */
 static float *attention(struct rf_inkling_forward *f, const struct rf_inkling_layer *layer,
                         int slot, const struct view normed[3], const float *tau)
@@ -849,12 +890,8 @@ static float *attention(struct rf_inkling_forward *f, const struct rf_inkling_la
     float *k_taps = nullptr;
     float *v_taps = nullptr;
     if (f->m->is_exl3) {
-        exl3_linear_run(f, &layer->exl3_q, normed[0], q);
-        exl3_linear_run(f, &layer->exl3_rel, normed[0], rel);
+        attention_proj_exl3(f, layer, normed, q, rel, gate, k, v);
         matvec(f, &layer->sink, normed[0], sink);
-        exl3_linear_run(f, &layer->exl3_gate, normed[0], gate);
-        exl3_linear_run(f, &layer->exl3_k, normed[1], k);
-        exl3_linear_run(f, &layer->exl3_v, normed[2], v);
         if (layer->global) {
             k_taps = scratch(f, n * RF_INKLING_CONV * RF_INKLING_HEADS_KV);
             v_taps = scratch(f, n * RF_INKLING_CONV * RF_INKLING_HEADS_KV);
@@ -973,18 +1010,17 @@ static void experts_tile_exl3(struct rf_inkling_forward *f, const struct rf_inkl
         (uint16_t *)(void *)scratch(f, ((size_t)picks * RF_INKLING_EXPERT_FF + 1U) / 2U);
     float *picked = scratch(f, (size_t)picks * RF_INKLING_HIDDEN);
 
-    LAUNCH(f, rf_exl3_moe_had128_in(x, nullptr, RF_INKLING_HIDDEN, layer->exl3_moe_gate.suh, f->ids,
-                                    RF_INKLING_HIDDEN, picks, RF_INKLING_EXPERTS_USED, xh_g,
-                                    f->stream));
-    LAUNCH(f, rf_exl3_moe_had128_in(x, nullptr, RF_INKLING_HIDDEN, layer->exl3_moe_up.suh, f->ids,
-                                    RF_INKLING_HIDDEN, picks, RF_INKLING_EXPERTS_USED, xh_u,
-                                    f->stream));
+    LAUNCH(f, rf_exl3_moe_had128_in_dual(x, nullptr, RF_INKLING_HIDDEN, layer->exl3_moe_gate.suh,
+                                         layer->exl3_moe_up.suh, f->ids, RF_INKLING_HIDDEN, picks,
+                                         RF_INKLING_EXPERTS_USED, xh_g, xh_u, f->stream));
     const struct rf_moe_groups *grp = use_groups ? f->groups : nullptr;
-    LAUNCH(f, rf_exl3_moe_matvec(&layer->exl3_moe_gate, xh_g, f->ids, grp, picks, gate, f->stream));
-    LAUNCH(f, rf_exl3_moe_matvec(&layer->exl3_moe_up, xh_u, f->ids, grp, picks, up, f->stream));
-    LAUNCH(f, rf_exl3_moe_swiglu_had128_in(gate, up, m->situ_beta, m->situ_linear_beta,
-                                           layer->exl3_moe_down.suh, f->ids, RF_INKLING_EXPERT_FF,
-                                           picks, xh_d, f->stream));
+    bool had_done = true;
+    LAUNCH(f, rf_exl3_moe_matvec_dual(&layer->exl3_moe_gate, &layer->exl3_moe_up, xh_g, xh_u,
+                                      f->ids, grp, picks, gate, up, &had_done, f->stream));
+    LAUNCH(f, rf_exl3_moe_swiglu_had128_in(
+                  gate, up, had_done ? nullptr : layer->exl3_moe_gate.svh,
+                  had_done ? nullptr : layer->exl3_moe_up.svh, m->situ_beta, m->situ_linear_beta,
+                  layer->exl3_moe_down.suh, f->ids, RF_INKLING_EXPERT_FF, picks, xh_d, f->stream));
     LAUNCH(f,
            rf_exl3_moe_matvec(&layer->exl3_moe_down, xh_d, f->ids, grp, picks, picked, f->stream));
     if (deferred != nullptr) {
@@ -1113,7 +1149,8 @@ static void experts_prefill(struct rf_inkling_forward *f, const struct rf_inklin
     LAUNCH(f, rf_moe_sort(f->ids, picks, RF_INKLING_EXPERTS, f->sorted, f->stream));
     if (m->is_exl3) {
         const size_t situ_count = (size_t)picks * RF_INKLING_EXPERT_FF;
-        uint32_t max_tiles = picks / RF_MOE_TILE + RF_INKLING_EXPERTS;
+        LAUNCH(f, rf_exl3_moe_pack64(f->sorted, f->stream));
+        uint32_t max_tiles = picks / 64U + RF_INKLING_EXPERTS;
         if (max_tiles > RF_MOE_MAX_TILES) {
             max_tiles = RF_MOE_MAX_TILES;
         }
@@ -1127,18 +1164,16 @@ static void experts_prefill(struct rf_inkling_forward *f, const struct rf_inklin
             (uint16_t *)(void *)scratch(f, ((size_t)picks * RF_INKLING_EXPERT_FF + 1U) / 2U);
         float *picked = scratch(f, (size_t)picks * RF_INKLING_HIDDEN);
 
-        LAUNCH(f, rf_exl3_moe_had128_in(x16 != nullptr ? nullptr : x, x16, RF_INKLING_HIDDEN,
-                                        layer->exl3_moe_gate.suh, f->ids, RF_INKLING_HIDDEN, picks,
-                                        RF_INKLING_EXPERTS_USED, xh_g, f->stream));
-        LAUNCH(f, rf_exl3_moe_had128_in(x16 != nullptr ? nullptr : x, x16, RF_INKLING_HIDDEN,
-                                        layer->exl3_moe_up.suh, f->ids, RF_INKLING_HIDDEN, picks,
-                                        RF_INKLING_EXPERTS_USED, xh_u, f->stream));
-        LAUNCH(f, rf_exl3_moe_gemm(&layer->exl3_moe_gate, xh_g, f->sorted, max_tiles, gate,
-                                   f->stream));
-        LAUNCH(f, rf_exl3_moe_gemm(&layer->exl3_moe_up, xh_u, f->sorted, max_tiles, up, f->stream));
-        LAUNCH(f, rf_exl3_moe_swiglu_had128_in(gate, up, m->situ_beta, m->situ_linear_beta,
-                                               layer->exl3_moe_down.suh, f->ids,
-                                               RF_INKLING_EXPERT_FF, picks, xh_d, f->stream));
+        LAUNCH(f, rf_exl3_moe_had128_in_dual(x16 != nullptr ? nullptr : x, x16, RF_INKLING_HIDDEN,
+                                             layer->exl3_moe_gate.suh, layer->exl3_moe_up.suh,
+                                             f->ids, RF_INKLING_HIDDEN, picks,
+                                             RF_INKLING_EXPERTS_USED, xh_g, xh_u, f->stream));
+        LAUNCH(f, rf_exl3_moe_gemm_dual(&layer->exl3_moe_gate, &layer->exl3_moe_up, xh_g, xh_u,
+                                        f->sorted, max_tiles, gate, up, f->stream));
+        LAUNCH(f,
+               rf_exl3_moe_swiglu_had128_in(gate, up, nullptr, nullptr, m->situ_beta,
+                                            m->situ_linear_beta, layer->exl3_moe_down.suh, f->ids,
+                                            RF_INKLING_EXPERT_FF, picks, xh_d, f->stream));
         LAUNCH(f, rf_exl3_moe_gemm(&layer->exl3_moe_down, xh_d, f->sorted, max_tiles, picked,
                                    f->stream));
         LAUNCH(f, rf_moe_weighted_sum(picked, f->expert_weights, RF_INKLING_EXPERTS_USED,

@@ -244,6 +244,43 @@ void rf_muse_forward_linear(struct rf_muse_forward *f, const struct rf_muse_weig
     }
 }
 
+static bool project_qkvg_exl3(struct rf_muse_forward *f, const struct rf_muse_layer *ly, uint32_t n,
+                              bool use_f32)
+{
+    if (!ly->wq.is_exl3 || !ly->wk.is_exl3 || !ly->wv.is_exl3 || !ly->wgate.is_exl3 ||
+        ly->wq.exl3.bits != ly->wk.exl3.bits || ly->wq.exl3.bits != ly->wv.exl3.bits ||
+        ly->wq.exl3.bits != ly->wgate.exl3.bits || ly->wq.exl3.half_bit != ly->wk.exl3.half_bit ||
+        ly->wq.exl3.half_bit != ly->wv.exl3.half_bit ||
+        ly->wq.exl3.half_bit != ly->wgate.exl3.half_bit || ly->wq.exl3.cb != ly->wk.exl3.cb ||
+        ly->wq.exl3.cb != ly->wv.exl3.cb || ly->wq.exl3.cb != ly->wgate.exl3.cb) {
+        return false;
+    }
+    struct muse_scratch *s = &f->s;
+    const float *x = use_f32 ? s->xn : nullptr;
+    const uint16_t *x16 = use_f32 ? nullptr : s->xn16;
+    const size_t xh_step = (size_t)n * MUSE_HIDDEN;
+    uint16_t *xh0 = s->exl3_xh;
+    uint16_t *xh1 = xh0 + xh_step;
+    uint16_t *xh2 = xh1 + xh_step;
+    uint16_t *xh3 = xh2 + xh_step;
+    const struct rf_exl3_had_seg hsegs[4] = {
+        {.x_f32 = x, .x_f16 = x16, .x_stride = MUSE_HIDDEN, .suh = ly->wq.exl3.suh, .xh = xh0},
+        {.x_f32 = x, .x_f16 = x16, .x_stride = MUSE_HIDDEN, .suh = ly->wk.exl3.suh, .xh = xh1},
+        {.x_f32 = x, .x_f16 = x16, .x_stride = MUSE_HIDDEN, .suh = ly->wv.exl3.suh, .xh = xh2},
+        {.x_f32 = x, .x_f16 = x16, .x_stride = MUSE_HIDDEN, .suh = ly->wgate.exl3.suh, .xh = xh3},
+    };
+    const struct rf_exl3_linear_seg lsegs[4] = {
+        {.w = &ly->wq.exl3, .xh = xh0, .y = s->q, .y_stride = MUSE_Q},
+        {.w = &ly->wk.exl3, .xh = xh1, .y = s->k, .y_stride = MUSE_KV},
+        {.w = &ly->wv.exl3, .xh = xh2, .y = s->v, .y_stride = MUSE_KV},
+        {.w = &ly->wgate.exl3, .xh = xh3, .y = s->gate, .y_stride = MUSE_Q},
+    };
+    const bool batch_inv = (f->o.rewind || f->o.drafter) && n <= MUSE_BATCH;
+    MUSE_LAUNCH(f, rf_exl3_had128_in_multi(hsegs, 4, MUSE_HIDDEN, n, f->stream));
+    MUSE_LAUNCH(f, rf_exl3_linear_segments(lsegs, 4, n, batch_inv, nullptr, f->stream));
+    return true;
+}
+
 /* Fused Q + K + V + Gate projection when all 4 share weight type (common case: all NVFP4/Q4_K). */
 static void project_qkvg(struct rf_muse_forward *f, const struct rf_muse_layer *ly, uint32_t n,
                          bool use_f32)
@@ -274,21 +311,26 @@ static void project_qkvg(struct rf_muse_forward *f, const struct rf_muse_layer *
          .scale = ly->wgate.scale},
     };
 
-    if (same && !ly->wq.is_exl3 && !muse_use_ref(f)) {
-        if (n == 1 && !f->o.rewind && !f->o.drafter && t0 == RF_NVFP4) {
-            MUSE_LAUNCH(f, rf_matvec_nvfp4_segments(segs, 4, MUSE_HIDDEN, s->xn, MUSE_HIDDEN, 1,
-                                                    f->stream));
+    if (same && !muse_use_ref(f)) {
+        if (project_qkvg_exl3(f, ly, n, use_f32)) {
             return;
         }
-        if (n <= MUSE_BATCH) {
-            MUSE_LAUNCH(f, rf_gemm_wmma16_segments(t0, segs, 4, MUSE_HIDDEN, s->xn16, MUSE_HIDDEN,
-                                                   n, f->stream));
-            return;
-        }
-        if (t0 == RF_NVFP4) {
-            MUSE_LAUNCH(f, rf_gemm_nvfp4_segments(segs, 4, MUSE_HIDDEN, s->xn16, MUSE_HIDDEN, n,
-                                                  f->stream));
-            return;
+        if (!ly->wq.is_exl3) {
+            if (n == 1 && !f->o.rewind && !f->o.drafter && t0 == RF_NVFP4) {
+                MUSE_LAUNCH(f, rf_matvec_nvfp4_segments(segs, 4, MUSE_HIDDEN, s->xn, MUSE_HIDDEN, 1,
+                                                        f->stream));
+                return;
+            }
+            if (n <= MUSE_BATCH) {
+                MUSE_LAUNCH(f, rf_gemm_wmma16_segments(t0, segs, 4, MUSE_HIDDEN, s->xn16,
+                                                       MUSE_HIDDEN, n, f->stream));
+                return;
+            }
+            if (t0 == RF_NVFP4) {
+                MUSE_LAUNCH(f, rf_gemm_nvfp4_segments(segs, 4, MUSE_HIDDEN, s->xn16, MUSE_HIDDEN, n,
+                                                      f->stream));
+                return;
+            }
         }
     }
 
@@ -433,6 +475,41 @@ static void run_layer_ffn(struct rf_muse_forward *f, const struct rf_muse_layer 
     const bool use_f32 = ref || plain_nvfp4_t1;
     const float *x = use_f32 ? s->xn : nullptr;
     const uint16_t *x16 = use_f32 ? nullptr : s->xn16;
+    if (!ref && ly->ffn_gate.is_exl3 && ly->ffn_up.is_exl3 && ly->ffn_down.is_exl3 &&
+        ly->ffn_gate.exl3.bits == ly->ffn_up.exl3.bits &&
+        ly->ffn_gate.exl3.half_bit == ly->ffn_up.exl3.half_bit &&
+        ly->ffn_gate.exl3.cb == ly->ffn_up.exl3.cb) {
+        const size_t xh_step = (size_t)n * MUSE_HIDDEN;
+        uint16_t *xh_g = s->exl3_xh;
+        uint16_t *xh_u = xh_g + xh_step;
+        const struct rf_exl3_had_seg hsegs[2] = {
+            {.x_f32 = x,
+             .x_f16 = x16,
+             .x_stride = MUSE_HIDDEN,
+             .suh = ly->ffn_gate.exl3.suh,
+             .xh = xh_g},
+            {.x_f32 = x,
+             .x_f16 = x16,
+             .x_stride = MUSE_HIDDEN,
+             .suh = ly->ffn_up.exl3.suh,
+             .xh = xh_u},
+        };
+        const struct rf_exl3_linear_seg lsegs[2] = {
+            {.w = &ly->ffn_gate.exl3, .xh = xh_g, .y = s->ff_gate, .y_stride = MUSE_FF},
+            {.w = &ly->ffn_up.exl3, .xh = xh_u, .y = s->ff_up, .y_stride = MUSE_FF},
+        };
+        const bool batch_inv = (f->o.rewind || f->o.drafter) && n <= MUSE_BATCH;
+        bool had_done = true;
+        MUSE_LAUNCH(f, rf_exl3_had128_in_multi(hsegs, 2, MUSE_HIDDEN, n, f->stream));
+        MUSE_LAUNCH(f, rf_exl3_linear_segments(lsegs, 2, n, batch_inv, &had_done, f->stream));
+        MUSE_LAUNCH(f, rf_exl3_swiglu_had128_in(
+                           s->ff_gate, s->ff_up, had_done ? nullptr : ly->ffn_gate.exl3.svh,
+                           had_done ? nullptr : ly->ffn_up.exl3.svh, ly->ffn_down.exl3.suh, MUSE_FF,
+                           n, s->exl3_xh, f->stream));
+        MUSE_LAUNCH(f, rf_exl3_linear(&ly->ffn_down.exl3, s->exl3_xh, n, s->sub_out, MUSE_HIDDEN,
+                                      nullptr, 0, batch_inv, f->stream));
+        return;
+    }
     rf_muse_forward_linear(f, &ly->ffn_gate, x, x16, n, s->ff_gate, nullptr, 0);
     rf_muse_forward_linear(f, &ly->ffn_up, x, x16, n, s->ff_up, nullptr, 0);
     MUSE_LAUNCH(f, rf_silu_mul(s->ff_gate, s->ff_up, n * MUSE_FF, s->ff_act, f->stream));

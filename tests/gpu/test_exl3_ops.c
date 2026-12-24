@@ -652,17 +652,15 @@ RF_TEST(exl3_moe_decode_grouped_sorted_and_swiglu_match_cpu)
         ok && rf_moe_group(d_ids, PICKS, d_groups, nullptr) == hipSuccess &&
         rf_moe_group(d_ids, N_USED, d_groups1, nullptr) == hipSuccess &&
         rf_moe_sort(d_ids, PICKS, E, d_sorted, nullptr) == hipSuccess &&
-        rf_exl3_moe_had128_in(d_x, nullptr, 0, d_gsuh, d_ids, K, PICKS, N_USED, d_xhg, nullptr) ==
-            hipSuccess &&
-        rf_exl3_moe_had128_in(d_x, nullptr, 0, d_usuh, d_ids, K, PICKS, N_USED, d_xhu, nullptr) ==
-            hipSuccess &&
+        rf_exl3_moe_had128_in_dual(d_x, nullptr, 0, d_gsuh, d_usuh, d_ids, K, PICKS, N_USED, d_xhg,
+                                   d_xhu, nullptr) == hipSuccess &&
         rf_exl3_moe_matvec(&w_gate, d_xhg, d_ids, nullptr, PICKS, d_g_dec, nullptr) == hipSuccess &&
         rf_exl3_moe_matvec(&w_gate, d_xhg, d_ids, d_groups, PICKS, d_g_grp, nullptr) ==
             hipSuccess &&
         rf_exl3_moe_gemm(&w_gate, d_xhg, d_sorted, PICKS, d_g_gemm, nullptr) == hipSuccess &&
         rf_exl3_moe_matvec(&w_up, d_xhu, d_ids, nullptr, PICKS, d_u_dec, nullptr) == hipSuccess &&
-        rf_exl3_moe_swiglu_had128_in(d_g_dec, d_u_dec, gate_cap, up_cap, d_dsuh, d_ids, FF, PICKS,
-                                     d_xhd, nullptr) == hipSuccess &&
+        rf_exl3_moe_swiglu_had128_in(d_g_dec, d_u_dec, nullptr, nullptr, gate_cap, up_cap, d_dsuh,
+                                     d_ids, FF, PICKS, d_xhd, nullptr) == hipSuccess &&
         rf_exl3_moe_matvec(&w_down, d_xhd, d_ids, nullptr, PICKS, d_dn_dec, nullptr) ==
             hipSuccess &&
         rf_exl3_moe_matvec(&w_down, d_xhd, d_ids, d_groups, PICKS, d_dn_grp, nullptr) ==
@@ -750,4 +748,475 @@ RF_TEST(exl3_moe_decode_grouped_sorted_and_swiglu_match_cpu)
     free(h_dn_t);
     free(h_up_t);
     free(h_gate_t);
+}
+
+static uint32_t test_lcg(uint32_t *s)
+{
+    *s = *s * 1664525U + 1013904223U;
+    return *s;
+}
+
+static void test_fill_signs(uint16_t *dst, size_t n, uint32_t *s)
+{
+    for (size_t i = 0; i < n; i++) {
+        const uint32_t v = test_lcg(s);
+        const float x = ((v & 1U) != 0 ? -1.0f : 1.0f) * (0.5f + 0.02f * (float)(i & 15U));
+        dst[i] = rf_float_to_half(x);
+    }
+}
+
+static void test_fill_f32(float *dst, size_t n, float scale, uint32_t *s)
+{
+    for (size_t i = 0; i < n; i++) {
+        const int v = (int)((test_lcg(s) >> 16) % 201U) - 100;
+        dst[i] = (float)v * 0.005f * scale;
+    }
+}
+
+RF_TEST(exl3_gpu_segments_and_swiglu)
+{
+    if (!rf_gpu_available()) {
+        RF_SKIP("no GPU");
+    }
+
+    /* Multi-segment dense had128_in + linear_segments (split-K skip_had_out) +
+     * fused rf_exl3_swiglu_had128_in, verified against CPU reference and T=1 bit-invariance. */
+    enum {
+        K = 256,
+        FF = 256,
+        TOK = 4
+    };
+    const uint8_t bits = 3;
+    const bool half_bit = true;
+    const uint32_t tile_u16 = rf_exl3_tile_u16(bits, half_bit);
+    const size_t n_u16 = (size_t)(K / 16U) * (FF / 16U) * tile_u16;
+    uint16_t *ht_g = malloc(n_u16 * sizeof *ht_g);
+    uint16_t *ht_u = malloc(n_u16 * sizeof *ht_u);
+    uint16_t *ht_d = malloc(n_u16 * sizeof *ht_d);
+    uint16_t h_suh_g[K];
+    uint16_t h_svh_g[FF];
+    uint16_t h_suh_u[K];
+    uint16_t h_svh_u[FF];
+    uint16_t h_suh_d[FF];
+    uint16_t h_svh_d[K];
+    float h_x[TOK * K];
+    RF_CHECK(ht_g != nullptr && ht_u != nullptr && ht_d != nullptr);
+    if (ht_g == nullptr || ht_u == nullptr || ht_d == nullptr) {
+        free(ht_g);
+        free(ht_u);
+        free(ht_d);
+        return;
+    }
+    uint32_t rng = 0x51a2b3c4U;
+    for (size_t i = 0; i < n_u16; i++) {
+        ht_g[i] = (uint16_t)(test_lcg(&rng) >> 16);
+        ht_u[i] = (uint16_t)(test_lcg(&rng) >> 16);
+        ht_d[i] = (uint16_t)(test_lcg(&rng) >> 16);
+    }
+    test_fill_signs(h_suh_g, K, &rng);
+    test_fill_signs(h_svh_g, FF, &rng);
+    test_fill_signs(h_suh_u, K, &rng);
+    test_fill_signs(h_svh_u, FF, &rng);
+    test_fill_signs(h_suh_d, FF, &rng);
+    test_fill_signs(h_svh_d, K, &rng);
+    test_fill_f32(h_x, (size_t)TOK * K, 1.0f, &rng);
+
+    const struct rf_exl3_weight wg_ref = {.trellis = ht_g,
+                                          .suh = h_suh_g,
+                                          .svh = h_svh_g,
+                                          .k = K,
+                                          .n_pad = FF,
+                                          .rows = FF,
+                                          .bits = bits,
+                                          .half_bit = half_bit,
+                                          .cb = RF_EXL3_MUL1};
+    const struct rf_exl3_weight wu_ref = {.trellis = ht_u,
+                                          .suh = h_suh_u,
+                                          .svh = h_svh_u,
+                                          .k = K,
+                                          .n_pad = FF,
+                                          .rows = FF,
+                                          .bits = bits,
+                                          .half_bit = half_bit,
+                                          .cb = RF_EXL3_MUL1};
+    const struct rf_exl3_weight wd_ref = {.trellis = ht_d,
+                                          .suh = h_suh_d,
+                                          .svh = h_svh_d,
+                                          .k = FF,
+                                          .n_pad = K,
+                                          .rows = K,
+                                          .bits = bits,
+                                          .half_bit = half_bit,
+                                          .cb = RF_EXL3_MUL1};
+
+    float h_ref[TOK * K] = {0};
+    double h_mag[TOK * K] = {0};
+    for (uint32_t t = 0; t < TOK; t++) {
+        float rg[FF];
+        float ru[FF];
+        float act[FF];
+        RF_CHECK(rf_exl3_matvec_ref(&wg_ref, h_x + (size_t)t * K, rg, nullptr));
+        RF_CHECK(rf_exl3_matvec_ref(&wu_ref, h_x + (size_t)t * K, ru, nullptr));
+        for (uint32_t i = 0; i < FF; i++) {
+            act[i] = (rg[i] / (1.0f + expf(-rg[i]))) * ru[i];
+        }
+        RF_CHECK(rf_exl3_matvec_ref(&wd_ref, act, h_ref + (size_t)t * K, h_mag + (size_t)t * K));
+    }
+
+    uint16_t *d_tg = nullptr;
+    uint16_t *d_tu = nullptr;
+    uint16_t *d_td = nullptr;
+    uint16_t *d_suh_g = nullptr;
+    uint16_t *d_svh_g = nullptr;
+    uint16_t *d_suh_u = nullptr;
+    uint16_t *d_svh_u = nullptr;
+    uint16_t *d_suh_d = nullptr;
+    uint16_t *d_svh_d = nullptr;
+    uint16_t *d_xh = nullptr;
+    uint16_t *d_xhd = nullptr;
+    float *d_x = nullptr;
+    float *d_g = nullptr;
+    float *d_u = nullptr;
+    float *d_y = nullptr;
+    float *d_y1 = nullptr;
+    bool ok = hipMalloc((void **)&d_tg, n_u16 * sizeof *d_tg) == hipSuccess &&
+              hipMalloc((void **)&d_tu, n_u16 * sizeof *d_tu) == hipSuccess &&
+              hipMalloc((void **)&d_td, n_u16 * sizeof *d_td) == hipSuccess &&
+              hipMalloc((void **)&d_suh_g, sizeof h_suh_g) == hipSuccess &&
+              hipMalloc((void **)&d_svh_g, sizeof h_svh_g) == hipSuccess &&
+              hipMalloc((void **)&d_suh_u, sizeof h_suh_u) == hipSuccess &&
+              hipMalloc((void **)&d_svh_u, sizeof h_svh_u) == hipSuccess &&
+              hipMalloc((void **)&d_suh_d, sizeof h_suh_d) == hipSuccess &&
+              hipMalloc((void **)&d_svh_d, sizeof h_svh_d) == hipSuccess &&
+              hipMalloc((void **)&d_xh, (size_t)2 * TOK * K * sizeof *d_xh) == hipSuccess &&
+              hipMalloc((void **)&d_xhd, (size_t)TOK * FF * sizeof *d_xhd) == hipSuccess &&
+              hipMalloc((void **)&d_x, sizeof h_x) == hipSuccess &&
+              hipMalloc((void **)&d_g, (size_t)TOK * FF * sizeof *d_g) == hipSuccess &&
+              hipMalloc((void **)&d_u, (size_t)TOK * FF * sizeof *d_u) == hipSuccess &&
+              hipMalloc((void **)&d_y, sizeof h_ref) == hipSuccess &&
+              hipMalloc((void **)&d_y1, (size_t)K * sizeof *d_y1) == hipSuccess &&
+              hipMemcpy(d_tg, ht_g, n_u16 * sizeof *d_tg, hipMemcpyHostToDevice) == hipSuccess &&
+              hipMemcpy(d_tu, ht_u, n_u16 * sizeof *d_tu, hipMemcpyHostToDevice) == hipSuccess &&
+              hipMemcpy(d_td, ht_d, n_u16 * sizeof *d_td, hipMemcpyHostToDevice) == hipSuccess &&
+              hipMemcpy(d_suh_g, h_suh_g, sizeof h_suh_g, hipMemcpyHostToDevice) == hipSuccess &&
+              hipMemcpy(d_svh_g, h_svh_g, sizeof h_svh_g, hipMemcpyHostToDevice) == hipSuccess &&
+              hipMemcpy(d_suh_u, h_suh_u, sizeof h_suh_u, hipMemcpyHostToDevice) == hipSuccess &&
+              hipMemcpy(d_svh_u, h_svh_u, sizeof h_svh_u, hipMemcpyHostToDevice) == hipSuccess &&
+              hipMemcpy(d_suh_d, h_suh_d, sizeof h_suh_d, hipMemcpyHostToDevice) == hipSuccess &&
+              hipMemcpy(d_svh_d, h_svh_d, sizeof h_svh_d, hipMemcpyHostToDevice) == hipSuccess &&
+              hipMemcpy(d_x, h_x, sizeof h_x, hipMemcpyHostToDevice) == hipSuccess;
+
+    const struct rf_exl3_weight dwg = {.trellis = d_tg,
+                                       .suh = d_suh_g,
+                                       .svh = d_svh_g,
+                                       .k = K,
+                                       .n_pad = FF,
+                                       .rows = FF,
+                                       .bits = bits,
+                                       .half_bit = half_bit,
+                                       .cb = RF_EXL3_MUL1};
+    const struct rf_exl3_weight dwu = {.trellis = d_tu,
+                                       .suh = d_suh_u,
+                                       .svh = d_svh_u,
+                                       .k = K,
+                                       .n_pad = FF,
+                                       .rows = FF,
+                                       .bits = bits,
+                                       .half_bit = half_bit,
+                                       .cb = RF_EXL3_MUL1};
+    const struct rf_exl3_weight dwd = {.trellis = d_td,
+                                       .suh = d_suh_d,
+                                       .svh = d_svh_d,
+                                       .k = FF,
+                                       .n_pad = K,
+                                       .rows = K,
+                                       .bits = bits,
+                                       .half_bit = half_bit,
+                                       .cb = RF_EXL3_MUL1};
+    const struct rf_exl3_had_seg hsegs[2] = {
+        {.x_f32 = d_x, .x_stride = K, .suh = d_suh_g, .xh = d_xh},
+        {.x_f32 = d_x, .x_stride = K, .suh = d_suh_u, .xh = d_xh + (size_t)TOK * K},
+    };
+    const struct rf_exl3_linear_seg lsegs[2] = {
+        {.w = &dwg, .xh = d_xh, .y = d_g, .y_stride = FF},
+        {.w = &dwu, .xh = d_xh + (size_t)TOK * K, .y = d_u, .y_stride = FF},
+    };
+    bool had_done = true;
+    float h_y[TOK * K] = {0};
+    float h_y1[K] = {0};
+    ok = ok && rf_exl3_had128_in_multi(hsegs, 2, K, TOK, nullptr) == hipSuccess &&
+         rf_exl3_linear_segments(lsegs, 2, TOK, true, &had_done, nullptr) == hipSuccess &&
+         !had_done &&
+         rf_exl3_swiglu_had128_in(d_g, d_u, d_svh_g, d_svh_u, d_suh_d, FF, TOK, d_xhd, nullptr) ==
+             hipSuccess &&
+         rf_exl3_linear(&dwd, d_xhd, TOK, d_y, K, nullptr, 0, true, nullptr) == hipSuccess &&
+         /* T=1 bit-invariance through the same fused path */
+         rf_exl3_had128_in_multi(hsegs, 2, K, 1, nullptr) == hipSuccess &&
+         rf_exl3_linear_segments(lsegs, 2, 1, true, &had_done, nullptr) == hipSuccess &&
+         !had_done &&
+         rf_exl3_swiglu_had128_in(d_g, d_u, d_svh_g, d_svh_u, d_suh_d, FF, 1, d_xhd, nullptr) ==
+             hipSuccess &&
+         rf_exl3_linear(&dwd, d_xhd, 1, d_y1, K, nullptr, 0, true, nullptr) == hipSuccess &&
+         hipDeviceSynchronize() == hipSuccess &&
+         hipMemcpy(h_y, d_y, sizeof h_y, hipMemcpyDeviceToHost) == hipSuccess &&
+         hipMemcpy(h_y1, d_y1, sizeof h_y1, hipMemcpyDeviceToHost) == hipSuccess;
+    RF_CHECK(ok);
+    if (ok) {
+        RF_CHECK(floats_same_bits(h_y1, h_y, K));
+        for (uint32_t i = 0; i < TOK * K; i++) {
+            const double tol = 3e-3 * (h_mag[i] + 1.0);
+            RF_CHECK(fabs((double)h_y[i] - (double)h_ref[i]) <= tol);
+            if (fabs((double)h_y[i] - (double)h_ref[i]) > tol) {
+                break;
+            }
+        }
+    }
+    (void)hipFree(d_y1);
+    (void)hipFree(d_y);
+    (void)hipFree(d_u);
+    (void)hipFree(d_g);
+    (void)hipFree(d_x);
+    (void)hipFree(d_xhd);
+    (void)hipFree(d_xh);
+    (void)hipFree(d_svh_d);
+    (void)hipFree(d_suh_d);
+    (void)hipFree(d_svh_u);
+    (void)hipFree(d_suh_u);
+    (void)hipFree(d_svh_g);
+    (void)hipFree(d_suh_g);
+    (void)hipFree(d_td);
+    (void)hipFree(d_tu);
+    (void)hipFree(d_tg);
+    free(ht_d);
+    free(ht_u);
+    free(ht_g);
+}
+
+RF_TEST(exl3_gpu_moe_dual_and_pack64)
+{
+    if (!rf_gpu_available()) {
+        RF_SKIP("no GPU");
+    }
+
+    /* MoE dual had128_in + dual matvec (split-K plain & grouped bit-invariant with absorbed
+     * had128_out) + pack64 (>32 picks on expert 0) + dual gemm. */
+    enum {
+        E = 2,
+        K = 1024,
+        FF = 128,
+        TOK = 26,
+        N_USED = 2,
+        PICKS = TOK * N_USED
+    };
+    const uint8_t bits = 3;
+    const uint32_t tile_u16 = rf_exl3_tile_u16(bits, false);
+    const size_t exp_u16 = (size_t)(K / 16U) * (FF / 16U) * tile_u16;
+    uint16_t *ht_g = malloc((size_t)E * exp_u16 * sizeof *ht_g);
+    uint16_t *ht_u = malloc((size_t)E * exp_u16 * sizeof *ht_u);
+    uint16_t *h_gsuh = malloc((size_t)E * K * sizeof *h_gsuh);
+    uint16_t *h_gsvh = malloc((size_t)E * FF * sizeof *h_gsvh);
+    uint16_t *h_usuh = malloc((size_t)E * K * sizeof *h_usuh);
+    uint16_t *h_usvh = malloc((size_t)E * FF * sizeof *h_usvh);
+    uint16_t *h_dsuh = malloc((size_t)E * FF * sizeof *h_dsuh);
+    float *h_x = malloc((size_t)TOK * K * sizeof *h_x);
+    RF_CHECK(ht_g != nullptr && ht_u != nullptr && h_gsuh != nullptr && h_gsvh != nullptr &&
+             h_usuh != nullptr && h_usvh != nullptr && h_dsuh != nullptr && h_x != nullptr);
+    if (ht_g == nullptr || ht_u == nullptr || h_gsuh == nullptr || h_gsvh == nullptr ||
+        h_usuh == nullptr || h_usvh == nullptr || h_dsuh == nullptr || h_x == nullptr) {
+        free(h_x);
+        free(h_dsuh);
+        free(h_usvh);
+        free(h_usuh);
+        free(h_gsvh);
+        free(h_gsuh);
+        free(ht_u);
+        free(ht_g);
+        return;
+    }
+    uint32_t rng = 0x778899aaU;
+    for (size_t i = 0; i < (size_t)E * exp_u16; i++) {
+        ht_g[i] = (uint16_t)(test_lcg(&rng) >> 16);
+        ht_u[i] = (uint16_t)(test_lcg(&rng) >> 16);
+    }
+    test_fill_signs(h_gsuh, (size_t)E * K, &rng);
+    test_fill_signs(h_gsvh, (size_t)E * FF, &rng);
+    test_fill_signs(h_usuh, (size_t)E * K, &rng);
+    test_fill_signs(h_usvh, (size_t)E * FF, &rng);
+    test_fill_signs(h_dsuh, (size_t)E * FF, &rng);
+    test_fill_f32(h_x, (size_t)TOK * K, 0.8f, &rng);
+
+    /* Route 46 picks to expert 0 (>32 to exercise pack64 coalescing!) and 6 to expert 1. */
+    int32_t h_ids[PICKS];
+    for (uint32_t p = 0; p < PICKS; p++) {
+        h_ids[p] = (p < 46U) ? 0 : 1;
+    }
+
+    uint16_t *d_tg = nullptr;
+    uint16_t *d_tu = nullptr;
+    uint16_t *d_gsuh = nullptr;
+    uint16_t *d_gsvh = nullptr;
+    uint16_t *d_usuh = nullptr;
+    uint16_t *d_usvh = nullptr;
+    uint16_t *d_dsuh = nullptr;
+    uint16_t *d_xhg = nullptr;
+    uint16_t *d_xhu = nullptr;
+    uint16_t *d_xhd_dec = nullptr;
+    uint16_t *d_xhd_grp = nullptr;
+    uint16_t *d_xhd_grp1 = nullptr;
+    uint16_t *d_xhd_gemm = nullptr;
+    float *d_x = nullptr;
+    float *d_g = nullptr;
+    float *d_u = nullptr;
+    int32_t *d_ids = nullptr;
+    struct rf_moe_groups *d_grp = nullptr;
+    struct rf_moe_groups *d_grp1 = nullptr;
+    struct rf_moe_sorted *d_sorted = nullptr;
+
+    bool ok =
+        hipMalloc((void **)&d_tg, (size_t)E * exp_u16 * sizeof *d_tg) == hipSuccess &&
+        hipMalloc((void **)&d_tu, (size_t)E * exp_u16 * sizeof *d_tu) == hipSuccess &&
+        hipMalloc((void **)&d_gsuh, (size_t)E * K * sizeof *d_gsuh) == hipSuccess &&
+        hipMalloc((void **)&d_gsvh, (size_t)E * FF * sizeof *d_gsvh) == hipSuccess &&
+        hipMalloc((void **)&d_usuh, (size_t)E * K * sizeof *d_usuh) == hipSuccess &&
+        hipMalloc((void **)&d_usvh, (size_t)E * FF * sizeof *d_usvh) == hipSuccess &&
+        hipMalloc((void **)&d_dsuh, (size_t)E * FF * sizeof *d_dsuh) == hipSuccess &&
+        hipMalloc((void **)&d_x, (size_t)TOK * K * sizeof *d_x) == hipSuccess &&
+        hipMalloc((void **)&d_ids, sizeof h_ids) == hipSuccess &&
+        hipMalloc((void **)&d_xhg, (size_t)PICKS * K * sizeof *d_xhg) == hipSuccess &&
+        hipMalloc((void **)&d_xhu, (size_t)PICKS * K * sizeof *d_xhu) == hipSuccess &&
+        hipMalloc((void **)&d_g, (size_t)PICKS * FF * sizeof *d_g) == hipSuccess &&
+        hipMalloc((void **)&d_u, (size_t)PICKS * FF * sizeof *d_u) == hipSuccess &&
+        hipMalloc((void **)&d_xhd_dec, (size_t)PICKS * FF * sizeof *d_xhd_dec) == hipSuccess &&
+        hipMalloc((void **)&d_xhd_grp, (size_t)PICKS * FF * sizeof *d_xhd_grp) == hipSuccess &&
+        hipMalloc((void **)&d_xhd_grp1, (size_t)N_USED * FF * sizeof *d_xhd_grp1) == hipSuccess &&
+        hipMalloc((void **)&d_xhd_gemm, (size_t)PICKS * FF * sizeof *d_xhd_gemm) == hipSuccess &&
+        hipMalloc((void **)&d_grp, sizeof *d_grp) == hipSuccess &&
+        hipMalloc((void **)&d_grp1, sizeof *d_grp1) == hipSuccess &&
+        hipMalloc((void **)&d_sorted, sizeof *d_sorted) == hipSuccess &&
+        hipMemcpy(d_tg, ht_g, (size_t)E * exp_u16 * sizeof *d_tg, hipMemcpyHostToDevice) ==
+            hipSuccess &&
+        hipMemcpy(d_tu, ht_u, (size_t)E * exp_u16 * sizeof *d_tu, hipMemcpyHostToDevice) ==
+            hipSuccess &&
+        hipMemcpy(d_gsuh, h_gsuh, (size_t)E * K * sizeof *d_gsuh, hipMemcpyHostToDevice) ==
+            hipSuccess &&
+        hipMemcpy(d_gsvh, h_gsvh, (size_t)E * FF * sizeof *d_gsvh, hipMemcpyHostToDevice) ==
+            hipSuccess &&
+        hipMemcpy(d_usuh, h_usuh, (size_t)E * K * sizeof *d_usuh, hipMemcpyHostToDevice) ==
+            hipSuccess &&
+        hipMemcpy(d_usvh, h_usvh, (size_t)E * FF * sizeof *d_usvh, hipMemcpyHostToDevice) ==
+            hipSuccess &&
+        hipMemcpy(d_dsuh, h_dsuh, (size_t)E * FF * sizeof *d_dsuh, hipMemcpyHostToDevice) ==
+            hipSuccess &&
+        hipMemcpy(d_x, h_x, (size_t)TOK * K * sizeof *d_x, hipMemcpyHostToDevice) == hipSuccess &&
+        hipMemcpy(d_ids, h_ids, sizeof h_ids, hipMemcpyHostToDevice) == hipSuccess;
+
+    const struct rf_exl3_moe_weights wg = {.trellis = d_tg,
+                                           .suh = d_gsuh,
+                                           .svh = d_gsvh,
+                                           .trellis_stride_u16 = exp_u16,
+                                           .n_experts = E,
+                                           .k = K,
+                                           .n_pad = FF,
+                                           .rows = FF,
+                                           .bits = bits,
+                                           .half_bit = false,
+                                           .cb = RF_EXL3_MUL1};
+    const struct rf_exl3_moe_weights wu = {.trellis = d_tu,
+                                           .suh = d_usuh,
+                                           .svh = d_usvh,
+                                           .trellis_stride_u16 = exp_u16,
+                                           .n_experts = E,
+                                           .k = K,
+                                           .n_pad = FF,
+                                           .rows = FF,
+                                           .bits = bits,
+                                           .half_bit = false,
+                                           .cb = RF_EXL3_MUL1};
+
+    bool had_dec = true;
+    bool had_grp = true;
+    bool had_grp1 = true;
+    uint16_t h_dec[PICKS * FF] = {0};
+    uint16_t h_grp[PICKS * FF] = {0};
+    uint16_t h_grp1[N_USED * FF] = {0};
+    uint16_t h_gemm[PICKS * FF] = {0};
+    ok = ok &&
+         rf_exl3_moe_had128_in_dual(d_x, nullptr, K, d_gsuh, d_usuh, d_ids, K, PICKS, N_USED, d_xhg,
+                                    d_xhu, nullptr) == hipSuccess &&
+         rf_moe_group(d_ids, PICKS, d_grp, nullptr) == hipSuccess &&
+         rf_moe_group(d_ids, N_USED, d_grp1, nullptr) == hipSuccess &&
+         rf_moe_sort(d_ids, PICKS, E, d_sorted, nullptr) == hipSuccess &&
+         rf_exl3_moe_pack64(d_sorted, nullptr) == hipSuccess &&
+         /* Plain split-K dual -> absorbed had_out */
+         rf_exl3_moe_matvec_dual(&wg, &wu, d_xhg, d_xhu, d_ids, nullptr, PICKS, d_g, d_u, &had_dec,
+                                 nullptr) == hipSuccess &&
+         !had_dec &&
+         rf_exl3_moe_swiglu_had128_in(d_g, d_u, d_gsvh, d_usvh, 0.0f, 0.0f, d_dsuh, d_ids, FF,
+                                      PICKS, d_xhd_dec, nullptr) == hipSuccess &&
+         /* Grouped split-K dual (PICKS and N_USED) -> absorbed had_out, bit-invariant */
+         rf_exl3_moe_matvec_dual(&wg, &wu, d_xhg, d_xhu, d_ids, d_grp, PICKS, d_g, d_u, &had_grp,
+                                 nullptr) == hipSuccess &&
+         !had_grp &&
+         rf_exl3_moe_swiglu_had128_in(d_g, d_u, d_gsvh, d_usvh, 0.0f, 0.0f, d_dsuh, d_ids, FF,
+                                      PICKS, d_xhd_grp, nullptr) == hipSuccess &&
+         rf_exl3_moe_matvec_dual(&wg, &wu, d_xhg, d_xhu, d_ids, d_grp1, N_USED, d_g, d_u, &had_grp1,
+                                 nullptr) == hipSuccess &&
+         !had_grp1 &&
+         rf_exl3_moe_swiglu_had128_in(d_g, d_u, d_gsvh, d_usvh, 0.0f, 0.0f, d_dsuh, d_ids, FF,
+                                      N_USED, d_xhd_grp1, nullptr) == hipSuccess &&
+         /* Prefill pack64 dual GEMM */
+         rf_exl3_moe_gemm_dual(&wg, &wu, d_xhg, d_xhu, d_sorted, PICKS, d_g, d_u, nullptr) ==
+             hipSuccess &&
+         rf_exl3_moe_swiglu_had128_in(d_g, d_u, nullptr, nullptr, 0.0f, 0.0f, d_dsuh, d_ids, FF,
+                                      PICKS, d_xhd_gemm, nullptr) == hipSuccess &&
+         hipDeviceSynchronize() == hipSuccess &&
+         hipMemcpy(h_dec, d_xhd_dec, sizeof h_dec, hipMemcpyDeviceToHost) == hipSuccess &&
+         hipMemcpy(h_grp, d_xhd_grp, sizeof h_grp, hipMemcpyDeviceToHost) == hipSuccess &&
+         hipMemcpy(h_grp1, d_xhd_grp1, sizeof h_grp1, hipMemcpyDeviceToHost) == hipSuccess &&
+         hipMemcpy(h_gemm, d_xhd_gemm, sizeof h_gemm, hipMemcpyDeviceToHost) == hipSuccess;
+    RF_CHECK(ok);
+    if (ok) {
+        /* Grouped split-K must be bit-invariant across batch sizes and match plain split-K. */
+        RF_CHECK(memcmp(h_grp1, h_grp, sizeof h_grp1) == 0);
+        RF_CHECK(memcmp(h_dec, h_grp, sizeof h_dec) == 0);
+        /* Pack64 dual GEMM must match split-K decode to FP16 tolerance. */
+        for (uint32_t i = 0; i < PICKS * FF; i++) {
+            const float a = rf_half_to_float(h_dec[i]);
+            const float b = rf_half_to_float(h_gemm[i]);
+            const float tol = 0.02f * (fabsf(a) + 1.0f);
+            RF_CHECK(fabsf(a - b) <= tol);
+            if (fabsf(a - b) > tol) {
+                break;
+            }
+        }
+    }
+
+    (void)hipFree(d_sorted);
+    (void)hipFree(d_grp1);
+    (void)hipFree(d_grp);
+    (void)hipFree(d_xhd_gemm);
+    (void)hipFree(d_xhd_grp1);
+    (void)hipFree(d_xhd_grp);
+    (void)hipFree(d_xhd_dec);
+    (void)hipFree(d_u);
+    (void)hipFree(d_g);
+    (void)hipFree(d_xhu);
+    (void)hipFree(d_xhg);
+    (void)hipFree(d_ids);
+    (void)hipFree(d_x);
+    (void)hipFree(d_dsuh);
+    (void)hipFree(d_usvh);
+    (void)hipFree(d_usuh);
+    (void)hipFree(d_gsvh);
+    (void)hipFree(d_gsuh);
+    (void)hipFree(d_tu);
+    (void)hipFree(d_tg);
+    free(h_x);
+    free(h_dsuh);
+    free(h_usvh);
+    free(h_usuh);
+    free(h_gsvh);
+    free(h_gsuh);
+    free(ht_u);
+    free(ht_g);
 }

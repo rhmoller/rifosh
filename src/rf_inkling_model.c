@@ -877,6 +877,45 @@ static void bind_exl3_core_layer(struct exl3_loader *el, int i, struct rf_inklin
                        ctrl_names[c]);
         layer->ctrl_forget[c] = exl3_f32_matrix(el, name, RF_INKLING_LOOP_RANK, RF_INKLING_HIDDEN);
     }
+
+    /* Pack BF16 loop controllers for q, k, v (same exact bits at half the decode bandwidth). */
+    for (int c = 0; c < RF_INKLING_CTRL_NARROW && el->ok; c++) {
+        static const char *const parts[3] = {"down_weight", "gain_weight", "forget_weight"};
+        static const size_t at[4] = {0, RF_INKLING_CTRL_GAIN_AT, RF_INKLING_CTRL_FORGET_AT,
+                                     RF_INKLING_CTRL_WEIGHTS};
+        const struct rf_st_tensor *ts[3] = {nullptr, nullptr, nullptr};
+        bool exact_bf16 = true;
+        for (size_t p = 0; p < 3 && exact_bf16; p++) {
+            (void)snprintf(name, sizeof name, "model.llm.layers.%d.controllers.%s.%s", i,
+                           ctrl_names[c], parts[p]);
+            const struct rf_st_tensor *t = rf_st_find(el->st, name);
+            const size_t elems = at[p + 1] - at[p];
+            if (t == nullptr || t->dtype != RF_ST_BF16 || t->size != elems * sizeof(uint16_t)) {
+                exact_bf16 = false;
+            }
+            ts[p] = t;
+        }
+        if (!exact_bf16) {
+            continue;
+        }
+        const size_t bytes = (size_t)RF_INKLING_CTRL_WEIGHTS * sizeof(uint16_t);
+        if (el->device == nullptr) {
+            el->offset = align256(el->offset) + bytes;
+        } else {
+            uint16_t *tmp = malloc(bytes);
+            if (tmp == nullptr) {
+                exl3_fail(el, "out of memory");
+                return;
+            }
+            for (size_t p = 0; p < 3; p++) {
+                memcpy(tmp + at[p], ts[p]->data, (at[p + 1] - at[p]) * sizeof(uint16_t));
+            }
+            void *dst = nullptr;
+            (void)exl3_upload_raw(el, tmp, bytes, &dst);
+            free(tmp);
+            layer->ctrl_bf16[c] = dst;
+        }
+    }
 }
 
 static void bind_exl3_layer(struct exl3_loader *el, int i, struct rf_inkling_layer *layer,

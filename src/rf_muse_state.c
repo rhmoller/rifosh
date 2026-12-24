@@ -166,7 +166,7 @@ static void carve_scratch(struct rf_muse_forward *f, struct rf_carver *c)
     s->resid = FLOATS(c, (size_t)MUSE_PREFILL * MUSE_HIDDEN);
     s->xn = FLOATS(c, (size_t)MUSE_PREFILL * MUSE_HIDDEN);
     s->xn16 = U16S(c, (size_t)MUSE_PREFILL * MUSE_HIDDEN);
-    s->exl3_xh = f->m->is_exl3 ? U16S(c, (size_t)MUSE_PREFILL * MUSE_FF) : nullptr;
+    s->exl3_xh = f->m->is_exl3 ? U16S(c, (size_t)MUSE_PREFILL * 4U * MUSE_HIDDEN) : nullptr;
     s->post = FLOATS(c, (size_t)MUSE_PREFILL * MUSE_HIDDEN);
     s->rounded =
         f->o.llama_rounding ? FLOATS(c, (size_t)MUSE_BATCH * RF_MUSE_DFLASH_FEATURES) : nullptr;

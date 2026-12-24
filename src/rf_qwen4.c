@@ -1355,9 +1355,15 @@ static void bind_exl3_tensors(struct exl3_loader *el, struct rf_qwen4_model *m)
         /* MoE */
         (void)snprintf(name, sizeof name, "model.language_model.layers.%u.mlp.gate.weight", i);
         y->router = exl3_f32_matrix(el, name, RF_QWEN4_HIDDEN, RF_QWEN4_EXPERTS);
-        (void)snprintf(name, sizeof name,
+        (void)snprintf(name2, sizeof name2,
                        "model.language_model.layers.%u.mlp.shared_expert_gate.weight", i);
-        y->shared_router = exl3_f32_flat(el, name, RF_QWEN4_HIDDEN, 0.0f);
+        y->shared_router = exl3_f32_flat(el, name2, RF_QWEN4_HIDDEN, 0.0f);
+        const struct rf_st_tensor *rt = rf_st_find(el->st, name);
+        const struct rf_st_tensor *st = rf_st_find(el->st, name2);
+        if (rt != nullptr && st != nullptr && rt->dtype == RF_ST_BF16 && st->dtype == RF_ST_BF16) {
+            y->router_bf16 = exl3_bf16_concat(el, name, (size_t)RF_QWEN4_EXPERTS * RF_QWEN4_HIDDEN,
+                                              name2, RF_QWEN4_HIDDEN);
+        }
 
         y->exl3_moe_gate = exl3_moe_stack(el, i, "gate_proj", RF_QWEN4_EXPERTS, RF_QWEN4_HIDDEN,
                                           RF_QWEN4_EXPERT_FF);

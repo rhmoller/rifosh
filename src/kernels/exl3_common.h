@@ -65,12 +65,6 @@ __device__ __forceinline__ uint32_t alignbit_r(uint32_t lo, uint32_t hi, uint32_
     return __builtin_amdgcn_alignbit(hi, lo, shift);
 }
 
-__device__ __forceinline__ uint32_t fshift64(uint32_t lo, uint32_t hi, uint32_t shift)
-{
-    const uint64_t merged = (static_cast<uint64_t>(hi) << 32) | static_cast<uint64_t>(lo);
-    return static_cast<uint32_t>(merged >> shift);
-}
-
 // Hash multiply P = x * C (+ D) mod 2^32 for the 16-bit x in low (HI=false) or high (HI=true)
 // half of src, using two full-rate RDNA 3.5 instructions instead of quarter-rate v_mul_lo_u32.
 template <uint32_t C, uint32_t D, bool HI> __device__ __forceinline__ uint32_t hmul16(uint32_t src)
@@ -144,18 +138,18 @@ __device__ __forceinline__ half2 dq_pair(uint32_t src0, uint32_t src1)
 
 constexpr int calc_raw_count(int bits)
 {
+    if (bits == 17) {
+        return 2;
+    }
     if (bits > 16) {
-        return 4;
+        return 3;
     }
     return bits <= 4 ? 2 : 3;
 }
 
-constexpr unsigned calc_unroll_t1(int bits)
+constexpr unsigned calc_unroll_t1(int /*bits*/)
 {
-    if (bits > 16 || bits <= 3) {
-        return 4U;
-    }
-    return bits <= 6 ? 2U : 1U;
+    return 4U;
 }
 
 template <int BITS> struct rate_traits {
@@ -170,7 +164,7 @@ template <int BITS> struct rate_traits {
 template <int BITS> struct lane_plan {
     static constexpr int raw_n = rate_traits<BITS>::raw_count;
     uint32_t off[raw_n];
-    uint32_t sh[raw_n / 2];
+    uint32_t sh;
 };
 
 template <int BITS> __device__ __forceinline__ lane_plan<BITS> make_lane_plan(uint32_t lane)
@@ -181,34 +175,32 @@ template <int BITS> __device__ __forceinline__ lane_plan<BITS> make_lane_plan(ui
         constexpr uint32_t ka = static_cast<uint32_t>(rate_traits<BITS>::ka);
         constexpr uint32_t bits2 = 2U * ka + 1U;
         constexpr uint32_t words = 4U * bits2;
-        constexpr uint32_t gspan = 18U + 3U * ka;
         const uint32_t e7 = ((t_offset >> 1) + 4U) * bits2 + 128U * bits2;
-        const uint32_t e3 = e7 - 2U * bits2;
         const uint32_t hi7 = (e7 - 1U) >> 5;
-        const uint32_t lo7 = (e7 - gspan) >> 5;
-        const uint32_t hi3 = (e3 - 1U) >> 5;
-        const uint32_t lo3 = (e3 - gspan) >> 5;
-        p.off[0] = (lo7 % words) * 4U;
-        p.off[1] = (hi7 % words) * 4U;
-        p.sh[0] = (hi7 + 1U) * 32U - e7;
-        p.off[2] = (lo3 % words) * 4U;
-        p.off[3] = (hi3 % words) * 4U;
-        p.sh[1] = (hi3 + 1U) * 32U - e3;
+        if constexpr (BITS == 17) {
+            p.off[0] = ((hi7 - 1U) % words) * 4U;
+            p.off[1] = (hi7 % words) * 4U;
+        } else {
+            p.off[0] = ((hi7 - 2U) % words) * 4U;
+            p.off[1] = ((hi7 - 1U) % words) * 4U;
+            p.off[2] = (hi7 % words) * 4U;
+        }
+        p.sh = (hi7 + 1U) * 32U - e7;
     } else if constexpr (BITS == 1) {
         const uint32_t i1 = t_offset >> 5;
         p.off[1] = i1 * 4U;
         p.off[0] = ((i1 + 7U) & 7U) * 4U;
-        p.sh[0] = (~t_offset) & 24U;
+        p.sh = (~t_offset) & 24U;
     } else if constexpr (BITS == 2) {
         const uint32_t i1 = t_offset >> 4;
         p.off[1] = i1 * 4U;
         p.off[0] = ((i1 + 15U) & 15U) * 4U;
-        p.sh[0] = ((~t_offset) & 8U) << 1;
+        p.sh = ((~t_offset) & 8U) << 1;
     } else if constexpr (BITS == 4) {
         const uint32_t i1 = t_offset >> 3;
         p.off[1] = i1 * 4U;
         p.off[0] = ((i1 + 31U) & 31U) * 4U;
-        p.sh[0] = 20U;
+        p.sh = 20U;
     } else if constexpr (BITS == 3) {
         const uint32_t b1 = (t_offset + 257U) * 3U;
         const uint32_t b0 = b1 - 16U;
@@ -218,7 +210,7 @@ template <int BITS> __device__ __forceinline__ lane_plan<BITS> make_lane_plan(ui
         const uint32_t s2 = (((b2 - 1U) >> 5) + 1U) * 32U - b2;
         p.off[0] = i0 * 4U;
         p.off[1] = i2 * 4U;
-        p.sh[0] = s2;
+        p.sh = s2;
     } else {
         constexpr uint32_t words = 8U * static_cast<uint32_t>(BITS);
         const uint32_t b_hi = (t_offset + 264U) * static_cast<uint32_t>(BITS);
@@ -226,7 +218,7 @@ template <int BITS> __device__ __forceinline__ lane_plan<BITS> make_lane_plan(ui
         p.off[0] = ((i2 - 2U) % words) * 4U;
         p.off[1] = ((i2 - 1U) % words) * 4U;
         p.off[2] = (i2 % words) * 4U;
-        p.sh[0] = ((i2 + 1U) << 5) - b_hi;
+        p.sh = ((i2 + 1U) << 5) - b_hi;
     }
     return p;
 }
@@ -235,28 +227,43 @@ template <int BITS, int CB>
 __device__ __forceinline__ void dq_tile_lane(const uint32_t *raw, const lane_plan<BITS> &lp,
                                              half2 &o0, half2 &o1, half2 &o2, half2 &o3)
 {
-    if constexpr (rate_traits<BITS>::is_half) {
+    if constexpr (BITS == 17) {
+        const uint32_t w7 = alignbit_r(raw[1], raw[0], lp.sh);
+        const uint32_t w6 = w7 >> 2U;
+        const uint32_t w5 = w7 >> 3U;
+        const uint32_t w4 = w7 >> 5U;
+        const uint32_t w3 = alignbit_r(w7, raw[0] >> lp.sh, 6U);
+        const uint32_t w2 = w3 >> 2U;
+        const uint32_t w1 = w3 >> 3U;
+        const uint32_t w0 = w3 >> 5U;
+        o0 = dq_pair<CB, false, false>(w0, w1);
+        o1 = dq_pair<CB, false, false>(w2, w3);
+        o2 = dq_pair<CB, false, false>(w4, w5);
+        o3 = dq_pair<CB, false, false>(w6, w7);
+    } else if constexpr (rate_traits<BITS>::is_half) {
         constexpr uint32_t ka = static_cast<uint32_t>(rate_traits<BITS>::ka);
-        const uint32_t w7 = alignbit_r(raw[1], raw[0], lp.sh[0]);
+        constexpr uint32_t bits2 = 2U * ka + 1U;
+        const uint32_t w7 = alignbit_r(raw[2], raw[1], lp.sh);
+        const uint32_t mid = alignbit_r(raw[1], raw[0], lp.sh);
         const uint32_t w6 = w7 >> (ka + 1U);
-        const uint32_t w5 = w6 >> ka;
-        const uint32_t w4 = w5 >> (ka + 1U);
-        const uint32_t w3 = alignbit_r(raw[3], raw[2], lp.sh[1]);
+        const uint32_t w5 = w7 >> bits2;
+        const uint32_t w4 = w7 >> (bits2 + ka + 1U);
+        const uint32_t w3 = alignbit_r(w7, mid, 2U * bits2);
         const uint32_t w2 = w3 >> (ka + 1U);
-        const uint32_t w1 = w2 >> ka;
-        const uint32_t w0 = w1 >> (ka + 1U);
+        const uint32_t w1 = w3 >> bits2;
+        const uint32_t w0 = w3 >> (bits2 + ka + 1U);
         o0 = dq_pair<CB, false, false>(w0, w1);
         o1 = dq_pair<CB, false, false>(w2, w3);
         o2 = dq_pair<CB, false, false>(w4, w5);
         o3 = dq_pair<CB, false, false>(w6, w7);
     } else if constexpr (BITS == 1) {
-        const uint32_t b = alignbit_r(raw[1], raw[0], lp.sh[0]);
+        const uint32_t b = alignbit_r(raw[1], raw[0], lp.sh);
         o0 = dq_pair<CB, false, false>(b >> 7, b >> 6);
         o1 = dq_pair<CB, false, false>(b >> 5, b >> 4);
         o2 = dq_pair<CB, false, false>(b >> 3, b >> 2);
         o3 = dq_pair<CB, false, false>(b >> 1, b);
     } else if constexpr (BITS == 2) {
-        const uint32_t b = alignbit_r(raw[1], raw[0], lp.sh[0]);
+        const uint32_t b = alignbit_r(raw[1], raw[0], lp.sh);
         o0 = dq_pair<CB, false, false>(b >> 14, b >> 12);
         o1 = dq_pair<CB, false, false>(b >> 10, b >> 8);
         o2 = dq_pair<CB, false, false>(b >> 6, b >> 4);
@@ -268,38 +275,38 @@ __device__ __forceinline__ void dq_tile_lane(const uint32_t *raw, const lane_pla
         o2 = dq_pair<CB, false, false>(raw[1] >> 12, raw[1] >> 8);
         o3 = dq_pair<CB, false, false>(raw[1] >> 4, raw[1]);
     } else if constexpr (BITS == 3) {
-        const uint32_t w7 = fshift64(raw[1], raw[0], lp.sh[0]);
+        const uint32_t w7 = alignbit_r(raw[1], raw[0], lp.sh);
         const uint32_t w6 = w7 >> 3;
-        const uint32_t w5 = w6 >> 3;
-        const uint32_t w4 = w5 >> 3;
-        const uint32_t w3 = fshift64(raw[1], raw[0], lp.sh[0] + 12U);
+        const uint32_t w5 = w7 >> 6;
+        const uint32_t w4 = w7 >> 9;
+        const uint32_t w3 = alignbit_r(w7, raw[0] >> lp.sh, 12U);
         const uint32_t w2 = w3 >> 3;
-        const uint32_t w1 = w2 >> 3;
-        const uint32_t w0 = w1 >> 3;
+        const uint32_t w1 = w3 >> 6;
+        const uint32_t w0 = w3 >> 9;
         o0 = dq_pair<CB, false, false>(w0, w1);
         o1 = dq_pair<CB, false, false>(w2, w3);
         o2 = dq_pair<CB, false, false>(w4, w5);
         o3 = dq_pair<CB, false, false>(w6, w7);
     } else if constexpr (BITS == 5) {
-        const uint32_t lo = alignbit_r(raw[2], raw[1], lp.sh[0]);
-        const uint32_t mid = alignbit_r(raw[1], raw[0], lp.sh[0]);
+        const uint32_t lo = alignbit_r(raw[2], raw[1], lp.sh);
+        const uint32_t mid = alignbit_r(raw[1], raw[0], lp.sh);
         const uint32_t m0 = alignbit_r(lo, mid, 20U);
         o0 = dq_pair<CB, false, false>(m0 >> 15, m0 >> 10);
         o1 = dq_pair<CB, false, false>(m0 >> 5, m0);
         o2 = dq_pair<CB, false, false>(lo >> 15, lo >> 10);
         o3 = dq_pair<CB, false, false>(lo >> 5, lo);
     } else if constexpr (BITS == 6) {
-        const uint32_t lo = alignbit_r(raw[2], raw[1], lp.sh[0]);
-        const uint32_t mid = alignbit_r(raw[1], raw[0], lp.sh[0]);
+        const uint32_t lo = alignbit_r(raw[2], raw[1], lp.sh);
+        const uint32_t mid = alignbit_r(raw[1], raw[0], lp.sh);
         const uint32_t m0 = alignbit_r(lo, mid, 18U);
         o0 = dq_pair<CB, false, false>(mid >> 10, mid >> 4);
         o1 = dq_pair<CB, false, false>(m0 >> 12, m0 >> 6);
         o2 = dq_pair<CB, false, false>(m0, lo >> 12);
         o3 = dq_pair<CB, false, false>(lo >> 6, lo);
     } else if constexpr (BITS == 7) {
-        const uint32_t lo = alignbit_r(raw[2], raw[1], lp.sh[0]);
-        const uint32_t mid = alignbit_r(raw[1], raw[0], lp.sh[0]);
-        const uint32_t hi = raw[0] >> lp.sh[0];
+        const uint32_t lo = alignbit_r(raw[2], raw[1], lp.sh);
+        const uint32_t mid = alignbit_r(raw[1], raw[0], lp.sh);
+        const uint32_t hi = raw[0] >> lp.sh;
         const uint32_t m0 = alignbit_r(lo, mid, 21U);
         const uint32_t w0 = alignbit_r(mid, hi, 17U);
         o0 = dq_pair<CB, false, false>(w0, mid >> 10);
@@ -349,36 +356,31 @@ __device__ __forceinline__ void had128_wave(float &v0, float &v1, float &v2, flo
 __device__ __forceinline__ half16 b_frag_from_dq(half2 f0, half2 f1, half2 f2, half2 f3,
                                                  unsigned lane)
 {
-    const int q = static_cast<int>((lane & 7U) * 4U);
-    const bool hi = (lane & 8U) != 0U;
+    const bool odd = (lane & 1U) != 0U;
+    const int idx0 = static_cast<int>((lane & 7U) * 4U + ((lane >> 3) & 1U));
+    const int idx2 = idx0 + 2;
     const uint32_t u0 = __builtin_bit_cast(uint32_t, f0);
     const uint32_t u1 = __builtin_bit_cast(uint32_t, f1);
     const uint32_t u2 = __builtin_bit_cast(uint32_t, f2);
     const uint32_t u3 = __builtin_bit_cast(uint32_t, f3);
-    const uint32_t a0 = __shfl(u0, q + 0, 32);
-    const uint32_t b0 = __shfl(u2, q + 0, 32);
-    const uint32_t a1 = __shfl(u0, q + 1, 32);
-    const uint32_t b1 = __shfl(u2, q + 1, 32);
-    const uint32_t a2 = __shfl(u0, q + 2, 32);
-    const uint32_t b2 = __shfl(u2, q + 2, 32);
-    const uint32_t a3 = __shfl(u0, q + 3, 32);
-    const uint32_t b3 = __shfl(u2, q + 3, 32);
-    const uint32_t a4 = __shfl(u1, q + 0, 32);
-    const uint32_t b4 = __shfl(u3, q + 0, 32);
-    const uint32_t a5 = __shfl(u1, q + 1, 32);
-    const uint32_t b5 = __shfl(u3, q + 1, 32);
-    const uint32_t a6 = __shfl(u1, q + 2, 32);
-    const uint32_t b6 = __shfl(u3, q + 2, 32);
-    const uint32_t a7 = __shfl(u1, q + 3, 32);
-    const uint32_t b7 = __shfl(u3, q + 3, 32);
-    const half2 p0 = __builtin_bit_cast(half2, hi ? b0 : a0);
-    const half2 p1 = __builtin_bit_cast(half2, hi ? b1 : a1);
-    const half2 p2 = __builtin_bit_cast(half2, hi ? b2 : a2);
-    const half2 p3 = __builtin_bit_cast(half2, hi ? b3 : a3);
-    const half2 p4 = __builtin_bit_cast(half2, hi ? b4 : a4);
-    const half2 p5 = __builtin_bit_cast(half2, hi ? b5 : a5);
-    const half2 p6 = __builtin_bit_cast(half2, hi ? b6 : a6);
-    const half2 p7 = __builtin_bit_cast(half2, hi ? b7 : a7);
+    /* Pair each quad's cols (c, c+8) via unconditional 1-cycle VALU DPP quad_perm, cutting
+     * ds_bpermute 16 -> 8. */
+    const uint32_t u2_s = __shfl_xor(u2, 1, 32);
+    const uint32_t u0_s = __shfl_xor(u0, 1, 32);
+    const uint32_t u3_s = __shfl_xor(u3, 1, 32);
+    const uint32_t u1_s = __shfl_xor(u1, 1, 32);
+    const uint32_t m02 = odd ? u2_s : u0;
+    const uint32_t m13 = odd ? u2 : u0_s;
+    const uint32_t n02 = odd ? u3_s : u1;
+    const uint32_t n13 = odd ? u3 : u1_s;
+    const half2 p0 = __builtin_bit_cast(half2, __shfl(m02, idx0, 32));
+    const half2 p1 = __builtin_bit_cast(half2, __shfl(m13, idx0, 32));
+    const half2 p2 = __builtin_bit_cast(half2, __shfl(m02, idx2, 32));
+    const half2 p3 = __builtin_bit_cast(half2, __shfl(m13, idx2, 32));
+    const half2 p4 = __builtin_bit_cast(half2, __shfl(n02, idx0, 32));
+    const half2 p5 = __builtin_bit_cast(half2, __shfl(n13, idx0, 32));
+    const half2 p6 = __builtin_bit_cast(half2, __shfl(n02, idx2, 32));
+    const half2 p7 = __builtin_bit_cast(half2, __shfl(n13, idx2, 32));
     return half16{p0.x, p0.y, p1.x, p1.y, p2.x, p2.y, p3.x, p3.y,
                   p4.x, p4.y, p5.x, p5.y, p6.x, p6.y, p7.x, p7.y};
 }

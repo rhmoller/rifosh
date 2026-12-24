@@ -3,12 +3,34 @@
 #include "rf_half.h"
 
 #include <math.h>
+#include <pthread.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
 static constexpr float had128_scale = 0.08838834764831845f; /* 1 / sqrt(128) */
+
+/* Exact float32 values of MUL1 decode for every possible byte-sum 0..1020 (avoids per-weight
+ * half<->float bit conversions during CPU ring decoding of embeddings and Qwen4 PLE tables). */
+static float mul1_f32_lut[1021];
+static pthread_once_t mul1_lut_once = PTHREAD_ONCE_INIT;
+
+static void init_mul1_lut(void)
+{
+    const float k_inv = rf_half_to_float(0x1EEEU);
+    const float k_bias = rf_half_to_float(0xC931U);
+    for (uint32_t b = 0; b <= 1020U; b++) {
+        const float h = rf_half_to_float((uint16_t)(0x6400U + b));
+        mul1_f32_lut[b] = rf_half_to_float(rf_float_to_half(fmaf(h, k_inv, k_bias)));
+    }
+}
+
+static const float *get_mul1_lut(void)
+{
+    (void)pthread_once(&mul1_lut_once, init_mul1_lut);
+    return mul1_f32_lut;
+}
 
 bool rf_exl3_valid_rate(uint8_t bits, bool half_bit, enum rf_exl3_cb cb)
 {
@@ -289,6 +311,7 @@ bool rf_exl3_dequant_ring(const uint16_t *packed, uint32_t dim, uint8_t bits, co
         syms[i] = (win >> (bit & 15U)) & mask;
     }
 
+    const float *lut = get_mul1_lut();
     const uint32_t n_steps = (15U + (uint32_t)bits) / (uint32_t)bits;
     for (uint32_t i = 0; i < dim; i++) {
         uint32_t state = 0;
@@ -296,8 +319,10 @@ bool rf_exl3_dequant_ring(const uint16_t *packed, uint32_t dim, uint8_t bits, co
             const uint32_t prev = (i + dim - j) % dim;
             state |= syms[prev] << (j * (uint32_t)bits);
         }
-        const uint16_t hbits = rf_exl3_decode_codeword(RF_EXL3_MUL1, (uint16_t)(state & 0xFFFFU));
-        out[i] = rf_half_to_float(hbits) * scale;
+        const uint32_t x = (state & 0xFFFFU) * 0x83DCD12DU;
+        const uint32_t bsum =
+            (x & 0xFFU) + ((x >> 8) & 0xFFU) + ((x >> 16) & 0xFFU) + ((x >> 24) & 0xFFU);
+        out[i] = lut[bsum] * scale;
     }
 
     if (signs != nullptr) {

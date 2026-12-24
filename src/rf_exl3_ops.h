@@ -29,6 +29,25 @@
 extern "C" {
 #endif
 
+enum {
+    RF_EXL3_MAX_SEGMENTS = 6
+};
+
+struct rf_exl3_had_seg {
+    const float *x_f32;
+    const uint16_t *x_f16;
+    size_t x_stride; /* 0 means k */
+    const uint16_t *suh;
+    uint16_t *xh;
+};
+
+struct rf_exl3_linear_seg {
+    const struct rf_exl3_weight *w;
+    const uint16_t *xh;
+    float *y;
+    size_t y_stride; /* 0 means w->rows */
+};
+
 /*
  * Input Hadamard transform: xh[t, :] = H_128(suh * x[t, :]) / sqrt(128), written as FP16.
  * Exactly one of x_f32 or x_f16 must be non-null. k must be a positive multiple of 128.
@@ -37,6 +56,10 @@ extern "C" {
 [[nodiscard]] hipError_t rf_exl3_had128_in(const float *x_f32, const uint16_t *x_f16,
                                            size_t x_stride, const uint16_t *suh, uint32_t k,
                                            uint32_t tokens, uint16_t *xh, hipStream_t stream);
+
+/* Batched input Hadamard transform for 1..RF_EXL3_MAX_SEGMENTS projections sharing k and tokens. */
+[[nodiscard]] hipError_t rf_exl3_had128_in_multi(const struct rf_exl3_had_seg *segs, uint32_t count,
+                                                 uint32_t k, uint32_t tokens, hipStream_t stream);
 
 /*
  * EXL3 linear projection from rotated FP16 input `xh` [tokens, w->k] -> `y` [tokens, out_cols]
@@ -58,6 +81,29 @@ extern "C" {
                                         bool batch_invariant, hipStream_t stream);
 
 /*
+ * Multi-segment EXL3 linear projection for 1..RF_EXL3_MAX_SEGMENTS weights sharing (k, bits,
+ * half_bit, cb) and tokens (each with rows == n_pad). If `had_out_done` is non-null, a split-K
+ * launch skips the trailing in-place H_128 * svh and sets `*had_out_done = false` so a following
+ * fused epilogue (such as rf_exl3_swiglu_had128_in) can absorb it; otherwise `*had_out_done = true`
+ * and output H_128 * svh has been applied.
+ */
+[[nodiscard]] hipError_t rf_exl3_linear_segments(const struct rf_exl3_linear_seg *segs,
+                                                 uint32_t count, uint32_t tokens,
+                                                 bool batch_invariant, bool *had_out_done,
+                                                 hipStream_t stream);
+
+/*
+ * Fused dense SwiGLU + down_proj input H_128 -> FP16.
+ * When `gate_svh` / `up_svh` are non-null, applies output H_128 * svh to `gate` / `up` in
+ * registers before SwiGLU (absorbing skipped split-K output Hadamard passes).
+ */
+[[nodiscard]] hipError_t rf_exl3_swiglu_had128_in(const float *gate, const float *up,
+                                                  const uint16_t *gate_svh, const uint16_t *up_svh,
+                                                  const uint16_t *down_suh, uint32_t ff,
+                                                  uint32_t tokens, uint16_t *xh_down,
+                                                  hipStream_t stream);
+
+/*
  * Gathers selected token rows from a pruned-block output buffer `block_y` [tokens, n_blocks*128]
  * into `out` [tokens, n_rows]: out[t, i] = block_y[t, pos_map[i]].
  */
@@ -69,21 +115,30 @@ extern "C" {
 /*
  * MoE EXL3 kernels (src/kernels/exl3_moe.hip):
  *
- * - rf_exl3_moe_had128_in: per-pick input H_128(x[p / per_row] * suh[ids[p]]) / sqrt(128) -> FP16.
+ * - rf_exl3_moe_had128_in_dual: dual per-pick input H_128(x * suh) / sqrt(128) -> FP16 for
+ *   gate + up in one launch (reads x once).
  * - rf_exl3_moe_swiglu_had128_in: fused SwiGLU (or Inkling softcapped SITU when gate_cap > 0) +
  *   down_proj input H_128(act * down_suh[ids[p]]) / sqrt(128) -> FP16.
- * - rf_exl3_moe_matvec: decode (groups == nullptr) and grouped batch (groups != nullptr, up to
- *   RF_MOE_MAX_PICKS picks, bit-invariant across batch sizes) EXL3 MoE matvec.
- * - rf_exl3_moe_gemm: prefill WMMA EXL3 MoE over rf_moe_sorted tiles (up to RF_MOE_TILE = 32
- *   picks per expert tile, register-transposed ds_bpermute, fused output H_128 * svh).
+ * - rf_exl3_moe_matvec / _dual: decode (groups == nullptr) and grouped batch (groups != nullptr,
+ *   up to RF_MOE_MAX_PICKS picks, bit-invariant across batch sizes) EXL3 MoE matvec.
+ * - rf_exl3_moe_pack64 + rf_exl3_moe_gemm / _dual: prefill WMMA EXL3 MoE over coalesced up-to-64
+ *   pick expert tiles, register-transposed ds_bpermute, fused output H_128 * svh.
  */
-[[nodiscard]] hipError_t rf_exl3_moe_had128_in(const float *x_f32, const uint16_t *x_f16,
-                                               size_t x_stride, const uint16_t *suh_all,
-                                               const int32_t *ids, uint32_t k, uint32_t n_picks,
-                                               uint32_t per_row, uint16_t *xh, hipStream_t stream);
+[[nodiscard]] hipError_t rf_exl3_moe_had128_in_dual(const float *x_f32, const uint16_t *x_f16,
+                                                    size_t x_stride, const uint16_t *suh_a,
+                                                    const uint16_t *suh_b, const int32_t *ids,
+                                                    uint32_t k, uint32_t n_picks, uint32_t per_row,
+                                                    uint16_t *xh_a, uint16_t *xh_b,
+                                                    hipStream_t stream);
 
+/*
+ * Fused MoE SwiGLU/SITU + down_proj input H_128 -> FP16.
+ * When `gate_svh_all` / `up_svh_all` are non-null, applies per-expert output H_128 * svh to
+ * `gate` / `up` in registers before activation (absorbing skipped split-K output Hadamard).
+ */
 [[nodiscard]] hipError_t
-rf_exl3_moe_swiglu_had128_in(const float *gate, const float *up, float gate_cap, float up_cap,
+rf_exl3_moe_swiglu_had128_in(const float *gate, const float *up, const uint16_t *gate_svh_all,
+                             const uint16_t *up_svh_all, float gate_cap, float up_cap,
                              const uint16_t *down_suh_all, const int32_t *ids, uint32_t ff,
                              uint32_t n_picks, uint16_t *xh_down, hipStream_t stream);
 
@@ -91,9 +146,33 @@ rf_exl3_moe_swiglu_had128_in(const float *gate, const float *up, float gate_cap,
                                             const int32_t *ids, const struct rf_moe_groups *groups,
                                             uint32_t n_picks, float *y, hipStream_t stream);
 
+/*
+ * Dual gate+up EXL3 MoE matvec in one launch (plain decode or bit-invariant grouped batch).
+ * If `had_out_done` is non-null, split-K skips trailing in-place H_128 * svh and sets
+ * `*had_out_done = false` so rf_exl3_moe_swiglu_had128_in can absorb it.
+ */
+[[nodiscard]] hipError_t rf_exl3_moe_matvec_dual(const struct rf_exl3_moe_weights *w_a,
+                                                 const struct rf_exl3_moe_weights *w_b,
+                                                 const uint16_t *xh_a, const uint16_t *xh_b,
+                                                 const int32_t *ids,
+                                                 const struct rf_moe_groups *groups,
+                                                 uint32_t n_picks, float *y_a, float *y_b,
+                                                 bool *had_out_done, hipStream_t stream);
+
+/* Coalesces adjacent 32-pick tiles of the same expert in `sorted` up to 64 picks/tile in-place. */
+[[nodiscard]] hipError_t rf_exl3_moe_pack64(struct rf_moe_sorted *sorted, hipStream_t stream);
+
 [[nodiscard]] hipError_t rf_exl3_moe_gemm(const struct rf_exl3_moe_weights *w, const uint16_t *xh,
                                           const struct rf_moe_sorted *sorted, uint32_t max_tiles,
                                           float *y, hipStream_t stream);
+
+/* Dual gate+up prefill MoE WMMA GEMM in one launch (supports up to 64 picks/tile after pack64). */
+[[nodiscard]] hipError_t rf_exl3_moe_gemm_dual(const struct rf_exl3_moe_weights *w_a,
+                                               const struct rf_exl3_moe_weights *w_b,
+                                               const uint16_t *xh_a, const uint16_t *xh_b,
+                                               const struct rf_moe_sorted *sorted,
+                                               uint32_t max_tiles, float *y_a, float *y_b,
+                                               hipStream_t stream);
 
 #ifdef __cplusplus
 }
