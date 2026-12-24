@@ -852,22 +852,27 @@ launches a token), is kept in [the entry](2026-12-11-architecture-leftovers.md#4
   `49.2 tok/s` plain / `62.4 tok/s` MTP drafted); exposed `tokens_per_round` and draft stats in
   `/v1/metrics`, `timings`, and server logs. [Entry](2026-12-23-session-analysis-fixes.md).
 
-- **EXL3 (ExLlamaV3 / QTIP trellis quantization) support for Muse Glimmer 1.5 30B, Inkling 2
-  Mini, and Qwen4 35B-A3B**: added CPU reference & ring-trellis decoder (`src/rf_exl3.{h,c}`),
-  zero-copy sharded safetensors reader (`src/rf_safetensors.{h,c}`, fuzzed by
-  `fuzz/fuzz_safetensors.c`), HuggingFace `tokenizer.json` loader (`rf_tokenizer_load_hf`),
-  and zero-scratch `gfx1151` dense (`src/kernels/exl3.hip`) and MoE (`src/kernels/exl3_moe.hip`)
-  kernels covering all 11 bitrates and 3 codebooks (full-rate `v_pk_mul_lo_u16`/`v_mad_u32_u16`
-  codeword hash, `ds_bpermute` register B transpose for 2.05×–2.88× faster WMMA16/WMMA48,
-  narrow `N < 4096` split-K bit-invariant dispatch, grouped MoE `m == 1` fast path, Qwen4 GDN
-  `k_head_grouped` ordering, and 128-shard host-mmap'd PLE n-gram streaming). Measured
-  (`bench_engine --prompt 512 --tokens 64`, median of 3, `release`, 2026-12-24): Muse Glimmer
-  1.5 30B EXL3 3.5bpw **`15.0 tok/s` plain decode** (+8.7% over NVFP4 `13.8`) and `142.5 tok/s`
-  DFlash-2; Inkling 2 Mini EXL3 `sc_3.10bpw` (`11.1 GB` vs `15.1 GB` Q4_K_M) `47.2 tok/s` plain
-  and **`131.4 tok/s` DSpark** (401-tok prompt, `6.50 tok/pass`, `T=1` base `46.5`); Qwen4
-  35B-A3B EXL3 `3.17bpw` (`14.5 GB` GPU trunk vs `21.5 GB` Q4_K_M) `51.3 tok/s` plain,
-  **`213.0 tok/s` DFlash2** (+9.6% over Q4_K_M `194.4`), and **`157.0 tok/s` MTP** (`1556.9`
-  prefill / `50.5` decode at 2200-tok QSA context). [Entry](2026-12-24-exl3.md).
+- **EXL3 (ExLlamaV3 / QTIP trellis quantization) support and optimization for Muse Glimmer 1.5
+  30B, Inkling 2 Mini, and Qwen4 35B-A3B**: added CPU reference & ring-trellis decoder with
+  exact MUL1 LUT (`src/rf_exl3.{h,c}`), zero-copy sharded safetensors reader
+  (`src/rf_safetensors.{h,c}`, fuzzed by `fuzz/fuzz_safetensors.c`), HuggingFace
+  `tokenizer.json` loader (`rf_tokenizer_load_hf`), and zero-scratch `gfx1151` dense
+  (`src/kernels/exl3.hip`) and MoE (`src/kernels/exl3_moe.hip`) kernels covering all 11
+  bitrates and 3 codebooks (full-rate `v_pk_mul_lo_u16`/`v_mad_u32_u16` hash, 8-`ds_bpermute`
+  + DPP `quad_perm` B transpose, barrier-free WMMA16, adaptive `MTILES = 2/4/8` prefill,
+  multi-segment dense + fused SwiGLU/had128, dual gate+up MoE with absorbed split-K `had_out`,
+  split-K=4 grouped MoE, `pack64` 64-pick unified MoE prefill GEMM, BF16 Inkling controllers /
+  Qwen4 routers, Qwen4 GDN `k_head_grouped` ordering, and 128-shard host-mmap'd PLE streaming).
+  Measured (`bench_engine --prompt 512 --tokens 64 --reps 3`, median of 3, `release`,
+  2026-12-24): Muse Glimmer 1.5 30B EXL3 3.5bpw **`514.3 tok/s` prefill** (+5.3% over NVFP4
+  `488.5`), **`15.4 tok/s` plain decode** (+11.6% over NVFP4 `13.8`), and **`183.5 tok/s`
+  DFlash-2** (+4.3% over NVFP4 `176.0`); Inkling 2 Mini EXL3 `sc_3.10bpw` (`11.1 GB` vs
+  `15.1 GB` Q4_K_M) **`54.3 tok/s` plain decode** (+4.8% over Q4_K_M `51.8`), `1069.0 tok/s`
+  prefill, and `52.4 tok/s` DSpark `T=1` base; Qwen4 35B-A3B EXL3 `3.17bpw` (`14.5 GB` GPU
+  trunk vs `21.5 GB` Q4_K_M) `1696.8 tok/s` prefill, `55.6 tok/s` plain decode (higher eff.
+  BW than Q4_K_M's `61.3` despite +13.2% more bytes/tok in 7-bit dense weights), **`176.7 tok/s`
+  MTP** (+10.4% over Q4_K_M `160.1`), and **`241.9 tok/s` DFlash2** (+24.4% over Q4_K_M
+  `194.4`). [Entry](2026-12-24-exl3.md).
 
 ## Next
 
