@@ -13,7 +13,6 @@
 
 #include <hip/hip_runtime_api.h>
 
-#include <limits.h>
 #include <math.h>
 #include <stdarg.h>
 #include <stddef.h>
@@ -657,7 +656,7 @@ static bool exl3_parse_triplet(struct exl3_loader *el, const char *prefix, uint3
                                const struct rf_st_tensor **svh_out, uint32_t *n_pad_out,
                                uint8_t *bits_out, bool *half_bit_out, enum rf_exl3_cb *cb_out)
 {
-    char name[192];
+    char name[224];
     (void)snprintf(name, sizeof name, "%s.trellis", prefix);
     const struct rf_st_tensor *tr = rf_st_find(el->st, name);
     (void)snprintf(name, sizeof name, "%s.suh", prefix);
@@ -676,7 +675,12 @@ static bool exl3_parse_triplet(struct exl3_loader *el, const char *prefix, uint3
         exl3_fail(el, "%s: both mul1 and mcg markers set", prefix);
         return false;
     }
-    const enum rf_exl3_cb cb = is_mul1 ? RF_EXL3_MUL1 : (is_mcg ? RF_EXL3_MCG : RF_EXL3_3INST);
+    enum rf_exl3_cb cb = RF_EXL3_3INST;
+    if (is_mul1) {
+        cb = RF_EXL3_MUL1;
+    } else if (is_mcg) {
+        cb = RF_EXL3_MCG;
+    }
     const uint32_t n_pad = (rows + 127U) & ~127U;
     if (tr->dtype != RF_ST_I16 || tr->ndim != 3U || tr->shape[0] != k / 16U ||
         tr->shape[1] != n_pad / 16U) {
@@ -743,6 +747,30 @@ static struct rf_exl3_weight exl3_matrix(struct exl3_loader *el, const char *pre
     };
 }
 
+static uint8_t *exl3_upload_moe_trellis(struct exl3_loader *el,
+                                        const struct rf_st_tensor *const *trs, uint32_t n_experts,
+                                        size_t tr_bytes)
+{
+    el->offset = align256(el->offset);
+    uint8_t *d_tr = el->device + el->offset;
+    el->offset += tr_bytes * n_experts;
+    for (uint32_t e = 0; e < n_experts; e++) {
+        const uint8_t *sp = trs[e]->data;
+        size_t done = 0;
+        while (done < tr_bytes) {
+            const size_t chunk = tr_bytes - done < el->stage_cap ? tr_bytes - done : el->stage_cap;
+            memcpy(el->stage, sp + done, chunk);
+            if (hipMemcpy(d_tr + (size_t)e * tr_bytes + done, el->stage, chunk,
+                          hipMemcpyHostToDevice) != hipSuccess) {
+                exl3_fail(el, "cannot copy MoE trellis to device");
+                return nullptr;
+            }
+            done += chunk;
+        }
+    }
+    return d_tr;
+}
+
 static struct rf_exl3_moe_weights exl3_moe_stack(struct exl3_loader *el, uint32_t layer_idx,
                                                  const char *proj, uint32_t n_experts, uint32_t k,
                                                  uint32_t rows)
@@ -751,13 +779,17 @@ static struct rf_exl3_moe_weights exl3_moe_stack(struct exl3_loader *el, uint32_
     if (!el->ok) {
         return out;
     }
-    const struct rf_st_tensor *trs[RF_QWEN4_EXPERTS];
-    const struct rf_st_tensor *suhs[RF_QWEN4_EXPERTS];
-    const struct rf_st_tensor *svhs[RF_QWEN4_EXPERTS];
+    const struct rf_st_tensor *trs[RF_QWEN4_EXPERTS] = {0};
+    const struct rf_st_tensor *suhs[RF_QWEN4_EXPERTS] = {0};
+    const struct rf_st_tensor *svhs[RF_QWEN4_EXPERTS] = {0};
     uint32_t n_pad = 0;
     uint8_t bits = 0;
     bool half_bit = false;
     enum rf_exl3_cb cb = RF_EXL3_3INST;
+    if (n_experts == 0U || n_experts > RF_QWEN4_EXPERTS) {
+        exl3_fail(el, "invalid expert count %u", n_experts);
+        return out;
+    }
 
     for (uint32_t e = 0; e < n_experts; e++) {
         char prefix[160];
@@ -782,6 +814,9 @@ static struct rf_exl3_moe_weights exl3_moe_stack(struct exl3_loader *el, uint32_
         }
     }
 
+    if (trs[0] == nullptr || suhs[0] == nullptr || svhs[0] == nullptr) {
+        return out;
+    }
     const size_t tr_bytes = trs[0]->size;
     const size_t suh_bytes = suhs[0]->size;
     const size_t svh_bytes = svhs[0]->size;
@@ -796,23 +831,9 @@ static struct rf_exl3_moe_weights exl3_moe_stack(struct exl3_loader *el, uint32_
         return out;
     }
 
-    el->offset = align256(el->offset);
-    uint8_t *d_tr = el->device + el->offset;
-    el->offset += total_tr;
-    for (uint32_t e = 0; e < n_experts; e++) {
-        const uint8_t *sp = trs[e]->data;
-        size_t done = 0;
-        while (done < tr_bytes) {
-            const size_t chunk =
-                tr_bytes - done < el->stage_cap ? tr_bytes - done : el->stage_cap;
-            memcpy(el->stage, sp + done, chunk);
-            if (hipMemcpy(d_tr + (size_t)e * tr_bytes + done, el->stage, chunk,
-                          hipMemcpyHostToDevice) != hipSuccess) {
-                exl3_fail(el, "cannot copy MoE trellis to device");
-                return out;
-            }
-            done += chunk;
-        }
+    const uint8_t *d_tr = exl3_upload_moe_trellis(el, trs, n_experts, tr_bytes);
+    if (d_tr == nullptr) {
+        return out;
     }
 
     uint8_t *h_suh = malloc(total_suh);
@@ -875,8 +896,8 @@ static void exl3_load_hc(struct exl3_loader *el, const char *prefix, bool inject
     hc->up = exl3_bf16_matrix(el, n0, RF_QWEN4_HC_RANK, RF_QWEN4_HC_WIDTH);
 }
 
-static bool json_expect_uint(const struct rf_json *obj, const char *key, uint64_t want,
-                             char *error, size_t error_size)
+static bool json_expect_uint(const struct rf_json *obj, const char *key, uint64_t want, char *error,
+                             size_t error_size)
 {
     const struct rf_json *v = rf_json_get(obj, key);
     if (v == nullptr || v->type != RF_JSON_NUMBER || !v->integer || (uint64_t)v->number != want) {
@@ -891,6 +912,63 @@ static float json_float(const struct rf_json *obj, const char *key, float fallba
 {
     const struct rf_json *v = rf_json_get(obj, key);
     return (v != nullptr && v->type == RF_JSON_NUMBER) ? (float)v->number : fallback;
+}
+
+static bool parse_qwen4_rope_and_ple(const struct rf_json *root, const struct rf_json *tc,
+                                     struct rf_qwen4_model *m, char *error, size_t error_size)
+{
+    m->rms_eps = json_float(tc, "rms_norm_eps", 1e-6f);
+    m->rope_base = 10000000.0f;
+    m->mrope_sections[0] = 11U;
+    m->mrope_sections[1] = 11U;
+    m->mrope_sections[2] = 10U;
+    const struct rf_json *rp = rf_json_get(tc, "rope_parameters");
+    if (rp != nullptr && rp->type == RF_JSON_OBJECT) {
+        m->rope_base = json_float(rp, "rope_theta", m->rope_base);
+        const struct rf_json *sec = rf_json_get(rp, "mrope_section");
+        if (sec != nullptr && sec->type == RF_JSON_ARRAY && sec->count == 3U) {
+            uint32_t si = 0;
+            uint32_t sum = 0;
+            for (const struct rf_json *it = sec->first; it != nullptr; it = it->next, si++) {
+                if (it->type != RF_JSON_NUMBER || !it->integer) {
+                    (void)snprintf(error, error_size, "config.json: bad mrope_section");
+                    return false;
+                }
+                m->mrope_sections[si] = (uint32_t)it->number;
+                sum += m->mrope_sections[si];
+            }
+            if (sum != RF_QWEN4_ROPE_DIMS / 2U) {
+                (void)snprintf(error, error_size, "config.json: mrope_section sum != %u",
+                               RF_QWEN4_ROPE_DIMS / 2U);
+                return false;
+            }
+        }
+    }
+
+    const struct rf_json *ple_ids = rf_json_get(tc, "ple_layer_ids");
+    if (ple_ids == nullptr || ple_ids->type != RF_JSON_ARRAY || ple_ids->count != 1U ||
+        ple_ids->first == nullptr || ple_ids->first->type != RF_JSON_NUMBER ||
+        !ple_ids->first->integer ||
+        (uint64_t)ple_ids->first->number != (uint64_t)RF_QWEN4_PLE_LAYER + 1U) {
+        (void)snprintf(error, error_size, "config.json: expected ple_layer_ids = [%d]",
+                       RF_QWEN4_PLE_LAYER + 1);
+        return false;
+    }
+
+    const struct rf_json *eos_v = rf_json_get(tc, "eos_token_id");
+    if (eos_v == nullptr || eos_v->type != RF_JSON_NUMBER || !eos_v->integer ||
+        eos_v->number < 0.0 || (uint64_t)eos_v->number >= RF_QWEN4_VOCAB) {
+        (void)snprintf(error, error_size, "config.json: bad eos_token_id");
+        return false;
+    }
+    m->ple_eos = (int32_t)eos_v->number;
+    m->ple_image_token = m->ple_eos;
+    const struct rf_json *img_v = rf_json_get(root, "image_token_id");
+    if (img_v != nullptr && img_v->type == RF_JSON_NUMBER && img_v->integer &&
+        img_v->number > 0.0 && (uint64_t)img_v->number < RF_QWEN4_VOCAB) {
+        m->ple_image_token = (int32_t)img_v->number;
+    }
+    return true;
 }
 
 static bool parse_qwen4_config(const char *dir, struct rf_qwen4_model *m, char *error,
@@ -972,64 +1050,9 @@ static bool parse_qwen4_config(const char *dir, struct rf_qwen4_model *m, char *
         m->layers[il].attention = is_attn;
     }
 
-    m->rms_eps = json_float(tc, "rms_norm_eps", 1e-6f);
-    m->rope_base = 10000000.0f;
-    m->mrope_sections[0] = 11U;
-    m->mrope_sections[1] = 11U;
-    m->mrope_sections[2] = 10U;
-    const struct rf_json *rp = rf_json_get(tc, "rope_parameters");
-    if (rp != nullptr && rp->type == RF_JSON_OBJECT) {
-        m->rope_base = json_float(rp, "rope_theta", m->rope_base);
-        const struct rf_json *sec = rf_json_get(rp, "mrope_section");
-        if (sec != nullptr && sec->type == RF_JSON_ARRAY && sec->count == 3U) {
-            uint32_t si = 0;
-            uint32_t sum = 0;
-            for (const struct rf_json *it = sec->first; it != nullptr; it = it->next, si++) {
-                if (it->type != RF_JSON_NUMBER || !it->integer) {
-                    rf_json_free(&doc);
-                    (void)snprintf(error, error_size, "config.json: bad mrope_section");
-                    return false;
-                }
-                m->mrope_sections[si] = (uint32_t)it->number;
-                sum += m->mrope_sections[si];
-            }
-            if (sum != RF_QWEN4_ROPE_DIMS / 2U) {
-                rf_json_free(&doc);
-                (void)snprintf(error, error_size, "config.json: mrope_section sum != %u",
-                               RF_QWEN4_ROPE_DIMS / 2U);
-                return false;
-            }
-        }
-    }
-
-    const struct rf_json *ple_ids = rf_json_get(tc, "ple_layer_ids");
-    if (ple_ids == nullptr || ple_ids->type != RF_JSON_ARRAY || ple_ids->count != 1U ||
-        ple_ids->first == nullptr || ple_ids->first->type != RF_JSON_NUMBER ||
-        !ple_ids->first->integer ||
-        (uint64_t)ple_ids->first->number != (uint64_t)(RF_QWEN4_PLE_LAYER + 1)) {
-        rf_json_free(&doc);
-        (void)snprintf(error, error_size, "config.json: expected ple_layer_ids = [%d]",
-                       RF_QWEN4_PLE_LAYER + 1);
-        return false;
-    }
-
-    const struct rf_json *eos_v = rf_json_get(tc, "eos_token_id");
-    if (eos_v == nullptr || eos_v->type != RF_JSON_NUMBER || !eos_v->integer ||
-        eos_v->number < 0.0 || (uint64_t)eos_v->number >= RF_QWEN4_VOCAB) {
-        rf_json_free(&doc);
-        (void)snprintf(error, error_size, "config.json: bad eos_token_id");
-        return false;
-    }
-    m->ple_eos = (int32_t)eos_v->number;
-    m->ple_image_token = m->ple_eos;
-    const struct rf_json *img_v = rf_json_get(doc.root, "image_token_id");
-    if (img_v != nullptr && img_v->type == RF_JSON_NUMBER && img_v->integer &&
-        img_v->number > 0.0 && (uint64_t)img_v->number < RF_QWEN4_VOCAB) {
-        m->ple_image_token = (int32_t)img_v->number;
-    }
-
+    const bool extra_ok = parse_qwen4_rope_and_ple(doc.root, tc, m, error, error_size);
     rf_json_free(&doc);
-    return true;
+    return extra_ok;
 }
 
 static const struct rf_st_tensor *find_ngram_tensor(const struct rf_qwen4_model *m,
@@ -1039,7 +1062,7 @@ static const struct rf_st_tensor *find_ngram_tensor(const struct rf_qwen4_model 
     return t != nullptr ? t : rf_st_find(&m->st, name);
 }
 
-static bool bind_exl3_embed_and_ple(struct exl3_loader *el, struct rf_qwen4_model *m)
+static bool bind_exl3_embed(struct exl3_loader *el, struct rf_qwen4_model *m)
 {
     /* Token embeddings: model.language_model.embed_tokens.{trellis, signs} */
     const struct rf_st_tensor *tr = rf_st_find(&m->st, "model.language_model.embed_tokens.trellis");
@@ -1081,12 +1104,11 @@ static bool bind_exl3_embed_and_ple(struct exl3_loader *el, struct rf_qwen4_mode
     m->exl3_embd = (const uint16_t *)(const void *)tr->data;
     m->exl3_embd_signs = signs;
     m->exl3_embd_bits = (uint8_t)bits;
+    return true;
+}
 
-    /* PLE n-gram table: head_offsets, head_vocab_sizes, layer_multipliers, head_bias, shards */
-    char pfx[160];
-    (void)snprintf(pfx, sizeof pfx,
-                   "model.language_model.layers.%d.ple.ple_embedding.ngram_embedding",
-                   RF_QWEN4_PLE_LAYER);
+static bool bind_exl3_ple_meta(struct exl3_loader *el, struct rf_qwen4_model *m, const char *pfx)
+{
     char name[224];
     (void)snprintf(name, sizeof name, "%s.layer_multipliers", pfx);
     const struct rf_st_tensor *lm = find_ngram_tensor(m, name);
@@ -1118,23 +1140,27 @@ static bool bind_exl3_embed_and_ple(struct exl3_loader *el, struct rf_qwen4_mode
 
     (void)snprintf(name, sizeof name, "%s.head_bias", pfx);
     const struct rf_st_tensor *hb = find_ngram_tensor(m, name);
-    if (hb != nullptr) {
-        if ((hb->dtype != RF_ST_F16 && hb->dtype != RF_ST_BF16 && hb->dtype != RF_ST_F32) ||
-            hb->ndim != 2U || hb->shape[0] != RF_QWEN4_PLE_HEADS ||
-            hb->shape[1] != RF_QWEN4_PLE_DIM) {
-            exl3_fail(el, "PLE head_bias: unexpected dtype/shape");
-            return false;
-        }
-        const size_t bias_elems = (size_t)RF_QWEN4_PLE_HEADS * RF_QWEN4_PLE_DIM;
-        m->exl3_ple_bias = malloc(bias_elems * sizeof(float));
-        if (m->exl3_ple_bias == nullptr) {
-            exl3_fail(el, "out of memory");
-            return false;
-        }
-        convert_to_f32(hb, bias_elems, 0.0f, m->exl3_ple_bias);
+    if (hb == nullptr) {
+        return true;
     }
+    if ((hb->dtype != RF_ST_F16 && hb->dtype != RF_ST_BF16 && hb->dtype != RF_ST_F32) ||
+        hb->ndim != 2U || hb->shape[0] != RF_QWEN4_PLE_HEADS || hb->shape[1] != RF_QWEN4_PLE_DIM) {
+        exl3_fail(el, "PLE head_bias: unexpected dtype/shape");
+        return false;
+    }
+    const size_t bias_elems = (size_t)RF_QWEN4_PLE_HEADS * RF_QWEN4_PLE_DIM;
+    m->exl3_ple_bias = malloc(bias_elems * sizeof(float));
+    if (m->exl3_ple_bias == nullptr) {
+        exl3_fail(el, "out of memory");
+        return false;
+    }
+    convert_to_f32(hb, bias_elems, 0.0f, m->exl3_ple_bias);
+    return true;
+}
 
-    /* Count sharded trellis tensors (shard_0.trellis .. shard_{N-1}.trellis) or single .trellis */
+static uint32_t count_ple_shards(const struct rf_qwen4_model *m, const char *pfx, bool *single_out)
+{
+    char name[224];
     uint32_t n_shards = 0;
     for (;;) {
         (void)snprintf(name, sizeof name, "%s.shard_%u.trellis", pfx, n_shards);
@@ -1143,26 +1169,50 @@ static bool bind_exl3_embed_and_ple(struct exl3_loader *el, struct rf_qwen4_mode
         }
         n_shards++;
     }
-    bool single_tensor = false;
+    *single_out = false;
     if (n_shards == 0U) {
         (void)snprintf(name, sizeof name, "%s.trellis", pfx);
         if (find_ngram_tensor(m, name) != nullptr) {
             n_shards = 1U;
-            single_tensor = true;
+            *single_out = true;
         }
     }
+    return n_shards;
+}
+
+static bool validate_ple_bounds(struct exl3_loader *el, const struct rf_qwen4_model *m)
+{
+    if (m->ple_rows > UINT32_MAX) {
+        exl3_fail(el, "PLE table has more rows than rifosh addresses");
+        return false;
+    }
+    for (uint32_t h = 0; h < RF_QWEN4_PLE_HEADS; h++) {
+        if (m->ple_vocab[h] == 0U || m->ple_vocab[h] > m->ple_rows ||
+            m->ple_offsets[h] > m->ple_rows - m->ple_vocab[h]) {
+            exl3_fail(el, "PLE head %u reaches past the table", h);
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool bind_exl3_ple_shards(struct exl3_loader *el, struct rf_qwen4_model *m, const char *pfx)
+{
+    bool single_tensor = false;
+    const uint32_t n_shards = count_ple_shards(m, pfx, &single_tensor);
     if (n_shards == 0U) {
         exl3_fail(el, "missing PLE ngram trellis shards (expected ngram_embedding.safetensors)");
         return false;
     }
 
-    m->exl3_ple_shards = calloc(n_shards, sizeof *m->exl3_ple_shards);
+    m->exl3_ple_shards = (const uint16_t **)calloc(n_shards, sizeof *m->exl3_ple_shards);
     if (m->exl3_ple_shards == nullptr) {
         exl3_fail(el, "out of memory");
         return false;
     }
     m->exl3_ple_n_shards = n_shards;
 
+    char name[224];
     uint64_t total_rows = 0;
     uint64_t row_u16 = 0;
     uint64_t shard_rows = 0;
@@ -1205,18 +1255,17 @@ static bool bind_exl3_embed_and_ple(struct exl3_loader *el, struct rf_qwen4_mode
     }
 
     m->ple_rows = total_rows;
-    if (m->ple_rows > UINT32_MAX) {
-        exl3_fail(el, "PLE table has more rows than rifosh addresses");
-        return false;
-    }
-    for (uint32_t h = 0; h < RF_QWEN4_PLE_HEADS; h++) {
-        if (m->ple_vocab[h] == 0U || m->ple_vocab[h] > m->ple_rows ||
-            m->ple_offsets[h] > m->ple_rows - m->ple_vocab[h]) {
-            exl3_fail(el, "PLE head %u reaches past the table", h);
-            return false;
-        }
-    }
-    return true;
+    return validate_ple_bounds(el, m);
+}
+
+static bool bind_exl3_embed_and_ple(struct exl3_loader *el, struct rf_qwen4_model *m)
+{
+    char pfx[160];
+    (void)snprintf(pfx, sizeof pfx,
+                   "model.language_model.layers.%d.ple.ple_embedding.ngram_embedding",
+                   RF_QWEN4_PLE_LAYER);
+    return bind_exl3_embed(el, m) && bind_exl3_ple_meta(el, m, pfx) &&
+           bind_exl3_ple_shards(el, m, pfx);
 }
 
 static void bind_exl3_tensors(struct exl3_loader *el, struct rf_qwen4_model *m)
@@ -1239,14 +1288,14 @@ static void bind_exl3_tensors(struct exl3_loader *el, struct rf_qwen4_model *m)
         if (y->attention) {
             const uint32_t kv = RF_QWEN4_KV_HEADS * RF_QWEN4_HEAD_DIM;
             (void)snprintf(name, sizeof name, "model.language_model.layers.%u.self_attn.q_proj", i);
-            y->exl3_q = exl3_matrix(el, name, RF_QWEN4_HIDDEN, 2U * RF_QWEN4_HEADS * RF_QWEN4_HEAD_DIM);
+            y->exl3_q =
+                exl3_matrix(el, name, RF_QWEN4_HIDDEN, 2U * RF_QWEN4_HEADS * RF_QWEN4_HEAD_DIM);
             (void)snprintf(name, sizeof name, "model.language_model.layers.%u.self_attn.k_proj", i);
             y->exl3_k = exl3_matrix(el, name, RF_QWEN4_HIDDEN, kv);
             (void)snprintf(name, sizeof name, "model.language_model.layers.%u.self_attn.v_proj", i);
             y->exl3_v = exl3_matrix(el, name, RF_QWEN4_HIDDEN, kv);
             (void)snprintf(name, sizeof name, "model.language_model.layers.%u.self_attn.o_proj", i);
-            y->exl3_o =
-                exl3_matrix(el, name, RF_QWEN4_HEADS * RF_QWEN4_HEAD_DIM, RF_QWEN4_HIDDEN);
+            y->exl3_o = exl3_matrix(el, name, RF_QWEN4_HEADS * RF_QWEN4_HEAD_DIM, RF_QWEN4_HIDDEN);
 
             (void)snprintf(name, sizeof name,
                            "model.language_model.layers.%u.self_attn.q_norm.weight", i);
@@ -1257,8 +1306,8 @@ static void bind_exl3_tensors(struct exl3_loader *el, struct rf_qwen4_model *m)
 
             (void)snprintf(name, sizeof name,
                            "model.language_model.layers.%u.self_attn.indexer.index_qk_proj", i);
-            y->exl3_index_qk = exl3_matrix(
-                el, name, RF_QWEN4_HIDDEN, (RF_QWEN4_INDEXER_HEADS + 1U) * RF_QWEN4_INDEXER_DIM);
+            y->exl3_index_qk = exl3_matrix(el, name, RF_QWEN4_HIDDEN,
+                                           (RF_QWEN4_INDEXER_HEADS + 1U) * RF_QWEN4_INDEXER_DIM);
             (void)snprintf(name, sizeof name,
                            "model.language_model.layers.%u.self_attn.indexer.q_layernorm.weight",
                            i);
@@ -1312,8 +1361,8 @@ static void bind_exl3_tensors(struct exl3_loader *el, struct rf_qwen4_model *m)
 
         y->exl3_moe_gate = exl3_moe_stack(el, i, "gate_proj", RF_QWEN4_EXPERTS, RF_QWEN4_HIDDEN,
                                           RF_QWEN4_EXPERT_FF);
-        y->exl3_moe_up = exl3_moe_stack(el, i, "up_proj", RF_QWEN4_EXPERTS, RF_QWEN4_HIDDEN,
-                                        RF_QWEN4_EXPERT_FF);
+        y->exl3_moe_up =
+            exl3_moe_stack(el, i, "up_proj", RF_QWEN4_EXPERTS, RF_QWEN4_HIDDEN, RF_QWEN4_EXPERT_FF);
         y->exl3_moe_down = exl3_moe_stack(el, i, "down_proj", RF_QWEN4_EXPERTS, RF_QWEN4_EXPERT_FF,
                                           RF_QWEN4_HIDDEN);
 
@@ -1328,25 +1377,24 @@ static void bind_exl3_tensors(struct exl3_loader *el, struct rf_qwen4_model *m)
         y->exl3_shared_down = exl3_matrix(el, name, RF_QWEN4_SHARED_FF, RF_QWEN4_HIDDEN);
 
         if (i == RF_QWEN4_PLE_LAYER) {
-            (void)snprintf(name, sizeof name,
-                           "model.language_model.layers.%u.ple.key_proj.weight", i);
+            (void)snprintf(name, sizeof name, "model.language_model.layers.%u.ple.key_proj.weight",
+                           i);
             y->ple_key = exl3_bf16_matrix(el, name, RF_QWEN4_HIDDEN, RF_QWEN4_HC_WIDTH);
             (void)snprintf(name, sizeof name,
                            "model.language_model.layers.%u.ple.value_proj.weight", i);
             y->ple_value = exl3_bf16_matrix(el, name, RF_QWEN4_HIDDEN, RF_QWEN4_HIDDEN);
-            (void)snprintf(name, sizeof name,
-                           "model.language_model.layers.%u.ple.norm_key.weight", i);
+            (void)snprintf(name, sizeof name, "model.language_model.layers.%u.ple.norm_key.weight",
+                           i);
             y->ple_norm_key = exl3_f32_flat(el, name, RF_QWEN4_HC_WIDTH, 1.0f);
             (void)snprintf(name, sizeof name,
                            "model.language_model.layers.%u.ple.norm_query.weight", i);
             y->ple_norm_query = exl3_f32_flat(el, name, RF_QWEN4_HC_WIDTH, 1.0f);
-            (void)snprintf(name, sizeof name,
-                           "model.language_model.layers.%u.ple.norm_conv.weight", i);
+            (void)snprintf(name, sizeof name, "model.language_model.layers.%u.ple.norm_conv.weight",
+                           i);
             y->ple_norm_conv = exl3_f32_flat(el, name, RF_QWEN4_HC_WIDTH, 1.0f);
             (void)snprintf(name, sizeof name, "model.language_model.layers.%u.ple.conv1d.weight",
                            i);
-            y->ple_conv =
-                exl3_bf16_flat(el, name, (size_t)RF_QWEN4_HC_WIDTH * RF_QWEN4_PLE_CONV);
+            y->ple_conv = exl3_bf16_flat(el, name, (size_t)RF_QWEN4_HC_WIDTH * RF_QWEN4_PLE_CONV);
         }
     }
 }
@@ -1389,7 +1437,7 @@ static bool load_exl3(const char *path, struct rf_qwen4_model *m, char *error, s
     m->device = dev;
     m->device_size = total;
 
-    const size_t stage_cap = 16U * 1024U * 1024U;
+    const size_t stage_cap = (size_t)16U * 1024U * 1024U;
     uint8_t *stage = malloc(stage_cap);
     if (stage == nullptr) {
         (void)snprintf(error, error_size, "out of memory");
@@ -1409,11 +1457,10 @@ static bool load_exl3(const char *path, struct rf_qwen4_model *m, char *error, s
 
 bool rf_qwen4_load(const char *path, struct rf_qwen4_model **out, char *error, size_t error_size)
 {
+    struct rf_loader l = {.arch = "qwen4exp", .error = error, .error_size = error_size, .ok = true};
     struct rf_qwen4_model *m = calloc(1, sizeof *m);
     if (m == nullptr) {
-        if (error != nullptr && error_size > 0) {
-            (void)snprintf(error, error_size, "out of memory");
-        }
+        rf_loader_fail(&l, "out of memory");
         return false;
     }
     if (rf_st_is_model_dir(path)) {
@@ -1424,11 +1471,7 @@ bool rf_qwen4_load(const char *path, struct rf_qwen4_model **out, char *error, s
         *out = m;
         return true;
     }
-    struct rf_loader l = {.g = &m->gguf,
-                          .arch = "qwen4exp",
-                          .error = error,
-                          .error_size = error_size,
-                          .ok = true};
+    l.g = &m->gguf;
     if (!rf_gguf_open(path, &m->gguf, error, error_size)) {
         free(m);
         return false;

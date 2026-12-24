@@ -49,12 +49,13 @@ KEPT = {
     "rf_inkling_forward_set_tier_top": BENCH,
     "rf_inkling_forward_set_tier_tail": BENCH,
     "rf_gguf_parse": SEAM,
+    "rf_st_parse": SEAM,
+    "rf_tokenizer_parse_hf": SEAM,
     "rf_serve_connection": ("the server on a connection that is already there, for the fuzz "
                             "target (a socket pair); rf_serve listens and polls many"),
     "rf_loader_data_size": UNIT,
     "rf_cursor_read_u8": UNIT,
     "rf_http_reason": UNIT,
-    "rf_json_string": UNIT,
     "rf_round_bf16": UNIT,
     "rf_byte_level_decode": UNIT,
     "rf_spec_backoff_ask": UNIT,
@@ -62,6 +63,12 @@ KEPT = {
     "rf_video_parse_probe": UNIT,
     "rf_video_plan_frames": UNIT,
     "rf_video_plan_free": UNIT,
+    "rf_exl3_decode_codeword": UNIT,
+    "rf_exl3_had128": UNIT,
+    "rf_exl3_matvec_ref": REFERENCE,
+    "rf_exl3_reconstruct_tile": UNIT,
+    "rf_exl3_tile_bytes": BENCH,
+    "rf_exl3_tile_u16": UNIT,
 }
 
 # Symbols the toolchain makes, not the source.

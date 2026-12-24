@@ -70,7 +70,8 @@ RF_PROPERTY(exl3_had128_is_involutive, 64)
     float mid[256];
     float back[256];
     for (size_t i = 0; i < 256; i++) {
-        x[i] = ((float)(rf_gen_below(gen, 2001U)) - 1000.0f) * 0.01f;
+        const uint64_t r = rf_gen_below(gen, 2001U);
+        x[i] = ((float)r - 1000.0f) * 0.01f;
     }
     rf_exl3_had128(x, nullptr, nullptr, 256, mid);
     rf_exl3_had128(mid, nullptr, nullptr, 256, back);
@@ -96,9 +97,9 @@ RF_TEST(exl3_reconstruct_all_rates)
         bool half;
         enum rf_exl3_cb cb;
     } cases[] = {
-        {1, false, RF_EXL3_3INST}, {2, false, RF_EXL3_MCG},   {3, false, RF_EXL3_MUL1},
-        {4, false, RF_EXL3_MUL1},  {5, false, RF_EXL3_MUL1},  {6, false, RF_EXL3_MUL1},
-        {7, false, RF_EXL3_MUL1},  {8, false, RF_EXL3_MUL1},  {1, true, RF_EXL3_MUL1},
+        {1, false, RF_EXL3_3INST}, {2, false, RF_EXL3_MCG},  {3, false, RF_EXL3_MUL1},
+        {4, false, RF_EXL3_MUL1},  {5, false, RF_EXL3_MUL1}, {6, false, RF_EXL3_MUL1},
+        {7, false, RF_EXL3_MUL1},  {8, false, RF_EXL3_MUL1}, {1, true, RF_EXL3_MUL1},
         {2, true, RF_EXL3_MUL1},   {3, true, RF_EXL3_MUL1},
     };
     for (size_t c = 0; c < sizeof cases / sizeof cases[0]; c++) {
@@ -127,6 +128,9 @@ RF_TEST(exl3_matvec_ref_linearity)
     float y2[n];
     double mag[n];
     RF_CHECK(trellis != nullptr);
+    if (trellis == nullptr) {
+        return;
+    }
     uint32_t s = 0x12345678U;
     for (size_t i = 0; i < n_tiles * tile_u16; i++) {
         s = s * 1664525U + 1013904223U;

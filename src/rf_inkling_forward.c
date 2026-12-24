@@ -953,6 +953,48 @@ static struct rf_inkling_router_f32_args router_args(const struct rf_inkling_for
     };
 }
 
+static void experts_tile_exl3(struct rf_inkling_forward *f, const struct rf_inkling_layer *layer,
+                              const float *x, uint32_t n, float *logits, float *norm, float *out,
+                              const float **deferred)
+{
+    const struct rf_inkling_model *m = f->m;
+    const size_t situ_count = (size_t)n * RF_INKLING_EXPERTS_USED * RF_INKLING_EXPERT_FF;
+    const uint32_t picks = n * RF_INKLING_EXPERTS_USED;
+    const bool use_groups = n > 1 || f->o.features || f->o.batch_invariant;
+    const struct rf_inkling_router_f32_args rargs =
+        router_args(f, layer, x, n, logits, norm, use_groups ? f->groups : nullptr);
+    LAUNCH(f, rf_inkling_router_f32(&rargs, f->stream));
+
+    uint16_t *xh_g = (uint16_t *)(void *)scratch(f, ((size_t)picks * RF_INKLING_HIDDEN + 1U) / 2U);
+    uint16_t *xh_u = (uint16_t *)(void *)scratch(f, ((size_t)picks * RF_INKLING_HIDDEN + 1U) / 2U);
+    float *gate = scratch(f, situ_count);
+    float *up = scratch(f, situ_count);
+    uint16_t *xh_d =
+        (uint16_t *)(void *)scratch(f, ((size_t)picks * RF_INKLING_EXPERT_FF + 1U) / 2U);
+    float *picked = scratch(f, (size_t)picks * RF_INKLING_HIDDEN);
+
+    LAUNCH(f, rf_exl3_moe_had128_in(x, nullptr, RF_INKLING_HIDDEN, layer->exl3_moe_gate.suh, f->ids,
+                                    RF_INKLING_HIDDEN, picks, RF_INKLING_EXPERTS_USED, xh_g,
+                                    f->stream));
+    LAUNCH(f, rf_exl3_moe_had128_in(x, nullptr, RF_INKLING_HIDDEN, layer->exl3_moe_up.suh, f->ids,
+                                    RF_INKLING_HIDDEN, picks, RF_INKLING_EXPERTS_USED, xh_u,
+                                    f->stream));
+    const struct rf_moe_groups *grp = use_groups ? f->groups : nullptr;
+    LAUNCH(f, rf_exl3_moe_matvec(&layer->exl3_moe_gate, xh_g, f->ids, grp, picks, gate, f->stream));
+    LAUNCH(f, rf_exl3_moe_matvec(&layer->exl3_moe_up, xh_u, f->ids, grp, picks, up, f->stream));
+    LAUNCH(f, rf_exl3_moe_swiglu_had128_in(gate, up, m->situ_beta, m->situ_linear_beta,
+                                           layer->exl3_moe_down.suh, f->ids, RF_INKLING_EXPERT_FF,
+                                           picks, xh_d, f->stream));
+    LAUNCH(f,
+           rf_exl3_moe_matvec(&layer->exl3_moe_down, xh_d, f->ids, grp, picks, picked, f->stream));
+    if (deferred != nullptr) {
+        *deferred = picked;
+        return;
+    }
+    LAUNCH(f, rf_moe_weighted_sum(picked, f->expert_weights, RF_INKLING_EXPERTS_USED,
+                                  RF_INKLING_HIDDEN, n, out, f->stream));
+}
+
 /* One tile's experts (n tokens; x and out are the tile's) into out; or, given *deferred and
  * when the grouped kernels ran, their outputs left in *deferred for the convolution to sum
  * (rf_inkling_conv_args.picked) and out unwritten. */
@@ -966,43 +1008,7 @@ static void experts_tile(struct rf_inkling_forward *f, const struct rf_inkling_l
     const size_t situ_count = (size_t)n * RF_INKLING_EXPERTS_USED * RF_INKLING_EXPERT_FF;
     const uint32_t picks = n * RF_INKLING_EXPERTS_USED;
     if (m->is_exl3) {
-        const bool use_groups = n > 1 || f->o.features || f->o.batch_invariant;
-        const struct rf_inkling_router_f32_args rargs =
-            router_args(f, layer, x, n, logits, norm, use_groups ? f->groups : nullptr);
-        LAUNCH(f, rf_inkling_router_f32(&rargs, f->stream));
-
-        uint16_t *xh_g =
-            (uint16_t *)(void *)scratch(f, ((size_t)picks * RF_INKLING_HIDDEN + 1U) / 2U);
-        uint16_t *xh_u =
-            (uint16_t *)(void *)scratch(f, ((size_t)picks * RF_INKLING_HIDDEN + 1U) / 2U);
-        float *gate = scratch(f, situ_count);
-        float *up = scratch(f, situ_count);
-        uint16_t *xh_d =
-            (uint16_t *)(void *)scratch(f, ((size_t)picks * RF_INKLING_EXPERT_FF + 1U) / 2U);
-        float *picked = scratch(f, (size_t)picks * RF_INKLING_HIDDEN);
-
-        LAUNCH(f, rf_exl3_moe_had128_in(x, nullptr, RF_INKLING_HIDDEN, layer->exl3_moe_gate.suh,
-                                        f->ids, RF_INKLING_HIDDEN, picks, RF_INKLING_EXPERTS_USED,
-                                        xh_g, f->stream));
-        LAUNCH(f, rf_exl3_moe_had128_in(x, nullptr, RF_INKLING_HIDDEN, layer->exl3_moe_up.suh,
-                                        f->ids, RF_INKLING_HIDDEN, picks, RF_INKLING_EXPERTS_USED,
-                                        xh_u, f->stream));
-        const struct rf_moe_groups *grp = use_groups ? f->groups : nullptr;
-        LAUNCH(f, rf_exl3_moe_matvec(&layer->exl3_moe_gate, xh_g, f->ids, grp, picks, gate,
-                                     f->stream));
-        LAUNCH(f,
-               rf_exl3_moe_matvec(&layer->exl3_moe_up, xh_u, f->ids, grp, picks, up, f->stream));
-        LAUNCH(f, rf_exl3_moe_swiglu_had128_in(gate, up, m->situ_beta, m->situ_linear_beta,
-                                               layer->exl3_moe_down.suh, f->ids,
-                                               RF_INKLING_EXPERT_FF, picks, xh_d, f->stream));
-        LAUNCH(f, rf_exl3_moe_matvec(&layer->exl3_moe_down, xh_d, f->ids, grp, picks, picked,
-                                     f->stream));
-        if (deferred != nullptr) {
-            *deferred = picked;
-            return;
-        }
-        LAUNCH(f, rf_moe_weighted_sum(picked, f->expert_weights, RF_INKLING_EXPERTS_USED,
-                                      RF_INKLING_HIDDEN, n, out, f->stream));
+        experts_tile_exl3(f, layer, x, n, logits, norm, out, deferred);
         return;
     }
     const bool grouped = n > 1; /* one token: the tuned one-token kernels */
@@ -1129,8 +1135,7 @@ static void experts_prefill(struct rf_inkling_forward *f, const struct rf_inklin
                                         RF_INKLING_EXPERTS_USED, xh_u, f->stream));
         LAUNCH(f, rf_exl3_moe_gemm(&layer->exl3_moe_gate, xh_g, f->sorted, max_tiles, gate,
                                    f->stream));
-        LAUNCH(f,
-               rf_exl3_moe_gemm(&layer->exl3_moe_up, xh_u, f->sorted, max_tiles, up, f->stream));
+        LAUNCH(f, rf_exl3_moe_gemm(&layer->exl3_moe_up, xh_u, f->sorted, max_tiles, up, f->stream));
         LAUNCH(f, rf_exl3_moe_swiglu_had128_in(gate, up, m->situ_beta, m->situ_linear_beta,
                                                layer->exl3_moe_down.suh, f->ids,
                                                RF_INKLING_EXPERT_FF, picks, xh_d, f->stream));
@@ -1449,6 +1454,41 @@ static bool tokens_valid(const int32_t *tokens, uint32_t n)
 
 static bool ensure_kv_cap(struct rf_inkling_forward *f, uint32_t need);
 
+static void project_output(struct rf_inkling_forward *f, const float *h, uint32_t n, uint32_t n_out,
+                           float *logits, int32_t *argmax)
+{
+    const struct rf_inkling_model *m = f->m;
+    if (logits != nullptr || argmax != nullptr) {
+        f->n = n_out; /* the output of the last n_out tokens only */
+        const struct view hv = dense(h + (size_t)(n - n_out) * RF_INKLING_HIDDEN);
+        if (m->is_exl3) {
+            exl3_linear_run(f, &m->exl3_output, hv, f->logits);
+        } else {
+            matvec(f, &m->output, hv, f->logits);
+        }
+        LAUNCH(f,
+               rf_softcap(f->logits, n_out * RF_INKLING_VOCAB_PADDED, m->logit_softcap, f->stream));
+        /* per token RF_INKLING_VOCAB_PADDED values, the padding included */
+        if (f->o.trace != nullptr) {
+            trace(f, "result_output", -1, f->logits,
+                  n == 1 ? RF_INKLING_VOCAB : RF_INKLING_VOCAB_PADDED);
+        }
+        f->n = n;
+    }
+    if (logits != nullptr) {
+        LAUNCH(f, hipMemcpy2DAsync(logits, RF_INKLING_VOCAB * sizeof *logits, f->logits,
+                                   RF_INKLING_VOCAB_PADDED * sizeof(float),
+                                   RF_INKLING_VOCAB * sizeof *logits, n_out, hipMemcpyDeviceToHost,
+                                   f->stream));
+    }
+    if (argmax != nullptr) {
+        LAUNCH(f, rf_argmax_rows(f->logits, n_out, RF_INKLING_VOCAB, RF_INKLING_VOCAB_PADDED,
+                                 f->argmax, f->stream));
+        LAUNCH(f, hipMemcpyAsync(argmax, f->argmax, n_out * sizeof *argmax, hipMemcpyDeviceToHost,
+                                 f->stream));
+    }
+}
+
 /* n tokens or raw embedding rows; the output (logits and argmax, either may be null) of the last
  * n_out. Exactly one of tokens and embd must be non-null. */
 static bool run(struct rf_inkling_forward *f, const int32_t *tokens, const float *embd, uint32_t n,
@@ -1492,35 +1532,7 @@ static bool run(struct rf_inkling_forward *f, const int32_t *tokens, const float
     float *h = mix_then(f, &blocks, cur, m->output_res_query, 1, &m->output_norm, 1, nullptr);
     feature(f, RF_INKLING_VISITS, h);
     trace(f, "result_norm", -1, h, RF_INKLING_HIDDEN);
-    if (logits != nullptr || argmax != nullptr) {
-        f->n = n_out; /* the output of the last n_out tokens only */
-        const struct view hv = dense(h + (size_t)(n - n_out) * RF_INKLING_HIDDEN);
-        if (m->is_exl3) {
-            exl3_linear_run(f, &m->exl3_output, hv, f->logits);
-        } else {
-            matvec(f, &m->output, hv, f->logits);
-        }
-        LAUNCH(f,
-               rf_softcap(f->logits, n_out * RF_INKLING_VOCAB_PADDED, m->logit_softcap, f->stream));
-        /* per token RF_INKLING_VOCAB_PADDED values, the padding included */
-        if (f->o.trace != nullptr) {
-            trace(f, "result_output", -1, f->logits,
-                  n == 1 ? RF_INKLING_VOCAB : RF_INKLING_VOCAB_PADDED);
-        }
-        f->n = n;
-    }
-    if (logits != nullptr) {
-        LAUNCH(f, hipMemcpy2DAsync(logits, RF_INKLING_VOCAB * sizeof *logits, f->logits,
-                                   RF_INKLING_VOCAB_PADDED * sizeof(float),
-                                   RF_INKLING_VOCAB * sizeof *logits, n_out, hipMemcpyDeviceToHost,
-                                   f->stream));
-    }
-    if (argmax != nullptr) {
-        LAUNCH(f, rf_argmax_rows(f->logits, n_out, RF_INKLING_VOCAB, RF_INKLING_VOCAB_PADDED,
-                                 f->argmax, f->stream));
-        LAUNCH(f, hipMemcpyAsync(argmax, f->argmax, n_out * sizeof *argmax, hipMemcpyDeviceToHost,
-                                 f->stream));
-    }
+    project_output(f, h, n, n_out, logits, argmax);
     LAUNCH(f, hipStreamSynchronize(f->stream));
     if (f->ok) {
         f->pos += n;

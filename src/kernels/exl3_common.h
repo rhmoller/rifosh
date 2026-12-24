@@ -25,7 +25,7 @@ using float8 = float __attribute__((ext_vector_type(8)));
 using rf_device::wave;
 
 constexpr unsigned exl3_threads = 256;
-constexpr unsigned exl3_waves = exl3_threads / wave; // 8 waves = 128 output cols
+constexpr unsigned exl3_waves = exl3_threads / wave;  // 8 waves = 128 output cols
 constexpr float had128_rscale = 0.08838834764831845f; // 1 / sqrt(128)
 
 using exl3_g_u32 = const __attribute__((address_space(1))) uint32_t;
@@ -50,9 +50,11 @@ template <typename T> __device__ __forceinline__ T *uni_ptr(T *p)
     const auto v = reinterpret_cast<uintptr_t>(p);
     const uint32_t lo = uni_u32(static_cast<uint32_t>(v));
     const uint32_t hi = uni_u32(static_cast<uint32_t>(v >> 32));
+    // NOLINTNEXTLINE(performance-no-int-to-ptr): readfirstlane scalarizes uniform base pointer
     return reinterpret_cast<T *>((static_cast<uintptr_t>(hi) << 32) | lo);
 }
 
+// NOLINTNEXTLINE(misc-const-correctness): inline asm modifies v in place
 __device__ __forceinline__ void opaque_u32(uint32_t &v)
 {
     asm volatile("" : "+v"(v));
@@ -71,13 +73,12 @@ __device__ __forceinline__ uint32_t fshift64(uint32_t lo, uint32_t hi, uint32_t 
 
 // Hash multiply P = x * C (+ D) mod 2^32 for the 16-bit x in low (HI=false) or high (HI=true)
 // half of src, using two full-rate RDNA 3.5 instructions instead of quarter-rate v_mul_lo_u32.
-template <uint32_t C, uint32_t D, bool HI>
-__device__ __forceinline__ uint32_t hmul16(uint32_t src)
+template <uint32_t C, uint32_t D, bool HI> __device__ __forceinline__ uint32_t hmul16(uint32_t src)
 {
     constexpr uint32_t k_hi = C & 0xFFFF0000U;
     constexpr uint32_t c_lo = C & 0xFFFFU;
-    uint32_t r = 0;
-    uint32_t p = 0;
+    uint32_t r = 0; // NOLINT(misc-const-correctness): written by inline asm
+    uint32_t p = 0; // NOLINT(misc-const-correctness): written by inline asm
     if constexpr (D == 0U) {
         if constexpr (HI) {
             asm("v_pk_mul_lo_u16 %0, %1, %2" : "=v"(r) : "v"(src), "s"(k_hi));
@@ -141,19 +142,35 @@ __device__ __forceinline__ half2 dq_pair(uint32_t src0, uint32_t src1)
     return decode_pair<CB>(hash16<CB, HI0>(src0), hash16<CB, HI1>(src1));
 }
 
+constexpr int calc_raw_count(int bits)
+{
+    if (bits > 16) {
+        return 4;
+    }
+    return bits <= 4 ? 2 : 3;
+}
+
+constexpr unsigned calc_unroll_t1(int bits)
+{
+    if (bits > 16 || bits <= 3) {
+        return 4U;
+    }
+    return bits <= 6 ? 2U : 1U;
+}
+
 template <int BITS> struct rate_traits {
     static constexpr bool is_half = BITS > 16;
     static constexpr int ka = is_half ? BITS - 16 : BITS;
     static constexpr uint32_t tile_bytes =
         is_half ? static_cast<uint32_t>(16 * (2 * ka + 1)) : static_cast<uint32_t>(32 * BITS);
-    static constexpr int raw_count = is_half ? 4 : (BITS <= 4 ? 2 : 3);
-    static constexpr unsigned unroll_t1 = is_half ? 4U : (BITS <= 3 ? 4U : (BITS <= 6 ? 2U : 1U));
+    static constexpr int raw_count = calc_raw_count(BITS);
+    static constexpr unsigned unroll_t1 = calc_unroll_t1(BITS);
 };
 
 template <int BITS> struct lane_plan {
-    static constexpr int R = rate_traits<BITS>::raw_count;
-    uint32_t off[R];
-    uint32_t sh[R / 2];
+    static constexpr int raw_n = rate_traits<BITS>::raw_count;
+    uint32_t off[raw_n];
+    uint32_t sh[raw_n / 2];
 };
 
 template <int BITS> __device__ __forceinline__ lane_plan<BITS> make_lane_plan(uint32_t lane)
@@ -364,6 +381,27 @@ __device__ __forceinline__ half16 b_frag_from_dq(half2 f0, half2 f1, half2 f2, h
     const half2 p7 = __builtin_bit_cast(half2, hi ? b7 : a7);
     return half16{p0.x, p0.y, p1.x, p1.y, p2.x, p2.y, p3.x, p3.y,
                   p4.x, p4.y, p5.x, p5.y, p6.x, p6.y, p7.x, p7.y};
+}
+
+__device__ __forceinline__ void store_col4(float *dst, uint32_t out_col, uint32_t col_limit,
+                                           float v0, float v1, float v2, float v3)
+{
+    if (out_col + 4U <= col_limit) {
+        *reinterpret_cast<float4 *>(dst) = float4{v0, v1, v2, v3};
+        return;
+    }
+    if (out_col + 0U < col_limit) {
+        dst[0] = v0;
+    }
+    if (out_col + 1U < col_limit) {
+        dst[1] = v1;
+    }
+    if (out_col + 2U < col_limit) {
+        dst[2] = v2;
+    }
+    if (out_col + 3U < col_limit) {
+        dst[3] = v3;
+    }
 }
 
 } // namespace rf_exl3_dev

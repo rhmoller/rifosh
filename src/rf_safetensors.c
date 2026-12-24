@@ -5,7 +5,6 @@
 
 #include <errno.h>
 #include <fcntl.h>
-#include <limits.h>
 #include <stdarg.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -18,6 +17,9 @@
 
 static constexpr size_t max_header_bytes = 256ULL * 1024U * 1024U;
 static constexpr size_t max_shards = 1024U;
+enum {
+    ST_PATH_MAX = 4096
+};
 
 [[gnu::format(printf, 3, 4)]] static bool fail(char *error, size_t size, const char *fmt, ...)
 {
@@ -30,7 +32,7 @@ static constexpr size_t max_shards = 1024U;
     return false;
 }
 
-size_t rf_st_dtype_size(enum rf_st_dtype dtype)
+static size_t dtype_size(enum rf_st_dtype dtype)
 {
     switch (dtype) {
     case RF_ST_I8:
@@ -53,46 +55,15 @@ size_t rf_st_dtype_size(enum rf_st_dtype dtype)
     return 0;
 }
 
-const char *rf_st_dtype_name(enum rf_st_dtype dtype)
-{
-    switch (dtype) {
-    case RF_ST_F32:
-        return "F32";
-    case RF_ST_F16:
-        return "F16";
-    case RF_ST_BF16:
-        return "BF16";
-    case RF_ST_I8:
-        return "I8";
-    case RF_ST_U8:
-        return "U8";
-    case RF_ST_I16:
-        return "I16";
-    case RF_ST_U16:
-        return "U16";
-    case RF_ST_I32:
-        return "I32";
-    case RF_ST_U32:
-        return "U32";
-    case RF_ST_I64:
-        return "I64";
-    case RF_ST_U64:
-        return "U64";
-    case RF_ST_BOOL:
-        return "BOOL";
-    }
-    return "UNKNOWN";
-}
-
 static bool parse_dtype(const char *s, size_t n, enum rf_st_dtype *out)
 {
     static const struct {
         const char *name;
         enum rf_st_dtype dtype;
     } table[] = {
-        {"F32", RF_ST_F32}, {"F16", RF_ST_F16},   {"BF16", RF_ST_BF16}, {"I8", RF_ST_I8},
-        {"U8", RF_ST_U8},   {"I16", RF_ST_I16},   {"U16", RF_ST_U16},   {"I32", RF_ST_I32},
-        {"U32", RF_ST_U32}, {"I64", RF_ST_I64},   {"U64", RF_ST_U64},   {"BOOL", RF_ST_BOOL},
+        {"F32", RF_ST_F32}, {"F16", RF_ST_F16}, {"BF16", RF_ST_BF16}, {"I8", RF_ST_I8},
+        {"U8", RF_ST_U8},   {"I16", RF_ST_I16}, {"U16", RF_ST_U16},   {"I32", RF_ST_I32},
+        {"U32", RF_ST_U32}, {"I64", RF_ST_I64}, {"U64", RF_ST_U64},   {"BOOL", RF_ST_BOOL},
     };
     for (size_t i = 0; i < sizeof table / sizeof table[0]; i++) {
         if (strlen(table[i].name) == n && memcmp(table[i].name, s, n) == 0) {
@@ -206,6 +177,91 @@ static bool push_utf8(char **buf, size_t *len, size_t *cap, uint32_t cp)
            push_byte(buf, len, cap, (char)(0x80U | (cp & 0x3FU)));
 }
 
+static bool parse_u4_escape(struct jscan *s, char **buf, size_t *len, size_t *cap, bool keep)
+{
+    uint32_t cp = 0;
+    if (!parse_u4hex(s, &cp)) {
+        return false;
+    }
+    if (cp >= 0xD800U && cp <= 0xDBFFU) {
+        if (s->len - s->pos < 2U || s->p[s->pos] != '\\' || s->p[s->pos + 1] != 'u') {
+            return fail(s->error, s->error_size, "safetensors JSON: lone surrogate");
+        }
+        s->pos += 2U;
+        uint32_t lo = 0;
+        if (!parse_u4hex(s, &lo) || lo < 0xDC00U || lo > 0xDFFFU) {
+            return fail(s->error, s->error_size, "safetensors JSON: bad surrogate pair");
+        }
+        cp = 0x10000U + ((cp - 0xD800U) << 10) + (lo - 0xDC00U);
+    } else if (cp >= 0xDC00U && cp <= 0xDFFFU) {
+        return fail(s->error, s->error_size, "safetensors JSON: lone low surrogate");
+    }
+    if (keep && !push_utf8(buf, len, cap, cp)) {
+        return fail(s->error, s->error_size, "out of memory");
+    }
+    return true;
+}
+
+static bool parse_escape(struct jscan *s, char **buf, size_t *len, size_t *cap, bool keep)
+{
+    if (s->pos >= s->len) {
+        return fail(s->error, s->error_size, "safetensors JSON: truncated escape");
+    }
+    const char esc = s->p[s->pos++];
+    if (esc == 'u') {
+        return parse_u4_escape(s, buf, len, cap, keep);
+    }
+    char ch = 0;
+    switch (esc) {
+    case '"':
+    case '\\':
+    case '/':
+        ch = esc;
+        break;
+    case 'b':
+        ch = '\b';
+        break;
+    case 'f':
+        ch = '\f';
+        break;
+    case 'n':
+        ch = '\n';
+        break;
+    case 'r':
+        ch = '\r';
+        break;
+    case 't':
+        ch = '\t';
+        break;
+    default:
+        return fail(s->error, s->error_size, "safetensors JSON: invalid escape");
+    }
+    if (keep && !push_byte(buf, len, cap, ch)) {
+        return fail(s->error, s->error_size, "out of memory");
+    }
+    return true;
+}
+
+static bool finish_parsed_string(struct jscan *s, char *buf, size_t len, char **out,
+                                 size_t *out_len)
+{
+    if (out == nullptr) {
+        return true;
+    }
+    if (buf == nullptr) {
+        buf = malloc(1);
+        if (buf == nullptr) {
+            return fail(s->error, s->error_size, "out of memory");
+        }
+    }
+    buf[len] = '\0';
+    *out = buf;
+    if (out_len != nullptr) {
+        *out_len = len;
+    }
+    return true;
+}
+
 /* Parses a JSON string into a freshly malloc'd NUL-terminated buffer. If out == nullptr,
  * validates and skips the string without allocating. */
 static bool parse_string(struct jscan *s, char **out, size_t *out_len)
@@ -219,92 +275,18 @@ static bool parse_string(struct jscan *s, char **out, size_t *out_len)
     while (s->pos < s->len) {
         const unsigned char c = (unsigned char)s->p[s->pos++];
         if (c == '"') {
-            if (out != nullptr) {
-                if (buf == nullptr) {
-                    buf = malloc(1);
-                    if (buf == nullptr) {
-                        return fail(s->error, s->error_size, "out of memory");
-                    }
-                }
-                buf[len] = '\0';
-                *out = buf;
-                if (out_len != nullptr) {
-                    *out_len = len;
-                }
-            }
-            return true;
+            return finish_parsed_string(s, buf, len, out, out_len);
         }
         if (c < 0x20U) {
             free(buf);
             return fail(s->error, s->error_size, "safetensors JSON: control char in string");
         }
-        if (c != '\\') {
-            if (out != nullptr && !push_byte(&buf, &len, &cap, (char)c)) {
-                free(buf);
-                return fail(s->error, s->error_size, "out of memory");
-            }
-            continue;
-        }
-        if (s->pos >= s->len) {
-            free(buf);
-            return fail(s->error, s->error_size, "safetensors JSON: truncated escape");
-        }
-        const char esc = s->p[s->pos++];
-        char ch = 0;
-        switch (esc) {
-        case '"':
-        case '\\':
-        case '/':
-            ch = esc;
-            break;
-        case 'b':
-            ch = '\b';
-            break;
-        case 'f':
-            ch = '\f';
-            break;
-        case 'n':
-            ch = '\n';
-            break;
-        case 'r':
-            ch = '\r';
-            break;
-        case 't':
-            ch = '\t';
-            break;
-        case 'u': {
-            uint32_t cp = 0;
-            if (!parse_u4hex(s, &cp)) {
+        if (c == '\\') {
+            if (!parse_escape(s, &buf, &len, &cap, out != nullptr)) {
                 free(buf);
                 return false;
             }
-            if (cp >= 0xD800U && cp <= 0xDBFFU) {
-                if (s->len - s->pos < 2U || s->p[s->pos] != '\\' || s->p[s->pos + 1] != 'u') {
-                    free(buf);
-                    return fail(s->error, s->error_size, "safetensors JSON: lone surrogate");
-                }
-                s->pos += 2U;
-                uint32_t lo = 0;
-                if (!parse_u4hex(s, &lo) || lo < 0xDC00U || lo > 0xDFFFU) {
-                    free(buf);
-                    return fail(s->error, s->error_size, "safetensors JSON: bad surrogate pair");
-                }
-                cp = 0x10000U + ((cp - 0xD800U) << 10) + (lo - 0xDC00U);
-            } else if (cp >= 0xDC00U && cp <= 0xDFFFU) {
-                free(buf);
-                return fail(s->error, s->error_size, "safetensors JSON: lone low surrogate");
-            }
-            if (out != nullptr && !push_utf8(&buf, &len, &cap, cp)) {
-                free(buf);
-                return fail(s->error, s->error_size, "out of memory");
-            }
-            continue;
-        }
-        default:
-            free(buf);
-            return fail(s->error, s->error_size, "safetensors JSON: invalid escape");
-        }
-        if (out != nullptr && !push_byte(&buf, &len, &cap, ch)) {
+        } else if (out != nullptr && !push_byte(&buf, &len, &cap, (char)c)) {
             free(buf);
             return fail(s->error, s->error_size, "out of memory");
         }
@@ -337,7 +319,16 @@ static bool parse_uint64(struct jscan *s, uint64_t *out)
     return true;
 }
 
-static bool skip_value(struct jscan *s, uint32_t depth);
+static bool skip_digits(struct jscan *s)
+{
+    if (s->pos >= s->len || s->p[s->pos] < '0' || s->p[s->pos] > '9') {
+        return false;
+    }
+    while (s->pos < s->len && s->p[s->pos] >= '0' && s->p[s->pos] <= '9') {
+        s->pos++;
+    }
+    return true;
+}
 
 static bool skip_number(struct jscan *s)
 {
@@ -350,17 +341,12 @@ static bool skip_number(struct jscan *s)
     if (s->p[s->pos] == '0') {
         s->pos++;
     } else {
-        while (s->pos < s->len && s->p[s->pos] >= '0' && s->p[s->pos] <= '9') {
-            s->pos++;
-        }
+        (void)skip_digits(s);
     }
     if (s->pos < s->len && s->p[s->pos] == '.') {
         s->pos++;
-        if (s->pos >= s->len || s->p[s->pos] < '0' || s->p[s->pos] > '9') {
+        if (!skip_digits(s)) {
             return fail(s->error, s->error_size, "safetensors JSON: bad fraction");
-        }
-        while (s->pos < s->len && s->p[s->pos] >= '0' && s->p[s->pos] <= '9') {
-            s->pos++;
         }
     }
     if (s->pos < s->len && (s->p[s->pos] == 'e' || s->p[s->pos] == 'E')) {
@@ -368,67 +354,22 @@ static bool skip_number(struct jscan *s)
         if (s->pos < s->len && (s->p[s->pos] == '+' || s->p[s->pos] == '-')) {
             s->pos++;
         }
-        if (s->pos >= s->len || s->p[s->pos] < '0' || s->p[s->pos] > '9') {
+        if (!skip_digits(s)) {
             return fail(s->error, s->error_size, "safetensors JSON: bad exponent");
-        }
-        while (s->pos < s->len && s->p[s->pos] >= '0' && s->p[s->pos] <= '9') {
-            s->pos++;
         }
     }
     return true;
 }
 
-static bool skip_value(struct jscan *s, uint32_t depth)
+enum skip_kind : uint8_t {
+    SKIP_ARRAY = 0,
+    SKIP_OBJECT = 1,
+};
+
+static bool skip_scalar(struct jscan *s, char c)
 {
-    if (depth > 32U) {
-        return fail(s->error, s->error_size, "safetensors JSON: nesting too deep");
-    }
-    skip_ws(s);
-    if (s->pos >= s->len) {
-        return fail(s->error, s->error_size, "safetensors JSON: unexpected EOF");
-    }
-    const char c = s->p[s->pos];
     if (c == '"') {
         return parse_string(s, nullptr, nullptr);
-    }
-    if (c == '{') {
-        s->pos++;
-        skip_ws(s);
-        if (s->pos < s->len && s->p[s->pos] == '}') {
-            s->pos++;
-            return true;
-        }
-        for (;;) {
-            if (!parse_string(s, nullptr, nullptr) || !expect_char(s, ':') ||
-                !skip_value(s, depth + 1U)) {
-                return false;
-            }
-            skip_ws(s);
-            if (s->pos < s->len && s->p[s->pos] == ',') {
-                s->pos++;
-                continue;
-            }
-            return expect_char(s, '}');
-        }
-    }
-    if (c == '[') {
-        s->pos++;
-        skip_ws(s);
-        if (s->pos < s->len && s->p[s->pos] == ']') {
-            s->pos++;
-            return true;
-        }
-        for (;;) {
-            if (!skip_value(s, depth + 1U)) {
-                return false;
-            }
-            skip_ws(s);
-            if (s->pos < s->len && s->p[s->pos] == ',') {
-                s->pos++;
-                continue;
-            }
-            return expect_char(s, ']');
-        }
     }
     if (c == '-' || (c >= '0' && c <= '9')) {
         return skip_number(s);
@@ -446,6 +387,71 @@ static bool skip_value(struct jscan *s, uint32_t depth)
         return true;
     }
     return fail(s->error, s->error_size, "safetensors JSON: unexpected token at byte %zu", s->pos);
+}
+
+static bool skip_open_or_scalar(struct jscan *s, enum skip_kind stack[32], uint32_t *depth,
+                                bool *need_value)
+{
+    skip_ws(s);
+    if (s->pos >= s->len) {
+        return fail(s->error, s->error_size, "safetensors JSON: unexpected EOF");
+    }
+    const char c = s->p[s->pos];
+    if (c == '{' || c == '[') {
+        const char close = c == '{' ? '}' : ']';
+        s->pos++;
+        skip_ws(s);
+        if (s->pos < s->len && s->p[s->pos] == close) {
+            s->pos++;
+            *need_value = false;
+            return true;
+        }
+        if (*depth >= 32U) {
+            return fail(s->error, s->error_size, "safetensors JSON: nesting too deep");
+        }
+        stack[(*depth)++] = c == '{' ? SKIP_OBJECT : SKIP_ARRAY;
+        if (c == '{' && (!parse_string(s, nullptr, nullptr) || !expect_char(s, ':'))) {
+            return false;
+        }
+        *need_value = true;
+        return true;
+    }
+    *need_value = false;
+    return skip_scalar(s, c);
+}
+
+static bool skip_value(struct jscan *s)
+{
+    enum skip_kind stack[32] = {0};
+    uint32_t depth = 0;
+    for (;;) {
+        bool need_value = false;
+        if (!skip_open_or_scalar(s, stack, &depth, &need_value)) {
+            return false;
+        }
+        if (need_value) {
+            continue;
+        }
+        while (depth > 0U) {
+            skip_ws(s);
+            if (s->pos < s->len && s->p[s->pos] == ',') {
+                s->pos++;
+                if (stack[depth - 1U] == SKIP_OBJECT &&
+                    (!parse_string(s, nullptr, nullptr) || !expect_char(s, ':'))) {
+                    return false;
+                }
+                break;
+            }
+            const char close = stack[depth - 1U] == SKIP_OBJECT ? '}' : ']';
+            if (!expect_char(s, close)) {
+                return false;
+            }
+            depth--;
+        }
+        if (depth == 0U) {
+            return true;
+        }
+    }
 }
 
 /* ----------------------------------------------------------- hash table & shards */
@@ -513,104 +519,128 @@ static bool append_tensor(struct rf_safetensors *st, struct rf_st_tensor t, char
     return true;
 }
 
+struct tensor_desc {
+    bool have_dtype;
+    bool have_shape;
+    bool have_offsets;
+    enum rf_st_dtype dtype;
+    uint32_t ndim;
+    uint64_t shape[RF_ST_MAX_DIMS];
+    uint64_t off_begin;
+    uint64_t off_end;
+};
+
+static bool parse_shape_array(struct jscan *s, const char *name, struct tensor_desc *d)
+{
+    if (!expect_char(s, '[')) {
+        return false;
+    }
+    d->ndim = 0;
+    skip_ws(s);
+    if (s->pos < s->len && s->p[s->pos] == ']') {
+        s->pos++;
+        d->have_shape = true;
+        return true;
+    }
+    for (;;) {
+        uint64_t dim = 0;
+        if (!parse_uint64(s, &dim)) {
+            return false;
+        }
+        if (d->ndim >= RF_ST_MAX_DIMS) {
+            return fail(s->error, s->error_size, "safetensors: >%d dims in %s", RF_ST_MAX_DIMS,
+                        name);
+        }
+        d->shape[d->ndim++] = dim;
+        skip_ws(s);
+        if (s->pos < s->len && s->p[s->pos] == ',') {
+            s->pos++;
+            continue;
+        }
+        if (!expect_char(s, ']')) {
+            return false;
+        }
+        d->have_shape = true;
+        return true;
+    }
+}
+
+static bool parse_tensor_field(struct jscan *s, const char *name, const char *key, size_t key_len,
+                               struct tensor_desc *d)
+{
+    if (key_len == 5U && memcmp(key, "dtype", 5) == 0) {
+        char *ds = nullptr;
+        size_t dlen = 0;
+        const bool ok = parse_string(s, &ds, &dlen) && parse_dtype(ds, dlen, &d->dtype);
+        free(ds);
+        if (!ok) {
+            return fail(s->error, s->error_size, "safetensors: unsupported dtype");
+        }
+        d->have_dtype = true;
+        return true;
+    }
+    if (key_len == 5U && memcmp(key, "shape", 5) == 0) {
+        return parse_shape_array(s, name, d);
+    }
+    if (key_len == 12U && memcmp(key, "data_offsets", 12) == 0) {
+        if (!expect_char(s, '[') || !parse_uint64(s, &d->off_begin) || !expect_char(s, ',') ||
+            !parse_uint64(s, &d->off_end) || !expect_char(s, ']')) {
+            return false;
+        }
+        d->have_offsets = true;
+        return true;
+    }
+    return skip_value(s);
+}
+
+static bool validate_tensor_span(const struct tensor_desc *d, size_t data_len, char *error,
+                                 size_t error_size)
+{
+    if (!d->have_dtype || !d->have_shape || !d->have_offsets) {
+        return fail(error, error_size, "safetensors: missing dtype/shape/data_offsets");
+    }
+    if (d->off_begin > d->off_end || d->off_end > data_len) {
+        return fail(error, error_size, "safetensors: data_offsets out of bounds");
+    }
+    uint64_t expected_bytes = dtype_size(d->dtype);
+    for (uint32_t i = 0; i < d->ndim; i++) {
+        if (d->shape[i] != 0 && expected_bytes > UINT64_MAX / d->shape[i]) {
+            return fail(error, error_size, "safetensors: shape overflow");
+        }
+        expected_bytes *= d->shape[i];
+    }
+    const uint64_t span = d->off_end - d->off_begin;
+    if (span != expected_bytes) {
+        return fail(error, error_size, "safetensors: byte span mismatch (got %llu, want %llu)",
+                    (unsigned long long)span, (unsigned long long)expected_bytes);
+    }
+    return true;
+}
+
 static bool parse_tensor_entry(struct jscan *s, char *name, size_t name_len, uint32_t shard_idx,
-                               const uint8_t *data_base, size_t data_len,
-                               struct rf_safetensors *st)
+                               const uint8_t *data_base, size_t data_len, struct rf_safetensors *st)
 {
     if (!expect_char(s, '{')) {
         free(name);
         return false;
     }
-    bool have_dtype = false;
-    bool have_shape = false;
-    bool have_offsets = false;
-    enum rf_st_dtype dtype = RF_ST_F32;
-    uint32_t ndim = 0;
-    uint64_t shape[RF_ST_MAX_DIMS] = {0};
-    uint64_t off_begin = 0;
-    uint64_t off_end = 0;
-
     skip_ws(s);
     if (s->pos >= s->len || s->p[s->pos] == '}') {
         (void)fail(s->error, s->error_size, "safetensors: empty tensor descriptor for %s", name);
         free(name);
         return false;
     }
+    struct tensor_desc d = {0};
     for (;;) {
         char *key = nullptr;
         size_t key_len = 0;
-        if (!parse_string(s, &key, &key_len) || !expect_char(s, ':')) {
-            free(key);
+        const bool ok = parse_string(s, &key, &key_len) && expect_char(s, ':') &&
+                        parse_tensor_field(s, name, key, key_len, &d);
+        free(key);
+        if (!ok) {
             free(name);
             return false;
         }
-        if (key_len == 5U && memcmp(key, "dtype", 5) == 0) {
-            char *ds = nullptr;
-            size_t dlen = 0;
-            if (!parse_string(s, &ds, &dlen) || !parse_dtype(ds, dlen, &dtype)) {
-                free(ds);
-                free(key);
-                free(name);
-                return fail(s->error, s->error_size, "safetensors: unsupported dtype");
-            }
-            free(ds);
-            have_dtype = true;
-        } else if (key_len == 5U && memcmp(key, "shape", 5) == 0) {
-            if (!expect_char(s, '[')) {
-                free(key);
-                free(name);
-                return false;
-            }
-            ndim = 0;
-            skip_ws(s);
-            if (s->pos < s->len && s->p[s->pos] == ']') {
-                s->pos++;
-            } else {
-                for (;;) {
-                    uint64_t dim = 0;
-                    if (!parse_uint64(s, &dim)) {
-                        free(key);
-                        free(name);
-                        return false;
-                    }
-                    if (ndim >= RF_ST_MAX_DIMS) {
-                        (void)fail(s->error, s->error_size, "safetensors: >%d dims in %s",
-                                   RF_ST_MAX_DIMS, name);
-                        free(key);
-                        free(name);
-                        return false;
-                    }
-                    shape[ndim++] = dim;
-                    skip_ws(s);
-                    if (s->pos < s->len && s->p[s->pos] == ',') {
-                        s->pos++;
-                        continue;
-                    }
-                    if (!expect_char(s, ']')) {
-                        free(key);
-                        free(name);
-                        return false;
-                    }
-                    break;
-                }
-            }
-            have_shape = true;
-        } else if (key_len == 12U && memcmp(key, "data_offsets", 12) == 0) {
-            if (!expect_char(s, '[') || !parse_uint64(s, &off_begin) || !expect_char(s, ',') ||
-                !parse_uint64(s, &off_end) || !expect_char(s, ']')) {
-                free(key);
-                free(name);
-                return false;
-            }
-            have_offsets = true;
-        } else {
-            if (!skip_value(s, 1U)) {
-                free(key);
-                free(name);
-                return false;
-            }
-        }
-        free(key);
         skip_ws(s);
         if (s->pos < s->len && s->p[s->pos] == ',') {
             s->pos++;
@@ -622,45 +652,43 @@ static bool parse_tensor_entry(struct jscan *s, char *name, size_t name_len, uin
         }
         break;
     }
-
-    if (!have_dtype || !have_shape || !have_offsets) {
+    if (!validate_tensor_span(&d, data_len, s->error, s->error_size)) {
         free(name);
-        return fail(s->error, s->error_size, "safetensors: missing dtype/shape/data_offsets");
+        return false;
     }
-    if (off_begin > off_end || off_end > data_len) {
-        free(name);
-        return fail(s->error, s->error_size, "safetensors: data_offsets out of bounds");
-    }
-    const size_t elem_size = rf_st_dtype_size(dtype);
-    uint64_t expected_bytes = elem_size;
-    for (uint32_t i = 0; i < ndim; i++) {
-        if (shape[i] != 0 && expected_bytes > UINT64_MAX / shape[i]) {
-            free(name);
-            return fail(s->error, s->error_size, "safetensors: shape overflow");
-        }
-        expected_bytes *= shape[i];
-    }
-    const uint64_t span = off_end - off_begin;
-    if (span != expected_bytes) {
-        free(name);
-        return fail(s->error, s->error_size,
-                    "safetensors: byte span mismatch (got %llu, want %llu)",
-                    (unsigned long long)span, (unsigned long long)expected_bytes);
-    }
-
     struct rf_st_tensor t = {
         .name = name,
         .name_len = name_len,
-        .dtype = dtype,
-        .ndim = ndim,
-        .data = data_base + (size_t)off_begin,
-        .size = (size_t)span,
+        .dtype = d.dtype,
+        .ndim = d.ndim,
+        .data = data_base + (size_t)d.off_begin,
+        .size = (size_t)(d.off_end - d.off_begin),
         .shard = shard_idx,
     };
-    for (uint32_t i = 0; i < ndim; i++) {
-        t.shape[i] = shape[i];
+    for (uint32_t i = 0; i < d.ndim; i++) {
+        t.shape[i] = d.shape[i];
     }
     return append_tensor(st, t, s->error, s->error_size);
+}
+
+static bool parse_header_member(struct jscan *s, uint32_t shard_idx, const uint8_t *data_base,
+                                size_t data_len, struct rf_safetensors *st)
+{
+    char *name = nullptr;
+    size_t name_len = 0;
+    if (!parse_string(s, &name, &name_len) || !expect_char(s, ':')) {
+        free(name);
+        return false;
+    }
+    if (name_len == 12U && memcmp(name, "__metadata__", 12) == 0) {
+        free(name);
+        return skip_value(s);
+    }
+    if (name_len == 0 || memchr(name, '\0', name_len) != nullptr) {
+        free(name);
+        return fail(s->error, s->error_size, "safetensors: empty or NUL tensor name");
+    }
+    return parse_tensor_entry(s, name, name_len, shard_idx, data_base, data_len, st);
 }
 
 static bool parse_shard_into(const uint8_t *file, size_t size, uint32_t shard_idx,
@@ -692,25 +720,8 @@ static bool parse_shard_into(const uint8_t *file, size_t size, uint32_t shard_id
         s.pos++;
     } else {
         for (;;) {
-            char *name = nullptr;
-            size_t name_len = 0;
-            if (!parse_string(&s, &name, &name_len) || !expect_char(&s, ':')) {
-                free(name);
+            if (!parse_header_member(&s, shard_idx, data_base, data_len, st)) {
                 return false;
-            }
-            if (name_len == 12U && memcmp(name, "__metadata__", 12) == 0) {
-                free(name);
-                if (!skip_value(&s, 1U)) {
-                    return false;
-                }
-            } else {
-                if (name_len == 0 || memchr(name, '\0', name_len) != nullptr) {
-                    free(name);
-                    return fail(error, error_size, "safetensors: empty or NUL tensor name");
-                }
-                if (!parse_tensor_entry(&s, name, name_len, shard_idx, data_base, data_len, st)) {
-                    return false;
-                }
             }
             skip_ws(&s);
             if (s.pos < s.len && s.p[s.pos] == ',') {
@@ -771,6 +782,72 @@ static bool map_shard(const char *path, struct rf_st_shard *out, char *error, si
     return true;
 }
 
+static void free_shard_names(char **names, size_t count)
+{
+    for (size_t i = 0; i < count; i++) {
+        free(names[i]);
+    }
+    free((void *)names);
+}
+
+static bool add_unique_shard(char ***names, size_t *count, char *fname, size_t flen, char *error,
+                             size_t error_size)
+{
+    if (flen == 0 || strchr(fname, '/') != nullptr || strcmp(fname, "..") == 0 ||
+        strcmp(fname, ".") == 0) {
+        free(fname);
+        return fail(error, error_size, "safetensors index: invalid shard filename");
+    }
+    for (size_t i = 0; i < *count; i++) {
+        if (strcmp((*names)[i], fname) == 0) {
+            free(fname);
+            return true;
+        }
+    }
+    if (*count >= max_shards) {
+        free(fname);
+        return fail(error, error_size, "safetensors index: too many shards");
+    }
+    char **nn = (char **)realloc((void *)*names, (*count + 1U) * sizeof *nn);
+    if (nn == nullptr) {
+        free(fname);
+        return fail(error, error_size, "out of memory");
+    }
+    *names = nn;
+    (*names)[(*count)++] = fname;
+    return true;
+}
+
+static bool parse_weight_map(struct jscan *s, char ***names, size_t *count)
+{
+    if (!expect_char(s, '{')) {
+        return false;
+    }
+    skip_ws(s);
+    if (s->pos < s->len && s->p[s->pos] == '}') {
+        s->pos++;
+        return true;
+    }
+    for (;;) {
+        char *fname = nullptr;
+        size_t flen = 0;
+        if (!parse_string(s, nullptr, nullptr) || !expect_char(s, ':') ||
+            !parse_string(s, &fname, &flen)) {
+            free(fname);
+            return false;
+        }
+        if (!add_unique_shard(names, count, fname, flen, s->error, s->error_size)) {
+            return false;
+        }
+        skip_ws(s);
+        if (s->pos < s->len && s->p[s->pos] == ',') {
+            s->pos++;
+            continue;
+        }
+        return expect_char(s, '}');
+    }
+}
+
 /* Extracts unique shard filenames from model.safetensors.index.json's "weight_map". */
 static bool parse_index_shards(const uint8_t *data, size_t len, char ***names_out, size_t *count,
                                char *error, size_t error_size)
@@ -788,6 +865,7 @@ static bool parse_index_shards(const uint8_t *data, size_t len, char ***names_ou
     char **names = nullptr;
     size_t n = 0;
     bool found_map = false;
+    bool ok = true;
 
     skip_ws(&s);
     if (s.pos < s.len && s.p[s.pos] == '}') {
@@ -798,105 +876,103 @@ static bool parse_index_shards(const uint8_t *data, size_t len, char ***names_ou
             size_t klen = 0;
             if (!parse_string(&s, &key, &klen) || !expect_char(&s, ':')) {
                 free(key);
-                goto fail_out;
+                ok = false;
+                break;
             }
-            if (klen == 10U && memcmp(key, "weight_map", 10) == 0) {
-                free(key);
+            const bool is_map = klen == 10U && memcmp(key, "weight_map", 10) == 0;
+            free(key);
+            if (is_map) {
                 found_map = true;
-                if (!expect_char(&s, '{')) {
-                    goto fail_out;
-                }
-                skip_ws(&s);
-                if (s.pos < s.len && s.p[s.pos] == '}') {
-                    s.pos++;
-                } else {
-                    for (;;) {
-                        char *fname = nullptr;
-                        size_t flen = 0;
-                        if (!parse_string(&s, nullptr, nullptr) || !expect_char(&s, ':') ||
-                            !parse_string(&s, &fname, &flen)) {
-                            free(fname);
-                            goto fail_out;
-                        }
-                        if (flen == 0 || strchr(fname, '/') != nullptr ||
-                            strcmp(fname, "..") == 0 || strcmp(fname, ".") == 0) {
-                            free(fname);
-                            (void)fail(error, error_size,
-                                       "safetensors index: invalid shard filename");
-                            goto fail_out;
-                        }
-                        bool dup = false;
-                        for (size_t i = 0; i < n; i++) {
-                            if (strcmp(names[i], fname) == 0) {
-                                dup = true;
-                                break;
-                            }
-                        }
-                        if (dup) {
-                            free(fname);
-                        } else {
-                            if (n >= max_shards) {
-                                free(fname);
-                                (void)fail(error, error_size, "safetensors index: too many shards");
-                                goto fail_out;
-                            }
-                            char **nn = realloc(names, (n + 1U) * sizeof *nn);
-                            if (nn == nullptr) {
-                                free(fname);
-                                (void)fail(error, error_size, "out of memory");
-                                goto fail_out;
-                            }
-                            names = nn;
-                            names[n++] = fname;
-                        }
-                        skip_ws(&s);
-                        if (s.pos < s.len && s.p[s.pos] == ',') {
-                            s.pos++;
-                            continue;
-                        }
-                        if (!expect_char(&s, '}')) {
-                            goto fail_out;
-                        }
-                        break;
-                    }
-                }
+                ok = parse_weight_map(&s, &names, &n);
             } else {
-                free(key);
-                if (!skip_value(&s, 1U)) {
-                    goto fail_out;
-                }
+                ok = skip_value(&s);
+            }
+            if (!ok) {
+                break;
             }
             skip_ws(&s);
             if (s.pos < s.len && s.p[s.pos] == ',') {
                 s.pos++;
                 continue;
             }
-            if (!expect_char(&s, '}')) {
-                goto fail_out;
-            }
+            ok = expect_char(&s, '}');
             break;
         }
     }
+    if (!ok) {
+        free_shard_names(names, n);
+        return false;
+    }
     if (!found_map || n == 0) {
-        (void)fail(error, error_size, "safetensors index: empty or missing weight_map");
-        goto fail_out;
+        free_shard_names(names, n);
+        return fail(error, error_size, "safetensors index: empty or missing weight_map");
     }
     *names_out = names;
     *count = n;
     return true;
-
-fail_out:
-    for (size_t i = 0; i < n; i++) {
-        free(names[i]);
-    }
-    free(names);
-    return false;
 }
 
 static bool join_path(const char *dir, const char *file, char *out, size_t out_size)
 {
     const int n = snprintf(out, out_size, "%s/%s", dir, file);
     return n > 0 && (size_t)n < out_size;
+}
+
+static bool open_single_shard(const char *path, struct rf_safetensors *out, char *error,
+                              size_t error_size)
+{
+    struct rf_safetensors st = {0};
+    st.shards = calloc(1, sizeof *st.shards);
+    if (st.shards == nullptr) {
+        return fail(error, error_size, "out of memory");
+    }
+    if (!map_shard(path, &st.shards[0], error, error_size)) {
+        free(st.shards);
+        return false;
+    }
+    st.shard_count = 1U;
+    if (!parse_shard_into(st.shards[0].file, st.shards[0].file_size, 0U, &st, error, error_size) ||
+        !build_index(&st, error, error_size)) {
+        rf_st_free(&st);
+        return false;
+    }
+    *out = st;
+    return true;
+}
+
+static bool collect_dir_shards(const char *dir, char ***shard_names, size_t *n_shards, char *error,
+                               size_t error_size)
+{
+    char sub[ST_PATH_MAX];
+    struct stat sb = {0};
+    if (join_path(dir, "model.safetensors.index.json", sub, sizeof sub) && stat(sub, &sb) == 0 &&
+        S_ISREG(sb.st_mode)) {
+        uint8_t *idx_buf = nullptr;
+        size_t idx_len = 0;
+        if (!rf_read_file(sub, &idx_buf, &idx_len)) {
+            return fail(error, error_size, "cannot read %s", sub);
+        }
+        const bool ok =
+            parse_index_shards(idx_buf, idx_len, shard_names, n_shards, error, error_size);
+        free(idx_buf);
+        return ok;
+    }
+    if (join_path(dir, "model.safetensors", sub, sizeof sub) && stat(sub, &sb) == 0 &&
+        S_ISREG(sb.st_mode)) {
+        char **names = (char **)calloc(1, sizeof *names);
+        if (names == nullptr) {
+            return fail(error, error_size, "out of memory");
+        }
+        names[0] = strdup("model.safetensors");
+        if (names[0] == nullptr) {
+            free((void *)names);
+            return fail(error, error_size, "out of memory");
+        }
+        *shard_names = names;
+        *n_shards = 1U;
+        return true;
+    }
+    return fail(error, error_size, "%s: no model.safetensors.index.json or model.safetensors", dir);
 }
 
 bool rf_st_open(const char *path, struct rf_safetensors *out, char *error, size_t error_size)
@@ -909,90 +985,41 @@ bool rf_st_open(const char *path, struct rf_safetensors *out, char *error, size_
     if (stat(path, &sb) != 0) {
         return fail(error, error_size, "cannot stat %s: %s", path, strerror(errno));
     }
-
-    struct rf_safetensors st = {0};
     if (!S_ISDIR(sb.st_mode)) {
-        st.shards = calloc(1, sizeof *st.shards);
-        if (st.shards == nullptr) {
-            return fail(error, error_size, "out of memory");
-        }
-        if (!map_shard(path, &st.shards[0], error, error_size)) {
-            free(st.shards);
-            return false;
-        }
-        st.shard_count = 1U;
-        if (!parse_shard_into(st.shards[0].file, st.shards[0].file_size, 0U, &st, error,
-                              error_size) ||
-            !build_index(&st, error, error_size)) {
-            rf_st_free(&st);
-            return false;
-        }
-        *out = st;
-        return true;
+        return open_single_shard(path, out, error, error_size);
     }
 
-    char sub[PATH_MAX];
     char **shard_names = nullptr;
     size_t n_shards = 0;
-    if (join_path(path, "model.safetensors.index.json", sub, sizeof sub) &&
-        stat(sub, &sb) == 0 && S_ISREG(sb.st_mode)) {
-        uint8_t *idx_buf = nullptr;
-        size_t idx_len = 0;
-        if (!rf_read_file(sub, &idx_buf, &idx_len)) {
-            return fail(error, error_size, "cannot read %s", sub);
-        }
-        const bool ok =
-            parse_index_shards(idx_buf, idx_len, &shard_names, &n_shards, error, error_size);
-        free(idx_buf);
-        if (!ok) {
-            return false;
-        }
-    } else if (join_path(path, "model.safetensors", sub, sizeof sub) && stat(sub, &sb) == 0 &&
-               S_ISREG(sb.st_mode)) {
-        shard_names = calloc(1, sizeof *shard_names);
-        if (shard_names == nullptr) {
-            return fail(error, error_size, "out of memory");
-        }
-        shard_names[0] = strdup("model.safetensors");
-        if (shard_names[0] == nullptr) {
-            free(shard_names);
-            return fail(error, error_size, "out of memory");
-        }
-        n_shards = 1U;
-    } else {
-        return fail(error, error_size,
-                    "%s: no model.safetensors.index.json or model.safetensors", path);
+    if (!collect_dir_shards(path, &shard_names, &n_shards, error, error_size)) {
+        return false;
+    }
+    if (n_shards == 0U) {
+        free_shard_names(shard_names, n_shards);
+        return fail(error, error_size, "%s: no safetensors shards", path);
     }
 
+    struct rf_safetensors st = {0};
     st.shards = calloc(n_shards, sizeof *st.shards);
     if (st.shards == nullptr) {
-        for (size_t i = 0; i < n_shards; i++) {
-            free(shard_names[i]);
-        }
-        free(shard_names);
+        free_shard_names(shard_names, n_shards);
         return fail(error, error_size, "out of memory");
     }
 
+    char sub[ST_PATH_MAX];
     bool ok = true;
     for (size_t i = 0; i < n_shards && ok; i++) {
         if (!join_path(path, shard_names[i], sub, sizeof sub)) {
             ok = fail(error, error_size, "path too long for shard %s", shard_names[i]);
-            break;
-        }
-        if (!map_shard(sub, &st.shards[i], error, error_size)) {
+        } else if (!map_shard(sub, &st.shards[i], error, error_size)) {
             ok = false;
-            break;
-        }
-        st.shard_count = i + 1U;
-        if (!parse_shard_into(st.shards[i].file, st.shards[i].file_size, (uint32_t)i, &st, error,
-                              error_size)) {
-            ok = false;
+        } else {
+            st.shard_count = i + 1U;
+            ok = parse_shard_into(st.shards[i].file, st.shards[i].file_size, (uint32_t)i, &st,
+                                  error, error_size);
         }
     }
-    for (size_t i = 0; i < n_shards; i++) {
-        free(shard_names[i]);
-    }
-    free(shard_names);
+    free_shard_names(shard_names, n_shards);
 
     if (!ok || !build_index(&st, error, error_size)) {
         rf_st_free(&st);
@@ -1048,7 +1075,7 @@ bool rf_st_is_model_dir(const char *path)
     if (stat(path, &sb) != 0 || !S_ISDIR(sb.st_mode)) {
         return false;
     }
-    char cfg[PATH_MAX];
+    char cfg[ST_PATH_MAX];
     if (!join_path(path, "config.json", cfg, sizeof cfg)) {
         return false;
     }
@@ -1086,7 +1113,7 @@ static const char *map_hf_arch(const char *hf_arch, size_t n)
 bool rf_st_probe_architecture(const char *dir, char *arch, size_t arch_size, char *error,
                               size_t error_size)
 {
-    char cfg_path[PATH_MAX];
+    char cfg_path[ST_PATH_MAX];
     if (!join_path(dir, "config.json", cfg_path, sizeof cfg_path)) {
         return fail(error, error_size, "path too long for config.json");
     }

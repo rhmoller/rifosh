@@ -18,7 +18,9 @@ static uint8_t *make_st(const char *hdr_json, const uint8_t *payload, size_t pay
     }
     const uint64_t h64 = hlen;
     memcpy(buf, &h64, 8U);
-    memcpy(buf + 8U, hdr_json, hlen);
+    for (size_t i = 0; i < hlen; i++) {
+        buf[8U + i] = (uint8_t)hdr_json[i];
+    }
     if (payload_len > 0) {
         memcpy(buf + 8U + hlen, payload, payload_len);
     }
@@ -28,10 +30,11 @@ static uint8_t *make_st(const char *hdr_json, const uint8_t *payload, size_t pay
 
 RF_TEST(safetensors_parses_valid_header_and_metadata)
 {
-    const char *hdr = "{\"__metadata__\":{\"format\":\"pt\"},"
-                      "\"a.trellis\":{\"dtype\":\"I16\",\"shape\":[1,1,48],\"data_offsets\":[0,96]},"
-                      "\"a.mul1\":{\"dtype\":\"I32\",\"shape\":[],\"data_offsets\":[96,100]},"
-                      "\"a.suh\":{\"dtype\":\"F16\",\"shape\":[4],\"data_offsets\":[100,108]}}";
+    const char *hdr =
+        "{\"__metadata__\":{\"format\":\"pt\"},"
+        "\"a.trellis\":{\"dtype\":\"I16\",\"shape\":[1,1,48],\"data_offsets\":[0,96]},"
+        "\"a.mul1\":{\"dtype\":\"I32\",\"shape\":[],\"data_offsets\":[96,100]},"
+        "\"a.suh\":{\"dtype\":\"F16\",\"shape\":[4],\"data_offsets\":[100,108]}}";
     uint8_t payload[108];
     for (size_t i = 0; i < sizeof payload; i++) {
         payload[i] = (uint8_t)i;
@@ -75,22 +78,20 @@ RF_TEST(safetensors_parses_valid_header_and_metadata)
 
 RF_TEST(safetensors_rejects_bad_offsets_and_duplicates)
 {
-    uint8_t payload[16] = {0};
+    const uint8_t payload[16] = {0};
     size_t len = 0;
     struct rf_safetensors st = {0};
     char err[128] = {0};
 
     /* Byte span mismatch */
-    uint8_t *bad1 =
-        make_st("{\"x\":{\"dtype\":\"F16\",\"shape\":[4],\"data_offsets\":[0,4]}}", payload, 16,
-                &len);
+    uint8_t *bad1 = make_st("{\"x\":{\"dtype\":\"F16\",\"shape\":[4],\"data_offsets\":[0,4]}}",
+                            payload, 16, &len);
     RF_CHECK(!rf_st_parse(bad1, len, &st, err, sizeof err));
     free(bad1);
 
     /* Offset past EOF */
-    uint8_t *bad2 =
-        make_st("{\"x\":{\"dtype\":\"F16\",\"shape\":[16],\"data_offsets\":[0,32]}}", payload, 16,
-                &len);
+    uint8_t *bad2 = make_st("{\"x\":{\"dtype\":\"F16\",\"shape\":[16],\"data_offsets\":[0,32]}}",
+                            payload, 16, &len);
     RF_CHECK(!rf_st_parse(bad2, len, &st, err, sizeof err));
     free(bad2);
 

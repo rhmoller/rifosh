@@ -610,9 +610,9 @@ static void index_keys(struct rf_qwen4_forward *f, int il)
     if (y->exl3_index_qk.trellis != nullptr) {
         exl3_linear_run(f, &y->exl3_index_qk, s->mixed, s->idx_qk, 0);
         const size_t qk_pitch = (size_t)(IDX_Q + IDX_DIM) * sizeof(float);
-        LAUNCH(f, hipMemcpy2DAsync(s->idx_k, IDX_DIM * sizeof(float), s->idx_qk + IDX_Q, qk_pitch,
-                                   IDX_DIM * sizeof(float), f->n, hipMemcpyDeviceToDevice,
-                                   f->stream));
+        LAUNCH(f,
+               hipMemcpy2DAsync(s->idx_k, IDX_DIM * sizeof(float), s->idx_qk + IDX_Q, qk_pitch,
+                                IDX_DIM * sizeof(float), f->n, hipMemcpyDeviceToDevice, f->stream));
     } else {
         product(f, &y->index_k, s->mixed, s->idx_k);
     }
@@ -659,9 +659,9 @@ static bool index_queries(struct rf_qwen4_forward *f, int il)
     const uint32_t dim = IDX_DIM;
     if (y->exl3_index_qk.trellis != nullptr) {
         const size_t qk_pitch = (size_t)(IDX_Q + IDX_DIM) * sizeof(float);
-        LAUNCH(f, hipMemcpy2DAsync(s->idx_q, IDX_Q * sizeof(float), s->idx_qk, qk_pitch,
-                                   IDX_Q * sizeof(float), f->n, hipMemcpyDeviceToDevice,
-                                   f->stream));
+        LAUNCH(f,
+               hipMemcpy2DAsync(s->idx_q, IDX_Q * sizeof(float), s->idx_qk, qk_pitch,
+                                IDX_Q * sizeof(float), f->n, hipMemcpyDeviceToDevice, f->stream));
     } else {
         product(f, &y->index_q, s->mixed, s->idx_q);
     }
@@ -1091,9 +1091,8 @@ static void gather_embed(struct rf_qwen4_forward *f, const int32_t *tokens, uint
             f->sq->ok = false;
             return;
         }
-        const size_t row_u16 =
-            (size_t)((HIDDEN + RF_EXL3_EMBED_GROUP - 1U) / RF_EXL3_EMBED_GROUP) *
-            (1U + 16U * f->m->exl3_embd_bits);
+        const size_t row_u16 = (size_t)((HIDDEN + RF_EXL3_EMBED_GROUP - 1U) / RF_EXL3_EMBED_GROUP) *
+                               (1U + 16U * f->m->exl3_embd_bits);
         for (uint32_t t = 0; t < n; t++) {
             if (!rf_exl3_dequant_embed_row(f->m->exl3_embd + (size_t)tokens[t] * row_u16, HIDDEN,
                                            f->m->exl3_embd_bits, f->m->exl3_embd_signs,
@@ -1129,9 +1128,9 @@ static void gather_ple(struct rf_qwen4_forward *f, const uint32_t *rows, float *
         const uint64_t shard = row / m->exl3_ple_shard_rows;
         const uint64_t local = row % m->exl3_ple_shard_rows;
         const uint32_t head = r % RF_QWEN4_PLE_HEADS;
-        const float *bias =
-            m->exl3_ple_bias != nullptr ? m->exl3_ple_bias + (size_t)head * RF_QWEN4_PLE_DIM
-                                        : nullptr;
+        const float *bias = m->exl3_ple_bias != nullptr
+                                ? m->exl3_ple_bias + (size_t)head * RF_QWEN4_PLE_DIM
+                                : nullptr;
         if (shard >= m->exl3_ple_n_shards ||
             !rf_exl3_dequant_ring(m->exl3_ple_shards[shard] + local * m->exl3_ple_row_u16,
                                   RF_QWEN4_PLE_DIM, m->exl3_ple_bits, nullptr, bias,

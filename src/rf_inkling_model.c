@@ -12,8 +12,6 @@
 
 #include <hip/hip_runtime_api.h>
 
-#include <limits.h>
-#include <math.h>
 #include <stdarg.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -488,7 +486,7 @@ static bool exl3_parse_tensor_triplet(struct exl3_loader *el, const char *prefix
                                       uint8_t *bits_out, bool *half_bit_out,
                                       enum rf_exl3_cb *cb_out)
 {
-    char name[192];
+    char name[224];
     (void)snprintf(name, sizeof name, "%s.trellis", prefix);
     const struct rf_st_tensor *tr = rf_st_find(el->st, name);
     (void)snprintf(name, sizeof name, "%s.suh", prefix);
@@ -507,7 +505,12 @@ static bool exl3_parse_tensor_triplet(struct exl3_loader *el, const char *prefix
         exl3_fail(el, "%s: both mul1 and mcg markers set", prefix);
         return false;
     }
-    const enum rf_exl3_cb cb = is_mul1 ? RF_EXL3_MUL1 : (is_mcg ? RF_EXL3_MCG : RF_EXL3_3INST);
+    enum rf_exl3_cb cb = RF_EXL3_3INST;
+    if (is_mul1) {
+        cb = RF_EXL3_MUL1;
+    } else if (is_mcg) {
+        cb = RF_EXL3_MCG;
+    }
     const uint32_t n_pad = (rows + 127U) & ~127U;
     if (tr->dtype != RF_ST_I16 || tr->ndim != 3U || tr->shape[0] != k / 16U ||
         tr->shape[1] != n_pad / 16U) {
@@ -576,6 +579,30 @@ static struct rf_exl3_weight exl3_matrix(struct exl3_loader *el, const char *pre
     return out;
 }
 
+static uint8_t *exl3_upload_moe_trellis(struct exl3_loader *el,
+                                        const struct rf_st_tensor *const *trs, uint32_t n_experts,
+                                        size_t tr_bytes)
+{
+    el->offset = align256(el->offset);
+    uint8_t *d_tr = el->device + el->offset;
+    el->offset += tr_bytes * n_experts;
+    for (uint32_t e = 0; e < n_experts; e++) {
+        const uint8_t *sp = trs[e]->data;
+        size_t done = 0;
+        while (done < tr_bytes) {
+            const size_t chunk = tr_bytes - done < el->stage_cap ? tr_bytes - done : el->stage_cap;
+            memcpy(el->stage, sp + done, chunk);
+            if (hipMemcpy(d_tr + (size_t)e * tr_bytes + done, el->stage, chunk,
+                          hipMemcpyHostToDevice) != hipSuccess) {
+                exl3_fail(el, "cannot copy MoE trellis to device");
+                return nullptr;
+            }
+            done += chunk;
+        }
+    }
+    return d_tr;
+}
+
 static struct rf_exl3_moe_weights exl3_moe_stack(struct exl3_loader *el, int layer_idx,
                                                  const char *proj, uint32_t n_experts, uint32_t k,
                                                  uint32_t rows)
@@ -584,13 +611,17 @@ static struct rf_exl3_moe_weights exl3_moe_stack(struct exl3_loader *el, int lay
     if (!el->ok) {
         return out;
     }
-    const struct rf_st_tensor *trs[RF_INKLING_EXPERTS];
-    const struct rf_st_tensor *suhs[RF_INKLING_EXPERTS];
-    const struct rf_st_tensor *svhs[RF_INKLING_EXPERTS];
+    const struct rf_st_tensor *trs[RF_INKLING_EXPERTS] = {0};
+    const struct rf_st_tensor *suhs[RF_INKLING_EXPERTS] = {0};
+    const struct rf_st_tensor *svhs[RF_INKLING_EXPERTS] = {0};
     uint32_t n_pad = 0;
     uint8_t bits = 0;
     bool half_bit = false;
     enum rf_exl3_cb cb = RF_EXL3_3INST;
+    if (n_experts == 0U || n_experts > RF_INKLING_EXPERTS) {
+        exl3_fail(el, "invalid expert count %u", n_experts);
+        return out;
+    }
 
     for (uint32_t e = 0; e < n_experts; e++) {
         char prefix[160];
@@ -615,6 +646,9 @@ static struct rf_exl3_moe_weights exl3_moe_stack(struct exl3_loader *el, int lay
         }
     }
 
+    if (trs[0] == nullptr || suhs[0] == nullptr || svhs[0] == nullptr) {
+        return out;
+    }
     const size_t tr_bytes = trs[0]->size;
     const size_t suh_bytes = suhs[0]->size;
     const size_t svh_bytes = svhs[0]->size;
@@ -629,23 +663,9 @@ static struct rf_exl3_moe_weights exl3_moe_stack(struct exl3_loader *el, int lay
         return out;
     }
 
-    el->offset = align256(el->offset);
-    uint8_t *d_tr = el->device + el->offset;
-    el->offset += total_tr;
-    for (uint32_t e = 0; e < n_experts; e++) {
-        const uint8_t *sp = trs[e]->data;
-        size_t done = 0;
-        while (done < tr_bytes) {
-            const size_t chunk =
-                tr_bytes - done < el->stage_cap ? tr_bytes - done : el->stage_cap;
-            memcpy(el->stage, sp + done, chunk);
-            if (hipMemcpy(d_tr + (size_t)e * tr_bytes + done, el->stage, chunk,
-                          hipMemcpyHostToDevice) != hipSuccess) {
-                exl3_fail(el, "cannot copy MoE trellis to device");
-                return out;
-            }
-            done += chunk;
-        }
+    const uint8_t *d_tr = exl3_upload_moe_trellis(el, trs, n_experts, tr_bytes);
+    if (d_tr == nullptr) {
+        return out;
     }
 
     uint8_t *h_suh = malloc(total_suh);
@@ -686,8 +706,8 @@ static struct rf_exl3_moe_weights exl3_moe_stack(struct exl3_loader *el, int lay
     return out;
 }
 
-static bool json_expect_uint(const struct rf_json *obj, const char *key, uint64_t want,
-                             char *error, size_t error_size)
+static bool json_expect_uint(const struct rf_json *obj, const char *key, uint64_t want, char *error,
+                             size_t error_size)
 {
     const struct rf_json *v = rf_json_get(obj, key);
     if (v == nullptr || v->type != RF_JSON_NUMBER || !v->integer || (uint64_t)v->number != want) {
@@ -821,29 +841,148 @@ static bool bind_exl3_embed(struct exl3_loader *el, struct rf_inkling_model *m)
     return true;
 }
 
+static void bind_exl3_core_layer(struct exl3_loader *el, int i, struct rf_inkling_layer *layer,
+                                 const float *cp_q_f32, const float *cp_kv_f32)
+{
+    const size_t msg_bytes = (size_t)RF_INKLING_LOOP_CONTROLS * RF_INKLING_HIDDEN * sizeof(float);
+    if (el->device == nullptr) {
+        el->offset = align256(el->offset) + msg_bytes;
+    } else if (cp_q_f32 != nullptr && cp_kv_f32 != nullptr) {
+        const size_t j = (size_t)(i - RF_INKLING_CORE_FIRST);
+        float msg[RF_INKLING_LOOP_CONTROLS * RF_INKLING_HIDDEN];
+        memcpy(msg + (size_t)0 * RF_INKLING_HIDDEN, cp_q_f32 + (2U * j) * RF_INKLING_HIDDEN,
+               RF_INKLING_HIDDEN * sizeof(float));
+        memcpy(msg + (size_t)1 * RF_INKLING_HIDDEN, cp_kv_f32 + (2U * j) * RF_INKLING_HIDDEN,
+               RF_INKLING_HIDDEN * sizeof(float));
+        memcpy(msg + (size_t)2 * RF_INKLING_HIDDEN, cp_kv_f32 + (2U * j + 1U) * RF_INKLING_HIDDEN,
+               RF_INKLING_HIDDEN * sizeof(float));
+        memcpy(msg + (size_t)3 * RF_INKLING_HIDDEN, cp_q_f32 + (2U * j + 1U) * RF_INKLING_HIDDEN,
+               RF_INKLING_HIDDEN * sizeof(float));
+        void *dst = nullptr;
+        (void)exl3_upload_raw(el, msg, msg_bytes, &dst);
+        layer->msg_query = dst;
+    }
+
+    char name[192];
+    static const char *const ctrl_names[RF_INKLING_LOOP_CONTROLS] = {"attn", "k", "v", "mlp"};
+    for (int c = 0; c < RF_INKLING_LOOP_CONTROLS && el->ok; c++) {
+        (void)snprintf(name, sizeof name, "model.llm.layers.%d.controllers.%s.down_weight", i,
+                       ctrl_names[c]);
+        layer->ctrl_down[c] =
+            exl3_f32_matrix(el, name, 2U * RF_INKLING_HIDDEN, RF_INKLING_LOOP_RANK);
+        (void)snprintf(name, sizeof name, "model.llm.layers.%d.controllers.%s.gain_weight", i,
+                       ctrl_names[c]);
+        layer->ctrl_gain[c] = exl3_f32_matrix(el, name, RF_INKLING_LOOP_RANK, RF_INKLING_HIDDEN);
+        (void)snprintf(name, sizeof name, "model.llm.layers.%d.controllers.%s.forget_weight", i,
+                       ctrl_names[c]);
+        layer->ctrl_forget[c] = exl3_f32_matrix(el, name, RF_INKLING_LOOP_RANK, RF_INKLING_HIDDEN);
+    }
+}
+
+static void bind_exl3_layer(struct exl3_loader *el, int i, struct rf_inkling_layer *layer,
+                            const float *cp_q_f32, const float *cp_kv_f32)
+{
+    char name[192];
+    layer->global = (i % RF_INKLING_BLOCK == RF_INKLING_BLOCK - 1);
+
+    if (i > 0) {
+        layer->attn_res_columns = layer->global ? 3U : 1U;
+        (void)snprintf(name, sizeof name, "model.llm.attn_res.attn_queries.%d", i - 1);
+        layer->attn_res_query =
+            exl3_f32_flat(el, name, (size_t)layer->attn_res_columns * RF_INKLING_HIDDEN);
+    }
+    if (layer->global) {
+        (void)snprintf(name, sizeof name, "model.llm.layers.%d.q_input_norm.weight", i);
+        layer->q_norm = exl3_f32_flat(el, name, RF_INKLING_HIDDEN);
+        (void)snprintf(name, sizeof name, "model.llm.layers.%d.k_input_norm.weight", i);
+        layer->k_norm = exl3_f32_flat(el, name, RF_INKLING_HIDDEN);
+        (void)snprintf(name, sizeof name, "model.llm.layers.%d.v_input_norm.weight", i);
+        layer->v_norm = exl3_f32_flat(el, name, RF_INKLING_HIDDEN);
+        (void)snprintf(name, sizeof name, "model.llm.layers.%d.attn.k_sconv.weight_proj", i);
+        layer->k_conv_proj =
+            exl3_f32_matrix(el, name, RF_INKLING_HIDDEN, RF_INKLING_CONV * RF_INKLING_HEADS_KV);
+        (void)snprintf(name, sizeof name, "model.llm.layers.%d.attn.v_sconv.weight_proj", i);
+        layer->v_conv_proj =
+            exl3_f32_matrix(el, name, RF_INKLING_HIDDEN, RF_INKLING_CONV * RF_INKLING_HEADS_KV);
+        (void)snprintf(name, sizeof name, "model.llm.layers.%d.attn.k_sconv.static_w", i);
+        layer->k_conv = exl3_f32_transpose(el, name, RF_INKLING_CONV, RF_INKLING_KV_WIDTH, true);
+        (void)snprintf(name, sizeof name, "model.llm.layers.%d.attn.v_sconv.static_w", i);
+        layer->v_conv = exl3_f32_transpose(el, name, RF_INKLING_CONV, RF_INKLING_KV_WIDTH, true);
+    } else {
+        (void)snprintf(name, sizeof name, "model.llm.layers.%d.attn_norm.weight", i);
+        layer->attn_norm = exl3_f32_flat(el, name, RF_INKLING_HIDDEN);
+        (void)snprintf(name, sizeof name, "model.llm.layers.%d.attn.k_sconv.weight", i);
+        layer->k_conv = exl3_f32_flat(el, name, (size_t)RF_INKLING_KV_WIDTH * RF_INKLING_CONV);
+        (void)snprintf(name, sizeof name, "model.llm.layers.%d.attn.v_sconv.weight", i);
+        layer->v_conv = exl3_f32_flat(el, name, (size_t)RF_INKLING_KV_WIDTH * RF_INKLING_CONV);
+    }
+
+    (void)snprintf(name, sizeof name, "model.llm.layers.%d.attn.wq_du", i);
+    layer->exl3_q = exl3_matrix(el, name, RF_INKLING_HIDDEN, RF_INKLING_Q_WIDTH);
+    (void)snprintf(name, sizeof name, "model.llm.layers.%d.attn.wk_dv", i);
+    layer->exl3_k = exl3_matrix(el, name, RF_INKLING_HIDDEN, RF_INKLING_KV_WIDTH);
+    (void)snprintf(name, sizeof name, "model.llm.layers.%d.attn.wv_dv", i);
+    layer->exl3_v = exl3_matrix(el, name, RF_INKLING_HIDDEN, RF_INKLING_KV_WIDTH);
+    (void)snprintf(name, sizeof name, "model.llm.layers.%d.attn.wo_ud", i);
+    layer->exl3_out = exl3_matrix(el, name, RF_INKLING_Q_WIDTH, RF_INKLING_HIDDEN);
+    (void)snprintf(name, sizeof name, "model.llm.layers.%d.attn.gate_attn", i);
+    layer->exl3_gate = exl3_matrix(el, name, RF_INKLING_HIDDEN, RF_INKLING_Q_WIDTH);
+    (void)snprintf(name, sizeof name, "model.llm.layers.%d.attn.wr_du", i);
+    layer->exl3_rel = exl3_matrix(el, name, RF_INKLING_HIDDEN, RF_INKLING_REL * RF_INKLING_HEADS);
+
+    (void)snprintf(name, sizeof name, "model.llm.layers.%d.attn.attn_sink_proj.weight", i);
+    layer->sink = exl3_f32_matrix(el, name, RF_INKLING_HIDDEN, RF_INKLING_HEADS);
+    (void)snprintf(name, sizeof name, "model.llm.layers.%d.attn.q_l2_clip.scale", i);
+    layer->q_clip = exl3_f32_flat(el, name, (size_t)RF_INKLING_HEADS * RF_INKLING_HEAD_SIZE);
+    (void)snprintf(name, sizeof name, "model.llm.layers.%d.attn.rel_logits_proj.proj", i);
+    layer->rel_bias = exl3_f32_transpose(el, name, RF_INKLING_REL, RF_INKLING_REL_EXTENT, false);
+    (void)snprintf(name, sizeof name, "model.llm.layers.%d.attn.rel_l2_clip.scale", i);
+    layer->rel_clip = exl3_f32_flat(el, name, (size_t)RF_INKLING_HEADS * RF_INKLING_REL);
+    (void)snprintf(name, sizeof name, "model.llm.layers.%d.attn_sconv.weight", i);
+    layer->attn_post_conv = exl3_f32_flat(el, name, (size_t)RF_INKLING_HIDDEN * RF_INKLING_CONV);
+
+    (void)snprintf(name, sizeof name, "model.llm.attn_res.mlp_queries.%d", i);
+    layer->ffn_res_query = exl3_f32_flat(el, name, RF_INKLING_HIDDEN);
+    (void)snprintf(name, sizeof name, "model.llm.layers.%d.mlp_norm.weight", i);
+    layer->ffn_norm = exl3_f32_flat(el, name, RF_INKLING_HIDDEN);
+    (void)snprintf(name, sizeof name, "model.llm.layers.%d.mlp_sconv.weight", i);
+    layer->ffn_post_conv = exl3_f32_flat(el, name, (size_t)RF_INKLING_HIDDEN * RF_INKLING_CONV);
+    (void)snprintf(name, sizeof name, "model.llm.layers.%d.mlp.gate.weight", i);
+    layer->router = exl3_f32_matrix(el, name, RF_INKLING_HIDDEN, RF_INKLING_EXPERTS);
+    (void)snprintf(name, sizeof name, "model.llm.layers.%d.mlp.gate.bias", i);
+    layer->router_bias = exl3_f32_flat(el, name, RF_INKLING_EXPERTS);
+
+    layer->exl3_moe_gate = exl3_moe_stack(el, i, "gate_proj", RF_INKLING_EXPERTS, RF_INKLING_HIDDEN,
+                                          RF_INKLING_EXPERT_FF);
+    layer->exl3_moe_up = exl3_moe_stack(el, i, "up_proj", RF_INKLING_EXPERTS, RF_INKLING_HIDDEN,
+                                        RF_INKLING_EXPERT_FF);
+    layer->exl3_moe_down = exl3_moe_stack(el, i, "down_proj", RF_INKLING_EXPERTS,
+                                          RF_INKLING_EXPERT_FF, RF_INKLING_HIDDEN);
+
+    if (i >= RF_INKLING_CORE_FIRST && i < RF_INKLING_CORE_END && el->ok) {
+        bind_exl3_core_layer(el, i, layer, cp_q_f32, cp_kv_f32);
+    }
+}
+
 static void bind_exl3_tensors(struct exl3_loader *el, struct rf_inkling_model *m)
 {
     m->token_embd_norm = exl3_f32_flat(el, "model.llm.embed_norm.weight", RF_INKLING_HIDDEN);
     m->output_res_query = exl3_f32_flat(el, "model.llm.attn_res.output_query", RF_INKLING_HIDDEN);
     m->output_norm = exl3_f32_flat(el, "model.llm.norm.weight", RF_INKLING_HIDDEN);
-    m->exl3_output = exl3_matrix(el, "model.llm.unembed", RF_INKLING_HIDDEN,
-                                 RF_INKLING_VOCAB_PADDED);
+    m->exl3_output =
+        exl3_matrix(el, "model.llm.unembed", RF_INKLING_HIDDEN, RF_INKLING_VOCAB_PADDED);
     m->output = (struct rf_weight){
         .data = nullptr, .type = RF_F16, .rows = RF_INKLING_VOCAB_PADDED, .k = RF_INKLING_HIDDEN};
 
-    const struct rf_st_tensor *cp_q =
-        exl3_find_float(el, "model.llm.middle_cycle_cross_pass_queries",
-                        (size_t)2 * (RF_INKLING_CORE_END - RF_INKLING_CORE_FIRST) *
-                            RF_INKLING_HIDDEN);
-    const struct rf_st_tensor *cp_kv =
-        exl3_find_float(el, "model.llm.middle_cycle_cross_pass_kv_queries",
-                        (size_t)2 * (RF_INKLING_CORE_END - RF_INKLING_CORE_FIRST) *
-                            RF_INKLING_HIDDEN);
-    float *cp_q_f32 = nullptr;
-    float *cp_kv_f32 = nullptr;
     const size_t cp_elems =
         (size_t)2 * (RF_INKLING_CORE_END - RF_INKLING_CORE_FIRST) * RF_INKLING_HIDDEN;
-    if (el->ok && el->device != nullptr) {
+    const struct rf_st_tensor *cp_q =
+        exl3_find_float(el, "model.llm.middle_cycle_cross_pass_queries", cp_elems);
+    const struct rf_st_tensor *cp_kv =
+        exl3_find_float(el, "model.llm.middle_cycle_cross_pass_kv_queries", cp_elems);
+    float *cp_q_f32 = nullptr;
+    float *cp_kv_f32 = nullptr;
+    if (el->ok && el->device != nullptr && cp_q != nullptr && cp_kv != nullptr) {
         cp_q_f32 = malloc(cp_elems * sizeof(float));
         cp_kv_f32 = malloc(cp_elems * sizeof(float));
         if (cp_q_f32 == nullptr || cp_kv_f32 == nullptr) {
@@ -856,136 +995,8 @@ static void bind_exl3_tensors(struct exl3_loader *el, struct rf_inkling_model *m
         convert_to_f32(cp_kv, cp_elems, cp_kv_f32);
     }
 
-    char name[192];
     for (int i = 0; i < RF_INKLING_LAYERS && el->ok; i++) {
-        struct rf_inkling_layer *layer = &m->layers[i];
-        layer->global = (i % RF_INKLING_BLOCK == RF_INKLING_BLOCK - 1);
-
-        if (i > 0) {
-            layer->attn_res_columns = layer->global ? 3U : 1U;
-            (void)snprintf(name, sizeof name, "model.llm.attn_res.attn_queries.%d", i - 1);
-            layer->attn_res_query =
-                exl3_f32_flat(el, name, (size_t)layer->attn_res_columns * RF_INKLING_HIDDEN);
-        }
-        if (layer->global) {
-            (void)snprintf(name, sizeof name, "model.llm.layers.%d.q_input_norm.weight", i);
-            layer->q_norm = exl3_f32_flat(el, name, RF_INKLING_HIDDEN);
-            (void)snprintf(name, sizeof name, "model.llm.layers.%d.k_input_norm.weight", i);
-            layer->k_norm = exl3_f32_flat(el, name, RF_INKLING_HIDDEN);
-            (void)snprintf(name, sizeof name, "model.llm.layers.%d.v_input_norm.weight", i);
-            layer->v_norm = exl3_f32_flat(el, name, RF_INKLING_HIDDEN);
-            (void)snprintf(name, sizeof name, "model.llm.layers.%d.attn.k_sconv.weight_proj", i);
-            layer->k_conv_proj =
-                exl3_f32_matrix(el, name, RF_INKLING_HIDDEN, RF_INKLING_CONV * RF_INKLING_HEADS_KV);
-            (void)snprintf(name, sizeof name, "model.llm.layers.%d.attn.v_sconv.weight_proj", i);
-            layer->v_conv_proj =
-                exl3_f32_matrix(el, name, RF_INKLING_HIDDEN, RF_INKLING_CONV * RF_INKLING_HEADS_KV);
-            (void)snprintf(name, sizeof name, "model.llm.layers.%d.attn.k_sconv.static_w", i);
-            layer->k_conv =
-                exl3_f32_transpose(el, name, RF_INKLING_CONV, RF_INKLING_KV_WIDTH, true);
-            (void)snprintf(name, sizeof name, "model.llm.layers.%d.attn.v_sconv.static_w", i);
-            layer->v_conv =
-                exl3_f32_transpose(el, name, RF_INKLING_CONV, RF_INKLING_KV_WIDTH, true);
-        } else {
-            (void)snprintf(name, sizeof name, "model.llm.layers.%d.attn_norm.weight", i);
-            layer->attn_norm = exl3_f32_flat(el, name, RF_INKLING_HIDDEN);
-            (void)snprintf(name, sizeof name, "model.llm.layers.%d.attn.k_sconv.weight", i);
-            layer->k_conv =
-                exl3_f32_flat(el, name, (size_t)RF_INKLING_KV_WIDTH * RF_INKLING_CONV);
-            (void)snprintf(name, sizeof name, "model.llm.layers.%d.attn.v_sconv.weight", i);
-            layer->v_conv =
-                exl3_f32_flat(el, name, (size_t)RF_INKLING_KV_WIDTH * RF_INKLING_CONV);
-        }
-
-        (void)snprintf(name, sizeof name, "model.llm.layers.%d.attn.wq_du", i);
-        layer->exl3_q = exl3_matrix(el, name, RF_INKLING_HIDDEN, RF_INKLING_Q_WIDTH);
-        (void)snprintf(name, sizeof name, "model.llm.layers.%d.attn.wk_dv", i);
-        layer->exl3_k = exl3_matrix(el, name, RF_INKLING_HIDDEN, RF_INKLING_KV_WIDTH);
-        (void)snprintf(name, sizeof name, "model.llm.layers.%d.attn.wv_dv", i);
-        layer->exl3_v = exl3_matrix(el, name, RF_INKLING_HIDDEN, RF_INKLING_KV_WIDTH);
-        (void)snprintf(name, sizeof name, "model.llm.layers.%d.attn.wo_ud", i);
-        layer->exl3_out = exl3_matrix(el, name, RF_INKLING_Q_WIDTH, RF_INKLING_HIDDEN);
-        (void)snprintf(name, sizeof name, "model.llm.layers.%d.attn.gate_attn", i);
-        layer->exl3_gate = exl3_matrix(el, name, RF_INKLING_HIDDEN, RF_INKLING_Q_WIDTH);
-        (void)snprintf(name, sizeof name, "model.llm.layers.%d.attn.wr_du", i);
-        layer->exl3_rel =
-            exl3_matrix(el, name, RF_INKLING_HIDDEN, RF_INKLING_REL * RF_INKLING_HEADS);
-
-        (void)snprintf(name, sizeof name, "model.llm.layers.%d.attn.attn_sink_proj.weight", i);
-        layer->sink = exl3_f32_matrix(el, name, RF_INKLING_HIDDEN, RF_INKLING_HEADS);
-        (void)snprintf(name, sizeof name, "model.llm.layers.%d.attn.q_l2_clip.scale", i);
-        layer->q_clip = exl3_f32_flat(el, name, (size_t)RF_INKLING_HEADS * RF_INKLING_HEAD_SIZE);
-        (void)snprintf(name, sizeof name, "model.llm.layers.%d.attn.rel_logits_proj.proj", i);
-        layer->rel_bias =
-            exl3_f32_transpose(el, name, RF_INKLING_REL, RF_INKLING_REL_EXTENT, false);
-        (void)snprintf(name, sizeof name, "model.llm.layers.%d.attn.rel_l2_clip.scale", i);
-        layer->rel_clip = exl3_f32_flat(el, name, (size_t)RF_INKLING_HEADS * RF_INKLING_REL);
-        (void)snprintf(name, sizeof name, "model.llm.layers.%d.attn_sconv.weight", i);
-        layer->attn_post_conv =
-            exl3_f32_flat(el, name, (size_t)RF_INKLING_HIDDEN * RF_INKLING_CONV);
-
-        (void)snprintf(name, sizeof name, "model.llm.attn_res.mlp_queries.%d", i);
-        layer->ffn_res_query = exl3_f32_flat(el, name, RF_INKLING_HIDDEN);
-        (void)snprintf(name, sizeof name, "model.llm.layers.%d.mlp_norm.weight", i);
-        layer->ffn_norm = exl3_f32_flat(el, name, RF_INKLING_HIDDEN);
-        (void)snprintf(name, sizeof name, "model.llm.layers.%d.mlp_sconv.weight", i);
-        layer->ffn_post_conv =
-            exl3_f32_flat(el, name, (size_t)RF_INKLING_HIDDEN * RF_INKLING_CONV);
-        (void)snprintf(name, sizeof name, "model.llm.layers.%d.mlp.gate.weight", i);
-        layer->router = exl3_f32_matrix(el, name, RF_INKLING_HIDDEN, RF_INKLING_EXPERTS);
-        (void)snprintf(name, sizeof name, "model.llm.layers.%d.mlp.gate.bias", i);
-        layer->router_bias = exl3_f32_flat(el, name, RF_INKLING_EXPERTS);
-
-        layer->exl3_moe_gate = exl3_moe_stack(el, i, "gate_proj", RF_INKLING_EXPERTS,
-                                              RF_INKLING_HIDDEN, RF_INKLING_EXPERT_FF);
-        layer->exl3_moe_up = exl3_moe_stack(el, i, "up_proj", RF_INKLING_EXPERTS, RF_INKLING_HIDDEN,
-                                            RF_INKLING_EXPERT_FF);
-        layer->exl3_moe_down = exl3_moe_stack(el, i, "down_proj", RF_INKLING_EXPERTS,
-                                              RF_INKLING_EXPERT_FF, RF_INKLING_HIDDEN);
-
-        if (i >= RF_INKLING_CORE_FIRST && i < RF_INKLING_CORE_END && el->ok) {
-            const size_t msg_bytes =
-                (size_t)RF_INKLING_LOOP_CONTROLS * RF_INKLING_HIDDEN * sizeof(float);
-            if (el->device == nullptr) {
-                el->offset = align256(el->offset) + msg_bytes;
-            } else {
-                const size_t j = (size_t)(i - RF_INKLING_CORE_FIRST);
-                float msg[RF_INKLING_LOOP_CONTROLS * RF_INKLING_HIDDEN];
-                memcpy(msg + (size_t)0 * RF_INKLING_HIDDEN,
-                       cp_q_f32 + (2U * j) * RF_INKLING_HIDDEN,
-                       RF_INKLING_HIDDEN * sizeof(float));
-                memcpy(msg + (size_t)1 * RF_INKLING_HIDDEN,
-                       cp_kv_f32 + (2U * j) * RF_INKLING_HIDDEN,
-                       RF_INKLING_HIDDEN * sizeof(float));
-                memcpy(msg + (size_t)2 * RF_INKLING_HIDDEN,
-                       cp_kv_f32 + (2U * j + 1U) * RF_INKLING_HIDDEN,
-                       RF_INKLING_HIDDEN * sizeof(float));
-                memcpy(msg + (size_t)3 * RF_INKLING_HIDDEN,
-                       cp_q_f32 + (2U * j + 1U) * RF_INKLING_HIDDEN,
-                       RF_INKLING_HIDDEN * sizeof(float));
-                void *dst = nullptr;
-                (void)exl3_upload_raw(el, msg, msg_bytes, &dst);
-                layer->msg_query = dst;
-            }
-
-            static const char *const ctrl_names[RF_INKLING_LOOP_CONTROLS] = {"attn", "k", "v",
-                                                                             "mlp"};
-            for (int c = 0; c < RF_INKLING_LOOP_CONTROLS && el->ok; c++) {
-                (void)snprintf(name, sizeof name, "model.llm.layers.%d.controllers.%s.down_weight",
-                               i, ctrl_names[c]);
-                layer->ctrl_down[c] =
-                    exl3_f32_matrix(el, name, 2U * RF_INKLING_HIDDEN, RF_INKLING_LOOP_RANK);
-                (void)snprintf(name, sizeof name, "model.llm.layers.%d.controllers.%s.gain_weight",
-                               i, ctrl_names[c]);
-                layer->ctrl_gain[c] =
-                    exl3_f32_matrix(el, name, RF_INKLING_LOOP_RANK, RF_INKLING_HIDDEN);
-                (void)snprintf(name, sizeof name,
-                               "model.llm.layers.%d.controllers.%s.forget_weight", i,
-                               ctrl_names[c]);
-                layer->ctrl_forget[c] =
-                    exl3_f32_matrix(el, name, RF_INKLING_LOOP_RANK, RF_INKLING_HIDDEN);
-            }
-        }
+        bind_exl3_layer(el, i, &m->layers[i], cp_q_f32, cp_kv_f32);
     }
 
     free(cp_q_f32);
@@ -1023,7 +1034,7 @@ static bool load_exl3(const char *path, struct rf_inkling_model *m, char *error,
     m->device = dev;
     m->device_size = total;
 
-    const size_t stage_cap = 16U * 1024U * 1024U;
+    const size_t stage_cap = (size_t)16U * 1024U * 1024U;
     uint8_t *stage = malloc(stage_cap);
     if (stage == nullptr) {
         (void)snprintf(error, error_size, "out of memory");
@@ -1044,11 +1055,11 @@ static bool load_exl3(const char *path, struct rf_inkling_model *m, char *error,
 bool rf_inkling_model_load(const char *path, struct rf_inkling_model **out, char *error,
                            size_t error_size)
 {
+    struct rf_loader l = {
+        .arch = "inkling2_loop", .error = error, .error_size = error_size, .ok = true};
     struct rf_inkling_model *m = calloc(1, sizeof *m);
     if (m == nullptr) {
-        if (error != nullptr && error_size > 0) {
-            (void)snprintf(error, error_size, "out of memory");
-        }
+        rf_loader_fail(&l, "out of memory");
         return false;
     }
     if (rf_st_is_model_dir(path)) {
@@ -1059,11 +1070,7 @@ bool rf_inkling_model_load(const char *path, struct rf_inkling_model **out, char
         *out = m;
         return true;
     }
-    struct rf_loader l = {.g = &m->gguf,
-                          .arch = "inkling2_loop",
-                          .error = error,
-                          .error_size = error_size,
-                          .ok = true};
+    l.g = &m->gguf;
     if (!rf_gguf_open(path, &m->gguf, error, error_size)) {
         free(m);
         return false;

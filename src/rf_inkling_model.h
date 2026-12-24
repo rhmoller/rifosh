@@ -118,8 +118,8 @@ struct rf_inkling_model {
     const float *token_embd_norm;
     const float *output_res_query;
     const float *output_norm;
-    struct rf_weight output;            /* Q6_K, 201024 x 2304 */
-    struct rf_exl3_weight exl3_output;  /* EXL3, 201024 x 2304 (n_pad = 201088) */
+    struct rf_weight output;           /* Q6_K, 201024 x 2304 */
+    struct rf_exl3_weight exl3_output; /* EXL3, 201024 x 2304 (n_pad = 201088) */
     struct rf_inkling_layer layers[RF_INKLING_LAYERS];
 };
 

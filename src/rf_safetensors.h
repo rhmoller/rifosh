@@ -66,12 +66,6 @@ struct rf_safetensors {
     size_t slot_mask;
 };
 
-/* Element byte size for a safetensors dtype. */
-[[nodiscard]] size_t rf_st_dtype_size(enum rf_st_dtype dtype);
-
-/* Name of a safetensors dtype ("F16", "BF16", "I16", ...). */
-[[nodiscard]] const char *rf_st_dtype_name(enum rf_st_dtype dtype);
-
 /*
  * Parses one safetensors image in memory (caller-owned, must outlive `out`).
  * On failure, `out` is empty (safe to free) and `error` receives a message.

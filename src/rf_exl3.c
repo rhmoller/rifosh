@@ -120,8 +120,8 @@ bool rf_exl3_reconstruct_tile(const uint16_t *tile, uint8_t bits, bool half_bit,
         const uint32_t c_a = (lane >> 3) * 2U + ((lane >> 2) & 1U);
         const uint32_t c_b = c_a + 8U;
         const uint32_t coords[8][2] = {
-            {r0, c_a},      {r0 + 1U, c_a}, {r0 + 8U, c_a}, {r0 + 9U, c_a},
-            {r0, c_b},      {r0 + 1U, c_b}, {r0 + 8U, c_b}, {r0 + 9U, c_b},
+            {r0, c_a}, {r0 + 1U, c_a}, {r0 + 8U, c_a}, {r0 + 9U, c_a},
+            {r0, c_b}, {r0 + 1U, c_b}, {r0 + 8U, c_b}, {r0 + 9U, c_b},
         };
         for (uint32_t j = 0; j < 8U; j++) {
             const uint32_t p = lane * 8U + j;
@@ -173,6 +173,51 @@ void rf_exl3_had128(const float *x, const uint16_t *pre_scale, const uint16_t *p
     }
 }
 
+static bool matvec_accum_tiles(const struct rf_exl3_weight *w, const float *xh, double *yh,
+                               double *ymag)
+{
+    const uint32_t k_tiles = w->k / RF_EXL3_TILE_DIM;
+    const uint32_t n_tiles = w->n_pad / RF_EXL3_TILE_DIM;
+    const uint32_t tile_u16 = rf_exl3_tile_u16(w->bits, w->half_bit);
+    uint16_t tile[RF_EXL3_TILE_WEIGHTS];
+
+    for (uint32_t kt = 0; kt < k_tiles; kt++) {
+        for (uint32_t nt = 0; nt < n_tiles; nt++) {
+            const size_t off = ((size_t)kt * n_tiles + nt) * tile_u16;
+            if (!rf_exl3_reconstruct_tile(w->trellis + off, w->bits, w->half_bit, w->cb, tile)) {
+                return false;
+            }
+            for (uint32_t kr = 0; kr < RF_EXL3_TILE_DIM; kr++) {
+                const double xv = (double)xh[kt * RF_EXL3_TILE_DIM + kr];
+                for (uint32_t nc = 0; nc < RF_EXL3_TILE_DIM; nc++) {
+                    const double wv = (double)rf_half_to_float(tile[kr * RF_EXL3_TILE_DIM + nc]);
+                    const uint32_t col = nt * RF_EXL3_TILE_DIM + nc;
+                    yh[col] += xv * wv;
+                    if (ymag != nullptr) {
+                        ymag[col] += fabs(xv * wv);
+                    }
+                }
+            }
+        }
+    }
+    return true;
+}
+
+static void matvec_compute_magnitude(const struct rf_exl3_weight *w, const double *ymag,
+                                     double *magnitude)
+{
+    for (uint32_t base = 0; base < w->n_pad; base += RF_EXL3_HAD_SIZE) {
+        double block_sum = 0.0;
+        for (uint32_t i = 0; i < RF_EXL3_HAD_SIZE; i++) {
+            block_sum += ymag[base + i];
+        }
+        const double scaled = block_sum * (double)had128_scale;
+        for (uint32_t i = 0; i < RF_EXL3_HAD_SIZE && base + i < w->rows; i++) {
+            magnitude[base + i] = scaled * fabs((double)rf_half_to_float(w->svh[base + i]));
+        }
+    }
+}
+
 bool rf_exl3_matvec_ref(const struct rf_exl3_weight *w, const float *x, float *y, double *magnitude)
 {
     if (w == nullptr || x == nullptr || y == nullptr || w->trellis == nullptr ||
@@ -201,51 +246,15 @@ bool rf_exl3_matvec_ref(const struct rf_exl3_weight *w, const float *x, float *y
         xh[i] = rf_half_to_float(rf_float_to_half(xh[i]));
     }
 
-    const uint32_t k_tiles = w->k / RF_EXL3_TILE_DIM;
-    const uint32_t n_tiles = w->n_pad / RF_EXL3_TILE_DIM;
-    const uint32_t tile_u16 = rf_exl3_tile_u16(w->bits, w->half_bit);
-    uint16_t tile[RF_EXL3_TILE_WEIGHTS];
-
-    for (uint32_t kt = 0; kt < k_tiles; kt++) {
-        for (uint32_t nt = 0; nt < n_tiles; nt++) {
-            const size_t off = ((size_t)kt * n_tiles + nt) * tile_u16;
-            if (!rf_exl3_reconstruct_tile(w->trellis + off, w->bits, w->half_bit, w->cb, tile)) {
-                free(xh);
-                free(yh);
-                free(ymag);
-                free(y_full);
-                return false;
-            }
-            for (uint32_t kr = 0; kr < RF_EXL3_TILE_DIM; kr++) {
-                const double xv = (double)xh[kt * RF_EXL3_TILE_DIM + kr];
-                for (uint32_t nc = 0; nc < RF_EXL3_TILE_DIM; nc++) {
-                    const double wv = (double)rf_half_to_float(tile[kr * RF_EXL3_TILE_DIM + nc]);
-                    const uint32_t col = nt * RF_EXL3_TILE_DIM + nc;
-                    yh[col] += xv * wv;
-                    if (ymag != nullptr) {
-                        ymag[col] += fabs(xv * wv);
-                    }
-                }
-            }
+    const bool ok = matvec_accum_tiles(w, xh, yh, ymag);
+    if (ok) {
+        for (uint32_t i = 0; i < w->n_pad; i++) {
+            y_full[i] = (float)yh[i];
         }
-    }
-
-    for (uint32_t i = 0; i < w->n_pad; i++) {
-        y_full[i] = (float)yh[i];
-    }
-    rf_exl3_had128(y_full, nullptr, w->svh, w->n_pad, y_full);
-    memcpy(y, y_full, (size_t)w->rows * sizeof *y);
-
-    if (magnitude != nullptr) {
-        for (uint32_t base = 0; base < w->n_pad; base += RF_EXL3_HAD_SIZE) {
-            double block_sum = 0.0;
-            for (uint32_t i = 0; i < RF_EXL3_HAD_SIZE; i++) {
-                block_sum += ymag[base + i];
-            }
-            const double scaled = block_sum * (double)had128_scale;
-            for (uint32_t i = 0; i < RF_EXL3_HAD_SIZE && base + i < w->rows; i++) {
-                magnitude[base + i] = scaled * fabs((double)rf_half_to_float(w->svh[base + i]));
-            }
+        rf_exl3_had128(y_full, nullptr, w->svh, w->n_pad, y_full);
+        memcpy(y, y_full, (size_t)w->rows * sizeof *y);
+        if (magnitude != nullptr) {
+            matvec_compute_magnitude(w, ymag, magnitude);
         }
     }
 
@@ -253,7 +262,7 @@ bool rf_exl3_matvec_ref(const struct rf_exl3_weight *w, const float *x, float *y
     free(yh);
     free(ymag);
     free(y_full);
-    return true;
+    return ok;
 }
 
 bool rf_exl3_dequant_ring(const uint16_t *packed, uint32_t dim, uint8_t bits, const float *signs,
@@ -332,7 +341,8 @@ bool rf_exl3_dequant_embed_row(const uint16_t *row_packed, uint32_t hidden, uint
             return false;
         }
         const uint32_t base = g * RF_EXL3_EMBED_GROUP;
-        const uint32_t take = hidden - base < RF_EXL3_EMBED_GROUP ? hidden - base : RF_EXL3_EMBED_GROUP;
+        const uint32_t take =
+            hidden - base < RF_EXL3_EMBED_GROUP ? hidden - base : RF_EXL3_EMBED_GROUP;
         memcpy(out + base, tmp, (size_t)take * sizeof *out);
     }
     return true;

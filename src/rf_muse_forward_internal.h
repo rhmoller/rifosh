@@ -33,27 +33,27 @@ enum {
 };
 
 struct muse_dflash_scratch {
-    float *features;   /* MUSE_PREFILL * RF_MUSE_DFLASH_FEATURES (only for prefill) */
-    float *g;          /* MUSE_DFLASH_CHUNK * MUSE_HIDDEN */
-    uint16_t *x16;     /* max(MUSE_DFLASH_CHUNK * FEATURES, BLOCK * FF) */
-    float *k;          /* MUSE_DFLASH_CHUNK * RF_MUSE_DFLASH_KV */
-    float *v;          /* MUSE_DFLASH_CHUNK * RF_MUSE_DFLASH_KV */
-    float *x;          /* BLOCK * MUSE_HIDDEN */
-    float *xn;         /* BLOCK * MUSE_HIDDEN */
-    float *coef;       /* BLOCK * RF_MUSE_DFLASH_COEF */
-    float *conv;       /* BLOCK * MUSE_HIDDEN */
-    float *q;          /* BLOCK * RF_MUSE_DFLASH_Q */
-    float *attn;       /* BLOCK * RF_MUSE_DFLASH_Q */
-    float *out;        /* BLOCK * MUSE_HIDDEN */
-    float *ffn_inp;    /* BLOCK * MUSE_HIDDEN */
-    float *gate;       /* BLOCK * RF_MUSE_DFLASH_FF */
-    float *up;         /* BLOCK * RF_MUSE_DFLASH_FF */
-    float *act;        /* BLOCK * RF_MUSE_DFLASH_FF */
-    uint16_t *act16;   /* BLOCK * RF_MUSE_DFLASH_FF */
-    int32_t *ids;      /* (BLOCK - 1) * TOP_K */
-    float *unary;      /* (BLOCK - 1) * TOP_K */
-    float *sel_gate;   /* (BLOCK - 1) * RANK */
-    float *top;        /* (BLOCK - 1) * RF_TOP_K_SCRATCH */
+    float *features;               /* MUSE_PREFILL * RF_MUSE_DFLASH_FEATURES (only for prefill) */
+    float *g;                      /* MUSE_DFLASH_CHUNK * MUSE_HIDDEN */
+    uint16_t *x16;                 /* max(MUSE_DFLASH_CHUNK * FEATURES, BLOCK * FF) */
+    float *k;                      /* MUSE_DFLASH_CHUNK * RF_MUSE_DFLASH_KV */
+    float *v;                      /* MUSE_DFLASH_CHUNK * RF_MUSE_DFLASH_KV */
+    float *x;                      /* BLOCK * MUSE_HIDDEN */
+    float *xn;                     /* BLOCK * MUSE_HIDDEN */
+    float *coef;                   /* BLOCK * RF_MUSE_DFLASH_COEF */
+    float *conv;                   /* BLOCK * MUSE_HIDDEN */
+    float *q;                      /* BLOCK * RF_MUSE_DFLASH_Q */
+    float *attn;                   /* BLOCK * RF_MUSE_DFLASH_Q */
+    float *out;                    /* BLOCK * MUSE_HIDDEN */
+    float *ffn_inp;                /* BLOCK * MUSE_HIDDEN */
+    float *gate;                   /* BLOCK * RF_MUSE_DFLASH_FF */
+    float *up;                     /* BLOCK * RF_MUSE_DFLASH_FF */
+    float *act;                    /* BLOCK * RF_MUSE_DFLASH_FF */
+    uint16_t *act16;               /* BLOCK * RF_MUSE_DFLASH_FF */
+    int32_t *ids;                  /* (BLOCK - 1) * TOP_K */
+    float *unary;                  /* (BLOCK - 1) * TOP_K */
+    float *sel_gate;               /* (BLOCK - 1) * RANK */
+    float *top;                    /* (BLOCK - 1) * RF_TOP_K_SCRATCH */
     uint32_t *row_ids;             /* MUSE_PRUNED_MAX active vocab row IDs on device */
     uint32_t *exl3_block_ids;      /* up to 1579 unique 128-wide blocks for pruned EXL3 lm_head */
     uint32_t *exl3_pos_map;        /* MUSE_PRUNED_MAX gather offsets into exl3_block_y */

@@ -82,17 +82,14 @@ extern "C" {
                                                const int32_t *ids, uint32_t k, uint32_t n_picks,
                                                uint32_t per_row, uint16_t *xh, hipStream_t stream);
 
-[[nodiscard]] hipError_t rf_exl3_moe_swiglu_had128_in(const float *gate, const float *up,
-                                                      float gate_cap, float up_cap,
-                                                      const uint16_t *down_suh_all,
-                                                      const int32_t *ids, uint32_t ff,
-                                                      uint32_t n_picks, uint16_t *xh_down,
-                                                      hipStream_t stream);
+[[nodiscard]] hipError_t
+rf_exl3_moe_swiglu_had128_in(const float *gate, const float *up, float gate_cap, float up_cap,
+                             const uint16_t *down_suh_all, const int32_t *ids, uint32_t ff,
+                             uint32_t n_picks, uint16_t *xh_down, hipStream_t stream);
 
-[[nodiscard]] hipError_t rf_exl3_moe_matvec(const struct rf_exl3_moe_weights *w,
-                                            const uint16_t *xh, const int32_t *ids,
-                                            const struct rf_moe_groups *groups, uint32_t n_picks,
-                                            float *y, hipStream_t stream);
+[[nodiscard]] hipError_t rf_exl3_moe_matvec(const struct rf_exl3_moe_weights *w, const uint16_t *xh,
+                                            const int32_t *ids, const struct rf_moe_groups *groups,
+                                            uint32_t n_picks, float *y, hipStream_t stream);
 
 [[nodiscard]] hipError_t rf_exl3_moe_gemm(const struct rf_exl3_moe_weights *w, const uint16_t *xh,
                                           const struct rf_moe_sorted *sorted, uint32_t max_tiles,

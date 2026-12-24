@@ -44,7 +44,8 @@ __global__ __launch_bounds__(wave) void had128_in_kernel(const float *__restrict
     const uint32_t tok = blockIdx.y;
     const uint32_t col = blk * 128U + lane * 4U;
 
-    const half4 sc = *reinterpret_cast<const half4 *>(reinterpret_cast<const _Float16 *>(suh) + col);
+    const half4 sc =
+        *reinterpret_cast<const half4 *>(reinterpret_cast<const _Float16 *>(suh) + col);
     float v0 = 0.0f;
     float v1 = 0.0f;
     float v2 = 0.0f;
@@ -88,7 +89,8 @@ __global__ __launch_bounds__(exl3_threads) void had128_out_inplace_kernel(
     float v2 = yv.z;
     float v3 = yv.w;
     had128_wave(v0, v1, v2, v3, lane);
-    const half4 sc = *reinterpret_cast<const half4 *>(reinterpret_cast<const _Float16 *>(svh) + col);
+    const half4 sc =
+        *reinterpret_cast<const half4 *>(reinterpret_cast<const _Float16 *>(svh) + col);
     *reinterpret_cast<float4 *>(p) =
         float4{v0 * static_cast<float>(sc[0]), v1 * static_cast<float>(sc[1]),
                v2 * static_cast<float>(sc[2]), v3 * static_cast<float>(sc[3])};
@@ -111,6 +113,7 @@ struct exl3_linear_args {
 };
 
 template <int BITS, int CB, unsigned M, unsigned U>
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): hot K-loop keeps registers inline
 __device__ __forceinline__ void fdot2_k_range(const exl3_linear_args &a, uint32_t tile_n,
                                               uint32_t tok0, uint32_t valid_m, uint32_t kb0,
                                               uint32_t kb1, unsigned lane, float (&out_col)[M])
@@ -121,11 +124,11 @@ __device__ __forceinline__ void fdot2_k_range(const exl3_linear_args &a, uint32_
     const uint32_t tile_n_u = uni_u32(tile_n);
 
     constexpr uint32_t tile_bytes = rate_traits<BITS>::tile_bytes;
-    constexpr int R = lane_plan<BITS>::R;
+    constexpr int raw_n = lane_plan<BITS>::raw_n;
     const lane_plan<BITS> lp = make_lane_plan<BITS>(lane);
-    uint32_t off[R];
+    uint32_t off[raw_n];
 #pragma unroll
-    for (int i = 0; i < R; i++) {
+    for (int i = 0; i < raw_n; i++) {
         off[i] = lp.off[i];
     }
     uint32_t a_off = (lane & 3U) * 4U;
@@ -142,75 +145,84 @@ __device__ __forceinline__ void fdot2_k_range(const exl3_linear_args &a, uint32_
         a_row[r] = (r < valid_m ? r : valid_m - 1U) * k_bytes;
     }
 
-    float accA[M] = {};
-    float accB[M] = {};
+    float acc_a[M] = {};
+    float acc_b[M] = {};
 
     uint32_t kt = kb0_u;
     if constexpr (M == 1U && U > 1U) {
         for (; kt + U <= kb1_u; kt += U) {
 #pragma unroll
-            for (int i = 0; i < R; i++) {
+            for (int i = 0; i < raw_n; i++) {
                 opaque_u32(off[i]);
             }
             opaque_u32(a_off);
-            uint32_t raw[U][R];
+            uint32_t raw[U][raw_n];
             uint32_t a01[U];
             uint32_t a89[U];
 #pragma unroll
             for (unsigned u = 0; u < U; u++) {
 #pragma unroll
-                for (int i = 0; i < R; i++) {
-                    raw[u][i] =
-                        *reinterpret_cast<exl3_g_u32 *>(b_c + static_cast<size_t>(u) * b_stride + off[i]);
+                for (int i = 0; i < raw_n; i++) {
+                    raw[u][i] = *reinterpret_cast<exl3_g_u32 *>(
+                        b_c + static_cast<size_t>(u) * b_stride + off[i]);
                 }
             }
 #pragma unroll
             for (unsigned u = 0; u < U; u++) {
-                a01[u] = *reinterpret_cast<exl3_g_u32 *>(a_c + u * 32U + a_off);
-                a89[u] = *reinterpret_cast<exl3_g_u32 *>(a_c + u * 32U + 16U + a_off);
+                a01[u] =
+                    *reinterpret_cast<exl3_g_u32 *>(a_c + static_cast<size_t>(u) * 32U + a_off);
+                a89[u] = *reinterpret_cast<exl3_g_u32 *>(a_c + static_cast<size_t>(u) * 32U + 16U +
+                                                         a_off);
             }
 #pragma unroll
             for (unsigned u = 0; u < U; u++) {
-                half2 f0, f1, f2, f3;
+                half2 f0 = {};
+                half2 f1 = {};
+                half2 f2 = {};
+                half2 f3 = {};
                 dq_tile_lane<BITS, CB>(raw[u], lp, f0, f1, f2, f3);
                 const half2 h01 = __builtin_bit_cast(half2, a01[u]);
                 const half2 h89 = __builtin_bit_cast(half2, a89[u]);
-                accA[0] = fdot2(h01, f0, accA[0]);
-                accA[0] = fdot2(h89, f1, accA[0]);
-                accB[0] = fdot2(h01, f2, accB[0]);
-                accB[0] = fdot2(h89, f3, accB[0]);
+                acc_a[0] = fdot2(h01, f0, acc_a[0]);
+                acc_a[0] = fdot2(h89, f1, acc_a[0]);
+                acc_b[0] = fdot2(h01, f2, acc_b[0]);
+                acc_b[0] = fdot2(h89, f3, acc_b[0]);
             }
             b_c += static_cast<size_t>(U) * b_stride;
-            a_c += U * 32U;
+            a_c += static_cast<size_t>(U) * 32U;
         }
     }
     for (; kt < kb1_u; kt++) {
 #pragma unroll
-        for (int i = 0; i < R; i++) {
+        for (int i = 0; i < raw_n; i++) {
             opaque_u32(off[i]);
         }
         opaque_u32(a_off);
-        uint32_t raw[R];
+        uint32_t raw[raw_n];
 #pragma unroll
-        for (int i = 0; i < R; i++) {
+        for (int i = 0; i < raw_n; i++) {
             raw[i] = *reinterpret_cast<exl3_g_u32 *>(b_c + off[i]);
         }
         half2 a01[M];
         half2 a89[M];
 #pragma unroll
         for (unsigned r = 0; r < M; r++) {
-            a01[r] = __builtin_bit_cast(half2, *reinterpret_cast<exl3_g_u32 *>(a_c + a_row[r] + a_off));
+            a01[r] =
+                __builtin_bit_cast(half2, *reinterpret_cast<exl3_g_u32 *>(a_c + a_row[r] + a_off));
             a89[r] = __builtin_bit_cast(
                 half2, *reinterpret_cast<exl3_g_u32 *>(a_c + a_row[r] + 16U + a_off));
         }
-        half2 f0, f1, f2, f3;
+        half2 f0 = {};
+        half2 f1 = {};
+        half2 f2 = {};
+        half2 f3 = {};
         dq_tile_lane<BITS, CB>(raw, lp, f0, f1, f2, f3);
 #pragma unroll
         for (unsigned r = 0; r < M; r++) {
-            accA[r] = fdot2(a01[r], f0, accA[r]);
-            accA[r] = fdot2(a89[r], f1, accA[r]);
-            accB[r] = fdot2(a01[r], f2, accB[r]);
-            accB[r] = fdot2(a89[r], f3, accB[r]);
+            acc_a[r] = fdot2(a01[r], f0, acc_a[r]);
+            acc_a[r] = fdot2(a89[r], f1, acc_a[r]);
+            acc_b[r] = fdot2(a01[r], f2, acc_b[r]);
+            acc_b[r] = fdot2(a89[r], f3, acc_b[r]);
         }
         b_c += b_stride;
         a_c += 32U;
@@ -219,20 +231,20 @@ __device__ __forceinline__ void fdot2_k_range(const exl3_linear_args &a, uint32_
     const int src = static_cast<int>((lane & 7U) * 4U);
 #pragma unroll
     for (unsigned r = 0; r < M; r++) {
-        accA[r] += __shfl_xor(accA[r], 1, 32);
-        accA[r] += __shfl_xor(accA[r], 2, 32);
-        accB[r] += __shfl_xor(accB[r], 1, 32);
-        accB[r] += __shfl_xor(accB[r], 2, 32);
-        const float vA = __shfl(accA[r], src, 32);
-        const float vB = __shfl(accB[r], src, 32);
-        out_col[r] = (lane & 8U) != 0U ? vB : vA;
+        acc_a[r] += __shfl_xor(acc_a[r], 1, 32);
+        acc_a[r] += __shfl_xor(acc_a[r], 2, 32);
+        acc_b[r] += __shfl_xor(acc_b[r], 1, 32);
+        acc_b[r] += __shfl_xor(acc_b[r], 2, 32);
+        const float v_a = __shfl(acc_a[r], src, 32);
+        const float v_b = __shfl(acc_b[r], src, 32);
+        out_col[r] = (lane & 8U) != 0U ? v_b : v_a;
     }
 }
 
 // --- 2a. Split-K Decode fdot2 kernel (narrow/medium N, 1 WG per 16-col N-tile) ---------------
 
 template <int BITS, int CB, unsigned M, unsigned W>
-__global__ __launch_bounds__(W * wave) void exl3_matvec_splitk_kernel(exl3_linear_args a)
+__global__ __launch_bounds__(W *wave) void exl3_matvec_splitk_kernel(exl3_linear_args a)
 {
     const unsigned lane = threadIdx.x & 31U;
     const unsigned wid = threadIdx.x >> 5;
@@ -246,8 +258,8 @@ __global__ __launch_bounds__(W * wave) void exl3_matvec_splitk_kernel(exl3_linea
 
     float col_val[M] = {};
     if (kb0 < kb1) {
-        constexpr unsigned U = (M == 1U) ? rate_traits<BITS>::unroll_t1 : 1U;
-        fdot2_k_range<BITS, CB, M, U>(a, tile_n, tok0, valid_m, kb0, kb1, lane, col_val);
+        constexpr unsigned unroll_k = (M == 1U) ? rate_traits<BITS>::unroll_t1 : 1U;
+        fdot2_k_range<BITS, CB, M, unroll_k>(a, tile_n, tok0, valid_m, kb0, kb1, lane, col_val);
     }
 
     __shared__ float red[W][M][16];
@@ -290,8 +302,8 @@ __global__ __launch_bounds__(exl3_threads) void exl3_matvec_fdot2_kernel(exl3_li
     const uint32_t valid_m = a.tokens - tok0 < M ? a.tokens - tok0 : M;
 
     float col_val[M] = {};
-    constexpr unsigned U = (M == 1U) ? rate_traits<BITS>::unroll_t1 : 1U;
-    fdot2_k_range<BITS, CB, M, U>(a, tile_n, tok0, valid_m, 0U, k_tiles, lane, col_val);
+    constexpr unsigned unroll_k = (M == 1U) ? rate_traits<BITS>::unroll_t1 : 1U;
+    fdot2_k_range<BITS, CB, M, unroll_k>(a, tile_n, tok0, valid_m, 0U, k_tiles, lane, col_val);
 
     __shared__ float smem[M][128];
     if (lane < 16U) {
@@ -321,22 +333,7 @@ __global__ __launch_bounds__(exl3_threads) void exl3_matvec_fdot2_kernel(exl3_li
         const uint32_t out_col = out_blk * 128U + base_c;
         float *dst = a.y + static_cast<size_t>(tok0 + wid) * a.y_stride + out_col;
         const uint32_t col_limit = a.block_ids != nullptr ? a.n_blocks * 128U : a.rows;
-        if (out_col + 4U <= col_limit) {
-            *reinterpret_cast<float4 *>(dst) = float4{v0, v1, v2, v3};
-        } else {
-            if (out_col + 0U < col_limit) {
-                dst[0] = v0;
-            }
-            if (out_col + 1U < col_limit) {
-                dst[1] = v1;
-            }
-            if (out_col + 2U < col_limit) {
-                dst[2] = v2;
-            }
-            if (out_col + 3U < col_limit) {
-                dst[3] = v3;
-            }
-        }
+        store_col4(dst, out_col, col_limit, v0, v1, v2, v3);
     }
 }
 
@@ -345,47 +342,55 @@ __global__ __launch_bounds__(exl3_threads) void exl3_matvec_fdot2_kernel(exl3_li
 // 4x-8x A reuse with zero flat_load. B loads issue in U-tile bursts (U = 2 or 4) before decode,
 // and B transposes purely in registers via ds_bpermute (zero sm.b LDS, zero wait_lds barriers).
 
+__device__ __forceinline__ uint32_t block_id_or_self(const uint32_t *ids, uint32_t wg)
+{
+    return ids != nullptr ? ids[wg] : wg;
+}
+
 template <int BITS, int CB, unsigned WAVES, bool FUSED_HAD>
-__global__ __launch_bounds__(WAVES * wave) void exl3_wmma16_kernel(exl3_linear_args a)
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): hot WMMA K-loop keeps registers inline
+__global__ __launch_bounds__(WAVES *wave) void exl3_wmma16_kernel(exl3_linear_args a)
 {
     constexpr unsigned wg_threads = WAVES * wave;
     constexpr unsigned bk_tiles = 4U;
     constexpr unsigned bk = bk_tiles * 16U;
     constexpr unsigned sh_a_stride = bk + 4U;
-    constexpr unsigned a_vecs_per_thread = (16U * bk / 4U) / wg_threads; // 4 (W=2), 2 (W=4), 1 (W=8)
-    constexpr unsigned U = rate_traits<BITS>::raw_count <= 2 ? 4U : 2U;
+    constexpr unsigned a_vecs_per_thread =
+        (16U * bk / 4U) / wg_threads; // 4 (W=2), 2 (W=4), 1 (W=8)
+    constexpr unsigned unroll_k = rate_traits<BITS>::raw_count <= 2 ? 4U : 2U;
 
     const unsigned tid = threadIdx.x;
     const unsigned lane = tid & 31U;
     const unsigned wid = tid >> 5;
     const uint32_t wg_n = blockIdx.x;
-    const uint32_t w_blk = FUSED_HAD ? (a.block_ids != nullptr ? a.block_ids[wg_n] : wg_n) : 0U;
+    const uint32_t w_blk = FUSED_HAD ? block_id_or_self(a.block_ids, wg_n) : 0U;
     const uint32_t tile_n = uni_u32(FUSED_HAD ? w_blk * 8U + wid : wg_n * WAVES + wid);
     const uint32_t n_tiles = uni_u32(a.n_pad >> 4);
     const uint32_t k_blocks = uni_u32(a.k >> 6);
 
     constexpr uint32_t tile_bytes = rate_traits<BITS>::tile_bytes;
-    constexpr int R = lane_plan<BITS>::R;
+    constexpr int raw_n = lane_plan<BITS>::raw_n;
     const lane_plan<BITS> lp = make_lane_plan<BITS>(lane);
-    uint32_t off[R];
+    uint32_t off[raw_n];
 #pragma unroll
-    for (int i = 0; i < R; i++) {
+    for (int i = 0; i < raw_n; i++) {
         off[i] = lp.off[i];
     }
 
     const unsigned l16 = lane & 15U;
 
     const uint32_t b_stride = n_tiles * tile_bytes;
-    exl3_g_char *b_c = to_global_char(uni_ptr(a.trellis)) + static_cast<size_t>(tile_n) * tile_bytes;
+    exl3_g_char *b_c =
+        to_global_char(uni_ptr(a.trellis)) + static_cast<size_t>(tile_n) * tile_bytes;
     const auto *xh_base = reinterpret_cast<const _Float16 *>(uni_ptr(a.xh));
 
-    union Shared {
+    union shared_mem {
         _Float16 a[16][sh_a_stride];
         float c[16][WAVES * 16U];
     };
-    __shared__ Shared sm;
+    __shared__ shared_mem sm;
 
-    auto load_a_reg = [&](uint32_t kb, half4 (&v)[a_vecs_per_thread]) {
+    const auto load_a_reg = [&](uint32_t kb, half4(&v)[a_vecs_per_thread]) {
 #pragma unroll
         for (unsigned i = 0; i < a_vecs_per_thread; i++) {
             const unsigned at = tid + i * wg_threads;
@@ -396,7 +401,7 @@ __global__ __launch_bounds__(WAVES * wave) void exl3_wmma16_kernel(exl3_linear_a
                                                     static_cast<size_t>(kb) * bk + c4);
         }
     };
-    auto store_a_lds = [&](const half4 (&v)[a_vecs_per_thread]) {
+    const auto store_a_lds = [&](const half4(&v)[a_vecs_per_thread]) {
 #pragma unroll
         for (unsigned i = 0; i < a_vecs_per_thread; i++) {
             const unsigned at = tid + i * wg_threads;
@@ -419,23 +424,26 @@ __global__ __launch_bounds__(WAVES * wave) void exl3_wmma16_kernel(exl3_linear_a
         }
 
 #pragma unroll
-        for (unsigned g = 0; g < bk_tiles; g += U) {
+        for (unsigned g = 0; g < bk_tiles; g += unroll_k) {
 #pragma unroll
-            for (int i = 0; i < R; i++) {
+            for (int i = 0; i < raw_n; i++) {
                 opaque_u32(off[i]);
             }
-            uint32_t raw[U][R];
+            uint32_t raw[unroll_k][raw_n];
 #pragma unroll
-            for (unsigned u = 0; u < U; u++) {
+            for (unsigned u = 0; u < unroll_k; u++) {
 #pragma unroll
-                for (int i = 0; i < R; i++) {
+                for (int i = 0; i < raw_n; i++) {
                     raw[u][i] = *reinterpret_cast<exl3_g_u32 *>(
                         b_c + static_cast<size_t>(g + u) * b_stride + off[i]);
                 }
             }
 #pragma unroll
-            for (unsigned u = 0; u < U; u++) {
-                half2 f0, f1, f2, f3;
+            for (unsigned u = 0; u < unroll_k; u++) {
+                half2 f0 = {};
+                half2 f1 = {};
+                half2 f2 = {};
+                half2 f3 = {};
                 dq_tile_lane<BITS, CB>(raw[u], lp, f0, f1, f2, f3);
                 const half16 b_frag = b_frag_from_dq(f0, f1, f2, f3, lane);
 
@@ -493,22 +501,7 @@ __global__ __launch_bounds__(WAVES * wave) void exl3_wmma16_kernel(exl3_linear_a
                 v3 *= static_cast<float>(sc[3]);
 
                 float *dst = a.y + static_cast<size_t>(tok) * a.y_stride + out_col;
-                if (out_col + 4U <= col_limit) {
-                    *reinterpret_cast<float4 *>(dst) = float4{v0, v1, v2, v3};
-                } else {
-                    if (out_col + 0U < col_limit) {
-                        dst[0] = v0;
-                    }
-                    if (out_col + 1U < col_limit) {
-                        dst[1] = v1;
-                    }
-                    if (out_col + 2U < col_limit) {
-                        dst[2] = v2;
-                    }
-                    if (out_col + 3U < col_limit) {
-                        dst[3] = v3;
-                    }
-                }
+                store_col4(dst, out_col, col_limit, v0, v1, v2, v3);
             }
         }
     }
@@ -517,15 +510,16 @@ __global__ __launch_bounds__(WAVES * wave) void exl3_wmma16_kernel(exl3_linear_a
 // --- 4. Prefill WMMA48 kernel (T > 16, BK = 64, M-fast grid, register B transpose) -----------
 
 template <int BITS, int CB>
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): hot WMMA K-loop keeps registers inline
 __global__ __launch_bounds__(exl3_threads) void exl3_wmma48_kernel(exl3_linear_args a)
 {
     constexpr unsigned mtiles = 3U;
-    constexpr unsigned tm = mtiles * 16U;     // 48 tokens/WG
-    constexpr unsigned bk_tiles = 4U;         // 64 K elements per barrier
+    constexpr unsigned tm = mtiles * 16U; // 48 tokens/WG
+    constexpr unsigned bk_tiles = 4U;     // 64 K elements per barrier
     constexpr unsigned bk = bk_tiles * 16U;
     constexpr unsigned sh_a_stride = bk + 4U; // 68 halves (bank-conflict-free)
     constexpr unsigned a_vecs_per_thread = (tm * bk / 4U) / exl3_threads; // 3 half4s/thread
-    constexpr unsigned U = 2U;
+    constexpr unsigned unroll_k = 2U;
 
     const unsigned tid = threadIdx.x;
     const unsigned lane = tid & 31U;
@@ -538,27 +532,28 @@ __global__ __launch_bounds__(exl3_threads) void exl3_wmma48_kernel(exl3_linear_a
     const uint32_t k_blocks = uni_u32(a.k >> 6);
 
     constexpr uint32_t tile_bytes = rate_traits<BITS>::tile_bytes;
-    constexpr int R = lane_plan<BITS>::R;
+    constexpr int raw_n = lane_plan<BITS>::raw_n;
     const lane_plan<BITS> lp = make_lane_plan<BITS>(lane);
-    uint32_t off[R];
+    uint32_t off[raw_n];
 #pragma unroll
-    for (int i = 0; i < R; i++) {
+    for (int i = 0; i < raw_n; i++) {
         off[i] = lp.off[i];
     }
 
     const unsigned l16 = lane & 15U;
 
     const uint32_t b_stride = n_tiles * tile_bytes;
-    exl3_g_char *b_c = to_global_char(uni_ptr(a.trellis)) + static_cast<size_t>(tile_n) * tile_bytes;
+    exl3_g_char *b_c =
+        to_global_char(uni_ptr(a.trellis)) + static_cast<size_t>(tile_n) * tile_bytes;
     const auto *xh_base = reinterpret_cast<const _Float16 *>(uni_ptr(a.xh));
 
-    union Shared {
+    union shared_mem {
         _Float16 a[tm][sh_a_stride];
         float c[16][128];
     };
-    __shared__ Shared sm;
+    __shared__ shared_mem sm;
 
-    auto load_a_reg = [&](uint32_t kb, half4 (&v)[a_vecs_per_thread]) {
+    const auto load_a_reg = [&](uint32_t kb, half4(&v)[a_vecs_per_thread]) {
 #pragma unroll
         for (unsigned i = 0; i < a_vecs_per_thread; i++) {
             const unsigned at = tid + i * exl3_threads;
@@ -569,7 +564,7 @@ __global__ __launch_bounds__(exl3_threads) void exl3_wmma48_kernel(exl3_linear_a
                                                     static_cast<size_t>(kb) * bk + c4);
         }
     };
-    auto store_a_lds = [&](const half4 (&v)[a_vecs_per_thread]) {
+    const auto store_a_lds = [&](const half4(&v)[a_vecs_per_thread]) {
 #pragma unroll
         for (unsigned i = 0; i < a_vecs_per_thread; i++) {
             const unsigned at = tid + i * exl3_threads;
@@ -578,7 +573,7 @@ __global__ __launch_bounds__(exl3_threads) void exl3_wmma48_kernel(exl3_linear_a
             *reinterpret_cast<half4 *>(&sm.a[r][c4]) = tok0 + r < a.tokens ? v[i] : half4{};
         }
     };
-    auto load_a_frag = [&](unsigned mt, unsigned k_off) {
+    const auto load_a_frag = [&](unsigned mt, unsigned k_off) {
         const _Float16 *ap = &sm.a[mt * 16U + l16][k_off];
         const half4 a0 = *reinterpret_cast<const half4 *>(ap + 0U);
         const half4 a1 = *reinterpret_cast<const half4 *>(ap + 4U);
@@ -601,23 +596,26 @@ __global__ __launch_bounds__(exl3_threads) void exl3_wmma48_kernel(exl3_linear_a
         }
 
 #pragma unroll
-        for (unsigned g = 0; g < bk_tiles; g += U) {
+        for (unsigned g = 0; g < bk_tiles; g += unroll_k) {
 #pragma unroll
-            for (int i = 0; i < R; i++) {
+            for (int i = 0; i < raw_n; i++) {
                 opaque_u32(off[i]);
             }
-            uint32_t raw[U][R];
+            uint32_t raw[unroll_k][raw_n];
 #pragma unroll
-            for (unsigned u = 0; u < U; u++) {
+            for (unsigned u = 0; u < unroll_k; u++) {
 #pragma unroll
-                for (int i = 0; i < R; i++) {
+                for (int i = 0; i < raw_n; i++) {
                     raw[u][i] = *reinterpret_cast<exl3_g_u32 *>(
                         b_c + static_cast<size_t>(g + u) * b_stride + off[i]);
                 }
             }
 #pragma unroll
-            for (unsigned u = 0; u < U; u++) {
-                half2 f0, f1, f2, f3;
+            for (unsigned u = 0; u < unroll_k; u++) {
+                half2 f0 = {};
+                half2 f1 = {};
+                half2 f2 = {};
+                half2 f3 = {};
                 dq_tile_lane<BITS, CB>(raw[u], lp, f0, f1, f2, f3);
                 const half16 b_frag = b_frag_from_dq(f0, f1, f2, f3, lane);
 
@@ -672,22 +670,7 @@ __global__ __launch_bounds__(exl3_threads) void exl3_wmma48_kernel(exl3_linear_a
                 v3 *= static_cast<float>(sc[3]);
 
                 float *dst = a.y + static_cast<size_t>(tok) * a.y_stride + out_col;
-                if (out_col + 4U <= col_limit) {
-                    *reinterpret_cast<float4 *>(dst) = float4{v0, v1, v2, v3};
-                } else {
-                    if (out_col + 0U < col_limit) {
-                        dst[0] = v0;
-                    }
-                    if (out_col + 1U < col_limit) {
-                        dst[1] = v1;
-                    }
-                    if (out_col + 2U < col_limit) {
-                        dst[2] = v2;
-                    }
-                    if (out_col + 3U < col_limit) {
-                        dst[3] = v3;
-                    }
-                }
+                store_col4(dst, out_col, col_limit, v0, v1, v2, v3);
             }
         }
     }
@@ -873,7 +856,8 @@ hipError_t rf_exl3_linear(const struct rf_exl3_weight *w, const uint16_t *xh, ui
         .tokens = tokens,
         .n_blocks = nb,
     };
-    const int bits_code = w->half_bit ? (16 + static_cast<int>(w->bits)) : static_cast<int>(w->bits);
+    const int bits_code =
+        w->half_bit ? (16 + static_cast<int>(w->bits)) : static_cast<int>(w->bits);
     if (w->cb == RF_EXL3_3INST) {
         return dispatch_bits<0>(bits_code, args, batch_invariant, stream);
     }

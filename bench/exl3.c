@@ -257,8 +257,7 @@ int main(int argc, char **argv)
     const double ms_ffn_t512 = elapsed_ms(e0, e1) / (double)ITERS;
     report(json, "exl3.ffn_3p5_t512_ms", ms_ffn_t512, "ms", "lower");
 
-    const double qkvgo_bytes =
-        (double)(w_q.bytes + w_k.bytes + w_v.bytes + w_g.bytes + w_o.bytes);
+    const double qkvgo_bytes = (double)(w_q.bytes + w_k.bytes + w_v.bytes + w_g.bytes + w_o.bytes);
     (void)RF_HIP_CHECK(hipEventRecord(e0, stream));
     for (int i = 0; i < ITERS; i++) {
         run_exl3(&w_q.w, x_f32, xh, 1, y_ff, false, stream);

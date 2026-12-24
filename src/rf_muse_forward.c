@@ -134,6 +134,19 @@ static void linear_scalar(struct rf_muse_forward *f, const struct rf_muse_weight
     }
 }
 
+static void linear_exl3(struct rf_muse_forward *f, const struct rf_muse_weight *w, const float *x,
+                        const uint16_t *x16, uint32_t n, float *y, uint32_t rows)
+{
+    const uint32_t k = w->w.k;
+    const bool single_plain = n == 1 && !f->o.rewind && !f->o.drafter;
+    const bool prefer_f16 = x16 != nullptr && (x == nullptr || (!muse_use_ref(f) && !single_plain));
+    MUSE_LAUNCH(f, rf_exl3_had128_in(prefer_f16 ? nullptr : x, prefer_f16 ? x16 : nullptr, k,
+                                     w->exl3.suh, k, n, f->s.exl3_xh, f->stream));
+    const bool batch_inv = !muse_use_ref(f) && (f->o.rewind || f->o.drafter) && n <= MUSE_BATCH;
+    MUSE_LAUNCH(
+        f, rf_exl3_linear(&w->exl3, f->s.exl3_xh, n, y, rows, nullptr, 0, batch_inv, f->stream));
+}
+
 void rf_muse_forward_linear(struct rf_muse_forward *f, const struct rf_muse_weight *w,
                             const float *x, const uint16_t *x16, uint32_t n, float *y,
                             const uint32_t *row_ids, uint32_t rows_override)
@@ -142,14 +155,7 @@ void rf_muse_forward_linear(struct rf_muse_forward *f, const struct rf_muse_weig
     const uint32_t k = w->w.k;
 
     if (w->is_exl3) {
-        const bool prefer_f16 =
-            x16 != nullptr &&
-            (x == nullptr || (!muse_use_ref(f) && !(n == 1 && !f->o.rewind && !f->o.drafter)));
-        MUSE_LAUNCH(f, rf_exl3_had128_in(prefer_f16 ? nullptr : x, prefer_f16 ? x16 : nullptr, k,
-                                         w->exl3.suh, k, n, f->s.exl3_xh, f->stream));
-        const bool batch_inv = !muse_use_ref(f) && (f->o.rewind || f->o.drafter) && n <= MUSE_BATCH;
-        MUSE_LAUNCH(f, rf_exl3_linear(&w->exl3, f->s.exl3_xh, n, y, rows, nullptr, 0, batch_inv,
-                                      f->stream));
+        linear_exl3(f, w, x, x16, n, y, rows);
         return;
     }
 

@@ -40,8 +40,8 @@ __global__ __launch_bounds__(wave) void moe_had128_in_kernel(
     const uint32_t row = pick / per_row;
     const uint32_t col = blk * 128U + lane * 4U;
 
-    const half4 sc = *reinterpret_cast<const half4 *>(
-        reinterpret_cast<const _Float16 *>(suh_all) + static_cast<size_t>(expert) * k + col);
+    const half4 sc = *reinterpret_cast<const half4 *>(reinterpret_cast<const _Float16 *>(suh_all) +
+                                                      static_cast<size_t>(expert) * k + col);
     float v0 = 0.0f;
     float v1 = 0.0f;
     float v2 = 0.0f;
@@ -128,8 +128,8 @@ __global__ __launch_bounds__(exl3_threads) void moe_had128_out_inplace_kernel(
     float v2 = yv.z;
     float v3 = yv.w;
     had128_wave(v0, v1, v2, v3, lane);
-    const half4 sc = *reinterpret_cast<const half4 *>(
-        reinterpret_cast<const _Float16 *>(svh_all) + static_cast<size_t>(expert) * rows + col);
+    const half4 sc = *reinterpret_cast<const half4 *>(reinterpret_cast<const _Float16 *>(svh_all) +
+                                                      static_cast<size_t>(expert) * rows + col);
     *reinterpret_cast<float4 *>(p) =
         float4{v0 * static_cast<float>(sc[0]), v1 * static_cast<float>(sc[1]),
                v2 * static_cast<float>(sc[2]), v3 * static_cast<float>(sc[3])};
@@ -153,6 +153,7 @@ struct exl3_moe_args {
 };
 
 template <int BITS, int CB, unsigned U>
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): hot K-loop keeps registers inline
 __device__ __forceinline__ float moe_fdot2_single(const uint16_t *trellis_e, const uint16_t *xh_p,
                                                   uint32_t n_tiles, uint32_t tile_n, uint32_t kb0,
                                                   uint32_t kb1, unsigned lane)
@@ -163,11 +164,11 @@ __device__ __forceinline__ float moe_fdot2_single(const uint16_t *trellis_e, con
     const uint32_t kb1_u = uni_u32(kb1);
 
     constexpr uint32_t tile_bytes = rate_traits<BITS>::tile_bytes;
-    constexpr int R = lane_plan<BITS>::R;
+    constexpr int raw_n = lane_plan<BITS>::raw_n;
     const lane_plan<BITS> lp = make_lane_plan<BITS>(lane);
-    uint32_t off[R];
+    uint32_t off[raw_n];
 #pragma unroll
-    for (int i = 0; i < R; i++) {
+    for (int i = 0; i < raw_n; i++) {
         off[i] = lp.off[i];
     }
     uint32_t a_off = (lane & 3U) * 4U;
@@ -177,82 +178,90 @@ __device__ __forceinline__ float moe_fdot2_single(const uint16_t *trellis_e, con
                        (static_cast<size_t>(kb0_u) * n_tiles_u + tile_n_u) * tile_bytes;
     exl3_g_char *a_c = to_global_char(uni_ptr(xh_p) + static_cast<size_t>(kb0_u) * 16U);
 
-    float accA = 0.0f;
-    float accB = 0.0f;
+    float acc_a = 0.0f;
+    float acc_b = 0.0f;
     uint32_t kt = kb0_u;
     if constexpr (U > 1U) {
         for (; kt + U <= kb1_u; kt += U) {
 #pragma unroll
-            for (int i = 0; i < R; i++) {
+            for (int i = 0; i < raw_n; i++) {
                 opaque_u32(off[i]);
             }
             opaque_u32(a_off);
-            uint32_t raw[U][R];
+            uint32_t raw[U][raw_n];
             uint32_t a01[U];
             uint32_t a89[U];
 #pragma unroll
             for (unsigned u = 0; u < U; u++) {
 #pragma unroll
-                for (int i = 0; i < R; i++) {
+                for (int i = 0; i < raw_n; i++) {
                     raw[u][i] = *reinterpret_cast<exl3_g_u32 *>(
                         b_c + static_cast<size_t>(u) * b_stride + off[i]);
                 }
             }
 #pragma unroll
             for (unsigned u = 0; u < U; u++) {
-                a01[u] = *reinterpret_cast<exl3_g_u32 *>(a_c + u * 32U + a_off);
-                a89[u] = *reinterpret_cast<exl3_g_u32 *>(a_c + u * 32U + 16U + a_off);
+                a01[u] =
+                    *reinterpret_cast<exl3_g_u32 *>(a_c + static_cast<size_t>(u) * 32U + a_off);
+                a89[u] = *reinterpret_cast<exl3_g_u32 *>(a_c + static_cast<size_t>(u) * 32U + 16U +
+                                                         a_off);
             }
 #pragma unroll
             for (unsigned u = 0; u < U; u++) {
-                half2 f0, f1, f2, f3;
+                half2 f0 = {};
+                half2 f1 = {};
+                half2 f2 = {};
+                half2 f3 = {};
                 dq_tile_lane<BITS, CB>(raw[u], lp, f0, f1, f2, f3);
-                accA = fdot2(__builtin_bit_cast(half2, a01[u]), f0, accA);
-                accA = fdot2(__builtin_bit_cast(half2, a89[u]), f1, accA);
-                accB = fdot2(__builtin_bit_cast(half2, a01[u]), f2, accB);
-                accB = fdot2(__builtin_bit_cast(half2, a89[u]), f3, accB);
+                acc_a = fdot2(__builtin_bit_cast(half2, a01[u]), f0, acc_a);
+                acc_a = fdot2(__builtin_bit_cast(half2, a89[u]), f1, acc_a);
+                acc_b = fdot2(__builtin_bit_cast(half2, a01[u]), f2, acc_b);
+                acc_b = fdot2(__builtin_bit_cast(half2, a89[u]), f3, acc_b);
             }
             b_c += static_cast<size_t>(U) * b_stride;
-            a_c += U * 32U;
+            a_c += static_cast<size_t>(U) * 32U;
         }
     }
     for (; kt < kb1_u; kt++) {
 #pragma unroll
-        for (int i = 0; i < R; i++) {
+        for (int i = 0; i < raw_n; i++) {
             opaque_u32(off[i]);
         }
         opaque_u32(a_off);
-        uint32_t raw[R];
+        uint32_t raw[raw_n];
 #pragma unroll
-        for (int i = 0; i < R; i++) {
+        for (int i = 0; i < raw_n; i++) {
             raw[i] = *reinterpret_cast<exl3_g_u32 *>(b_c + off[i]);
         }
         const half2 h01 = __builtin_bit_cast(half2, *reinterpret_cast<exl3_g_u32 *>(a_c + a_off));
         const half2 h89 =
             __builtin_bit_cast(half2, *reinterpret_cast<exl3_g_u32 *>(a_c + 16U + a_off));
-        half2 f0, f1, f2, f3;
+        half2 f0 = {};
+        half2 f1 = {};
+        half2 f2 = {};
+        half2 f3 = {};
         dq_tile_lane<BITS, CB>(raw, lp, f0, f1, f2, f3);
-        accA = fdot2(h01, f0, accA);
-        accA = fdot2(h89, f1, accA);
-        accB = fdot2(h01, f2, accB);
-        accB = fdot2(h89, f3, accB);
+        acc_a = fdot2(h01, f0, acc_a);
+        acc_a = fdot2(h89, f1, acc_a);
+        acc_b = fdot2(h01, f2, acc_b);
+        acc_b = fdot2(h89, f3, acc_b);
         b_c += b_stride;
         a_c += 32U;
     }
 
-    accA += __shfl_xor(accA, 1, 32);
-    accA += __shfl_xor(accA, 2, 32);
-    accB += __shfl_xor(accB, 1, 32);
-    accB += __shfl_xor(accB, 2, 32);
+    acc_a += __shfl_xor(acc_a, 1, 32);
+    acc_a += __shfl_xor(acc_a, 2, 32);
+    acc_b += __shfl_xor(acc_b, 1, 32);
+    acc_b += __shfl_xor(acc_b, 2, 32);
     const int src = static_cast<int>((lane & 7U) * 4U);
-    const float vA = __shfl(accA, src, 32);
-    const float vB = __shfl(accB, src, 32);
-    return (lane & 8U) != 0U ? vB : vA;
+    const float v_a = __shfl(acc_a, src, 32);
+    const float v_b = __shfl(acc_b, src, 32);
+    return (lane & 8U) != 0U ? v_b : v_a;
 }
 
 // 2a. Split-K decode MoE kernel (W = 4 waves per 16-col N-tile, grid = (n_tiles, n_picks))
 template <int BITS, int CB, unsigned W>
-__global__ __launch_bounds__(W * wave) void exl3_moe_splitk_kernel(exl3_moe_args a)
+__global__ __launch_bounds__(W *wave) void exl3_moe_splitk_kernel(exl3_moe_args a)
 {
     const unsigned lane = threadIdx.x & 31U;
     const unsigned wid = threadIdx.x >> 5;
@@ -284,7 +293,7 @@ __global__ __launch_bounds__(W * wave) void exl3_moe_splitk_kernel(exl3_moe_args
         for (unsigned w = 0; w < W; w++) {
             sum += red[w][lane];
         }
-        a.y[static_cast<size_t>(pick) * a.rows + tile_n * 16U + lane] = sum;
+        a.y[static_cast<size_t>(pick) * a.rows + static_cast<size_t>(tile_n) * 16U + lane] = sum;
     }
 }
 
@@ -320,35 +329,22 @@ __global__ __launch_bounds__(exl3_threads) void exl3_moe_fused_kernel(exl3_moe_a
         had128_wave(v0, v1, v2, v3, lane);
 
         const uint32_t col = blk * 128U + base_c;
-        const half4 sc = *reinterpret_cast<const half4 *>(
-            reinterpret_cast<const _Float16 *>(a.svh) + static_cast<size_t>(expert) * a.n_pad + col);
+        const half4 sc =
+            *reinterpret_cast<const half4 *>(reinterpret_cast<const _Float16 *>(a.svh) +
+                                             static_cast<size_t>(expert) * a.n_pad + col);
         v0 *= static_cast<float>(sc[0]);
         v1 *= static_cast<float>(sc[1]);
         v2 *= static_cast<float>(sc[2]);
         v3 *= static_cast<float>(sc[3]);
 
         float *dst = a.y + static_cast<size_t>(pick) * a.rows + col;
-        if (col + 4U <= a.rows) {
-            *reinterpret_cast<float4 *>(dst) = float4{v0, v1, v2, v3};
-        } else {
-            if (col + 0U < a.rows) {
-                dst[0] = v0;
-            }
-            if (col + 1U < a.rows) {
-                dst[1] = v1;
-            }
-            if (col + 2U < a.rows) {
-                dst[2] = v2;
-            }
-            if (col + 3U < a.rows) {
-                dst[3] = v3;
-            }
-        }
+        store_col4(dst, col, a.rows, v0, v1, v2, v3);
     }
 }
 
 // 2c. Grouped speculative batch MoE kernel (bit-invariant across batch sizes, 1..4 picks/chunk)
 template <int BITS, int CB>
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): hot K-loop keeps registers inline
 __global__ __launch_bounds__(exl3_threads) void exl3_moe_grouped_kernel(exl3_moe_args a)
 {
     const uint32_t g = blockIdx.y;
@@ -364,19 +360,19 @@ __global__ __launch_bounds__(exl3_threads) void exl3_moe_grouped_kernel(exl3_moe
     const uint32_t k_tiles = uni_u32(a.k >> 4);
 
     constexpr uint32_t tile_bytes = rate_traits<BITS>::tile_bytes;
-    constexpr int R = lane_plan<BITS>::R;
+    constexpr int raw_n = lane_plan<BITS>::raw_n;
     const lane_plan<BITS> lp = make_lane_plan<BITS>(lane);
-    uint32_t off[R];
+    uint32_t off[raw_n];
 #pragma unroll
-    for (int i = 0; i < R; i++) {
+    for (int i = 0; i < raw_n; i++) {
         off[i] = lp.off[i];
     }
     uint32_t a_off = (lane & 3U) * 4U;
 
     const uint32_t b_stride = n_tiles * tile_bytes;
-    exl3_g_char *b_base = to_global_char(uni_ptr(a.trellis + static_cast<size_t>(expert) *
-                                                                  a.trellis_stride_u16)) +
-                          static_cast<size_t>(tile_n) * tile_bytes;
+    exl3_g_char *b_base =
+        to_global_char(uni_ptr(a.trellis + static_cast<size_t>(expert) * a.trellis_stride_u16)) +
+        static_cast<size_t>(tile_n) * tile_bytes;
     exl3_g_char *xh_base = to_global_char(uni_ptr(a.xh));
     const size_t xh_row_bytes = static_cast<size_t>(a.k) * 2U;
 
@@ -404,39 +400,42 @@ __global__ __launch_bounds__(exl3_threads) void exl3_moe_grouped_kernel(exl3_moe
                 a_ptr[r] = xh_base + static_cast<size_t>(p) * xh_row_bytes;
             }
 
-            float accA[rf_groups::group_chunk] = {};
-            float accB[rf_groups::group_chunk] = {};
+            float acc_a[rf_groups::group_chunk] = {};
+            float acc_b[rf_groups::group_chunk] = {};
             exl3_g_char *b_c = b_base;
 
             for (uint32_t kt = 0; kt < k_tiles; kt++) {
 #pragma unroll
-                for (int i = 0; i < R; i++) {
+                for (int i = 0; i < raw_n; i++) {
                     opaque_u32(off[i]);
                 }
                 opaque_u32(a_off);
-                uint32_t raw[R];
+                uint32_t raw[raw_n];
 #pragma unroll
-                for (int i = 0; i < R; i++) {
+                for (int i = 0; i < raw_n; i++) {
                     raw[i] = *reinterpret_cast<exl3_g_u32 *>(b_c + off[i]);
                 }
                 half2 h01[rf_groups::group_chunk];
                 half2 h89[rf_groups::group_chunk];
 #pragma unroll
                 for (unsigned r = 0; r < rf_groups::group_chunk; r++) {
-                    h01[r] =
-                        __builtin_bit_cast(half2, *reinterpret_cast<exl3_g_u32 *>(a_ptr[r] + a_off));
+                    h01[r] = __builtin_bit_cast(half2,
+                                                *reinterpret_cast<exl3_g_u32 *>(a_ptr[r] + a_off));
                     h89[r] = __builtin_bit_cast(
                         half2, *reinterpret_cast<exl3_g_u32 *>(a_ptr[r] + 16U + a_off));
                     a_ptr[r] += 32U;
                 }
-                half2 f0, f1, f2, f3;
+                half2 f0 = {};
+                half2 f1 = {};
+                half2 f2 = {};
+                half2 f3 = {};
                 dq_tile_lane<BITS, CB>(raw, lp, f0, f1, f2, f3);
 #pragma unroll
                 for (unsigned r = 0; r < rf_groups::group_chunk; r++) {
-                    accA[r] = fdot2(h01[r], f0, accA[r]);
-                    accA[r] = fdot2(h89[r], f1, accA[r]);
-                    accB[r] = fdot2(h01[r], f2, accB[r]);
-                    accB[r] = fdot2(h89[r], f3, accB[r]);
+                    acc_a[r] = fdot2(h01[r], f0, acc_a[r]);
+                    acc_a[r] = fdot2(h89[r], f1, acc_a[r]);
+                    acc_b[r] = fdot2(h01[r], f2, acc_b[r]);
+                    acc_b[r] = fdot2(h89[r], f3, acc_b[r]);
                 }
                 b_c += b_stride;
             }
@@ -444,14 +443,14 @@ __global__ __launch_bounds__(exl3_threads) void exl3_moe_grouped_kernel(exl3_moe
             const int src = static_cast<int>((lane & 7U) * 4U);
 #pragma unroll
             for (unsigned r = 0; r < rf_groups::group_chunk; r++) {
-                accA[r] += __shfl_xor(accA[r], 1, 32);
-                accA[r] += __shfl_xor(accA[r], 2, 32);
-                accB[r] += __shfl_xor(accB[r], 1, 32);
-                accB[r] += __shfl_xor(accB[r], 2, 32);
-                const float vA = __shfl(accA[r], src, 32);
-                const float vB = __shfl(accB[r], src, 32);
+                acc_a[r] += __shfl_xor(acc_a[r], 1, 32);
+                acc_a[r] += __shfl_xor(acc_a[r], 2, 32);
+                acc_b[r] += __shfl_xor(acc_b[r], 1, 32);
+                acc_b[r] += __shfl_xor(acc_b[r], 2, 32);
+                const float v_a = __shfl(acc_a[r], src, 32);
+                const float v_b = __shfl(acc_b[r], src, 32);
                 if (lane < 16U) {
-                    smem[r][wid * 16U + lane] = (lane & 8U) != 0U ? vB : vA;
+                    smem[r][wid * 16U + lane] = (lane & 8U) != 0U ? v_b : v_a;
                 }
             }
             __syncthreads();
@@ -466,31 +465,16 @@ __global__ __launch_bounds__(exl3_threads) void exl3_moe_grouped_kernel(exl3_moe
             had128_wave(v0, v1, v2, v3, lane);
 
             const uint32_t col = blk * 128U + base_c;
-            const half4 sc = *reinterpret_cast<const half4 *>(
-                reinterpret_cast<const _Float16 *>(a.svh) + static_cast<size_t>(expert) * a.n_pad +
-                col);
+            const half4 sc =
+                *reinterpret_cast<const half4 *>(reinterpret_cast<const _Float16 *>(a.svh) +
+                                                 static_cast<size_t>(expert) * a.n_pad + col);
             v0 *= static_cast<float>(sc[0]);
             v1 *= static_cast<float>(sc[1]);
             v2 *= static_cast<float>(sc[2]);
             v3 *= static_cast<float>(sc[3]);
 
             float *dst = a.y + static_cast<size_t>(pick[wid]) * a.rows + col;
-            if (col + 4U <= a.rows) {
-                *reinterpret_cast<float4 *>(dst) = float4{v0, v1, v2, v3};
-            } else {
-                if (col + 0U < a.rows) {
-                    dst[0] = v0;
-                }
-                if (col + 1U < a.rows) {
-                    dst[1] = v1;
-                }
-                if (col + 2U < a.rows) {
-                    dst[2] = v2;
-                }
-                if (col + 3U < a.rows) {
-                    dst[3] = v3;
-                }
-            }
+            store_col4(dst, col, a.rows, v0, v1, v2, v3);
         }
         __syncthreads();
     }
@@ -499,6 +483,7 @@ __global__ __launch_bounds__(exl3_threads) void exl3_moe_grouped_kernel(exl3_moe
 // --- 3. Prefill MoE WMMA GEMM over rf_moe_sorted tiles (up to RF_MOE_TILE = 32 picks/WG) -----
 
 template <int BITS, int CB>
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): hot WMMA K-loop keeps registers inline
 __global__ __launch_bounds__(exl3_threads) void exl3_moe_gemm_kernel(exl3_moe_args a)
 {
     const uint32_t ti = blockIdx.y;
@@ -512,7 +497,7 @@ __global__ __launch_bounds__(exl3_threads) void exl3_moe_gemm_kernel(exl3_moe_ar
     constexpr unsigned bk = bk_tiles * 16U;
     constexpr unsigned sh_a_stride = bk + 4U;
     constexpr unsigned a_vecs_per_thread = (tm * bk / 4U) / exl3_threads; // 2 half4s/thread
-    constexpr unsigned U = 2U;
+    constexpr unsigned unroll_k = 2U;
 
     const unsigned tid = threadIdx.x;
     const unsigned lane = tid & 31U;
@@ -526,26 +511,26 @@ __global__ __launch_bounds__(exl3_threads) void exl3_moe_gemm_kernel(exl3_moe_ar
     const uint32_t k_blocks = uni_u32(a.k >> 6);
 
     constexpr uint32_t tile_bytes = rate_traits<BITS>::tile_bytes;
-    constexpr int R = lane_plan<BITS>::R;
+    constexpr int raw_n = lane_plan<BITS>::raw_n;
     const lane_plan<BITS> lp = make_lane_plan<BITS>(lane);
-    uint32_t off[R];
+    uint32_t off[raw_n];
 #pragma unroll
-    for (int i = 0; i < R; i++) {
+    for (int i = 0; i < raw_n; i++) {
         off[i] = lp.off[i];
     }
     const unsigned l16 = lane & 15U;
 
     const uint32_t b_stride = n_tiles * tile_bytes;
-    exl3_g_char *b_c = to_global_char(uni_ptr(a.trellis + static_cast<size_t>(expert) *
-                                                              a.trellis_stride_u16)) +
-                       static_cast<size_t>(tile_n) * tile_bytes;
+    exl3_g_char *b_c =
+        to_global_char(uni_ptr(a.trellis + static_cast<size_t>(expert) * a.trellis_stride_u16)) +
+        static_cast<size_t>(tile_n) * tile_bytes;
     const auto *xh_base = reinterpret_cast<const _Float16 *>(uni_ptr(a.xh));
 
-    union Shared {
+    union shared_mem {
         _Float16 a[tm][sh_a_stride];
         float c[16][128];
     };
-    __shared__ Shared sm;
+    __shared__ shared_mem sm;
     __shared__ uint32_t picks[tm];
 
     if (tid < tm) {
@@ -553,7 +538,7 @@ __global__ __launch_bounds__(exl3_threads) void exl3_moe_gemm_kernel(exl3_moe_ar
     }
     __syncthreads();
 
-    auto load_a_reg = [&](uint32_t kb, half4 (&v)[a_vecs_per_thread]) {
+    const auto load_a_reg = [&](uint32_t kb, half4(&v)[a_vecs_per_thread]) {
 #pragma unroll
         for (unsigned i = 0; i < a_vecs_per_thread; i++) {
             const unsigned at = tid + i * exl3_threads;
@@ -564,7 +549,7 @@ __global__ __launch_bounds__(exl3_threads) void exl3_moe_gemm_kernel(exl3_moe_ar
                                                     static_cast<size_t>(kb) * bk + c4);
         }
     };
-    auto store_a_lds = [&](const half4 (&v)[a_vecs_per_thread]) {
+    const auto store_a_lds = [&](const half4(&v)[a_vecs_per_thread]) {
 #pragma unroll
         for (unsigned i = 0; i < a_vecs_per_thread; i++) {
             const unsigned at = tid + i * exl3_threads;
@@ -573,7 +558,7 @@ __global__ __launch_bounds__(exl3_threads) void exl3_moe_gemm_kernel(exl3_moe_ar
             *reinterpret_cast<half4 *>(&sm.a[r][c4]) = r < count ? v[i] : half4{};
         }
     };
-    auto load_a_frag = [&](unsigned mt, unsigned k_off) {
+    const auto load_a_frag = [&](unsigned mt, unsigned k_off) {
         const _Float16 *ap = &sm.a[mt * 16U + l16][k_off];
         const half4 a0 = *reinterpret_cast<const half4 *>(ap + 0U);
         const half4 a1 = *reinterpret_cast<const half4 *>(ap + 4U);
@@ -596,23 +581,26 @@ __global__ __launch_bounds__(exl3_threads) void exl3_moe_gemm_kernel(exl3_moe_ar
         }
 
 #pragma unroll
-        for (unsigned g = 0; g < bk_tiles; g += U) {
+        for (unsigned g = 0; g < bk_tiles; g += unroll_k) {
 #pragma unroll
-            for (int i = 0; i < R; i++) {
+            for (int i = 0; i < raw_n; i++) {
                 opaque_u32(off[i]);
             }
-            uint32_t raw[U][R];
+            uint32_t raw[unroll_k][raw_n];
 #pragma unroll
-            for (unsigned u = 0; u < U; u++) {
+            for (unsigned u = 0; u < unroll_k; u++) {
 #pragma unroll
-                for (int i = 0; i < R; i++) {
+                for (int i = 0; i < raw_n; i++) {
                     raw[u][i] = *reinterpret_cast<exl3_g_u32 *>(
                         b_c + static_cast<size_t>(g + u) * b_stride + off[i]);
                 }
             }
 #pragma unroll
-            for (unsigned u = 0; u < U; u++) {
-                half2 f0, f1, f2, f3;
+            for (unsigned u = 0; u < unroll_k; u++) {
+                half2 f0 = {};
+                half2 f1 = {};
+                half2 f2 = {};
+                half2 f3 = {};
                 dq_tile_lane<BITS, CB>(raw[u], lp, f0, f1, f2, f3);
                 const half16 b_frag = b_frag_from_dq(f0, f1, f2, f3, lane);
 
@@ -629,8 +617,8 @@ __global__ __launch_bounds__(exl3_threads) void exl3_moe_gemm_kernel(exl3_moe_ar
     const unsigned half_w = lane >> 4;
     const unsigned base_c = lane * 4U;
     const uint32_t col = blk * 128U + base_c;
-    const half4 sc = *reinterpret_cast<const half4 *>(
-        reinterpret_cast<const _Float16 *>(a.svh) + static_cast<size_t>(expert) * a.n_pad + col);
+    const half4 sc = *reinterpret_cast<const half4 *>(reinterpret_cast<const _Float16 *>(a.svh) +
+                                                      static_cast<size_t>(expert) * a.n_pad + col);
 
 #pragma unroll
     for (unsigned mt = 0; mt < mtiles; mt++) {
@@ -661,22 +649,7 @@ __global__ __launch_bounds__(exl3_threads) void exl3_moe_gemm_kernel(exl3_moe_ar
                 v3 *= static_cast<float>(sc[3]);
 
                 float *dst = a.y + static_cast<size_t>(picks[idx]) * a.rows + col;
-                if (col + 4U <= a.rows) {
-                    *reinterpret_cast<float4 *>(dst) = float4{v0, v1, v2, v3};
-                } else {
-                    if (col + 0U < a.rows) {
-                        dst[0] = v0;
-                    }
-                    if (col + 1U < a.rows) {
-                        dst[1] = v1;
-                    }
-                    if (col + 2U < a.rows) {
-                        dst[2] = v2;
-                    }
-                    if (col + 3U < a.rows) {
-                        dst[3] = v3;
-                    }
-                }
+                store_col4(dst, col, a.rows, v0, v1, v2, v3);
             }
         }
     }
@@ -821,7 +794,8 @@ hipError_t rf_exl3_moe_matvec(const struct rf_exl3_moe_weights *w, const uint16_
                               uint32_t n_picks, float *y, hipStream_t stream)
 {
     if (!valid_moe_weights(w) || xh == nullptr || y == nullptr || n_picks == 0 ||
-        (groups == nullptr && ids == nullptr) || (groups != nullptr && n_picks > RF_MOE_MAX_PICKS)) {
+        (groups == nullptr && ids == nullptr) ||
+        (groups != nullptr && n_picks > RF_MOE_MAX_PICKS)) {
         return hipErrorInvalidValue;
     }
     const exl3_moe_args args = {
@@ -838,7 +812,8 @@ hipError_t rf_exl3_moe_matvec(const struct rf_exl3_moe_weights *w, const uint16_
         .rows = w->rows,
         .n_blocks = w->n_pad / 128U,
     };
-    const int bits_code = w->half_bit ? (16 + static_cast<int>(w->bits)) : static_cast<int>(w->bits);
+    const int bits_code =
+        w->half_bit ? (16 + static_cast<int>(w->bits)) : static_cast<int>(w->bits);
     if (w->cb == RF_EXL3_3INST) {
         return dispatch_moe_bits<0, false>(bits_code, args, n_picks, stream);
     }
@@ -870,7 +845,8 @@ hipError_t rf_exl3_moe_gemm(const struct rf_exl3_moe_weights *w, const uint16_t 
         .rows = w->rows,
         .n_blocks = w->n_pad / 128U,
     };
-    const int bits_code = w->half_bit ? (16 + static_cast<int>(w->bits)) : static_cast<int>(w->bits);
+    const int bits_code =
+        w->half_bit ? (16 + static_cast<int>(w->bits)) : static_cast<int>(w->bits);
     if (w->cb == RF_EXL3_3INST) {
         return dispatch_moe_bits<0, true>(bits_code, args, max_tiles, stream);
     }

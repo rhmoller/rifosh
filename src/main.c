@@ -4,10 +4,10 @@
 #include "rf_file.h"
 #include "rf_gguf.h"
 #include "rf_image.h"
+#include "rf_safetensors.h"
 #include "rf_sample.h"
 #include "rf_server.h"
 #include "rf_spec.h"
-#include "rf_safetensors.h"
 #include "rf_tokenizer.h"
 #include "rf_video.h"
 #include "rf_vocab.h"
@@ -1052,13 +1052,9 @@ static int list_models(void)
     return EXIT_SUCCESS;
 }
 
-/* FILE's text as token ids, comma-separated on one line (special tokens parsed, as
- * llama-tokenize does): the TOKENS file of bench_tier and the like. Needs no GPU. */
-static int tokenize_file(const char *model, const char *path)
+static bool open_tokenizer_any(const char *model, struct rf_gguf *gguf, bool *has_gguf,
+                               struct rf_tokenizer *t)
 {
-    struct rf_gguf gguf = {0};
-    bool has_gguf = false;
-    struct rf_tokenizer t = {0};
     char error[256] = "";
     if (rf_st_is_model_dir(model)) {
         char arch[64] = "";
@@ -1067,21 +1063,35 @@ static int tokenize_file(const char *model, const char *path)
             strcmp(arch, "qwen4exp") == 0) {
             pre = RF_PRE_QWEN35;
         }
-        if (!rf_tokenizer_load_hf(model, pre, &t, error, sizeof error)) {
+        if (!rf_tokenizer_load_hf(model, pre, t, error, sizeof error)) {
             (void)fprintf(stderr, "rifosh: %s: %s\n", model, error);
-            return EXIT_FAILURE;
+            return false;
         }
-    } else {
-        if (!rf_gguf_open(model, &gguf, error, sizeof error)) {
-            (void)fprintf(stderr, "rifosh: %s: %s\n", model, error);
-            return EXIT_FAILURE;
-        }
-        has_gguf = true;
-        if (!rf_tokenizer_load(&gguf, &t, error, sizeof error)) {
-            (void)fprintf(stderr, "rifosh: %s\n", error);
-            rf_gguf_free(&gguf);
-            return EXIT_FAILURE;
-        }
+        return true;
+    }
+    if (!rf_gguf_open(model, gguf, error, sizeof error)) {
+        (void)fprintf(stderr, "rifosh: %s: %s\n", model, error);
+        return false;
+    }
+    *has_gguf = true;
+    if (!rf_tokenizer_load(gguf, t, error, sizeof error)) {
+        (void)fprintf(stderr, "rifosh: %s\n", error);
+        rf_gguf_free(gguf);
+        *has_gguf = false;
+        return false;
+    }
+    return true;
+}
+
+/* FILE's text as token ids, comma-separated on one line (special tokens parsed, as
+ * llama-tokenize does): the TOKENS file of bench_tier and the like. Needs no GPU. */
+static int tokenize_file(const char *model, const char *path)
+{
+    struct rf_gguf gguf = {0};
+    bool has_gguf = false;
+    struct rf_tokenizer t = {0};
+    if (!open_tokenizer_any(model, &gguf, &has_gguf, &t)) {
+        return EXIT_FAILURE;
     }
     uint8_t *data = nullptr;
     size_t size = 0;

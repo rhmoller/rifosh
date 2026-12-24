@@ -341,9 +341,9 @@ static void df_project_head(struct rf_muse_forward *f, const float *draft_h, uin
     } else {
         const uint32_t *head_ids = nullptr;
         if (use_pruned) {
-            MUSE_LAUNCH(
-                f, hipMemcpyAsync(s->row_ids, q->active_ids, (size_t)vocab_rows * sizeof(uint32_t),
-                                  hipMemcpyHostToDevice, f->stream));
+            MUSE_LAUNCH(f, hipMemcpyAsync(s->row_ids, q->active_ids,
+                                          (size_t)vocab_rows * sizeof(uint32_t),
+                                          hipMemcpyHostToDevice, f->stream));
             head_ids = s->row_ids;
         }
         df_linear(f, &f->m->output, draft_h, nullptr, n_draft, f->s.out_logits, head_ids,

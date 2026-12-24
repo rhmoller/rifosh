@@ -9,6 +9,7 @@
 #include "rf_muse_dflash.h"
 #include "rf_quant.h"
 #include "rf_safetensors.h"
+#include "rf_weight.h"
 
 #include <hip/hip_runtime_api.h>
 
@@ -323,7 +324,12 @@ static struct rf_muse_weight exl3_matrix(struct exl3_loader *el, const char *pre
         exl3_fail(el, "%s: both mul1 and mcg markers set", prefix);
         return out;
     }
-    const enum rf_exl3_cb cb = is_mul1 ? RF_EXL3_MUL1 : (is_mcg ? RF_EXL3_MCG : RF_EXL3_3INST);
+    enum rf_exl3_cb cb = RF_EXL3_3INST;
+    if (is_mul1) {
+        cb = RF_EXL3_MUL1;
+    } else if (is_mcg) {
+        cb = RF_EXL3_MCG;
+    }
 
     const uint32_t n_pad = (rows + 127U) & ~127U;
     if (tr->dtype != RF_ST_I16 || tr->ndim != 3U || tr->shape[0] != k / 16U ||
@@ -369,8 +375,8 @@ static struct rf_muse_weight exl3_matrix(struct exl3_loader *el, const char *pre
     return out;
 }
 
-static bool json_expect_uint(const struct rf_json *obj, const char *key, uint64_t want,
-                             char *error, size_t error_size)
+static bool json_expect_uint(const struct rf_json *obj, const char *key, uint64_t want, char *error,
+                             size_t error_size)
 {
     const struct rf_json *v = rf_json_get(obj, key);
     if (v == nullptr || v->type != RF_JSON_NUMBER || !v->integer || (uint64_t)v->number != want) {
@@ -414,15 +420,15 @@ static bool parse_muse_config(const char *dir, struct rf_muse_model *m, float *q
         (void)snprintf(error, error_size, "config.json: missing text_config");
         return false;
     }
-    const bool ok = json_expect_uint(tc, "num_hidden_layers", RF_MUSE_LAYERS, error, error_size) &&
-                    json_expect_uint(tc, "hidden_size", RF_MUSE_HIDDEN, error, error_size) &&
-                    json_expect_uint(tc, "intermediate_size", RF_MUSE_FF, error, error_size) &&
-                    json_expect_uint(tc, "num_attention_heads", RF_MUSE_HEADS, error, error_size) &&
-                    json_expect_uint(tc, "num_key_value_heads", RF_MUSE_KV_HEADS, error,
-                                     error_size) &&
-                    json_expect_uint(tc, "head_dim", RF_MUSE_HEAD_DIM, error, error_size) &&
-                    json_expect_uint(tc, "sliding_window", RF_MUSE_SWA_WINDOW, error, error_size) &&
-                    json_expect_uint(tc, "vocab_size", RF_MUSE_VOCAB, error, error_size);
+    const bool ok =
+        json_expect_uint(tc, "num_hidden_layers", RF_MUSE_LAYERS, error, error_size) &&
+        json_expect_uint(tc, "hidden_size", RF_MUSE_HIDDEN, error, error_size) &&
+        json_expect_uint(tc, "intermediate_size", RF_MUSE_FF, error, error_size) &&
+        json_expect_uint(tc, "num_attention_heads", RF_MUSE_HEADS, error, error_size) &&
+        json_expect_uint(tc, "num_key_value_heads", RF_MUSE_KV_HEADS, error, error_size) &&
+        json_expect_uint(tc, "head_dim", RF_MUSE_HEAD_DIM, error, error_size) &&
+        json_expect_uint(tc, "sliding_window", RF_MUSE_SWA_WINDOW, error, error_size) &&
+        json_expect_uint(tc, "vocab_size", RF_MUSE_VOCAB, error, error_size);
     if (!ok) {
         rf_json_free(&doc);
         return false;
@@ -474,7 +480,7 @@ static void bind_exl3_tensors(struct exl3_loader *el, struct rf_muse_model *m, f
         rf_st_find(el->st, "model.language_model.embed_tokens.weight");
     if (embd == nullptr || embd->dtype != RF_ST_BF16 || embd->ndim != 2U ||
         embd->shape[0] != RF_MUSE_VOCAB || embd->shape[1] != RF_MUSE_HIDDEN) {
-        exl3_fail(el, "embed_tokens.weight: expected BF16[%u, %u]", RF_MUSE_VOCAB, RF_MUSE_HIDDEN);
+        exl3_fail(el, "embed_tokens.weight: expected BF16[%d, %d]", RF_MUSE_VOCAB, RF_MUSE_HIDDEN);
         return;
     }
     m->token_embd = embd->data;
