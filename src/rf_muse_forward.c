@@ -9,6 +9,7 @@
 #include "rf_muse_forward_internal.h"
 
 #include "rf_dense_ops.h"
+#include "rf_exl3_ops.h"
 #include "rf_gpu.h"
 #include "rf_kernels.h"
 #include "rf_muse.h"
@@ -140,6 +141,18 @@ void rf_muse_forward_linear(struct rf_muse_forward *f, const struct rf_muse_weig
     const uint32_t rows = rows_override > 0 ? rows_override : w->w.rows;
     const uint32_t k = w->w.k;
 
+    if (w->is_exl3) {
+        const bool prefer_f16 =
+            x16 != nullptr &&
+            (x == nullptr || (!muse_use_ref(f) && !(n == 1 && !f->o.rewind && !f->o.drafter)));
+        MUSE_LAUNCH(f, rf_exl3_had128_in(prefer_f16 ? nullptr : x, prefer_f16 ? x16 : nullptr, k,
+                                         w->exl3.suh, k, n, f->s.exl3_xh, f->stream));
+        const bool batch_inv = !muse_use_ref(f) && (f->o.rewind || f->o.drafter) && n <= MUSE_BATCH;
+        MUSE_LAUNCH(f, rf_exl3_linear(&w->exl3, f->s.exl3_xh, n, y, rows, nullptr, 0, batch_inv,
+                                      f->stream));
+        return;
+    }
+
     if (muse_use_ref(f)) {
         linear_scalar(f, w, x, n, y, row_ids, rows);
         return;
@@ -226,7 +239,8 @@ void rf_muse_forward_linear(struct rf_muse_forward *f, const struct rf_muse_weig
 }
 
 /* Fused Q + K + V + Gate projection when all 4 share weight type (common case: all NVFP4/Q4_K). */
-static void project_qkvg(struct rf_muse_forward *f, const struct rf_muse_layer *ly, uint32_t n)
+static void project_qkvg(struct rf_muse_forward *f, const struct rf_muse_layer *ly, uint32_t n,
+                         bool use_f32)
 {
     struct muse_scratch *s = &f->s;
     const enum rf_qtype t0 = ly->wq.w.type;
@@ -254,7 +268,7 @@ static void project_qkvg(struct rf_muse_forward *f, const struct rf_muse_layer *
          .scale = ly->wgate.scale},
     };
 
-    if (same && !muse_use_ref(f)) {
+    if (same && !ly->wq.is_exl3 && !muse_use_ref(f)) {
         if (n == 1 && !f->o.rewind && !f->o.drafter && t0 == RF_NVFP4) {
             MUSE_LAUNCH(f, rf_matvec_nvfp4_segments(segs, 4, MUSE_HIDDEN, s->xn, MUSE_HIDDEN, 1,
                                                     f->stream));
@@ -272,10 +286,12 @@ static void project_qkvg(struct rf_muse_forward *f, const struct rf_muse_layer *
         }
     }
 
-    rf_muse_forward_linear(f, &ly->wq, s->xn, s->xn16, n, s->q, nullptr, 0);
-    rf_muse_forward_linear(f, &ly->wk, s->xn, s->xn16, n, s->k, nullptr, 0);
-    rf_muse_forward_linear(f, &ly->wv, s->xn, s->xn16, n, s->v, nullptr, 0);
-    rf_muse_forward_linear(f, &ly->wgate, s->xn, s->xn16, n, s->gate, nullptr, 0);
+    const float *x = use_f32 ? s->xn : nullptr;
+    const uint16_t *x16 = use_f32 ? nullptr : s->xn16;
+    rf_muse_forward_linear(f, &ly->wq, x, x16, n, s->q, nullptr, 0);
+    rf_muse_forward_linear(f, &ly->wk, x, x16, n, s->k, nullptr, 0);
+    rf_muse_forward_linear(f, &ly->wv, x, x16, n, s->v, nullptr, 0);
+    rf_muse_forward_linear(f, &ly->wgate, x, x16, n, s->gate, nullptr, 0);
 }
 
 static void run_layer_gqa(struct rf_muse_forward *f, const struct rf_muse_layer *ly,
@@ -379,7 +395,8 @@ static void run_layer_ffn(struct rf_muse_forward *f, const struct rf_muse_layer 
                           bool ref, bool plain_nvfp4_t1)
 {
     struct muse_scratch *s = &f->s;
-    if (!ref && !plain_nvfp4_t1 && ly->ffn_gate.w.type == ly->ffn_up.w.type) {
+    if (!ref && !plain_nvfp4_t1 && !ly->ffn_gate.is_exl3 &&
+        ly->ffn_gate.w.type == ly->ffn_up.w.type) {
         MUSE_LAUNCH(f, rf_gemm_swiglu(ly->ffn_gate.w.type, ly->ffn_gate.w.data, ly->ffn_gate.scale,
                                       ly->ffn_up.w.data, ly->ffn_up.scale, MUSE_FF, MUSE_HIDDEN,
                                       s->xn16, MUSE_HIDDEN, n, nullptr, s->ff_act16, MUSE_FF,
@@ -387,7 +404,8 @@ static void run_layer_ffn(struct rf_muse_forward *f, const struct rf_muse_layer 
         rf_muse_forward_linear(f, &ly->ffn_down, nullptr, s->ff_act16, n, s->sub_out, nullptr, 0);
         return;
     }
-    if (plain_nvfp4_t1 && ly->ffn_gate.w.type == RF_NVFP4 && ly->ffn_up.w.type == RF_NVFP4) {
+    if (plain_nvfp4_t1 && !ly->ffn_gate.is_exl3 && ly->ffn_gate.w.type == RF_NVFP4 &&
+        ly->ffn_up.w.type == RF_NVFP4) {
         const struct rf_dense_segment segs[2] = {
             {.weights = ly->ffn_gate.w.data,
              .y = s->ff_gate,
@@ -406,8 +424,11 @@ static void run_layer_ffn(struct rf_muse_forward *f, const struct rf_muse_layer 
         rf_muse_forward_linear(f, &ly->ffn_down, s->ff_act, nullptr, 1, s->sub_out, nullptr, 0);
         return;
     }
-    rf_muse_forward_linear(f, &ly->ffn_gate, s->xn, s->xn16, n, s->ff_gate, nullptr, 0);
-    rf_muse_forward_linear(f, &ly->ffn_up, s->xn, s->xn16, n, s->ff_up, nullptr, 0);
+    const bool use_f32 = ref || plain_nvfp4_t1;
+    const float *x = use_f32 ? s->xn : nullptr;
+    const uint16_t *x16 = use_f32 ? nullptr : s->xn16;
+    rf_muse_forward_linear(f, &ly->ffn_gate, x, x16, n, s->ff_gate, nullptr, 0);
+    rf_muse_forward_linear(f, &ly->ffn_up, x, x16, n, s->ff_up, nullptr, 0);
     MUSE_LAUNCH(f, rf_silu_mul(s->ff_gate, s->ff_up, n * MUSE_FF, s->ff_act, f->stream));
     rf_muse_forward_linear(f, &ly->ffn_down, s->ff_act, nullptr, n, s->sub_out, nullptr, 0);
 }
@@ -437,7 +458,7 @@ static void run_layer(struct rf_muse_forward *f, uint32_t il, uint32_t pos0, uin
         }
     }
 
-    project_qkvg(f, ly, n);
+    project_qkvg(f, ly, n, use_f32);
 
     uint16_t *k_cache = ly->is_swa ? q->swa_k[ly->kv_idx] : q->glob_k[ly->kv_idx];
     uint16_t *v_cache = ly->is_swa ? q->swa_v[ly->kv_idx] : q->glob_v[ly->kv_idx];
@@ -462,6 +483,7 @@ static void run_layer(struct rf_muse_forward *f, uint32_t il, uint32_t pos0, uin
         .eps = m->rms_eps,
         .rope_theta = ly->is_swa ? m->rope_base : 0.0f,
         .attn_scale = attn_scale,
+        .neox_rope = m->neox_rope,
     };
     MUSE_LAUNCH(f, rf_muse_qk_norm_rope(&qkr, f->stream));
     rf_muse_forward_trace(f, "Qcur_rope", (int)il, 0, s->q, MUSE_Q);

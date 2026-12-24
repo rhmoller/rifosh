@@ -248,6 +248,16 @@ void *rf_kvcache_staging(const struct rf_kvcache_io *io, size_t *size_out)
     return io->staging;
 }
 
+static void hash_stat(struct rf_sha256_ctx *ctx, const struct stat *st)
+{
+    const uint64_t sz = (uint64_t)st->st_size;
+    const int64_t mt_s = (int64_t)st->st_mtim.tv_sec;
+    const int64_t mt_ns = (int64_t)st->st_mtim.tv_nsec;
+    rf_sha256_update(ctx, &sz, sizeof sz);
+    rf_sha256_update(ctx, &mt_s, sizeof mt_s);
+    rf_sha256_update(ctx, &mt_ns, sizeof mt_ns);
+}
+
 static void hash_file_identity(struct rf_sha256_ctx *ctx, const char *path)
 {
     if (path == nullptr || path[0] == '\0') {
@@ -258,12 +268,23 @@ static void hash_file_identity(struct rf_sha256_ctx *ctx, const char *path)
     rf_sha256_update(ctx, path, strlen(path) + 1u);
     struct stat st = {0};
     if (stat(path, &st) == 0) {
-        const uint64_t sz = (uint64_t)st.st_size;
-        const int64_t mt_s = (int64_t)st.st_mtim.tv_sec;
-        const int64_t mt_ns = (int64_t)st.st_mtim.tv_nsec;
-        rf_sha256_update(ctx, &sz, sizeof sz);
-        rf_sha256_update(ctx, &mt_s, sizeof mt_s);
-        rf_sha256_update(ctx, &mt_ns, sizeof mt_ns);
+        hash_stat(ctx, &st);
+        if (S_ISDIR(st.st_mode)) {
+            static const char *const files[] = {
+                "config.json",
+                "model.safetensors.index.json",
+                "model.safetensors",
+            };
+            char sub[4096];
+            for (size_t i = 0; i < sizeof files / sizeof files[0]; i++) {
+                const int n = snprintf(sub, sizeof sub, "%s/%s", path, files[i]);
+                struct stat sst = {0};
+                if (n > 0 && (size_t)n < sizeof sub && stat(sub, &sst) == 0) {
+                    rf_sha256_update(ctx, files[i], strlen(files[i]) + 1u);
+                    hash_stat(ctx, &sst);
+                }
+            }
+        }
     }
 }
 

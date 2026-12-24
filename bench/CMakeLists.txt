@@ -38,6 +38,9 @@ target_link_libraries(bench_nemochonk PRIVATE rifosh_gpu rifosh_core)
 rifosh_add_bench(muse muse.c)
 target_link_libraries(bench_muse PRIVATE rifosh_gpu rifosh_core)
 
+rifosh_add_bench(exl3 exl3.c)
+target_link_libraries(bench_exl3 PRIVATE rifosh_gpu rifosh_core)
+
 rifosh_add_bench(vision vision.c)
 target_link_libraries(bench_vision PRIVATE rifosh_gpu rifosh_core m)
 

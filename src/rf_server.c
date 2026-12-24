@@ -1205,19 +1205,21 @@ static struct rf_sample_params sampling_defaults(const struct rf_engine *e)
     if (e->default_min_p > 0.0f) {
         p.min_p = e->default_min_p;
     }
-    double v = 0.0;
-    uint64_t k = 0;
-    if (rf_gguf_get_float(e->gguf, "general.sampling.temp", &v)) {
-        p.temperature = (float)v;
-    }
-    if (rf_gguf_get_float(e->gguf, "general.sampling.top_p", &v)) {
-        p.top_p = (float)v;
-    }
-    if (rf_gguf_get_float(e->gguf, "general.sampling.min_p", &v)) {
-        p.min_p = (float)v;
-    }
-    if (rf_gguf_get_uint(e->gguf, "general.sampling.top_k", &k)) {
-        p.top_k = (uint32_t)k;
+    if (e->gguf != nullptr) {
+        double v = 0.0;
+        uint64_t k = 0;
+        if (rf_gguf_get_float(e->gguf, "general.sampling.temp", &v)) {
+            p.temperature = (float)v;
+        }
+        if (rf_gguf_get_float(e->gguf, "general.sampling.top_p", &v)) {
+            p.top_p = (float)v;
+        }
+        if (rf_gguf_get_float(e->gguf, "general.sampling.min_p", &v)) {
+            p.min_p = (float)v;
+        }
+        if (rf_gguf_get_uint(e->gguf, "general.sampling.top_k", &k)) {
+            p.top_k = (uint32_t)k;
+        }
     }
     return p;
 }

@@ -54,13 +54,19 @@ struct muse_dflash_scratch {
     float *unary;      /* (BLOCK - 1) * TOP_K */
     float *sel_gate;   /* (BLOCK - 1) * RANK */
     float *top;        /* (BLOCK - 1) * RF_TOP_K_SCRATCH */
-    uint32_t *row_ids; /* MUSE_PRUNED_MAX active vocab row IDs on device */
+    uint32_t *row_ids;             /* MUSE_PRUNED_MAX active vocab row IDs on device */
+    uint32_t *exl3_block_ids;      /* up to 1579 unique 128-wide blocks for pruned EXL3 lm_head */
+    uint32_t *exl3_pos_map;        /* MUSE_PRUNED_MAX gather offsets into exl3_block_y */
+    uint32_t *exl3_block_ids_host; /* host staging for async upload of exl3_block_ids */
+    uint32_t *exl3_pos_map_host;   /* host staging for async upload of exl3_pos_map */
+    float *exl3_block_y;           /* (BLOCK - 1) * padded_vocab temporary block logits */
 };
 
 struct muse_scratch {
     float *resid;       /* MUSE_PREFILL * MUSE_HIDDEN */
     float *xn;          /* MUSE_PREFILL * MUSE_HIDDEN */
     uint16_t *xn16;     /* MUSE_PREFILL * MUSE_HIDDEN */
+    uint16_t *exl3_xh;  /* MUSE_PREFILL * MUSE_FF rotated f16 input (only when m->is_exl3) */
     float *post;        /* MUSE_PREFILL * MUSE_HIDDEN (traced post_norm) */
     float *rounded;     /* MUSE_BATCH * RF_MUSE_DFLASH_FEATURES (only when llama_rounding) */
     float *q;           /* MUSE_PREFILL * MUSE_Q */

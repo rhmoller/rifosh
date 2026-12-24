@@ -152,6 +152,12 @@ static void carve_dflash_scratch(struct rf_muse_forward *f, struct rf_carver *c)
     s->sel_gate = FLOATS(c, (size_t)AFTER * RF_MUSE_DFLASH_RANK);
     s->top = FLOATS(c, (size_t)AFTER * RF_TOP_K_SCRATCH);
     s->row_ids = (uint32_t *)rf_carve(c, (size_t)MUSE_PRUNED_MAX * sizeof(uint32_t));
+    if (f->m->output.is_exl3) {
+        const size_t n_pad = f->m->output.exl3.n_pad;
+        s->exl3_block_ids = (uint32_t *)rf_carve(c, (n_pad / 128U) * sizeof(uint32_t));
+        s->exl3_pos_map = (uint32_t *)rf_carve(c, (size_t)MUSE_PRUNED_MAX * sizeof(uint32_t));
+        s->exl3_block_y = FLOATS(c, (size_t)AFTER * n_pad);
+    }
 }
 
 static void carve_scratch(struct rf_muse_forward *f, struct rf_carver *c)
@@ -160,6 +166,7 @@ static void carve_scratch(struct rf_muse_forward *f, struct rf_carver *c)
     s->resid = FLOATS(c, (size_t)MUSE_PREFILL * MUSE_HIDDEN);
     s->xn = FLOATS(c, (size_t)MUSE_PREFILL * MUSE_HIDDEN);
     s->xn16 = U16S(c, (size_t)MUSE_PREFILL * MUSE_HIDDEN);
+    s->exl3_xh = f->m->is_exl3 ? U16S(c, (size_t)MUSE_PREFILL * MUSE_FF) : nullptr;
     s->post = FLOATS(c, (size_t)MUSE_PREFILL * MUSE_HIDDEN);
     s->rounded =
         f->o.llama_rounding ? FLOATS(c, (size_t)MUSE_BATCH * RF_MUSE_DFLASH_FEATURES) : nullptr;
@@ -489,6 +496,15 @@ bool rf_muse_forward_create(const struct rf_muse_model *model,
     f->n_seqs = options->sequences > 0 ? options->sequences : 1;
     f->seqs = calloc(f->n_seqs, sizeof *f->seqs);
     f->host_embd = calloc((size_t)MUSE_PREFILL * MUSE_HIDDEN, sizeof(float));
+    if (muse_dflash_active(f) && f->m->output.is_exl3) {
+        const size_t max_blks = (size_t)f->m->output.exl3.n_pad / 128U;
+        f->s.df.exl3_block_ids_host = calloc(max_blks, sizeof(uint32_t));
+        f->s.df.exl3_pos_map_host = calloc(MUSE_PRUNED_MAX, sizeof(uint32_t));
+        if (f->s.df.exl3_block_ids_host == nullptr || f->s.df.exl3_pos_map_host == nullptr) {
+            rf_muse_forward_free(f);
+            return false;
+        }
+    }
     if (f->seqs == nullptr || f->host_embd == nullptr) {
         rf_muse_forward_free(f);
         return false;
@@ -553,6 +569,8 @@ void rf_muse_forward_free(struct rf_muse_forward *f)
     if (f->stream_made) {
         (void)RF_HIP_CHECK(hipStreamDestroy(f->stream));
     }
+    free(f->s.df.exl3_block_ids_host);
+    free(f->s.df.exl3_pos_map_host);
     free(f->host_embd);
     free(f->seqs);
     free(f);

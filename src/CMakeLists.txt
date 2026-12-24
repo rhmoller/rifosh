@@ -13,6 +13,7 @@ add_library(rifosh_core STATIC
     rf_cursor.c
     rf_dflash_walk.c
     rf_engine.c
+    rf_exl3.c
     rf_file.c
     rf_gguf.c
     rf_http.c
@@ -22,6 +23,7 @@ add_library(rifosh_core STATIC
     rf_lookup.c
     rf_moe.c
     rf_quant.c
+    rf_safetensors.c
     rf_sample.c
     rf_server.c
     rf_server_anthropic.c
@@ -77,6 +79,7 @@ if(RIFOSH_HIP)
         rf_qwen4_vision.c
         rf_vision_common.c
         kernels/dflash.hip
+        kernels/exl3.hip
         kernels/inkling_draft.hip
         kernels/inkling_tier.hip
         kernels/gemm.hip

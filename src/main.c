@@ -7,6 +7,7 @@
 #include "rf_sample.h"
 #include "rf_server.h"
 #include "rf_spec.h"
+#include "rf_safetensors.h"
 #include "rf_tokenizer.h"
 #include "rf_video.h"
 #include "rf_vocab.h"
@@ -1055,17 +1056,32 @@ static int list_models(void)
  * llama-tokenize does): the TOKENS file of bench_tier and the like. Needs no GPU. */
 static int tokenize_file(const char *model, const char *path)
 {
-    struct rf_gguf gguf;
+    struct rf_gguf gguf = {0};
+    bool has_gguf = false;
+    struct rf_tokenizer t = {0};
     char error[256] = "";
-    if (!rf_gguf_open(model, &gguf, error, sizeof error)) {
-        (void)fprintf(stderr, "rifosh: %s: %s\n", model, error);
-        return EXIT_FAILURE;
-    }
-    struct rf_tokenizer t;
-    if (!rf_tokenizer_load(&gguf, &t, error, sizeof error)) {
-        (void)fprintf(stderr, "rifosh: %s\n", error);
-        rf_gguf_free(&gguf);
-        return EXIT_FAILURE;
+    if (rf_st_is_model_dir(model)) {
+        char arch[64] = "";
+        enum rf_pre_tokenizer pre = RF_PRE_GPT4O;
+        if (rf_st_probe_architecture(model, arch, sizeof arch, error, sizeof error) &&
+            strcmp(arch, "qwen4") == 0) {
+            pre = RF_PRE_QWEN35;
+        }
+        if (!rf_tokenizer_load_hf(model, pre, &t, error, sizeof error)) {
+            (void)fprintf(stderr, "rifosh: %s: %s\n", model, error);
+            return EXIT_FAILURE;
+        }
+    } else {
+        if (!rf_gguf_open(model, &gguf, error, sizeof error)) {
+            (void)fprintf(stderr, "rifosh: %s: %s\n", model, error);
+            return EXIT_FAILURE;
+        }
+        has_gguf = true;
+        if (!rf_tokenizer_load(&gguf, &t, error, sizeof error)) {
+            (void)fprintf(stderr, "rifosh: %s\n", error);
+            rf_gguf_free(&gguf);
+            return EXIT_FAILURE;
+        }
     }
     uint8_t *data = nullptr;
     size_t size = 0;
@@ -1087,7 +1103,9 @@ static int tokenize_file(const char *model, const char *path)
     free(ids);
     free(data);
     rf_tokenizer_free(&t);
-    rf_gguf_free(&gguf);
+    if (has_gguf) {
+        rf_gguf_free(&gguf);
+    }
     return n != SIZE_MAX ? EXIT_SUCCESS : EXIT_FAILURE;
 }
 

@@ -1,12 +1,15 @@
 #include "rf_tokenizer.h"
 
 #include "rf_buf.h"
+#include "rf_file.h"
 #include "rf_gguf.h"
 #include "rf_unicode_classes.h"
 #include "rf_vocab.h"
 
+#include <limits.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -298,7 +301,798 @@ void rf_tokenizer_free(struct rf_tokenizer *t)
     free(t->merges);
     free(t->merge_slots);
     free(t->special);
+    free(t->owned_pool);
+    free(t->owned_types);
     *t = (struct rf_tokenizer){0};
+}
+
+/* ------------------------------------------------ HuggingFace tokenizer.json */
+
+struct hf_scan {
+    const char *p;
+    size_t len;
+    size_t pos;
+    char *error;
+    size_t error_size;
+};
+
+struct hf_tok_entry {
+    uint32_t id;
+    size_t off;
+    uint32_t len;
+    int32_t type;
+};
+
+struct hf_merge_entry {
+    size_t off;
+    uint32_t left_len;
+    uint32_t right_len;
+};
+
+struct hf_builder {
+    struct rf_buf pool;
+    struct hf_tok_entry *vocab;
+    size_t vocab_count;
+    size_t vocab_cap;
+    struct hf_tok_entry *added;
+    size_t added_count;
+    size_t added_cap;
+    struct hf_merge_entry *merges;
+    size_t merge_count;
+    size_t merge_cap;
+    uint32_t max_id;
+    bool have_vocab;
+    bool have_merges;
+};
+
+static void hf_skip_ws(struct hf_scan *s)
+{
+    while (s->pos < s->len) {
+        const char c = s->p[s->pos];
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+            s->pos++;
+        } else {
+            break;
+        }
+    }
+}
+
+static bool hf_expect(struct hf_scan *s, char c)
+{
+    hf_skip_ws(s);
+    if (s->pos >= s->len || s->p[s->pos] != c) {
+        return fail(s->error, s->error_size, "tokenizer.json: unexpected character");
+    }
+    s->pos++;
+    return true;
+}
+
+static int hf_hex(char c)
+{
+    if (c >= '0' && c <= '9') {
+        return c - '0';
+    }
+    if (c >= 'a' && c <= 'f') {
+        return 10 + (c - 'a');
+    }
+    if (c >= 'A' && c <= 'F') {
+        return 10 + (c - 'A');
+    }
+    return -1;
+}
+
+static bool hf_u4(struct hf_scan *s, uint32_t *out)
+{
+    if (s->len - s->pos < 4U) {
+        return fail(s->error, s->error_size, "tokenizer.json: truncated \\u escape");
+    }
+    uint32_t v = 0;
+    for (size_t i = 0; i < 4U; i++) {
+        const int h = hf_hex(s->p[s->pos + i]);
+        if (h < 0) {
+            return fail(s->error, s->error_size, "tokenizer.json: bad \\u escape");
+        }
+        v = (v << 4) | (uint32_t)h;
+    }
+    s->pos += 4U;
+    *out = v;
+    return true;
+}
+
+static void hf_push_utf8(struct rf_buf *b, uint32_t cp)
+{
+    if (cp < 0x80U) {
+        rf_buf_append_char(b, (char)cp);
+    } else if (cp < 0x800U) {
+        rf_buf_append_char(b, (char)(0xC0U | (cp >> 6)));
+        rf_buf_append_char(b, (char)(0x80U | (cp & 0x3FU)));
+    } else if (cp < 0x10000U) {
+        rf_buf_append_char(b, (char)(0xE0U | (cp >> 12)));
+        rf_buf_append_char(b, (char)(0x80U | ((cp >> 6) & 0x3FU)));
+        rf_buf_append_char(b, (char)(0x80U | (cp & 0x3FU)));
+    } else {
+        rf_buf_append_char(b, (char)(0xF0U | (cp >> 18)));
+        rf_buf_append_char(b, (char)(0x80U | ((cp >> 12) & 0x3FU)));
+        rf_buf_append_char(b, (char)(0x80U | ((cp >> 6) & 0x3FU)));
+        rf_buf_append_char(b, (char)(0x80U | (cp & 0x3FU)));
+    }
+}
+
+/* Parses a JSON string; appends decoded bytes to `dst` if non-null, setting *off and *out_len. */
+static bool hf_string(struct hf_scan *s, struct rf_buf *dst, size_t *off, size_t *out_len)
+{
+    if (!hf_expect(s, '"')) {
+        return false;
+    }
+    const size_t start = dst != nullptr ? dst->length : 0;
+    while (s->pos < s->len) {
+        const unsigned char c = (unsigned char)s->p[s->pos++];
+        if (c == '"') {
+            if (dst != nullptr && dst->failed) {
+                return fail(s->error, s->error_size, "tokenizer.json: out of memory");
+            }
+            if (off != nullptr) {
+                *off = start;
+            }
+            if (out_len != nullptr) {
+                *out_len = dst != nullptr ? dst->length - start : 0;
+            }
+            return true;
+        }
+        if (c < 0x20U) {
+            return fail(s->error, s->error_size, "tokenizer.json: control char in string");
+        }
+        if (c != '\\') {
+            if (dst != nullptr) {
+                rf_buf_append_char(dst, (char)c);
+            }
+            continue;
+        }
+        if (s->pos >= s->len) {
+            return fail(s->error, s->error_size, "tokenizer.json: truncated escape");
+        }
+        const char esc = s->p[s->pos++];
+        char ch = 0;
+        switch (esc) {
+        case '"':
+        case '\\':
+        case '/':
+            ch = esc;
+            break;
+        case 'b':
+            ch = '\b';
+            break;
+        case 'f':
+            ch = '\f';
+            break;
+        case 'n':
+            ch = '\n';
+            break;
+        case 'r':
+            ch = '\r';
+            break;
+        case 't':
+            ch = '\t';
+            break;
+        case 'u': {
+            uint32_t cp = 0;
+            if (!hf_u4(s, &cp)) {
+                return false;
+            }
+            if (cp >= 0xD800U && cp <= 0xDBFFU) {
+                if (s->len - s->pos < 2U || s->p[s->pos] != '\\' || s->p[s->pos + 1] != 'u') {
+                    return fail(s->error, s->error_size, "tokenizer.json: lone surrogate");
+                }
+                s->pos += 2U;
+                uint32_t lo = 0;
+                if (!hf_u4(s, &lo) || lo < 0xDC00U || lo > 0xDFFFU) {
+                    return fail(s->error, s->error_size, "tokenizer.json: bad surrogate");
+                }
+                cp = 0x10000U + ((cp - 0xD800U) << 10) + (lo - 0xDC00U);
+            } else if (cp >= 0xDC00U && cp <= 0xDFFFU) {
+                return fail(s->error, s->error_size, "tokenizer.json: lone low surrogate");
+            }
+            if (dst != nullptr) {
+                hf_push_utf8(dst, cp);
+            }
+            continue;
+        }
+        default:
+            return fail(s->error, s->error_size, "tokenizer.json: bad escape");
+        }
+        if (dst != nullptr) {
+            rf_buf_append_char(dst, ch);
+        }
+    }
+    return fail(s->error, s->error_size, "tokenizer.json: unterminated string");
+}
+
+static bool hf_uint32(struct hf_scan *s, uint32_t *out)
+{
+    hf_skip_ws(s);
+    if (s->pos >= s->len || s->p[s->pos] < '0' || s->p[s->pos] > '9') {
+        return fail(s->error, s->error_size, "tokenizer.json: expected integer");
+    }
+    uint64_t v = 0;
+    while (s->pos < s->len && s->p[s->pos] >= '0' && s->p[s->pos] <= '9') {
+        v = v * 10U + (uint64_t)(s->p[s->pos++] - '0');
+        if (v > (uint64_t)INT32_MAX) {
+            return fail(s->error, s->error_size, "tokenizer.json: token id too large");
+        }
+    }
+    *out = (uint32_t)v;
+    return true;
+}
+
+static bool hf_bool(struct hf_scan *s, bool *out)
+{
+    hf_skip_ws(s);
+    if (s->len - s->pos >= 4U && memcmp(s->p + s->pos, "true", 4) == 0) {
+        s->pos += 4U;
+        *out = true;
+        return true;
+    }
+    if (s->len - s->pos >= 5U && memcmp(s->p + s->pos, "false", 5) == 0) {
+        s->pos += 5U;
+        *out = false;
+        return true;
+    }
+    return fail(s->error, s->error_size, "tokenizer.json: expected bool");
+}
+
+static bool hf_skip_value(struct hf_scan *s, uint32_t depth);
+
+static bool hf_skip_number(struct hf_scan *s)
+{
+    if (s->pos < s->len && s->p[s->pos] == '-') {
+        s->pos++;
+    }
+    if (s->pos >= s->len || s->p[s->pos] < '0' || s->p[s->pos] > '9') {
+        return fail(s->error, s->error_size, "tokenizer.json: bad number");
+    }
+    while (s->pos < s->len && s->p[s->pos] >= '0' && s->p[s->pos] <= '9') {
+        s->pos++;
+    }
+    if (s->pos < s->len && s->p[s->pos] == '.') {
+        s->pos++;
+        if (s->pos >= s->len || s->p[s->pos] < '0' || s->p[s->pos] > '9') {
+            return fail(s->error, s->error_size, "tokenizer.json: bad fraction");
+        }
+        while (s->pos < s->len && s->p[s->pos] >= '0' && s->p[s->pos] <= '9') {
+            s->pos++;
+        }
+    }
+    if (s->pos < s->len && (s->p[s->pos] == 'e' || s->p[s->pos] == 'E')) {
+        s->pos++;
+        if (s->pos < s->len && (s->p[s->pos] == '+' || s->p[s->pos] == '-')) {
+            s->pos++;
+        }
+        if (s->pos >= s->len || s->p[s->pos] < '0' || s->p[s->pos] > '9') {
+            return fail(s->error, s->error_size, "tokenizer.json: bad exponent");
+        }
+        while (s->pos < s->len && s->p[s->pos] >= '0' && s->p[s->pos] <= '9') {
+            s->pos++;
+        }
+    }
+    return true;
+}
+
+static bool hf_skip_value(struct hf_scan *s, uint32_t depth)
+{
+    if (depth > 48U) {
+        return fail(s->error, s->error_size, "tokenizer.json: nesting too deep");
+    }
+    hf_skip_ws(s);
+    if (s->pos >= s->len) {
+        return fail(s->error, s->error_size, "tokenizer.json: unexpected EOF");
+    }
+    const char c = s->p[s->pos];
+    if (c == '"') {
+        return hf_string(s, nullptr, nullptr, nullptr);
+    }
+    if (c == '{') {
+        s->pos++;
+        hf_skip_ws(s);
+        if (s->pos < s->len && s->p[s->pos] == '}') {
+            s->pos++;
+            return true;
+        }
+        for (;;) {
+            if (!hf_string(s, nullptr, nullptr, nullptr) || !hf_expect(s, ':') ||
+                !hf_skip_value(s, depth + 1U)) {
+                return false;
+            }
+            hf_skip_ws(s);
+            if (s->pos < s->len && s->p[s->pos] == ',') {
+                s->pos++;
+                continue;
+            }
+            return hf_expect(s, '}');
+        }
+    }
+    if (c == '[') {
+        s->pos++;
+        hf_skip_ws(s);
+        if (s->pos < s->len && s->p[s->pos] == ']') {
+            s->pos++;
+            return true;
+        }
+        for (;;) {
+            if (!hf_skip_value(s, depth + 1U)) {
+                return false;
+            }
+            hf_skip_ws(s);
+            if (s->pos < s->len && s->p[s->pos] == ',') {
+                s->pos++;
+                continue;
+            }
+            return hf_expect(s, ']');
+        }
+    }
+    if (c == '-' || (c >= '0' && c <= '9')) {
+        return hf_skip_number(s);
+    }
+    if (s->len - s->pos >= 4U && memcmp(s->p + s->pos, "true", 4) == 0) {
+        s->pos += 4U;
+        return true;
+    }
+    if (s->len - s->pos >= 5U && memcmp(s->p + s->pos, "false", 5) == 0) {
+        s->pos += 5U;
+        return true;
+    }
+    if (s->len - s->pos >= 4U && memcmp(s->p + s->pos, "null", 4) == 0) {
+        s->pos += 4U;
+        return true;
+    }
+    return fail(s->error, s->error_size, "tokenizer.json: unexpected token");
+}
+
+static bool hf_key_eq(const struct rf_buf *b, size_t off, size_t len, const char *lit)
+{
+    return len == strlen(lit) && (len == 0 || memcmp(b->data + off, lit, len) == 0);
+}
+
+static bool hf_push_tok(struct hf_tok_entry **arr, size_t *count, size_t *cap,
+                        struct hf_tok_entry e)
+{
+    if (*count == *cap) {
+        const size_t ncap = *cap == 0 ? 1024U : *cap * 2U;
+        struct hf_tok_entry *na = realloc(*arr, ncap * sizeof *na);
+        if (na == nullptr) {
+            return false;
+        }
+        *arr = na;
+        *cap = ncap;
+    }
+    (*arr)[(*count)++] = e;
+    return true;
+}
+
+static bool hf_push_merge(struct hf_builder *b, struct hf_merge_entry e)
+{
+    if (b->merge_count == b->merge_cap) {
+        const size_t ncap = b->merge_cap == 0 ? 1024U : b->merge_cap * 2U;
+        struct hf_merge_entry *nm = realloc(b->merges, ncap * sizeof *nm);
+        if (nm == nullptr) {
+            return false;
+        }
+        b->merges = nm;
+        b->merge_cap = ncap;
+    }
+    b->merges[b->merge_count++] = e;
+    return true;
+}
+
+static bool hf_parse_added_tokens(struct hf_scan *s, struct hf_builder *b)
+{
+    if (!hf_expect(s, '[')) {
+        return false;
+    }
+    hf_skip_ws(s);
+    if (s->pos < s->len && s->p[s->pos] == ']') {
+        s->pos++;
+        return true;
+    }
+    struct rf_buf keybuf = {0};
+    for (;;) {
+        if (!hf_expect(s, '{')) {
+            free(keybuf.data);
+            return false;
+        }
+        bool have_id = false;
+        bool have_content = false;
+        bool is_special = false;
+        uint32_t id = 0;
+        size_t off = 0;
+        size_t len = 0;
+        hf_skip_ws(s);
+        if (s->pos < s->len && s->p[s->pos] == '}') {
+            s->pos++;
+        } else {
+            for (;;) {
+                keybuf.length = 0;
+                size_t klen = 0;
+                if (!hf_string(s, &keybuf, nullptr, &klen) || !hf_expect(s, ':')) {
+                    free(keybuf.data);
+                    return false;
+                }
+                if (hf_key_eq(&keybuf, 0, klen, "id")) {
+                    if (!hf_uint32(s, &id)) {
+                        free(keybuf.data);
+                        return false;
+                    }
+                    have_id = true;
+                } else if (hf_key_eq(&keybuf, 0, klen, "content")) {
+                    if (!hf_string(s, &b->pool, &off, &len)) {
+                        free(keybuf.data);
+                        return false;
+                    }
+                    have_content = true;
+                } else if (hf_key_eq(&keybuf, 0, klen, "special")) {
+                    if (!hf_bool(s, &is_special)) {
+                        free(keybuf.data);
+                        return false;
+                    }
+                } else {
+                    if (!hf_skip_value(s, 2U)) {
+                        free(keybuf.data);
+                        return false;
+                    }
+                }
+                hf_skip_ws(s);
+                if (s->pos < s->len && s->p[s->pos] == ',') {
+                    s->pos++;
+                    continue;
+                }
+                if (!hf_expect(s, '}')) {
+                    free(keybuf.data);
+                    return false;
+                }
+                break;
+            }
+        }
+        if (have_id && have_content) {
+            if (len > UINT32_MAX || id > 4000000U) {
+                free(keybuf.data);
+                return fail(s->error, s->error_size, "tokenizer.json: added token out of range");
+            }
+            const struct hf_tok_entry e = {
+                .id = id,
+                .off = off,
+                .len = (uint32_t)len,
+                .type = is_special ? TYPE_CONTROL : TYPE_USER_DEFINED,
+            };
+            if (!hf_push_tok(&b->added, &b->added_count, &b->added_cap, e)) {
+                free(keybuf.data);
+                return fail(s->error, s->error_size, "tokenizer.json: out of memory");
+            }
+            if (id > b->max_id) {
+                b->max_id = id;
+            }
+        }
+        hf_skip_ws(s);
+        if (s->pos < s->len && s->p[s->pos] == ',') {
+            s->pos++;
+            continue;
+        }
+        free(keybuf.data);
+        return hf_expect(s, ']');
+    }
+}
+
+static bool hf_parse_vocab(struct hf_scan *s, struct hf_builder *b)
+{
+    if (!hf_expect(s, '{')) {
+        return false;
+    }
+    b->have_vocab = true;
+    hf_skip_ws(s);
+    if (s->pos < s->len && s->p[s->pos] == '}') {
+        s->pos++;
+        return true;
+    }
+    for (;;) {
+        size_t off = 0;
+        size_t len = 0;
+        uint32_t id = 0;
+        if (!hf_string(s, &b->pool, &off, &len) || !hf_expect(s, ':') || !hf_uint32(s, &id)) {
+            return false;
+        }
+        if (len > UINT32_MAX || id > 4000000U) {
+            return fail(s->error, s->error_size, "tokenizer.json: vocab id out of range");
+        }
+        const struct hf_tok_entry e = {.id = id, .off = off, .len = (uint32_t)len, .type = 1};
+        if (!hf_push_tok(&b->vocab, &b->vocab_count, &b->vocab_cap, e)) {
+            return fail(s->error, s->error_size, "tokenizer.json: out of memory");
+        }
+        if (id > b->max_id) {
+            b->max_id = id;
+        }
+        hf_skip_ws(s);
+        if (s->pos < s->len && s->p[s->pos] == ',') {
+            s->pos++;
+            continue;
+        }
+        return hf_expect(s, '}');
+    }
+}
+
+static bool hf_parse_merges(struct hf_scan *s, struct hf_builder *b)
+{
+    if (!hf_expect(s, '[')) {
+        return false;
+    }
+    b->have_merges = true;
+    hf_skip_ws(s);
+    if (s->pos < s->len && s->p[s->pos] == ']') {
+        s->pos++;
+        return true;
+    }
+    for (;;) {
+        hf_skip_ws(s);
+        if (s->pos >= s->len) {
+            return fail(s->error, s->error_size, "tokenizer.json: truncated merges");
+        }
+        if (s->p[s->pos] == '[') {
+            /* HF tokenizers >= 0.20 format: ["left", "right"] */
+            s->pos++;
+            size_t loff = 0;
+            size_t llen = 0;
+            size_t rlen = 0;
+            if (!hf_string(s, &b->pool, &loff, &llen)) {
+                return false;
+            }
+            rf_buf_append_char(&b->pool, ' ');
+            if (!hf_expect(s, ',') || !hf_string(s, &b->pool, nullptr, &rlen) ||
+                !hf_expect(s, ']')) {
+                return false;
+            }
+            if (b->pool.failed) {
+                return fail(s->error, s->error_size, "tokenizer.json: out of memory");
+            }
+            if (llen <= UINT32_MAX && rlen <= UINT32_MAX && llen > 0 && rlen > 0) {
+                if (!hf_push_merge(b, (struct hf_merge_entry){
+                                          .off = loff,
+                                          .left_len = (uint32_t)llen,
+                                          .right_len = (uint32_t)rlen,
+                                      })) {
+                    return fail(s->error, s->error_size, "tokenizer.json: out of memory");
+                }
+            }
+        } else {
+            /* Legacy format: "left right" */
+            size_t off = 0;
+            size_t len = 0;
+            if (!hf_string(s, &b->pool, &off, &len)) {
+                return false;
+            }
+            const char *txt = b->pool.data + off;
+            const char *sp = len > 1U ? memchr(txt + 1, ' ', len - 1U) : nullptr;
+            if (sp != nullptr && len <= UINT32_MAX) {
+                const uint32_t left = (uint32_t)(sp - txt);
+                const uint32_t right = (uint32_t)(len - left - 1U);
+                if (right > 0 &&
+                    !hf_push_merge(b, (struct hf_merge_entry){
+                                          .off = off,
+                                          .left_len = left,
+                                          .right_len = right,
+                                      })) {
+                    return fail(s->error, s->error_size, "tokenizer.json: out of memory");
+                }
+            }
+        }
+        hf_skip_ws(s);
+        if (s->pos < s->len && s->p[s->pos] == ',') {
+            s->pos++;
+            continue;
+        }
+        return hf_expect(s, ']');
+    }
+}
+
+static bool hf_parse_model(struct hf_scan *s, struct hf_builder *b)
+{
+    if (!hf_expect(s, '{')) {
+        return false;
+    }
+    hf_skip_ws(s);
+    if (s->pos < s->len && s->p[s->pos] == '}') {
+        s->pos++;
+        return true;
+    }
+    struct rf_buf keybuf = {0};
+    for (;;) {
+        keybuf.length = 0;
+        size_t klen = 0;
+        if (!hf_string(s, &keybuf, nullptr, &klen) || !hf_expect(s, ':')) {
+            free(keybuf.data);
+            return false;
+        }
+        if (hf_key_eq(&keybuf, 0, klen, "vocab")) {
+            if (!hf_parse_vocab(s, b)) {
+                free(keybuf.data);
+                return false;
+            }
+        } else if (hf_key_eq(&keybuf, 0, klen, "merges")) {
+            if (!hf_parse_merges(s, b)) {
+                free(keybuf.data);
+                return false;
+            }
+        } else {
+            if (!hf_skip_value(s, 2U)) {
+                free(keybuf.data);
+                return false;
+            }
+        }
+        hf_skip_ws(s);
+        if (s->pos < s->len && s->p[s->pos] == ',') {
+            s->pos++;
+            continue;
+        }
+        free(keybuf.data);
+        return hf_expect(s, '}');
+    }
+}
+
+static bool index_hf_merges(struct rf_tokenizer *t, const struct hf_builder *b)
+{
+    const size_t n = b->merge_count;
+    t->merges = calloc(n > 0 ? n : 1U, sizeof *t->merges);
+    const size_t size = table_size(n);
+    t->merge_slots = calloc(size, sizeof *t->merge_slots);
+    if (t->merges == nullptr || t->merge_slots == nullptr) {
+        return false;
+    }
+    t->merge_mask = size - 1U;
+    for (size_t r = 0; r < n; r++) {
+        const struct hf_merge_entry *me = &b->merges[r];
+        const char *text = t->owned_pool + me->off;
+        const uint32_t left = me->left_len;
+        const uint32_t right = me->right_len;
+        size_t i = hash_pair(text, left, text + left + 1U, right) & t->merge_mask;
+        bool seen = false;
+        while (t->merge_slots[i] != 0 && !seen) {
+            const struct rf_merge *m = &t->merges[t->merge_slots[i] - 1U];
+            seen = m->left_size == left && m->right_size == right &&
+                   memcmp(m->left, text, (size_t)left + 1U + right) == 0;
+            i = (i + 1U) & t->merge_mask;
+        }
+        if (!seen) {
+            t->merges[r] = (struct rf_merge){text, left, right};
+            t->merge_slots[i] = (uint32_t)r + 1U;
+        }
+    }
+    t->merge_count = n;
+    return true;
+}
+
+bool rf_tokenizer_parse_hf(const uint8_t *json, size_t length, enum rf_pre_tokenizer pre,
+                           struct rf_tokenizer *out, char *error, size_t error_size)
+{
+    *out = (struct rf_tokenizer){0};
+    if (json == nullptr || length == 0) {
+        return fail(error, error_size, "tokenizer.json: empty input");
+    }
+    struct hf_scan s = {
+        .p = (const char *)json,
+        .len = length,
+        .pos = 0,
+        .error = error,
+        .error_size = error_size,
+    };
+    struct hf_builder b = {0};
+    struct rf_buf keybuf = {0};
+    bool ok = hf_expect(&s, '{');
+    if (ok) {
+        hf_skip_ws(&s);
+        if (s.pos < s.len && s.p[s.pos] == '}') {
+            s.pos++;
+        } else {
+            for (;;) {
+                keybuf.length = 0;
+                size_t klen = 0;
+                if (!hf_string(&s, &keybuf, nullptr, &klen) || !hf_expect(&s, ':')) {
+                    ok = false;
+                    break;
+                }
+                if (hf_key_eq(&keybuf, 0, klen, "added_tokens")) {
+                    ok = hf_parse_added_tokens(&s, &b);
+                } else if (hf_key_eq(&keybuf, 0, klen, "model")) {
+                    ok = hf_parse_model(&s, &b);
+                } else {
+                    ok = hf_skip_value(&s, 1U);
+                }
+                if (!ok) {
+                    break;
+                }
+                hf_skip_ws(&s);
+                if (s.pos < s.len && s.p[s.pos] == ',') {
+                    s.pos++;
+                    continue;
+                }
+                ok = hf_expect(&s, '}');
+                break;
+            }
+        }
+    }
+    free(keybuf.data);
+
+    if (!ok || !b.have_vocab || b.vocab_count == 0) {
+        if (ok) {
+            (void)fail(error, error_size, "tokenizer.json: missing model.vocab");
+        }
+        free(b.pool.data);
+        free(b.vocab);
+        free(b.added);
+        free(b.merges);
+        return false;
+    }
+
+    const size_t vocab_count = (size_t)b.max_id + 1U;
+    struct rf_tokenizer t = {0};
+    t.pre = pre;
+    t.owned_pool = b.pool.data;
+    b.pool.data = nullptr;
+    t.vocab.count = vocab_count;
+    t.vocab.tokens = calloc(vocab_count, sizeof *t.vocab.tokens);
+    t.owned_types = calloc(vocab_count, sizeof *t.owned_types);
+    if (t.vocab.tokens == nullptr || t.owned_types == nullptr) {
+        rf_tokenizer_free(&t);
+        free(b.vocab);
+        free(b.added);
+        free(b.merges);
+        return fail(error, error_size, "tokenizer.json: out of memory");
+    }
+    for (size_t i = 0; i < vocab_count; i++) {
+        t.owned_types[i] = 1; /* NORMAL */
+    }
+    for (size_t i = 0; i < b.vocab_count; i++) {
+        const struct hf_tok_entry *e = &b.vocab[i];
+        t.vocab.tokens[e->id] = (struct rf_gguf_string){t.owned_pool + e->off, e->len};
+        t.owned_types[e->id] = e->type;
+    }
+    for (size_t i = 0; i < b.added_count; i++) {
+        const struct hf_tok_entry *e = &b.added[i];
+        t.vocab.tokens[e->id] = (struct rf_gguf_string){t.owned_pool + e->off, e->len};
+        t.owned_types[e->id] = e->type;
+    }
+    t.types = (const uint8_t *)t.owned_types;
+    for (size_t id = 0; id < t.vocab.count; id++) {
+        const size_t n = rf_vocab_decode(&t.vocab, (int32_t)id, nullptr, 0);
+        t.longest = n > t.longest ? n : t.longest;
+    }
+    const bool indexed = index_tokens(&t) && index_hf_merges(&t, &b) && index_special(&t);
+    free(b.vocab);
+    free(b.added);
+    free(b.merges);
+    if (!indexed) {
+        rf_tokenizer_free(&t);
+        return fail(error, error_size, "tokenizer.json: out of memory");
+    }
+    *out = t;
+    return true;
+}
+
+bool rf_tokenizer_load_hf(const char *dir, enum rf_pre_tokenizer pre, struct rf_tokenizer *out,
+                          char *error, size_t error_size)
+{
+    *out = (struct rf_tokenizer){0};
+    if (dir == nullptr) {
+        return fail(error, error_size, "tokenizer.json: null directory");
+    }
+    char path[PATH_MAX];
+    const int n = snprintf(path, sizeof path, "%s/tokenizer.json", dir);
+    if (n <= 0 || (size_t)n >= sizeof path) {
+        return fail(error, error_size, "tokenizer.json: path too long");
+    }
+    uint8_t *buf = nullptr;
+    size_t len = 0;
+    if (!rf_read_file(path, &buf, &len)) {
+        return fail(error, error_size, "tokenizer.json: cannot read file");
+    }
+    const bool ok = rf_tokenizer_parse_hf(buf, len, pre, out, error, error_size);
+    free(buf);
+    return ok;
 }
 
 /* ---------------------------------------------------------------- UTF-8 */

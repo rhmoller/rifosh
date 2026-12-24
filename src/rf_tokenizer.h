@@ -54,6 +54,9 @@ struct rf_tokenizer {
     /* The most bytes of text one token stands for (its bytes, decoded): a text of n bytes is
      * at least n / longest tokens, rounded up. */
     size_t longest;
+    /* Buffers owned by tokenizers loaded from HuggingFace tokenizer.json (null for GGUF). */
+    char *owned_pool;
+    int32_t *owned_types;
 };
 
 /*
@@ -63,6 +66,18 @@ struct rf_tokenizer {
  */
 [[nodiscard]] bool rf_tokenizer_load(const struct rf_gguf *gguf, struct rf_tokenizer *out,
                                      char *error, size_t error_size);
+
+/*
+ * Parses a HuggingFace `tokenizer.json` buffer (BPE model with vocab, merges and added_tokens)
+ * using the given pre-tokenizer. Owns its decoded string/type buffers (no external lifetime).
+ */
+[[nodiscard]] bool rf_tokenizer_parse_hf(const uint8_t *json, size_t length,
+                                         enum rf_pre_tokenizer pre, struct rf_tokenizer *out,
+                                         char *error, size_t error_size);
+
+/* Loads `<dir>/tokenizer.json` via rf_tokenizer_parse_hf. */
+[[nodiscard]] bool rf_tokenizer_load_hf(const char *dir, enum rf_pre_tokenizer pre,
+                                        struct rf_tokenizer *out, char *error, size_t error_size);
 
 void rf_tokenizer_free(struct rf_tokenizer *t);
 

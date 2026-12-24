@@ -58,14 +58,21 @@ static bool open_model(struct rf_engine *e, char *error, size_t error_size)
     if (e->o.draft != nullptr && e->o.n_draft == 0) {
         e->o.n_draft = RF_MUSE_SPEC_DFLASH_N_DRAFT;
     }
-    e->gguf = &mu->m->gguf;
+    e->gguf = mu->m->is_exl3 ? nullptr : &mu->m->gguf;
     e->vocab = RF_MUSE_VOCAB;
-    if (!rf_tokenizer_load(e->gguf, &e->tokenizer, error, error_size)) {
+    if (mu->m->is_exl3) {
+        if (!rf_tokenizer_load_hf(e->o.model, RF_PRE_GPT4O, &e->tokenizer, error, error_size)) {
+            return false;
+        }
+    } else if (!rf_tokenizer_load(e->gguf, &e->tokenizer, error, error_size)) {
         return false;
     }
     if (!rf_chat_specials_load(RF_CHAT_MUSE, &e->tokenizer, &e->specials, &e->eos,
                                &e->reply_header)) {
         return rf_engine_fail(error, error_size, "the model's chat tokens are missing");
+    }
+    if (mu->m->is_exl3 && mu->m->eos_token_id >= 0) {
+        e->eos = mu->m->eos_token_id;
     }
     const bool drafter = mu->m->dflash != nullptr;
     const struct rf_muse_forward_options fo = {

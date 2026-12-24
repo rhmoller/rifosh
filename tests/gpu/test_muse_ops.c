@@ -349,6 +349,51 @@ RF_TEST(qk_norm_rope_and_gate_and_post_pre_and_softcap)
         RF_CHECK_NEAR(from_f16(got_kc[(size_t)slot * 256 + 128]), kr0, 3e-3, 3e-3);
     }
 
+    /* Verify NeoX split-half RoPE (pairs (p, p+64)) on Q head 0 and ring slot for K head 1. */
+    struct rf_muse_qk_rope_args qa_neox = qa;
+    qa_neox.neox_rope = true;
+    RF_REQUIRE(rf_muse_qk_norm_rope(&qa_neox, nullptr) == hipSuccess);
+    RF_REQUIRE(hipDeviceSynchronize() == hipSuccess);
+    RF_REQUIRE(hipMemcpy(got_q32, dq32, (size_t)tokens * 4096 * sizeof *got_q32,
+                         hipMemcpyDeviceToHost) == hipSuccess);
+    RF_REQUIRE(hipMemcpy(got_kc, dkc, (size_t)ring_cap * 256 * sizeof *got_kc,
+                         hipMemcpyDeviceToHost) == hipSuccess);
+    for (uint32_t t = 0; t < tokens; t++) {
+        const float *src = hq + (size_t)t * 4096;
+        double ss = 0.0;
+        for (size_t i = 0; i < 128; i++) {
+            ss += (double)src[i] * (double)src[i];
+        }
+        const float inv = 1.0f / sqrtf((float)(ss / 128.0) + eps);
+        for (size_t p = 0; p < 64; p++) {
+            const float a = src[p] * inv * qnw[p];
+            const float b = src[p + 64] * inv * qnw[p + 64];
+            const float ang = (float)(pos0 + t) * powf(theta, -2.0f * (float)p / 128.0f);
+            const float r0 = a * cosf(ang) - b * sinf(ang);
+            const float r1 = a * sinf(ang) + b * cosf(ang);
+            RF_CHECK_NEAR(got_q32[(size_t)t * 4096 + p], r0, 1e-4, 1e-4);
+            RF_CHECK_NEAR(got_q32[(size_t)t * 4096 + p + 64], r1, 1e-4, 1e-4);
+        }
+        const uint32_t slot = (pos0 + t) % ring_cap;
+        const float *ks = hk + (size_t)t * 256 + 128;
+        double kss = 0.0;
+        for (size_t i = 0; i < 128; i++) {
+            kss += (double)ks[i] * (double)ks[i];
+        }
+        const float kinv = 1.0f / sqrtf((float)(kss / 128.0) + eps);
+        const float ka = ks[0] * kinv;
+        const float kb = ks[64] * kinv;
+        const float kang = (float)(pos0 + t);
+        const float kr0 = ka * cosf(kang) - kb * sinf(kang);
+        RF_CHECK_NEAR(from_f16(got_kc[(size_t)slot * 256 + 128]), kr0, 3e-3, 3e-3);
+    }
+
+    /* Restore NORM RoPE q32 for the attention gate check below. */
+    RF_REQUIRE(rf_muse_qk_norm_rope(&qa, nullptr) == hipSuccess);
+    RF_REQUIRE(hipDeviceSynchronize() == hipSuccess);
+    RF_REQUIRE(hipMemcpy(got_q32, dq32, (size_t)tokens * 4096 * sizeof *got_q32,
+                         hipMemcpyDeviceToHost) == hipSuccess);
+
     /* Attention gate */
     float *dy = nullptr;
     uint16_t *dy16 = nullptr;

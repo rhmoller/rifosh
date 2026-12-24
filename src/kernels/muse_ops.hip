@@ -38,12 +38,17 @@ __global__ __launch_bounds__(wave) void qk_norm_rope_kernel(rf_muse_qk_rope_args
                             : a.k + (static_cast<size_t>(tok) * n_kv + h) * hd;
     const float *nw = is_q ? a.q_norm : a.k_norm;
 
-    // Load 4 elements = 2 adjacent pairs: (x0, x1) at (4*lane, 4*lane+1) and (x2, x3) at (+2, +3)
-    const unsigned i0 = 4U * lane;
-    const float x0 = src[i0 + 0U];
-    const float x1 = src[i0 + 1U];
-    const float x2 = src[i0 + 2U];
-    const float x3 = src[i0 + 3U];
+    // Load 4 elements = 2 rotation pairs:
+    //   NORM (GGUF): adjacent pairs (4*lane, 4*lane+1) and (4*lane+2, 4*lane+3)
+    //   NeoX (HF):   split-half pairs (2*lane, 2*lane+64) and (2*lane+1, 2*lane+65)
+    const unsigned i0 = a.neox_rope ? 2U * lane : 4U * lane;
+    const unsigned i1 = a.neox_rope ? 2U * lane + 64U : 4U * lane + 1U;
+    const unsigned i2 = a.neox_rope ? 2U * lane + 1U : 4U * lane + 2U;
+    const unsigned i3 = a.neox_rope ? 2U * lane + 65U : 4U * lane + 3U;
+    const float x0 = src[i0];
+    const float x1 = src[i1];
+    const float x2 = src[i2];
+    const float x3 = src[i3];
 
     pair_sum sq[1] = {{}};
     sq[0] = add_square(sq[0], x0);
@@ -53,10 +58,10 @@ __global__ __launch_bounds__(wave) void qk_norm_rope_kernel(rf_muse_qk_rope_args
     wave_sum_each(sq);
     const float inv = rsqrtf(divide(sq[0], static_cast<float>(hd)) + a.eps);
 
-    float y0 = x0 * inv * nw[i0 + 0U];
-    float y1 = x1 * inv * nw[i0 + 1U];
-    float y2 = x2 * inv * nw[i0 + 2U];
-    float y3 = x3 * inv * nw[i0 + 3U];
+    float y0 = x0 * inv * nw[i0];
+    float y1 = x1 * inv * nw[i1];
+    float y2 = x2 * inv * nw[i2];
+    float y3 = x3 * inv * nw[i3];
 
     if (a.rope_theta > 0.0f) {
         const float p_f = static_cast<float>(pos);
@@ -80,42 +85,42 @@ __global__ __launch_bounds__(wave) void qk_norm_rope_kernel(rf_muse_qk_rope_args
     }
 
     if (is_q) {
-        const size_t off = (static_cast<size_t>(tok) * n_q + h) * hd + i0;
+        const size_t base = (static_cast<size_t>(tok) * n_q + h) * hd;
         if (a.q_f32 != nullptr) {
-            a.q_f32[off + 0U] = y0;
-            a.q_f32[off + 1U] = y1;
-            a.q_f32[off + 2U] = y2;
-            a.q_f32[off + 3U] = y3;
+            a.q_f32[base + i0] = y0;
+            a.q_f32[base + i1] = y1;
+            a.q_f32[base + i2] = y2;
+            a.q_f32[base + i3] = y3;
         }
         if (a.q16 != nullptr) {
-            auto *dst16 = reinterpret_cast<_Float16 *>(a.q16) + off;
-            dst16[0] = static_cast<_Float16>(y0 * a.attn_scale);
-            dst16[1] = static_cast<_Float16>(y1 * a.attn_scale);
-            dst16[2] = static_cast<_Float16>(y2 * a.attn_scale);
-            dst16[3] = static_cast<_Float16>(y3 * a.attn_scale);
+            auto *dst16 = reinterpret_cast<_Float16 *>(a.q16) + base;
+            dst16[i0] = static_cast<_Float16>(y0 * a.attn_scale);
+            dst16[i1] = static_cast<_Float16>(y1 * a.attn_scale);
+            dst16[i2] = static_cast<_Float16>(y2 * a.attn_scale);
+            dst16[i3] = static_cast<_Float16>(y3 * a.attn_scale);
         }
     } else {
+        const size_t kbase = (static_cast<size_t>(tok) * n_kv + h) * hd;
         if (a.k_f32 != nullptr) {
-            const size_t off = (static_cast<size_t>(tok) * n_kv + h) * hd + i0;
-            a.k_f32[off + 0U] = y0;
-            a.k_f32[off + 1U] = y1;
-            a.k_f32[off + 2U] = y2;
-            a.k_f32[off + 3U] = y3;
+            a.k_f32[kbase + i0] = y0;
+            a.k_f32[kbase + i1] = y1;
+            a.k_f32[kbase + i2] = y2;
+            a.k_f32[kbase + i3] = y3;
         }
         const uint32_t slot = a.ring_cap > 0U ? pos % a.ring_cap : pos;
-        const size_t coff = (static_cast<size_t>(slot) * n_kv + h) * hd + i0;
-        auto *kd = reinterpret_cast<_Float16 *>(a.k_cache) + coff;
-        kd[0] = static_cast<_Float16>(y0);
-        kd[1] = static_cast<_Float16>(y1);
-        kd[2] = static_cast<_Float16>(y2);
-        kd[3] = static_cast<_Float16>(y3);
+        const size_t cbase = (static_cast<size_t>(slot) * n_kv + h) * hd;
+        auto *kd = reinterpret_cast<_Float16 *>(a.k_cache) + cbase;
+        kd[i0] = static_cast<_Float16>(y0);
+        kd[i1] = static_cast<_Float16>(y1);
+        kd[i2] = static_cast<_Float16>(y2);
+        kd[i3] = static_cast<_Float16>(y3);
 
-        const float *vs = a.v + (static_cast<size_t>(tok) * n_kv + h) * hd + i0;
-        auto *vd = reinterpret_cast<_Float16 *>(a.v_cache) + coff;
-        vd[0] = static_cast<_Float16>(vs[0]);
-        vd[1] = static_cast<_Float16>(vs[1]);
-        vd[2] = static_cast<_Float16>(vs[2]);
-        vd[3] = static_cast<_Float16>(vs[3]);
+        const float *vs = a.v + kbase;
+        auto *vd = reinterpret_cast<_Float16 *>(a.v_cache) + cbase;
+        vd[i0] = static_cast<_Float16>(vs[i0]);
+        vd[i1] = static_cast<_Float16>(vs[i1]);
+        vd[i2] = static_cast<_Float16>(vs[i2]);
+        vd[i3] = static_cast<_Float16>(vs[i3]);
     }
 }
 

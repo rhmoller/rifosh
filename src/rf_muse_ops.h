@@ -60,8 +60,9 @@ struct rf_muse_qk_rope_args {
     uint32_t pos0;
     uint32_t ring_cap; /* 0: linear Global KV; >0: SWA ring capacity */
     float eps;         /* f_norm_rms_eps */
-    float rope_theta;  /* >0: NORM RoPE (SWA); <=0: NoPE (Global) */
+    float rope_theta;  /* >0: RoPE (SWA); <=0: NoPE (Global) */
     float attn_scale;  /* 1 / sqrt(128) folded into q16 */
+    bool neox_rope;    /* false: interleaved NORM (GGUF); true: split-half NeoX (HF EXL3) */
 };
 
 [[nodiscard]] hipError_t rf_muse_qk_norm_rope(const struct rf_muse_qk_rope_args *args,

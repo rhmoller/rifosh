@@ -13,7 +13,9 @@
  * is gathered on the host.
  */
 
+#include "rf_exl3.h"
 #include "rf_gguf.h"
+#include "rf_safetensors.h"
 #include "rf_weight.h"
 
 #include <stddef.h>
@@ -35,10 +37,12 @@ enum {
     RF_MUSE_SWA_LAYERS = RF_MUSE_LAYERS - RF_MUSE_GLOBAL_LAYERS, /* 39 */
 };
 
-/* A linear weight matrix plus its optional per-tensor scalar scale (1.0f if absent). */
+/* A linear weight matrix (GGUF block-quantized or HF EXL3) plus optional scalar scale. */
 struct rf_muse_weight {
     struct rf_weight w;
     float scale;
+    struct rf_exl3_weight exl3;
+    bool is_exl3;
 };
 
 struct rf_muse_layer {
@@ -66,6 +70,10 @@ struct rf_muse_dflash;
 
 struct rf_muse_model {
     struct rf_gguf gguf;
+    struct rf_safetensors st;
+    bool is_exl3;
+    bool neox_rope;
+    int32_t eos_token_id;
     uint8_t *device;
     size_t device_size;
 

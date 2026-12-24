@@ -8,6 +8,7 @@
 #include "rf_gguf.h"
 #include "rf_image.h"
 #include "rf_kvcache.h"
+#include "rf_safetensors.h"
 #include "rf_spec.h"
 #include "rf_tokenizer.h"
 #include "rf_video.h"
@@ -54,10 +55,23 @@ static void list_models(const struct rf_engine_model *const *models, char *out, 
     out[at] = '\0';
 }
 
-/* The family that runs the file at path, or null with a message. */
+/* The family that runs the file (GGUF) or directory (HF EXL3) at path, or null with a message. */
 static const struct rf_engine_model *model_of(const struct rf_engine_model *const *models,
                                               const char *path, char *error, size_t error_size)
 {
+    if (rf_st_is_model_dir(path)) {
+        char arch[64] = {0};
+        if (!rf_st_probe_architecture(path, arch, sizeof arch, error, error_size)) {
+            return nullptr;
+        }
+        const struct rf_engine_model *model = model_named(models, arch, strlen(arch));
+        if (model == nullptr) {
+            char runs[256];
+            list_models(models, runs, sizeof runs);
+            (void)snprintf(error, error_size, "architecture %s: rifosh runs %s", arch, runs);
+        }
+        return model;
+    }
     struct rf_gguf gguf;
     if (!rf_gguf_open(path, &gguf, error, error_size)) {
         return nullptr;
@@ -125,7 +139,7 @@ bool rf_engine_open(const struct rf_engine_model *const *families,
         e->vision && e->model->encode_video_pair != nullptr && e->video_template != RF_VIDEO_NONE;
     e->state_io = e->model->save_state != nullptr && e->model->load_state != nullptr;
     uint64_t eos = 0;
-    if (rf_gguf_get_uint(e->gguf, "tokenizer.ggml.eos_token_id", &eos)) {
+    if (e->gguf != nullptr && rf_gguf_get_uint(e->gguf, "tokenizer.ggml.eos_token_id", &eos)) {
         e->eos = (int32_t)eos;
     }
     return true;

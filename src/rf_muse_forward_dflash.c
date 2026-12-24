@@ -15,6 +15,7 @@
 #include "rf_dense_ops.h"
 #include "rf_dflash_ops.h"
 #include "rf_dflash_walk.h"
+#include "rf_exl3_ops.h"
 #include "rf_gpu.h"
 #include "rf_kernels.h"
 #include "rf_muse.h"
@@ -307,15 +308,47 @@ static void df_project_head(struct rf_muse_forward *f, const float *draft_h, uin
     const struct rf_muse_dflash *d = f->m->dflash;
     struct muse_dflash_scratch *s = &f->s.df;
     const struct muse_sequence *q = f->sq;
-    const uint32_t *head_ids = nullptr;
-    if (use_pruned) {
-        MUSE_LAUNCH(f,
-                    hipMemcpyAsync(s->row_ids, q->active_ids, (size_t)vocab_rows * sizeof(uint32_t),
-                                   hipMemcpyHostToDevice, f->stream));
-        head_ids = s->row_ids;
+    if (use_pruned && f->m->output.is_exl3) {
+        const uint32_t max_blocks = f->m->output.exl3.n_pad / 128U;
+        int32_t blk_slot[2048];
+        for (uint32_t b = 0; b < max_blocks; b++) {
+            blk_slot[b] = -1;
+        }
+        uint32_t n_blocks = 0;
+        for (uint32_t i = 0; i < vocab_rows; i++) {
+            const uint32_t row = q->active_ids[i];
+            const uint32_t blk = row >> 7U;
+            if (blk_slot[blk] < 0) {
+                blk_slot[blk] = (int32_t)n_blocks;
+                s->exl3_block_ids_host[n_blocks++] = blk;
+            }
+            s->exl3_pos_map_host[i] = (uint32_t)blk_slot[blk] * 128U + (row & 127U);
+        }
+        MUSE_LAUNCH(f, hipMemcpyAsync(s->exl3_block_ids, s->exl3_block_ids_host,
+                                      (size_t)n_blocks * sizeof(uint32_t), hipMemcpyHostToDevice,
+                                      f->stream));
+        MUSE_LAUNCH(f, hipMemcpyAsync(s->exl3_pos_map, s->exl3_pos_map_host,
+                                      (size_t)vocab_rows * sizeof(uint32_t), hipMemcpyHostToDevice,
+                                      f->stream));
+        MUSE_LAUNCH(f, rf_exl3_had128_in(draft_h, nullptr, MUSE_HIDDEN, f->m->output.exl3.suh,
+                                         MUSE_HIDDEN, n_draft, f->s.exl3_xh, f->stream));
+        MUSE_LAUNCH(f, rf_exl3_linear(&f->m->output.exl3, f->s.exl3_xh, n_draft, s->exl3_block_y,
+                                      (size_t)n_blocks * 128U, s->exl3_block_ids, n_blocks, true,
+                                      f->stream));
+        MUSE_LAUNCH(f, rf_exl3_gather_rows(s->exl3_block_y, (size_t)n_blocks * 128U,
+                                           s->exl3_pos_map, vocab_rows, n_draft, f->s.out_logits,
+                                           vocab_rows, f->stream));
+    } else {
+        const uint32_t *head_ids = nullptr;
+        if (use_pruned) {
+            MUSE_LAUNCH(
+                f, hipMemcpyAsync(s->row_ids, q->active_ids, (size_t)vocab_rows * sizeof(uint32_t),
+                                  hipMemcpyHostToDevice, f->stream));
+            head_ids = s->row_ids;
+        }
+        df_linear(f, &f->m->output, draft_h, nullptr, n_draft, f->s.out_logits, head_ids,
+                  vocab_rows);
     }
-
-    df_linear(f, &f->m->output, draft_h, nullptr, n_draft, f->s.out_logits, head_ids, vocab_rows);
     if (d->logit_scale != 0.0f || (d->final_logit_softcap > 0.0f && !d->softcap_post)) {
         const float sc = d->logit_scale != 0.0f ? d->logit_scale : 1.0f;
         const float cap = d->softcap_post ? 0.0f : d->final_logit_softcap;
