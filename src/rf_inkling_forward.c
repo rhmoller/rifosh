@@ -1,6 +1,8 @@
 #include "rf_inkling_forward.h"
 
 #include "rf_carver.h"
+#include "rf_exl3.h"
+#include "rf_exl3_ops.h"
 #include "rf_linear.h"
 
 #include "rf_gpu.h"
@@ -245,6 +247,18 @@ static void gemm(struct rf_inkling_forward *f, const struct rf_weight *w, const 
                  float *y)
 {
     LAUNCH(f, rf_linear_f16(w, x16, f->n, y, f->stream));
+}
+
+/* y = W x for an EXL3 dense weight on f->n tokens (y rows apart). */
+static void exl3_linear_run(struct rf_inkling_forward *f, const struct rf_exl3_weight *w,
+                            struct view x, float *y)
+{
+    uint16_t *xh = (uint16_t *)(void *)scratch(f, ((size_t)f->n * w->k + 1U) / 2U);
+    const bool use_f16 = x.p16 != nullptr;
+    LAUNCH(f, rf_exl3_had128_in(use_f16 ? nullptr : x.p, use_f16 ? x.p16 : nullptr,
+                                use_f16 ? w->k : x.stride, w->suh, w->k, f->n, xh, f->stream));
+    const bool inv = (f->o.features || f->o.batch_invariant) && f->n <= RF_BATCH_MAX;
+    LAUNCH(f, rf_exl3_linear(w, xh, f->n, y, w->rows, nullptr, 0, inv, f->stream));
 }
 
 /* y = W x for each token of the batch (y rows apart), the input rounded as llama.cpp rounds
@@ -834,20 +848,35 @@ static float *attention(struct rf_inkling_forward *f, const struct rf_inkling_la
     float *gate = scratch(f, n * RF_INKLING_Q_WIDTH);
     float *k_taps = nullptr;
     float *v_taps = nullptr;
-    struct projections p = {0};
-    project(f, &p, &layer->q, normed[0], q);
-    project(f, &p, &layer->rel, normed[0], rel);
-    project(f, &p, &layer->sink, normed[0], sink);
-    project(f, &p, &layer->gate, normed[0], gate);
-    project(f, &p, &layer->k, normed[1], k);
-    project(f, &p, &layer->v, normed[2], v);
-    if (layer->global) {
-        k_taps = scratch(f, n * RF_INKLING_CONV * RF_INKLING_HEADS_KV);
-        v_taps = scratch(f, n * RF_INKLING_CONV * RF_INKLING_HEADS_KV);
-        project(f, &p, &layer->k_conv_proj, normed[1], k_taps);
-        project(f, &p, &layer->v_conv_proj, normed[2], v_taps);
+    if (f->m->is_exl3) {
+        exl3_linear_run(f, &layer->exl3_q, normed[0], q);
+        exl3_linear_run(f, &layer->exl3_rel, normed[0], rel);
+        matvec(f, &layer->sink, normed[0], sink);
+        exl3_linear_run(f, &layer->exl3_gate, normed[0], gate);
+        exl3_linear_run(f, &layer->exl3_k, normed[1], k);
+        exl3_linear_run(f, &layer->exl3_v, normed[2], v);
+        if (layer->global) {
+            k_taps = scratch(f, n * RF_INKLING_CONV * RF_INKLING_HEADS_KV);
+            v_taps = scratch(f, n * RF_INKLING_CONV * RF_INKLING_HEADS_KV);
+            matvec(f, &layer->k_conv_proj, normed[1], k_taps);
+            matvec(f, &layer->v_conv_proj, normed[2], v_taps);
+        }
+    } else {
+        struct projections p = {0};
+        project(f, &p, &layer->q, normed[0], q);
+        project(f, &p, &layer->rel, normed[0], rel);
+        project(f, &p, &layer->sink, normed[0], sink);
+        project(f, &p, &layer->gate, normed[0], gate);
+        project(f, &p, &layer->k, normed[1], k);
+        project(f, &p, &layer->v, normed[2], v);
+        if (layer->global) {
+            k_taps = scratch(f, n * RF_INKLING_CONV * RF_INKLING_HEADS_KV);
+            v_taps = scratch(f, n * RF_INKLING_CONV * RF_INKLING_HEADS_KV);
+            project(f, &p, &layer->k_conv_proj, normed[1], k_taps);
+            project(f, &p, &layer->v_conv_proj, normed[2], v_taps);
+        }
+        project_run(f, &p);
     }
-    project_run(f, &p);
 
     float *kqv = scratch(f, n * RF_INKLING_Q_WIDTH);
     const struct attention_io io = {.q = q,
@@ -872,7 +901,8 @@ static float *attention(struct rf_inkling_forward *f, const struct rf_inkling_la
     if (whole) {
         prep_whole(f, layer, slot, io);
         struct rf_inkling_attention_args args = attention_args(f, layer, slot, 0, f->n, io, false);
-        if (f->o.trace == nullptr && !f->o.llama_rounding && gemm_type(f, &layer->out)) {
+        if (f->o.trace == nullptr && !f->o.llama_rounding &&
+            (f->m->is_exl3 || gemm_type(f, &layer->out))) {
             gated16 = (uint16_t *)(void *)scratch(f, n * RF_INKLING_Q_WIDTH / 2);
             args.out = nullptr;
             args.gated = nullptr;
@@ -886,7 +916,10 @@ static float *attention(struct rf_inkling_forward *f, const struct rf_inkling_la
     }
     /* The output projection; its convolution is the caller's, fused with the add after it. */
     float *out = scratch(f, n * RF_INKLING_HIDDEN);
-    if (gated16 != nullptr) {
+    if (f->m->is_exl3) {
+        const struct view gv = {.p = gate, .stride = RF_INKLING_Q_WIDTH, .p16 = gated16};
+        exl3_linear_run(f, &layer->exl3_out, gv, out);
+    } else if (gated16 != nullptr) {
         gemm(f, &layer->out, gated16, out);
     } else {
         matvec(f, &layer->out, (struct view){.p = gate, .stride = RF_INKLING_Q_WIDTH}, out);
@@ -932,6 +965,46 @@ static void experts_tile(struct rf_inkling_forward *f, const struct rf_inkling_l
     float *norm = scratch(f, (size_t)n * RF_INKLING_EXPERTS_USED);
     const size_t situ_count = (size_t)n * RF_INKLING_EXPERTS_USED * RF_INKLING_EXPERT_FF;
     const uint32_t picks = n * RF_INKLING_EXPERTS_USED;
+    if (m->is_exl3) {
+        const bool use_groups = n > 1 || f->o.features || f->o.batch_invariant;
+        const struct rf_inkling_router_f32_args rargs =
+            router_args(f, layer, x, n, logits, norm, use_groups ? f->groups : nullptr);
+        LAUNCH(f, rf_inkling_router_f32(&rargs, f->stream));
+
+        uint16_t *xh_g =
+            (uint16_t *)(void *)scratch(f, ((size_t)picks * RF_INKLING_HIDDEN + 1U) / 2U);
+        uint16_t *xh_u =
+            (uint16_t *)(void *)scratch(f, ((size_t)picks * RF_INKLING_HIDDEN + 1U) / 2U);
+        float *gate = scratch(f, situ_count);
+        float *up = scratch(f, situ_count);
+        uint16_t *xh_d =
+            (uint16_t *)(void *)scratch(f, ((size_t)picks * RF_INKLING_EXPERT_FF + 1U) / 2U);
+        float *picked = scratch(f, (size_t)picks * RF_INKLING_HIDDEN);
+
+        LAUNCH(f, rf_exl3_moe_had128_in(x, nullptr, RF_INKLING_HIDDEN, layer->exl3_moe_gate.suh,
+                                        f->ids, RF_INKLING_HIDDEN, picks, RF_INKLING_EXPERTS_USED,
+                                        xh_g, f->stream));
+        LAUNCH(f, rf_exl3_moe_had128_in(x, nullptr, RF_INKLING_HIDDEN, layer->exl3_moe_up.suh,
+                                        f->ids, RF_INKLING_HIDDEN, picks, RF_INKLING_EXPERTS_USED,
+                                        xh_u, f->stream));
+        const struct rf_moe_groups *grp = use_groups ? f->groups : nullptr;
+        LAUNCH(f, rf_exl3_moe_matvec(&layer->exl3_moe_gate, xh_g, f->ids, grp, picks, gate,
+                                     f->stream));
+        LAUNCH(f,
+               rf_exl3_moe_matvec(&layer->exl3_moe_up, xh_u, f->ids, grp, picks, up, f->stream));
+        LAUNCH(f, rf_exl3_moe_swiglu_had128_in(gate, up, m->situ_beta, m->situ_linear_beta,
+                                               layer->exl3_moe_down.suh, f->ids,
+                                               RF_INKLING_EXPERT_FF, picks, xh_d, f->stream));
+        LAUNCH(f, rf_exl3_moe_matvec(&layer->exl3_moe_down, xh_d, f->ids, grp, picks, picked,
+                                     f->stream));
+        if (deferred != nullptr) {
+            *deferred = picked;
+            return;
+        }
+        LAUNCH(f, rf_moe_weighted_sum(picked, f->expert_weights, RF_INKLING_EXPERTS_USED,
+                                      RF_INKLING_HIDDEN, n, out, f->stream));
+        return;
+    }
     const bool grouped = n > 1; /* one token: the tuned one-token kernels */
     const bool q8 = layer->down.type == RF_Q8_0;
     if (n == 1 && f->o.trace == nullptr && layer->router.type == RF_F32 && !f->o.llama_rounding &&
@@ -1032,6 +1105,41 @@ static void experts_prefill(struct rf_inkling_forward *f, const struct rf_inklin
     LAUNCH(f, rf_inkling_router_f32(&args, f->stream));
     const uint32_t picks = n * RF_INKLING_EXPERTS_USED;
     LAUNCH(f, rf_moe_sort(f->ids, picks, RF_INKLING_EXPERTS, f->sorted, f->stream));
+    if (m->is_exl3) {
+        const size_t situ_count = (size_t)picks * RF_INKLING_EXPERT_FF;
+        uint32_t max_tiles = picks / RF_MOE_TILE + RF_INKLING_EXPERTS;
+        if (max_tiles > RF_MOE_MAX_TILES) {
+            max_tiles = RF_MOE_MAX_TILES;
+        }
+        uint16_t *xh_g =
+            (uint16_t *)(void *)scratch(f, ((size_t)picks * RF_INKLING_HIDDEN + 1U) / 2U);
+        uint16_t *xh_u =
+            (uint16_t *)(void *)scratch(f, ((size_t)picks * RF_INKLING_HIDDEN + 1U) / 2U);
+        float *gate = scratch(f, situ_count);
+        float *up = scratch(f, situ_count);
+        uint16_t *xh_d =
+            (uint16_t *)(void *)scratch(f, ((size_t)picks * RF_INKLING_EXPERT_FF + 1U) / 2U);
+        float *picked = scratch(f, (size_t)picks * RF_INKLING_HIDDEN);
+
+        LAUNCH(f, rf_exl3_moe_had128_in(x16 != nullptr ? nullptr : x, x16, RF_INKLING_HIDDEN,
+                                        layer->exl3_moe_gate.suh, f->ids, RF_INKLING_HIDDEN, picks,
+                                        RF_INKLING_EXPERTS_USED, xh_g, f->stream));
+        LAUNCH(f, rf_exl3_moe_had128_in(x16 != nullptr ? nullptr : x, x16, RF_INKLING_HIDDEN,
+                                        layer->exl3_moe_up.suh, f->ids, RF_INKLING_HIDDEN, picks,
+                                        RF_INKLING_EXPERTS_USED, xh_u, f->stream));
+        LAUNCH(f, rf_exl3_moe_gemm(&layer->exl3_moe_gate, xh_g, f->sorted, max_tiles, gate,
+                                   f->stream));
+        LAUNCH(f,
+               rf_exl3_moe_gemm(&layer->exl3_moe_up, xh_u, f->sorted, max_tiles, up, f->stream));
+        LAUNCH(f, rf_exl3_moe_swiglu_had128_in(gate, up, m->situ_beta, m->situ_linear_beta,
+                                               layer->exl3_moe_down.suh, f->ids,
+                                               RF_INKLING_EXPERT_FF, picks, xh_d, f->stream));
+        LAUNCH(f, rf_exl3_moe_gemm(&layer->exl3_moe_down, xh_d, f->sorted, max_tiles, picked,
+                                   f->stream));
+        LAUNCH(f, rf_moe_weighted_sum(picked, f->expert_weights, RF_INKLING_EXPERTS_USED,
+                                      RF_INKLING_HIDDEN, n, out, f->stream));
+        return;
+    }
     struct view in = dense(x);
     if (f->o.llama_rounding) {
         in = round_view(f, RF_Q4_K, in, RF_INKLING_HIDDEN);
@@ -1211,10 +1319,23 @@ static float tau_at(const struct rf_inkling_model *m, uint32_t pos)
 static const float *embed(struct rf_inkling_forward *f, const int32_t *tokens, uint32_t n)
 {
     float *x = scratch(f, (size_t)n * RF_INKLING_HIDDEN);
-    for (uint32_t t = 0; t < n && f->ok; t++) {
-        if (!rf_dequantize_row(RF_Q4_K, f->m->token_embd, (size_t)tokens[t], RF_INKLING_HIDDEN,
-                               f->embd[t])) {
-            f->ok = false;
+    if (f->m->is_exl3) {
+        const size_t row_u16 =
+            (size_t)((RF_INKLING_HIDDEN + RF_EXL3_EMBED_GROUP - 1U) / RF_EXL3_EMBED_GROUP) *
+            (1U + 16U * f->m->exl3_embd_bits);
+        for (uint32_t t = 0; t < n && f->ok; t++) {
+            if (!rf_exl3_dequant_embed_row(f->m->exl3_embd + (size_t)tokens[t] * row_u16,
+                                           RF_INKLING_HIDDEN, f->m->exl3_embd_bits,
+                                           f->m->exl3_embd_signs, f->embd[t])) {
+                f->ok = false;
+            }
+        }
+    } else {
+        for (uint32_t t = 0; t < n && f->ok; t++) {
+            if (!rf_dequantize_row(RF_Q4_K, f->m->token_embd, (size_t)tokens[t], RF_INKLING_HIDDEN,
+                                   f->embd[t])) {
+                f->ok = false;
+            }
         }
     }
     LAUNCH(f, hipMemcpyAsync(x, f->embd, (size_t)n * sizeof f->embd[0], hipMemcpyHostToDevice,
@@ -1373,7 +1494,12 @@ static bool run(struct rf_inkling_forward *f, const int32_t *tokens, const float
     trace(f, "result_norm", -1, h, RF_INKLING_HIDDEN);
     if (logits != nullptr || argmax != nullptr) {
         f->n = n_out; /* the output of the last n_out tokens only */
-        matvec(f, &m->output, dense(h + (size_t)(n - n_out) * RF_INKLING_HIDDEN), f->logits);
+        const struct view hv = dense(h + (size_t)(n - n_out) * RF_INKLING_HIDDEN);
+        if (m->is_exl3) {
+            exl3_linear_run(f, &m->exl3_output, hv, f->logits);
+        } else {
+            matvec(f, &m->output, hv, f->logits);
+        }
         LAUNCH(f,
                rf_softcap(f->logits, n_out * RF_INKLING_VOCAB_PADDED, m->logit_softcap, f->stream));
         /* per token RF_INKLING_VOCAB_PADDED values, the padding included */

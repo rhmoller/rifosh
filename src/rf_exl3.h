@@ -36,6 +36,7 @@ enum {
     RF_EXL3_HAD_SIZE = 128,
     RF_EXL3_TILE_DIM = 16,
     RF_EXL3_TILE_WEIGHTS = 256,
+    RF_EXL3_EMBED_GROUP = 256,
 };
 
 enum rf_exl3_cb : uint8_t {
@@ -53,6 +54,21 @@ struct rf_exl3_weight {
     uint32_t rows;           /* logical output dim, 1 <= rows <= n_pad */
     uint8_t bits;            /* 1..8 */
     bool half_bit;           /* true for 1.5, 2.5, 3.5 (MUL1 only) */
+    enum rf_exl3_cb cb;
+};
+
+/* Contiguous stacked expert EXL3 weights for MoE layers (device pointers). */
+struct rf_exl3_moe_weights {
+    const uint16_t *trellis;   /* [n_experts, trellis_stride_u16] */
+    const uint16_t *suh;       /* [n_experts, k] F16 */
+    const uint16_t *svh;       /* [n_experts, n_pad] F16 */
+    size_t trellis_stride_u16; /* (k/16) * (n_pad/16) * tile_u16 */
+    uint32_t n_experts;
+    uint32_t k;     /* positive multiple of 128 */
+    uint32_t n_pad; /* positive multiple of 128 */
+    uint32_t rows;  /* 1 <= rows <= n_pad */
+    uint8_t bits;   /* 1..8 */
+    bool half_bit;  /* true for 1.5, 2.5, 3.5 (MUL1 only) */
     enum rf_exl3_cb cb;
 };
 
@@ -97,6 +113,25 @@ void rf_exl3_had128(const float *x, const uint16_t *pre_scale, const uint16_t *p
  */
 [[nodiscard]] bool rf_exl3_matvec_ref(const struct rf_exl3_weight *w, const float *x, float *y,
                                       double *magnitude);
+
+/*
+ * Decodes one tail-biting EXL3 mul1 trellis ring (ngram_codec.py):
+ *   packed: (1 + dim * bits / 16) uint16 words (word 0 = F16 scale, rest = ring bitstream).
+ *   dim: ring width (positive multiple of 16, <= 256; power of 2 when signs != nullptr).
+ *   bits: integer bitrate 1..8.
+ *   signs: optional float[dim]; if non-null, applies orthonormal H_dim then multiplies by signs.
+ *   bias: optional float[dim]; if non-null, adds bias after scaling/rotation.
+ */
+[[nodiscard]] bool rf_exl3_dequant_ring(const uint16_t *packed, uint32_t dim, uint8_t bits,
+                                        const float *signs, const float *bias, float *out);
+
+/*
+ * Decodes one quantized EXL3 token embedding row (`embed.trellis` + `embed.signs`):
+ *   groups = ceil(hidden / 256), each group is a 256-wide ring of (1 + 16 * bits) uint16 words,
+ *   signs is float[groups * 256], writes `hidden` floats to `out`.
+ */
+[[nodiscard]] bool rf_exl3_dequant_embed_row(const uint16_t *row_packed, uint32_t hidden,
+                                             uint8_t bits, const float *signs, float *out);
 
 #ifdef __cplusplus
 }

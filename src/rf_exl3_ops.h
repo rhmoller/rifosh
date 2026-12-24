@@ -18,6 +18,7 @@
  */
 
 #include "rf_exl3.h"
+#include "rf_kernels.h"
 
 #include <hip/hip_runtime_api.h>
 
@@ -64,6 +65,38 @@ extern "C" {
                                              const uint32_t *pos_map, uint32_t n_rows,
                                              uint32_t tokens, float *out, size_t out_stride,
                                              hipStream_t stream);
+
+/*
+ * MoE EXL3 kernels (src/kernels/exl3_moe.hip):
+ *
+ * - rf_exl3_moe_had128_in: per-pick input H_128(x[p / per_row] * suh[ids[p]]) / sqrt(128) -> FP16.
+ * - rf_exl3_moe_swiglu_had128_in: fused SwiGLU (or Inkling softcapped SITU when gate_cap > 0) +
+ *   down_proj input H_128(act * down_suh[ids[p]]) / sqrt(128) -> FP16.
+ * - rf_exl3_moe_matvec: decode (groups == nullptr) and grouped batch (groups != nullptr, up to
+ *   RF_MOE_MAX_PICKS picks, bit-invariant across batch sizes) EXL3 MoE matvec.
+ * - rf_exl3_moe_gemm: prefill WMMA EXL3 MoE over rf_moe_sorted tiles (up to RF_MOE_TILE = 32
+ *   picks per expert tile, register-transposed ds_bpermute, fused output H_128 * svh).
+ */
+[[nodiscard]] hipError_t rf_exl3_moe_had128_in(const float *x_f32, const uint16_t *x_f16,
+                                               size_t x_stride, const uint16_t *suh_all,
+                                               const int32_t *ids, uint32_t k, uint32_t n_picks,
+                                               uint32_t per_row, uint16_t *xh, hipStream_t stream);
+
+[[nodiscard]] hipError_t rf_exl3_moe_swiglu_had128_in(const float *gate, const float *up,
+                                                      float gate_cap, float up_cap,
+                                                      const uint16_t *down_suh_all,
+                                                      const int32_t *ids, uint32_t ff,
+                                                      uint32_t n_picks, uint16_t *xh_down,
+                                                      hipStream_t stream);
+
+[[nodiscard]] hipError_t rf_exl3_moe_matvec(const struct rf_exl3_moe_weights *w,
+                                            const uint16_t *xh, const int32_t *ids,
+                                            const struct rf_moe_groups *groups, uint32_t n_picks,
+                                            float *y, hipStream_t stream);
+
+[[nodiscard]] hipError_t rf_exl3_moe_gemm(const struct rf_exl3_moe_weights *w, const uint16_t *xh,
+                                          const struct rf_moe_sorted *sorted, uint32_t max_tiles,
+                                          float *y, hipStream_t stream);
 
 #ifdef __cplusplus
 }

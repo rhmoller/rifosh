@@ -157,3 +157,41 @@ RF_TEST(exl3_matvec_ref_linearity)
     }
     free(trellis);
 }
+
+RF_TEST(exl3_dequant_ring_and_embed_row)
+{
+    uint16_t packed[1 + 16 * 4];
+    packed[0] = rf_float_to_half(0.5f);
+    for (size_t i = 1; i < sizeof packed / sizeof packed[0]; i++) {
+        packed[i] = (uint16_t)(0x1234U + i * 0x0517U);
+    }
+    float bias[160];
+    for (size_t i = 0; i < 160; i++) {
+        bias[i] = (float)i * 0.01f - 0.5f;
+    }
+    float out_ng[160] = {0};
+    RF_REQUIRE(rf_exl3_dequant_ring(packed, 160, 4, nullptr, bias, out_ng));
+    for (size_t i = 0; i < 160; i++) {
+        RF_CHECK(isfinite(out_ng[i]));
+    }
+    packed[0] = rf_float_to_half(0.0f);
+    RF_REQUIRE(rf_exl3_dequant_ring(packed, 160, 4, nullptr, bias, out_ng));
+    for (size_t i = 0; i < 160; i++) {
+        RF_CHECK_NEAR(out_ng[i], bias[i], 1e-6, 1e-6);
+    }
+
+    packed[0] = rf_float_to_half(1.0f);
+    uint16_t emb_row[2 * (1 + 16 * 4)];
+    memcpy(emb_row, packed, sizeof packed);
+    memcpy(emb_row + (1 + 16 * 4), packed, sizeof packed);
+    float signs[512];
+    for (size_t i = 0; i < 512; i++) {
+        signs[i] = (i & 1U) != 0U ? -1.0f : 1.0f;
+    }
+    float out_emb[300] = {0};
+    RF_REQUIRE(rf_exl3_dequant_embed_row(emb_row, 300, 4, signs, out_emb));
+    for (size_t i = 0; i < 44; i++) {
+        RF_CHECK_NEAR(out_emb[i], out_emb[256 + i], 1e-6, 1e-6);
+    }
+    RF_CHECK(!rf_exl3_dequant_ring(packed, 160, 4, signs, nullptr, out_ng));
+}

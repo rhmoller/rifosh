@@ -80,6 +80,7 @@ if(RIFOSH_HIP)
         rf_vision_common.c
         kernels/dflash.hip
         kernels/exl3.hip
+        kernels/exl3_moe.hip
         kernels/inkling_draft.hip
         kernels/inkling_tier.hip
         kernels/gemm.hip

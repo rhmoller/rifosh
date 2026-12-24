@@ -314,3 +314,335 @@ RF_TEST(exl3_gpu_wmma16_is_bit_invariant_and_pruned_gather_matches)
     free(h_y_batch);
     free(h_y_one);
 }
+
+static uint32_t rng_next(uint32_t *s)
+{
+    *s = *s * 1664525U + 1013904223U;
+    return *s;
+}
+
+static float rng_f(uint32_t *s)
+{
+    return (float)((int)((rng_next(s) >> 16) % 201U) - 100) * 0.01f;
+}
+
+RF_TEST(exl3_moe_decode_grouped_sorted_and_swiglu_match_cpu)
+{
+    if (!rf_gpu_available()) {
+        RF_SKIP("no GPU");
+    }
+    enum {
+        E = 6,
+        K = 1024, /* 64 k-tiles -> exercises split-K path on decode */
+        FF = 256, /* 2 blocks */
+        N_USED = 2,
+        TOKENS = 6,
+        PICKS = TOKENS * N_USED,
+    };
+    const uint8_t bits = 3;
+    const bool half_bit = true;
+    const uint32_t tile_u16 = rf_exl3_tile_u16(bits, half_bit);
+    const size_t exp_u16 = (size_t)(K / 16U) * (size_t)(FF / 16U) * tile_u16;
+    const size_t dn_u16 = (size_t)(FF / 16U) * (size_t)(K / 16U) * tile_u16;
+
+    uint16_t *h_gate_t = calloc((size_t)E * exp_u16, sizeof *h_gate_t);
+    uint16_t *h_up_t = calloc((size_t)E * exp_u16, sizeof *h_up_t);
+    uint16_t *h_dn_t = calloc((size_t)E * dn_u16, sizeof *h_dn_t);
+    uint16_t *h_gsuh = calloc((size_t)E * K, sizeof *h_gsuh);
+    uint16_t *h_gsvh = calloc((size_t)E * FF, sizeof *h_gsvh);
+    uint16_t *h_usuh = calloc((size_t)E * K, sizeof *h_usuh);
+    uint16_t *h_usvh = calloc((size_t)E * FF, sizeof *h_usvh);
+    uint16_t *h_dsuh = calloc((size_t)E * FF, sizeof *h_dsuh);
+    uint16_t *h_dsvh = calloc((size_t)E * K, sizeof *h_dsvh);
+    float *h_x = calloc((size_t)TOKENS * K, sizeof *h_x);
+    RF_REQUIRE(h_gate_t != nullptr && h_up_t != nullptr && h_dn_t != nullptr && h_gsuh != nullptr &&
+               h_gsvh != nullptr && h_usuh != nullptr && h_usvh != nullptr && h_dsuh != nullptr &&
+               h_dsvh != nullptr && h_x != nullptr);
+
+    uint32_t s = 0x51525354U;
+    for (size_t i = 0; i < (size_t)E * exp_u16; i++) {
+        h_gate_t[i] = (uint16_t)(rng_next(&s) >> 16);
+        h_up_t[i] = (uint16_t)(rng_next(&s) >> 16);
+    }
+    for (size_t i = 0; i < (size_t)E * dn_u16; i++) {
+        h_dn_t[i] = (uint16_t)(rng_next(&s) >> 16);
+    }
+    for (size_t i = 0; i < (size_t)E * K; i++) {
+        h_gsuh[i] = rf_float_to_half((rng_next(&s) & 1U) != 0 ? -1.0f : 1.0f);
+        h_usuh[i] = rf_float_to_half((rng_next(&s) & 1U) != 0 ? -1.0f : 1.0f);
+        h_dsvh[i] = rf_float_to_half(0.25f + 0.05f * rng_f(&s));
+    }
+    for (size_t i = 0; i < (size_t)E * FF; i++) {
+        h_gsvh[i] = rf_float_to_half(0.25f + 0.05f * rng_f(&s));
+        h_usvh[i] = rf_float_to_half(0.25f + 0.05f * rng_f(&s));
+        h_dsuh[i] = rf_float_to_half((rng_next(&s) & 1U) != 0 ? -1.0f : 1.0f);
+    }
+    for (size_t i = 0; i < (size_t)TOKENS * K; i++) {
+        h_x[i] = rng_f(&s) * 0.25f;
+    }
+
+    const int32_t h_ids[PICKS] = {2, 5, 2, 0, 5, 2, 0, 1, 2, 5, 1, 3};
+
+    uint16_t *d_gt = nullptr;
+    uint16_t *d_ut = nullptr;
+    uint16_t *d_dt = nullptr;
+    uint16_t *d_gsuh = nullptr;
+    uint16_t *d_gsvh = nullptr;
+    uint16_t *d_usuh = nullptr;
+    uint16_t *d_usvh = nullptr;
+    uint16_t *d_dsuh = nullptr;
+    uint16_t *d_dsvh = nullptr;
+    float *d_x = nullptr;
+    int32_t *d_ids = nullptr;
+    uint16_t *d_xhg = nullptr;
+    uint16_t *d_xhu = nullptr;
+    uint16_t *d_xhd = nullptr;
+    float *d_g_dec = nullptr;
+    float *d_g_grp = nullptr;
+    float *d_g_gemm = nullptr;
+    float *d_u_dec = nullptr;
+    float *d_dn_dec = nullptr;
+    float *d_dn_grp = nullptr;
+    float *d_dn_gemm = nullptr;
+    struct rf_moe_groups *d_groups = nullptr;
+    struct rf_moe_groups *d_groups1 = nullptr;
+    struct rf_moe_sorted *d_sorted = nullptr;
+
+    RF_REQUIRE(hipMalloc((void **)&d_gt, (size_t)E * exp_u16 * sizeof *d_gt) == hipSuccess);
+    RF_REQUIRE(hipMalloc((void **)&d_ut, (size_t)E * exp_u16 * sizeof *d_ut) == hipSuccess);
+    RF_REQUIRE(hipMalloc((void **)&d_dt, (size_t)E * dn_u16 * sizeof *d_dt) == hipSuccess);
+    RF_REQUIRE(hipMalloc((void **)&d_gsuh, (size_t)E * K * sizeof *d_gsuh) == hipSuccess);
+    RF_REQUIRE(hipMalloc((void **)&d_gsvh, (size_t)E * FF * sizeof *d_gsvh) == hipSuccess);
+    RF_REQUIRE(hipMalloc((void **)&d_usuh, (size_t)E * K * sizeof *d_usuh) == hipSuccess);
+    RF_REQUIRE(hipMalloc((void **)&d_usvh, (size_t)E * FF * sizeof *d_usvh) == hipSuccess);
+    RF_REQUIRE(hipMalloc((void **)&d_dsuh, (size_t)E * FF * sizeof *d_dsuh) == hipSuccess);
+    RF_REQUIRE(hipMalloc((void **)&d_dsvh, (size_t)E * K * sizeof *d_dsvh) == hipSuccess);
+    RF_REQUIRE(hipMalloc((void **)&d_x, (size_t)TOKENS * K * sizeof *d_x) == hipSuccess);
+    RF_REQUIRE(hipMalloc((void **)&d_ids, sizeof h_ids) == hipSuccess);
+    RF_REQUIRE(hipMalloc((void **)&d_xhg, (size_t)PICKS * K * sizeof *d_xhg) == hipSuccess);
+    RF_REQUIRE(hipMalloc((void **)&d_xhu, (size_t)PICKS * K * sizeof *d_xhu) == hipSuccess);
+    RF_REQUIRE(hipMalloc((void **)&d_xhd, (size_t)PICKS * FF * sizeof *d_xhd) == hipSuccess);
+    RF_REQUIRE(hipMalloc((void **)&d_g_dec, (size_t)PICKS * FF * sizeof *d_g_dec) == hipSuccess);
+    RF_REQUIRE(hipMalloc((void **)&d_g_grp, (size_t)PICKS * FF * sizeof *d_g_grp) == hipSuccess);
+    RF_REQUIRE(hipMalloc((void **)&d_g_gemm, (size_t)PICKS * FF * sizeof *d_g_gemm) == hipSuccess);
+    RF_REQUIRE(hipMalloc((void **)&d_u_dec, (size_t)PICKS * FF * sizeof *d_u_dec) == hipSuccess);
+    RF_REQUIRE(hipMalloc((void **)&d_dn_dec, (size_t)PICKS * K * sizeof *d_dn_dec) == hipSuccess);
+    RF_REQUIRE(hipMalloc((void **)&d_dn_grp, (size_t)PICKS * K * sizeof *d_dn_grp) == hipSuccess);
+    RF_REQUIRE(hipMalloc((void **)&d_dn_gemm, (size_t)PICKS * K * sizeof *d_dn_gemm) == hipSuccess);
+    RF_REQUIRE(hipMalloc((void **)&d_groups, sizeof *d_groups) == hipSuccess);
+    RF_REQUIRE(hipMalloc((void **)&d_groups1, sizeof *d_groups1) == hipSuccess);
+    RF_REQUIRE(hipMalloc((void **)&d_sorted, sizeof *d_sorted) == hipSuccess);
+
+    RF_REQUIRE(hipMemcpy(d_gt, h_gate_t, (size_t)E * exp_u16 * sizeof *d_gt,
+                         hipMemcpyHostToDevice) == hipSuccess);
+    RF_REQUIRE(hipMemcpy(d_ut, h_up_t, (size_t)E * exp_u16 * sizeof *d_ut, hipMemcpyHostToDevice) ==
+               hipSuccess);
+    RF_REQUIRE(hipMemcpy(d_dt, h_dn_t, (size_t)E * dn_u16 * sizeof *d_dt, hipMemcpyHostToDevice) ==
+               hipSuccess);
+    RF_REQUIRE(hipMemcpy(d_gsuh, h_gsuh, (size_t)E * K * sizeof *d_gsuh, hipMemcpyHostToDevice) ==
+               hipSuccess);
+    RF_REQUIRE(hipMemcpy(d_gsvh, h_gsvh, (size_t)E * FF * sizeof *d_gsvh, hipMemcpyHostToDevice) ==
+               hipSuccess);
+    RF_REQUIRE(hipMemcpy(d_usuh, h_usuh, (size_t)E * K * sizeof *d_usuh, hipMemcpyHostToDevice) ==
+               hipSuccess);
+    RF_REQUIRE(hipMemcpy(d_usvh, h_usvh, (size_t)E * FF * sizeof *d_usvh, hipMemcpyHostToDevice) ==
+               hipSuccess);
+    RF_REQUIRE(hipMemcpy(d_dsuh, h_dsuh, (size_t)E * FF * sizeof *d_dsuh, hipMemcpyHostToDevice) ==
+               hipSuccess);
+    RF_REQUIRE(hipMemcpy(d_dsvh, h_dsvh, (size_t)E * K * sizeof *d_dsvh, hipMemcpyHostToDevice) ==
+               hipSuccess);
+    RF_REQUIRE(hipMemcpy(d_x, h_x, (size_t)TOKENS * K * sizeof *d_x, hipMemcpyHostToDevice) ==
+               hipSuccess);
+    RF_REQUIRE(hipMemcpy(d_ids, h_ids, sizeof h_ids, hipMemcpyHostToDevice) == hipSuccess);
+
+    const struct rf_exl3_moe_weights w_gate = {
+        .trellis = d_gt,
+        .suh = d_gsuh,
+        .svh = d_gsvh,
+        .trellis_stride_u16 = exp_u16,
+        .n_experts = E,
+        .k = K,
+        .n_pad = FF,
+        .rows = FF,
+        .bits = bits,
+        .half_bit = half_bit,
+        .cb = RF_EXL3_MUL1,
+    };
+    const struct rf_exl3_moe_weights w_up = {
+        .trellis = d_ut,
+        .suh = d_usuh,
+        .svh = d_usvh,
+        .trellis_stride_u16 = exp_u16,
+        .n_experts = E,
+        .k = K,
+        .n_pad = FF,
+        .rows = FF,
+        .bits = bits,
+        .half_bit = half_bit,
+        .cb = RF_EXL3_MUL1,
+    };
+    const struct rf_exl3_moe_weights w_down = {
+        .trellis = d_dt,
+        .suh = d_dsuh,
+        .svh = d_dsvh,
+        .trellis_stride_u16 = dn_u16,
+        .n_experts = E,
+        .k = FF,
+        .n_pad = K,
+        .rows = K,
+        .bits = bits,
+        .half_bit = half_bit,
+        .cb = RF_EXL3_MUL1,
+    };
+
+    RF_REQUIRE(rf_moe_group(d_ids, PICKS, d_groups, nullptr) == hipSuccess);
+    RF_REQUIRE(rf_moe_group(d_ids, N_USED, d_groups1, nullptr) == hipSuccess);
+    RF_REQUIRE(rf_moe_sort(d_ids, PICKS, E, d_sorted, nullptr) == hipSuccess);
+
+    RF_REQUIRE(rf_exl3_moe_had128_in(d_x, nullptr, 0, d_gsuh, d_ids, K, PICKS, N_USED, d_xhg,
+                                     nullptr) == hipSuccess);
+    RF_REQUIRE(rf_exl3_moe_had128_in(d_x, nullptr, 0, d_usuh, d_ids, K, PICKS, N_USED, d_xhu,
+                                     nullptr) == hipSuccess);
+    RF_REQUIRE(rf_exl3_moe_matvec(&w_gate, d_xhg, d_ids, nullptr, PICKS, d_g_dec, nullptr) ==
+               hipSuccess);
+    RF_REQUIRE(rf_exl3_moe_matvec(&w_gate, d_xhg, d_ids, d_groups, PICKS, d_g_grp, nullptr) ==
+               hipSuccess);
+    RF_REQUIRE(rf_exl3_moe_gemm(&w_gate, d_xhg, d_sorted, PICKS, d_g_gemm, nullptr) == hipSuccess);
+    RF_REQUIRE(rf_exl3_moe_matvec(&w_up, d_xhu, d_ids, nullptr, PICKS, d_u_dec, nullptr) ==
+               hipSuccess);
+
+    const float gate_cap = 10.0f;
+    const float up_cap = 20.0f;
+    RF_REQUIRE(rf_exl3_moe_swiglu_had128_in(d_g_dec, d_u_dec, gate_cap, up_cap, d_dsuh, d_ids, FF,
+                                            PICKS, d_xhd, nullptr) == hipSuccess);
+    RF_REQUIRE(rf_exl3_moe_matvec(&w_down, d_xhd, d_ids, nullptr, PICKS, d_dn_dec, nullptr) ==
+               hipSuccess);
+    RF_REQUIRE(rf_exl3_moe_matvec(&w_down, d_xhd, d_ids, d_groups, PICKS, d_dn_grp, nullptr) ==
+               hipSuccess);
+    RF_REQUIRE(rf_exl3_moe_gemm(&w_down, d_xhd, d_sorted, PICKS, d_dn_gemm, nullptr) == hipSuccess);
+
+    float *d_g_grp1 = nullptr;
+    RF_REQUIRE(hipMalloc((void **)&d_g_grp1, (size_t)N_USED * FF * sizeof *d_g_grp1) == hipSuccess);
+    RF_REQUIRE(rf_exl3_moe_matvec(&w_gate, d_xhg, d_ids, d_groups1, N_USED, d_g_grp1, nullptr) ==
+               hipSuccess);
+    RF_REQUIRE(hipDeviceSynchronize() == hipSuccess);
+
+    float h_g_dec[PICKS * FF];
+    float h_g_grp[PICKS * FF];
+    float h_g_grp1[N_USED * FF];
+    float h_g_gemm[PICKS * FF];
+    float h_u_dec[PICKS * FF];
+    float h_dn_dec[PICKS * K];
+    float h_dn_grp[PICKS * K];
+    float h_dn_gemm[PICKS * K];
+    RF_REQUIRE(hipMemcpy(h_g_dec, d_g_dec, sizeof h_g_dec, hipMemcpyDeviceToHost) == hipSuccess);
+    RF_REQUIRE(hipMemcpy(h_g_grp, d_g_grp, sizeof h_g_grp, hipMemcpyDeviceToHost) == hipSuccess);
+    RF_REQUIRE(hipMemcpy(h_g_grp1, d_g_grp1, sizeof h_g_grp1, hipMemcpyDeviceToHost) == hipSuccess);
+    RF_REQUIRE(hipMemcpy(h_g_gemm, d_g_gemm, sizeof h_g_gemm, hipMemcpyDeviceToHost) == hipSuccess);
+    RF_REQUIRE(hipMemcpy(h_u_dec, d_u_dec, sizeof h_u_dec, hipMemcpyDeviceToHost) == hipSuccess);
+    RF_REQUIRE(hipMemcpy(h_dn_dec, d_dn_dec, sizeof h_dn_dec, hipMemcpyDeviceToHost) == hipSuccess);
+    RF_REQUIRE(hipMemcpy(h_dn_grp, d_dn_grp, sizeof h_dn_grp, hipMemcpyDeviceToHost) == hipSuccess);
+    RF_REQUIRE(hipMemcpy(h_dn_gemm, d_dn_gemm, sizeof h_dn_gemm, hipMemcpyDeviceToHost) ==
+               hipSuccess);
+
+    RF_CHECK_INT_EQ(memcmp(h_g_grp1, h_g_grp, sizeof h_g_grp1), 0);
+
+    for (uint32_t p = 0; p < PICKS; p++) {
+        const uint32_t e = (uint32_t)h_ids[p];
+        const uint32_t tok = p / N_USED;
+        const struct rf_exl3_weight wg_ref = {
+            .trellis = h_gate_t + (size_t)e * exp_u16,
+            .suh = h_gsuh + (size_t)e * K,
+            .svh = h_gsvh + (size_t)e * FF,
+            .k = K,
+            .n_pad = FF,
+            .rows = FF,
+            .bits = bits,
+            .half_bit = half_bit,
+            .cb = RF_EXL3_MUL1,
+        };
+        const struct rf_exl3_weight wu_ref = {
+            .trellis = h_up_t + (size_t)e * exp_u16,
+            .suh = h_usuh + (size_t)e * K,
+            .svh = h_usvh + (size_t)e * FF,
+            .k = K,
+            .n_pad = FF,
+            .rows = FF,
+            .bits = bits,
+            .half_bit = half_bit,
+            .cb = RF_EXL3_MUL1,
+        };
+        const struct rf_exl3_weight wd_ref = {
+            .trellis = h_dn_t + (size_t)e * dn_u16,
+            .suh = h_dsuh + (size_t)e * FF,
+            .svh = h_dsvh + (size_t)e * K,
+            .k = FF,
+            .n_pad = K,
+            .rows = K,
+            .bits = bits,
+            .half_bit = half_bit,
+            .cb = RF_EXL3_MUL1,
+        };
+        float rg[FF];
+        float ru[FF];
+        float act[FF];
+        float rd[K];
+        double mg[FF];
+        double md[K];
+        RF_REQUIRE(rf_exl3_matvec_ref(&wg_ref, h_x + (size_t)tok * K, rg, mg));
+        RF_REQUIRE(rf_exl3_matvec_ref(&wu_ref, h_x + (size_t)tok * K, ru, nullptr));
+        for (uint32_t i = 0; i < FF; i++) {
+            const float tol = (float)(mg[i] * 2e-3 + 1e-3);
+            RF_CHECK(fabsf(h_g_dec[p * FF + i] - rg[i]) <= tol);
+            RF_CHECK(fabsf(h_g_grp[p * FF + i] - rg[i]) <= tol);
+            RF_CHECK(fabsf(h_g_gemm[p * FF + i] - rg[i]) <= tol);
+            const float g = h_g_dec[p * FF + i];
+            const float u = h_u_dec[p * FF + i];
+            act[i] = tanhf(g / gate_cap) * gate_cap * (1.0f / (1.0f + expf(-g))) *
+                     (tanhf(u / up_cap) * up_cap);
+        }
+        RF_REQUIRE(rf_exl3_matvec_ref(&wd_ref, act, rd, md));
+        for (uint32_t i = 0; i < K; i += 13) {
+            const float tol = (float)(md[i] * 2e-3 + 1e-3);
+            RF_CHECK(fabsf(h_dn_dec[p * K + i] - rd[i]) <= tol);
+            RF_CHECK(fabsf(h_dn_grp[p * K + i] - rd[i]) <= tol);
+            RF_CHECK(fabsf(h_dn_gemm[p * K + i] - rd[i]) <= tol);
+        }
+    }
+
+    (void)hipFree(d_g_grp1);
+    (void)hipFree(d_sorted);
+    (void)hipFree(d_groups1);
+    (void)hipFree(d_groups);
+    (void)hipFree(d_dn_gemm);
+    (void)hipFree(d_dn_grp);
+    (void)hipFree(d_dn_dec);
+    (void)hipFree(d_u_dec);
+    (void)hipFree(d_g_gemm);
+    (void)hipFree(d_g_grp);
+    (void)hipFree(d_g_dec);
+    (void)hipFree(d_xhd);
+    (void)hipFree(d_xhu);
+    (void)hipFree(d_xhg);
+    (void)hipFree(d_ids);
+    (void)hipFree(d_x);
+    (void)hipFree(d_dsvh);
+    (void)hipFree(d_dsuh);
+    (void)hipFree(d_usvh);
+    (void)hipFree(d_usuh);
+    (void)hipFree(d_gsvh);
+    (void)hipFree(d_gsuh);
+    (void)hipFree(d_dt);
+    (void)hipFree(d_ut);
+    (void)hipFree(d_gt);
+    free(h_x);
+    free(h_dsvh);
+    free(h_dsuh);
+    free(h_usvh);
+    free(h_usuh);
+    free(h_gsvh);
+    free(h_gsuh);
+    free(h_dn_t);
+    free(h_up_t);
+    free(h_gate_t);
+}

@@ -82,6 +82,8 @@ struct rf_inkling_forward_options {
     /* Snapshots of a sequence can be kept (rf_inkling_forward_save): the histories and the
      * window layers' last RF_INKLING_WINDOW keys and values, 164 MiB each (40 window visits). */
     bool snapshot;
+    /* Keep T = 1 and T <= RF_BATCH_MAX bit-invariant on EXL3 models (speculative verification). */
+    bool batch_invariant;
 };
 
 struct rf_inkling_forward;

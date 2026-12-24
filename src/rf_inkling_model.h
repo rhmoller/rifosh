@@ -8,8 +8,10 @@
  * Inkling-2-Mini GGUF (architecture inkling2_loop); anything else is refused.
  */
 
+#include "rf_exl3.h"
 #include "rf_gguf.h"
 #include "rf_quant.h"
+#include "rf_safetensors.h"
 #include "rf_weight.h"
 
 #include <stddef.h>
@@ -61,6 +63,7 @@ struct rf_inkling_layer {
     const float *q_norm, *k_norm, *v_norm; /* global layers */
 
     struct rf_weight q, k, v, out, gate, rel, sink;
+    struct rf_exl3_weight exl3_q, exl3_k, exl3_v, exl3_out, exl3_gate, exl3_rel;
     struct rf_weight k_conv_proj, v_conv_proj;   /* global layers: dynamic conv taps */
     const float *q_clip;                         /* 128 x 24 */
     const float *rel_bias;                       /* 16 x 1024 */
@@ -76,6 +79,7 @@ struct rf_inkling_layer {
     struct rf_weight down;    /* Q8_0 or Q5_0, per expert 2304 x 1152 */
     size_t gate_up_stride;    /* bytes per expert */
     size_t down_stride;
+    struct rf_exl3_moe_weights exl3_moe_gate, exl3_moe_up, exl3_moe_down;
 
     /* Core layers (6..17) only. */
     const float *msg_query;                                 /* 2304 x 4 */
@@ -90,8 +94,10 @@ struct rf_inkling_layer {
 };
 
 struct rf_inkling_model {
-    struct rf_gguf gguf; /* the mapped file */
-    uint8_t *device;     /* the data section, on the device */
+    struct rf_gguf gguf;      /* the mapped GGUF file (empty when is_exl3) */
+    struct rf_safetensors st; /* mapped safetensors shards (when is_exl3) */
+    bool is_exl3;
+    uint8_t *device; /* the data section, on the device */
     size_t device_size;
     uint16_t *narrow; /* the layers' BF16 copies (ctrl_bf16), on the device; or null */
 
@@ -106,10 +112,14 @@ struct rf_inkling_model {
     float logit_softcap;
 
     const uint8_t *token_embd; /* host (in the mapping): Q4_K, 201024 rows of 2304 */
+    const uint16_t *exl3_embd; /* host (in st): I16 ring trellis, 201024 rows */
+    float *exl3_embd_signs;    /* host: float[9 * 256] Hadamard signs for exl3_embd */
+    uint8_t exl3_embd_bits;    /* 1..8 */
     const float *token_embd_norm;
     const float *output_res_query;
     const float *output_norm;
-    struct rf_weight output; /* Q6_K, 201024 x 2304 */
+    struct rf_weight output;            /* Q6_K, 201024 x 2304 */
+    struct rf_exl3_weight exl3_output;  /* EXL3, 201024 x 2304 (n_pad = 201088) */
     struct rf_inkling_layer layers[RF_INKLING_LAYERS];
 };
 

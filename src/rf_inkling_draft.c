@@ -2,6 +2,8 @@
 
 #include "rf_carver.h"
 
+#include "rf_exl3.h"
+#include "rf_exl3_ops.h"
 #include "rf_gguf.h"
 #include "rf_gpu.h"
 #include "rf_inkling_draft_ops.h"
@@ -312,6 +314,7 @@ struct rf_inkling_draft {
     float *state[2];
     float *markov;
     int32_t *prev; /* T + 1: the anchor, then each draft, then the stop step (0: none) */
+    uint16_t *exl3_xh;
     float embd[RF_INKLING_HIDDEN];
 };
 
@@ -340,6 +343,7 @@ static void carve_buffers(struct rf_inkling_draft *d, struct rf_carver *c)
     d->state[1] = rf_carve(c, RF_INKLING_DRAFT_RANK * sizeof(float));
     d->markov = rf_carve(c, RF_INKLING_DRAFT_RANK * sizeof(float));
     d->prev = rf_carve(c, (T + 1) * sizeof(int32_t));
+    d->exl3_xh = rf_carve(c, (T - 1) * RF_INKLING_HIDDEN * sizeof(uint16_t));
 }
 
 static void carve_kv(uint32_t cap, struct rf_carver *c, uint16_t **k_out, uint16_t **v_out)
@@ -420,9 +424,10 @@ bool rf_inkling_draft_create(const struct rf_inkling_draft_model *model,
                              const struct rf_inkling_model *target, uint32_t max_context,
                              struct rf_inkling_draft **out)
 {
-    /* rf_inkling_draft_block reads the target's output head with rf_matvec_q6_k_tokens */
-    if (model == nullptr || target == nullptr || target->output.type != RF_Q6_K ||
-        max_context == 0 || max_context > RF_INKLING_DRAFT_MAX_KEYS - T) {
+    /* rf_inkling_draft_block reads the target's output head (Q6_K or EXL3) */
+    if (model == nullptr || target == nullptr ||
+        (!target->is_exl3 && target->output.type != RF_Q6_K) || max_context == 0 ||
+        max_context > RF_INKLING_DRAFT_MAX_KEYS - T) {
         return false;
     }
     struct rf_inkling_draft *d = calloc(1, sizeof *d);
@@ -693,8 +698,18 @@ bool rf_inkling_draft_inject(struct rf_inkling_draft *d, const float *features, 
 /* The block's input rows: the anchor's normed embedding, then the mask rows. */
 static void block_input(struct rf_inkling_draft *d, int32_t anchor, uint32_t tokens)
 {
-    if (!rf_dequantize_row(RF_Q4_K, d->target->token_embd, (size_t)anchor, RF_INKLING_HIDDEN,
-                           d->embd)) {
+    if (d->target->is_exl3) {
+        const size_t row_u16 =
+            (size_t)((RF_INKLING_HIDDEN + RF_EXL3_EMBED_GROUP - 1U) / RF_EXL3_EMBED_GROUP) *
+            (1U + 16U * d->target->exl3_embd_bits);
+        if (!rf_exl3_dequant_embed_row(d->target->exl3_embd + (size_t)anchor * row_u16,
+                                       RF_INKLING_HIDDEN, d->target->exl3_embd_bits,
+                                       d->target->exl3_embd_signs, d->embd)) {
+            d->ok = false;
+            return;
+        }
+    } else if (!rf_dequantize_row(RF_Q4_K, d->target->token_embd, (size_t)anchor, RF_INKLING_HIDDEN,
+                                  d->embd)) {
         d->ok = false;
         return;
     }
@@ -778,10 +793,18 @@ bool rf_inkling_draft_block(struct rf_inkling_draft *d, int32_t anchor, uint32_t
     /* the hidden states, and the base logits at the mask positions */
     LAUNCH(d, rf_rms_norm(d->x, m->output_norm, tokens, RF_INKLING_HIDDEN, m->rms_eps, d->h,
                           d->stream));
-    const struct rf_weight *out = &d->target->output;
-    LAUNCH(d, rf_matvec_q6_k_tokens(out->data, RF_INKLING_VOCAB, out->k, d->h + RF_INKLING_HIDDEN,
-                                    RF_INKLING_HIDDEN, d->base, RF_INKLING_VOCAB_PADDED, n,
+    if (d->target->is_exl3) {
+        LAUNCH(d, rf_exl3_had128_in(d->h + RF_INKLING_HIDDEN, nullptr, RF_INKLING_HIDDEN,
+                                    d->target->exl3_output.suh, RF_INKLING_HIDDEN, n, d->exl3_xh,
                                     d->stream));
+        LAUNCH(d, rf_exl3_linear(&d->target->exl3_output, d->exl3_xh, n, d->base,
+                                 RF_INKLING_VOCAB_PADDED, nullptr, 0, true, d->stream));
+    } else {
+        const struct rf_weight *out = &d->target->output;
+        LAUNCH(d, rf_matvec_q6_k_tokens(out->data, RF_INKLING_VOCAB, out->k,
+                                        d->h + RF_INKLING_HIDDEN, RF_INKLING_HIDDEN, d->base,
+                                        RF_INKLING_VOCAB_PADDED, n, d->stream));
+    }
     /* the Markov chain: one position after another, greedy, until a draft is less likely
      * than p_min (that draft is dropped, and the steps after it do nothing) */
     LAUNCH(d, hipMemsetAsync(d->state[0], 0, RF_INKLING_DRAFT_RANK * sizeof(float), d->stream));

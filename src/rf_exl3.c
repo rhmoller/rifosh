@@ -255,3 +255,85 @@ bool rf_exl3_matvec_ref(const struct rf_exl3_weight *w, const float *x, float *y
     free(y_full);
     return true;
 }
+
+bool rf_exl3_dequant_ring(const uint16_t *packed, uint32_t dim, uint8_t bits, const float *signs,
+                          const float *bias, float *out)
+{
+    if (packed == nullptr || out == nullptr || dim == 0 || dim > RF_EXL3_EMBED_GROUP ||
+        (dim % 16U) != 0 || bits < 1 || bits > 8) {
+        return false;
+    }
+    if (signs != nullptr && (dim & (dim - 1U)) != 0) {
+        return false;
+    }
+    const float scale = rf_half_to_float(packed[0]);
+    const uint16_t *stream = packed + 1;
+    const uint32_t words = (dim * (uint32_t)bits) / 16U;
+    const uint32_t mask = (1U << bits) - 1U;
+    uint32_t syms[RF_EXL3_EMBED_GROUP];
+
+    for (uint32_t i = 0; i < dim; i++) {
+        const uint32_t bit = i * (uint32_t)bits;
+        const uint32_t w0 = bit >> 4U;
+        const uint32_t w1 = (w0 + 1U) % words;
+        const uint32_t win = (uint32_t)stream[w0] | ((uint32_t)stream[w1] << 16U);
+        syms[i] = (win >> (bit & 15U)) & mask;
+    }
+
+    const uint32_t n_steps = (15U + (uint32_t)bits) / (uint32_t)bits;
+    for (uint32_t i = 0; i < dim; i++) {
+        uint32_t state = 0;
+        for (uint32_t j = 0; j < n_steps; j++) {
+            const uint32_t prev = (i + dim - j) % dim;
+            state |= syms[prev] << (j * (uint32_t)bits);
+        }
+        const uint16_t hbits = rf_exl3_decode_codeword(RF_EXL3_MUL1, (uint16_t)(state & 0xFFFFU));
+        out[i] = rf_half_to_float(hbits) * scale;
+    }
+
+    if (signs != nullptr) {
+        for (uint32_t step = 1; step < dim; step <<= 1U) {
+            for (uint32_t i = 0; i < dim; i += step << 1U) {
+                for (uint32_t j = 0; j < step; j++) {
+                    const float a = out[i + j];
+                    const float b = out[i + j + step];
+                    out[i + j] = a + b;
+                    out[i + j + step] = a - b;
+                }
+            }
+        }
+        const float inv = 1.0f / sqrtf((float)dim);
+        for (uint32_t i = 0; i < dim; i++) {
+            out[i] = out[i] * inv * signs[i];
+        }
+    }
+
+    if (bias != nullptr) {
+        for (uint32_t i = 0; i < dim; i++) {
+            out[i] += bias[i];
+        }
+    }
+    return true;
+}
+
+bool rf_exl3_dequant_embed_row(const uint16_t *row_packed, uint32_t hidden, uint8_t bits,
+                               const float *signs, float *out)
+{
+    if (row_packed == nullptr || signs == nullptr || out == nullptr || hidden == 0 || bits < 1 ||
+        bits > 8) {
+        return false;
+    }
+    const uint32_t groups = (hidden + RF_EXL3_EMBED_GROUP - 1U) / RF_EXL3_EMBED_GROUP;
+    const size_t group_words = 1U + 16U * (size_t)bits;
+    float tmp[RF_EXL3_EMBED_GROUP];
+    for (uint32_t g = 0; g < groups; g++) {
+        if (!rf_exl3_dequant_ring(row_packed + (size_t)g * group_words, RF_EXL3_EMBED_GROUP, bits,
+                                  signs + (size_t)g * RF_EXL3_EMBED_GROUP, nullptr, tmp)) {
+            return false;
+        }
+        const uint32_t base = g * RF_EXL3_EMBED_GROUP;
+        const uint32_t take = hidden - base < RF_EXL3_EMBED_GROUP ? hidden - base : RF_EXL3_EMBED_GROUP;
+        memcpy(out + base, tmp, (size_t)take * sizeof *out);
+    }
+    return true;
+}

@@ -55,9 +55,13 @@ static bool open_model(struct rf_engine *e, char *error, size_t error_size)
     if (!rf_inkling_model_load(e->o.model, &k->m, error, error_size)) {
         return false;
     }
-    e->gguf = &k->m->gguf;
+    e->gguf = k->m->is_exl3 ? nullptr : &k->m->gguf;
     e->vocab = RF_INKLING_VOCAB;
-    if (!rf_tokenizer_load(e->gguf, &e->tokenizer, error, error_size)) {
+    const bool tok_ok =
+        k->m->is_exl3
+            ? rf_tokenizer_load_hf(e->o.model, RF_PRE_GPT4O, &e->tokenizer, error, error_size)
+            : rf_tokenizer_load(e->gguf, &e->tokenizer, error, error_size);
+    if (!tok_ok) {
         return false;
     }
     if (!rf_chat_specials_load(RF_CHAT_INKLING, &e->tokenizer, &e->specials, &e->eos,
@@ -80,12 +84,14 @@ static bool open_model(struct rf_engine *e, char *error, size_t error_size)
                                                   .features = k->dm != nullptr,
                                                   .feature_visits = {5, 23, 41, RF_INKLING_VISITS},
                                                   .sequences = e->o.sequences,
-                                                  .snapshot = true};
+                                                  .snapshot = true,
+                                                  .batch_invariant =
+                                                      k->dm != nullptr || k->lookup_only};
     if (!rf_inkling_forward_create(k->m, &fo, &k->live.f)) {
         return rf_engine_fail(error, error_size, "cannot set up the forward pass");
     }
     e->sequences = rf_inkling_forward_sequences(k->live.f);
-    if (k->dm != nullptr && k->m->output.type != RF_Q6_K) {
+    if (k->dm != nullptr && !k->m->is_exl3 && k->m->output.type != RF_Q6_K) {
         return rf_engine_fail(error, error_size,
                               "the drafter reads the model's output.weight as q6_K");
     }
