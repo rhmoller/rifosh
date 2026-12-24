@@ -112,9 +112,16 @@ mmproj = ~/models/nemochonk/mmproj/mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gg
 model = ~/models/muse-glimmer-1.5/Muse-Glimmer-1.5-30B-NVFP4.gguf
 draft = ~/models/muse-glimmer-1.5/dflash/dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf
 mmproj = ~/models/muse-glimmer-1.5/mmproj-Muse-Glimmer-1.5-30B-BF16.gguf
+
+[muse-exl3]
+model = ~/models/muse-glimmer-1.5/exl3-3.5bpw
+draft = ~/models/muse-glimmer-1.5/dflash/dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf
 ```
 
-Any `serve` flag can be set as a config key without leading dashes (`context = 65536`,
+`model` may point to either a GGUF file or an EXL3 safetensors directory (containing
+`config.json`, `tokenizer.json`, and `*.safetensors`). Existing GGUF drafters and vision
+projectors work directly with EXL3 trunks. Any `serve` flag can be set as a config key without
+leading dashes (`context = 65536`,
 `slots = 4`, `port = 8081`, `alias = ...`, `draft = lookup`, `draft-n = 5`, `mmproj = ...`,
 `image-max-tokens = 2048`, `max-body = ...`). CLI flags override config values; `--no-draft`
 and `--no-mmproj` disable configured drafters or vision projectors. `~/` expands to `$HOME`,
@@ -223,9 +230,11 @@ Run greedy (default) or sampled (`--temp`, `--top-p`, `--top-k`, `--min-p`, `--s
 directly from the terminal with `rifosh generate`:
 
 ```sh
-# Text prompt
+# Text prompt (GGUF file or EXL3 safetensors directory)
 build/release/src/rifosh generate path/to/Inkling-2-Mini-Q4_K_M.gguf \
     -p "The capital of France is" -n 40
+build/release/src/rifosh generate path/to/exl3-3.5bpw \
+    -p "The capital of France is" -n 40 --draft path/to/dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf
 
 # With neural drafter or zero-VRAM suffix-lookup drafter
 build/release/src/rifosh generate path/to/Inkling-2-Mini-Q4_K_M.gguf \
@@ -292,11 +301,11 @@ GPU code; system clang builds host-only presets and provides `clang-tidy`, `clan
 
 | Path | What |
 |---|---|
-| `src/` | The engine. Host C23; GPU kernels in `src/kernels/*.hip` with small `extern "C"` launchers. Model forward passes & vision encoders (`rf_inkling_*`, `rf_qwen4_*`, `rf_nemochonk_*`, `rf_muse_*`) sit behind `rf_engine` via one `rf_engine_<model>.c` adapter each; shared serving (`rf_server`, `rf_http`, `rf_chat*`, `rf_chat_constraint`, `rf_spec`, `rf_lookup`, `rf_image`, `rf_video`). |
+| `src/` | The engine. Host C23; GPU kernels in `src/kernels/*.hip` (including `exl3.hip` / `exl3_moe.hip`) with small `extern "C"` launchers. Model forward passes & vision encoders (`rf_inkling_*`, `rf_qwen4_*`, `rf_nemochonk_*`, `rf_muse_*`, `rf_vision_common`) sit behind `rf_engine` via one `rf_engine_<model>.c` adapter each; shared serving (`rf_server*`, `rf_server_anthropic`, `rf_server_metrics`, `rf_kvcache`, `rf_http`, `rf_json`, `rf_chat*`, `rf_chat_constraint*`, `rf_spec`, `rf_lookup`, `rf_safetensors`, `rf_exl3`, `rf_image`, `rf_video`). |
 | `third_party/` | Vendored single-file Wuffs (`wuffs/`) for safe PNG/JPEG/GIF/BMP image decoding. |
 | `tests/` | Unit tests (`rf_test.h` harness) and golden-dump reader (`rf_tensor_file.h`); `tests/toy/` no-GPU toy family for testing engine, server, vision/video plumbing, and constrained decoding; `tests/gpu/` kernel tests; `tests/model/` whole-model and server tests. |
-| `fuzz/` | libFuzzer targets for every byte parser (`json`, `http`, `gguf`, `chat`, `constraint`, `image`, `video`, `base64`, `serve`, etc.) with seed corpora. |
-| `bench/` | Benchmarks (`bandwidth`, `moe`, `ops`, `qwen4`, `nemochonk`, `muse`, `vision`, etc.), compared against `bench/baseline.json`. |
+| `fuzz/` | libFuzzer targets for every byte parser (`json`, `http`, `gguf`, `safetensors`, `chat`, `constraint`, `image`, `video`, `base64`, `serve`, etc.) with seed corpora. |
+| `bench/` | Benchmarks (`bandwidth`, `engine`, `exl3`, `moe`, `ops`, `qwen4`, `nemochonk`, `muse`, `vision`, etc.), compared against `bench/baseline.json`. |
 | `tools/` | The gate (`check.sh`, `changed_tests.py`, `tidy_hip.py`, `layers.py`, `exports.py`, `launchers.py`, `no_scratch.sh`), fuzzing, coverage, mutation, benchmarks (`bench.sh`, `alternate.py`, `budget.py`), and `golden.sh`. |
 | `docs/` | Explainers: [how rifosh works](docs/architecture.md) and [HIP in rifosh](docs/hip.md). |
 | `notes/` | Engineering notebook: dated entries, findings, and progress. |
@@ -454,6 +463,8 @@ per metric with `--json`. Update `bench/baseline.json` deliberately in the commi
 the metric.
 
 - `bench_bandwidth`: GPU read bandwidth (`--verbose` for all grid sizes).
+- `bench_engine`: end-to-end prefill, decode, and drafted throughput across any model family (GGUF or EXL3).
+- `bench_exl3`: EXL3 dense decode/WMMA16/prefill, MoE T=1 & T=512, and CPU ring-trellis PLE microbenchmarks.
 - `bench_moe`, `bench_ops`: Inkling decode products and small kernels.
 - `bench_qwen4`: Qwen4 mixers, MoE blocks, and prefill GEMMs.
 - `bench_nemochonk`: NemoChonk MXFP4 routed experts (single and batch-4) and MQA/DSA attention.

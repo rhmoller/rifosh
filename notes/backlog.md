@@ -298,9 +298,10 @@ The plan is [2026-12-17](2026-12-17-nemochonk-nano-plan.md); what is done, in
 - **One sequence**: the server caches one NemoChonk conversation whatever `--slots` says; a
   sequence is its KV caches (1 GiB at 131072) and states. **Done**
   ([entry](2026-12-19-prefill-cancel-and-nemochonk-slots.md)).
-- **GDP's delta rule runs a pass's tokens in order**: with the convolution 0.078 s of a
-  512-token prefill. The q and k norms and the gates do not depend on the state and could be
-  computed for all tokens first; a chunked delta rule would go further. **Not tried.**
+- **GDP's delta rule runs a pass's tokens in order**: chunked 64-token conv + prefetched
+  delta + 1536-token prefill cut 2K–16K prefill by +14–19%
+  ([speed](2026-12-23-nemochonk-speed.md)). A chunked/matrix-instruction delta rule would go
+  further (changing rounding vs decode). **Not tried.**
   ([prefill](2026-12-18-nemochonk-prefill.md#open-questions-and-next-steps))
 - **Grouped expert kernels for batches**: the ~7% bound from random picks was wrong; 4
   consecutive tokens pick 28.5 distinct experts of 40. A batch of 4 47.3 to 41.8 ms.
@@ -351,10 +352,10 @@ vLLM/Snowflake Arctic, llama.cpp + LLGuidance, ik_llama.cpp/ExLlamaV3) for the h
 gaps when serving local coding agents:
 
 - **SSD-backed KV and recurrent-state cache** (*inspired by oMLX, Gufo `--cache-disk`*):
-  serialize evicted slot KV caches, conv/DeltaNet states, and token/image-hash spans to NVMe
-  and reload on hit. On 5–7 GB/s NVMe a 50K-token coding session restores in ~100–200 ms
-  instead of a 20–30 s re-prefill when subagents, compaction, or title calls evict RAM slots.
-  **Not tried.**
+  **Done** ([kvcache](2026-12-22-kvcache.md), [fixes](2026-12-23-session-analysis-fixes.md)):
+  `--cache-dir` / `--cache-max-gb` persists `RFKV0001` checkpoints with SHA-256 model
+  fingerprinting and 128-bit integrity verification across all families (`80×` Turn-2 restore
+  on NemoChonk 14K context).
 - **Block-level shared prefix / radix cache** (*inspired by SGLang RadixAttention, oMLX*):
   share the immutable system prompt, tool declarations, and common repo prefix across slots in
   RAM instead of duplicating 10–30K tokens per `--slots` entry (checkpointing recurrent
@@ -374,3 +375,16 @@ gaps when serving local coding agents:
   Walsh–Hadamard rotation before 3–4 bit KV quantization, generalizing Inkling's two-tier KV
   and Qwen4's NVFP4/FP8 KV idea to keep more 64K–128K agent slots resident in unified RAM.
   **Not tried.**
+
+## Muse Glimmer 1.5 & EXL3 (2026-12-24)
+
+- **Native Meta INT4 QAT safetensors for Muse Glimmer 1.5**: peer Strix Halo engines loading
+  Meta's packed groupwise INT4 QAT safetensors directly reach `775–794 tok/s` prefill
+  (`46–47.4 TFLOP/s`, vs `490` NVFP4 / `514` EXL3) while matching Meta's DFlash-2 training
+  distribution at ~15 GB VRAM (`15.2–15.3 tok/s` plain, `57–87 tok/s` code). **Not tried.**
+- **Packed INT4 global KV & LDS-shared multi-row GQA for Muse Glimmer 1.5**: keeps 16-row
+  DFlash-2 verify near `75 ms` at 34K+ context (global NoPE layers). **Not tried.**
+- **Inkling 2 Mini DSpark rejection sampling**: reuse `rf_sample_topk_draft` +
+  `rf_sample_verify` (already used by Muse DFlash-2, Qwen4 MTP/DFlash2, and NemoChonk MTP)
+  if Inkling sampled traffic becomes a priority. **Not tried.**
+  ([rejection sampling](2026-12-22-rejection-sampling.md))

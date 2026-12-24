@@ -33,8 +33,9 @@ rifosh uses HIP in a deliberately narrow way:
 - **Kernels are HIP C++** (C++20), in `src/kernels/*.hip`.
 - **Everything else is C23.** The engine, the models' host code, the server: none of it is C++.
 - **The two meet through small `extern "C"` launcher functions**, declared in plain C headers
-  (`rf_ops.h`, `rf_kernels.h`, each model's `*_ops.h`). Host code calls the HIP *runtime* API
-  (allocate, copy, synchronise) directly, but never sees device code.
+  (`rf_ops.h`, `rf_kernels.h`, `rf_dense_ops.h`, `rf_exl3_ops.h`, each model's `*_ops.h`).
+  Host code calls the HIP *runtime* API (allocate, copy, synchronise) directly, but never sees
+  device code.
 
 ## 2. Host and device
 
@@ -325,11 +326,12 @@ acc[b] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(vf, pf, acc[b]);
 ```
 
 The hard part is not the call but the layout. Each lane holds a fixed piece of each tile, and
-the inputs must arrive in that layout. The weights are 4-, 6- or 8-bit blocks in memory, so the
-prefill GEMM unpacks them straight into the registers the instruction reads
-(`src/kernels/prim/wmma_blocks.h`). That unpacking runs on the same wave as the matrix
-instructions and competes with them for its time, so much of the prefill work in the notes is
-about doing less of it per tile.
+the inputs must arrive in that layout. The weights are 1.5–8 bit quantized blocks (GGUF or EXL3
+trellis) in memory, so prefill and WMMA16 GEMMs unpack them straight into the registers the
+instruction reads (`src/kernels/prim/wmma_blocks.h`, or in-register DPP + `ds_bpermute`
+transposes in `src/kernels/exl3_common.h`; deep vision layers also use native BF16 WMMA). That
+unpacking runs on the same wave as the matrix instructions and competes with them for its time,
+so much of the prefill work in the notes is about doing less of it per tile.
 
 ## 10. What makes a kernel fast here
 
@@ -385,7 +387,7 @@ entirely, and the CPU-only tests still run.
 | `rocprofv3 --pmc` | hardware counters: cache hits, DRAM reads and writes (how the scratch problem was found) |
 | `tools/no_scratch.sh` | fails if any kernel uses scratch; lists kernels near the register limit |
 | `tools/kernel_code.sh` | hashes every kernel's machine code, to prove a refactor did not change it |
-| `llvm-objdump` on the device code | the instructions themselves: `global_load` against `flat_load`, waits, spills |
+| `llvm-objdump` & `llvm-readelf --notes` on the device code | the instructions themselves (`global_load` against `flat_load`, waits, spills) and per-kernel VGPR/SGPR/LDS counts |
 | `bench/` | bandwidth and per-kernel benchmarks against what the bytes allow |
 | `tests/gpu/` | every kernel against a CPU reference, on awkward sizes |
 
