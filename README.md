@@ -4,34 +4,73 @@
 AMD Strix Halo (Ryzen AI Max+ 395, Radeon 8060S, `gfx1151`, 128 GB unified memory), designed
 for interactive coding agents.
 
-- **Fast local inference on stock GGUFs** — runs llama.cpp GGUF models directly with model-tuned
-  HIP kernels and no external runtime dependencies beyond ROCm.
-- **OpenAI-compatible server** — `/v1/chat/completions`, `/v1/completions`, and `/v1/models`
-  with 128K default context, multi-model hot switching, and multi-slot conversation prefix
-  caching.
-- **Speculative & suffix-lookup drafting** — neural drafters (DSpark, MTP, DFlash2) plus a
-  zero-VRAM 65K-window suffix-lookup drafter (`--draft lookup`, also running automatically in
-  hybrid mode ahead of neural drafters) for fast code edits and sampled generation.
+- **Fast local inference on GGUF & EXL3 checkpoints** — runs stock llama.cpp GGUFs and
+  ExLlamaV3 (EXL3) safetensors directly with model-tuned zero-scratch HIP kernels and no
+  external runtime dependencies beyond ROCm.
+- **OpenAI & Anthropic-compatible server** — `/v1/chat/completions`, `/v1/completions`,
+  `/v1/messages`, `/v1/models`, and `/v1/metrics` with 128K default context, multi-model hot
+  switching, multi-slot conversation prefix caching, and optional NVMe KV/state persistence.
+- **Speculative & suffix-lookup drafting** — neural drafters (DSpark, MTP, DFlash2) with
+  lossless rejection sampling plus a zero-VRAM 65K-window suffix-lookup drafter
+  (`--draft lookup`, also running automatically in hybrid mode ahead of neural drafters) for
+  fast code edits and sampled generation.
 - **Coding-agent & multimodal features** — incremental streaming `tool_calls`, constrained
   decoding for `tool_choice` (`"required"`, named function) and `response_format`
   (`json_object`, `json_schema`), `reasoning_effort`, multimodal image inputs (`image_url`
   data URIs), and native video inputs (`video_url` / `input_video` on Qwen4 and Muse Glimmer).
 
-## Models
+## Supported Models & Expected Performance
 
-rifosh loads stock GGUF files and selects the model family automatically from
-`general.architecture`.
+Measured on Strix Halo (`gfx1151`, ~240 GB/s unified memory bus, `release` build). rifosh
+selects the model family and format automatically from GGUF `general.architecture` or EXL3
+safetensors `config.json`.
 
-| Model | Files | Decode (single stream) | Prompt | Vision / Video |
-|---|---|---|---|---|
-| **Inkling 2 Mini** | `Inkling-2-Mini-Q4_K_M.gguf`<br>DSpark: `dspark-Inkling-2-Mini-Q8_0.gguf`<br>Vision: `mmproj-Inkling-2-Mini-BF16.gguf` | 51 tok/s plain<br>55–116 greedy (DSpark)<br>94 sampled code (`temp=1.0`)<br>131.5 verbatim edits (`lookup` / hybrid) | ~1740 tok/s | `inkling2v`: 73 ms (640×488), 291 ms (1540×1174, cap 1024) |
-| **Qwen4 35B-A3B** | `Qwen4-35B-A3B-Q4_K_M.gguf`<br>MTP: `mtp-Qwen4-35B-A3B-Q4_K_M.gguf`<br>DFlash2: `Qwen4-35B-A3B-DFlash2-BF16.gguf`<br>Vision: `mmproj-Qwen4-35B-A3B-BF16.gguf` | 61 tok/s plain<br>75–103 greedy / 77 agent sampled (MTP)<br>73–115 greedy / 60 agent (DFlash2) | ~1890 tok/s | `qwen3vl_merger`: 91 ms (640×488), 735 ms (1540×1174, cap 2116); native temporal-Conv3d video |
-| **NemoChonk Nano 95B-A7B Preview** | `NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE.gguf` *(merged via `llama-gguf-split --merge`)*<br>MTP: `mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf`<br>Vision: `mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf` | 34.3 tok/s plain (31.3 at 9K)<br>45.3–62.1 greedy (MTP)<br>40.9–57.7 sampled (`temp=0.7`) | ~1000 tok/s (897 at 9K) | `pixtral`: 247 ms (640×488), 913 ms (1540×1174, cap 2116) |
-| **Muse Glimmer 1.5 30B** | `Muse-Glimmer-1.5-30B-NVFP4.gguf`<br>DFlash2: `dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf`<br>Vision: `mmproj-Muse-Glimmer-1.5-30B-BF16.gguf` | 13.8 tok/s plain (~225 GB/s)<br>63.2 greedy code (DFlash2, 6.4 tok/pass)<br>up to 180.7 repeated text (DFlash2) | ~490 tok/s | `ViT-G/14`: 420 ms (640×488); native temporal-Conv3d video (275 ms for 4 frames @ 224×224) |
+- **Prefill (avg / peak)**: typical multi-turn/long-context chunk speed vs peak prefill speed
+  (512–16K tokens depending on family).
+- **Decode — Agentic Coding Avg**: realistic interactive coding-agent turns at model-default
+  sampling (`temp=1.0`) split across reasoning (`effort=high`) and code/tool-call generation
+  (`effort=low`), with hybrid suffix-lookup enabled when drafting.
+- **Decode — Peak**: best-case throughput on verbatim code edits (`lookup` / hybrid) or
+  high-acceptance speculative bursts (`bench_engine`).
 
-*Drafter preparation:* Qwen4's MTP head is quantized from the 2026-12-07 head
+| Model | Format / Quant (GPU VRAM) | Setting / Use Case | Prefill (avg / peak) | Decode — Agentic Coding Avg | Decode — Peak |
+|---|---|---|---:|---:|---:|
+| **Qwen4 35B-A3B** | **GGUF `Q4_K_M`** (`21.5 GB` + `14.5 GB` mmap PLE) | Plain (no drafter) | 1830 / **1891** tok/s | 57 tok/s (4K–43K ctx) | **61.3** tok/s |
+| | | **MTP `Q4_K_M` (`mtp-1207`)** *(rec. coding agent)* | 1830 / **1891** tok/s | **77.8** tok/s avg (62–74 think · 89–95 code/tools · 103 greedy) | **160.1** tok/s |
+| | | **DFlash2 `BF16` / `Q4_K`** *(greedy / low-effort code)* | 1830 / **1891** tok/s | 60–65 tok/s think · 81–83 code · **115–120** greedy code | **194.4** tok/s |
+| | **EXL3 `3.17bpw`** (`14.5 GB` + `20.8 GB` mmap PLE) | Plain (no drafter, `-7 GB` VRAM) | 1557 / **1697** tok/s | 50.5–55.6 tok/s | **55.6** tok/s |
+| | | **MTP `Q4_K_M` (`mtp-1207`)** *(low-VRAM agent)* | 1557 / **1672** tok/s | **67–77** tok/s (76.9 think · 66.6 code · 80.0 greedy) | **176.7** tok/s |
+| | | **DFlash2 `BF16`** *(low-VRAM bursts / edits)* | 1557 / **1655** tok/s | 52.4 think · 64.3 code · 69.2 greedy code | **241.9** tok/s |
+| **Inkling 2 Mini** | **GGUF `Q4_K_M`** (`15.1 GB`) | Plain / `--draft lookup` (0 VRAM) | 1410 / **1740** tok/s | 51.8 tok/s novel | **131.5** tok/s *(edits)* |
+| | | **DSpark `Q8_0` + hybrid lookup** *(coding agent)* | 1410 / **1740** tok/s | **93.8** tok/s sampled code · 55–116 greedy | **131.5** tok/s |
+| | **EXL3 `sc_3.10bpw`** (`11.1 GB`) | Plain / `--draft lookup` (`-4 GB` VRAM) | 1069 / **1168** tok/s | **54.3** tok/s novel | **112.2** tok/s *(edits)* |
+| | | **DSpark `Q8_0` + hybrid lookup** *(low-VRAM agent)* | 1054 / **1168** tok/s | **91.6** tok/s sampled code · 81.7 greedy | **131.4** tok/s |
+| **NemoChonk Nano 95B-A7B** | **GGUF Hybrid `MXFP4` + `Q4_K`/`Q6_K`** (`49.2 GB`) *(rec.)* | Plain (no drafter, `-1.7 GB/tok`) | 966–990 / **1032** tok/s | **49.2** tok/s | **49.2** tok/s |
+| | | **MTP `Q8_0`** (`4 / 0.30` rej. samp., *coding agent*) | 966–990 / **1032** tok/s | **54.8** think (`high`) · **62.4–66.4** code (`low`/greedy) | **104.1** tok/s |
+| | **GGUF Stock `MXFP4_MOE`** (`50.9 GB`, `Q8_0` dense) | Plain (no drafter) | 921–935 / **938** tok/s | 31.3–35.0 tok/s | **35.0** tok/s |
+| | | **MTP `Q8_0`** (`4 / 0.30` rej. samp., *coding agent*) | 921–935 / **938** tok/s | **49.7** think (`high`) · **55.3–58.3** code (`low`/greedy) | **78.3** tok/s |
+| **Muse Glimmer 1.5 30B** | **GGUF `NVFP4`** (`~18 GB` + `1.75 GB` DFlash-2) | Plain (no drafter) | 483 / **490** tok/s | 13.8 tok/s (~225 GB/s eff.) | **13.8** tok/s |
+| | | **DFlash-2 `NVFP4`** *(rej. samp., coding agent)* | 472 / **490** tok/s | **26.2** think (`high`) · **57.3** code (`low`) · 63.2 greedy | **180.7** tok/s |
+| | **EXL3 `3.5bpw`** (`~15 GB` + `1.75 GB` DFlash-2) | Plain (no drafter, `-3 GB` VRAM) | 505 / **514** tok/s | **15.4** tok/s | **15.4** tok/s |
+| | | **DFlash-2 `NVFP4`** *(rej. samp., low-VRAM)* | 505 / **505** tok/s | 21.1 think (`high`) · 30.2 code (`low`) · 36.6 greedy | **183.5** tok/s |
+
+### Model Files & Multimodal Encoders
+
+| Model | Checkpoints, Drafters & Vision Projectors | Vision / Video |
+|---|---|---|
+| **Qwen4 35B-A3B** | GGUF: `Qwen4-35B-A3B-Q4_K_M.gguf` · EXL3: `turboderp/Qwen4-35B-A3B-exl3` (`3.17bpw_h4_ng8`)<br>MTP: `mtp-Qwen4-35B-A3B-Q4_K_M.gguf` · DFlash2: `Qwen4-35B-A3B-DFlash2-BF16.gguf`<br>Vision: `mmproj-Qwen4-35B-A3B-BF16.gguf` | `qwen3vl_merger`: 91 ms (640×488), 735 ms (1540×1174, cap 2116); native temporal-Conv3d video |
+| **Inkling 2 Mini** | GGUF: `Inkling-2-Mini-Q4_K_M.gguf` · EXL3: `turboderp/Inkling-2-Mini-exl3` (`sc_3.10bpw`)<br>DSpark: `dspark-Inkling-2-Mini-Q8_0.gguf`<br>Vision: `mmproj-Inkling-2-Mini-BF16.gguf` | `inkling2v`: 73 ms (640×488), 291 ms (1540×1174, cap 1024) |
+| **NemoChonk Nano 95B-A7B Preview** | GGUF: `NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE.gguf` *(merged via `llama-gguf-split --merge`)* or hybrid `MXFP4_MOE-Q4K.gguf` ([recipe](notes/2026-12-23-nemochonk-hybrid-q4k.md))<br>MTP: `mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf`<br>Vision: `mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf` | `pixtral`: 247 ms (640×488), 913 ms (1540×1174, cap 2116) |
+| **Muse Glimmer 1.5 30B** | GGUF: `Muse-Glimmer-1.5-30B-NVFP4.gguf` · EXL3: `Honkware/Muse-Glimmer-1.5-30B-exl3-3.5bpw`<br>DFlash-2: `dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf`<br>Vision: `mmproj-Muse-Glimmer-1.5-30B-BF16.gguf` | `ViT-G/14`: 420 ms (640×488); native temporal-Conv3d video (275 ms for 4 frames @ 224×224) |
+
+*Drafter & quant notes:* Qwen4's MTP head is quantized from the 2026-12-07 head
 ([notes](notes/2026-12-12-qwen4-drafters.md#the-drafters)); NemoChonk's MTP head is exported
-from Mistral's safetensors ([notes](notes/2026-12-18-nemochonk-drafter.md#the-file)).
+from Mistral's safetensors ([notes](notes/2026-12-18-nemochonk-drafter.md#the-file)) and its
+hybrid `Q4_K`/`Q6_K` dense requant recipe is in
+[notes/2026-12-23-nemochonk-hybrid-q4k.md](notes/2026-12-23-nemochonk-hybrid-q4k.md); EXL3
+benchmarks and kernel details are in
+[notes/2026-12-24-exl3.md](notes/2026-12-24-exl3.md). Existing GGUF drafters and vision
+projectors work directly with EXL3 trunks.
 
 ## Building
 
