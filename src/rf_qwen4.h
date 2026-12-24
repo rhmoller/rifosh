@@ -8,7 +8,9 @@
  * mapping and are gathered on the host.
  */
 
+#include "rf_exl3.h"
 #include "rf_gguf.h"
+#include "rf_safetensors.h"
 #include "rf_weight.h"
 
 #include <stddef.h>
@@ -75,20 +77,25 @@ struct rf_qwen4_layer {
 
     /* Gated DeltaNet */
     struct rf_weight qkv_gate;   /* 2048 -> 8192 qkv + 4096 z */
+    struct rf_exl3_weight exl3_qkv; /* EXL3 2048 -> 8192 */
+    struct rf_exl3_weight exl3_z;   /* EXL3 2048 -> 4096 */
     struct rf_weight beta_alpha; /* BF16, 2048 -> 32 beta + 32 alpha */
     const float *ssm_a;          /* 32 */
     const float *ssm_dt;         /* 32 */
     const float *ssm_conv;       /* 8192 x 4 (tap fastest) */
     const float *ssm_norm;       /* 128 */
     struct rf_weight ssm_out;    /* 4096 -> 2048 */
+    struct rf_exl3_weight exl3_ssm_out;
 
     /* attention */
     struct rf_weight q;                       /* 2048 -> 16 x (256 query, 256 gate) */
     struct rf_weight k, v;                    /* 2048 -> 2 x 256 */
     struct rf_weight o;                       /* 4096 -> 2048 */
+    struct rf_exl3_weight exl3_q, exl3_k, exl3_v, exl3_o;
     const float *q_norm, *k_norm;             /* 256 */
     struct rf_weight index_q;                 /* BF16, 2048 -> 4 x 128 */
     struct rf_weight index_k;                 /* BF16, 2048 -> 128 */
+    struct rf_exl3_weight exl3_index_qk;      /* EXL3, 2048 -> 512 index_q + 128 index_k */
     const float *index_q_norm, *index_k_norm; /* 128 */
 
     /* MoE */
@@ -100,9 +107,11 @@ struct rf_qwen4_layer {
     struct rf_weight gate_exps;   /* Q4_K, per expert 2048 -> 512 */
     struct rf_weight up_exps;     /* Q4_K, per expert 2048 -> 512 */
     struct rf_weight down_exps;   /* Q6_K or Q4_K, per expert 512 -> 2048 */
+    struct rf_exl3_moe_weights exl3_moe_gate, exl3_moe_up, exl3_moe_down;
     struct rf_weight shared_gate; /* 2048 -> 512 */
     struct rf_weight shared_up;   /* 2048 -> 512 */
     struct rf_weight shared_down; /* 512 -> 2048 */
+    struct rf_exl3_weight exl3_shared_gate, exl3_shared_up, exl3_shared_down;
     const float *shared_router;   /* 2048: the shared expert's gate */
 
     /* PLE (layer RF_QWEN4_PLE_LAYER only) */
@@ -134,8 +143,11 @@ struct rf_qwen4_mtp {
 struct rf_qwen4_dflash;
 
 struct rf_qwen4_model {
-    struct rf_gguf gguf; /* the mapped file */
-    uint8_t *device;     /* the tensors copied, on the device */
+    struct rf_gguf gguf;            /* the mapped GGUF file (empty when is_exl3) */
+    struct rf_safetensors st;       /* mapped safetensors model shards (when is_exl3) */
+    struct rf_safetensors st_ngram; /* mapped ngram_embedding.safetensors (when is_exl3) */
+    bool is_exl3;
+    uint8_t *device; /* the tensors copied, on the device */
     size_t device_size;
     uint16_t *routers_bf16; /* the layers' router_bf16, on the device; or null */
 
@@ -145,7 +157,16 @@ struct rf_qwen4_model {
 
     /* host, in the mapping */
     const uint8_t *token_embd; /* Q4_K, RF_QWEN4_VOCAB rows of 2048 */
+    const uint16_t *exl3_embd; /* host (in st): I16 ring trellis, RF_QWEN4_VOCAB rows */
+    float *exl3_embd_signs;    /* host: float[8 * 256] Hadamard signs for exl3_embd */
+    uint8_t exl3_embd_bits;    /* 1..8 */
     const uint8_t *ple_table;  /* Q5_0, rows of RF_QWEN4_PLE_DIM */
+    const uint16_t **exl3_ple_shards; /* host pointers into st_ngram for each shard */
+    uint32_t exl3_ple_n_shards;
+    uint64_t exl3_ple_shard_rows; /* rows per shard (last shard may hold fewer) */
+    uint32_t exl3_ple_row_u16;    /* 1 + 128 * bits / 16 */
+    uint8_t exl3_ple_bits;        /* 1..8 */
+    float *exl3_ple_bias;         /* host: float[RF_QWEN4_PLE_HEADS * RF_QWEN4_PLE_DIM] or null */
     uint64_t ple_rows;
     uint64_t ple_multipliers[RF_QWEN4_PLE_NGRAM];
     uint64_t ple_offsets[RF_QWEN4_PLE_HEADS];
@@ -153,8 +174,9 @@ struct rf_qwen4_model {
     int32_t ple_eos;         /* cuts the n-gram window */
     int32_t ple_image_token; /* hashed on image embedding positions (fallback: ple_eos) */
 
-    struct rf_qwen4_hc hc_head; /* the final mixer, the output norm (no injection) */
-    struct rf_weight output;    /* Q6_K, 2048 -> RF_QWEN4_VOCAB */
+    struct rf_qwen4_hc hc_head;       /* the final mixer, the output norm (no injection) */
+    struct rf_weight output;          /* Q6_K, 2048 -> RF_QWEN4_VOCAB */
+    struct rf_exl3_weight exl3_output; /* EXL3, 2048 -> RF_QWEN4_VOCAB */
     struct rf_qwen4_layer layers[RF_QWEN4_LAYERS + 1]; /* the last the MTP drafter's, if loaded */
     /* its drafter, one of the two or neither */
     struct rf_qwen4_mtp *mtp;

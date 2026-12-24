@@ -1064,7 +1064,7 @@ static int tokenize_file(const char *model, const char *path)
         char arch[64] = "";
         enum rf_pre_tokenizer pre = RF_PRE_GPT4O;
         if (rf_st_probe_architecture(model, arch, sizeof arch, error, sizeof error) &&
-            strcmp(arch, "qwen4") == 0) {
+            strcmp(arch, "qwen4exp") == 0) {
             pre = RF_PRE_QWEN35;
         }
         if (!rf_tokenizer_load_hf(model, pre, &t, error, sizeof error)) {

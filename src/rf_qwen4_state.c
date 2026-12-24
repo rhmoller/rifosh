@@ -213,6 +213,7 @@ static void carve_attention(struct rf_qwen4_forward *f, struct rf_carver *c)
     s->attn = FLOATS(c, Q_WIDTH * PREFILL);
     s->idx_k = FLOATS(c, IDX_DIM * PREFILL);
     s->idx_q = FLOATS(c, IDX_Q * PREFILL);
+    s->idx_qk = f->m->is_exl3 ? FLOATS(c, (IDX_Q + IDX_DIM) * PREFILL) : nullptr;
     s->pooled = FLOATS(c, IDX_DIM * PREFILL);
     s->idx_score = FLOATS(c, f->pools * PREFILL);
     s->pick = rf_carve(c, f->pools * PREFILL);
@@ -230,8 +231,13 @@ static void carve_moe(struct rf_qwen4_forward *f, struct rf_carver *c)
     s->e_gate = FLOATS(c, USED * FF * PREFILL);
     s->e_up = FLOATS(c, USED * FF * PREFILL);
     s->e_act = FLOATS(c, USED * FF * PREFILL);
+    s->groups = f->m->is_exl3 ? rf_carve(c, sizeof(struct rf_moe_groups)) : nullptr;
     s->sorted = rf_carve(c, sizeof(struct rf_moe_sorted));
     s->e_act16 = rf_carve(c, (size_t)USED * FF * PREFILL * sizeof(uint16_t));
+    s->exl3_moe_xh_g =
+        f->m->is_exl3 ? rf_carve(c, (size_t)USED * HIDDEN * PREFILL * sizeof(uint16_t)) : nullptr;
+    s->exl3_moe_xh_u =
+        f->m->is_exl3 ? rf_carve(c, (size_t)USED * HIDDEN * PREFILL * sizeof(uint16_t)) : nullptr;
     s->e_down = FLOATS(c, USED * HIDDEN * PREFILL);
     s->moe = FLOATS(c, HIDDEN * PREFILL);
     s->s_gate = FLOATS(c, RF_QWEN4_SHARED_FF * PREFILL);

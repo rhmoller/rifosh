@@ -252,6 +252,7 @@ struct rf_qwen4_delta_args {
     uint32_t tokens;
     struct rf_ring state;
     float *out;
+    bool k_head_grouped; /* false: kh = h % k_heads (GGUF); true: kh = h / (v_heads / k_heads) */
 };
 
 [[nodiscard]] hipError_t rf_qwen4_delta(const struct rf_qwen4_delta_args *args, hipStream_t stream);

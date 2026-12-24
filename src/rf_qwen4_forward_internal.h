@@ -89,15 +89,18 @@ struct scratch {
     /* attention */
     float *q_full, *q, *k, *v, *attn_spans, *attn;
     /* QSA's indexer */
-    float *idx_k, *idx_q, *pooled, *idx_score;
+    float *idx_k, *idx_q, *idx_qk, *pooled, *idx_score;
     uint8_t *pick;
     uint32_t *visible; /* a decode tile's positions to attend to (rf_qwen4_index_select) */
     /* MoE */
     float *logits, *probs, *weights, *e_gate, *e_up, *e_act, *e_down, *moe;
     float *s_gate, *s_up, *s_act, *s_down, *s_router;
     int32_t *ids;
+    struct rf_moe_groups *groups; /* EXL3 grouped batch picks */
     struct rf_moe_sorted *sorted; /* a prefill pass's picks by expert */
     uint16_t *e_act16;            /* and the experts' activations as f16 */
+    uint16_t *exl3_moe_xh_g;      /* EXL3 MoE gate rotated FP16 inputs */
+    uint16_t *exl3_moe_xh_u;      /* EXL3 MoE up rotated FP16 inputs */
     /* PLE */
     float *ple_emb, *ple_key, *ple_value, *key_n, *query_n, *ple_gate, *ple_gated, *ple_normed,
         *ple_conv;

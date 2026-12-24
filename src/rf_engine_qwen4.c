@@ -63,9 +63,13 @@ static bool open_model(struct rf_engine *e, char *error, size_t error_size)
         e->o.n_draft = e->o.n_draft == 0 ? RF_QWEN4_SPEC_DFLASH_N_DRAFT : e->o.n_draft;
         e->o.p_min = e->o.p_min < 0.0f ? RF_QWEN4_SPEC_DFLASH_P_MIN : e->o.p_min;
     }
-    e->gguf = &q->m->gguf;
+    e->gguf = q->m->is_exl3 ? nullptr : &q->m->gguf;
     e->vocab = RF_QWEN4_VOCAB;
-    if (!rf_tokenizer_load(e->gguf, &e->tokenizer, error, error_size)) {
+    const bool tok_ok =
+        q->m->is_exl3
+            ? rf_tokenizer_load_hf(e->o.model, RF_PRE_QWEN35, &e->tokenizer, error, error_size)
+            : rf_tokenizer_load(e->gguf, &e->tokenizer, error, error_size);
+    if (!tok_ok) {
         return false;
     }
     if (!rf_chat_specials_load(RF_CHAT_QWEN4, &e->tokenizer, &e->specials, &e->eos,

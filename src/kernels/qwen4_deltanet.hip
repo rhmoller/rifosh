@@ -191,7 +191,7 @@ __global__ __launch_bounds__(delta_threads) void delta_kernel(rf_qwen4_delta_arg
     const unsigned c = threadIdx.x % delta_cols;
     const size_t j = static_cast<size_t>(blockIdx.y) * delta_cols + c; // the column
     const size_t i0 = static_cast<size_t>(p) * delta_rows;             // the part's first row
-    const size_t kh = h % a.k_heads;
+    const size_t kh = a.k_head_grouped ? (h / (a.v_heads / a.k_heads)) : (h % a.k_heads);
     delta_column<Registers> s(a.state, (h * delta_dim + i0) * delta_dim + j);
     // a token's inputs, loaded a token ahead: waiting for them took most of a long pass
     struct inputs {

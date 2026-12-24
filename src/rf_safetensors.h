@@ -20,7 +20,7 @@
 #include <stdint.h>
 
 enum {
-    RF_ST_MAX_DIMS = 4,
+    RF_ST_MAX_DIMS = 8,
 };
 
 enum rf_st_dtype : uint8_t {

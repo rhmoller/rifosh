@@ -8,6 +8,8 @@
 #include "rf_qwen4_forward_internal.h"
 
 #include "rf_dflash_ops.h"
+#include "rf_exl3.h"
+#include "rf_exl3_ops.h"
 #include "rf_kernels.h"
 #include "rf_ops.h"
 #include "rf_quant.h"
@@ -148,9 +150,22 @@ static void gemm(struct rf_qwen4_forward *f, const struct rf_weight *w, const fl
     gemm16(f, w, f->s.x16, y);
 }
 
+/* y = W x for an EXL3 dense weight on f->n tokens (y_stride == 0 means w->rows). */
+static void exl3_linear_run(struct rf_qwen4_forward *f, const struct rf_exl3_weight *w,
+                            const float *x, float *y, size_t y_stride)
+{
+    LAUNCH(f, rf_exl3_had128_in(x, nullptr, w->k, w->suh, w->k, f->n, f->s.x16, f->stream));
+    const bool inv = (f->o.drafter || f->o.rewind) && f->n <= BATCH;
+    LAUNCH(f, rf_exl3_linear(w, f->s.x16, f->n, y, y_stride, nullptr, 0, inv, f->stream));
+}
+
 /* y = W x for a dense weight, each of the pass's inputs (w->k apart) to its output. */
 static void product(struct rf_qwen4_forward *f, const struct rf_weight *w, const float *x, float *y)
 {
+    if (w == &f->m->output && f->m->is_exl3) {
+        exl3_linear_run(f, &f->m->exl3_output, x, y, 0);
+        return;
+    }
     if (gemm_product(f, w)) {
         gemm(f, w, x, y);
         return;
@@ -486,7 +501,8 @@ static void delta_rule_traced(struct rf_qwen4_forward *f, int il)
                                               .v_heads = RF_QWEN4_SSM_V_HEADS,
                                               .tokens = f->n,
                                               .state = ring(f, f->sq->ssm_state[il], SSM_STATE),
-                                              .out = s->delta};
+                                              .out = s->delta,
+                                              .k_head_grouped = f->m->is_exl3};
     LAUNCH(f, rf_qwen4_delta(&delta, f->stream));
     trace(f, "attn_output", il, 0, s->delta, RF_QWEN4_SSM_INNER);
     head_norm(f, s->delta, y->ssm_norm, RF_QWEN4_SSM_V_HEADS, dim, s->normed);
@@ -538,7 +554,8 @@ static void delta_rule(struct rf_qwen4_forward *f, int il)
                                               .v_heads = RF_QWEN4_SSM_V_HEADS,
                                               .tokens = f->n,
                                               .state = ring(f, f->sq->ssm_state[il], SSM_STATE),
-                                              .out = s->delta};
+                                              .out = s->delta,
+                                              .k_head_grouped = f->m->is_exl3};
     LAUNCH(f, rf_qwen4_delta(&delta, f->stream));
     norm(f, (struct rf_qwen4_norm_args){.x = s->delta,
                                         .x_stride = dim,
@@ -560,7 +577,12 @@ static void deltanet(struct rf_qwen4_forward *f, int il)
 {
     const struct rf_qwen4_layer *y = &f->m->layers[il];
     struct scratch *s = &f->s;
-    product(f, &y->qkv_gate, s->mixed, s->qkvz);
+    if (y->exl3_qkv.trellis != nullptr) {
+        exl3_linear_run(f, &y->exl3_qkv, s->mixed, s->qkvz, SSM_QKVZ);
+        exl3_linear_run(f, &y->exl3_z, s->mixed, s->qkvz + RF_QWEN4_SSM_QKV, SSM_QKVZ);
+    } else {
+        product(f, &y->qkv_gate, s->mixed, s->qkvz);
+    }
     trace(f, "linear_attn_qkvz", il, 0, s->qkvz, SSM_QKVZ);
     LAUNCH(f, rf_qwen4_ssm_conv(s->qkvz, SSM_QKVZ, y->ssm_conv,
                                 ring(f, f->sq->conv_history[il], CONV_STATE), RF_QWEN4_SSM_QKV,
@@ -571,7 +593,11 @@ static void deltanet(struct rf_qwen4_forward *f, int il)
     } else {
         delta_rule(f, il);
     }
-    product(f, &y->ssm_out, s->gated, s->block);
+    if (y->exl3_ssm_out.trellis != nullptr) {
+        exl3_linear_run(f, &y->exl3_ssm_out, s->gated, s->block, 0);
+    } else {
+        product(f, &y->ssm_out, s->gated, s->block);
+    }
     trace(f, "linear_attn_out", il, 0, s->block, HIDDEN);
 }
 
@@ -581,7 +607,15 @@ static void index_keys(struct rf_qwen4_forward *f, int il)
 {
     const struct rf_qwen4_layer *y = &f->m->layers[il];
     struct scratch *s = &f->s;
-    product(f, &y->index_k, s->mixed, s->idx_k);
+    if (y->exl3_index_qk.trellis != nullptr) {
+        exl3_linear_run(f, &y->exl3_index_qk, s->mixed, s->idx_qk, 0);
+        const size_t qk_pitch = (size_t)(IDX_Q + IDX_DIM) * sizeof(float);
+        LAUNCH(f, hipMemcpy2DAsync(s->idx_k, IDX_DIM * sizeof(float), s->idx_qk + IDX_Q, qk_pitch,
+                                   IDX_DIM * sizeof(float), f->n, hipMemcpyDeviceToDevice,
+                                   f->stream));
+    } else {
+        product(f, &y->index_k, s->mixed, s->idx_k);
+    }
     trace(f, "indexer_k_raw", il, 0, s->idx_k, IDX_DIM);
     LAUNCH(f, rf_to_f16(s->idx_k, IDX_DIM, f->n, IDX_DIM,
                         f->sq->idx_raw[il] + (size_t)f->sq->pos * IDX_DIM, IDX_DIM, f->stream));
@@ -623,7 +657,14 @@ static bool index_queries(struct rf_qwen4_forward *f, int il)
     const struct rf_qwen4_layer *y = &f->m->layers[il];
     struct scratch *s = &f->s;
     const uint32_t dim = IDX_DIM;
-    product(f, &y->index_q, s->mixed, s->idx_q);
+    if (y->exl3_index_qk.trellis != nullptr) {
+        const size_t qk_pitch = (size_t)(IDX_Q + IDX_DIM) * sizeof(float);
+        LAUNCH(f, hipMemcpy2DAsync(s->idx_q, IDX_Q * sizeof(float), s->idx_qk, qk_pitch,
+                                   IDX_Q * sizeof(float), f->n, hipMemcpyDeviceToDevice,
+                                   f->stream));
+    } else {
+        product(f, &y->index_q, s->mixed, s->idx_q);
+    }
     head_norm(f, s->idx_q, y->index_q_norm, RF_QWEN4_INDEXER_HEADS, dim, s->idx_q);
     if (f->pass_mpos != nullptr) {
         LAUNCH(f, rf_qwen4_mrope(s->idx_q, RF_QWEN4_INDEXER_HEADS, dim, RF_QWEN4_ROPE_DIMS,
@@ -761,9 +802,15 @@ static void attention_inputs(struct rf_qwen4_forward *f, int il)
     const struct rf_qwen4_layer *y = &f->m->layers[il];
     struct scratch *s = &f->s;
     const uint32_t dim = RF_QWEN4_HEAD_DIM;
-    product(f, &y->q, s->mixed, s->q_full);
-    product(f, &y->k, s->mixed, s->k);
-    product(f, &y->v, s->mixed, s->v);
+    if (y->exl3_q.trellis != nullptr) {
+        exl3_linear_run(f, &y->exl3_q, s->mixed, s->q_full, 0);
+        exl3_linear_run(f, &y->exl3_k, s->mixed, s->k, 0);
+        exl3_linear_run(f, &y->exl3_v, s->mixed, s->v, 0);
+    } else {
+        product(f, &y->q, s->mixed, s->q_full);
+        product(f, &y->k, s->mixed, s->k);
+        product(f, &y->v, s->mixed, s->v);
+    }
     const size_t row = (size_t)f->sq->pos * KV_WIDTH;
     const struct rf_qwen4_attention_prep_args prep = {.q_full = s->q_full,
                                                       .q_stride = (size_t)2 * dim,
@@ -836,7 +883,11 @@ static void attention(struct rf_qwen4_forward *f, int il)
                                     RF_QWEN4_HEADS, dim, f->n, s->attn, f->stream));
     }
     trace(f, "attn_gated", il, 0, s->attn, Q_WIDTH);
-    product(f, &y->o, s->attn, s->block);
+    if (y->exl3_o.trellis != nullptr) {
+        exl3_linear_run(f, &y->exl3_o, s->attn, s->block, 0);
+    } else {
+        product(f, &y->o, s->attn, s->block);
+    }
     trace(f, "attn_output", il, 0, s->block, HIDDEN);
 }
 
@@ -903,11 +954,77 @@ static void moe_prefill(struct rf_qwen4_forward *f, const struct rf_qwen4_layer 
     product(f, &y->shared_down, s->s_act, s->s_down);
 }
 
+static void moe_exl3(struct rf_qwen4_forward *f, const struct rf_qwen4_layer *y)
+{
+    struct scratch *s = &f->s;
+    const uint32_t n = f->n;
+    const uint32_t picks = n * USED;
+
+    if (n > BATCH) {
+        LAUNCH(f, rf_gemm_f32((const float *)(const void *)y->router.data, RF_QWEN4_EXPERTS,
+                              y->shared_router, HIDDEN, s->mixed, n, s->logits, s->s_router,
+                              f->stream));
+    } else {
+        LAUNCH(f, rf_qwen4_router((const float *)(const void *)y->router.data, RF_QWEN4_EXPERTS,
+                                  y->shared_router, HIDDEN, s->mixed, n, s->logits, s->s_router,
+                                  f->stream));
+    }
+    LAUNCH(f, rf_qwen4_route(s->logits, RF_QWEN4_EXPERTS, USED, n, s->probs, s->ids, s->weights,
+                             f->stream));
+
+    /* Shared expert (EXL3 dense) */
+    exl3_linear_run(f, &y->exl3_shared_gate, s->mixed, s->s_gate, 0);
+    exl3_linear_run(f, &y->exl3_shared_up, s->mixed, s->s_up, 0);
+    LAUNCH(f, rf_silu_mul(s->s_gate, s->s_up, n * RF_QWEN4_SHARED_FF, s->s_act, f->stream));
+    exl3_linear_run(f, &y->exl3_shared_down, s->s_act, s->s_down, 0);
+
+    /* Routed experts (EXL3 MoE) */
+    LAUNCH(f, rf_exl3_moe_had128_in(s->mixed, nullptr, HIDDEN, y->exl3_moe_gate.suh, s->ids, HIDDEN,
+                                    picks, USED, s->exl3_moe_xh_g, f->stream));
+    LAUNCH(f, rf_exl3_moe_had128_in(s->mixed, nullptr, HIDDEN, y->exl3_moe_up.suh, s->ids, HIDDEN,
+                                    picks, USED, s->exl3_moe_xh_u, f->stream));
+    if (n > BATCH) {
+        LAUNCH(f, rf_moe_sort(s->ids, picks, RF_QWEN4_EXPERTS, s->sorted, f->stream));
+        uint32_t max_tiles = picks / RF_MOE_TILE + RF_QWEN4_EXPERTS;
+        if (max_tiles > RF_MOE_MAX_TILES) {
+            max_tiles = RF_MOE_MAX_TILES;
+        }
+        LAUNCH(f, rf_exl3_moe_gemm(&y->exl3_moe_gate, s->exl3_moe_xh_g, s->sorted, max_tiles,
+                                   s->e_gate, f->stream));
+        LAUNCH(f, rf_exl3_moe_gemm(&y->exl3_moe_up, s->exl3_moe_xh_u, s->sorted, max_tiles, s->e_up,
+                                   f->stream));
+        LAUNCH(f, rf_exl3_moe_swiglu_had128_in(s->e_gate, s->e_up, 0.0f, 0.0f, y->exl3_moe_down.suh,
+                                               s->ids, FF, picks, s->e_act16, f->stream));
+        LAUNCH(f, rf_exl3_moe_gemm(&y->exl3_moe_down, s->e_act16, s->sorted, max_tiles, s->e_down,
+                                   f->stream));
+    } else {
+        const bool use_groups = n > 1 || f->o.drafter || f->o.rewind;
+        if (use_groups) {
+            LAUNCH(f, rf_moe_group(s->ids, picks, s->groups, f->stream));
+        }
+        const struct rf_moe_groups *grp = use_groups ? s->groups : nullptr;
+        LAUNCH(f, rf_exl3_moe_matvec(&y->exl3_moe_gate, s->exl3_moe_xh_g, s->ids, grp, picks,
+                                     s->e_gate, f->stream));
+        LAUNCH(f, rf_exl3_moe_matvec(&y->exl3_moe_up, s->exl3_moe_xh_u, s->ids, grp, picks, s->e_up,
+                                     f->stream));
+        LAUNCH(f, rf_exl3_moe_swiglu_had128_in(s->e_gate, s->e_up, 0.0f, 0.0f, y->exl3_moe_down.suh,
+                                               s->ids, FF, picks, s->e_act16, f->stream));
+        LAUNCH(f, rf_exl3_moe_matvec(&y->exl3_moe_down, s->e_act16, s->ids, grp, picks, s->e_down,
+                                     f->stream));
+    }
+    LAUNCH(f, rf_qwen4_moe_out(s->e_down, s->weights, USED, s->s_down, s->s_router, HIDDEN, n,
+                               s->block, f->stream));
+}
+
 /* The MoE block: untraced, in 5 launches, with the traced pass's bits; a prefill pass on the
  * matrix instructions. */
 static void moe(struct rf_qwen4_forward *f, int il)
 {
     const struct rf_qwen4_layer *y = &f->m->layers[il];
+    if (y->exl3_moe_gate.trellis != nullptr) {
+        moe_exl3(f, y);
+        return;
+    }
     struct scratch *s = &f->s;
     const bool q4_k_gate_up = y->gate_exps.type == RF_Q4_K && y->up_exps.type == RF_Q4_K &&
                               y->shared_gate.type == RF_Q4_K && y->shared_up.type == RF_Q4_K;
@@ -965,6 +1082,67 @@ static void gather(struct rf_qwen4_forward *f, const uint8_t *table, enum rf_qty
     LAUNCH(f, hipMemcpy(dst, host, (size_t)count * n * sizeof(float), hipMemcpyHostToDevice));
 }
 
+/* Gathers token embedding rows into dst (n rows of HIDDEN floats). */
+static void gather_embed(struct rf_qwen4_forward *f, const int32_t *tokens, uint32_t n, float *dst)
+{
+    if (f->m->is_exl3) {
+        float *host = f->host_rows;
+        if ((size_t)n * HIDDEN > sizeof f->host_rows / sizeof *host) {
+            f->sq->ok = false;
+            return;
+        }
+        const size_t row_u16 =
+            (size_t)((HIDDEN + RF_EXL3_EMBED_GROUP - 1U) / RF_EXL3_EMBED_GROUP) *
+            (1U + 16U * f->m->exl3_embd_bits);
+        for (uint32_t t = 0; t < n; t++) {
+            if (!rf_exl3_dequant_embed_row(f->m->exl3_embd + (size_t)tokens[t] * row_u16, HIDDEN,
+                                           f->m->exl3_embd_bits, f->m->exl3_embd_signs,
+                                           host + (size_t)t * HIDDEN)) {
+                f->sq->ok = false;
+            }
+        }
+        LAUNCH(f, hipMemcpy(dst, host, (size_t)n * HIDDEN * sizeof(float), hipMemcpyHostToDevice));
+        return;
+    }
+    for (uint32_t t = 0; t < n; t++) {
+        f->rows[t] = (uint32_t)tokens[t];
+    }
+    gather(f, f->m->token_embd, RF_Q4_K, f->rows, n, HIDDEN, dst);
+}
+
+/* Gathers PLE n-gram rows (f->n * RF_QWEN4_PLE_HEADS rows of RF_QWEN4_PLE_DIM) into dst. */
+static void gather_ple(struct rf_qwen4_forward *f, const uint32_t *rows, float *dst)
+{
+    const struct rf_qwen4_model *m = f->m;
+    const uint32_t count = f->n * RF_QWEN4_PLE_HEADS;
+    if (!m->is_exl3) {
+        gather(f, m->ple_table, RF_Q5_0, rows, count, RF_QWEN4_PLE_DIM, dst);
+        return;
+    }
+    float *host = f->host_rows;
+    if ((size_t)count * RF_QWEN4_PLE_DIM > sizeof f->host_rows / sizeof *host) {
+        f->sq->ok = false;
+        return;
+    }
+    for (uint32_t r = 0; r < count; r++) {
+        const uint64_t row = rows[r];
+        const uint64_t shard = row / m->exl3_ple_shard_rows;
+        const uint64_t local = row % m->exl3_ple_shard_rows;
+        const uint32_t head = r % RF_QWEN4_PLE_HEADS;
+        const float *bias =
+            m->exl3_ple_bias != nullptr ? m->exl3_ple_bias + (size_t)head * RF_QWEN4_PLE_DIM
+                                        : nullptr;
+        if (shard >= m->exl3_ple_n_shards ||
+            !rf_exl3_dequant_ring(m->exl3_ple_shards[shard] + local * m->exl3_ple_row_u16,
+                                  RF_QWEN4_PLE_DIM, m->exl3_ple_bits, nullptr, bias,
+                                  host + (size_t)r * RF_QWEN4_PLE_DIM)) {
+            f->sq->ok = false;
+        }
+    }
+    LAUNCH(f, hipMemcpy(dst, host, (size_t)count * RF_QWEN4_PLE_DIM * sizeof(float),
+                        hipMemcpyHostToDevice));
+}
+
 static void ple(struct rf_qwen4_forward *f, int il)
 {
     flush_post(f);
@@ -976,7 +1154,7 @@ static void ple(struct rf_qwen4_forward *f, int il)
         rf_qwen4_ple_rows(m, f->sq->tokens, f->sq->pos + t, rows + (size_t)t * RF_QWEN4_PLE_HEADS);
     }
     static_assert(RF_QWEN4_PLE_HEADS * RF_QWEN4_PLE_DIM == HIDDEN);
-    gather(f, m->ple_table, RF_Q5_0, rows, f->n * RF_QWEN4_PLE_HEADS, RF_QWEN4_PLE_DIM, s->ple_emb);
+    gather_ple(f, rows, s->ple_emb);
     trace(f, "ple_embd", -1, 0, s->ple_emb, HIDDEN);
     product(f, &y->ple_key, s->ple_emb, s->ple_key);
     product(f, &y->ple_value, s->ple_emb, s->ple_value);
@@ -1039,11 +1217,7 @@ static void embed_streams(struct rf_qwen4_forward *f)
 
 static void embed(struct rf_qwen4_forward *f, const int32_t *tokens, uint32_t n)
 {
-    uint32_t *rows = f->rows;
-    for (uint32_t t = 0; t < n; t++) {
-        rows[t] = (uint32_t)tokens[t];
-    }
-    gather(f, f->m->token_embd, RF_Q4_K, rows, n, HIDDEN, f->s.block);
+    gather_embed(f, tokens, n, f->s.block);
     embed_streams(f);
 }
 
@@ -1095,10 +1269,7 @@ void rf_qwen4_forward_trace(struct rf_qwen4_forward *f, const char *name, int la
 
 void rf_qwen4_forward_embeddings(struct rf_qwen4_forward *f, const int32_t *tokens, float *dst)
 {
-    for (uint32_t t = 0; t < f->n; t++) {
-        f->rows[t] = (uint32_t)tokens[t];
-    }
-    gather(f, f->m->token_embd, RF_Q4_K, f->rows, f->n, HIDDEN, dst);
+    gather_embed(f, tokens, f->n, dst);
 }
 
 /* ------------------------------------------------------------------- the MTP drafter */
@@ -1129,10 +1300,7 @@ static void mtp_input(struct rf_qwen4_forward *f, const int32_t *tokens, const f
         LAUNCH(f, hipMemcpy(s->block, embd_host, (size_t)n * HIDDEN * sizeof(float),
                             hipMemcpyHostToDevice));
     } else {
-        for (uint32_t t = 0; t < n; t++) {
-            f->rows[t] = (uint32_t)tokens[t];
-        }
-        gather(f, f->m->token_embd, RF_Q4_K, f->rows, n, HIDDEN, s->block);
+        gather_embed(f, tokens, n, s->block);
     }
     trace(f, "mtp_tok_embd", MTP, 0, s->block, HIDDEN);
     norm(f, (struct rf_qwen4_norm_args){.x = s->block,

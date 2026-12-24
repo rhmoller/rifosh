@@ -574,7 +574,8 @@ static bool parse_tensor_entry(struct jscan *s, char *name, size_t name_len, uin
                         return false;
                     }
                     if (ndim >= RF_ST_MAX_DIMS) {
-                        (void)fail(s->error, s->error_size, "safetensors: >4 dims in %s", name);
+                        (void)fail(s->error, s->error_size, "safetensors: >%d dims in %s",
+                                   RF_ST_MAX_DIMS, name);
                         free(key);
                         free(name);
                         return false;
@@ -1063,11 +1064,12 @@ static const char *map_hf_arch(const char *hf_arch, size_t n)
         {"MuseGlimmerForConditionalGeneration", "muse-glimmer"},
         {"MuseGlimmerForCausalLM", "muse-glimmer"},
         {"muse_glimmer", "muse-glimmer"},
-        {"Qwen4MoeForConditionalGeneration", "qwen4"},
-        {"Qwen4MoeForCausalLM", "qwen4"},
-        {"Qwen4ForConditionalGeneration", "qwen4"},
-        {"qwen4_moe", "qwen4"},
-        {"qwen4", "qwen4"},
+        {"Qwen4MoeForConditionalGeneration", "qwen4exp"},
+        {"Qwen4MoeForCausalLM", "qwen4exp"},
+        {"Qwen4ForConditionalGeneration", "qwen4exp"},
+        {"qwen4_moe", "qwen4exp"},
+        {"qwen4", "qwen4exp"},
+        {"Inkling2LoopForConditionalGeneration", "inkling2_loop"},
         {"Inkling2ForConditionalGeneration", "inkling2_loop"},
         {"Inkling2LoopForCausalLM", "inkling2_loop"},
         {"inkling2_loop", "inkling2_loop"},
