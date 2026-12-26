@@ -1,6 +1,6 @@
 # Progress
 
-Last updated 2026-12-24.
+Last updated 2026-12-26.
 
 ## Goal
 
@@ -873,6 +873,21 @@ launches a token), is kept in [the entry](2026-12-11-architecture-leftovers.md#4
   BW than Q4_K_M's `61.3` despite +13.2% more bytes/tok in 7-bit dense weights), **`176.7 tok/s`
   MTP** (+10.4% over Q4_K_M `160.1`), and **`241.9 tok/s` DFlash2** (+24.4% over Q4_K_M
   `194.4`). [Entry](2026-12-24-exl3.md).
+- **Muse Glimmer 1.5 prefill, packed Q4 Global KV, shared-prefix slots, and serving upgrades**:
+  added `BK = 64` adaptive `TokTiles = 4/8` NVFP4 prefill WMMA (`muse.nvfp4_ffn_t512_ms`
+  `14.27 → 11.91 ms`, -16.5%; NVFP4 end-to-end prefill **`487.5 → 568.5 tok/s`** at 512 tok,
+  **`471.4 → 536.2 tok/s`** at 8K, **`490.6 tok/s`** at 32K), Shared-KV Split-K WMMA DFlash-2
+  attention (`0.047 ms/layer` at 2K), cached pruned-head `active_ids` uploads, fused DFlash-2
+  K+V prefill injection, and 512-token `.prefill_step`; added 16-row LDS-shared GQA
+  (`gqa16_wmma_split16_kernel`), dynamic Global Split-K sizing (`pick_dynamic_global_kps`), and
+  packed 4-bit per-32 FP16-scale Global KV (`muse.gqa16_q4_t16_32k_ms` `0.58 → 0.428 ms`,
+  -26.2%, **3.56× smaller** Global KV in RAM and NVMe cache: `1.66 → 0.47 GiB`/slot at 128K;
+  `test_muse_swa` greedy-exact against llama.cpp CPU F16 with `worst KL = 0.00675`; 32K drafted
+  decode **`164.3 tok/s`**); added refcounted zero-copy shared-prefix Global KV slabs
+  (`muse_kv_slab`) + valid-only snapshot cloning on Muse and `base_slot` BPE prefix adoption
+  across all families; added `libwebp` WebP image decoding (`image/webp`) and tightened hybrid
+  suffix-lookup preemption + exponential miss backoff in `rf_spec.c`.
+  [Entry](2026-12-26-muse-perf-and-serving.md).
 
 ## Next
 

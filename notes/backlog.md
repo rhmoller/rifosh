@@ -359,7 +359,10 @@ gaps when serving local coding agents:
 - **Block-level shared prefix / radix cache** (*inspired by SGLang RadixAttention, oMLX*):
   share the immutable system prompt, tool declarations, and common repo prefix across slots in
   RAM instead of duplicating 10–30K tokens per `--slots` entry (checkpointing recurrent
-  conv/DeltaNet states at turn boundaries, which snapshots already support). **Not tried.**
+  conv/DeltaNet states at turn boundaries, which snapshots already support). **Done for Muse
+  Glimmer 1.5** via refcounted zero-copy `muse_kv_slab` shared-prefix Global KV + `base_slot`
+  BPE adoption across all families ([entry](2026-12-26-muse-perf-and-serving.md)); generalizing
+  shared-prefix KV slabs to Qwen4/Inkling/NemoChonk remains open.
 - **Prefix-cache diagnostics and `cached_tokens` reporting**: **Done**
   ([entry](2026-12-20-coding-agent-serving.md)): divergence offset + escaped token snippets
   logged on snapshot restore/miss; Inkling reply-boundary snapshot fixed.
@@ -382,8 +385,11 @@ gaps when serving local coding agents:
   Meta's packed groupwise INT4 QAT safetensors directly reach `775–794 tok/s` prefill
   (`46–47.4 TFLOP/s`, vs `490` NVFP4 / `514` EXL3) while matching Meta's DFlash-2 training
   distribution at ~15 GB VRAM (`15.2–15.3 tok/s` plain, `57–87 tok/s` code). **Not tried.**
-- **Packed INT4 global KV & LDS-shared multi-row GQA for Muse Glimmer 1.5**: keeps 16-row
-  DFlash-2 verify near `75 ms` at 34K+ context (global NoPE layers). **Not tried.**
+- ~~**Packed INT4 global KV & LDS-shared multi-row GQA for Muse Glimmer 1.5**~~: **Done**
+  ([entry](2026-12-26-muse-perf-and-serving.md)): symmetric per-32 INT4 Global KV (`3.56×`
+  smaller in RAM and NVMe disk cache, `0.47 GiB`/slot at 128K, greedy-exact on `test_muse_swa`,
+  `worst KL = 0.00675`), `gqa16_wmma_split16_kernel` (`0.58 → 0.428 ms` at 32K, `-26.2%`), and
+  dynamic Global Split-K sizing (`164.3 tok/s` drafted decode at 32K context).
 - **Inkling 2 Mini DSpark rejection sampling**: reuse `rf_sample_topk_draft` +
   `rf_sample_verify` (already used by Muse DFlash-2, Qwen4 MTP/DFlash2, and NemoChonk MTP)
   if Inkling sampled traffic becomes a priority. **Not tried.**

@@ -16,8 +16,9 @@ for interactive coding agents.
   fast code edits and sampled generation.
 - **Coding-agent & multimodal features** — incremental streaming `tool_calls`, constrained
   decoding for `tool_choice` (`"required"`, named function) and `response_format`
-  (`json_object`, `json_schema`), `reasoning_effort`, multimodal image inputs (`image_url`
-  data URIs), and native video inputs (`video_url` / `input_video` on Qwen4 and Muse Glimmer).
+  (`json_object`, `json_schema`), `reasoning_effort`, multimodal image inputs (JPEG, PNG, GIF,
+  BMP, WebP via `image_url` data URIs), and native video inputs (`video_url` / `input_video` on
+  Qwen4 and Muse Glimmer).
 
 ## Supported Models & Expected Performance
 
@@ -49,10 +50,10 @@ safetensors `config.json`.
 | | | **MTP `Q8_0`** (`4 / 0.30` rej. samp., *coding agent*) | 966–990 / **1032** tok/s | **54.8** think (`high`) · **62.4–66.4** code (`low`/greedy) | **104.1** tok/s |
 | | **GGUF Stock `MXFP4_MOE`** (`50.9 GB`, `Q8_0` dense) | Plain (no drafter) | 921–935 / **938** tok/s | 31.3–35.0 tok/s | **35.0** tok/s |
 | | | **MTP `Q8_0`** (`4 / 0.30` rej. samp., *coding agent*) | 921–935 / **938** tok/s | **49.7** think (`high`) · **55.3–58.3** code (`low`/greedy) | **78.3** tok/s |
-| **Muse Glimmer 1.5 30B** | **GGUF `NVFP4`** (`~18 GB` + `1.75 GB` DFlash-2) | Plain (no drafter) | 483 / **490** tok/s | 13.8 tok/s (~225 GB/s eff.) | **13.8** tok/s |
-| | | **DFlash-2 `NVFP4`** *(rej. samp., coding agent)* | 472 / **490** tok/s | **26.2** think (`high`) · **57.3** code (`low`) · 63.2 greedy | **180.7** tok/s |
-| | **EXL3 `3.5bpw`** (`~15 GB` + `1.75 GB` DFlash-2) | Plain (no drafter, `-3 GB` VRAM) | 505 / **514** tok/s | **15.4** tok/s | **15.4** tok/s |
-| | | **DFlash-2 `NVFP4`** *(rej. samp., low-VRAM)* | 505 / **505** tok/s | 21.1 think (`high`) · 30.2 code (`low`) · 36.6 greedy | **183.5** tok/s |
+| **Muse Glimmer 1.5 30B** | **GGUF `NVFP4`** (`~18 GB` + `1.75 GB` DFlash-2) | Plain (no drafter) | 536 / **569** tok/s | 13.8 tok/s (~225 GB/s eff.) | **13.8** tok/s |
+| | | **DFlash-2 `NVFP4`** *(rej. samp., coding agent)* | 536 / **569** tok/s | **26.2** think (`high`) · **57.3** code (`low`) · 63.2 greedy | **180.7** tok/s |
+| | **EXL3 `3.5bpw`** (`~15 GB` + `1.75 GB` DFlash-2) | Plain (no drafter, `-3 GB` VRAM) | 498 / **514** tok/s | **15.4** tok/s | **15.4** tok/s |
+| | | **DFlash-2 `NVFP4`** *(rej. samp., low-VRAM)* | 498 / **505** tok/s | 21.1 think (`high`) · 30.2 code (`low`) · 36.6 greedy | **183.5** tok/s |
 
 ### Model Files & Multimodal Encoders
 
@@ -142,7 +143,8 @@ staying resident while unified memory allows (evicting the least-recently-used m
 runs short). Slot KV caches grow on demand from 4096 tokens (doubling up to `--context`), so
 idle or short slots stay compact (~100–200 MiB KV + fixed recurrent state) and only long slots
 grow toward the full 131072 footprint (~4.0 GiB on Qwen4+MTP, ~6.3 GiB on Inkling+DSpark,
-~1.5 GiB on NemoChonk+MTP).
+~1.5 GiB on NemoChonk+MTP, ~0.47 GiB packed Q4 Global KV + fixed SWA/DFlash rings on Muse
+with zero-copy shared-prefix slabs across cloned slots).
 
 ### API
 
