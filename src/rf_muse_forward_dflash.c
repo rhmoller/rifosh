@@ -22,6 +22,7 @@
 #include "rf_muse_dflash.h"
 #include "rf_muse_ops.h"
 #include "rf_ops.h"
+#include "rf_quant.h"
 #include "rf_sample.h"
 
 #include <hip/hip_runtime_api.h>
@@ -112,7 +113,8 @@ void rf_muse_dflash_inject_buf(struct rf_muse_forward *f, float *features, uint3
         }
         for (uint32_t il = 0; il < DF_LAYERS && q->ok; il++) {
             const struct rf_muse_dflash_layer *ly = &d->layers[il];
-            if (!muse_use_ref(f) && ly->k.w.type == ly->v.w.type && tn <= MUSE_BATCH) {
+            if (!muse_use_ref(f) && ly->k.w.type == ly->v.w.type &&
+                (tn <= MUSE_BATCH || ly->k.w.type == RF_NVFP4)) {
                 const struct rf_dense_segment segs[2] = {
                     {.weights = ly->k.w.data,
                      .y = s->k,
@@ -125,8 +127,13 @@ void rf_muse_dflash_inject_buf(struct rf_muse_forward *f, float *features, uint3
                      .rows = DF_KV,
                      .scale = ly->v.scale},
                 };
-                MUSE_LAUNCH(f, rf_gemm_wmma16_segments(ly->k.w.type, segs, 2, MUSE_HIDDEN, g16,
-                                                       MUSE_HIDDEN, tn, f->stream));
+                if (tn <= MUSE_BATCH) {
+                    MUSE_LAUNCH(f, rf_gemm_wmma16_segments(ly->k.w.type, segs, 2, MUSE_HIDDEN, g16,
+                                                           MUSE_HIDDEN, tn, f->stream));
+                } else {
+                    MUSE_LAUNCH(f, rf_gemm_nvfp4_segments(segs, 2, MUSE_HIDDEN, g16, MUSE_HIDDEN,
+                                                          tn, f->stream));
+                }
             } else {
                 df_linear(f, &ly->k, s->g, g16, tn, s->k, nullptr, 0);
                 df_linear(f, &ly->v, s->g, g16, tn, s->v, nullptr, 0);
@@ -256,11 +263,15 @@ static void df_block_layer(struct rf_muse_forward *f, uint32_t il, uint32_t pos0
         .v_ctx = q->df_v[il],
         .k_blk = s->k,
         .v_blk = s->v,
+        .part_o = ref ? nullptr : f->s.part_o,
+        .part_m = ref ? nullptr : f->s.part_m,
+        .part_l = ref ? nullptr : f->s.part_l,
         .out = s->attn,
         .block = rows,
         .ctx_len = pos0,
         .window = DF_WINDOW,
         .ring_cap = MUSE_DFLASH_RING,
+        .max_splits = ref ? 0 : f->max_splits,
         .scale = 1.0f / sqrtf((float)RF_MUSE_DFLASH_HEAD_DIM),
     };
     MUSE_LAUNCH(f, rf_muse_dflash_attention(&aa, f->stream));
@@ -302,34 +313,48 @@ static void df_block_layer(struct rf_muse_forward *f, uint32_t il, uint32_t pos0
     df_trace(f, "dflash_l_out", (int)il, s->x, MUSE_HIDDEN);
 }
 
+static void df_upload_exl3_active(struct rf_muse_forward *f, uint32_t vocab_rows)
+{
+    struct muse_dflash_scratch *s = &f->s.df;
+    struct muse_sequence *q = f->sq;
+    const uint32_t max_blocks = f->m->output.exl3.n_pad / 128U;
+    int32_t blk_slot[2048];
+    for (uint32_t b = 0; b < max_blocks; b++) {
+        blk_slot[b] = -1;
+    }
+    uint32_t n_blocks = 0;
+    for (uint32_t i = 0; i < vocab_rows; i++) {
+        const uint32_t row = q->active_ids[i];
+        const uint32_t blk = row >> 7U;
+        if (blk_slot[blk] < 0) {
+            blk_slot[blk] = (int32_t)n_blocks;
+            s->exl3_block_ids_host[n_blocks++] = blk;
+        }
+        s->exl3_pos_map_host[i] = (uint32_t)blk_slot[blk] * 128U + (row & 127U);
+    }
+    s->exl3_n_blocks = n_blocks;
+    MUSE_LAUNCH(f, hipMemcpyAsync(s->exl3_block_ids, s->exl3_block_ids_host,
+                                  (size_t)n_blocks * sizeof(uint32_t), hipMemcpyHostToDevice,
+                                  f->stream));
+    MUSE_LAUNCH(f, hipMemcpyAsync(s->exl3_pos_map, s->exl3_pos_map_host,
+                                  (size_t)vocab_rows * sizeof(uint32_t), hipMemcpyHostToDevice,
+                                  f->stream));
+    q->active_dirty = false;
+    s->active_uploaded_seq = q;
+}
+
 static void df_project_head(struct rf_muse_forward *f, const float *draft_h, uint32_t n_draft,
                             bool use_pruned, uint32_t vocab_rows)
 {
     const struct rf_muse_dflash *d = f->m->dflash;
     struct muse_dflash_scratch *s = &f->s.df;
-    const struct muse_sequence *q = f->sq;
+    struct muse_sequence *q = f->sq;
+    const bool need_upload = use_pruned && (q->active_dirty || s->active_uploaded_seq != q);
     if (use_pruned && f->m->output.is_exl3) {
-        const uint32_t max_blocks = f->m->output.exl3.n_pad / 128U;
-        int32_t blk_slot[2048];
-        for (uint32_t b = 0; b < max_blocks; b++) {
-            blk_slot[b] = -1;
+        if (need_upload) {
+            df_upload_exl3_active(f, vocab_rows);
         }
-        uint32_t n_blocks = 0;
-        for (uint32_t i = 0; i < vocab_rows; i++) {
-            const uint32_t row = q->active_ids[i];
-            const uint32_t blk = row >> 7U;
-            if (blk_slot[blk] < 0) {
-                blk_slot[blk] = (int32_t)n_blocks;
-                s->exl3_block_ids_host[n_blocks++] = blk;
-            }
-            s->exl3_pos_map_host[i] = (uint32_t)blk_slot[blk] * 128U + (row & 127U);
-        }
-        MUSE_LAUNCH(f, hipMemcpyAsync(s->exl3_block_ids, s->exl3_block_ids_host,
-                                      (size_t)n_blocks * sizeof(uint32_t), hipMemcpyHostToDevice,
-                                      f->stream));
-        MUSE_LAUNCH(f, hipMemcpyAsync(s->exl3_pos_map, s->exl3_pos_map_host,
-                                      (size_t)vocab_rows * sizeof(uint32_t), hipMemcpyHostToDevice,
-                                      f->stream));
+        const uint32_t n_blocks = s->exl3_n_blocks;
         MUSE_LAUNCH(f, rf_exl3_had128_in(draft_h, nullptr, MUSE_HIDDEN, f->m->output.exl3.suh,
                                          MUSE_HIDDEN, n_draft, f->s.exl3_xh, f->stream));
         MUSE_LAUNCH(f, rf_exl3_linear(&f->m->output.exl3, f->s.exl3_xh, n_draft, s->exl3_block_y,
@@ -341,9 +366,13 @@ static void df_project_head(struct rf_muse_forward *f, const float *draft_h, uin
     } else {
         const uint32_t *head_ids = nullptr;
         if (use_pruned) {
-            MUSE_LAUNCH(f, hipMemcpyAsync(s->row_ids, q->active_ids,
-                                          (size_t)vocab_rows * sizeof(uint32_t),
-                                          hipMemcpyHostToDevice, f->stream));
+            if (need_upload) {
+                MUSE_LAUNCH(f, hipMemcpyAsync(s->row_ids, q->active_ids,
+                                              (size_t)vocab_rows * sizeof(uint32_t),
+                                              hipMemcpyHostToDevice, f->stream));
+                q->active_dirty = false;
+                s->active_uploaded_seq = q;
+            }
             head_ids = s->row_ids;
         }
         df_linear(f, &f->m->output, draft_h, nullptr, n_draft, f->s.out_logits, head_ids,

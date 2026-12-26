@@ -38,6 +38,7 @@ enum {
 struct rf_muse_forward_options {
     uint32_t max_context;
     bool llama_rounding;    /* exact scalar f32 kernels matching CPU reference */
+    bool kv_f16;            /* force F16 Global KV instead of packed Q4 Global KV */
     bool full_draft_vocab;  /* disable pruned 40K draft head (always full 202K when tracing) */
     rf_muse_trace_fn trace; /* may be null */
     void *trace_ctx;

@@ -1,8 +1,8 @@
 // Shared dense matrix-vector and WMMA matrix-matrix kernels (rf_dense_ops.h):
 //  - RF_NVFP4 scalar decode matvec (T = 1..8, exact f32 sums)
-//  - Bit-invariant 1-tile WMMA16 for Q4_K, Q6_K, Q8_0, NVFP4 and BF16 (T = 1..16)
-//  - 3-tile WMMA48 prefill for RF_NVFP4 (T >= 1)
-//  - Fused dense SwiGLU (1-tile WMMA16 for T <= 16, 3-tile WMMA48 for T > 16)
+//  - Bit-invariant 1-tile WMMA16 for Q4_K, Q6_K, Q8_0, NVFP4 (BK=64) and BF16 (T = 1..16)
+//  - Adaptive BK=64 WMMA prefill (64/128 tok/WG) for RF_NVFP4 (T >= 1)
+//  - Fused dense SwiGLU (WMMA16 for T <= 16, adaptive prefill for T > 16)
 
 #include "prim/math.h"
 #include "prim/reduce.h"
@@ -58,7 +58,7 @@ __device__ inline uint32_t e2m1_biased_bytes(uint32_t v)
 
 // Joined half-wave NVFP4 256-weight block (4 x 36 bytes = 144 bytes, 4-byte aligned):
 // lane half 0 decodes low nibbles (weights 0..7) and lane half 1 decodes high nibbles (8..15),
-// joining via v_permlanex16 (matching b_joined).
+// joining via v_permlanex16 (matching b_joined_lds128).
 class nvfp4_joined_block
 {
   public:
@@ -109,6 +109,69 @@ class nvfp4_joined_block
 
     const uint32_t *p;
 };
+
+// Joined half-wave NVFP4 64-weight block (36 bytes = 9 uint32s): lane half 0 decodes low
+// nibbles (0..7) and lane half 1 decodes high nibbles (8..15), joining via v_permlanex16.
+class nvfp4_joined_block_64
+{
+  public:
+    __device__ explicit nvfp4_joined_block_64(const uint8_t *block)
+        : p(reinterpret_cast<const uint32_t *>(block))
+    {
+    }
+
+    template <typename F> __device__ void each2(const nvfp4_joined_block_64 &other, F f) const
+    {
+        const unsigned shift = 4U * lane_half();
+        const uint32_t da = p[0];
+        const uint32_t db = other.p[0];
+#pragma unroll
+        for (unsigned sub = 0; sub < 4; sub++) {
+            const _Float16 sa_h = ue4m3_half_f16((da >> (8U * sub)) & 0xFFU);
+            const _Float16 sb_h = ue4m3_half_f16((db >> (8U * sub)) & 0xFFU);
+            const half2 sa{sa_h, sa_h};
+            const half2 sb{sb_h, sb_h};
+            const size_t qoff = 1U + size_t{2} * sub;
+            const uint2 wa = {p[qoff], p[qoff + 1U]};
+            const uint2 wb = {other.p[qoff], other.p[qoff + 1U]};
+            f(join(decode8(wa, shift, sa)), join(decode8(wb, shift, sb)), 16U * sub);
+        }
+    }
+
+    static constexpr unsigned bytes = RF_NVFP4_BLOCK_BYTES;
+
+  private:
+    __device__ static half8 decode8(uint2 w, unsigned shift, half2 scale)
+    {
+        constexpr half2 bias{1152.0f16, 1152.0f16};
+        const uint32_t b0 = e2m1_biased_bytes(w.x >> shift);
+        const uint32_t b1 = e2m1_biased_bytes(w.y >> shift);
+        const half2 v0 = (plus_1024(b0, 0) - bias) * scale;
+        const half2 v1 = (plus_1024(b0, 1) - bias) * scale;
+        const half2 v2 = (plus_1024(b1, 0) - bias) * scale;
+        const half2 v3 = (plus_1024(b1, 1) - bias) * scale;
+        return half8{v0.x, v0.y, v1.x, v1.y, v2.x, v2.y, v3.x, v3.y};
+    }
+
+    const uint32_t *p;
+};
+
+__device__ inline half16 b_lds128(const _Float16 *x)
+{
+    const half8 lo = *reinterpret_cast<const half8 *>(x);
+    const half8 hi = *reinterpret_cast<const half8 *>(x + 8U);
+    return half16{lo[0], lo[1], lo[2], lo[3], lo[4], lo[5], lo[6], lo[7],
+                  hi[0], hi[1], hi[2], hi[3], hi[4], hi[5], hi[6], hi[7]};
+}
+
+__device__ inline half16 b_joined_lds128(const _Float16 *x)
+{
+    const unsigned first = 8U * lane_half();
+    const half8 lo = *reinterpret_cast<const half8 *>(x + first);
+    const half8 hi = *reinterpret_cast<const half8 *>(x + (8U - first));
+    return half16{lo[0], lo[1], lo[2], lo[3], lo[4], lo[5], lo[6], lo[7],
+                  hi[0], hi[1], hi[2], hi[3], hi[4], hi[5], hi[6], hi[7]};
+}
 
 // --- Multi-segment descriptors ---------------------------------------------------------------
 
@@ -219,14 +282,15 @@ __global__ __launch_bounds__(threads) void matvec_nvfp4_segments_kernel(dense_ta
     }
 }
 
-// --- 2. Parameterized x_prefetch for TokTiles = 1 (16 tok) or 3 (48 tok) ---------------------
+// --- 2. Parameterized x_prefetch (BK = 256 for legacy blocks, BK = 64 for NVFP4 prefill) -----
 
-template <unsigned TokTiles> class dense_x_prefetch
+template <unsigned TokTiles, unsigned Bk = block_weights> class dense_x_prefetch
 {
   public:
     static constexpr unsigned tile_tok = 16 * TokTiles;
-    static constexpr unsigned per_thread = tile_tok * block_weights / 4 / threads;
-    static_assert(tile_tok * block_weights / 4 % threads == 0);
+    static constexpr unsigned x_stride_lds = Bk + 8;
+    static constexpr unsigned per_thread = tile_tok * Bk / 4 / threads;
+    static_assert(tile_tok * Bk / 4 % threads == 0);
 
     __device__ void load(const uint16_t *x16, size_t x_stride, uint32_t tokens, uint32_t tok0,
                          uint32_t b)
@@ -235,21 +299,22 @@ template <unsigned TokTiles> class dense_x_prefetch
 #pragma unroll
         for (unsigned i = 0; i < per_thread; i++) {
             const unsigned at = threadIdx.x + i * threads;
-            const unsigned t = min(tok0 + at / (block_weights / 4), tokens - 1U);
-            const unsigned c = 4U * (at % (block_weights / 4));
+            const unsigned t = min(tok0 + at / (Bk / 4), tokens - 1U);
+            const unsigned c = 4U * (at % (Bk / 4));
             v[i] = *reinterpret_cast<const half4 *>(xh + t * x_stride +
-                                                    static_cast<size_t>(b) * block_weights + c);
+                                                    static_cast<size_t>(b) * Bk + c);
         }
         __atomic_signal_fence(__ATOMIC_SEQ_CST);
     }
 
-    __device__ void store(uint32_t tokens, uint32_t tok0, _Float16 (&xs)[tile_tok][x_row]) const
+    __device__ void store(uint32_t tokens, uint32_t tok0,
+                          _Float16 (&xs)[tile_tok][x_stride_lds]) const
     {
 #pragma unroll
         for (unsigned i = 0; i < per_thread; i++) {
             const unsigned at = threadIdx.x + i * threads;
-            const unsigned t = at / (block_weights / 4);
-            const unsigned c = 4U * (at % (block_weights / 4));
+            const unsigned t = at / (Bk / 4);
+            const unsigned c = 4U * (at % (Bk / 4));
             *reinterpret_cast<half4 *>(&xs[t][c]) = tok0 + t < tokens ? v[i] : half4{};
         }
     }
@@ -258,13 +323,14 @@ template <unsigned TokTiles> class dense_x_prefetch
     half4 v[per_thread];
 };
 
-// --- 3. Multi-segment WMMA dense kernel (TokTiles = 1 for WMMA16, 3 for WMMA48) --------------
+// --- 3. Multi-segment WMMA dense kernel (TokTiles = 1 for WMMA16, 4/8 for NVFP4 prefill) -----
 
-template <typename Block, unsigned TokTiles, bool Joined = false>
+template <typename Block, unsigned TokTiles, unsigned Bk = block_weights, bool Joined = false>
 __global__ __launch_bounds__(threads) void wmma_dense_kernel(dense_table table)
 {
     constexpr unsigned tile_tok = 16 * TokTiles;
-    __shared__ __attribute__((aligned(16))) _Float16 xs[tile_tok][x_row];
+    constexpr unsigned xs_stride = Bk + 8;
+    __shared__ __attribute__((aligned(16))) _Float16 xs[tile_tok][xs_stride];
 
     unsigned si = 0;
     while (si + 1 < table.count && blockIdx.x >= table.first_tile[si + 1]) {
@@ -277,12 +343,12 @@ __global__ __launch_bounds__(threads) void wmma_dense_kernel(dense_table table)
     const uint32_t row_a = mapped_row(s, row0 + lane % 16U);
     const uint32_t row_b = mapped_row(s, row0 + 16U + lane % 16U);
     const uint32_t tok0 = blockIdx.y * tile_tok;
-    const uint32_t blocks = table.k / block_weights;
+    const uint32_t blocks = table.k / Bk;
     const uint8_t *w_a = s.weights + static_cast<size_t>(row_a) * blocks * Block::bytes;
     const uint8_t *w_b = s.weights + static_cast<size_t>(row_b) * blocks * Block::bytes;
 
     float8 acc[dense_groups][TokTiles] = {};
-    dense_x_prefetch<TokTiles> next;
+    dense_x_prefetch<TokTiles, Bk> next;
     next.load(table.x16, table.x_stride, table.tokens, tok0, 0);
     for (uint32_t b = 0; b < blocks; b++) {
         __syncthreads();
@@ -298,7 +364,7 @@ __global__ __launch_bounds__(threads) void wmma_dense_kernel(dense_table table)
 #pragma unroll
             for (unsigned t = 0; t < TokTiles; t++) {
                 const _Float16 *x = &xs[16U * t + lane % 16U][k0];
-                const half16 bf = Joined ? b_joined(x) : b_fragment(x);
+                const half16 bf = Joined ? b_joined_lds128(x) : b_lds128(x);
                 acc[0][t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, bf, acc[0][t]);
                 acc[1][t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, bf, acc[1][t]);
             }
@@ -323,7 +389,7 @@ __global__ __launch_bounds__(threads) void wmma_dense_kernel(dense_table table)
     }
 }
 
-// --- 4. Fused dense SwiGLU WMMA kernel (TokTiles = 1 or 3) -----------------------------------
+// --- 4. Fused dense SwiGLU WMMA kernel (TokTiles = 1 for WMMA16, 3/4/8 for prefill) ----------
 
 struct swiglu_args {
     const uint8_t *gate;
@@ -340,23 +406,24 @@ struct swiglu_args {
     float up_scale;
 };
 
-template <typename Block, unsigned TokTiles, bool Joined = false>
+template <typename Block, unsigned TokTiles, unsigned Bk = block_weights, bool Joined = false>
 __global__ __launch_bounds__(threads) void wmma_swiglu_kernel(swiglu_args a)
 {
     constexpr unsigned tile_tok = 16 * TokTiles;
-    __shared__ __attribute__((aligned(16))) _Float16 xs[tile_tok][x_row];
+    constexpr unsigned xs_stride = Bk + 8;
+    __shared__ __attribute__((aligned(16))) _Float16 xs[tile_tok][xs_stride];
 
     const unsigned lane = threadIdx.x % wave;
     const unsigned row0 = blockIdx.x * swiglu_tile_rows + (threadIdx.x / wave) * 16U;
     const uint32_t row = min(row0 + lane % 16U, a.rows - 1U);
     const uint32_t tok0 = blockIdx.y * tile_tok;
-    const uint32_t blocks = a.k / block_weights;
+    const uint32_t blocks = a.k / Bk;
     const uint8_t *wg = a.gate + static_cast<size_t>(row) * blocks * Block::bytes;
     const uint8_t *wu = a.up + static_cast<size_t>(row) * blocks * Block::bytes;
 
     float8 acc_g[TokTiles] = {};
     float8 acc_u[TokTiles] = {};
-    dense_x_prefetch<TokTiles> next;
+    dense_x_prefetch<TokTiles, Bk> next;
     next.load(a.x16, a.x_stride, a.tokens, tok0, 0);
     for (uint32_t b = 0; b < blocks; b++) {
         __syncthreads();
@@ -372,7 +439,7 @@ __global__ __launch_bounds__(threads) void wmma_swiglu_kernel(swiglu_args a)
 #pragma unroll
             for (unsigned t = 0; t < TokTiles; t++) {
                 const _Float16 *x = &xs[16U * t + lane % 16U][k0];
-                const half16 bf = Joined ? b_joined(x) : b_fragment(x);
+                const half16 bf = Joined ? b_joined_lds128(x) : b_lds128(x);
                 acc_g[t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(ag, bf, acc_g[t]);
                 acc_u[t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(au, bf, acc_u[t]);
             }
@@ -469,10 +536,30 @@ hipError_t launch_swiglu_block(const swiglu_args &a, hipStream_t stream)
     const uint32_t row_tiles = (a.rows + swiglu_tile_rows - 1U) / swiglu_tile_rows;
     if (a.tokens <= RF_DENSE_WMMA16_MAX_TOKENS) {
         const dim3 grid(row_tiles, 1, 1);
-        wmma_swiglu_kernel<Block, 1, Joined><<<grid, threads, 0, stream>>>(a);
+        wmma_swiglu_kernel<Block, 1, block_weights, Joined><<<grid, threads, 0, stream>>>(a);
     } else {
         const dim3 grid(row_tiles, (a.tokens + tile_tokens - 1U) / tile_tokens, 1);
-        wmma_swiglu_kernel<Block, token_tiles, Joined><<<grid, threads, 0, stream>>>(a);
+        wmma_swiglu_kernel<Block, token_tiles, block_weights, Joined>
+            <<<grid, threads, 0, stream>>>(a);
+    }
+    return hipGetLastError();
+}
+
+hipError_t launch_swiglu_nvfp4(const swiglu_args &a, hipStream_t stream)
+{
+    const uint32_t row_tiles = (a.rows + swiglu_tile_rows - 1U) / swiglu_tile_rows;
+    if (a.tokens <= RF_DENSE_WMMA16_MAX_TOKENS) {
+        const dim3 grid(row_tiles, 1, 1);
+        wmma_swiglu_kernel<nvfp4_joined_block, 1, block_weights, true>
+            <<<grid, threads, 0, stream>>>(a);
+    } else if (a.tokens <= 64U) {
+        const dim3 grid(row_tiles, (a.tokens + 63U) / 64U, 1);
+        wmma_swiglu_kernel<nvfp4_joined_block_64, 4, RF_NVFP4_BLOCK_WEIGHTS, true>
+            <<<grid, threads, 0, stream>>>(a);
+    } else {
+        const dim3 grid(row_tiles, (a.tokens + 127U) / 128U, 1);
+        wmma_swiglu_kernel<nvfp4_joined_block_64, 8, RF_NVFP4_BLOCK_WEIGHTS, true>
+            <<<grid, threads, 0, stream>>>(a);
     }
     return hipGetLastError();
 }
@@ -539,19 +626,20 @@ extern "C" hipError_t rf_gemm_wmma16_segments(enum rf_qtype type, const rf_dense
     const dim3 grid(tiles, 1, 1);
     switch (type) {
     case RF_Q4_K:
-        wmma_dense_kernel<q4_k_block, 1, false><<<grid, threads, 0, stream>>>(table);
+        wmma_dense_kernel<q4_k_block, 1, block_weights, false><<<grid, threads, 0, stream>>>(table);
         return hipGetLastError();
     case RF_Q6_K:
-        wmma_dense_kernel<q6_k_block, 1, false><<<grid, threads, 0, stream>>>(table);
+        wmma_dense_kernel<q6_k_block, 1, block_weights, false><<<grid, threads, 0, stream>>>(table);
         return hipGetLastError();
     case RF_Q8_0:
-        wmma_dense_kernel<q8_0_block, 1, false><<<grid, threads, 0, stream>>>(table);
+        wmma_dense_kernel<q8_0_block, 1, block_weights, false><<<grid, threads, 0, stream>>>(table);
         return hipGetLastError();
     case RF_NVFP4:
-        wmma_dense_kernel<nvfp4_joined_block, 1, true><<<grid, threads, 0, stream>>>(table);
+        wmma_dense_kernel<nvfp4_joined_block, 1, block_weights, true>
+            <<<grid, threads, 0, stream>>>(table);
         return hipGetLastError();
     case RF_BF16:
-        wmma_dense_kernel<bf16_block, 1, false><<<grid, threads, 0, stream>>>(table);
+        wmma_dense_kernel<bf16_block, 1, block_weights, false><<<grid, threads, 0, stream>>>(table);
         return hipGetLastError();
     default:
         return hipErrorInvalidValue;
@@ -575,8 +663,15 @@ extern "C" hipError_t rf_gemm_nvfp4_segments(const rf_dense_segment *segments, u
     if (tiles == 0) {
         return hipSuccess;
     }
-    const dim3 grid(tiles, (tokens + tile_tokens - 1U) / tile_tokens, 1);
-    wmma_dense_kernel<nvfp4_joined_block, token_tiles, true><<<grid, threads, 0, stream>>>(table);
+    if (tokens <= 64U) {
+        const dim3 grid(tiles, (tokens + 63U) / 64U, 1);
+        wmma_dense_kernel<nvfp4_joined_block_64, 4, RF_NVFP4_BLOCK_WEIGHTS, true>
+            <<<grid, threads, 0, stream>>>(table);
+    } else {
+        const dim3 grid(tiles, (tokens + 127U) / 128U, 1);
+        wmma_dense_kernel<nvfp4_joined_block_64, 8, RF_NVFP4_BLOCK_WEIGHTS, true>
+            <<<grid, threads, 0, stream>>>(table);
+    }
     return hipGetLastError();
 }
 
@@ -617,7 +712,7 @@ extern "C" hipError_t rf_gemm_swiglu(enum rf_qtype type, const uint8_t *gate, fl
     case RF_Q8_0:
         return launch_swiglu_block<q8_0_block, false>(a, stream);
     case RF_NVFP4:
-        return launch_swiglu_block<nvfp4_joined_block, true>(a, stream);
+        return launch_swiglu_nvfp4(a, stream);
     case RF_BF16:
         return launch_swiglu_block<bf16_block, false>(a, stream);
     default:

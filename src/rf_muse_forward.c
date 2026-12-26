@@ -342,9 +342,22 @@ static void project_qkvg(struct rf_muse_forward *f, const struct rf_muse_layer *
     rf_muse_forward_linear(f, &ly->wgate, x, x16, n, s->gate, nullptr, 0);
 }
 
+static uint32_t pick_dynamic_global_kps(uint32_t span, uint32_t max_splits)
+{
+    uint32_t kps = 128;
+    const uint32_t cap = max_splits < 32 ? max_splits : 32;
+    while (kps < 65536 && (span + kps - 1) / kps > cap) {
+        kps *= 2;
+    }
+    return kps;
+}
+
 static void run_layer_gqa(struct rf_muse_forward *f, const struct rf_muse_layer *ly,
-                          const uint16_t *k_cache, const uint16_t *v_cache, uint32_t pos0,
-                          uint32_t n, uint32_t window, uint32_t ring_cap, float attn_scale)
+                          const uint16_t *k_cache, const uint16_t *v_cache,
+                          const uint8_t *k_cache_q4, const uint8_t *v_cache_q4,
+                          const uint16_t *k_pfx, const uint16_t *v_pfx, const uint8_t *k_pfx_q4,
+                          const uint8_t *v_pfx_q4, uint32_t prefix_len, uint32_t pos0, uint32_t n,
+                          uint32_t window, uint32_t ring_cap, float attn_scale)
 {
     const struct muse_scratch *s = &f->s;
     if (muse_use_ref(f)) {
@@ -354,11 +367,14 @@ static void run_layer_gqa(struct rf_muse_forward *f, const struct rf_muse_layer 
                 .q = s->q + (size_t)t0 * MUSE_Q,
                 .k_cache = k_cache,
                 .v_cache = v_cache,
+                .k_pfx = k_pfx,
+                .v_pfx = v_pfx,
                 .out = s->attn + (size_t)t0 * MUSE_Q,
                 .tokens = tn,
                 .pos0 = pos0 + t0,
                 .window = window,
                 .ring_cap = ring_cap,
+                .prefix_len = prefix_len,
                 .scale = attn_scale,
             };
             MUSE_LAUNCH(f, rf_muse_gqa_decode_f32(&gqa, f->stream));
@@ -366,10 +382,18 @@ static void run_layer_gqa(struct rf_muse_forward *f, const struct rf_muse_layer 
         return;
     }
     if (n <= MUSE_BATCH) {
+        const uint32_t kps =
+            ly->is_swa ? MUSE_SWA_KPS : pick_dynamic_global_kps(pos0 + n, f->max_splits);
         const struct rf_muse_gqa_decode_args gqa = {
             .q16 = s->q16,
             .k_cache = k_cache,
             .v_cache = v_cache,
+            .k_cache_q4 = k_cache_q4,
+            .v_cache_q4 = v_cache_q4,
+            .k_pfx = k_pfx,
+            .v_pfx = v_pfx,
+            .k_pfx_q4 = k_pfx_q4,
+            .v_pfx_q4 = v_pfx_q4,
             .part_o = s->part_o,
             .part_m = s->part_m,
             .part_l = s->part_l,
@@ -378,7 +402,8 @@ static void run_layer_gqa(struct rf_muse_forward *f, const struct rf_muse_layer 
             .pos0 = pos0,
             .window = window,
             .ring_cap = ring_cap,
-            .keys_per_split = ly->is_swa ? MUSE_SWA_KPS : f->global_kps,
+            .prefix_len = prefix_len,
+            .keys_per_split = kps,
         };
         MUSE_LAUNCH(f, rf_muse_gqa_decode(&gqa, f->stream));
         return;
@@ -387,11 +412,18 @@ static void run_layer_gqa(struct rf_muse_forward *f, const struct rf_muse_layer 
         .q16 = s->q16,
         .k_cache = k_cache,
         .v_cache = v_cache,
+        .k_cache_q4 = k_cache_q4,
+        .v_cache_q4 = v_cache_q4,
+        .k_pfx = k_pfx,
+        .v_pfx = v_pfx,
+        .k_pfx_q4 = k_pfx_q4,
+        .v_pfx_q4 = v_pfx_q4,
         .out = s->attn,
         .tokens = n,
         .pos0 = pos0,
         .window = window,
         .ring_cap = ring_cap,
+        .prefix_len = prefix_len,
     };
     MUSE_LAUNCH(f, rf_muse_gqa_prefill(&gqa, f->stream));
 }
@@ -516,13 +548,57 @@ static void run_layer_ffn(struct rf_muse_forward *f, const struct rf_muse_layer 
     rf_muse_forward_linear(f, &ly->ffn_down, s->ff_act, nullptr, n, s->sub_out, nullptr, 0);
 }
 
+struct muse_layer_kv {
+    uint16_t *k;
+    uint16_t *v;
+    uint8_t *k_q4;
+    uint8_t *v_q4;
+    const uint16_t *k_pfx;
+    const uint16_t *v_pfx;
+    const uint8_t *k_pfx_q4;
+    const uint8_t *v_pfx_q4;
+    uint32_t prefix_len;
+    uint32_t ring_cap;
+    uint32_t window;
+};
+
+static struct muse_layer_kv resolve_layer_kv(const struct rf_muse_forward *f,
+                                             const struct rf_muse_layer *ly)
+{
+    const struct muse_sequence *q = f->sq;
+    struct muse_layer_kv kv = {0};
+    if (ly->is_swa) {
+        kv.k = q->swa_k[ly->kv_idx];
+        kv.v = q->swa_v[ly->kv_idx];
+        kv.ring_cap = MUSE_SWA_RING;
+        kv.window = f->m->swa_window;
+        return kv;
+    }
+    kv.prefix_len = q->prefix_len;
+    if (muse_global_q4(f)) {
+        kv.k_q4 = q->kv->glob_k_q4[ly->kv_idx];
+        kv.v_q4 = q->kv->glob_v_q4[ly->kv_idx];
+        if (kv.prefix_len > 0) {
+            kv.k_pfx_q4 = q->prefix_kv->glob_k_q4[ly->kv_idx];
+            kv.v_pfx_q4 = q->prefix_kv->glob_v_q4[ly->kv_idx];
+        }
+    } else {
+        kv.k = q->kv->glob_k[ly->kv_idx];
+        kv.v = q->kv->glob_v[ly->kv_idx];
+        if (kv.prefix_len > 0) {
+            kv.k_pfx = q->prefix_kv->glob_k[ly->kv_idx];
+            kv.v_pfx = q->prefix_kv->glob_v[ly->kv_idx];
+        }
+    }
+    return kv;
+}
+
 static void run_layer(struct rf_muse_forward *f, uint32_t il, uint32_t pos0, uint32_t n,
                       float *df_features, bool xn_ready)
 {
     const struct rf_muse_model *m = f->m;
     const struct rf_muse_layer *ly = &m->layers[il];
     struct muse_scratch *s = &f->s;
-    struct muse_sequence *q = f->sq;
     const bool ref = muse_use_ref(f);
     const bool plain_nvfp4_t1 = !ref && n == 1 && !f->o.rewind && !f->o.drafter;
     const bool use_f32 = ref || plain_nvfp4_t1;
@@ -543,10 +619,7 @@ static void run_layer(struct rf_muse_forward *f, uint32_t il, uint32_t pos0, uin
 
     project_qkvg(f, ly, n, use_f32);
 
-    uint16_t *k_cache = ly->is_swa ? q->swa_k[ly->kv_idx] : q->glob_k[ly->kv_idx];
-    uint16_t *v_cache = ly->is_swa ? q->swa_v[ly->kv_idx] : q->glob_v[ly->kv_idx];
-    const uint32_t ring_cap = ly->is_swa ? MUSE_SWA_RING : 0;
-    const uint32_t window = ly->is_swa ? m->swa_window : 0;
+    const struct muse_layer_kv kv = resolve_layer_kv(f, ly);
     const float attn_scale = 1.0f / sqrtf((float)RF_MUSE_HEAD_DIM);
 
     const struct rf_muse_qk_rope_args qkr = {
@@ -558,11 +631,14 @@ static void run_layer(struct rf_muse_forward *f, uint32_t il, uint32_t pos0, uin
         .q16 = ref ? nullptr : s->q16,
         .q_f32 = ref ? s->q : nullptr,
         .k_f32 = f->o.trace != nullptr ? s->k : nullptr,
-        .k_cache = k_cache,
-        .v_cache = v_cache,
+        .k_cache = kv.k,
+        .v_cache = kv.v,
+        .k_cache_q4 = kv.k_q4,
+        .v_cache_q4 = kv.v_q4,
         .tokens = n,
         .pos0 = pos0,
-        .ring_cap = ring_cap,
+        .ring_cap = kv.ring_cap,
+        .kv_offset = kv.prefix_len,
         .eps = m->rms_eps,
         .rope_theta = ly->is_swa ? m->rope_base : 0.0f,
         .attn_scale = attn_scale,
@@ -572,7 +648,8 @@ static void run_layer(struct rf_muse_forward *f, uint32_t il, uint32_t pos0, uin
     rf_muse_forward_trace(f, "Qcur_rope", (int)il, 0, s->q, MUSE_Q);
     rf_muse_forward_trace(f, "Kcur_rope", (int)il, 0, s->k, MUSE_KV);
 
-    run_layer_gqa(f, ly, k_cache, v_cache, pos0, n, window, ring_cap, attn_scale);
+    run_layer_gqa(f, ly, kv.k, kv.v, kv.k_q4, kv.v_q4, kv.k_pfx, kv.v_pfx, kv.k_pfx_q4, kv.v_pfx_q4,
+                  kv.prefix_len, pos0, n, kv.window, kv.ring_cap, attn_scale);
     rf_muse_forward_trace(f, "attn_out", (int)il, 0, s->attn, MUSE_Q);
     rf_muse_forward_trace(f, "attn_gate_proj", (int)il, 0, s->gate, MUSE_Q);
 

@@ -21,6 +21,35 @@ constexpr unsigned n_df_kv = RF_MUSE_OP_DFLASH_KV_HEADS; // 8
 
 // --- 1. QK-norm + interleaved NORM RoPE + KV cache write (32Q / 2KV, d = 128) ----------------
 
+__device__ inline uint32_t quant_q4_nibble(float v, float inv_sc)
+{
+    const float q = fminf(fmaxf(rintf(v * inv_sc), -7.0f), 7.0f);
+    return static_cast<uint32_t>(static_cast<int32_t>(q) + 8);
+}
+
+// Quantizes 128 contiguous elements (4 per lane across 32 lanes) into 72 bytes:
+// 16 uint32s of 8 nibbles (bytes 0..63) + 4 FP16 per-32 scales (bytes 64..71).
+__device__ inline void store_q4_head(float v0, float v1, float v2, float v3, unsigned lane,
+                                     uint8_t *dst)
+{
+    float m = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
+    m = fmaxf(m, __shfl_xor(m, 1, wave));
+    m = fmaxf(m, __shfl_xor(m, 2, wave));
+    m = fmaxf(m, __shfl_xor(m, 4, wave));
+    const _Float16 sc_h = static_cast<_Float16>(m * (1.0f / 7.0f));
+    const float sc_f = static_cast<float>(sc_h);
+    const float inv = sc_f > 0.0f ? (1.0f / sc_f) : 0.0f;
+    const uint32_t low4 = quant_q4_nibble(v0, inv) | (quant_q4_nibble(v1, inv) << 8U) |
+                          (quant_q4_nibble(v2, inv) << 16U) | (quant_q4_nibble(v3, inv) << 24U);
+    const uint32_t peer = __shfl_xor(low4, 1, wave);
+    if ((lane & 1U) == 0U) {
+        reinterpret_cast<uint32_t *>(dst)[lane >> 1U] = low4 | (peer << 4U);
+    }
+    if ((lane & 7U) == 0U) {
+        reinterpret_cast<_Float16 *>(dst + 64U)[lane >> 3U] = sc_h;
+    }
+}
+
 // One wave (32 threads) per head: each thread handles 4 elements = 2 adjacent pairs
 // (2*p, 2*p+1) for interleaved LLAMA_ROPE_TYPE_NORM!
 // Grid: (n_q + n_kv, tokens): blocks 0..31 handle Q heads, blocks 32..33 handle K/V heads.
@@ -39,12 +68,13 @@ __global__ __launch_bounds__(wave) void qk_norm_rope_kernel(rf_muse_qk_rope_args
     const float *nw = is_q ? a.q_norm : a.k_norm;
 
     // Load 4 elements = 2 rotation pairs:
-    //   NORM (GGUF): adjacent pairs (4*lane, 4*lane+1) and (4*lane+2, 4*lane+3)
-    //   NeoX (HF):   split-half pairs (2*lane, 2*lane+64) and (2*lane+1, 2*lane+65)
-    const unsigned i0 = a.neox_rope ? 2U * lane : 4U * lane;
-    const unsigned i1 = a.neox_rope ? 2U * lane + 64U : 4U * lane + 1U;
-    const unsigned i2 = a.neox_rope ? 2U * lane + 1U : 4U * lane + 2U;
-    const unsigned i3 = a.neox_rope ? 2U * lane + 65U : 4U * lane + 3U;
+    //   NORM (GGUF) or Global NoPE (rope_theta <= 0): contiguous 4*lane + 0..3
+    //   NeoX (HF SWA): split-half pairs (2*lane, 2*lane+64) and (2*lane+1, 2*lane+65)
+    const bool split_half = a.neox_rope && a.rope_theta > 0.0f;
+    const unsigned i0 = split_half ? 2U * lane : 4U * lane;
+    const unsigned i1 = split_half ? 2U * lane + 64U : 4U * lane + 1U;
+    const unsigned i2 = split_half ? 2U * lane + 1U : 4U * lane + 2U;
+    const unsigned i3 = split_half ? 2U * lane + 65U : 4U * lane + 3U;
     const float x0 = src[i0];
     const float x1 = src[i1];
     const float x2 = src[i2];
@@ -107,20 +137,27 @@ __global__ __launch_bounds__(wave) void qk_norm_rope_kernel(rf_muse_qk_rope_args
             a.k_f32[kbase + i2] = y2;
             a.k_f32[kbase + i3] = y3;
         }
-        const uint32_t slot = a.ring_cap > 0U ? pos % a.ring_cap : pos;
-        const size_t cbase = (static_cast<size_t>(slot) * n_kv + h) * hd;
-        auto *kd = reinterpret_cast<_Float16 *>(a.k_cache) + cbase;
-        kd[i0] = static_cast<_Float16>(y0);
-        kd[i1] = static_cast<_Float16>(y1);
-        kd[i2] = static_cast<_Float16>(y2);
-        kd[i3] = static_cast<_Float16>(y3);
-
+        const uint32_t slot = a.ring_cap > 0U ? pos % a.ring_cap : pos - a.kv_offset;
         const float *vs = a.v + kbase;
-        auto *vd = reinterpret_cast<_Float16 *>(a.v_cache) + cbase;
-        vd[i0] = static_cast<_Float16>(vs[i0]);
-        vd[i1] = static_cast<_Float16>(vs[i1]);
-        vd[i2] = static_cast<_Float16>(vs[i2]);
-        vd[i3] = static_cast<_Float16>(vs[i3]);
+        if (a.k_cache_q4 != nullptr) {
+            const size_t qbase =
+                (static_cast<size_t>(slot) * n_kv + h) * RF_MUSE_OP_KV_Q4_HEAD_BYTES;
+            store_q4_head(y0, y1, y2, y3, lane, a.k_cache_q4 + qbase);
+            store_q4_head(vs[i0], vs[i1], vs[i2], vs[i3], lane, a.v_cache_q4 + qbase);
+        } else {
+            const size_t cbase = (static_cast<size_t>(slot) * n_kv + h) * hd;
+            auto *kd = reinterpret_cast<_Float16 *>(a.k_cache) + cbase;
+            kd[i0] = static_cast<_Float16>(y0);
+            kd[i1] = static_cast<_Float16>(y1);
+            kd[i2] = static_cast<_Float16>(y2);
+            kd[i3] = static_cast<_Float16>(y3);
+
+            auto *vd = reinterpret_cast<_Float16 *>(a.v_cache) + cbase;
+            vd[i0] = static_cast<_Float16>(vs[i0]);
+            vd[i1] = static_cast<_Float16>(vs[i1]);
+            vd[i2] = static_cast<_Float16>(vs[i2]);
+            vd[i3] = static_cast<_Float16>(vs[i3]);
+        }
     }
 }
 
@@ -314,9 +351,17 @@ __global__ __launch_bounds__(wave) void dflash_qk_rope_kv_kernel(rf_muse_dflash_
 extern "C" hipError_t rf_muse_qk_norm_rope(const rf_muse_qk_rope_args *args, hipStream_t stream)
 {
     if (args == nullptr || args->q == nullptr || args->k == nullptr || args->v == nullptr ||
-        args->q_norm == nullptr || args->k_norm == nullptr || args->k_cache == nullptr ||
-        args->v_cache == nullptr || (args->q16 == nullptr && args->q_f32 == nullptr) ||
-        args->tokens == 0) {
+        args->q_norm == nullptr || args->k_norm == nullptr ||
+        (args->q16 == nullptr && args->q_f32 == nullptr) || args->tokens == 0) {
+        return hipErrorInvalidValue;
+    }
+    const bool has_f16 = args->k_cache != nullptr && args->v_cache != nullptr;
+    const bool has_q4 =
+        args->k_cache_q4 != nullptr && args->v_cache_q4 != nullptr && args->rope_theta <= 0.0f;
+    if (!has_f16 && !has_q4) {
+        return hipErrorInvalidValue;
+    }
+    if (args->ring_cap == 0U && args->kv_offset > args->pos0) {
         return hipErrorInvalidValue;
     }
     const dim3 grid(n_q + n_kv, args->tokens, 1);

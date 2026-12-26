@@ -565,6 +565,172 @@ RF_TEST(gqa16_wmma_decode_and_prefill_global_and_swa_ring)
     check_gqa_mode(310, 16, 0, 0, 128);
     /* SWA wrapped ring (pos0 = 250, T = 16, window = 128, ring_cap = 144, keys_per_split = 64) */
     check_gqa_mode(250, 16, 128, 144, 64);
+    /* Packed Q4 Global KV write + decode (T=1..16 bit-invariant) + prefill vs F16 reference */
+    uint32_t seed = 0x99887766U;
+    const uint32_t cap = 326;
+    const uint32_t pos0 = 310;
+    const uint32_t tokens = 16;
+    const float scale = 1.0f / sqrtf(128.0f);
+    float *hq = xcalloc((size_t)cap * 4096, sizeof *hq);
+    float *hk = xcalloc((size_t)cap * 256, sizeof *hk);
+    float *hv = xcalloc((size_t)cap * 256, sizeof *hv);
+    float nw[128];
+    for (size_t i = 0; i < (size_t)cap * 4096; i++) {
+        hq[i] = rng_f(&seed);
+    }
+    for (size_t i = 0; i < (size_t)cap * 256; i++) {
+        hk[i] = rng_f(&seed);
+        hv[i] = rng_f(&seed);
+    }
+    for (size_t i = 0; i < 128; i++) {
+        nw[i] = 1.0f;
+    }
+    float *dq = upload(hq, (size_t)cap * 4096 * sizeof *hq);
+    float *dk = upload(hk, (size_t)cap * 256 * sizeof *hk);
+    float *dv = upload(hv, (size_t)cap * 256 * sizeof *hv);
+    float *dnw = upload(nw, sizeof nw);
+    uint16_t *dq16 = dev_alloc((size_t)cap * 4096 * sizeof *dq16);
+    uint16_t *dkc16 = dev_alloc((size_t)cap * 256 * sizeof *dkc16);
+    uint16_t *dvc16 = dev_alloc((size_t)cap * 256 * sizeof *dvc16);
+    uint8_t *dkcq4 = dev_alloc((size_t)cap * RF_MUSE_OP_KV_Q4_ROW_BYTES);
+    uint8_t *dvcq4 = dev_alloc((size_t)cap * RF_MUSE_OP_KV_Q4_ROW_BYTES);
+    const struct rf_muse_qk_rope_args ra16 = {
+        .q = dq,
+        .k = dk,
+        .v = dv,
+        .q_norm = dnw,
+        .k_norm = dnw,
+        .q16 = dq16,
+        .k_cache = dkc16,
+        .v_cache = dvc16,
+        .tokens = cap,
+        .pos0 = 0,
+        .eps = 1e-5f,
+        .rope_theta = 0.0f,
+        .attn_scale = scale,
+    };
+    struct rf_muse_qk_rope_args raq4 = ra16;
+    raq4.k_cache = nullptr;
+    raq4.v_cache = nullptr;
+    raq4.k_cache_q4 = dkcq4;
+    raq4.v_cache_q4 = dvcq4;
+    hip_must(rf_muse_qk_norm_rope(&ra16, nullptr));
+    hip_must(rf_muse_qk_norm_rope(&raq4, nullptr));
+
+    float *dpo = dev_alloc((size_t)tokens * 32 * 64 * 128 * sizeof *dpo);
+    float *dpm = dev_alloc((size_t)tokens * 32 * 64 * sizeof *dpm);
+    float *dpl = dev_alloc((size_t)tokens * 32 * 64 * sizeof *dpl);
+    float *do_f16 = dev_alloc((size_t)tokens * 4096 * sizeof *do_f16);
+    float *do_q4 = dev_alloc((size_t)tokens * 4096 * sizeof *do_q4);
+    float *do_q4_1 = dev_alloc(4096 * sizeof *do_q4_1);
+    float *do_pref = dev_alloc((size_t)tokens * 4096 * sizeof *do_pref);
+
+    const struct rf_muse_gqa_decode_args d16 = {
+        .q16 = dq16 + (size_t)pos0 * 4096,
+        .k_cache = dkc16,
+        .v_cache = dvc16,
+        .part_o = dpo,
+        .part_m = dpm,
+        .part_l = dpl,
+        .out = do_f16,
+        .tokens = tokens,
+        .pos0 = pos0,
+        .keys_per_split = 128,
+    };
+    struct rf_muse_gqa_decode_args dq4 = d16;
+    dq4.k_cache = nullptr;
+    dq4.v_cache = nullptr;
+    dq4.k_cache_q4 = dkcq4;
+    dq4.v_cache_q4 = dvcq4;
+    dq4.out = do_q4;
+    const struct rf_muse_gqa_prefill_args pq4 = {
+        .q16 = dq16 + (size_t)pos0 * 4096,
+        .k_cache_q4 = dkcq4,
+        .v_cache_q4 = dvcq4,
+        .out = do_pref,
+        .tokens = tokens,
+        .pos0 = pos0,
+    };
+    hip_must(rf_muse_gqa_decode(&d16, nullptr));
+    hip_must(rf_muse_gqa_decode(&dq4, nullptr));
+    hip_must(rf_muse_gqa_prefill(&pq4, nullptr));
+    hip_must(hipDeviceSynchronize());
+
+    float *ho_f16 = xcalloc((size_t)tokens * 4096, sizeof *ho_f16);
+    float *ho_q4 = xcalloc((size_t)tokens * 4096, sizeof *ho_q4);
+    float *ho_q4_1 = xcalloc(4096, sizeof *ho_q4_1);
+    float *ho_pref = xcalloc((size_t)tokens * 4096, sizeof *ho_pref);
+    hip_must(
+        hipMemcpy(ho_f16, do_f16, (size_t)tokens * 4096 * sizeof *ho_f16, hipMemcpyDeviceToHost));
+    hip_must(hipMemcpy(ho_q4, do_q4, (size_t)tokens * 4096 * sizeof *ho_q4, hipMemcpyDeviceToHost));
+    hip_must(hipMemcpy(ho_pref, do_pref, (size_t)tokens * 4096 * sizeof *ho_pref,
+                       hipMemcpyDeviceToHost));
+
+    /* T=16 vs T=1 bit-for-bit identical on Q4 Global KV! */
+    for (uint32_t t = 0; t < tokens; t++) {
+        struct rf_muse_gqa_decode_args one = dq4;
+        one.q16 = dq16 + (size_t)(pos0 + t) * 4096;
+        one.out = do_q4_1;
+        one.tokens = 1;
+        one.pos0 = pos0 + t;
+        hip_must(rf_muse_gqa_decode(&one, nullptr));
+        hip_must(hipDeviceSynchronize());
+        hip_must(hipMemcpy(ho_q4_1, do_q4_1, 4096 * sizeof *ho_q4_1, hipMemcpyDeviceToHost));
+        RF_CHECK_UINT_EQ(float_bits_diffs(ho_q4 + (size_t)t * 4096, ho_q4_1, 4096), 0U);
+    }
+    /* Q4 prefill matches Q4 decode tightly, and Q4 tracks F16 closely in RMS & max error. */
+    double err2 = 0.0;
+    double max_abs = 0.0;
+    for (size_t i = 0; i < (size_t)tokens * 4096; i++) {
+        RF_CHECK_NEAR(ho_pref[i], ho_q4[i], 2e-3, 2e-3);
+        const double d = (double)ho_q4[i] - (double)ho_f16[i];
+        err2 += d * d;
+        if (fabs(d) > max_abs) {
+            max_abs = fabs(d);
+        }
+    }
+    const double rms = sqrt(err2 / (double)((size_t)tokens * 4096));
+    RF_CHECK(rms < 0.01);
+    RF_CHECK(max_abs < 0.05);
+
+    /* Split shared-prefix + private-tail Q4 decode & prefill match flat Q4 BIT-FOR-BIT! */
+    const uint32_t pfx_len = 256;
+    struct rf_muse_gqa_decode_args dq4_split = dq4;
+    dq4_split.k_pfx_q4 = dkcq4;
+    dq4_split.v_pfx_q4 = dvcq4;
+    dq4_split.k_cache_q4 = dkcq4 + (size_t)pfx_len * RF_MUSE_OP_KV_Q4_ROW_BYTES;
+    dq4_split.v_cache_q4 = dvcq4 + (size_t)pfx_len * RF_MUSE_OP_KV_Q4_ROW_BYTES;
+    dq4_split.prefix_len = pfx_len;
+    dq4_split.out = do_pref;
+    hip_must(rf_muse_gqa_decode(&dq4_split, nullptr));
+    hip_must(hipDeviceSynchronize());
+    hip_must(hipMemcpy(ho_pref, do_pref, (size_t)tokens * 4096 * sizeof *ho_pref,
+                       hipMemcpyDeviceToHost));
+    RF_CHECK_UINT_EQ(float_bits_diffs(ho_q4, ho_pref, (size_t)tokens * 4096), 0U);
+
+    free(ho_pref);
+    free(ho_q4_1);
+    free(ho_q4);
+    free(ho_f16);
+    RF_CHECK(hipFree(do_pref) == hipSuccess);
+    RF_CHECK(hipFree(do_q4_1) == hipSuccess);
+    RF_CHECK(hipFree(do_q4) == hipSuccess);
+    RF_CHECK(hipFree(do_f16) == hipSuccess);
+    RF_CHECK(hipFree(dpl) == hipSuccess);
+    RF_CHECK(hipFree(dpm) == hipSuccess);
+    RF_CHECK(hipFree(dpo) == hipSuccess);
+    RF_CHECK(hipFree(dvcq4) == hipSuccess);
+    RF_CHECK(hipFree(dkcq4) == hipSuccess);
+    RF_CHECK(hipFree(dvc16) == hipSuccess);
+    RF_CHECK(hipFree(dkc16) == hipSuccess);
+    RF_CHECK(hipFree(dq16) == hipSuccess);
+    RF_CHECK(hipFree(dnw) == hipSuccess);
+    RF_CHECK(hipFree(dv) == hipSuccess);
+    RF_CHECK(hipFree(dk) == hipSuccess);
+    RF_CHECK(hipFree(dq) == hipSuccess);
+    free(hv);
+    free(hk);
+    free(hq);
 }
 
 RF_TEST(dflash_neox_rope_and_noncausal_attention)
@@ -650,7 +816,12 @@ RF_TEST(dflash_neox_rope_and_noncausal_attention)
     };
     RF_REQUIRE(rf_muse_dflash_qk_rope_kv(&ra_blk, nullptr) == hipSuccess);
 
-    /* Non-causal 4:1 GQA attention */
+    /* Non-causal 4:1 GQA attention (scalar reference AND WMMA split-K) */
+    const uint32_t df_max_splits = 16;
+    float *dpo = dev_alloc((size_t)block * 32 * df_max_splits * 128 * sizeof *dpo);
+    float *dpm = dev_alloc((size_t)block * 32 * df_max_splits * sizeof *dpm);
+    float *dpl = dev_alloc((size_t)block * 32 * df_max_splits * sizeof *dpl);
+    float *dout_wmma = dev_alloc((size_t)block * 4096 * sizeof *dout_wmma);
     const struct rf_muse_dflash_attn_args aa = {
         .q = dbq_r,
         .k_ctx = dkc,
@@ -664,16 +835,25 @@ RF_TEST(dflash_neox_rope_and_noncausal_attention)
         .ring_cap = ring_cap,
         .scale = scale,
     };
+    struct rf_muse_dflash_attn_args aa_wmma = aa;
+    aa_wmma.part_o = dpo;
+    aa_wmma.part_m = dpm;
+    aa_wmma.part_l = dpl;
+    aa_wmma.out = dout_wmma;
+    aa_wmma.max_splits = df_max_splits;
     RF_REQUIRE(rf_muse_dflash_attention(&aa, nullptr) == hipSuccess);
+    RF_REQUIRE(rf_muse_dflash_attention(&aa_wmma, nullptr) == hipSuccess);
     RF_REQUIRE(hipDeviceSynchronize() == hipSuccess);
 
-    /* Spot-check head 0 of token 0 against CPU reference. */
+    /* Spot-check head 0 of token 0 against CPU reference, and every WMMA output against scalar. */
     float *gq = calloc((size_t)block * 4096, sizeof *gq);
     float *gk = calloc((size_t)block * 1024, sizeof *gk);
     uint16_t *gkc = calloc((size_t)ring_cap * 1024, sizeof *gkc);
     uint16_t *gvc = calloc((size_t)ring_cap * 1024, sizeof *gvc);
     float *go = calloc((size_t)block * 4096, sizeof *go);
-    RF_REQUIRE(gq != nullptr && gk != nullptr && gkc != nullptr && gvc != nullptr && go != nullptr);
+    float *go_wmma = calloc((size_t)block * 4096, sizeof *go_wmma);
+    RF_REQUIRE(gq != nullptr && gk != nullptr && gkc != nullptr && gvc != nullptr &&
+               go != nullptr && go_wmma != nullptr);
     RF_REQUIRE(hipMemcpy(gq, dbq_r, (size_t)block * 4096 * sizeof *gq, hipMemcpyDeviceToHost) ==
                hipSuccess);
     RF_REQUIRE(hipMemcpy(gk, dbk_r, (size_t)block * 1024 * sizeof *gk, hipMemcpyDeviceToHost) ==
@@ -684,6 +864,68 @@ RF_TEST(dflash_neox_rope_and_noncausal_attention)
                hipSuccess);
     RF_REQUIRE(hipMemcpy(go, dout, (size_t)block * 4096 * sizeof *go, hipMemcpyDeviceToHost) ==
                hipSuccess);
+    RF_REQUIRE(hipMemcpy(go_wmma, dout_wmma, (size_t)block * 4096 * sizeof *go_wmma,
+                         hipMemcpyDeviceToHost) == hipSuccess);
+    for (size_t i = 0; i < (size_t)block * 4096; i++) {
+        RF_CHECK_NEAR(go_wmma[i], go[i], 2e-3, 2e-3);
+    }
+
+    /* Also test multi-split WMMA with awkward non-multiple-of-4 block = 7 (splits > 1). */
+    const uint32_t ms_ctx = 300;
+    const uint32_t ms_win = 260;
+    const uint32_t ms_ring = 280;
+    const uint32_t ms_blk = 7;
+    uint16_t *hms_kc = xcalloc((size_t)ms_ring * 1024, sizeof *hms_kc);
+    uint16_t *hms_vc = xcalloc((size_t)ms_ring * 1024, sizeof *hms_vc);
+    for (size_t i = 0; i < (size_t)ms_ring * 1024; i++) {
+        hms_kc[i] = to_f16(rng_f(&seed));
+        hms_vc[i] = to_f16(rng_f(&seed));
+    }
+    uint16_t *dms_kc = upload(hms_kc, (size_t)ms_ring * 1024 * sizeof *hms_kc);
+    uint16_t *dms_vc = upload(hms_vc, (size_t)ms_ring * 1024 * sizeof *hms_vc);
+    const struct rf_muse_dflash_attn_args ams_ref = {
+        .q = dbq_r,
+        .k_ctx = dms_kc,
+        .v_ctx = dms_vc,
+        .k_blk = dbk_r,
+        .v_blk = dbv,
+        .out = dout,
+        .block = ms_blk,
+        .ctx_len = ms_ctx,
+        .window = ms_win,
+        .ring_cap = ms_ring,
+        .scale = scale,
+    };
+    struct rf_muse_dflash_attn_args ams_wmma = ams_ref;
+    ams_wmma.part_o = dpo;
+    ams_wmma.part_m = dpm;
+    ams_wmma.part_l = dpl;
+    ams_wmma.out = dout_wmma;
+    ams_wmma.max_splits = df_max_splits;
+    RF_REQUIRE(rf_muse_dflash_attention(&ams_ref, nullptr) == hipSuccess);
+    RF_REQUIRE(rf_muse_dflash_attention(&ams_wmma, nullptr) == hipSuccess);
+    RF_REQUIRE(hipDeviceSynchronize() == hipSuccess);
+    float *gms_ref = xcalloc((size_t)ms_blk * 4096, sizeof *gms_ref);
+    float *gms_wmma = xcalloc((size_t)ms_blk * 4096, sizeof *gms_wmma);
+    RF_REQUIRE(hipMemcpy(gms_ref, dout, (size_t)ms_blk * 4096 * sizeof *gms_ref,
+                         hipMemcpyDeviceToHost) == hipSuccess);
+    RF_REQUIRE(hipMemcpy(gms_wmma, dout_wmma, (size_t)ms_blk * 4096 * sizeof *gms_wmma,
+                         hipMemcpyDeviceToHost) == hipSuccess);
+    for (size_t i = 0; i < (size_t)ms_blk * 4096; i++) {
+        RF_CHECK_NEAR(gms_wmma[i], gms_ref[i], 2e-3, 2e-3);
+    }
+    free(gms_wmma);
+    free(gms_ref);
+    RF_CHECK(hipFree(dms_vc) == hipSuccess);
+    RF_CHECK(hipFree(dms_kc) == hipSuccess);
+    free(hms_vc);
+    free(hms_kc);
+
+    free(go_wmma);
+    RF_CHECK(hipFree(dout_wmma) == hipSuccess);
+    RF_CHECK(hipFree(dpl) == hipSuccess);
+    RF_CHECK(hipFree(dpm) == hipSuccess);
+    RF_CHECK(hipFree(dpo) == hipSuccess);
 
     const uint32_t p_min = ctx_len + 1U - window;
     double scores[256];

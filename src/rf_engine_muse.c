@@ -216,6 +216,7 @@ const struct rf_engine_model rf_engine_muse = {
     .n_draft = RF_MUSE_SPEC_DFLASH_N_DRAFT,
     .p_min = (float)RF_MUSE_SPEC_DFLASH_P_MIN_PCT / 100.0f,
     .n_draft_max = RF_MUSE_DRAFT_MAX,
+    .prefill_step = RF_MUSE_PREFILL_MAX,
     .reasoning = {.supported_efforts = muse_efforts,
                   .default_effort = "xhigh",
                   .default_enabled = true,

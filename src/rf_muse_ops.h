@@ -34,7 +34,12 @@ enum {
     RF_MUSE_OP_HEADS = 32,
     RF_MUSE_OP_KV_HEADS = 2,
     RF_MUSE_OP_HEAD_DIM = 128,
-    RF_MUSE_OP_DFLASH_KV_HEADS = 8
+    RF_MUSE_OP_DFLASH_KV_HEADS = 8,
+    /* Packed symmetric INT4 (per-32 FP16 scale) Global KV layout:
+     * per 128-dim head: 64 bytes (16 uint32s of 8 nibbles) + 8 bytes (4 FP16 scales) = 72 bytes;
+     * per token (2 KV heads): 144 bytes (3.56x smaller than F16's 512 bytes). */
+    RF_MUSE_OP_KV_Q4_HEAD_BYTES = 72,
+    RF_MUSE_OP_KV_Q4_ROW_BYTES = RF_MUSE_OP_KV_HEADS * RF_MUSE_OP_KV_Q4_HEAD_BYTES,
 };
 
 /*
@@ -54,15 +59,18 @@ struct rf_muse_qk_rope_args {
     uint16_t *q16;       /* optional f16 Q output (scaled by attn_scale) */
     float *q_f32;        /* optional f32 Q output (unscaled, for trace / f32 attn) */
     float *k_f32;        /* optional f32 K output (for trace) */
-    uint16_t *k_cache;   /* [cap, 2, 128] f16 */
-    uint16_t *v_cache;   /* [cap, 2, 128] f16 */
+    uint16_t *k_cache;   /* [cap, 2, 128] f16 (null when writing k_cache_q4) */
+    uint16_t *v_cache;   /* [cap, 2, 128] f16 (null when writing v_cache_q4) */
+    uint8_t *k_cache_q4; /* optional [cap, 144] packed Q4 Global KV */
+    uint8_t *v_cache_q4; /* optional [cap, 144] packed Q4 Global KV */
     uint32_t tokens;
     uint32_t pos0;
-    uint32_t ring_cap; /* 0: linear Global KV; >0: SWA ring capacity */
-    float eps;         /* f_norm_rms_eps */
-    float rope_theta;  /* >0: RoPE (SWA); <=0: NoPE (Global) */
-    float attn_scale;  /* 1 / sqrt(128) folded into q16 */
-    bool neox_rope;    /* false: interleaved NORM (GGUF); true: split-half NeoX (HF EXL3) */
+    uint32_t ring_cap;  /* 0: linear Global KV; >0: SWA ring capacity */
+    uint32_t kv_offset; /* subtracted from pos when ring_cap == 0 (shared-prefix tail start) */
+    float eps;          /* f_norm_rms_eps */
+    float rope_theta;   /* >0: RoPE (SWA); <=0: NoPE (Global) */
+    float attn_scale;   /* 1 / sqrt(128) folded into q16 */
+    bool neox_rope;     /* false: interleaved NORM (GGUF); true: split-half NeoX (HF EXL3) */
 };
 
 [[nodiscard]] hipError_t rf_muse_qk_norm_rope(const struct rf_muse_qk_rope_args *args,
@@ -118,17 +126,24 @@ struct rf_muse_post_pre_args {
  * `tokens * 32 * splits * 128` floats and `part_m`, `part_l` each `tokens * 32 * splits` floats.
  */
 struct rf_muse_gqa_decode_args {
-    const uint16_t *q16;     /* [tokens, 32, 128] f16 (pre-scaled by 1/sqrt(128)) */
-    const uint16_t *k_cache; /* [cap, 2, 128] f16 */
-    const uint16_t *v_cache; /* [cap, 2, 128] f16 */
-    float *part_o;           /* scratch: tokens * 32 * splits * 128 */
-    float *part_m;           /* scratch: tokens * 32 * splits */
-    float *part_l;           /* scratch: tokens * 32 * splits */
-    float *out;              /* [tokens, 32, 128] f32 */
-    uint32_t tokens;         /* 1..16 */
+    const uint16_t *q16;       /* [tokens, 32, 128] f16 (pre-scaled by 1/sqrt(128)) */
+    const uint16_t *k_cache;   /* [cap, 2, 128] f16 (tail when prefix_len > 0) */
+    const uint16_t *v_cache;   /* [cap, 2, 128] f16 (tail when prefix_len > 0) */
+    const uint8_t *k_cache_q4; /* optional [cap, 144] packed Q4 Global KV tail */
+    const uint8_t *v_cache_q4; /* optional [cap, 144] packed Q4 Global KV tail */
+    const uint16_t *k_pfx;     /* optional [prefix_len, 2, 128] shared F16 prefix */
+    const uint16_t *v_pfx;     /* optional [prefix_len, 2, 128] shared F16 prefix */
+    const uint8_t *k_pfx_q4;   /* optional [prefix_len, 144] shared Q4 prefix */
+    const uint8_t *v_pfx_q4;   /* optional [prefix_len, 144] shared Q4 prefix */
+    float *part_o;             /* scratch: tokens * 32 * splits * 128 */
+    float *part_m;             /* scratch: tokens * 32 * splits */
+    float *part_l;             /* scratch: tokens * 32 * splits */
+    float *out;                /* [tokens, 32, 128] f32 */
+    uint32_t tokens;           /* 1..16 */
     uint32_t pos0;
     uint32_t window;         /* 0: Global; >0: SWA window (2048) */
     uint32_t ring_cap;       /* 0: Global; >0: SWA ring capacity */
+    uint32_t prefix_len;     /* shared prefix length (0 or multiple of 16, Global only) */
     uint32_t keys_per_split; /* fixed per context (multiple of 16) for bit-invariance */
 };
 
@@ -143,11 +158,14 @@ struct rf_muse_gqa_f32_args {
     const float *q;          /* [tokens, 32, 128] f32 */
     const uint16_t *k_cache; /* [cap, 2, 128] f16 */
     const uint16_t *v_cache; /* [cap, 2, 128] f16 */
+    const uint16_t *k_pfx;   /* optional shared prefix [prefix_len, 2, 128] f16 */
+    const uint16_t *v_pfx;   /* optional shared prefix [prefix_len, 2, 128] f16 */
     float *out;              /* [tokens, 32, 128] f32 */
     uint32_t tokens;         /* 1..16 */
     uint32_t pos0;
-    uint32_t window;   /* 0: Global; >0: SWA window */
-    uint32_t ring_cap; /* 0: Global; >0: SWA ring capacity */
+    uint32_t window;     /* 0: Global; >0: SWA window */
+    uint32_t ring_cap;   /* 0: Global; >0: SWA ring capacity */
+    uint32_t prefix_len; /* shared prefix length (Global only) */
     float scale;
 };
 
@@ -160,14 +178,21 @@ struct rf_muse_gqa_f32_args {
  * through `pos0 + tokens - 1` (ring for SWA when `window > 0 && ring_cap > 0`, linear for Global).
  */
 struct rf_muse_gqa_prefill_args {
-    const uint16_t *q16;     /* [tokens, 32, 128] f16 (pre-scaled) */
-    const uint16_t *k_cache; /* [cap, 2, 128] f16 */
-    const uint16_t *v_cache; /* [cap, 2, 128] f16 */
-    float *out;              /* [tokens, 32, 128] f32 */
+    const uint16_t *q16;       /* [tokens, 32, 128] f16 (pre-scaled) */
+    const uint16_t *k_cache;   /* [cap, 2, 128] f16 (tail when prefix_len > 0) */
+    const uint16_t *v_cache;   /* [cap, 2, 128] f16 (tail when prefix_len > 0) */
+    const uint8_t *k_cache_q4; /* optional [cap, 144] packed Q4 Global KV tail */
+    const uint8_t *v_cache_q4; /* optional [cap, 144] packed Q4 Global KV tail */
+    const uint16_t *k_pfx;     /* optional [prefix_len, 2, 128] shared F16 prefix */
+    const uint16_t *v_pfx;     /* optional [prefix_len, 2, 128] shared F16 prefix */
+    const uint8_t *k_pfx_q4;   /* optional [prefix_len, 144] shared Q4 prefix */
+    const uint8_t *v_pfx_q4;   /* optional [prefix_len, 144] shared Q4 prefix */
+    float *out;                /* [tokens, 32, 128] f32 */
     uint32_t tokens;
     uint32_t pos0;
-    uint32_t window;   /* 0: Global; >0: SWA window */
-    uint32_t ring_cap; /* 0: Global; >0: SWA ring capacity */
+    uint32_t window;     /* 0: Global; >0: SWA window */
+    uint32_t ring_cap;   /* 0: Global; >0: SWA ring capacity */
+    uint32_t prefix_len; /* shared prefix length (0 or multiple of 16, Global only) */
 };
 
 [[nodiscard]] hipError_t rf_muse_gqa_prefill(const struct rf_muse_gqa_prefill_args *args,
@@ -212,11 +237,15 @@ struct rf_muse_dflash_attn_args {
     const uint16_t *v_ctx; /* [ring_cap, 8, 128] f16 */
     const float *k_blk;    /* [block, 8, 128] f32 */
     const float *v_blk;    /* [block, 8, 128] f32 */
+    float *part_o;         /* optional split-K WMMA scratch: block * 32 * max_splits * 128 */
+    float *part_m;         /* optional split-K WMMA scratch: block * 32 * max_splits */
+    float *part_l;         /* optional split-K WMMA scratch: block * 32 * max_splits */
     float *out;            /* [block, 32, 128] f32 */
     uint32_t block;        /* 1..16 */
     uint32_t ctx_len;      /* number of context tokens written before this block */
     uint32_t window;       /* 2048 */
     uint32_t ring_cap;     /* >= window */
+    uint32_t max_splits;   /* capacity of part_o/part_m/part_l when part_o != null */
     float scale;           /* 1 / sqrt(128) */
 };
 

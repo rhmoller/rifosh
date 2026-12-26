@@ -91,23 +91,38 @@
             "unit": "us",
             "better": "lower"
         },
+        "muse.dflash_attn_2k_ms": {
+            "value": 0.047,
+            "unit": "ms",
+            "better": "lower"
+        },
+        "muse.gqa16_q4_t16_32k_ms": {
+            "value": 0.428,
+            "unit": "ms",
+            "better": "lower"
+        },
+        "muse.gqa16_t16_32k_ms": {
+            "value": 0.539,
+            "unit": "ms",
+            "better": "lower"
+        },
         "muse.gqa16_t16_4k_ms": {
-            "value": 0.095,
+            "value": 0.09,
             "unit": "ms",
             "better": "lower"
         },
         "muse.nvfp4_ffn_t16_ms": {
-            "value": 1.247,
+            "value": 1.235,
             "unit": "ms",
             "better": "lower"
         },
         "muse.nvfp4_ffn_t1_bw": {
-            "value": 216.973,
+            "value": 218.662,
             "unit": "GB/s",
             "better": "higher"
         },
         "muse.nvfp4_ffn_t512_ms": {
-            "value": 14.489,
+            "value": 11.912,
             "unit": "ms",
             "better": "lower"
         },

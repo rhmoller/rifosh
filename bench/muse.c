@@ -147,7 +147,7 @@ int main(int argc, char **argv)
     const double ms_t512 = elapsed_ms(e0, e1) / (double)ITERS;
     report(json, "muse.nvfp4_ffn_t512_ms", ms_t512, "ms", "lower");
 
-    /* 4. T=16 Split-K 16:1 GQA decode at 4096 context. */
+    /* 4. T=16 Split-K 16:1 GQA decode at 4096 and 32768 context. */
     const struct rf_muse_gqa_decode_args gqa = {
         .q16 = q16,
         .k_cache = kc,
@@ -171,6 +171,103 @@ int main(int argc, char **argv)
     (void)RF_HIP_CHECK(hipEventRecord(e1, stream));
     const double ms_gqa = elapsed_ms(e0, e1) / (double)ITERS;
     report(json, "muse.gqa16_t16_4k_ms", ms_gqa, "ms", "lower");
+
+    /* 5. T=16 Split-K 16:1 GQA decode at 32768 context (13 global layers total ms). */
+    enum {
+        CTX32 = 32768,
+        DF_CTX = 2048,
+        DF_RING = 2560,
+        DF_KV = 1024
+    };
+    uint16_t *kc32 = dev_alloc((size_t)CTX32 * KV * sizeof(uint16_t));
+    uint16_t *vc32 = dev_alloc((size_t)CTX32 * KV * sizeof(uint16_t));
+    const struct rf_muse_gqa_decode_args gqa32 = {
+        .q16 = q16,
+        .k_cache = kc32,
+        .v_cache = vc32,
+        .part_o = po,
+        .part_m = pm,
+        .part_l = pl,
+        .out = y_f32,
+        .tokens = T16,
+        .pos0 = CTX32 - T16,
+        .window = 0,
+        .ring_cap = 0,
+        .keys_per_split = 1024,
+    };
+    (void)RF_HIP_CHECK(rf_muse_gqa_decode(&gqa32, stream));
+    (void)RF_HIP_CHECK(hipStreamSynchronize(stream));
+    (void)RF_HIP_CHECK(hipEventRecord(e0, stream));
+    for (int i = 0; i < ITERS; i++) {
+        (void)RF_HIP_CHECK(rf_muse_gqa_decode(&gqa32, stream));
+    }
+    (void)RF_HIP_CHECK(hipEventRecord(e1, stream));
+    const double ms_gqa32 = elapsed_ms(e0, e1) / (double)ITERS;
+    report(json, "muse.gqa16_t16_32k_ms", ms_gqa32, "ms", "lower");
+
+    /* 5b. Packed Q4 T=16 Split-K 16:1 GQA decode at 32768 context. */
+    uint8_t *kc32_q4 = dev_alloc((size_t)CTX32 * RF_MUSE_OP_KV_Q4_ROW_BYTES);
+    uint8_t *vc32_q4 = dev_alloc((size_t)CTX32 * RF_MUSE_OP_KV_Q4_ROW_BYTES);
+    const struct rf_muse_gqa_decode_args gqa32_q4 = {
+        .q16 = q16,
+        .k_cache_q4 = kc32_q4,
+        .v_cache_q4 = vc32_q4,
+        .part_o = po,
+        .part_m = pm,
+        .part_l = pl,
+        .out = y_f32,
+        .tokens = T16,
+        .pos0 = CTX32 - T16,
+        .window = 0,
+        .ring_cap = 0,
+        .keys_per_split = 1024,
+    };
+    (void)RF_HIP_CHECK(rf_muse_gqa_decode(&gqa32_q4, stream));
+    (void)RF_HIP_CHECK(hipStreamSynchronize(stream));
+    (void)RF_HIP_CHECK(hipEventRecord(e0, stream));
+    for (int i = 0; i < ITERS; i++) {
+        (void)RF_HIP_CHECK(rf_muse_gqa_decode(&gqa32_q4, stream));
+    }
+    (void)RF_HIP_CHECK(hipEventRecord(e1, stream));
+    const double ms_gqa32_q4 = elapsed_ms(e0, e1) / (double)ITERS;
+    report(json, "muse.gqa16_q4_t16_32k_ms", ms_gqa32_q4, "ms", "lower");
+    (void)hipFree(vc32_q4);
+    (void)hipFree(kc32_q4);
+
+    /* 6. DFlash-2 non-causal 4:1 GQA at 2048 context (per layer ms). */
+    uint16_t *df_kc = dev_alloc((size_t)DF_RING * DF_KV * sizeof(uint16_t));
+    uint16_t *df_vc = dev_alloc((size_t)DF_RING * DF_KV * sizeof(uint16_t));
+    const struct rf_muse_dflash_attn_args dfa = {
+        .q = x_f32,
+        .k_ctx = df_kc,
+        .v_ctx = df_vc,
+        .k_blk = x_f32,
+        .v_blk = x_f32,
+        .part_o = po,
+        .part_m = pm,
+        .part_l = pl,
+        .out = y_f32,
+        .block = T16,
+        .ctx_len = DF_CTX,
+        .window = DF_CTX,
+        .ring_cap = DF_RING,
+        .max_splits = 32,
+        .scale = 0.0883883476f,
+    };
+    (void)RF_HIP_CHECK(rf_muse_dflash_attention(&dfa, stream));
+    (void)RF_HIP_CHECK(hipStreamSynchronize(stream));
+    (void)RF_HIP_CHECK(hipEventRecord(e0, stream));
+    for (int i = 0; i < ITERS; i++) {
+        (void)RF_HIP_CHECK(rf_muse_dflash_attention(&dfa, stream));
+    }
+    (void)RF_HIP_CHECK(hipEventRecord(e1, stream));
+    const double ms_df = elapsed_ms(e0, e1) / (double)ITERS;
+    report(json, "muse.dflash_attn_2k_ms", ms_df, "ms", "lower");
+
+    (void)hipFree(df_vc);
+    (void)hipFree(df_kc);
+    (void)hipFree(vc32);
+    (void)hipFree(kc32);
 
     (void)hipEventDestroy(e0);
     (void)hipEventDestroy(e1);

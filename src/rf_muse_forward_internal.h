@@ -60,6 +60,8 @@ struct muse_dflash_scratch {
     uint32_t *exl3_block_ids_host; /* host staging for async upload of exl3_block_ids */
     uint32_t *exl3_pos_map_host;   /* host staging for async upload of exl3_pos_map */
     float *exl3_block_y;           /* (BLOCK - 1) * padded_vocab temporary block logits */
+    const void *active_uploaded_seq;
+    uint32_t exl3_n_blocks;
 };
 
 struct muse_scratch {
@@ -98,6 +100,18 @@ struct muse_snapshot {
     uint16_t *df_v[RF_MUSE_DFLASH_LAYERS];
 };
 
+/* Refcounted Global KV slab (13 layers: packed Q4 in production, F16 in ref/kv_f16).
+ * Shared across slots for immutable prefixes [0 .. prefix_len) and private for each slot's tail. */
+struct muse_kv_slab {
+    uint32_t refcount;
+    uint32_t cap;
+    void *block;
+    uint16_t *glob_k[RF_MUSE_GLOBAL_LAYERS];
+    uint16_t *glob_v[RF_MUSE_GLOBAL_LAYERS];
+    uint8_t *glob_k_q4[RF_MUSE_GLOBAL_LAYERS];
+    uint8_t *glob_v_q4[RF_MUSE_GLOBAL_LAYERS];
+};
+
 struct muse_sequence {
     bool ok;
     uint32_t pos;
@@ -114,11 +128,11 @@ struct muse_sequence {
     float *df_pending;    /* MUSE_BATCH * RF_MUSE_DFLASH_FEATURES */
     uint32_t df_injected; /* how many trunk tokens are already in df_k/df_v */
 
-    /* Grow-on-demand Global KV block (13 layers). */
-    void *kv_block;
-    uint32_t kv_cap;
-    uint16_t *glob_k[RF_MUSE_GLOBAL_LAYERS];
-    uint16_t *glob_v[RF_MUSE_GLOBAL_LAYERS];
+    /* Shared read-only Global KV prefix [0 .. prefix_len) (prefix_len % 16 == 0) + private
+     * grow-on-demand Global KV tail [prefix_len .. prefix_len + kv->cap). */
+    struct muse_kv_slab *prefix_kv;
+    uint32_t prefix_len;
+    struct muse_kv_slab *kv;
 
     /* Optional snapshots block. */
     void *snap_block;
@@ -130,6 +144,7 @@ struct muse_sequence {
     uint32_t n_active_ids;
     uint32_t active_scanned; /* tokens[0..active_scanned) already indexed in active_ids */
     uint8_t *active_seen;    /* bitset of (MUSE_VOCAB - MUSE_PRUNED_BASE) / 8 bytes */
+    bool active_dirty;       /* device row_ids / exl3_block_ids need refresh */
 };
 
 struct rf_muse_forward {
@@ -161,6 +176,11 @@ static inline bool muse_dflash_active(const struct rf_muse_forward *f)
 static inline bool muse_use_ref(const struct rf_muse_forward *f)
 {
     return f->o.llama_rounding || f->o.trace != nullptr;
+}
+
+static inline bool muse_global_q4(const struct rf_muse_forward *f)
+{
+    return !muse_use_ref(f) && !f->o.kv_f16;
 }
 
 #define MUSE_LAUNCH(f, expr) rf_hip_latch(&(f)->sq->ok, (f)->sq->ok ? (expr) : hipSuccess, #expr)
