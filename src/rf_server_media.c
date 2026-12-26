@@ -163,6 +163,20 @@ static bool match_cached_slot(const struct model *m, const struct cache *c,
     return true;
 }
 
+static void consider_prefix_slot(const struct model *m, uint32_t slot,
+                                 const struct prefix_prompt *pp, uint32_t *best,
+                                 struct prefix_match *best_m)
+{
+    if (*best != UINT32_MAX && m->caches[slot].n <= m->caches[*best].n) {
+        return;
+    }
+    struct prefix_match cur = {0};
+    if (match_cached_slot(m, &m->caches[slot], pp, &cur)) {
+        *best = slot;
+        *best_m = cur;
+    }
+}
+
 /* Copies the longest byte-matching active cache slot's tokens into s->m->seq (re-indexing any
  * image spans into s->m->req_images) and advances pos_byte/k/img_i past it. */
 static bool adopt_cached_prefix(struct server *s, const struct prefix_prompt *pp, uint32_t *marks,
@@ -172,14 +186,10 @@ static bool adopt_cached_prefix(struct server *s, const struct prefix_prompt *pp
     uint32_t best = UINT32_MAX;
     struct prefix_match best_m = {0};
     for (uint32_t i = 0; i < m->n_slots; i++) {
-        if (best != UINT32_MAX && m->caches[i].n <= m->caches[best].n) {
-            continue;
-        }
-        struct prefix_match cur = {0};
-        if (match_cached_slot(m, &m->caches[i], pp, &cur)) {
-            best = i;
-            best_m = cur;
-        }
+        consider_prefix_slot(m, i, pp, &best, &best_m);
+    }
+    if (m->base_slot != UINT32_MAX) {
+        consider_prefix_slot(m, m->base_slot, pp, &best, &best_m);
     }
     if (best == UINT32_MAX) {
         return false;
