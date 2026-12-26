@@ -114,6 +114,11 @@ RF_TEST(data_uri_parsing)
     RF_CHECK_UINT_EQ(b64_len, 4);
     RF_CHECK_MEM_EQ(b64, "Zg==", 4);
 
+    const char *webp = "data:image/webp;base64,Zm9v";
+    RF_REQUIRE(rf_data_uri_parse(webp, strlen(webp), &b64, &b64_len, err, sizeof err));
+    RF_CHECK_UINT_EQ(b64_len, 4);
+    RF_CHECK_MEM_EQ(b64, "Zm9v", 4);
+
     static const char *const bad[] = {
         "",
         "http://example.com/a.png",
@@ -124,7 +129,6 @@ RF_TEST(data_uri_parsing)
         "data:text/plain;base64,Zm9v",
         "data:video/mp4;base64,Zm9v",
         "data:audio/wav;base64,Zm9v",
-        "data:image/webp;base64,Zm9v",
         "data:image/svg+xml;base64,Zm9v",
     };
     for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {

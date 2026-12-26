@@ -2,6 +2,19 @@
 
 #include "wuffs-image.h"
 
+#ifdef RIFOSH_HAVE_WEBP
+#include <webp/decode.h>
+#endif
+#ifdef __has_feature
+#if __has_feature(memory_sanitizer)
+#include <sanitizer/msan_interface.h>
+#define RF_MSAN_UNPOISON(ptr, sz) __msan_unpoison((ptr), (sz))
+#endif
+#endif
+#ifndef RF_MSAN_UNPOISON
+#define RF_MSAN_UNPOISON(ptr, sz) ((void)(ptr), (void)(sz))
+#endif
+
 #include <limits.h>
 #include <math.h>
 #include <stddef.h>
@@ -24,6 +37,47 @@ static bool is_webp(const uint8_t *bytes, size_t len)
     return len >= 12 && memcmp(bytes, "RIFF", 4) == 0 && memcmp(bytes + 8, "WEBP", 4) == 0;
 }
 
+static bool decode_webp(const uint8_t *bytes, size_t len, struct rf_image_rgb *out, char *error,
+                        size_t error_size)
+{
+#ifdef RIFOSH_HAVE_WEBP
+    int w = 0;
+    int h = 0;
+    if (!WebPGetInfo(bytes, len, &w, &h)) {
+        return fail(error, error_size, "unsupported or malformed WebP image");
+    }
+    RF_MSAN_UNPOISON(&w, sizeof w);
+    RF_MSAN_UNPOISON(&h, sizeof h);
+    if (w <= 0 || h <= 0) {
+        return fail(error, error_size, "invalid image dimensions");
+    }
+    if ((uint64_t)w > RF_IMAGE_MAX_DIM || (uint64_t)h > RF_IMAGE_MAX_DIM ||
+        (uint64_t)w * (uint64_t)h > RF_IMAGE_MAX_PIXELS) {
+        return fail(error, error_size, "image dimensions exceed limit");
+    }
+    const size_t stride = (size_t)w * 3u;
+    const size_t rgb_bytes = stride * (size_t)h;
+    uint8_t *rgb = malloc(rgb_bytes);
+    if (rgb == nullptr) {
+        return fail(error, error_size, "out of memory decoding WebP image");
+    }
+    if (WebPDecodeRGBInto(bytes, len, rgb, rgb_bytes, (int)stride) == nullptr) {
+        free(rgb);
+        return fail(error, error_size, "failed to decode WebP image");
+    }
+    RF_MSAN_UNPOISON(rgb, rgb_bytes);
+    out->width = (uint32_t)w;
+    out->height = (uint32_t)h;
+    out->pixels = rgb;
+    return true;
+#else
+    (void)bytes;
+    (void)len;
+    (void)out;
+    return fail(error, error_size, "WebP images are not supported");
+#endif
+}
+
 bool rf_image_decode(const uint8_t *bytes, size_t len, struct rf_image_rgb *out, char *error,
                      size_t error_size)
 {
@@ -35,7 +89,7 @@ bool rf_image_decode(const uint8_t *bytes, size_t len, struct rf_image_rgb *out,
         return fail(error, error_size, "image data is too large");
     }
     if (is_webp(bytes, len)) {
-        return fail(error, error_size, "WebP images are not supported");
+        return decode_webp(bytes, len, out, error, error_size);
     }
 
     int w = 0;

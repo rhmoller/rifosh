@@ -37,8 +37,16 @@ add_library(rifosh_core STATIC
     rf_vocab.c
     rf_tokenizer.c)
 find_package(Threads REQUIRED)
+find_package(PkgConfig QUIET)
+if(PkgConfig_FOUND)
+    pkg_check_modules(WEBP QUIET IMPORTED_TARGET libwebp)
+endif()
 target_include_directories(rifosh_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(rifosh_core PUBLIC m Threads::Threads PRIVATE rf_wuffs rifosh_options)
+if(WEBP_FOUND)
+    target_link_libraries(rifosh_core PRIVATE PkgConfig::WEBP)
+    target_compile_definitions(rifosh_core PRIVATE RIFOSH_HAVE_WEBP=1)
+endif()
 # rf_gguf.c maps files (mmap, fstat) and lets go of their pages: madvise is not POSIX, and
 # glibc's posix_madvise(POSIX_MADV_DONTNEED) does nothing. rf_server.c and rf_spec.c time
 # their work (clock_gettime).

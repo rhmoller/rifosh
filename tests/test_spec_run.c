@@ -781,4 +781,34 @@ RF_TEST(rejection_sampling_loop_accepts_exact_drafter_and_preserves_target_distr
         RF_CHECK(fabs(p_got - 0.25) < 0.03);
     }
     rf_sampler_free(&s2);
+
+    /* 3. Under cheap_verify + rejection sampling, a short lookup continuation (< 6 drafts)
+     * must not preempt the neural rejection-sampling drafter. */
+    const int32_t short_hist[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 0, 1, 2};
+    struct rej_model r3 = {0};
+    const struct rf_spec_model m3 = {.ctx = &r3,
+                                     .vocab = VOCAB,
+                                     .n_draft_max = 15,
+                                     .cheap_verify = true,
+                                     .lookup_tokens = short_hist,
+                                     .n_lookup_tokens = sizeof short_hist / sizeof short_hist[0],
+                                     .prompt = rej_prompt,
+                                     .draft_sample = rej_draft_sample,
+                                     .batch = rej_batch,
+                                     .keep = rej_keep};
+    struct rf_sampler s3 = {0};
+    RF_REQUIRE(rf_sampler_init(&s3, VOCAB, sp, 55));
+    const struct rf_spec_sampler ss3 = {.pick = rej_pick,
+                                        .verify = rej_verify,
+                                        .uniform = rej_uniform,
+                                        .p = sp,
+                                        .ctx = &s3,
+                                        .logits = logits};
+    struct collected g3 = {.stop_after = never};
+    struct rf_spec_stats st3 = {0};
+    RF_REQUIRE(rf_spec_run(&m3, prompt, PROMPT, 20, 15, 0.0f, &ss3, collect, &g3, &st3));
+    RF_CHECK_UINT_EQ(g3.n, 20);
+    RF_CHECK_UINT_EQ(st3.lookup_drafted, 0);
+    RF_CHECK(r3.draft_calls > 0);
+    rf_sampler_free(&s3);
 }

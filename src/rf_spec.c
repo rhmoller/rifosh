@@ -173,8 +173,41 @@ static bool first_token(const struct spec_run *run, const int32_t *prompt, size_
 struct draft_state {
     struct rf_spec_backoff backoff;
     struct sampled_policy sampled;
+    uint32_t lookup_misses;
     uint32_t lookup_skip;
 };
+
+static bool try_lookup_drafts(const struct spec_run *run, struct draft_state *ds, uint32_t most,
+                              uint32_t lookup_most, bool has_neural, bool use_reject,
+                              struct spec_round *r)
+{
+    if (run->lookup == nullptr) {
+        return false;
+    }
+    if (ds->lookup_skip > 0) {
+        ds->lookup_skip--;
+        return false;
+    }
+    uint32_t min_match = 3U;
+    uint32_t cap = most;
+    uint32_t min_drafts = 1U;
+    if (has_neural) {
+        min_match = use_reject ? 6U : 5U;
+        cap = lookup_most;
+        /* Only preempt a neural drafter when lookup can supply a substantial continuation; on
+         * dense cheap_verify models (e.g. Muse DFlash-2), short lookup hits waste a full-width
+         * verify pass and bypass neural rejection sampling. */
+        const uint32_t neural_min = run->m->cheap_verify ? 6U : 3U;
+        min_drafts = cap < neural_min ? cap : neural_min;
+    }
+    const uint32_t got = rf_lookup_propose(run->lookup, cap, min_match, r->batch + 1, nullptr);
+    if (got < min_drafts) {
+        return false;
+    }
+    r->drafts = got;
+    r->from_lookup = true;
+    return true;
+}
 
 /* Proposes drafts for r->batch[0], preferring strong suffix-lookup matches when enabled, then
  * falling back to m->draft with backoff and (when sampled) adaptive draft length. */
@@ -186,25 +219,18 @@ static bool propose_drafts(const struct spec_run *run, struct draft_state *ds, u
         stats->skipped++;
         return true;
     }
-    const bool use_reject = run->sampler != nullptr && run->sampler->verify != nullptr &&
-                            run->sampler->uniform != nullptr && run->m->draft_sample != nullptr;
+    const struct rf_spec_sampler *sp = run->sampler;
+    const bool use_reject = sp != nullptr && sp->verify != nullptr && sp->uniform != nullptr &&
+                            run->m->draft_sample != nullptr;
     const bool has_neural = use_reject || run->m->draft != nullptr;
-    if (run->lookup != nullptr && ds->lookup_skip == 0) {
-        const uint32_t min_match = has_neural ? 5U : 3U;
-        const uint32_t cap = has_neural ? lookup_most : most;
-        r->drafts = rf_lookup_propose(run->lookup, cap, min_match, r->batch + 1, nullptr);
-        if (r->drafts > 0) {
-            r->from_lookup = true;
-            return true;
-        }
-    } else if (ds->lookup_skip > 0) {
-        ds->lookup_skip--;
+    if (try_lookup_drafts(run, ds, most, lookup_most, has_neural, use_reject, r)) {
+        return true;
     }
     if (!has_neural) {
         stats->skipped++;
         return true;
     }
-    const bool adapt_sampled = run->sampler != nullptr && !run->m->cheap_verify;
+    const bool adapt_sampled = sp != nullptr && !run->m->cheap_verify;
     if (adapt_sampled && ds->sampled.skip > 0) {
         ds->sampled.skip--;
         stats->skipped++;
@@ -218,9 +244,8 @@ static bool propose_drafts(const struct spec_run *run, struct draft_state *ds, u
      * drafts; MoE models pay routed-expert reads per extra draft token, so honour p_min. */
     const float sample_p_min = run->m->cheap_verify ? 0.0f : p_min;
     const bool ok =
-        use_reject ? run->m->draft_sample(run->m->ctx, r->batch[0], ask, sample_p_min,
-                                          &run->sampler->p, run->sampler->uniform,
-                                          run->sampler->ctx, r->batch + 1, r->dists, &r->drafts)
+        use_reject ? run->m->draft_sample(run->m->ctx, r->batch[0], ask, sample_p_min, &sp->p,
+                                          sp->uniform, sp->ctx, r->batch + 1, r->dists, &r->drafts)
                    : run->m->draft(run->m->ctx, r->batch[0], ask, p_min, r->batch + 1, &r->drafts);
     if (!ok || r->drafts > ask) {
         return false;
@@ -239,8 +264,13 @@ static void record_round(const struct spec_run *run, struct draft_state *ds,
     if (r->from_lookup) {
         stats->lookup_drafted += r->drafts;
         stats->lookup_accepted += r->accepted;
-        if (r->accepted == 0 && (run->m->draft != nullptr || run->m->draft_sample != nullptr)) {
-            ds->lookup_skip = 2;
+        if (r->accepted > 0) {
+            ds->lookup_misses = 0;
+        } else if (run->m->draft != nullptr || run->m->draft_sample != nullptr) {
+            if (ds->lookup_misses < 4U) {
+                ds->lookup_misses++;
+            }
+            ds->lookup_skip = 1U << ds->lookup_misses;
         }
     } else if (run->sampler != nullptr && !run->m->cheap_verify && r->drafts > 0) {
         sampled_observe(&ds->sampled, r->accepted);

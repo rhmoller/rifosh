@@ -179,9 +179,6 @@ bool rf_data_uri_parse(const char *uri, size_t uri_len, const char **b64, size_t
     if (!ci_prefix(meta, mime_len, "image/")) {
         return fail_uri(error, error_size, "data: URI media type must be image/*");
     }
-    if (ci_equals(meta, mime_len, "image/webp")) {
-        return fail_uri(error, error_size, "WebP images are not supported");
-    }
     if (ci_equals(meta, mime_len, "image/svg+xml")) {
         return fail_uri(error, error_size, "SVG images are not supported");
     }

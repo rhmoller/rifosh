@@ -43,9 +43,22 @@ RF_TEST(decode_ppm_and_reject_invalid)
     RF_CHECK_UINT_EQ(img.pixels[2], 30);
     rf_image_rgb_free(&img);
 
-    /* WebP refused. */
-    const uint8_t webp[] = "RIFF\x10\x00\x00\x00WEBPVP8 ";
-    RF_CHECK(!rf_image_decode(webp, sizeof webp - 1, &img, err, sizeof err));
+    /* Valid 4x3 lossless WebP (10, 20, 30) decoded via libwebp; malformed WebP refused. */
+    static const uint8_t valid_webp[] = {
+        0x52, 0x49, 0x46, 0x46, 0x1e, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56,
+        0x50, 0x38, 0x4c, 0x11, 0x00, 0x00, 0x00, 0x2f, 0x03, 0x80, 0x00, 0x00, 0x07,
+        0x50, 0x8a, 0x2a, 0xd4, 0xa3, 0xff, 0x81, 0x88, 0xe8, 0x7f, 0x00, 0x00,
+    };
+    RF_REQUIRE(rf_image_decode(valid_webp, sizeof valid_webp, &img, err, sizeof err));
+    RF_CHECK_UINT_EQ(img.width, 4);
+    RF_CHECK_UINT_EQ(img.height, 3);
+    RF_CHECK_UINT_EQ(img.pixels[0], 10);
+    RF_CHECK_UINT_EQ(img.pixels[1], 20);
+    RF_CHECK_UINT_EQ(img.pixels[2], 30);
+    rf_image_rgb_free(&img);
+
+    const uint8_t bad_webp[] = "RIFF\x10\x00\x00\x00WEBPVP8 ";
+    RF_CHECK(!rf_image_decode(bad_webp, sizeof bad_webp - 1, &img, err, sizeof err));
 
     /* Empty / garbage refused. */
     RF_CHECK(!rf_image_decode(nullptr, 0, &img, err, sizeof err));

@@ -2667,7 +2667,11 @@ def test_vision(binary, model):
     png_huge = (b"\x89PNG\r\n\x1a\n" +
                 png_chunk(b"IHDR", struct.pack(">IIBBBBB", 20000, 20000, 8, 2, 0, 0, 0)) +
                 png_chunk(b"IDAT", zlib.compress(b"\x00")) + png_chunk(b"IEND", b""))
-    webp_bytes = b"RIFF\x1a\x00\x00\x00WEBPVP8 \x0e\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+    bad_webp = b"RIFF\x1a\x00\x00\x00WEBPVP8 \x0e\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+    valid_webp = (
+        b"RIFF\x1e\x00\x00\x00WEBPVP8L\x11\x00\x00\x00/\x03\x80\x00\x00\x07"
+        b"P\x8a*\xd4\xa3\xff\x81\x88\xe8\x7f\x00\x00"
+    )
 
     # 1. Without --mmproj, image_url is refused with 400 and /v1/models reports text-only.
     s = Server(binary, free_port(), model, None)
@@ -2704,13 +2708,19 @@ def test_vision(binary, model):
             ("data:image/png;base64,!!!not-b64!!!", "invalid base64"),
             ("data:image/png;base64,", "empty base64"),
             (img_uri(b"not an image at all"), "corrupt image bytes"),
-            (img_uri(webp_bytes, "image/webp"), "WebP MIME"),
-            (img_uri(webp_bytes, "image/png"), "WebP bytes disguised as PNG"),
+            (img_uri(bad_webp, "image/webp"), "corrupt WebP bytes"),
+            (img_uri(bad_webp, "image/png"), "corrupt WebP bytes disguised as PNG"),
             (img_uri(png_huge), "oversized 20000x20000 PNG"),
         ]
         for url, label in bad_urls:
             r = chat(s, [user([img_part(url), {"type": "text", "text": "hi"}])])
             check(r.get("status") == 400, f"{label} returns 400: {r.get('status')}")
+
+        # Valid WebP data URI succeeds
+        r_webp = chat(s, [user([img_part(img_uri(valid_webp, "image/webp")),
+                                {"type": "text", "text": say("webp ok")}])])
+        check("status" not in r_webp and message_of(r_webp).get("content") == "webp ok",
+              f"valid WebP chat succeeds: {r_webp}")
 
         # Video/audio remain refused
         for mtype in ("video_url", "audio_url"):
