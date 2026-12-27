@@ -127,51 +127,60 @@ __global__ __launch_bounds__(build_threads) void build_sign_kernel(
     }
 }
 
+__device__ __forceinline__ void wave_argmax_id(float &bv, int32_t &bid)
+{
+#pragma unroll
+    for (unsigned off = wave / 2U; off > 0U; off /= 2U) {
+        const float ov = __shfl_xor(bv, static_cast<int>(off), static_cast<int>(wave));
+        const int32_t oid = __shfl_xor(bid, static_cast<int>(off), static_cast<int>(wave));
+        if (ov > bv || (ov == bv && oid < bid)) {
+            bv = ov;
+            bid = oid;
+        }
+    }
+}
+
+__device__ __forceinline__ void block_argmax_id(float v0, int32_t id0, float v1, int32_t id1,
+                                                float s_v[sign_waves], int32_t s_i[sign_waves],
+                                                float &out_v, int32_t &out_id)
+{
+    const unsigned tid = threadIdx.x;
+    const unsigned lane = tid % wave;
+    const unsigned w = tid / wave;
+    float bv = v0;
+    int32_t bi = id0;
+    if (v1 > bv || (v1 == bv && id1 < bi)) {
+        bv = v1;
+        bi = id1;
+    }
+    wave_argmax_id(bv, bi);
+    if (lane == 0U) {
+        s_v[w] = bv;
+        s_i[w] = bi;
+    }
+    __syncthreads();
+    if (w == 0U) {
+        bv = s_v[lane];
+        bi = s_i[lane];
+        wave_argmax_id(bv, bi);
+    }
+    out_v = bv;
+    out_id = bi;
+}
+
 __device__ inline void select_chunk_top(float v0, float v1, int32_t r0, int32_t r1, int32_t base,
                                         int32_t n, uint32_t k_per_chunk, float s_v[sign_waves],
                                         int32_t s_i[sign_waves], int32_t &s_pick, int32_t *out_ids)
 {
     const unsigned tid = threadIdx.x;
-    const unsigned lane = tid % wave;
-    const unsigned w = tid / wave;
     for (uint32_t r = 0; r < k_per_chunk; r++) {
-        float bv = v0;
-        int32_t bi = r0;
-        if (v1 > bv || (v1 == bv && r1 < bi)) {
-            bv = v1;
-            bi = r1;
-        }
-#pragma unroll
-        for (unsigned off = wave / 2U; off > 0U; off /= 2U) {
-            const float ov = __shfl_xor(bv, static_cast<int>(off), static_cast<int>(wave));
-            const int32_t oi = __shfl_xor(bi, static_cast<int>(off), static_cast<int>(wave));
-            if (ov > bv || (ov == bv && oi < bi)) {
-                bv = ov;
-                bi = oi;
-            }
-        }
-        if (lane == 0U) {
-            s_v[w] = bv;
-            s_i[w] = bi;
-        }
-        __syncthreads();
-        if (w == 0U) {
-            bv = s_v[lane];
-            bi = s_i[lane];
-#pragma unroll
-            for (unsigned off = wave / 2U; off > 0U; off /= 2U) {
-                const float ov = __shfl_xor(bv, static_cast<int>(off), static_cast<int>(wave));
-                const int32_t oi = __shfl_xor(bi, static_cast<int>(off), static_cast<int>(wave));
-                if (ov > bv || (ov == bv && oi < bi)) {
-                    bv = ov;
-                    bi = oi;
-                }
-            }
-            if (lane == 0U) {
-                const int32_t pick = bi < n ? bi : base;
-                out_ids[r] = pick;
-                s_pick = pick;
-            }
+        float bv = -INFINITY;
+        int32_t bi = INT32_MAX;
+        block_argmax_id(v0, r0, v1, r1, s_v, s_i, bv, bi);
+        if (tid == 0U) {
+            const int32_t pick = bi < n ? bi : base;
+            out_ids[r] = pick;
+            s_pick = pick;
         }
         __syncthreads();
         const int32_t pick = s_pick;
@@ -180,6 +189,51 @@ __device__ inline void select_chunk_top(float v0, float v1, int32_t r0, int32_t 
         }
         if (r1 == pick) {
             v1 = -INFINITY;
+        }
+    }
+}
+
+template <unsigned Rows>
+__device__ __forceinline__ void sign_build_lut(const int32_t *__restrict__ dims, uint32_t k,
+                                               const float *__restrict__ x,
+                                               float (&lut)[Rows][sign_groups * 16U])
+{
+    for (unsigned e = threadIdx.x; e < sign_groups * 16U; e += sign_threads) {
+        const unsigned g = e / 16U;
+        const unsigned v = e % 16U;
+        const int4 c = reinterpret_cast<const int4 *>(dims)[g];
+#pragma unroll
+        for (unsigned row_i = 0; row_i < Rows; row_i++) {
+            const float *xr = x + static_cast<size_t>(row_i) * k;
+            float t = (v & 1U) != 0U ? xr[c.x] : -xr[c.x];
+            t += (v & 2U) != 0U ? xr[c.y] : -xr[c.y];
+            t += (v & 4U) != 0U ? xr[c.z] : -xr[c.z];
+            t += (v & 8U) != 0U ? xr[c.w] : -xr[c.w];
+            lut[row_i][e] = t;
+        }
+    }
+    __syncthreads();
+}
+
+template <unsigned Rows>
+__device__ __forceinline__ void sign_score_pair(const uint32_t *__restrict__ bits, uint32_t rows,
+                                                uint32_t r0, bool valid0, bool valid1,
+                                                const float (&lut)[Rows][sign_groups * 16U],
+                                                float (&acc0)[Rows], float (&acc1)[Rows])
+{
+#pragma unroll 4
+    for (unsigned w = 0; w < sign_words; w++) {
+        const size_t woff = static_cast<size_t>(w) * rows;
+        const uint2 p2 = valid1 ? *reinterpret_cast<const uint2 *>(bits + woff + r0)
+                                : make_uint2(valid0 ? bits[woff + r0] : 0U, 0U);
+#pragma unroll
+        for (unsigned row_i = 0; row_i < Rows; row_i++) {
+            const float *l = lut[row_i] + static_cast<size_t>(w) * 8U * 16U;
+#pragma unroll
+            for (unsigned j = 0; j < 8U; j++) {
+                acc0[row_i] += l[j * 16U + ((p2.x >> (4U * j)) & 15U)];
+                acc1[row_i] += l[j * 16U + ((p2.y >> (4U * j)) & 15U)];
+            }
         }
     }
 }
@@ -197,23 +251,8 @@ __global__ __launch_bounds__(sign_threads, 1) void sign_scores_chunk_top_kernel(
     __shared__ int32_t s_i[sign_waves];
     __shared__ int32_t s_pick;
 
+    sign_build_lut<Rows>(dims, k, x, lut);
     const unsigned tid = threadIdx.x;
-    for (unsigned e = tid; e < sign_groups * 16U; e += sign_threads) {
-        const unsigned g = e / 16U;
-        const unsigned v = e % 16U;
-        const int4 c = reinterpret_cast<const int4 *>(dims)[g];
-#pragma unroll
-        for (unsigned row_i = 0; row_i < Rows; row_i++) {
-            const float *xr = x + static_cast<size_t>(row_i) * k;
-            float t = (v & 1U) != 0U ? xr[c.x] : -xr[c.x];
-            t += (v & 2U) != 0U ? xr[c.y] : -xr[c.y];
-            t += (v & 4U) != 0U ? xr[c.z] : -xr[c.z];
-            t += (v & 8U) != 0U ? xr[c.w] : -xr[c.w];
-            lut[row_i][e] = t;
-        }
-    }
-    __syncthreads();
-
     const uint32_t num_chunks = (rows + sign_chunk_rows - 1U) / sign_chunk_rows;
     for (uint32_t chunk = blockIdx.x; chunk < num_chunks; chunk += gridDim.x) {
         const uint32_t base = chunk * sign_chunk_rows;
@@ -223,35 +262,15 @@ __global__ __launch_bounds__(sign_threads, 1) void sign_scores_chunk_top_kernel(
         const bool valid1 = r1 < rows;
         float acc0[Rows] = {};
         float acc1[Rows] = {};
-#pragma unroll 4
-        for (unsigned w = 0; w < sign_words; w++) {
-            const size_t woff = static_cast<size_t>(w) * rows;
-            const uint2 p2 = valid1 ? *reinterpret_cast<const uint2 *>(bits + woff + r0)
-                                    : make_uint2(valid0 ? bits[woff + r0] : 0U, 0U);
-            const uint32_t word0 = p2.x;
-            const uint32_t word1 = p2.y;
-#pragma unroll
-            for (unsigned row_i = 0; row_i < Rows; row_i++) {
-                const float *l = lut[row_i] + static_cast<size_t>(w) * 8U * 16U;
-#pragma unroll
-                for (unsigned j = 0; j < 8U; j++) {
-                    acc0[row_i] += l[j * 16U + ((word0 >> (4U * j)) & 15U)];
-                    acc1[row_i] += l[j * 16U + ((word1 >> (4U * j)) & 15U)];
-                }
-            }
-        }
+        sign_score_pair<Rows>(bits, rows, r0, valid0, valid1, lut, acc0, acc1);
         const float sc0 = valid0 ? scale[r0] : 0.0f;
         const float sc1 = valid1 ? scale[r1] : 0.0f;
 #pragma unroll
         for (unsigned row_i = 0; row_i < Rows; row_i++) {
             float v0 = valid0 ? sc0 * acc0[row_i] : -INFINITY;
             float v1 = valid1 ? sc1 * acc1[row_i] : -INFINITY;
-            if (isnan(v0)) {
-                v0 = -INFINITY;
-            }
-            if (isnan(v1)) {
-                v1 = -INFINITY;
-            }
+            v0 = isnan(v0) ? -INFINITY : v0;
+            v1 = isnan(v1) ? -INFINITY : v1;
             select_chunk_top(v0, v1, static_cast<int32_t>(r0), static_cast<int32_t>(r1),
                              static_cast<int32_t>(base), static_cast<int32_t>(rows), k_per_chunk,
                              s_v, s_i, s_pick,
@@ -354,15 +373,7 @@ __global__ __launch_bounds__(sign_threads) void shortlist_pick_kernel(
             bid = id;
         }
     }
-#pragma unroll
-    for (unsigned off = wave / 2U; off > 0U; off /= 2U) {
-        const float ov = __shfl_xor(bv, static_cast<int>(off), static_cast<int>(wave));
-        const int32_t oid = __shfl_xor(bid, static_cast<int>(off), static_cast<int>(wave));
-        if (ov > bv || (ov == bv && oid < bid)) {
-            bv = ov;
-            bid = oid;
-        }
-    }
+    wave_argmax_id(bv, bid);
     if (lane == 0U) {
         s_v[w] = bv;
         s_id[w] = bid;
@@ -410,8 +421,6 @@ __global__ __launch_bounds__(sign_threads) void shortlist_topk_kernel(
     const float *lr = logits + static_cast<size_t>(row_i) * m;
     const int32_t *ir = ids + static_cast<size_t>(row_i) * m;
     const unsigned tid = threadIdx.x;
-    const unsigned lane = tid % wave;
-    const unsigned w = tid / wave;
 
     const uint32_t i0 = tid;
     const uint32_t i1 = tid + sign_threads;
@@ -421,43 +430,13 @@ __global__ __launch_bounds__(sign_threads) void shortlist_topk_kernel(
     int32_t id1 = i1 < m ? ir[i1] : INT32_MAX;
 
     for (uint32_t r = 0; r < top_k; r++) {
-        float bv = v0;
-        int32_t bid = id0;
-        if (v1 > bv || (v1 == bv && id1 < bid)) {
-            bv = v1;
-            bid = id1;
-        }
-#pragma unroll
-        for (unsigned off = wave / 2U; off > 0U; off /= 2U) {
-            const float ov = __shfl_xor(bv, static_cast<int>(off), static_cast<int>(wave));
-            const int32_t oid = __shfl_xor(bid, static_cast<int>(off), static_cast<int>(wave));
-            if (ov > bv || (ov == bv && oid < bid)) {
-                bv = ov;
-                bid = oid;
-            }
-        }
-        if (lane == 0U) {
-            s_v[w] = bv;
-            s_id[w] = bid;
-        }
-        __syncthreads();
-        if (w == 0U) {
-            bv = s_v[lane];
-            bid = s_id[lane];
-#pragma unroll
-            for (unsigned off = wave / 2U; off > 0U; off /= 2U) {
-                const float ov = __shfl_xor(bv, static_cast<int>(off), static_cast<int>(wave));
-                const int32_t oid = __shfl_xor(bid, static_cast<int>(off), static_cast<int>(wave));
-                if (ov > bv || (ov == bv && oid < bid)) {
-                    bv = ov;
-                    bid = oid;
-                }
-            }
-            if (lane == 0U) {
-                out_ids[static_cast<size_t>(row_i) * top_k + r] = bid < INT32_MAX ? bid : -1;
-                out_vals[static_cast<size_t>(row_i) * top_k + r] = bv;
-                s_pick_id = bid;
-            }
+        float bv = -INFINITY;
+        int32_t bid = INT32_MAX;
+        block_argmax_id(v0, id0, v1, id1, s_v, s_id, bv, bid);
+        if (tid == 0U) {
+            out_ids[static_cast<size_t>(row_i) * top_k + r] = bid < INT32_MAX ? bid : -1;
+            out_vals[static_cast<size_t>(row_i) * top_k + r] = bv;
+            s_pick_id = bid;
         }
         __syncthreads();
         const int32_t pick = s_pick_id;

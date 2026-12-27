@@ -474,8 +474,9 @@ static inline size_t rf_nemochonk_col_q8_bytes(uint32_t rows, uint32_t k)
 
 static inline size_t rf_nemochonk_col_q8_scratch_bytes(uint32_t rows)
 {
+    const size_t batch = RF_BATCH_MAX;
     const size_t n = rows;
-    return RF_BATCH_MAX * 32u * n * sizeof(float);
+    return batch * 32u * n * sizeof(float);
 }
 
 struct rf_nemochonk_col_moe_tail_args {
@@ -562,7 +563,8 @@ static inline size_t rf_nemochonk_sign_head_bytes(uint32_t rows)
 
 static inline size_t rf_nemochonk_sign_shortlist_scratch_bytes(void)
 {
-    return 2u * RF_NEMOCHONK_SIGN_SHORTLIST_MAX * (sizeof(int32_t) + sizeof(float));
+    const size_t shortlist = RF_NEMOCHONK_SIGN_SHORTLIST_MAX;
+    return shortlist * 2u * (sizeof(int32_t) + sizeof(float));
 }
 
 [[nodiscard]] hipError_t rf_nemochonk_sign_head_build(enum rf_qtype type, const uint8_t *weights,

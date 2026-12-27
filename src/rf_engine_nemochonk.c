@@ -43,6 +43,21 @@ static const struct nemochonk *of(const void *impl)
     return impl;
 }
 
+static void apply_drafter_defaults(struct rf_engine *e, const struct nemochonk *n)
+{
+    if (n->lookup_only && e->o.n_draft == 0) {
+        e->o.n_draft = RF_BATCH_MAX - 1;
+    }
+    if (n->m->dflash != nullptr) {
+        if (e->o.n_draft == 0) {
+            e->o.n_draft = RF_NEMOCHONK_SPEC_DFLASH_N_DRAFT;
+        }
+        if (e->o.p_min < 0.0f) {
+            e->o.p_min = RF_NEMOCHONK_SPEC_DFLASH_P_MIN;
+        }
+    }
+}
+
 static bool open_model(struct rf_engine *e, char *error, size_t error_size)
 {
     if (e->o.tier_top != 0 || e->o.tier_tail) {
@@ -61,17 +76,7 @@ static bool open_model(struct rf_engine *e, char *error, size_t error_size)
         !rf_nemochonk_load_drafter(n->m, e->o.draft, error, error_size)) {
         return false;
     }
-    if (n->lookup_only && e->o.n_draft == 0) {
-        e->o.n_draft = RF_BATCH_MAX - 1;
-    }
-    if (n->m->dflash != nullptr) {
-        if (e->o.n_draft == 0) {
-            e->o.n_draft = RF_NEMOCHONK_SPEC_DFLASH_N_DRAFT;
-        }
-        if (e->o.p_min < 0.0f) {
-            e->o.p_min = RF_NEMOCHONK_SPEC_DFLASH_P_MIN;
-        }
-    }
+    apply_drafter_defaults(e, n);
     if (e->o.mmproj != nullptr &&
         !rf_nemochonk_vision_load(e->o.mmproj, e->o.image_max_tokens, &n->v, error, error_size)) {
         return false;

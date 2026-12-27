@@ -9,6 +9,7 @@
 #include "rf_kernels.h"
 #include "rf_nemochonk_ops.h"
 #include "rf_ops.h"
+#include "rf_quant.h"
 #include "rf_test.h"
 
 #include <hip/hip_runtime_api.h>
@@ -2678,7 +2679,37 @@ static uint8_t *random_q6_k(uint32_t rows, uint32_t k, uint64_t seed)
     return dev;
 }
 
-static void check_screen_type(enum rf_qtype type, uint8_t *d_w, const float *d_x)
+static void verify_screen_row(const float *wr, const float *gr, uint32_t rows, float margin)
+{
+    float peak = wr[0];
+    uint32_t best_w = 0;
+    uint32_t best_g = 0;
+    for (uint32_t r = 1; r < rows; r++) {
+        if (wr[r] > peak) {
+            peak = wr[r];
+            best_w = r;
+        }
+        if (gr[r] > gr[best_g]) {
+            best_g = r;
+        }
+    }
+    RF_CHECK_UINT_EQ(best_g, best_w);
+    RF_CHECK_MEM_EQ(&gr[best_g], &wr[best_w], sizeof(float));
+    if (margin >= 0.0f) {
+        return;
+    }
+    const float floor = peak + margin;
+    for (uint32_t r = 0; r < rows; r++) {
+        RF_CHECK(isfinite(gr[r]));
+        if (wr[r] >= floor) {
+            RF_CHECK_MEM_EQ(&gr[r], &wr[r], sizeof(float));
+        } else {
+            RF_CHECK(gr[r] < floor);
+        }
+    }
+}
+
+static void check_screen_type(enum rf_qtype type, const uint8_t *d_w, const float *d_x)
 {
     enum : uint32_t {
         ROWS = 2048,
@@ -2710,35 +2741,7 @@ static void check_screen_type(enum rf_qtype type, uint8_t *d_w, const float *d_x
                      type, d_w, &screen, d_x, tokens, margin, d_scratch, d_got, nullptr))) &&
                  download(got, d_got, bytes);
             for (uint32_t t = 0; ok && t < tokens; t++) {
-                const float *wr = want + (size_t)t * ROWS;
-                const float *gr = got + (size_t)t * ROWS;
-                float peak = wr[0];
-                uint32_t best_w = 0;
-                for (uint32_t r = 1; r < ROWS; r++) {
-                    if (wr[r] > peak) {
-                        peak = wr[r];
-                        best_w = r;
-                    }
-                }
-                uint32_t best_g = 0;
-                for (uint32_t r = 1; r < ROWS; r++) {
-                    if (gr[r] > gr[best_g]) {
-                        best_g = r;
-                    }
-                }
-                RF_CHECK_UINT_EQ(best_g, best_w);
-                RF_CHECK_MEM_EQ(&gr[best_g], &wr[best_w], sizeof(float));
-                if (margin < 0.0f) {
-                    const float floor = peak + margin;
-                    for (uint32_t r = 0; r < ROWS; r++) {
-                        RF_CHECK(isfinite(gr[r]));
-                        if (wr[r] >= floor) {
-                            RF_CHECK_MEM_EQ(&gr[r], &wr[r], sizeof(float));
-                        } else {
-                            RF_CHECK(gr[r] < floor);
-                        }
-                    }
-                }
+                verify_screen_row(want + (size_t)t * ROWS, got + (size_t)t * ROWS, ROWS, margin);
             }
         }
     }
@@ -2795,6 +2798,38 @@ static void fill_sparse_relu2(float *x, size_t tokens, size_t k, uint64_t seed)
     }
 }
 
+static void check_col_close(const float *d_got, const float *d_want, size_t n_el, double tol,
+                            bool scale_rms, enum rf_qtype type, uint32_t tokens)
+{
+    if (n_el == 0 || n_el > (size_t)RF_BATCH_MAX * 4096u) {
+        return;
+    }
+    const size_t bytes = n_el * sizeof(float);
+    float *got = zalloc(bytes);
+    float *want = zalloc(bytes);
+    double *want_d = zalloc(n_el * sizeof(double));
+    if (download(got, d_got, bytes) && download(want, d_want, bytes)) {
+        double sq = 0.0;
+        for (size_t i = 0; i < n_el; i++) {
+            want_d[i] = (double)want[i];
+            sq += want_d[i] * want_d[i];
+        }
+        double scale = 1.0;
+        if (scale_rms) {
+            const double rms = sqrt(sq / (double)n_el);
+            scale = rms > 1.0 ? rms : 1.0;
+        }
+        const double err = worst_error(got, want_d, n_el, scale);
+        if (!RF_CHECK(err < tol)) {
+            printf("    col_gemv type=%d T=%u err=%g scale=%g tol=%g\n", (int)type, tokens, err,
+                   scale, tol);
+        }
+    }
+    free(want_d);
+    free(want);
+    free(got);
+}
+
 static void check_col_gemv_type(enum rf_qtype type, const uint8_t *d_down_w, const uint8_t *d_lat_w,
                                 const float *d_x, const float *d_routed, const float *d_streams_in,
                                 const uint16_t *d_mix, const float *d_write, double tol)
@@ -2814,9 +2849,6 @@ static void check_col_gemv_type(enum rf_qtype type, const uint8_t *d_down_w, con
     float *d_streams_want = upload(nullptr, (size_t)RF_BATCH_MAX * ROWS * STREAMS * sizeof(float));
     float *d_streams_t1 = upload(nullptr, (size_t)RF_BATCH_MAX * ROWS * STREAMS * sizeof(float));
     float *d_extra = upload(nullptr, (size_t)RF_BATCH_MAX * ROWS * sizeof(float));
-    float *got = zalloc((size_t)RF_BATCH_MAX * ROWS * sizeof(float));
-    float *want = zalloc((size_t)RF_BATCH_MAX * ROWS * sizeof(float));
-    double *want_d = zalloc((size_t)RF_BATCH_MAX * ROWS * sizeof(double));
 
     struct rf_nemochonk_col_q8 col = {0};
     RF_REQUIRE(
@@ -2863,19 +2895,7 @@ static void check_col_gemv_type(enum rf_qtype type, const uint8_t *d_down_w, con
             RF_REQUIRE(RF_HIP_CHECK(
                 rf_matvec_q8_0_tokens(d_down_w, ROWS, K, d_x, K, d_want, ROWS, tokens, nullptr)));
         }
-        if (download(got, d_got, bytes) && download(want, d_want, bytes)) {
-            double sq = 0.0;
-            for (size_t i = 0; i < n_el; i++) {
-                want_d[i] = (double)want[i];
-                sq += want_d[i] * want_d[i];
-            }
-            const double rms = sqrt(sq / (double)n_el);
-            const double err = worst_error(got, want_d, n_el, rms > 1.0 ? rms : 1.0);
-            if (!RF_CHECK(err < tol)) {
-                printf("    col_gemv type=%d T=%u err=%g rms=%g tol=%g\n", (int)type, tokens, err,
-                       rms, tol);
-            }
-        }
+        check_col_close(d_got, d_want, n_el, tol, true, type, tokens);
 
         /* 2) col_gemv_q8 fused hc_write matches separate col_gemv_q8 + hc_write bit for bit */
         const size_t sbytes = (size_t)tokens * ROWS * STREAMS * sizeof(float);
@@ -2922,12 +2942,7 @@ static void check_col_gemv_type(enum rf_qtype type, const uint8_t *d_down_w, con
         RF_REQUIRE(RF_HIP_CHECK(rf_matvec_q8_0_tokens(d_lat_w, ROWS, LAT_K, d_routed, LAT_K, d_want,
                                                       ROWS, tokens, nullptr)));
         RF_REQUIRE(RF_HIP_CHECK(rf_add(d_got, d_want, tokens * ROWS, d_want, nullptr)));
-        if (download(got, d_extra, bytes) && download(want, d_want, bytes)) {
-            for (size_t i = 0; i < n_el; i++) {
-                want_d[i] = (double)want[i];
-            }
-            RF_CHECK(worst_error(got, want_d, n_el, 1.0) < 1e-4);
-        }
+        check_col_close(d_extra, d_want, n_el, 1e-4, false, type, tokens);
     }
 
     expect_invalid(rf_nemochonk_col_q8_build(RF_Q6_K, d_down_w, ROWS, K, d_col_buf, &col, nullptr));
@@ -2938,9 +2953,6 @@ static void check_col_gemv_type(enum rf_qtype type, const uint8_t *d_down_w, con
                                             d_got, nullptr));
     expect_invalid(rf_nemochonk_col_gemv_moe_tail(nullptr, nullptr));
 
-    free(want_d);
-    free(want);
-    free(got);
     release(d_extra);
     release(d_streams_t1);
     release(d_streams_want);
@@ -3049,20 +3061,25 @@ RF_TEST(mxfp4_paired_sparse_down_matches_raw_and_is_batch_invariant)
         rf_moe_matvec_mxfp4(d_raw, stride, ROWS, K, d_ids, PICKS, d_x, K, d_want_raw, nullptr)));
     const size_t n_el = (size_t)PICKS * ROWS;
     const size_t bytes = n_el * sizeof(float);
-    float *got = zalloc(bytes);
-    float *want = zalloc(bytes);
-    double *want_d = zalloc(n_el * sizeof(double));
-    if (download(got, d_got_single, bytes) && download(want, d_want_raw, bytes)) {
-        double sq = 0.0;
-        for (size_t i = 0; i < n_el; i++) {
-            want_d[i] = (double)want[i];
-            sq += want_d[i] * want_d[i];
+    {
+        float *got = zalloc(bytes);
+        float *want = zalloc(bytes);
+        double *want_d = zalloc(n_el * sizeof(double));
+        if (download(got, d_got_single, bytes) && download(want, d_want_raw, bytes)) {
+            double sq = 0.0;
+            for (size_t i = 0; i < n_el; i++) {
+                want_d[i] = (double)want[i];
+                sq += want_d[i] * want_d[i];
+            }
+            const double rms = sqrt(sq / (double)n_el);
+            const double err = worst_error(got, want_d, n_el, rms > 1.0 ? rms : 1.0);
+            if (!RF_CHECK(err < 1e-5)) {
+                printf("    mxfp4_paired err=%g rms=%g\n", err, rms);
+            }
         }
-        const double rms = sqrt(sq / (double)n_el);
-        const double err = worst_error(got, want_d, n_el, rms > 1.0 ? rms : 1.0);
-        if (!RF_CHECK(err < 1e-5)) {
-            printf("    mxfp4_paired err=%g rms=%g\n", err, rms);
-        }
+        free(want_d);
+        free(want);
+        free(got);
     }
 
     /* 2) Grouped paired vs single paired: 0-ULP bit-exact across group sizes 1, 2, 3, 5! */
@@ -3104,8 +3121,8 @@ RF_TEST(mxfp4_paired_sparse_down_matches_raw_and_is_batch_invariant)
     }
     int32_t *d_big_ids = upload(big_ids, (size_t)BIG_PICKS * sizeof(int32_t));
     struct rf_moe_sorted *h_big = zalloc(sizeof *h_big);
-    RF_REQUIRE(RF_HIP_CHECK(rf_moe_sort(d_big_ids, BIG_PICKS, BIG_EXPERTS, d_sorted, nullptr)));
-    if (download(h_big, d_sorted, sizeof *h_big)) {
+    if (RF_CHECK(RF_HIP_CHECK(rf_moe_sort(d_big_ids, BIG_PICKS, BIG_EXPERTS, d_sorted, nullptr))) &&
+        download(h_big, d_sorted, sizeof *h_big)) {
         uint32_t seen = 0;
         for (uint32_t ti = 0; ti < h_big->n_tiles; ti++) {
             const uint32_t ex = h_big->tile_expert[ti];
@@ -3137,9 +3154,6 @@ RF_TEST(mxfp4_paired_sparse_down_matches_raw_and_is_batch_invariant)
     expect_invalid(rf_moe_gemm_mxfp4_paired(d_paired, stride, ROWS, 64, d_sorted, PICKS, d_x16,
                                             d_gemm_paired, nullptr));
 
-    free(want_d);
-    free(want);
-    free(got);
     release(d_gemm_raw);
     release(d_gemm_paired);
     release(d_want_raw);
@@ -3155,6 +3169,41 @@ RF_TEST(mxfp4_paired_sparse_down_matches_raw_and_is_batch_invariant)
     release(d_raw);
 }
 
+static uint32_t argmax_row(const float *row, uint32_t rows)
+{
+    uint32_t best = 0;
+    for (uint32_t i = 1; i < rows; i++) {
+        if (row[i] > row[best]) {
+            best = i;
+        }
+    }
+    return best;
+}
+
+static void verify_sign_topk(const float *want, const int32_t *got_ids, const float *got_vals,
+                             uint32_t out_rows, uint32_t rows, uint32_t topk)
+{
+    for (uint32_t r = 0; r < out_rows; r++) {
+        const float *wr = want + (size_t)r * rows;
+        const uint32_t best_w = argmax_row(wr, rows);
+        if (topk == 1u) {
+            RF_CHECK_INT_EQ(got_ids[r], (int32_t)best_w);
+            RF_CHECK(got_vals[r] > 0.0f && got_vals[r] <= 1.0f);
+            continue;
+        }
+        const int32_t *ir = got_ids + (size_t)r * topk;
+        const float *vr = got_vals + (size_t)r * topk;
+        RF_CHECK_INT_EQ(ir[0], (int32_t)best_w);
+        for (uint32_t j = 0; j < topk; j++) {
+            RF_CHECK(ir[j] >= 0 && ir[j] < (int32_t)rows);
+            RF_CHECK_MEM_EQ(&vr[j], &wr[ir[j]], sizeof(float));
+            if (j > 0) {
+                RF_CHECK(vr[j - 1] >= vr[j]);
+            }
+        }
+    }
+}
+
 static void check_sign_head_type(enum rf_qtype type, const uint8_t *h_w, const uint8_t *d_w)
 {
     enum : uint32_t {
@@ -3167,9 +3216,10 @@ static void check_sign_head_type(enum rf_qtype type, const uint8_t *h_w, const u
     float *row_buf = zalloc((size_t)K * sizeof(float));
     fill(x, (size_t)2u * K, 9301, 0.25f);
     const uint32_t planted[2] = {77u, 3901u};
-    for (uint32_t r = 0; r < 2u; r++) {
-        RF_REQUIRE(rf_dequantize_row(type, h_w, planted[r], K, row_buf));
-        for (uint32_t c = 0; c < K; c++) {
+    bool ok = true;
+    for (uint32_t r = 0; ok && r < 2u; r++) {
+        ok = RF_CHECK(rf_dequantize_row(type, h_w, planted[r], K, row_buf));
+        for (uint32_t c = 0; ok && c < K; c++) {
             x[(size_t)r * K + c] += row_buf[c];
         }
     }
@@ -3185,56 +3235,27 @@ static void check_sign_head_type(enum rf_qtype type, const uint8_t *h_w, const u
     float got_vals[2u * TOPK] = {0};
 
     struct rf_nemochonk_sign_head head = {0};
-    RF_REQUIRE(
-        RF_HIP_CHECK(rf_nemochonk_sign_head_build(type, d_w, ROWS, K, d_table, &head, nullptr)));
     const hipError_t ref_err =
         type == RF_Q6_K ? rf_matvec_q6_k_tokens(d_w, ROWS, K, d_x, K, d_want, ROWS, 2u, nullptr)
                         : rf_matvec_q8_0_tokens(d_w, ROWS, K, d_x, K, d_want, ROWS, 2u, nullptr);
-    RF_REQUIRE(RF_HIP_CHECK(ref_err));
-    RF_REQUIRE(download(want, d_want, (size_t)2u * ROWS * sizeof(float)));
+    ok = ok &&
+         RF_CHECK(RF_HIP_CHECK(
+             rf_nemochonk_sign_head_build(type, d_w, ROWS, K, d_table, &head, nullptr))) &&
+         RF_CHECK(RF_HIP_CHECK(ref_err)) &&
+         download(want, d_want, (size_t)2u * ROWS * sizeof(float));
 
     const uint32_t row_counts[] = {1u, 2u};
-    for (size_t ri = 0; ri < 2u; ri++) {
+    const uint32_t topks[] = {1u, TOPK};
+    for (size_t ri = 0; ok && ri < 2u; ri++) {
         const uint32_t out_rows = row_counts[ri];
-        /* 1) Top-1 pick + softmax probability */
-        RF_REQUIRE(RF_HIP_CHECK(rf_nemochonk_sign_shortlist_head(
-            type, d_w, &head, d_x, out_rows, 1u, d_scratch, d_ids, d_vals, nullptr)));
-        RF_REQUIRE(download(got_ids, d_ids, (size_t)out_rows * sizeof(int32_t)));
-        RF_REQUIRE(download(got_vals, d_vals, (size_t)out_rows * sizeof(float)));
-        for (uint32_t r = 0; r < out_rows; r++) {
-            const float *wr = want + (size_t)r * ROWS;
-            uint32_t best_w = 0;
-            for (uint32_t i = 1; i < ROWS; i++) {
-                if (wr[i] > wr[best_w]) {
-                    best_w = i;
-                }
-            }
-            RF_CHECK_INT_EQ(got_ids[r], (int32_t)best_w);
-            RF_CHECK(got_vals[r] > 0.0f && got_vals[r] <= 1.0f);
-        }
-
-        /* 2) Top-16 real vocab IDs + 0-ULP exact logits */
-        RF_REQUIRE(RF_HIP_CHECK(rf_nemochonk_sign_shortlist_head(
-            type, d_w, &head, d_x, out_rows, TOPK, d_scratch, d_ids, d_vals, nullptr)));
-        RF_REQUIRE(download(got_ids, d_ids, (size_t)out_rows * TOPK * sizeof(int32_t)));
-        RF_REQUIRE(download(got_vals, d_vals, (size_t)out_rows * TOPK * sizeof(float)));
-        for (uint32_t r = 0; r < out_rows; r++) {
-            const float *wr = want + (size_t)r * ROWS;
-            uint32_t best_w = 0;
-            for (uint32_t i = 1; i < ROWS; i++) {
-                if (wr[i] > wr[best_w]) {
-                    best_w = i;
-                }
-            }
-            const int32_t *ir = got_ids + (size_t)r * TOPK;
-            const float *vr = got_vals + (size_t)r * TOPK;
-            RF_CHECK_INT_EQ(ir[0], (int32_t)best_w);
-            for (uint32_t j = 0; j < TOPK; j++) {
-                RF_CHECK(ir[j] >= 0 && ir[j] < (int32_t)ROWS);
-                RF_CHECK_MEM_EQ(&vr[j], &wr[ir[j]], sizeof(float));
-                if (j > 0) {
-                    RF_CHECK(vr[j - 1] >= vr[j]);
-                }
+        for (size_t ki = 0; ok && ki < 2u; ki++) {
+            const uint32_t topk = topks[ki];
+            ok = RF_CHECK(RF_HIP_CHECK(rf_nemochonk_sign_shortlist_head(
+                     type, d_w, &head, d_x, out_rows, topk, d_scratch, d_ids, d_vals, nullptr))) &&
+                 download(got_ids, d_ids, (size_t)out_rows * topk * sizeof(int32_t)) &&
+                 download(got_vals, d_vals, (size_t)out_rows * topk * sizeof(float));
+            if (ok) {
+                verify_sign_topk(want, got_ids, got_vals, out_rows, ROWS, topk);
             }
         }
     }
@@ -3272,11 +3293,10 @@ RF_TEST(sign_shortlist_head_finds_exact_top_candidates_q6_k_and_q8_0)
     uint8_t *d_q8 = random_q8_0(ROWS, K, 9303);
     uint8_t *h_q6 = zalloc(q6_bytes);
     uint8_t *h_q8 = zalloc(q8_bytes);
-    RF_REQUIRE(download(h_q6, d_q6, q6_bytes));
-    RF_REQUIRE(download(h_q8, d_q8, q8_bytes));
-
-    check_sign_head_type(RF_Q6_K, h_q6, d_q6);
-    check_sign_head_type(RF_Q8_0, h_q8, d_q8);
+    if (RF_CHECK(download(h_q6, d_q6, q6_bytes)) && RF_CHECK(download(h_q8, d_q8, q8_bytes))) {
+        check_sign_head_type(RF_Q6_K, h_q6, d_q6);
+        check_sign_head_type(RF_Q8_0, h_q8, d_q8);
+    }
 
     free(h_q8);
     free(h_q6);

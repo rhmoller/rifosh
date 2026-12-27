@@ -4,6 +4,7 @@
 #include "rf_gpu.h"
 #include "rf_loader.h"
 #include "rf_nemochonk_dflash.h"
+#include "rf_nemochonk_ops.h"
 #include "rf_quant.h"
 #include "rf_safetensors.h"
 #include "rf_weight.h"
@@ -486,7 +487,8 @@ static void repack_down_exps(struct rf_loader *l, struct rf_nemochonk_layer *lay
             (uintptr_t)y->down_exps.data % 16u != 0u) {
             continue;
         }
-        uint8_t *dst = (uint8_t *)(uintptr_t)y->down_exps.data;
+        const ptrdiff_t offset = y->down_exps.data - l->device;
+        uint8_t *dst = l->device + offset;
         ok = RF_HIP_CHECK(rf_nemochonk_mxfp4_pair_repack(y->down_exps.data, tmp,
                                                          RF_NEMOCHONK_EXPERTS, RF_NEMOCHONK_LATENT,
                                                          RF_NEMOCHONK_EXPERT_FF, nullptr)) &&
@@ -548,7 +550,7 @@ static void build_col_down(struct rf_loader *l, struct rf_nemochonk_layer *layer
     *device = buf;
 }
 
-static void build_mtp_sign_head(struct rf_loader *l, const struct rf_nemochonk_model *m,
+static void build_mtp_sign_head(const struct rf_loader *l, const struct rf_nemochonk_model *m,
                                 struct rf_nemochonk_mtp *d)
 {
     if (!l->ok || (m->output.type != RF_Q6_K && m->output.type != RF_Q8_0) ||

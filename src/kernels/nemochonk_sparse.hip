@@ -115,6 +115,76 @@ __global__ __launch_bounds__(256) void build_col_q8_kernel(const uint8_t *__rest
     }
 }
 
+template <unsigned T>
+__device__ __forceinline__ unsigned load_x16_mask(const float *__restrict__ x, uint32_t k,
+                                                  uint32_t off, float (&xv)[16][T])
+{
+#pragma unroll
+    for (unsigned t = 0; t < T; t++) {
+        const auto *xp = reinterpret_cast<const float4 *>(x + static_cast<size_t>(t) * k + off);
+#pragma unroll
+        for (unsigned q = 0; q < 4U; q++) {
+            const float4 v = xp[q];
+            xv[4U * q + 0U][t] = v.x;
+            xv[4U * q + 1U][t] = v.y;
+            xv[4U * q + 2U][t] = v.z;
+            xv[4U * q + 3U][t] = v.w;
+        }
+    }
+    unsigned need = 0U;
+#pragma unroll
+    for (unsigned i = 0; i < 16U; i++) {
+        bool any = false;
+#pragma unroll
+        for (unsigned t = 0; t < T; t++) {
+            any |= xv[i][t] != 0.0f;
+        }
+        need |= any ? (1U << i) : 0U;
+    }
+    return need;
+}
+
+template <unsigned T>
+__device__ __forceinline__ void
+col_accum_block(const int8_t *__restrict__ qs, const uint16_t *__restrict__ d, size_t n,
+                uint32_t r0, uint32_t off, unsigned need, const float (&xv)[16][T],
+                float (&acc)[T][col_rows_per_thread])
+{
+    uint32_t w[16];
+#pragma unroll
+    for (unsigned i = 0; i < 16U; i++) {
+        w[i] = ((need >> i) & 1U) != 0U
+                   ? *reinterpret_cast<const uint32_t *>(qs + static_cast<size_t>(off + i) * n + r0)
+                   : 0U;
+    }
+    float s[T][col_rows_per_thread] = {};
+#pragma unroll
+    for (unsigned i = 0; i < 16U; i++) {
+        if (((need >> i) & 1U) == 0U) {
+            continue;
+        }
+        const uint32_t word = w[i];
+#pragma unroll
+        for (unsigned r = 0; r < col_rows_per_thread; r++) {
+            const float qv = static_cast<float>(static_cast<int8_t>(word >> (8U * r)));
+#pragma unroll
+            for (unsigned t = 0; t < T; t++) {
+                s[t][r] = fmaf(qv, xv[i][t], s[t][r]);
+            }
+        }
+    }
+    const uint2 dv = *reinterpret_cast<const uint2 *>(d + static_cast<size_t>(off / 32U) * n + r0);
+    const uint32_t dw[2] = {dv.x, dv.y};
+#pragma unroll
+    for (unsigned r = 0; r < col_rows_per_thread; r++) {
+        const float sc = half_bits_to_float(static_cast<uint16_t>(dw[r / 2U] >> (16U * (r % 2U))));
+#pragma unroll
+        for (unsigned t = 0; t < T; t++) {
+            acc[t][r] = fmaf(sc, s[t][r], acc[t][r]);
+        }
+    }
+}
+
 // Block (b, slot): rows [256 * b, +256) of slot `slot`'s partial sums for every token:
 // partial[(t * 32 + slot) * rows + r]. Zero __syncthreads(); T = 1..4 stay in registers with
 // zero scratch and 100% bit-identical per-token math (T = 5..8 tile in chunks of 4).
@@ -133,65 +203,9 @@ __global__ __launch_bounds__(col_threads) void col_gemv_partial_kernel(
 
     for (uint32_t off = slot * 16U; off < k; off += 16U * col_slots) {
         float xv[16][T];
-#pragma unroll
-        for (unsigned t = 0; t < T; t++) {
-            const auto *xp = reinterpret_cast<const float4 *>(x + static_cast<size_t>(t) * k + off);
-#pragma unroll
-            for (unsigned q = 0; q < 4U; q++) {
-                const float4 v = xp[q];
-                xv[4U * q + 0U][t] = v.x;
-                xv[4U * q + 1U][t] = v.y;
-                xv[4U * q + 2U][t] = v.z;
-                xv[4U * q + 3U][t] = v.w;
-            }
-        }
-        unsigned need = 0U;
-#pragma unroll
-        for (unsigned i = 0; i < 16U; i++) {
-            bool any = false;
-#pragma unroll
-            for (unsigned t = 0; t < T; t++) {
-                any |= xv[i][t] != 0.0f;
-            }
-            need |= any ? (1U << i) : 0U;
-        }
-        if (need == 0U) {
-            continue;
-        }
-        uint32_t w[16];
-#pragma unroll
-        for (unsigned i = 0; i < 16U; i++) {
-            w[i] = ((need >> i) & 1U) != 0U ? *reinterpret_cast<const uint32_t *>(
-                                                  qs + static_cast<size_t>(off + i) * n + r0)
-                                            : 0U;
-        }
-        float s[T][col_rows_per_thread] = {};
-#pragma unroll
-        for (unsigned i = 0; i < 16U; i++) {
-            if (((need >> i) & 1U) == 0U) {
-                continue;
-            }
-            const uint32_t word = w[i];
-#pragma unroll
-            for (unsigned r = 0; r < col_rows_per_thread; r++) {
-                const float qv = static_cast<float>(static_cast<int8_t>(word >> (8U * r)));
-#pragma unroll
-                for (unsigned t = 0; t < T; t++) {
-                    s[t][r] = fmaf(qv, xv[i][t], s[t][r]);
-                }
-            }
-        }
-        const uint2 dv =
-            *reinterpret_cast<const uint2 *>(d + static_cast<size_t>(off / 32U) * n + r0);
-        const uint32_t dw[2] = {dv.x, dv.y};
-#pragma unroll
-        for (unsigned r = 0; r < col_rows_per_thread; r++) {
-            const float sc =
-                half_bits_to_float(static_cast<uint16_t>(dw[r / 2U] >> (16U * (r % 2U))));
-#pragma unroll
-            for (unsigned t = 0; t < T; t++) {
-                acc[t][r] = fmaf(sc, s[t][r], acc[t][r]);
-            }
+        const unsigned need = load_x16_mask<T>(x, k, off, xv);
+        if (need != 0U) {
+            col_accum_block<T>(qs, d, n, r0, off, need, xv, acc);
         }
     }
 #pragma unroll
@@ -292,9 +306,9 @@ __global__ __launch_bounds__(reduce_threads) void col_moe_tail_kernel(
         const float s1 =
             p[static_cast<size_t>(sub + 8U) * n] + p[static_cast<size_t>(sub + 24U) * n];
         const float sd = reduce8(s0 + s1);
-        const float sl = reduce8(lat_acc[t]);
+        const float s_lat = reduce8(lat_acc[t]);
         if (sub == 0U) {
-            const float update = sd + sl;
+            const float update = sd + s_lat;
             const size_t idx = static_cast<size_t>(t) * n + row;
             if (streams != nullptr) {
                 hc_write_one(streams, hc_mix, hc_write, idx, update);
@@ -362,7 +376,8 @@ void dispatch_col_moe_tail(const rf_nemochonk_col_moe_tail_args &a, uint32_t til
     }
 }
 
-bool valid_hc_or_out(float *streams, const uint16_t *hc_mix, const float *hc_write, float *out)
+bool valid_hc_or_out(const float *streams, const uint16_t *hc_mix, const float *hc_write,
+                     const float *out)
 {
     if (streams != nullptr) {
         return hc_mix != nullptr && hc_write != nullptr && out == nullptr;
@@ -472,7 +487,8 @@ __global__ __launch_bounds__(256) void mxfp4_pair_repack_kernel(const uint8_t *_
     const uint32_t kb = k / 32U;
     const size_t expert_stride = static_cast<size_t>(rows) * kb * mxfp4_block_bytes;
     const uint8_t *src_row =
-        src + e * expert_stride + (static_cast<size_t>(row) * kb + 4U * c) * mxfp4_block_bytes;
+        src + e * expert_stride +
+        (static_cast<size_t>(row) * kb + static_cast<size_t>(4U * c)) * mxfp4_block_bytes;
     uint8_t *dst_qs = dst + e * expert_stride;
     uint8_t *dst_ex = dst_qs + static_cast<size_t>(kb) * 16U * rows;
 
@@ -499,87 +515,80 @@ __device__ __forceinline__ void unpack_e2m1_x4(uint32_t nibbles4, float (&wt)[4]
     wt[3] = static_cast<float>(static_cast<int8_t>(doubled >> 24));
 }
 
-// Sparse pair-plane MXFP4 down dot product for m (<= M) picks sharing one expert:
-// skips every 32-element block with all-zero inputs, every pair-plane with both inputs zero, and
-// every FMA with zero input. Exact same per-pick arithmetic across M = 1, 2, 4.
 template <unsigned M>
-__device__ inline void moe_down_pairs_dot(const uint8_t *__restrict__ qs,
-                                          const uint8_t *__restrict__ ex, uint32_t rows, uint32_t k,
-                                          uint32_t row0, const float *const (&xp)[M], unsigned m,
-                                          float (&out)[M][4])
+__device__ __forceinline__ void moe_down_accum_pairs(const uint32_t (&w)[16], unsigned any,
+                                                     const unsigned (&nz)[M], const float (&xl)[M],
+                                                     unsigned m, float (&sum)[M][4])
 {
-    __shared__ float part[moe_down_waves][4][wave];
-    const unsigned lane = threadIdx.x % wave;
-    const unsigned w_idx =
-        static_cast<unsigned>(__builtin_amdgcn_readfirstlane(static_cast<int>(threadIdx.x / wave)));
-    const uint32_t r = row0 + 4U * lane;
-    const uint32_t nc = k / 128U;
-
-    float acc[M][4] = {};
-    for (uint32_t c = w_idx; c < nc; c += moe_down_waves) {
-        const uint4 sc4 =
-            *reinterpret_cast<const uint4 *>(ex + (static_cast<size_t>(c) * rows + r) * 4U);
-        const uint32_t scw[4] = {sc4.x, sc4.y, sc4.z, sc4.w};
 #pragma unroll
-        for (uint32_t jb = 0; jb < 4U; jb++) {
-            const uint32_t b = 4U * c + jb;
-            unsigned any = 0U;
-            unsigned nz[M];
-            float xl[M];
+    for (unsigned t = 0; t < 32U; t++) {
+        if (((any >> t) & 1U) == 0U) {
+            continue;
+        }
+        const uint32_t word = w[t % 16U] >> (t < 16U ? 0U : 4U);
+        float wt[4];
+        unpack_e2m1_x4(word & 0x0F0F0F0FU, wt);
 #pragma unroll
-            for (unsigned p = 0; p < M; p++) {
-                xl[p] = p < m ? xp[p][static_cast<size_t>(b) * 32U + lane] : 0.0f;
-                nz[p] =
-                    p < m ? static_cast<unsigned>(__builtin_amdgcn_ballot_w32(xl[p] != 0.0f)) : 0U;
-                any |= nz[p];
-            }
-            if (any == 0U) {
+        for (unsigned p = 0; p < M; p++) {
+            if (p >= m || ((nz[p] >> t) & 1U) == 0U) {
                 continue;
             }
-            const unsigned pm = (any | (any >> 16)) & 0xFFFFU;
-            const uint8_t *base = qs + static_cast<size_t>(b) * 16U * rows + r;
-            uint32_t w[16];
-#pragma unroll
-            for (unsigned j = 0; j < 16U; j++) {
-                w[j] =
-                    ((pm >> j) & 1U) != 0U
-                        ? *reinterpret_cast<const uint32_t *>(base + static_cast<size_t>(j) * rows)
-                        : 0U;
-            }
-            float sum[M][4] = {};
-#pragma unroll
-            for (unsigned t = 0; t < 32U; t++) {
-                if (((any >> t) & 1U) == 0U) {
-                    continue;
-                }
-                const uint32_t word = w[t % 16U] >> (t < 16U ? 0U : 4U);
-                float wt[4];
-                unpack_e2m1_x4(word & 0x0F0F0F0FU, wt);
-#pragma unroll
-                for (unsigned p = 0; p < M; p++) {
-                    if (p >= m || ((nz[p] >> t) & 1U) == 0U) {
-                        continue;
-                    }
-                    const float xv = __int_as_float(
-                        __builtin_amdgcn_readlane(__float_as_int(xl[p]), static_cast<int>(t)));
-#pragma unroll
-                    for (unsigned i = 0; i < 4U; i++) {
-                        sum[p][i] = fmaf(wt[i], xv, sum[p][i]);
-                    }
-                }
-            }
+            const float xv = __int_as_float(
+                __builtin_amdgcn_readlane(__float_as_int(xl[p]), static_cast<int>(t)));
 #pragma unroll
             for (unsigned i = 0; i < 4U; i++) {
-                const float scale = rf_pairs::e8m0_half((scw[i] >> (8U * jb)) & 0xFFU);
-#pragma unroll
-                for (unsigned p = 0; p < M; p++) {
-                    if (p < m) {
-                        acc[p][i] += sum[p][i] * scale;
-                    }
-                }
+                sum[p][i] = fmaf(wt[i], xv, sum[p][i]);
             }
         }
     }
+}
+
+template <unsigned M>
+__device__ __forceinline__ void
+moe_down_block_dot(const uint8_t *__restrict__ qs, uint32_t rows, uint32_t r, uint32_t b,
+                   uint32_t jb, const uint32_t (&scw)[4], const float *const (&xp)[M], unsigned m,
+                   unsigned lane, float (&acc)[M][4])
+{
+    unsigned any = 0U;
+    unsigned nz[M];
+    float xl[M];
+#pragma unroll
+    for (unsigned p = 0; p < M; p++) {
+        xl[p] = p < m ? xp[p][static_cast<size_t>(b) * 32U + lane] : 0.0f;
+        nz[p] = p < m ? static_cast<unsigned>(__builtin_amdgcn_ballot_w32(xl[p] != 0.0f)) : 0U;
+        any |= nz[p];
+    }
+    if (any == 0U) {
+        return;
+    }
+    const unsigned pm = (any | (any >> 16)) & 0xFFFFU;
+    const uint8_t *base = qs + static_cast<size_t>(b) * 16U * rows + r;
+    uint32_t w[16];
+#pragma unroll
+    for (unsigned j = 0; j < 16U; j++) {
+        w[j] = ((pm >> j) & 1U) != 0U
+                   ? *reinterpret_cast<const uint32_t *>(base + static_cast<size_t>(j) * rows)
+                   : 0U;
+    }
+    float sum[M][4] = {};
+    moe_down_accum_pairs<M>(w, any, nz, xl, m, sum);
+#pragma unroll
+    for (unsigned i = 0; i < 4U; i++) {
+        const float scale = rf_pairs::e8m0_half((scw[i] >> (8U * jb)) & 0xFFU);
+#pragma unroll
+        for (unsigned p = 0; p < M; p++) {
+            if (p < m) {
+                acc[p][i] += sum[p][i] * scale;
+            }
+        }
+    }
+}
+
+template <unsigned M>
+__device__ __forceinline__ void
+moe_down_reduce_waves(const float (&acc)[M][4], unsigned m, unsigned w_idx, unsigned lane,
+                      float (&part)[moe_down_waves][4][wave], float (&out)[M][4])
+{
 #pragma unroll
     for (unsigned p = 0; p < M; p++) {
         if (p >= m) {
@@ -605,6 +614,43 @@ __device__ inline void moe_down_pairs_dot(const uint8_t *__restrict__ qs,
     }
 }
 
+// Sparse pair-plane MXFP4 down dot product for m (<= M) picks sharing one expert:
+// skips every 32-element block with all-zero inputs, every pair-plane with both inputs zero, and
+// every FMA with zero input. Exact same per-pick arithmetic across M = 1, 2, 4.
+template <unsigned M>
+__device__ inline void moe_down_pairs_dot(const uint8_t *__restrict__ qs,
+                                          const uint8_t *__restrict__ ex, uint32_t rows, uint32_t k,
+                                          uint32_t row0, const float *const (&xp)[M], unsigned m,
+                                          float (&out)[M][4])
+{
+    __shared__ float part[moe_down_waves][4][wave];
+    const unsigned lane = threadIdx.x % wave;
+    const unsigned w_idx =
+        static_cast<unsigned>(__builtin_amdgcn_readfirstlane(static_cast<int>(threadIdx.x / wave)));
+    const uint32_t r = row0 + 4U * lane;
+    const uint32_t nc = k / 128U;
+
+    float acc[M][4] = {};
+    for (uint32_t c = w_idx; c < nc; c += moe_down_waves) {
+        const uint4 sc4 =
+            *reinterpret_cast<const uint4 *>(ex + (static_cast<size_t>(c) * rows + r) * 4U);
+        const uint32_t scw[4] = {sc4.x, sc4.y, sc4.z, sc4.w};
+#pragma unroll
+        for (uint32_t jb = 0; jb < 4U; jb++) {
+            moe_down_block_dot<M>(qs, rows, r, 4U * c + jb, jb, scw, xp, m, lane, acc);
+        }
+    }
+    moe_down_reduce_waves<M>(acc, m, w_idx, lane, part, out);
+}
+
+__device__ __forceinline__ void store_pick_vec4(float *__restrict__ y, uint32_t rows, uint32_t pick,
+                                                uint32_t row0, const float (&v)[4])
+{
+    const size_t col = static_cast<size_t>(row0) + static_cast<size_t>(4U * threadIdx.x);
+    *reinterpret_cast<float4 *>(y + static_cast<size_t>(pick) * rows + col) =
+        make_float4(v[0], v[1], v[2], v[3]);
+}
+
 __global__ __launch_bounds__(moe_down_threads) void moe_down_paired_kernel(
     const uint8_t *__restrict__ weights, size_t expert_stride, uint32_t rows, uint32_t k,
     const int32_t *__restrict__ ids, const float *__restrict__ x, float *__restrict__ y)
@@ -619,9 +665,7 @@ __global__ __launch_bounds__(moe_down_threads) void moe_down_paired_kernel(
     float v[1][4];
     moe_down_pairs_dot<1>(qs, ex, rows, k, row0, xp, 1U, v);
     if (threadIdx.x < wave) {
-        *reinterpret_cast<float4 *>(y + static_cast<size_t>(slot) * rows + row0 +
-                                    4U * threadIdx.x) =
-            make_float4(v[0][0], v[0][1], v[0][2], v[0][3]);
+        store_pick_vec4(y, rows, slot, row0, v[0]);
     }
 }
 
@@ -647,9 +691,7 @@ __global__ __launch_bounds__(moe_down_threads) void moe_down_paired_grouped_kern
         float v[1][4];
         moe_down_pairs_dot<1>(qs, ex, rows, k, row0, xp, 1U, v);
         if (threadIdx.x < wave) {
-            *reinterpret_cast<float4 *>(y + static_cast<size_t>(p0) * rows + row0 +
-                                        4U * threadIdx.x) =
-                make_float4(v[0][0], v[0][1], v[0][2], v[0][3]);
+            store_pick_vec4(y, rows, p0, row0, v[0]);
         }
         return;
     }
@@ -661,12 +703,8 @@ __global__ __launch_bounds__(moe_down_threads) void moe_down_paired_grouped_kern
         float v[2][4];
         moe_down_pairs_dot<2>(qs, ex, rows, k, row0, xp, 2U, v);
         if (threadIdx.x < wave) {
-            *reinterpret_cast<float4 *>(y + static_cast<size_t>(p0) * rows + row0 +
-                                        4U * threadIdx.x) =
-                make_float4(v[0][0], v[0][1], v[0][2], v[0][3]);
-            *reinterpret_cast<float4 *>(y + static_cast<size_t>(p1) * rows + row0 +
-                                        4U * threadIdx.x) =
-                make_float4(v[1][0], v[1][1], v[1][2], v[1][3]);
+            store_pick_vec4(y, rows, p0, row0, v[0]);
+            store_pick_vec4(y, rows, p1, row0, v[1]);
         }
         return;
     }
@@ -687,9 +725,7 @@ __global__ __launch_bounds__(moe_down_threads) void moe_down_paired_grouped_kern
 #pragma unroll
             for (unsigned p = 0; p < 4U; p++) {
                 if (p < m) {
-                    *reinterpret_cast<float4 *>(y + static_cast<size_t>(picks[p]) * rows + row0 +
-                                                4U * threadIdx.x) =
-                        make_float4(v[p][0], v[p][1], v[p][2], v[p][3]);
+                    store_pick_vec4(y, rows, picks[p], row0, v[p]);
                 }
             }
         }

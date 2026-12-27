@@ -906,6 +906,22 @@ launches a token), is kept in [the entry](2026-12-11-architecture-leftovers.md#4
   imatrix `MTP Q4_K` (`4 / 0.30`) to **`74.85 tok/s`** (`+5.5%`, `2.83 AL`) on verbatim code
   edits and **`61.88 tok/s`** (`+3.9%`, `1.97 AL`, 3-seed mean) on `effort=high` thinking while
   staying bit-identical on greedy decode. [Entry](2026-12-27-nemochonk-tree-mtp.md).
+- **NemoChonk roofline optimizations (RaBitQ `ScreenHead`, sparse `ColGemv` + paired MXFP4
+  `down_exps`, full-vocab sign shortlist MTP head + `VerifyPlanner`, 4096-token prefill)**: added
+  zero-scratch RaBitQ 1+2-bit Walsh-Hadamard LM-head screening (`kernels/nemochonk_screen.hip`,
+  greedy & unconstrained `min_p`-only sampled), ReLU² sparse column-major `ColGemv` + in-place
+  zero-extra-VRAM pair-plane MXFP4 `down_exps` skipping ~75% zero pair-planes
+  (`kernels/nemochonk_sparse.hip`, `rf_moe_gemm_mxfp4_paired`), full-262k-vocab 1,536-col 1-bit
+  sign shortlist + exact `GatherGemv` MTP head (`kernels/nemochonk_draft_head.hip`) with
+  calibrated logistic `VerifyPlanner`, and 4,096-token prefill (`RF_MOE_SORT_MAX_PICKS = 40960`,
+  fused `rf_moe_gemm_mxfp4_relu2_f16`, 0-ULP bit-exact wave-local `delta_prefill_kernel`,
+  dense/sparse MQA split at `IDX_TOP_K = 2048`). Quiet GPU (`release`, 2026-12-27,
+  `MXFP4_MOE-Q4K` + imatrix `MTP Q4_K`): plain decode **`48.0 → 59.5 tok/s`** (`+24.0%`, `57.9`
+  at 8k; stock `Q8_0` `37.0 → 44.4 tok/s`), 8k prefill **`1,174 → 1,304 tok/s`** (`+11.1%`),
+  Tree-MTP greedy verbatim edit **`74.9 → 105.7 tok/s`** (`+41.2%`), greedy quicksort **`85.3
+  tok/s`** (byte-exact vs plain), sampled code `T=0.7` **`57.3 → 74.1 tok/s`** (`+29.2%`), and
+  sampled prose `T=1.0` **`54.6 → 75.0 tok/s`** (`+37.3%`).
+  [Entry](2026-12-27-nemochonk-roofline.md).
 
 ## Next
 

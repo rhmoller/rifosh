@@ -416,6 +416,105 @@ __device__ __forceinline__ float dp_reduce4_exact(float v, unsigned lane)
     return ((p0 + p1) + p2) + p3;
 }
 
+__device__ __forceinline__ void dp_norm_vec(const float *__restrict__ src, unsigned lane, float eps,
+                                            float unit, float *__restrict__ dst)
+{
+#pragma clang fp contract(off)
+    float v[dp_k_lanes];
+    pair_sum parts[dp_k_lanes];
+#pragma unroll
+    for (unsigned p = 0; p < dp_k_lanes; p++) {
+        v[p] = src[p * wave + lane];
+        parts[p] = add_square(pair_sum{}, v[p]);
+    }
+    wave_sum_each(parts);
+    pair_sum total{};
+#pragma unroll
+    for (unsigned p = 0; p < dp_k_lanes; p++) {
+        total = total + parts[p];
+    }
+    const float scale = 1.0f / sqrtf(divide(total, static_cast<float>(delta_dim)) + eps);
+#pragma unroll
+    for (unsigned p = 0; p < dp_k_lanes; p++) {
+        dst[p * wave + lane] = v[p] * scale * unit;
+    }
+}
+
+__device__ __forceinline__ void dp_stage_chunk(delta_prefill_lds &lds,
+                                               const float *__restrict__ mixed,
+                                               const float *__restrict__ alpha,
+                                               const float *__restrict__ beta, size_t gate_token,
+                                               uint32_t heads, unsigned h, unsigned col_base,
+                                               uint32_t t0, uint32_t tn, float dt_b, float ah)
+{
+#pragma clang fp contract(off)
+    const unsigned w = threadIdx.x / wave;
+    const unsigned lane = threadIdx.x % wave;
+    const size_t head_dim = static_cast<size_t>(heads) * delta_dim;
+    const size_t values_off = head_dim * (1 + delta_steps);
+    const size_t mixed_token = values_off + static_cast<size_t>(heads) * delta_steps * delta_value;
+    const float eps = 1e-6f / static_cast<float>(delta_dim);
+    const float unit = 1.0f / sqrtf(static_cast<float>(delta_dim));
+
+    for (uint32_t st = w; st < tn; st += dp_waves) {
+        const float *mt = mixed + static_cast<size_t>(t0 + st) * mixed_token;
+#pragma unroll
+        for (unsigned vi = 0; vi < 1 + delta_steps; vi++) {
+            const float *src = mt + vi * head_dim + static_cast<size_t>(h) * delta_dim;
+            dp_norm_vec(src, lane, eps, unit, lds.qk[st][vi]);
+        }
+        if (lane < dp_block_cols) {
+#pragma unroll
+            for (unsigned step = 0; step < delta_steps; step++) {
+                lds.val[st][step][lane] =
+                    mt[values_off + (static_cast<size_t>(step) * heads + h) * delta_value +
+                       col_base + lane];
+            }
+        }
+        if (lane == 0U) {
+            const size_t g_at = static_cast<size_t>(t0 + st) * gate_token;
+            lds.decay[st] = expf(softplus(alpha[g_at + h] + dt_b) * ah);
+#pragma unroll
+            for (unsigned step = 0; step < delta_steps; step++) {
+                lds.beta[st][step] = sigmoid(beta[g_at + static_cast<size_t>(step) * heads + h]);
+            }
+        }
+    }
+}
+
+__device__ __forceinline__ float dp_step_token(const delta_prefill_lds &lds, uint32_t st,
+                                               unsigned k0, unsigned col_local, unsigned lane,
+                                               float (&s)[dp_k_per_lane])
+{
+#pragma clang fp contract(off)
+    const float dec = lds.decay[st];
+#pragma unroll
+    for (unsigned step = 0; step < delta_steps; step++) {
+        const float *kp = &lds.qk[st][1 + step][k0];
+        float dot = 0.0f;
+#pragma unroll
+        for (unsigned r = 0; r < dp_k_per_lane; r++) {
+            if (step == 0U) {
+                s[r] *= dec;
+            }
+            dot = fmaf(s[r], kp[r], dot);
+        }
+        const float sum = dp_reduce4_exact(dot, lane);
+        const float d = (lds.val[st][step][col_local] - sum) * lds.beta[st][step];
+#pragma unroll
+        for (unsigned r = 0; r < dp_k_per_lane; r++) {
+            s[r] = fmaf(kp[r], d, s[r]);
+        }
+    }
+    const float *qp = &lds.qk[st][0][k0];
+    float odot = 0.0f;
+#pragma unroll
+    for (unsigned r = 0; r < dp_k_per_lane; r++) {
+        odot = fmaf(s[r], qp[r], odot);
+    }
+    return dp_reduce4_exact(odot, lane);
+}
+
 __global__ void __launch_bounds__(dp_threads)
     delta_prefill_kernel(const float *__restrict__ mixed, const float *__restrict__ alpha,
                          const float *__restrict__ beta, size_t gate_token,
@@ -442,95 +541,18 @@ __global__ void __launch_bounds__(dp_threads)
         s[r] = from[static_cast<size_t>(r) * delta_value];
     }
 
-    const size_t head_dim = static_cast<size_t>(heads) * delta_dim;
-    const size_t values_off = head_dim * (1 + delta_steps);
-    const size_t mixed_token = values_off + static_cast<size_t>(heads) * delta_steps * delta_value;
     const size_t out_token = static_cast<size_t>(heads) * delta_value;
-    const float eps = 1e-6f / static_cast<float>(delta_dim);
     const float unit = 1.0f / sqrtf(static_cast<float>(delta_dim));
     const float dt_b = dt_bias[h];
     const float ah = a[h];
 
     for (uint32_t t0 = 0; t0 < tokens; t0 += dp_stage) {
         const uint32_t tn = min(dp_stage, tokens - t0);
-        // Each wave stages and L2-normalizes 4 tokens in delta_normalize's exact 4-part order.
-        for (uint32_t st = w; st < tn; st += dp_waves) {
-            const float *mt = mixed + static_cast<size_t>(t0 + st) * mixed_token;
-#pragma unroll
-            for (unsigned vi = 0; vi < 1 + delta_steps; vi++) {
-                const float *src = mt + vi * head_dim + static_cast<size_t>(h) * delta_dim;
-                float v[dp_k_lanes];
-                pair_sum parts[dp_k_lanes];
-#pragma unroll
-                for (unsigned p = 0; p < dp_k_lanes; p++) {
-                    v[p] = src[p * wave + lane];
-                    parts[p] = add_square(pair_sum{}, v[p]);
-                }
-                wave_sum_each(parts);
-                pair_sum total{};
-#pragma unroll
-                for (unsigned p = 0; p < dp_k_lanes; p++) {
-                    total = total + parts[p];
-                }
-                const float scale =
-                    1.0f / sqrtf(divide(total, static_cast<float>(delta_dim)) + eps);
-#pragma unroll
-                for (unsigned p = 0; p < dp_k_lanes; p++) {
-                    lds.qk[st][vi][p * wave + lane] = v[p] * scale * unit;
-                }
-            }
-            if (lane < dp_block_cols) {
-#pragma unroll
-                for (unsigned step = 0; step < delta_steps; step++) {
-                    lds.val[st][step][lane] =
-                        mt[values_off + (static_cast<size_t>(step) * heads + h) * delta_value +
-                           col_base + lane];
-                }
-            }
-            if (lane == 0U) {
-                const size_t g_at = static_cast<size_t>(t0 + st) * gate_token;
-                lds.decay[st] = expf(softplus(alpha[g_at + h] + dt_b) * ah);
-#pragma unroll
-                for (unsigned step = 0; step < delta_steps; step++) {
-                    lds.beta[st][step] =
-                        sigmoid(beta[g_at + static_cast<size_t>(step) * heads + h]);
-                }
-            }
-        }
+        dp_stage_chunk(lds, mixed, alpha, beta, gate_token, heads, h, col_base, t0, tn, dt_b, ah);
         __syncthreads();
 
         for (uint32_t st = 0; st < tn; st++) {
-            const float dec = lds.decay[st];
-#pragma unroll
-            for (unsigned step = 0; step < delta_steps; step++) {
-                const float *kp = &lds.qk[st][1 + step][k0];
-                float dot = 0.0f;
-                if (step == 0U) {
-#pragma unroll
-                    for (unsigned r = 0; r < dp_k_per_lane; r++) {
-                        s[r] *= dec;
-                        dot = fmaf(s[r], kp[r], dot);
-                    }
-                } else {
-#pragma unroll
-                    for (unsigned r = 0; r < dp_k_per_lane; r++) {
-                        dot = fmaf(s[r], kp[r], dot);
-                    }
-                }
-                const float sum = dp_reduce4_exact(dot, lane);
-                const float d = (lds.val[st][step][col_local] - sum) * lds.beta[st][step];
-#pragma unroll
-                for (unsigned r = 0; r < dp_k_per_lane; r++) {
-                    s[r] = fmaf(kp[r], d, s[r]);
-                }
-            }
-            const float *qp = &lds.qk[st][0][k0];
-            float odot = 0.0f;
-#pragma unroll
-            for (unsigned r = 0; r < dp_k_per_lane; r++) {
-                odot = fmaf(s[r], qp[r], odot);
-            }
-            const float osum = dp_reduce4_exact(odot, lane);
+            const float osum = dp_step_token(lds, st, k0, col_local, lane, s);
             if (k_lane == 0U) {
                 out[static_cast<size_t>(t0 + st) * out_token +
                     static_cast<size_t>(h) * delta_value + j] = osum * unit;

@@ -46,10 +46,10 @@ safetensors `config.json`.
 | | | **DSpark `Q8_0` + hybrid lookup** *(coding agent)* | 1410 / **1740** tok/s | **93.8** tok/s sampled code · 55–116 greedy | **131.5** tok/s |
 | | **EXL3 `sc_3.10bpw`** (`11.1 GB`) | Plain / `--draft lookup` (`-4 GB` VRAM) | 1069 / **1168** tok/s | **54.3** tok/s novel | **112.2** tok/s *(edits)* |
 | | | **DSpark `Q8_0` + hybrid lookup** *(low-VRAM agent)* | 1054 / **1168** tok/s | **91.6** tok/s sampled code · 81.7 greedy | **131.4** tok/s |
-| **NemoChonk Nano 95B-A7B** | **GGUF Hybrid `MXFP4` + `Q4_K`/`Q6_K` (imatrix)** (`49.2 GB`) *(rec.)* | Plain (no drafter, `-1.7 GB/tok`, `-28%` KLD) | 966–990 / **1032** tok/s | **48.9** tok/s | **49.2** tok/s |
-| | | **Tree-MTP `Q4_K` imatrix** (`4 / 0.30` tree rej. samp., *coding agent*) | 966–990 / **1032** tok/s | **61.9–64.3** think (`high`) · **57.3–76.5** code (`low`/greedy) | **104.1** tok/s |
-| | | **DFlash2-Code `Q8_0`** (`5 / 0.40` on-load Q8, *code bursts*) | 966–990 / **1032** tok/s | 53.7 think (`high`) · 67.0–74.3 greedy code (`3.3–4.2 tok/pass`) | **74.3** tok/s |
-| | **GGUF Stock `MXFP4_MOE`** (`50.9 GB`, `Q8_0` dense) | Plain (no drafter) | 921–935 / **938** tok/s | 31.3–35.0 tok/s | **35.0** tok/s |
+| **NemoChonk Nano 95B-A7B** | **GGUF Hybrid `MXFP4` + `Q4_K`/`Q6_K` (imatrix)** (`49.2 GB`) *(rec.)* | Plain (no drafter, RaBitQ screen + paired MXFP4) | 696 / **1304** tok/s | **59.5** tok/s (`57.9` @ 8K) | **59.5** tok/s |
+| | | **Tree-MTP `Q4_K` imatrix** (sign shortlist + `VerifyPlanner`, *coding agent*) | 696 / **1304** tok/s | **74.1–75.0** sampled · **85.3** greedy code | **105.7** tok/s |
+| | | **DFlash2-Code `Q8_0`** (`5 / 0.40` on-load Q8, *code bursts*) | 696 / **1304** tok/s | 53.7 think (`high`) · 67.0–74.3 greedy code (`3.3–4.2 tok/pass`) | **74.3** tok/s |
+| | **GGUF Stock `MXFP4_MOE`** (`50.9 GB`, `Q8_0` dense) | Plain (no drafter, RaBitQ + `ColGemv` + paired MXFP4) | 632 / **938** tok/s | **44.4** tok/s | **44.4** tok/s |
 | | | **MTP `Q8_0`** (`4 / 0.30` rej. samp., *coding agent*) | 921–935 / **938** tok/s | **49.7** think (`high`) · **55.3–58.3** code (`low`/greedy) | **78.3** tok/s |
 | **Muse Glimmer 1.5 30B** | **GGUF `NVFP4`** (`~18 GB` + `1.75 GB` DFlash-2) | Plain (no drafter) | 536 / **569** tok/s | 13.8 tok/s (~225 GB/s eff.) | **13.8** tok/s |
 | | | **DFlash-2 `NVFP4`** *(rej. samp., coding agent)* | 536 / **569** tok/s | **26.2** think (`high`) · **57.3** code (`low`) · 63.2 greedy | **180.7** tok/s |

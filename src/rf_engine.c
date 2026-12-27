@@ -9,6 +9,7 @@
 #include "rf_image.h"
 #include "rf_kvcache.h"
 #include "rf_safetensors.h"
+#include "rf_sample.h"
 #include "rf_spec.h"
 #include "rf_tokenizer.h"
 #include "rf_video.h"

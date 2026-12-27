@@ -123,49 +123,55 @@ __device__ inline float dequant_q8_0_elem(const uint8_t *row_ptr, unsigned j)
     return d * static_cast<float>(q);
 }
 
-// Orthonormal two-round 1024-point Walsh-Hadamard transform on 3072 elements in LDS.
-template <class Load> __device__ __forceinline__ void wht_rotate(float (&a)[scr_cols], Load load)
+template <class Load>
+__device__ __forceinline__ void wht_stage_step(float (&a)[scr_cols], unsigned round, int p,
+                                               unsigned tid, Load &load)
 {
     constexpr unsigned points = 1024;
     constexpr unsigned thirds = scr_cols / points;
-    const unsigned tid = threadIdx.x;
+    const unsigned shift = static_cast<unsigned>(p) * 2U;
+    const unsigned low_mask = (1U << shift) - 1U;
+    const unsigned base_at = ((tid >> shift) << (shift + 2U)) | (tid & low_mask);
     float v[thirds][4];
+#pragma unroll
+    for (unsigned c = 0; c < thirds; c++) {
+#pragma unroll
+        for (unsigned i = 0; i < 4; i++) {
+            const unsigned j = c * points + (base_at | (i << shift));
+            if (p == 4) {
+                const float raw = round == 0 ? load(j) : a[(j % thirds) * points + j / thirds];
+                v[c][i] = flip_sign(raw, round, j);
+            } else {
+                v[c][i] = a[j];
+            }
+        }
+    }
+    if (p == 4 && round > 0) {
+        __syncthreads();
+    }
+#pragma unroll
+    for (unsigned c = 0; c < thirds; c++) {
+        const float s0 = v[c][0] + v[c][1];
+        const float d0 = v[c][0] - v[c][1];
+        const float s1 = v[c][2] + v[c][3];
+        const float d1 = v[c][2] - v[c][3];
+        a[c * points + (base_at | (0U << shift))] = 0.5f * (s0 + s1);
+        a[c * points + (base_at | (1U << shift))] = 0.5f * (d0 + d1);
+        a[c * points + (base_at | (2U << shift))] = 0.5f * (s0 - s1);
+        a[c * points + (base_at | (3U << shift))] = 0.5f * (d0 - d1);
+    }
+    __syncthreads();
+}
+
+// Orthonormal two-round 1024-point Walsh-Hadamard transform on 3072 elements in LDS.
+template <class Load> __device__ __forceinline__ void wht_rotate(float (&a)[scr_cols], Load load)
+{
+    const unsigned tid = threadIdx.x;
 #pragma unroll
     for (unsigned round = 0; round < 2; round++) {
 #pragma unroll
         for (int p = 4; p >= 0; p--) {
-            const unsigned shift = static_cast<unsigned>(p) * 2U;
-            const unsigned low_mask = (1U << shift) - 1U;
-            const unsigned base_at = ((tid >> shift) << (shift + 2U)) | (tid & low_mask);
-#pragma unroll
-            for (unsigned c = 0; c < thirds; c++) {
-#pragma unroll
-                for (unsigned i = 0; i < 4; i++) {
-                    const unsigned j = c * points + (base_at | (i << shift));
-                    if (p == 4) {
-                        const float raw =
-                            round == 0 ? load(j) : a[(j % thirds) * points + j / thirds];
-                        v[c][i] = flip_sign(raw, round, j);
-                    } else {
-                        v[c][i] = a[j];
-                    }
-                }
-            }
-            if (p == 4 && round > 0) {
-                __syncthreads();
-            }
-#pragma unroll
-            for (unsigned c = 0; c < thirds; c++) {
-                const float s0 = v[c][0] + v[c][1];
-                const float d0 = v[c][0] - v[c][1];
-                const float s1 = v[c][2] + v[c][3];
-                const float d1 = v[c][2] - v[c][3];
-                a[c * points + (base_at | (0U << shift))] = 0.5f * (s0 + s1);
-                a[c * points + (base_at | (1U << shift))] = 0.5f * (d0 + d1);
-                a[c * points + (base_at | (2U << shift))] = 0.5f * (s0 - s1);
-                a[c * points + (base_at | (3U << shift))] = 0.5f * (d0 - d1);
-            }
-            __syncthreads();
+            wht_stage_step(a, round, p, tid, load);
         }
     }
 }
@@ -189,6 +195,51 @@ __device__ inline void block_sum2(float x, float y, float part[scr_waves][2], fl
         out[1] += part[i][1];
     }
     __syncthreads();
+}
+
+__device__ __forceinline__ void screen_pack_bits(const float (&a)[scr_cols], uint32_t row,
+                                                 unsigned tid, float step,
+                                                 uint32_t *__restrict__ first,
+                                                 uint32_t *__restrict__ second)
+{
+    if (tid >= scr_words) {
+        return;
+    }
+    uint32_t b1 = 0;
+    uint32_t b0 = 0;
+#pragma unroll 4
+    for (unsigned i = 0; i < 32; i++) {
+        const float val = a[32U * tid + i];
+        const uint32_t up = val >= 0.0f ? 1U : 0U;
+        const uint32_t far = fabsf(val) >= step ? 1U : 0U;
+        b1 |= up << i;
+        b0 |= (far == up ? 1U : 0U) << i;
+    }
+    const size_t blk = row / scr_threads;
+    first[((blk * scr_steps + tid / 4U) * scr_threads + row % scr_threads) * 4U + tid % 4U] = b1;
+    second[static_cast<size_t>(row) * scr_words + tid] = b0;
+}
+
+__device__ __forceinline__ void screen_store_scales(uint32_t row, const float s[2],
+                                                    const float t[2], float2 *__restrict__ scales,
+                                                    uint32_t *__restrict__ peaks)
+{
+    const bool some = s[0] > 0.0f;
+    const float f1 = some ? s[0] / s[1] : 0.0f;
+    const float f2 = some ? s[0] / t[0] : 0.0f;
+    scales[row] = make_float2(f1, f2);
+    if (some) {
+        const float n = sqrtf(s[0]);
+        const float e1 = fmaxf(static_cast<float>(scr_cols) - s[0] / (f1 * f1), 0.0f);
+        const float e2 = fmaxf(t[1] - s[0] / (f2 * f2), 0.0f);
+        atomicMax(&peaks[0], __float_as_uint(sqrtf(e1)));
+        atomicMax(&peaks[1], __float_as_uint(sqrtf(e2)));
+        atomicMax(&peaks[2], __float_as_uint(n / f1));
+        atomicMax(&peaks[3], __float_as_uint(n / f2));
+    }
+    if (!(s[0] < 1e30f) || (some && s[0] < 1e-30f)) {
+        atomicMax(&peaks[0], 0x7F800000U);
+    }
 }
 
 template <bool is_q6_k>
@@ -230,39 +281,9 @@ __global__ __launch_bounds__(scr_threads) void screen_build_kernel(
     float t[2];
     block_sum2(dot, codes, part, t);
 
-    if (tid < scr_words) {
-        uint32_t b1 = 0;
-        uint32_t b0 = 0;
-#pragma unroll 4
-        for (unsigned i = 0; i < 32; i++) {
-            const float val = a[32U * tid + i];
-            const uint32_t up = val >= 0.0f ? 1U : 0U;
-            const uint32_t far = fabsf(val) >= step ? 1U : 0U;
-            b1 |= up << i;
-            b0 |= (far == up ? 1U : 0U) << i;
-        }
-        const size_t blk = row / scr_threads;
-        first[((blk * scr_steps + tid / 4U) * scr_threads + row % scr_threads) * 4U + tid % 4U] =
-            b1;
-        second[static_cast<size_t>(row) * scr_words + tid] = b0;
-    }
+    screen_pack_bits(a, row, tid, step, first, second);
     if (tid == 0) {
-        const bool some = s[0] > 0.0f;
-        const float f1 = some ? s[0] / s[1] : 0.0f;
-        const float f2 = some ? s[0] / t[0] : 0.0f;
-        scales[row] = make_float2(f1, f2);
-        if (some) {
-            const float n = sqrtf(s[0]);
-            const float e1 = fmaxf(static_cast<float>(scr_cols) - s[0] / (f1 * f1), 0.0f);
-            const float e2 = fmaxf(t[1] - s[0] / (f2 * f2), 0.0f);
-            atomicMax(&peaks[0], __float_as_uint(sqrtf(e1)));
-            atomicMax(&peaks[1], __float_as_uint(sqrtf(e2)));
-            atomicMax(&peaks[2], __float_as_uint(n / f1));
-            atomicMax(&peaks[3], __float_as_uint(n / f2));
-        }
-        if (!(s[0] < 1e30f) || (some && s[0] < 1e-30f)) {
-            atomicMax(&peaks[0], 0x7F800000U);
-        }
+        screen_store_scales(row, s, t, scales, peaks);
     }
 }
 
@@ -376,13 +397,56 @@ __launch_bounds__(scr_threads) void screen_prepare_kernel(const float *__restric
     }
 }
 
-__device__ __forceinline__ void count_bits(uint32_t x, uint32_t plane, int &n)
+__device__ __forceinline__ int count_bits(uint32_t x, uint32_t plane, int n)
 {
     uint32_t both;
     const auto sp = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(static_cast<int>(plane)));
     asm("v_and_b32_e32 %1, %2, %3\n\tv_bcnt_u32_b32 %0, %1, %0"
         : "+v"(n), "=&v"(both)
         : "s"(sp), "v"(x));
+    return n;
+}
+
+template <unsigned T, unsigned Chunk>
+__device__ __forceinline__ void screen_pass1_chunk(const uint4 *__restrict__ at, unsigned from,
+                                                   const screen_scratch *__restrict__ sc,
+                                                   int (&cnt)[T][scr_planes])
+{
+    uint4 c[Chunk];
+#pragma unroll
+    for (unsigned j = 0; j < Chunk; j++) {
+        c[j] = at[static_cast<size_t>(from + j) * scr_threads];
+    }
+#pragma unroll
+    for (unsigned j = 0; j < Chunk; j++) {
+#pragma unroll
+        for (unsigned t = 0; t < T; t++) {
+            const uint32_t (*pl)[4] = sc->query[t].planes[from + j];
+#pragma unroll
+            for (unsigned b = 0; b < scr_planes; b++) {
+                int n = cnt[t][b];
+                n = count_bits(c[j].x, pl[b][0], n);
+                n = count_bits(c[j].y, pl[b][1], n);
+                n = count_bits(c[j].z, pl[b][2], n);
+                n = count_bits(c[j].w, pl[b][3], n);
+                cnt[t][b] = n;
+            }
+        }
+    }
+}
+
+__device__ __forceinline__ float2 screen_wave_argmax(float v, unsigned vi)
+{
+#pragma unroll
+    for (unsigned o = 16; o > 0; o >>= 1) {
+        const float ov = __shfl_xor(v, static_cast<int>(o), static_cast<int>(wave));
+        const unsigned oi = __shfl_xor(vi, static_cast<int>(o), static_cast<int>(wave));
+        if (ov > v || (ov == v && oi < vi)) {
+            v = ov;
+            vi = oi;
+        }
+    }
+    return make_float2(v, __int_as_float(static_cast<int>(vi)));
 }
 
 template <unsigned T>
@@ -403,25 +467,7 @@ __global__ __launch_bounds__(scr_threads) void screen_pass1_kernel(
     int cnt[T][scr_planes] = {};
 #pragma nounroll
     for (unsigned from = 0; from < scr_steps; from += chunk) {
-        uint4 c[chunk];
-#pragma unroll
-        for (unsigned j = 0; j < chunk; j++) {
-            c[j] = at[(from + j) * scr_threads];
-        }
-#pragma unroll
-        for (unsigned j = 0; j < chunk; j++) {
-#pragma unroll
-            for (unsigned t = 0; t < T; t++) {
-                const uint32_t (*pl)[4] = sc->query[t].planes[from + j];
-#pragma unroll
-                for (unsigned b = 0; b < scr_planes; b++) {
-                    count_bits(c[j].x, pl[b][0], cnt[t][b]);
-                    count_bits(c[j].y, pl[b][1], cnt[t][b]);
-                    count_bits(c[j].z, pl[b][2], cnt[t][b]);
-                    count_bits(c[j].w, pl[b][3], cnt[t][b]);
-                }
-            }
-        }
+        screen_pass1_chunk<T, chunk>(at, from, sc, cnt);
     }
 #pragma unroll
     for (unsigned t = 0; t < T; t++) {
@@ -432,19 +478,9 @@ __global__ __launch_bounds__(scr_threads) void screen_pass1_kernel(
         }
         const float dot = sc->query[t].delta * static_cast<float>(s);
         logits[static_cast<size_t>(t) * rows + row] = f * (dot + sc->query[t].add[0]);
-        float v = f * dot;
-        unsigned vi = lane;
-#pragma unroll
-        for (unsigned o = 16; o > 0; o >>= 1) {
-            const float ov = __shfl_xor(v, static_cast<int>(o), static_cast<int>(wave));
-            const unsigned oi = __shfl_xor(vi, static_cast<int>(o), static_cast<int>(wave));
-            if (ov > v || (ov == v && oi < vi)) {
-                v = ov;
-                vi = oi;
-            }
-        }
+        const float2 best_w = screen_wave_argmax(f * dot, row);
         if (lane == 0) {
-            top[w][t] = make_float2(v, __int_as_float(static_cast<int>(row + vi)));
+            top[w][t] = best_w;
         }
     }
     __syncthreads();

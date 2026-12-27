@@ -949,42 +949,37 @@ static void router_logits(struct rf_nemochonk_forward *f, const struct rf_nemoch
 /* The latent MoE: experts on shortcut, the shared expert on x. When `hc_ffn` is non-null, writes
  * directly into f->s.streams (fusing down + latent_up + add + hc_write on non-GEMM passes);
  * otherwise writes into f->s.out (for MTP). */
-static void moe(struct rf_nemochonk_forward *f, const struct rf_nemochonk_layer *y, int layer,
-                const struct rf_nemochonk_hc *hc_ffn)
+static void moe_tail_col(struct rf_nemochonk_forward *f, const struct rf_nemochonk_layer *y,
+                         const struct rf_nemochonk_hc *hc_ffn)
 {
     struct scratch *s = &f->s;
-    const struct rf_nemochonk_model *m = f->m;
+    struct rf_nemochonk_col_moe_tail_args args = {
+        .down = &y->down_col,
+        .shared_x = s->ff,
+        .latent_w = y->latent_up.data,
+        .routed_x = s->routed,
+        .latent_k = RF_NEMOCHONK_LATENT,
+        .tokens = f->n,
+        .scratch = s->col_partial,
+    };
+    if (hc_ffn != nullptr) {
+        args.streams = s->streams;
+        args.hc_mix = hc_ffn->mix;
+        args.hc_write = hc_ffn->write;
+    } else {
+        args.out = s->out;
+    }
+    LAUNCH(f, rf_nemochonk_col_gemv_moe_tail(&args, f->stream));
+}
+
+static void moe_tail(struct rf_nemochonk_forward *f, const struct rf_nemochonk_layer *y,
+                     const struct rf_nemochonk_hc *hc_ffn)
+{
+    struct scratch *s = &f->s;
     const uint32_t n = f->n;
-    router_logits(f, y);
-    LAUNCH(f, rf_nemochonk_route(s->router, y->router_bias, RF_NEMOCHONK_EXPERTS, USED,
-                                 m->bias_on_logits, n, m->expert_scale, s->probs, s->ids,
-                                 s->weights, f->stream));
-    trace(f, "ffn_moe_probs", layer, s->probs, RF_NEMOCHONK_EXPERTS, n);
-    trace(f, "ffn_moe_topk", layer, s->ids, USED, n);
-    trace(f, "ffn_moe_weights_scaled", layer, s->weights, USED, n);
-
-    product(f, &y->latent_down, s->shortcut, s->latent);
-    experts(f, y, layer);
-    LAUNCH(f, rf_rms_norm(s->routed, y->routed_norm, n, RF_NEMOCHONK_LATENT, m->rms_eps, s->routed,
-                          f->stream));
-
-    up_relu2(f, &y->up, s->x, s->ff);
     if (y->down_col.qs != nullptr && y->latent_up.type == RF_Q8_0 && !f->o.llama_rounding &&
         !gemm_product(f, &y->down) && n <= RF_BATCH_MAX) {
-        const struct rf_nemochonk_col_moe_tail_args args = {
-            .down = &y->down_col,
-            .shared_x = s->ff,
-            .latent_w = y->latent_up.data,
-            .routed_x = s->routed,
-            .latent_k = RF_NEMOCHONK_LATENT,
-            .tokens = n,
-            .scratch = s->col_partial,
-            .streams = hc_ffn != nullptr ? s->streams : nullptr,
-            .hc_mix = hc_ffn != nullptr ? hc_ffn->mix : nullptr,
-            .hc_write = hc_ffn != nullptr ? hc_ffn->write : nullptr,
-            .out = hc_ffn == nullptr ? s->out : nullptr,
-        };
-        LAUNCH(f, rf_nemochonk_col_gemv_moe_tail(&args, f->stream));
+        moe_tail_col(f, y, hc_ffn);
         return;
     }
     const bool tail_q8 = y->down.type == RF_Q8_0 && y->latent_up.type == RF_Q8_0;
@@ -1009,9 +1004,11 @@ static void moe(struct rf_nemochonk_forward *f, const struct rf_nemochonk_layer 
         shared_in = s->rounded;
         routed_in = s->rounded + sh_n;
     }
+    const uint16_t *hc_mix = hc_ffn != nullptr ? hc_ffn->mix : nullptr;
+    const float *hc_write = hc_ffn != nullptr ? hc_ffn->write : nullptr;
     for (uint32_t t0 = 0; t0 < n; t0 += RF_BATCH_MAX) {
         const uint32_t tile = n - t0 < RF_BATCH_MAX ? n - t0 : RF_BATCH_MAX;
-        const struct rf_nemochonk_moe_tail_args tail = {
+        struct rf_nemochonk_moe_tail_args tail = {
             .down_w = y->down.data,
             .shared_x = shared_in + (size_t)t0 * RF_NEMOCHONK_EXPERT_FF,
             .down_k = RF_NEMOCHONK_EXPERT_FF,
@@ -1020,17 +1017,43 @@ static void moe(struct rf_nemochonk_forward *f, const struct rf_nemochonk_layer 
             .latent_k = RF_NEMOCHONK_LATENT,
             .rows = HIDDEN,
             .tokens = tile,
-            .streams = hc_ffn != nullptr ? s->streams + (size_t)t0 * WIDE : nullptr,
-            .hc_mix = hc_ffn != nullptr ? hc_ffn->mix : nullptr,
-            .hc_write = hc_ffn != nullptr ? hc_ffn->write : nullptr,
-            .out = hc_ffn == nullptr ? s->out + (size_t)t0 * HIDDEN : nullptr,
+            .hc_mix = hc_mix,
+            .hc_write = hc_write,
         };
+        if (hc_ffn != nullptr) {
+            tail.streams = s->streams + (size_t)t0 * WIDE;
+        } else {
+            tail.out = s->out + (size_t)t0 * HIDDEN;
+        }
         if (tail_q4) {
             LAUNCH(f, rf_nemochonk_moe_tail_q4_k(&tail, f->stream));
         } else {
             LAUNCH(f, rf_nemochonk_moe_tail(&tail, f->stream));
         }
     }
+}
+
+static void moe(struct rf_nemochonk_forward *f, const struct rf_nemochonk_layer *y, int layer,
+                const struct rf_nemochonk_hc *hc_ffn)
+{
+    struct scratch *s = &f->s;
+    const struct rf_nemochonk_model *m = f->m;
+    const uint32_t n = f->n;
+    router_logits(f, y);
+    LAUNCH(f, rf_nemochonk_route(s->router, y->router_bias, RF_NEMOCHONK_EXPERTS, USED,
+                                 m->bias_on_logits, n, m->expert_scale, s->probs, s->ids,
+                                 s->weights, f->stream));
+    trace(f, "ffn_moe_probs", layer, s->probs, RF_NEMOCHONK_EXPERTS, n);
+    trace(f, "ffn_moe_topk", layer, s->ids, USED, n);
+    trace(f, "ffn_moe_weights_scaled", layer, s->weights, USED, n);
+
+    product(f, &y->latent_down, s->shortcut, s->latent);
+    experts(f, y, layer);
+    LAUNCH(f, rf_rms_norm(s->routed, y->routed_norm, n, RF_NEMOCHONK_LATENT, m->rms_eps, s->routed,
+                          f->stream));
+
+    up_relu2(f, &y->up, s->x, s->ff);
+    moe_tail(f, y, hc_ffn);
 }
 
 static void dense_ffn(struct rf_nemochonk_forward *f, const struct rf_nemochonk_layer *y)
@@ -1749,7 +1772,7 @@ static constexpr float tree_path_p_min = 0.15f;
 
 static float planner_logit(float p)
 {
-    const float c = p < 1e-3f ? 1e-3f : (p > 0.999f ? 0.999f : p);
+    const float c = fminf(fmaxf(p, 1e-3f), 0.999f);
     return logf(c / (1.0f - c));
 }
 
@@ -3087,11 +3110,13 @@ static void lay_out_scratch(struct rf_nemochonk_forward *f, struct carve *c)
         take(c, (tokens < chunk ? tokens : chunk) * USED * RF_NEMOCHONK_LATENT, sizeof(float));
     s->sorted = take(c, 1, sizeof(struct rf_moe_sorted));
     s->groups = take(c, 1, sizeof(struct rf_moe_groups));
-    const size_t ff_elems = f->o.trace != nullptr
-                                ? tokens * UP_ROWS
-                                : (tokens * RF_NEMOCHONK_DENSE_FF > (size_t)RF_BATCH_MAX * UP_ROWS
-                                       ? tokens * RF_NEMOCHONK_DENSE_FF
-                                       : (size_t)RF_BATCH_MAX * UP_ROWS);
+    size_t ff_elems = tokens * RF_NEMOCHONK_DENSE_FF;
+    if (ff_elems < (size_t)RF_BATCH_MAX * UP_ROWS) {
+        ff_elems = (size_t)RF_BATCH_MAX * UP_ROWS;
+    }
+    if (f->o.trace != nullptr) {
+        ff_elems = tokens * UP_ROWS;
+    }
     s->ff = take(c, ff_elems, sizeof(float));
     if (f->o.llama_rounding) {
         s->rounded = take(c, tokens * ROUNDED_MAX, sizeof(float));
