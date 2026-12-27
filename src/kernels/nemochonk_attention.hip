@@ -268,13 +268,13 @@ __global__ __launch_bounds__(threads) void attention_split_kernel(const float *q
         sum_tile(s, n, heads, live, sums);
         __syncthreads(); // the next tile's scores and values go where these were
     }
-    const size_t row =
+    const size_t part_row =
         (static_cast<size_t>(token) * RF_NEMOCHONK_ATTENTION_SPLITS + blockIdx.x) * heads;
 #pragma unroll
     for (unsigned a = 0; a < 2; a++) {
         const unsigned h = w + a * waves_per_group;
         if (h < heads) {
-            sums[a].write(part + (row + h) * (dim + 2), dim, lane, live);
+            sums[a].write(part + (part_row + h) * (dim + 2), dim, lane, live);
         }
     }
 }
@@ -1318,6 +1318,201 @@ __global__ __launch_bounds__(threads) void attention_merge_sparse_kernel(
     out[(static_cast<size_t>(token) * heads + blockIdx.x) * dim + threadIdx.x] = acc / total;
 }
 
+struct tree_ancestors {
+    uint8_t chain[RF_BATCH_MAX][RF_BATCH_MAX];
+    uint8_t depth[RF_BATCH_MAX];
+    uint8_t mask[RF_BATCH_MAX];
+    uint8_t first;
+};
+
+bool build_tree_ancestors(const rf_nemochonk_tree *tree, uint32_t tokens, tree_ancestors &out,
+                          uint32_t &max_depth)
+{
+    if (tree == nullptr || tokens == 0 || tokens > RF_BATCH_MAX || tree->first >= RF_BATCH_MAX ||
+        static_cast<uint32_t>(tree->first) + tokens > RF_BATCH_MAX || tree->parent[0] != -1) {
+        return false;
+    }
+    const uint32_t total = static_cast<uint32_t>(tree->first) + tokens;
+    out = {};
+    out.first = tree->first;
+    max_depth = 0;
+    for (uint32_t t = 0; t < total; t++) {
+        const int8_t p = tree->parent[t];
+        if (t == 0) {
+            out.depth[0] = 0;
+            out.chain[0][0] = 0;
+            out.mask[0] = 1U;
+            continue;
+        }
+        if (p < 0 || static_cast<uint32_t>(p) >= t) {
+            return false;
+        }
+        const uint32_t pu = static_cast<uint8_t>(p);
+        const uint8_t pd = out.depth[pu];
+        out.depth[t] = static_cast<uint8_t>(pd + 1U);
+        for (uint8_t d = 0; d <= pd; d++) {
+            out.chain[t][d] = out.chain[pu][d];
+        }
+        out.chain[t][pd + 1U] = static_cast<uint8_t>(t);
+        out.mask[t] = static_cast<uint8_t>(out.mask[pu] | (1U << t));
+        if (t >= tree->first && out.depth[t] > max_depth) {
+            max_depth = out.depth[t];
+        }
+    }
+    return true;
+}
+
+__global__ __launch_bounds__(threads) void attention_split_tree_kernel(
+    const float *q, const uint16_t *k, const uint16_t *v, uint32_t seen, uint32_t heads,
+    uint32_t dim, float scale, tree_ancestors anc, float *part)
+{
+    __shared__ split_sparse_lds s;
+    const uint32_t token = blockIdx.y;
+    const uint32_t node = static_cast<uint32_t>(anc.first) + token;
+    const uint32_t ctx_len = seen - 1U;
+    const uint32_t depth = anc.depth[node];
+    const uint32_t n_vis = seen + depth;
+    const split sp = split_of(n_vis);
+    if (blockIdx.x >= sp.runs) {
+        return;
+    }
+    const unsigned w = threadIdx.x / wave;
+    const unsigned lane = threadIdx.x % wave;
+    const bool live = lane < dim / per_lane;
+    float query[heads_max][per_lane];
+    load_query(q + static_cast<size_t>(token) * heads * dim, heads, dim, lane, live, query);
+    head_sum sums[2];
+    const uint32_t first = blockIdx.x * sp.per;
+    const uint32_t end = min(first + sp.per, sp.tiles);
+    for (uint32_t t = first; t < end; t++) {
+        const uint32_t p0 = t * tile;
+        const uint32_t n = min(tile, n_vis - p0);
+        if (p0 + n <= ctx_len) {
+            score_tile(k, v, p0, n, heads, dim, scale, query, s.base);
+        } else {
+            if (threadIdx.x < n) {
+                const uint32_t vp = p0 + threadIdx.x;
+                s.pos[threadIdx.x] = vp < ctx_len ? vp : ctx_len + anc.chain[node][vp - ctx_len];
+            }
+            __syncthreads();
+            score_tile_sparse(k, v, s.pos, n, heads, dim, scale, query, s.base);
+        }
+        __syncthreads();
+        sum_tile(s.base, n, heads, live, sums);
+        __syncthreads();
+    }
+    const size_t part_row =
+        (static_cast<size_t>(token) * RF_NEMOCHONK_ATTENTION_SPLITS + blockIdx.x) * heads;
+#pragma unroll
+    for (unsigned a = 0; a < 2; a++) {
+        const unsigned h = w + a * waves_per_group;
+        if (h < heads) {
+            sums[a].write(part + (part_row + h) * (dim + 2), dim, lane, live);
+        }
+    }
+}
+
+__global__ __launch_bounds__(threads) void attention_merge_tree_kernel(const float *part,
+                                                                       uint32_t seen, uint32_t dim,
+                                                                       tree_ancestors anc,
+                                                                       float *out)
+{
+    const uint32_t heads = gridDim.x;
+    const uint32_t token = blockIdx.y;
+    const uint32_t node = static_cast<uint32_t>(anc.first) + token;
+    const split sp = split_of(seen + anc.depth[node]);
+    const size_t stride = static_cast<size_t>(heads) * (dim + 2);
+    const float *at =
+        part + (static_cast<size_t>(token) * RF_NEMOCHONK_ATTENTION_SPLITS * heads + blockIdx.x) *
+                   (dim + 2);
+    float most = -INFINITY;
+    for (uint32_t r = 0; r < sp.runs; r++) {
+        most = fmaxf(most, at[r * stride + dim]);
+    }
+    if (threadIdx.x >= dim) {
+        return;
+    }
+    float total = 0.0f;
+    float acc = 0.0f;
+    for (uint32_t r = 0; r < sp.runs; r++) {
+        const float *run = at + r * stride;
+        const float factor = expf(run[dim] - most);
+        total = fmaf(factor, run[dim + 1], total);
+        acc = fmaf(factor, run[threadIdx.x], acc);
+    }
+    out[(static_cast<size_t>(token) * heads + blockIdx.x) * dim + threadIdx.x] = acc / total;
+}
+
+__device__ bool tree_key_visible(size_t p, size_t ctx_len, size_t max_vis, uint8_t mask)
+{
+    if (p < ctx_len) {
+        return true;
+    }
+    return p < max_vis && ((static_cast<unsigned>(mask) >> (p - ctx_len)) & 1U) != 0U;
+}
+
+__device__ float index_score_eval(const float *qt, const float *wt, const float kv[8],
+                                  uint32_t heads, uint32_t dim, unsigned words, unsigned lane16,
+                                  bool fast4)
+{
+    return fast4 ? index_score_4h128(qt, wt, kv, lane16)
+                 : index_score_heads(qt, wt, kv, heads, dim, words, lane16);
+}
+
+__global__ __launch_bounds__(idx_threads) void index_score_tree_kernel(
+    const float *q, const uint16_t *keys, const float *weights, uint32_t positions, uint32_t heads,
+    uint32_t dim, uint32_t tokens, tree_ancestors anc, float scale, size_t score_stride,
+    float *scores)
+{
+    __shared__ float qs[idx_t_tile][idx_q_max];
+    __shared__ float ws[idx_t_tile][RF_NEMOCHONK_INDEXER_HEADS_MAX];
+
+    const uint32_t t0 = blockIdx.y * idx_t_tile;
+    const uint32_t t_count = min(idx_t_tile, tokens - t0);
+    const unsigned width = heads * dim;
+    for (uint32_t dt = 0; dt < t_count; dt++) {
+        for (unsigned i = threadIdx.x; i < width; i += idx_threads) {
+            qs[dt][i] = q[static_cast<size_t>(t0 + dt) * width + i];
+        }
+        if (threadIdx.x < heads) {
+            ws[dt][threadIdx.x] =
+                weights[static_cast<size_t>(t0 + dt) * heads + threadIdx.x] * scale;
+        }
+    }
+    __syncthreads();
+
+    const unsigned key_in_step = threadIdx.x / idx_lanes_per_key;
+    const unsigned lane16 = threadIdx.x % idx_lanes_per_key;
+    const size_t base_p = static_cast<size_t>(blockIdx.x) * idx_keys_per_group + key_in_step;
+    const size_t ctx_len = static_cast<size_t>(positions) - 1U;
+    const size_t max_vis = ctx_len + anc.first + tokens;
+    const unsigned words = dim / 8;
+    const bool fast4 = heads == 4 && dim == 128;
+
+    for (unsigned step = 0; step < idx_key_steps; step++) {
+        const size_t p = base_p + static_cast<size_t>(step) * idx_keys_per_step;
+        if (p >= score_stride) {
+            return;
+        }
+        float kv[8] = {};
+        if (p < max_vis && lane16 < words) {
+            const uint4 raw = reinterpret_cast<const uint4 *>(keys + p * dim)[lane16];
+            unpack(raw, kv);
+        }
+        for (uint32_t dt = 0; dt < t_count; dt++) {
+            const uint32_t tok = t0 + dt;
+            const uint32_t node = static_cast<uint32_t>(anc.first) + tok;
+            const float score =
+                tree_key_visible(p, ctx_len, max_vis, anc.mask[node])
+                    ? index_score_eval(qs[dt], ws[dt], kv, heads, dim, words, lane16, fast4)
+                    : -INFINITY;
+            if (lane16 == 0) {
+                scores[static_cast<size_t>(tok) * score_stride + p] = score;
+            }
+        }
+    }
+}
+
 } // namespace
 
 extern "C" hipError_t rf_nemochonk_attention(const float *q, const uint16_t *k, const uint16_t *v,
@@ -1462,5 +1657,58 @@ rf_nemochonk_attention_sparse_prefill(const float *q, const uint16_t *k, const u
     }
     attention_sparse_prefill_kernel<<<tokens, flash_threads, 0, stream>>>(
         q, k, v, visible, positions, top_k, scale, out);
+    return hipGetLastError();
+}
+
+extern "C" hipError_t rf_nemochonk_attention_tree(const float *q, const uint16_t *k,
+                                                  const uint16_t *v, uint32_t positions,
+                                                  uint32_t heads, uint32_t dim, uint32_t tokens,
+                                                  const struct rf_nemochonk_tree *tree, float scale,
+                                                  float *scratch, float *out, hipStream_t stream)
+{
+    if (tokens == 0) {
+        return hipSuccess;
+    }
+    tree_ancestors anc = {};
+    uint32_t max_depth = 0;
+    if (dim > dim_max || dim == 0 || dim % per_lane != 0 || heads > heads_max || positions == 0 ||
+        !aligned(q) || !aligned(k) || !aligned(v) ||
+        !build_tree_ancestors(tree, tokens, anc, max_depth)) {
+        return hipErrorInvalidValue;
+    }
+    if (heads == 0) {
+        return hipSuccess;
+    }
+    const uint32_t runs = split_of(positions + max_depth).runs;
+    attention_split_tree_kernel<<<dim3(runs, tokens), threads, 0, stream>>>(
+        q, k, v, positions, heads, dim, scale, anc, scratch);
+    attention_merge_tree_kernel<<<dim3(heads, tokens), threads, 0, stream>>>(scratch, positions,
+                                                                             dim, anc, out);
+    return hipGetLastError();
+}
+
+extern "C" hipError_t rf_nemochonk_indexer_score_tree(const float *q, const uint16_t *keys,
+                                                      const float *weights, uint32_t positions,
+                                                      uint32_t heads, uint32_t dim, uint32_t tokens,
+                                                      const struct rf_nemochonk_tree *tree,
+                                                      float scale, size_t score_stride,
+                                                      float *scores, hipStream_t stream)
+{
+    if (tokens == 0) {
+        return hipSuccess;
+    }
+    tree_ancestors anc = {};
+    uint32_t max_depth = 0;
+    if (positions == 0 || heads == 0 || heads > RF_NEMOCHONK_INDEXER_HEADS_MAX || dim == 0 ||
+        dim > RF_NEMOCHONK_INDEXER_DIM_MAX || dim % 8 != 0 || !aligned(keys) ||
+        !build_tree_ancestors(tree, tokens, anc, max_depth)) {
+        return hipErrorInvalidValue;
+    }
+    if (score_stride < static_cast<size_t>(positions) + tree->first + tokens - 1) {
+        return hipErrorInvalidValue;
+    }
+    const dim3 grid(groups_for(score_stride, idx_keys_per_group), groups_for(tokens, idx_t_tile));
+    index_score_tree_kernel<<<grid, idx_threads, 0, stream>>>(
+        q, keys, weights, positions, heads, dim, tokens, anc, scale, score_stride, scores);
     return hipGetLastError();
 }

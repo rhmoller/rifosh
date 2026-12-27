@@ -2232,3 +2232,420 @@ RF_TEST(dflash_attention_wmma_matches_f32_and_cpu_reference)
     free(k_blk);
     free(q);
 }
+
+/* --- Tree-MTP verification kernels ------------------------------------------------------- */
+
+/* Tree topology: 6 nodes with two branches off root and a grandchild on each branch:
+ *   0 (root) -> 1 -> 3 -> 5
+ *            -> 2 -> 4
+ */
+static const struct rf_nemochonk_tree sample_tree6 = {
+    .parent = {-1, 0, 0, 1, 2, 3},
+    .first = 0,
+};
+
+RF_TEST(conv_tree_matches_single_token_paths_bit_for_bit)
+{
+    require_gpu();
+    enum : uint32_t {
+        C = 512,
+        N = 6,
+        SLOTS = RF_BATCH_MAX + 1,
+        FROM = 6 /* wraps around ring mid-tree */
+    };
+    const size_t slot_floats = (size_t)3 * C;
+    float *x = zalloc((size_t)N * C * sizeof(float));
+    float *weight = zalloc((size_t)4 * C * sizeof(float));
+    float *init_hist = zalloc(slot_floats * sizeof(float));
+    float *got_out = zalloc((size_t)N * C * sizeof(float));
+    float *got_ring = zalloc((size_t)SLOTS * slot_floats * sizeof(float));
+    float *ref_out = zalloc(C * sizeof(float));
+    float *ref_hist = zalloc(slot_floats * sizeof(float));
+    fill(x, (size_t)N * C, 3101, 2.0f);
+    fill(weight, (size_t)4 * C, 3102, 1.0f);
+    fill(init_hist, slot_floats, 3103, 1.5f);
+
+    float *d_x = upload(x, (size_t)N * C * sizeof(float));
+    float *d_w = upload(weight, (size_t)4 * C * sizeof(float));
+    float *d_ring = upload(nullptr, (size_t)SLOTS * slot_floats * sizeof(float));
+    float *d_out = upload(nullptr, (size_t)N * C * sizeof(float));
+    float *d_ref_hist = upload(nullptr, slot_floats * sizeof(float));
+    float *d_ref_out = upload(nullptr, C * sizeof(float));
+
+    const struct rf_ring r = {.base = d_ring, .stride = slot_floats, .slots = SLOTS, .from = FROM};
+    bool ok =
+        RF_CHECK(RF_HIP_CHECK(hipMemcpy(d_ring + (size_t)FROM * slot_floats, init_hist,
+                                        slot_floats * sizeof(float), hipMemcpyHostToDevice))) &&
+        RF_CHECK(RF_HIP_CHECK(
+            rf_nemochonk_conv_tree(d_x, d_w, r, C, N, &sample_tree6, d_out, nullptr))) &&
+        download(got_out, d_out, (size_t)N * C * sizeof(float)) &&
+        download(got_ring, d_ring, (size_t)SLOTS * slot_floats * sizeof(float));
+
+    for (uint32_t node = 0; ok && node < N; node++) {
+        uint32_t path[N];
+        uint32_t len = 0;
+        for (int8_t cur = (int8_t)node; cur >= 0; cur = sample_tree6.parent[(uint32_t)cur]) {
+            path[len++] = (uint32_t)cur;
+        }
+        ok = RF_CHECK(RF_HIP_CHECK(
+            hipMemcpy(d_ref_hist, init_hist, slot_floats * sizeof(float), hipMemcpyHostToDevice)));
+        for (uint32_t k = len; ok && k-- > 0;) {
+            ok = RF_CHECK(RF_HIP_CHECK(rf_nemochonk_conv(
+                d_x + (size_t)path[k] * C, d_w, in_place(d_ref_hist), C, 1, d_ref_out, nullptr)));
+        }
+        if (ok && download(ref_out, d_ref_out, C * sizeof(float)) &&
+            download(ref_hist, d_ref_hist, slot_floats * sizeof(float))) {
+            RF_CHECK_MEM_EQ(got_out + (size_t)node * C, ref_out, C * sizeof(float));
+            const uint32_t slot = (FROM + 1U + node) % SLOTS;
+            RF_CHECK_MEM_EQ(got_ring + (size_t)slot * slot_floats, ref_hist,
+                            slot_floats * sizeof(float));
+        }
+    }
+
+    struct rf_nemochonk_tree bad = sample_tree6;
+    bad.first = 1;
+    expect_invalid(rf_nemochonk_conv_tree(d_x, d_w, r, C, N, &bad, d_out, nullptr));
+    bad = sample_tree6;
+    bad.parent[2] = 2;
+    expect_invalid(rf_nemochonk_conv_tree(d_x, d_w, r, C, N, &bad, d_out, nullptr));
+    expect_invalid(rf_nemochonk_conv_tree(d_x, d_w, r, C, N, nullptr, d_out, nullptr));
+
+    release(d_ref_out);
+    release(d_ref_hist);
+    release(d_out);
+    release(d_ring);
+    release(d_w);
+    release(d_x);
+    free(ref_hist);
+    free(ref_out);
+    free(got_ring);
+    free(got_out);
+    free(init_hist);
+    free(weight);
+    free(x);
+}
+
+RF_TEST(delta_tree_matches_single_token_paths_bit_for_bit)
+{
+    require_gpu();
+    enum : uint32_t {
+        H = 4,
+        N = 6,
+        SLOTS = RF_BATCH_MAX + 1,
+        FROM = 5,
+        MIXED = H * D * (1 + STEPS) + STEPS * H * V,
+        STATE = H * D * V,
+        GATES = H + STEPS * H
+    };
+    float *mixed = zalloc((size_t)N * MIXED * sizeof(float));
+    float *gates = zalloc((size_t)N * GATES * sizeof(float));
+    float *dt = zalloc(H * sizeof(float));
+    float *a = zalloc(H * sizeof(float));
+    float *init_state = zalloc(STATE * sizeof(float));
+    float *got_out = zalloc((size_t)N * H * V * sizeof(float));
+    float *got_ring = zalloc((size_t)SLOTS * STATE * sizeof(float));
+    float *ref_out = zalloc((size_t)H * V * sizeof(float));
+    float *ref_state = zalloc(STATE * sizeof(float));
+    fill(mixed, (size_t)N * MIXED, 3201, 1.0f);
+    fill(gates, (size_t)N * GATES, 3202, 1.5f);
+    fill(dt, H, 3203, 0.5f);
+    for (uint32_t h = 0; h < H; h++) {
+        a[h] = -0.3f - 0.1f * (float)h;
+    }
+    fill(init_state, STATE, 3204, 0.5f);
+
+    float *d_mixed = upload(mixed, (size_t)N * MIXED * sizeof(float));
+    float *d_gates = upload(gates, (size_t)N * GATES * sizeof(float));
+    float *d_dt = upload(dt, H * sizeof(float));
+    float *d_a = upload(a, H * sizeof(float));
+    float *d_ring = upload(nullptr, (size_t)SLOTS * STATE * sizeof(float));
+    float *d_out = upload(nullptr, (size_t)N * H * V * sizeof(float));
+    float *d_ref_state = upload(nullptr, STATE * sizeof(float));
+    float *d_ref_out = upload(nullptr, (size_t)H * V * sizeof(float));
+
+    const struct rf_ring r = {.base = d_ring, .stride = STATE, .slots = SLOTS, .from = FROM};
+    bool ok = RF_CHECK(RF_HIP_CHECK(hipMemcpy(d_ring + (size_t)FROM * STATE, init_state,
+                                              STATE * sizeof(float), hipMemcpyHostToDevice))) &&
+              RF_CHECK(RF_HIP_CHECK(rf_nemochonk_delta_tree(d_mixed, d_gates, d_gates + H, GATES,
+                                                            d_dt, d_a, H, N, r, &sample_tree6,
+                                                            d_out, nullptr))) &&
+              download(got_out, d_out, (size_t)N * H * V * sizeof(float)) &&
+              download(got_ring, d_ring, (size_t)SLOTS * STATE * sizeof(float));
+
+    for (uint32_t node = 0; ok && node < N; node++) {
+        uint32_t path[N];
+        uint32_t len = 0;
+        for (int8_t cur = (int8_t)node; cur >= 0; cur = sample_tree6.parent[(uint32_t)cur]) {
+            path[len++] = (uint32_t)cur;
+        }
+        ok = RF_CHECK(RF_HIP_CHECK(
+            hipMemcpy(d_ref_state, init_state, STATE * sizeof(float), hipMemcpyHostToDevice)));
+        for (uint32_t k = len; ok && k-- > 0;) {
+            const uint32_t p = path[k];
+            ok = RF_CHECK(RF_HIP_CHECK(
+                rf_nemochonk_delta(d_mixed + (size_t)p * MIXED, d_gates + (size_t)p * GATES,
+                                   d_gates + (size_t)p * GATES + H, GATES, d_dt, d_a, H, 1,
+                                   in_place(d_ref_state), d_ref_out, nullptr)));
+        }
+        if (ok && download(ref_out, d_ref_out, (size_t)H * V * sizeof(float)) &&
+            download(ref_state, d_ref_state, STATE * sizeof(float))) {
+            RF_CHECK_MEM_EQ(got_out + (size_t)node * H * V, ref_out, (size_t)H * V * sizeof(float));
+            const uint32_t slot = (FROM + 1U + node) % SLOTS;
+            RF_CHECK_MEM_EQ(got_ring + (size_t)slot * STATE, ref_state, STATE * sizeof(float));
+        }
+    }
+
+    struct rf_nemochonk_tree bad = sample_tree6;
+    bad.parent[0] = 0;
+    expect_invalid(rf_nemochonk_delta_tree(d_mixed, d_gates, d_gates + H, GATES, d_dt, d_a, H, N, r,
+                                           &bad, d_out, nullptr));
+
+    release(d_ref_out);
+    release(d_ref_state);
+    release(d_out);
+    release(d_ring);
+    release(d_a);
+    release(d_dt);
+    release(d_gates);
+    release(d_mixed);
+    free(ref_state);
+    free(ref_out);
+    free(got_ring);
+    free(got_out);
+    free(init_state);
+    free(a);
+    free(dt);
+    free(gates);
+    free(mixed);
+}
+
+RF_TEST(attention_tree_matches_single_token_paths_bit_for_bit)
+{
+    require_gpu();
+    enum : uint32_t {
+        H = 16,
+        DIM = 256,
+        CTX = 135, /* spans 3 attention tiles (64 + 64 + 7) */
+        N = 6,
+        TOTAL = CTX + N
+    };
+    const float scale = 1.0f / sqrtf((float)DIM);
+    float *q = zalloc((size_t)N * H * DIM * sizeof(float));
+    uint16_t *k = zalloc((size_t)TOTAL * DIM * sizeof(uint16_t));
+    uint16_t *v = zalloc((size_t)TOTAL * DIM * sizeof(uint16_t));
+    uint16_t *path_k = zalloc((size_t)TOTAL * DIM * sizeof(uint16_t));
+    uint16_t *path_v = zalloc((size_t)TOTAL * DIM * sizeof(uint16_t));
+    float *got_full = zalloc((size_t)N * H * DIM * sizeof(float));
+    float *got_slice = zalloc((size_t)2 * H * DIM * sizeof(float));
+    float *ref_out = zalloc((size_t)H * DIM * sizeof(float));
+    fill(q, (size_t)N * H * DIM, 3301, 0.8f);
+    uint64_t seed = 3302;
+    for (size_t i = 0; i < (size_t)TOTAL * DIM; i++) {
+        k[i] = rf_float_to_half(random_float(&seed, 0.8f));
+        v[i] = rf_float_to_half(random_float(&seed, 0.8f));
+    }
+
+    const size_t scratch_floats = rf_nemochonk_attention_scratch(H, DIM, RF_BATCH_MAX);
+    float *d_q = upload(q, (size_t)N * H * DIM * sizeof(float));
+    uint16_t *d_k = upload(k, (size_t)TOTAL * DIM * sizeof(uint16_t));
+    uint16_t *d_v = upload(v, (size_t)TOTAL * DIM * sizeof(uint16_t));
+    uint16_t *d_pk = upload(k, (size_t)TOTAL * DIM * sizeof(uint16_t));
+    uint16_t *d_pv = upload(v, (size_t)TOTAL * DIM * sizeof(uint16_t));
+    float *d_scratch = upload(nullptr, scratch_floats * sizeof(float));
+    float *d_out = upload(nullptr, (size_t)N * H * DIM * sizeof(float));
+    float *d_slice = upload(nullptr, (size_t)2 * H * DIM * sizeof(float));
+    float *d_ref = upload(nullptr, (size_t)H * DIM * sizeof(float));
+
+    /* 1. Full tree (first == 0) and 2. MTP level slice (first == 3, nodes 3 & 4). */
+    struct rf_nemochonk_tree slice_tree = sample_tree6;
+    slice_tree.first = 3;
+    bool ok = RF_CHECK(RF_HIP_CHECK(rf_nemochonk_attention_tree(d_q, d_k, d_v, CTX + 1U, H, DIM, N,
+                                                                &sample_tree6, scale, d_scratch,
+                                                                d_out, nullptr))) &&
+              download(got_full, d_out, (size_t)N * H * DIM * sizeof(float)) &&
+              RF_CHECK(RF_HIP_CHECK(rf_nemochonk_attention_tree(
+                  d_q + (size_t)3 * H * DIM, d_k, d_v, CTX + 1U, H, DIM, 2, &slice_tree, scale,
+                  d_scratch, d_slice, nullptr))) &&
+              download(got_slice, d_slice, (size_t)2 * H * DIM * sizeof(float));
+
+    if (ok) {
+        RF_CHECK_MEM_EQ(got_slice, got_full + (size_t)3 * H * DIM,
+                        (size_t)2 * H * DIM * sizeof(float));
+    }
+
+    for (uint32_t node = 0; ok && node < N; node++) {
+        uint32_t rev[N];
+        uint32_t len = 0;
+        for (int8_t cur = (int8_t)node; cur >= 0; cur = sample_tree6.parent[(uint32_t)cur]) {
+            rev[len++] = (uint32_t)cur;
+        }
+        memcpy(path_k, k, (size_t)CTX * DIM * sizeof(uint16_t));
+        memcpy(path_v, v, (size_t)CTX * DIM * sizeof(uint16_t));
+        for (uint32_t j = 0; j < len; j++) {
+            const uint32_t src = CTX + rev[len - 1U - j];
+            memcpy(path_k + (size_t)(CTX + j) * DIM, k + (size_t)src * DIM, DIM * sizeof(uint16_t));
+            memcpy(path_v + (size_t)(CTX + j) * DIM, v + (size_t)src * DIM, DIM * sizeof(uint16_t));
+        }
+        ok = RF_CHECK(
+                 RF_HIP_CHECK(hipMemcpy(d_pk, path_k, (size_t)(CTX + len) * DIM * sizeof(uint16_t),
+                                        hipMemcpyHostToDevice))) &&
+             RF_CHECK(
+                 RF_HIP_CHECK(hipMemcpy(d_pv, path_v, (size_t)(CTX + len) * DIM * sizeof(uint16_t),
+                                        hipMemcpyHostToDevice))) &&
+             RF_CHECK(RF_HIP_CHECK(rf_nemochonk_attention(d_q + (size_t)node * H * DIM, d_pk, d_pv,
+                                                          CTX + len, H, DIM, 1, scale, d_scratch,
+                                                          d_ref, nullptr))) &&
+             download(ref_out, d_ref, (size_t)H * DIM * sizeof(float));
+        if (ok) {
+            RF_CHECK_MEM_EQ(got_full + (size_t)node * H * DIM, ref_out,
+                            (size_t)H * DIM * sizeof(float));
+        }
+    }
+
+    expect_invalid(rf_nemochonk_attention_tree(d_q, d_k, d_v, 0, H, DIM, N, &sample_tree6, scale,
+                                               d_scratch, d_out, nullptr));
+    expect_invalid(rf_nemochonk_attention_tree(d_q, d_k, d_v, CTX + 1U, H, DIM, N, nullptr, scale,
+                                               d_scratch, d_out, nullptr));
+
+    release(d_ref);
+    release(d_slice);
+    release(d_out);
+    release(d_scratch);
+    release(d_pv);
+    release(d_pk);
+    release(d_v);
+    release(d_k);
+    release(d_q);
+    free(ref_out);
+    free(got_slice);
+    free(got_full);
+    free(path_v);
+    free(path_k);
+    free(v);
+    free(k);
+    free(q);
+}
+
+RF_TEST(indexer_score_tree_matches_single_token_dsa_paths_bit_for_bit)
+{
+    require_gpu();
+    enum : uint32_t {
+        IH = 4,
+        IDIM = 128,
+        TOP_K = 2048,
+        CTX = 2052, /* > TOP_K so DSA radix selection is exercised */
+        N = 6,
+        STRIDE = CTX + N
+    };
+    const float scale = 1.0f / sqrtf((float)(IH * IDIM));
+    float *q = zalloc((size_t)N * IH * IDIM * sizeof(float));
+    float *w = zalloc((size_t)N * IH * sizeof(float));
+    uint16_t *keys = zalloc((size_t)STRIDE * IDIM * sizeof(uint16_t));
+    uint16_t *path_keys = zalloc((size_t)STRIDE * IDIM * sizeof(uint16_t));
+    float *got_scores = zalloc((size_t)N * STRIDE * sizeof(float));
+    float *slice_scores = zalloc((size_t)2 * STRIDE * sizeof(float));
+    float *ref_scores = zalloc((size_t)STRIDE * sizeof(float));
+    uint32_t *got_vis = zalloc((size_t)N * TOP_K * sizeof(uint32_t));
+    uint32_t *ref_vis = zalloc((size_t)TOP_K * sizeof(uint32_t));
+    fill(q, (size_t)N * IH * IDIM, 3401, 0.7f);
+    fill(w, (size_t)N * IH, 3402, 1.0f);
+    uint64_t seed = 3403;
+    for (size_t i = 0; i < (size_t)STRIDE * IDIM; i++) {
+        keys[i] = rf_float_to_half(random_float(&seed, 0.7f));
+    }
+
+    float *d_q = upload(q, (size_t)N * IH * IDIM * sizeof(float));
+    float *d_w = upload(w, (size_t)N * IH * sizeof(float));
+    uint16_t *d_keys = upload(keys, (size_t)STRIDE * IDIM * sizeof(uint16_t));
+    uint16_t *d_pkeys = upload(keys, (size_t)STRIDE * IDIM * sizeof(uint16_t));
+    float *d_scores = upload(nullptr, (size_t)N * STRIDE * sizeof(float));
+    float *d_slice = upload(nullptr, (size_t)2 * STRIDE * sizeof(float));
+    float *d_ref_scores = upload(nullptr, (size_t)STRIDE * sizeof(float));
+    uint32_t *d_vis = upload(nullptr, (size_t)N * TOP_K * sizeof(uint32_t));
+    uint32_t *d_ref_vis = upload(nullptr, (size_t)TOP_K * sizeof(uint32_t));
+
+    struct rf_nemochonk_tree slice_tree = sample_tree6;
+    slice_tree.first = 3;
+    bool ok = RF_CHECK(RF_HIP_CHECK(rf_nemochonk_indexer_score_tree(d_q, d_keys, d_w, CTX + 1U, IH,
+                                                                    IDIM, N, &sample_tree6, scale,
+                                                                    STRIDE, d_scores, nullptr))) &&
+              RF_CHECK(RF_HIP_CHECK(rf_nemochonk_indexer_select(d_scores, CTX + 1U, TOP_K, N,
+                                                                STRIDE, d_vis, nullptr))) &&
+              download(got_scores, d_scores, (size_t)N * STRIDE * sizeof(float)) &&
+              download(got_vis, d_vis, (size_t)N * TOP_K * sizeof(uint32_t)) &&
+              RF_CHECK(RF_HIP_CHECK(rf_nemochonk_indexer_score_tree(
+                  d_q + (size_t)3 * IH * IDIM, d_keys, d_w + (size_t)3 * IH, CTX + 1U, IH, IDIM, 2,
+                  &slice_tree, scale, STRIDE, d_slice, nullptr))) &&
+              download(slice_scores, d_slice, (size_t)2 * STRIDE * sizeof(float));
+
+    if (ok) {
+        RF_CHECK_MEM_EQ(slice_scores, got_scores + (size_t)3 * STRIDE,
+                        (size_t)2 * STRIDE * sizeof(float));
+    }
+
+    for (uint32_t node = 0; ok && node < N; node++) {
+        uint32_t rev[N];
+        uint32_t len = 0;
+        uint32_t mask = 0;
+        for (int8_t cur = (int8_t)node; cur >= 0; cur = sample_tree6.parent[(uint32_t)cur]) {
+            rev[len++] = (uint32_t)cur;
+            mask |= 1U << (uint32_t)cur;
+        }
+        memcpy(path_keys, keys, (size_t)CTX * IDIM * sizeof(uint16_t));
+        for (uint32_t j = 0; j < len; j++) {
+            const uint32_t src = CTX + rev[len - 1U - j];
+            memcpy(path_keys + (size_t)(CTX + j) * IDIM, keys + (size_t)src * IDIM,
+                   IDIM * sizeof(uint16_t));
+        }
+        ok = RF_CHECK(RF_HIP_CHECK(hipMemcpy(d_pkeys, path_keys,
+                                             (size_t)(CTX + len) * IDIM * sizeof(uint16_t),
+                                             hipMemcpyHostToDevice))) &&
+             RF_CHECK(RF_HIP_CHECK(rf_nemochonk_indexer_score(
+                 d_q + (size_t)node * IH * IDIM, d_pkeys, d_w + (size_t)node * IH, CTX + len, IH,
+                 IDIM, 1, scale, STRIDE, d_ref_scores, nullptr))) &&
+             RF_CHECK(RF_HIP_CHECK(rf_nemochonk_indexer_select(d_ref_scores, CTX + len, TOP_K, 1,
+                                                               STRIDE, d_ref_vis, nullptr))) &&
+             download(ref_scores, d_ref_scores, (size_t)STRIDE * sizeof(float)) &&
+             download(ref_vis, d_ref_vis, (size_t)TOP_K * sizeof(uint32_t));
+        if (ok) {
+            const float *row = got_scores + (size_t)node * STRIDE;
+            RF_CHECK_MEM_EQ(row, ref_scores, (size_t)CTX * sizeof(float));
+            for (uint32_t j = 0; j < N; j++) {
+                if ((mask & (1U << j)) == 0U) {
+                    RF_CHECK(isinf(row[CTX + j]) && row[CTX + j] < 0.0f);
+                }
+            }
+            /* Remap reference top-k indices >= CTX to their tree positions: exact match! */
+            for (uint32_t k = 0; k < TOP_K; k++) {
+                const uint32_t want_p =
+                    ref_vis[k] < CTX ? ref_vis[k] : CTX + rev[len - 1U - (ref_vis[k] - CTX)];
+                RF_CHECK_UINT_EQ(got_vis[(size_t)node * TOP_K + k], want_p);
+            }
+        }
+    }
+
+    expect_invalid(rf_nemochonk_indexer_score_tree(d_q, d_keys, d_w, CTX + 1U, IH, IDIM, N,
+                                                   &sample_tree6, scale, CTX + N - 1U, d_scores,
+                                                   nullptr));
+    expect_invalid(rf_nemochonk_indexer_score_tree(d_q, d_keys, d_w, CTX + 1U, IH, IDIM, N, nullptr,
+                                                   scale, STRIDE, d_scores, nullptr));
+
+    release(d_ref_vis);
+    release(d_vis);
+    release(d_ref_scores);
+    release(d_slice);
+    release(d_scores);
+    release(d_pkeys);
+    release(d_keys);
+    release(d_w);
+    release(d_q);
+    free(ref_vis);
+    free(got_vis);
+    free(ref_scores);
+    free(slice_scores);
+    free(got_scores);
+    free(path_keys);
+    free(keys);
+    free(w);
+    free(q);
+}

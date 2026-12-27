@@ -371,6 +371,42 @@ struct rf_nemochonk_dflash_attn_args {
 [[nodiscard]] hipError_t
 rf_nemochonk_dflash_attention(const struct rf_nemochonk_dflash_attn_args *args, hipStream_t stream);
 
+/*
+ * Speculative verification tree of up to RF_BATCH_MAX nodes in topological order:
+ * node 0 is the committed anchor (parent[0] == -1), and each draft node t > 0 has
+ * 0 <= parent[t] < t. Each root-to-leaf path matches running those tokens one at a time bit for
+ * bit across GDP (conv + delta), dense MQA, and DSA sparse attention.
+ */
+struct rf_nemochonk_tree {
+    int8_t parent[RF_BATCH_MAX];
+    uint8_t first; /* first node in this launch (0 for full tree; >0 for MTP level batches) */
+};
+
+[[nodiscard]] hipError_t rf_nemochonk_conv_tree(const float *x, const float *weight,
+                                                struct rf_ring history, uint32_t channels,
+                                                uint32_t tokens,
+                                                const struct rf_nemochonk_tree *tree, float *out,
+                                                hipStream_t stream);
+
+[[nodiscard]] hipError_t
+rf_nemochonk_delta_tree(const float *mixed, const float *alpha, const float *beta,
+                        size_t gate_token, const float *dt_bias, const float *a, uint32_t heads,
+                        uint32_t tokens, struct rf_ring state, const struct rf_nemochonk_tree *tree,
+                        float *out, hipStream_t stream);
+
+[[nodiscard]] hipError_t rf_nemochonk_attention_tree(const float *q, const uint16_t *k,
+                                                     const uint16_t *v, uint32_t positions,
+                                                     uint32_t heads, uint32_t dim, uint32_t tokens,
+                                                     const struct rf_nemochonk_tree *tree,
+                                                     float scale, float *scratch, float *out,
+                                                     hipStream_t stream);
+
+[[nodiscard]] hipError_t
+rf_nemochonk_indexer_score_tree(const float *q, const uint16_t *keys, const float *weights,
+                                uint32_t positions, uint32_t heads, uint32_t dim, uint32_t tokens,
+                                const struct rf_nemochonk_tree *tree, float scale,
+                                size_t score_stride, float *scores, hipStream_t stream);
+
 #ifdef __cplusplus
 }
 #endif

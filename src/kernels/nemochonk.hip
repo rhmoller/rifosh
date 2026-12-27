@@ -152,6 +152,49 @@ __global__ void conv_save_kernel(const float *x, rf_ring history, uint32_t chann
     kept[2] = x[static_cast<size_t>(tokens - 1) * channels + c];
 }
 
+// Tree conv for up to RF_BATCH_MAX nodes in topological order: node t reads its parent's 3-tap
+// history (history.from for root t=0, history.from + 1 + parent[t] for t > 0) and writes its own
+// updated 3-tap history to history.from + 1 + t.
+__global__ void conv_tree_kernel(const float *x, const float *weight, rf_ring history,
+                                 uint32_t channels, uint32_t tokens, rf_nemochonk_tree tree,
+                                 float *out)
+{
+    const size_t c = static_cast<size_t>(blockIdx.x) * threads + threadIdx.x;
+    if (c >= channels) {
+        return;
+    }
+    const float *h0 = ring_at(history, history.from, c * 3);
+    float w[4] = {h0[0], h0[1], h0[2], 0.0f};
+    int8_t prev_node = -1;
+    for (uint32_t t = 0; t < tokens; t++) {
+        const int8_t p = tree.parent[t];
+        if (p != prev_node) {
+            const float *hp =
+                ring_at(history,
+                        p < 0 ? history.from : history.from + 1U + static_cast<uint32_t>(p), c * 3);
+            w[0] = hp[0];
+            w[1] = hp[1];
+            w[2] = hp[2];
+        }
+        const size_t at = static_cast<size_t>(t) * channels + c;
+        w[3] = x[at];
+        float sum = 0.0f;
+#pragma unroll
+        for (unsigned j = 0; j < 4; j++) {
+            sum += weight[c * 4 + j] * w[j];
+        }
+        out[at] = silu(sum);
+        w[0] = w[1];
+        w[1] = w[2];
+        w[2] = w[3];
+        float *kept = ring_at(history, history.from + 1U + t, c * 3);
+        kept[0] = w[0];
+        kept[1] = w[1];
+        kept[2] = w[2];
+        prev_node = static_cast<int8_t>(t);
+    }
+}
+
 __device__ float softplus(float x)
 {
     return x > 20.0f ? x : log1pf(expf(x));
@@ -339,6 +382,72 @@ __global__ void __launch_bounds__(delta_threads)
             kept[static_cast<size_t>(r) * delta_value] = s[r];
         }
     }
+}
+
+// Tree delta rule for up to RF_BATCH_MAX nodes in topological order: reloads s from
+// state.from + 1 + parent[t] only when branching (parent[t] != t - 1), keeping identical register
+// usage to delta_kernel<true> and bit-identical states along every root-to-leaf path.
+__global__ void __launch_bounds__(delta_threads)
+    delta_tree_kernel(const float *mixed, const float *alpha, const float *beta, size_t gate_token,
+                      const float *dt_bias, const float *a, uint32_t heads, uint32_t tokens,
+                      rf_ring state, rf_nemochonk_tree tree, float *out)
+{
+    __shared__ delta_lds lds;
+    const unsigned h = blockIdx.x;
+    const unsigned p = threadIdx.x / wave;
+    const unsigned j = blockIdx.y * wave + threadIdx.x % wave;
+    const size_t column = static_cast<size_t>(h) * delta_dim * delta_value +
+                          static_cast<size_t>(p) * delta_rows * delta_value + j;
+    float s[delta_rows];
+    const float *from = ring_at(state, state.from, column);
+#pragma unroll
+    for (unsigned r = 0; r < delta_rows; r++) {
+        s[r] = from[static_cast<size_t>(r) * delta_value];
+    }
+    const size_t mixed_token =
+        static_cast<size_t>(heads) * (delta_dim * (1 + delta_steps) + delta_steps * delta_value);
+    const size_t out_token = static_cast<size_t>(heads) * delta_value;
+    delta_in next = delta_load(mixed, alpha, beta, heads, h, j);
+    int8_t prev_node = -1;
+    for (uint32_t t = 0; t < tokens; t++) {
+        const delta_in in = next;
+        delta_normalize(in.v, lds);
+        if (t + 1 < tokens) {
+            next = delta_load(mixed + (t + 1) * mixed_token, alpha + (t + 1) * gate_token,
+                              beta + (t + 1) * gate_token, heads, h, j);
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        }
+        const int8_t par = tree.parent[t];
+        if (par != prev_node) {
+            const float *src = ring_at(
+                state, par < 0 ? state.from : state.from + 1U + static_cast<uint32_t>(par), column);
+#pragma unroll
+            for (unsigned r = 0; r < delta_rows; r++) {
+                s[r] = src[static_cast<size_t>(r) * delta_value];
+            }
+        }
+        delta_token(in, dt_bias, a, j, s, out + t * out_token, lds);
+        float *kept = ring_at(state, state.from + 1U + t, column);
+#pragma unroll
+        for (unsigned r = 0; r < delta_rows; r++) {
+            kept[static_cast<size_t>(r) * delta_value] = s[r];
+        }
+        prev_node = static_cast<int8_t>(t);
+    }
+}
+
+bool valid_tree(const rf_nemochonk_tree *tree, uint32_t tokens)
+{
+    if (tree == nullptr || tree->first != 0 || tokens == 0 || tokens > RF_BATCH_MAX ||
+        tree->parent[0] != -1) {
+        return false;
+    }
+    for (uint32_t t = 1; t < tokens; t++) {
+        if (tree->parent[t] < 0 || static_cast<uint32_t>(tree->parent[t]) >= t) {
+            return false;
+        }
+    }
+    return true;
 }
 
 // Workgroup t heads + h: token t's head h.
@@ -898,6 +1007,47 @@ extern "C" hipError_t rf_nemochonk_delta(const float *mixed, const float *alpha,
         delta_kernel<false><<<grid, delta_threads, 0, stream>>>(
             mixed, alpha, beta, gate_token, dt_bias, a, heads, tokens, state, out);
     }
+    return hipGetLastError();
+}
+
+extern "C" hipError_t rf_nemochonk_conv_tree(const float *x, const float *weight, rf_ring history,
+                                             uint32_t channels, uint32_t tokens,
+                                             const struct rf_nemochonk_tree *tree, float *out,
+                                             hipStream_t stream)
+{
+    if (tokens == 0) {
+        return hipSuccess;
+    }
+    if (!valid_tree(tree, tokens) || history.slots <= tokens) {
+        return hipErrorInvalidValue;
+    }
+    if (channels == 0) {
+        return hipSuccess;
+    }
+    conv_tree_kernel<<<groups(channels), threads, 0, stream>>>(x, weight, history, channels, tokens,
+                                                               *tree, out);
+    return hipGetLastError();
+}
+
+extern "C" hipError_t rf_nemochonk_delta_tree(const float *mixed, const float *alpha,
+                                              const float *beta, size_t gate_token,
+                                              const float *dt_bias, const float *a, uint32_t heads,
+                                              uint32_t tokens, rf_ring state,
+                                              const struct rf_nemochonk_tree *tree, float *out,
+                                              hipStream_t stream)
+{
+    if (tokens == 0) {
+        return hipSuccess;
+    }
+    if (!valid_tree(tree, tokens) || state.slots <= tokens) {
+        return hipErrorInvalidValue;
+    }
+    if (heads == 0) {
+        return hipSuccess;
+    }
+    const dim3 grid(heads, delta_value / wave);
+    delta_tree_kernel<<<grid, delta_threads, 0, stream>>>(mixed, alpha, beta, gate_token, dt_bias,
+                                                          a, heads, tokens, state, *tree, out);
     return hipGetLastError();
 }
 
