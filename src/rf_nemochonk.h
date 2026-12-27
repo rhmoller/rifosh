@@ -18,6 +18,7 @@
  */
 
 #include "rf_gguf.h"
+#include "rf_nemochonk_ops.h"
 #include "rf_weight.h"
 
 #include <stddef.h>
@@ -142,6 +143,9 @@ struct rf_nemochonk_model {
     const float *hc_head_read;     /* STREAMS */
     const float *output_norm;      /* HIDDEN */
     struct rf_weight output;       /* Q8_0 / Q6_K / Q4_K, HIDDEN -> VOCAB */
+    void *screen_device;           /* RaBitQ rotated LM-head screen table (null if unsupported) */
+    struct rf_nemochonk_screen screen;
+    bool has_screen;
     struct rf_nemochonk_layer layers[RF_NEMOCHONK_LAYERS];
     struct rf_nemochonk_mtp *mtp;       /* rf_nemochonk_load_drafter's (MTP GGUF), or null */
     struct rf_nemochonk_dflash *dflash; /* rf_nemochonk_load_drafter's (DFlash2), or null */

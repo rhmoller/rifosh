@@ -119,6 +119,7 @@ struct scratch {
     uint16_t *x16;                /* a GEMM's input as f16, ROUNDED_MAX */
     float *logits;                /* VOCAB, for RF_BATCH_MAX tokens */
     int32_t *argmax;              /* RF_BATCH_MAX */
+    void *screen_scratch;         /* RaBitQ LM-head screen scratch (when m->has_screen) */
     /* the drafter's: its input, (embedding, hidden state) normed side by side (2 HIDDEN); its
      * residual before and after the attention (HIDDEN each); its pick's probability,
      * rf_top_prob's scratch, and rf_top_k's scratch/outputs for sampled MTP drafting */
@@ -213,6 +214,7 @@ struct rf_nemochonk_forward {
     bool stream_made;
     uint32_t n;                           /* the pass's tokens */
     const struct rf_nemochonk_tree *tree; /* non-null during tree verify or Tree-MTP level pass */
+    float screen_margin;                  /* finite <= 0 to screen host logits; NaN to disable */
     void *scratch_device;
     size_t scratch_bytes;
     size_t seq_bytes;
@@ -1062,9 +1064,20 @@ static void output(struct rf_nemochonk_forward *f, uint32_t rows, float *logits,
         return;
     }
     const uint32_t n = f->n;
-    f->n = rows;
-    product(f, &f->m->output, s->x, s->logits);
-    f->n = n;
+    const bool screen_ok =
+        f->m->has_screen && !f->o.llama_rounding && f->o.trace == nullptr && rows <= RF_BATCH_MAX;
+    const bool use_screen = screen_ok && ((logits == nullptr && argmax != nullptr) ||
+                                          (logits != nullptr && isfinite(f->screen_margin)));
+    if (use_screen) {
+        const float margin = logits == nullptr ? 0.0f : f->screen_margin;
+        LAUNCH(f,
+               rf_nemochonk_screen_head(f->m->output.type, f->m->output.data, &f->m->screen, s->x,
+                                        rows, margin, s->screen_scratch, s->logits, f->stream));
+    } else {
+        f->n = rows;
+        product(f, &f->m->output, s->x, s->logits);
+        f->n = n;
+    }
     trace(f, "result_output", -1, s->logits, RF_NEMOCHONK_VOCAB, rows);
     if (logits != nullptr) {
         LAUNCH(f,
@@ -2904,6 +2917,14 @@ static void lay_out_scratch(struct rf_nemochonk_forward *f, struct carve *c)
     s->x16 = take(c, tokens * ROUNDED_MAX, sizeof(uint16_t));
     s->logits = take(c, (size_t)RF_BATCH_MAX * RF_NEMOCHONK_VOCAB, sizeof(float));
     s->argmax = take(c, RF_BATCH_MAX, sizeof(int32_t));
+    if (f->m->has_screen) {
+        s->screen_scratch = take(c, rf_nemochonk_screen_scratch_bytes(RF_NEMOCHONK_VOCAB), 1);
+    }
+}
+
+void rf_nemochonk_forward_set_screen_margin(struct rf_nemochonk_forward *f, float margin)
+{
+    f->screen_margin = margin;
 }
 
 /* Allocates and zeroes one sequence; false on an error. */
@@ -2960,6 +2981,7 @@ bool rf_nemochonk_forward_create(const struct rf_nemochonk_model *model,
     }
     f->m = model;
     f->o = *options;
+    f->screen_margin = NAN;
     f->slots = options->rewind ? RF_BATCH_MAX + 1 : 1;
     f->s.tokens = options->max_tokens > RF_BATCH_MAX ? options->max_tokens : RF_BATCH_MAX;
     f->h_rows_max = f->s.tokens + 1;

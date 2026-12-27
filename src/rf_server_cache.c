@@ -855,22 +855,30 @@ static bool decode(struct generation *g, uint32_t from)
     const bool greedy = rf_sampler_greedy(&g->sampler) && g->constraint == nullptr;
     float *logits = greedy ? nullptr : s->m->logits;
     int32_t next = 0;
-    const double start = rf_srv_now();
-    if (!prefill_range(s, from, g->n_prompt, logits, greedy ? &next : nullptr)) {
-        return false;
+    const struct rf_sample_params sp = g->sampler.p;
+    const bool screen_sampled = !greedy && g->constraint == nullptr && sp.temperature > 0.0f &&
+                                sp.min_p > 0.0f && sp.min_p <= 1.0f && sp.top_p >= 1.0f &&
+                                sp.top_k == 0 && sp.presence_penalty == 0.0f &&
+                                sp.frequency_penalty == 0.0f;
+    if (screen_sampled) {
+        rf_engine_set_screen_margin(&s->m->e, logf(sp.min_p) - 1e-2f);
     }
+    const double start = rf_srv_now();
+    bool ok = prefill_range(s, from, g->n_prompt, logits, greedy ? &next : nullptr);
     const double prompt = rf_srv_now() - start;
     g->prompt_seconds += prompt;
-    for (;;) {
+    while (ok) {
         if (!greedy) {
             if (!logits_finite(logits, s->m->e.vocab)) {
-                return false;
+                ok = false;
+                break;
             }
             rf_constraint_mask(g->constraint, logits);
         }
         const int32_t token = greedy ? next : rf_sample(&g->sampler, logits);
         if (token < 0 || (uint32_t)token >= s->m->e.vocab) {
-            return false;
+            ok = false;
+            break;
         }
         rf_sampler_accept(&g->sampler, token);
         rf_constraint_accept(g->constraint, token);
@@ -878,11 +886,15 @@ static bool decode(struct generation *g, uint32_t from)
             break;
         }
         if (!rf_engine_step(&s->m->e, token, logits, greedy ? &next : nullptr)) {
-            return false;
+            ok = false;
+            break;
         }
     }
+    if (screen_sampled) {
+        rf_engine_set_screen_margin(&s->m->e, NAN);
+    }
     g->generate_seconds = rf_srv_now() - start - prompt;
-    return true;
+    return ok;
 }
 
 /* The sampler's token from a row of logits, for a round of drafts: as decode() takes each. */
@@ -947,6 +959,7 @@ static bool speculate(struct generation *g, uint32_t from)
                                             .verify_tree = reject ? verify_draft_tree : nullptr,
                                             .uniform = reject ? sampler_uniform : nullptr,
                                             .p = g->sampler.p,
+                                            .constrained = g->constraint != nullptr,
                                             .ctx = g,
                                             .logits = s->m->logits};
     const double start = rf_srv_now();

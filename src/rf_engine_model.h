@@ -107,6 +107,8 @@ struct rf_engine_model {
      * unsupported). */
     bool (*save_state)(void *impl, struct rf_kvcache_io *io);
     bool (*load_state)(void *impl, struct rf_kvcache_io *io, uint32_t *pos_out);
+    /* Optional LM-head logit screening margin (finite <= 0 for min-p-only sampling; NaN off). */
+    void (*set_screen_margin)(void *impl, float margin);
 };
 
 #endif

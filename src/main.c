@@ -13,6 +13,7 @@
 #include "rf_vocab.h"
 
 #include <errno.h>
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -294,6 +295,13 @@ static bool decode(struct rf_engine *e, const struct generate_args *a, const str
             return false;
         }
     }
+    const struct rf_sample_params sp = a->sample;
+    const bool screen_sampled = sampled && sp.min_p > 0.0f && sp.min_p <= 1.0f &&
+                                sp.top_p >= 1.0f && sp.top_k == 0 && sp.presence_penalty == 0.0f &&
+                                sp.frequency_penalty == 0.0f;
+    if (screen_sampled) {
+        rf_engine_set_screen_margin(e, logf(sp.min_p) - 1e-2f);
+    }
     const double start = now();
     int32_t next = 0;
     bool ok = rf_engine_prefill(e, a->prompt, (uint32_t)a->prompt_count, logits,
@@ -306,6 +314,9 @@ static bool decode(struct rf_engine *e, const struct generate_args *a, const str
         }
         print_token(vocab, next);
         ok = rf_engine_step(e, next, logits, sampled ? nullptr : &next);
+    }
+    if (screen_sampled) {
+        rf_engine_set_screen_margin(e, NAN);
     }
     const double end = now();
     (void)putchar('\n');

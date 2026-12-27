@@ -142,6 +142,13 @@ void rf_nemochonk_forward_free(struct rf_nemochonk_forward *f);
 /* Whether f drafts with the 1-layer MTP head (options.drafter and model->mtp != null). */
 [[nodiscard]] bool rf_nemochonk_forward_has_mtp(const struct rf_nemochonk_forward *f);
 
+/*
+ * Sets the RaBitQ LM-head screen margin for passes that return host logits (finite margin <= 0:
+ * exact logits for every token within `margin` of the peak; NaN disables screening for host
+ * logits, leaving argmax-only passes screened at margin 0).
+ */
+void rf_nemochonk_forward_set_screen_margin(struct rf_nemochonk_forward *f, float margin);
+
 /* The position the next token takes. */
 [[nodiscard]] uint32_t rf_nemochonk_forward_position(const struct rf_nemochonk_forward *f);
 

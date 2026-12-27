@@ -48,6 +48,7 @@ struct rf_spec_sampler {
     rf_verify_tree_fn verify_tree; /* optional: multi-child tree rejection sampling */
     rf_uniform_fn uniform;         /* optional: draft RNG in [0, 1) when verify != null */
     struct rf_sample_params p;     /* target sampling params for shaping draft distributions */
+    bool constrained;              /* grammar/JSON constraint masks logits before sampling */
     void *ctx;
     float *logits;
 };

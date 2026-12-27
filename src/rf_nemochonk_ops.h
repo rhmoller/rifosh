@@ -407,6 +407,48 @@ rf_nemochonk_indexer_score_tree(const float *q, const uint16_t *keys, const floa
                                 const struct rf_nemochonk_tree *tree, float scale,
                                 size_t score_stride, float *scores, hipStream_t stream);
 
+/*
+ * RaBitQ 1+2-bit Walsh-Hadamard rotated LM-head screen (k == 3072, Q6_K or Q8_0 weights).
+ * Built once on model load into a single device buffer of rf_nemochonk_screen_bytes(rows), then
+ * screens 1..RF_BATCH_MAX tokens and evaluates bit-identical exact logits for every row within
+ * `margin` (<= 0, or 0 for exact argmax) of each token's maximum.
+ */
+struct rf_nemochonk_screen {
+    const uint32_t *first;
+    const uint32_t *second;
+    const float *scales;
+    float slack[4];
+    uint32_t rows;
+    uint32_t k;
+};
+
+static inline size_t rf_nemochonk_screen_bytes(uint32_t rows)
+{
+    /* first (96 u32/row) + second (96 u32/row) + scales (2 f32/row). */
+    const size_t n = rows;
+    return n * (96u * 4u * 2u + 8u);
+}
+
+static inline size_t rf_nemochonk_screen_scratch_bytes(uint32_t rows)
+{
+    const size_t n = rows;
+    const size_t blocks = rows / 256u;
+    const size_t header = 32768u;
+    const size_t list = n * RF_BATCH_MAX * sizeof(int32_t);
+    const size_t best = blocks * RF_BATCH_MAX * 2u * sizeof(int32_t);
+    return header + list + best;
+}
+
+[[nodiscard]] hipError_t rf_nemochonk_screen_build(enum rf_qtype type, const uint8_t *weights,
+                                                   uint32_t rows, uint32_t k, void *storage,
+                                                   struct rf_nemochonk_screen *out,
+                                                   hipStream_t stream);
+
+[[nodiscard]] hipError_t rf_nemochonk_screen_head(enum rf_qtype type, const uint8_t *weights,
+                                                  const struct rf_nemochonk_screen *screen,
+                                                  const float *x, uint32_t tokens, float margin,
+                                                  void *scratch, float *logits, hipStream_t stream);
+
 #ifdef __cplusplus
 }
 #endif

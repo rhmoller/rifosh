@@ -2649,3 +2649,135 @@ RF_TEST(indexer_score_tree_matches_single_token_dsa_paths_bit_for_bit)
     free(w);
     free(q);
 }
+
+static uint8_t *random_q6_k(uint32_t rows, uint32_t k, uint64_t seed)
+{
+    const size_t blocks_per_row = k / 256u;
+    const size_t row_bytes = blocks_per_row * 210u;
+    const size_t bytes = (size_t)rows * row_bytes;
+    uint8_t *host = zalloc(bytes);
+    for (uint32_t r = 0; r < rows; r++) {
+        if (r == 17u) {
+            continue; /* all-zero row edge case */
+        }
+        uint8_t *rp = host + (size_t)r * row_bytes;
+        for (size_t b = 0; b < blocks_per_row; b++) {
+            uint8_t *blk = rp + b * 210u;
+            for (size_t i = 0; i < 192u; i++) {
+                blk[i] = (uint8_t)(splitmix64(&seed) & 0xFFu);
+            }
+            for (size_t i = 0; i < 16u; i++) {
+                blk[192u + i] = (uint8_t)(int8_t)((int)(splitmix64(&seed) % 31u) - 15);
+            }
+            const uint16_t d = rf_float_to_half(0.01f + fabsf(random_float(&seed, 0.03f)));
+            memcpy(blk + 208u, &d, sizeof d);
+        }
+    }
+    uint8_t *dev = upload(host, bytes);
+    free(host);
+    return dev;
+}
+
+static void check_screen_type(enum rf_qtype type, uint8_t *d_w, const float *d_x)
+{
+    enum : uint32_t {
+        ROWS = 2048,
+        K = 3072
+    };
+    void *d_table = upload(nullptr, rf_nemochonk_screen_bytes(ROWS));
+    void *d_scratch = upload(nullptr, rf_nemochonk_screen_scratch_bytes(ROWS));
+    float *d_got = upload(nullptr, (size_t)RF_BATCH_MAX * ROWS * sizeof(float));
+    float *d_want = upload(nullptr, (size_t)RF_BATCH_MAX * ROWS * sizeof(float));
+    float *got = zalloc((size_t)RF_BATCH_MAX * ROWS * sizeof(float));
+    float *want = zalloc((size_t)RF_BATCH_MAX * ROWS * sizeof(float));
+
+    struct rf_nemochonk_screen screen = {0};
+    bool ok = RF_CHECK(
+        RF_HIP_CHECK(rf_nemochonk_screen_build(type, d_w, ROWS, K, d_table, &screen, nullptr)));
+    const uint32_t token_counts[] = {1, 5};
+    const float margins[] = {0.0f, -4.6f};
+    for (size_t ti = 0; ok && ti < sizeof token_counts / sizeof token_counts[0]; ti++) {
+        const uint32_t tokens = token_counts[ti];
+        const size_t bytes = (size_t)tokens * ROWS * sizeof(float);
+        const hipError_t ref_err =
+            type == RF_Q6_K
+                ? rf_matvec_q6_k_tokens(d_w, ROWS, K, d_x, K, d_want, ROWS, tokens, nullptr)
+                : rf_matvec_q8_0_tokens(d_w, ROWS, K, d_x, K, d_want, ROWS, tokens, nullptr);
+        ok = RF_CHECK(RF_HIP_CHECK(ref_err)) && download(want, d_want, bytes);
+        for (size_t mi = 0; ok && mi < sizeof margins / sizeof margins[0]; mi++) {
+            const float margin = margins[mi];
+            ok = RF_CHECK(RF_HIP_CHECK(rf_nemochonk_screen_head(
+                     type, d_w, &screen, d_x, tokens, margin, d_scratch, d_got, nullptr))) &&
+                 download(got, d_got, bytes);
+            for (uint32_t t = 0; ok && t < tokens; t++) {
+                const float *wr = want + (size_t)t * ROWS;
+                const float *gr = got + (size_t)t * ROWS;
+                float peak = wr[0];
+                uint32_t best_w = 0;
+                for (uint32_t r = 1; r < ROWS; r++) {
+                    if (wr[r] > peak) {
+                        peak = wr[r];
+                        best_w = r;
+                    }
+                }
+                uint32_t best_g = 0;
+                for (uint32_t r = 1; r < ROWS; r++) {
+                    if (gr[r] > gr[best_g]) {
+                        best_g = r;
+                    }
+                }
+                RF_CHECK_UINT_EQ(best_g, best_w);
+                RF_CHECK_MEM_EQ(&gr[best_g], &wr[best_w], sizeof(float));
+                if (margin < 0.0f) {
+                    const float floor = peak + margin;
+                    for (uint32_t r = 0; r < ROWS; r++) {
+                        RF_CHECK(isfinite(gr[r]));
+                        if (wr[r] >= floor) {
+                            RF_CHECK_MEM_EQ(&gr[r], &wr[r], sizeof(float));
+                        } else {
+                            RF_CHECK(gr[r] < floor);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    expect_invalid(rf_nemochonk_screen_build(RF_Q4_K, d_w, ROWS, K, d_table, &screen, nullptr));
+    expect_invalid(rf_nemochonk_screen_build(type, d_w, ROWS, 2048, d_table, &screen, nullptr));
+    expect_invalid(
+        rf_nemochonk_screen_head(type, d_w, &screen, d_x, 0, 0.0f, d_scratch, d_got, nullptr));
+    expect_invalid(rf_nemochonk_screen_head(type, d_w, &screen, d_x, RF_BATCH_MAX + 1u, 0.0f,
+                                            d_scratch, d_got, nullptr));
+    expect_invalid(
+        rf_nemochonk_screen_head(type, d_w, &screen, d_x, 1, NAN, d_scratch, d_got, nullptr));
+
+    free(want);
+    free(got);
+    release(d_want);
+    release(d_got);
+    release(d_scratch);
+    release(d_table);
+}
+
+RF_TEST(screen_head_matches_exact_q6_k_and_q8_0)
+{
+    require_gpu();
+    enum : uint32_t {
+        ROWS = 2048,
+        K = 3072
+    };
+    float *x = zalloc((size_t)RF_BATCH_MAX * K * sizeof(float));
+    fill(x, (size_t)RF_BATCH_MAX * K, 8801, 1.5f);
+    float *d_x = upload(x, (size_t)RF_BATCH_MAX * K * sizeof(float));
+    uint8_t *d_q6 = random_q6_k(ROWS, K, 8802);
+    uint8_t *d_q8 = random_q8_0(ROWS, K, 8803);
+
+    check_screen_type(RF_Q6_K, d_q6, d_x);
+    check_screen_type(RF_Q8_0, d_q8, d_x);
+
+    release(d_q8);
+    release(d_q6);
+    release(d_x);
+    free(x);
+}

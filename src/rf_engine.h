@@ -217,6 +217,11 @@ struct rf_prefill_chunk {
  * rf_engine_speculate* call (cleared after that call). */
 void rf_engine_set_lookup_history(struct rf_engine *e, const int32_t *tokens, size_t n);
 
+/* Sets the optional LM-head screening margin for sampled host-logit passes (finite <= 0 for
+ * unconstrained min_p-only sampling; NaN disables screening). No-op if the model does not
+ * screen. */
+void rf_engine_set_screen_margin(struct rf_engine *e, float margin);
+
 /* Greedy generation with the drafter (e->drafter): rf_spec_run's contract. */
 [[nodiscard]] bool rf_engine_speculate(struct rf_engine *e, const int32_t *prompt, size_t n_prompt,
                                        uint32_t steps, rf_emit_fn emit, void *ctx,

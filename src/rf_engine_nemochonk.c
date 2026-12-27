@@ -183,6 +183,11 @@ static bool load_state(void *impl, struct rf_kvcache_io *io, uint32_t *pos_out)
     return rf_nemochonk_forward_load_state(of(impl)->f, io, pos_out);
 }
 
+static void set_screen_margin(void *impl, float margin)
+{
+    rf_nemochonk_forward_set_screen_margin(of(impl)->f, margin);
+}
+
 static bool encode_image(void *impl, const struct rf_image_rgb *img, rf_encode_progress_fn progress,
                          void *ctx, struct rf_vision_image *out, bool *cancelled)
 {
@@ -236,4 +241,5 @@ const struct rf_engine_model rf_engine_nemochonk = {
     .prefill_embd = prefill_embd,
     .save_state = save_state,
     .load_state = load_state,
+    .set_screen_margin = set_screen_margin,
 };

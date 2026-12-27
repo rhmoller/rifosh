@@ -345,6 +345,26 @@ void rf_engine_set_lookup_history(struct rf_engine *e, const int32_t *tokens, si
     e->n_lookup_tokens = n;
 }
 
+void rf_engine_set_screen_margin(struct rf_engine *e, float margin)
+{
+    if (e->model->set_screen_margin != nullptr) {
+        e->model->set_screen_margin(e->impl, margin);
+    }
+}
+
+static float screen_margin_for(const struct rf_spec_sampler *sampler)
+{
+    if (sampler == nullptr || sampler->constrained) {
+        return NAN;
+    }
+    const struct rf_sample_params p = sampler->p;
+    if (p.temperature > 0.0f && p.min_p > 0.0f && p.min_p <= 1.0f && p.top_p >= 1.0f &&
+        p.top_k == 0 && p.presence_penalty == 0.0f && p.frequency_penalty == 0.0f) {
+        return logf(p.min_p) - 1e-2f;
+    }
+    return NAN;
+}
+
 /* rf_spec_run over the family's model and drafter, with at most its drafter's drafts a round. */
 static bool speculate(struct rf_engine *e, const int32_t *prompt, size_t n_prompt, uint32_t steps,
                       const struct rf_spec_sampler *sampler, rf_emit_fn emit, void *ctx,
@@ -367,7 +387,16 @@ static bool speculate(struct rf_engine *e, const int32_t *prompt, size_t n_promp
         m.n_lookup_tokens = n_prompt;
     }
     const uint32_t n_draft = e->o.n_draft < m.n_draft_max ? e->o.n_draft : m.n_draft_max;
-    return rf_spec_run(&m, prompt, n_prompt, steps, n_draft, e->o.p_min, sampler, emit, ctx, stats);
+    const float margin = screen_margin_for(sampler);
+    if (isfinite(margin)) {
+        rf_engine_set_screen_margin(e, margin);
+    }
+    const bool ok =
+        rf_spec_run(&m, prompt, n_prompt, steps, n_draft, e->o.p_min, sampler, emit, ctx, stats);
+    if (isfinite(margin)) {
+        rf_engine_set_screen_margin(e, NAN);
+    }
+    return ok;
 }
 
 bool rf_engine_speculate(struct rf_engine *e, const int32_t *prompt, size_t n_prompt,

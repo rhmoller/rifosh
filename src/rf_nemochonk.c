@@ -423,6 +423,27 @@ static void narrow_routers(struct rf_loader *l, struct rf_nemochonk_layer *layer
     free(host);
 }
 
+static void build_screen(struct rf_loader *l, struct rf_nemochonk_model *m)
+{
+    if (!l->ok || (m->output.type != RF_Q6_K && m->output.type != RF_Q8_0) ||
+        m->output.k != RF_NEMOCHONK_HIDDEN || m->output.rows % 256u != 0) {
+        return;
+    }
+    const size_t bytes = rf_nemochonk_screen_bytes(m->output.rows);
+    void *buf = nullptr;
+    if (!RF_HIP_CHECK(hipMalloc(&buf, bytes))) {
+        rf_loader_fail(l, "out of GPU memory for the output head screen");
+        return;
+    }
+    if (!RF_HIP_CHECK(rf_nemochonk_screen_build(m->output.type, m->output.data, m->output.rows,
+                                                m->output.k, buf, &m->screen, nullptr))) {
+        (void)RF_HIP_CHECK(hipFree(buf));
+        return;
+    }
+    m->screen_device = buf;
+    m->has_screen = true;
+}
+
 static void free_mtp(struct rf_nemochonk_model *m)
 {
     if (m->mtp == nullptr) {
@@ -508,6 +529,7 @@ bool rf_nemochonk_load(const char *path, struct rf_nemochonk_model **out, char *
     if (l.ok && rf_loader_copy(&l, &m->device_size)) {
         load_tensors(&l, m);
         narrow_routers(&l, m->layers, 0, RF_NEMOCHONK_LAYERS, &m->routers_bf16);
+        build_screen(&l, m);
     }
     m->device = l.device;
     if (!l.ok) {
@@ -526,6 +548,9 @@ void rf_nemochonk_free(struct rf_nemochonk_model *model)
     free_mtp(model);
     rf_nemochonk_dflash_free(model->dflash);
     model->dflash = nullptr;
+    if (model->screen_device != nullptr) {
+        (void)RF_HIP_CHECK(hipFree(model->screen_device));
+    }
     if (model->routers_bf16 != nullptr) {
         (void)RF_HIP_CHECK(hipFree(model->routers_bf16));
     }
