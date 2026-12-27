@@ -384,6 +384,167 @@ __global__ void __launch_bounds__(delta_threads)
     }
 }
 
+// Prefill GDP recurrence: 1 workgroup = 2 waves (64 threads) = 16 value columns, 4 lanes per
+// value column (32 keys/lane in registers, matching delta_kernel's exact 4-part split and
+// reduction order bit for bit!). Stages 8 tokens of normalized q/k/v in LDS (2 barriers per 8
+// tokens instead of 48) and reduces every dot product across its 4 lanes via wave shuffles.
+constexpr unsigned dp_stage = 8;
+constexpr unsigned dp_cols_per_wave = 8;
+constexpr unsigned dp_k_lanes = 4;
+constexpr unsigned dp_k_per_lane = delta_dim / dp_k_lanes; // 32 (matches delta_rows)
+constexpr unsigned dp_waves = 2;
+constexpr unsigned dp_threads = dp_waves * wave;                // 64
+constexpr unsigned dp_block_cols = dp_waves * dp_cols_per_wave; // 16
+static_assert(dp_cols_per_wave * dp_k_lanes == wave && delta_value % dp_block_cols == 0 &&
+              dp_k_per_lane == delta_rows);
+
+struct delta_prefill_lds {
+    float qk[dp_stage][1 + delta_steps][delta_dim];
+    float val[dp_stage][delta_steps][dp_block_cols];
+    float beta[dp_stage][delta_steps];
+    float decay[dp_stage];
+};
+
+// Exact left-to-right 4-part sum matching delta_column_sum: ((p0 + p1) + p2) + p3.
+__device__ __forceinline__ float dp_reduce4_exact(float v, unsigned lane)
+{
+    const int base = static_cast<int>(lane & ~3U);
+    const float p0 = __shfl(v, base + 0, static_cast<int>(wave));
+    const float p1 = __shfl(v, base + 1, static_cast<int>(wave));
+    const float p2 = __shfl(v, base + 2, static_cast<int>(wave));
+    const float p3 = __shfl(v, base + 3, static_cast<int>(wave));
+    return ((p0 + p1) + p2) + p3;
+}
+
+__global__ void __launch_bounds__(dp_threads)
+    delta_prefill_kernel(const float *__restrict__ mixed, const float *__restrict__ alpha,
+                         const float *__restrict__ beta, size_t gate_token,
+                         const float *__restrict__ dt_bias, const float *__restrict__ a,
+                         uint32_t heads, uint32_t tokens, rf_ring state, float *__restrict__ out)
+{
+#pragma clang fp contract(off)
+    __shared__ delta_prefill_lds lds;
+    const unsigned h = blockIdx.x;
+    const unsigned col_base = blockIdx.y * dp_block_cols;
+    const unsigned w = threadIdx.x / wave;
+    const unsigned lane = threadIdx.x % wave;
+    const unsigned col_local = w * dp_cols_per_wave + lane / dp_k_lanes;
+    const unsigned k_lane = lane % dp_k_lanes;
+    const unsigned k0 = k_lane * dp_k_per_lane;
+    const unsigned j = col_base + col_local;
+
+    const size_t state_col = static_cast<size_t>(h) * delta_dim * delta_value +
+                             static_cast<size_t>(k0) * delta_value + j;
+    float s[dp_k_per_lane];
+    const float *from = ring_at(state, state.from, state_col);
+#pragma unroll
+    for (unsigned r = 0; r < dp_k_per_lane; r++) {
+        s[r] = from[static_cast<size_t>(r) * delta_value];
+    }
+
+    const size_t head_dim = static_cast<size_t>(heads) * delta_dim;
+    const size_t values_off = head_dim * (1 + delta_steps);
+    const size_t mixed_token = values_off + static_cast<size_t>(heads) * delta_steps * delta_value;
+    const size_t out_token = static_cast<size_t>(heads) * delta_value;
+    const float eps = 1e-6f / static_cast<float>(delta_dim);
+    const float unit = 1.0f / sqrtf(static_cast<float>(delta_dim));
+    const float dt_b = dt_bias[h];
+    const float ah = a[h];
+
+    for (uint32_t t0 = 0; t0 < tokens; t0 += dp_stage) {
+        const uint32_t tn = min(dp_stage, tokens - t0);
+        // Each wave stages and L2-normalizes 4 tokens in delta_normalize's exact 4-part order.
+        for (uint32_t st = w; st < tn; st += dp_waves) {
+            const float *mt = mixed + static_cast<size_t>(t0 + st) * mixed_token;
+#pragma unroll
+            for (unsigned vi = 0; vi < 1 + delta_steps; vi++) {
+                const float *src = mt + vi * head_dim + static_cast<size_t>(h) * delta_dim;
+                float v[dp_k_lanes];
+                pair_sum parts[dp_k_lanes];
+#pragma unroll
+                for (unsigned p = 0; p < dp_k_lanes; p++) {
+                    v[p] = src[p * wave + lane];
+                    parts[p] = add_square(pair_sum{}, v[p]);
+                }
+                wave_sum_each(parts);
+                pair_sum total{};
+#pragma unroll
+                for (unsigned p = 0; p < dp_k_lanes; p++) {
+                    total = total + parts[p];
+                }
+                const float scale =
+                    1.0f / sqrtf(divide(total, static_cast<float>(delta_dim)) + eps);
+#pragma unroll
+                for (unsigned p = 0; p < dp_k_lanes; p++) {
+                    lds.qk[st][vi][p * wave + lane] = v[p] * scale * unit;
+                }
+            }
+            if (lane < dp_block_cols) {
+#pragma unroll
+                for (unsigned step = 0; step < delta_steps; step++) {
+                    lds.val[st][step][lane] =
+                        mt[values_off + (static_cast<size_t>(step) * heads + h) * delta_value +
+                           col_base + lane];
+                }
+            }
+            if (lane == 0U) {
+                const size_t g_at = static_cast<size_t>(t0 + st) * gate_token;
+                lds.decay[st] = expf(softplus(alpha[g_at + h] + dt_b) * ah);
+#pragma unroll
+                for (unsigned step = 0; step < delta_steps; step++) {
+                    lds.beta[st][step] =
+                        sigmoid(beta[g_at + static_cast<size_t>(step) * heads + h]);
+                }
+            }
+        }
+        __syncthreads();
+
+        for (uint32_t st = 0; st < tn; st++) {
+            const float dec = lds.decay[st];
+#pragma unroll
+            for (unsigned step = 0; step < delta_steps; step++) {
+                const float *kp = &lds.qk[st][1 + step][k0];
+                float dot = 0.0f;
+                if (step == 0U) {
+#pragma unroll
+                    for (unsigned r = 0; r < dp_k_per_lane; r++) {
+                        s[r] *= dec;
+                        dot = fmaf(s[r], kp[r], dot);
+                    }
+                } else {
+#pragma unroll
+                    for (unsigned r = 0; r < dp_k_per_lane; r++) {
+                        dot = fmaf(s[r], kp[r], dot);
+                    }
+                }
+                const float sum = dp_reduce4_exact(dot, lane);
+                const float d = (lds.val[st][step][col_local] - sum) * lds.beta[st][step];
+#pragma unroll
+                for (unsigned r = 0; r < dp_k_per_lane; r++) {
+                    s[r] = fmaf(kp[r], d, s[r]);
+                }
+            }
+            const float *qp = &lds.qk[st][0][k0];
+            float odot = 0.0f;
+#pragma unroll
+            for (unsigned r = 0; r < dp_k_per_lane; r++) {
+                odot = fmaf(s[r], qp[r], odot);
+            }
+            const float osum = dp_reduce4_exact(odot, lane);
+            if (k_lane == 0U) {
+                out[static_cast<size_t>(t0 + st) * out_token +
+                    static_cast<size_t>(h) * delta_value + j] = osum * unit;
+            }
+        }
+        __syncthreads();
+    }
+    float *kept = ring_at(state, state.from + tokens, state_col);
+#pragma unroll
+    for (unsigned r = 0; r < dp_k_per_lane; r++) {
+        kept[static_cast<size_t>(r) * delta_value] = s[r];
+    }
+}
+
 // Tree delta rule for up to RF_BATCH_MAX nodes in topological order: reloads s from
 // state.from + 1 + parent[t] only when branching (parent[t] != t - 1), keeping identical register
 // usage to delta_kernel<true> and bit-identical states along every root-to-leaf path.
@@ -999,11 +1160,16 @@ extern "C" hipError_t rf_nemochonk_delta(const float *mixed, const float *alpha,
         return hipSuccess;
     }
     const uint32_t slots = state.slots > 0 ? state.slots : 1;
-    const dim3 grid(heads, delta_value / wave);
-    if (tokens < slots) {
+    if (tokens >= 32U && tokens >= slots) {
+        const dim3 pgrid(heads, delta_value / dp_block_cols);
+        delta_prefill_kernel<<<pgrid, dp_threads, 0, stream>>>(
+            mixed, alpha, beta, gate_token, dt_bias, a, heads, tokens, state, out);
+    } else if (tokens < slots) {
+        const dim3 grid(heads, delta_value / wave);
         delta_kernel<true><<<grid, delta_threads, 0, stream>>>(
             mixed, alpha, beta, gate_token, dt_bias, a, heads, tokens, state, out);
     } else {
+        const dim3 grid(heads, delta_value / wave);
         delta_kernel<false><<<grid, delta_threads, 0, stream>>>(
             mixed, alpha, beta, gate_token, dt_bias, a, heads, tokens, state, out);
     }

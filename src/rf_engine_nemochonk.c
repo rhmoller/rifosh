@@ -25,10 +25,9 @@
 #include <stdlib.h>
 
 enum {
-    /* the most tokens of a prefill pass: 1536 fits in one rf_moe_sort chunk (15360 <= 16384
-     * picks) and divides 64 (DSA / conv chunks) and 48 (WMMA dense tile), cutting 43 GB MoE
-     * weight reads 3x vs 512 while keeping pass scratch ~0.9 GiB */
-    PREFILL_TOKENS = 1536
+    /* 4096 tokens fits in one rf_moe_sort chunk (40960 <= RF_MOE_SORT_MAX_PICKS) and gives
+     * 80 tokens/expert on 512 experts (cutting 44.6 GiB MoE reads 2.7x vs 1536 tokens). */
+    PREFILL_TOKENS = 4096
 };
 
 struct nemochonk {

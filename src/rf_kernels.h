@@ -210,7 +210,7 @@ struct rf_q4_k_segment {
  * matrix instructions (f16 in, f32 sums, as rf_gemm_q4_k_segments).
  */
 enum {
-    RF_MOE_SORT_MAX_PICKS = 16384,
+    RF_MOE_SORT_MAX_PICKS = 40960,
     RF_EXPERTS_SORT_MAX = 512,
     RF_MOE_TILE = 32,
     RF_MOE_MAX_TILES = RF_MOE_SORT_MAX_PICKS / RF_MOE_TILE + RF_EXPERTS_SORT_MAX
@@ -280,6 +280,13 @@ struct rf_moe_sorted {
                                            const struct rf_moe_sorted *sorted, uint32_t n_picks,
                                            uint32_t per_row, const uint16_t *x, float *y,
                                            hipStream_t stream);
+
+/* Fused MXFP4 MoE up projection + clamped ReLU^2 written directly as f16 (for NemoChonk prefill,
+ * eliminating intermediate F32 up/relu2/to_f16 memory traffic). */
+[[nodiscard]] hipError_t
+rf_moe_gemm_mxfp4_relu2_f16(const uint8_t *weights, size_t expert_stride, uint32_t rows, uint32_t k,
+                            const struct rf_moe_sorted *sorted, uint32_t n_picks, uint32_t per_row,
+                            const uint16_t *x, float limit, uint16_t *y16, hipStream_t stream);
 
 /* Pair-plane repacked MXFP4 experts (qs[kb][16][rows] then ex[kb/4][rows][4] per expert):
  * bit-identical to rf_moe_gemm_mxfp4 with coalesced pair-plane loads across rows. */

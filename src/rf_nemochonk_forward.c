@@ -42,7 +42,7 @@ enum {
     IDX_DIM = RF_NEMOCHONK_INDEXER_DIM,
     IDX_Q = IDX_HEADS * IDX_DIM,
     IDX_TOP_K = RF_NEMOCHONK_INDEXER_TOP_K,
-    DSA_CHUNK = 64,                         /* tokens per DSA prefill chunk (WMMA) */
+    DSA_CHUNK = 160,                        /* tokens per DSA prefill chunk (4 x 40 WGPs) */
     DSA_BATCH_CHUNK = 16,                   /* tokens per non-flash DSA chunk (uses s->scores) */
     MTP_LAYER = RF_NEMOCHONK_LAYERS,        /* the drafter's block, for the traces */
     MTP_FRONTIER_MAX = 2,                   /* max Tree-MTP frontier nodes per batched level */
@@ -117,6 +117,7 @@ struct scratch {
     float *ff;                    /* UP_ROWS: the experts' up, or a dense FFN's */
     float *rounded;               /* ROUNDED_MAX */
     uint16_t *x16;                /* a GEMM's input as f16, ROUNDED_MAX */
+    uint16_t *lat16;              /* f16 latent inputs for fused MoE prefill, LATENT */
     float *logits;                /* VOCAB, for RF_BATCH_MAX tokens */
     int32_t *argmax;              /* RF_BATCH_MAX */
     void *screen_scratch;         /* RaBitQ LM-head screen scratch (when m->has_screen) */
@@ -508,26 +509,45 @@ static void attention_sparse(struct rf_nemochonk_forward *f, const struct rf_nem
                              int layer)
 {
     struct scratch *s = &f->s;
-    float *idx_q_in = s->mixed;
-    float *idx_q = idx_q_in + (size_t)f->n * HIDDEN;
-    LAUNCH(f, rf_layer_norm(s->x, y->index_q_norm, y->index_q_bias, f->n, HIDDEN, f->m->norm_eps,
-                            idx_q_in, nullptr, f->stream));
-    product(f, &y->index_q, idx_q_in, idx_q);
-    const float idx_scale = 1.0f / sqrtf((float)IDX_Q);
     const bool wmma = flash_attention(f);
+    uint32_t sparse_from = 0;
+    if (wmma && f->o.trace == nullptr && f->sq->position < IDX_TOP_K) {
+        /* Positions < IDX_TOP_K attend to all prior positions: fast dense flash attention. */
+        sparse_from = IDX_TOP_K - f->sq->position;
+        if (sparse_from > f->n) {
+            sparse_from = f->n;
+        }
+        LAUNCH(f, rf_nemochonk_attention_prefill(s->qkv, st->k, st->v, f->sq->position + 1,
+                                                 RF_NEMOCHONK_HEADS, RF_NEMOCHONK_HEAD_DIM,
+                                                 sparse_from, scale, s->inner, f->stream));
+    }
+    const uint32_t sparse_n = f->n - sparse_from;
+    if (sparse_n == 0) {
+        return;
+    }
+    float *idx_q_in = s->mixed;
+    float *idx_q = idx_q_in + (size_t)sparse_n * HIDDEN;
+    LAUNCH(f, rf_layer_norm(s->x + (size_t)sparse_from * HIDDEN, y->index_q_norm, y->index_q_bias,
+                            sparse_n, HIDDEN, f->m->norm_eps, idx_q_in, nullptr, f->stream));
+    const uint32_t saved_n = f->n;
+    f->n = sparse_n;
+    product(f, &y->index_q, idx_q_in, idx_q);
+    f->n = saved_n;
+    const float idx_scale = 1.0f / sqrtf((float)IDX_Q);
     const uint32_t chunk = wmma ? DSA_CHUNK : DSA_BATCH_CHUNK;
-    for (uint32_t t0 = 0; t0 < f->n; t0 += chunk) {
-        const uint32_t n = f->n - t0 < chunk ? f->n - t0 : chunk;
+    for (uint32_t off = 0; off < sparse_n; off += chunk) {
+        const uint32_t t0 = sparse_from + off;
+        const uint32_t n = sparse_n - off < chunk ? sparse_n - off : chunk;
         const uint32_t p0 = f->sq->position + 1 + t0;
         const size_t stride = (size_t)p0 + n - 1;
         if (wmma) {
             LAUNCH(f, rf_nemochonk_indexer_score_prefill(
-                          idx_q + (size_t)t0 * IDX_Q, st->idx_k, idx_w + (size_t)t0 * IDX_HEADS, p0,
-                          IDX_HEADS, IDX_DIM, n, idx_scale, stride, s->idx_scores, f->stream));
+                          idx_q + (size_t)off * IDX_Q, st->idx_k, idx_w + (size_t)t0 * IDX_HEADS,
+                          p0, IDX_HEADS, IDX_DIM, n, idx_scale, stride, s->idx_scores, f->stream));
         } else {
             LAUNCH(f, rf_nemochonk_indexer_score(
-                          idx_q + (size_t)t0 * IDX_Q, st->idx_k, idx_w + (size_t)t0 * IDX_HEADS, p0,
-                          IDX_HEADS, IDX_DIM, n, idx_scale, stride, s->idx_scores, f->stream));
+                          idx_q + (size_t)off * IDX_Q, st->idx_k, idx_w + (size_t)t0 * IDX_HEADS,
+                          p0, IDX_HEADS, IDX_DIM, n, idx_scale, stride, s->idx_scores, f->stream));
         }
         trace(f, "indexer_score", layer, s->idx_scores, stride, n);
         LAUNCH(f, rf_nemochonk_indexer_select(s->idx_scores, p0, IDX_TOP_K, n, stride,
@@ -699,6 +719,29 @@ static void experts_gemm(struct rf_nemochonk_forward *f, const struct rf_nemocho
     const uint32_t most = RF_MOE_SORT_MAX_PICKS / USED;
     const size_t up_stride = (size_t)ff * rf_qtype_row_bytes(RF_MXFP4, latent);
     const size_t down_stride = (size_t)latent * rf_qtype_row_bytes(RF_MXFP4, ff);
+    if (f->o.trace == nullptr) {
+        /* Fused path: up_exps + clamped ReLU^2 -> f16 directly into s->x16, then down_exps. */
+        for (uint32_t t0 = 0; t0 < f->n; t0 += most) {
+            const uint32_t n = f->n - t0 < most ? f->n - t0 : most;
+            sort_chunk(f, t0, n);
+            LAUNCH(f, rf_to_f16(s->latent + (size_t)t0 * latent, latent, n, latent, s->lat16,
+                                latent, f->stream));
+            LAUNCH(f, rf_moe_gemm_mxfp4_relu2_f16(y->up_exps.data, up_stride, ff, latent, s->sorted,
+                                                  n * USED, USED, s->lat16, RF_NEMOCHONK_RELU_CLAMP,
+                                                  s->x16, f->stream));
+            if (y->down_exps_paired) {
+                LAUNCH(f,
+                       rf_moe_gemm_mxfp4_paired(y->down_exps.data, down_stride, latent, ff,
+                                                s->sorted, n * USED, s->x16, s->picked, f->stream));
+            } else {
+                LAUNCH(f, rf_moe_gemm_mxfp4(y->down_exps.data, down_stride, latent, ff, s->sorted,
+                                            n * USED, 1, s->x16, s->picked, f->stream));
+            }
+            LAUNCH(f, rf_moe_weighted_sum(s->picked, s->weights + (size_t)t0 * USED, USED, latent,
+                                          n, s->routed + (size_t)t0 * latent, f->stream));
+        }
+        return;
+    }
     for (uint32_t t0 = 0; t0 < f->n; t0 += most) {
         const uint32_t n = f->n - t0 < most ? f->n - t0 : most;
         sort_chunk(f, t0, n);
@@ -3044,11 +3087,17 @@ static void lay_out_scratch(struct rf_nemochonk_forward *f, struct carve *c)
         take(c, (tokens < chunk ? tokens : chunk) * USED * RF_NEMOCHONK_LATENT, sizeof(float));
     s->sorted = take(c, 1, sizeof(struct rf_moe_sorted));
     s->groups = take(c, 1, sizeof(struct rf_moe_groups));
-    s->ff = take(c, tokens * UP_ROWS, sizeof(float));
+    const size_t ff_elems = f->o.trace != nullptr
+                                ? tokens * UP_ROWS
+                                : (tokens * RF_NEMOCHONK_DENSE_FF > (size_t)RF_BATCH_MAX * UP_ROWS
+                                       ? tokens * RF_NEMOCHONK_DENSE_FF
+                                       : (size_t)RF_BATCH_MAX * UP_ROWS);
+    s->ff = take(c, ff_elems, sizeof(float));
     if (f->o.llama_rounding) {
         s->rounded = take(c, tokens * ROUNDED_MAX, sizeof(float));
     }
-    s->x16 = take(c, tokens * ROUNDED_MAX, sizeof(uint16_t));
+    s->x16 = take(c, (tokens < chunk ? tokens : chunk) * ROUNDED_MAX, sizeof(uint16_t));
+    s->lat16 = take(c, (tokens < chunk ? tokens : chunk) * RF_NEMOCHONK_LATENT, sizeof(uint16_t));
     s->logits = take(c, (size_t)RF_BATCH_MAX * RF_NEMOCHONK_VOCAB, sizeof(float));
     s->argmax = take(c, RF_BATCH_MAX, sizeof(int32_t));
     if (f->m->has_screen) {

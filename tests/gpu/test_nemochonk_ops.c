@@ -3077,6 +3077,56 @@ RF_TEST(mxfp4_paired_sparse_down_matches_raw_and_is_batch_invariant)
         rf_moe_gemm_mxfp4(d_raw, stride, ROWS, K, d_sorted, PICKS, 1, d_x16, d_gemm_raw, nullptr)));
     RF_CHECK(same_bytes(d_gemm_paired, d_gemm_raw, bytes));
 
+    /* 3b) Fused up + clamped ReLU^2 -> f16 matches separate rf_moe_gemm_mxfp4 + relu2 + to_f16 */
+    uint16_t *d_fused16 = upload(nullptr, (size_t)PICKS * ROWS * sizeof(uint16_t));
+    uint16_t *d_ref16 = upload(nullptr, (size_t)PICKS * ROWS * sizeof(uint16_t));
+    RF_REQUIRE(RF_HIP_CHECK(rf_moe_gemm_mxfp4_relu2_f16(d_raw, stride, ROWS, K, d_sorted, PICKS, 1,
+                                                        d_x16, 16.0f, d_fused16, nullptr)));
+    RF_REQUIRE(RF_HIP_CHECK(rf_nemochonk_relu2(d_gemm_raw, PICKS * ROWS, 16.0f, nullptr)));
+    RF_REQUIRE(RF_HIP_CHECK(rf_to_f16(d_gemm_raw, ROWS, PICKS, ROWS, d_ref16, ROWS, nullptr)));
+    RF_CHECK(same_bytes(d_fused16, d_ref16, (size_t)PICKS * ROWS * sizeof(uint16_t)));
+    expect_invalid(rf_moe_gemm_mxfp4_relu2_f16(d_raw, stride, ROWS, 64, d_sorted, PICKS, 1, d_x16,
+                                               16.0f, d_fused16, nullptr));
+    expect_invalid(rf_moe_gemm_mxfp4_relu2_f16(d_raw, stride, ROWS, K, d_sorted, PICKS, 1, d_x16,
+                                               0.0f, d_fused16, nullptr));
+    release(d_ref16);
+    release(d_fused16);
+
+    /* 3c) Multi-tile rf_moe_sort (> 16384 picks) preserves exact per-expert pick order */
+    enum : uint32_t {
+        BIG_PICKS = 20480,
+        BIG_EXPERTS = 512
+    };
+    int32_t *big_ids = zalloc((size_t)BIG_PICKS * sizeof(int32_t));
+    uint64_t bseed = 9401;
+    for (uint32_t i = 0; i < BIG_PICKS; i++) {
+        big_ids[i] = (int32_t)(splitmix64(&bseed) % BIG_EXPERTS);
+    }
+    int32_t *d_big_ids = upload(big_ids, (size_t)BIG_PICKS * sizeof(int32_t));
+    struct rf_moe_sorted *h_big = zalloc(sizeof *h_big);
+    RF_REQUIRE(RF_HIP_CHECK(rf_moe_sort(d_big_ids, BIG_PICKS, BIG_EXPERTS, d_sorted, nullptr)));
+    if (download(h_big, d_sorted, sizeof *h_big)) {
+        uint32_t seen = 0;
+        for (uint32_t ti = 0; ti < h_big->n_tiles; ti++) {
+            const uint32_t ex = h_big->tile_expert[ti];
+            const uint32_t st = h_big->tile_start[ti];
+            const uint32_t cnt = h_big->tile_count[ti];
+            RF_CHECK(ex < BIG_EXPERTS && cnt > 0 && cnt <= RF_MOE_TILE);
+            for (uint32_t j = 0; j < cnt; j++) {
+                const uint32_t p = h_big->pick[st + j];
+                RF_CHECK(p < BIG_PICKS && big_ids[p] == (int32_t)ex);
+                if (j > 0) {
+                    RF_CHECK(h_big->pick[st + j - 1u] < p);
+                }
+            }
+            seen += cnt;
+        }
+        RF_CHECK_UINT_EQ(seen, BIG_PICKS);
+    }
+    free(h_big);
+    release(d_big_ids);
+    free(big_ids);
+
     /* 4) Invalid argument checks */
     expect_invalid(rf_nemochonk_mxfp4_pair_repack(d_raw, d_raw, EXPERTS, ROWS, K, nullptr));
     expect_invalid(rf_nemochonk_mxfp4_pair_repack(d_raw, d_paired, EXPERTS, 64, K, nullptr));

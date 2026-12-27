@@ -9,7 +9,6 @@
 
 #include <hip/hip_runtime.h>
 
-#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -476,8 +475,33 @@ __global__ __launch_bounds__(sign_threads) void shortlist_topk_kernel(
 uint32_t shortlist_k_per_chunk(uint32_t rows)
 {
     const uint32_t chunks = groups_for(rows, sign_chunk_rows);
-    const uint32_t cap = std::min(RF_NEMOCHONK_SIGN_SHORTLIST_MAX / chunks, 64U);
-    return std::max(1U, std::min(cap, rows / chunks));
+    const uint32_t cap = RF_NEMOCHONK_SIGN_SHORTLIST_MAX / chunks < 64U
+                             ? RF_NEMOCHONK_SIGN_SHORTLIST_MAX / chunks
+                             : 64U;
+    const uint32_t per = cap < rows / chunks ? cap : rows / chunks;
+    return per > 1U ? per : 1U;
+}
+
+struct col_energy {
+    int32_t col;
+    float energy;
+};
+
+int cmp_energy_desc(const void *pa, const void *pb)
+{
+    const auto *a = static_cast<const col_energy *>(pa);
+    const auto *b = static_cast<const col_energy *>(pb);
+    if (a->energy != b->energy) {
+        return a->energy < b->energy ? 1 : -1;
+    }
+    return (a->col > b->col) - (a->col < b->col);
+}
+
+int cmp_int32_asc(const void *pa, const void *pb)
+{
+    const int32_t a = *static_cast<const int32_t *>(pa);
+    const int32_t b = *static_cast<const int32_t *>(pb);
+    return (a > b) - (a < b);
 }
 
 } // namespace
@@ -517,10 +541,7 @@ extern "C" hipError_t rf_nemochonk_sign_head_build(enum rf_qtype type, const uin
     }
     err = hipGetLastError();
     auto *energy = static_cast<float *>(std::malloc(static_cast<size_t>(k) * sizeof(float)));
-    auto *order = static_cast<int32_t *>(std::malloc(static_cast<size_t>(k) * sizeof(int32_t)));
-    if (energy == nullptr || order == nullptr) {
-        std::free(order);
-        std::free(energy);
+    if (energy == nullptr) {
         (void)hipFree(d_energy);
         return hipErrorOutOfMemory;
     }
@@ -533,23 +554,29 @@ extern "C" hipError_t rf_nemochonk_sign_head_build(enum rf_qtype type, const uin
     }
     (void)hipFree(d_energy);
     if (err != hipSuccess) {
-        std::free(order);
         std::free(energy);
         return err;
     }
 
-    for (uint32_t i = 0; i < k; i++) {
-        order[i] = static_cast<int32_t>(i);
+    auto *items =
+        static_cast<col_energy *>(std::malloc(static_cast<size_t>(k) * sizeof(col_energy)));
+    auto *order =
+        static_cast<int32_t *>(std::malloc(static_cast<size_t>(sign_dims) * sizeof(int32_t)));
+    if (items == nullptr || order == nullptr) {
+        std::free(order);
+        std::free(items);
+        std::free(energy);
+        return hipErrorOutOfMemory;
     }
-    std::partial_sort(order, order + static_cast<std::ptrdiff_t>(sign_dims),
-                      order + static_cast<std::ptrdiff_t>(k), [&](int32_t a, int32_t b) {
-                          if (energy[static_cast<size_t>(a)] != energy[static_cast<size_t>(b)]) {
-                              return energy[static_cast<size_t>(a)] >
-                                     energy[static_cast<size_t>(b)];
-                          }
-                          return a < b;
-                      });
-    std::sort(order, order + static_cast<std::ptrdiff_t>(sign_dims));
+    for (uint32_t i = 0; i < k; i++) {
+        items[i] = {static_cast<int32_t>(i), energy[i]};
+    }
+    std::qsort(items, k, sizeof *items, cmp_energy_desc);
+    for (uint32_t i = 0; i < sign_dims; i++) {
+        order[i] = items[i].col;
+    }
+    std::free(items);
+    std::qsort(order, sign_dims, sizeof *order, cmp_int32_asc);
     err = hipMemcpyAsync(d_dims, order, static_cast<size_t>(sign_dims) * sizeof(int32_t),
                          hipMemcpyHostToDevice, stream);
     if (err == hipSuccess) {
