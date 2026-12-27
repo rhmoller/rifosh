@@ -550,6 +550,66 @@ static void build_col_down(struct rf_loader *l, struct rf_nemochonk_layer *layer
     *device = buf;
 }
 
+static bool up_screen_eligible(const struct rf_nemochonk_layer *y)
+{
+    return y->ffn == RF_NEMOCHONK_FFN_MOE && y->up_exps.type == RF_MXFP4 &&
+           y->up_exps.rows == RF_NEMOCHONK_EXPERT_FF && y->up_exps.k == RF_NEMOCHONK_LATENT;
+}
+
+static void build_up_screen(const struct rf_loader *l, struct rf_nemochonk_model *m)
+{
+    if (!l->ok) {
+        return;
+    }
+    const size_t layer_bytes =
+        rf_nemochonk_up_screen_bytes(RF_NEMOCHONK_EXPERTS, RF_NEMOCHONK_EXPERT_FF);
+    const size_t aligned = (layer_bytes + 255u) & ~(size_t)255u;
+    size_t total = 0;
+    for (uint32_t i = 0; i < RF_NEMOCHONK_LAYERS; i++) {
+        if (up_screen_eligible(&m->layers[i])) {
+            total += aligned;
+        }
+    }
+    if (total == 0) {
+        return;
+    }
+    size_t free_mem = 0;
+    size_t total_mem = 0;
+    /* Keep >= 8 GiB headroom for KV cache, scratch, and drafter before allocating ~10.9 GiB. */
+    const size_t headroom = (size_t)8u << 30;
+    if (!RF_HIP_CHECK(hipMemGetInfo(&free_mem, &total_mem)) || free_mem < total + headroom) {
+        return;
+    }
+    void *buf = nullptr;
+    if (!RF_HIP_CHECK(hipMalloc(&buf, total))) {
+        return;
+    }
+    const size_t expert_stride =
+        (size_t)RF_NEMOCHONK_EXPERT_FF * rf_qtype_row_bytes(RF_MXFP4, RF_NEMOCHONK_LATENT);
+    size_t off = 0;
+    bool ok = true;
+    for (uint32_t i = 0; i < RF_NEMOCHONK_LAYERS && ok; i++) {
+        struct rf_nemochonk_layer *y = &m->layers[i];
+        if (!up_screen_eligible(y)) {
+            continue;
+        }
+        ok = RF_HIP_CHECK(rf_nemochonk_up_screen_build(
+            y->up_exps.data, expert_stride, RF_NEMOCHONK_EXPERTS, RF_NEMOCHONK_EXPERT_FF,
+            RF_NEMOCHONK_LATENT, (uint8_t *)buf + off, &y->up_screen, nullptr));
+        off += aligned;
+    }
+    ok = ok && RF_HIP_CHECK(hipDeviceSynchronize());
+    if (!ok) {
+        for (uint32_t i = 0; i < RF_NEMOCHONK_LAYERS; i++) {
+            m->layers[i].up_screen = (struct rf_nemochonk_up_screen){0};
+        }
+        (void)RF_HIP_CHECK(hipFree(buf));
+        return;
+    }
+    m->up_screen_device = buf;
+    m->has_up_screen = true;
+}
+
 static void build_mtp_sign_head(const struct rf_loader *l, const struct rf_nemochonk_model *m,
                                 struct rf_nemochonk_mtp *d)
 {
@@ -668,6 +728,7 @@ bool rf_nemochonk_load(const char *path, struct rf_nemochonk_model **out, char *
         build_screen(&l, m);
         build_col_down(&l, m->layers, RF_NEMOCHONK_LAYERS, &m->col_device);
         repack_down_exps(&l, m->layers, RF_NEMOCHONK_LAYERS);
+        build_up_screen(&l, m);
     }
     m->device = l.device;
     if (!l.ok) {
@@ -686,6 +747,9 @@ void rf_nemochonk_free(struct rf_nemochonk_model *model)
     free_mtp(model);
     rf_nemochonk_dflash_free(model->dflash);
     model->dflash = nullptr;
+    if (model->up_screen_device != nullptr) {
+        (void)RF_HIP_CHECK(hipFree(model->up_screen_device));
+    }
     if (model->col_device != nullptr) {
         (void)RF_HIP_CHECK(hipFree(model->col_device));
     }

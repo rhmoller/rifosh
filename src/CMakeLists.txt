@@ -116,8 +116,9 @@ if(RIFOSH_HIP)
         kernels/nemochonk_attention.hip
         kernels/nemochonk_dflash.hip
         kernels/nemochonk_screen.hip
-    kernels/nemochonk_sparse.hip
-    kernels/nemochonk_draft_head.hip
+        kernels/nemochonk_sparse.hip
+        kernels/nemochonk_draft_head.hip
+        kernels/nemochonk_up_screen.hip
         kernels/muse_ops.hip
         kernels/muse_attention.hip
         kernels/vision_attention.hip

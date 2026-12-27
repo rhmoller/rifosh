@@ -397,22 +397,18 @@ gaps when serving local coding agents:
 
 ## Beyond the dense roofline: algorithmic optimization ventures (2026-12-27)
 
-After the 2026-12-27 NemoChonk roofline pass ([entry](2026-12-27-nemochonk-roofline.md)),
-`MXFP4_MOE-Q4K` reads ~3.5 GB/tok (`16.8 ms/tok`, `59.5 tok/s` plain; `75–106 tok/s` Tree-MTP).
-Remaining per-token DRAM bytes are dominated by dense `up_exps` (~1.2–1.3 GB), dense
-attention/GDP/shared-up projections (~1.2–1.4 GB), dense `Q4_K` `down_shexp` (~0.35 GB), and
-expert-union explosion during `T=5` speculative verification (~42–48 distinct experts vs 10 at
-`T=1`). Strix Halo's 59 TFLOPS FP16 WMMA compute stays ~95% idle during decode. The highest-ROI
-unexplored algorithmic directions trade cheap compute or layout structure for fewer DRAM bytes:
+After the 2026-12-27 NemoChonk roofline + `up_exps` screening passes
+([roofline](2026-12-27-nemochonk-roofline.md), [up-screen](2026-12-27-nemochonk-up-screen.md)),
+`MXFP4_MOE-Q4K` runs at `64.2 tok/s` plain (`15.6 ms/tok`) and `75–116.6 tok/s` Tree-MTP.
+Remaining per-token DRAM bytes are dominated by dense attention/GDP/shared-up projections
+(~1.2–1.4 GB), remaining screened `up_exps` (~0.7 GB), dense `Q4_K` `down_shexp` (~0.35 GB), and
+expert-union fanout during `T=5` speculative verification. Strix Halo's 59 TFLOPS FP16 WMMA
+compute stays ~95% idle during decode. Remaining unexplored algorithmic directions:
 
-- **Pre-ReLU² screening on `up_exps` and `up_shexp`** *(targets the #1 remaining dense consumer)*:
-  `ReLU²(w · x) = 0` whenever `w · x <= 0`, so `~88%` of `up_exps` / `up_shexp` rows are
-  currently read at full width only to be zeroed immediately. A 1-bit rotated or top-energy-column
-  sign screen (analogous to RaBitQ on the LM head, testing `w · x > 0` instead of
-  `w · x >= peak + margin`) or a 2-stage energy-sorted K-split could skip 65–80% of `up` reads
-  (`~1.0 + 0.20 * 4.25 ≈ 1.85` effective bpw on MXFP4 `up_exps`, potentially `70–75+ tok/s`
-  plain). Needs a perplexity vs. skip-rate sweep first because `K = 1024` on `up_exps` gives a
-  looser analytical bound than `K = 3072` on the LM head. **Not tried.**
+- ~~**Pre-ReLU² screening on `up_exps` and `up_shexp`**~~: **Done for `up_exps`**
+  (`59.5 → 64.2 tok/s` plain, `105.7 → 116.6 tok/s` Tree-MTP verbatim edit, `mean KL = 0.0046`,
+  0-ULP batch-invariant; `up_shexp` measured at `52.3% <= 0` and `dense_up` bounded at `< 0.15 ms`,
+  both skipped). ([entry](2026-12-27-nemochonk-up-screen.md))
 - **Native 4-bit column-major / pair-plane `down_shexp` (`Q4_K` or `MXFP4`)**:
   repacking `down_shexp` without the `4.5 → 8.5` bpw `ColQ8` expansion unlocks 85–90% ReLU²
   sparsity across all shared-expert `down` layers (~4–7% plain decode win, lossless). **Not tried.**

@@ -922,6 +922,16 @@ launches a token), is kept in [the entry](2026-12-11-architecture-leftovers.md#4
   tok/s`** (byte-exact vs plain), sampled code `T=0.7` **`57.3 → 74.1 tok/s`** (`+29.2%`), and
   sampled prose `T=1.0` **`54.6 → 75.0 tok/s`** (`+37.3%`).
   [Entry](2026-12-27-nemochonk-roofline.md).
+- **NemoChonk Nano pre-ReLU² RaBitQ `up_exps` screening** (`src/kernels/nemochonk_up_screen.hip`):
+  1+2-bit Walsh-Hadamard (`3 × 256`) rotated sketch over all 28 routed MXFP4 `up_exps` layers
+  (`10.94 GiB` with 8 GiB VRAM headroom guard, `z1=z2=1.2, tau=0.25`, `mean KL = 0.0046`, 0-ULP
+  batch-invariant across `T=1..8`, zero-LDS Pass 2, 0 VGPR scratch). Lifted `MXFP4_MOE-Q4K`
+  plain decode **`59.5 → 64.2 tok/s`** (`+7.9%`; `57.9 → 62.3` at 8k; stock `Q8_0`
+  `44.4 → 47.1 tok/s`), Tree-MTP greedy verbatim edit **`105.7 → 116.6 tok/s`** (`24.9 ms/pass`),
+  greedy quicksort **`85.3 → 86.9 tok/s`** (byte-exact vs plain), and sampled code `T=0.7`
+  **`74.1 → 76.2 tok/s`**. True post-attention probing ruled out `up_shexp` (`52.3% <= 0`, too
+  dense) and `dense_up` (`< 0.15 ms/tok` max on Q4_K).
+  [Entry](2026-12-27-nemochonk-up-screen.md).
 
 ## Next
 

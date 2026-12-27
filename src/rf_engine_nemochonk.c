@@ -101,6 +101,7 @@ static bool open_model(struct rf_engine *e, char *error, size_t error_size)
         .draft_vocab = full_mtp_vocab ? RF_NEMOCHONK_VOCAB : RF_NEMOCHONK_SPEC_VOCAB,
         .draft_context = full_mtp_vocab ? 0 : RF_NEMOCHONK_SPEC_CONTEXT,
         .draft_shortlist = full_mtp_vocab,
+        .up_screen = n->m->has_up_screen,
         .sequences = e->o.sequences};
     if (!rf_nemochonk_forward_create(n->m, &fo, &n->f)) {
         return rf_engine_fail(error, error_size, "cannot set up the forward pass");

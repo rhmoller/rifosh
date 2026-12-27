@@ -110,9 +110,10 @@ struct rf_nemochonk_layer {
     const uint16_t *router_bf16; /* BF16 copy of router when all F32 values are exact BF16 */
     const float *router_bias;    /* EXPERTS */
     struct rf_weight latent_down, latent_up;
-    const float *routed_norm;            /* LATENT */
-    struct rf_weight up_exps, down_exps; /* MXFP4, per expert */
-    bool down_exps_paired;               /* down_exps repacked in-place to pair-plane MXFP4 */
+    const float *routed_norm;                /* LATENT */
+    struct rf_weight up_exps, down_exps;     /* MXFP4, per expert */
+    struct rf_nemochonk_up_screen up_screen; /* RaBitQ 1+2-bit pre-ReLU^2 screen on up_exps */
+    bool down_exps_paired;                   /* down_exps repacked in-place to pair-plane MXFP4 */
 };
 
 /* The MTP drafter's own tensors, on the device; its file's token_embd and output are the
@@ -152,7 +153,9 @@ struct rf_nemochonk_model {
     void *screen_device;           /* RaBitQ rotated LM-head screen table (null if unsupported) */
     struct rf_nemochonk_screen screen;
     bool has_screen;
-    void *col_device; /* column-major Q8_0 dense_down + down_shexp across layers */
+    void *col_device;       /* column-major Q8_0 dense_down + down_shexp across layers */
+    void *up_screen_device; /* RaBitQ 1+2-bit up_exps screen tables across MoE layers */
+    bool has_up_screen;
     struct rf_nemochonk_layer layers[RF_NEMOCHONK_LAYERS];
     struct rf_nemochonk_mtp *mtp;       /* rf_nemochonk_load_drafter's (MTP GGUF), or null */
     struct rf_nemochonk_dflash *dflash; /* rf_nemochonk_load_drafter's (DFlash2), or null */

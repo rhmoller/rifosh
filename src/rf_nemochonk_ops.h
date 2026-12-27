@@ -578,6 +578,68 @@ rf_nemochonk_sign_shortlist_head(enum rf_qtype type, const uint8_t *weights,
                                  uint32_t out_rows, uint32_t top_k, void *scratch, int32_t *out_ids,
                                  float *out_vals, hipStream_t stream);
 
+/*
+ * RaBitQ 1+2-bit Walsh-Hadamard pre-ReLU^2 screen for NemoChonk's MXFP4 routed up_exps
+ * (k == 768, rows a multiple of 256). Pass 1 evaluates a 1-bit rotated sketch over all rows,
+ * Pass 2 refines surviving rows with a 2-bit code and evaluates exact MXFP4 + clamped ReLU^2
+ * only on rows whose upper bound exceeds `tau`. Bit-identical across T = 1..RF_BATCH_MAX.
+ */
+struct rf_nemochonk_up_screen {
+    const uint32_t *first;  /* [experts][rows/256][6][256][4] 1-bit WHT codes */
+    const uint32_t *second; /* [experts][rows][24] 2-bit WHT refinement codes */
+    const uint16_t *scales; /* [experts][rows][4] f16 (f1, f2, e1, e2) */
+    uint32_t experts;
+    uint32_t rows;
+    uint32_t k;
+};
+
+struct rf_nemochonk_up_screen_args {
+    const uint8_t *raw;
+    size_t expert_stride;
+    const struct rf_nemochonk_up_screen *screen;
+    const float *x; /* [tokens][768] */
+    uint32_t tokens;
+    uint32_t n_used;
+    float z1;
+    float z2;
+    float tau;
+    float relu_limit;
+    void *scratch;
+    float *y; /* [tokens * n_used][rows] */
+};
+
+static inline size_t rf_nemochonk_up_screen_bytes(uint32_t experts, uint32_t rows)
+{
+    const size_t n = experts;
+    const size_t r = rows;
+    const size_t align_mask = 255u;
+    const size_t plane_bytes = (n * r * 24u * sizeof(uint32_t) + align_mask) & ~align_mask;
+    const size_t scale_bytes = (n * r * 4u * sizeof(uint16_t) + align_mask) & ~align_mask;
+    return 2u * plane_bytes + scale_bytes;
+}
+
+static inline size_t rf_nemochonk_up_screen_scratch_bytes(uint32_t max_picks, uint32_t rows)
+{
+    const size_t picks = max_picks;
+    const size_t r = rows;
+    const size_t header = 8192u;
+    return header + picks * r * 16u;
+}
+
+[[nodiscard]] hipError_t rf_nemochonk_up_screen_build(const uint8_t *raw, size_t expert_stride,
+                                                      uint32_t experts, uint32_t rows, uint32_t k,
+                                                      void *storage,
+                                                      struct rf_nemochonk_up_screen *out,
+                                                      hipStream_t stream);
+
+[[nodiscard]] hipError_t
+rf_nemochonk_moe_up_screened(const struct rf_nemochonk_up_screen_args *args, const int32_t *ids,
+                             hipStream_t stream);
+
+[[nodiscard]] hipError_t
+rf_nemochonk_moe_up_screened_grouped(const struct rf_nemochonk_up_screen_args *args,
+                                     const struct rf_moe_groups *groups, hipStream_t stream);
+
 #ifdef __cplusplus
 }
 #endif

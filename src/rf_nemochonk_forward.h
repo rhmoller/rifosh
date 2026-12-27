@@ -55,6 +55,9 @@ struct rf_nemochonk_forward_options {
      * when drafting with MTP (requires draft_vocab == RF_NEMOCHONK_VOCAB and draft_context == 0).
      */
     bool draft_shortlist;
+    /* Use the RaBitQ 1+2-bit Walsh-Hadamard pre-ReLU^2 screen on routed MXFP4 up_exps during
+     * decode and speculative verify (T = 1..RF_BATCH_MAX) when built on model load. */
+    bool up_screen;
     /* Independent conversations (each its KV caches, states and snapshots); 0 means 1.
      * Weights, scratch and stream are shared. */
     uint32_t sequences;

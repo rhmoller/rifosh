@@ -3303,3 +3303,169 @@ RF_TEST(sign_shortlist_head_finds_exact_top_candidates_q6_k_and_q8_0)
     release(d_q8);
     release(d_q6);
 }
+
+static void check_up_screen_errors(const float *got, const float *want, size_t n_el,
+                                   bool require_exact)
+{
+    double *want_d = calloc(n_el, sizeof *want_d);
+    if (want_d == nullptr) {
+        RF_CHECK(false);
+        return;
+    }
+    double sq = 0.0;
+    size_t nonzero = 0;
+    size_t zeroed = 0;
+    for (size_t i = 0; i < n_el; i++) {
+        want_d[i] = (double)want[i];
+        sq += want_d[i] * want_d[i];
+        if (got[i] != 0.0f) {
+            nonzero++;
+        } else {
+            zeroed++;
+        }
+    }
+    const double rms = sqrt(sq / (double)n_el);
+    const double scale = rms > 1.0 ? rms : 1.0;
+    if (require_exact) {
+        const double err = worst_error(got, want_d, n_el, scale);
+        RF_CHECK(err < 1e-5);
+    } else {
+        double worst_nz = 0.0;
+        for (size_t i = 0; i < n_el; i++) {
+            if (got[i] != 0.0f) {
+                const double e = fabs((double)got[i] - want_d[i]) / scale;
+                worst_nz = e > worst_nz ? e : worst_nz;
+            }
+        }
+        RF_CHECK(nonzero > 0 && zeroed > 0);
+        RF_CHECK(worst_nz < 1e-5);
+    }
+    free(want_d);
+}
+
+RF_TEST(up_screen_matches_exact_and_is_batch_invariant)
+{
+    require_gpu();
+    enum : uint32_t {
+        EXPERTS = 6,
+        ROWS = 512,
+        K = 768,
+        TOKENS = 5,
+        N_USED = 4,
+        PICKS = TOKENS * N_USED,
+    };
+    const size_t stride = (size_t)ROWS * (K / 32u) * 17u;
+    uint8_t *d_raw = random_mxfp4(EXPERTS, ROWS, K, 9501);
+    void *d_table = upload(nullptr, rf_nemochonk_up_screen_bytes(EXPERTS, ROWS));
+    void *d_scratch = upload(nullptr, rf_nemochonk_up_screen_scratch_bytes(PICKS, ROWS));
+    struct rf_nemochonk_up_screen screen = {0};
+    RF_REQUIRE(RF_HIP_CHECK(
+        rf_nemochonk_up_screen_build(d_raw, stride, EXPERTS, ROWS, K, d_table, &screen, nullptr)));
+
+    float *x = zalloc((size_t)TOKENS * K * sizeof(float));
+    fill(x, (size_t)TOKENS * K, 9502, 0.5f);
+    float *d_x = upload(x, (size_t)TOKENS * K * sizeof(float));
+
+    /* Distinct group sizes across 5 tokens x 4 picks (expert 5 unused). */
+    const int32_t h_ids[PICKS] = {
+        0, 1, 2, 3, /* tok 0 */
+        1, 2, 3, 4, /* tok 1 */
+        2, 3, 4, 0, /* tok 2 */
+        3, 4, 1, 2, /* tok 3 */
+        3, 0, 2, 4, /* tok 4 */
+    };
+    int32_t *d_ids = upload(h_ids, sizeof h_ids);
+    struct rf_moe_groups *d_groups = upload(nullptr, sizeof *d_groups);
+    RF_REQUIRE(RF_HIP_CHECK(rf_moe_group(d_ids, PICKS, d_groups, nullptr)));
+
+    const size_t n_el = (size_t)PICKS * ROWS;
+    const size_t out_bytes = n_el * sizeof(float);
+    float *d_want = upload(nullptr, out_bytes);
+    float *d_single = upload(nullptr, out_bytes);
+    float *d_grouped = upload(nullptr, out_bytes);
+    for (uint32_t t = 0; t < TOKENS; t++) {
+        RF_REQUIRE(RF_HIP_CHECK(rf_moe_matvec_mxfp4_relu2(
+            d_raw, stride, ROWS, K, d_ids + (size_t)t * N_USED, N_USED, d_x + (size_t)t * K, 0,
+            16.0f, d_want + (size_t)t * N_USED * ROWS, nullptr)));
+    }
+
+    /* 1) Exact mode (all rows pass): matches raw rf_moe_matvec_mxfp4_relu2 and is bit-identical. */
+    struct rf_nemochonk_up_screen_args args = {
+        .raw = d_raw,
+        .expert_stride = stride,
+        .screen = &screen,
+        .x = d_x,
+        .tokens = TOKENS,
+        .n_used = N_USED,
+        .z1 = 1e20f,
+        .z2 = 1e20f,
+        .tau = -1e20f,
+        .relu_limit = 16.0f,
+        .scratch = d_scratch,
+        .y = d_grouped,
+    };
+    RF_REQUIRE(RF_HIP_CHECK(rf_nemochonk_moe_up_screened_grouped(&args, d_groups, nullptr)));
+    for (uint32_t t = 0; t < TOKENS; t++) {
+        struct rf_nemochonk_up_screen_args sargs = args;
+        sargs.x = d_x + (size_t)t * K;
+        sargs.tokens = 1;
+        sargs.y = d_single + (size_t)t * N_USED * ROWS;
+        RF_REQUIRE(RF_HIP_CHECK(
+            rf_nemochonk_moe_up_screened(&sargs, d_ids + (size_t)t * N_USED, nullptr)));
+    }
+    RF_CHECK(same_bytes(d_grouped, d_single, out_bytes));
+
+    float *got = zalloc(out_bytes);
+    float *want = zalloc(out_bytes);
+    if (download(got, d_grouped, out_bytes) && download(want, d_want, out_bytes)) {
+        check_up_screen_errors(got, want, n_el, true);
+    }
+
+    /* 2) Screened mode (production thresholds): 0-ULP batch invariance + exact on survivors. */
+    args.z1 = 1.2f;
+    args.z2 = 1.2f;
+    args.tau = 0.25f;
+    RF_REQUIRE(RF_HIP_CHECK(rf_nemochonk_moe_up_screened_grouped(&args, d_groups, nullptr)));
+    for (uint32_t t = 0; t < TOKENS; t++) {
+        struct rf_nemochonk_up_screen_args sargs = args;
+        sargs.x = d_x + (size_t)t * K;
+        sargs.tokens = 1;
+        sargs.y = d_single + (size_t)t * N_USED * ROWS;
+        RF_REQUIRE(RF_HIP_CHECK(
+            rf_nemochonk_moe_up_screened(&sargs, d_ids + (size_t)t * N_USED, nullptr)));
+    }
+    RF_CHECK(same_bytes(d_grouped, d_single, out_bytes));
+    if (download(got, d_grouped, out_bytes)) {
+        check_up_screen_errors(got, want, n_el, false);
+    }
+
+    /* 3) Invalid argument checks. */
+    expect_invalid(
+        rf_nemochonk_up_screen_build(d_raw, stride, EXPERTS, 128, K, d_table, &screen, nullptr));
+    expect_invalid(
+        rf_nemochonk_up_screen_build(d_raw, stride, EXPERTS, ROWS, 512, d_table, &screen, nullptr));
+    struct rf_nemochonk_up_screen_args bad = args;
+    bad.tokens = 2;
+    expect_invalid(rf_nemochonk_moe_up_screened(&bad, d_ids, nullptr));
+    bad.tokens = 0;
+    expect_invalid(rf_nemochonk_moe_up_screened_grouped(&bad, d_groups, nullptr));
+    bad = args;
+    bad.relu_limit = 0.0f;
+    expect_invalid(rf_nemochonk_moe_up_screened_grouped(&bad, d_groups, nullptr));
+    bad = args;
+    bad.tau = NAN;
+    expect_invalid(rf_nemochonk_moe_up_screened_grouped(&bad, d_groups, nullptr));
+
+    free(want);
+    free(got);
+    release(d_grouped);
+    release(d_single);
+    release(d_want);
+    release(d_groups);
+    release(d_ids);
+    release(d_x);
+    free(x);
+    release(d_scratch);
+    release(d_table);
+    release(d_raw);
+}
