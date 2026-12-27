@@ -98,6 +98,23 @@ void rf_nemochonk_forward_free(struct rf_nemochonk_forward *f);
                                               uint32_t n, float *logits, int32_t *argmax);
 
 /*
+ * Runs a speculative tree of n tokens (1 to RF_BATCH_MAX) in topological order: parents[0] == -1
+ * (anchor at the current position) and 0 <= parents[i] < i for each draft node i > 0. Every
+ * root-to-leaf path gets the exact bits of running those tokens one at a time. Follow with
+ * rf_nemochonk_forward_keep_tree to compact the winning path into the KV cache and GDP state.
+ */
+[[nodiscard]] bool rf_nemochonk_forward_batch_tree(struct rf_nemochonk_forward *f,
+                                                   const int32_t *tokens, const int8_t *parents,
+                                                   uint32_t n, float *logits, int32_t *argmax);
+
+/*
+ * Compacts the winning root-to-leaf path[0..keep) (1 <= keep <= n, path[0] == 0) of the last
+ * rf_nemochonk_forward_batch_tree call into the sequence's KV cache, GDP state, and drafter state.
+ */
+[[nodiscard]] bool rf_nemochonk_forward_keep_tree(struct rf_nemochonk_forward *f,
+                                                  const uint32_t *path, uint32_t keep, uint32_t n);
+
+/*
  * Runs n tokens (1 to max_tokens) at the next n positions, for the last one's logits and argmax
  * (each if not null). Up to RF_BATCH_MAX tokens with a batch's bits; more on the matrix
  * instructions, unless llama_rounding: the Q8_0 products and the experts' with f16 inputs, so
@@ -121,6 +138,9 @@ void rf_nemochonk_forward_free(struct rf_nemochonk_forward *f);
 
 /* Whether f drafts (options.drafter). */
 [[nodiscard]] bool rf_nemochonk_forward_drafts(const struct rf_nemochonk_forward *f);
+
+/* Whether f drafts with the 1-layer MTP head (options.drafter and model->mtp != null). */
+[[nodiscard]] bool rf_nemochonk_forward_has_mtp(const struct rf_nemochonk_forward *f);
 
 /* The position the next token takes. */
 [[nodiscard]] uint32_t rf_nemochonk_forward_position(const struct rf_nemochonk_forward *f);
@@ -169,6 +189,20 @@ enum {
                                                      rf_uniform_fn uniform, void *rng_ctx,
                                                      int32_t *drafts, struct rf_draft_dist *dists,
                                                      uint32_t *made);
+
+/*
+ * Adaptive Tree-MTP drafting (requires rf_nemochonk_forward_has_mtp): proposes up to n draft
+ * nodes in topological order into drafts[0..*made) with parents in parents[0..*made) (relative to
+ * the full batch where node 0 is `next`), branching up to width 2 when uncertain and staying a
+ * pure linear chain when confident. When `sp` is non-null (sampled), fills dists[0..*made) with
+ * each child's sparse proposal distribution for rf_sample_verify_tree.
+ */
+[[nodiscard]] bool rf_nemochonk_forward_draft_tree(struct rf_nemochonk_forward *f, int32_t next,
+                                                   uint32_t n, float p_min,
+                                                   const struct rf_sample_params *sp,
+                                                   rf_uniform_fn uniform, void *rng_ctx,
+                                                   int32_t *drafts, int8_t *parents,
+                                                   struct rf_draft_dist *dists, uint32_t *made);
 
 /* Back to position 0, the states zeroed and the snapshots gone; after a failed call too. False
  * on a HIP error. */

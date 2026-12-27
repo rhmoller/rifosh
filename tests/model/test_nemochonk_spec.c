@@ -471,3 +471,90 @@ RF_TEST(drafting_checks_its_arguments)
     RF_CHECK(!rf_nemochonk_forward_rewind(f, 1));
     rf_nemochonk_forward_free(f);
 }
+
+/*
+ * Tree batch verification & compaction on the real model: every node in a 6-node branching tree
+ * produces bit-identical logits to running its root-to-leaf path one token at a time, and after
+ * compacting a non-contiguous winning branch (0 -> 2 -> 4), subsequent token decode matches plain
+ * single-token decode bit-for-bit.
+ */
+RF_TEST(tree_batch_and_keep_match_single_token_decode_bit_for_bit)
+{
+    enum {
+        N = 6
+    };
+    const int32_t tree_tokens[N] = {prompt[10], prompt[11], prompt[12],
+                                    prompt[13], prompt[14], prompt[15]};
+    const int8_t tree_parents[N] = {-1, 0, 0, 1, 2, 3};
+    const uint32_t win_path[3] = {0, 2, 4};
+    const int32_t follow_tok = prompt[16];
+
+    float *tree_logits = malloc((size_t)N * RF_NEMOCHONK_VOCAB * sizeof(float));
+    float *ref_logits = malloc(RF_NEMOCHONK_VOCAB * sizeof(float));
+    float *after_tree = malloc(RF_NEMOCHONK_VOCAB * sizeof(float));
+    float *after_ref = malloc(RF_NEMOCHONK_VOCAB * sizeof(float));
+    if (tree_logits == nullptr || ref_logits == nullptr || after_tree == nullptr ||
+        after_ref == nullptr) {
+        rf_test_fail(__FILE__, __LINE__, "out of memory");
+        free(after_ref);
+        free(after_tree);
+        free(ref_logits);
+        free(tree_logits);
+        return;
+    }
+
+    struct rf_nemochonk_forward *f = create(RF_BATCH_MAX, RF_NEMOCHONK_SPEC_VOCAB);
+    must(rf_nemochonk_forward_prompt(f, prompt, 10, nullptr, nullptr), "prompt");
+    must(rf_nemochonk_forward_save(f, 0), "save");
+    must(rf_nemochonk_forward_batch_tree(f, tree_tokens, tree_parents, N, tree_logits, nullptr),
+         "batch_tree");
+    RF_CHECK(!rf_nemochonk_forward_rewind(f, 1)); /* linear rewind rejected on tree batch */
+    must(rf_nemochonk_forward_keep_tree(f, win_path, 3, N), "keep_tree");
+    RF_CHECK_UINT_EQ(rf_nemochonk_forward_position(f), 13);
+    must(rf_nemochonk_forward_token(f, follow_tok, after_tree, nullptr), "follow after keep_tree");
+
+    for (uint32_t node = 0; node < N; node++) {
+        uint32_t rev[N];
+        uint32_t len = 0;
+        for (int8_t cur = (int8_t)node; cur >= 0; cur = tree_parents[(uint32_t)cur]) {
+            rev[len++] = (uint32_t)cur;
+        }
+        must(rf_nemochonk_forward_restore(f, 0), "restore");
+        for (uint32_t k = len; k-- > 0;) {
+            must(rf_nemochonk_forward_token(f, tree_tokens[rev[k]], k == 0 ? ref_logits : nullptr,
+                                            nullptr),
+                 "single path token");
+        }
+        RF_CHECK_MEM_EQ(tree_logits + (size_t)node * RF_NEMOCHONK_VOCAB, ref_logits,
+                        RF_NEMOCHONK_VOCAB * sizeof(float));
+        if (node == 4) {
+            must(rf_nemochonk_forward_token(f, follow_tok, after_ref, nullptr),
+                 "follow after single path");
+            RF_CHECK_MEM_EQ(after_tree, after_ref, RF_NEMOCHONK_VOCAB * sizeof(float));
+        }
+    }
+
+#ifndef NEMOCHONK_DFLASH
+    /* Greedy Tree-MTP speculative run matches plain single-token decode token-for-token. */
+    must(rf_nemochonk_forward_reset(f), "reset");
+    struct collected tree_out = {0};
+    (void)speculate(f, prompt, PROMPT, 32, &tree_out);
+    must(rf_nemochonk_forward_reset(f), "reset plain");
+    int32_t next = -1;
+    must(rf_nemochonk_forward_prompt(f, prompt, PROMPT, nullptr, &next), "plain prompt");
+    struct collected plain_out = {0};
+    for (uint32_t i = 0; i < 32; i++) {
+        plain_out.tokens[plain_out.n++] = next;
+        if (i + 1 < 32) {
+            must(rf_nemochonk_forward_token(f, next, nullptr, &next), "plain token");
+        }
+    }
+    same_tokens(&tree_out, &plain_out, "tree_mtp vs plain");
+#endif
+
+    rf_nemochonk_forward_free(f);
+    free(after_ref);
+    free(after_tree);
+    free(ref_logits);
+    free(tree_logits);
+}

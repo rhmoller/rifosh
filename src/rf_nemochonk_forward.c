@@ -45,6 +45,7 @@ enum {
     DSA_CHUNK = 64,                         /* tokens per DSA prefill chunk (WMMA) */
     DSA_BATCH_CHUNK = 16,                   /* tokens per non-flash DSA chunk (uses s->scores) */
     MTP_LAYER = RF_NEMOCHONK_LAYERS,        /* the drafter's block, for the traces */
+    MTP_FRONTIER_MAX = 2,                   /* max Tree-MTP frontier nodes per batched level */
     GROUP_TOKENS = RF_MOE_MAX_PICKS / USED, /* the tokens of one rf_moe_group */
     DF_LAYERS = RF_NEMOCHONK_DFLASH_LAYERS,
     DF_TARGETS = RF_NEMOCHONK_DFLASH_TARGETS,
@@ -122,6 +123,7 @@ struct scratch {
      * residual before and after the attention (HIDDEN each); its pick's probability,
      * rf_top_prob's scratch, and rf_top_k's scratch/outputs for sampled MTP drafting */
     float *eh, *resid, *resid2;
+    float *h_stage; /* MTP_FRONTIER_MAX x HIDDEN: staged parent hidden states for Tree-MTP */
     float *top_p, *top_parts;
     float *mtp_top;
     int32_t *mtp_ids;
@@ -177,7 +179,9 @@ struct sequence {
     /* the last pass, for a rewind: where it started, its tokens, and whether each token's
      * states were kept (fewer tokens than slots) and nothing ran since */
     uint32_t last_position, last_slot, last_n;
+    int8_t last_parents[RF_BATCH_MAX];
     bool rewindable;
+    bool last_is_tree;
     struct snapshot snaps[RF_NEMOCHONK_SNAPSHOTS];
     /*
      * The drafter (options.drafter): its attention cache, by position as the model's; mpos,
@@ -207,7 +211,8 @@ struct rf_nemochonk_forward {
     struct rf_nemochonk_forward_options o;
     hipStream_t stream;
     bool stream_made;
-    uint32_t n; /* the pass's tokens */
+    uint32_t n;                           /* the pass's tokens */
+    const struct rf_nemochonk_tree *tree; /* non-null during tree verify or Tree-MTP level pass */
     void *scratch_device;
     size_t scratch_bytes;
     size_t seq_bytes;
@@ -468,11 +473,19 @@ static void gdp(struct rf_nemochonk_forward *f, const struct rf_nemochonk_layer 
         {&y->gate, s->gate, RF_NEMOCHONK_SSM_INNER},
     };
     products(f, s->x, outs, sizeof outs / sizeof outs[0]);
-    LAUNCH(f, rf_nemochonk_conv(s->qkv, y->ssm_conv, ring(f, st->conv), channels, f->n, s->mixed,
-                                f->stream));
-    LAUNCH(f, rf_nemochonk_delta(s->mixed, s->gates, s->gates + SSM_ALPHA, SSM_GATES, y->ssm_dt,
-                                 y->ssm_a, RF_NEMOCHONK_SSM_HEADS, f->n, ring(f, st->delta),
-                                 s->inner, f->stream));
+    if (f->tree != nullptr) {
+        LAUNCH(f, rf_nemochonk_conv_tree(s->qkv, y->ssm_conv, ring(f, st->conv), channels, f->n,
+                                         f->tree, s->mixed, f->stream));
+        LAUNCH(f, rf_nemochonk_delta_tree(s->mixed, s->gates, s->gates + SSM_ALPHA, SSM_GATES,
+                                          y->ssm_dt, y->ssm_a, RF_NEMOCHONK_SSM_HEADS, f->n,
+                                          ring(f, st->delta), f->tree, s->inner, f->stream));
+    } else {
+        LAUNCH(f, rf_nemochonk_conv(s->qkv, y->ssm_conv, ring(f, st->conv), channels, f->n,
+                                    s->mixed, f->stream));
+        LAUNCH(f, rf_nemochonk_delta(s->mixed, s->gates, s->gates + SSM_ALPHA, SSM_GATES, y->ssm_dt,
+                                     y->ssm_a, RF_NEMOCHONK_SSM_HEADS, f->n, ring(f, st->delta),
+                                     s->inner, f->stream));
+    }
     LAUNCH(f, rf_nemochonk_gate_norm(s->inner, s->gate, y->ssm_norm, RF_NEMOCHONK_SSM_HEADS,
                                      RF_NEMOCHONK_SSM_VALUE, f->n, f->m->rms_eps, f->stream));
     product(f, &y->o, s->inner, s->out);
@@ -530,6 +543,74 @@ static void attention_sparse(struct rf_nemochonk_forward *f, const struct rf_nem
     }
 }
 
+/* Computes each tree node's depth from root (node 0) and the max depth of this launch's slice. */
+static uint32_t tree_depths(const struct rf_nemochonk_tree *tree, uint32_t tokens,
+                            uint8_t depth[RF_BATCH_MAX])
+{
+    uint32_t max_depth = 0;
+    uint32_t total = (uint32_t)tree->first + tokens;
+    if (total > RF_BATCH_MAX) {
+        total = RF_BATCH_MAX;
+    }
+    depth[0] = 0;
+    for (uint32_t t = 1; t < total; t++) {
+        const int8_t par = tree->parent[t];
+        depth[t] = (par >= 0 && (uint32_t)par < t) ? (uint8_t)(depth[par] + 1U) : 0U;
+        if (t >= tree->first && depth[t] > max_depth) {
+            max_depth = depth[t];
+        }
+    }
+    return max_depth;
+}
+
+/* Tree variant of DSA sparse MQA attention: masks non-ancestor tree nodes to -INFINITY in
+ * indexer scores, then runs exact radix top-k selection and sparse attention. In the rare 7-token
+ * crossing window where tree_base < IDX_TOP_K < tree_base + 1 + max_depth, runs dense tree
+ * attention first and overwrites only the nodes whose ancestor chain exceeds IDX_TOP_K. */
+static void attention_sparse_tree(struct rf_nemochonk_forward *f,
+                                  const struct rf_nemochonk_layer *y, const struct layer_state *st,
+                                  const float *idx_w, float scale,
+                                  const uint8_t depth[RF_BATCH_MAX])
+{
+    struct scratch *s = &f->s;
+    float *idx_q_in = s->mixed;
+    float *idx_q = idx_q_in + (size_t)f->n * HIDDEN;
+    LAUNCH(f, rf_layer_norm(s->x, y->index_q_norm, y->index_q_bias, f->n, HIDDEN, f->m->norm_eps,
+                            idx_q_in, nullptr, f->stream));
+    product(f, &y->index_q, idx_q_in, idx_q);
+    const float idx_scale = 1.0f / sqrtf((float)IDX_Q);
+    const uint32_t tree_base = f->sq->position - f->tree->first;
+    const uint32_t p_score = tree_base + 1U;
+    const uint32_t p_sel = f->sq->position + 1U;
+    const size_t stride = (size_t)f->sq->position + f->n;
+    LAUNCH(f, rf_nemochonk_indexer_score_tree(idx_q, st->idx_k, idx_w, p_score, IDX_HEADS, IDX_DIM,
+                                              f->n, f->tree, idx_scale, stride, s->idx_scores,
+                                              f->stream));
+    if (tree_base >= IDX_TOP_K) {
+        LAUNCH(f, rf_nemochonk_indexer_select(s->idx_scores, p_sel, IDX_TOP_K, f->n, stride,
+                                              s->idx_visible, f->stream));
+        LAUNCH(f, rf_nemochonk_attention_sparse(
+                      s->qkv, st->k, st->v, s->idx_visible, p_sel, IDX_TOP_K, RF_NEMOCHONK_HEADS,
+                      RF_NEMOCHONK_HEAD_DIM, f->n, scale, s->scores, s->inner, f->stream));
+        return;
+    }
+    LAUNCH(f, rf_nemochonk_attention_tree(s->qkv, st->k, st->v, p_score, RF_NEMOCHONK_HEADS,
+                                          RF_NEMOCHONK_HEAD_DIM, f->n, f->tree, scale, s->scores,
+                                          s->inner, f->stream));
+    for (uint32_t tok = 0; tok < f->n; tok++) {
+        const uint32_t node = (uint32_t)f->tree->first + tok;
+        if (node >= RF_BATCH_MAX || tree_base + 1U + depth[node] <= IDX_TOP_K) {
+            continue;
+        }
+        LAUNCH(f, rf_nemochonk_indexer_select(s->idx_scores + (size_t)tok * stride, p_sel + tok,
+                                              IDX_TOP_K, 1, stride, s->idx_visible, f->stream));
+        LAUNCH(f, rf_nemochonk_attention_sparse(
+                      s->qkv + (size_t)tok * ATTENTION, st->k, st->v, s->idx_visible, p_sel + tok,
+                      IDX_TOP_K, RF_NEMOCHONK_HEADS, RF_NEMOCHONK_HEAD_DIM, 1, scale, s->scores,
+                      s->inner + (size_t)tok * ATTENTION, f->stream));
+    }
+}
+
 /* MQA attention over the positions so far: x into f->s.out. Always caches F16 indexer keys;
  * dense up to IDX_TOP_K positions, DSA sparse past IDX_TOP_K. */
 static void attention(struct rf_nemochonk_forward *f, const struct rf_nemochonk_layer *y,
@@ -539,7 +620,14 @@ static void attention(struct rf_nemochonk_forward *f, const struct rf_nemochonk_
     const uint32_t dim = RF_NEMOCHONK_HEAD_DIM;
     const size_t at = (size_t)f->sq->position * dim;
     const size_t at_idx = (size_t)f->sq->position * IDX_DIM;
-    const bool sparse = f->sq->position + f->n > IDX_TOP_K;
+    uint8_t depth[RF_BATCH_MAX] = {0};
+    uint32_t tree_base = f->sq->position;
+    bool sparse = f->sq->position + f->n > IDX_TOP_K;
+    if (f->tree != nullptr) {
+        const uint32_t max_depth = tree_depths(f->tree, f->n, depth);
+        tree_base = f->sq->position - f->tree->first;
+        sparse = tree_base + 1U + max_depth > IDX_TOP_K;
+    }
     float *k = s->qkv + (size_t)f->n * ATTENTION;
     float *v = k + dim;
     float *idx_k = k + (size_t)f->n * 2 * dim;
@@ -555,7 +643,15 @@ static void attention(struct rf_nemochonk_forward *f, const struct rf_nemochonk_
     LAUNCH(f, rf_layer_norm(idx_k, y->index_k_norm, y->index_k_bias, f->n, IDX_DIM, f->m->norm_eps,
                             nullptr, st->idx_k + at_idx, f->stream));
     const float scale = 1.0f / sqrtf((float)dim);
-    if (sparse) {
+    if (f->tree != nullptr) {
+        if (sparse) {
+            attention_sparse_tree(f, y, st, idx_w, scale, depth);
+        } else {
+            LAUNCH(f, rf_nemochonk_attention_tree(s->qkv, st->k, st->v, tree_base + 1U,
+                                                  RF_NEMOCHONK_HEADS, dim, f->n, f->tree, scale,
+                                                  s->scores, s->inner, f->stream));
+        }
+    } else if (sparse) {
         attention_sparse(f, y, st, idx_w, scale, layer);
     } else if (flash_attention(f)) {
         LAUNCH(f, rf_nemochonk_attention_prefill(s->qkv, st->k, st->v, f->sq->position + 1,
@@ -1006,14 +1102,17 @@ enum mtp_pick {
  * MTP_TOPK: its top RF_TOP_K_MAX row indices and logits into s.mtp_ids and s.mtp_vals.
  */
 static void mtp_pass(struct rf_nemochonk_forward *f, const int32_t *tokens, const float *embd,
-                     uint32_t n, uint32_t pos, float *h, enum mtp_pick pick)
+                     uint32_t n, uint32_t pos, float *h, const struct rf_nemochonk_tree *tree,
+                     uint32_t out_rows, uint32_t draft_off, enum mtp_pick pick)
 {
     const struct rf_nemochonk_mtp *d = f->m->mtp;
     const struct rf_nemochonk_layer *y = &d->layer;
     struct sequence *q = f->sq;
     struct scratch *s = &f->s;
     const uint32_t model_position = q->position;
+    const struct rf_nemochonk_tree *prev_tree = f->tree;
     q->position = pos;
+    f->tree = tree;
     f->n = n;
     trace(f, "mtp_h_input", -1, h, HIDDEN, n);
     if (embd != nullptr) {
@@ -1037,30 +1136,33 @@ static void mtp_pass(struct rf_nemochonk_forward *f, const int32_t *tokens, cons
     norm_rows(f, s->resid, y->pre_exp_norm, n, s->shortcut); /* the experts read the input */
     moe(f, y, MTP_LAYER, nullptr);
     LAUNCH(f, rf_add(s->resid2, s->out, HIDDEN * n, s->resid2, f->stream));
-    if (pick != MTP_NO_PICK) {
-        norm_rows(f, s->resid2 + (size_t)(n - 1) * HIDDEN, d->head_norm, 1, f->h_draft);
-        trace(f, "result_norm", -1, f->h_draft, HIDDEN, 1);
+    if (pick != MTP_NO_PICK && out_rows > 0) {
+        float *h_out = f->h_draft + (size_t)draft_off * HIDDEN;
+        norm_rows(f, s->resid2 + (size_t)(n - out_rows) * HIDDEN, d->head_norm, out_rows, h_out);
+        trace(f, "result_norm", -1, h_out, HIDDEN, out_rows);
         struct rf_weight out = f->m->output;
         out.rows = f->o.draft_vocab;
-        f->n = 1;
+        const uint32_t vocab_stride = out.rows + q->n_context;
+        f->n = out_rows;
         if (q->n_context == 0) {
-            product(f, &out, f->h_draft, s->logits);
+            product(f, &out, h_out, s->logits);
         } else { /* the context's rows after the first draft_vocab, in one launch with them */
             const struct rf_weight context = {
                 .data = q->context_rows, .type = out.type, .rows = q->n_context, .k = out.k};
-            const struct output outs[] = {{&out, s->logits, out.rows},
-                                          {&context, s->logits + out.rows, context.rows}};
-            products(f, f->h_draft, outs, 2);
+            const struct output outs[] = {{&out, s->logits, vocab_stride},
+                                          {&context, s->logits + out.rows, vocab_stride}};
+            products(f, h_out, outs, 2);
         }
-        trace(f, "result_output", -1, s->logits, out.rows, 1);
-        const uint32_t n_rows = out.rows + q->n_context;
+        trace(f, "result_output", -1, s->logits, out.rows, out_rows);
         if (pick == MTP_TOPK) {
-            LAUNCH(f, rf_top_k(s->logits, n_rows, 1, n_rows, RF_TOP_K_MAX, s->mtp_top, s->mtp_ids,
-                               s->mtp_vals, f->stream));
+            LAUNCH(f, rf_top_k(s->logits, vocab_stride, out_rows, vocab_stride, RF_TOP_K_MAX,
+                               s->mtp_top, s->mtp_ids, s->mtp_vals, f->stream));
         } else {
-            LAUNCH(f, rf_top_prob(s->logits, n_rows, s->top_parts, s->argmax, s->top_p, f->stream));
+            LAUNCH(f, rf_top_prob(s->logits, vocab_stride, s->top_parts, s->argmax, s->top_p,
+                                  f->stream));
         }
     }
+    f->tree = prev_tree;
     q->position = model_position;
 }
 
@@ -1093,7 +1195,8 @@ static void catch_up(struct rf_nemochonk_forward *f)
     while (has_mtp(f) && q->ok && q->mpos < q->position) {
         const uint32_t left = q->position - q->mpos;
         const uint32_t c = left < f->s.tokens ? left : f->s.tokens;
-        mtp_pass(f, q->tokens + q->mpos, nullptr, c, q->mpos, q->h_rows, MTP_NO_PICK);
+        mtp_pass(f, q->tokens + q->mpos, nullptr, c, q->mpos, q->h_rows, nullptr, 0, 0,
+                 MTP_NO_PICK);
         took(f, c);
     }
 }
@@ -1468,10 +1571,10 @@ static bool mtp_draft(struct rf_nemochonk_forward *f, int32_t next, uint32_t n, 
             const uint32_t w = q->position - q->mpos;
             memcpy(f->pending, q->tokens + q->mpos, w * sizeof *f->pending);
             f->pending[w] = next;
-            mtp_pass(f, f->pending, nullptr, w + 1, q->mpos, q->h_rows, mode);
+            mtp_pass(f, f->pending, nullptr, w + 1, q->mpos, q->h_rows, nullptr, 1, 0, mode);
             took(f, w); /* next is the model's to take: the drafter takes it again after */
         } else {
-            mtp_pass(f, &token, nullptr, 1, q->position + i, f->h_draft, mode);
+            mtp_pass(f, &token, nullptr, 1, q->position + i, f->h_draft, nullptr, 1, 0, mode);
         }
         int32_t pick = -1;
         if (!mtp_read_pick(f, p_min, sp, uniform, rng_ctx, &pick,
@@ -1512,6 +1615,346 @@ bool rf_nemochonk_forward_draft_sample(struct rf_nemochonk_forward *f, int32_t n
         return dflash_draft(f, next, n, p_min, sp, uniform, rng_ctx, drafts, dists, made);
     }
     return mtp_draft(f, next, n, p_min, sp, uniform, rng_ctx, drafts, dists, made);
+}
+
+/* Adaptive Tree-MTP drafting thresholds (beam width <= MTP_FRONTIER_MAX = 2). */
+static constexpr float tree_branch_top1_max = 0.85f;
+static constexpr float tree_branch_p_min = 0.14f;
+static constexpr float tree_branch_mass_min = 0.35f;
+static constexpr float tree_path_p_min = 0.15f;
+
+struct tree_cand {
+    uint32_t parent;
+    int32_t token;
+    float score;
+    struct rf_draft_dist dist;
+};
+
+static void tree_remap_ids(const struct rf_nemochonk_forward *f, int32_t *ids, uint32_t count)
+{
+    const struct sequence *q = f->sq;
+    for (uint32_t c = 0; c < count; c++) {
+        if (ids[c] >= (int32_t)f->o.draft_vocab) {
+            const uint32_t ci = (uint32_t)ids[c] - f->o.draft_vocab;
+            ids[c] = ci < q->n_context ? q->context_ids[ci] : -1;
+        }
+    }
+}
+
+static bool tree_top2_raw(const int32_t *ids, const float *vals, int32_t *id0_out, int32_t *id1_out,
+                          float *p0_out, float *p1_out)
+{
+    int32_t b0 = -1;
+    int32_t b1 = -1;
+    float v0 = -INFINITY;
+    float v1 = -INFINITY;
+    for (uint32_t c = 0; c < RF_TOP_K_MAX; c++) {
+        const int32_t id = ids[c];
+        const float v = vals[c];
+        if (id < 0 || id >= RF_NEMOCHONK_VOCAB || !isfinite(v)) {
+            continue;
+        }
+        if (b0 < 0 || v > v0 || (v == v0 && id < b0)) {
+            b1 = b0;
+            v1 = v0;
+            b0 = id;
+            v0 = v;
+        } else if (b1 < 0 || v > v1 || (v == v1 && id < b1)) {
+            b1 = id;
+            v1 = v;
+        }
+    }
+    if (b0 < 0) {
+        return false;
+    }
+    double z = 0.0;
+    for (uint32_t c = 0; c < RF_TOP_K_MAX; c++) {
+        if (ids[c] >= 0 && ids[c] < RF_NEMOCHONK_VOCAB && isfinite(vals[c])) {
+            z += exp((double)(vals[c] - v0));
+        }
+    }
+    if (!(z > 0.0) || !isfinite(z)) {
+        return false;
+    }
+    *id0_out = b0;
+    *id1_out = b1;
+    *p0_out = (float)(1.0 / z);
+    *p1_out = b1 >= 0 ? (float)(exp((double)(v1 - v0)) / z) : 0.0f;
+    return true;
+}
+
+static void tree_expand_greedy_row(uint32_t parent, float parent_cp, const int32_t *ids,
+                                   const float *vals, float p_min, bool allow_branch, bool is_root,
+                                   struct tree_cand *cands, uint32_t *n_cands)
+{
+    int32_t id0 = -1;
+    int32_t id1 = -1;
+    float p0 = 0.0f;
+    float p1 = 0.0f;
+    if (!tree_top2_raw(ids, vals, &id0, &id1, &p0, &p1)) {
+        return;
+    }
+    const bool pair_ok =
+        is_root && allow_branch && id1 >= 0 && p1 >= tree_branch_p_min && (p0 + p1) >= p_min;
+    if (p0 < p_min && !pair_ok) {
+        return;
+    }
+    const float s0 = parent_cp * p0;
+    if (!is_root && s0 < tree_path_p_min) {
+        return;
+    }
+    cands[(*n_cands)++] = (struct tree_cand){
+        .parent = parent,
+        .token = id0,
+        .score = s0,
+        .dist = {.ids = {id0}, .probs = {1.0f}, .count = 1},
+    };
+    if (!allow_branch || id1 < 0 || id1 == id0) {
+        return;
+    }
+    const float s1 = parent_cp * p1;
+    if (p0 < tree_branch_top1_max && p1 >= tree_branch_p_min && s1 >= tree_path_p_min) {
+        cands[(*n_cands)++] = (struct tree_cand){
+            .parent = parent,
+            .token = id1,
+            .score = s1,
+            .dist = {.ids = {id1}, .probs = {1.0f}, .count = 1},
+        };
+    }
+}
+
+static float dist_prob_of(const struct rf_draft_dist *d, int32_t token)
+{
+    for (uint32_t i = 0; i < d->count; i++) {
+        if (d->ids[i] == token) {
+            return d->probs[i];
+        }
+    }
+    return 0.0f;
+}
+
+static void tree_expand_sample_row(uint32_t parent, float parent_cp, const int32_t *ids,
+                                   const float *vals, float p_min,
+                                   const struct rf_sample_params *sp, rf_uniform_fn uniform,
+                                   void *rng_ctx, bool allow_branch, bool is_root,
+                                   struct tree_cand *cands, uint32_t *n_cands)
+{
+    int32_t dummy0 = -1;
+    int32_t dummy1 = -1;
+    float p0 = 0.0f;
+    float p1 = 0.0f;
+    if (!tree_top2_raw(ids, vals, &dummy0, &dummy1, &p0, &p1)) {
+        return;
+    }
+    int32_t pick1 = -1;
+    struct rf_draft_dist dist1 = {0};
+    if (!rf_sample_topk_draft(ids, vals, RF_TOP_K_MAX, p_min, sp, uniform, rng_ctx, &pick1,
+                              &dist1) ||
+        pick1 < 0 || pick1 >= RF_NEMOCHONK_VOCAB) {
+        return;
+    }
+    const float s0 = parent_cp * (0.5f + 0.5f * p0);
+    if (!is_root && s0 < tree_path_p_min) {
+        return;
+    }
+    cands[(*n_cands)++] =
+        (struct tree_cand){.parent = parent, .token = pick1, .score = s0, .dist = dist1};
+    if (!allow_branch) {
+        return;
+    }
+    const float q1 = dist_prob_of(&dist1, pick1);
+    if (parent_cp * (1.0f - q1) < tree_branch_mass_min) {
+        return;
+    }
+    int32_t pick2 = -1;
+    struct rf_draft_dist dist2 = {0};
+    if (rf_sample_topk_draft_next(&dist1, &pick1, 1, tree_branch_mass_min, uniform, rng_ctx, &pick2,
+                                  &dist2) &&
+        pick2 >= 0 && pick2 < RF_NEMOCHONK_VOCAB) {
+        cands[(*n_cands)++] = (struct tree_cand){
+            .parent = parent,
+            .token = pick2,
+            .score = parent_cp * 0.45f * (1.0f - q1),
+            .dist = dist2,
+        };
+    }
+}
+
+static void tree_sort_cands(struct tree_cand *cands, uint32_t n)
+{
+    for (uint32_t i = 1; i < n; i++) {
+        const struct tree_cand cur = cands[i];
+        uint32_t j = i;
+        while (j > 0 && cur.score > cands[j - 1].score) {
+            cands[j] = cands[j - 1];
+            j--;
+        }
+        cands[j] = cur;
+    }
+}
+
+struct tree_frontier {
+    uint32_t nodes[MTP_FRONTIER_MAX];
+    int32_t tokens[MTP_FRONTIER_MAX];
+    float cp[MTP_FRONTIER_MAX];
+    uint32_t count;
+};
+
+static bool mtp_tree_run_level(struct rf_nemochonk_forward *f, uint32_t level, uint32_t base_pos,
+                               int32_t next, struct rf_nemochonk_tree *tree,
+                               const struct tree_frontier *fr,
+                               int32_t ids[MTP_FRONTIER_MAX * RF_TOP_K_MAX],
+                               float vals[MTP_FRONTIER_MAX * RF_TOP_K_MAX])
+{
+    struct sequence *q = f->sq;
+    if (level == 0) {
+        const uint32_t w = q->position - q->mpos;
+        memcpy(f->pending, q->tokens + q->mpos, w * sizeof *f->pending);
+        f->pending[w] = next;
+        mtp_pass(f, f->pending, nullptr, w + 1, q->mpos, q->h_rows, nullptr, 1, 0, MTP_TOPK);
+        took(f, w);
+    } else {
+        const uint32_t first = fr->nodes[0];
+        for (uint32_t r = 0; r < fr->count; r++) {
+            const uint32_t par = (uint32_t)tree->parent[first + r];
+            LAUNCH(f, hipMemcpyAsync(f->s.h_stage + (size_t)r * HIDDEN,
+                                     f->h_draft + (size_t)par * HIDDEN, HIDDEN * sizeof(float),
+                                     hipMemcpyDeviceToDevice, f->stream));
+        }
+        tree->first = (uint8_t)first;
+        mtp_pass(f, fr->tokens, nullptr, fr->count, base_pos + first, f->s.h_stage, tree, fr->count,
+                 first, MTP_TOPK);
+    }
+    const size_t total = (size_t)fr->count * RF_TOP_K_MAX;
+    LAUNCH(f, hipMemcpyAsync(ids, f->s.mtp_ids, total * sizeof *ids, hipMemcpyDeviceToHost,
+                             f->stream));
+    LAUNCH(f, hipMemcpyAsync(vals, f->s.mtp_vals, total * sizeof *vals, hipMemcpyDeviceToHost,
+                             f->stream));
+    LAUNCH(f, hipStreamSynchronize(f->stream));
+    if (!q->ok) {
+        return false;
+    }
+    tree_remap_ids(f, ids, (uint32_t)total);
+    return true;
+}
+
+static bool valid_draft_tree_args(const struct rf_nemochonk_forward *f, int32_t next, uint32_t n,
+                                  float p_min, const struct rf_sample_params *sp,
+                                  rf_uniform_fn uniform, const int32_t *drafts,
+                                  const int8_t *parents, const struct rf_draft_dist *dists,
+                                  const uint32_t *made)
+{
+    if (drafts == nullptr || parents == nullptr || made == nullptr) {
+        return false;
+    }
+    if (sp != nullptr && (uniform == nullptr || dists == nullptr)) {
+        return false;
+    }
+    const struct sequence *q = f->sq;
+    return has_mtp(f) && q->ok && n > 0 && n <= RF_NEMOCHONK_DRAFT_MAX && next >= 0 &&
+           next < RF_NEMOCHONK_VOCAB && p_min >= 0.0f && p_min <= 1.0f && q->position > 0;
+}
+
+struct tree_expand_ctx {
+    float p_min;
+    const struct rf_sample_params *sp;
+    rf_uniform_fn uniform;
+    void *rng_ctx;
+    bool sampled;
+    bool allow_branch;
+};
+
+static struct tree_frontier
+mtp_tree_expand_level(const struct tree_expand_ctx *ec, const struct tree_frontier *fr,
+                      const int32_t *ids, const float *vals, bool is_root, uint32_t most,
+                      struct rf_nemochonk_tree *tree, int32_t *drafts, int8_t *parents,
+                      struct rf_draft_dist *dists, uint32_t *made)
+{
+    struct tree_cand cands[MTP_FRONTIER_MAX * 2] = {0};
+    uint32_t n_cands = 0;
+    for (uint32_t r = 0; r < fr->count; r++) {
+        const int32_t *row_ids = ids + (size_t)r * RF_TOP_K_MAX;
+        const float *row_vals = vals + (size_t)r * RF_TOP_K_MAX;
+        if (ec->sampled) {
+            tree_expand_sample_row(fr->nodes[r], fr->cp[r], row_ids, row_vals, ec->p_min, ec->sp,
+                                   ec->uniform, ec->rng_ctx, ec->allow_branch, is_root, cands,
+                                   &n_cands);
+        } else {
+            tree_expand_greedy_row(fr->nodes[r], fr->cp[r], row_ids, row_vals, ec->p_min,
+                                   ec->allow_branch, is_root, cands, &n_cands);
+        }
+    }
+    tree_sort_cands(cands, n_cands);
+    const uint32_t rem = most - *made;
+    uint32_t take = n_cands < MTP_FRONTIER_MAX ? n_cands : MTP_FRONTIER_MAX;
+    if (take > rem) {
+        take = rem;
+    }
+    struct tree_frontier next_fr = {.count = take};
+    for (uint32_t i = 0; i < take; i++) {
+        const uint32_t idx = *made;
+        const uint32_t node = idx + 1U;
+        drafts[idx] = cands[i].token;
+        parents[idx] = (int8_t)cands[i].parent;
+        tree->parent[node] = (int8_t)cands[i].parent;
+        if (dists != nullptr) {
+            dists[idx] = cands[i].dist;
+        }
+        next_fr.nodes[i] = node;
+        next_fr.tokens[i] = cands[i].token;
+        next_fr.cp[i] = cands[i].score;
+        (*made)++;
+    }
+    return next_fr;
+}
+
+bool rf_nemochonk_forward_draft_tree(struct rf_nemochonk_forward *f, int32_t next, uint32_t n,
+                                     float p_min, const struct rf_sample_params *sp,
+                                     rf_uniform_fn uniform, void *rng_ctx, int32_t *drafts,
+                                     int8_t *parents, struct rf_draft_dist *dists, uint32_t *made)
+{
+    if (made != nullptr) {
+        *made = 0;
+    }
+    if (!valid_draft_tree_args(f, next, n, p_min, sp, uniform, drafts, parents, dists, made)) {
+        return false;
+    }
+    struct sequence *q = f->sq;
+    const uint32_t room = q->position < f->o.max_context ? f->o.max_context - q->position - 1 : 0;
+    const uint32_t most = n < room ? n : room;
+    if (most == 0) {
+        return q->ok;
+    }
+    if (!ensure_kv_cap(f, q->position + most)) {
+        return false;
+    }
+    q->rewindable = false;
+    q->last_is_tree = false;
+    if (q->position - q->mpos + 1 > f->s.tokens || f->o.trace != nullptr) {
+        catch_up(f);
+    }
+    const uint32_t base_pos = q->position;
+    const struct tree_expand_ctx ec = {
+        .p_min = p_min,
+        .sp = sp,
+        .uniform = uniform,
+        .rng_ctx = rng_ctx,
+        .sampled = sp != nullptr && sp->temperature > 0.0f && uniform != nullptr,
+        .allow_branch = most > 1 && f->o.trace == nullptr,
+    };
+    struct rf_nemochonk_tree tree = {.parent = {-1}, .first = 0};
+    struct tree_frontier fr = {.nodes = {0}, .tokens = {next}, .cp = {1.0f}, .count = 1};
+
+    for (uint32_t level = 0; level < most && *made < most && fr.count > 0 && q->ok; level++) {
+        int32_t ids[MTP_FRONTIER_MAX * RF_TOP_K_MAX] = {0};
+        float vals[MTP_FRONTIER_MAX * RF_TOP_K_MAX] = {0};
+        if (!mtp_tree_run_level(f, level, base_pos, next, &tree, &fr, ids, vals)) {
+            return false;
+        }
+        fr = mtp_tree_expand_level(&ec, &fr, ids, vals, level == 0, most, &tree, drafts, parents,
+                                   dists, made);
+    }
+    return q->ok;
 }
 
 /* The drafter picks from the output rows of the context's tokens past draft_vocab too: those
@@ -1616,6 +2059,7 @@ static bool run(struct rf_nemochonk_forward *f, const int32_t *tokens, uint32_t 
     LAUNCH(f, hipStreamSynchronize(f->stream));
     if (q->ok) {
         q->rewindable = n < f->slots;
+        q->last_is_tree = false;
         q->last_position = q->position;
         q->last_slot = q->slot;
         q->last_n = n;
@@ -1638,6 +2082,89 @@ bool rf_nemochonk_forward_batch(struct rf_nemochonk_forward *f, const int32_t *t
                                 float *logits, int32_t *argmax)
 {
     return run(f, tokens, n, true, logits, argmax);
+}
+
+bool rf_nemochonk_forward_batch_tree(struct rf_nemochonk_forward *f, const int32_t *tokens,
+                                     const int8_t *parents, uint32_t n, float *logits,
+                                     int32_t *argmax)
+{
+    if (tokens == nullptr || parents == nullptr || n == 0 || n > RF_BATCH_MAX || parents[0] != -1) {
+        return false;
+    }
+    struct rf_nemochonk_tree tree = {.first = 0};
+    tree.parent[0] = -1;
+    for (uint32_t i = 1; i < n; i++) {
+        if (parents[i] < 0 || (uint32_t)parents[i] >= i) {
+            return false;
+        }
+        tree.parent[i] = parents[i];
+    }
+    f->tree = &tree;
+    const bool ok = run(f, tokens, n, true, logits, argmax);
+    f->tree = nullptr;
+    if (ok) {
+        memcpy(f->sq->last_parents, parents, n * sizeof *parents);
+        f->sq->last_is_tree = true;
+    }
+    return ok;
+}
+
+bool rf_nemochonk_forward_keep_tree(struct rf_nemochonk_forward *f, const uint32_t *path,
+                                    uint32_t keep, uint32_t n)
+{
+    struct sequence *q = f->sq;
+    if (!q->ok || !q->rewindable || !q->last_is_tree || path == nullptr || n != q->last_n ||
+        keep == 0 || keep > n || path[0] != 0) {
+        return false;
+    }
+    for (uint32_t i = 1; i < keep; i++) {
+        if (path[i] <= path[i - 1] || path[i] >= n ||
+            q->last_parents[path[i]] != (int8_t)path[i - 1]) {
+            return false;
+        }
+    }
+    const hipMemcpyKind kind = hipMemcpyDeviceToDevice;
+    const size_t kv_row = RF_NEMOCHONK_HEAD_DIM * sizeof(uint16_t);
+    const size_t idx_row = IDX_DIM * sizeof(uint16_t);
+    for (uint32_t i = 1; i < keep; i++) {
+        if (path[i] == i) {
+            continue;
+        }
+        const uint32_t dst_pos = q->last_position + i;
+        const uint32_t src_pos = q->last_position + path[i];
+        for (int l = 0; l < RF_NEMOCHONK_LAYERS; l++) {
+            if (!f->m->layers[l].attention) {
+                continue;
+            }
+            struct layer_state *st = &q->layers[l];
+            LAUNCH(f, hipMemcpyAsync(st->k + (size_t)dst_pos * RF_NEMOCHONK_HEAD_DIM,
+                                     st->k + (size_t)src_pos * RF_NEMOCHONK_HEAD_DIM, kv_row, kind,
+                                     f->stream));
+            LAUNCH(f, hipMemcpyAsync(st->v + (size_t)dst_pos * RF_NEMOCHONK_HEAD_DIM,
+                                     st->v + (size_t)src_pos * RF_NEMOCHONK_HEAD_DIM, kv_row, kind,
+                                     f->stream));
+            LAUNCH(f,
+                   hipMemcpyAsync(st->idx_k + (size_t)dst_pos * IDX_DIM,
+                                  st->idx_k + (size_t)src_pos * IDX_DIM, idx_row, kind, f->stream));
+        }
+        if (has_mtp(f)) {
+            q->tokens[dst_pos] = q->tokens[src_pos];
+            const size_t base_h = (size_t)(q->last_position + 1U - q->mpos);
+            LAUNCH(f, hipMemcpyAsync(q->h_rows + (base_h + i) * HIDDEN,
+                                     q->h_rows + (base_h + path[i]) * HIDDEN,
+                                     HIDDEN * sizeof(float), kind, f->stream));
+        } else if (has_dflash(f)) {
+            const size_t base_df = (size_t)(q->last_position - q->df_injected);
+            LAUNCH(f, hipMemcpyAsync(q->df_pending + (base_df + i) * DF_FEATURES,
+                                     q->df_pending + (base_df + path[i]) * DF_FEATURES,
+                                     DF_FEATURES * sizeof(float), kind, f->stream));
+        }
+    }
+    q->slot = (q->last_slot + 1U + path[keep - 1]) % f->slots;
+    q->position = q->last_position + keep;
+    q->rewindable = false;
+    q->last_is_tree = false;
+    return q->ok;
 }
 
 bool rf_nemochonk_forward_prefill(struct rf_nemochonk_forward *f, const int32_t *tokens, uint32_t n,
@@ -1704,7 +2231,7 @@ static bool run_embd(struct rf_nemochonk_forward *f, const float *embd, uint32_t
     }
     output(f, 1, logits, argmax);
     if (has_mtp(f)) {
-        mtp_pass(f, nullptr, embd, n, q->position, q->h_rows, MTP_NO_PICK);
+        mtp_pass(f, nullptr, embd, n, q->position, q->h_rows, nullptr, 0, 0, MTP_NO_PICK);
         LAUNCH(f, hipMemcpyAsync(q->h_rows, q->h_rows + (size_t)n * HIDDEN, HIDDEN * sizeof(float),
                                  hipMemcpyDeviceToDevice, f->stream));
     } else if (has_dflash(f)) {
@@ -1750,6 +2277,11 @@ bool rf_nemochonk_forward_drafts(const struct rf_nemochonk_forward *f)
     return f->o.drafter;
 }
 
+bool rf_nemochonk_forward_has_mtp(const struct rf_nemochonk_forward *f)
+{
+    return has_mtp(f);
+}
+
 uint32_t rf_nemochonk_forward_position(const struct rf_nemochonk_forward *f)
 {
     return f->sq->position;
@@ -1772,7 +2304,7 @@ uint32_t rf_nemochonk_forward_sequences(const struct rf_nemochonk_forward *f)
 bool rf_nemochonk_forward_rewind(struct rf_nemochonk_forward *f, uint32_t keep)
 {
     struct sequence *q = f->sq;
-    if (!q->ok || !q->rewindable || keep == 0 || keep > q->last_n) {
+    if (!q->ok || !q->rewindable || q->last_is_tree || keep == 0 || keep > q->last_n) {
         return false;
     }
     q->position = q->last_position + keep;
@@ -2298,15 +2830,16 @@ static void lay_out_scratch(struct rf_nemochonk_forward *f, struct carve *c)
     struct scratch *s = &f->s;
     const size_t tokens = s->tokens;
     if (has_mtp(f)) {
-        f->h_draft = take(c, HIDDEN, sizeof(float));
+        f->h_draft = take(c, (size_t)RF_BATCH_MAX * HIDDEN, sizeof(float));
+        s->h_stage = take(c, (size_t)MTP_FRONTIER_MAX * HIDDEN, sizeof(float));
         s->eh = take(c, tokens * 2 * HIDDEN, sizeof(float));
         s->resid = take(c, tokens * HIDDEN, sizeof(float));
         s->resid2 = take(c, tokens * HIDDEN, sizeof(float));
         s->top_p = take(c, 1, sizeof(float));
         s->top_parts = take(c, RF_TOP_PROB_SCRATCH, sizeof(float));
-        s->mtp_top = take(c, RF_TOP_K_SCRATCH, sizeof(float));
-        s->mtp_ids = take(c, RF_TOP_K_MAX, sizeof(int32_t));
-        s->mtp_vals = take(c, RF_TOP_K_MAX, sizeof(float));
+        s->mtp_top = take(c, (size_t)MTP_FRONTIER_MAX * RF_TOP_K_SCRATCH, sizeof(float));
+        s->mtp_ids = take(c, (size_t)MTP_FRONTIER_MAX * RF_TOP_K_MAX, sizeof(int32_t));
+        s->mtp_vals = take(c, (size_t)MTP_FRONTIER_MAX * RF_TOP_K_MAX, sizeof(float));
     }
     if (has_dflash(f)) {
         const size_t x16_inj = (size_t)DF_INJECT_CHUNK * DF_FEATURES;
