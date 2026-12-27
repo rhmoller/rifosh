@@ -548,10 +548,34 @@ static void build_col_down(struct rf_loader *l, struct rf_nemochonk_layer *layer
     *device = buf;
 }
 
+static void build_mtp_sign_head(struct rf_loader *l, const struct rf_nemochonk_model *m,
+                                struct rf_nemochonk_mtp *d)
+{
+    if (!l->ok || (m->output.type != RF_Q6_K && m->output.type != RF_Q8_0) ||
+        m->output.k != RF_NEMOCHONK_HIDDEN || m->output.rows % 2u != 0) {
+        return;
+    }
+    const size_t bytes = rf_nemochonk_sign_head_bytes(m->output.rows);
+    void *buf = nullptr;
+    if (!RF_HIP_CHECK(hipMalloc(&buf, bytes))) {
+        return; /* non-fatal: fall back to row-major draft head */
+    }
+    if (!RF_HIP_CHECK(rf_nemochonk_sign_head_build(m->output.type, m->output.data, m->output.rows,
+                                                   m->output.k, buf, &d->sign_head, nullptr))) {
+        (void)RF_HIP_CHECK(hipFree(buf));
+        return;
+    }
+    d->sign_device = buf;
+    d->has_sign_head = true;
+}
+
 static void free_mtp(struct rf_nemochonk_model *m)
 {
     if (m->mtp == nullptr) {
         return;
+    }
+    if (m->mtp->sign_device != nullptr) {
+        (void)RF_HIP_CHECK(hipFree(m->mtp->sign_device));
     }
     if (m->mtp->col_device != nullptr) {
         (void)RF_HIP_CHECK(hipFree(m->mtp->col_device));
@@ -600,6 +624,7 @@ bool rf_nemochonk_load_drafter(struct rf_nemochonk_model *model, const char *pat
         narrow_routers(&l, &d->layer, MTP_LAYER, 1, &d->routers_bf16);
         build_col_down(&l, &d->layer, 1, &d->col_device);
         repack_down_exps(&l, &d->layer, 1);
+        build_mtp_sign_head(&l, model, d);
     }
     d->device = l.device;
     if (!l.ok) {

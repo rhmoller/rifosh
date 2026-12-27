@@ -3104,3 +3104,132 @@ RF_TEST(mxfp4_paired_sparse_down_matches_raw_and_is_batch_invariant)
     release(d_paired);
     release(d_raw);
 }
+
+static void check_sign_head_type(enum rf_qtype type, const uint8_t *h_w, const uint8_t *d_w)
+{
+    enum : uint32_t {
+        ROWS = 4096,
+        K = 3072,
+        TOPK = 16
+    };
+    /* Realistic peaked hidden states aligned with rows 77 and 3901 plus noise. */
+    float *x = zalloc((size_t)2u * K * sizeof(float));
+    float *row_buf = zalloc((size_t)K * sizeof(float));
+    fill(x, (size_t)2u * K, 9301, 0.25f);
+    const uint32_t planted[2] = {77u, 3901u};
+    for (uint32_t r = 0; r < 2u; r++) {
+        RF_REQUIRE(rf_dequantize_row(type, h_w, planted[r], K, row_buf));
+        for (uint32_t c = 0; c < K; c++) {
+            x[(size_t)r * K + c] += row_buf[c];
+        }
+    }
+    float *d_x = upload(x, (size_t)2u * K * sizeof(float));
+
+    void *d_table = upload(nullptr, rf_nemochonk_sign_head_bytes(ROWS));
+    void *d_scratch = upload(nullptr, rf_nemochonk_sign_shortlist_scratch_bytes());
+    int32_t *d_ids = upload(nullptr, (size_t)2u * TOPK * sizeof(int32_t));
+    float *d_vals = upload(nullptr, (size_t)2u * TOPK * sizeof(float));
+    float *d_want = upload(nullptr, (size_t)2u * ROWS * sizeof(float));
+    float *want = zalloc((size_t)2u * ROWS * sizeof(float));
+    int32_t got_ids[2u * TOPK] = {0};
+    float got_vals[2u * TOPK] = {0};
+
+    struct rf_nemochonk_sign_head head = {0};
+    RF_REQUIRE(
+        RF_HIP_CHECK(rf_nemochonk_sign_head_build(type, d_w, ROWS, K, d_table, &head, nullptr)));
+    const hipError_t ref_err =
+        type == RF_Q6_K ? rf_matvec_q6_k_tokens(d_w, ROWS, K, d_x, K, d_want, ROWS, 2u, nullptr)
+                        : rf_matvec_q8_0_tokens(d_w, ROWS, K, d_x, K, d_want, ROWS, 2u, nullptr);
+    RF_REQUIRE(RF_HIP_CHECK(ref_err));
+    RF_REQUIRE(download(want, d_want, (size_t)2u * ROWS * sizeof(float)));
+
+    const uint32_t row_counts[] = {1u, 2u};
+    for (size_t ri = 0; ri < 2u; ri++) {
+        const uint32_t out_rows = row_counts[ri];
+        /* 1) Top-1 pick + softmax probability */
+        RF_REQUIRE(RF_HIP_CHECK(rf_nemochonk_sign_shortlist_head(
+            type, d_w, &head, d_x, out_rows, 1u, d_scratch, d_ids, d_vals, nullptr)));
+        RF_REQUIRE(download(got_ids, d_ids, (size_t)out_rows * sizeof(int32_t)));
+        RF_REQUIRE(download(got_vals, d_vals, (size_t)out_rows * sizeof(float)));
+        for (uint32_t r = 0; r < out_rows; r++) {
+            const float *wr = want + (size_t)r * ROWS;
+            uint32_t best_w = 0;
+            for (uint32_t i = 1; i < ROWS; i++) {
+                if (wr[i] > wr[best_w]) {
+                    best_w = i;
+                }
+            }
+            RF_CHECK_INT_EQ(got_ids[r], (int32_t)best_w);
+            RF_CHECK(got_vals[r] > 0.0f && got_vals[r] <= 1.0f);
+        }
+
+        /* 2) Top-16 real vocab IDs + 0-ULP exact logits */
+        RF_REQUIRE(RF_HIP_CHECK(rf_nemochonk_sign_shortlist_head(
+            type, d_w, &head, d_x, out_rows, TOPK, d_scratch, d_ids, d_vals, nullptr)));
+        RF_REQUIRE(download(got_ids, d_ids, (size_t)out_rows * TOPK * sizeof(int32_t)));
+        RF_REQUIRE(download(got_vals, d_vals, (size_t)out_rows * TOPK * sizeof(float)));
+        for (uint32_t r = 0; r < out_rows; r++) {
+            const float *wr = want + (size_t)r * ROWS;
+            uint32_t best_w = 0;
+            for (uint32_t i = 1; i < ROWS; i++) {
+                if (wr[i] > wr[best_w]) {
+                    best_w = i;
+                }
+            }
+            const int32_t *ir = got_ids + (size_t)r * TOPK;
+            const float *vr = got_vals + (size_t)r * TOPK;
+            RF_CHECK_INT_EQ(ir[0], (int32_t)best_w);
+            for (uint32_t j = 0; j < TOPK; j++) {
+                RF_CHECK(ir[j] >= 0 && ir[j] < (int32_t)ROWS);
+                RF_CHECK_MEM_EQ(&vr[j], &wr[ir[j]], sizeof(float));
+                if (j > 0) {
+                    RF_CHECK(vr[j - 1] >= vr[j]);
+                }
+            }
+        }
+    }
+
+    expect_invalid(rf_nemochonk_sign_head_build(RF_Q4_K, d_w, ROWS, K, d_table, &head, nullptr));
+    expect_invalid(rf_nemochonk_sign_head_build(type, d_w, ROWS, 1024, d_table, &head, nullptr));
+    expect_invalid(rf_nemochonk_sign_shortlist_head(type, d_w, &head, d_x, 0, TOPK, d_scratch,
+                                                    d_ids, d_vals, nullptr));
+    expect_invalid(rf_nemochonk_sign_shortlist_head(type, d_w, &head, d_x, 3, TOPK, d_scratch,
+                                                    d_ids, d_vals, nullptr));
+    expect_invalid(rf_nemochonk_sign_shortlist_head(type, d_w, &head, d_x, 1, 0, d_scratch, d_ids,
+                                                    d_vals, nullptr));
+
+    free(want);
+    release(d_want);
+    release(d_vals);
+    release(d_ids);
+    release(d_scratch);
+    release(d_table);
+    release(d_x);
+    free(row_buf);
+    free(x);
+}
+
+RF_TEST(sign_shortlist_head_finds_exact_top_candidates_q6_k_and_q8_0)
+{
+    require_gpu();
+    enum : uint32_t {
+        ROWS = 4096,
+        K = 3072
+    };
+    const size_t q6_bytes = (size_t)ROWS * rf_qtype_row_bytes(RF_Q6_K, K);
+    const size_t q8_bytes = (size_t)ROWS * rf_qtype_row_bytes(RF_Q8_0, K);
+    uint8_t *d_q6 = random_q6_k(ROWS, K, 9302);
+    uint8_t *d_q8 = random_q8_0(ROWS, K, 9303);
+    uint8_t *h_q6 = zalloc(q6_bytes);
+    uint8_t *h_q8 = zalloc(q8_bytes);
+    RF_REQUIRE(download(h_q6, d_q6, q6_bytes));
+    RF_REQUIRE(download(h_q8, d_q8, q8_bytes));
+
+    check_sign_head_type(RF_Q6_K, h_q6, d_q6);
+    check_sign_head_type(RF_Q8_0, h_q8, d_q8);
+
+    free(h_q8);
+    free(h_q6);
+    release(d_q8);
+    release(d_q6);
+}

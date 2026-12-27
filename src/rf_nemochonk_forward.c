@@ -130,6 +130,7 @@ struct scratch {
     float *mtp_top;
     int32_t *mtp_ids;
     float *mtp_vals;
+    void *sign_scratch; /* 1-bit sign shortlist scratch for full-vocab MTP draft head */
     /* DFlash2 drafter scratch (shared across sequences, allocated only when m->dflash != null). */
     struct {
         float *features; /* tokens * DF_FEATURES */
@@ -1201,26 +1202,40 @@ static void mtp_pass(struct rf_nemochonk_forward *f, const int32_t *tokens, cons
         float *h_out = f->h_draft + (size_t)draft_off * HIDDEN;
         norm_rows(f, s->resid2 + (size_t)(n - out_rows) * HIDDEN, d->head_norm, out_rows, h_out);
         trace(f, "result_norm", -1, h_out, HIDDEN, out_rows);
-        struct rf_weight out = f->m->output;
-        out.rows = f->o.draft_vocab;
-        const uint32_t vocab_stride = out.rows + q->n_context;
-        f->n = out_rows;
-        if (q->n_context == 0) {
-            product(f, &out, h_out, s->logits);
-        } else { /* the context's rows after the first draft_vocab, in one launch with them */
-            const struct rf_weight context = {
-                .data = q->context_rows, .type = out.type, .rows = q->n_context, .k = out.k};
-            const struct output outs[] = {{&out, s->logits, vocab_stride},
-                                          {&context, s->logits + out.rows, vocab_stride}};
-            products(f, h_out, outs, 2);
-        }
-        trace(f, "result_output", -1, s->logits, out.rows, out_rows);
-        if (pick == MTP_TOPK) {
-            LAUNCH(f, rf_top_k(s->logits, vocab_stride, out_rows, vocab_stride, RF_TOP_K_MAX,
-                               s->mtp_top, s->mtp_ids, s->mtp_vals, f->stream));
+        if (f->o.draft_shortlist && d->has_sign_head && f->o.draft_vocab == RF_NEMOCHONK_VOCAB &&
+            q->n_context == 0 && !f->o.llama_rounding && f->o.trace == nullptr &&
+            out_rows <= MTP_FRONTIER_MAX) {
+            if (pick == MTP_TOPK) {
+                LAUNCH(f, rf_nemochonk_sign_shortlist_head(
+                              f->m->output.type, f->m->output.data, &d->sign_head, h_out, out_rows,
+                              RF_TOP_K_MAX, s->sign_scratch, s->mtp_ids, s->mtp_vals, f->stream));
+            } else {
+                LAUNCH(f, rf_nemochonk_sign_shortlist_head(
+                              f->m->output.type, f->m->output.data, &d->sign_head, h_out, out_rows,
+                              1, s->sign_scratch, s->argmax, s->top_p, f->stream));
+            }
         } else {
-            LAUNCH(f, rf_top_prob(s->logits, vocab_stride, s->top_parts, s->argmax, s->top_p,
-                                  f->stream));
+            struct rf_weight out = f->m->output;
+            out.rows = f->o.draft_vocab;
+            const uint32_t vocab_stride = out.rows + q->n_context;
+            f->n = out_rows;
+            if (q->n_context == 0) {
+                product(f, &out, h_out, s->logits);
+            } else { /* the context's rows after the first draft_vocab, in one launch with them */
+                const struct rf_weight context = {
+                    .data = q->context_rows, .type = out.type, .rows = q->n_context, .k = out.k};
+                const struct output outs[] = {{&out, s->logits, vocab_stride},
+                                              {&context, s->logits + out.rows, vocab_stride}};
+                products(f, h_out, outs, 2);
+            }
+            trace(f, "result_output", -1, s->logits, out.rows, out_rows);
+            if (pick == MTP_TOPK) {
+                LAUNCH(f, rf_top_k(s->logits, vocab_stride, out_rows, vocab_stride, RF_TOP_K_MAX,
+                                   s->mtp_top, s->mtp_ids, s->mtp_vals, f->stream));
+            } else {
+                LAUNCH(f, rf_top_prob(s->logits, vocab_stride, s->top_parts, s->argmax, s->top_p,
+                                      f->stream));
+            }
         }
     }
     f->tree = prev_tree;
@@ -1678,11 +1693,47 @@ bool rf_nemochonk_forward_draft_sample(struct rf_nemochonk_forward *f, int32_t n
     return mtp_draft(f, next, n, p_min, sp, uniform, rng_ctx, drafts, dists, made);
 }
 
-/* Adaptive Tree-MTP drafting thresholds (beam width <= MTP_FRONTIER_MAX = 2). */
+/* Calibrated expected-value VerifyPlanner for Adaptive Tree-MTP (beam width <= 2). */
+static constexpr float planner_pass_cost[RF_BATCH_MAX] = {1.000f, 1.120f, 1.240f, 1.345f,
+                                                          1.465f, 1.575f, 1.685f, 1.780f};
+static constexpr float planner_draft_cost = 0.055f;
+static constexpr float planner_token_value = 0.58f;
+static constexpr float planner_next_prior = 0.62f;
 static constexpr float tree_branch_top1_max = 0.85f;
 static constexpr float tree_branch_p_min = 0.14f;
 static constexpr float tree_branch_mass_min = 0.35f;
 static constexpr float tree_path_p_min = 0.15f;
+
+static float planner_logit(float p)
+{
+    const float c = p < 1e-3f ? 1e-3f : (p > 0.999f ? 0.999f : p);
+    return logf(c / (1.0f - c));
+}
+
+static float planner_logistic(float x)
+{
+    return 1.0f / (1.0f + expf(-x));
+}
+
+static float planner_accept_prob(float p_best, float p_alt, bool later, bool sampled)
+{
+    const float alt = p_alt > 0.0f ? planner_logit(p_alt) : -7.0f;
+    const float l = later ? 1.0f : 0.0f;
+    if (sampled) {
+        return planner_logistic(-0.102f + 1.170f * planner_logit(p_best) - 0.346f * l +
+                                0.704f * alt);
+    }
+    return planner_logistic(-0.128f + 1.067f * planner_logit(p_best) - 0.385f * l + 0.526f * alt);
+}
+
+static float planner_alt_prob(float p_best, float p_alt, bool later)
+{
+    if (p_alt <= 0.0f) {
+        return 0.0f;
+    }
+    return planner_logistic(-0.281f + 0.560f * planner_logit(p_best) +
+                            0.084f * (later ? 1.0f : 0.0f) + 1.170f * planner_logit(p_alt));
+}
 
 struct tree_cand {
     uint32_t parent;
@@ -1760,7 +1811,8 @@ static void tree_expand_greedy_row(uint32_t parent, float parent_cp, const int32
     if (p0 < p_min && !pair_ok) {
         return;
     }
-    const float s0 = parent_cp * p0;
+    const float s0 =
+        p_min > 0.0f ? parent_cp * planner_accept_prob(p0, p1, !is_root, false) : parent_cp * p0;
     if (!is_root && s0 < tree_path_p_min) {
         return;
     }
@@ -1773,7 +1825,7 @@ static void tree_expand_greedy_row(uint32_t parent, float parent_cp, const int32
     if (!allow_branch || id1 < 0 || id1 == id0) {
         return;
     }
-    const float s1 = parent_cp * p1;
+    const float s1 = p_min > 0.0f ? parent_cp * planner_alt_prob(p0, p1, !is_root) : parent_cp * p1;
     if (p0 < tree_branch_top1_max && p1 >= tree_branch_p_min && s1 >= tree_path_p_min) {
         cands[(*n_cands)++] = (struct tree_cand){
             .parent = parent,
@@ -1814,7 +1866,8 @@ static void tree_expand_sample_row(uint32_t parent, float parent_cp, const int32
         pick1 < 0 || pick1 >= RF_NEMOCHONK_VOCAB) {
         return;
     }
-    const float s0 = parent_cp * (0.5f + 0.5f * p0);
+    const float s0 = p_min > 0.0f ? parent_cp * planner_accept_prob(p0, p1, !is_root, true)
+                                  : parent_cp * (0.5f + 0.5f * p0);
     if (!is_root && s0 < tree_path_p_min) {
         return;
     }
@@ -1832,10 +1885,12 @@ static void tree_expand_sample_row(uint32_t parent, float parent_cp, const int32
     if (rf_sample_topk_draft_next(&dist1, &pick1, 1, tree_branch_mass_min, uniform, rng_ctx, &pick2,
                                   &dist2) &&
         pick2 >= 0 && pick2 < RF_NEMOCHONK_VOCAB) {
+        const float alt_est =
+            p_min > 0.0f ? planner_alt_prob(p0, p1, !is_root) : 0.45f * (1.0f - q1);
         cands[(*n_cands)++] = (struct tree_cand){
             .parent = parent,
             .token = pick2,
-            .score = parent_cp * 0.45f * (1.0f - q1),
+            .score = parent_cp * (alt_est < 1.0f - q1 ? alt_est : 1.0f - q1),
             .dist = dist2,
         };
     }
@@ -1929,7 +1984,7 @@ static struct tree_frontier
 mtp_tree_expand_level(const struct tree_expand_ctx *ec, const struct tree_frontier *fr,
                       const int32_t *ids, const float *vals, bool is_root, uint32_t most,
                       struct rf_nemochonk_tree *tree, int32_t *drafts, int8_t *parents,
-                      struct rf_draft_dist *dists, uint32_t *made)
+                      struct rf_draft_dist *dists, float *node_reach, uint32_t *made)
 {
     struct tree_cand cands[MTP_FRONTIER_MAX * 2] = {0};
     uint32_t n_cands = 0;
@@ -1961,12 +2016,29 @@ mtp_tree_expand_level(const struct tree_expand_ctx *ec, const struct tree_fronti
         if (dists != nullptr) {
             dists[idx] = cands[i].dist;
         }
+        node_reach[idx] = cands[i].score;
         next_fr.nodes[i] = node;
         next_fr.tokens[i] = cands[i].token;
         next_fr.cp[i] = cands[i].score;
         (*made)++;
     }
     return next_fr;
+}
+
+static uint32_t planner_choose_prefix(const float *node_reach, uint32_t made)
+{
+    uint32_t best_k = 0;
+    float best_val = -planner_pass_cost[0];
+    float expected = 0.0f;
+    for (uint32_t k = 1; k <= made && k < RF_BATCH_MAX; k++) {
+        expected += node_reach[k - 1];
+        const float val = expected * planner_token_value - planner_pass_cost[k];
+        if (val > best_val) {
+            best_val = val;
+            best_k = k;
+        }
+    }
+    return best_k;
 }
 
 bool rf_nemochonk_forward_draft_tree(struct rf_nemochonk_forward *f, int32_t next, uint32_t n,
@@ -2005,15 +2077,26 @@ bool rf_nemochonk_forward_draft_tree(struct rf_nemochonk_forward *f, int32_t nex
     };
     struct rf_nemochonk_tree tree = {.parent = {-1}, .first = 0};
     struct tree_frontier fr = {.nodes = {0}, .tokens = {next}, .cp = {1.0f}, .count = 1};
+    float node_reach[RF_NEMOCHONK_DRAFT_MAX] = {0};
 
     for (uint32_t level = 0; level < most && *made < most && fr.count > 0 && q->ok; level++) {
+        if (p_min > 0.0f && level > 0 && *made + 1U < RF_BATCH_MAX) {
+            const float row_delta = planner_pass_cost[*made + 1U] - planner_pass_cost[*made];
+            if (fr.cp[0] * planner_next_prior * planner_token_value <=
+                row_delta + planner_draft_cost) {
+                break;
+            }
+        }
         int32_t ids[MTP_FRONTIER_MAX * RF_TOP_K_MAX] = {0};
         float vals[MTP_FRONTIER_MAX * RF_TOP_K_MAX] = {0};
         if (!mtp_tree_run_level(f, level, base_pos, next, &tree, &fr, ids, vals)) {
             return false;
         }
         fr = mtp_tree_expand_level(&ec, &fr, ids, vals, level == 0, most, &tree, drafts, parents,
-                                   dists, made);
+                                   dists, node_reach, made);
+    }
+    if (p_min > 0.0f && *made > 0) {
+        *made = planner_choose_prefix(node_reach, *made);
     }
     return q->ok;
 }
@@ -2901,6 +2984,9 @@ static void lay_out_scratch(struct rf_nemochonk_forward *f, struct carve *c)
         s->mtp_top = take(c, (size_t)MTP_FRONTIER_MAX * RF_TOP_K_SCRATCH, sizeof(float));
         s->mtp_ids = take(c, (size_t)MTP_FRONTIER_MAX * RF_TOP_K_MAX, sizeof(int32_t));
         s->mtp_vals = take(c, (size_t)MTP_FRONTIER_MAX * RF_TOP_K_MAX, sizeof(float));
+        if (f->m->mtp->has_sign_head) {
+            s->sign_scratch = take(c, rf_nemochonk_sign_shortlist_scratch_bytes(), 1);
+        }
     }
     if (has_dflash(f)) {
         const size_t x16_inj = (size_t)DF_INJECT_CHUNK * DF_FEATURES;

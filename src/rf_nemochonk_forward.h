@@ -51,6 +51,10 @@ struct rf_nemochonk_forward_options {
     /* And up to draft_context more (draft_vocab + draft_context at most RF_NEMOCHONK_VOCAB):
      * the context's tokens past draft_vocab, as they come, until a reset. 0: none. */
     uint32_t draft_context;
+    /* Use the 1,536-col 1-bit sign shortlist + exact GatherGemv over all 262,144 vocab tokens
+     * when drafting with MTP (requires draft_vocab == RF_NEMOCHONK_VOCAB and draft_context == 0).
+     */
+    bool draft_shortlist;
     /* Independent conversations (each its KV caches, states and snapshots); 0 means 1.
      * Weights, scratch and stream are shared. */
     uint32_t sequences;

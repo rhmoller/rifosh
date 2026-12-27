@@ -530,6 +530,52 @@ rf_nemochonk_col_gemv_moe_tail(const struct rf_nemochonk_col_moe_tail_args *args
                                                               uint32_t n_picks, const float *x,
                                                               float *y, hipStream_t stream);
 
+/*
+ * Full-vocabulary 1,536-column 1-bit sign shortlist + exact GatherGemv for NemoChonk's MTP
+ * draft head (Q6_K or Q8_0 output weights). Evaluates 1 or 2 frontier rows in one pass over
+ * the 50 MiB sign table, gathers exact logits for up to 2,048 candidates, and writes either
+ * top-1 (token id + softmax prob, when top_k == 1) or top-k (vocab ids + exact logits).
+ */
+enum {
+    RF_NEMOCHONK_SIGN_DIMS = 1536,
+    RF_NEMOCHONK_SIGN_SHORTLIST_MAX = 2048
+};
+
+struct rf_nemochonk_sign_head {
+    const int32_t *dims;
+    const uint32_t *bits;
+    const float *scale;
+    uint32_t rows;
+    uint32_t k;
+};
+
+static inline size_t rf_nemochonk_sign_head_bytes(uint32_t rows)
+{
+    const size_t n = rows;
+    const size_t align_mask = 255u;
+    const size_t dims_bytes = (RF_NEMOCHONK_SIGN_DIMS * sizeof(int32_t) + align_mask) & ~align_mask;
+    const size_t bits_bytes =
+        ((RF_NEMOCHONK_SIGN_DIMS / 32u) * n * sizeof(uint32_t) + align_mask) & ~align_mask;
+    const size_t scale_bytes = n * sizeof(float);
+    return dims_bytes + bits_bytes + scale_bytes;
+}
+
+static inline size_t rf_nemochonk_sign_shortlist_scratch_bytes(void)
+{
+    return 2u * RF_NEMOCHONK_SIGN_SHORTLIST_MAX * (sizeof(int32_t) + sizeof(float));
+}
+
+[[nodiscard]] hipError_t rf_nemochonk_sign_head_build(enum rf_qtype type, const uint8_t *weights,
+                                                      uint32_t rows, uint32_t k, void *storage,
+                                                      struct rf_nemochonk_sign_head *out,
+                                                      hipStream_t stream);
+
+[[nodiscard]] hipError_t
+rf_nemochonk_sign_shortlist_head(enum rf_qtype type, const uint8_t *weights,
+                                 const struct rf_nemochonk_sign_head *head, const float *x,
+                                 uint32_t out_rows, uint32_t top_k, void *scratch, int32_t *out_ids,
+                                 float *out_vals, hipStream_t stream);
+
 #ifdef __cplusplus
 }
 #endif
