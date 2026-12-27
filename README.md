@@ -46,8 +46,9 @@ safetensors `config.json`.
 | | | **DSpark `Q8_0` + hybrid lookup** *(coding agent)* | 1410 / **1740** tok/s | **93.8** tok/s sampled code · 55–116 greedy | **131.5** tok/s |
 | | **EXL3 `sc_3.10bpw`** (`11.1 GB`) | Plain / `--draft lookup` (`-4 GB` VRAM) | 1069 / **1168** tok/s | **54.3** tok/s novel | **112.2** tok/s *(edits)* |
 | | | **DSpark `Q8_0` + hybrid lookup** *(low-VRAM agent)* | 1054 / **1168** tok/s | **91.6** tok/s sampled code · 81.7 greedy | **131.4** tok/s |
-| **NemoChonk Nano 95B-A7B** | **GGUF Hybrid `MXFP4` + `Q4_K`/`Q6_K`** (`49.2 GB`) *(rec.)* | Plain (no drafter, `-1.7 GB/tok`) | 966–990 / **1032** tok/s | **49.2** tok/s | **49.2** tok/s |
-| | | **MTP `Q8_0`** (`4 / 0.30` rej. samp., *coding agent*) | 966–990 / **1032** tok/s | **54.8** think (`high`) · **62.4–66.4** code (`low`/greedy) | **104.1** tok/s |
+| **NemoChonk Nano 95B-A7B** | **GGUF Hybrid `MXFP4` + `Q4_K`/`Q6_K` (imatrix)** (`49.2 GB`) *(rec.)* | Plain (no drafter, `-1.7 GB/tok`, `-28%` KLD) | 966–990 / **1032** tok/s | **48.9** tok/s | **49.2** tok/s |
+| | | **MTP `Q4_K` imatrix** (`4 / 0.30` rej. samp., *coding agent*) | 966–990 / **1032** tok/s | **62.3** think (`high`) · **60.9–75.8** code (`low`/greedy) | **104.1** tok/s |
+| | | **DFlash2-Code `Q8_0`** (`5 / 0.40` on-load Q8, *code bursts*) | 966–990 / **1032** tok/s | 53.7 think (`high`) · 67.0–74.3 greedy code (`3.3–4.2 tok/pass`) | **74.3** tok/s |
 | | **GGUF Stock `MXFP4_MOE`** (`50.9 GB`, `Q8_0` dense) | Plain (no drafter) | 921–935 / **938** tok/s | 31.3–35.0 tok/s | **35.0** tok/s |
 | | | **MTP `Q8_0`** (`4 / 0.30` rej. samp., *coding agent*) | 921–935 / **938** tok/s | **49.7** think (`high`) · **55.3–58.3** code (`low`/greedy) | **78.3** tok/s |
 | **Muse Glimmer 1.5 30B** | **GGUF `NVFP4`** (`~18 GB` + `1.75 GB` DFlash-2) | Plain (no drafter) | 536 / **569** tok/s | 13.8 tok/s (~225 GB/s eff.) | **13.8** tok/s |
@@ -61,7 +62,7 @@ safetensors `config.json`.
 |---|---|---|
 | **Qwen4 35B-A3B** | GGUF: `Qwen4-35B-A3B-Q4_K_M.gguf` · EXL3: `turboderp/Qwen4-35B-A3B-exl3` (`3.17bpw_h4_ng8`)<br>MTP: `mtp-Qwen4-35B-A3B-Q4_K_M.gguf` · DFlash2: `Qwen4-35B-A3B-DFlash2-BF16.gguf`<br>Vision: `mmproj-Qwen4-35B-A3B-BF16.gguf` | `qwen3vl_merger`: 91 ms (640×488), 735 ms (1540×1174, cap 2116); native temporal-Conv3d video |
 | **Inkling 2 Mini** | GGUF: `Inkling-2-Mini-Q4_K_M.gguf` · EXL3: `turboderp/Inkling-2-Mini-exl3` (`sc_3.10bpw`)<br>DSpark: `dspark-Inkling-2-Mini-Q8_0.gguf`<br>Vision: `mmproj-Inkling-2-Mini-BF16.gguf` | `inkling2v`: 73 ms (640×488), 291 ms (1540×1174, cap 1024) |
-| **NemoChonk Nano 95B-A7B Preview** | GGUF: `NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE.gguf` *(merged via `llama-gguf-split --merge`)* or hybrid `MXFP4_MOE-Q4K.gguf` ([recipe](notes/2026-12-23-nemochonk-hybrid-q4k.md))<br>MTP: `mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf`<br>Vision: `mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf` | `pixtral`: 247 ms (640×488), 913 ms (1540×1174, cap 2116) |
+| **NemoChonk Nano 95B-A7B Preview** | GGUF: `NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE.gguf` *(merged via `llama-gguf-split --merge`)* or imatrix hybrid `MXFP4_MOE-Q4K.gguf` ([recipe](notes/2026-12-27-nemochonk-dflash2-and-imatrix.md))<br>MTP: `mtp-NemoChonk-Nano-95B-A7B-Preview-Q4K-imatrix.gguf` / `Q8_0.gguf` · DFlash2: `sh0wie/NemoChonk-Nano-95B-A7B-DFlash2-Code` (safetensors dir)<br>Vision: `mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf` | `pixtral`: 247 ms (640×488), 913 ms (1540×1174, cap 2116) |
 | **Muse Glimmer 1.5 30B** | GGUF: `Muse-Glimmer-1.5-30B-NVFP4.gguf` · EXL3: `Honkware/Muse-Glimmer-1.5-30B-exl3-3.5bpw`<br>DFlash-2: `dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf`<br>Vision: `mmproj-Muse-Glimmer-1.5-30B-BF16.gguf` | `ViT-G/14`: 420 ms (640×488); native temporal-Conv3d video (275 ms for 4 frames @ 224×224) |
 
 *Drafter & quant notes:* Qwen4's MTP head is quantized from the 2026-12-07 head

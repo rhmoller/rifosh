@@ -1,6 +1,6 @@
 # Progress
 
-Last updated 2026-12-26.
+Last updated 2026-12-27.
 
 ## Goal
 
@@ -888,6 +888,15 @@ launches a token), is kept in [the entry](2026-12-11-architecture-leftovers.md#4
   across all families; added `libwebp` WebP image decoding (`image/webp`) and tightened hybrid
   suffix-lookup preemption + exponential miss backoff in `rf_spec.c`.
   [Entry](2026-12-26-muse-perf-and-serving.md).
+- **NemoChonk DFlash2, small-tile WMMA16 & imatrix hybrid requant**: added native
+  `DFlash2DraftModel` safetensors drafter support for NemoChonk (`rf_nemochonk_dflash.{h,c}`,
+  `kernels/nemochonk_dflash.hip`, 4-tap `rf_dflash_conv`, top-32 selector walk, `block_readout`
+  taps `[0,10,19,29,39]`, NoPE layer 4, 5 SWA KV rings, zero-scratch WMMA Split-K non-causal
+  3:1 GQA); cut DFlash2 draft latency **3.68×** (`25.34 → 6.88 ms`) via on-load `Q8_0`
+  quantization (`1.58 → 0.84 GB`) and 64-row small-tile `rf_gemm_wmma16_segments` dispatch for
+  40-CU saturation; rebuilt hybrid `MXFP4_MOE-Q4K` and `MTP Q4_K` with Unsloth's imatrix
+  (`-27.9%` mean KLD vs stock, `60.9–62.3 tok/s` sampled agent coding/thinking, `70.6–85.8 tok/s`
+  greedy code). [Entry](2026-12-27-nemochonk-dflash2-and-imatrix.md).
 
 ## Next
 
