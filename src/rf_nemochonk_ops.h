@@ -16,6 +16,7 @@
  * in quotes are the llama.cpp graph's (src/models/nemochonk.cpp).
  */
 
+#include "rf_kernels.h"
 #include "rf_ops.h"
 
 #include <hip/hip_runtime_api.h>
@@ -448,6 +449,86 @@ static inline size_t rf_nemochonk_screen_scratch_bytes(uint32_t rows)
                                                   const struct rf_nemochonk_screen *screen,
                                                   const float *x, uint32_t tokens, float margin,
                                                   void *scratch, float *logits, hipStream_t stream);
+
+/*
+ * Column-major Q8_0 activation-sparse GEMV for ReLU^2 FFN down projections (dense_down and
+ * down_shexp). Skips exact-zero input columns across all tokens in the batch (1..RF_BATCH_MAX),
+ * with bit-identical outputs across T = 1..RF_BATCH_MAX.
+ */
+struct rf_nemochonk_col_q8 {
+    const int8_t *qs;  /* k x rows (row fastest) */
+    const uint16_t *d; /* (k / 32) x rows (row fastest, f16) */
+    uint32_t rows;
+    uint32_t k;
+};
+
+static inline size_t rf_nemochonk_col_q8_bytes(uint32_t rows, uint32_t k)
+{
+    const size_t n = rows;
+    const size_t ks = k;
+    const size_t align_mask = 15u;
+    const size_t qs_bytes = (n * ks + align_mask) & ~align_mask;
+    const size_t d_bytes = n * (ks / 32u) * sizeof(uint16_t);
+    return qs_bytes + d_bytes;
+}
+
+static inline size_t rf_nemochonk_col_q8_scratch_bytes(uint32_t rows)
+{
+    const size_t n = rows;
+    return RF_BATCH_MAX * 32u * n * sizeof(float);
+}
+
+struct rf_nemochonk_col_moe_tail_args {
+    const struct rf_nemochonk_col_q8 *down;
+    const float *shared_x;
+    const uint8_t *latent_w; /* Q8_0, rows x latent_k */
+    const float *routed_x;
+    uint32_t latent_k;
+    uint32_t tokens;
+    float *scratch; /* rf_nemochonk_col_q8_scratch_bytes(rows) */
+    /* If streams != null, fuses hc_write directly into streams; otherwise writes out. */
+    float *streams;
+    const uint16_t *hc_mix;
+    const float *hc_write;
+    float *out;
+};
+
+[[nodiscard]] hipError_t rf_nemochonk_col_q8_build(enum rf_qtype type, const uint8_t *weights,
+                                                   uint32_t rows, uint32_t k, void *storage,
+                                                   struct rf_nemochonk_col_q8 *out,
+                                                   hipStream_t stream);
+
+[[nodiscard]] hipError_t rf_nemochonk_col_gemv_q8(const struct rf_nemochonk_col_q8 *w,
+                                                  const float *x, uint32_t tokens, float *scratch,
+                                                  float *streams, const uint16_t *hc_mix,
+                                                  const float *hc_write, float *out,
+                                                  hipStream_t stream);
+
+[[nodiscard]] hipError_t
+rf_nemochonk_col_gemv_moe_tail(const struct rf_nemochonk_col_moe_tail_args *args,
+                               hipStream_t stream);
+
+/*
+ * Pair-plane repacked activation-sparse MXFP4 routed down experts: exact same byte count as raw
+ * GGUF MXFP4 (qs[kb][16][rows] then ex[kb/4][rows][4] per expert). Decode and batched verify
+ * skip every 32-element block and pair-plane whose ReLU^2 inputs are zero (~75% skipped at T=1)
+ * with bit-identical results across T = 1..RF_BATCH_MAX.
+ */
+[[nodiscard]] hipError_t rf_nemochonk_mxfp4_pair_repack(const uint8_t *src, uint8_t *dst,
+                                                        uint32_t experts, uint32_t rows, uint32_t k,
+                                                        hipStream_t stream);
+
+[[nodiscard]] hipError_t rf_nemochonk_moe_down_paired(const uint8_t *weights, size_t expert_stride,
+                                                      uint32_t rows, uint32_t k, const int32_t *ids,
+                                                      uint32_t n_ids, const float *x, float *y,
+                                                      hipStream_t stream);
+
+[[nodiscard]] hipError_t rf_nemochonk_moe_down_paired_grouped(const uint8_t *weights,
+                                                              size_t expert_stride, uint32_t rows,
+                                                              uint32_t k,
+                                                              const struct rf_moe_groups *groups,
+                                                              uint32_t n_picks, const float *x,
+                                                              float *y, hipStream_t stream);
 
 #ifdef __cplusplus
 }

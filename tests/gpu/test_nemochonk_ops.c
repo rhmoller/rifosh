@@ -2781,3 +2781,326 @@ RF_TEST(screen_head_matches_exact_q6_k_and_q8_0)
     release(d_x);
     free(x);
 }
+
+static void fill_sparse_relu2(float *x, size_t tokens, size_t k, uint64_t seed)
+{
+    for (size_t i = 0; i < tokens * k; i++) {
+        const float v = random_float(&seed, 1.5f);
+        x[i] = v > 1.15f ? v * v : 0.0f; /* ~12% active, realistic ReLU^2 sparsity */
+    }
+    /* Force several entire 16-column windows to all-zero across all tokens. */
+    for (size_t t = 0; t < tokens; t++) {
+        memset(x + t * k + 16u, 0, 16u * sizeof(float));
+        memset(x + t * k + 256u, 0, 32u * sizeof(float));
+    }
+}
+
+static void check_col_gemv_type(enum rf_qtype type, const uint8_t *d_down_w, const uint8_t *d_lat_w,
+                                const float *d_x, const float *d_routed, const float *d_streams_in,
+                                const uint16_t *d_mix, const float *d_write, double tol)
+{
+    enum : uint32_t {
+        ROWS = 308, /* non-multiple of 256, multiple of 4 */
+        K = 1024,   /* multiple of 512 */
+        LAT_K = 128,
+        STREAMS = 3
+    };
+    void *d_col_buf = upload(nullptr, rf_nemochonk_col_q8_bytes(ROWS, K));
+    float *d_scratch = upload(nullptr, rf_nemochonk_col_q8_scratch_bytes(ROWS));
+    float *d_got = upload(nullptr, (size_t)RF_BATCH_MAX * ROWS * sizeof(float));
+    float *d_want = upload(nullptr, (size_t)RF_BATCH_MAX * ROWS * sizeof(float));
+    float *d_t1_ref = upload(nullptr, (size_t)RF_BATCH_MAX * ROWS * sizeof(float));
+    float *d_streams_got = upload(nullptr, (size_t)RF_BATCH_MAX * ROWS * STREAMS * sizeof(float));
+    float *d_streams_want = upload(nullptr, (size_t)RF_BATCH_MAX * ROWS * STREAMS * sizeof(float));
+    float *d_streams_t1 = upload(nullptr, (size_t)RF_BATCH_MAX * ROWS * STREAMS * sizeof(float));
+    float *d_extra = upload(nullptr, (size_t)RF_BATCH_MAX * ROWS * sizeof(float));
+    float *got = zalloc((size_t)RF_BATCH_MAX * ROWS * sizeof(float));
+    float *want = zalloc((size_t)RF_BATCH_MAX * ROWS * sizeof(float));
+    double *want_d = zalloc((size_t)RF_BATCH_MAX * ROWS * sizeof(double));
+
+    struct rf_nemochonk_col_q8 col = {0};
+    RF_REQUIRE(
+        RF_HIP_CHECK(rf_nemochonk_col_q8_build(type, d_down_w, ROWS, K, d_col_buf, &col, nullptr)));
+
+    /* Capture single-token outputs to prove bit-for-bit batch invariance across T=1, 4, 5, 8. */
+    for (uint32_t t = 0; t < RF_BATCH_MAX; t++) {
+        RF_REQUIRE(RF_HIP_CHECK(rf_nemochonk_col_gemv_q8(&col, d_x + (size_t)t * K, 1, d_scratch,
+                                                         nullptr, nullptr, nullptr,
+                                                         d_t1_ref + (size_t)t * ROWS, nullptr)));
+        const size_t s_one = (size_t)ROWS * STREAMS * sizeof(float);
+        RF_REQUIRE(RF_HIP_CHECK(hipMemcpy(d_streams_t1 + (size_t)t * ROWS * STREAMS,
+                                          d_streams_in + (size_t)t * ROWS * STREAMS, s_one,
+                                          hipMemcpyDeviceToDevice)));
+        const struct rf_nemochonk_col_moe_tail_args t1_tail = {
+            .down = &col,
+            .shared_x = d_x + (size_t)t * K,
+            .latent_w = d_lat_w,
+            .routed_x = d_routed + (size_t)t * LAT_K,
+            .latent_k = LAT_K,
+            .tokens = 1,
+            .scratch = d_scratch,
+            .streams = d_streams_t1 + (size_t)t * ROWS * STREAMS,
+            .hc_mix = d_mix,
+            .hc_write = d_write,
+        };
+        RF_REQUIRE(RF_HIP_CHECK(rf_nemochonk_col_gemv_moe_tail(&t1_tail, nullptr)));
+    }
+
+    const uint32_t counts[] = {1, 4, 5, RF_BATCH_MAX};
+    for (size_t ci = 0; ci < sizeof counts / sizeof counts[0]; ci++) {
+        const uint32_t tokens = counts[ci];
+        const size_t n_el = (size_t)tokens * ROWS;
+        const size_t bytes = n_el * sizeof(float);
+        /* 1) col_gemv_q8 plain out: bit-identical to T=1 and close to dense matvec */
+        RF_REQUIRE(RF_HIP_CHECK(rf_nemochonk_col_gemv_q8(&col, d_x, tokens, d_scratch, nullptr,
+                                                         nullptr, nullptr, d_got, nullptr)));
+        RF_CHECK(same_bytes(d_got, d_t1_ref, bytes));
+        if (type == RF_Q4_K) {
+            const struct rf_q4_k_segment seg = {
+                .weights = d_down_w, .x = d_x, .y = d_want, .rows = ROWS, .y_stride = ROWS};
+            RF_REQUIRE(RF_HIP_CHECK(rf_matvec_q4_k_segments_tokens(&seg, 1, K, tokens, nullptr)));
+        } else {
+            RF_REQUIRE(RF_HIP_CHECK(
+                rf_matvec_q8_0_tokens(d_down_w, ROWS, K, d_x, K, d_want, ROWS, tokens, nullptr)));
+        }
+        if (download(got, d_got, bytes) && download(want, d_want, bytes)) {
+            double sq = 0.0;
+            for (size_t i = 0; i < n_el; i++) {
+                want_d[i] = (double)want[i];
+                sq += want_d[i] * want_d[i];
+            }
+            const double rms = sqrt(sq / (double)n_el);
+            const double err = worst_error(got, want_d, n_el, rms > 1.0 ? rms : 1.0);
+            if (!RF_CHECK(err < tol)) {
+                printf("    col_gemv type=%d T=%u err=%g rms=%g tol=%g\n", (int)type, tokens, err,
+                       rms, tol);
+            }
+        }
+
+        /* 2) col_gemv_q8 fused hc_write matches separate col_gemv_q8 + hc_write bit for bit */
+        const size_t sbytes = (size_t)tokens * ROWS * STREAMS * sizeof(float);
+        RF_REQUIRE(
+            RF_HIP_CHECK(hipMemcpy(d_streams_got, d_streams_in, sbytes, hipMemcpyDeviceToDevice)));
+        RF_REQUIRE(
+            RF_HIP_CHECK(hipMemcpy(d_streams_want, d_streams_in, sbytes, hipMemcpyDeviceToDevice)));
+        RF_REQUIRE(RF_HIP_CHECK(rf_nemochonk_col_gemv_q8(
+            &col, d_x, tokens, d_scratch, d_streams_got, d_mix, d_write, nullptr, nullptr)));
+        RF_REQUIRE(RF_HIP_CHECK(
+            rf_nemochonk_hc_write(d_streams_want, d_mix, d_write, d_got, tokens * ROWS, nullptr)));
+        RF_CHECK(same_bytes(d_streams_got, d_streams_want, sbytes));
+
+        /* 3) col_gemv_moe_tail fused hc_write: bit-identical to T=1 & separate ops */
+        RF_REQUIRE(
+            RF_HIP_CHECK(hipMemcpy(d_streams_got, d_streams_in, sbytes, hipMemcpyDeviceToDevice)));
+        const struct rf_nemochonk_col_moe_tail_args tail_hc = {
+            .down = &col,
+            .shared_x = d_x,
+            .latent_w = d_lat_w,
+            .routed_x = d_routed,
+            .latent_k = LAT_K,
+            .tokens = tokens,
+            .scratch = d_scratch,
+            .streams = d_streams_got,
+            .hc_mix = d_mix,
+            .hc_write = d_write,
+        };
+        RF_REQUIRE(RF_HIP_CHECK(rf_nemochonk_col_gemv_moe_tail(&tail_hc, nullptr)));
+        RF_CHECK(same_bytes(d_streams_got, d_streams_t1, sbytes));
+
+        /* 4) col_gemv_moe_tail plain out (MTP path) matches down + latent_up */
+        const struct rf_nemochonk_col_moe_tail_args tail_out = {
+            .down = &col,
+            .shared_x = d_x,
+            .latent_w = d_lat_w,
+            .routed_x = d_routed,
+            .latent_k = LAT_K,
+            .tokens = tokens,
+            .scratch = d_scratch,
+            .out = d_extra,
+        };
+        RF_REQUIRE(RF_HIP_CHECK(rf_nemochonk_col_gemv_moe_tail(&tail_out, nullptr)));
+        RF_REQUIRE(RF_HIP_CHECK(rf_matvec_q8_0_tokens(d_lat_w, ROWS, LAT_K, d_routed, LAT_K, d_want,
+                                                      ROWS, tokens, nullptr)));
+        RF_REQUIRE(RF_HIP_CHECK(rf_add(d_got, d_want, tokens * ROWS, d_want, nullptr)));
+        if (download(got, d_extra, bytes) && download(want, d_want, bytes)) {
+            for (size_t i = 0; i < n_el; i++) {
+                want_d[i] = (double)want[i];
+            }
+            RF_CHECK(worst_error(got, want_d, n_el, 1.0) < 1e-4);
+        }
+    }
+
+    expect_invalid(rf_nemochonk_col_q8_build(RF_Q6_K, d_down_w, ROWS, K, d_col_buf, &col, nullptr));
+    expect_invalid(rf_nemochonk_col_q8_build(type, d_down_w, ROWS, 256, d_col_buf, &col, nullptr));
+    expect_invalid(rf_nemochonk_col_gemv_q8(&col, d_x, 0, d_scratch, nullptr, nullptr, nullptr,
+                                            d_got, nullptr));
+    expect_invalid(rf_nemochonk_col_gemv_q8(&col, d_x, 1, d_scratch, d_streams_got, d_mix, d_write,
+                                            d_got, nullptr));
+    expect_invalid(rf_nemochonk_col_gemv_moe_tail(nullptr, nullptr));
+
+    free(want_d);
+    free(want);
+    free(got);
+    release(d_extra);
+    release(d_streams_t1);
+    release(d_streams_want);
+    release(d_streams_got);
+    release(d_t1_ref);
+    release(d_want);
+    release(d_got);
+    release(d_scratch);
+    release(d_col_buf);
+}
+
+RF_TEST(col_gemv_sparse_matches_dense_and_is_batch_invariant)
+{
+    require_gpu();
+    enum : uint32_t {
+        ROWS = 308,
+        K = 1024,
+        LAT_K = 128,
+        STREAMS = 3
+    };
+    float *x = zalloc((size_t)RF_BATCH_MAX * K * sizeof(float));
+    fill_sparse_relu2(x, RF_BATCH_MAX, K, 8901);
+    float *d_x = upload(x, (size_t)RF_BATCH_MAX * K * sizeof(float));
+    float *d_routed = random_device((size_t)RF_BATCH_MAX * LAT_K, 8902, 1.5f);
+    float *d_streams = random_device((size_t)RF_BATCH_MAX * ROWS * STREAMS, 8903, 1.0f);
+    uint16_t h_mix[STREAMS * STREAMS];
+    uint64_t seed = 8904;
+    for (size_t i = 0; i < (size_t)STREAMS * STREAMS; i++) {
+        h_mix[i] = rf_float_to_half(random_float(&seed, 1.0f));
+    }
+    uint16_t *d_mix = upload(h_mix, sizeof h_mix);
+    float *d_write = random_device(STREAMS, 8905, 1.0f);
+    uint8_t *d_q8 = random_q8_0(ROWS, K, 8906);
+    uint8_t *d_q4 = random_q4_k(ROWS, K, 8907);
+    uint8_t *d_lat = random_q8_0(ROWS, LAT_K, 8908);
+
+    check_col_gemv_type(RF_Q8_0, d_q8, d_lat, d_x, d_routed, d_streams, d_mix, d_write, 1e-5);
+    check_col_gemv_type(RF_Q4_K, d_q4, d_lat, d_x, d_routed, d_streams, d_mix, d_write, 5e-3);
+
+    release(d_lat);
+    release(d_q4);
+    release(d_q8);
+    release(d_write);
+    release(d_mix);
+    release(d_streams);
+    release(d_routed);
+    release(d_x);
+    free(x);
+}
+
+static uint8_t *random_mxfp4(uint32_t experts, uint32_t rows, uint32_t k, uint64_t seed)
+{
+    const size_t stride = (size_t)rows * (k / 32u) * 17u;
+    const size_t bytes = (size_t)experts * stride;
+    uint8_t *host = zalloc(bytes);
+    for (size_t i = 0; i < bytes; i++) {
+        host[i] = (uint8_t)splitmix64(&seed);
+    }
+    for (size_t b = 0; b < bytes; b += 17u) {
+        host[b] = (uint8_t)(120u + (host[b] % 10u));
+    }
+    uint8_t *dev = upload(host, bytes);
+    free(host);
+    return dev;
+}
+
+RF_TEST(mxfp4_paired_sparse_down_matches_raw_and_is_batch_invariant)
+{
+    require_gpu();
+    enum : uint32_t {
+        EXPERTS = 6,
+        ROWS = 256, /* multiple of 128 */
+        K = 2048,   /* multiple of 128 */
+        PICKS = 12  /* covers group sizes 1, 2, 3, 5 + unused expert */
+    };
+    const size_t stride = (size_t)ROWS * (K / 32u) * 17u;
+    uint8_t *d_raw = random_mxfp4(EXPERTS, ROWS, K, 9201);
+    uint8_t *d_paired = upload(nullptr, (size_t)EXPERTS * stride);
+    RF_REQUIRE(
+        RF_HIP_CHECK(rf_nemochonk_mxfp4_pair_repack(d_raw, d_paired, EXPERTS, ROWS, K, nullptr)));
+
+    float *x = zalloc((size_t)PICKS * K * sizeof(float));
+    fill_sparse_relu2(x, PICKS, K, 9202);
+    float *d_x = upload(x, (size_t)PICKS * K * sizeof(float));
+    uint16_t *d_x16 = upload(nullptr, (size_t)PICKS * K * sizeof(uint16_t));
+    RF_REQUIRE(RF_HIP_CHECK(rf_to_f16(d_x, K, PICKS, K, d_x16, K, nullptr)));
+
+    /* Group sizes: expert 0 -> 1, expert 1 -> 2, expert 2 -> 3, expert 3 -> 5, expert 4 -> 1. */
+    const int32_t h_ids[PICKS] = {0, 1, 3, 2, 3, 1, 2, 3, 4, 3, 2, 3};
+    int32_t *d_ids = upload(h_ids, sizeof h_ids);
+    struct rf_moe_groups *d_groups = upload(nullptr, sizeof *d_groups);
+    struct rf_moe_sorted *d_sorted = upload(nullptr, sizeof *d_sorted);
+    RF_REQUIRE(RF_HIP_CHECK(rf_moe_group(d_ids, PICKS, d_groups, nullptr)));
+    RF_REQUIRE(RF_HIP_CHECK(rf_moe_sort(d_ids, PICKS, EXPERTS, d_sorted, nullptr)));
+
+    float *d_got_single = upload(nullptr, (size_t)PICKS * ROWS * sizeof(float));
+    float *d_got_grouped = upload(nullptr, (size_t)PICKS * ROWS * sizeof(float));
+    float *d_want_raw = upload(nullptr, (size_t)PICKS * ROWS * sizeof(float));
+    float *d_gemm_paired = upload(nullptr, (size_t)PICKS * ROWS * sizeof(float));
+    float *d_gemm_raw = upload(nullptr, (size_t)PICKS * ROWS * sizeof(float));
+
+    /* 1) Decode paired vs raw MXFP4 matvec (within FP rounding < 1e-5) */
+    RF_REQUIRE(RF_HIP_CHECK(rf_nemochonk_moe_down_paired(d_paired, stride, ROWS, K, d_ids, PICKS,
+                                                         d_x, d_got_single, nullptr)));
+    RF_REQUIRE(RF_HIP_CHECK(
+        rf_moe_matvec_mxfp4(d_raw, stride, ROWS, K, d_ids, PICKS, d_x, K, d_want_raw, nullptr)));
+    const size_t n_el = (size_t)PICKS * ROWS;
+    const size_t bytes = n_el * sizeof(float);
+    float *got = zalloc(bytes);
+    float *want = zalloc(bytes);
+    double *want_d = zalloc(n_el * sizeof(double));
+    if (download(got, d_got_single, bytes) && download(want, d_want_raw, bytes)) {
+        double sq = 0.0;
+        for (size_t i = 0; i < n_el; i++) {
+            want_d[i] = (double)want[i];
+            sq += want_d[i] * want_d[i];
+        }
+        const double rms = sqrt(sq / (double)n_el);
+        const double err = worst_error(got, want_d, n_el, rms > 1.0 ? rms : 1.0);
+        if (!RF_CHECK(err < 1e-5)) {
+            printf("    mxfp4_paired err=%g rms=%g\n", err, rms);
+        }
+    }
+
+    /* 2) Grouped paired vs single paired: 0-ULP bit-exact across group sizes 1, 2, 3, 5! */
+    RF_REQUIRE(RF_HIP_CHECK(rf_nemochonk_moe_down_paired_grouped(
+        d_paired, stride, ROWS, K, d_groups, PICKS, d_x, d_got_grouped, nullptr)));
+    RF_CHECK(same_bytes(d_got_grouped, d_got_single, bytes));
+
+    /* 3) Prefill GEMM paired vs raw rf_moe_gemm_mxfp4: 0-ULP bit-exact! */
+    RF_REQUIRE(RF_HIP_CHECK(rf_moe_gemm_mxfp4_paired(d_paired, stride, ROWS, K, d_sorted, PICKS,
+                                                     d_x16, d_gemm_paired, nullptr)));
+    RF_REQUIRE(RF_HIP_CHECK(
+        rf_moe_gemm_mxfp4(d_raw, stride, ROWS, K, d_sorted, PICKS, 1, d_x16, d_gemm_raw, nullptr)));
+    RF_CHECK(same_bytes(d_gemm_paired, d_gemm_raw, bytes));
+
+    /* 4) Invalid argument checks */
+    expect_invalid(rf_nemochonk_mxfp4_pair_repack(d_raw, d_raw, EXPERTS, ROWS, K, nullptr));
+    expect_invalid(rf_nemochonk_mxfp4_pair_repack(d_raw, d_paired, EXPERTS, 64, K, nullptr));
+    expect_invalid(rf_nemochonk_moe_down_paired(d_paired, stride, 64, K, d_ids, PICKS, d_x,
+                                                d_got_single, nullptr));
+    expect_invalid(rf_nemochonk_moe_down_paired_grouped(d_paired, stride, ROWS, 64, d_groups, PICKS,
+                                                        d_x, d_got_grouped, nullptr));
+    expect_invalid(rf_moe_gemm_mxfp4_paired(d_paired, stride, ROWS, 64, d_sorted, PICKS, d_x16,
+                                            d_gemm_paired, nullptr));
+
+    free(want_d);
+    free(want);
+    free(got);
+    release(d_gemm_raw);
+    release(d_gemm_paired);
+    release(d_want_raw);
+    release(d_got_grouped);
+    release(d_got_single);
+    release(d_sorted);
+    release(d_groups);
+    release(d_ids);
+    release(d_x16);
+    release(d_x);
+    free(x);
+    release(d_paired);
+    release(d_raw);
+}

@@ -444,10 +444,117 @@ static void build_screen(struct rf_loader *l, struct rf_nemochonk_model *m)
     m->has_screen = true;
 }
 
+static bool down_col_eligible(const struct rf_nemochonk_layer *y)
+{
+    /* Q8_0 down is lossless and 1x size; Q4_K down is only worth expanding on the 4 ultra-sparse
+     * 12288-wide dense FFN layers (down_shexp Q4_K stays on row-major moe_tail_q4_k). */
+    return y->ffn != RF_NEMOCHONK_FFN_NONE &&
+           (y->down.type == RF_Q8_0 ||
+            (y->down.type == RF_Q4_K && y->ffn == RF_NEMOCHONK_FFN_DENSE)) &&
+           y->down.rows % 4u == 0 && y->down.k % 512u == 0;
+}
+
+static void repack_down_exps(struct rf_loader *l, struct rf_nemochonk_layer *layers, uint32_t count)
+{
+    if (!l->ok) {
+        return;
+    }
+    const size_t expert_stride =
+        (size_t)RF_NEMOCHONK_LATENT * rf_qtype_row_bytes(RF_MXFP4, RF_NEMOCHONK_EXPERT_FF);
+    const size_t layer_bytes = (size_t)RF_NEMOCHONK_EXPERTS * expert_stride;
+    uint32_t eligible = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        const struct rf_nemochonk_layer *y = &layers[i];
+        if (y->ffn == RF_NEMOCHONK_FFN_MOE && y->down_exps.type == RF_MXFP4 &&
+            y->down_exps.rows == RF_NEMOCHONK_LATENT && y->down_exps.k == RF_NEMOCHONK_EXPERT_FF &&
+            (uintptr_t)y->down_exps.data % 16u == 0u) {
+            eligible++;
+        }
+    }
+    if (eligible == 0) {
+        return;
+    }
+    uint8_t *tmp = nullptr;
+    if (!RF_HIP_CHECK(hipMalloc((void **)&tmp, layer_bytes))) {
+        return; /* non-fatal: fall back to raw MXFP4 down_exps */
+    }
+    bool ok = true;
+    for (uint32_t i = 0; i < count && ok; i++) {
+        struct rf_nemochonk_layer *y = &layers[i];
+        if (y->ffn != RF_NEMOCHONK_FFN_MOE || y->down_exps.type != RF_MXFP4 ||
+            y->down_exps.rows != RF_NEMOCHONK_LATENT || y->down_exps.k != RF_NEMOCHONK_EXPERT_FF ||
+            (uintptr_t)y->down_exps.data % 16u != 0u) {
+            continue;
+        }
+        uint8_t *dst = (uint8_t *)(uintptr_t)y->down_exps.data;
+        ok = RF_HIP_CHECK(rf_nemochonk_mxfp4_pair_repack(y->down_exps.data, tmp,
+                                                         RF_NEMOCHONK_EXPERTS, RF_NEMOCHONK_LATENT,
+                                                         RF_NEMOCHONK_EXPERT_FF, nullptr)) &&
+             RF_HIP_CHECK(hipMemcpyAsync(dst, tmp, layer_bytes, hipMemcpyDeviceToDevice, nullptr));
+        if (ok) {
+            y->down_exps_paired = true;
+        }
+    }
+    ok = ok && RF_HIP_CHECK(hipDeviceSynchronize());
+    (void)RF_HIP_CHECK(hipFree(tmp));
+    if (!ok) {
+        rf_loader_fail(l, "failed to repack MXFP4 down experts");
+    }
+}
+
+static void build_col_down(struct rf_loader *l, struct rf_nemochonk_layer *layers, uint32_t count,
+                           void **device)
+{
+    if (!l->ok) {
+        return;
+    }
+    size_t total = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        if (down_col_eligible(&layers[i])) {
+            const size_t bytes = rf_nemochonk_col_q8_bytes(layers[i].down.rows, layers[i].down.k);
+            total = ((total + 255u) & ~(size_t)255u) + bytes;
+        }
+    }
+    if (total == 0) {
+        return;
+    }
+    void *buf = nullptr;
+    if (!RF_HIP_CHECK(hipMalloc(&buf, total))) {
+        rf_loader_fail(l, "out of GPU memory for column-major FFN down weights");
+        return;
+    }
+    size_t off = 0;
+    bool ok = true;
+    for (uint32_t i = 0; i < count && ok; i++) {
+        struct rf_nemochonk_layer *y = &layers[i];
+        if (!down_col_eligible(y)) {
+            continue;
+        }
+        off = (off + 255u) & ~(size_t)255u;
+        const size_t bytes = rf_nemochonk_col_q8_bytes(y->down.rows, y->down.k);
+        ok = RF_HIP_CHECK(rf_nemochonk_col_q8_build(y->down.type, y->down.data, y->down.rows,
+                                                    y->down.k, (uint8_t *)buf + off, &y->down_col,
+                                                    nullptr));
+        off += bytes;
+    }
+    ok = ok && RF_HIP_CHECK(hipDeviceSynchronize());
+    if (!ok) {
+        for (uint32_t i = 0; i < count; i++) {
+            layers[i].down_col = (struct rf_nemochonk_col_q8){0};
+        }
+        (void)RF_HIP_CHECK(hipFree(buf));
+        return;
+    }
+    *device = buf;
+}
+
 static void free_mtp(struct rf_nemochonk_model *m)
 {
     if (m->mtp == nullptr) {
         return;
+    }
+    if (m->mtp->col_device != nullptr) {
+        (void)RF_HIP_CHECK(hipFree(m->mtp->col_device));
     }
     if (m->mtp->routers_bf16 != nullptr) {
         (void)RF_HIP_CHECK(hipFree(m->mtp->routers_bf16));
@@ -491,6 +598,8 @@ bool rf_nemochonk_load_drafter(struct rf_nemochonk_model *model, const char *pat
     if (l.ok && rf_loader_copy(&l, &d->device_size)) {
         load_mtp_tensors(&l, model, d);
         narrow_routers(&l, &d->layer, MTP_LAYER, 1, &d->routers_bf16);
+        build_col_down(&l, &d->layer, 1, &d->col_device);
+        repack_down_exps(&l, &d->layer, 1);
     }
     d->device = l.device;
     if (!l.ok) {
@@ -530,6 +639,8 @@ bool rf_nemochonk_load(const char *path, struct rf_nemochonk_model **out, char *
         load_tensors(&l, m);
         narrow_routers(&l, m->layers, 0, RF_NEMOCHONK_LAYERS, &m->routers_bf16);
         build_screen(&l, m);
+        build_col_down(&l, m->layers, RF_NEMOCHONK_LAYERS, &m->col_device);
+        repack_down_exps(&l, m->layers, RF_NEMOCHONK_LAYERS);
     }
     m->device = l.device;
     if (!l.ok) {
@@ -548,6 +659,9 @@ void rf_nemochonk_free(struct rf_nemochonk_model *model)
     free_mtp(model);
     rf_nemochonk_dflash_free(model->dflash);
     model->dflash = nullptr;
+    if (model->col_device != nullptr) {
+        (void)RF_HIP_CHECK(hipFree(model->col_device));
+    }
     if (model->screen_device != nullptr) {
         (void)RF_HIP_CHECK(hipFree(model->screen_device));
     }

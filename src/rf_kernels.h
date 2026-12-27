@@ -281,6 +281,14 @@ struct rf_moe_sorted {
                                            uint32_t per_row, const uint16_t *x, float *y,
                                            hipStream_t stream);
 
+/* Pair-plane repacked MXFP4 experts (qs[kb][16][rows] then ex[kb/4][rows][4] per expert):
+ * bit-identical to rf_moe_gemm_mxfp4 with coalesced pair-plane loads across rows. */
+[[nodiscard]] hipError_t rf_moe_gemm_mxfp4_paired(const uint8_t *weights, size_t expert_stride,
+                                                  uint32_t rows, uint32_t k,
+                                                  const struct rf_moe_sorted *sorted,
+                                                  uint32_t n_picks, const uint16_t *x, float *y,
+                                                  hipStream_t stream);
+
 [[nodiscard]] hipError_t rf_moe_gemm_q5_0(const uint8_t *weights, size_t expert_stride,
                                           uint32_t rows, uint32_t k,
                                           const struct rf_moe_sorted *sorted, uint32_t n_picks,

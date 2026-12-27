@@ -968,6 +968,80 @@ __global__ __launch_bounds__(threads) void moe_gemm_down_kernel(
     }
 }
 
+// Paired MXFP4 MoE down GEMM: each expert stores qs[kb][16][rows] followed by ex[kb/4][rows][4].
+// Produces the exact same fragments and sums as moe_gemm_down_kernel<mxfp4_format, 1, one_input>,
+// with 16-lane coalesced reads across rows.
+__global__ __launch_bounds__(threads) void moe_gemm_down_paired_kernel(const uint8_t *weights,
+                                                                       size_t expert_stride,
+                                                                       uint32_t rows, uint32_t k,
+                                                                       const rf_moe_sorted *sorted,
+                                                                       const _Float16 *x, float *y)
+{
+    __shared__ __attribute__((aligned(16))) _Float16 xs[RF_MOE_TILE][down_width + 8];
+    __shared__ uint32_t pick[RF_MOE_TILE];
+    if (blockIdx.y >= sorted->n_tiles) {
+        return;
+    }
+    const uint32_t count = tile_picks(sorted, blockIdx.y, pick);
+    const unsigned lane = threadIdx.x % wave;
+    const unsigned half_l = lane / 16U;
+    const unsigned r0 = blockIdx.x * tile_rows + threadIdx.x / wave * 16U;
+    const unsigned r = min(r0 + lane % 16U, rows - 1U);
+    const uint32_t blocks = k / 32U;
+    const uint8_t *qs = weights + sorted->tile_expert[blockIdx.y] * expert_stride;
+    const uint8_t *ex = qs + static_cast<size_t>(blocks) * 16U * rows;
+
+    float8 acc[moe_tiles] = {};
+    pick_prefetch<down_width> next;
+    next.load(x, k, 1, pick, 0);
+    for (uint32_t k0 = 0; k0 < k; k0 += down_width) {
+        __syncthreads();
+        next.store(count, xs);
+        __syncthreads();
+        next.load(x, k, 1, pick, min(k0 + down_width, k - down_width));
+#pragma unroll
+        for (unsigned c = 0; c < down_width / 16U; c++) {
+            const uint32_t m = (k0 + 16U * c) / 16U;
+            const uint32_t b = m / 2U;
+            const unsigned h = m % 2U;
+            const uint8_t e_byte = ex[(static_cast<size_t>(b / 4U) * rows + r) * 4U + (b % 4U)];
+            const half2 d = splat(rf_pairs::e8m0_half(e_byte));
+            uint32_t words[2] = {};
+            const size_t qbase = (static_cast<size_t>(b) * 16U + 8U * half_l) * rows + r;
+#pragma unroll
+            for (unsigned wi = 0; wi < 2U; wi++) {
+                uint32_t w = 0U;
+#pragma unroll
+                for (unsigned bi = 0; bi < 4U; bi++) {
+                    w |= static_cast<uint32_t>(qs[qbase + static_cast<size_t>(4U * wi + bi) * rows])
+                         << (8U * bi);
+                }
+                words[wi] = w;
+            }
+            half8 av = {};
+#pragma unroll
+            for (unsigned i = 0; i < 2U; i++) {
+                const uint32_t codes = h == 0U ? words[i] : words[i] >> 4;
+                const uint32_t doubled = rf_pairs::e2m1_doubled_bytes(codes) ^ 0x80808080U;
+#pragma unroll
+                for (unsigned pair = 0; pair < 2U; pair++) {
+                    const half2 wv = (plus_1024(doubled, pair) - half2{1152.0f16, 1152.0f16}) * d;
+                    av[4 * i + 2 * pair] = wv.x;
+                    av[4 * i + 2 * pair + 1] = wv.y;
+                }
+            }
+            const half16 a = join(av);
+#pragma unroll
+            for (unsigned t = 0; t < moe_tiles; t++) {
+                const _Float16 *xt = &xs[16 * t + lane % 16U][size_t{16} * c];
+                const half16 bfrag = b_joined(xt);
+                acc[t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, bfrag, acc[t]);
+            }
+        }
+    }
+    write_picks(acc, r0, rows, pick, count, y);
+}
+
 // The alignment of an expert's weights a format needs: none for byte-aligned blocks (MXFP4's
 // 17 bytes), 16 bytes for whole Q4_K blocks, 2 for the rest.
 template <typename Format> constexpr unsigned stride_alignment()
@@ -1122,6 +1196,24 @@ extern "C" hipError_t rf_moe_gemm_mxfp4(const uint8_t *weights, size_t expert_st
 {
     return launch_down<mxfp4_format, true>(weights, expert_stride, rows, k, sorted, n_picks, x, y,
                                            stream, per_row);
+}
+
+extern "C" hipError_t rf_moe_gemm_mxfp4_paired(const uint8_t *weights, size_t expert_stride,
+                                               uint32_t rows, uint32_t k,
+                                               const rf_moe_sorted *sorted, uint32_t n_picks,
+                                               const uint16_t *x, float *y, hipStream_t stream)
+{
+    if (weights == nullptr || sorted == nullptr || x == nullptr || y == nullptr || k == 0 ||
+        k % down_width != 0 || !aligned8(x) || n_picks > RF_MOE_SORT_MAX_PICKS) {
+        return hipErrorInvalidValue;
+    }
+    if (rows == 0 || n_picks == 0) {
+        return hipSuccess;
+    }
+    const dim3 grid((rows + tile_rows - 1) / tile_rows, moe_max_tiles(n_picks));
+    moe_gemm_down_paired_kernel<<<grid, threads, 0, stream>>>(
+        weights, expert_stride, rows, k, sorted, reinterpret_cast<const _Float16 *>(x), y);
+    return hipGetLastError();
 }
 
 extern "C" hipError_t rf_moe_gemm_q5_0(const uint8_t *weights, size_t expert_stride, uint32_t rows,

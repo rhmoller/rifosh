@@ -100,7 +100,8 @@ struct rf_nemochonk_layer {
     /* the FFN, if any */
     const float *ffn_norm; /* HIDDEN */
     struct rf_nemochonk_hc hc_ffn;
-    struct rf_weight up, down; /* the dense FFN's, or the MoE's shared expert's */
+    struct rf_weight up, down;           /* the dense FFN's, or the MoE's shared expert's */
+    struct rf_nemochonk_col_q8 down_col; /* column-major Q8_0 copy of down (qs null if none) */
 
     /* MoE: the router and the latent down projection read the streams before the mixer */
     const float *hc_moe_read;    /* STREAMS */
@@ -111,6 +112,7 @@ struct rf_nemochonk_layer {
     struct rf_weight latent_down, latent_up;
     const float *routed_norm;            /* LATENT */
     struct rf_weight up_exps, down_exps; /* MXFP4, per expert */
+    bool down_exps_paired;               /* down_exps repacked in-place to pair-plane MXFP4 */
 };
 
 /* The MTP drafter's own tensors, on the device; its file's token_embd and output are the
@@ -120,6 +122,7 @@ struct rf_nemochonk_mtp {
     uint8_t *device;     /* its tensors, on the device */
     size_t device_size;
     uint16_t *routers_bf16;          /* BF16 router allocation (null if not exact BF16) */
+    void *col_device;                /* column-major Q8_0 down_shexp (null if none) */
     struct rf_nemochonk_layer layer; /* MQA and the latent MoE; no wide residual */
     const float *enorm;              /* HIDDEN: the token's embedding's norm */
     const float *hnorm;              /* HIDDEN: the model's hidden state's */
@@ -146,6 +149,7 @@ struct rf_nemochonk_model {
     void *screen_device;           /* RaBitQ rotated LM-head screen table (null if unsupported) */
     struct rf_nemochonk_screen screen;
     bool has_screen;
+    void *col_device; /* column-major Q8_0 dense_down + down_shexp across layers */
     struct rf_nemochonk_layer layers[RF_NEMOCHONK_LAYERS];
     struct rf_nemochonk_mtp *mtp;       /* rf_nemochonk_load_drafter's (MTP GGUF), or null */
     struct rf_nemochonk_dflash *dflash; /* rf_nemochonk_load_drafter's (DFlash2), or null */
