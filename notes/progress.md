@@ -897,6 +897,15 @@ launches a token), is kept in [the entry](2026-12-11-architecture-leftovers.md#4
   40-CU saturation; rebuilt hybrid `MXFP4_MOE-Q4K` and `MTP Q4_K` with Unsloth's imatrix
   (`-27.9%` mean KLD vs stock, `60.9–62.3 tok/s` sampled agent coding/thinking, `70.6–85.8 tok/s`
   greedy code). [Entry](2026-12-27-nemochonk-dflash2-and-imatrix.md).
+- **NemoChonk Adaptive Tree-MTP**: added bit-exact GPU tree verification kernels
+  (`rf_nemochonk_conv_tree`, `rf_nemochonk_delta_tree`, `rf_nemochonk_attention_tree`,
+  `rf_nemochonk_indexer_score_tree`; zero scratch), lossless multi-child SpecInfer/EAGLE-2
+  rejection sampling (`rf_sample_verify_tree`, `rf_sample_topk_draft_next`), batched beam-2
+  Tree-MTP drafting (`rf_nemochonk_forward_draft_tree`) with zero-overhead linear fallback when
+  unbranched, and KV/GDP/MTP winning-path compaction (`rf_nemochonk_forward_keep_tree`); lifts
+  imatrix `MTP Q4_K` (`4 / 0.30`) to **`74.85 tok/s`** (`+5.5%`, `2.83 AL`) on verbatim code
+  edits and **`61.88 tok/s`** (`+3.9%`, `1.97 AL`, 3-seed mean) on `effort=high` thinking while
+  staying bit-identical on greedy decode. [Entry](2026-12-27-nemochonk-tree-mtp.md).
 
 ## Next
 
