@@ -126,8 +126,6 @@ __global__ __launch_bounds__(threads) void top_k_merge_kernel(const top_entry *p
 
 // --- The block's convolution ------------------------------------------------------------------
 
-constexpr unsigned conv_taps = 2;
-
 // Grid (channels, position), a thread a channel.
 __global__ __launch_bounds__(threads) void dflash_conv_kernel(rf_dflash_conv_args a)
 {
@@ -136,17 +134,19 @@ __global__ __launch_bounds__(threads) void dflash_conv_kernel(rf_dflash_conv_arg
     if (c >= a.channels) {
         return;
     }
+    const uint32_t taps = a.taps == 0U ? 2U : a.taps;
     const uint32_t groups = a.channels / a.group;
     const uint32_t g = c / a.group;
-    const float *coef = a.coef + (t * 2 + a.side) * conv_taps * groups;
-    const float *base = a.base + static_cast<size_t>(a.side) * conv_taps * a.channels;
+    const float *coef = a.coef + (t * 2 + a.side) * taps * groups;
+    const float *base = a.base + static_cast<size_t>(a.side) * taps * a.channels;
     const float *x = a.x + t * a.channels;
     // as ggml: the weight, the tap's term, then the terms added (no multiply-add of two)
     const float w0 = coef[g] + base[c];
     float r = w0 * x[c];
-    if (t > 0) {
-        const float w1 = coef[groups + g] + base[a.channels + c];
-        const float term = w1 * (x - a.channels)[c];
+    for (uint32_t tap = 1; tap < taps && tap <= t; tap++) {
+        const float w = coef[static_cast<size_t>(tap) * groups + g] +
+                        base[static_cast<size_t>(tap) * a.channels + c];
+        const float term = w * (x - static_cast<size_t>(tap) * a.channels)[c];
         r = r + term;
     }
     a.out[t * a.channels + c] = r;
@@ -178,8 +178,10 @@ extern "C" hipError_t rf_top_k(const float *logits, uint32_t n, uint32_t rows, s
 extern "C" hipError_t rf_dflash_conv(const rf_dflash_conv_args *args, hipStream_t stream)
 {
     const rf_dflash_conv_args &a = *args;
+    const uint32_t taps = a.taps == 0U ? 2U : a.taps;
     if (a.x == nullptr || a.coef == nullptr || a.base == nullptr || a.out == nullptr ||
-        a.out == a.x || a.group == 0 || a.channels % a.group != 0 || a.side > 1) {
+        a.out == a.x || a.group == 0 || a.channels % a.group != 0 || a.side > 1 ||
+        taps > RF_DFLASH_CONV_TAPS_MAX) {
         return hipErrorInvalidValue;
     }
     if (a.channels == 0 || a.tokens == 0) {

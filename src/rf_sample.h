@@ -17,7 +17,7 @@
 #include <stdint.h>
 
 enum {
-    RF_DRAFT_DIST_MAX = 16 /* max distinct candidate tokens in a sparse draft distribution */
+    RF_DRAFT_DIST_MAX = 32 /* max distinct candidate tokens in a sparse draft distribution */
 };
 
 /*

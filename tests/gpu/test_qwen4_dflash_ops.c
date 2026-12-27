@@ -159,6 +159,7 @@ RF_TEST(top_k_is_the_largest_in_order_the_lower_index_first)
         l[i] = gen_float(&gen, 8.0f);
     }
     check_top_k(l, VOCAB, ROWS, STRIDE, 16);
+    check_top_k(l, VOCAB, ROWS, STRIDE, 32);
     check_top_k(l, VOCAB, 1, STRIDE, 1);
     check_top_k(l, VOCAB, ROWS, STRIDE, 5);
     /* equals in one thread's logits, across threads, across stretches and at the row's end; a
@@ -225,17 +226,19 @@ RF_TEST(top_k_refuses_what_it_cannot_hold)
 /* As llama.cpp's build_dflash2_conv computes it: each weight, each tap's term, then the sum. */
 static void conv_reference(const struct rf_dflash_conv_args *a, float *out)
 {
+    const uint32_t taps = a->taps == 0 ? 2 : a->taps;
     const uint32_t groups = a->channels / a->group;
     for (uint32_t t = 0; t < a->tokens; t++) {
-        const float *coef = a->coef + ((size_t)t * 2 + a->side) * 2 * groups;
-        const float *base = a->base + (size_t)a->side * 2 * a->channels;
+        const float *coef = a->coef + ((size_t)t * 2 + a->side) * taps * groups;
+        const float *base = a->base + (size_t)a->side * taps * a->channels;
         const float *x = a->x + (size_t)t * a->channels;
         for (uint32_t c = 0; c < a->channels; c++) {
             const float w0 = coef[c / a->group] + base[c];
             float r = w0 * x[c];
-            if (t > 0) {
-                const float w1 = coef[groups + c / a->group] + base[a->channels + c];
-                const float term = w1 * (x - a->channels)[c];
+            for (uint32_t tap = 1; tap < taps && tap <= t; tap++) {
+                const float w =
+                    coef[(size_t)tap * groups + c / a->group] + base[(size_t)tap * a->channels + c];
+                const float term = w * (x - (size_t)tap * a->channels)[c];
                 r = r + term;
             }
             out[(size_t)t * a->channels + c] = r;
@@ -243,12 +246,14 @@ static void conv_reference(const struct rf_dflash_conv_args *a, float *out)
     }
 }
 
-static void check_conv(struct rf_gen *gen, uint32_t channels, uint32_t group, uint32_t tokens)
+static void check_conv_taps(struct rf_gen *gen, uint32_t channels, uint32_t group, uint32_t tokens,
+                            uint32_t taps)
 {
+    const uint32_t nt = taps == 0 ? 2 : taps;
     const uint32_t groups = channels / group;
     const size_t n_x = (size_t)channels * tokens;
-    const size_t n_coef = (size_t)4 * groups * tokens;
-    const size_t n_base = (size_t)4 * channels;
+    const size_t n_coef = (size_t)2 * nt * groups * tokens;
+    const size_t n_base = (size_t)2 * nt * channels;
     float *x = zalloc(n_x * sizeof *x);
     float *coef = zalloc(n_coef * sizeof *coef);
     float *base = zalloc(n_base * sizeof *base);
@@ -274,7 +279,8 @@ static void check_conv(struct rf_gen *gen, uint32_t channels, uint32_t group, ui
                                                  .channels = channels,
                                                  .group = group,
                                                  .tokens = tokens,
-                                                 .side = side};
+                                                 .side = side,
+                                                 .taps = taps};
         struct rf_dflash_conv_args device = host;
         device.x = d_x;
         device.coef = d_coef;
@@ -284,7 +290,8 @@ static void check_conv(struct rf_gen *gen, uint32_t channels, uint32_t group, ui
         if (RF_CHECK(RF_HIP_CHECK(rf_dflash_conv(&device, nullptr))) &&
             download(got, d_out, n_x * sizeof *got)) {
             if (!RF_CHECK_MEM_EQ(got, want, n_x * sizeof *got)) {
-                printf("  channels %u group %u tokens %u side %u\n", channels, group, tokens, side);
+                printf("  channels %u group %u tokens %u side %u taps %u\n", channels, group,
+                       tokens, side, taps);
             }
         }
     }
@@ -299,6 +306,11 @@ static void check_conv(struct rf_gen *gen, uint32_t channels, uint32_t group, ui
     release(d_out);
 }
 
+static void check_conv(struct rf_gen *gen, uint32_t channels, uint32_t group, uint32_t tokens)
+{
+    check_conv_taps(gen, channels, group, tokens, 0);
+}
+
 RF_TEST(the_block_convolution_has_llama_cpp_bits)
 {
     require_gpu();
@@ -310,6 +322,11 @@ RF_TEST(the_block_convolution_has_llama_cpp_bits)
     check_conv(&gen, 300, 4, 3);   /* a workgroup and a part of one */
     check_conv(&gen, 257, 1, 3);   /* a group a channel */
     check_conv(&gen, 512, 512, 7); /* one group */
+    /* 4-tap convolution (NemoChonk DFlash2: 3072 channels, group 16, block 16) */
+    check_conv_taps(&gen, 3072, 16, 16, 4);
+    check_conv_taps(&gen, 3072, 16, 1, 4);
+    check_conv_taps(&gen, 3072, 16, 3, 4);
+    check_conv_taps(&gen, 300, 4, 7, 4);
 }
 
 RF_TEST(the_block_convolution_refuses_bad_shapes)

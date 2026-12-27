@@ -26,7 +26,7 @@ extern "C" {
  * and one a row that merges them.
  */
 enum {
-    RF_TOP_K_MAX = 16,
+    RF_TOP_K_MAX = 32,
     RF_TOP_K_STRETCH = 4096,
     RF_TOP_K_PARTS = 64,
     RF_TOP_K_MAX_N = RF_TOP_K_PARTS * RF_TOP_K_STRETCH,
@@ -39,12 +39,16 @@ enum {
 
 /*
  * The DFlash2 drafter's convolution over a block's positions (llama.cpp's build_dflash2_conv),
- * of 2 taps: for position t of the block and channel c, of group g = c / group,
- *   out[t][c] = (coef[t][side][0][g] + base[side][0][c]) * x[t][c]
- *             + (coef[t][side][1][g] + base[side][1][c]) * x[t - 1][c]      (the last for t > 0)
- * x and out: channels a position. coef: 2 sides x 2 taps x (channels / group) a position. base:
- * 2 sides x 2 taps x channels. out must not be x.
+ * of `taps` causal taps (0 means 2; 1 to RF_DFLASH_CONV_TAPS_MAX): for position t of the block
+ * and channel c, of group g = c / group,
+ *   out[t][c] = sum_{j = 0 .. min(t, taps - 1)} (coef[t][side][j][g] + base[side][j][c]) * x[t -
+ * j][c] x and out: channels a position. coef: 2 sides x taps x (channels / group) a position. base:
+ * 2 sides x taps x channels. out must not be x.
  */
+enum {
+    RF_DFLASH_CONV_TAPS_MAX = 4
+};
+
 struct rf_dflash_conv_args {
     const float *x;
     const float *coef;
@@ -54,6 +58,7 @@ struct rf_dflash_conv_args {
     uint32_t group; /* channels a group: divides channels */
     uint32_t tokens;
     uint32_t side; /* 0 or 1 */
+    uint32_t taps; /* 0 means 2; 1..RF_DFLASH_CONV_TAPS_MAX */
 };
 
 [[nodiscard]] hipError_t rf_dflash_conv(const struct rf_dflash_conv_args *args, hipStream_t stream);

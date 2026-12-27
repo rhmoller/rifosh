@@ -20,7 +20,10 @@ namespace
 {
 
 constexpr unsigned dense_tile_rows = 16 * dense_groups * waves; // 256 rows/WG
-constexpr unsigned swiglu_tile_rows = 16 * waves;               // 128 rows/WG
+constexpr unsigned dense_small_waves = 2;                       // 64 threads, 64 rows/WG
+constexpr unsigned dense_small_rows = 16 * dense_groups * dense_small_waves;
+constexpr unsigned dense_small_threshold = 32;    // switch to 64 rows/WG below 32 big tiles
+constexpr unsigned swiglu_tile_rows = 16 * waves; // 128 rows/WG
 
 // --- NVFP4 decoding primitives ---------------------------------------------------------------
 
@@ -284,13 +287,14 @@ __global__ __launch_bounds__(threads) void matvec_nvfp4_segments_kernel(dense_ta
 
 // --- 2. Parameterized x_prefetch (BK = 256 for legacy blocks, BK = 64 for NVFP4 prefill) -----
 
-template <unsigned TokTiles, unsigned Bk = block_weights> class dense_x_prefetch
+template <unsigned TokTiles, unsigned Bk = block_weights, unsigned WgThreads = threads>
+class dense_x_prefetch
 {
   public:
     static constexpr unsigned tile_tok = 16 * TokTiles;
     static constexpr unsigned x_stride_lds = Bk + 8;
-    static constexpr unsigned per_thread = tile_tok * Bk / 4 / threads;
-    static_assert(tile_tok * Bk / 4 % threads == 0);
+    static constexpr unsigned per_thread = tile_tok * Bk / 4 / WgThreads;
+    static_assert(tile_tok * Bk / 4 % WgThreads == 0);
 
     __device__ void load(const uint16_t *x16, size_t x_stride, uint32_t tokens, uint32_t tok0,
                          uint32_t b)
@@ -298,7 +302,7 @@ template <unsigned TokTiles, unsigned Bk = block_weights> class dense_x_prefetch
         const auto *xh = reinterpret_cast<const _Float16 *>(x16);
 #pragma unroll
         for (unsigned i = 0; i < per_thread; i++) {
-            const unsigned at = threadIdx.x + i * threads;
+            const unsigned at = threadIdx.x + i * WgThreads;
             const unsigned t = min(tok0 + at / (Bk / 4), tokens - 1U);
             const unsigned c = 4U * (at % (Bk / 4));
             v[i] = *reinterpret_cast<const half4 *>(xh + t * x_stride +
@@ -312,7 +316,7 @@ template <unsigned TokTiles, unsigned Bk = block_weights> class dense_x_prefetch
     {
 #pragma unroll
         for (unsigned i = 0; i < per_thread; i++) {
-            const unsigned at = threadIdx.x + i * threads;
+            const unsigned at = threadIdx.x + i * WgThreads;
             const unsigned t = at / (Bk / 4);
             const unsigned c = 4U * (at % (Bk / 4));
             *reinterpret_cast<half4 *>(&xs[t][c]) = tok0 + t < tokens ? v[i] : half4{};
@@ -325,9 +329,12 @@ template <unsigned TokTiles, unsigned Bk = block_weights> class dense_x_prefetch
 
 // --- 3. Multi-segment WMMA dense kernel (TokTiles = 1 for WMMA16, 4/8 for NVFP4 prefill) -----
 
-template <typename Block, unsigned TokTiles, unsigned Bk = block_weights, bool Joined = false>
-__global__ __launch_bounds__(threads) void wmma_dense_kernel(dense_table table)
+template <typename Block, unsigned TokTiles, unsigned Bk = block_weights, bool Joined = false,
+          unsigned WgWaves = waves>
+__global__ __launch_bounds__(WgWaves *wave) void wmma_dense_kernel(dense_table table)
 {
+    constexpr unsigned wg_threads = WgWaves * wave;
+    constexpr unsigned wg_tile_rows = 16 * dense_groups * WgWaves;
     constexpr unsigned tile_tok = 16 * TokTiles;
     constexpr unsigned xs_stride = Bk + 8;
     __shared__ __attribute__((aligned(16))) _Float16 xs[tile_tok][xs_stride];
@@ -338,7 +345,7 @@ __global__ __launch_bounds__(threads) void wmma_dense_kernel(dense_table table)
     }
     const rf_dense_segment &s = table.seg[si];
     const unsigned lane = threadIdx.x % wave;
-    const unsigned row0 = (blockIdx.x - table.first_tile[si]) * dense_tile_rows +
+    const unsigned row0 = (blockIdx.x - table.first_tile[si]) * wg_tile_rows +
                           (threadIdx.x / wave) * 16U * dense_groups;
     const uint32_t row_a = mapped_row(s, row0 + lane % 16U);
     const uint32_t row_b = mapped_row(s, row0 + 16U + lane % 16U);
@@ -348,7 +355,7 @@ __global__ __launch_bounds__(threads) void wmma_dense_kernel(dense_table table)
     const uint8_t *w_b = s.weights + static_cast<size_t>(row_b) * blocks * Block::bytes;
 
     float8 acc[dense_groups][TokTiles] = {};
-    dense_x_prefetch<TokTiles, Bk> next;
+    dense_x_prefetch<TokTiles, Bk, wg_threads> next;
     next.load(table.x16, table.x_stride, table.tokens, tok0, 0);
     for (uint32_t b = 0; b < blocks; b++) {
         __syncthreads();
@@ -622,6 +629,39 @@ extern "C" hipError_t rf_gemm_wmma16_segments(enum rf_qtype type, const rf_dense
     table.x16 = x16;
     if (tiles == 0) {
         return hipSuccess;
+    }
+    if (tiles < dense_small_threshold) {
+        if (!build_table(segments, count, k, tokens, x_stride, dense_small_rows, type, table,
+                         tiles)) {
+            return hipErrorInvalidValue;
+        }
+        table.x16 = x16;
+        const dim3 grid(tiles, 1, 1);
+        constexpr unsigned small_threads = dense_small_waves * wave;
+        switch (type) {
+        case RF_Q4_K:
+            wmma_dense_kernel<q4_k_block, 1, block_weights, false, dense_small_waves>
+                <<<grid, small_threads, 0, stream>>>(table);
+            return hipGetLastError();
+        case RF_Q6_K:
+            wmma_dense_kernel<q6_k_block, 1, block_weights, false, dense_small_waves>
+                <<<grid, small_threads, 0, stream>>>(table);
+            return hipGetLastError();
+        case RF_Q8_0:
+            wmma_dense_kernel<q8_0_block, 1, block_weights, false, dense_small_waves>
+                <<<grid, small_threads, 0, stream>>>(table);
+            return hipGetLastError();
+        case RF_NVFP4:
+            wmma_dense_kernel<nvfp4_joined_block, 1, block_weights, true, dense_small_waves>
+                <<<grid, small_threads, 0, stream>>>(table);
+            return hipGetLastError();
+        case RF_BF16:
+            wmma_dense_kernel<bf16_block, 1, block_weights, false, dense_small_waves>
+                <<<grid, small_threads, 0, stream>>>(table);
+            return hipGetLastError();
+        default:
+            return hipErrorInvalidValue;
+        }
     }
     const dim3 grid(tiles, 1, 1);
     switch (type) {

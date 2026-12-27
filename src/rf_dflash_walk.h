@@ -13,7 +13,7 @@
 
 enum {
     RF_DFLASH_RANK_MAX = 256, /* max selector rank */
-    RF_DFLASH_TOP_K_MAX = 16  /* max candidates per position */
+    RF_DFLASH_TOP_K_MAX = 32  /* max candidates per position */
 };
 
 /* The selector's tables, for rf_dflash_walk: rows of `rank` values a token, of a type

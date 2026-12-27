@@ -39,7 +39,7 @@ enum {
     RF_MUSE_DFLASH_COEF = 2 * RF_MUSE_DFLASH_TAPS *
         (RF_MUSE_HIDDEN / RF_MUSE_DFLASH_GROUP), /* 1664 */
     RF_MUSE_DFLASH_RANK = RF_DFLASH_RANK_MAX,    /* 256 */
-    RF_MUSE_DFLASH_TOP_K = RF_DFLASH_TOP_K_MAX,  /* 16 */
+    RF_MUSE_DFLASH_TOP_K = 16,
 };
 
 struct rf_muse_dflash_layer {
