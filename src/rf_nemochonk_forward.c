@@ -4,11 +4,14 @@
  */
 #include "rf_nemochonk_forward.h"
 
+#include "rf_dense_ops.h"
 #include "rf_dflash_ops.h"
+#include "rf_dflash_walk.h"
 #include "rf_gpu.h"
 #include "rf_kernels.h"
 #include "rf_kvcache.h"
 #include "rf_nemochonk.h"
+#include "rf_nemochonk_dflash.h"
 #include "rf_nemochonk_ops.h"
 #include "rf_ops.h"
 #include "rf_quant.h"
@@ -43,7 +46,23 @@ enum {
     DSA_BATCH_CHUNK = 16,                   /* tokens per non-flash DSA chunk (uses s->scores) */
     MTP_LAYER = RF_NEMOCHONK_LAYERS,        /* the drafter's block, for the traces */
     GROUP_TOKENS = RF_MOE_MAX_PICKS / USED, /* the tokens of one rf_moe_group */
+    DF_LAYERS = RF_NEMOCHONK_DFLASH_LAYERS,
+    DF_TARGETS = RF_NEMOCHONK_DFLASH_TARGETS,
+    DF_FEATURES = RF_NEMOCHONK_DFLASH_FEATURES,
+    DF_Q = RF_NEMOCHONK_DFLASH_Q,
+    DF_KV = RF_NEMOCHONK_DFLASH_KV,
+    DF_FF = RF_NEMOCHONK_DFLASH_FF,
+    DF_BLOCK = RF_NEMOCHONK_DFLASH_BLOCK,
+    DF_WINDOW = RF_NEMOCHONK_DFLASH_WINDOW,
+    DF_RING = RF_NEMOCHONK_DFLASH_RING,
+    DF_COEF = RF_NEMOCHONK_DFLASH_COEF,
+    DF_RANK = RF_NEMOCHONK_DFLASH_RANK,
+    DF_TOP_K = RF_NEMOCHONK_DFLASH_TOP_K,
+    DF_INJECT_CHUNK = 256,
 };
+
+static_assert(DF_TOP_K + 0 <= RF_TOP_K_MAX + 0 && DF_TOP_K + 0 <= RF_DFLASH_TOP_K_MAX + 0 &&
+              DF_TOP_K + 0 <= RF_DRAFT_DIST_MAX + 0);
 
 static_assert(RF_NEMOCHONK_SSM_DIM + 0 == RF_NEMOCHONK_DELTA_DIM + 0 &&
               RF_NEMOCHONK_SSM_VALUE + 0 == RF_NEMOCHONK_DELTA_VALUE + 0 &&
@@ -107,13 +126,39 @@ struct scratch {
     float *mtp_top;
     int32_t *mtp_ids;
     float *mtp_vals;
+    /* DFlash2 drafter scratch (shared across sequences, allocated only when m->dflash != null). */
+    struct {
+        float *features; /* tokens * DF_FEATURES */
+        float *g;        /* DF_INJECT_CHUNK * HIDDEN */
+        uint16_t *x16;   /* max(DF_INJECT_CHUNK * DF_FEATURES, DF_BLOCK * DF_FF) */
+        uint16_t *act16; /* DF_BLOCK * DF_FF */
+        float *x;        /* DF_BLOCK * HIDDEN */
+        float *xn;       /* DF_BLOCK * HIDDEN */
+        float *coef;     /* DF_BLOCK * DF_COEF */
+        float *conv;     /* DF_BLOCK * HIDDEN */
+        float *q;        /* DF_BLOCK * DF_Q */
+        float *k;        /* DF_INJECT_CHUNK * DF_KV */
+        float *v;        /* DF_INJECT_CHUNK * DF_KV */
+        float *attn;     /* DF_BLOCK * DF_Q */
+        float *out;      /* DF_BLOCK * HIDDEN */
+        float *ffn_inp;  /* DF_BLOCK * HIDDEN */
+        float *part_o;   /* DF_BLOCK * DF_HEADS * DF_SPLIT_MAX * DF_HEAD_DIM */
+        float *part_m;   /* DF_BLOCK * DF_HEADS * DF_SPLIT_MAX */
+        float *part_l;   /* DF_BLOCK * DF_HEADS * DF_SPLIT_MAX */
+        float *sel_gate; /* (DF_BLOCK - 1) * DF_RANK */
+        float *top;      /* (DF_BLOCK - 1) * RF_TOP_K_SCRATCH */
+        int32_t *ids;    /* (DF_BLOCK - 1) * DF_TOP_K */
+        float *unary;    /* (DF_BLOCK - 1) * DF_TOP_K */
+    } df;
 };
 
 /* The recurrent states at a position (rf_nemochonk_forward_save), UINT32_MAX for none. */
 struct snapshot {
     uint32_t position;
     void *state; /* slot_bytes */
-    float *h;    /* the drafter's: the model's hidden state before the position, HIDDEN */
+    float *h;    /* MTP drafter: the model's hidden state before the position, HIDDEN */
+    uint16_t *df_k[DF_LAYERS]; /* DFlash2 KV ring snapshots */
+    uint16_t *df_v[DF_LAYERS];
 };
 
 /* One conversation's state: its caches, GDP ring, snapshots and drafter state. */
@@ -144,6 +189,11 @@ struct sequence {
     uint32_t mpos;
     float *h_rows;
     int32_t *tokens; /* host: the token at each position, max_context */
+    /* DFlash2 drafter state: 5 fixed SWA KV rings + deferred pre-rewind feature buffer. */
+    uint16_t *df_k[DF_LAYERS];
+    uint16_t *df_v[DF_LAYERS];
+    float *df_pending; /* RF_BATCH_MAX * DF_FEATURES */
+    uint32_t df_injected;
     /* The context's tokens past draft_vocab that the drafter picks from too (draft_context):
      * their output rows, n_context of them, the ids they are of, and whether each id has one */
     uint8_t *context_rows;
@@ -175,6 +225,16 @@ struct rf_nemochonk_forward {
 };
 
 #define LAUNCH(f, expr) rf_hip_latch(&(f)->sq->ok, (f)->sq->ok ? (expr) : hipSuccess, #expr)
+
+static bool has_mtp(const struct rf_nemochonk_forward *f)
+{
+    return f->o.drafter && f->m->mtp != nullptr;
+}
+
+static bool has_dflash(const struct rf_nemochonk_forward *f)
+{
+    return f->o.drafter && f->m->dflash != nullptr;
+}
 
 /* A tensor of `count` values a token, for `tokens` tokens. */
 static void trace(struct rf_nemochonk_forward *f, const char *name, int layer, void *data,
@@ -796,6 +856,19 @@ static void dense_ffn(struct rf_nemochonk_forward *f, const struct rf_nemochonk_
     product(f, &y->down, s->ff, s->out);
 }
 
+static void dflash_capture(struct rf_nemochonk_forward *f, uint32_t finished_layer,
+                           const float *src)
+{
+    const struct rf_nemochonk_dflash *d = f->m->dflash;
+    const size_t row = (size_t)HIDDEN * sizeof(float);
+    for (uint32_t k = 0; k < DF_TARGETS; k++) {
+        if (d->targets[k] == finished_layer) {
+            LAUNCH(f, hipMemcpy2DAsync(f->s.df.features + (size_t)k * HIDDEN, DF_TARGETS * row, src,
+                                       row, row, f->n, hipMemcpyDeviceToDevice, f->stream));
+        }
+    }
+}
+
 static void block(struct rf_nemochonk_forward *f, int layer)
 {
     const struct rf_nemochonk_layer *y = &f->m->layers[layer];
@@ -807,6 +880,9 @@ static void block(struct rf_nemochonk_forward *f, int layer)
         {.weights = y->hc_moe_read, .norm = y->pre_exp_norm, .y = s->shortcut},
     };
     read_streams(f, s->streams, f->n, reads, y->ffn == RF_NEMOCHONK_FFN_MOE ? 2 : 1);
+    if (has_dflash(f) && layer > 0) {
+        dflash_capture(f, (uint32_t)(layer - 1), s->x);
+    }
     trace(f, "attn_norm", layer, s->x, HIDDEN, f->n);
     if (y->attention) {
         attention(f, y, st, layer);
@@ -1014,12 +1090,291 @@ static void took(struct rf_nemochonk_forward *f, uint32_t c)
 static void catch_up(struct rf_nemochonk_forward *f)
 {
     struct sequence *q = f->sq;
-    while (f->o.drafter && q->ok && q->mpos < q->position) {
+    while (has_mtp(f) && q->ok && q->mpos < q->position) {
         const uint32_t left = q->position - q->mpos;
         const uint32_t c = left < f->s.tokens ? left : f->s.tokens;
         mtp_pass(f, q->tokens + q->mpos, nullptr, c, q->mpos, q->h_rows, MTP_NO_PICK);
         took(f, c);
     }
+}
+
+/* ------------------------------------------------------------------- DFlash2 drafter */
+
+static void add_context(struct rf_nemochonk_forward *f, const int32_t *tokens, uint32_t n);
+
+static void dflash_linear(struct rf_nemochonk_forward *f, const struct rf_weight *w,
+                          const uint16_t *x16, uint32_t tokens, float *y)
+{
+    if (tokens <= RF_DENSE_WMMA16_MAX_TOKENS) {
+        const struct rf_dense_segment seg = {
+            .weights = w->data, .y = y, .y_stride = w->rows, .rows = w->rows};
+        LAUNCH(f, rf_gemm_wmma16_segments(w->type, &seg, 1, w->k, x16, w->k, tokens, f->stream));
+    } else if (w->type == RF_Q8_0) {
+        const struct rf_q4_k_segment seg = {
+            .weights = w->data, .x16 = x16, .y = y, .rows = w->rows, .y_stride = w->rows};
+        LAUNCH(f, rf_gemm_q8_0(&seg, w->k, tokens, f->stream));
+    } else {
+        const struct rf_q4_k_segment seg = {
+            .weights = w->data, .x16 = x16, .y = y, .rows = w->rows, .y_stride = w->rows};
+        LAUNCH(f, rf_gemm_bf16(&seg, w->k, tokens, 1, nullptr, f->stream));
+    }
+}
+
+static void dflash_inject_buf(struct rf_nemochonk_forward *f, const float *features, uint32_t pos0,
+                              uint32_t n)
+{
+    const struct rf_nemochonk_dflash *d = f->m->dflash;
+    const struct sequence *q = f->sq;
+    for (uint32_t t0 = 0; t0 < n && q->ok; t0 += DF_INJECT_CHUNK) {
+        const uint32_t tn = n - t0 < DF_INJECT_CHUNK ? n - t0 : DF_INJECT_CHUNK;
+        LAUNCH(f, rf_to_f16(features + (size_t)t0 * DF_FEATURES, DF_FEATURES, tn, DF_FEATURES,
+                            f->s.df.x16, DF_FEATURES, f->stream));
+        dflash_linear(f, &d->fc, f->s.df.x16, tn, f->s.df.g);
+        LAUNCH(f,
+               rf_rms_norm(f->s.df.g, d->enc_norm, tn, HIDDEN, d->rms_eps, f->s.df.g, f->stream));
+        LAUNCH(f, rf_to_f16(f->s.df.g, HIDDEN, tn, HIDDEN, f->s.df.x16, HIDDEN, f->stream));
+        for (uint32_t il = 0; il < DF_LAYERS && q->ok; il++) {
+            const struct rf_nemochonk_dflash_layer *ly = &d->layers[il];
+            if (tn <= RF_DENSE_WMMA16_MAX_TOKENS) {
+                const struct rf_dense_segment segs[2] = {
+                    {.weights = ly->k.data, .y = f->s.df.k, .y_stride = DF_KV, .rows = DF_KV},
+                    {.weights = ly->v.data, .y = f->s.df.v, .y_stride = DF_KV, .rows = DF_KV},
+                };
+                LAUNCH(f, rf_gemm_wmma16_segments(ly->k.type, segs, 2, HIDDEN, f->s.df.x16, HIDDEN,
+                                                  tn, f->stream));
+            } else {
+                dflash_linear(f, &ly->k, f->s.df.x16, tn, f->s.df.k);
+                dflash_linear(f, &ly->v, f->s.df.x16, tn, f->s.df.v);
+            }
+            const struct rf_nemochonk_dflash_rope_args ra = {
+                .q = nullptr,
+                .k = f->s.df.k,
+                .v = f->s.df.v,
+                .q_norm = nullptr,
+                .k_norm = ly->k_norm,
+                .q_out = nullptr,
+                .k_out = nullptr,
+                .k_cache = q->df_k[il],
+                .v_cache = q->df_v[il],
+                .tokens = tn,
+                .pos0 = pos0 + t0,
+                .ring_cap = DF_RING,
+                .eps = d->rms_eps,
+                .rope_theta = ly->no_rope ? 0.0f : d->rope_base,
+            };
+            LAUNCH(f, rf_nemochonk_dflash_qk_rope_kv(&ra, f->stream));
+        }
+    }
+}
+
+static void dflash_flush(struct rf_nemochonk_forward *f)
+{
+    struct sequence *q = f->sq;
+    if (!has_dflash(f) || !q->ok || q->df_injected >= q->position) {
+        return;
+    }
+    const uint32_t pending = q->position - q->df_injected;
+    if (pending > RF_BATCH_MAX) {
+        q->ok = false;
+        return;
+    }
+    dflash_inject_buf(f, q->df_pending, q->df_injected, pending);
+    if (q->ok) {
+        q->df_injected = q->position;
+    }
+}
+
+static void dflash_conv(struct rf_nemochonk_forward *f, const float *x, const float *base,
+                        uint32_t side, uint32_t rows, float *out)
+{
+    const struct rf_dflash_conv_args a = {
+        .x = x,
+        .coef = f->s.df.coef,
+        .base = base,
+        .out = out,
+        .channels = HIDDEN,
+        .group = RF_NEMOCHONK_DFLASH_GROUP,
+        .tokens = rows,
+        .side = side,
+        .taps = RF_NEMOCHONK_DFLASH_TAPS,
+    };
+    LAUNCH(f, rf_dflash_conv(&a, f->stream));
+}
+
+static void dflash_block_layer(struct rf_nemochonk_forward *f, uint32_t il, uint32_t pos0,
+                               uint32_t rows)
+{
+    const struct rf_nemochonk_dflash *d = f->m->dflash;
+    const struct rf_nemochonk_dflash_layer *ly = &d->layers[il];
+    const struct sequence *q = f->sq;
+    const uint32_t width = rows * HIDDEN;
+
+    LAUNCH(f,
+           rf_rms_norm(f->s.df.x, ly->attn_norm, rows, HIDDEN, d->rms_eps, f->s.df.xn, f->stream));
+    LAUNCH(f, rf_to_f16(f->s.df.xn, HIDDEN, rows, HIDDEN, f->s.df.x16, HIDDEN, f->stream));
+    dflash_linear(f, &ly->attn_conv, f->s.df.x16, rows, f->s.df.coef);
+    dflash_conv(f, f->s.df.xn, ly->attn_conv_base, 0, rows, f->s.df.conv);
+
+    LAUNCH(f, rf_to_f16(f->s.df.conv, HIDDEN, rows, HIDDEN, f->s.df.x16, HIDDEN, f->stream));
+    const struct rf_dense_segment qkv[3] = {
+        {.weights = ly->q.data, .y = f->s.df.q, .y_stride = DF_Q, .rows = DF_Q},
+        {.weights = ly->k.data, .y = f->s.df.k, .y_stride = DF_KV, .rows = DF_KV},
+        {.weights = ly->v.data, .y = f->s.df.v, .y_stride = DF_KV, .rows = DF_KV},
+    };
+    LAUNCH(f, rf_gemm_wmma16_segments(ly->q.type, qkv, 3, HIDDEN, f->s.df.x16, HIDDEN, rows,
+                                      f->stream));
+
+    const struct rf_nemochonk_dflash_rope_args ra = {
+        .q = f->s.df.q,
+        .k = f->s.df.k,
+        .v = nullptr,
+        .q_norm = ly->q_norm,
+        .k_norm = ly->k_norm,
+        .q_out = f->s.df.q,
+        .k_out = f->s.df.k,
+        .k_cache = nullptr,
+        .v_cache = nullptr,
+        .tokens = rows,
+        .pos0 = pos0,
+        .ring_cap = 0,
+        .eps = d->rms_eps,
+        .rope_theta = ly->no_rope ? 0.0f : d->rope_base,
+    };
+    LAUNCH(f, rf_nemochonk_dflash_qk_rope_kv(&ra, f->stream));
+
+    const struct rf_nemochonk_dflash_attn_args aa = {
+        .q = f->s.df.q,
+        .k_ctx = q->df_k[il],
+        .v_ctx = q->df_v[il],
+        .k_blk = f->s.df.k,
+        .v_blk = f->s.df.v,
+        .part_o = f->o.llama_rounding ? nullptr : f->s.df.part_o,
+        .part_m = f->o.llama_rounding ? nullptr : f->s.df.part_m,
+        .part_l = f->o.llama_rounding ? nullptr : f->s.df.part_l,
+        .out = f->s.df.attn,
+        .block = rows,
+        .ctx_len = pos0,
+        .window = DF_WINDOW,
+        .ring_cap = DF_RING,
+        .max_splits = f->o.llama_rounding ? 0U : (uint32_t)RF_NEMOCHONK_DF_SPLIT_MAX,
+        .scale = 1.0f / sqrtf((float)RF_NEMOCHONK_DF_HEAD_DIM),
+    };
+    LAUNCH(f, rf_nemochonk_dflash_attention(&aa, f->stream));
+
+    LAUNCH(f, rf_to_f16(f->s.df.attn, DF_Q, rows, DF_Q, f->s.df.x16, DF_Q, f->stream));
+    dflash_linear(f, &ly->o, f->s.df.x16, rows, f->s.df.out);
+    dflash_conv(f, f->s.df.out, ly->attn_conv_base, 1, rows, f->s.df.conv);
+    LAUNCH(f, rf_add(f->s.df.conv, f->s.df.x, width, f->s.df.ffn_inp, f->stream));
+
+    LAUNCH(f, rf_rms_norm(f->s.df.ffn_inp, ly->ffn_norm, rows, HIDDEN, d->rms_eps, f->s.df.xn,
+                          f->stream));
+    LAUNCH(f, rf_to_f16(f->s.df.xn, HIDDEN, rows, HIDDEN, f->s.df.x16, HIDDEN, f->stream));
+    dflash_linear(f, &ly->ffn_conv, f->s.df.x16, rows, f->s.df.coef);
+    dflash_conv(f, f->s.df.xn, ly->ffn_conv_base, 0, rows, f->s.df.conv);
+
+    LAUNCH(f, rf_to_f16(f->s.df.conv, HIDDEN, rows, HIDDEN, f->s.df.x16, HIDDEN, f->stream));
+    LAUNCH(f, rf_gemm_swiglu(ly->gate.type, ly->gate.data, 0.0f, ly->up.data, 0.0f, DF_FF, HIDDEN,
+                             f->s.df.x16, HIDDEN, rows, nullptr, f->s.df.act16, DF_FF, f->stream));
+    dflash_linear(f, &ly->down, f->s.df.act16, rows, f->s.df.out);
+    dflash_conv(f, f->s.df.out, ly->ffn_conv_base, 1, rows, f->s.df.conv);
+    LAUNCH(f, rf_add(f->s.df.conv, f->s.df.ffn_inp, width, f->s.df.x, f->stream));
+}
+
+static bool dflash_draft(struct rf_nemochonk_forward *f, int32_t next, uint32_t n, float p_min,
+                         const struct rf_sample_params *sp, rf_uniform_fn uniform, void *rng_ctx,
+                         int32_t *drafts, struct rf_draft_dist *dists, uint32_t *made)
+{
+    const struct rf_nemochonk_dflash *d = f->m->dflash;
+    struct sequence *q = f->sq;
+    if (!has_dflash(f) || !q->ok || n == 0 || n > RF_NEMOCHONK_DRAFT_MAX || next < 0 ||
+        next >= RF_NEMOCHONK_VOCAB || !(p_min >= 0.0f && p_min <= 1.0f) || q->position == 0) {
+        return false;
+    }
+    dflash_flush(f);
+    if (!q->ok) {
+        return false;
+    }
+    const uint32_t room = q->position < f->o.max_context ? f->o.max_context - q->position - 1 : 0;
+    const uint32_t most = n < room ? n : room;
+    if (most == 0) {
+        return q->ok;
+    }
+    q->rewindable = false;
+    add_context(f, &next, 1);
+
+    const uint32_t pos0 = q->position;
+    const uint32_t max_rows = f->o.max_context - pos0;
+    const uint32_t rows = max_rows < DF_BLOCK ? max_rows : DF_BLOCK;
+    int32_t block_tokens[DF_BLOCK];
+    block_tokens[0] = next;
+    for (uint32_t i = 1; i < rows; i++) {
+        block_tokens[i] = d->mask_token;
+    }
+    if (!embed_rows(f, block_tokens, rows, f->s.df.x)) {
+        return false;
+    }
+    for (uint32_t il = 0; il < DF_LAYERS && q->ok; il++) {
+        dflash_block_layer(f, il, pos0, rows);
+    }
+    LAUNCH(f, rf_rms_norm(f->s.df.x, d->out_norm, rows, HIDDEN, d->rms_eps, f->s.df.xn, f->stream));
+
+    const float *draft_h = f->s.df.xn + HIDDEN;
+    LAUNCH(f, rf_to_f16(draft_h, HIDDEN, most, HIDDEN, f->s.df.x16, HIDDEN, f->stream));
+    const uint32_t base_rows = f->o.draft_vocab;
+    const uint32_t vocab_stride = base_rows + q->n_context;
+    const struct rf_dense_segment head_segs[2] = {
+        {.weights = f->m->output.data,
+         .y = f->s.logits,
+         .y_stride = vocab_stride,
+         .rows = base_rows},
+        {.weights = q->context_rows,
+         .y = f->s.logits + base_rows,
+         .y_stride = vocab_stride,
+         .rows = q->n_context},
+    };
+    const uint32_t seg_count = q->n_context > 0 ? 2U : 1U;
+    LAUNCH(f, rf_gemm_wmma16_segments(f->m->output.type, head_segs, seg_count, HIDDEN, f->s.df.x16,
+                                      HIDDEN, most, f->stream));
+    LAUNCH(f, rf_top_k(f->s.logits, vocab_stride, most, vocab_stride, DF_TOP_K, f->s.df.top,
+                       f->s.df.ids, f->s.df.unary, f->stream));
+    dflash_linear(f, &d->sel_hidden, f->s.df.x16, most, f->s.df.sel_gate);
+
+    int32_t ids[RF_NEMOCHONK_DRAFT_MAX * DF_TOP_K];
+    float unary[RF_NEMOCHONK_DRAFT_MAX * DF_TOP_K];
+    float gate[RF_NEMOCHONK_DRAFT_MAX * DF_RANK];
+    const hipMemcpyKind kind = hipMemcpyDeviceToHost;
+    LAUNCH(f, hipMemcpyAsync(ids, f->s.df.ids, (size_t)most * DF_TOP_K * sizeof *ids, kind,
+                             f->stream));
+    LAUNCH(f, hipMemcpyAsync(unary, f->s.df.unary, (size_t)most * DF_TOP_K * sizeof *unary, kind,
+                             f->stream));
+    LAUNCH(f, hipMemcpyAsync(gate, f->s.df.sel_gate, (size_t)most * DF_RANK * sizeof *gate, kind,
+                             f->stream));
+    LAUNCH(f, hipStreamSynchronize(f->stream));
+    if (!q->ok) {
+        return false;
+    }
+    if (q->n_context > 0) {
+        for (uint32_t i = 0; i < most * DF_TOP_K; i++) {
+            if (ids[i] >= (int32_t)base_rows) {
+                const uint32_t ci = (uint32_t)ids[i] - base_rows;
+                ids[i] = ci < q->n_context ? q->context_ids[ci] : -1;
+            }
+        }
+    }
+    const struct rf_dflash_tables tables = {
+        .prev = d->sel_prev,
+        .next = d->sel_next,
+        .type = d->sel_type,
+        .rank = DF_RANK,
+        .top_k = DF_TOP_K,
+        .vocab = RF_NEMOCHONK_VOCAB,
+        .softcap = 0.0f,
+    };
+    *made = sp != nullptr
+                ? rf_dflash_walk_sample(&tables, next, ids, unary, gate, most, p_min, sp, uniform,
+                                        rng_ctx, drafts, dists)
+                : rf_dflash_walk(&tables, next, ids, unary, gate, most, p_min, drafts, nullptr);
+    return true;
 }
 
 /* Room in h_rows for a pass of n tokens' rows, after those waiting: else the drafter takes
@@ -1137,6 +1492,9 @@ bool rf_nemochonk_forward_draft(struct rf_nemochonk_forward *f, int32_t next, ui
         return false;
     }
     *made = 0;
+    if (has_dflash(f)) {
+        return dflash_draft(f, next, n, p_min, nullptr, nullptr, nullptr, drafts, nullptr, made);
+    }
     return mtp_draft(f, next, n, p_min, nullptr, nullptr, nullptr, drafts, nullptr, made);
 }
 
@@ -1150,6 +1508,9 @@ bool rf_nemochonk_forward_draft_sample(struct rf_nemochonk_forward *f, int32_t n
         return false;
     }
     *made = 0;
+    if (has_dflash(f)) {
+        return dflash_draft(f, next, n, p_min, sp, uniform, rng_ctx, drafts, dists, made);
+    }
     return mtp_draft(f, next, n, p_min, sp, uniform, rng_ctx, drafts, dists, made);
 }
 
@@ -1172,6 +1533,57 @@ static void add_context(struct rf_nemochonk_forward *f, const int32_t *tokens, u
     }
 }
 
+static bool drafter_prepare_run(struct rf_nemochonk_forward *f, const int32_t *tokens, uint32_t n)
+{
+    struct sequence *q = f->sq;
+    if (has_mtp(f)) {
+        make_room(f, n);
+        memcpy(q->tokens + q->position, tokens, n * sizeof *tokens);
+        add_context(f, tokens, n);
+        return true;
+    }
+    if (has_dflash(f)) {
+        const uint32_t pending = q->position - q->df_injected;
+        if (n > RF_BATCH_MAX || pending + n > RF_BATCH_MAX) {
+            dflash_flush(f);
+            if (!q->ok) {
+                return false;
+            }
+        }
+        add_context(f, tokens, n);
+    }
+    return true;
+}
+
+static bool drafter_finish_run(struct rf_nemochonk_forward *f, uint32_t n)
+{
+    struct sequence *q = f->sq;
+    if (has_mtp(f)) { /* the pass's hidden states, for the MTP drafter */
+        const struct rf_nemochonk_read read = {.weights = f->m->hc_head_read,
+                                               .norm = f->m->output_norm,
+                                               .y = q->h_rows +
+                                                    (size_t)(q->position + 1 - q->mpos) * HIDDEN};
+        read_streams(f, f->s.streams, n, &read, 1);
+        return false;
+    }
+    if (!has_dflash(f)) {
+        return false;
+    }
+    const struct rf_nemochonk_read read = {
+        .weights = f->m->hc_head_read, .norm = f->m->output_norm, .y = f->s.x};
+    read_streams(f, f->s.streams, n, &read, 1);
+    dflash_capture(f, RF_NEMOCHONK_LAYERS - 1, f->s.x);
+    if (n <= RF_BATCH_MAX) {
+        const uint32_t off = q->position - q->df_injected;
+        LAUNCH(f, hipMemcpyAsync(q->df_pending + (size_t)off * DF_FEATURES, f->s.df.features,
+                                 (size_t)n * DF_FEATURES * sizeof(float), hipMemcpyDeviceToDevice,
+                                 f->stream));
+        return false;
+    }
+    dflash_inject_buf(f, f->s.df.features, q->position, n);
+    return true;
+}
+
 /* n tokens at the next positions; the output for all of them (all) or the last. */
 static bool run(struct rf_nemochonk_forward *f, const int32_t *tokens, uint32_t n, bool all,
                 float *logits, int32_t *argmax)
@@ -1189,10 +1601,8 @@ static bool run(struct rf_nemochonk_forward *f, const int32_t *tokens, uint32_t 
             return false;
         }
     }
-    if (f->o.drafter) {
-        make_room(f, n);
-        memcpy(q->tokens + q->position, tokens, n * sizeof *tokens);
-        add_context(f, tokens, n);
+    if (!drafter_prepare_run(f, tokens, n)) {
+        return false;
     }
     f->n = n;
     if (!embed(f, tokens)) {
@@ -1201,13 +1611,7 @@ static bool run(struct rf_nemochonk_forward *f, const int32_t *tokens, uint32_t 
     for (int layer = 0; layer < RF_NEMOCHONK_LAYERS; layer++) {
         block(f, layer);
     }
-    if (f->o.drafter) { /* the pass's hidden states, for the drafter */
-        const struct rf_nemochonk_read read = {.weights = f->m->hc_head_read,
-                                               .norm = f->m->output_norm,
-                                               .y = q->h_rows +
-                                                    (size_t)(q->position + 1 - q->mpos) * HIDDEN};
-        read_streams(f, f->s.streams, n, &read, 1);
-    }
+    const bool df_injected_now = drafter_finish_run(f, n);
     output(f, all ? n : 1, logits, argmax);
     LAUNCH(f, hipStreamSynchronize(f->stream));
     if (q->ok) {
@@ -1217,6 +1621,9 @@ static bool run(struct rf_nemochonk_forward *f, const int32_t *tokens, uint32_t 
         q->last_n = n;
         q->position += n;
         q->slot = (q->slot + n) % f->slots;
+        if (df_injected_now) {
+            q->df_injected = q->position;
+        }
     }
     return q->ok;
 }
@@ -1269,8 +1676,13 @@ static bool run_embd(struct rf_nemochonk_forward *f, const float *embd, uint32_t
     if (!ensure_kv_cap(f, q->position + n)) {
         return false;
     }
-    if (f->o.drafter) {
+    if (has_mtp(f)) {
         catch_up(f);
+        if (!q->ok) {
+            return false;
+        }
+    } else if (has_dflash(f)) {
+        dflash_flush(f);
         if (!q->ok) {
             return false;
         }
@@ -1280,24 +1692,33 @@ static bool run_embd(struct rf_nemochonk_forward *f, const float *embd, uint32_t
     for (int layer = 0; layer < RF_NEMOCHONK_LAYERS; layer++) {
         block(f, layer);
     }
-    if (f->o.drafter) {
+    if (has_mtp(f)) {
         const struct rf_nemochonk_read read = {
             .weights = f->m->hc_head_read, .norm = f->m->output_norm, .y = q->h_rows + HIDDEN};
         read_streams(f, f->s.streams, n, &read, 1);
+    } else if (has_dflash(f)) {
+        const struct rf_nemochonk_read read = {
+            .weights = f->m->hc_head_read, .norm = f->m->output_norm, .y = f->s.x};
+        read_streams(f, f->s.streams, n, &read, 1);
+        dflash_capture(f, RF_NEMOCHONK_LAYERS - 1, f->s.x);
     }
     output(f, 1, logits, argmax);
-    if (f->o.drafter) {
+    if (has_mtp(f)) {
         mtp_pass(f, nullptr, embd, n, q->position, q->h_rows, MTP_NO_PICK);
         LAUNCH(f, hipMemcpyAsync(q->h_rows, q->h_rows + (size_t)n * HIDDEN, HIDDEN * sizeof(float),
                                  hipMemcpyDeviceToDevice, f->stream));
+    } else if (has_dflash(f)) {
+        dflash_inject_buf(f, f->s.df.features, q->position, n);
     }
     LAUNCH(f, hipStreamSynchronize(f->stream));
     if (q->ok) {
         q->rewindable = false;
         q->position += n;
         q->slot = (q->slot + n) % f->slots;
-        if (f->o.drafter) {
+        if (has_mtp(f)) {
             q->mpos = q->position;
+        } else if (has_dflash(f)) {
+            q->df_injected = q->position;
         }
     }
     return q->ok;
@@ -1373,6 +1794,7 @@ bool rf_nemochonk_forward_reset(struct rf_nemochonk_forward *f)
     q->slot = 0;
     q->rewindable = false;
     q->mpos = 0;
+    q->df_injected = 0;
     for (uint32_t i = 0; i < q->n_context; i++) {
         q->in_context[q->context_ids[i]] = false;
     }
@@ -1396,9 +1818,19 @@ static void copy_snapshot(struct rf_nemochonk_forward *f, const struct snapshot 
     void *to = to_snapshot ? sn->state : state_slot(f);
     const void *from = to_snapshot ? state_slot(f) : sn->state;
     LAUNCH(f, hipMemcpyAsync(to, from, f->slot_bytes, hipMemcpyDeviceToDevice, f->stream));
-    if (f->o.drafter) { /* the drafter has taken every token (save): row 0 is the last's */
+    if (has_mtp(f)) { /* the drafter has taken every token (save): row 0 is the last's */
         LAUNCH(f, hipMemcpyAsync(to_snapshot ? sn->h : q->h_rows, to_snapshot ? q->h_rows : sn->h,
                                  HIDDEN * sizeof(float), hipMemcpyDeviceToDevice, f->stream));
+    } else if (has_dflash(f)) {
+        const size_t ring_bytes = (size_t)DF_RING * DF_KV * sizeof(uint16_t);
+        for (uint32_t il = 0; il < DF_LAYERS; il++) {
+            LAUNCH(f, hipMemcpyAsync(to_snapshot ? sn->df_k[il] : q->df_k[il],
+                                     to_snapshot ? q->df_k[il] : sn->df_k[il], ring_bytes,
+                                     hipMemcpyDeviceToDevice, f->stream));
+            LAUNCH(f, hipMemcpyAsync(to_snapshot ? sn->df_v[il] : q->df_v[il],
+                                     to_snapshot ? q->df_v[il] : sn->df_v[il], ring_bytes,
+                                     hipMemcpyDeviceToDevice, f->stream));
+        }
     }
     /* the snapshot is of the whole pass: a rewind after it would leave it holding tokens that
      * went; after a restore the last pass is not the model's */
@@ -1414,6 +1846,7 @@ bool rf_nemochonk_forward_save(struct rf_nemochonk_forward *f, uint32_t snapshot
     }
     struct snapshot *sn = &q->snaps[snapshot];
     catch_up(f);
+    dflash_flush(f);
     copy_snapshot(f, sn, true);
     sn->position = q->ok ? q->position : UINT32_MAX;
     return q->ok;
@@ -1431,7 +1864,8 @@ bool rf_nemochonk_forward_restore(struct rf_nemochonk_forward *f, uint32_t snaps
     }
     copy_snapshot(f, sn, false);
     q->position = sn->position;
-    q->mpos = sn->position; /* its cache before the position is of the same tokens */
+    q->mpos = has_mtp(f) ? sn->position : 0U;
+    q->df_injected = has_dflash(f) ? sn->position : 0U;
     for (int k = 0; k < RF_NEMOCHONK_SNAPSHOTS; k++) { /* those after it are of what went */
         if (q->snaps[k].position != UINT32_MAX && q->snaps[k].position > q->position) {
             q->snaps[k].position = UINT32_MAX;
@@ -1458,7 +1892,8 @@ bool rf_nemochonk_forward_clone(struct rf_nemochonk_forward *f, uint32_t from)
     dst->ok = true; /* whatever a failed call left in it is written over */
     dst->position = 0;
     dst->mpos = 0;
-    const uint32_t src_mtp = f->o.drafter ? src->mpos : 0;
+    dst->df_injected = 0;
+    const uint32_t src_mtp = has_mtp(f) ? src->mpos : 0;
     const uint32_t need = src->position > src_mtp ? src->position : src_mtp;
     if (need > 0 && !ensure_kv_cap(f, need)) {
         return false;
@@ -1470,12 +1905,15 @@ bool rf_nemochonk_forward_clone(struct rf_nemochonk_forward *f, uint32_t from)
     dst->position = src->position;
     dst->slot = src->slot;
     dst->mpos = src->mpos;
+    dst->df_injected = src->df_injected;
     dst->rewindable = false;
     for (int k = 0; k < RF_NEMOCHONK_SNAPSHOTS; k++) {
         dst->snaps[k].position = src->snaps[k].position;
     }
     if (f->o.drafter) {
-        memcpy(dst->tokens, src->tokens, (size_t)src->position * sizeof *dst->tokens);
+        if (has_mtp(f)) {
+            memcpy(dst->tokens, src->tokens, (size_t)src->position * sizeof *dst->tokens);
+        }
         memcpy(dst->context_ids, src->context_ids,
                (size_t)src->n_context * sizeof *dst->context_ids);
         memcpy(dst->in_context, src->in_context, RF_NEMOCHONK_VOCAB * sizeof *dst->in_context);
@@ -1540,13 +1978,73 @@ static bool nemochonk_io_mtp(struct rf_nemochonk_forward *f, struct rf_kvcache_i
            io_device(io, q->mtp.idx_k, idx_bytes, f->stream, save);
 }
 
+static bool nemochonk_io_dflash(struct rf_nemochonk_forward *f, struct rf_kvcache_io *io,
+                                struct sequence *q, uint32_t pos, uint32_t n_context, bool save)
+{
+    const size_t row_bytes = rf_qtype_row_bytes(f->m->output.type, f->m->output.k);
+    const uint32_t ring_rows = pos < DF_RING ? pos : (uint32_t)DF_RING;
+    const size_t kv_bytes = (size_t)ring_rows * DF_KV * sizeof(uint16_t);
+    const bool ctx_ok =
+        n_context == 0 ||
+        (save ? rf_kvcache_write(io, q->context_ids, (size_t)n_context * sizeof *q->context_ids)
+              : rf_kvcache_read(io, q->context_ids, (size_t)n_context * sizeof *q->context_ids));
+    if (!ctx_ok ||
+        !io_device(io, q->context_rows, (size_t)n_context * row_bytes, f->stream, save)) {
+        return false;
+    }
+    for (uint32_t il = 0; il < DF_LAYERS; il++) {
+        if (!io_device(io, q->df_k[il], kv_bytes, f->stream, save) ||
+            !io_device(io, q->df_v[il], kv_bytes, f->stream, save)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static uint32_t drafter_kind_of(const struct rf_nemochonk_forward *f)
+{
+    if (has_dflash(f)) {
+        return 2u;
+    }
+    if (has_mtp(f)) {
+        return 1u;
+    }
+    return 0u;
+}
+
+static bool nemochonk_io_drafter(struct rf_nemochonk_forward *f, struct rf_kvcache_io *io,
+                                 struct sequence *q, uint32_t pos, uint32_t n_context,
+                                 uint32_t kind, bool save)
+{
+    if (kind == 1u) {
+        return nemochonk_io_mtp(f, io, q, pos, n_context, save);
+    }
+    if (kind == 2u) {
+        return nemochonk_io_dflash(f, io, q, pos, n_context, save);
+    }
+    return true;
+}
+
+static bool restore_context_ids(struct sequence *q, uint32_t n_context)
+{
+    for (uint32_t i = 0; i < n_context; i++) {
+        const int32_t id = q->context_ids[i];
+        if (id < 0 || id >= RF_NEMOCHONK_VOCAB) {
+            return false;
+        }
+        q->in_context[id] = true;
+    }
+    q->n_context = n_context;
+    return true;
+}
+
 bool rf_nemochonk_forward_save_state(struct rf_nemochonk_forward *f, struct rf_kvcache_io *io)
 {
     struct sequence *q = f->sq;
     if (!q->ok || io == nullptr) {
         return false;
     }
-    if (f->o.drafter) {
+    if (has_mtp(f)) {
         if (q->mpos > q->position) {
             q->mpos = q->position;
         }
@@ -1555,20 +2053,27 @@ bool rf_nemochonk_forward_save_state(struct rf_nemochonk_forward *f, struct rf_k
         if (!q->ok) {
             return false;
         }
+    } else if (has_dflash(f)) {
+        dflash_flush(f);
+        LAUNCH(f, hipStreamSynchronize(f->stream));
+        if (!q->ok) {
+            return false;
+        }
     }
+    const uint32_t drafter_kind = drafter_kind_of(f);
     const struct nemochonk_state_hdr hdr = {
         .magic = nemochonk_state_magic,
         .version = 1u,
         .pos = q->position,
         .n_context = f->o.drafter ? q->n_context : 0u,
-        .has_drafter = f->o.drafter ? 1u : 0u,
+        .has_drafter = drafter_kind,
         .draft_vocab = f->o.draft_vocab,
         .draft_context = f->o.draft_context,
     };
     return rf_kvcache_write(io, &hdr, sizeof hdr) &&
            io_device(io, state_slot(f), f->slot_bytes, f->stream, true) &&
            nemochonk_io_kv(f, io, q, q->position, true) &&
-           (!f->o.drafter || nemochonk_io_mtp(f, io, q, q->position, q->n_context, true));
+           nemochonk_io_drafter(f, io, q, q->position, q->n_context, drafter_kind, true);
 }
 
 bool rf_nemochonk_forward_load_state(struct rf_nemochonk_forward *f, struct rf_kvcache_io *io,
@@ -1577,10 +2082,10 @@ bool rf_nemochonk_forward_load_state(struct rf_nemochonk_forward *f, struct rf_k
     if (io == nullptr || pos_out == nullptr) {
         return false;
     }
+    const uint32_t drafter_kind = drafter_kind_of(f);
     struct nemochonk_state_hdr hdr = {0};
     if (!rf_kvcache_read(io, &hdr, sizeof hdr) || hdr.magic != nemochonk_state_magic ||
-        hdr.version != 1u || hdr.pos > f->o.max_context ||
-        hdr.has_drafter != (f->o.drafter ? 1u : 0u)) {
+        hdr.version != 1u || hdr.pos > f->o.max_context || hdr.has_drafter != drafter_kind) {
         return false;
     }
     if (f->o.drafter &&
@@ -1594,24 +2099,17 @@ bool rf_nemochonk_forward_load_state(struct rf_nemochonk_forward *f, struct rf_k
     }
     bool ok = io_device(io, q->state, f->slot_bytes, f->stream, false) &&
               nemochonk_io_kv(f, io, q, hdr.pos, false) &&
-              (!f->o.drafter || nemochonk_io_mtp(f, io, q, hdr.pos, hdr.n_context, false));
+              nemochonk_io_drafter(f, io, q, hdr.pos, hdr.n_context, drafter_kind, false);
     if (ok && f->o.drafter) {
-        for (uint32_t i = 0; i < hdr.n_context; i++) {
-            const int32_t id = q->context_ids[i];
-            if (id < 0 || id >= RF_NEMOCHONK_VOCAB) {
-                ok = false;
-                break;
-            }
-            q->in_context[id] = true;
-        }
-        q->n_context = ok ? hdr.n_context : 0u;
+        ok = restore_context_ids(q, hdr.n_context);
     }
     if (!ok) {
         (void)rf_nemochonk_forward_reset(f);
         return false;
     }
     q->position = hdr.pos;
-    q->mpos = f->o.drafter ? hdr.pos : 0u;
+    q->mpos = has_mtp(f) ? hdr.pos : 0u;
+    q->df_injected = has_dflash(f) ? hdr.pos : 0u;
     q->slot = 0;
     q->rewindable = false;
     *pos_out = hdr.pos;
@@ -1673,10 +2171,25 @@ static void lay_out_sequence(struct rf_nemochonk_forward *f, struct sequence *q,
     }
     for (int k = 0; k < RF_NEMOCHONK_SNAPSHOTS; k++) {
         q->snaps[k].state = take(c, f->slot_bytes, 1);
-        q->snaps[k].h = f->o.drafter ? take(c, HIDDEN, sizeof(float)) : nullptr;
+        q->snaps[k].h = has_mtp(f) ? take(c, HIDDEN, sizeof(float)) : nullptr;
+        if (has_dflash(f)) {
+            for (uint32_t il = 0; il < DF_LAYERS; il++) {
+                q->snaps[k].df_k[il] = take(c, (size_t)DF_RING * DF_KV, sizeof(uint16_t));
+                q->snaps[k].df_v[il] = take(c, (size_t)DF_RING * DF_KV, sizeof(uint16_t));
+            }
+        }
+    }
+    if (has_mtp(f)) {
+        q->h_rows = take(c, (size_t)f->h_rows_max * HIDDEN, sizeof(float));
+    }
+    if (has_dflash(f)) {
+        for (uint32_t il = 0; il < DF_LAYERS; il++) {
+            q->df_k[il] = take(c, (size_t)DF_RING * DF_KV, sizeof(uint16_t));
+            q->df_v[il] = take(c, (size_t)DF_RING * DF_KV, sizeof(uint16_t));
+        }
+        q->df_pending = take(c, (size_t)RF_BATCH_MAX * DF_FEATURES, sizeof(float));
     }
     if (f->o.drafter) {
-        q->h_rows = take(c, (size_t)f->h_rows_max * HIDDEN, sizeof(float));
         q->context_rows =
             take(c, f->o.draft_context, rf_qtype_row_bytes(f->m->output.type, f->m->output.k));
     }
@@ -1685,7 +2198,7 @@ static void lay_out_sequence(struct rf_nemochonk_forward *f, struct sequence *q,
 static void lay_out_kv(const struct rf_nemochonk_forward *f, struct sequence *q, uint32_t cap,
                        struct carve *c)
 {
-    if (f->o.drafter) {
+    if (has_mtp(f)) {
         q->mtp.k = take(c, (size_t)cap * RF_NEMOCHONK_HEAD_DIM, sizeof(uint16_t));
         q->mtp.v = take(c, (size_t)cap * RF_NEMOCHONK_HEAD_DIM, sizeof(uint16_t));
         q->mtp.idx_k = take(c, (size_t)cap * IDX_DIM, sizeof(uint16_t));
@@ -1703,7 +2216,7 @@ static void copy_kv_rows(struct rf_nemochonk_forward *f, struct sequence *dst,
                          const struct sequence *src, uint32_t n_main, uint32_t n_mtp)
 {
     const hipMemcpyKind kind = hipMemcpyDeviceToDevice;
-    if (f->o.drafter && n_mtp > 0) {
+    if (has_mtp(f) && n_mtp > 0) {
         const size_t bytes = (size_t)n_mtp * RF_NEMOCHONK_HEAD_DIM * sizeof(uint16_t);
         const size_t idx_bytes = (size_t)n_mtp * IDX_DIM * sizeof(uint16_t);
         LAUNCH(f, hipMemcpyAsync(dst->mtp.k, src->mtp.k, bytes, kind, f->stream));
@@ -1752,7 +2265,7 @@ static bool ensure_kv_cap(struct rf_nemochonk_forward *f, uint32_t need)
     }
     struct carve c = {.base = kv_buf};
     lay_out_kv(f, &next, cap, &c);
-    const uint32_t n_mtp = f->o.drafter ? q->mpos : 0;
+    const uint32_t n_mtp = has_mtp(f) ? q->mpos : 0;
     if (q->kv_device != nullptr && (q->position > 0 || n_mtp > 0)) {
         copy_kv_rows(f, &next, q, q->position, n_mtp);
         LAUNCH(f, hipStreamSynchronize(f->stream));
@@ -1766,7 +2279,7 @@ static bool ensure_kv_cap(struct rf_nemochonk_forward *f, uint32_t need)
     }
     q->kv_device = kv_buf;
     q->kv_cap = cap;
-    if (f->o.drafter) {
+    if (has_mtp(f)) {
         q->mtp = next.mtp;
     }
     for (int i = 0; i < RF_NEMOCHONK_LAYERS; i++) {
@@ -1784,7 +2297,7 @@ static void lay_out_scratch(struct rf_nemochonk_forward *f, struct carve *c)
 {
     struct scratch *s = &f->s;
     const size_t tokens = s->tokens;
-    if (f->o.drafter) {
+    if (has_mtp(f)) {
         f->h_draft = take(c, HIDDEN, sizeof(float));
         s->eh = take(c, tokens * 2 * HIDDEN, sizeof(float));
         s->resid = take(c, tokens * HIDDEN, sizeof(float));
@@ -1794,6 +2307,33 @@ static void lay_out_scratch(struct rf_nemochonk_forward *f, struct carve *c)
         s->mtp_top = take(c, RF_TOP_K_SCRATCH, sizeof(float));
         s->mtp_ids = take(c, RF_TOP_K_MAX, sizeof(int32_t));
         s->mtp_vals = take(c, RF_TOP_K_MAX, sizeof(float));
+    }
+    if (has_dflash(f)) {
+        const size_t x16_inj = (size_t)DF_INJECT_CHUNK * DF_FEATURES;
+        const size_t x16_blk = (size_t)DF_BLOCK * DF_FF;
+        const size_t x16_n = x16_inj > x16_blk ? x16_inj : x16_blk;
+        const size_t part_n = (size_t)DF_BLOCK * RF_NEMOCHONK_DF_HEADS * RF_NEMOCHONK_DF_SPLIT_MAX;
+        s->df.features = take(c, tokens * DF_FEATURES, sizeof(float));
+        s->df.g = take(c, (size_t)DF_INJECT_CHUNK * HIDDEN, sizeof(float));
+        s->df.x16 = take(c, x16_n, sizeof(uint16_t));
+        s->df.act16 = take(c, (size_t)DF_BLOCK * DF_FF, sizeof(uint16_t));
+        s->df.x = take(c, (size_t)DF_BLOCK * HIDDEN, sizeof(float));
+        s->df.xn = take(c, (size_t)DF_BLOCK * HIDDEN, sizeof(float));
+        s->df.coef = take(c, (size_t)DF_BLOCK * DF_COEF, sizeof(float));
+        s->df.conv = take(c, (size_t)DF_BLOCK * HIDDEN, sizeof(float));
+        s->df.q = take(c, (size_t)DF_BLOCK * DF_Q, sizeof(float));
+        s->df.k = take(c, (size_t)DF_INJECT_CHUNK * DF_KV, sizeof(float));
+        s->df.v = take(c, (size_t)DF_INJECT_CHUNK * DF_KV, sizeof(float));
+        s->df.attn = take(c, (size_t)DF_BLOCK * DF_Q, sizeof(float));
+        s->df.out = take(c, (size_t)DF_BLOCK * HIDDEN, sizeof(float));
+        s->df.ffn_inp = take(c, (size_t)DF_BLOCK * HIDDEN, sizeof(float));
+        s->df.part_o = take(c, part_n * RF_NEMOCHONK_DF_HEAD_DIM, sizeof(float));
+        s->df.part_m = take(c, part_n, sizeof(float));
+        s->df.part_l = take(c, part_n, sizeof(float));
+        s->df.sel_gate = take(c, (size_t)(DF_BLOCK - 1) * DF_RANK, sizeof(float));
+        s->df.top = take(c, (size_t)(DF_BLOCK - 1) * RF_TOP_K_SCRATCH, sizeof(float));
+        s->df.ids = take(c, (size_t)(DF_BLOCK - 1) * DF_TOP_K, sizeof(int32_t));
+        s->df.unary = take(c, (size_t)(DF_BLOCK - 1) * DF_TOP_K, sizeof(float));
     }
     s->streams = take(c, tokens * WIDE, sizeof(float));
     s->x = take(c, tokens * HIDDEN, sizeof(float));
@@ -1837,10 +2377,15 @@ static void lay_out_scratch(struct rf_nemochonk_forward *f, struct carve *c)
 static bool make_sequence(struct rf_nemochonk_forward *f, struct sequence *q)
 {
     if (f->o.drafter) {
-        q->tokens = calloc(f->o.max_context, sizeof *q->tokens);
+        if (has_mtp(f)) {
+            q->tokens = calloc(f->o.max_context, sizeof *q->tokens);
+            if (q->tokens == nullptr) {
+                return false;
+            }
+        }
         q->context_ids = calloc(f->o.draft_context + 1, sizeof *q->context_ids);
         q->in_context = calloc(RF_NEMOCHONK_VOCAB, sizeof *q->in_context);
-        if (q->tokens == nullptr || q->context_ids == nullptr || q->in_context == nullptr) {
+        if (q->context_ids == nullptr || q->in_context == nullptr) {
             return false;
         }
     }
@@ -1871,8 +2416,8 @@ bool rf_nemochonk_forward_create(const struct rf_nemochonk_model *model,
 {
     if (options->max_context == 0 || options->max_tokens == 0 ||
         (options->drafter &&
-         (model->mtp == nullptr || !options->rewind || options->draft_vocab == 0 ||
-          options->draft_vocab > RF_NEMOCHONK_VOCAB ||
+         ((model->mtp == nullptr && model->dflash == nullptr) || !options->rewind ||
+          options->draft_vocab == 0 || options->draft_vocab > RF_NEMOCHONK_VOCAB ||
           options->draft_context > RF_NEMOCHONK_VOCAB - options->draft_vocab))) {
         return false;
     }
@@ -1888,12 +2433,13 @@ bool rf_nemochonk_forward_create(const struct rf_nemochonk_model *model,
     f->n_seqs = options->sequences > 0 ? options->sequences : 1;
     f->seqs = calloc(f->n_seqs, sizeof *f->seqs);
     f->host_embd = malloc(HIDDEN * sizeof(float));
-    f->host_wide = malloc((size_t)f->s.tokens * WIDE * sizeof(float));
-    if (options->drafter) {
+    const size_t wide_rows = f->s.tokens > DF_BLOCK ? f->s.tokens : (size_t)DF_BLOCK;
+    f->host_wide = malloc(wide_rows * WIDE * sizeof(float));
+    if (has_mtp(f)) {
         f->pending = calloc(f->h_rows_max, sizeof *f->pending);
     }
     if (f->seqs == nullptr || f->host_embd == nullptr || f->host_wide == nullptr ||
-        (options->drafter && f->pending == nullptr)) {
+        (has_mtp(f) && f->pending == nullptr)) {
         rf_nemochonk_forward_free(f);
         return false;
     }

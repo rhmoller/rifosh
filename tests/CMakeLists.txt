@@ -250,6 +250,10 @@ if(RIFOSH_HIP)
     rifosh_add_model_test(test_nemochonk_spec model/test_nemochonk_spec.c)
     target_link_libraries(test_nemochonk_spec PRIVATE rifosh_gpu)
     set_tests_properties(test_nemochonk_spec PROPERTIES LABELS "model;gpu")
+    rifosh_add_model_test(test_nemochonk_spec_dflash model/test_nemochonk_spec.c)
+    target_compile_definitions(test_nemochonk_spec_dflash PRIVATE NEMOCHONK_DFLASH)
+    target_link_libraries(test_nemochonk_spec_dflash PRIVATE rifosh_gpu)
+    set_tests_properties(test_nemochonk_spec_dflash PROPERTIES LABELS "model;gpu")
     rifosh_add_model_test(test_nemochonk_vision model/test_nemochonk_vision.c)
     target_link_libraries(test_nemochonk_vision PRIVATE rifosh_gpu)
     set_tests_properties(test_nemochonk_vision PROPERTIES LABELS "model;gpu")
@@ -309,9 +313,11 @@ if(RIFOSH_HIP)
     rifosh_add_family_suite(test_family_qwen4_dflash model/suite_qwen4.c model/suite_fail.c)
     target_compile_definitions(test_family_qwen4_dflash PRIVATE QWEN4_DFLASH)
     rifosh_add_family_suite(test_family_nemochonk model/suite_nemochonk.c model/suite_fail.c)
+    rifosh_add_family_suite(test_family_nemochonk_dflash model/suite_nemochonk.c model/suite_fail.c)
+    target_compile_definitions(test_family_nemochonk_dflash PRIVATE NEMOCHONK_DFLASH)
     rifosh_add_family_suite(test_family_muse model/suite_muse.c model/suite_fail.c)
     foreach(suite test_family_inkling test_family_qwen4 test_family_qwen4_dflash
-            test_family_nemochonk test_family_muse)
+            test_family_nemochonk test_family_nemochonk_dflash test_family_muse)
         target_link_libraries(${suite} PRIVATE rifosh_gpu)
         # a pass made to fail (model/suite_fail.c)
         target_link_options(${suite} PRIVATE -Wl,--wrap=hipStreamCreate
@@ -335,8 +341,9 @@ endif()
 # presets). Label: slow. `ctest -LE slow` leaves them out while iterating.
 if(RIFOSH_HIP)
     set_property(TEST test_spec test_engine test_forward_batch test_golden_moe_gpu test_qwen4_qsa
-        test_qwen4_spec test_qwen4_spec_dflash test_family_inkling test_family_qwen4
-        test_family_qwen4_dflash test_family_nemochonk test_family_muse APPEND PROPERTY LABELS slow)
+        test_qwen4_spec test_qwen4_spec_dflash test_nemochonk_spec_dflash test_family_inkling
+        test_family_qwen4 test_family_qwen4_dflash test_family_nemochonk
+        test_family_nemochonk_dflash test_family_muse APPEND PROPERTY LABELS slow)
     if(NOT RIFOSH_SANITIZE)
         # long: two minutes of its own, left to the full gate (tools/check.sh)
         set_property(TEST test_forward_long APPEND PROPERTY LABELS slow long)

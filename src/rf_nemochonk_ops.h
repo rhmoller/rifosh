@@ -309,6 +309,68 @@ struct rf_nemochonk_moe_tail_args {
 [[nodiscard]] hipError_t rf_nemochonk_moe_tail_q4_k(const struct rf_nemochonk_moe_tail_args *a,
                                                     hipStream_t stream);
 
+enum {
+    RF_NEMOCHONK_DF_HEADS = 24,
+    RF_NEMOCHONK_DF_KV_HEADS = 8,
+    RF_NEMOCHONK_DF_HEAD_DIM = 128,
+    RF_NEMOCHONK_DF_SPLIT_MAX = 32
+};
+
+/*
+ * DFlash2 QK-norm + NeoX split-half RoPE (skipped when rope_theta <= 0, for NoPE layer 4) +
+ * optional SWA ring KV write (24Q / 8KV, head_dim = 128).
+ * - Inject mode (q == nullptr): processes K (8 KV heads) and writes K/V to f16 ring slots
+ *   (pos0 + tok) % ring_cap; also writes normalized/rotated K to k_out if non-null.
+ * - Block mode (q != nullptr): processes 24 Q heads -> q_out and 8 K heads -> k_out (f32).
+ */
+struct rf_nemochonk_dflash_rope_args {
+    const float *q;      /* [tokens, 24, 128] f32, or nullptr in inject mode */
+    const float *k;      /* [tokens, 8, 128] f32 */
+    const float *v;      /* [tokens, 8, 128] f32, required when k_cache/v_cache != nullptr */
+    const float *q_norm; /* [128] f32, nullable */
+    const float *k_norm; /* [128] f32, nullable */
+    float *q_out;        /* [tokens, 24, 128] f32, required when q != nullptr */
+    float *k_out;        /* [tokens, 8, 128] f32, nullable */
+    uint16_t *k_cache;   /* [ring_cap, 8, 128] f16, nullable */
+    uint16_t *v_cache;   /* [ring_cap, 8, 128] f16, nullable */
+    uint32_t tokens;
+    uint32_t pos0;
+    uint32_t ring_cap;
+    float eps;
+    float rope_theta; /* <= 0.0f: NoPE */
+};
+
+[[nodiscard]] hipError_t
+rf_nemochonk_dflash_qk_rope_kv(const struct rf_nemochonk_dflash_rope_args *args,
+                               hipStream_t stream);
+
+/*
+ * DFlash2 non-causal block-diffusion 3:1 GQA attention (24Q / 8KV, head_dim = 128, block <= 16)
+ * over f16 context SWA ring [max(0, ctx_len + tok + 1 - window), ctx_len) + f32 draft block
+ * [0, block). When part_o/part_m/part_l are non-null and max_splits > 0, runs WMMA Split-K
+ * (4 waves/WG sharing KV loads into LDS); otherwise runs exact scalar f32 fallback.
+ */
+struct rf_nemochonk_dflash_attn_args {
+    const float *q;        /* [block, 24, 128] f32 */
+    const uint16_t *k_ctx; /* [ring_cap, 8, 128] f16 */
+    const uint16_t *v_ctx; /* [ring_cap, 8, 128] f16 */
+    const float *k_blk;    /* [block, 8, 128] f32 */
+    const float *v_blk;    /* [block, 8, 128] f32 */
+    float *part_o;         /* [block, 24, max_splits, 128] f32, or nullptr for f32 fallback */
+    float *part_m;         /* [block, 24, max_splits] f32 */
+    float *part_l;         /* [block, 24, max_splits] f32 */
+    float *out;            /* [block, 24, 128] f32 */
+    uint32_t block;
+    uint32_t ctx_len;
+    uint32_t window;
+    uint32_t ring_cap;
+    uint32_t max_splits;
+    float scale;
+};
+
+[[nodiscard]] hipError_t
+rf_nemochonk_dflash_attention(const struct rf_nemochonk_dflash_attn_args *args, hipStream_t stream);
+
 #ifdef __cplusplus
 }
 #endif

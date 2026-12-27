@@ -3,7 +3,9 @@
 #include "rf_gguf.h"
 #include "rf_gpu.h"
 #include "rf_loader.h"
+#include "rf_nemochonk_dflash.h"
 #include "rf_quant.h"
+#include "rf_safetensors.h"
 #include "rf_weight.h"
 
 #include <hip/hip_runtime_api.h>
@@ -441,6 +443,11 @@ bool rf_nemochonk_load_drafter(struct rf_nemochonk_model *model, const char *pat
                                size_t error_size)
 {
     free_mtp(model);
+    rf_nemochonk_dflash_free(model->dflash);
+    model->dflash = nullptr;
+    if (rf_st_is_model_dir(path)) {
+        return rf_nemochonk_dflash_load(path, &model->dflash, error, error_size);
+    }
     struct rf_nemochonk_mtp *d = calloc(1, sizeof *d);
     struct rf_loader l = {.g = d != nullptr ? &d->gguf : nullptr,
                           .arch = "nemochonk",
@@ -517,6 +524,8 @@ void rf_nemochonk_free(struct rf_nemochonk_model *model)
         return;
     }
     free_mtp(model);
+    rf_nemochonk_dflash_free(model->dflash);
+    model->dflash = nullptr;
     if (model->routers_bf16 != nullptr) {
         (void)RF_HIP_CHECK(hipFree(model->routers_bf16));
     }

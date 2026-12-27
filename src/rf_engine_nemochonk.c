@@ -65,6 +65,14 @@ static bool open_model(struct rf_engine *e, char *error, size_t error_size)
     if (n->lookup_only && e->o.n_draft == 0) {
         e->o.n_draft = RF_BATCH_MAX - 1;
     }
+    if (n->m->dflash != nullptr) {
+        if (e->o.n_draft == 0) {
+            e->o.n_draft = RF_NEMOCHONK_SPEC_DFLASH_N_DRAFT;
+        }
+        if (e->o.p_min < 0.0f) {
+            e->o.p_min = RF_NEMOCHONK_SPEC_DFLASH_P_MIN;
+        }
+    }
     if (e->o.mmproj != nullptr &&
         !rf_nemochonk_vision_load(e->o.mmproj, e->o.image_max_tokens, &n->v, error, error_size)) {
         return false;
@@ -78,7 +86,7 @@ static bool open_model(struct rf_engine *e, char *error, size_t error_size)
                                &e->reply_header)) {
         return rf_engine_fail(error, error_size, "the model's chat tokens are missing");
     }
-    const bool drafter = n->m->mtp != nullptr;
+    const bool drafter = n->m->mtp != nullptr || n->m->dflash != nullptr;
     const struct rf_nemochonk_forward_options fo = {.max_context = e->o.context,
                                                     .max_tokens = PREFILL_TOKENS,
                                                     .llama_rounding = e->o.llama_rounding,

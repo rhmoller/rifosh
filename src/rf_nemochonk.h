@@ -143,7 +143,8 @@ struct rf_nemochonk_model {
     const float *output_norm;      /* HIDDEN */
     struct rf_weight output;       /* Q8_0 / Q6_K / Q4_K, HIDDEN -> VOCAB */
     struct rf_nemochonk_layer layers[RF_NEMOCHONK_LAYERS];
-    struct rf_nemochonk_mtp *mtp; /* rf_nemochonk_load_drafter's, or null */
+    struct rf_nemochonk_mtp *mtp;       /* rf_nemochonk_load_drafter's (MTP GGUF), or null */
+    struct rf_nemochonk_dflash *dflash; /* rf_nemochonk_load_drafter's (DFlash2), or null */
 };
 
 /*

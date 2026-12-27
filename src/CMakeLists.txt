@@ -75,6 +75,7 @@ if(RIFOSH_HIP)
         rf_muse_state.c
         rf_muse_vision.c
         rf_nemochonk.c
+        rf_nemochonk_dflash.c
         rf_nemochonk_forward.c
         rf_nemochonk_spec.c
         rf_nemochonk_vision.c
@@ -113,6 +114,7 @@ if(RIFOSH_HIP)
         kernels/qwen4_dflash.hip
         kernels/nemochonk.hip
         kernels/nemochonk_attention.hip
+        kernels/nemochonk_dflash.hip
         kernels/muse_ops.hip
         kernels/muse_attention.hip
         kernels/vision_attention.hip

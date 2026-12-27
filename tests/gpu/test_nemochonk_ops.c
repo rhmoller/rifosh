@@ -1885,3 +1885,350 @@ RF_TEST(q4_k_relu2_and_moe_tail_q4_k_match_separate_ops)
     release(d_lat_w);
     release(d_down_w);
 }
+
+/* --- DFlash2 QK-norm/RoPE/KV and non-causal 3:1 GQA attention ---------------------------- */
+
+static void df_ref_qk_rope_head(const float *src, const float *nw, uint32_t pos, float eps,
+                                float theta, double *out)
+{
+    enum : size_t {
+        HD = RF_NEMOCHONK_DF_HEAD_DIM
+    };
+    double sq = 0.0;
+    for (size_t i = 0; i < HD; i++) {
+        sq += (double)src[i] * (double)src[i];
+    }
+    const double inv = 1.0 / sqrt(sq / (double)HD + (double)eps);
+    double norm[HD];
+    for (size_t i = 0; i < HD; i++) {
+        norm[i] = (double)src[i] * inv * (nw != nullptr ? (double)nw[i] : 1.0);
+    }
+    if (theta <= 0.0f) {
+        for (size_t i = 0; i < HD; i++) {
+            out[i] = norm[i];
+        }
+        return;
+    }
+    for (size_t p = 0; p < HD / 2; p++) {
+        const double ang = (double)pos * pow((double)theta, -2.0 * (double)p / (double)HD);
+        const double c = cos(ang);
+        const double s = sin(ang);
+        out[p] = norm[p] * c - norm[p + HD / 2] * s;
+        out[p + HD / 2] = norm[p] * s + norm[p + HD / 2] * c;
+    }
+}
+
+RF_TEST(dflash_qk_rope_kv_matches_cpu_reference)
+{
+    require_gpu();
+    enum : uint32_t {
+        H = RF_NEMOCHONK_DF_HEADS,
+        KVH = RF_NEMOCHONK_DF_KV_HEADS,
+        HD = RF_NEMOCHONK_DF_HEAD_DIM,
+        TOKS = 5,
+        RING = 16,
+        POS0 = 13 /* wraps around RING */
+    };
+    const float eps = 1e-6f;
+    float *q = zalloc((size_t)TOKS * H * HD * sizeof(float));
+    float *k = zalloc((size_t)TOKS * KVH * HD * sizeof(float));
+    float *v = zalloc((size_t)TOKS * KVH * HD * sizeof(float));
+    float *qn = zalloc(HD * sizeof(float));
+    float *kn = zalloc(HD * sizeof(float));
+    fill(q, (size_t)TOKS * H * HD, 9001, 2.0f);
+    fill(k, (size_t)TOKS * KVH * HD, 9002, 2.0f);
+    fill(v, (size_t)TOKS * KVH * HD, 9003, 2.0f);
+    fill(qn, HD, 9004, 1.5f);
+    fill(kn, HD, 9005, 1.5f);
+
+    float *d_q = upload(q, (size_t)TOKS * H * HD * sizeof(float));
+    float *d_k = upload(k, (size_t)TOKS * KVH * HD * sizeof(float));
+    float *d_v = upload(v, (size_t)TOKS * KVH * HD * sizeof(float));
+    float *d_qn = upload(qn, HD * sizeof(float));
+    float *d_kn = upload(kn, HD * sizeof(float));
+    float *d_qo = upload(nullptr, (size_t)TOKS * H * HD * sizeof(float));
+    float *d_ko = upload(nullptr, (size_t)TOKS * KVH * HD * sizeof(float));
+    uint16_t *d_kc = upload(nullptr, (size_t)RING * KVH * HD * sizeof(uint16_t));
+    uint16_t *d_vc = upload(nullptr, (size_t)RING * KVH * HD * sizeof(uint16_t));
+
+    float *got_q = zalloc((size_t)TOKS * H * HD * sizeof(float));
+    float *got_k = zalloc((size_t)TOKS * KVH * HD * sizeof(float));
+    uint16_t *got_kc = zalloc((size_t)RING * KVH * HD * sizeof(uint16_t));
+    uint16_t *got_vc = zalloc((size_t)RING * KVH * HD * sizeof(uint16_t));
+    double *want_q = zalloc((size_t)TOKS * H * HD * sizeof(double));
+    double *want_k = zalloc((size_t)TOKS * KVH * HD * sizeof(double));
+
+    const float thetas[] = {10000.0f, 0.0f}; /* NeoX RoPE and NoPE */
+    for (size_t ti = 0; ti < 2; ti++) {
+        const float theta = thetas[ti];
+        const struct rf_nemochonk_dflash_rope_args blk = {
+            .q = d_q,
+            .k = d_k,
+            .v = d_v,
+            .q_norm = d_qn,
+            .k_norm = d_kn,
+            .q_out = d_qo,
+            .k_out = d_ko,
+            .k_cache = d_kc,
+            .v_cache = d_vc,
+            .tokens = TOKS,
+            .pos0 = POS0,
+            .ring_cap = RING,
+            .eps = eps,
+            .rope_theta = theta,
+        };
+        if (!RF_CHECK(RF_HIP_CHECK(rf_nemochonk_dflash_qk_rope_kv(&blk, nullptr))) ||
+            !RF_CHECK(download(got_q, d_qo, (size_t)TOKS * H * HD * sizeof(float))) ||
+            !RF_CHECK(download(got_k, d_ko, (size_t)TOKS * KVH * HD * sizeof(float))) ||
+            !RF_CHECK(download(got_kc, d_kc, (size_t)RING * KVH * HD * sizeof(uint16_t))) ||
+            !RF_CHECK(download(got_vc, d_vc, (size_t)RING * KVH * HD * sizeof(uint16_t)))) {
+            break;
+        }
+        for (uint32_t t = 0; t < TOKS; t++) {
+            for (uint32_t h = 0; h < H; h++) {
+                df_ref_qk_rope_head(q + ((size_t)t * H + h) * HD, qn, POS0 + t, eps, theta,
+                                    want_q + ((size_t)t * H + h) * HD);
+            }
+            for (uint32_t h = 0; h < KVH; h++) {
+                df_ref_qk_rope_head(k + ((size_t)t * KVH + h) * HD, kn, POS0 + t, eps, theta,
+                                    want_k + ((size_t)t * KVH + h) * HD);
+            }
+        }
+        const double eq = worst_error(got_q, want_q, (size_t)TOKS * H * HD, 1.0);
+        const double ek = worst_error(got_k, want_k, (size_t)TOKS * KVH * HD, 1.0);
+        if (!RF_CHECK(eq < 1e-5) || !RF_CHECK(ek < 1e-5)) {
+            printf("    theta=%.1f eq=%g ek=%g\n", (double)theta, eq, ek);
+        }
+        /* Verify ring-addressed f16 KV cache slots. */
+        for (uint32_t t = 0; t < TOKS; t++) {
+            const uint32_t slot = (POS0 + t) % RING;
+            for (uint32_t h = 0; h < KVH; h++) {
+                for (uint32_t d = 0; d < HD; d++) {
+                    const size_t c_idx = ((size_t)slot * KVH + h) * HD + d;
+                    const size_t t_idx = ((size_t)t * KVH + h) * HD + d;
+                    RF_CHECK(fabs((double)rf_half_to_float(got_kc[c_idx]) - want_k[t_idx]) < 5e-3);
+                    RF_CHECK(fabs((double)rf_half_to_float(got_vc[c_idx]) - (double)v[t_idx]) <
+                             5e-3);
+                }
+            }
+        }
+    }
+
+    /* Inject-only mode (q == nullptr) and invalid args. */
+    const struct rf_nemochonk_dflash_rope_args inj = {.k = d_k,
+                                                      .v = d_v,
+                                                      .k_norm = d_kn,
+                                                      .k_cache = d_kc,
+                                                      .v_cache = d_vc,
+                                                      .tokens = TOKS,
+                                                      .pos0 = 0,
+                                                      .ring_cap = RING,
+                                                      .eps = eps,
+                                                      .rope_theta = 10000.0f};
+    RF_CHECK(RF_HIP_CHECK(rf_nemochonk_dflash_qk_rope_kv(&inj, nullptr)));
+    RF_CHECK(rf_nemochonk_dflash_qk_rope_kv(nullptr, nullptr) == hipErrorInvalidValue);
+
+    free(want_k);
+    free(want_q);
+    free(got_vc);
+    free(got_kc);
+    free(got_k);
+    free(got_q);
+    release(d_vc);
+    release(d_kc);
+    release(d_ko);
+    release(d_qo);
+    release(d_kn);
+    release(d_qn);
+    release(d_v);
+    release(d_k);
+    release(d_q);
+    free(kn);
+    free(qn);
+    free(v);
+    free(k);
+    free(q);
+}
+
+static void df_ref_attn_head(const float *qp, const uint16_t *k_ctx, const uint16_t *v_ctx,
+                             const float *k_blk, const float *v_blk, uint32_t kvh, uint32_t p_min,
+                             uint32_t ctx_len, uint32_t blk, uint32_t ring, float scale,
+                             double *out)
+{
+    enum : uint32_t {
+        KVH = RF_NEMOCHONK_DF_KV_HEADS,
+        HD = RF_NEMOCHONK_DF_HEAD_DIM
+    };
+    double m = -HUGE_VAL;
+    double tot = 0.0;
+    double acc[HD] = {0};
+    for (uint32_t p = p_min; p < ctx_len; p++) {
+        const uint32_t slot = p % ring;
+        const uint16_t *kp = k_ctx + ((size_t)slot * KVH + kvh) * HD;
+        const uint16_t *vp = v_ctx + ((size_t)slot * KVH + kvh) * HD;
+        double dot = 0.0;
+        for (uint32_t d = 0; d < HD; d++) {
+            dot += (double)qp[d] * (double)scale * (double)rf_half_to_float(kp[d]);
+        }
+        const double nxt = dot > m ? dot : m;
+        const double fac = m > -HUGE_VAL ? exp(m - nxt) : 0.0;
+        const double w = exp(dot - nxt);
+        m = nxt;
+        tot = tot * fac + w;
+        for (uint32_t d = 0; d < HD; d++) {
+            acc[d] = acc[d] * fac + w * (double)rf_half_to_float(vp[d]);
+        }
+    }
+    for (uint32_t j = 0; j < blk; j++) {
+        const float *kp = k_blk + ((size_t)j * KVH + kvh) * HD;
+        const float *vp = v_blk + ((size_t)j * KVH + kvh) * HD;
+        double dot = 0.0;
+        for (uint32_t d = 0; d < HD; d++) {
+            dot += (double)qp[d] * (double)scale * (double)kp[d];
+        }
+        const double nxt = dot > m ? dot : m;
+        const double fac = m > -HUGE_VAL ? exp(m - nxt) : 0.0;
+        const double w = exp(dot - nxt);
+        m = nxt;
+        tot = tot * fac + w;
+        for (uint32_t d = 0; d < HD; d++) {
+            acc[d] = acc[d] * fac + w * (double)vp[d];
+        }
+    }
+    for (uint32_t d = 0; d < HD; d++) {
+        out[d] = acc[d] / tot;
+    }
+}
+
+static void df_ref_attn(const float *q, const uint16_t *k_ctx, const uint16_t *v_ctx,
+                        const float *k_blk, const float *v_blk, uint32_t ctx_len, uint32_t blk,
+                        uint32_t window, uint32_t ring, float scale, double *want)
+{
+    enum : uint32_t {
+        H = RF_NEMOCHONK_DF_HEADS,
+        G = H / RF_NEMOCHONK_DF_KV_HEADS,
+        HD = RF_NEMOCHONK_DF_HEAD_DIM
+    };
+    for (uint32_t t = 0; t < blk; t++) {
+        const uint32_t q_pos = ctx_len + t;
+        const uint32_t p_min = q_pos + 1 > window ? q_pos + 1 - window : 0;
+        for (uint32_t h = 0; h < H; h++) {
+            df_ref_attn_head(q + ((size_t)t * H + h) * HD, k_ctx, v_ctx, k_blk, v_blk, h / G, p_min,
+                             ctx_len, blk, ring, scale, want + ((size_t)t * H + h) * HD);
+        }
+    }
+}
+
+static double max_abs_diff_f32(const float *a, const float *b, size_t n)
+{
+    double best = 0.0;
+    for (size_t i = 0; i < n; i++) {
+        const double d = fabs((double)a[i] - (double)b[i]);
+        if (d > best) {
+            best = d;
+        }
+    }
+    return best;
+}
+
+RF_TEST(dflash_attention_wmma_matches_f32_and_cpu_reference)
+{
+    require_gpu();
+    enum : uint32_t {
+        H = RF_NEMOCHONK_DF_HEADS,
+        KVH = RF_NEMOCHONK_DF_KV_HEADS,
+        HD = RF_NEMOCHONK_DF_HEAD_DIM,
+        RING = 640,
+        WINDOW = 512,
+        MAX_BLK = 16,
+        SPLITS = RF_NEMOCHONK_DF_SPLIT_MAX
+    };
+    const float scale = 1.0f / sqrtf((float)HD);
+    float *q = zalloc((size_t)MAX_BLK * H * HD * sizeof(float));
+    float *k_blk = zalloc((size_t)MAX_BLK * KVH * HD * sizeof(float));
+    float *v_blk = zalloc((size_t)MAX_BLK * KVH * HD * sizeof(float));
+    uint16_t *k_ctx = zalloc((size_t)RING * KVH * HD * sizeof(uint16_t));
+    uint16_t *v_ctx = zalloc((size_t)RING * KVH * HD * sizeof(uint16_t));
+    fill(q, (size_t)MAX_BLK * H * HD, 9101, 0.8f);
+    fill(k_blk, (size_t)MAX_BLK * KVH * HD, 9102, 0.8f);
+    fill(v_blk, (size_t)MAX_BLK * KVH * HD, 9103, 0.8f);
+    uint64_t seed = 9104;
+    for (size_t i = 0; i < (size_t)RING * KVH * HD; i++) {
+        k_ctx[i] = rf_float_to_half(random_float(&seed, 0.8f));
+        v_ctx[i] = rf_float_to_half(random_float(&seed, 0.8f));
+    }
+
+    float *d_q = upload(q, (size_t)MAX_BLK * H * HD * sizeof(float));
+    float *d_kb = upload(k_blk, (size_t)MAX_BLK * KVH * HD * sizeof(float));
+    float *d_vb = upload(v_blk, (size_t)MAX_BLK * KVH * HD * sizeof(float));
+    uint16_t *d_kc = upload(k_ctx, (size_t)RING * KVH * HD * sizeof(uint16_t));
+    uint16_t *d_vc = upload(v_ctx, (size_t)RING * KVH * HD * sizeof(uint16_t));
+    float *d_po = upload(nullptr, (size_t)MAX_BLK * H * SPLITS * HD * sizeof(float));
+    float *d_pm = upload(nullptr, (size_t)MAX_BLK * H * SPLITS * sizeof(float));
+    float *d_pl = upload(nullptr, (size_t)MAX_BLK * H * SPLITS * sizeof(float));
+    float *d_out_f32 = upload(nullptr, (size_t)MAX_BLK * H * HD * sizeof(float));
+    float *d_out_wmma = upload(nullptr, (size_t)MAX_BLK * H * HD * sizeof(float));
+
+    float *got_f32 = zalloc((size_t)MAX_BLK * H * HD * sizeof(float));
+    float *got_wmma = zalloc((size_t)MAX_BLK * H * HD * sizeof(float));
+    double *want = zalloc((size_t)MAX_BLK * H * HD * sizeof(double));
+
+    const struct {
+        uint32_t ctx_len;
+        uint32_t block;
+    } cases[] = {{0, 7}, {17, 16}, {505, 16}, {700, 16}};
+    for (size_t ci = 0; ci < sizeof cases / sizeof cases[0]; ci++) {
+        const uint32_t ctx_len = cases[ci].ctx_len;
+        const uint32_t blk = cases[ci].block;
+        const struct rf_nemochonk_dflash_attn_args ref_a = {.q = d_q,
+                                                            .k_ctx = d_kc,
+                                                            .v_ctx = d_vc,
+                                                            .k_blk = d_kb,
+                                                            .v_blk = d_vb,
+                                                            .out = d_out_f32,
+                                                            .block = blk,
+                                                            .ctx_len = ctx_len,
+                                                            .window = WINDOW,
+                                                            .ring_cap = RING,
+                                                            .max_splits = 0,
+                                                            .scale = scale};
+        struct rf_nemochonk_dflash_attn_args wmma_a = ref_a;
+        wmma_a.part_o = d_po;
+        wmma_a.part_m = d_pm;
+        wmma_a.part_l = d_pl;
+        wmma_a.out = d_out_wmma;
+        wmma_a.max_splits = SPLITS;
+        if (!RF_CHECK(RF_HIP_CHECK(rf_nemochonk_dflash_attention(&ref_a, nullptr))) ||
+            !RF_CHECK(RF_HIP_CHECK(rf_nemochonk_dflash_attention(&wmma_a, nullptr))) ||
+            !RF_CHECK(download(got_f32, d_out_f32, (size_t)blk * H * HD * sizeof(float))) ||
+            !RF_CHECK(download(got_wmma, d_out_wmma, (size_t)blk * H * HD * sizeof(float)))) {
+            break;
+        }
+        if (ci < 2) {
+            df_ref_attn(q, k_ctx, v_ctx, k_blk, v_blk, ctx_len, blk, WINDOW, RING, scale, want);
+            RF_CHECK(worst_error(got_f32, want, (size_t)blk * H * HD, 1e-2) < 1e-5);
+        }
+        RF_CHECK(max_abs_diff_f32(got_wmma, got_f32, (size_t)blk * H * HD) < 5e-3);
+    }
+
+    RF_CHECK(rf_nemochonk_dflash_attention(nullptr, nullptr) == hipErrorInvalidValue);
+
+    free(want);
+    free(got_wmma);
+    free(got_f32);
+    release(d_out_wmma);
+    release(d_out_f32);
+    release(d_pl);
+    release(d_pm);
+    release(d_po);
+    release(d_vc);
+    release(d_kc);
+    release(d_vb);
+    release(d_kb);
+    release(d_q);
+    free(v_ctx);
+    free(k_ctx);
+    free(v_blk);
+    free(k_blk);
+    free(q);
+}

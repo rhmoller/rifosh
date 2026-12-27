@@ -36,6 +36,12 @@ enum {
     PROMPT = sizeof prompt / sizeof prompt[0]
 };
 
+#ifdef NEMOCHONK_DFLASH
+#define DRAFTER_ENV "RIFOSH_NEMOCHONK_DFLASH"
+#else
+#define DRAFTER_ENV "RIFOSH_NEMOCHONK_MTP"
+#endif
+
 static const struct rf_nemochonk_model *model(void)
 {
     static struct rf_nemochonk_model *m = nullptr;
@@ -43,9 +49,9 @@ static const struct rf_nemochonk_model *model(void)
         return m;
     }
     const char *path = getenv("RIFOSH_NEMOCHONK");
-    const char *drafter = getenv("RIFOSH_NEMOCHONK_MTP");
+    const char *drafter = getenv(DRAFTER_ENV);
     if (path == nullptr || *path == '\0' || drafter == nullptr || *drafter == '\0') {
-        RF_SKIP("RIFOSH_NEMOCHONK or RIFOSH_NEMOCHONK_MTP is not set");
+        RF_SKIP("RIFOSH_NEMOCHONK or " DRAFTER_ENV " is not set");
     }
     if (!rf_gpu_available()) {
         RF_SKIP("no GPU");

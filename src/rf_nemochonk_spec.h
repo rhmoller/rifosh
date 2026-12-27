@@ -20,10 +20,14 @@
  */
 enum {
     RF_NEMOCHONK_SPEC_N_DRAFT = 4,
+    /* Swept 2026-12-27 on Strix Halo (Q8_0 on-load DFlash2): 5 / 0.40 avoids NemoChonk's steep
+     * T=7..8 512-expert MoE verify cliff (33.9 ms at T=5 vs 53.9 ms at T=8). */
+    RF_NEMOCHONK_SPEC_DFLASH_N_DRAFT = 5,
     RF_NEMOCHONK_SPEC_VOCAB = 32768,
     RF_NEMOCHONK_SPEC_CONTEXT = 8192 /* and up to this many of the context's tokens past it */
 };
 #define RF_NEMOCHONK_SPEC_P_MIN 0.3f
+#define RF_NEMOCHONK_SPEC_DFLASH_P_MIN 0.40f
 
 /* rf_spec_model's calls on f (m->ctx is f), for rf_spec_run. False if f does not draft
  * (options.drafter). The model goes on from where it is, and after a run holds the prompt and
