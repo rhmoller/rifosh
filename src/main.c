@@ -265,6 +265,16 @@ static int32_t cli_verify(void *ctx, float *logits, int32_t draft, const struct 
     return tok;
 }
 
+static int32_t cli_verify_tree(void *ctx, float *logits, const int32_t *drafts,
+                               const struct rf_draft_dist *qs, uint32_t n_drafts,
+                               int32_t *accepted_index)
+{
+    struct rf_sampler *sp = ctx;
+    const int32_t tok = rf_sample_verify_tree(sp, logits, drafts, qs, n_drafts, accepted_index);
+    rf_sampler_accept(sp, tok);
+    return tok;
+}
+
 static double cli_uniform(void *ctx)
 {
     return rf_sampler_uniform(ctx);
@@ -345,6 +355,7 @@ static bool decode_drafted(struct rf_engine *e, const struct generate_args *a,
     const double start = now();
     const struct rf_spec_sampler sp = {.pick = cli_pick,
                                        .verify = cli_verify,
+                                       .verify_tree = cli_verify_tree,
                                        .uniform = cli_uniform,
                                        .p = a->sample,
                                        .ctx = &sampler,

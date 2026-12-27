@@ -78,11 +78,13 @@ static void sampled_observe(struct sampled_policy *p, uint32_t accepted)
 /* A round's batch: next, then its drafts. */
 struct spec_round {
     int32_t batch[RF_SPEC_BATCH_MAX];
+    int8_t parents[RF_SPEC_BATCH_MAX];
     struct rf_draft_dist dists[RF_SPEC_BATCH_MAX];
     uint32_t drafts;
     uint32_t accepted; /* drafts emitted */
     bool from_lookup;
     bool has_dists;
+    bool is_tree;
     bool stop;
 };
 
@@ -102,6 +104,107 @@ static int32_t token_after(const struct spec_run *run, const int32_t *picks, uin
     return s == nullptr ? picks[row] : s->pick(s->ctx, s->logits + (size_t)row * run->m->vocab);
 }
 
+static bool tree_has_branch(const int8_t *parents, uint32_t n)
+{
+    for (uint32_t i = 1; i < n; i++) {
+        if (parents[i] != (int8_t)(i - 1)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static uint32_t tree_children(const struct spec_round *r, uint32_t cur, uint32_t n,
+                              uint32_t *child_idx, int32_t *child_toks,
+                              struct rf_draft_dist *child_dists)
+{
+    uint32_t nc = 0;
+    for (uint32_t k = cur + 1; k < n; k++) {
+        if (r->parents[k] == (int8_t)cur) {
+            child_idx[nc] = k;
+            child_toks[nc] = r->batch[k];
+            if (r->has_dists) {
+                child_dists[nc] = r->dists[k - 1];
+            }
+            nc++;
+        }
+    }
+    return nc;
+}
+
+static bool verify_tree_step(const struct spec_run *run, const struct spec_round *r,
+                             const int32_t *picks, uint32_t cur, uint32_t n, bool reject_sample,
+                             int32_t *tok_out, uint32_t *next_node_out, bool *matched_out)
+{
+    uint32_t child_idx[RF_SPEC_BATCH_MAX];
+    int32_t child_toks[RF_SPEC_BATCH_MAX];
+    struct rf_draft_dist child_dists[RF_SPEC_BATCH_MAX];
+    const uint32_t nc = tree_children(r, cur, n, child_idx, child_toks, child_dists);
+    int32_t token = -1;
+    int32_t match_j = -1;
+    if (reject_sample && nc > 0) {
+        float *row = run->sampler->logits + (size_t)cur * run->m->vocab;
+        token = run->sampler->verify_tree(run->sampler->ctx, row, child_toks, child_dists, nc,
+                                          &match_j);
+    } else {
+        token = token_after(run, picks, cur);
+        for (uint32_t j = 0; j < nc; j++) {
+            if (child_toks[j] == token) {
+                match_j = (int32_t)j;
+                break;
+            }
+        }
+    }
+    if (token < 0 || (size_t)token >= run->m->vocab) {
+        return false;
+    }
+    *tok_out = token;
+    *matched_out = match_j >= 0;
+    if (match_j >= 0) {
+        *next_node_out = child_idx[(uint32_t)match_j];
+    }
+    return true;
+}
+
+static bool verify_tree(const struct spec_run *run, struct spec_round *r, uint32_t left,
+                        int32_t *next)
+{
+    const struct rf_spec_model *m = run->m;
+    const bool sampled = run->sampler != nullptr;
+    int32_t picks[RF_SPEC_BATCH_MAX] = {0};
+    const uint32_t n = r->drafts + 1;
+    if (!m->batch_tree(m->ctx, r->batch, r->parents, n, sampled ? run->sampler->logits : nullptr,
+                       sampled ? nullptr : picks)) {
+        return false;
+    }
+    r->accepted = 0;
+    r->stop = false;
+    const bool reject_sample = sampled && r->has_dists && run->sampler->verify_tree != nullptr;
+    uint32_t path[RF_SPEC_BATCH_MAX] = {0};
+    uint32_t cur = 0;
+    while (!r->stop) {
+        int32_t token = -1;
+        uint32_t next_node = 0;
+        bool matched = false;
+        if (!verify_tree_step(run, r, picks, cur, n, reject_sample, &token, &next_node, &matched)) {
+            return false;
+        }
+        if (!matched) {
+            *next = token;
+            break;
+        }
+        if (run->lookup != nullptr) {
+            rf_lookup_push(run->lookup, token);
+        }
+        r->stop = !run->emit(run->ctx, token);
+        r->accepted++;
+        path[r->accepted] = next_node;
+        cur = next_node;
+        r->stop = r->stop || r->accepted == left;
+    }
+    return m->keep_tree(m->ctx, path, r->stop ? r->accepted : r->accepted + 1, n);
+}
+
 /*
  * Runs the round's batch through the model and emits the drafts it agrees with, up to `left`.
  * Going on, it keeps them and next and sets next to the model's following token; at a stop
@@ -110,6 +213,9 @@ static int32_t token_after(const struct spec_run *run, const int32_t *picks, uin
  */
 static bool verify(const struct spec_run *run, struct spec_round *r, uint32_t left, int32_t *next)
 {
+    if (r->is_tree) {
+        return verify_tree(run, r, left, next);
+    }
     const struct rf_spec_model *m = run->m;
     const bool sampled = run->sampler != nullptr;
     int32_t picks[RF_SPEC_BATCH_MAX] = {0}; /* (not read when a sampler picks) */
@@ -209,6 +315,28 @@ static bool try_lookup_drafts(const struct spec_run *run, struct draft_state *ds
     return true;
 }
 
+static bool call_neural_draft(const struct spec_run *run, uint32_t ask, float p_min, bool use_tree,
+                              bool use_reject, struct spec_round *r)
+{
+    const struct rf_spec_sampler *sp = run->sampler;
+    const float sample_p_min = run->m->cheap_verify ? 0.0f : p_min;
+    if (use_tree) {
+        r->parents[0] = -1;
+        const bool ok = run->m->draft_tree(
+            run->m->ctx, r->batch[0], ask, sp != nullptr ? sample_p_min : p_min,
+            sp != nullptr ? &sp->p : nullptr, sp != nullptr ? sp->uniform : nullptr,
+            sp != nullptr ? sp->ctx : nullptr, r->batch + 1, r->parents + 1,
+            sp != nullptr ? r->dists : nullptr, &r->drafts);
+        r->is_tree = ok && r->drafts > 0 && tree_has_branch(r->parents, r->drafts + 1);
+        return ok;
+    }
+    if (use_reject) {
+        return run->m->draft_sample(run->m->ctx, r->batch[0], ask, sample_p_min, &sp->p,
+                                    sp->uniform, sp->ctx, r->batch + 1, r->dists, &r->drafts);
+    }
+    return run->m->draft(run->m->ctx, r->batch[0], ask, p_min, r->batch + 1, &r->drafts);
+}
+
 /* Proposes drafts for r->batch[0], preferring strong suffix-lookup matches when enabled, then
  * falling back to m->draft with backoff and (when sampled) adaptive draft length. */
 static bool propose_drafts(const struct spec_run *run, struct draft_state *ds, uint32_t most,
@@ -220,9 +348,14 @@ static bool propose_drafts(const struct spec_run *run, struct draft_state *ds, u
         return true;
     }
     const struct rf_spec_sampler *sp = run->sampler;
+    const bool has_tree_ops = run->m->draft_tree != nullptr && run->m->batch_tree != nullptr &&
+                              run->m->keep_tree != nullptr;
+    const bool can_sample_tree =
+        sp != nullptr && sp->verify_tree != nullptr && sp->uniform != nullptr;
+    const bool use_tree = has_tree_ops && (sp == nullptr || can_sample_tree);
     const bool use_reject = sp != nullptr && sp->verify != nullptr && sp->uniform != nullptr &&
-                            run->m->draft_sample != nullptr;
-    const bool has_neural = use_reject || run->m->draft != nullptr;
+                            (run->m->draft_sample != nullptr || use_tree);
+    const bool has_neural = use_tree || use_reject || run->m->draft != nullptr;
     if (try_lookup_drafts(run, ds, most, lookup_most, has_neural, use_reject, r)) {
         return true;
     }
@@ -240,14 +373,7 @@ static bool propose_drafts(const struct spec_run *run, struct draft_state *ds, u
         return true;
     }
     const uint32_t ask = adapt_sampled ? sampled_cap(&ds->sampled, most) : most;
-    /* Dense models (cheap_verify) verify a full batch for the cost of one token, so keep all
-     * drafts; MoE models pay routed-expert reads per extra draft token, so honour p_min. */
-    const float sample_p_min = run->m->cheap_verify ? 0.0f : p_min;
-    const bool ok =
-        use_reject ? run->m->draft_sample(run->m->ctx, r->batch[0], ask, sample_p_min, &sp->p,
-                                          sp->uniform, sp->ctx, r->batch + 1, r->dists, &r->drafts)
-                   : run->m->draft(run->m->ctx, r->batch[0], ask, p_min, r->batch + 1, &r->drafts);
-    if (!ok || r->drafts > ask) {
+    if (!call_neural_draft(run, ask, p_min, use_tree, use_reject, r) || r->drafts > ask) {
         return false;
     }
     r->has_dists = use_reject && r->drafts > 0;

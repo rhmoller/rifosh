@@ -478,22 +478,8 @@ static int32_t pick_cand_weights(const struct rf_sample_candidate *cand, const d
     return cand[last].id;
 }
 
-static int32_t verify_unfiltered(struct rf_sampler *s, const float *logits, float max, int32_t best,
-                                 int32_t draft, const struct rf_draft_dist *q, double q_draft,
-                                 bool *accepted)
+static double subtract_unfiltered(struct rf_sampler *s, const struct rf_draft_dist *q, double z)
 {
-    const double z = weigh_unfiltered(s, logits, max);
-    if (!(z > 0.0)) {
-        *accepted = draft == best;
-        return best;
-    }
-    const double p_draft = draft >= 0 && (uint32_t)draft < s->n_vocab ? s->weights[draft] / z : 0.0;
-    const double u = rf_sampler_uniform(s);
-    if (p_draft > 0.0 && q_draft > 0.0 && (p_draft >= q_draft || u * q_draft < p_draft)) {
-        *accepted = true;
-        return draft;
-    }
-    *accepted = false;
     double z_res = z;
     const uint32_t qn = q->count <= RF_DRAFT_DIST_MAX ? q->count : RF_DRAFT_DIST_MAX;
     for (uint32_t c = 0; c < qn; c++) {
@@ -507,43 +493,45 @@ static int32_t verify_unfiltered(struct rf_sampler *s, const float *logits, floa
         s->weights[id] = cur - cut;
         z_res -= cut;
     }
-    const double u2 = rf_sampler_uniform(s);
-    if (z_res > 1e-15 * z) {
-        return pick_weighted_array(s->weights, s->n_vocab, z_res, u2);
-    }
-    return draw_unfiltered(s, logits, max, u2);
+    return z_res;
 }
 
-static int32_t verify_filtered(struct rf_sampler *s, const float *logits, float max, int32_t best,
-                               int32_t draft, const struct rf_draft_dist *q, double q_draft,
-                               bool *accepted)
+static int32_t verify_tree_unfiltered(struct rf_sampler *s, const float *logits, float max,
+                                      int32_t best, const int32_t *drafts,
+                                      const struct rf_draft_dist *qs, uint32_t n_drafts,
+                                      int32_t *accepted_index)
 {
-    const uint32_t n = candidates(s, logits, max);
-    if (n <= 1) {
-        const int32_t only = n == 1 ? s->cand[0].id : best;
-        *accepted = draft == only && q_draft > 0.0;
-        return only;
-    }
-    weigh(s->weights, s->cand, n, max, (double)s->p.temperature);
-    double z = 0.0;
-    double p_draft = 0.0;
-    for (uint32_t i = 0; i < n; i++) {
-        z += s->weights[i];
-        if (s->cand[i].id == draft) {
-            p_draft = s->weights[i];
+    const double z0 = weigh_unfiltered(s, logits, max);
+    if (!(z0 > 0.0)) {
+        for (uint32_t j = 0; j < n_drafts; j++) {
+            if (drafts[j] == best) {
+                *accepted_index = (int32_t)j;
+                return best;
+            }
         }
-    }
-    if (!(z > 0.0)) {
-        *accepted = draft == best;
         return best;
     }
-    p_draft /= z;
-    const double u = rf_sampler_uniform(s);
-    if (p_draft > 0.0 && q_draft > 0.0 && (p_draft >= q_draft || u * q_draft < p_draft)) {
-        *accepted = true;
-        return draft;
+    double z = z0;
+    for (uint32_t j = 0; j < n_drafts; j++) {
+        const int32_t d = drafts[j];
+        const double q_d = draft_prob(&qs[j], d);
+        const double p_d = d >= 0 && (uint32_t)d < s->n_vocab ? s->weights[d] / z : 0.0;
+        const double u = rf_sampler_uniform(s);
+        if (p_d > 0.0 && q_d > 0.0 && (p_d >= q_d || u * q_d < p_d)) {
+            *accepted_index = (int32_t)j;
+            return d;
+        }
+        z = subtract_unfiltered(s, &qs[j], z);
+        if (!(z > 1e-15 * z0)) {
+            return draw_unfiltered(s, logits, max, rf_sampler_uniform(s));
+        }
     }
-    *accepted = false;
+    return pick_weighted_array(s->weights, s->n_vocab, z, rf_sampler_uniform(s));
+}
+
+static double subtract_filtered(struct rf_sampler *s, uint32_t n, const struct rf_draft_dist *q,
+                                double z)
+{
     double z_res = 0.0;
     for (uint32_t i = 0; i < n; i++) {
         const double pi = s->weights[i] / z;
@@ -552,12 +540,94 @@ static int32_t verify_filtered(struct rf_sampler *s, const float *logits, float 
         s->weights[i] = ri;
         z_res += ri;
     }
-    const double u2 = rf_sampler_uniform(s);
-    if (z_res > 1e-15) {
-        return pick_cand_weights(s->cand, s->weights, n, z_res, u2);
+    return z_res;
+}
+
+static void match_forced_draft(const int32_t *drafts, const struct rf_draft_dist *qs,
+                               uint32_t n_drafts, int32_t tok, bool check_q,
+                               int32_t *accepted_index)
+{
+    for (uint32_t j = 0; j < n_drafts; j++) {
+        if (drafts[j] == tok && (!check_q || draft_prob(&qs[j], tok) > 0.0)) {
+            *accepted_index = (int32_t)j;
+            return;
+        }
+    }
+}
+
+static double cand_prob_of(const struct rf_sampler *s, uint32_t n, int32_t id, double z)
+{
+    for (uint32_t i = 0; i < n; i++) {
+        if (s->cand[i].id == id) {
+            return s->weights[i] / z;
+        }
+    }
+    return 0.0;
+}
+
+static int32_t verify_tree_filtered(struct rf_sampler *s, const float *logits, float max,
+                                    int32_t best, const int32_t *drafts,
+                                    const struct rf_draft_dist *qs, uint32_t n_drafts,
+                                    int32_t *accepted_index)
+{
+    const uint32_t n = candidates(s, logits, max);
+    if (n <= 1) {
+        const int32_t only = n == 1 ? s->cand[0].id : best;
+        match_forced_draft(drafts, qs, n_drafts, only, true, accepted_index);
+        return only;
     }
     weigh(s->weights, s->cand, n, max, (double)s->p.temperature);
-    return pick_cand_weights(s->cand, s->weights, n, z, u2);
+    double z = 0.0;
+    for (uint32_t i = 0; i < n; i++) {
+        z += s->weights[i];
+    }
+    if (!(z > 0.0)) {
+        match_forced_draft(drafts, qs, n_drafts, best, false, accepted_index);
+        return best;
+    }
+    const double z_orig = z;
+    for (uint32_t j = 0; j < n_drafts; j++) {
+        const int32_t d = drafts[j];
+        const double q_d = draft_prob(&qs[j], d);
+        const double p_d = cand_prob_of(s, n, d, z);
+        const double u = rf_sampler_uniform(s);
+        if (p_d > 0.0 && q_d > 0.0 && (p_d >= q_d || u * q_d < p_d)) {
+            *accepted_index = (int32_t)j;
+            return d;
+        }
+        z = subtract_filtered(s, n, &qs[j], z);
+        if (!(z > 1e-15)) {
+            weigh(s->weights, s->cand, n, max, (double)s->p.temperature);
+            return pick_cand_weights(s->cand, s->weights, n, z_orig, rf_sampler_uniform(s));
+        }
+    }
+    return pick_cand_weights(s->cand, s->weights, n, z, rf_sampler_uniform(s));
+}
+
+int32_t rf_sample_verify_tree(struct rf_sampler *s, float *logits, const int32_t *drafts,
+                              const struct rf_draft_dist *qs, uint32_t n_drafts,
+                              int32_t *accepted_index)
+{
+    *accepted_index = -1;
+    if (drafts == nullptr || qs == nullptr || n_drafts == 0) {
+        return rf_sample(s, logits);
+    }
+    penalize(s, logits);
+    const int32_t best = argmax(logits, s->n_vocab);
+    if (s->p.temperature <= 0.0f) {
+        for (uint32_t j = 0; j < n_drafts; j++) {
+            if (drafts[j] == best) {
+                *accepted_index = (int32_t)j;
+                return best;
+            }
+        }
+        return best;
+    }
+    const float max = logits[best];
+    if (unfiltered(s)) {
+        return verify_tree_unfiltered(s, logits, max, best, drafts, qs, n_drafts, accepted_index);
+    }
+    return verify_tree_filtered(s, logits, max, best, drafts, qs, n_drafts, accepted_index);
 }
 
 int32_t rf_sample_verify(struct rf_sampler *s, float *logits, int32_t draft,
@@ -569,18 +639,10 @@ int32_t rf_sample_verify(struct rf_sampler *s, float *logits, int32_t draft,
         *accepted = tok == draft;
         return tok;
     }
-    penalize(s, logits);
-    const int32_t best = argmax(logits, s->n_vocab);
-    if (s->p.temperature <= 0.0f) {
-        *accepted = draft == best;
-        return best;
-    }
-    const float max = logits[best];
-    const double q_draft = draft_prob(q, draft);
-    if (unfiltered(s)) {
-        return verify_unfiltered(s, logits, max, best, draft, q, q_draft, accepted);
-    }
-    return verify_filtered(s, logits, max, best, draft, q, q_draft, accepted);
+    int32_t idx = -1;
+    const int32_t tok = rf_sample_verify_tree(s, logits, &draft, q, 1, &idx);
+    *accepted = idx == 0;
+    return tok;
 }
 
 static uint32_t sort_valid_topk(const int32_t *ids, const float *logits, uint32_t count,
@@ -668,5 +730,53 @@ bool rf_sample_topk_draft(const int32_t *ids, const float *logits, uint32_t coun
     if (dist_out != nullptr) {
         *dist_out = dist;
     }
+    return true;
+}
+
+static bool excluded_id(const int32_t *exclude, uint32_t n_exclude, int32_t id)
+{
+    for (uint32_t i = 0; i < n_exclude; i++) {
+        if (exclude[i] == id) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool rf_sample_topk_draft_next(const struct rf_draft_dist *base, const int32_t *exclude,
+                               uint32_t n_exclude, float min_mass, rf_uniform_fn uniform,
+                               void *rng_ctx, int32_t *pick_out, struct rf_draft_dist *dist_out)
+{
+    if (base == nullptr || base->count == 0 || base->count > RF_DRAFT_DIST_MAX ||
+        uniform == nullptr || pick_out == nullptr) {
+        return false;
+    }
+    struct rf_sample_candidate cands[RF_DRAFT_DIST_MAX] = {0};
+    double w[RF_DRAFT_DIST_MAX] = {0};
+    uint32_t n = 0;
+    double rem = 0.0;
+    for (uint32_t i = 0; i < base->count; i++) {
+        const int32_t id = base->ids[i];
+        const float pr = base->probs[i];
+        if (id < 0 || !(pr > 0.0f) || excluded_id(exclude, n_exclude, id)) {
+            continue;
+        }
+        cands[n] = (struct rf_sample_candidate){.id = id};
+        w[n] = (double)pr;
+        rem += (double)pr;
+        n++;
+    }
+    if (n == 0 || !(rem > 1e-7) || rem < (double)min_mass) {
+        return false;
+    }
+    if (dist_out != nullptr) {
+        struct rf_draft_dist dist = {.count = n};
+        for (uint32_t i = 0; i < n; i++) {
+            dist.ids[i] = cands[i].id;
+            dist.probs[i] = (float)(w[i] / rem);
+        }
+        *dist_out = dist;
+    }
+    *pick_out = pick_cand_weights(cands, w, n, rem, uniform(rng_ctx));
     return true;
 }

@@ -86,6 +86,17 @@ int32_t rf_sample(struct rf_sampler *s, float *logits);
                                        const struct rf_draft_dist *q, bool *accepted);
 
 /*
+ * Multi-child lossless speculative rejection sampling for tree verification (SpecInfer / EAGLE-2):
+ * sequentially tests n_drafts sibling drafts `drafts[0..n_drafts)` against their sparse proposal
+ * distributions `qs[0..n_drafts)`, updating the residual target distribution p <- norm(max(0, p -
+ * q)) after each rejection. Sets *accepted_index to the accepted child index (0..n_drafts-1) or -1
+ * when all children are rejected and a replacement token is drawn from the final residual.
+ */
+[[nodiscard]] int32_t rf_sample_verify_tree(struct rf_sampler *s, float *logits,
+                                            const int32_t *drafts, const struct rf_draft_dist *qs,
+                                            uint32_t n_drafts, int32_t *accepted_index);
+
+/*
  * Shapes up to RF_DRAFT_DIST_MAX candidate (id, logit) pairs through top-k, top-p, min-p, and
  * temperature (in llama.cpp's order, skipping invalid ids < 0 or non-finite logits), builds the
  * normalized sparse draft distribution *dist_out (if non-null), and draws one token into
@@ -97,6 +108,17 @@ int32_t rf_sample(struct rf_sampler *s, float *logits);
                                         float p_min, const struct rf_sample_params *sp,
                                         rf_uniform_fn uniform, void *rng_ctx, int32_t *pick_out,
                                         struct rf_draft_dist *dist_out);
+
+/*
+ * Draws a distinct sibling candidate without replacement from a normalized sparse draft
+ * distribution `base`, excluding `exclude[0..n_exclude)`. Fails (returns false) when the remaining
+ * probability mass is below `min_mass` (or <= 0); otherwise writes the renormalized residual
+ * distribution to *dist_out (for rf_sample_verify_tree) and draws *pick_out via uniform(rng_ctx).
+ */
+[[nodiscard]] bool rf_sample_topk_draft_next(const struct rf_draft_dist *base,
+                                             const int32_t *exclude, uint32_t n_exclude,
+                                             float min_mass, rf_uniform_fn uniform, void *rng_ctx,
+                                             int32_t *pick_out, struct rf_draft_dist *dist_out);
 
 /* Records a generated token for the penalties. */
 void rf_sampler_accept(struct rf_sampler *s, int32_t token);

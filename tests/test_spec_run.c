@@ -812,3 +812,245 @@ RF_TEST(rejection_sampling_loop_accepts_exact_drafter_and_preserves_target_distr
     RF_CHECK(r3.draft_calls > 0);
     rf_sampler_free(&s3);
 }
+
+/* --- Tree drafting & verification in rf_spec_run ----------------------------------------- */
+
+struct tree_toy {
+    uint32_t pos;
+    uint32_t tree_batches;
+    uint32_t linear_batches;
+    uint32_t branch_wins;
+    bool linear_only;
+    int32_t last_tokens[RF_SPEC_BATCH_MAX];
+    int8_t last_parents[RF_SPEC_BATCH_MAX];
+    uint32_t last_n;
+    int32_t hist[256];
+};
+
+static int32_t tree_target_next(uint32_t depth_pos)
+{
+    return (int32_t)((depth_pos * 3U + 1U) % VOCAB);
+}
+
+static bool tree_toy_prompt(void *ctx, const int32_t *tokens, size_t n, float *logits,
+                            int32_t *next)
+{
+    struct tree_toy *t = ctx;
+    for (size_t i = 0; i < n; i++) {
+        t->hist[t->pos++] = tokens[i];
+    }
+    const int32_t want = tree_target_next(t->pos);
+    if (next != nullptr) {
+        *next = want;
+    }
+    if (logits != nullptr) {
+        for (uint32_t v = 0; v < VOCAB; v++) {
+            logits[v] = v == (uint32_t)want ? 10.0f : 0.0f;
+        }
+    }
+    return true;
+}
+
+// cppcheck-suppress constParameterCallback ; an rf_spec_model callback
+static bool tree_toy_draft_tree(void *ctx, int32_t next, uint32_t most, float p_min,
+                                const struct rf_sample_params *sp, rf_uniform_fn uniform,
+                                void *rng_ctx, int32_t *drafts, int8_t *parents,
+                                struct rf_draft_dist *dists, uint32_t *made)
+{
+    const struct tree_toy *t = ctx;
+    (void)next;
+    (void)p_min;
+    if (t->linear_only || most < 3) {
+        const uint32_t k = most < 2 ? most : 2;
+        for (uint32_t i = 0; i < k; i++) {
+            drafts[i] = tree_target_next(t->pos + 1U + i);
+            parents[i] = (int8_t)i;
+            if (dists != nullptr) {
+                dists[i] = (struct rf_draft_dist){.ids = {drafts[i]}, .probs = {1.0f}, .count = 1};
+            }
+        }
+        *made = k;
+        return true;
+    }
+    /* Branching 4-draft tree where sibling 2 (node 2, parent 0) -> child 4 (node 4, parent 2)
+     * carries the winning tokens, while node 1 (parent 0) -> node 3 (parent 1) is wrong! */
+    const int32_t win1 = tree_target_next(t->pos + 1U);
+    const int32_t win2 = tree_target_next(t->pos + 2U);
+    const int32_t wrong1 = (win1 + 1) % VOCAB;
+    const int32_t wrong2 = (win2 + 1) % VOCAB;
+    drafts[0] = wrong1;
+    parents[0] = 0;
+    drafts[1] = win1;
+    parents[1] = 0;
+    uint32_t k = 2;
+    if (most >= 4) {
+        drafts[2] = wrong2;
+        parents[2] = 1;
+        drafts[3] = win2;
+        parents[3] = 2;
+        k = 4;
+    } else {
+        drafts[2] = win2;
+        parents[2] = 2;
+        k = 3;
+    }
+    if (sp != nullptr && dists != nullptr && uniform != nullptr) {
+        (void)uniform(rng_ctx);
+        for (uint32_t i = 0; i < k; i++) {
+            dists[i] = (struct rf_draft_dist){
+                .ids = {drafts[i], (drafts[i] + 2) % VOCAB},
+                .probs = {0.75f, 0.25f},
+                .count = 2,
+            };
+        }
+    }
+    *made = k;
+    return true;
+}
+
+static bool tree_toy_batch(void *ctx, const int32_t *tokens, uint32_t n, float *logits,
+                           int32_t *picks)
+{
+    struct tree_toy *t = ctx;
+    t->linear_batches++;
+    for (uint32_t i = 0; i < n; i++) {
+        t->hist[t->pos + i] = tokens[i];
+        const int32_t want = tree_target_next(t->pos + 1U + i);
+        if (picks != nullptr) {
+            picks[i] = want;
+        }
+        if (logits != nullptr) {
+            float *row = logits + (size_t)i * VOCAB;
+            for (uint32_t v = 0; v < VOCAB; v++) {
+                row[v] = v == (uint32_t)want ? 10.0f : 0.0f;
+            }
+        }
+    }
+    t->pos += n;
+    return true;
+}
+
+static bool tree_toy_keep(void *ctx, uint32_t kept, uint32_t n)
+{
+    struct tree_toy *t = ctx;
+    t->pos = t->pos - n + kept;
+    return true;
+}
+
+static bool tree_toy_batch_tree(void *ctx, const int32_t *tokens, const int8_t *parents, uint32_t n,
+                                float *logits, int32_t *picks)
+{
+    struct tree_toy *t = ctx;
+    t->tree_batches++;
+    t->last_n = n;
+    uint32_t depth[RF_SPEC_BATCH_MAX] = {0};
+    for (uint32_t i = 0; i < n; i++) {
+        t->last_tokens[i] = tokens[i];
+        t->last_parents[i] = parents[i];
+        depth[i] = i == 0 ? 0U : depth[parents[i]] + 1U;
+        const int32_t want = tree_target_next(t->pos + 1U + depth[i]);
+        if (picks != nullptr) {
+            picks[i] = want;
+        }
+        if (logits != nullptr) {
+            float *row = logits + (size_t)i * VOCAB;
+            for (uint32_t v = 0; v < VOCAB; v++) {
+                row[v] = v == (uint32_t)want ? 10.0f : -20.0f;
+            }
+        }
+    }
+    t->pos += n;
+    return true;
+}
+
+static bool tree_toy_keep_tree(void *ctx, const uint32_t *path, uint32_t kept, uint32_t n)
+{
+    struct tree_toy *t = ctx;
+    if (n != t->last_n || kept == 0 || kept > n || path[0] != 0) {
+        return false;
+    }
+    const uint32_t base = t->pos - n;
+    for (uint32_t i = 0; i < kept; i++) {
+        if (i > 0 && t->last_parents[path[i]] != (int8_t)path[i - 1]) {
+            return false;
+        }
+        if (path[i] != i) {
+            t->branch_wins++;
+        }
+        t->hist[base + i] = t->last_tokens[path[i]];
+    }
+    t->pos = base + kept;
+    return true;
+}
+
+static int32_t rej_verify_tree(void *ctx, float *logits, const int32_t *drafts,
+                               const struct rf_draft_dist *qs, uint32_t n_drafts,
+                               int32_t *accepted_index)
+{
+    return rf_sample_verify_tree(ctx, logits, drafts, qs, n_drafts, accepted_index);
+}
+
+RF_TEST(tree_spec_run_verifies_branches_and_falls_back_to_linear_when_unbranched)
+{
+    /* 1. Greedy branching tree: 2nd sibling & its child win every round; tokens match plain. */
+    struct tree_toy ty = {0};
+    const struct rf_spec_model m = {.ctx = &ty,
+                                    .vocab = VOCAB,
+                                    .n_draft_max = 5,
+                                    .cheap_verify = true,
+                                    .prompt = tree_toy_prompt,
+                                    .batch = tree_toy_batch,
+                                    .keep = tree_toy_keep,
+                                    .draft_tree = tree_toy_draft_tree,
+                                    .batch_tree = tree_toy_batch_tree,
+                                    .keep_tree = tree_toy_keep_tree};
+    struct collected got = {.stop_after = never};
+    struct rf_spec_stats st = {0};
+    RF_REQUIRE(rf_spec_run(&m, prompt, PROMPT, 16, 4, 0.0f, nullptr, collect, &got, &st));
+    RF_CHECK_UINT_EQ(got.n, 16);
+    RF_CHECK_UINT_EQ(ty.pos, PROMPT + 15);
+    RF_CHECK(ty.tree_batches > 0);
+    RF_CHECK(ty.branch_wins > 0);
+    for (uint32_t i = 0; i < got.n; i++) {
+        RF_CHECK_INT_EQ(got.tokens[i], tree_target_next(PROMPT + i));
+    }
+
+    /* 2. Unbranched tree output uses zero-overhead linear batch/keep instead of batch_tree. */
+    struct tree_toy lin = {.linear_only = true};
+    struct rf_spec_model m_lin = m;
+    m_lin.ctx = &lin;
+    struct collected got_lin = {.stop_after = never};
+    struct rf_spec_stats st_lin = {0};
+    RF_REQUIRE(
+        rf_spec_run(&m_lin, prompt, PROMPT, 12, 4, 0.0f, nullptr, collect, &got_lin, &st_lin));
+    RF_CHECK_UINT_EQ(got_lin.n, 12);
+    RF_CHECK_UINT_EQ(lin.tree_batches, 0);
+    RF_CHECK(lin.linear_batches > 0);
+
+    /* 3. Sampled multi-child verify_tree + mid-branch stop (emit returns false at step 5). */
+    struct tree_toy smp = {0};
+    struct rf_spec_model m_smp = m;
+    m_smp.ctx = &smp;
+    float logits[RF_SPEC_BATCH_MAX * VOCAB] = {0};
+    const struct rf_sample_params sp = {.temperature = 1.0f, .top_p = 1.0f};
+    struct rf_sampler s = {0};
+    RF_REQUIRE(rf_sampler_init(&s, VOCAB, sp, 42));
+    const struct rf_spec_sampler ss = {.pick = rej_pick,
+                                       .verify = rej_verify,
+                                       .verify_tree = rej_verify_tree,
+                                       .uniform = rej_uniform,
+                                       .p = sp,
+                                       .ctx = &s,
+                                       .logits = logits};
+    struct collected got_smp = {.stop_after = 5};
+    struct rf_spec_stats st_smp = {0};
+    RF_REQUIRE(rf_spec_run(&m_smp, prompt, PROMPT, 16, 4, 0.0f, &ss, collect, &got_smp, &st_smp));
+    RF_CHECK_UINT_EQ(got_smp.n, 5);
+    RF_CHECK_UINT_EQ(smp.pos, PROMPT + 4);
+    RF_CHECK(smp.tree_batches > 0);
+    RF_CHECK(smp.branch_wins > 0);
+    for (uint32_t i = 0; i < got_smp.n; i++) {
+        RF_CHECK_INT_EQ(got_smp.tokens[i], tree_target_next(PROMPT + i));
+    }
+    rf_sampler_free(&s);
+}

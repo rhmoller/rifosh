@@ -913,6 +913,22 @@ static int32_t verify_draft(void *ctx, float *logits, int32_t draft, const struc
     return token;
 }
 
+static int32_t verify_draft_tree(void *ctx, float *logits, const int32_t *drafts,
+                                 const struct rf_draft_dist *qs, uint32_t n_drafts,
+                                 int32_t *accepted_index)
+{
+    struct generation *g = ctx;
+    if (!logits_finite(logits, g->s->m->e.vocab)) {
+        return -1;
+    }
+    rf_constraint_mask(g->constraint, logits);
+    const int32_t token =
+        rf_sample_verify_tree(&g->sampler, logits, drafts, qs, n_drafts, accepted_index);
+    rf_sampler_accept(&g->sampler, token);
+    rf_constraint_accept(g->constraint, token);
+    return token;
+}
+
 static double sampler_uniform(void *ctx)
 {
     struct generation *g = ctx;
@@ -928,6 +944,7 @@ static bool speculate(struct generation *g, uint32_t from)
     const bool reject = g->sampler.p.temperature > 0.0f;
     const struct rf_spec_sampler sampler = {.pick = pick,
                                             .verify = reject ? verify_draft : nullptr,
+                                            .verify_tree = reject ? verify_draft_tree : nullptr,
                                             .uniform = reject ? sampler_uniform : nullptr,
                                             .p = g->sampler.p,
                                             .ctx = g,

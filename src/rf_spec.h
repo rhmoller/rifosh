@@ -30,6 +30,11 @@ typedef int32_t (*rf_pick_fn)(void *ctx, float *logits);
 typedef int32_t (*rf_verify_fn)(void *ctx, float *logits, int32_t draft,
                                 const struct rf_draft_dist *q, bool *accepted);
 
+/* Multi-child lossless rejection sampling for tree verification (rf_sample_verify_tree). */
+typedef int32_t (*rf_verify_tree_fn)(void *ctx, float *logits, const int32_t *drafts,
+                                     const struct rf_draft_dist *qs, uint32_t n_drafts,
+                                     int32_t *accepted_index);
+
 /*
  * A sampler in the greedy pick's place, for drafting while sampling: `pick` is called once for
  * each token emitted (or bonus token after all drafts are accepted). When `verify` and `uniform`
@@ -39,9 +44,10 @@ typedef int32_t (*rf_verify_fn)(void *ctx, float *logits, int32_t draft,
  */
 struct rf_spec_sampler {
     rf_pick_fn pick;
-    rf_verify_fn verify;       /* optional: lossless rejection sampling (null -> exact match) */
-    rf_uniform_fn uniform;     /* optional: draft RNG in [0, 1) when verify != null */
-    struct rf_sample_params p; /* target sampling params for shaping draft distributions */
+    rf_verify_fn verify;           /* optional: lossless rejection sampling (null -> exact match) */
+    rf_verify_tree_fn verify_tree; /* optional: multi-child tree rejection sampling */
+    rf_uniform_fn uniform;         /* optional: draft RNG in [0, 1) when verify != null */
+    struct rf_sample_params p;     /* target sampling params for shaping draft distributions */
     void *ctx;
     float *logits;
 };
@@ -113,6 +119,21 @@ struct rf_spec_model {
     /* Of the last batch's n tokens the first `keep` (1 to n) stay, in the model and for the
      * drafter; the others are taken back. */
     bool (*keep)(void *ctx, uint32_t keep, uint32_t n);
+
+    /* Optional adaptive tree drafting & verification (all null for linear-only models):
+     * - draft_tree: proposes up to `most` draft nodes in topological order into drafts[0..*made)
+     *   with parent indices in parents[0..*made) (relative to the full batch where node 0 is the
+     *   anchor `next`, so parents[i] in [0, i]). When `sp` is non-null (sampled), fills
+     *   dists[0..*made) with each child's sparse proposal distribution.
+     * - batch_tree: evaluates n nodes (1..RF_SPEC_BATCH_MAX) with parents[0..n) (parents[0] = -1).
+     * - keep_tree: compacts winning root-to-leaf path[0..keep) (path[0] == 0) into KV/state. */
+    bool (*draft_tree)(void *ctx, int32_t next, uint32_t most, float p_min,
+                       const struct rf_sample_params *sp, rf_uniform_fn uniform, void *rng_ctx,
+                       int32_t *drafts, int8_t *parents, struct rf_draft_dist *dists,
+                       uint32_t *made);
+    bool (*batch_tree)(void *ctx, const int32_t *tokens, const int8_t *parents, uint32_t n,
+                       float *logits, int32_t *picks);
+    bool (*keep_tree)(void *ctx, const uint32_t *path, uint32_t keep, uint32_t n);
 
     /* Optional conversation/prompt token history for suffix-lookup drafting (non-null enables
      * hybrid lookup ahead of `draft`, or lookup-only when `draft` is null; if `draft` is null

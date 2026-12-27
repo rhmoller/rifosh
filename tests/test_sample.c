@@ -592,3 +592,100 @@ RF_TEST(topk_draft_shapes_filters_and_skips_padding)
 
     rf_sampler_free(&rng);
 }
+
+static void check_verify_tree_distribution(const float *logits, uint32_t n_vocab,
+                                           struct rf_sample_params p,
+                                           const struct rf_draft_dist *q_base)
+{
+    enum : uint32_t {
+        TREE_DRAWS = 40000
+    };
+    double want[16] = {0};
+    exact_target_probs(logits, n_vocab, p, want);
+    struct rf_sampler s = {0};
+    struct rf_sampler rng = {0};
+    RF_REQUIRE(rf_sampler_init(&s, n_vocab, p, 314159));
+    RF_REQUIRE(rf_sampler_init(&rng, 1, rf_sample_defaults(), 271828));
+
+    uint32_t counts[16] = {0};
+    uint32_t acc0 = 0;
+    uint32_t acc1 = 0;
+    float work[16];
+    for (uint32_t i = 0; i < TREE_DRAWS; i++) {
+        int32_t drafts[2] = {0};
+        struct rf_draft_dist qs[2] = {0};
+        uint32_t n_drafts = 1;
+        qs[0] = *q_base;
+        const double u0 = rf_sampler_uniform(&rng);
+        double cum = 0.0;
+        drafts[0] = q_base->ids[q_base->count - 1];
+        for (uint32_t c = 0; c < q_base->count; c++) {
+            cum += (double)q_base->probs[c];
+            if (u0 < cum) {
+                drafts[0] = q_base->ids[c];
+                break;
+            }
+        }
+        if (rf_sample_topk_draft_next(q_base, &drafts[0], 1, 0.05f, sampler_uniform_cb, &rng,
+                                      &drafts[1], &qs[1])) {
+            n_drafts = 2;
+        }
+        memcpy(work, logits, n_vocab * sizeof(float));
+        int32_t acc_idx = -1;
+        const int32_t tok = rf_sample_verify_tree(&s, work, drafts, qs, n_drafts, &acc_idx);
+        RF_REQUIRE(tok >= 0 && (uint32_t)tok < n_vocab);
+        if (tok >= 0 && (uint32_t)tok < n_vocab) {
+            counts[tok]++;
+        }
+        if (acc_idx == 0) {
+            acc0++;
+        } else if (acc_idx == 1) {
+            acc1++;
+        }
+    }
+    RF_CHECK(acc0 > 0);
+    RF_CHECK(acc1 > 0); /* 2nd sibling measurably rescues rejected 1st drafts */
+    for (uint32_t i = 0; i < n_vocab; i++) {
+        const double got = (double)counts[i] / (double)TREE_DRAWS;
+        const double tol =
+            want[i] == 0.0 ? 0.0 : 5.0 * sqrt(want[i] * (1.0 - want[i]) / (double)TREE_DRAWS);
+        RF_CHECK(fabs(got - want[i]) <= tol + 1e-6);
+    }
+    rf_sampler_free(&rng);
+    rf_sampler_free(&s);
+}
+
+RF_TEST(verify_tree_multi_child_rejection_sampling_is_lossless)
+{
+    const float logits[8] = {2.0f, 1.8f, 1.5f, 1.2f, 0.9f, 0.4f, -0.3f, -1.0f};
+    const struct rf_sample_params unfilt = {.temperature = 1.0f, .top_p = 1.0f};
+    const struct rf_sample_params filt = {
+        .temperature = 0.8f, .top_p = 0.9f, .top_k = 5, .min_p = 0.05f};
+    const struct rf_draft_dist q_skew = {
+        .ids = {0, 1, 2, 7},
+        .probs = {0.15f, 0.45f, 0.25f, 0.15f},
+        .count = 4,
+    };
+    check_verify_tree_distribution(logits, 8, unfilt, &q_skew);
+    check_verify_tree_distribution(logits, 8, filt, &q_skew);
+
+    const float masked[8] = {-INFINITY, -INFINITY, 1.6f, 1.1f, 0.6f, 0.1f, -0.4f, -1.0f};
+    check_verify_tree_distribution(masked, 8, unfilt, &q_skew);
+    check_verify_tree_distribution(masked, 8, filt, &q_skew);
+
+    /* rf_sample_topk_draft_next validation and min_mass gate. */
+    struct rf_sampler rng = {0};
+    RF_REQUIRE(rf_sampler_init(&rng, 1, rf_sample_defaults(), 99));
+    int32_t pick = -1;
+    struct rf_draft_dist next = {0};
+    const int32_t excl1[1] = {1}; /* remaining mass = 0.55 */
+    RF_REQUIRE(rf_sample_topk_draft_next(&q_skew, excl1, 1, 0.50f, sampler_uniform_cb, &rng, &pick,
+                                         &next));
+    RF_CHECK(pick != 1);
+    RF_CHECK_UINT_EQ(next.count, 3);
+    RF_CHECK(!rf_sample_topk_draft_next(&q_skew, excl1, 1, 0.60f, sampler_uniform_cb, &rng, &pick,
+                                        &next));
+    RF_CHECK(!rf_sample_topk_draft_next(nullptr, excl1, 1, 0.10f, sampler_uniform_cb, &rng, &pick,
+                                        &next));
+    rf_sampler_free(&rng);
+}
