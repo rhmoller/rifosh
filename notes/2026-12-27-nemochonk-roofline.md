@@ -77,3 +77,15 @@ Commands:
 Verification: `test_nemochonk_ops` (27/27), `test_gemm` (14/14), `test_nemochonk_spec` (9/9),
 `kernels.no_scratch` (0 VGPR scratch across all kernels), `diff -u` byte-exact 256-token greedy
 parity between plain and Tree-MTP decode, and `./tools/check.sh commit`.
+
+## Takeaways & Next Frontiers
+
+At `48 tok/s`, dense decode already ran at ~90% of Strix Halo's practical LPDDR5X bandwidth.
+The +24% plain / +37–41% speculative gains came from algorithmic byte elimination (output-space
+screening, activation-space column/pair-plane skipping, and expected-value verify planning)
+rather than bus utilization. Remaining decode bytes (~3.5 GB/tok) are now dominated by dense
+`up_exps` (~1.2–1.3 GB), dense attention/GDP/shared-up (~1.2–1.4 GB), dense `Q4_K` `down_shexp`
+(~0.35 GB), and `T=5` expert-union fanout. Follow-up algorithmic ventures (pre-ReLU² `up`
+screening, native 4-bit sparse `down_shexp`, role-aware EXL3 + paired MXFP4 quantization,
+extended lookup/approximate-drafter speculation, and chunkwise WY Gated Delta Rule prefill) are
+captured in [notes/backlog.md](backlog.md) and [notes/LEARNINGS.md](LEARNINGS.md).
