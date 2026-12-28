@@ -306,11 +306,22 @@ static bool try_lookup_drafts(const struct spec_run *run, struct draft_state *ds
         const uint32_t neural_min = run->m->cheap_verify ? 6U : 3U;
         min_drafts = cap < neural_min ? cap : neural_min;
     }
-    const uint32_t got = rf_lookup_propose(run->lookup, cap, min_match, r->batch + 1, nullptr);
+    uint32_t match_len = 0;
+    const uint32_t got = rf_lookup_propose(run->lookup, cap, min_match, r->batch + 1, &match_len);
     if (got < min_drafts) {
         return false;
     }
-    r->drafts = got;
+    uint32_t use = got;
+    if (!run->m->cheap_verify && has_neural) {
+        /* Stay inside single-pass dense + single-group MoE (T <= 7, 4.95 ms/tok sweet spot):
+         * incidental 5-6 token hits cap at 5 drafts (T=6); strong verbatim spans (>= 7 token
+         * suffix) burst to 6 drafts (T=7) without crossing the T=9 double-dense-read cliff. */
+        const uint32_t len_cap = match_len >= 7U ? 6U : 5U;
+        if (use > len_cap) {
+            use = len_cap;
+        }
+    }
+    r->drafts = use;
     r->from_lookup = true;
     return true;
 }
@@ -429,13 +440,9 @@ static bool spec_decode_loop(const struct spec_run *run, int32_t next, uint32_t 
         const uint32_t left = steps - emitted - 1;
         const uint32_t most = n_draft < left ? n_draft : left;
         /* Strong suffix-lookup hits (>= 5 matching tokens) skip the neural drafter entirely, so
-         * let them burst up to 5 drafts (6 tokens, staying inside one NemoChonk MoE group) even
-         * when neural n_draft is smaller (e.g. 3 for MTP); on dense models with cheap_verify,
-         * burst all the way to n_draft_max since the full batch costs the same weight read. */
-        const uint32_t moe_want = n_draft > 5U ? n_draft : 5U;
-        const uint32_t lookup_want = run->m->cheap_verify ? run->m->n_draft_max : moe_want;
-        const uint32_t lookup_cap =
-            lookup_want < run->m->n_draft_max ? lookup_want : run->m->n_draft_max;
+         * let them burst up to n_draft_max (gated by suffix match_len in try_lookup_drafts on
+         * MoE models, and unconditionally on dense cheap_verify models). */
+        const uint32_t lookup_cap = run->m->n_draft_max;
         const uint32_t lookup_most = lookup_cap < left ? lookup_cap : left;
         struct spec_round r = {.batch = {next}};
         if (!propose_drafts(run, &ds, most, lookup_most, p_min, &r, stats) ||

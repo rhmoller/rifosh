@@ -622,6 +622,37 @@ static void build_up_screen(const struct rf_loader *l, struct rf_nemochonk_model
     m->has_up_screen = true;
 }
 
+static void build_mtp_up_screen(const struct rf_loader *l, struct rf_nemochonk_mtp *d)
+{
+    if (!l->ok || !up_screen_eligible(&d->layer)) {
+        return;
+    }
+    const size_t bytes = rf_nemochonk_up_screen_bytes(RF_NEMOCHONK_EXPERTS, RF_NEMOCHONK_EXPERT_FF);
+    size_t free_mem = 0;
+    size_t total_mem = 0;
+    const size_t headroom = (size_t)4u << 30;
+    if (!RF_HIP_CHECK(hipMemGetInfo(&free_mem, &total_mem)) || free_mem < bytes + headroom) {
+        return;
+    }
+    void *buf = nullptr;
+    if (!RF_HIP_CHECK(hipMalloc(&buf, bytes))) {
+        return;
+    }
+    const size_t expert_stride =
+        (size_t)RF_NEMOCHONK_EXPERT_FF * rf_qtype_row_bytes(RF_MXFP4, RF_NEMOCHONK_LATENT);
+    const bool ok =
+        RF_HIP_CHECK(rf_nemochonk_up_screen_build(
+            d->layer.up_exps.data, expert_stride, RF_NEMOCHONK_EXPERTS, RF_NEMOCHONK_EXPERT_FF,
+            RF_NEMOCHONK_LATENT, buf, &d->layer.up_screen, nullptr)) &&
+        RF_HIP_CHECK(hipDeviceSynchronize());
+    if (!ok) {
+        d->layer.up_screen = (struct rf_nemochonk_up_screen){0};
+        (void)RF_HIP_CHECK(hipFree(buf));
+        return;
+    }
+    d->up_screen_device = buf;
+}
+
 static void build_mtp_sign_head(const struct rf_loader *l, const struct rf_nemochonk_model *m,
                                 struct rf_nemochonk_mtp *d)
 {
@@ -650,6 +681,9 @@ static void free_mtp(struct rf_nemochonk_model *m)
     }
     if (m->mtp->sign_device != nullptr) {
         (void)RF_HIP_CHECK(hipFree(m->mtp->sign_device));
+    }
+    if (m->mtp->up_screen_device != nullptr) {
+        (void)RF_HIP_CHECK(hipFree(m->mtp->up_screen_device));
     }
     if (m->mtp->col_device != nullptr) {
         (void)RF_HIP_CHECK(hipFree(m->mtp->col_device));
@@ -698,6 +732,7 @@ bool rf_nemochonk_load_drafter(struct rf_nemochonk_model *model, const char *pat
         narrow_routers(&l, &d->layer, MTP_LAYER, 1, &d->routers_bf16);
         build_col_down(&l, &d->layer, 1, &d->col_device);
         repack_down_exps(&l, &d->layer, 1);
+        build_mtp_up_screen(&l, d);
         build_mtp_sign_head(&l, model, d);
     }
     d->device = l.device;

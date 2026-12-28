@@ -55,7 +55,7 @@ struct up_query {
 };
 
 struct up_scratch_header {
-    up_query query[RF_BATCH_MAX];
+    up_query query[RF_NEMOCHONK_BATCH_MAX];
     uint32_t count1;
     uint32_t pad[15];
 };
@@ -500,6 +500,56 @@ __global__ __launch_bounds__(scr_threads) void up_pass1_grouped_kernel(
     }
 }
 
+// Wide grouped Pass 1: shares the 1-bit `first` + `scales` load across up to 160 picks (T=1..16).
+__global__ __launch_bounds__(scr_threads) void up_pass1_wide_kernel(
+    const uint4 *__restrict__ first, const up_scales *__restrict__ scales, uint32_t rows,
+    uint32_t n_used, const rf_nemochonk_moe_groups *__restrict__ groups,
+    const up_scratch_header *__restrict__ hdr, float z1, float tau, q1_item *__restrict__ q1,
+    uint32_t *__restrict__ q1_cnt, float *__restrict__ y)
+{
+    __shared__ uint32_t wg_cnt[scr_waves];
+    __shared__ uint32_t wg_base;
+    const uint32_t g = blockIdx.y;
+    if (g >= groups->count) {
+        return;
+    }
+    const auto exp_i = static_cast<uint32_t>(groups->expert[g]);
+    const uint32_t row = blockIdx.x * scr_threads + threadIdx.x;
+    const size_t blk_count = rows / scr_threads;
+    const uint4 *at =
+        first + (static_cast<size_t>(exp_i) * blk_count + blockIdx.x) * up_steps * scr_threads +
+        threadIdx.x;
+    const up_scales sc = scales[static_cast<size_t>(exp_i) * rows + row];
+    const float f1 = half_bits_to_float(sc.f1);
+    const float e1 = half_bits_to_float(sc.e1);
+
+    uint4 c[up_steps];
+    int pop_c = 0;
+#pragma unroll
+    for (unsigned j = 0; j < up_steps; j++) {
+        c[j] = at[static_cast<size_t>(j) * scr_threads];
+        pop_c +=
+            static_cast<int>(__popc(c[j].x) + __popc(c[j].y) + __popc(c[j].z) + __popc(c[j].w));
+    }
+
+    for (unsigned w = 0U; w < 3U; w++) {
+        uint64_t rem = groups->members[g][w];
+        while (rem != 0ULL) {
+            const uint32_t pick = w * 64U + static_cast<uint32_t>(__builtin_ctzll(rem));
+            rem &= rem - 1ULL;
+            const uint32_t tok = pick / n_used;
+            const up_query &q = hdr->query[tok];
+            const int s1 = pass1_score(c, pop_c, q);
+            const float est1 = f1 * q.delta * static_cast<float>(s1);
+            const bool keep = (est1 + z1 * e1 * q.norm) > tau;
+            if (!keep) {
+                y[static_cast<size_t>(pick) * rows + row] = 0.0f;
+            }
+            emit_wg_survivors(keep, pick, row, exp_i, s1, wg_cnt, wg_base, q1, q1_cnt);
+        }
+    }
+}
+
 __device__ __forceinline__ int refine_2bit_row(const uint32_t *b0p, const up_query &q, unsigned sub)
 {
     int s0 = 0;
@@ -580,19 +630,25 @@ __global__ __launch_bounds__(256) void up_pass2_fused_kernel(
     }
 }
 
-bool valid_args(const rf_nemochonk_up_screen_args *a)
+bool valid_args_limits(const rf_nemochonk_up_screen_args *a, uint32_t max_tokens,
+                       uint32_t max_picks)
 {
     if (a == nullptr || a->raw == nullptr || a->screen == nullptr || a->screen->first == nullptr ||
         a->screen->second == nullptr || a->screen->scales == nullptr || a->x == nullptr ||
         a->scratch == nullptr || a->y == nullptr || a->screen->k != up_k || a->screen->rows == 0 ||
         a->screen->rows > 65535U || a->screen->rows % scr_threads != 0 || a->screen->experts == 0 ||
-        a->screen->experts > 65535U || a->tokens == 0 || a->tokens > RF_BATCH_MAX ||
-        a->n_used == 0 || a->tokens * a->n_used > RF_MOE_MAX_PICKS || !(a->relu_limit > 0.0f) ||
-        std::isnan(a->z1) || std::isnan(a->z2) || std::isnan(a->tau)) {
+        a->screen->experts > 65535U || a->tokens == 0 || a->tokens > max_tokens || a->n_used == 0 ||
+        a->tokens * a->n_used > max_picks || !(a->relu_limit > 0.0f) || std::isnan(a->z1) ||
+        std::isnan(a->z2) || std::isnan(a->tau)) {
         return false;
     }
     const size_t min_stride = static_cast<size_t>(a->screen->rows) * up_row_bytes;
     return a->expert_stride >= min_stride && reinterpret_cast<uintptr_t>(a->x) % 16U == 0U;
+}
+
+bool valid_args(const rf_nemochonk_up_screen_args *a)
+{
+    return valid_args_limits(a, RF_BATCH_MAX, RF_MOE_MAX_PICKS);
 }
 
 } // namespace
@@ -678,6 +734,38 @@ rf_nemochonk_moe_up_screened_grouped(const struct rf_nemochonk_up_screen_args *a
                                                             groups, hdr, args->z1, args->tau, q1,
                                                             &hdr->count1, args->y);
     const uint32_t g2 = args->tokens <= 2U ? 160U : 320U;
+    up_pass2_fused_kernel<<<g2, 256U, 0, stream>>>(
+        args->screen->second, scales, args->raw, args->expert_stride, rows, args->n_used, args->x,
+        hdr, q1, args->z2, args->tau, args->relu_limit, 1.0f / args->relu_limit, args->y);
+    return hipGetLastError();
+}
+
+extern "C" hipError_t
+rf_nemochonk_moe_up_screened_wide(const struct rf_nemochonk_up_screen_args *args,
+                                  const struct rf_nemochonk_moe_groups *groups, hipStream_t stream)
+{
+    if (!valid_args_limits(args, RF_NEMOCHONK_BATCH_MAX, RF_NEMOCHONK_MOE_MAX_PICKS) ||
+        groups == nullptr) {
+        return hipErrorInvalidValue;
+    }
+    auto *hdr = static_cast<up_scratch_header *>(args->scratch);
+    auto *q1 = reinterpret_cast<q1_item *>(static_cast<uint8_t *>(args->scratch) + up_header_bytes);
+    const auto *first4 = reinterpret_cast<const uint4 *>(args->screen->first);
+    const auto *scales = reinterpret_cast<const up_scales *>(args->screen->scales);
+    const uint32_t rows = args->screen->rows;
+    const uint32_t n_picks = args->tokens * args->n_used;
+
+    up_prepare_kernel<<<args->tokens, 64U, 0, stream>>>(args->x, hdr);
+    const dim3 g1(rows / scr_threads, n_picks);
+    up_pass1_wide_kernel<<<g1, scr_threads, 0, stream>>>(first4, scales, rows, args->n_used, groups,
+                                                         hdr, args->z1, args->tau, q1, &hdr->count1,
+                                                         args->y);
+    uint32_t g2 = 480U;
+    if (args->tokens <= 2U) {
+        g2 = 160U;
+    } else if (args->tokens <= 8U) {
+        g2 = 320U;
+    }
     up_pass2_fused_kernel<<<g2, 256U, 0, stream>>>(
         args->screen->second, scales, args->raw, args->expert_stride, rows, args->n_used, args->x,
         hdr, q1, args->z2, args->tau, args->relu_limit, 1.0f / args->relu_limit, args->y);

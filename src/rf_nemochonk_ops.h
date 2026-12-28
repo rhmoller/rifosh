@@ -578,12 +578,33 @@ rf_nemochonk_col_gemv_q4k_moe_tail(const struct rf_nemochonk_col_q4k_moe_tail_ar
                                                       uint32_t n_ids, const float *x, float *y,
                                                       hipStream_t stream);
 
+enum {
+    RF_NEMOCHONK_BATCH_MAX = 16,     /* max tokens per 0-ULP exact verify batch */
+    RF_NEMOCHONK_MOE_MAX_PICKS = 160 /* 16 tokens * 10 experts in one single MoE group */
+};
+
+/* Wide MoE expert grouping for up to RF_NEMOCHONK_MOE_MAX_PICKS (160) picks in one launch. */
+struct rf_nemochonk_moe_groups {
+    uint32_t count;
+    int32_t expert[RF_NEMOCHONK_MOE_MAX_PICKS];
+    uint64_t members[RF_NEMOCHONK_MOE_MAX_PICKS][3];
+};
+
+[[nodiscard]] hipError_t rf_nemochonk_moe_group(const int32_t *ids, uint32_t n_picks,
+                                                struct rf_nemochonk_moe_groups *groups,
+                                                hipStream_t stream);
+
 [[nodiscard]] hipError_t rf_nemochonk_moe_down_paired_grouped(const uint8_t *weights,
                                                               size_t expert_stride, uint32_t rows,
                                                               uint32_t k,
                                                               const struct rf_moe_groups *groups,
                                                               uint32_t n_picks, const float *x,
                                                               float *y, hipStream_t stream);
+
+[[nodiscard]] hipError_t
+rf_nemochonk_moe_down_paired_wide(const uint8_t *weights, size_t expert_stride, uint32_t rows,
+                                  uint32_t k, const struct rf_nemochonk_moe_groups *groups,
+                                  uint32_t n_picks, const float *x, float *y, hipStream_t stream);
 
 /*
  * Full-vocabulary 1,536-column 1-bit sign shortlist + exact GatherGemv for NemoChonk's MTP
@@ -693,6 +714,10 @@ rf_nemochonk_moe_up_screened(const struct rf_nemochonk_up_screen_args *args, con
 [[nodiscard]] hipError_t
 rf_nemochonk_moe_up_screened_grouped(const struct rf_nemochonk_up_screen_args *args,
                                      const struct rf_moe_groups *groups, hipStream_t stream);
+
+[[nodiscard]] hipError_t
+rf_nemochonk_moe_up_screened_wide(const struct rf_nemochonk_up_screen_args *args,
+                                  const struct rf_nemochonk_moe_groups *groups, hipStream_t stream);
 
 #ifdef __cplusplus
 }

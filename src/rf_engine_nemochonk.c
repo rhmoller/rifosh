@@ -14,9 +14,9 @@
 #include "rf_image.h"
 #include "rf_nemochonk.h"
 #include "rf_nemochonk_forward.h"
+#include "rf_nemochonk_ops.h"
 #include "rf_nemochonk_spec.h"
 #include "rf_nemochonk_vision.h"
-#include "rf_ops.h"
 #include "rf_spec.h"
 #include "rf_tokenizer.h"
 
@@ -46,7 +46,7 @@ static const struct nemochonk *of(const void *impl)
 static void apply_drafter_defaults(struct rf_engine *e, const struct nemochonk *n)
 {
     if (n->lookup_only && e->o.n_draft == 0) {
-        e->o.n_draft = RF_BATCH_MAX - 1;
+        e->o.n_draft = RF_NEMOCHONK_DRAFT_MAX;
     }
     if (n->m->dflash != nullptr) {
         if (e->o.n_draft == 0) {
@@ -107,7 +107,7 @@ static bool open_model(struct rf_engine *e, char *error, size_t error_size)
         return rf_engine_fail(error, error_size, "cannot set up the forward pass");
     }
     e->drafter = drafter || n->lookup_only;
-    e->sample_rows = e->drafter ? RF_BATCH_MAX : 0;
+    e->sample_rows = e->drafter ? RF_NEMOCHONK_BATCH_MAX : 0;
     e->snapshots = true;
     e->sequences = rf_nemochonk_forward_sequences(n->f);
     e->vision = n->v != nullptr;

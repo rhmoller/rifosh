@@ -125,6 +125,7 @@ struct rf_nemochonk_mtp {
     size_t device_size;
     uint16_t *routers_bf16; /* BF16 router allocation (null if not exact BF16) */
     void *col_device;       /* column-major Q8_0 down_shexp (null if none) */
+    void *up_screen_device; /* RaBitQ 1+2-bit up_exps screen on block 40 (null if none) */
     void *sign_device;      /* 1,536-col 1-bit sign shortlist on model->output */
     struct rf_nemochonk_sign_head sign_head;
     bool has_sign_head;

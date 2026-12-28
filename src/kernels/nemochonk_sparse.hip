@@ -1137,7 +1137,149 @@ __global__ __launch_bounds__(moe_down_threads) void moe_down_paired_grouped_kern
     }
 }
 
+__device__ __forceinline__ unsigned next_wide_pick(uint64_t (&rem)[3])
+{
+    if (rem[0] != 0ULL) {
+        const auto p = static_cast<unsigned>(__builtin_ctzll(rem[0]));
+        rem[0] &= rem[0] - 1ULL;
+        return p;
+    }
+    if (rem[1] != 0ULL) {
+        const auto p = 64U + static_cast<unsigned>(__builtin_ctzll(rem[1]));
+        rem[1] &= rem[1] - 1ULL;
+        return p;
+    }
+    const auto p = 128U + static_cast<unsigned>(__builtin_ctzll(rem[2]));
+    rem[2] &= rem[2] - 1ULL;
+    return p;
+}
+
+__global__ __launch_bounds__(192) void nemochonk_moe_group_kernel(
+    const int32_t *__restrict__ ids, uint32_t n, rf_nemochonk_moe_groups *__restrict__ groups)
+{
+    __shared__ int32_t id[RF_NEMOCHONK_MOE_MAX_PICKS];
+    __shared__ uint64_t firsts[3];
+    static_assert(RF_NEMOCHONK_MOE_MAX_PICKS <= 192);
+    const unsigned p = threadIdx.x;
+    if (p < 3U) {
+        firsts[p] = 0ULL;
+    }
+    if (p < n) {
+        id[p] = ids[p];
+    }
+    __syncthreads();
+    uint64_t same[3] = {0ULL, 0ULL, 0ULL};
+    bool first = false;
+    if (p < n) {
+        const int32_t mine = id[p];
+        for (uint32_t q = 0; q < n; q++) {
+            if (id[q] == mine) {
+                same[q >> 6U] |= 1ULL << (q & 63U);
+            }
+        }
+        const unsigned w = p >> 6U;
+        const uint64_t below = (1ULL << (p & 63U)) - 1ULL;
+        first = (same[w] & below) == 0ULL && (w == 0U || same[0] == 0ULL) &&
+                (w < 2U || same[1] == 0ULL);
+        if (first) {
+            atomicOr(reinterpret_cast<unsigned long long *>(&firsts[w]), 1ULL << (p & 63U));
+        }
+    }
+    __syncthreads();
+    if (first) {
+        const unsigned w = p >> 6U;
+        const uint64_t below = (1ULL << (p & 63U)) - 1ULL;
+        unsigned u = __popcll(firsts[w] & below);
+        if (w >= 1U) {
+            u += __popcll(firsts[0]);
+        }
+        if (w == 2U) {
+            u += __popcll(firsts[1]);
+        }
+        groups->expert[u] = id[p];
+        groups->members[u][0] = same[0];
+        groups->members[u][1] = same[1];
+        groups->members[u][2] = same[2];
+    }
+    if (p == 0U) {
+        groups->count = __popcll(firsts[0]) + __popcll(firsts[1]) + __popcll(firsts[2]);
+    }
+}
+
+__global__ __launch_bounds__(moe_down_threads) void moe_down_paired_wide_kernel(
+    const uint8_t *__restrict__ weights, size_t expert_stride, uint32_t rows, uint32_t k,
+    const rf_nemochonk_moe_groups *__restrict__ groups, const float *__restrict__ x,
+    float *__restrict__ y)
+{
+    const uint32_t g = blockIdx.y;
+    if (g >= groups->count) {
+        return;
+    }
+    const uint32_t row0 = blockIdx.x * moe_down_rows;
+    const int32_t e = groups->expert[g];
+    const uint32_t kb = k / 32U;
+    const uint8_t *qs = weights + static_cast<size_t>(e) * expert_stride;
+    const uint8_t *ex = qs + static_cast<size_t>(kb) * 16U * rows;
+
+    uint64_t rem[3] = {groups->members[g][0], groups->members[g][1], groups->members[g][2]};
+    const uint32_t total = __popcll(rem[0]) + __popcll(rem[1]) + __popcll(rem[2]);
+    if (total == 1U) {
+        const unsigned p0 = next_wide_pick(rem);
+        const float *xp[1] = {x + static_cast<size_t>(p0) * k};
+        float v[1][4];
+        moe_down_pairs_dot<1>(qs, ex, rows, k, row0, xp, 1U, v);
+        if (threadIdx.x < wave) {
+            store_pick_vec4(y, rows, p0, row0, v[0]);
+        }
+        return;
+    }
+    if (total == 2U) {
+        const unsigned p0 = next_wide_pick(rem);
+        const unsigned p1 = next_wide_pick(rem);
+        const float *xp[2] = {x + static_cast<size_t>(p0) * k, x + static_cast<size_t>(p1) * k};
+        float v[2][4];
+        moe_down_pairs_dot<2>(qs, ex, rows, k, row0, xp, 2U, v);
+        if (threadIdx.x < wave) {
+            store_pick_vec4(y, rows, p0, row0, v[0]);
+            store_pick_vec4(y, rows, p1, row0, v[1]);
+        }
+        return;
+    }
+    while ((rem[0] | rem[1] | rem[2]) != 0ULL) {
+        unsigned picks[4] = {};
+        const float *xp[4] = {};
+        unsigned m = 0U;
+        while ((rem[0] | rem[1] | rem[2]) != 0ULL && m < 4U) {
+            const unsigned p = next_wide_pick(rem);
+            picks[m] = p;
+            xp[m] = x + static_cast<size_t>(p) * k;
+            m++;
+        }
+        float v[4][4];
+        moe_down_pairs_dot<4>(qs, ex, rows, k, row0, xp, m, v);
+        if (threadIdx.x < wave) {
+#pragma unroll
+            for (unsigned p = 0; p < 4U; p++) {
+                if (p < m) {
+                    store_pick_vec4(y, rows, picks[p], row0, v[p]);
+                }
+            }
+        }
+    }
+}
+
 } // namespace
+
+extern "C" hipError_t rf_nemochonk_moe_group(const int32_t *ids, uint32_t n_picks,
+                                             struct rf_nemochonk_moe_groups *groups,
+                                             hipStream_t stream)
+{
+    if (ids == nullptr || groups == nullptr || n_picks > RF_NEMOCHONK_MOE_MAX_PICKS) {
+        return hipErrorInvalidValue;
+    }
+    nemochonk_moe_group_kernel<<<1U, 192U, 0, stream>>>(ids, n_picks, groups);
+    return hipGetLastError();
+}
 
 extern "C" hipError_t rf_nemochonk_mxfp4_pair_repack(const uint8_t *src, uint8_t *dst,
                                                      uint32_t experts, uint32_t rows, uint32_t k,
@@ -1189,5 +1331,25 @@ rf_nemochonk_moe_down_paired_grouped(const uint8_t *weights, size_t expert_strid
     const dim3 grid(rows / moe_down_rows, n_picks);
     moe_down_paired_grouped_kernel<<<grid, moe_down_threads, 0, stream>>>(weights, expert_stride,
                                                                           rows, k, groups, x, y);
+    return hipGetLastError();
+}
+
+extern "C" hipError_t
+rf_nemochonk_moe_down_paired_wide(const uint8_t *weights, size_t expert_stride, uint32_t rows,
+                                  uint32_t k, const struct rf_nemochonk_moe_groups *groups,
+                                  uint32_t n_picks, const float *x, float *y, hipStream_t stream)
+{
+    if (weights == nullptr || groups == nullptr || x == nullptr || y == nullptr || rows == 0 ||
+        rows % moe_down_rows != 0 || k == 0 || k % 128U != 0 || expert_stride % 16U != 0 ||
+        n_picks > RF_NEMOCHONK_MOE_MAX_PICKS || reinterpret_cast<uintptr_t>(weights) % 16U != 0U ||
+        reinterpret_cast<uintptr_t>(x) % 16U != 0U || reinterpret_cast<uintptr_t>(y) % 16U != 0U) {
+        return hipErrorInvalidValue;
+    }
+    if (n_picks == 0) {
+        return hipSuccess;
+    }
+    const dim3 grid(rows / moe_down_rows, n_picks);
+    moe_down_paired_wide_kernel<<<grid, moe_down_threads, 0, stream>>>(weights, expert_stride, rows,
+                                                                       k, groups, x, y);
     return hipGetLastError();
 }

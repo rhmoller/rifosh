@@ -3575,3 +3575,112 @@ RF_TEST(up_screen_matches_exact_and_is_batch_invariant)
     release(d_table);
     release(d_raw);
 }
+
+RF_TEST(wide_moe_group_up_screen_and_down_paired_are_bit_invariant_at_t16)
+{
+    require_gpu();
+    enum : uint32_t {
+        EXPERTS = 16,
+        UP_ROWS = 256,
+        LATENT = 768,
+        DOWN_K = 256,
+        TOKENS = RF_NEMOCHONK_BATCH_MAX,
+        N_USED = 10,
+        PICKS = TOKENS * N_USED,
+    };
+    static_assert(PICKS + 0 == RF_NEMOCHONK_MOE_MAX_PICKS + 0);
+    const size_t up_stride = (size_t)UP_ROWS * (LATENT / 32u) * 17u;
+    const size_t down_stride = (size_t)LATENT * (DOWN_K / 32u) * 17u;
+
+    uint8_t *d_up_raw = random_mxfp4(EXPERTS, UP_ROWS, LATENT, 9601);
+    uint8_t *d_down_raw = random_mxfp4(EXPERTS, LATENT, DOWN_K, 9602);
+    uint8_t *d_down_paired = upload(nullptr, (size_t)EXPERTS * down_stride);
+    RF_REQUIRE(RF_HIP_CHECK(rf_nemochonk_mxfp4_pair_repack(d_down_raw, d_down_paired, EXPERTS,
+                                                           LATENT, DOWN_K, nullptr)));
+
+    void *d_table = upload(nullptr, rf_nemochonk_up_screen_bytes(EXPERTS, UP_ROWS));
+    void *d_scratch = upload(nullptr, rf_nemochonk_up_screen_scratch_bytes(PICKS, UP_ROWS));
+    struct rf_nemochonk_up_screen screen = {0};
+    RF_REQUIRE(RF_HIP_CHECK(rf_nemochonk_up_screen_build(d_up_raw, up_stride, EXPERTS, UP_ROWS,
+                                                         LATENT, d_table, &screen, nullptr)));
+
+    /* Populate 160 picks across all 3 uint64 bitmask words (0..63, 64..127, 128..159),
+     * covering single-pick, 2-pick, and multi-pick experts. */
+    int32_t h_ids[PICKS];
+    for (uint32_t t = 0; t < TOKENS; t++) {
+        for (uint32_t j = 0; j < N_USED; j++) {
+            h_ids[t * N_USED + j] = (int32_t)((t * 3u + j) % EXPERTS);
+        }
+    }
+    int32_t *d_ids = upload(h_ids, sizeof h_ids);
+    struct rf_nemochonk_moe_groups *d_wide = upload(nullptr, sizeof *d_wide);
+    RF_REQUIRE(RF_HIP_CHECK(rf_nemochonk_moe_group(d_ids, PICKS, d_wide, nullptr)));
+
+    float *x_up = zalloc((size_t)TOKENS * LATENT * sizeof(float));
+    fill(x_up, (size_t)TOKENS * LATENT, 9603, 0.5f);
+    float *d_x_up = upload(x_up, (size_t)TOKENS * LATENT * sizeof(float));
+
+    const size_t up_bytes = (size_t)PICKS * UP_ROWS * sizeof(float);
+    float *d_up_wide = upload(nullptr, up_bytes);
+    float *d_up_single = upload(nullptr, up_bytes);
+    const struct rf_nemochonk_up_screen_args args = {
+        .raw = d_up_raw,
+        .expert_stride = up_stride,
+        .screen = &screen,
+        .x = d_x_up,
+        .tokens = TOKENS,
+        .n_used = N_USED,
+        .z1 = 1.2f,
+        .z2 = 1.2f,
+        .tau = 0.25f,
+        .relu_limit = 16.0f,
+        .scratch = d_scratch,
+        .y = d_up_wide,
+    };
+    RF_REQUIRE(RF_HIP_CHECK(rf_nemochonk_moe_up_screened_wide(&args, d_wide, nullptr)));
+    for (uint32_t t = 0; t < TOKENS; t++) {
+        struct rf_nemochonk_up_screen_args sargs = args;
+        sargs.x = d_x_up + (size_t)t * LATENT;
+        sargs.tokens = 1;
+        sargs.y = d_up_single + (size_t)t * N_USED * UP_ROWS;
+        RF_REQUIRE(RF_HIP_CHECK(
+            rf_nemochonk_moe_up_screened(&sargs, d_ids + (size_t)t * N_USED, nullptr)));
+    }
+    RF_CHECK(same_bytes(d_up_wide, d_up_single, up_bytes));
+
+    const size_t down_bytes = (size_t)PICKS * LATENT * sizeof(float);
+    float *d_down_wide = upload(nullptr, down_bytes);
+    float *d_down_single = upload(nullptr, down_bytes);
+    RF_REQUIRE(RF_HIP_CHECK(rf_nemochonk_moe_down_paired_wide(d_down_paired, down_stride, LATENT,
+                                                              DOWN_K, d_wide, PICKS, d_up_wide,
+                                                              d_down_wide, nullptr)));
+    for (uint32_t t = 0; t < TOKENS; t++) {
+        RF_REQUIRE(RF_HIP_CHECK(rf_nemochonk_moe_down_paired(
+            d_down_paired, down_stride, LATENT, DOWN_K, d_ids + (size_t)t * N_USED, N_USED,
+            d_up_single + (size_t)t * N_USED * DOWN_K, d_down_single + (size_t)t * N_USED * LATENT,
+            nullptr)));
+    }
+    RF_CHECK(same_bytes(d_down_wide, d_down_single, down_bytes));
+
+    expect_invalid(rf_nemochonk_moe_group(d_ids, RF_NEMOCHONK_MOE_MAX_PICKS + 1u, d_wide, nullptr));
+    expect_invalid(rf_nemochonk_moe_down_paired_wide(d_down_paired, down_stride, LATENT, DOWN_K,
+                                                     d_wide, RF_NEMOCHONK_MOE_MAX_PICKS + 1u,
+                                                     d_up_wide, d_down_wide, nullptr));
+    struct rf_nemochonk_up_screen_args bad = args;
+    bad.tokens = RF_NEMOCHONK_BATCH_MAX + 1u;
+    expect_invalid(rf_nemochonk_moe_up_screened_wide(&bad, d_wide, nullptr));
+
+    release(d_down_single);
+    release(d_down_wide);
+    release(d_up_single);
+    release(d_up_wide);
+    release(d_x_up);
+    free(x_up);
+    release(d_wide);
+    release(d_ids);
+    release(d_scratch);
+    release(d_table);
+    release(d_down_paired);
+    release(d_down_raw);
+    release(d_up_raw);
+}

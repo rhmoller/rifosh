@@ -169,7 +169,7 @@ void rf_nemochonk_forward_set_screen_margin(struct rf_nemochonk_forward *f, floa
 [[nodiscard]] bool rf_nemochonk_forward_rewind(struct rf_nemochonk_forward *f, uint32_t keep);
 
 enum {
-    RF_NEMOCHONK_DRAFT_MAX = RF_BATCH_MAX - 1 /* drafts of rf_nemochonk_forward_draft */
+    RF_NEMOCHONK_DRAFT_MAX = RF_NEMOCHONK_BATCH_MAX - 1 /* drafts of rf_nemochonk_forward_draft */
 };
 
 /*
