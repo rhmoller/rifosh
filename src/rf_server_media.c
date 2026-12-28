@@ -80,7 +80,9 @@ static void skip_past_plain(const struct prefix_prompt *pp, size_t byte_pos, siz
 }
 
 /* Verifies that a cached text token at byte_pos matches pp->text and obeys image, cut, and
- * plain-span boundaries. Returns the token's decoded byte length, or 0 on mismatch. */
+ * plain-span control rules (plain spans suppress control-token splitting, not normal BPE merges
+ * across their edges, matching rf_tokenize_marked). Returns decoded byte length, or 0 on mismatch.
+ */
 static size_t match_cached_token(const struct rf_tokenizer *t, int32_t tok,
                                  const struct prefix_prompt *pp, size_t byte_pos, size_t img_i,
                                  const bool mark_set[2], size_t *plain_i)
@@ -103,12 +105,9 @@ static size_t match_cached_token(const struct rf_tokenizer *t, int32_t tok,
         }
     }
     skip_past_plain(pp, byte_pos, plain_i);
-    if (*plain_i < pp->n_plain && pp->plain[*plain_i].start < byte_pos + plen) {
-        const struct rf_span sp = pp->plain[*plain_i];
-        if (rf_tokenizer_is_control(t, tok) || byte_pos < sp.start ||
-            byte_pos + plen > sp.start + sp.size) {
-            return 0;
-        }
+    if (*plain_i < pp->n_plain && pp->plain[*plain_i].start < byte_pos + plen &&
+        rf_tokenizer_is_control(t, tok)) {
+        return 0;
     }
     return plen;
 }

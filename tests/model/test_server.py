@@ -378,6 +378,24 @@ def test_nemochonk(binary):
               "Jupiter" in (first["choices"][0]["message"]["content"] or ""),
               "NemoChonk: and answers the same: " +
               repr((again["choices"][0]["message"]["content"] or "")[:60]))
+        # Follow-up with tools: [AVAILABLE_TOOLS][...][/AVAILABLE_TOOLS] merges `}]` across the
+        # plain-span boundary; adopt_cached_prefix must still adopt the full prior turn.
+        tools = [{"type": "function", "function": {
+            "name": "ping", "description": "Ping.",
+            "parameters": {"type": "object", "properties": {"n": {"type": "integer"}}}}}]
+        t1_msgs = [{"role": "user", "content": "Say OK in one word."}]
+        t1 = s.post("/v1/chat/completions", {
+            "messages": t1_msgs, "tools": tools, "reasoning_effort": "low",
+            "temperature": 0, "max_tokens": 64})[1]
+        t1_held = t1["usage"]["prompt_tokens"] + t1["usage"]["completion_tokens"] - 1
+        t2_msgs = t1_msgs + [t1["choices"][0]["message"],
+                             {"role": "user", "content": "Now say YES."}]
+        t2 = s.post("/v1/chat/completions", {
+            "messages": t2_msgs, "tools": tools, "reasoning_effort": "low",
+            "temperature": 0, "max_tokens": 64})[1]
+        t2_cached = t2["usage"]["prompt_tokens_details"]["cached_tokens"]
+        check(t2_cached == t1_held,
+              f"NemoChonk: tool follow-up reuses full prior turn ({t2_cached} of {t1_held})")
         test_client_tokens_are_text(s, "[INST]", "NemoChonk")
     finally:
         code, log = s.stop()
