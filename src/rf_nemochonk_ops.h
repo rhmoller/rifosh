@@ -81,6 +81,17 @@ enum {
                                                const float *update, uint32_t n, hipStream_t stream);
 
 /*
+ * Fused wide-residual read + RMS-norm + Q3_A input preparation: identical to
+ * rf_nemochonk_hc_read_norm, and also populates Q3_A half2 x and per-32-element float sums into
+ * q3a_scratch from reads[0] (for n a multiple of 256, tokens <= RF_NEMOCHONK_BATCH_MAX).
+ */
+[[nodiscard]] hipError_t rf_nemochonk_hc_read_norm_q3a(const float *streams, uint32_t n,
+                                                       uint32_t tokens, float eps,
+                                                       const struct rf_nemochonk_read *reads,
+                                                       uint32_t count, void *q3a_scratch,
+                                                       hipStream_t stream);
+
+/*
  * GDP's short convolution ("SSM_CONV", then "SILU"): per channel c of each token,
  *   out[c] = silu(sum_j weight[4 c + j] * w_j),  w = (history[3 c .. 3 c + 2], x[c])
  * the taps added in order. Then history[3 c ..] = w_1 .. w_3, for the next token. x and out
@@ -151,6 +162,29 @@ size_t rf_nemochonk_delta_wy_scratch_bytes(uint32_t heads);
                                                 uint32_t heads, uint32_t dim, uint32_t tokens,
                                                 float scale, float *scratch, float *out,
                                                 hipStream_t stream);
+
+/*
+ * Fused MQA KV cache store + DSA indexer key LayerNorm: converts k and v (strided by 2 * dim)
+ * to f16 in k_dst / v_dst and applies LayerNorm(idx_k, idx_norm, idx_bias, norm_eps) -> f16
+ * idx_dst in a single launch. Bit-identical to separate rf_to_f16 x 2 + rf_layer_norm.
+ */
+struct rf_nemochonk_kv_store_args {
+    const float *k;
+    const float *v;
+    const float *idx_k;
+    const float *idx_norm;
+    const float *idx_bias;
+    uint16_t *k_dst;
+    uint16_t *v_dst;
+    uint16_t *idx_dst;
+    uint32_t dim;
+    uint32_t idx_dim;
+    uint32_t tokens;
+    float norm_eps;
+};
+
+[[nodiscard]] hipError_t rf_nemochonk_kv_store(const struct rf_nemochonk_kv_store_args *args,
+                                               hipStream_t stream);
 
 static inline size_t rf_nemochonk_attention_scratch(uint32_t heads, uint32_t dim, uint32_t tokens)
 {
@@ -609,6 +643,27 @@ struct rf_nemochonk_moe_groups {
                                                 struct rf_nemochonk_moe_groups *groups,
                                                 hipStream_t stream);
 
+/*
+ * Fused router top-k selection + wide MoE pick grouping for T = 1..RF_NEMOCHONK_BATCH_MAX
+ * (tokens * used <= RF_NEMOCHONK_MOE_MAX_PICKS): bit-identical to rf_nemochonk_route followed
+ * by rf_nemochonk_moe_group. When groups is null, behaves identically to rf_nemochonk_route.
+ */
+[[nodiscard]] hipError_t rf_nemochonk_route_group(const float *logits, const float *bias,
+                                                  uint32_t experts, uint32_t used,
+                                                  bool bias_on_logits, uint32_t tokens, float scale,
+                                                  float *probs, int32_t *ids, float *weights,
+                                                  struct rf_nemochonk_moe_groups *groups,
+                                                  hipStream_t stream);
+
+/*
+ * Fused MoE weighted sum + RMSNorm: bit-identical to rf_moe_weighted_sum followed by
+ * rf_rms_norm (rows <= RF_NORM_MAX_N).
+ */
+[[nodiscard]] hipError_t
+rf_nemochonk_moe_weighted_sum_norm(const float *picked, const float *expert_weights,
+                                   const float *norm_weight, uint32_t n_used, uint32_t rows,
+                                   uint32_t tokens, float eps, float *out, hipStream_t stream);
+
 [[nodiscard]] hipError_t rf_nemochonk_moe_down_paired_grouped(const uint8_t *weights,
                                                               size_t expert_stride, uint32_t rows,
                                                               uint32_t k,
@@ -774,10 +829,21 @@ static inline size_t rf_nemochonk_q3a_scratch_bytes(uint32_t max_tokens, uint32_
                                                 uint32_t rows, uint32_t k, uint8_t *dst,
                                                 hipStream_t stream);
 
+/*
+ * Fused GDP input projection: runs up to RF_NEMOCHONK_Q3A_SEGMENTS_MAX Q3_A segments (q, k, v,
+ * gate) and up to RF_NEMOCHONK_Q3A_Q8_TAIL_MAX Q8_0 segments (alpha, beta) in a single launch.
+ * When x_prepped is true, skips q3a_prep_x_kernel and reads the pre-converted half2 x + xsum from
+ * scratch (populated by rf_nemochonk_hc_read_norm_q3a). Bit-identical to separate Q3_A + Q8_0.
+ */
+enum {
+    RF_NEMOCHONK_Q3A_Q8_TAIL_MAX = 2
+};
+
 [[nodiscard]] hipError_t
-rf_nemochonk_q3a_segments_tokens(const struct rf_nemochonk_q3a_segment *segments,
-                                 uint32_t n_segments, uint32_t k, const float *x, size_t x_stride,
-                                 uint32_t n_tokens, void *scratch, hipStream_t stream);
+rf_nemochonk_q3a_gdp_tokens(const struct rf_nemochonk_q3a_segment *q3_segs, uint32_t n_q3,
+                            const struct rf_matvec_segment *q8_segs, uint32_t n_q8, uint32_t k,
+                            const float *x, size_t x_stride, uint32_t n_tokens, void *scratch,
+                            bool x_prepped, hipStream_t stream);
 
 #ifdef __cplusplus
 }

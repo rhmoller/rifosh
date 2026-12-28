@@ -69,6 +69,55 @@ __global__ __launch_bounds__(threads) void hc_read_norm_kernel(const float *in, 
     }
 }
 
+__global__ __launch_bounds__(threads) void hc_read_norm_q3a_kernel(
+    const float *__restrict__ in, uint32_t n, float eps, reads r,
+    _Float16 __attribute__((ext_vector_type(2))) *__restrict__ xh, float *__restrict__ xsum)
+{
+    using h2 = _Float16 __attribute__((ext_vector_type(2)));
+    __shared__ float xs_lds[4096];
+    const rf_nemochonk_read &read = r.read[blockIdx.y];
+    const size_t at = static_cast<size_t>(blockIdx.x) * n;
+    float v[norm_per_thread];
+    float w[norm_per_thread];
+#pragma unroll
+    for (unsigned j = 0; j < norm_per_thread; j++) {
+        const unsigned i = threadIdx.x + j * threads;
+        const bool inside = i < n;
+        v[j] = inside ? stream_sum(in, read.weights, at + i) : 0.0f;
+        w[j] = inside ? read.norm[i] : 1.0f;
+    }
+    const float scale = norm_scale(v, n, eps);
+#pragma unroll
+    for (unsigned j = 0; j < norm_per_thread; j++) {
+        const unsigned i = threadIdx.x + j * threads;
+        if (i < n) {
+            const float out_v = v[j] * scale * w[j];
+            read.y[at + i] = out_v;
+            if (blockIdx.y == 0U) {
+                xs_lds[i] = out_v;
+            }
+        }
+    }
+    if (blockIdx.y != 0U) {
+        return;
+    }
+    __syncthreads();
+    const uint32_t n_pairs = n >> 1;
+    const h2 ones = {static_cast<_Float16>(1.0f), static_cast<_Float16>(1.0f)};
+    for (uint32_t pair = threadIdx.x; pair < n_pairs; pair += threads) {
+        const h2 hv = {static_cast<_Float16>(xs_lds[static_cast<size_t>(pair) * 2U]),
+                       static_cast<_Float16>(xs_lds[static_cast<size_t>(pair) * 2U + 1U])};
+        xh[static_cast<size_t>(blockIdx.x) * n_pairs + pair] = hv;
+        float xs = __builtin_amdgcn_fdot2(ones, hv, 0.0f, false);
+        for (unsigned off = 8U; off > 0U; off >>= 1) {
+            xs += __shfl_xor(xs, static_cast<int>(off), 16);
+        }
+        if ((pair & 15U) == 0U) {
+            xsum[static_cast<size_t>(blockIdx.x) * (n >> 5) + (pair >> 4)] = xs;
+        }
+    }
+}
+
 __global__ void hc_write_kernel(float *io, const uint16_t *mix, const float *write,
                                 const float *update, uint32_t n)
 {
@@ -656,76 +705,190 @@ __global__ void gate_norm_kernel(float *x, const float *gate, const float *weigh
 
 // --- the router ------------------------------------------------------------------------------
 
-constexpr unsigned route_per_thread = RF_NEMOCHONK_ROUTE_EXPERTS_MAX / threads;
-static_assert(RF_NEMOCHONK_ROUTE_EXPERTS_MAX % threads == 0);
-
-// The largest key over the workgroup, in every thread.
-__device__ uint64_t group_max_key(uint64_t key)
-{
-    __shared__ uint64_t keys[threads];
-    keys[threadIdx.x] = key;
-    __syncthreads();
-    for (unsigned half = threads / 2; half > 0; half /= 2) {
-        if (threadIdx.x < half && keys[threadIdx.x + half] > keys[threadIdx.x]) {
-            keys[threadIdx.x] = keys[threadIdx.x + half];
-        }
-        __syncthreads();
-    }
-    const uint64_t most = keys[0];
-    __syncthreads();
-    return most;
-}
-
 // A selection value and its expert as one key: the larger value first, then the lower index.
-__device__ uint64_t route_key(float value, unsigned expert)
+__device__ __forceinline__ uint64_t route_key(float value, unsigned expert)
 {
     return static_cast<uint64_t>(order_key(value)) << 32U | (0xFFFFFFFFU - expert);
 }
 
-// Workgroup t: token t.
-__global__ void route_kernel(const float *logits, const float *bias, uint32_t experts,
-                             uint32_t used, bool bias_on_logits, float scale, float *probs,
-                             int32_t *ids, float *weights)
+__device__ __forceinline__ uint64_t wave_max_u64(uint64_t v)
 {
-    logits += static_cast<size_t>(blockIdx.x) * experts;
-    probs += static_cast<size_t>(blockIdx.x) * experts;
-    ids += static_cast<size_t>(blockIdx.x) * used;
-    if (weights != nullptr) {
-        weights += static_cast<size_t>(blockIdx.x) * used;
+    for (unsigned off = wave / 2U; off > 0U; off >>= 1) {
+        const auto lo = static_cast<uint32_t>(v);
+        const auto hi = static_cast<uint32_t>(v >> 32U);
+        const auto olo = static_cast<uint32_t>(
+            __shfl_xor(static_cast<int>(lo), static_cast<int>(off), static_cast<int>(wave)));
+        const auto ohi = static_cast<uint32_t>(
+            __shfl_xor(static_cast<int>(hi), static_cast<int>(off), static_cast<int>(wave)));
+        const uint64_t other = (static_cast<uint64_t>(ohi) << 32U) | olo;
+        v = other > v ? other : v;
     }
-    uint64_t keys[route_per_thread];
-    for (unsigned n = 0; n < route_per_thread; n++) {
-        const unsigned e = n * threads + threadIdx.x;
-        keys[n] = 0; // below every expert's key
+    return v;
+}
+
+__device__ __forceinline__ void route_write_weights(const float *probs, const int32_t *ids,
+                                                    uint32_t used, float scale, float *weights)
+{
+#pragma clang fp contract(off)
+    double sum = 0.0;
+    for (uint32_t i = 0U; i < used; i++) {
+        sum += static_cast<double>(probs[ids[i]]);
+    }
+    const float total = fmaxf(static_cast<float>(sum), 6.103515625e-5f);
+    for (uint32_t i = 0U; i < used; i++) {
+        weights[i] = probs[ids[i]] / total * scale;
+    }
+}
+
+template <unsigned PerLane>
+__device__ __forceinline__ void
+route_wave_token(const float *logits, const float *bias, uint32_t experts, uint32_t used,
+                 bool bias_on_logits, float scale, float *probs, int32_t *ids, float *weights,
+                 int32_t *s_ids, unsigned lane)
+{
+    uint64_t keys[PerLane];
+#pragma unroll
+    for (unsigned n = 0U; n < PerLane; n++) {
+        const unsigned e = n * wave + lane;
+        keys[n] = 0ULL;
         if (e < experts) {
             const float p = sigmoid(logits[e]);
             probs[e] = p;
             keys[n] = route_key((bias_on_logits ? logits[e] : p) + bias[e], e);
         }
     }
-    for (uint32_t i = 0; i < used; i++) {
-        uint64_t best = 0;
-        for (unsigned n = 0; n < route_per_thread; n++) {
+    for (uint32_t i = 0U; i < used; i++) {
+        uint64_t best = 0ULL;
+#pragma unroll
+        for (unsigned n = 0U; n < PerLane; n++) {
             best = keys[n] > best ? keys[n] : best;
         }
-        best = group_max_key(best);
-        const unsigned expert = 0xFFFFFFFFU - static_cast<uint32_t>(best);
-        if (threadIdx.x == 0) {
-            ids[i] = static_cast<int32_t>(expert);
+        best = wave_max_u64(best);
+        const auto expert = static_cast<int32_t>(0xFFFFFFFFU - static_cast<uint32_t>(best));
+        if (lane == 0U) {
+            ids[i] = expert;
+            if (s_ids != nullptr) {
+                s_ids[i] = expert;
+            }
         }
-        if (expert % threads == threadIdx.x) {
-            keys[expert / threads] = 0;
+#pragma unroll
+        for (unsigned n = 0U; n < PerLane; n++) {
+            if (keys[n] == best) {
+                keys[n] = 0ULL;
+            }
         }
     }
-    if (weights != nullptr && threadIdx.x == 0) {
-#pragma clang fp contract(off)
-        double sum = 0.0;
-        for (uint32_t i = 0; i < used; i++) {
-            sum += static_cast<double>(probs[ids[i]]);
+    if (weights != nullptr && lane == 0U) {
+        route_write_weights(probs, ids, used, scale, weights);
+    }
+}
+
+// One wave per token: zero __syncthreads() barriers for all expert counts <= 1024.
+template <unsigned PerLane>
+__global__ __launch_bounds__(wave) void route_wave_kernel(const float *logits, const float *bias,
+                                                          uint32_t experts, uint32_t used,
+                                                          bool bias_on_logits, float scale,
+                                                          float *probs, int32_t *ids,
+                                                          float *weights)
+{
+    const size_t tok = blockIdx.x;
+    route_wave_token<PerLane>(logits + tok * experts, bias, experts, used, bias_on_logits, scale,
+                              probs + tok * experts, ids + tok * used,
+                              weights != nullptr ? weights + tok * used : nullptr, nullptr,
+                              threadIdx.x);
+}
+
+__device__ __forceinline__ void group_shared_ids(const int32_t *id, uint32_t n, uint64_t firsts[3],
+                                                 rf_nemochonk_moe_groups *groups)
+{
+    const unsigned p = threadIdx.x;
+    uint64_t same[3] = {0ULL, 0ULL, 0ULL};
+    bool first = false;
+    if (p < n) {
+        const int32_t mine = id[p];
+        for (uint32_t q = 0U; q < n; q++) {
+            if (id[q] == mine) {
+                same[q >> 6U] |= 1ULL << (q & 63U);
+            }
         }
-        const float total = fmaxf(static_cast<float>(sum), 6.103515625e-5f);
-        for (uint32_t i = 0; i < used; i++) {
-            weights[i] = probs[ids[i]] / total * scale;
+        const unsigned w = p >> 6U;
+        const uint64_t below = (1ULL << (p & 63U)) - 1ULL;
+        first = (same[w] & below) == 0ULL && (w == 0U || same[0] == 0ULL) &&
+                (w < 2U || same[1] == 0ULL);
+        if (first) {
+            atomicOr(reinterpret_cast<unsigned long long *>(&firsts[w]), 1ULL << (p & 63U));
+        }
+    }
+    __syncthreads();
+    if (first) {
+        const unsigned w = p >> 6U;
+        const uint64_t below = (1ULL << (p & 63U)) - 1ULL;
+        unsigned u = __popcll(firsts[w] & below);
+        if (w >= 1U) {
+            u += __popcll(firsts[0]);
+        }
+        if (w == 2U) {
+            u += __popcll(firsts[1]);
+        }
+        groups->expert[u] = id[p];
+        groups->members[u][0] = same[0];
+        groups->members[u][1] = same[1];
+        groups->members[u][2] = same[2];
+    }
+    if (p == 0U) {
+        groups->count = __popcll(firsts[0]) + __popcll(firsts[1]) + __popcll(firsts[2]);
+    }
+}
+
+template <unsigned PerLane>
+__global__ __launch_bounds__(RF_NEMOCHONK_BATCH_MAX *wave) void route_group_kernel(
+    const float *logits, const float *bias, uint32_t experts, uint32_t used, bool bias_on_logits,
+    uint32_t tokens, float scale, float *probs, int32_t *ids, float *weights,
+    rf_nemochonk_moe_groups *groups)
+{
+    __shared__ int32_t s_ids[RF_NEMOCHONK_MOE_MAX_PICKS];
+    __shared__ uint64_t firsts[3];
+    const unsigned tid = threadIdx.x;
+    if (tid < 3U) {
+        firsts[tid] = 0ULL;
+    }
+    const unsigned tok = tid / wave;
+    const unsigned lane = tid % wave;
+    if (tok < tokens) {
+        route_wave_token<PerLane>(
+            logits + static_cast<size_t>(tok) * experts, bias, experts, used, bias_on_logits, scale,
+            probs + static_cast<size_t>(tok) * experts, ids + static_cast<size_t>(tok) * used,
+            weights != nullptr ? weights + static_cast<size_t>(tok) * used : nullptr,
+            s_ids + static_cast<size_t>(tok) * used, lane);
+    }
+    __syncthreads();
+    group_shared_ids(s_ids, tokens * used, firsts, groups);
+}
+
+__global__ __launch_bounds__(threads) void moe_weighted_sum_norm_kernel(
+    const float *__restrict__ picked, const float *__restrict__ expert_weights,
+    const float *__restrict__ norm_weight, uint32_t n_used, uint32_t rows, float eps,
+    float *__restrict__ out)
+{
+    const size_t t = blockIdx.x;
+    const float *picks = picked + t * n_used * rows;
+    const float *ew = expert_weights + t * n_used;
+    float v[norm_per_thread];
+    float w[norm_per_thread];
+#pragma unroll
+    for (unsigned j = 0U; j < norm_per_thread; j++) {
+        const unsigned i = threadIdx.x + j * threads;
+        const bool inside = i < rows;
+        v[j] = inside ? weighted_row(picks, ew, n_used, rows, i) : 0.0f;
+        w[j] = inside ? norm_weight[i] : 1.0f;
+    }
+    const float scale = norm_scale(v, rows, eps);
+    float *dst = out + t * rows;
+#pragma unroll
+    for (unsigned j = 0U; j < norm_per_thread; j++) {
+        const unsigned i = threadIdx.x + j * threads;
+        if (i < rows) {
+            dst[i] = v[j] * scale * w[j];
         }
     }
 }
@@ -1154,6 +1317,34 @@ extern "C" hipError_t rf_nemochonk_hc_write(float *io, const uint16_t *mix, cons
     return hipGetLastError();
 }
 
+extern "C" hipError_t rf_nemochonk_hc_read_norm_q3a(const float *streams_in, uint32_t n,
+                                                    uint32_t tokens, float eps,
+                                                    const struct rf_nemochonk_read *reads_in,
+                                                    uint32_t count, void *q3a_scratch,
+                                                    hipStream_t stream)
+{
+    static_assert(RF_NORM_MAX_N <= 4096U);
+    if (n > RF_NORM_MAX_N || (n % 256U) != 0U || count == 0U || count > RF_NEMOCHONK_READS_MAX ||
+        tokens > RF_NEMOCHONK_BATCH_MAX || q3a_scratch == nullptr) {
+        return hipErrorInvalidValue;
+    }
+    if (n == 0U || tokens == 0U) {
+        return hipSuccess;
+    }
+    reads r = {};
+    for (uint32_t i = 0U; i < count; i++) {
+        r.read[i] = reads_in[i];
+    }
+    using h2 = _Float16 __attribute__((ext_vector_type(2)));
+    const size_t xh_bytes =
+        (static_cast<size_t>(tokens) * (n >> 1) * sizeof(h2) + 255U) & ~size_t{255};
+    auto *xh = static_cast<h2 *>(q3a_scratch);
+    auto *xsum = reinterpret_cast<float *>(static_cast<uint8_t *>(q3a_scratch) + xh_bytes);
+    hc_read_norm_q3a_kernel<<<dim3(tokens, count), threads, 0, stream>>>(streams_in, n, eps, r, xh,
+                                                                         xsum);
+    return hipGetLastError();
+}
+
 extern "C" hipError_t rf_nemochonk_conv(const float *x, const float *weight, rf_ring history,
                                         uint32_t channels, uint32_t tokens, float *out,
                                         hipStream_t stream)
@@ -1266,8 +1457,63 @@ extern "C" hipError_t rf_nemochonk_route(const float *logits, const float *bias,
     if (experts == 0 || tokens == 0) {
         return hipSuccess;
     }
-    route_kernel<<<tokens, threads, 0, stream>>>(logits, bias, experts, used, bias_on_logits, scale,
-                                                 probs, ids, weights);
+    if (experts <= 512U) {
+        route_wave_kernel<16><<<tokens, wave, 0, stream>>>(
+            logits, bias, experts, used, bias_on_logits, scale, probs, ids, weights);
+    } else {
+        route_wave_kernel<32><<<tokens, wave, 0, stream>>>(
+            logits, bias, experts, used, bias_on_logits, scale, probs, ids, weights);
+    }
+    return hipGetLastError();
+}
+
+extern "C" hipError_t rf_nemochonk_route_group(const float *logits, const float *bias,
+                                               uint32_t experts, uint32_t used, bool bias_on_logits,
+                                               uint32_t tokens, float scale, float *probs,
+                                               int32_t *ids, float *weights,
+                                               struct rf_nemochonk_moe_groups *groups,
+                                               hipStream_t stream)
+{
+    if (groups == nullptr) {
+        return rf_nemochonk_route(logits, bias, experts, used, bias_on_logits, tokens, scale, probs,
+                                  ids, weights, stream);
+    }
+    if (experts > RF_NEMOCHONK_ROUTE_EXPERTS_MAX || used > RF_NEMOCHONK_ROUTE_USED_MAX ||
+        used > experts || tokens == 0U || tokens > RF_NEMOCHONK_BATCH_MAX ||
+        tokens * used > RF_NEMOCHONK_MOE_MAX_PICKS) {
+        return hipErrorInvalidValue;
+    }
+    if (experts == 0U) {
+        return hipSuccess;
+    }
+    const uint32_t block_threads = tokens * wave;
+    if (experts <= 512U) {
+        route_group_kernel<16><<<1, block_threads, 0, stream>>>(logits, bias, experts, used,
+                                                                bias_on_logits, tokens, scale,
+                                                                probs, ids, weights, groups);
+    } else {
+        route_group_kernel<32><<<1, block_threads, 0, stream>>>(logits, bias, experts, used,
+                                                                bias_on_logits, tokens, scale,
+                                                                probs, ids, weights, groups);
+    }
+    return hipGetLastError();
+}
+
+extern "C" hipError_t rf_nemochonk_moe_weighted_sum_norm(const float *picked,
+                                                         const float *expert_weights,
+                                                         const float *norm_weight, uint32_t n_used,
+                                                         uint32_t rows, uint32_t tokens, float eps,
+                                                         float *out, hipStream_t stream)
+{
+    if (picked == nullptr || expert_weights == nullptr || norm_weight == nullptr ||
+        out == nullptr || n_used == 0U || rows > RF_NORM_MAX_N) {
+        return hipErrorInvalidValue;
+    }
+    if (rows == 0U || tokens == 0U) {
+        return hipSuccess;
+    }
+    moe_weighted_sum_norm_kernel<<<tokens, threads, 0, stream>>>(
+        picked, expert_weights, norm_weight, n_used, rows, eps, out);
     return hipGetLastError();
 }
 

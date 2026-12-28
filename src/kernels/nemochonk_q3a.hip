@@ -40,6 +40,11 @@ struct q3a_table {
     rf_nemochonk_q3a_segment seg[RF_NEMOCHONK_Q3A_SEGMENTS_MAX];
     uint32_t first_wg[RF_NEMOCHONK_Q3A_SEGMENTS_MAX + 1];
     uint32_t count;
+    rf_matvec_segment q8_seg[RF_NEMOCHONK_Q3A_Q8_TAIL_MAX];
+    uint32_t q8_first_wg[RF_NEMOCHONK_Q3A_Q8_TAIL_MAX + 1];
+    uint32_t q8_count;
+    const float *x;
+    size_t x_stride;
 };
 
 __device__ __forceinline__ float hbits_to_f32(uint16_t b)
@@ -344,11 +349,64 @@ __device__ __forceinline__ void q3a_step_block(const uint8_t *(&rw)[R], unsigned
     }
 }
 
+template <unsigned T>
+__device__ __forceinline__ void q3a_q8_tail_wg(const q3a_table &table, uint32_t q8_blocks,
+                                               uint32_t tok_base)
+{
+    constexpr unsigned waves = threads / wave_size; // 8 waves/WG, 1 row per wave
+    constexpr unsigned lanes_per_blk = 8U;
+    static_assert(RF_NEMOCHONK_Q3A_Q8_TAIL_MAX == 2);
+    const unsigned s = (table.q8_count > 1U && blockIdx.x >= table.q8_first_wg[1]) ? 1U : 0U;
+    const rf_matvec_segment seg = table.q8_seg[s];
+    const unsigned lane = threadIdx.x % wave_size;
+    const uint32_t row = (blockIdx.x - table.q8_first_wg[s]) * waves + threadIdx.x / wave_size;
+    if (row >= seg.rows) {
+        return;
+    }
+    const uint8_t *w_row = seg.weights + static_cast<size_t>(row) * q8_blocks * q8_block_bytes;
+    const float *x = table.x + static_cast<size_t>(tok_base) * table.x_stride;
+    const unsigned sub = lane % lanes_per_blk;
+    float acc[T] = {};
+    for (uint32_t b = lane / lanes_per_blk; b < q8_blocks; b += wave_size / lanes_per_blk) {
+        const uint8_t *blk = w_row + static_cast<size_t>(b) * q8_block_bytes;
+        const float d = hbits_to_f32(*reinterpret_cast<const uint16_t *>(blk));
+        const auto *qs =
+            reinterpret_cast<const uint16_t *>(blk + 2U + static_cast<size_t>(4) * sub);
+        const uint16_t q01 = qs[0];
+        const uint16_t q23 = qs[1];
+        const float w0 = static_cast<float>(static_cast<int8_t>(q01 & 0xFFU));
+        const float w1 = static_cast<float>(static_cast<int8_t>(q01 >> 8));
+        const float w2 = static_cast<float>(static_cast<int8_t>(q23 & 0xFFU));
+        const float w3 = static_cast<float>(static_cast<int8_t>(q23 >> 8));
+        const size_t e = static_cast<size_t>(b) * 32U + static_cast<size_t>(4) * sub;
+#pragma unroll
+        for (unsigned t = 0U; t < T; t++) {
+            const float4 xv =
+                *reinterpret_cast<const float4 *>(x + static_cast<size_t>(t) * table.x_stride + e);
+            acc[t] += d * (w0 * xv.x + w1 * xv.y + w2 * xv.z + w3 * xv.w);
+        }
+    }
+#pragma unroll
+    for (unsigned t = 0U; t < T; t++) {
+        float sum = acc[t];
+        for (unsigned off = wave_size / 2U; off > 0U; off >>= 1) {
+            sum += __shfl_xor(sum, static_cast<int>(off), static_cast<int>(wave_size));
+        }
+        if (lane == 0U) {
+            seg.y[static_cast<size_t>(tok_base + t) * seg.y_stride + row] = sum;
+        }
+    }
+}
+
 template <unsigned T, unsigned R, unsigned BAR, unsigned UNR>
 __global__ __launch_bounds__(threads) void matvec_q3a_segments_kernel(
     q3a_table table, uint32_t blocks, const h2 *__restrict__ xh, size_t xh_stride,
     const float *__restrict__ xsum, size_t xsum_stride, uint32_t tok_base)
 {
+    if (table.q8_count > 0U && blockIdx.x >= table.first_wg[table.count]) {
+        q3a_q8_tail_wg<T>(table, blocks * 8U, tok_base);
+        return;
+    }
     unsigned s = 0U;
     while (s + 1U < table.count && blockIdx.x >= table.first_wg[s + 1U]) {
         s++;
@@ -404,12 +462,17 @@ bool valid_wave32()
 }
 
 template <unsigned T, unsigned R, unsigned BAR, unsigned UNR>
-hipError_t launch_chunk(const rf_nemochonk_q3a_segment *segs, uint32_t n_segs, uint32_t blocks,
-                        const h2 *xh, size_t xh_stride, const float *xsum, size_t xsum_stride,
-                        uint32_t tok_base, hipStream_t stream)
+hipError_t launch_chunk(const rf_nemochonk_q3a_segment *segs, uint32_t n_segs,
+                        const rf_matvec_segment *q8_segs, uint32_t n_q8, const float *x,
+                        size_t x_stride, uint32_t blocks, const h2 *xh, size_t xh_stride,
+                        const float *xsum, size_t xsum_stride, uint32_t tok_base,
+                        hipStream_t stream)
 {
     q3a_table tb = {};
     tb.count = n_segs;
+    tb.q8_count = n_q8;
+    tb.x = x;
+    tb.x_stride = x_stride;
     uint32_t total_wg = 0U;
     const uint32_t rows_step = rows_per_wg * R;
     for (uint32_t i = 0U; i < n_segs; i++) {
@@ -418,41 +481,50 @@ hipError_t launch_chunk(const rf_nemochonk_q3a_segment *segs, uint32_t n_segs, u
         total_wg += (segs[i].rows + rows_step - 1U) / rows_step;
     }
     tb.first_wg[n_segs] = total_wg;
+    constexpr uint32_t q8_waves = threads / wave_size;
+    for (uint32_t i = 0U; i < n_q8; i++) {
+        tb.q8_seg[i] = q8_segs[i];
+        tb.q8_first_wg[i] = total_wg;
+        total_wg += (q8_segs[i].rows + q8_waves - 1U) / q8_waves;
+    }
+    tb.q8_first_wg[n_q8] = total_wg;
     matvec_q3a_segments_kernel<T, R, BAR, UNR><<<total_wg, threads, 0, stream>>>(
         tb, blocks, xh + static_cast<size_t>(tok_base) * xh_stride, xh_stride,
         xsum + static_cast<size_t>(tok_base) * xsum_stride, xsum_stride, tok_base);
     return hipGetLastError();
 }
 
-hipError_t dispatch_chunk(const rf_nemochonk_q3a_segment *segs, uint32_t n_segs, uint32_t blocks,
-                          const h2 *xh, size_t xh_stride, const float *xsum, size_t xsum_stride,
-                          uint32_t tok_base, uint32_t chunk, hipStream_t stream)
+hipError_t dispatch_chunk(const rf_nemochonk_q3a_segment *segs, uint32_t n_segs,
+                          const rf_matvec_segment *q8_segs, uint32_t n_q8, const float *x,
+                          size_t x_stride, uint32_t blocks, const h2 *xh, size_t xh_stride,
+                          const float *xsum, size_t xsum_stride, uint32_t tok_base, uint32_t chunk,
+                          hipStream_t stream)
 {
     switch (chunk) {
     case 1U:
-        return launch_chunk<1U, 1U, 0U, 2U>(segs, n_segs, blocks, xh, xh_stride, xsum, xsum_stride,
-                                            tok_base, stream);
+        return launch_chunk<1U, 1U, 0U, 2U>(segs, n_segs, q8_segs, n_q8, x, x_stride, blocks, xh,
+                                            xh_stride, xsum, xsum_stride, tok_base, stream);
     case 2U:
-        return launch_chunk<2U, 1U, 0U, 2U>(segs, n_segs, blocks, xh, xh_stride, xsum, xsum_stride,
-                                            tok_base, stream);
+        return launch_chunk<2U, 1U, 0U, 2U>(segs, n_segs, q8_segs, n_q8, x, x_stride, blocks, xh,
+                                            xh_stride, xsum, xsum_stride, tok_base, stream);
     case 3U:
-        return launch_chunk<3U, 1U, 0U, 1U>(segs, n_segs, blocks, xh, xh_stride, xsum, xsum_stride,
-                                            tok_base, stream);
+        return launch_chunk<3U, 1U, 0U, 1U>(segs, n_segs, q8_segs, n_q8, x, x_stride, blocks, xh,
+                                            xh_stride, xsum, xsum_stride, tok_base, stream);
     case 4U:
-        return launch_chunk<4U, 1U, 2U, 1U>(segs, n_segs, blocks, xh, xh_stride, xsum, xsum_stride,
-                                            tok_base, stream);
+        return launch_chunk<4U, 1U, 2U, 1U>(segs, n_segs, q8_segs, n_q8, x, x_stride, blocks, xh,
+                                            xh_stride, xsum, xsum_stride, tok_base, stream);
     case 5U:
-        return launch_chunk<5U, 3U, 2U, 1U>(segs, n_segs, blocks, xh, xh_stride, xsum, xsum_stride,
-                                            tok_base, stream);
+        return launch_chunk<5U, 3U, 2U, 1U>(segs, n_segs, q8_segs, n_q8, x, x_stride, blocks, xh,
+                                            xh_stride, xsum, xsum_stride, tok_base, stream);
     case 6U:
-        return launch_chunk<6U, 1U, 2U, 1U>(segs, n_segs, blocks, xh, xh_stride, xsum, xsum_stride,
-                                            tok_base, stream);
+        return launch_chunk<6U, 1U, 2U, 1U>(segs, n_segs, q8_segs, n_q8, x, x_stride, blocks, xh,
+                                            xh_stride, xsum, xsum_stride, tok_base, stream);
     case 7U:
-        return launch_chunk<7U, 3U, 2U, 1U>(segs, n_segs, blocks, xh, xh_stride, xsum, xsum_stride,
-                                            tok_base, stream);
+        return launch_chunk<7U, 3U, 2U, 1U>(segs, n_segs, q8_segs, n_q8, x, x_stride, blocks, xh,
+                                            xh_stride, xsum, xsum_stride, tok_base, stream);
     default:
-        return launch_chunk<8U, 3U, 2U, 1U>(segs, n_segs, blocks, xh, xh_stride, xsum, xsum_stride,
-                                            tok_base, stream);
+        return launch_chunk<8U, 3U, 2U, 1U>(segs, n_segs, q8_segs, n_q8, x, x_stride, blocks, xh,
+                                            xh_stride, xsum, xsum_stride, tok_base, stream);
     }
 }
 
@@ -476,19 +548,29 @@ extern "C" hipError_t rf_nemochonk_q3a_build(enum rf_qtype src_type, const uint8
     return hipGetLastError();
 }
 
-extern "C" hipError_t
-rf_nemochonk_q3a_segments_tokens(const struct rf_nemochonk_q3a_segment *segments,
-                                 uint32_t n_segments, uint32_t k, const float *x, size_t x_stride,
-                                 uint32_t n_tokens, void *scratch, hipStream_t stream)
+extern "C" hipError_t rf_nemochonk_q3a_gdp_tokens(const struct rf_nemochonk_q3a_segment *q3_segs,
+                                                  uint32_t n_q3,
+                                                  const struct rf_matvec_segment *q8_segs,
+                                                  uint32_t n_q8, uint32_t k, const float *x,
+                                                  size_t x_stride, uint32_t n_tokens, void *scratch,
+                                                  bool x_prepped, hipStream_t stream)
 {
-    if (segments == nullptr || n_segments == 0U || n_segments > RF_NEMOCHONK_Q3A_SEGMENTS_MAX ||
-        k == 0U || (k % q3a_weights) != 0U || x == nullptr || x_stride < k || n_tokens == 0U ||
-        n_tokens > RF_NEMOCHONK_BATCH_MAX || scratch == nullptr || !valid_wave32()) {
+    if (q3_segs == nullptr || n_q3 == 0U || n_q3 > RF_NEMOCHONK_Q3A_SEGMENTS_MAX ||
+        n_q8 > RF_NEMOCHONK_Q3A_Q8_TAIL_MAX || (n_q8 > 0U && q8_segs == nullptr) || k == 0U ||
+        (k % q3a_weights) != 0U || x == nullptr || x_stride < k || (x_stride % 4U) != 0U ||
+        n_tokens == 0U || n_tokens > RF_NEMOCHONK_BATCH_MAX || scratch == nullptr ||
+        !valid_wave32()) {
         return hipErrorInvalidValue;
     }
-    for (uint32_t i = 0U; i < n_segments; i++) {
-        if (segments[i].weights == nullptr || segments[i].y == nullptr || segments[i].rows == 0U ||
-            segments[i].y_stride < segments[i].rows) {
+    for (uint32_t i = 0U; i < n_q3; i++) {
+        if (q3_segs[i].weights == nullptr || q3_segs[i].y == nullptr || q3_segs[i].rows == 0U ||
+            q3_segs[i].y_stride < q3_segs[i].rows) {
+            return hipErrorInvalidValue;
+        }
+    }
+    for (uint32_t i = 0U; i < n_q8; i++) {
+        if (q8_segs[i].weights == nullptr || q8_segs[i].y == nullptr || q8_segs[i].rows == 0U ||
+            q8_segs[i].y_stride < q8_segs[i].rows) {
             return hipErrorInvalidValue;
         }
     }
@@ -499,12 +581,14 @@ rf_nemochonk_q3a_segments_tokens(const struct rf_nemochonk_q3a_segment *segments
     auto *xh = static_cast<h2 *>(scratch);
     auto *xsum = reinterpret_cast<float *>(static_cast<uint8_t *>(scratch) + xh_bytes);
 
-    const uint32_t total_pairs = n_tokens * static_cast<uint32_t>(xh_stride);
-    const uint32_t prep_wgs = (total_pairs + threads - 1U) / threads;
-    q3a_prep_x_kernel<<<prep_wgs, threads, 0, stream>>>(x, x_stride, xh, xsum, k, n_tokens);
-    hipError_t err = hipGetLastError();
-    if (err != hipSuccess) {
-        return err;
+    if (!x_prepped) {
+        const uint32_t total_pairs = n_tokens * static_cast<uint32_t>(xh_stride);
+        const uint32_t prep_wgs = (total_pairs + threads - 1U) / threads;
+        q3a_prep_x_kernel<<<prep_wgs, threads, 0, stream>>>(x, x_stride, xh, xsum, k, n_tokens);
+        const hipError_t err = hipGetLastError();
+        if (err != hipSuccess) {
+            return err;
+        }
     }
 
     const uint32_t blocks = k / q3a_weights;
@@ -512,8 +596,8 @@ rf_nemochonk_q3a_segments_tokens(const struct rf_nemochonk_q3a_segment *segments
         const uint32_t chunk = (n_tokens - base) > RF_NEMOCHONK_Q3A_CHUNK_MAX
                                    ? RF_NEMOCHONK_Q3A_CHUNK_MAX
                                    : (n_tokens - base);
-        err = dispatch_chunk(segments, n_segments, blocks, xh, xh_stride, xsum, xsum_stride, base,
-                             chunk, stream);
+        const hipError_t err = dispatch_chunk(q3_segs, n_q3, q8_segs, n_q8, x, x_stride, blocks, xh,
+                                              xh_stride, xsum, xsum_stride, base, chunk, stream);
         if (err != hipSuccess) {
             return err;
         }

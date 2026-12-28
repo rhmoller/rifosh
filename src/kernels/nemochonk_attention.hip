@@ -279,6 +279,40 @@ __global__ __launch_bounds__(threads) void attention_split_kernel(const float *q
     }
 }
 
+__global__ __launch_bounds__(threads) void kv_store_kernel(rf_nemochonk_kv_store_args a)
+{
+    const size_t t = blockIdx.x;
+    const unsigned i = threadIdx.x;
+    if (i < a.dim) {
+        const size_t src = t * 2U * a.dim + i;
+        const size_t dst = t * a.dim + i;
+        a.k_dst[dst] = float_to_half_bits(a.k[src]);
+        a.v_dst[dst] = float_to_half_bits(a.v[src]);
+    }
+    const size_t idx_at = t * a.idx_dim;
+    const bool in_idx = i < a.idx_dim;
+    const float v = in_idx ? a.idx_k[idx_at + i] : 0.0f;
+    pair_sum sum[1] = {};
+    sum[0] = add_term(sum[0], v);
+    group_sum_each(sum);
+    const float mean = divide(sum[0], static_cast<float>(a.idx_dim));
+    const float d = in_idx ? v - mean : 0.0f;
+    pair_sum sq[1] = {};
+    sq[0] = add_square(sq[0], d);
+    group_sum_each(sq);
+    const float scale = 1.0f / sqrtf(divide(sq[0], static_cast<float>(a.idx_dim)) + a.norm_eps);
+    if (in_idx) {
+        float r = d * scale;
+        if (a.idx_norm != nullptr) {
+            r *= a.idx_norm[i];
+        }
+        if (a.idx_bias != nullptr) {
+            r += a.idx_bias[i];
+        }
+        a.idx_dst[idx_at + i] = float_to_half_bits(r);
+    }
+}
+
 // Workgroup (head, token): the token's runs merged in order, thread d its dim d.
 __global__ __launch_bounds__(threads) void attention_merge_kernel(const float *part, uint32_t seen,
                                                                   uint32_t dim, float *out)
@@ -1684,6 +1718,21 @@ extern "C" hipError_t rf_nemochonk_attention_tree(const float *q, const uint16_t
         q, k, v, positions, heads, dim, scale, anc, scratch);
     attention_merge_tree_kernel<<<dim3(heads, tokens), threads, 0, stream>>>(scratch, positions,
                                                                              dim, anc, out);
+    return hipGetLastError();
+}
+
+extern "C" hipError_t rf_nemochonk_kv_store(const struct rf_nemochonk_kv_store_args *args,
+                                            hipStream_t stream)
+{
+    if (args == nullptr || args->k == nullptr || args->v == nullptr || args->idx_k == nullptr ||
+        args->k_dst == nullptr || args->v_dst == nullptr || args->idx_dst == nullptr ||
+        args->dim == 0U || args->dim > threads || args->idx_dim == 0U || args->idx_dim > threads) {
+        return hipErrorInvalidValue;
+    }
+    if (args->tokens == 0U) {
+        return hipSuccess;
+    }
+    kv_store_kernel<<<args->tokens, threads, 0, stream>>>(*args);
     return hipGetLastError();
 }
 

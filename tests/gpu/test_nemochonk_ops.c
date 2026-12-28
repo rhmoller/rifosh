@@ -11,6 +11,7 @@
 #include "rf_ops.h"
 #include "rf_quant.h"
 #include "rf_test.h"
+#include "rf_vision_ops.h"
 
 #include <hip/hip_runtime_api.h>
 
@@ -3880,8 +3881,8 @@ static void check_q3a_source(enum rf_qtype src_type, const uint8_t *d_src, const
             {d_q3, d_y_t1 + (size_t)t * y_stride, y_stride, rows0},
             {d_q3_1, d_y_t1 + (size_t)t * y_stride + rows0, y_stride, rows1},
         };
-        RF_REQUIRE(RF_HIP_CHECK(rf_nemochonk_q3a_segments_tokens(segs, 2, k, d_x + (size_t)t * k, k,
-                                                                 1, d_scratch, nullptr)));
+        RF_REQUIRE(RF_HIP_CHECK(rf_nemochonk_q3a_gdp_tokens(
+            segs, 2, nullptr, 0, k, d_x + (size_t)t * k, k, 1, d_scratch, false, nullptr)));
     }
 
     /* Check Q3_A output matches exact CPU Q3_A quantize+dequantize with f16 x (< 1e-4). */
@@ -3928,8 +3929,8 @@ static void check_q3a_source(enum rf_qtype src_type, const uint8_t *d_src, const
             {d_q3, d_y_batch, y_stride, rows0},
             {d_q3_1, d_y_batch + rows0, y_stride, rows1},
         };
-        RF_REQUIRE(RF_HIP_CHECK(
-            rf_nemochonk_q3a_segments_tokens(segs, 2, k, d_x, k, n, d_scratch, nullptr)));
+        RF_REQUIRE(RF_HIP_CHECK(rf_nemochonk_q3a_gdp_tokens(segs, 2, nullptr, 0, k, d_x, k, n,
+                                                            d_scratch, false, nullptr)));
         RF_CHECK(same_bytes(d_y_batch, d_y_t1, (size_t)n * y_stride * sizeof(float)));
     }
 
@@ -3963,14 +3964,16 @@ RF_TEST(q3a_build_and_segments_match_reference_and_are_bit_invariant)
     expect_invalid(rf_nemochonk_q3a_build(RF_Q6_K, d_q4, TOTAL, K, d_q3, nullptr));
     expect_invalid(rf_nemochonk_q3a_build(RF_Q4_K, d_q4, TOTAL, 128, d_q3, nullptr));
     expect_invalid(rf_nemochonk_q3a_build(RF_Q4_K, nullptr, TOTAL, K, d_q3, nullptr));
-    expect_invalid(rf_nemochonk_q3a_segments_tokens(&good, 0, K, d_x, K, 1, d_scratch, nullptr));
-    expect_invalid(rf_nemochonk_q3a_segments_tokens(&good, RF_NEMOCHONK_Q3A_SEGMENTS_MAX + 1u, K,
-                                                    d_x, K, 1, d_scratch, nullptr));
-    expect_invalid(rf_nemochonk_q3a_segments_tokens(&good, 1, K, d_x, K, 0, d_scratch, nullptr));
-    expect_invalid(rf_nemochonk_q3a_segments_tokens(
-        &good, 1, K, d_x, K, RF_NEMOCHONK_BATCH_MAX + 1u, d_scratch, nullptr));
     expect_invalid(
-        rf_nemochonk_q3a_segments_tokens(&good, 1, 128, d_x, 128, 1, d_scratch, nullptr));
+        rf_nemochonk_q3a_gdp_tokens(&good, 0, nullptr, 0, K, d_x, K, 1, d_scratch, false, nullptr));
+    expect_invalid(rf_nemochonk_q3a_gdp_tokens(&good, RF_NEMOCHONK_Q3A_SEGMENTS_MAX + 1u, nullptr,
+                                               0, K, d_x, K, 1, d_scratch, false, nullptr));
+    expect_invalid(
+        rf_nemochonk_q3a_gdp_tokens(&good, 1, nullptr, 0, K, d_x, K, 0, d_scratch, false, nullptr));
+    expect_invalid(rf_nemochonk_q3a_gdp_tokens(
+        &good, 1, nullptr, 0, K, d_x, K, RF_NEMOCHONK_BATCH_MAX + 1u, d_scratch, false, nullptr));
+    expect_invalid(rf_nemochonk_q3a_gdp_tokens(&good, 1, nullptr, 0, 128, d_x, 128, 1, d_scratch,
+                                               false, nullptr));
 
     release(d_y);
     release(d_scratch);
@@ -3978,4 +3981,208 @@ RF_TEST(q3a_build_and_segments_match_reference_and_are_bit_invariant)
     release(d_q8);
     release(d_q4);
     release(d_x);
+}
+
+RF_TEST(fused_hc_q3a_gdp_is_bit_exact)
+{
+    require_gpu();
+    enum : uint32_t {
+        N = 512,
+        TOKENS = 5,
+        Q3_ROWS = 48,
+        Q8_R0 = 8,
+        Q8_R1 = 24
+    };
+    const float eps = 1e-5f;
+    float *d_streams = random_device((size_t)TOKENS * 3 * N, 9201, 1.0f);
+
+    float *d_rw0 = random_device(3, 9202, 1.0f);
+    float *d_rw1 = random_device(3, 9203, 1.0f);
+    float *d_rn0 = random_device(N, 9204, 1.0f);
+    float *d_rn1 = random_device(N, 9205, 1.0f);
+    float *d_y0_ref = upload(nullptr, (size_t)TOKENS * N * sizeof(float));
+    float *d_y1_ref = upload(nullptr, (size_t)TOKENS * N * sizeof(float));
+    float *d_y0_got = upload(nullptr, (size_t)TOKENS * N * sizeof(float));
+    float *d_y1_got = upload(nullptr, (size_t)TOKENS * N * sizeof(float));
+
+    const struct rf_nemochonk_read r_ref[2] = {{d_rw0, d_rn0, d_y0_ref}, {d_rw1, d_rn1, d_y1_ref}};
+    const struct rf_nemochonk_read r_got[2] = {{d_rw0, d_rn0, d_y0_got}, {d_rw1, d_rn1, d_y1_got}};
+    void *d_sc_ref = upload(nullptr, rf_nemochonk_q3a_scratch_bytes(TOKENS, N));
+    void *d_sc_got = upload(nullptr, rf_nemochonk_q3a_scratch_bytes(TOKENS, N));
+    uint8_t *d_q4 = random_q4_k(Q3_ROWS, N, 9206);
+    uint8_t *d_q3 = upload(nullptr, rf_nemochonk_q3a_bytes(Q3_ROWS, N));
+    RF_REQUIRE(RF_HIP_CHECK(rf_nemochonk_q3a_build(RF_Q4_K, d_q4, Q3_ROWS, N, d_q3, nullptr)));
+    uint8_t *d_q8_0 = random_q8_0(Q8_R0, N, 9207);
+    uint8_t *d_q8_1 = random_q8_0(Q8_R1, N, 9208);
+
+    float *d_q3_ref = upload(nullptr, (size_t)TOKENS * Q3_ROWS * sizeof(float));
+    float *d_q3_got = upload(nullptr, (size_t)TOKENS * Q3_ROWS * sizeof(float));
+    float *d_ab_ref = upload(nullptr, (size_t)TOKENS * (Q8_R0 + Q8_R1) * sizeof(float));
+    float *d_ab_got = upload(nullptr, (size_t)TOKENS * (Q8_R0 + Q8_R1) * sizeof(float));
+
+    RF_REQUIRE(
+        RF_HIP_CHECK(rf_nemochonk_hc_read_norm(d_streams, N, TOKENS, eps, r_ref, 2, nullptr)));
+    RF_REQUIRE(RF_HIP_CHECK(
+        rf_nemochonk_hc_read_norm_q3a(d_streams, N, TOKENS, eps, r_got, 2, d_sc_got, nullptr)));
+    RF_CHECK(same_bytes(d_y0_got, d_y0_ref, (size_t)TOKENS * N * sizeof(float)));
+    RF_CHECK(same_bytes(d_y1_got, d_y1_ref, (size_t)TOKENS * N * sizeof(float)));
+
+    const struct rf_nemochonk_q3a_segment q3_ref_s = {d_q3, d_q3_ref, Q3_ROWS, Q3_ROWS};
+    const struct rf_nemochonk_q3a_segment q3_got_s = {d_q3, d_q3_got, Q3_ROWS, Q3_ROWS};
+    const struct rf_matvec_segment q8_ref_s[2] = {
+        {d_q8_0, Q8_R0, d_ab_ref, Q8_R0 + Q8_R1},
+        {d_q8_1, Q8_R1, d_ab_ref + Q8_R0, Q8_R0 + Q8_R1},
+    };
+    const struct rf_matvec_segment q8_got_s[2] = {
+        {d_q8_0, Q8_R0, d_ab_got, Q8_R0 + Q8_R1},
+        {d_q8_1, Q8_R1, d_ab_got + Q8_R0, Q8_R0 + Q8_R1},
+    };
+    RF_REQUIRE(RF_HIP_CHECK(rf_nemochonk_q3a_gdp_tokens(&q3_ref_s, 1, nullptr, 0, N, d_y0_ref, N,
+                                                        TOKENS, d_sc_ref, false, nullptr)));
+    RF_REQUIRE(RF_HIP_CHECK(rf_matvec_q8_0_segments(q8_ref_s, 2, N, d_y0_ref, N, TOKENS, nullptr)));
+    RF_REQUIRE(RF_HIP_CHECK(rf_nemochonk_q3a_gdp_tokens(&q3_got_s, 1, q8_got_s, 2, N, d_y0_got, N,
+                                                        TOKENS, d_sc_got, true, nullptr)));
+    RF_CHECK(same_bytes(d_q3_got, d_q3_ref, (size_t)TOKENS * Q3_ROWS * sizeof(float)));
+    RF_CHECK(same_bytes(d_ab_got, d_ab_ref, (size_t)TOKENS * (Q8_R0 + Q8_R1) * sizeof(float)));
+
+    release(d_ab_got);
+    release(d_ab_ref);
+    release(d_q3_got);
+    release(d_q3_ref);
+    release(d_q8_1);
+    release(d_q8_0);
+    release(d_q3);
+    release(d_q4);
+    release(d_sc_got);
+    release(d_sc_ref);
+    release(d_y1_got);
+    release(d_y0_got);
+    release(d_y1_ref);
+    release(d_y0_ref);
+    release(d_rn1);
+    release(d_rn0);
+    release(d_rw1);
+    release(d_rw0);
+    release(d_streams);
+}
+
+RF_TEST(fused_route_group_sum_norm_and_kv_store_are_bit_exact)
+{
+    require_gpu();
+    enum : uint32_t {
+        TOKENS = 5,
+        EXPERTS = 512,
+        USED = 10
+    };
+    float *d_rlog = random_device((size_t)TOKENS * EXPERTS, 9310, 2.0f);
+    float *d_rbias = random_device(EXPERTS, 9311, 0.1f);
+    float *d_pr_ref = upload(nullptr, (size_t)TOKENS * EXPERTS * sizeof(float));
+    float *d_pr_got = upload(nullptr, (size_t)TOKENS * EXPERTS * sizeof(float));
+    int32_t *d_ids_ref = upload(nullptr, (size_t)TOKENS * USED * sizeof(int32_t));
+    int32_t *d_ids_got = upload(nullptr, (size_t)TOKENS * USED * sizeof(int32_t));
+    float *d_w_ref = upload(nullptr, (size_t)TOKENS * USED * sizeof(float));
+    float *d_w_got = upload(nullptr, (size_t)TOKENS * USED * sizeof(float));
+    struct rf_nemochonk_moe_groups *d_grp_ref =
+        upload(nullptr, sizeof(struct rf_nemochonk_moe_groups));
+    struct rf_nemochonk_moe_groups *d_grp_got =
+        upload(nullptr, sizeof(struct rf_nemochonk_moe_groups));
+    RF_REQUIRE(RF_HIP_CHECK(rf_nemochonk_route(d_rlog, d_rbias, EXPERTS, USED, false, TOKENS, 2.5f,
+                                               d_pr_ref, d_ids_ref, d_w_ref, nullptr)));
+    RF_REQUIRE(RF_HIP_CHECK(rf_nemochonk_moe_group(d_ids_ref, TOKENS * USED, d_grp_ref, nullptr)));
+    RF_REQUIRE(
+        RF_HIP_CHECK(rf_nemochonk_route_group(d_rlog, d_rbias, EXPERTS, USED, false, TOKENS, 2.5f,
+                                              d_pr_got, d_ids_got, d_w_got, d_grp_got, nullptr)));
+    RF_CHECK(same_bytes(d_pr_got, d_pr_ref, (size_t)TOKENS * EXPERTS * sizeof(float)));
+    RF_CHECK(same_bytes(d_ids_got, d_ids_ref, (size_t)TOKENS * USED * sizeof(int32_t)));
+    RF_CHECK(same_bytes(d_w_got, d_w_ref, (size_t)TOKENS * USED * sizeof(float)));
+    struct rf_nemochonk_moe_groups h_grp_ref = {0};
+    struct rf_nemochonk_moe_groups h_grp_got = {0};
+    RF_REQUIRE(
+        RF_HIP_CHECK(hipMemcpy(&h_grp_ref, d_grp_ref, sizeof h_grp_ref, hipMemcpyDeviceToHost)));
+    RF_REQUIRE(
+        RF_HIP_CHECK(hipMemcpy(&h_grp_got, d_grp_got, sizeof h_grp_got, hipMemcpyDeviceToHost)));
+    RF_CHECK(h_grp_got.count == h_grp_ref.count);
+    for (uint32_t g = 0; g < h_grp_ref.count; g++) {
+        RF_CHECK(h_grp_got.expert[g] == h_grp_ref.expert[g]);
+        RF_CHECK(h_grp_got.members[g][0] == h_grp_ref.members[g][0]);
+        RF_CHECK(h_grp_got.members[g][1] == h_grp_ref.members[g][1]);
+        RF_CHECK(h_grp_got.members[g][2] == h_grp_ref.members[g][2]);
+    }
+
+    /* 3. Fused moe_weighted_sum + rms_norm */
+    enum : uint32_t {
+        LATENT = 768
+    };
+    float *d_picked = random_device((size_t)TOKENS * USED * LATENT, 9320, 1.0f);
+    float *d_nw = random_device(LATENT, 9321, 1.0f);
+    float *d_ro_ref = upload(nullptr, (size_t)TOKENS * LATENT * sizeof(float));
+    float *d_ro_got = upload(nullptr, (size_t)TOKENS * LATENT * sizeof(float));
+    RF_REQUIRE(RF_HIP_CHECK(
+        rf_moe_weighted_sum(d_picked, d_w_ref, USED, LATENT, TOKENS, d_ro_ref, nullptr)));
+    RF_REQUIRE(RF_HIP_CHECK(rf_rms_norm(d_ro_ref, d_nw, TOKENS, LATENT, 1e-5f, d_ro_ref, nullptr)));
+    RF_REQUIRE(RF_HIP_CHECK(rf_nemochonk_moe_weighted_sum_norm(
+        d_picked, d_w_ref, d_nw, USED, LATENT, TOKENS, 1e-5f, d_ro_got, nullptr)));
+    RF_CHECK(same_bytes(d_ro_got, d_ro_ref, (size_t)TOKENS * LATENT * sizeof(float)));
+
+    /* 4. Fused kv_store */
+    enum : uint32_t {
+        DIM = 256,
+        IDX_DIM = 128
+    };
+    float *d_kv = random_device((size_t)TOKENS * 2 * DIM, 9330, 1.0f);
+    float *d_ik = random_device((size_t)TOKENS * IDX_DIM, 9331, 1.0f);
+    float *d_in = random_device(IDX_DIM, 9332, 1.0f);
+    float *d_ib = random_device(IDX_DIM, 9333, 0.1f);
+    uint16_t *d_k_ref = upload(nullptr, (size_t)TOKENS * DIM * sizeof(uint16_t));
+    uint16_t *d_v_ref = upload(nullptr, (size_t)TOKENS * DIM * sizeof(uint16_t));
+    uint16_t *d_i_ref = upload(nullptr, (size_t)TOKENS * IDX_DIM * sizeof(uint16_t));
+    uint16_t *d_k_got = upload(nullptr, (size_t)TOKENS * DIM * sizeof(uint16_t));
+    uint16_t *d_v_got = upload(nullptr, (size_t)TOKENS * DIM * sizeof(uint16_t));
+    uint16_t *d_i_got = upload(nullptr, (size_t)TOKENS * IDX_DIM * sizeof(uint16_t));
+    RF_REQUIRE(RF_HIP_CHECK(rf_to_f16(d_kv, (size_t)2 * DIM, TOKENS, DIM, d_k_ref, DIM, nullptr)));
+    RF_REQUIRE(
+        RF_HIP_CHECK(rf_to_f16(d_kv + DIM, (size_t)2 * DIM, TOKENS, DIM, d_v_ref, DIM, nullptr)));
+    RF_REQUIRE(RF_HIP_CHECK(
+        rf_layer_norm(d_ik, d_in, d_ib, TOKENS, IDX_DIM, 1e-5f, nullptr, d_i_ref, nullptr)));
+    const struct rf_nemochonk_kv_store_args kvs = {.k = d_kv,
+                                                   .v = d_kv + DIM,
+                                                   .idx_k = d_ik,
+                                                   .idx_norm = d_in,
+                                                   .idx_bias = d_ib,
+                                                   .k_dst = d_k_got,
+                                                   .v_dst = d_v_got,
+                                                   .idx_dst = d_i_got,
+                                                   .dim = DIM,
+                                                   .idx_dim = IDX_DIM,
+                                                   .tokens = TOKENS,
+                                                   .norm_eps = 1e-5f};
+    RF_REQUIRE(RF_HIP_CHECK(rf_nemochonk_kv_store(&kvs, nullptr)));
+    RF_CHECK(same_bytes(d_k_got, d_k_ref, (size_t)TOKENS * DIM * sizeof(uint16_t)));
+    RF_CHECK(same_bytes(d_v_got, d_v_ref, (size_t)TOKENS * DIM * sizeof(uint16_t)));
+    RF_CHECK(same_bytes(d_i_got, d_i_ref, (size_t)TOKENS * IDX_DIM * sizeof(uint16_t)));
+
+    release(d_i_got);
+    release(d_v_got);
+    release(d_k_got);
+    release(d_i_ref);
+    release(d_v_ref);
+    release(d_k_ref);
+    release(d_ib);
+    release(d_in);
+    release(d_ik);
+    release(d_kv);
+    release(d_ro_got);
+    release(d_ro_ref);
+    release(d_nw);
+    release(d_picked);
+    release(d_grp_got);
+    release(d_grp_ref);
+    release(d_w_got);
+    release(d_w_ref);
+    release(d_ids_got);
+    release(d_ids_ref);
+    release(d_pr_got);
+    release(d_pr_ref);
+    release(d_rbias);
+    release(d_rlog);
 }
