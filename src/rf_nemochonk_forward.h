@@ -58,6 +58,9 @@ struct rf_nemochonk_forward_options {
     /* Use the RaBitQ 1+2-bit Walsh-Hadamard pre-ReLU^2 screen on routed MXFP4 up_exps during
      * decode and speculative verify (T = 1..RF_BATCH_MAX) when built on model load. */
     bool up_screen;
+    /* Use on-load 3.50-bpw asymmetric Q3_A copies of GDP q, k, v, gate during decode and
+     * speculative verify (T = 1..RF_NEMOCHONK_BATCH_MAX) when built on model load. */
+    bool gdp_q3;
     /* Independent conversations (each its KV caches, states and snapshots); 0 means 1.
      * Weights, scratch and stream are shared. */
     uint32_t sequences;

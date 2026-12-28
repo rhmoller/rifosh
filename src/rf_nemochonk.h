@@ -87,10 +87,14 @@ struct rf_nemochonk_layer {
     struct rf_weight gate;  /* HIDDEN -> SSM_INNER */
     struct rf_weight alpha; /* HIDDEN -> SSM_HEADS */
     struct rf_weight beta;  /* HIDDEN -> SSM_STEPS x SSM_HEADS */
-    const float *ssm_conv;  /* SSM_CHANNELS x 4 (tap fastest) */
-    const float *ssm_a;     /* SSM_HEADS */
-    const float *ssm_dt;    /* SSM_HEADS */
-    const float *ssm_norm;  /* SSM_INNER */
+    const uint8_t *q3_q;    /* 3.50-bpw Q3_A copy of q, k, v, gate for decode/verify (or null) */
+    const uint8_t *q3_k;
+    const uint8_t *q3_v;
+    const uint8_t *q3_gate;
+    const float *ssm_conv; /* SSM_CHANNELS x 4 (tap fastest) */
+    const float *ssm_a;    /* SSM_HEADS */
+    const float *ssm_dt;   /* SSM_HEADS */
+    const float *ssm_norm; /* SSM_INNER */
 
     /* MQA's indexer (DSA): loaded and checked, not used yet (dense attention) */
     struct rf_weight index_q, index_k, index_proj;
@@ -151,13 +155,15 @@ struct rf_nemochonk_model {
     struct rf_weight output;       /* Q8_0 / Q6_K / Q4_K, HIDDEN -> VOCAB */
     void *screen_device;           /* RaBitQ rotated LM-head screen table (null if unsupported) */
     struct rf_nemochonk_screen screen;
-    bool has_screen;
     void *sign_device; /* 1,536-col 1-bit sign shortlist on output (shared by MTP and DFlash2) */
     struct rf_nemochonk_sign_head sign_head;
-    bool has_sign_head;
     void *col_device;       /* column-major Q8_0 dense_down + down_shexp across layers */
     void *up_screen_device; /* RaBitQ 1+2-bit up_exps screen tables across MoE layers */
+    void *gdp_q3_device;    /* 3.50-bpw Q3_A copies of GDP q, k, v, gate across GDP layers */
+    bool has_screen;
+    bool has_sign_head;
     bool has_up_screen;
+    bool has_gdp_q3;
     struct rf_nemochonk_layer layers[RF_NEMOCHONK_LAYERS];
     struct rf_nemochonk_mtp *mtp;       /* rf_nemochonk_load_drafter's (MTP GGUF), or null */
     struct rf_nemochonk_dflash *dflash; /* rf_nemochonk_load_drafter's (DFlash2), or null */

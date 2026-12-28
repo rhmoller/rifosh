@@ -3806,3 +3806,176 @@ RF_TEST(wide_moe_group_up_screen_and_down_paired_are_bit_invariant_at_t16)
     release(d_down_raw);
     release(d_up_raw);
 }
+
+static long q3a_clamp_round(float v, float scale, long hi)
+{
+    if (scale <= 0.0f) {
+        return 0L;
+    }
+    const long r = lrintf(v / scale);
+    if (r < 0L) {
+        return 0L;
+    }
+    return r > hi ? hi : r;
+}
+
+static void q3a_sub_range(const float *sub, float *sc_out, float *mn_out)
+{
+    float lo = 0.0f;
+    float hi = 0.0f;
+    for (uint32_t i = 0; i < 32; i++) {
+        if (sub[i] < lo) {
+            lo = sub[i];
+        }
+        if (sub[i] > hi) {
+            hi = sub[i];
+        }
+    }
+    *sc_out = (hi - lo) * (1.0f / 7.0f);
+    *mn_out = -lo;
+}
+
+static void q3a_ref_quant_256(float v[256])
+{
+    float sc[8];
+    float mn[8];
+    float max_sc = 0.0f;
+    float max_mn = 0.0f;
+    for (uint32_t sb = 0; sb < 8; sb++) {
+        q3a_sub_range(v + (size_t)sb * 32u, &sc[sb], &mn[sb]);
+        max_sc = fmaxf(max_sc, sc[sb]);
+        max_mn = fmaxf(max_mn, mn[sb]);
+    }
+    const float d = rf_half_to_float(rf_float_to_half(max_sc * (1.0f / 63.0f)));
+    const float dmin = rf_half_to_float(rf_float_to_half(max_mn * (1.0f / 63.0f)));
+    for (uint32_t sb = 0; sb < 8; sb++) {
+        const long qs = q3a_clamp_round(sc[sb], d, 63L);
+        const long qm = q3a_clamp_round(mn[sb], dmin, 63L);
+        const float eff_s = d * (float)qs;
+        const float eff_m = dmin * (float)qm;
+        for (uint32_t i = 0; i < 32; i++) {
+            const long q = q3a_clamp_round(v[sb * 32u + i] + eff_m, eff_s, 7L);
+            v[sb * 32u + i] = eff_s * (float)q - eff_m;
+        }
+    }
+}
+
+static void check_q3a_source(enum rf_qtype src_type, const uint8_t *d_src, const float *d_x,
+                             uint32_t rows0, uint32_t rows1, uint32_t k)
+{
+    const uint32_t total_rows = rows0 + rows1;
+    const size_t q3_bytes = rf_nemochonk_q3a_bytes(total_rows, k);
+    uint8_t *d_q3 = upload(nullptr, q3_bytes);
+    void *d_scratch = upload(nullptr, rf_nemochonk_q3a_scratch_bytes(RF_NEMOCHONK_BATCH_MAX, k));
+    RF_REQUIRE(RF_HIP_CHECK(rf_nemochonk_q3a_build(src_type, d_src, total_rows, k, d_q3, nullptr)));
+
+    const size_t y_stride = total_rows;
+    const size_t y_bytes = (size_t)RF_NEMOCHONK_BATCH_MAX * y_stride * sizeof(float);
+    float *d_y_t1 = upload(nullptr, y_bytes);
+    float *d_y_batch = upload(nullptr, y_bytes);
+
+    const uint8_t *d_q3_1 = d_q3 + rf_nemochonk_q3a_bytes(rows0, k);
+    for (uint32_t t = 0; t < RF_NEMOCHONK_BATCH_MAX; t++) {
+        const struct rf_nemochonk_q3a_segment segs[2] = {
+            {d_q3, d_y_t1 + (size_t)t * y_stride, y_stride, rows0},
+            {d_q3_1, d_y_t1 + (size_t)t * y_stride + rows0, y_stride, rows1},
+        };
+        RF_REQUIRE(RF_HIP_CHECK(rf_nemochonk_q3a_segments_tokens(segs, 2, k, d_x + (size_t)t * k, k,
+                                                                 1, d_scratch, nullptr)));
+    }
+
+    /* Check Q3_A output matches exact CPU Q3_A quantize+dequantize with f16 x (< 1e-4). */
+    const size_t src_bytes = (size_t)total_rows * rf_qtype_row_bytes(src_type, k);
+    uint8_t *h_src = zalloc(src_bytes);
+    float *h_x = zalloc((size_t)RF_NEMOCHONK_BATCH_MAX * k * sizeof(float));
+    float *h_row = zalloc(k * sizeof(float));
+    float *h_y = zalloc(y_bytes);
+    const bool copied =
+        RF_HIP_CHECK(hipMemcpy(h_src, d_src, src_bytes, hipMemcpyDeviceToHost)) &&
+        RF_HIP_CHECK(hipMemcpy(h_x, d_x, (size_t)RF_NEMOCHONK_BATCH_MAX * k * sizeof(float),
+                               hipMemcpyDeviceToHost)) &&
+        RF_HIP_CHECK(hipMemcpy(h_y, d_y_t1, y_bytes, hipMemcpyDeviceToHost));
+    double err2 = 0.0;
+    double ref2 = 0.0;
+    bool deq_ok = copied;
+    for (uint32_t r = 0; r < total_rows && deq_ok; r++) {
+        deq_ok = rf_dequantize_row(src_type, h_src, r, k, h_row);
+        for (uint32_t b = 0; b < k / 256u; b++) {
+            q3a_ref_quant_256(h_row + (size_t)b * 256u);
+        }
+        double dot = 0.0;
+        for (uint32_t j = 0; j < k; j++) {
+            const float xh = rf_half_to_float(rf_float_to_half(h_x[j]));
+            dot += (double)h_row[j] * (double)xh;
+        }
+        const double diff = (double)h_y[r] - dot;
+        err2 += diff * diff;
+        ref2 += dot * dot;
+    }
+    free(h_y);
+    free(h_row);
+    free(h_x);
+    free(h_src);
+    RF_REQUIRE(deq_ok);
+    const double rel_rms = sqrt(err2 / (ref2 + 1e-12));
+    RF_CHECK(rel_rms < 1e-4);
+
+    /* Check 0-ULP bit-invariance across T = 1..8 and wide T = 12, 16. */
+    const uint32_t counts[] = {1, 2, 3, 4, 5, 6, 7, 8, 12, RF_NEMOCHONK_BATCH_MAX};
+    for (size_t ci = 0; ci < sizeof counts / sizeof counts[0]; ci++) {
+        const uint32_t n = counts[ci];
+        const struct rf_nemochonk_q3a_segment segs[2] = {
+            {d_q3, d_y_batch, y_stride, rows0},
+            {d_q3_1, d_y_batch + rows0, y_stride, rows1},
+        };
+        RF_REQUIRE(RF_HIP_CHECK(
+            rf_nemochonk_q3a_segments_tokens(segs, 2, k, d_x, k, n, d_scratch, nullptr)));
+        RF_CHECK(same_bytes(d_y_batch, d_y_t1, (size_t)n * y_stride * sizeof(float)));
+    }
+
+    release(d_y_batch);
+    release(d_y_t1);
+    release(d_scratch);
+    release(d_q3);
+}
+
+RF_TEST(q3a_build_and_segments_match_reference_and_are_bit_invariant)
+{
+    require_gpu();
+    enum : uint32_t {
+        ROWS0 = 73,
+        ROWS1 = 61,
+        TOTAL = ROWS0 + ROWS1,
+        K = 768
+    };
+    float *d_x = random_device((size_t)RF_NEMOCHONK_BATCH_MAX * K, 9101, 1.0f);
+    uint8_t *d_q4 = random_q4_k(TOTAL, K, 9102);
+    uint8_t *d_q8 = random_q8_0(TOTAL, K, 9103);
+
+    check_q3a_source(RF_Q4_K, d_q4, d_x, ROWS0, ROWS1, K);
+    check_q3a_source(RF_Q8_0, d_q8, d_x, ROWS0, ROWS1, K);
+
+    uint8_t *d_q3 = upload(nullptr, rf_nemochonk_q3a_bytes(TOTAL, K));
+    void *d_scratch = upload(nullptr, rf_nemochonk_q3a_scratch_bytes(RF_NEMOCHONK_BATCH_MAX, K));
+    float *d_y = upload(nullptr, (size_t)TOTAL * sizeof(float));
+    const struct rf_nemochonk_q3a_segment good = {d_q3, d_y, TOTAL, TOTAL};
+
+    expect_invalid(rf_nemochonk_q3a_build(RF_Q6_K, d_q4, TOTAL, K, d_q3, nullptr));
+    expect_invalid(rf_nemochonk_q3a_build(RF_Q4_K, d_q4, TOTAL, 128, d_q3, nullptr));
+    expect_invalid(rf_nemochonk_q3a_build(RF_Q4_K, nullptr, TOTAL, K, d_q3, nullptr));
+    expect_invalid(rf_nemochonk_q3a_segments_tokens(&good, 0, K, d_x, K, 1, d_scratch, nullptr));
+    expect_invalid(rf_nemochonk_q3a_segments_tokens(&good, RF_NEMOCHONK_Q3A_SEGMENTS_MAX + 1u, K,
+                                                    d_x, K, 1, d_scratch, nullptr));
+    expect_invalid(rf_nemochonk_q3a_segments_tokens(&good, 1, K, d_x, K, 0, d_scratch, nullptr));
+    expect_invalid(rf_nemochonk_q3a_segments_tokens(
+        &good, 1, K, d_x, K, RF_NEMOCHONK_BATCH_MAX + 1u, d_scratch, nullptr));
+    expect_invalid(
+        rf_nemochonk_q3a_segments_tokens(&good, 1, 128, d_x, 128, 1, d_scratch, nullptr));
+
+    release(d_y);
+    release(d_scratch);
+    release(d_q3);
+    release(d_q8);
+    release(d_q4);
+    release(d_x);
+}

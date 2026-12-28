@@ -622,6 +622,103 @@ static void build_up_screen(const struct rf_loader *l, struct rf_nemochonk_model
     m->has_up_screen = true;
 }
 
+static bool gdp_q3_eligible(const struct rf_nemochonk_layer *y)
+{
+    if (y->attention) {
+        return false;
+    }
+    const struct rf_weight *ws[4] = {&y->q, &y->k, &y->v, &y->gate};
+    for (unsigned i = 0; i < 4; i++) {
+        if ((ws[i]->type != RF_Q4_K && ws[i]->type != RF_Q8_0) || ws[i]->k != RF_NEMOCHONK_HIDDEN ||
+            ws[i]->rows == 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void build_gdp_q3(const struct rf_loader *l, struct rf_nemochonk_model *m)
+{
+    if (!l->ok) {
+        return;
+    }
+    const size_t align_mask = 255u;
+    const size_t q_bytes =
+        (rf_nemochonk_q3a_bytes(RF_NEMOCHONK_SSM_Q, RF_NEMOCHONK_HIDDEN) + align_mask) &
+        ~align_mask;
+    const size_t k_bytes =
+        (rf_nemochonk_q3a_bytes(RF_NEMOCHONK_SSM_K, RF_NEMOCHONK_HIDDEN) + align_mask) &
+        ~align_mask;
+    const size_t v_bytes =
+        (rf_nemochonk_q3a_bytes(RF_NEMOCHONK_SSM_V, RF_NEMOCHONK_HIDDEN) + align_mask) &
+        ~align_mask;
+    const size_t g_bytes =
+        (rf_nemochonk_q3a_bytes(RF_NEMOCHONK_SSM_INNER, RF_NEMOCHONK_HIDDEN) + align_mask) &
+        ~align_mask;
+    const size_t layer_bytes = q_bytes + k_bytes + v_bytes + g_bytes;
+
+    size_t total = 0;
+    for (uint32_t i = 0; i < RF_NEMOCHONK_LAYERS; i++) {
+        if (gdp_q3_eligible(&m->layers[i])) {
+            total += layer_bytes;
+        }
+    }
+    if (total == 0) {
+        return;
+    }
+    size_t free_mem = 0;
+    size_t total_mem = 0;
+    const size_t headroom = (size_t)4u << 30;
+    if (!RF_HIP_CHECK(hipMemGetInfo(&free_mem, &total_mem)) || free_mem < total + headroom) {
+        return;
+    }
+    void *buf = nullptr;
+    if (!RF_HIP_CHECK(hipMalloc(&buf, total))) {
+        return;
+    }
+    size_t off = 0;
+    bool ok = true;
+    for (uint32_t i = 0; i < RF_NEMOCHONK_LAYERS && ok; i++) {
+        struct rf_nemochonk_layer *y = &m->layers[i];
+        if (!gdp_q3_eligible(y)) {
+            continue;
+        }
+        uint8_t *base = (uint8_t *)buf + off;
+        uint8_t *dq = base;
+        uint8_t *dk = dq + q_bytes;
+        uint8_t *dv = dk + k_bytes;
+        uint8_t *dg = dv + v_bytes;
+        ok = RF_HIP_CHECK(
+                 rf_nemochonk_q3a_build(y->q.type, y->q.data, y->q.rows, y->q.k, dq, nullptr)) &&
+             RF_HIP_CHECK(
+                 rf_nemochonk_q3a_build(y->k.type, y->k.data, y->k.rows, y->k.k, dk, nullptr)) &&
+             RF_HIP_CHECK(
+                 rf_nemochonk_q3a_build(y->v.type, y->v.data, y->v.rows, y->v.k, dv, nullptr)) &&
+             RF_HIP_CHECK(rf_nemochonk_q3a_build(y->gate.type, y->gate.data, y->gate.rows,
+                                                 y->gate.k, dg, nullptr));
+        if (ok) {
+            y->q3_q = dq;
+            y->q3_k = dk;
+            y->q3_v = dv;
+            y->q3_gate = dg;
+        }
+        off += layer_bytes;
+    }
+    ok = ok && RF_HIP_CHECK(hipDeviceSynchronize());
+    if (!ok) {
+        for (uint32_t i = 0; i < RF_NEMOCHONK_LAYERS; i++) {
+            m->layers[i].q3_q = nullptr;
+            m->layers[i].q3_k = nullptr;
+            m->layers[i].q3_v = nullptr;
+            m->layers[i].q3_gate = nullptr;
+        }
+        (void)RF_HIP_CHECK(hipFree(buf));
+        return;
+    }
+    m->gdp_q3_device = buf;
+    m->has_gdp_q3 = true;
+}
+
 static void build_mtp_up_screen(const struct rf_loader *l, struct rf_nemochonk_mtp *d)
 {
     if (!l->ok || !up_screen_eligible(&d->layer)) {
@@ -778,6 +875,7 @@ bool rf_nemochonk_load(const char *path, struct rf_nemochonk_model **out, char *
         build_col_down(&l, m->layers, RF_NEMOCHONK_LAYERS, &m->col_device);
         repack_down_exps(&l, m->layers, RF_NEMOCHONK_LAYERS);
         build_up_screen(&l, m);
+        build_gdp_q3(&l, m);
     }
     m->device = l.device;
     if (!l.ok) {
@@ -796,6 +894,9 @@ void rf_nemochonk_free(struct rf_nemochonk_model *model)
     free_mtp(model);
     rf_nemochonk_dflash_free(model->dflash);
     model->dflash = nullptr;
+    if (model->gdp_q3_device != nullptr) {
+        (void)RF_HIP_CHECK(hipFree(model->gdp_q3_device));
+    }
     if (model->up_screen_device != nullptr) {
         (void)RF_HIP_CHECK(hipFree(model->up_screen_device));
     }

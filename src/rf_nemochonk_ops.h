@@ -734,6 +734,51 @@ rf_nemochonk_moe_up_screened_grouped(const struct rf_nemochonk_up_screen_args *a
 rf_nemochonk_moe_up_screened_wide(const struct rf_nemochonk_up_screen_args *args,
                                   const struct rf_nemochonk_moe_groups *groups, hipStream_t stream);
 
+/*
+ * Role-aware 3.50-bpw asymmetric Q3_A quantization for GDP input projections (q, k, v, gate).
+ * 112 bytes per 256-weight super-block (same 16-byte 6-bit scale+min header as Q4_K + 8 x 12 B
+ * packed 3-bit weights). Matvec converts x once per launch to half2 + per-sub-block sums and
+ * runs identical v_dot2_f32_f16 + fmaf ops per token (0-ULP bit-invariant across T = 1..16).
+ */
+enum {
+    RF_NEMOCHONK_Q3A_SEGMENTS_MAX = 4,
+    RF_NEMOCHONK_Q3A_CHUNK_MAX = 8,
+    RF_NEMOCHONK_Q3A_BLOCK_WEIGHTS = 256,
+    RF_NEMOCHONK_Q3A_BLOCK_BYTES = 112,
+};
+
+struct rf_nemochonk_q3a_segment {
+    const uint8_t *weights;
+    float *y;
+    size_t y_stride;
+    uint32_t rows;
+};
+
+static inline size_t rf_nemochonk_q3a_bytes(uint32_t rows, uint32_t k)
+{
+    const size_t r = rows;
+    const size_t blocks = k / RF_NEMOCHONK_Q3A_BLOCK_WEIGHTS;
+    return r * blocks * RF_NEMOCHONK_Q3A_BLOCK_BYTES;
+}
+
+static inline size_t rf_nemochonk_q3a_scratch_bytes(uint32_t max_tokens, uint32_t k)
+{
+    const size_t m = max_tokens;
+    const size_t align_mask = 255u;
+    const size_t xh_bytes = (m * (k / 2u) * 4u + align_mask) & ~align_mask;
+    const size_t xsum_bytes = (m * (k / 32u) * sizeof(float) + align_mask) & ~align_mask;
+    return xh_bytes + xsum_bytes;
+}
+
+[[nodiscard]] hipError_t rf_nemochonk_q3a_build(enum rf_qtype src_type, const uint8_t *src,
+                                                uint32_t rows, uint32_t k, uint8_t *dst,
+                                                hipStream_t stream);
+
+[[nodiscard]] hipError_t
+rf_nemochonk_q3a_segments_tokens(const struct rf_nemochonk_q3a_segment *segments,
+                                 uint32_t n_segments, uint32_t k, const float *x, size_t x_stride,
+                                 uint32_t n_tokens, void *scratch, hipStream_t stream);
+
 #ifdef __cplusplus
 }
 #endif

@@ -123,6 +123,7 @@ struct scratch {
     int32_t *argmax;         /* RF_BATCH_MAX */
     void *screen_scratch;    /* RaBitQ LM-head screen scratch (when m->has_screen) */
     void *up_screen_scratch; /* RaBitQ routed up_exps screen scratch (when o.up_screen) */
+    void *q3a_scratch;       /* Q3_A half2 x + xsum scratch (when o.gdp_q3) */
     void *delta_wy_scratch;  /* WY-WMMA GDP prefill scratch (~13.3 MiB when tokens > 8) */
     float *col_partial;      /* ColGemv partial sums (RF_BATCH_MAX x 32 x HIDDEN) */
     /* the drafter's: its input, (embedding, hidden state) normed side by side (2 HIDDEN); its
@@ -474,15 +475,32 @@ static void gdp(struct rf_nemochonk_forward *f, const struct rf_nemochonk_layer 
 {
     struct scratch *s = &f->s;
     const uint32_t channels = RF_NEMOCHONK_SSM_CHANNELS;
-    const struct output outs[] = {
-        {&y->q, s->qkv, channels},
-        {&y->k, s->qkv + RF_NEMOCHONK_SSM_Q, channels},
-        {&y->v, s->qkv + RF_NEMOCHONK_SSM_Q + RF_NEMOCHONK_SSM_K, channels},
-        {&y->alpha, s->gates, SSM_GATES},
-        {&y->beta, s->gates + SSM_ALPHA, SSM_GATES},
-        {&y->gate, s->gate, RF_NEMOCHONK_SSM_INNER},
-    };
-    products(f, s->x, outs, sizeof outs / sizeof outs[0]);
+    if (f->o.gdp_q3 && !f->o.llama_rounding && f->n <= RF_NEMOCHONK_BATCH_MAX &&
+        y->q3_q != nullptr && s->q3a_scratch != nullptr) {
+        const struct rf_nemochonk_q3a_segment q3_segs[4] = {
+            {y->q3_q, s->qkv, channels, y->q.rows},
+            {y->q3_k, s->qkv + RF_NEMOCHONK_SSM_Q, channels, y->k.rows},
+            {y->q3_v, s->qkv + RF_NEMOCHONK_SSM_Q + RF_NEMOCHONK_SSM_K, channels, y->v.rows},
+            {y->q3_gate, s->gate, RF_NEMOCHONK_SSM_INNER, y->gate.rows},
+        };
+        LAUNCH(f, rf_nemochonk_q3a_segments_tokens(q3_segs, 4, HIDDEN, s->x, HIDDEN, f->n,
+                                                   s->q3a_scratch, f->stream));
+        const struct output ab_outs[] = {
+            {&y->alpha, s->gates, SSM_GATES},
+            {&y->beta, s->gates + SSM_ALPHA, SSM_GATES},
+        };
+        products(f, s->x, ab_outs, sizeof ab_outs / sizeof ab_outs[0]);
+    } else {
+        const struct output outs[] = {
+            {&y->q, s->qkv, channels},
+            {&y->k, s->qkv + RF_NEMOCHONK_SSM_Q, channels},
+            {&y->v, s->qkv + RF_NEMOCHONK_SSM_Q + RF_NEMOCHONK_SSM_K, channels},
+            {&y->alpha, s->gates, SSM_GATES},
+            {&y->beta, s->gates + SSM_ALPHA, SSM_GATES},
+            {&y->gate, s->gate, RF_NEMOCHONK_SSM_INNER},
+        };
+        products(f, s->x, outs, sizeof outs / sizeof outs[0]);
+    }
     if (f->tree != nullptr) {
         LAUNCH(f, rf_nemochonk_conv_tree(s->qkv, y->ssm_conv, ring(f, st->conv), channels, f->n,
                                          f->tree, s->mixed, f->stream));
@@ -3371,6 +3389,9 @@ static void lay_out_scratch(struct rf_nemochonk_forward *f, struct carve *c)
                                     rf_nemochonk_up_screen_scratch_bytes(RF_NEMOCHONK_MOE_MAX_PICKS,
                                                                          RF_NEMOCHONK_EXPERT_FF),
                                     1);
+    }
+    if (f->o.gdp_q3 && f->m->has_gdp_q3) {
+        s->q3a_scratch = take(c, rf_nemochonk_q3a_scratch_bytes(RF_NEMOCHONK_BATCH_MAX, HIDDEN), 1);
     }
     if (tokens > RF_BATCH_MAX && !f->o.llama_rounding) {
         s->delta_wy_scratch =
