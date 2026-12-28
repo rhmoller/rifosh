@@ -2992,6 +2992,112 @@ RF_TEST(col_gemv_sparse_matches_dense_and_is_batch_invariant)
     check_col_gemv_type(RF_Q8_0, d_q8, d_lat, d_x, d_routed, d_streams, d_mix, d_write, 1e-5);
     check_col_gemv_type(RF_Q4_K, d_q4, d_lat, d_x, d_routed, d_streams, d_mix, d_write, 5e-3);
 
+    /* Lossless native ColQ4K (exact Q4_K math, < 1e-5 vs dense Q4_K, 0-ULP batch invariant). */
+    void *d_c4_buf = upload(nullptr, rf_nemochonk_col_q4k_bytes(ROWS, K));
+    float *d_c4_scratch = upload(nullptr, rf_nemochonk_col_q8_scratch_bytes(ROWS));
+    float *d_c4_got = upload(nullptr, (size_t)RF_BATCH_MAX * ROWS * sizeof(float));
+    float *d_c4_want = upload(nullptr, (size_t)RF_BATCH_MAX * ROWS * sizeof(float));
+    float *d_c4_t1 = upload(nullptr, (size_t)RF_BATCH_MAX * ROWS * sizeof(float));
+    float *d_c4_s_got = upload(nullptr, (size_t)RF_BATCH_MAX * ROWS * STREAMS * sizeof(float));
+    float *d_c4_s_want = upload(nullptr, (size_t)RF_BATCH_MAX * ROWS * STREAMS * sizeof(float));
+    float *d_c4_s_t1 = upload(nullptr, (size_t)RF_BATCH_MAX * ROWS * STREAMS * sizeof(float));
+    float *d_c4_extra = upload(nullptr, (size_t)RF_BATCH_MAX * ROWS * sizeof(float));
+    struct rf_nemochonk_col_q4k col4 = {0};
+    RF_REQUIRE(RF_HIP_CHECK(rf_nemochonk_col_q4k_build(d_q4, ROWS, K, d_c4_buf, &col4, nullptr)));
+    for (uint32_t t = 0; t < RF_BATCH_MAX; t++) {
+        RF_REQUIRE(RF_HIP_CHECK(rf_nemochonk_col_gemv_q4k(&col4, d_x + (size_t)t * K, 1,
+                                                          d_c4_scratch, nullptr, nullptr, nullptr,
+                                                          d_c4_t1 + (size_t)t * ROWS, nullptr)));
+        const size_t s_one = (size_t)ROWS * STREAMS * sizeof(float);
+        RF_REQUIRE(RF_HIP_CHECK(hipMemcpy(d_c4_s_t1 + (size_t)t * ROWS * STREAMS,
+                                          d_streams + (size_t)t * ROWS * STREAMS, s_one,
+                                          hipMemcpyDeviceToDevice)));
+        const struct rf_nemochonk_col_q4k_moe_tail_args t1_tail = {
+            .down = &col4,
+            .shared_x = d_x + (size_t)t * K,
+            .latent_w = d_lat,
+            .routed_x = d_routed + (size_t)t * LAT_K,
+            .latent_k = LAT_K,
+            .tokens = 1,
+            .scratch = d_c4_scratch,
+            .streams = d_c4_s_t1 + (size_t)t * ROWS * STREAMS,
+            .hc_mix = d_mix,
+            .hc_write = d_write,
+        };
+        RF_REQUIRE(RF_HIP_CHECK(rf_nemochonk_col_gemv_q4k_moe_tail(&t1_tail, nullptr)));
+    }
+    const uint32_t c4_counts[] = {1, 2, 3, 4, 5, RF_BATCH_MAX};
+    for (size_t ci = 0; ci < sizeof c4_counts / sizeof c4_counts[0]; ci++) {
+        const uint32_t tokens = c4_counts[ci];
+        const size_t n_el = (size_t)tokens * ROWS;
+        const size_t bytes = n_el * sizeof(float);
+        const size_t sbytes = (size_t)tokens * ROWS * STREAMS * sizeof(float);
+        RF_REQUIRE(RF_HIP_CHECK(rf_nemochonk_col_gemv_q4k(&col4, d_x, tokens, d_c4_scratch, nullptr,
+                                                          nullptr, nullptr, d_c4_got, nullptr)));
+        RF_CHECK(same_bytes(d_c4_got, d_c4_t1, bytes));
+        const struct rf_q4_k_segment seg = {
+            .weights = d_q4, .x = d_x, .y = d_c4_want, .rows = ROWS, .y_stride = ROWS};
+        RF_REQUIRE(RF_HIP_CHECK(rf_matvec_q4_k_segments_tokens(&seg, 1, K, tokens, nullptr)));
+        check_col_close(d_c4_got, d_c4_want, n_el, 1e-5, true, RF_Q4_K, tokens);
+
+        RF_REQUIRE(RF_HIP_CHECK(hipMemcpy(d_c4_s_got, d_streams, sbytes, hipMemcpyDeviceToDevice)));
+        RF_REQUIRE(
+            RF_HIP_CHECK(hipMemcpy(d_c4_s_want, d_streams, sbytes, hipMemcpyDeviceToDevice)));
+        RF_REQUIRE(RF_HIP_CHECK(rf_nemochonk_col_gemv_q4k(
+            &col4, d_x, tokens, d_c4_scratch, d_c4_s_got, d_mix, d_write, nullptr, nullptr)));
+        RF_REQUIRE(RF_HIP_CHECK(
+            rf_nemochonk_hc_write(d_c4_s_want, d_mix, d_write, d_c4_got, tokens * ROWS, nullptr)));
+        RF_CHECK(same_bytes(d_c4_s_got, d_c4_s_want, sbytes));
+
+        RF_REQUIRE(RF_HIP_CHECK(hipMemcpy(d_c4_s_got, d_streams, sbytes, hipMemcpyDeviceToDevice)));
+        const struct rf_nemochonk_col_q4k_moe_tail_args tail_hc = {
+            .down = &col4,
+            .shared_x = d_x,
+            .latent_w = d_lat,
+            .routed_x = d_routed,
+            .latent_k = LAT_K,
+            .tokens = tokens,
+            .scratch = d_c4_scratch,
+            .streams = d_c4_s_got,
+            .hc_mix = d_mix,
+            .hc_write = d_write,
+        };
+        RF_REQUIRE(RF_HIP_CHECK(rf_nemochonk_col_gemv_q4k_moe_tail(&tail_hc, nullptr)));
+        RF_CHECK(same_bytes(d_c4_s_got, d_c4_s_t1, sbytes));
+
+        const struct rf_nemochonk_col_q4k_moe_tail_args tail_out = {
+            .down = &col4,
+            .shared_x = d_x,
+            .latent_w = d_lat,
+            .routed_x = d_routed,
+            .latent_k = LAT_K,
+            .tokens = tokens,
+            .scratch = d_c4_scratch,
+            .out = d_c4_extra,
+        };
+        RF_REQUIRE(RF_HIP_CHECK(rf_nemochonk_col_gemv_q4k_moe_tail(&tail_out, nullptr)));
+        RF_REQUIRE(RF_HIP_CHECK(rf_matvec_q8_0_tokens(d_lat, ROWS, LAT_K, d_routed, LAT_K,
+                                                      d_c4_want, ROWS, tokens, nullptr)));
+        RF_REQUIRE(RF_HIP_CHECK(rf_add(d_c4_got, d_c4_want, tokens * ROWS, d_c4_want, nullptr)));
+        check_col_close(d_c4_extra, d_c4_want, n_el, 1e-4, false, RF_Q4_K, tokens);
+    }
+    expect_invalid(rf_nemochonk_col_q4k_build(d_q4, ROWS, 128, d_c4_buf, &col4, nullptr));
+    expect_invalid(rf_nemochonk_col_q4k_build(d_q4, 306, K, d_c4_buf, &col4, nullptr));
+    expect_invalid(rf_nemochonk_col_gemv_q4k(&col4, d_x, 0, d_c4_scratch, nullptr, nullptr, nullptr,
+                                             d_c4_got, nullptr));
+    expect_invalid(rf_nemochonk_col_gemv_q4k(&col4, d_x, 1, d_c4_scratch, d_c4_s_got, d_mix,
+                                             d_write, d_c4_got, nullptr));
+    expect_invalid(rf_nemochonk_col_gemv_q4k_moe_tail(nullptr, nullptr));
+    release(d_c4_extra);
+    release(d_c4_s_t1);
+    release(d_c4_s_want);
+    release(d_c4_s_got);
+    release(d_c4_t1);
+    release(d_c4_want);
+    release(d_c4_got);
+    release(d_c4_scratch);
+    release(d_c4_buf);
+
     release(d_lat);
     release(d_q4);
     release(d_q8);

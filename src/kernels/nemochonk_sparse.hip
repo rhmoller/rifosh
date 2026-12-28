@@ -20,6 +20,7 @@ namespace
 {
 
 constexpr unsigned col_slots = 32;
+constexpr unsigned col4_slots = 16;
 constexpr unsigned col_rows_per_thread = 4;
 constexpr unsigned col_threads = 64;
 constexpr unsigned col_rows_per_block = col_threads * col_rows_per_thread; // 256
@@ -215,8 +216,9 @@ __global__ __launch_bounds__(col_threads) void col_gemv_partial_kernel(
     }
 }
 
-// Reduces the 32 slots in fixed binary-tree order (bit-identical across T), optionally fusing
-// hc_write directly into `streams`.
+// Reduces the Slots partials in fixed binary-tree order (bit-identical across T), optionally
+// fusing hc_write directly into `streams`.
+template <unsigned Slots>
 __global__ __launch_bounds__(reduce_threads) void col_gemv_reduce_kernel(
     const float *__restrict__ partial, uint32_t rows, float *__restrict__ streams,
     const uint16_t *__restrict__ hc_mix, const float *__restrict__ hc_write,
@@ -228,14 +230,14 @@ __global__ __launch_bounds__(reduce_threads) void col_gemv_reduce_kernel(
         return;
     }
     const size_t n = rows;
-    const float *p = partial + static_cast<size_t>(t) * col_slots * n + row;
-    float v[col_slots];
+    const float *p = partial + static_cast<size_t>(t) * Slots * n + row;
+    float v[Slots];
 #pragma unroll
-    for (unsigned i = 0; i < col_slots; i++) {
+    for (unsigned i = 0; i < Slots; i++) {
         v[i] = p[static_cast<size_t>(i) * n];
     }
 #pragma unroll
-    for (unsigned o = 16; o > 0; o >>= 1) {
+    for (unsigned o = Slots / 2U; o > 0; o >>= 1) {
 #pragma unroll
         for (unsigned i = 0; i < o; i++) {
             v[i] = v[i] + v[i + o];
@@ -257,10 +259,9 @@ __device__ __forceinline__ float reduce8(float acc)
     return acc;
 }
 
-// Fuses the 32-slot reduction of down_shexp's sparse partial sums with Q8_0 latent_up * routed_x
-// and optional hc_write directly into streams (or out for MTP). Uses 8 lanes per row so each lane
-// reduces 4 partial slots + 1/8 of each Q8_0 latent_up block.
-template <unsigned T>
+// Fuses the Slots-slot reduction of down_shexp's sparse partial sums with Q8_0 latent_up *
+// routed_x and optional hc_write directly into streams (or out for MTP). Uses 8 lanes per row.
+template <unsigned T, unsigned Slots>
 __global__ __launch_bounds__(reduce_threads) void col_moe_tail_kernel(
     const float *__restrict__ partial, const uint8_t *__restrict__ latent_w,
     const float *__restrict__ routed_x, uint32_t rows, uint32_t latent_k,
@@ -299,13 +300,18 @@ __global__ __launch_bounds__(reduce_threads) void col_moe_tail_kernel(
 
 #pragma unroll
     for (unsigned t = 0; t < T; t++) {
-        const float *p = partial + static_cast<size_t>(t) * col_slots * n + row;
-        // Pair slots (sub, sub+8, sub+16, sub+24) in exact binary-tree order matching
-        // reduce_kernel.
-        const float s0 = p[static_cast<size_t>(sub) * n] + p[static_cast<size_t>(sub + 16U) * n];
-        const float s1 =
-            p[static_cast<size_t>(sub + 8U) * n] + p[static_cast<size_t>(sub + 24U) * n];
-        const float sd = reduce8(s0 + s1);
+        const float *p = partial + static_cast<size_t>(t) * Slots * n + row;
+        float lane_sum;
+        if constexpr (Slots == 16U) {
+            lane_sum = p[static_cast<size_t>(sub) * n] + p[static_cast<size_t>(sub + 8U) * n];
+        } else {
+            const float s0 =
+                p[static_cast<size_t>(sub) * n] + p[static_cast<size_t>(sub + 16U) * n];
+            const float s1 =
+                p[static_cast<size_t>(sub + 8U) * n] + p[static_cast<size_t>(sub + 24U) * n];
+            lane_sum = s0 + s1;
+        }
+        const float sd = reduce8(lane_sum);
         const float s_lat = reduce8(lat_acc[t]);
         if (sub == 0U) {
             const float update = sd + s_lat;
@@ -316,6 +322,322 @@ __global__ __launch_bounds__(reduce_threads) void col_moe_tail_kernel(
                 out[idx] = update;
             }
         }
+    }
+}
+
+// Lossless Q4_K transpose: one thread per (row_pair, 256-col super-block) packs two adjacent rows'
+// 4-bit nibbles into one byte per column and writes SoA super-block headers.
+__global__ __launch_bounds__(256) void build_col_q4k_kernel(const uint8_t *__restrict__ src,
+                                                            uint32_t rows, uint32_t k,
+                                                            uint8_t *__restrict__ qs,
+                                                            uint32_t *__restrict__ hdr)
+{
+    const uint32_t pair = blockIdx.x * 256U + threadIdx.x;
+    const uint32_t r0 = pair * 2U;
+    const uint32_t sb = blockIdx.y;
+    if (r0 >= rows) {
+        return;
+    }
+    const uint32_t sb_per_row = k / rf_q4k::block_weights;
+    const size_t n = rows;
+    const size_t half_n = rows / 2U;
+
+    const uint8_t *b0 = src + (static_cast<size_t>(r0) * sb_per_row + sb) * rf_q4k::block_bytes;
+    const uint8_t *b1 =
+        src + (static_cast<size_t>(r0 + 1U) * sb_per_row + sb) * rf_q4k::block_bytes;
+    const uint4 h0 = *reinterpret_cast<const uint4 *>(b0);
+    const uint4 h1 = *reinterpret_cast<const uint4 *>(b1);
+
+    uint32_t *hsb = hdr + static_cast<size_t>(sb) * 4U * n;
+    hsb[r0] = h0.x;
+    hsb[r0 + 1U] = h1.x;
+    hsb[n + r0] = h0.y;
+    hsb[n + r0 + 1U] = h1.y;
+    hsb[2U * n + r0] = h0.z;
+    hsb[2U * n + r0 + 1U] = h1.z;
+    hsb[3U * n + r0] = h0.w;
+    hsb[3U * n + r0 + 1U] = h1.w;
+
+    const uint32_t col_base = sb * rf_q4k::block_weights;
+    for (uint32_t g = 0; g < 4U; g++) {
+        const uint8_t *q0 = b0 + 16U + static_cast<size_t>(g) * 32U;
+        const uint8_t *q1 = b1 + 16U + static_cast<size_t>(g) * 32U;
+        const uint32_t c_lo = col_base + g * 64U;
+        const uint32_t c_hi = c_lo + 32U;
+        for (uint32_t i = 0; i < 32U; i++) {
+            const uint8_t v0 = q0[i];
+            const uint8_t v1 = q1[i];
+            qs[static_cast<size_t>(c_lo + i) * half_n + pair] =
+                static_cast<uint8_t>((v0 & 0x0FU) | ((v1 & 0x0FU) << 4));
+            qs[static_cast<size_t>(c_hi + i) * half_n + pair] =
+                static_cast<uint8_t>((static_cast<unsigned>(v0) >> 4U) | (v1 & 0xF0U));
+        }
+    }
+}
+
+template <unsigned T>
+__device__ __forceinline__ unsigned load_x16_mask_sum(const float *__restrict__ x, uint32_t k,
+                                                      uint32_t off, float (&xv)[16][T],
+                                                      float (&xsum)[T])
+{
+#pragma unroll
+    for (unsigned t = 0; t < T; t++) {
+        const auto *xp = reinterpret_cast<const float4 *>(x + static_cast<size_t>(t) * k + off);
+        float s = 0.0f;
+#pragma unroll
+        for (unsigned q = 0; q < 4U; q++) {
+            const float4 v = xp[q];
+            xv[4U * q + 0U][t] = v.x;
+            xv[4U * q + 1U][t] = v.y;
+            xv[4U * q + 2U][t] = v.z;
+            xv[4U * q + 3U][t] = v.w;
+            s += (v.x + v.y) + (v.z + v.w);
+        }
+        xsum[t] += s;
+    }
+    unsigned need = 0U;
+#pragma unroll
+    for (unsigned i = 0; i < 16U; i++) {
+        bool any = false;
+#pragma unroll
+        for (unsigned t = 0; t < T; t++) {
+            any |= xv[i][t] != 0.0f;
+        }
+        need |= any ? (1U << i) : 0U;
+    }
+    return need;
+}
+
+template <unsigned T>
+__device__ __forceinline__ void
+col4_accum_16(const uint8_t *__restrict__ qs, size_t half_n, uint32_t r0_half, uint32_t off,
+              unsigned need, const float (&xv)[16][T], float (&dot)[T][col_rows_per_thread])
+{
+    uint32_t w[16];
+#pragma unroll
+    for (unsigned i = 0; i < 16U; i++) {
+        w[i] = ((need >> i) & 1U) != 0U ? *reinterpret_cast<const uint16_t *>(
+                                              qs + static_cast<size_t>(off + i) * half_n + r0_half)
+                                        : 0U;
+    }
+#pragma unroll
+    for (unsigned i = 0; i < 16U; i++) {
+        if (((need >> i) & 1U) == 0U) {
+            continue;
+        }
+        const uint32_t word = w[i];
+#pragma unroll
+        for (unsigned r = 0; r < col_rows_per_thread; r++) {
+            const float qv = static_cast<float>((word >> (4U * r)) & 0x0FU);
+#pragma unroll
+            for (unsigned t = 0; t < T; t++) {
+                dot[t][r] = fmaf(qv, xv[i][t], dot[t][r]);
+            }
+        }
+    }
+}
+
+template <unsigned T>
+__device__ __forceinline__ void
+col4_accum_4(const uint8_t *__restrict__ qs, size_t half_n, uint32_t r0_half, uint32_t off,
+             unsigned need, const float (&xv)[4][T], float (&dot)[T][col_rows_per_thread])
+{
+    uint32_t w[4];
+#pragma unroll
+    for (unsigned i = 0; i < 4U; i++) {
+        w[i] = ((need >> i) & 1U) != 0U ? *reinterpret_cast<const uint16_t *>(
+                                              qs + static_cast<size_t>(off + i) * half_n + r0_half)
+                                        : 0U;
+    }
+#pragma unroll
+    for (unsigned i = 0; i < 4U; i++) {
+        if (((need >> i) & 1U) == 0U) {
+            continue;
+        }
+        const uint32_t word = w[i];
+#pragma unroll
+        for (unsigned r = 0; r < col_rows_per_thread; r++) {
+            const float qv = static_cast<float>((word >> (4U * r)) & 0x0FU);
+#pragma unroll
+            for (unsigned t = 0; t < T; t++) {
+                dot[t][r] = fmaf(qv, xv[i][t], dot[t][r]);
+            }
+        }
+    }
+}
+
+template <unsigned T>
+__device__ __forceinline__ unsigned
+col4_half_subblock_small(const uint8_t *__restrict__ qs, size_t half_n, uint32_t r0_half,
+                         const float *__restrict__ x, uint32_t k, uint32_t off,
+                         float (&dot)[T][col_rows_per_thread], float (&xsum)[T])
+{
+    float s_half[T] = {};
+    unsigned any_half = 0U;
+#pragma nounroll
+    for (unsigned q = 0; q < 4U; q++) {
+        const uint32_t c = off + 4U * q;
+        float xv[4][T];
+#pragma unroll
+        for (unsigned t = 0; t < T; t++) {
+            const float4 v = *reinterpret_cast<const float4 *>(x + static_cast<size_t>(t) * k + c);
+            xv[0][t] = v.x;
+            xv[1][t] = v.y;
+            xv[2][t] = v.z;
+            xv[3][t] = v.w;
+            s_half[t] += (v.x + v.y) + (v.z + v.w);
+        }
+        unsigned need = 0U;
+#pragma unroll
+        for (unsigned i = 0; i < 4U; i++) {
+            bool any = false;
+#pragma unroll
+            for (unsigned t = 0; t < T; t++) {
+                any |= xv[i][t] != 0.0f;
+            }
+            need |= any ? (1U << i) : 0U;
+        }
+        any_half |= need;
+        if (need != 0U) {
+            col4_accum_4<T>(qs, half_n, r0_half, c, need, xv, dot);
+        }
+    }
+#pragma unroll
+    for (unsigned t = 0; t < T; t++) {
+        xsum[t] += s_half[t];
+    }
+    return any_half;
+}
+
+template <unsigned T>
+__device__ __forceinline__ void
+col4_apply_subblock(uint32_t sub, const uint32_t (&s0)[4], const uint32_t (&s1)[4],
+                    const uint32_t (&s2)[4], const float (&d_r)[4], const float (&dmin_r)[4],
+                    const float (&dot)[T][col_rows_per_thread], const float (&xsum)[T],
+                    float (&acc)[T][col_rows_per_thread])
+{
+#pragma unroll
+    for (unsigned r = 0; r < col_rows_per_thread; r++) {
+        unsigned sc = 0;
+        unsigned mn = 0;
+        rf_q4k::scale_min(sub, s0[r], s1[r], s2[r], sc, mn);
+        const float ds = d_r[r] * static_cast<float>(sc);
+        const float dm = dmin_r[r] * static_cast<float>(mn);
+#pragma unroll
+        for (unsigned t = 0; t < T; t++) {
+            acc[t][r] = fmaf(ds, dot[t][r], acc[t][r]) - dm * xsum[t];
+        }
+    }
+}
+
+// Block (b, slot): rows [256 * b, +256) of slot `slot`'s partial sums across super-blocks
+// sb = slot, slot + 16, ... handles T = 1..RF_BATCH_MAX in a single weight pass (16-col prefetch
+// for T <= 4, 4-col chunks for T = 5..8 so VGPRs stay low with 0 scratch and 0-ULP T=1 parity).
+template <unsigned T>
+__global__ __launch_bounds__(col_threads) void col_q4k_partial_kernel(
+    const uint8_t *__restrict__ qs, const uint32_t *__restrict__ hdr, uint32_t rows, uint32_t k,
+    const float *__restrict__ x, float *__restrict__ partial)
+{
+    const uint32_t slot = blockIdx.y;
+    const uint32_t r0 = blockIdx.x * col_rows_per_block + threadIdx.x * col_rows_per_thread;
+    if (r0 >= rows) {
+        return;
+    }
+    const size_t n = rows;
+    const size_t half_n = rows / 2U;
+    const uint32_t r0_half = r0 / 2U;
+    const uint32_t n_sb = k / rf_q4k::block_weights;
+
+    float acc[T][col_rows_per_thread] = {};
+    for (uint32_t sb = slot; sb < n_sb; sb += col4_slots) {
+        const uint32_t *hsb = hdr + static_cast<size_t>(sb) * 4U * n;
+        const uint4 ddv = *reinterpret_cast<const uint4 *>(hsb + r0);
+        const uint4 s0v = *reinterpret_cast<const uint4 *>(hsb + n + r0);
+        const uint4 s1v = *reinterpret_cast<const uint4 *>(hsb + 2U * n + r0);
+        const uint4 s2v = *reinterpret_cast<const uint4 *>(hsb + 3U * n + r0);
+        const uint32_t dd[4] = {ddv.x, ddv.y, ddv.z, ddv.w};
+        const uint32_t s0[4] = {s0v.x, s0v.y, s0v.z, s0v.w};
+        const uint32_t s1[4] = {s1v.x, s1v.y, s1v.z, s1v.w};
+        const uint32_t s2[4] = {s2v.x, s2v.y, s2v.z, s2v.w};
+        float d_r[4];
+        float dmin_r[4];
+#pragma unroll
+        for (unsigned r = 0; r < 4U; r++) {
+            d_r[r] = half_bits_to_float(static_cast<uint16_t>(dd[r] & 0xFFFFU));
+            dmin_r[r] = half_bits_to_float(static_cast<uint16_t>(dd[r] >> 16));
+        }
+
+        const uint32_t col_sb = sb * rf_q4k::block_weights;
+        for (uint32_t sub = 0; sub < 8U; sub++) {
+            const uint32_t c0 = col_sb + sub * 32U;
+            float xsum[T] = {};
+            float dot[T][col_rows_per_thread] = {};
+            unsigned any_sub = 0U;
+            if constexpr (T <= 4U) {
+                float xv[16][T];
+                const unsigned m0 = load_x16_mask_sum<T>(x, k, c0, xv, xsum);
+                if (m0 != 0U) {
+                    col4_accum_16<T>(qs, half_n, r0_half, c0, m0, xv, dot);
+                }
+                const unsigned m1 = load_x16_mask_sum<T>(x, k, c0 + 16U, xv, xsum);
+                if (m1 != 0U) {
+                    col4_accum_16<T>(qs, half_n, r0_half, c0 + 16U, m1, xv, dot);
+                }
+                any_sub = m0 | m1;
+            } else {
+                any_sub |= col4_half_subblock_small<T>(qs, half_n, r0_half, x, k, c0, dot, xsum);
+                any_sub |=
+                    col4_half_subblock_small<T>(qs, half_n, r0_half, x, k, c0 + 16U, dot, xsum);
+            }
+            if (any_sub != 0U) {
+                col4_apply_subblock<T>(sub, s0, s1, s2, d_r, dmin_r, dot, xsum, acc);
+            }
+        }
+    }
+#pragma unroll
+    for (unsigned t = 0; t < T; t++) {
+        *reinterpret_cast<float4 *>(partial + (static_cast<size_t>(t) * col4_slots + slot) * n +
+                                    r0) = make_float4(acc[t][0], acc[t][1], acc[t][2], acc[t][3]);
+    }
+}
+
+void dispatch_col_q4k_partial(uint32_t tokens, const rf_nemochonk_col_q4k &w, const float *x,
+                              float *scratch, hipStream_t stream)
+{
+    const dim3 grid(groups_for(w.rows, col_rows_per_block), col4_slots);
+    switch (tokens) {
+    case 1:
+        col_q4k_partial_kernel<1>
+            <<<grid, col_threads, 0, stream>>>(w.qs, w.hdr, w.rows, w.k, x, scratch);
+        break;
+    case 2:
+        col_q4k_partial_kernel<2>
+            <<<grid, col_threads, 0, stream>>>(w.qs, w.hdr, w.rows, w.k, x, scratch);
+        break;
+    case 3:
+        col_q4k_partial_kernel<3>
+            <<<grid, col_threads, 0, stream>>>(w.qs, w.hdr, w.rows, w.k, x, scratch);
+        break;
+    case 4:
+        col_q4k_partial_kernel<4>
+            <<<grid, col_threads, 0, stream>>>(w.qs, w.hdr, w.rows, w.k, x, scratch);
+        break;
+    case 5:
+        col_q4k_partial_kernel<5>
+            <<<grid, col_threads, 0, stream>>>(w.qs, w.hdr, w.rows, w.k, x, scratch);
+        break;
+    case 6:
+        col_q4k_partial_kernel<6>
+            <<<grid, col_threads, 0, stream>>>(w.qs, w.hdr, w.rows, w.k, x, scratch);
+        break;
+    case 7:
+        col_q4k_partial_kernel<7>
+            <<<grid, col_threads, 0, stream>>>(w.qs, w.hdr, w.rows, w.k, x, scratch);
+        break;
+    default:
+        col_q4k_partial_kernel<8>
+            <<<grid, col_threads, 0, stream>>>(w.qs, w.hdr, w.rows, w.k, x, scratch);
+        break;
     }
 }
 
@@ -343,35 +665,49 @@ void dispatch_col_partial(uint32_t tokens, const rf_nemochonk_col_q8 &w, const f
     }
 }
 
-void dispatch_col_moe_tail(const rf_nemochonk_col_moe_tail_args &a, uint32_t tile, uint32_t t0,
-                           hipStream_t stream)
+template <unsigned Slots>
+void dispatch_moe_tail_reduce(uint32_t rows, uint32_t latent_k, const float *scratch,
+                              const uint8_t *latent_w, const float *routed_x, float *streams,
+                              const uint16_t *hc_mix, const float *hc_write, float *out,
+                              uint32_t tile, uint32_t t0, hipStream_t stream)
 {
-    const uint32_t grid = groups_for(a.down->rows, tail_rows_per_wg);
-    const float *routed = a.routed_x + static_cast<size_t>(t0) * a.latent_k;
-    float *streams = a.streams != nullptr
-                         ? a.streams + static_cast<size_t>(t0) * a.down->rows * hc_streams
-                         : nullptr;
-    float *out = a.out != nullptr ? a.out + static_cast<size_t>(t0) * a.down->rows : nullptr;
+    const uint32_t grid = groups_for(rows, tail_rows_per_wg);
+    const float *routed = routed_x + static_cast<size_t>(t0) * latent_k;
+    float *s_ptr =
+        streams != nullptr ? streams + static_cast<size_t>(t0) * rows * hc_streams : nullptr;
+    float *o_ptr = out != nullptr ? out + static_cast<size_t>(t0) * rows : nullptr;
     switch (tile) {
     case 1:
-        col_moe_tail_kernel<1>
-            <<<grid, reduce_threads, 0, stream>>>(a.scratch, a.latent_w, routed, a.down->rows,
-                                                  a.latent_k, streams, a.hc_mix, a.hc_write, out);
+        col_moe_tail_kernel<1, Slots><<<grid, reduce_threads, 0, stream>>>(
+            scratch, latent_w, routed, rows, latent_k, s_ptr, hc_mix, hc_write, o_ptr);
         break;
     case 2:
-        col_moe_tail_kernel<2>
-            <<<grid, reduce_threads, 0, stream>>>(a.scratch, a.latent_w, routed, a.down->rows,
-                                                  a.latent_k, streams, a.hc_mix, a.hc_write, out);
+        col_moe_tail_kernel<2, Slots><<<grid, reduce_threads, 0, stream>>>(
+            scratch, latent_w, routed, rows, latent_k, s_ptr, hc_mix, hc_write, o_ptr);
         break;
     case 3:
-        col_moe_tail_kernel<3>
-            <<<grid, reduce_threads, 0, stream>>>(a.scratch, a.latent_w, routed, a.down->rows,
-                                                  a.latent_k, streams, a.hc_mix, a.hc_write, out);
+        col_moe_tail_kernel<3, Slots><<<grid, reduce_threads, 0, stream>>>(
+            scratch, latent_w, routed, rows, latent_k, s_ptr, hc_mix, hc_write, o_ptr);
+        break;
+    case 4:
+        col_moe_tail_kernel<4, Slots><<<grid, reduce_threads, 0, stream>>>(
+            scratch, latent_w, routed, rows, latent_k, s_ptr, hc_mix, hc_write, o_ptr);
+        break;
+    case 5:
+        col_moe_tail_kernel<5, Slots><<<grid, reduce_threads, 0, stream>>>(
+            scratch, latent_w, routed, rows, latent_k, s_ptr, hc_mix, hc_write, o_ptr);
+        break;
+    case 6:
+        col_moe_tail_kernel<6, Slots><<<grid, reduce_threads, 0, stream>>>(
+            scratch, latent_w, routed, rows, latent_k, s_ptr, hc_mix, hc_write, o_ptr);
+        break;
+    case 7:
+        col_moe_tail_kernel<7, Slots><<<grid, reduce_threads, 0, stream>>>(
+            scratch, latent_w, routed, rows, latent_k, s_ptr, hc_mix, hc_write, o_ptr);
         break;
     default:
-        col_moe_tail_kernel<4>
-            <<<grid, reduce_threads, 0, stream>>>(a.scratch, a.latent_w, routed, a.down->rows,
-                                                  a.latent_k, streams, a.hc_mix, a.hc_write, out);
+        col_moe_tail_kernel<8, Slots><<<grid, reduce_threads, 0, stream>>>(
+            scratch, latent_w, routed, rows, latent_k, s_ptr, hc_mix, hc_write, o_ptr);
         break;
     }
 }
@@ -435,8 +771,8 @@ extern "C" hipError_t rf_nemochonk_col_gemv_q8(const struct rf_nemochonk_col_q8 
         float *s_ptr =
             streams != nullptr ? streams + static_cast<size_t>(t0) * w->rows * hc_streams : nullptr;
         float *o_ptr = out != nullptr ? out + static_cast<size_t>(t0) * w->rows : nullptr;
-        col_gemv_reduce_kernel<<<rgrid, reduce_threads, 0, stream>>>(scratch, w->rows, s_ptr,
-                                                                     hc_mix, hc_write, o_ptr);
+        col_gemv_reduce_kernel<col_slots><<<rgrid, reduce_threads, 0, stream>>>(
+            scratch, w->rows, s_ptr, hc_mix, hc_write, o_ptr);
     }
     return hipGetLastError();
 }
@@ -461,8 +797,77 @@ rf_nemochonk_col_gemv_moe_tail(const struct rf_nemochonk_col_moe_tail_args *args
         dispatch_col_partial(tile, *args->down,
                              args->shared_x + static_cast<size_t>(t0) * args->down->k,
                              args->scratch, stream);
-        dispatch_col_moe_tail(*args, tile, t0, stream);
+        dispatch_moe_tail_reduce<col_slots>(
+            args->down->rows, args->latent_k, args->scratch, args->latent_w, args->routed_x,
+            args->streams, args->hc_mix, args->hc_write, args->out, tile, t0, stream);
     }
+    return hipGetLastError();
+}
+
+extern "C" hipError_t rf_nemochonk_col_q4k_build(const uint8_t *weights, uint32_t rows, uint32_t k,
+                                                 void *storage, struct rf_nemochonk_col_q4k *out,
+                                                 hipStream_t stream)
+{
+    if (weights == nullptr || storage == nullptr || out == nullptr || rows == 0 ||
+        rows % col_rows_per_thread != 0 || k == 0 || k % rf_q4k::block_weights != 0) {
+        return hipErrorInvalidValue;
+    }
+    const size_t align_mask = 255U;
+    const size_t qs_bytes = (static_cast<size_t>(k) * (rows / 2U) + align_mask) & ~align_mask;
+    auto *qs = static_cast<uint8_t *>(storage);
+    auto *hdr = reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(storage) + qs_bytes);
+    const dim3 grid(groups_for(rows / 2U, 256U), k / rf_q4k::block_weights);
+    build_col_q4k_kernel<<<grid, 256U, 0, stream>>>(weights, rows, k, qs, hdr);
+    const hipError_t err = hipGetLastError();
+    if (err != hipSuccess) {
+        return err;
+    }
+    out->qs = qs;
+    out->hdr = hdr;
+    out->rows = rows;
+    out->k = k;
+    return hipSuccess;
+}
+
+extern "C" hipError_t rf_nemochonk_col_gemv_q4k(const struct rf_nemochonk_col_q4k *w,
+                                                const float *x, uint32_t tokens, float *scratch,
+                                                float *streams, const uint16_t *hc_mix,
+                                                const float *hc_write, float *out,
+                                                hipStream_t stream)
+{
+    if (w == nullptr || w->qs == nullptr || w->hdr == nullptr || x == nullptr ||
+        scratch == nullptr || w->rows == 0 || w->rows % col_rows_per_thread != 0 || w->k == 0 ||
+        w->k % rf_q4k::block_weights != 0 || tokens == 0 || tokens > RF_BATCH_MAX ||
+        reinterpret_cast<uintptr_t>(x) % 16U != 0U ||
+        !valid_hc_or_out(streams, hc_mix, hc_write, out)) {
+        return hipErrorInvalidValue;
+    }
+    dispatch_col_q4k_partial(tokens, *w, x, scratch, stream);
+    const dim3 rgrid(groups_for(w->rows, reduce_threads), tokens);
+    col_gemv_reduce_kernel<col4_slots>
+        <<<rgrid, reduce_threads, 0, stream>>>(scratch, w->rows, streams, hc_mix, hc_write, out);
+    return hipGetLastError();
+}
+
+extern "C" hipError_t
+rf_nemochonk_col_gemv_q4k_moe_tail(const struct rf_nemochonk_col_q4k_moe_tail_args *args,
+                                   hipStream_t stream)
+{
+    if (args == nullptr || args->down == nullptr || args->down->qs == nullptr ||
+        args->down->hdr == nullptr || args->shared_x == nullptr || args->latent_w == nullptr ||
+        args->routed_x == nullptr || args->scratch == nullptr || args->down->rows == 0 ||
+        args->down->rows % col_rows_per_thread != 0 || args->down->k == 0 ||
+        args->down->k % rf_q4k::block_weights != 0 || args->latent_k == 0 ||
+        args->latent_k % q8_block != 0 || args->tokens == 0 || args->tokens > RF_BATCH_MAX ||
+        reinterpret_cast<uintptr_t>(args->shared_x) % 16U != 0U ||
+        reinterpret_cast<uintptr_t>(args->routed_x) % 16U != 0U ||
+        !valid_hc_or_out(args->streams, args->hc_mix, args->hc_write, args->out)) {
+        return hipErrorInvalidValue;
+    }
+    dispatch_col_q4k_partial(args->tokens, *args->down, args->shared_x, args->scratch, stream);
+    dispatch_moe_tail_reduce<col4_slots>(
+        args->down->rows, args->latent_k, args->scratch, args->latent_w, args->routed_x,
+        args->streams, args->hc_mix, args->hc_write, args->out, args->tokens, 0U, stream);
     return hipGetLastError();
 }
 

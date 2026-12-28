@@ -46,8 +46,8 @@ safetensors `config.json`.
 | | | **DSpark `Q8_0` + hybrid lookup** *(coding agent)* | 1410 / **1740** tok/s | **93.8** tok/s sampled code · 55–116 greedy | **131.5** tok/s |
 | | **EXL3 `sc_3.10bpw`** (`11.1 GB`) | Plain / `--draft lookup` (`-4 GB` VRAM) | 1069 / **1168** tok/s | **54.3** tok/s novel | **112.2** tok/s *(edits)* |
 | | | **DSpark `Q8_0` + hybrid lookup** *(low-VRAM agent)* | 1054 / **1168** tok/s | **91.6** tok/s sampled code · 81.7 greedy | **131.4** tok/s |
-| **NemoChonk Nano 95B-A7B** | **GGUF Hybrid `MXFP4` + `Q4_K`/`Q6_K` (imatrix)** (`49.2 GB` + `10.9 GB` `up_screen`) *(rec.)* | Plain (no drafter, RaBitQ head+`up_exps` screen + paired MXFP4) | 725 / **1337** tok/s | **64.2** tok/s (`62.3` @ 8K) | **64.2** tok/s |
-| | | **Tree-MTP `Q4_K` imatrix** (sign shortlist + `VerifyPlanner`, *coding agent*) | 725 / **1337** tok/s | **74.9–76.2** sampled · **86.9** greedy code | **116.6** tok/s |
+| **NemoChonk Nano 95B-A7B** | **GGUF Hybrid `MXFP4` + `Q4_K`/`Q6_K` (imatrix)** (`49.2 GB` + `10.9 GB` `up_screen`) *(rec.)* | Plain (no drafter, RaBitQ head+`up_exps` + `ColQ4K` + paired MXFP4) | 724 / **1339** tok/s | **64.9** tok/s (`62.9` @ 8K) | **64.9** tok/s |
+| | | **Tree-MTP `Q4_K` imatrix** (sign shortlist + `VerifyPlanner`, *coding agent*) | 724 / **1339** tok/s | **74.9–76.2** sampled · **86.9** greedy code | **130.4** tok/s |
 | | | **DFlash2-Code `Q8_0`** (`5 / 0.40` on-load Q8, *code bursts*) | 725 / **1337** tok/s | 53.7 think (`high`) · 67.0–74.3 greedy code (`3.3–4.2 tok/pass`) | **74.3** tok/s |
 | | **GGUF Stock `MXFP4_MOE`** (`50.9 GB` + `10.9 GB` `up_screen`, `Q8_0` dense) | Plain (no drafter, RaBitQ + `ColGemv` + paired MXFP4) | 678 / **938** tok/s | **47.1** tok/s | **47.1** tok/s |
 | | | **MTP `Q8_0`** (`4 / 0.30` rej. samp., *coding agent*) | 921–935 / **938** tok/s | **49.7** think (`high`) · **55.3–58.3** code (`low`/greedy) | **78.3** tok/s |

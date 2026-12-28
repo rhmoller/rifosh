@@ -932,6 +932,15 @@ launches a token), is kept in [the entry](2026-12-11-architecture-leftovers.md#4
   **`74.1 → 76.2 tok/s`**. True post-attention probing ruled out `up_shexp` (`52.3% <= 0`, too
   dense) and `dense_up` (`< 0.15 ms/tok` max on Q4_K).
   [Entry](2026-12-27-nemochonk-up-screen.md).
+- **NemoChonk Nano lossless column-major `ColQ4K` sparse FFN down**
+  (`src/kernels/nemochonk_sparse.hip`): exact 4.5 bpw column-major `Q4_K` (`qs[k][rows/2]` +
+  SoA `hdr[sb][4][rows]`, single-pass `T=1..8`, 16 slots, 0 VGPR scratch, 0-ULP batch-invariant)
+  across all 4 `dense_down` layers (replacing lossy `ColQ8`, saving `79.5 MiB` VRAM) and all 28
+  `down_shexp` layers + MTP. Lifted `MXFP4_MOE-Q4K` plain decode **`64.2 → 64.9 tok/s`**
+  (`62.3 → 62.9` at 8k) and Tree-MTP greedy verbatim edit **`116.6 → 129.4–130.4 tok/s`**
+  (`7.7 ms/tok`, `84.4%` acc, `3.31 tok/pass`), cutting sampled Tree-MTP verify latency by
+  `9–15%` per pass with zero quality loss (`< 1e-5` vs dense `Q4_K`).
+  [Entry](2026-12-28-nemochonk-col-q4k.md).
 
 ## Next
 

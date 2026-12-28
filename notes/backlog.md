@@ -409,9 +409,11 @@ compute stays ~95% idle during decode. Remaining unexplored algorithmic directio
   (`59.5 → 64.2 tok/s` plain, `105.7 → 116.6 tok/s` Tree-MTP verbatim edit, `mean KL = 0.0046`,
   0-ULP batch-invariant; `up_shexp` measured at `52.3% <= 0` and `dense_up` bounded at `< 0.15 ms`,
   both skipped). ([entry](2026-12-27-nemochonk-up-screen.md))
-- **Native 4-bit column-major / pair-plane `down_shexp` (`Q4_K` or `MXFP4`)**:
-  repacking `down_shexp` without the `4.5 → 8.5` bpw `ColQ8` expansion unlocks 85–90% ReLU²
-  sparsity across all shared-expert `down` layers (~4–7% plain decode win, lossless). **Not tried.**
+- ~~**Native 4-bit column-major / pair-plane `down_shexp` (`Q4_K` or `MXFP4`)**~~: **Done**
+  (`ColQ4K`, exact 4.5 bpw `qs[col][rows/2]` + SoA `hdr[sb][4][rows]`, single-pass `T=1..8`,
+  0 scratch, 0-ULP batch-invariant across all 4 `dense_down` + 28 `down_shexp` + MTP;
+  `64.2 → 64.9 tok/s` plain, `62.3 → 62.9` at 8k, `116.6 → 129.4–130.4 tok/s` Tree-MTP
+  verbatim edit, `-9–15%` ms/pass on sampled verify). ([entry](2026-12-28-nemochonk-col-q4k.md))
 - **Asymmetric role-aware quantization (`EXL3` trellis on dense `up`/projections + paired `MXFP4`
   on sparse `down` + `Q8_0` screened LM head)**:
   pair `2.5–3.0 bpw` EXL3 trellis (`exl3_moe.hip`) on dense `up_exps` / `qkv` / `gdp` with

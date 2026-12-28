@@ -1015,6 +1015,29 @@ static void moe_tail_col(struct rf_nemochonk_forward *f, const struct rf_nemocho
     LAUNCH(f, rf_nemochonk_col_gemv_moe_tail(&args, f->stream));
 }
 
+static void moe_tail_col_q4k(struct rf_nemochonk_forward *f, const struct rf_nemochonk_layer *y,
+                             const struct rf_nemochonk_hc *hc_ffn)
+{
+    struct scratch *s = &f->s;
+    struct rf_nemochonk_col_q4k_moe_tail_args args = {
+        .down = &y->down_col4k,
+        .shared_x = s->ff,
+        .latent_w = y->latent_up.data,
+        .routed_x = s->routed,
+        .latent_k = RF_NEMOCHONK_LATENT,
+        .tokens = f->n,
+        .scratch = s->col_partial,
+    };
+    if (hc_ffn != nullptr) {
+        args.streams = s->streams;
+        args.hc_mix = hc_ffn->mix;
+        args.hc_write = hc_ffn->write;
+    } else {
+        args.out = s->out;
+    }
+    LAUNCH(f, rf_nemochonk_col_gemv_q4k_moe_tail(&args, f->stream));
+}
+
 static void moe_tail(struct rf_nemochonk_forward *f, const struct rf_nemochonk_layer *y,
                      const struct rf_nemochonk_hc *hc_ffn)
 {
@@ -1023,6 +1046,11 @@ static void moe_tail(struct rf_nemochonk_forward *f, const struct rf_nemochonk_l
     if (y->down_col.qs != nullptr && y->latent_up.type == RF_Q8_0 && !f->o.llama_rounding &&
         !gemm_product(f, &y->down) && n <= RF_BATCH_MAX) {
         moe_tail_col(f, y, hc_ffn);
+        return;
+    }
+    if (y->down_col4k.qs != nullptr && y->latent_up.type == RF_Q8_0 && !f->o.llama_rounding &&
+        !gemm_product(f, &y->down) && n <= RF_BATCH_MAX) {
+        moe_tail_col_q4k(f, y, hc_ffn);
         return;
     }
     const bool tail_q8 = y->down.type == RF_Q8_0 && y->latent_up.type == RF_Q8_0;
@@ -1107,6 +1135,12 @@ static void dense_ffn(struct rf_nemochonk_forward *f, const struct rf_nemochonk_
         f->n <= RF_BATCH_MAX) {
         LAUNCH(f, rf_nemochonk_col_gemv_q8(&y->down_col, s->ff, f->n, s->col_partial, s->streams,
                                            y->hc_ffn.mix, y->hc_ffn.write, nullptr, f->stream));
+        return;
+    }
+    if (y->down_col4k.qs != nullptr && !f->o.llama_rounding && !gemm_product(f, &y->down) &&
+        f->n <= RF_BATCH_MAX) {
+        LAUNCH(f, rf_nemochonk_col_gemv_q4k(&y->down_col4k, s->ff, f->n, s->col_partial, s->streams,
+                                            y->hc_ffn.mix, y->hc_ffn.write, nullptr, f->stream));
         return;
     }
     product(f, &y->down, s->ff, s->out);

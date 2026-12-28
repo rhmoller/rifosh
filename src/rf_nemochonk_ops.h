@@ -510,6 +510,60 @@ rf_nemochonk_col_gemv_moe_tail(const struct rf_nemochonk_col_moe_tail_args *args
                                hipStream_t stream);
 
 /*
+ * Lossless column-major Q4_K activation-sparse GEMV for NemoChonk's Q4_K dense_down (4 layers)
+ * and down_shexp (28 MoE layers + MTP): exact 4.5 bpw storage with 2 adjacent rows packed per
+ * byte (qs[col][rows/2]) and SoA super-block headers (hdr[sb][4][rows]). Skips every exact-zero
+ * ReLU^2 input column across T = 1..4 (tiling T = 5..8 for 0-ULP batch invariance) and shares
+ * rf_nemochonk_col_q8_scratch_bytes(rows) for 16-slot partial sums.
+ */
+struct rf_nemochonk_col_q4k {
+    const uint8_t *qs;   /* [k][rows / 2] 4-bit unsigned nibbles, 2 rows per byte */
+    const uint32_t *hdr; /* [k / 256][4][rows] SoA Q4_K headers (d|dmin, sc0, sc1, sc2) */
+    uint32_t rows;
+    uint32_t k;
+};
+
+static inline size_t rf_nemochonk_col_q4k_bytes(uint32_t rows, uint32_t k)
+{
+    const size_t n = rows;
+    const size_t ks = k;
+    const size_t align_mask = 255u;
+    const size_t qs_bytes = (ks * (n / 2u) + align_mask) & ~align_mask;
+    const size_t hdr_bytes = (ks / 256u) * 4u * n * sizeof(uint32_t);
+    return qs_bytes + hdr_bytes;
+}
+
+struct rf_nemochonk_col_q4k_moe_tail_args {
+    const struct rf_nemochonk_col_q4k *down;
+    const float *shared_x;
+    const uint8_t *latent_w; /* Q8_0, rows x latent_k */
+    const float *routed_x;
+    uint32_t latent_k;
+    uint32_t tokens;
+    float *scratch; /* rf_nemochonk_col_q8_scratch_bytes(rows) */
+    /* If streams != null, fuses hc_write directly into streams; otherwise writes out. */
+    float *streams;
+    const uint16_t *hc_mix;
+    const float *hc_write;
+    float *out;
+};
+
+[[nodiscard]] hipError_t rf_nemochonk_col_q4k_build(const uint8_t *weights, uint32_t rows,
+                                                    uint32_t k, void *storage,
+                                                    struct rf_nemochonk_col_q4k *out,
+                                                    hipStream_t stream);
+
+[[nodiscard]] hipError_t rf_nemochonk_col_gemv_q4k(const struct rf_nemochonk_col_q4k *w,
+                                                   const float *x, uint32_t tokens, float *scratch,
+                                                   float *streams, const uint16_t *hc_mix,
+                                                   const float *hc_write, float *out,
+                                                   hipStream_t stream);
+
+[[nodiscard]] hipError_t
+rf_nemochonk_col_gemv_q4k_moe_tail(const struct rf_nemochonk_col_q4k_moe_tail_args *args,
+                                   hipStream_t stream);
+
+/*
  * Pair-plane repacked activation-sparse MXFP4 routed down experts: exact same byte count as raw
  * GGUF MXFP4 (qs[kb][16][rows] then ex[kb/4][rows][4] per expert). Decode and batched verify
  * skip every 32-element block and pair-plane whose ReLU^2 inputs are zero (~75% skipped at T=1)

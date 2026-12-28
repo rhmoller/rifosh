@@ -100,8 +100,9 @@ struct rf_nemochonk_layer {
     /* the FFN, if any */
     const float *ffn_norm; /* HIDDEN */
     struct rf_nemochonk_hc hc_ffn;
-    struct rf_weight up, down;           /* the dense FFN's, or the MoE's shared expert's */
-    struct rf_nemochonk_col_q8 down_col; /* column-major Q8_0 copy of down (qs null if none) */
+    struct rf_weight up, down;              /* the dense FFN's, or the MoE's shared expert's */
+    struct rf_nemochonk_col_q8 down_col;    /* column-major Q8_0 copy of down (qs null if none) */
+    struct rf_nemochonk_col_q4k down_col4k; /* lossless column-major Q4_K copy of down */
 
     /* MoE: the router and the latent down projection read the streams before the mixer */
     const float *hc_moe_read;    /* STREAMS */
