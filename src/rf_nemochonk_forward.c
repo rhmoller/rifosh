@@ -123,6 +123,7 @@ struct scratch {
     int32_t *argmax;         /* RF_BATCH_MAX */
     void *screen_scratch;    /* RaBitQ LM-head screen scratch (when m->has_screen) */
     void *up_screen_scratch; /* RaBitQ routed up_exps screen scratch (when o.up_screen) */
+    void *delta_wy_scratch;  /* WY-WMMA GDP prefill scratch (~13.3 MiB when tokens > 8) */
     float *col_partial;      /* ColGemv partial sums (RF_BATCH_MAX x 32 x HIDDEN) */
     /* the drafter's: its input, (embedding, hidden state) normed side by side (2 HIDDEN); its
      * residual before and after the attention (HIDDEN each); its pick's probability,
@@ -491,9 +492,17 @@ static void gdp(struct rf_nemochonk_forward *f, const struct rf_nemochonk_layer 
     } else {
         LAUNCH(f, rf_nemochonk_conv(s->qkv, y->ssm_conv, ring(f, st->conv), channels, f->n,
                                     s->mixed, f->stream));
-        LAUNCH(f, rf_nemochonk_delta(s->mixed, s->gates, s->gates + SSM_ALPHA, SSM_GATES, y->ssm_dt,
-                                     y->ssm_a, RF_NEMOCHONK_SSM_HEADS, f->n, ring(f, st->delta),
-                                     s->inner, f->stream));
+        if (!f->exact_batch && f->n > RF_BATCH_MAX && !f->o.llama_rounding &&
+            f->o.trace == nullptr && s->delta_wy_scratch != nullptr) {
+            LAUNCH(f, rf_nemochonk_delta_prefill_wy(
+                          s->mixed, s->gates, s->gates + SSM_ALPHA, SSM_GATES, y->ssm_dt, y->ssm_a,
+                          RF_NEMOCHONK_SSM_HEADS, f->n, ring(f, st->delta), s->delta_wy_scratch,
+                          s->inner, f->stream));
+        } else {
+            LAUNCH(f, rf_nemochonk_delta(s->mixed, s->gates, s->gates + SSM_ALPHA, SSM_GATES,
+                                         y->ssm_dt, y->ssm_a, RF_NEMOCHONK_SSM_HEADS, f->n,
+                                         ring(f, st->delta), s->inner, f->stream));
+        }
     }
     LAUNCH(f, rf_nemochonk_gate_norm(s->inner, s->gate, y->ssm_norm, RF_NEMOCHONK_SSM_HEADS,
                                      RF_NEMOCHONK_SSM_VALUE, f->n, f->m->rms_eps, f->stream));
@@ -3362,6 +3371,10 @@ static void lay_out_scratch(struct rf_nemochonk_forward *f, struct carve *c)
                                     rf_nemochonk_up_screen_scratch_bytes(RF_NEMOCHONK_MOE_MAX_PICKS,
                                                                          RF_NEMOCHONK_EXPERT_FF),
                                     1);
+    }
+    if (tokens > RF_BATCH_MAX && !f->o.llama_rounding) {
+        s->delta_wy_scratch =
+            take(c, rf_nemochonk_delta_wy_scratch_bytes(RF_NEMOCHONK_SSM_HEADS), 1);
     }
     s->col_partial = take(c, rf_nemochonk_col_q8_scratch_bytes(HIDDEN), 1);
 }

@@ -453,6 +453,128 @@ RF_TEST(delta_rule_matches_the_reference_over_two_tokens)
     free(mixed);
 }
 
+RF_TEST(delta_prefill_wy_matches_exact_across_tiles_and_rings)
+{
+    require_gpu();
+    enum : size_t {
+        H = 6,
+        GATE_TOK = H * (1 + STEPS),
+        MIXED_TOK = H * D * (1 + STEPS) + STEPS * H * V,
+        STATE = H * D * V,
+        RING_SLOTS = 5,
+        RING_FROM = 3
+    };
+    const uint32_t counts[] = {17, 45, 300};
+    const uint32_t max_t = 300;
+    float *mixed = zalloc((size_t)max_t * MIXED_TOK * sizeof(float));
+    float *gates = zalloc((size_t)max_t * GATE_TOK * sizeof(float));
+    float *dt = zalloc(H * sizeof(float));
+    float *a = zalloc(H * sizeof(float));
+    float *state0 = zalloc(STATE * sizeof(float));
+    float *out_ref = zalloc((size_t)max_t * H * V * sizeof(float));
+    float *out_wy = zalloc((size_t)max_t * H * V * sizeof(float));
+    float *st_ref = zalloc(STATE * sizeof(float));
+    float *st_wy = zalloc(STATE * sizeof(float));
+
+    fill(mixed, (size_t)max_t * MIXED_TOK, 301, 1.0f);
+    fill(gates, (size_t)max_t * GATE_TOK, 302, 2.0f);
+    fill(dt, H, 303, 0.5f);
+    fill(a, H, 304, 0.3f);
+    for (size_t h = 0; h < H; h++) {
+        dt[h] -= 1.5f;
+        a[h] = -fabsf(a[h]) - 0.1f;
+    }
+    fill(state0, STATE, 305, 0.25f);
+
+    float *d_mixed = upload(mixed, (size_t)max_t * MIXED_TOK * sizeof(float));
+    float *d_gates = upload(gates, (size_t)max_t * GATE_TOK * sizeof(float));
+    float *d_dt = upload(dt, H * sizeof(float));
+    float *d_a = upload(a, H * sizeof(float));
+    float *d_state_ref = upload(nullptr, RING_SLOTS * STATE * sizeof(float));
+    float *d_state_wy = upload(nullptr, RING_SLOTS * STATE * sizeof(float));
+    float *d_out_ref = upload(nullptr, (size_t)max_t * H * V * sizeof(float));
+    float *d_out_wy = upload(nullptr, (size_t)max_t * H * V * sizeof(float));
+    const size_t wy_bytes = rf_nemochonk_delta_wy_scratch_bytes(H);
+    RF_CHECK(wy_bytes > 0);
+    void *d_wy_scratch = upload(nullptr, wy_bytes);
+
+    for (size_t ci = 0; ci < sizeof counts / sizeof counts[0]; ci++) {
+        const uint32_t tok = counts[ci];
+        const size_t end_slot = (RING_FROM + tok) % RING_SLOTS;
+        RF_CHECK(RF_HIP_CHECK(hipMemset(d_state_ref, 0, RING_SLOTS * STATE * sizeof(float))));
+        RF_CHECK(RF_HIP_CHECK(hipMemset(d_state_wy, 0, RING_SLOTS * STATE * sizeof(float))));
+        RF_CHECK(RF_HIP_CHECK(hipMemcpy(d_state_ref + RING_FROM * STATE, state0,
+                                        STATE * sizeof(float), hipMemcpyHostToDevice)));
+        RF_CHECK(RF_HIP_CHECK(hipMemcpy(d_state_wy + RING_FROM * STATE, state0,
+                                        STATE * sizeof(float), hipMemcpyHostToDevice)));
+        const struct rf_ring ring_ref = {
+            .base = d_state_ref, .stride = STATE, .slots = RING_SLOTS, .from = RING_FROM};
+        const struct rf_ring ring_wy = {
+            .base = d_state_wy, .stride = STATE, .slots = RING_SLOTS, .from = RING_FROM};
+
+        if (RF_CHECK(RF_HIP_CHECK(rf_nemochonk_delta(d_mixed, d_gates, d_gates + H, GATE_TOK, d_dt,
+                                                     d_a, H, tok, ring_ref, d_out_ref, nullptr))) &&
+            RF_CHECK(RF_HIP_CHECK(
+                rf_nemochonk_delta_prefill_wy(d_mixed, d_gates, d_gates + H, GATE_TOK, d_dt, d_a, H,
+                                              tok, ring_wy, d_wy_scratch, d_out_wy, nullptr))) &&
+            download(out_ref, d_out_ref, (size_t)tok * H * V * sizeof(float)) &&
+            download(out_wy, d_out_wy, (size_t)tok * H * V * sizeof(float)) &&
+            download(st_ref, d_state_ref + end_slot * STATE, STATE * sizeof(float)) &&
+            download(st_wy, d_state_wy + end_slot * STATE, STATE * sizeof(float))) {
+            double o_err2 = 0.0;
+            double o_ref2 = 0.0;
+            for (size_t i = 0; i < (size_t)tok * H * V; i++) {
+                const double d = (double)out_wy[i] - (double)out_ref[i];
+                o_err2 += d * d;
+                o_ref2 += (double)out_ref[i] * (double)out_ref[i];
+            }
+            double s_err2 = 0.0;
+            double s_ref2 = 0.0;
+            for (size_t i = 0; i < STATE; i++) {
+                const double d = (double)st_wy[i] - (double)st_ref[i];
+                s_err2 += d * d;
+                s_ref2 += (double)st_ref[i] * (double)st_ref[i];
+            }
+            const double o_rel = sqrt(o_err2 / (o_ref2 + 1e-12));
+            const double s_rel = sqrt(s_err2 / (s_ref2 + 1e-12));
+            RF_CHECK(o_rel < 2e-3);
+            RF_CHECK(s_rel < 2e-3);
+        }
+    }
+
+    const struct rf_ring ring_ok = {.base = d_state_wy, .stride = STATE, .slots = 1, .from = 0};
+    RF_CHECK(RF_HIP_CHECK(rf_nemochonk_delta_prefill_wy(d_mixed, d_gates, d_gates + H, GATE_TOK,
+                                                        d_dt, d_a, 0, 17, ring_ok, d_wy_scratch,
+                                                        d_out_wy, nullptr)));
+    RF_CHECK(RF_HIP_CHECK(rf_nemochonk_delta_prefill_wy(d_mixed, d_gates, d_gates + H, GATE_TOK,
+                                                        d_dt, d_a, H, 0, ring_ok, d_wy_scratch,
+                                                        d_out_wy, nullptr)));
+    expect_invalid(rf_nemochonk_delta_prefill_wy(d_mixed, d_gates, d_gates + H, GATE_TOK, d_dt, d_a,
+                                                 H, 17, ring_ok, nullptr, d_out_wy, nullptr));
+    expect_invalid(rf_nemochonk_delta_prefill_wy(d_mixed + 1, d_gates, d_gates + H, GATE_TOK, d_dt,
+                                                 d_a, H, 17, ring_ok, d_wy_scratch, d_out_wy,
+                                                 nullptr));
+
+    release(d_wy_scratch);
+    release(d_out_wy);
+    release(d_out_ref);
+    release(d_state_wy);
+    release(d_state_ref);
+    release(d_a);
+    release(d_dt);
+    release(d_gates);
+    release(d_mixed);
+    free(st_wy);
+    free(st_ref);
+    free(out_wy);
+    free(out_ref);
+    free(state0);
+    free(a);
+    free(dt);
+    free(gates);
+    free(mixed);
+}
+
 RF_TEST(gated_norm_matches_the_reference)
 {
     require_gpu();

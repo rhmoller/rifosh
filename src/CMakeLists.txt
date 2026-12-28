@@ -114,6 +114,7 @@ if(RIFOSH_HIP)
         kernels/qwen4_dflash.hip
         kernels/nemochonk.hip
         kernels/nemochonk_attention.hip
+        kernels/nemochonk_delta_wy.hip
         kernels/nemochonk_dflash.hip
         kernels/nemochonk_screen.hip
         kernels/nemochonk_sparse.hip

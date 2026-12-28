@@ -112,6 +112,21 @@ enum {
                                             hipStream_t stream);
 
 /*
+ * Prefill variant of rf_nemochonk_delta using chunkwise parallel WY decomposition (CT = 16
+ * tokens, M = 48 micro-steps) on F16 WMMA instructions (~5e-4 relative vs exact f32 recurrence,
+ * not batch invariant). mixed and scratch must be 16-byte aligned; scratch holds at least
+ * rf_nemochonk_delta_wy_scratch_bytes(heads) bytes. Reads the initial state from state.from and
+ * writes only the final state to state.from + tokens (intended for non-rewindable prefill passes).
+ */
+size_t rf_nemochonk_delta_wy_scratch_bytes(uint32_t heads);
+[[nodiscard]] hipError_t rf_nemochonk_delta_prefill_wy(const float *mixed, const float *alpha,
+                                                       const float *beta, size_t gate_token,
+                                                       const float *dt_bias, const float *a,
+                                                       uint32_t heads, uint32_t tokens,
+                                                       struct rf_ring state, void *scratch,
+                                                       float *out, hipStream_t stream);
+
+/*
  * GDP's gated norm, in place: per head h of dim values (dim at most 256) of each token,
  *   y = x * silu(gate);  x = rms_norm(y, eps) * weight      (weight: heads x dim)
  * x and gate hold heads x dim values a token.
