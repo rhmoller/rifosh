@@ -91,16 +91,16 @@ static bool open_model(struct rf_engine *e, char *error, size_t error_size)
         return rf_engine_fail(error, error_size, "the model's chat tokens are missing");
     }
     const bool drafter = n->m->mtp != nullptr || n->m->dflash != nullptr;
-    const bool full_mtp_vocab = n->m->mtp != nullptr && n->m->mtp->has_sign_head;
+    const bool full_draft_vocab = drafter && n->m->has_sign_head;
     const struct rf_nemochonk_forward_options fo = {
         .max_context = e->o.context,
         .max_tokens = PREFILL_TOKENS,
         .llama_rounding = e->o.llama_rounding,
         .rewind = drafter || n->lookup_only,
         .drafter = drafter,
-        .draft_vocab = full_mtp_vocab ? RF_NEMOCHONK_VOCAB : RF_NEMOCHONK_SPEC_VOCAB,
-        .draft_context = full_mtp_vocab ? 0 : RF_NEMOCHONK_SPEC_CONTEXT,
-        .draft_shortlist = full_mtp_vocab,
+        .draft_vocab = full_draft_vocab ? RF_NEMOCHONK_VOCAB : RF_NEMOCHONK_SPEC_VOCAB,
+        .draft_context = full_draft_vocab ? 0 : RF_NEMOCHONK_SPEC_CONTEXT,
+        .draft_shortlist = full_draft_vocab,
         .up_screen = n->m->has_up_screen,
         .sequences = e->o.sequences};
     if (!rf_nemochonk_forward_create(n->m, &fo, &n->f)) {

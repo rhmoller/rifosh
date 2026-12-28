@@ -653,10 +653,9 @@ static void build_mtp_up_screen(const struct rf_loader *l, struct rf_nemochonk_m
     d->up_screen_device = buf;
 }
 
-static void build_mtp_sign_head(const struct rf_loader *l, const struct rf_nemochonk_model *m,
-                                struct rf_nemochonk_mtp *d)
+static void build_draft_sign_head(struct rf_nemochonk_model *m)
 {
-    if (!l->ok || (m->output.type != RF_Q6_K && m->output.type != RF_Q8_0) ||
+    if (m->has_sign_head || (m->output.type != RF_Q6_K && m->output.type != RF_Q8_0) ||
         m->output.k != RF_NEMOCHONK_HIDDEN || m->output.rows % 2u != 0) {
         return;
     }
@@ -666,21 +665,18 @@ static void build_mtp_sign_head(const struct rf_loader *l, const struct rf_nemoc
         return; /* non-fatal: fall back to row-major draft head */
     }
     if (!RF_HIP_CHECK(rf_nemochonk_sign_head_build(m->output.type, m->output.data, m->output.rows,
-                                                   m->output.k, buf, &d->sign_head, nullptr))) {
+                                                   m->output.k, buf, &m->sign_head, nullptr))) {
         (void)RF_HIP_CHECK(hipFree(buf));
         return;
     }
-    d->sign_device = buf;
-    d->has_sign_head = true;
+    m->sign_device = buf;
+    m->has_sign_head = true;
 }
 
 static void free_mtp(struct rf_nemochonk_model *m)
 {
     if (m->mtp == nullptr) {
         return;
-    }
-    if (m->mtp->sign_device != nullptr) {
-        (void)RF_HIP_CHECK(hipFree(m->mtp->sign_device));
     }
     if (m->mtp->up_screen_device != nullptr) {
         (void)RF_HIP_CHECK(hipFree(m->mtp->up_screen_device));
@@ -706,7 +702,11 @@ bool rf_nemochonk_load_drafter(struct rf_nemochonk_model *model, const char *pat
     rf_nemochonk_dflash_free(model->dflash);
     model->dflash = nullptr;
     if (rf_st_is_model_dir(path)) {
-        return rf_nemochonk_dflash_load(path, &model->dflash, error, error_size);
+        if (!rf_nemochonk_dflash_load(path, &model->dflash, error, error_size)) {
+            return false;
+        }
+        build_draft_sign_head(model);
+        return true;
     }
     struct rf_nemochonk_mtp *d = calloc(1, sizeof *d);
     struct rf_loader l = {.g = d != nullptr ? &d->gguf : nullptr,
@@ -733,7 +733,9 @@ bool rf_nemochonk_load_drafter(struct rf_nemochonk_model *model, const char *pat
         build_col_down(&l, &d->layer, 1, &d->col_device);
         repack_down_exps(&l, &d->layer, 1);
         build_mtp_up_screen(&l, d);
-        build_mtp_sign_head(&l, model, d);
+        if (l.ok) {
+            build_draft_sign_head(model);
+        }
     }
     d->device = l.device;
     if (!l.ok) {
@@ -799,6 +801,9 @@ void rf_nemochonk_free(struct rf_nemochonk_model *model)
     }
     if (model->col_device != nullptr) {
         (void)RF_HIP_CHECK(hipFree(model->col_device));
+    }
+    if (model->sign_device != nullptr) {
+        (void)RF_HIP_CHECK(hipFree(model->sign_device));
     }
     if (model->screen_device != nullptr) {
         (void)RF_HIP_CHECK(hipFree(model->screen_device));

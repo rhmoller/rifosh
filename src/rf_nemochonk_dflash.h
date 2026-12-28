@@ -47,25 +47,30 @@ enum {
     RF_NEMOCHONK_DFLASH_TOP_K = 32,
 };
 
+struct rf_dflash_mat {
+    struct rf_weight w;
+    float scale; /* per-tensor output scale for NVFP4 (0.0f means 1.0f) */
+};
+
 struct rf_nemochonk_dflash_layer {
     const float *attn_norm; /* RF_NEMOCHONK_HIDDEN */
     const float *ffn_norm;  /* RF_NEMOCHONK_HIDDEN */
     const float *q_norm;    /* RF_NEMOCHONK_DFLASH_HEAD_DIM */
     const float *k_norm;    /* RF_NEMOCHONK_DFLASH_HEAD_DIM */
 
-    struct rf_weight q;    /* 3072 -> 3072 */
-    struct rf_weight k;    /* 3072 -> 1024 */
-    struct rf_weight v;    /* 3072 -> 1024 */
-    struct rf_weight o;    /* 3072 -> 3072 */
-    struct rf_weight gate; /* 3072 -> 12288 */
-    struct rf_weight up;   /* 3072 -> 12288 */
-    struct rf_weight down; /* 12288 -> 3072 */
+    struct rf_dflash_mat q;    /* 3072 -> 3072 */
+    struct rf_dflash_mat k;    /* 3072 -> 1024 */
+    struct rf_dflash_mat v;    /* 3072 -> 1024 */
+    struct rf_dflash_mat o;    /* 3072 -> 3072 */
+    struct rf_dflash_mat gate; /* 3072 -> 12288 */
+    struct rf_dflash_mat up;   /* 3072 -> 12288 */
+    struct rf_dflash_mat down; /* 12288 -> 3072 */
 
-    struct rf_weight attn_conv;  /* 3072 -> 1536 */
-    struct rf_weight ffn_conv;   /* 3072 -> 1536 */
-    const float *attn_conv_base; /* [2][4][3072] F32 */
-    const float *ffn_conv_base;  /* [2][4][3072] F32 */
-    bool no_rope;                /* true for layer 4 (NoPE) */
+    struct rf_dflash_mat attn_conv; /* 3072 -> 1536 */
+    struct rf_dflash_mat ffn_conv;  /* 3072 -> 1536 */
+    const float *attn_conv_base;    /* [2][4][3072] F32 */
+    const float *ffn_conv_base;     /* [2][4][3072] F32 */
+    bool no_rope;                   /* true for layer 4 (NoPE) */
 };
 
 struct rf_nemochonk_dflash {
@@ -78,10 +83,10 @@ struct rf_nemochonk_dflash {
     int32_t mask_token;
     uint32_t targets[RF_NEMOCHONK_DFLASH_TARGETS];
 
-    struct rf_weight fc;         /* 15360 -> 3072 */
-    const float *enc_norm;       /* 3072 (hidden_norm) */
-    const float *out_norm;       /* 3072 (norm) */
-    struct rf_weight sel_hidden; /* 3072 -> 256 */
+    struct rf_dflash_mat fc;         /* 15360 -> 3072 */
+    const float *enc_norm;           /* 3072 (hidden_norm) */
+    const float *out_norm;           /* 3072 (norm) */
+    struct rf_dflash_mat sel_hidden; /* 3072 -> 256 */
 
     /* Host-mapped BF16 selector codebooks: RF_NEMOCHONK_VOCAB rows of RF_NEMOCHONK_DFLASH_RANK. */
     const uint8_t *sel_prev;

@@ -1426,17 +1426,18 @@ static void mtp_pass(struct rf_nemochonk_forward *f, const int32_t *tokens, cons
         float *h_out = f->h_draft + (size_t)draft_off * HIDDEN;
         norm_rows(f, s->resid2 + (size_t)(n - out_rows) * HIDDEN, d->head_norm, out_rows, h_out);
         trace(f, "result_norm", -1, h_out, HIDDEN, out_rows);
-        if (f->o.draft_shortlist && d->has_sign_head && f->o.draft_vocab == RF_NEMOCHONK_VOCAB &&
+        if (f->o.draft_shortlist && f->m->has_sign_head && f->o.draft_vocab == RF_NEMOCHONK_VOCAB &&
             q->n_context == 0 && !f->o.llama_rounding && f->o.trace == nullptr &&
             out_rows <= MTP_FRONTIER_MAX) {
             if (pick == MTP_TOPK) {
-                LAUNCH(f, rf_nemochonk_sign_shortlist_head(
-                              f->m->output.type, f->m->output.data, &d->sign_head, h_out, out_rows,
-                              RF_TOP_K_MAX, s->sign_scratch, s->mtp_ids, s->mtp_vals, f->stream));
+                LAUNCH(f, rf_nemochonk_sign_shortlist_head(f->m->output.type, f->m->output.data,
+                                                           &f->m->sign_head, h_out, out_rows,
+                                                           RF_TOP_K_MAX, s->sign_scratch,
+                                                           s->mtp_ids, s->mtp_vals, f->stream));
             } else {
                 LAUNCH(f, rf_nemochonk_sign_shortlist_head(
-                              f->m->output.type, f->m->output.data, &d->sign_head, h_out, out_rows,
-                              1, s->sign_scratch, s->argmax, s->top_p, f->stream));
+                              f->m->output.type, f->m->output.data, &f->m->sign_head, h_out,
+                              out_rows, 1, s->sign_scratch, s->argmax, s->top_p, f->stream));
             }
         } else {
             struct rf_weight out = f->m->output;
@@ -1505,13 +1506,18 @@ static void catch_up(struct rf_nemochonk_forward *f)
 
 static void add_context(struct rf_nemochonk_forward *f, const int32_t *tokens, uint32_t n);
 
-static void dflash_linear(struct rf_nemochonk_forward *f, const struct rf_weight *w,
+static void dflash_linear(struct rf_nemochonk_forward *f, const struct rf_dflash_mat *m,
                           const uint16_t *x16, uint32_t tokens, float *y)
 {
+    const struct rf_weight *w = &m->w;
     if (tokens <= RF_DENSE_WMMA16_MAX_TOKENS) {
         const struct rf_dense_segment seg = {
-            .weights = w->data, .y = y, .y_stride = w->rows, .rows = w->rows};
+            .weights = w->data, .y = y, .y_stride = w->rows, .rows = w->rows, .scale = m->scale};
         LAUNCH(f, rf_gemm_wmma16_segments(w->type, &seg, 1, w->k, x16, w->k, tokens, f->stream));
+    } else if (w->type == RF_NVFP4) {
+        const struct rf_dense_segment seg = {
+            .weights = w->data, .y = y, .y_stride = w->rows, .rows = w->rows, .scale = m->scale};
+        LAUNCH(f, rf_gemm_nvfp4_segments(&seg, 1, w->k, x16, w->k, tokens, f->stream));
     } else if (w->type == RF_Q8_0) {
         const struct rf_q4_k_segment seg = {
             .weights = w->data, .x16 = x16, .y = y, .rows = w->rows, .y_stride = w->rows};
@@ -1540,11 +1546,34 @@ static void dflash_inject_buf(struct rf_nemochonk_forward *f, const float *featu
             const struct rf_nemochonk_dflash_layer *ly = &d->layers[il];
             if (tn <= RF_DENSE_WMMA16_MAX_TOKENS) {
                 const struct rf_dense_segment segs[2] = {
-                    {.weights = ly->k.data, .y = f->s.df.k, .y_stride = DF_KV, .rows = DF_KV},
-                    {.weights = ly->v.data, .y = f->s.df.v, .y_stride = DF_KV, .rows = DF_KV},
+                    {.weights = ly->k.w.data,
+                     .y = f->s.df.k,
+                     .y_stride = DF_KV,
+                     .rows = DF_KV,
+                     .scale = ly->k.scale},
+                    {.weights = ly->v.w.data,
+                     .y = f->s.df.v,
+                     .y_stride = DF_KV,
+                     .rows = DF_KV,
+                     .scale = ly->v.scale},
                 };
-                LAUNCH(f, rf_gemm_wmma16_segments(ly->k.type, segs, 2, HIDDEN, f->s.df.x16, HIDDEN,
-                                                  tn, f->stream));
+                LAUNCH(f, rf_gemm_wmma16_segments(ly->k.w.type, segs, 2, HIDDEN, f->s.df.x16,
+                                                  HIDDEN, tn, f->stream));
+            } else if (ly->k.w.type == RF_NVFP4) {
+                const struct rf_dense_segment segs[2] = {
+                    {.weights = ly->k.w.data,
+                     .y = f->s.df.k,
+                     .y_stride = DF_KV,
+                     .rows = DF_KV,
+                     .scale = ly->k.scale},
+                    {.weights = ly->v.w.data,
+                     .y = f->s.df.v,
+                     .y_stride = DF_KV,
+                     .rows = DF_KV,
+                     .scale = ly->v.scale},
+                };
+                LAUNCH(f,
+                       rf_gemm_nvfp4_segments(segs, 2, HIDDEN, f->s.df.x16, HIDDEN, tn, f->stream));
             } else {
                 dflash_linear(f, &ly->k, f->s.df.x16, tn, f->s.df.k);
                 dflash_linear(f, &ly->v, f->s.df.x16, tn, f->s.df.v);
@@ -1620,11 +1649,23 @@ static void dflash_block_layer(struct rf_nemochonk_forward *f, uint32_t il, uint
 
     LAUNCH(f, rf_to_f16(f->s.df.conv, HIDDEN, rows, HIDDEN, f->s.df.x16, HIDDEN, f->stream));
     const struct rf_dense_segment qkv[3] = {
-        {.weights = ly->q.data, .y = f->s.df.q, .y_stride = DF_Q, .rows = DF_Q},
-        {.weights = ly->k.data, .y = f->s.df.k, .y_stride = DF_KV, .rows = DF_KV},
-        {.weights = ly->v.data, .y = f->s.df.v, .y_stride = DF_KV, .rows = DF_KV},
+        {.weights = ly->q.w.data,
+         .y = f->s.df.q,
+         .y_stride = DF_Q,
+         .rows = DF_Q,
+         .scale = ly->q.scale},
+        {.weights = ly->k.w.data,
+         .y = f->s.df.k,
+         .y_stride = DF_KV,
+         .rows = DF_KV,
+         .scale = ly->k.scale},
+        {.weights = ly->v.w.data,
+         .y = f->s.df.v,
+         .y_stride = DF_KV,
+         .rows = DF_KV,
+         .scale = ly->v.scale},
     };
-    LAUNCH(f, rf_gemm_wmma16_segments(ly->q.type, qkv, 3, HIDDEN, f->s.df.x16, HIDDEN, rows,
+    LAUNCH(f, rf_gemm_wmma16_segments(ly->q.w.type, qkv, 3, HIDDEN, f->s.df.x16, HIDDEN, rows,
                                       f->stream));
 
     const struct rf_nemochonk_dflash_rope_args ra = {
@@ -1676,11 +1717,48 @@ static void dflash_block_layer(struct rf_nemochonk_forward *f, uint32_t il, uint
     dflash_conv(f, f->s.df.xn, ly->ffn_conv_base, 0, rows, f->s.df.conv);
 
     LAUNCH(f, rf_to_f16(f->s.df.conv, HIDDEN, rows, HIDDEN, f->s.df.x16, HIDDEN, f->stream));
-    LAUNCH(f, rf_gemm_swiglu(ly->gate.type, ly->gate.data, 0.0f, ly->up.data, 0.0f, DF_FF, HIDDEN,
-                             f->s.df.x16, HIDDEN, rows, nullptr, f->s.df.act16, DF_FF, f->stream));
+    LAUNCH(f, rf_gemm_swiglu(ly->gate.w.type, ly->gate.w.data, ly->gate.scale, ly->up.w.data,
+                             ly->up.scale, DF_FF, HIDDEN, f->s.df.x16, HIDDEN, rows, nullptr,
+                             f->s.df.act16, DF_FF, f->stream));
     dflash_linear(f, &ly->down, f->s.df.act16, rows, f->s.df.out);
     dflash_conv(f, f->s.df.out, ly->ffn_conv_base, 1, rows, f->s.df.conv);
     LAUNCH(f, rf_add(f->s.df.conv, f->s.df.ffn_inp, width, f->s.df.x, f->stream));
+}
+
+static void dflash_head_topk(struct rf_nemochonk_forward *f, const float *draft_h, uint32_t most)
+{
+    const struct sequence *q = f->sq;
+    const bool use_shortlist = f->o.draft_shortlist && f->m->has_sign_head &&
+                               f->o.draft_vocab == RF_NEMOCHONK_VOCAB && q->n_context == 0 &&
+                               !f->o.llama_rounding && f->o.trace == nullptr;
+    if (use_shortlist) {
+        for (uint32_t r0 = 0; r0 < most; r0 += 2U) {
+            const uint32_t tile = most - r0 < 2U ? most - r0 : 2U;
+            LAUNCH(f, rf_nemochonk_sign_shortlist_head(
+                          f->m->output.type, f->m->output.data, &f->m->sign_head,
+                          draft_h + (size_t)r0 * HIDDEN, tile, DF_TOP_K, f->s.sign_scratch,
+                          f->s.df.ids + (size_t)r0 * DF_TOP_K,
+                          f->s.df.unary + (size_t)r0 * DF_TOP_K, f->stream));
+        }
+        return;
+    }
+    const uint32_t base_rows = f->o.draft_vocab;
+    const uint32_t vocab_stride = base_rows + q->n_context;
+    const struct rf_dense_segment head_segs[2] = {
+        {.weights = f->m->output.data,
+         .y = f->s.logits,
+         .y_stride = vocab_stride,
+         .rows = base_rows},
+        {.weights = q->context_rows,
+         .y = f->s.logits + base_rows,
+         .y_stride = vocab_stride,
+         .rows = q->n_context},
+    };
+    const uint32_t seg_count = q->n_context > 0 ? 2U : 1U;
+    LAUNCH(f, rf_gemm_wmma16_segments(f->m->output.type, head_segs, seg_count, HIDDEN, f->s.df.x16,
+                                      HIDDEN, most, f->stream));
+    LAUNCH(f, rf_top_k(f->s.logits, vocab_stride, most, vocab_stride, DF_TOP_K, f->s.df.top,
+                       f->s.df.ids, f->s.df.unary, f->stream));
 }
 
 static bool dflash_draft(struct rf_nemochonk_forward *f, int32_t next, uint32_t n, float p_min,
@@ -1724,22 +1802,7 @@ static bool dflash_draft(struct rf_nemochonk_forward *f, int32_t next, uint32_t 
     const float *draft_h = f->s.df.xn + HIDDEN;
     LAUNCH(f, rf_to_f16(draft_h, HIDDEN, most, HIDDEN, f->s.df.x16, HIDDEN, f->stream));
     const uint32_t base_rows = f->o.draft_vocab;
-    const uint32_t vocab_stride = base_rows + q->n_context;
-    const struct rf_dense_segment head_segs[2] = {
-        {.weights = f->m->output.data,
-         .y = f->s.logits,
-         .y_stride = vocab_stride,
-         .rows = base_rows},
-        {.weights = q->context_rows,
-         .y = f->s.logits + base_rows,
-         .y_stride = vocab_stride,
-         .rows = q->n_context},
-    };
-    const uint32_t seg_count = q->n_context > 0 ? 2U : 1U;
-    LAUNCH(f, rf_gemm_wmma16_segments(f->m->output.type, head_segs, seg_count, HIDDEN, f->s.df.x16,
-                                      HIDDEN, most, f->stream));
-    LAUNCH(f, rf_top_k(f->s.logits, vocab_stride, most, vocab_stride, DF_TOP_K, f->s.df.top,
-                       f->s.df.ids, f->s.df.unary, f->stream));
+    dflash_head_topk(f, draft_h, most);
     dflash_linear(f, &d->sel_hidden, f->s.df.x16, most, f->s.df.sel_gate);
 
     int32_t ids[RF_NEMOCHONK_DRAFT_MAX * DF_TOP_K];
@@ -3215,9 +3278,9 @@ static void lay_out_scratch(struct rf_nemochonk_forward *f, struct carve *c)
         s->mtp_top = take(c, (size_t)MTP_FRONTIER_MAX * RF_TOP_K_SCRATCH, sizeof(float));
         s->mtp_ids = take(c, (size_t)MTP_FRONTIER_MAX * RF_TOP_K_MAX, sizeof(int32_t));
         s->mtp_vals = take(c, (size_t)MTP_FRONTIER_MAX * RF_TOP_K_MAX, sizeof(float));
-        if (f->m->mtp->has_sign_head) {
-            s->sign_scratch = take(c, rf_nemochonk_sign_shortlist_scratch_bytes(), 1);
-        }
+    }
+    if (f->o.drafter && f->m->has_sign_head) {
+        s->sign_scratch = take(c, rf_nemochonk_sign_shortlist_scratch_bytes(), 1);
     }
     if (has_dflash(f)) {
         const size_t x16_inj = (size_t)DF_INJECT_CHUNK * DF_FEATURES;

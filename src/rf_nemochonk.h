@@ -123,12 +123,9 @@ struct rf_nemochonk_mtp {
     struct rf_gguf gguf; /* the mapped file */
     uint8_t *device;     /* its tensors, on the device */
     size_t device_size;
-    uint16_t *routers_bf16; /* BF16 router allocation (null if not exact BF16) */
-    void *col_device;       /* column-major Q8_0 down_shexp (null if none) */
-    void *up_screen_device; /* RaBitQ 1+2-bit up_exps screen on block 40 (null if none) */
-    void *sign_device;      /* 1,536-col 1-bit sign shortlist on model->output */
-    struct rf_nemochonk_sign_head sign_head;
-    bool has_sign_head;
+    uint16_t *routers_bf16;          /* BF16 router allocation (null if not exact BF16) */
+    void *col_device;                /* column-major Q8_0 down_shexp (null if none) */
+    void *up_screen_device;          /* RaBitQ 1+2-bit up_exps screen on block 40 (null if none) */
     struct rf_nemochonk_layer layer; /* MQA and the latent MoE; no wide residual */
     const float *enorm;              /* HIDDEN: the token's embedding's norm */
     const float *hnorm;              /* HIDDEN: the model's hidden state's */
@@ -155,6 +152,9 @@ struct rf_nemochonk_model {
     void *screen_device;           /* RaBitQ rotated LM-head screen table (null if unsupported) */
     struct rf_nemochonk_screen screen;
     bool has_screen;
+    void *sign_device; /* 1,536-col 1-bit sign shortlist on output (shared by MTP and DFlash2) */
+    struct rf_nemochonk_sign_head sign_head;
+    bool has_sign_head;
     void *col_device;       /* column-major Q8_0 dense_down + down_shexp across layers */
     void *up_screen_device; /* RaBitQ 1+2-bit up_exps screen tables across MoE layers */
     bool has_up_screen;
