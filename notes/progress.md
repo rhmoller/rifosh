@@ -1,6 +1,6 @@
 # Progress
 
-Last updated 2026-12-27.
+Last updated 2026-12-28.
 
 ## Goal
 
@@ -941,6 +941,43 @@ launches a token), is kept in [the entry](2026-12-11-architecture-leftovers.md#4
   (`7.7 ms/tok`, `84.4%` acc, `3.31 tok/pass`), cutting sampled Tree-MTP verify latency by
   `9–15%` per pass with zero quality loss (`< 1e-5` vs dense `Q4_K`).
   [Entry](2026-12-28-nemochonk-col-q4k.md).
+- **NemoChonk Nano MTP block-40 `up_screen`, single-group wide MoE (`T = 1..16`), and lookup
+  burst gating** (`src/kernels/nemochonk_sparse.hip`, `src/kernels/nemochonk_up_screen.hip`,
+  `src/rf_spec.c`): added RaBitQ `up_screen` on MTP block 40 (~390 MiB), widened 0-ULP exact
+  single-group MoE verify to `T = 1..16` (`RF_NEMOCHONK_MOE_MAX_PICKS = 160`, cutting `T = 7`
+  `37.34 → 34.67 ms` and beating dense WMMA up to `T = 14`), and gated MoE lookup bursts
+  (`match_len >= 7 → 6 drafts` at the `T = 7` sweet spot). Lifted Tree-MTP 5-workload mean
+  **`100.8 → 104.4 tok/s`** (`+3.6%`, `quicksort_g +10.3%`, `code_t0.7 +8.4%`). Ruled out
+  approximate MTP top-`K < 10` routing and unbounded `T = 16` lookup bursts.
+  [Entry](2026-12-28-nemochonk-wide-batch-and-mtp-screen.md).
+- **NemoChonk Nano `NVFP4` DFlash2-Code & shared 262k `sign_head`** (`src/rf_nemochonk_dflash.c`,
+  `src/rf_nemochonk.c`): on-load per-tensor-scaled `RF_NVFP4` (4.5 bpw, `~854 → ~455 MiB`,
+  `1.88×` smaller) for DFlash2 plus shared 51 MiB 1-bit `sign_head` for full 262,144-vocab
+  drafting. Lifted DFlash2-Code 5-workload mean **`80.9 → 87.2 tok/s`** (`+7.8%`, `quicksort_g
+  +22.3%`, `prose_t1.0 +13.5%`, `verbatim_code 154.5 tok/s`).
+  [Entry](2026-12-28-nemochonk-dflash2-nvfp4-and-wmma.md).
+- **NemoChonk Nano chunkwise parallel WY-WMMA Gated Delta Rule prefill**
+  (`src/kernels/nemochonk_delta_wy.hip`): 2-stage chunkwise parallel WY-WMMA (`CT = 16`,
+  `M = 48`, `TILE_CHUNKS = 16`, 13.3 MiB MALL-resident scratch, 0 VGPR scratch) cutting
+  standalone 32-layer GDP prefill @ `T = 4096` **`435.0 → 146.5 ms` (`2.97×`)**, lifting
+  end-to-end `MXFP4_MOE-Q4K` 4096-tok prefill **`1,357.7 → 1,529.8 tok/s` (`+12.7%`)** and
+  8192-tok prefill **`1,339.0 → 1,486.7 tok/s` (`+11.0%`)** at golden parity **`KL = 1.03e-8`**.
+  Ruled out WMMA 16-wide K-tile skipping in `moe_gemm_down_paired_kernel` (`0.23%` all-zero
+  16-wide tiles on real 2048-token prefill despite `86.7%` elementwise zeros).
+  [Entry](2026-12-28-nemochonk-delta-wy-prefill.md).
+- **NemoChonk Nano role-aware asymmetric `Q3_A` GDP projections**
+  (`src/kernels/nemochonk_q3a.hip`): on-load 3.50-bpw asymmetric affine `Q3_A` (`g = 32`,
+  `112 B / 256` weights, `0x3C003C00` FP16 `v_dot2_f32_f16`, 0 B scratch, 0-ULP batch-invariant
+  across `T = 1..16`) for all 32 GDP layers' `q, k, v, gate` (`972 → 756 MiB` on `Q4_K`,
+  `1,824 → 756 MiB` on stock `Q8_0`), cutting cold-DRAM GDP matvec `11–30%` across `T = 1..8`.
+  Lifted `MXFP4_MOE-Q4K` plain decode **`64.9 → 68.9 tok/s`** (`+6.2%`), Tree-MTP 5-workload
+  mean **`104.4 → 107.6 tok/s`** (`+3.0%`, `code_t0.7 115.0`, `verbatim_code 156.9`),
+  DFlash2-Code mean **`87.2 → 89.3 tok/s`** (`verbatim_code 157.4`), and stock `Q8_0`
+  `MXFP4_MOE.gguf` plain decode **`~46.5 → 58.6 tok/s`** (`+26%`, Tree-MTP **`99.4 tok/s`**
+  mean at `mean_KL = 0.00168`, `32/32` top-1). Also established via cold-DRAM benchmarks that
+  `up_screen` MXFP4 already beats EXL3 on `up_exps` and RaBitQ-screened `Q8_0` LM head adds
+  only `+0.033 ms` greedy over `Q6_K`.
+  [Entry](2026-12-28-nemochonk-asymmetric-quant-and-q3a.md).
 
 ## Next
 

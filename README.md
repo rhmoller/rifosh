@@ -46,11 +46,11 @@ safetensors `config.json`.
 | | | **DSpark `Q8_0` + hybrid lookup** *(coding agent)* | 1410 / **1740** tok/s | **93.8** tok/s sampled code · 55–116 greedy | **131.5** tok/s |
 | | **EXL3 `sc_3.10bpw`** (`11.1 GB`) | Plain / `--draft lookup` (`-4 GB` VRAM) | 1069 / **1168** tok/s | **54.3** tok/s novel | **112.2** tok/s *(edits)* |
 | | | **DSpark `Q8_0` + hybrid lookup** *(low-VRAM agent)* | 1054 / **1168** tok/s | **91.6** tok/s sampled code · 81.7 greedy | **131.4** tok/s |
-| **NemoChonk Nano 95B-A7B** | **GGUF Hybrid `MXFP4` + `Q4_K`/`Q6_K` (imatrix)** (`49.2 GB` + `10.9 GB` `up_screen`) *(rec.)* | Plain (no drafter, RaBitQ head+`up_exps` + `ColQ4K` + paired MXFP4) | 724 / **1339** tok/s | **64.9** tok/s (`62.9` @ 8K) | **64.9** tok/s |
-| | | **Tree-MTP `Q4_K` imatrix** (sign shortlist + `VerifyPlanner`, *coding agent*) | 724 / **1339** tok/s | **74.9–76.2** sampled · **86.9** greedy code | **130.4** tok/s |
-| | | **DFlash2-Code `Q8_0`** (`5 / 0.40` on-load Q8, *code bursts*) | 725 / **1337** tok/s | 53.7 think (`high`) · 67.0–74.3 greedy code (`3.3–4.2 tok/pass`) | **74.3** tok/s |
-| | **GGUF Stock `MXFP4_MOE`** (`50.9 GB` + `10.9 GB` `up_screen`, `Q8_0` dense) | Plain (no drafter, RaBitQ + `ColGemv` + paired MXFP4) | 678 / **938** tok/s | **47.1** tok/s | **47.1** tok/s |
-| | | **MTP `Q8_0`** (`4 / 0.30` rej. samp., *coding agent*) | 921–935 / **938** tok/s | **49.7** think (`high`) · **55.3–58.3** code (`low`/greedy) | **78.3** tok/s |
+| **NemoChonk Nano 95B-A7B** | **GGUF Hybrid `MXFP4` + `Q4_K`/`Q6_K` (imatrix)** (`49.2 GB` + `11.7 GB` `up_screen`+`Q3_A`) *(rec.)* | Plain (no drafter, RaBitQ head+`up_exps` + `ColQ4K` + paired MXFP4 + `Q3_A` GDP) | 753 / **1530** tok/s | **68.9** tok/s (`1487` @ 8K pf) | **68.9** tok/s |
+| | | **Tree-MTP `Q4_K` imatrix** (MTP `up_screen` + sign shortlist + wide `T=16`, *coding agent*) | 753 / **1530** tok/s | **107.6** tok/s 5-wl mean (78 prose · 90–115 code) | **156.9** tok/s |
+| | | **DFlash2-Code `NVFP4`** (`5 / 0.40` on-load NVFP4 + 262k `sign_head`, *code edits*) | 753 / **1530** tok/s | **89.3** tok/s 5-wl mean (66 prose · 70–82 code) | **157.4** tok/s |
+| | **GGUF Stock `MXFP4_MOE`** (`50.9 GB` + `11.7 GB` `up_screen`+`Q3_A`, `Q8_0` dense) | Plain (no drafter, RaBitQ + `ColGemv` + paired MXFP4 + `Q3_A` GDP) | 715 / **938** tok/s | **58.6** tok/s | **58.6** tok/s |
+| | | **Tree-MTP `Q4_K` imatrix** (`4 / 0.30` rej. samp., *high-precision agent*) | 715 / **938** tok/s | **99.4** tok/s 5-wl mean (73 prose · 88–93 code) | **154.5** tok/s |
 | **Muse Glimmer 1.5 30B** | **GGUF `NVFP4`** (`~18 GB` + `1.75 GB` DFlash-2) | Plain (no drafter) | 536 / **569** tok/s | 13.8 tok/s (~225 GB/s eff.) | **13.8** tok/s |
 | | | **DFlash-2 `NVFP4`** *(rej. samp., coding agent)* | 536 / **569** tok/s | **26.2** think (`high`) · **57.3** code (`low`) · 63.2 greedy | **180.7** tok/s |
 | | **EXL3 `3.5bpw`** (`~15 GB` + `1.75 GB` DFlash-2) | Plain (no drafter, `-3 GB` VRAM) | 498 / **514** tok/s | **15.4** tok/s | **15.4** tok/s |

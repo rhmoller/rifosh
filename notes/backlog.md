@@ -414,26 +414,37 @@ compute stays ~95% idle during decode. Remaining unexplored algorithmic directio
   0 scratch, 0-ULP batch-invariant across all 4 `dense_down` + 28 `down_shexp` + MTP;
   `64.2 → 64.9 tok/s` plain, `62.3 → 62.9` at 8k, `116.6 → 129.4–130.4 tok/s` Tree-MTP
   verbatim edit, `-9–15%` ms/pass on sampled verify). ([entry](2026-12-28-nemochonk-col-q4k.md))
-- **Asymmetric role-aware quantization (`EXL3` trellis on dense `up`/projections + paired `MXFP4`
-  on sparse `down` + `Q8_0` screened LM head)**:
-  pair `2.5–3.0 bpw` EXL3 trellis (`exl3_moe.hip`) on dense `up_exps` / `qkv` / `gdp` with
-  pair-plane sparse `MXFP4` (`~1.0–1.2` effective bpw) on `down_exps` and RaBitQ-screened
-  `Q8_0` on the LM head (~0.5 ms regardless of weight precision). Directly cuts both `T=1`
-  decode and the `T=5` MoE verify wall. **Not tried.**
-- **Stronger lookup/neural speculation & approximate drafting**:
-  `rf_lookup` already preempts Tree-MTP on 5–6+ token suffix hits (`rf_spec.c`), but is capped
-  by `RF_BATCH_MAX = 8` (max 7 lookup drafts) and all-or-nothing preemption. Extending batch
-  verify to `T = 12–16` on strong lookup/edit hits, merging short (2–4 token) suffix matches
-  into the Tree-MTP tree, and running faster approximate drafters (e.g., top-6 instead of top-10
-  routed experts or lower-bit MTP weights, since target verification remains 100% lossless) can
-  push agentic/editing throughput toward `120–180+ tok/s`. **Not tried.**
-- **Higher-`T` multi-token drafting to unlock Strix Halo's 59 TFLOPS WMMA reserve**:
-  applying sign-shortlist + ReLU² sparsity to DFlash2 (or deeper EAGLE-3/multi-head tree
-  drafters reaching `T = 8–16` verify batches) increases expert overlap across tokens and shifts
-  verify from memory-bound GEMV into WMMA GEMM. **Not tried.**
-- **Chunkwise parallel WY-formulation for Gated Delta Rule prefill + sparse prefill `down_exps`**:
-  4k prefill profiling showed `delta_prefill_kernel` takes 14% of total prefill time due to its
-  serial `O(T)` recurrence; switching to 64-token chunkwise parallel WY form turns intra-chunk
-  work into FP16 WMMA matmuls (4–8× linear-attention prefill speedup). Skipping all-zero 16-wide
-  K-tiles in `moe_gemm_down_paired_kernel` targets the remaining 40% MoE prefill share.
-  **Not tried.**
+- ~~**Asymmetric role-aware quantization (`EXL3` trellis on dense `up`/projections + paired `MXFP4`
+  on sparse `down` + `Q8_0` screened LM head)**~~: **Done (shipped on-load `Q3_A` GDP + full
+  EXL3/LM-head study).** Cold-DRAM (`>= 192 MiB`) benchmarks proved Venture 1's `up_screen`
+  MXFP4 already beats EXL3 on routed `up_exps` (`1.07 vs 1.19–1.30 ms` at `T=1`, `4.56 vs
+  5.50–6.14 ms` at `T=5`), RaBitQ-screened `Q8_0` LM head costs only `+0.033 / +0.051 ms`
+  greedy over `Q6_K`, and `GDP q+k+v+gate` is 4.6–12× more 3-bit-robust than other dense
+  projections. Shipped on-load 3.50-bpw asymmetric `Q3_A` (`nemochonk_q3a.hip`, `0x3C003C00`
+  FP16 `v_dot2_f32_f16`, 0 scratch, 0-ULP `T=1..16`), lifting `MXFP4_MOE-Q4K` plain decode
+  `64.9 → 68.9 tok/s`, Tree-MTP mean `104.4 → 107.6 tok/s`, DFlash2 mean `87.2 → 89.3 tok/s`,
+  and stock `Q8_0` plain `~46.5 → 58.6 tok/s` (`99.4 tok/s` Tree-MTP, `mean_KL = 0.00168`).
+  Offline Hessian-calibrated EXL3 dense checkpoints remain open if one is ever published
+  (`+13.3%` plain, `+1.0%` at `T=5` verify).
+  ([entry](2026-12-28-nemochonk-asymmetric-quant-and-q3a.md))
+- ~~**Stronger lookup/neural speculation & approximate drafting**~~: **Done.** Shipped RaBitQ
+  `up_screen` on MTP block 40, single-group 0-ULP wide MoE (`T = 1..16`, beating WMMA through
+  `T = 14`), and match-length-gated lookup bursts (`match_len >= 7 → T = 7`), lifting Tree-MTP
+  5-workload mean `100.8 → 104.4 tok/s` (`quicksort_g +10.3%`, `code_t0.7 +8.4%`). Ruled out
+  approximate MTP `K < 10` routing and unbounded `T = 16` lookup bursts.
+  ([entry](2026-12-28-nemochonk-wide-batch-and-mtp-screen.md))
+- ~~**Higher-`T` multi-token drafting to unlock Strix Halo's 59 TFLOPS WMMA reserve**~~: **Done
+  (shipped `NVFP4` DFlash2 + shared 262k `sign_head`; WMMA crossover bounded).** Quantizing
+  DFlash2-Code to per-tensor `RF_NVFP4` (`~854 → ~455 MiB`) and lifting 262k `sign_head` onto
+  `rf_nemochonk_model` lifted DFlash2-Code mean `80.9 → 87.2 tok/s` (`quicksort_g +22.3%`,
+  `verbatim_code 154.5 tok/s`). Measured that sparse exact GEMV beats dense WMMA through
+  `T = 14` (`T = 16` crossover), and higher `n_draft` (`6/7/15`) regresses mixed workloads.
+  ([entry](2026-12-28-nemochonk-dflash2-nvfp4-and-wmma.md))
+- ~~**Chunkwise parallel WY-formulation for Gated Delta Rule prefill + sparse prefill
+  `down_exps`**~~: **Done (WY-WMMA shipped; sparse prefill `down_exps` ruled out).** 2-stage
+  WY-WMMA (`CT = 16, M = 48, TILE_CHUNKS = 16`, 13.3 MiB, 0 scratch) sped up 32-layer GDP
+  prefill `2.97×` (`435.0 → 146.5 ms`), lifting 4k prefill `1,357.7 → 1,529.8 tok/s` (`+12.7%`)
+  and 8k prefill `1,339.0 → 1,486.7 tok/s` (`+11.0%`) at `KL = 1.03e-8`. Real 2048-token
+  prefill had only `0.23%` all-zero 16-wide K-tiles (`46.3%` single columns), ruling out WMMA
+  K-tile skipping in `moe_gemm_down_paired_kernel`.
+  ([entry](2026-12-28-nemochonk-delta-wy-prefill.md))
