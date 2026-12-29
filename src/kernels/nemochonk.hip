@@ -1088,10 +1088,22 @@ template <unsigned T> void launch_moe_tail(const rf_nemochonk_moe_tail_args &a, 
 
 constexpr unsigned q4k_lanes_per_row = 8;
 constexpr unsigned q4k_rows_per_wg = threads / q4k_lanes_per_row; // 32 rows/WG
-constexpr unsigned q4k_relu2_rows_by_tokens[RF_BATCH_MAX + 1] = {1, 1, 1, 1, 2, 2, 2, 1, 1};
-constexpr unsigned q4k_tail_rows_by_tokens[RF_BATCH_MAX + 1] = {1, 1, 1, 1, 2, 2, 2, 1, 1};
-template <unsigned T> constexpr unsigned q4k_relu2_rows = q4k_relu2_rows_by_tokens[T];
-template <unsigned T> constexpr unsigned q4k_tail_rows = q4k_tail_rows_by_tokens[T];
+struct q4k_plan {
+    unsigned rows;
+    bool sums;
+    unsigned barrier;
+};
+constexpr q4k_plan q4k_plans[RF_BATCH_MAX + 1] = {
+    {1, false, 4}, // T = 0, unused
+    {1, false, 4}, // T = 1
+    {2, true, 2},  // T = 2
+    {2, true, 2},  // T = 3
+    {2, true, 4},  // T = 4
+    {2, true, 4},  // T = 5
+    {2, true, 4},  // T = 6
+    {2, true, 4},  // T = 7
+    {2, true, 8},  // T = 8
+};
 
 __device__ __forceinline__ float q4k_reduce8(float acc)
 {
@@ -1101,53 +1113,66 @@ __device__ __forceinline__ float q4k_reduce8(float acc)
     return acc;
 }
 
-template <unsigned T, unsigned R>
+template <unsigned R, bool SUMS>
+__device__ __forceinline__ void q4_k_dot_token(const rf_q4k::block_load (&l)[R], const float *x_t,
+                                               unsigned sub, const float *s_t, float *acc_row,
+                                               size_t stride)
+{
+    if constexpr (SUMS) {
+        float out[R];
+        rf_q4k::block_dot_rows<R>(l, x_t, sub, s_t[0], s_t[2], out);
+#pragma unroll
+        for (unsigned r = 0; r < R; r++) {
+            acc_row[r * stride] += out[r];
+        }
+    } else {
+#pragma unroll
+        for (unsigned r = 0; r < R; r++) {
+            acc_row[r * stride] += rf_q4k::block_dot(l[r], x_t, sub);
+        }
+    }
+}
+
+template <unsigned T, unsigned R, bool SUMS, unsigned BAR>
 __device__ __forceinline__ void q4_k_accum(const uint8_t *__restrict__ w, uint32_t first,
                                            uint32_t rows, uint32_t blocks,
                                            const float *__restrict__ x, size_t x_stride,
-                                           unsigned sub, float (&sums)[T][16], float (&acc)[R][T])
+                                           unsigned sub, float *sums, float (&acc)[R][T])
 {
     const uint8_t *wr[R];
 #pragma unroll
     for (unsigned r = 0; r < R; r++) {
         const uint32_t row =
-            first + r * q4k_rows_per_wg < rows ? first + r * q4k_rows_per_wg : first;
+            first + r * q4k_rows_per_wg < rows ? first + r * q4k_rows_per_wg : rows - 1U;
         wr[r] = w + static_cast<size_t>(row) * blocks * rf_q4k::block_bytes;
     }
-    const unsigned lane_chunk = 4 * (sub / 2) + (sub % 2);
+    const unsigned chunks = blocks * 16U;
+    if constexpr (SUMS) {
+        for (unsigned i = threadIdx.x; i < T * chunks; i += threads) {
+            const unsigned token = i / chunks;
+            const unsigned at = (i % chunks) * 16U;
+            sums[i] = rf_q4k::chunk_sum(x + token * x_stride + at);
+        }
+        __syncthreads();
+    }
+    const unsigned lane_chunk = 4U * (sub / 2U) + (sub % 2U);
     for (uint32_t b = 0; b < blocks; b++) {
         const size_t x_off = static_cast<size_t>(b) * rf_q4k::block_weights;
-        if constexpr (R > 1) {
-            __syncthreads();
-            if (threadIdx.x < T * 16) {
-                const unsigned t = threadIdx.x / 16;
-                const unsigned c = threadIdx.x % 16;
-                sums[t][c] =
-                    rf_q4k::chunk_sum(x + t * x_stride + x_off + static_cast<size_t>(c) * 16);
-            }
-            __syncthreads();
-            rf_q4k::block_load l[R];
+        rf_q4k::block_load l[R];
 #pragma unroll
-            for (unsigned r = 0; r < R; r++) {
-                l[r] = rf_q4k::load_block(wr[r], sub);
-                wr[r] += rf_q4k::block_bytes;
-            }
+        for (unsigned r = 0; r < R; r++) {
+            l[r] = rf_q4k::load_block(wr[r], sub);
+            wr[r] += rf_q4k::block_bytes;
+        }
 #pragma unroll
-            for (unsigned t = 0; t < T; t++) {
-                float out[R];
-                rf_q4k::block_dot_rows<R>(l, x + t * x_stride + x_off, sub, sums[t][lane_chunk],
-                                          sums[t][lane_chunk + 2], out);
-#pragma unroll
-                for (unsigned r = 0; r < R; r++) {
-                    acc[r][t] += out[r];
-                }
-            }
-        } else {
-            const rf_q4k::block_load l = rf_q4k::load_block(wr[0], sub);
-            wr[0] += rf_q4k::block_bytes;
-#pragma unroll
-            for (unsigned t = 0; t < T; t++) {
-                acc[0][t] += rf_q4k::block_dot(l, x + t * x_stride + x_off, sub);
+        for (unsigned t = 0; t < T; t++) {
+            const float *x_t = x + t * x_stride + x_off;
+            const float *s_t = SUMS ? (sums + static_cast<size_t>(t) * chunks +
+                                       static_cast<size_t>(b) * 16U + lane_chunk)
+                                    : nullptr;
+            q4_k_dot_token<R, SUMS>(l, x_t, sub, s_t, &acc[0][t], T);
+            if (t % BAR == BAR - 1U) {
+                __builtin_amdgcn_sched_barrier(0);
             }
         }
     }
@@ -1202,17 +1227,19 @@ __global__ __launch_bounds__(threads) void q4_k_relu2_kernel(const uint8_t *__re
                                                              size_t x_stride, float limit,
                                                              float *__restrict__ y, size_t y_stride)
 {
-    constexpr unsigned nr = q4k_relu2_rows<T>;
-    __shared__ float sums[T][16];
+    constexpr q4k_plan plan = q4k_plans[T];
+    constexpr unsigned nr = plan.rows;
+    extern __shared__ float q4k_relu2_sums[];
     const unsigned sub = threadIdx.x % q4k_lanes_per_row;
     const uint32_t first = blockIdx.x * q4k_rows_per_wg * nr + threadIdx.x / q4k_lanes_per_row;
-    if constexpr (nr == 1) {
+    if constexpr (!plan.sums) {
         if (first >= rows) {
             return;
         }
     }
     float acc[nr][T] = {};
-    q4_k_accum<T, nr>(w, first, rows, blocks, x, x_stride, sub, sums, acc);
+    q4_k_accum<T, nr, plan.sums, plan.barrier>(w, first, rows, blocks, x, x_stride, sub,
+                                               q4k_relu2_sums, acc);
 #pragma unroll
     for (unsigned r = 0; r < nr; r++) {
         const uint32_t row = first + r * q4k_rows_per_wg;
@@ -1229,18 +1256,20 @@ __global__ __launch_bounds__(threads) void q4_k_relu2_kernel(const uint8_t *__re
 template <unsigned T>
 __global__ __launch_bounds__(threads) void moe_tail_q4_k_kernel(rf_nemochonk_moe_tail_args a)
 {
-    constexpr unsigned nr = q4k_tail_rows<T>;
-    __shared__ float sums[T][16];
+    constexpr q4k_plan plan = q4k_plans[T];
+    constexpr unsigned nr = plan.rows;
+    extern __shared__ float q4k_tail_sums[];
     const unsigned sub = threadIdx.x % q4k_lanes_per_row;
     const uint32_t first = blockIdx.x * q4k_rows_per_wg * nr + threadIdx.x / q4k_lanes_per_row;
-    if constexpr (nr == 1) {
+    if constexpr (!plan.sums) {
         if (first >= a.rows) {
             return;
         }
     }
     float acc[nr][T] = {};
-    q4_k_accum<T, nr>(a.down_w, first, a.rows, a.down_k / rf_q4k::block_weights, a.shared_x,
-                      a.down_k, sub, sums, acc);
+    q4_k_accum<T, nr, plan.sums, plan.barrier>(a.down_w, first, a.rows,
+                                               a.down_k / rf_q4k::block_weights, a.shared_x,
+                                               a.down_k, sub, q4k_tail_sums, acc);
     float sd[nr][T];
 #pragma unroll
     for (unsigned r = 0; r < nr; r++) {
@@ -1274,16 +1303,20 @@ template <unsigned T>
 void launch_q4_k_relu2(const uint8_t *w, uint32_t rows, uint32_t k, const float *x, size_t x_stride,
                        float limit, float *y, size_t y_stride, hipStream_t stream)
 {
+    const uint32_t blocks = k / rf_q4k::block_weights;
+    const size_t lds = q4k_plans[T].sums ? sizeof(float) * T * blocks * 16U : 0U;
     q4_k_relu2_kernel<T>
-        <<<groups_for(rows, q4k_rows_per_wg * q4k_relu2_rows<T>), threads, 0, stream>>>(
-            w, rows, k / rf_q4k::block_weights, x, x_stride, limit, y, y_stride);
+        <<<groups_for(rows, q4k_rows_per_wg * q4k_plans[T].rows), threads, lds, stream>>>(
+            w, rows, blocks, x, x_stride, limit, y, y_stride);
 }
 
 template <unsigned T>
 void launch_moe_tail_q4_k(const rf_nemochonk_moe_tail_args &a, hipStream_t stream)
 {
+    const uint32_t blocks = a.down_k / rf_q4k::block_weights;
+    const size_t lds = q4k_plans[T].sums ? sizeof(float) * T * blocks * 16U : 0U;
     moe_tail_q4_k_kernel<T>
-        <<<groups_for(a.rows, q4k_rows_per_wg * q4k_tail_rows<T>), threads, 0, stream>>>(a);
+        <<<groups_for(a.rows, q4k_rows_per_wg * q4k_plans[T].rows), threads, lds, stream>>>(a);
 }
 
 } // namespace

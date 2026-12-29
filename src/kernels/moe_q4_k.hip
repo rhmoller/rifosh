@@ -113,12 +113,12 @@ constexpr segment_plan segment_plans[RF_Q4_K_MAX_TOKENS + 1] = {
     {1, false, false, 4}, // (T = 0, unused)
     {1, false, false, 4}, // T = 1 has its own path
     {1, false, false, 4}, // T = 2: the original is best
-    {1, true, false, 2},  // T = 3
+    {2, true, false, 2},  // T = 3
     {2, true, true, 2},   // T = 4
     {2, true, false, 4},  // T = 5
     {2, true, false, 4},  // T = 6
     {2, true, false, 8},  // T = 7
-    {1, true, false, 2},  // T = 8
+    {2, true, false, 8},  // T = 8
 };
 
 // One function on purpose: segment_plans were scanned on this shape, and the register
