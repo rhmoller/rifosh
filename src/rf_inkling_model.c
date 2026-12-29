@@ -8,6 +8,7 @@
 #include "rf_loader.h"
 #include "rf_quant.h"
 #include "rf_safetensors.h"
+#include "rf_screen.h"
 #include "rf_weight.h"
 
 #include <hip/hip_runtime_api.h>
@@ -1091,6 +1092,33 @@ static bool load_exl3(const char *path, struct rf_inkling_model *m, char *error,
     return el.ok;
 }
 
+static void build_screen(const struct rf_loader *l, struct rf_inkling_model *m)
+{
+    if (!l->ok || m->is_exl3 ||
+        (m->output.type != RF_Q6_K && m->output.type != RF_Q4_K && m->output.type != RF_Q8_0)) {
+        return;
+    }
+    const size_t bytes = rf_lm_screen_bytes(RF_INKLING_VOCAB, RF_INKLING_HIDDEN);
+    size_t free_mem = 0;
+    size_t total_mem = 0;
+    const size_t headroom = (size_t)2u << 30;
+    if (!RF_HIP_CHECK(hipMemGetInfo(&free_mem, &total_mem)) || free_mem < bytes + headroom) {
+        return;
+    }
+    void *buf = nullptr;
+    if (!RF_HIP_CHECK(hipMalloc(&buf, bytes))) {
+        return;
+    }
+    if (!RF_HIP_CHECK(rf_lm_screen_build(m->output.type, m->output.data, RF_INKLING_VOCAB,
+                                         RF_INKLING_HIDDEN, buf, &m->screen, nullptr))) {
+        (void)RF_HIP_CHECK(hipFree(buf));
+        m->screen = (struct rf_lm_screen){0};
+        return;
+    }
+    m->screen_device = buf;
+    m->has_screen = true;
+}
+
 bool rf_inkling_model_load(const char *path, struct rf_inkling_model **out, char *error,
                            size_t error_size)
 {
@@ -1124,6 +1152,7 @@ bool rf_inkling_model_load(const char *path, struct rf_inkling_model **out, char
         load_tensors(&l, m);
         if (l.ok) {
             narrow_controls(&l, m);
+            build_screen(&l, m);
         }
     }
     if (!l.ok) {
@@ -1144,6 +1173,9 @@ void rf_inkling_model_free(struct rf_inkling_model *model)
     }
     if (model->narrow != nullptr) {
         (void)RF_HIP_CHECK(hipFree(model->narrow));
+    }
+    if (model->screen_device != nullptr) {
+        (void)RF_HIP_CHECK(hipFree(model->screen_device));
     }
     free(model->exl3_embd_signs);
     rf_st_free(&model->st);

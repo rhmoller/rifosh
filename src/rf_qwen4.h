@@ -11,6 +11,7 @@
 #include "rf_exl3.h"
 #include "rf_gguf.h"
 #include "rf_safetensors.h"
+#include "rf_screen.h"
 #include "rf_weight.h"
 
 #include <stddef.h>
@@ -147,6 +148,7 @@ struct rf_qwen4_model {
     struct rf_safetensors st;       /* mapped safetensors model shards (when is_exl3) */
     struct rf_safetensors st_ngram; /* mapped ngram_embedding.safetensors (when is_exl3) */
     bool is_exl3;
+    bool has_screen;
     uint8_t *device; /* the tensors copied, on the device */
     size_t device_size;
     uint16_t *routers_bf16; /* the layers' router_bf16, on the device; or null */
@@ -177,6 +179,8 @@ struct rf_qwen4_model {
     struct rf_qwen4_hc hc_head;        /* the final mixer, the output norm (no injection) */
     struct rf_weight output;           /* Q6_K, 2048 -> RF_QWEN4_VOCAB */
     struct rf_exl3_weight exl3_output; /* EXL3, 2048 -> RF_QWEN4_VOCAB */
+    void *screen_device;               /* RaBitQ LM-head screen storage (or null) */
+    struct rf_lm_screen screen;
     struct rf_qwen4_layer layers[RF_QWEN4_LAYERS + 1]; /* the last the MTP drafter's, if loaded */
     /* its drafter, one of the two or neither */
     struct rf_qwen4_mtp *mtp;

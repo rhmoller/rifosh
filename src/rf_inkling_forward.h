@@ -209,6 +209,9 @@ enum {
  */
 [[nodiscard]] const float *rf_inkling_forward_features(const struct rf_inkling_forward *f);
 
+/* Set LM-head RaBitQ screening margin (finite <= 0 for min_p screening; NaN to disable). */
+void rf_inkling_forward_set_screen_margin(struct rf_inkling_forward *f, float margin);
+
 struct rf_kvcache_io;
 
 /* Serializes or restores the current sequence's KV caches and convolution histories. */

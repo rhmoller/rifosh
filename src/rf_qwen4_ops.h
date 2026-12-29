@@ -258,6 +258,16 @@ struct rf_qwen4_delta_args {
 [[nodiscard]] hipError_t rf_qwen4_delta(const struct rf_qwen4_delta_args *args, hipStream_t stream);
 
 /*
+ * Chunkwise parallel WY-WMMA prefill for rf_qwen4_delta: computes the same recurrence in
+ * 16-token chunks using F16 WMMA with F32 state accumulation, advancing the ring from
+ * state.from to state.from + tokens. Requires precomputed g and beta (args->ba ignored) and a
+ * 16-byte aligned device scratch buffer of rf_qwen4_delta_wy_scratch_bytes(v_heads) bytes.
+ */
+[[nodiscard]] size_t rf_qwen4_delta_wy_scratch_bytes(uint32_t v_heads);
+[[nodiscard]] hipError_t rf_qwen4_delta_prefill_wy(const struct rf_qwen4_delta_args *args,
+                                                   void *scratch, hipStream_t stream);
+
+/*
  * out[r * n + i] = a[r * n + i] * sigmoid(gate[r * gate_stride + i]), r < rows; token t's a
  * and out rows x n on, its gate gate_token.
  */

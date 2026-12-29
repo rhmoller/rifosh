@@ -212,6 +212,11 @@ static bool prefill_embd(void *impl, const struct rf_prefill_chunk *chunk, float
                                  argmax);
 }
 
+static void set_screen_margin(void *impl, float margin)
+{
+    rf_qwen4_forward_set_screen_margin(of(impl)->f, margin);
+}
+
 /* the command line's limit (rf_engine.h) */
 static_assert((uint32_t)RF_QWEN4_DRAFT_MAX <= (uint32_t)RF_ENGINE_DRAFT_MAX);
 
@@ -244,4 +249,5 @@ const struct rf_engine_model rf_engine_qwen4 = {
     .prefill_embd = prefill_embd,
     .save_state = save_state,
     .load_state = load_state,
+    .set_screen_margin = set_screen_margin,
 };

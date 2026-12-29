@@ -16,9 +16,11 @@
 #include "rf_qwen4.h"
 #include "rf_qwen4_dflash.h"
 #include "rf_qwen4_ops.h"
+#include "rf_screen.h"
 
 #include <hip/hip_runtime_api.h>
 
+#include <math.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -197,6 +199,7 @@ static void carve_deltanet(struct rf_qwen4_forward *f, struct rf_carver *c)
     s->delta = FLOATS(c, RF_QWEN4_SSM_INNER * PREFILL);
     s->normed = FLOATS(c, RF_QWEN4_SSM_INNER * PREFILL);
     s->gated = FLOATS(c, RF_QWEN4_SSM_INNER * PREFILL);
+    s->delta_wy = rf_carve(c, rf_qwen4_delta_wy_scratch_bytes(RF_QWEN4_SSM_V_HEADS));
 }
 
 /* An attention block's own (attention; the drafter's input borrows q_full). */
@@ -328,6 +331,8 @@ static void carve_scratch(struct rf_qwen4_forward *f, struct rf_carver *c)
     }
     c->used = end;
     s->out_logits = FLOATS(c, (size_t)RF_QWEN4_VOCAB * BATCH);
+    s->screen_scratch =
+        f->m->has_screen ? rf_carve(c, rf_lm_screen_scratch_bytes(RF_QWEN4_VOCAB)) : nullptr;
     s->argmax = (int32_t *)rf_carve(c, BATCH * sizeof(int32_t));
     s->top_p = FLOATS(c, 1);
     s->top_parts = FLOATS(c, RF_TOP_PROB_SCRATCH);
@@ -541,6 +546,7 @@ bool rf_qwen4_forward_create(const struct rf_qwen4_model *model,
     }
     f->m = model;
     f->o = *options;
+    f->screen_margin = NAN;
     f->pools = options->max_context / RF_QWEN4_KPOOL + 1;
     f->slots = options->rewind ? BATCH + 1 : 1;
     f->n_seqs = options->sequences > 0 ? options->sequences : 1;

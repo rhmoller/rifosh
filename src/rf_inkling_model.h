@@ -12,6 +12,7 @@
 #include "rf_gguf.h"
 #include "rf_quant.h"
 #include "rf_safetensors.h"
+#include "rf_screen.h"
 #include "rf_weight.h"
 
 #include <stddef.h>
@@ -120,6 +121,9 @@ struct rf_inkling_model {
     const float *output_norm;
     struct rf_weight output;           /* Q6_K, 201024 x 2304 */
     struct rf_exl3_weight exl3_output; /* EXL3, 201024 x 2304 (n_pad = 201088) */
+    void *screen_device;               /* RaBitQ LM-head screen storage (or null) */
+    struct rf_lm_screen screen;
+    bool has_screen;
     struct rf_inkling_layer layers[RF_INKLING_LAYERS];
 };
 

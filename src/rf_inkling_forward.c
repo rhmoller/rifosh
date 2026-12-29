@@ -13,6 +13,7 @@
 #include "rf_kvcache.h"
 #include "rf_ops.h"
 #include "rf_quant.h"
+#include "rf_screen.h"
 #include "rf_weight.h"
 
 #include <hip/hip_runtime_api.h>
@@ -111,8 +112,10 @@ struct rf_inkling_forward {
     int32_t
         *ids; /* the current visit's experts, RF_INKLING_PREFILL_MAX x RF_INKLING_EXPERTS_USED */
     float *expert_weights;
-    float *logits;     /* RF_BATCH_MAX x RF_INKLING_VOCAB_PADDED */
-    int32_t *argmax;   /* RF_BATCH_MAX */
+    float *logits; /* RF_BATCH_MAX x RF_INKLING_VOCAB_PADDED */
+    void *screen_scratch;
+    float screen_margin; /* finite <= 0 to screen host logits; NaN to disable */
+    int32_t *argmax;     /* RF_BATCH_MAX */
     uint32_t *counter; /* rf_inkling_router_f32's, RF_INKLING_PREFILL_MAX / RF_BATCH_MAX, 0 between
                           launches */
     uint32_t *moe_counters; /* rf_inkling_moe_decode's, after the router's in the same allocation */
@@ -1496,13 +1499,33 @@ static void project_output(struct rf_inkling_forward *f, const float *h, uint32_
     if (logits != nullptr || argmax != nullptr) {
         f->n = n_out; /* the output of the last n_out tokens only */
         const struct view hv = dense(h + (size_t)(n - n_out) * RF_INKLING_HIDDEN);
-        if (m->is_exl3) {
-            exl3_linear_run(f, &m->exl3_output, hv, f->logits);
+        const bool screen_ok = m->has_screen && !f->o.llama_rounding && f->o.trace == nullptr &&
+                               n_out <= RF_BATCH_MAX && f->screen_scratch != nullptr;
+        const bool use_screen = screen_ok && ((logits == nullptr && argmax != nullptr) ||
+                                              (logits != nullptr && isfinite(f->screen_margin)));
+        if (use_screen) {
+            const struct rf_lm_screen_args args = {
+                .type = m->output.type,
+                .weights = m->output.data,
+                .screen = &m->screen,
+                .x = hv.p,
+                .tokens = n_out,
+                .margin = logits == nullptr ? 0.0f : f->screen_margin,
+                .softcap = m->logit_softcap,
+                .logits_stride = RF_INKLING_VOCAB_PADDED,
+                .scratch = f->screen_scratch,
+                .logits = f->logits,
+            };
+            LAUNCH(f, rf_lm_screen_head(&args, f->stream));
         } else {
-            matvec(f, &m->output, hv, f->logits);
+            if (m->is_exl3) {
+                exl3_linear_run(f, &m->exl3_output, hv, f->logits);
+            } else {
+                matvec(f, &m->output, hv, f->logits);
+            }
+            LAUNCH(f, rf_softcap(f->logits, n_out * RF_INKLING_VOCAB_PADDED, m->logit_softcap,
+                                 f->stream));
         }
-        LAUNCH(f,
-               rf_softcap(f->logits, n_out * RF_INKLING_VOCAB_PADDED, m->logit_softcap, f->stream));
         /* per token RF_INKLING_VOCAB_PADDED values, the padding included */
         if (f->o.trace != nullptr) {
             trace(f, "result_output", -1, f->logits,
@@ -1522,6 +1545,11 @@ static void project_output(struct rf_inkling_forward *f, const float *h, uint32_
         LAUNCH(f, hipMemcpyAsync(argmax, f->argmax, n_out * sizeof *argmax, hipMemcpyDeviceToHost,
                                  f->stream));
     }
+}
+
+void rf_inkling_forward_set_screen_margin(struct rf_inkling_forward *f, float margin)
+{
+    f->screen_margin = margin;
 }
 
 /* n tokens or raw embedding rows; the output (logits and argmax, either may be null) of the last
@@ -2113,6 +2141,8 @@ static void carve_buffers(struct rf_inkling_forward *f, const struct sizes *z, s
     f->ids = rf_carve(c, used * sizeof(int32_t));
     f->expert_weights = rf_carve(c, used * sizeof(float));
     f->logits = rf_carve(c, (size_t)RF_BATCH_MAX * RF_INKLING_VOCAB_PADDED * sizeof(float));
+    f->screen_scratch =
+        f->m->has_screen ? rf_carve(c, rf_lm_screen_scratch_bytes(RF_INKLING_VOCAB)) : nullptr;
     f->argmax = rf_carve(c, RF_BATCH_MAX * sizeof(int32_t));
     f->counter = rf_carve(c, COUNTERS * sizeof(uint32_t));
     f->groups = rf_carve(c, sizeof(struct rf_moe_groups));
@@ -2184,6 +2214,7 @@ bool rf_inkling_forward_create(const struct rf_inkling_model *model,
     }
     f->m = model;
     f->o = *options;
+    f->screen_margin = NAN;
     plan_kv(f, initial_kv_cap(f));
     /* a batch at any position (prefill attention takes none) */
     f->attn_scratch_floats =

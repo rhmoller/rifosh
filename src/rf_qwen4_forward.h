@@ -204,6 +204,9 @@ enum {
 [[nodiscard]] bool rf_qwen4_forward_token(struct rf_qwen4_forward *f, int32_t token, float *logits,
                                           int32_t *argmax);
 
+/* Set LM-head RaBitQ screening margin (finite <= 0 for min_p screening; NaN to disable). */
+void rf_qwen4_forward_set_screen_margin(struct rf_qwen4_forward *f, float margin);
+
 struct rf_kvcache_io;
 
 /* Serializes or restores the current sequence's KV caches, recurrent states, and drafter state. */

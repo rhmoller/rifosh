@@ -9,8 +9,10 @@
 #include "rf_half.h"
 #include "rf_inkling_ops.h"
 #include "rf_inkling_tier.h"
+#include "rf_kernels.h"
 #include "rf_ops.h"
 #include "rf_quant.h"
+#include "rf_screen.h"
 #include "rf_test.h"
 
 #include <hip/hip_runtime_api.h>
@@ -1840,4 +1842,152 @@ RF_TEST(matvec_bf16_tokens_matches_f32_bit_for_bit)
     free(x);
     free(wbf16);
     free(wf32);
+}
+
+static void fill_screen_quant(enum rf_qtype type, uint8_t *w, uint32_t rows, uint32_t k,
+                              uint64_t *rng)
+{
+    const size_t row_bytes = rf_qtype_row_bytes(type, k);
+    for (size_t i = 0; i < (size_t)rows * row_bytes; i++) {
+        w[i] = (uint8_t)(splitmix64(rng) & 0xFFU);
+    }
+    const uint16_t sc = 0x2C00U; /* 0.0625f in f16 */
+    const uint16_t sm = 0x2400U; /* 0.015625f in f16 */
+    for (uint32_t r = 0; r < rows; r++) {
+        uint8_t *rp = w + (size_t)r * row_bytes;
+        if (type == RF_Q6_K) {
+            for (uint32_t b = 0; b < k / 256U; b++) {
+                memcpy(rp + (size_t)b * 210U + 208U, &sc, sizeof sc);
+            }
+        } else if (type == RF_Q4_K) {
+            for (uint32_t b = 0; b < k / 256U; b++) {
+                memcpy(rp + (size_t)b * 144U, &sc, sizeof sc);
+                memcpy(rp + (size_t)b * 144U + 2U, &sm, sizeof sm);
+            }
+        } else {
+            for (uint32_t b = 0; b < k / 32U; b++) {
+                memcpy(rp + (size_t)b * 34U, &sc, sizeof sc);
+            }
+        }
+    }
+}
+
+static void verify_screen_token(const float *rt, const float *gt, uint32_t rows, float margin)
+{
+    uint32_t r_best = 0;
+    uint32_t g_best = 0;
+    for (uint32_t r = 1; r < rows; r++) {
+        if (rt[r] > rt[r_best]) {
+            r_best = r;
+        }
+        if (gt[r] > gt[g_best]) {
+            g_best = r;
+        }
+    }
+    RF_CHECK_UINT_EQ(g_best, r_best);
+    RF_CHECK(rf_test_same_float(gt[r_best], rt[r_best]));
+    if (margin < 0.0f) {
+        const float cut = rt[r_best] + margin;
+        for (uint32_t r = 0; r < rows; r++) {
+            if (rt[r] >= cut) {
+                RF_CHECK(rf_test_same_float(gt[r], rt[r]));
+            }
+        }
+    }
+}
+
+static void check_lm_screen_case(enum rf_qtype type, uint32_t rows, uint32_t stride, uint32_t k,
+                                 uint32_t tokens, float softcap, uint64_t seed)
+{
+    const size_t row_bytes = rf_qtype_row_bytes(type, k);
+    uint8_t *w = zalloc((size_t)rows * row_bytes);
+    float *x = zalloc((size_t)tokens * k * sizeof *x);
+    uint64_t rng = seed;
+    fill_screen_quant(type, w, rows, k, &rng);
+    for (size_t i = 0; i < (size_t)tokens * k; i++) {
+        x[i] = random_float(&rng, 0.5f);
+    }
+    uint8_t *d_w = upload(w, (size_t)rows * row_bytes);
+    float *d_x = upload(x, (size_t)tokens * k * sizeof *x);
+    void *d_table = nullptr;
+    void *d_scratch = nullptr;
+    float *d_ref = nullptr;
+    float *d_got = nullptr;
+    RF_REQUIRE(RF_HIP_CHECK(hipMalloc(&d_table, rf_lm_screen_bytes(rows, k))));
+    RF_REQUIRE(RF_HIP_CHECK(hipMalloc(&d_scratch, rf_lm_screen_scratch_bytes(rows))));
+    RF_REQUIRE(RF_HIP_CHECK(hipMalloc((void **)&d_ref, (size_t)tokens * stride * sizeof(float))));
+    RF_REQUIRE(RF_HIP_CHECK(hipMalloc((void **)&d_got, (size_t)tokens * stride * sizeof(float))));
+    RF_REQUIRE(RF_HIP_CHECK(hipMemset(d_table, 0, rf_lm_screen_bytes(rows, k))));
+    RF_REQUIRE(RF_HIP_CHECK(hipMemset(d_scratch, 0, rf_lm_screen_scratch_bytes(rows))));
+    RF_REQUIRE(RF_HIP_CHECK(hipMemset(d_ref, 0, (size_t)tokens * stride * sizeof(float))));
+    RF_REQUIRE(RF_HIP_CHECK(hipMemset(d_got, 0, (size_t)tokens * stride * sizeof(float))));
+
+    struct rf_lm_screen scr = {0};
+    RF_REQUIRE(RF_HIP_CHECK(rf_lm_screen_build(type, d_w, rows, k, d_table, &scr, nullptr)));
+    if (type == RF_Q6_K) {
+        RF_REQUIRE(RF_HIP_CHECK(
+            rf_matvec_q6_k_tokens(d_w, rows, k, d_x, k, d_ref, stride, tokens, nullptr)));
+    } else if (type == RF_Q4_K) {
+        const struct rf_q4_k_segment seg = {
+            .weights = d_w, .x = d_x, .y = d_ref, .rows = rows, .x_stride = k, .y_stride = stride};
+        RF_REQUIRE(RF_HIP_CHECK(rf_matvec_q4_k_segments_tokens(&seg, 1, k, tokens, nullptr)));
+    } else {
+        RF_REQUIRE(RF_HIP_CHECK(
+            rf_matvec_q8_0_tokens(d_w, rows, k, d_x, k, d_ref, stride, tokens, nullptr)));
+    }
+    if (softcap > 0.0f) {
+        RF_REQUIRE(RF_HIP_CHECK(rf_softcap(d_ref, tokens * stride, softcap, nullptr)));
+    }
+
+    float *ref = zalloc((size_t)tokens * stride * sizeof *ref);
+    float *got = zalloc((size_t)tokens * stride * sizeof *got);
+    RF_REQUIRE(download(ref, d_ref, (size_t)tokens * stride * sizeof *ref));
+
+    const float margins[2] = {0.0f, -4.0f};
+    for (int mi = 0; mi < 2; mi++) {
+        const struct rf_lm_screen_args args = {
+            .type = type,
+            .weights = d_w,
+            .screen = &scr,
+            .x = d_x,
+            .tokens = tokens,
+            .margin = margins[mi],
+            .softcap = softcap,
+            .logits_stride = stride,
+            .scratch = d_scratch,
+            .logits = d_got,
+        };
+        RF_REQUIRE(RF_HIP_CHECK(rf_lm_screen_head(&args, nullptr)));
+        RF_REQUIRE(download(got, d_got, (size_t)tokens * stride * sizeof *got));
+        for (uint32_t t = 0; t < tokens; t++) {
+            verify_screen_token(ref + (size_t)t * stride, got + (size_t)t * stride, rows,
+                                margins[mi]);
+        }
+    }
+
+    free(got);
+    free(ref);
+    release(d_got);
+    release(d_ref);
+    release(d_scratch);
+    release(d_table);
+    release(d_x);
+    release(d_w);
+    free(x);
+    free(w);
+}
+
+RF_TEST(lm_screen_matches_exact_q6k_q4k_q8_0)
+{
+    require_gpu();
+    check_lm_screen_case(RF_Q6_K, 1024, 1024, 2048, 1, 0.0f, 101);
+    check_lm_screen_case(RF_Q6_K, 1024, 1024, 2048, 5, 0.0f, 102);
+    check_lm_screen_case(RF_Q6_K, 1003, 1024, 2304, 1, 30.0f, 103);
+    check_lm_screen_case(RF_Q6_K, 1003, 1024, 2304, 4, 30.0f, 104);
+    check_lm_screen_case(RF_Q4_K, 1003, 1024, 2304, 4, 30.0f, 105);
+    check_lm_screen_case(RF_Q8_0, 512, 512, 2048, 3, 0.0f, 106);
+
+    struct rf_lm_screen scr = {0};
+    expect_invalid(rf_lm_screen_build(RF_F32, nullptr, 256, 2048, nullptr, &scr, nullptr));
+    expect_invalid(rf_lm_screen_head(nullptr, nullptr));
 }

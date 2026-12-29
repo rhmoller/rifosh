@@ -2864,3 +2864,155 @@ RF_TEST(mrope_matches_interleaved_3d_reference)
     release(dx);
     free(x);
 }
+
+RF_TEST(delta_prefill_wy_matches_exact)
+{
+    require_gpu();
+    enum {
+        KH = 4,
+        VH = 8,
+        D = 128,
+        TOKS = 277, /* crosses 256-token tile boundary and leaves a 5-token partial chunk */
+        SLOTS = 3,
+        FROM = 1,
+    };
+    const size_t qk_tok = (size_t)2 * KH * D;
+    const size_t v_tok = (size_t)VH * D;
+    const size_t state_n = (size_t)VH * D * D;
+    float *qk = zalloc((size_t)TOKS * qk_tok * sizeof *qk);
+    float *v = zalloc((size_t)TOKS * v_tok * sizeof *v);
+    float *g = zalloc((size_t)TOKS * VH * sizeof *g);
+    float *beta = zalloc((size_t)TOKS * VH * sizeof *beta);
+    float *init_s = zalloc(state_n * sizeof *init_s);
+    uint64_t rng = 0x51a7eULL;
+    for (uint32_t t = 0; t < TOKS; t++) {
+        for (uint32_t h = 0; h < KH; h++) {
+            /* Unit-norm q and k, matching delta_rule's L2-normalized inputs */
+            double nq = 0.0;
+            double nk = 0.0;
+            float *qp = qk + (size_t)t * qk_tok + (size_t)h * D;
+            float *kp = qk + (size_t)t * qk_tok + (size_t)(KH + h) * D;
+            for (uint32_t d = 0; d < D; d++) {
+                qp[d] = random_float(&rng, 1.0f);
+                kp[d] = random_float(&rng, 1.0f);
+                nq += (double)qp[d] * (double)qp[d];
+                nk += (double)kp[d] * (double)kp[d];
+            }
+            const float sq = (float)(1.0 / sqrt(nq));
+            const float sk = (float)(1.0 / sqrt(nk));
+            for (uint32_t d = 0; d < D; d++) {
+                qp[d] *= sq;
+                kp[d] *= sk;
+            }
+        }
+        for (uint32_t i = 0; i < v_tok; i++) {
+            v[(size_t)t * v_tok + i] = random_float(&rng, 0.5f);
+        }
+        for (uint32_t h = 0; h < VH; h++) {
+            g[(size_t)t * VH + h] = -0.05f - 0.15f * fabsf(random_float(&rng, 1.0f));
+            beta[(size_t)t * VH + h] = 0.1f + 0.8f * fabsf(random_float(&rng, 1.0f));
+        }
+    }
+    for (size_t i = 0; i < state_n; i++) {
+        init_s[i] = random_float(&rng, 0.1f);
+    }
+
+    float *d_qk = upload(qk, (size_t)TOKS * qk_tok * sizeof *qk);
+    float *d_v = upload(v, (size_t)TOKS * v_tok * sizeof *v);
+    float *d_g = upload(g, (size_t)TOKS * VH * sizeof *g);
+    float *d_beta = upload(beta, (size_t)TOKS * VH * sizeof *beta);
+    float *d_s_ref = upload(nullptr, (size_t)SLOTS * state_n * sizeof(float));
+    float *d_s_wy = upload(nullptr, (size_t)SLOTS * state_n * sizeof(float));
+    float *d_out_ref = upload(nullptr, (size_t)TOKS * v_tok * sizeof(float));
+    float *d_out_wy = upload(nullptr, (size_t)TOKS * v_tok * sizeof(float));
+    const size_t sc_bytes = rf_qwen4_delta_wy_scratch_bytes(VH);
+    RF_CHECK(sc_bytes > 0);
+    void *d_scratch = upload(nullptr, sc_bytes);
+
+    float *out_ref = zalloc((size_t)TOKS * v_tok * sizeof *out_ref);
+    float *out_wy = zalloc((size_t)TOKS * v_tok * sizeof *out_wy);
+    float *st_ref = zalloc(state_n * sizeof *st_ref);
+    float *st_wy = zalloc(state_n * sizeof *st_wy);
+
+    for (int grouped = 0; grouped < 2; grouped++) {
+        RF_CHECK(RF_HIP_CHECK(hipMemcpy(d_s_ref + (size_t)FROM * state_n, init_s,
+                                        state_n * sizeof(float), hipMemcpyHostToDevice)));
+        RF_CHECK(RF_HIP_CHECK(hipMemcpy(d_s_wy + (size_t)FROM * state_n, init_s,
+                                        state_n * sizeof(float), hipMemcpyHostToDevice)));
+        const struct rf_qwen4_delta_args ref_a = {
+            .q = d_qk,
+            .k = d_qk + (size_t)KH * D,
+            .qk_token = qk_tok,
+            .v = d_v,
+            .v_token = v_tok,
+            .g = d_g,
+            .beta = d_beta,
+            .k_heads = KH,
+            .v_heads = VH,
+            .tokens = TOKS,
+            .state = {.base = d_s_ref, .stride = state_n, .slots = SLOTS, .from = FROM},
+            .out = d_out_ref,
+            .k_head_grouped = grouped != 0};
+        struct rf_qwen4_delta_args wy_a = ref_a;
+        wy_a.state.base = d_s_wy;
+        wy_a.out = d_out_wy;
+        RF_CHECK(RF_HIP_CHECK(rf_qwen4_delta(&ref_a, nullptr)));
+        RF_CHECK(RF_HIP_CHECK(rf_qwen4_delta_prefill_wy(&wy_a, d_scratch, nullptr)));
+        const uint32_t end_slot = (FROM + TOKS) % SLOTS;
+        if (download(out_ref, d_out_ref, (size_t)TOKS * v_tok * sizeof *out_ref) &&
+            download(out_wy, d_out_wy, (size_t)TOKS * v_tok * sizeof *out_wy) &&
+            download(st_ref, d_s_ref + (size_t)end_slot * state_n, state_n * sizeof *st_ref) &&
+            download(st_wy, d_s_wy + (size_t)end_slot * state_n, state_n * sizeof *st_wy)) {
+            double o_err = 0.0;
+            double o_norm = 0.0;
+            for (size_t i = 0; i < (size_t)TOKS * v_tok; i++) {
+                const double d = (double)out_wy[i] - (double)out_ref[i];
+                o_err += d * d;
+                o_norm += (double)out_ref[i] * (double)out_ref[i];
+            }
+            double s_err = 0.0;
+            double s_norm = 0.0;
+            for (size_t i = 0; i < state_n; i++) {
+                const double d = (double)st_wy[i] - (double)st_ref[i];
+                s_err += d * d;
+                s_norm += (double)st_ref[i] * (double)st_ref[i];
+            }
+            RF_CHECK(sqrt(o_err / o_norm) < 2e-3);
+            RF_CHECK(sqrt(s_err / s_norm) < 2e-3);
+        }
+    }
+
+    RF_CHECK(rf_qwen4_delta_prefill_wy(nullptr, d_scratch, nullptr) == hipErrorInvalidValue);
+    const struct rf_qwen4_delta_args bad = {.q = d_qk,
+                                            .k = d_qk + (size_t)KH * D,
+                                            .qk_token = qk_tok,
+                                            .v = d_v,
+                                            .v_token = v_tok,
+                                            .g = d_g,
+                                            .beta = d_beta,
+                                            .k_heads = KH,
+                                            .v_heads = VH,
+                                            .tokens = TOKS,
+                                            .state = {.base = d_s_wy, .stride = state_n},
+                                            .out = d_out_wy};
+    RF_CHECK(rf_qwen4_delta_prefill_wy(&bad, nullptr, nullptr) == hipErrorInvalidValue);
+
+    free(st_wy);
+    free(st_ref);
+    free(out_wy);
+    free(out_ref);
+    release(d_scratch);
+    release(d_out_wy);
+    release(d_out_ref);
+    release(d_s_wy);
+    release(d_s_ref);
+    release(d_beta);
+    release(d_g);
+    release(d_v);
+    release(d_qk);
+    free(init_s);
+    free(beta);
+    free(g);
+    free(v);
+    free(qk);
+}

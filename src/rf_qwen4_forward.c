@@ -16,6 +16,7 @@
 #include "rf_qwen4.h"
 #include "rf_qwen4_ops.h"
 #include "rf_sample.h"
+#include "rf_screen.h"
 #include "rf_weight.h"
 
 #include <hip/hip_runtime_api.h>
@@ -556,7 +557,13 @@ static void delta_rule(struct rf_qwen4_forward *f, int il)
                                               .state = ring(f, f->sq->ssm_state[il], SSM_STATE),
                                               .out = s->delta,
                                               .k_head_grouped = f->m->is_exl3};
-    LAUNCH(f, rf_qwen4_delta(&delta, f->stream));
+    /* WY-WMMA pays two launches + scratch traffic; below 64 tokens scalar F32 is faster and exact
+     */
+    if (f->n >= 64U && !f->o.llama_rounding && f->o.trace == nullptr) {
+        LAUNCH(f, rf_qwen4_delta_prefill_wy(&delta, s->delta_wy, f->stream));
+    } else {
+        LAUNCH(f, rf_qwen4_delta(&delta, f->stream));
+    }
     norm(f, (struct rf_qwen4_norm_args){.x = s->delta,
                                         .x_stride = dim,
                                         .x_token = RF_QWEN4_SSM_INNER,
@@ -1258,7 +1265,27 @@ static void output(struct rf_qwen4_forward *f, float *logits, int32_t *argmax)
     if (logits == nullptr && argmax == nullptr) {
         return;
     }
-    product(f, &f->m->output, s->mixed, s->out_logits);
+    const bool screen_ok = f->m->has_screen && !f->o.llama_rounding && f->o.trace == nullptr &&
+                           f->n <= BATCH && s->screen_scratch != nullptr;
+    const bool use_screen = screen_ok && ((logits == nullptr && argmax != nullptr) ||
+                                          (logits != nullptr && isfinite(f->screen_margin)));
+    if (use_screen) {
+        const struct rf_lm_screen_args args = {
+            .type = f->m->output.type,
+            .weights = f->m->output.data,
+            .screen = &f->m->screen,
+            .x = s->mixed,
+            .tokens = f->n,
+            .margin = logits == nullptr ? 0.0f : f->screen_margin,
+            .softcap = 0.0f,
+            .logits_stride = RF_QWEN4_VOCAB,
+            .scratch = s->screen_scratch,
+            .logits = s->out_logits,
+        };
+        LAUNCH(f, rf_lm_screen_head(&args, f->stream));
+    } else {
+        product(f, &f->m->output, s->mixed, s->out_logits);
+    }
     trace(f, "result_output", -1, 0, s->out_logits, RF_QWEN4_VOCAB);
     if (argmax != nullptr) {
         LAUNCH(f, rf_argmax_rows(s->out_logits, f->n, RF_QWEN4_VOCAB, RF_QWEN4_VOCAB, s->argmax,
@@ -1271,6 +1298,11 @@ static void output(struct rf_qwen4_forward *f, float *logits, int32_t *argmax)
                hipMemcpyAsync(logits, s->out_logits, (size_t)f->n * RF_QWEN4_VOCAB * sizeof *logits,
                               hipMemcpyDeviceToHost, f->stream));
     }
+}
+
+void rf_qwen4_forward_set_screen_margin(struct rf_qwen4_forward *f, float margin)
+{
+    f->screen_margin = margin;
 }
 
 /* The batch's embeddings, as 4 streams each. */
@@ -1451,7 +1483,24 @@ static void mtp_pass(struct rf_qwen4_forward *f, const int32_t *tokens, const fl
         }
         hc_mix(f, &f->m->mtp->hc_head, MTP, 2, nullptr);
         trace(f, "result_norm", -1, 0, s->mixed, HIDDEN);
-        product(f, &f->m->output, s->mixed, s->out_logits);
+        if (f->m->has_screen && !f->o.llama_rounding && f->o.trace == nullptr &&
+            s->screen_scratch != nullptr) {
+            const struct rf_lm_screen_args scr_args = {
+                .type = f->m->output.type,
+                .weights = f->m->output.data,
+                .screen = &f->m->screen,
+                .x = s->mixed,
+                .tokens = 1,
+                .margin = -6.0f,
+                .softcap = 0.0f,
+                .logits_stride = RF_QWEN4_VOCAB,
+                .scratch = s->screen_scratch,
+                .logits = s->out_logits,
+            };
+            LAUNCH(f, rf_lm_screen_head(&scr_args, f->stream));
+        } else {
+            product(f, &f->m->output, s->mixed, s->out_logits);
+        }
         trace(f, "result_output", -1, 0, s->out_logits, RF_QWEN4_VOCAB);
         if (pick == MTP_TOPK) {
             LAUNCH(f, rf_top_k(s->out_logits, RF_QWEN4_VOCAB, 1, RF_QWEN4_VOCAB, RF_TOP_K_MAX,

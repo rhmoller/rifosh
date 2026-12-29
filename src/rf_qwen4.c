@@ -9,6 +9,7 @@
 #include "rf_quant.h"
 #include "rf_qwen4_dflash.h"
 #include "rf_safetensors.h"
+#include "rf_screen.h"
 #include "rf_weight.h"
 
 #include <hip/hip_runtime_api.h>
@@ -1461,6 +1462,33 @@ static bool load_exl3(const char *path, struct rf_qwen4_model *m, char *error, s
     return el.ok;
 }
 
+static void build_screen(const struct rf_loader *l, struct rf_qwen4_model *m)
+{
+    if (!l->ok || m->is_exl3 ||
+        (m->output.type != RF_Q6_K && m->output.type != RF_Q4_K && m->output.type != RF_Q8_0)) {
+        return;
+    }
+    const size_t bytes = rf_lm_screen_bytes(RF_QWEN4_VOCAB, RF_QWEN4_HIDDEN);
+    size_t free_mem = 0;
+    size_t total_mem = 0;
+    const size_t headroom = (size_t)2u << 30;
+    if (!RF_HIP_CHECK(hipMemGetInfo(&free_mem, &total_mem)) || free_mem < bytes + headroom) {
+        return;
+    }
+    void *buf = nullptr;
+    if (!RF_HIP_CHECK(hipMalloc(&buf, bytes))) {
+        return;
+    }
+    if (!RF_HIP_CHECK(rf_lm_screen_build(m->output.type, m->output.data, RF_QWEN4_VOCAB,
+                                         RF_QWEN4_HIDDEN, buf, &m->screen, nullptr))) {
+        (void)RF_HIP_CHECK(hipFree(buf));
+        m->screen = (struct rf_lm_screen){0};
+        return;
+    }
+    m->screen_device = buf;
+    m->has_screen = true;
+}
+
 bool rf_qwen4_load(const char *path, struct rf_qwen4_model **out, char *error, size_t error_size)
 {
     struct rf_loader l = {.arch = "qwen4exp", .error = error, .error_size = error_size, .ok = true};
@@ -1492,6 +1520,7 @@ bool rf_qwen4_load(const char *path, struct rf_qwen4_model **out, char *error, s
     m->device = l.device;
     if (l.ok) {
         narrow_routers(&l, m, 0, RF_QWEN4_LAYERS, &m->routers_bf16);
+        build_screen(&l, m);
     }
     if (!l.ok) {
         rf_qwen4_free(m);
@@ -1652,6 +1681,9 @@ void rf_qwen4_free(struct rf_qwen4_model *model)
     }
     if (model->routers_bf16 != nullptr) {
         (void)RF_HIP_CHECK(hipFree(model->routers_bf16));
+    }
+    if (model->screen_device != nullptr) {
+        (void)RF_HIP_CHECK(hipFree(model->screen_device));
     }
     free(model->exl3_embd_signs);
     free(model->exl3_ple_bias);

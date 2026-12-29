@@ -99,6 +99,7 @@ if(RIFOSH_HIP)
         kernels/inkling_moe_decode.hip
         kernels/moe_q4_k.hip
         kernels/moe_legacy.hip
+        kernels/lm_screen.hip
         kernels/ops.hip
         kernels/inkling_ops.hip
         kernels/inkling_mix.hip
@@ -109,6 +110,7 @@ if(RIFOSH_HIP)
         kernels/qwen4_hc_gemm.hip
         kernels/qwen4_moe.hip
         kernels/qwen4_deltanet.hip
+        kernels/qwen4_delta_wy.hip
         kernels/qwen4_attention.hip
         kernels/qwen4_prefill.hip
         kernels/qwen4_dflash.hip

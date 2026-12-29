@@ -261,6 +261,11 @@ static bool prefill_embd(void *impl, const struct rf_prefill_chunk *chunk, float
     return rf_inkling_spec_embd(&k->live, chunk->embd, chunk->n, logits, argmax);
 }
 
+static void set_screen_margin(void *impl, float margin)
+{
+    rf_inkling_forward_set_screen_margin(of(impl)->live.f, margin);
+}
+
 /* the command line's limits (rf_engine.h) fit this family's */
 static_assert((uint32_t)RF_ENGINE_CONTEXT_MAX == (uint32_t)RF_INKLING_ATTENTION_MAX_KEYS);
 static_assert((uint32_t)RF_INKLING_DRAFT_BLOCK - 1 <= (uint32_t)RF_ENGINE_DRAFT_MAX);
@@ -293,4 +298,5 @@ const struct rf_engine_model rf_engine_inkling = {
     .prefill_embd = prefill_embd,
     .save_state = save_state,
     .load_state = load_state,
+    .set_screen_margin = set_screen_margin,
 };

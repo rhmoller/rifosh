@@ -15,6 +15,7 @@
 #include "rf_qwen4_dflash.h"
 #include "rf_qwen4_ops.h"
 #include "rf_sample.h"
+#include "rf_screen.h"
 #include "rf_weight.h"
 
 #include <hip/hip_runtime_api.h>
@@ -265,7 +266,24 @@ static void block(struct rf_qwen4_forward *f, int32_t next, uint32_t rows)
     trace(f, "dflash_result_norm", -1, s->xn, HIDDEN);
     /* the first row's logits are of next's own position, which the model has decided */
     f->n = rows - 1;
-    product(f, &f->m->output, s->xn + HIDDEN, f->s.out_logits);
+    if (f->m->has_screen && !f->o.llama_rounding && f->o.trace == nullptr && f->n <= BATCH &&
+        f->s.screen_scratch != nullptr) {
+        const struct rf_lm_screen_args scr_args = {
+            .type = f->m->output.type,
+            .weights = f->m->output.data,
+            .screen = &f->m->screen,
+            .x = s->xn + HIDDEN,
+            .tokens = f->n,
+            .margin = -6.0f,
+            .softcap = 0.0f,
+            .logits_stride = RF_QWEN4_VOCAB,
+            .scratch = f->s.screen_scratch,
+            .logits = f->s.out_logits,
+        };
+        LAUNCH(f, rf_lm_screen_head(&scr_args, f->stream));
+    } else {
+        product(f, &f->m->output, s->xn + HIDDEN, f->s.out_logits);
+    }
     trace(f, "dflash_result_output", -1, f->s.out_logits, RF_QWEN4_VOCAB);
     LAUNCH(f, rf_top_k(f->s.out_logits, RF_QWEN4_VOCAB, f->n, RF_QWEN4_VOCAB, TOP_K, s->top, s->ids,
                        s->unary, f->stream));
