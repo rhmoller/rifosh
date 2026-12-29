@@ -1,6 +1,6 @@
 # Progress
 
-Last updated 2026-12-28.
+Last updated 2026-12-29.
 
 ## Goal
 
@@ -978,6 +978,45 @@ launches a token), is kept in [the entry](2026-12-11-architecture-leftovers.md#4
   `up_screen` MXFP4 already beats EXL3 on `up_exps` and RaBitQ-screened `Q8_0` LM head adds
   only `+0.033 ms` greedy over `Q6_K`.
   [Entry](2026-12-28-nemochonk-asymmetric-quant-and-q3a.md).
+- **Server BPE prefix adoption fix** (`src/rf_server_media.c`): restricted `plain` span overlap
+  rejection in `match_cached_token()` to control tokens (`rf_tokenizer_is_control`), fixing
+  missed KV prefix cache adoption across `[AVAILABLE_TOOLS]` (`}]`) on NemoChonk and (`}\n`) on
+  Qwen4, with a 2-turn NemoChonk tool-use regression test in `tests/model/test_server.py`.
+- **NemoChonk Nano Round 2 (Ventures 7–10)** (`nemochonk_screen.hip`, `nemochonk.hip`,
+  `nemochonk_q3a.hip`, `nemochonk_attention.hip`, `moe_q4_k.hip`):
+  - *Venture 7 (deduplicated two-stage LDS-staged RaBitQ LM-head screen)*: row-deduplicated
+    `(active_mask << 24) | row`, separate Pass 2 / Pass 3 kernels, and LDS-staged `Q6_K` exact
+    dot (0-ULP exact, 0 scratch), cutting `min_p = 0.005` `T = 5/7` LM-head latency **`-30.2% /
+    -31.3%`** (`2.037 → 1.421 ms`, `2.535 → 1.741 ms`) and high-entropy early tokens **`2.45×`**
+    (`15.56 → 6.36 ms`). [Entry](2026-12-28-nemochonk-screen-dedup.md).
+  - *Venture 8 (hot-path micro-fusions & HIP graph study)*: 4 bit-exact, 0-scratch fusions
+    (`hc_read_norm_q3a` + `q3a_gdp_tokens`, wave-only `route` + `route_group`,
+    `moe_weighted_sum_norm`, `kv_store`, skip duplicate `hc_head_read` in `output()`), cutting
+    launches **`758/786 → 650`** per pass and lifting Tree-MTP 5-workload mean **`106.6 → 108.8
+    tok/s`**. Monolithic `hipGraphLaunch` regressed `-29.5%` to `-52.7%` at `T = 1` on ROCm 10.2
+    `gfx1151` and was dropped. [Entry](2026-12-28-nemochonk-fusions-and-graphs.md).
+  - *Venture 9 (suffix-grafted Tree-MTP & planner audit)*: confirmed `n_draft = 4` optimal,
+    ruled out short-suffix (`match_len = 3..4`) grafting (`+0` accepted tokens), and ruled out
+    steeper `VerifyPlanner` curves (`code_t0.7` regressed `-14.8%`).
+    [Entry](2026-12-28-nemochonk-venture9-tree-planner.md).
+  - *Venture 10 (`Q4_K` schedule tuning, `Q2_A` probe, union `up_screen`)*: single-sync dynamic
+    LDS `sums[]` + `R = 2` + `sched_barrier` in `q4_k_accum` (`q4_k_relu2` `+11.6%` to `+33.7%`
+    at `T = 3..8`, `-0.89 ms` at `T = 7`) and `segment_plans` retune at `T = 3, 8` (`-5.5% /
+    -5.9%`), lifting NemoChonk `MXFP4_MOE-Q4K` Tree-MTP 5-workload mean **`108.8 → 110.9 tok/s`**
+    (`verbatim_code 163.7 tok/s`, 0-ULP exact, 0 scratch). Bounded negatives: `Q2_A` on `GDP q+k`
+    (`mean_KL = 0.0271` vs `0.0098` for `Q3_A`) and pair-deduplicated `up_screen` Pass 2 (`-4.1%`
+    to `-4.9%` vs MALL-absorbed Pass 2).
+    [Entry](2026-12-29-nemochonk-venture10-q4k-q2a-upscreen.md).
+- **Venture 11: Cross-model backports to Qwen4 35B-A3B and Inkling 2 Mini**
+  (`src/kernels/qwen4_delta_wy.hip`, `src/rf_screen.h`, `src/kernels/lm_screen.hip`):
+  - *Qwen4 WY-WMMA DeltaNet prefill*: `CT = 16`, 8.25 MiB MALL-resident scratch (0 extra VRAM),
+    active for `n >= 64`, lifting 1024-tok prefill **`1922.8 → 2062.7 tok/s`** (`+7.3%`).
+  - *Model-agnostic RaBitQ LM-head screen* (`k = 2048` / `2304`, `Q6_K` / `Q4_K` / `Q8_0`,
+    arbitrary `rows`, exact `logit_softcap`): lifted Qwen4 `Q4_K_M` decode **`61.2 → 67.2 tok/s`**
+    (`+9.8%`), MTP drafted **`171.8 → 185.0 tok/s`** (`+7.7%`, 5.05 kept unchanged), DFlash2
+    **`192.5 tok/s`** (5.68 kept); lifted Inkling `Q4_K_M` decode **`52.0 → 55.9 tok/s`**
+    (`+7.5%`), DSpark drafted **`121.5 → 125.6 tok/s`** (`+3.4%`, 5.35 kept unchanged).
+    [Entry](2026-12-29-qwen4-inkling-backports.md).
 
 ## Next
 

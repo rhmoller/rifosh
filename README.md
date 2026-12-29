@@ -36,18 +36,18 @@ safetensors `config.json`.
 
 | Model | Format / Quant (GPU VRAM) | Setting / Use Case | Prefill (avg / peak) | Decode — Agentic Coding Avg | Decode — Peak |
 |---|---|---|---:|---:|---:|
-| **Qwen4 35B-A3B** | **GGUF `Q4_K_M`** (`21.5 GB` + `14.5 GB` mmap PLE) | Plain (no drafter) | 1830 / **1891** tok/s | 57 tok/s (4K–43K ctx) | **61.3** tok/s |
-| | | **MTP `Q4_K_M` (`mtp-1207`)** *(rec. coding agent)* | 1830 / **1891** tok/s | **77.8** tok/s avg (62–74 think · 89–95 code/tools · 103 greedy) | **160.1** tok/s |
-| | | **DFlash2 `BF16` / `Q4_K`** *(greedy / low-effort code)* | 1830 / **1891** tok/s | 60–65 tok/s think · 81–83 code · **115–120** greedy code | **194.4** tok/s |
+| **Qwen4 35B-A3B** | **GGUF `Q4_K_M`** (`21.5 GB` + `14.5 GB` mmap PLE) | Plain (no drafter, WY-WMMA DeltaNet + RaBitQ head) | 2063 / **2108** tok/s | 57–67 tok/s | **67.2** tok/s |
+| | | **MTP `Q4_K_M` (`mtp-1207`)** *(rec. coding agent)* | 2063 / **2108** tok/s | **77.8+** tok/s avg (62–74 think · 89–95 code/tools) | **185.0** tok/s |
+| | | **DFlash2 `BF16` / `Q4_K`** *(greedy / low-effort code)* | 2063 / **2108** tok/s | 60–65 tok/s think · 81–83 code · **115–120** greedy code | **192.5–194.4** tok/s |
 | | **EXL3 `3.17bpw`** (`14.5 GB` + `20.8 GB` mmap PLE) | Plain (no drafter, `-7 GB` VRAM) | 1557 / **1697** tok/s | 50.5–55.6 tok/s | **55.6** tok/s |
 | | | **MTP `Q4_K_M` (`mtp-1207`)** *(low-VRAM agent)* | 1557 / **1672** tok/s | **67–77** tok/s (76.9 think · 66.6 code · 80.0 greedy) | **176.7** tok/s |
 | | | **DFlash2 `BF16`** *(low-VRAM bursts / edits)* | 1557 / **1655** tok/s | 52.4 think · 64.3 code · 69.2 greedy code | **241.9** tok/s |
-| **Inkling 2 Mini** | **GGUF `Q4_K_M`** (`15.1 GB`) | Plain / `--draft lookup` (0 VRAM) | 1410 / **1740** tok/s | 51.8 tok/s novel | **131.5** tok/s *(edits)* |
-| | | **DSpark `Q8_0` + hybrid lookup** *(coding agent)* | 1410 / **1740** tok/s | **93.8** tok/s sampled code · 55–116 greedy | **131.5** tok/s |
+| **Inkling 2 Mini** | **GGUF `Q4_K_M`** (`15.1 GB`) | Plain / `--draft lookup` (RaBitQ head, 0 draft VRAM) | 1453 / **1740** tok/s | **55.9** tok/s novel | **131.5** tok/s *(edits)* |
+| | | **DSpark `Q8_0` + hybrid lookup** *(coding agent)* | 1453 / **1740** tok/s | **93.8+** tok/s sampled code · 56–126 greedy | **131.5** tok/s |
 | | **EXL3 `sc_3.10bpw`** (`11.1 GB`) | Plain / `--draft lookup` (`-4 GB` VRAM) | 1069 / **1168** tok/s | **54.3** tok/s novel | **112.2** tok/s *(edits)* |
 | | | **DSpark `Q8_0` + hybrid lookup** *(low-VRAM agent)* | 1054 / **1168** tok/s | **91.6** tok/s sampled code · 81.7 greedy | **131.4** tok/s |
 | **NemoChonk Nano 95B-A7B** | **GGUF Hybrid `MXFP4` + `Q4_K`/`Q6_K` (imatrix)** (`49.2 GB` + `11.7 GB` `up_screen`+`Q3_A`) *(rec.)* | Plain (no drafter, RaBitQ head+`up_exps` + `ColQ4K` + paired MXFP4 + `Q3_A` GDP) | 753 / **1530** tok/s | **68.9** tok/s (`1487` @ 8K pf) | **68.9** tok/s |
-| | | **Tree-MTP `Q4_K` imatrix** (MTP `up_screen` + sign shortlist + wide `T=16`, *coding agent*) | 753 / **1530** tok/s | **107.6** tok/s 5-wl mean (78 prose · 90–115 code) | **156.9** tok/s |
+| | | **Tree-MTP `Q4_K` imatrix** (MTP `up_screen` + sign shortlist + wide `T=16`, *coding agent*) | 753 / **1530** tok/s | **110.9** tok/s 5-wl mean (79 prose · 93–116 code) | **163.7** tok/s |
 | | | **DFlash2-Code `NVFP4`** (`5 / 0.40` on-load NVFP4 + 262k `sign_head`, *code edits*) | 753 / **1530** tok/s | **89.3** tok/s 5-wl mean (66 prose · 70–82 code) | **157.4** tok/s |
 | | **GGUF Stock `MXFP4_MOE`** (`50.9 GB` + `11.7 GB` `up_screen`+`Q3_A`, `Q8_0` dense) | Plain (no drafter, RaBitQ + `ColGemv` + paired MXFP4 + `Q3_A` GDP) | 715 / **938** tok/s | **58.6** tok/s | **58.6** tok/s |
 | | | **Tree-MTP `Q4_K` imatrix** (`4 / 0.30` rej. samp., *high-precision agent*) | 715 / **938** tok/s | **99.4** tok/s 5-wl mean (73 prose · 88–93 code) | **154.5** tok/s |

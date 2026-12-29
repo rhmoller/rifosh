@@ -23,8 +23,11 @@ Marks: **not tried**; **bounded** (measured, the most it can give is known, not 
 - **The Q8_0 down kernel loses ~5 GB/s with the weighted sum in it** (211.0 against 216.2);
   Q5_0 does not. **Question.** Guesses: the division that maps a flat index to (expert, pair),
   or the `ids[e]` load per pair. ([MoE fusion](2026-12-04-moe-fusion.md))
-- **The output projection is read whole every token** (362 MiB, 1.6 ms at the bus). A reduced
-  or screened vocabulary: **not tried**. ([LEARNINGS 3](LEARNINGS.md))
+- ~~**The output projection is read whole every token** (362 MiB, 1.6 ms at the bus). A reduced
+  or screened vocabulary: **not tried**.~~ **Done** (2026-12-29,
+  [backports](2026-12-29-qwen4-inkling-backports.md)): 0-ULP exact RaBitQ 1+2-bit LM-head screen
+  with exact inverse `logit_softcap` (`src/kernels/lm_screen.hip`) lifted Inkling plain decode
+  `52.0 → 55.9 tok/s` (`+7.5%`) and DSpark drafted `121.5 → 125.6 tok/s` (`+3.4%`).
 - **Other quantizations of the model.** A4-H4-E4i reads 2750 MiB a token against the stock
   file's 3262, a ceiling of ~83 tok/s against 70. The notes record no run of rifosh on it.
   ([LEARNINGS 3](LEARNINGS.md))
@@ -112,12 +115,16 @@ Marks: **not tried**; **bounded** (measured, the most it can give is known, not 
   copied to the host (1 MiB each) though the picks may stop at the first (as the note has
   it; not checked in the code again). ([Qwen4](2026-12-05-qwen4.md), [server](2026-12-05-server.md))
 
-## Qwen4: prefill (~1890 tok/s on 7896 tokens)
+## Qwen4: prefill (~2063 tok/s on 1024 tokens)
 
-- **The delta rule is 341 ms of 4.15 s**, bound by its arithmetic. A chunked form in f32:
+- ~~**The delta rule is 341 ms of 4.15 s**, bound by its arithmetic. A chunked form in f32:
   ~80 ms at best (estimate), with another rounding than decode's. On the matrix instructions
   it could be several times faster, but the state would go through f16 every chunk: a fidelity
-  experiment of its own. Not built.
+  experiment of its own. Not built.~~ **Done** (2026-12-29,
+  [backports](2026-12-29-qwen4-inkling-backports.md)): chunkwise parallel WY-WMMA prefill
+  (`src/kernels/qwen4_delta_wy.hip`, `CT = 16`, 8.25 MiB MALL scratch, active `n >= 64`) lifted
+  1024-tok prefill `1922.8 → 2062.7 tok/s` (`+7.3%`) with 0 extra VRAM and full golden/vision
+  parity.
   ([audit](2026-12-06-audit.md#rejected-the-delta-rule-without-barriers-or-in-chunks))
 - **Question:** the mixer's down product, the same launch on the same bytes, takes 1360 µs
   after the post-and-norm kernel and 915 after `to_f16` (guess: part of a kernel's writes is
