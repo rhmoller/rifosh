@@ -166,6 +166,9 @@ static void consider_prefix_slot(const struct model *m, uint32_t slot,
                                  const struct prefix_prompt *pp, uint32_t *best,
                                  struct prefix_match *best_m)
 {
+    if (m->caches[slot].pinned) {
+        return;
+    }
     if (*best != UINT32_MAX && m->caches[slot].n <= m->caches[*best].n) {
         return;
     }
@@ -303,6 +306,26 @@ bool rf_srv_tokenize_prompt(struct server *s, const char *text, size_t n,
     return true;
 }
 
+static void embd_cache_pin_ptr(struct model *m, const struct rf_vision_image *img)
+{
+    for (size_t i = 0; img != nullptr && i < EMBD_CACHE_SLOTS; i++) {
+        if (&m->embd_cache[i].img == img) {
+            m->embd_cache[i].pin_count++;
+            return;
+        }
+    }
+}
+
+static void embd_cache_unpin_ptr(struct model *m, const struct rf_vision_image *img)
+{
+    for (size_t i = 0; img != nullptr && i < EMBD_CACHE_SLOTS; i++) {
+        if (&m->embd_cache[i].img == img && m->embd_cache[i].pin_count > 0) {
+            m->embd_cache[i].pin_count--;
+            return;
+        }
+    }
+}
+
 /* Frees raw bytes retained for deferred image/video encoding. */
 static void free_deferred_raw(struct model *m)
 {
@@ -313,18 +336,31 @@ static void free_deferred_raw(struct model *m)
     }
 }
 
-/* Releases the current request's image/video references and unpins embd_cache entries. */
+/* Releases an array of per-request image/video references and decrements embd_cache pin counts. */
+void rf_srv_free_req_images(struct model *m, struct req_image *imgs, size_t cap)
+{
+    if (imgs == nullptr) {
+        return;
+    }
+    for (size_t i = 0; i < cap; i++) {
+        embd_cache_unpin_ptr(m, imgs[i].img);
+        rf_vision_image_free(&imgs[i].owned);
+        free(imgs[i].raw);
+    }
+    free(imgs);
+}
+
+/* Releases the current request's staging image/video references and unpins their embd_cache slots.
+ */
 void rf_srv_clear_req_images(struct model *m)
 {
     for (size_t i = 0; i < m->cap_req_images; i++) {
+        embd_cache_unpin_ptr(m, m->req_images[i].img);
         rf_vision_image_free(&m->req_images[i].owned);
         free(m->req_images[i].raw);
         m->req_images[i] = (struct req_image){0};
     }
     m->n_req_images = 0;
-    for (size_t i = 0; i < EMBD_CACHE_SLOTS; i++) {
-        m->embd_cache[i].pinned = false;
-    }
 }
 
 static bool model_reserve_req_images(struct model *m, size_t need)
@@ -420,7 +456,7 @@ static const struct rf_vision_image *embd_cache_get(struct model *m,
         struct embd_entry *e = &m->embd_cache[i];
         if (e->used && memcmp(e->sha256, sha, RF_SHA256_BYTES) == 0) {
             e->last_used = ++m->embd_clock;
-            e->pinned = true;
+            e->pin_count++;
             return &e->img;
         }
     }
@@ -428,7 +464,7 @@ static const struct rf_vision_image *embd_cache_get(struct model *m,
 }
 
 /* Inserts *img (taking ownership of its embd) into embd_cache and pins it; returns a pointer to
- * the cached entry, or null if all slots are pinned by the current request (caller keeps *img). */
+ * the cached entry, or null if all slots are pinned by active requests (caller keeps *img). */
 static const struct rf_vision_image *
 embd_cache_put(struct model *m, const uint8_t sha[RF_SHA256_BYTES], struct rf_vision_image *img)
 {
@@ -438,7 +474,7 @@ embd_cache_put(struct model *m, const uint8_t sha[RF_SHA256_BYTES], struct rf_vi
             victim = i;
             break;
         }
-        if (!m->embd_cache[i].pinned &&
+        if (m->embd_cache[i].pin_count == 0 &&
             (victim == EMBD_CACHE_SLOTS ||
              m->embd_cache[i].last_used < m->embd_cache[victim].last_used)) {
             victim = i;
@@ -450,7 +486,7 @@ embd_cache_put(struct model *m, const uint8_t sha[RF_SHA256_BYTES], struct rf_vi
     struct embd_entry *e = &m->embd_cache[victim];
     rf_vision_image_free(&e->img);
     e->used = true;
-    e->pinned = true;
+    e->pin_count = 1;
     memcpy(e->sha256, sha, RF_SHA256_BYTES);
     e->img = *img;
     *img = (struct rf_vision_image){0};
@@ -483,12 +519,13 @@ static bool on_encode_progress(void *ctx, uint32_t done, uint32_t total)
 
 /* Finds an already-encoded image in req_images[0..limit) matching sha (when embd_cache was full
  * of pinned entries), or null. */
-static const struct rf_vision_image *find_req_encoded(const struct model *m, size_t limit,
+static const struct rf_vision_image *find_req_encoded(struct model *m, size_t limit,
                                                       const uint8_t sha[RF_SHA256_BYTES])
 {
     for (size_t j = 0; j < limit; j++) {
         if (m->req_images[j].img != nullptr &&
             memcmp(m->req_images[j].span.sha256, sha, RF_SHA256_BYTES) == 0) {
+            embd_cache_pin_ptr(m, m->req_images[j].img);
             return m->req_images[j].img;
         }
     }
@@ -602,12 +639,60 @@ static bool encode_deferred_video(struct model *m, size_t start_i, uint32_t reus
     return ok;
 }
 
+static bool encode_one_deferred_still(struct model *m, struct req_image *ri, struct encode_ctx *ec,
+                                      bool *stopped)
+{
+    const struct req_image *src = find_deferred_raw(m, ri->span.sha256);
+    if (src == nullptr) {
+        return false;
+    }
+    struct rf_image_rgb rgb = {0};
+    char err[128] = "";
+    if (!rf_image_decode(src->raw, src->raw_len, &rgb, err, sizeof err)) {
+        return false;
+    }
+    struct rf_vision_image enc = {0};
+    bool stop_now = false;
+    const bool enc_ok =
+        rf_engine_encode_image(&m->e, &rgb, on_encode_progress, ec, &enc, &stop_now);
+    rf_image_rgb_free(&rgb);
+    if (!enc_ok) {
+        return false;
+    }
+    if (stop_now) {
+        rf_vision_image_free(&enc);
+        *stopped = true;
+        return true;
+    }
+    if (enc.n_tokens != ri->span.count) {
+        rf_vision_image_free(&enc);
+        return false;
+    }
+    const struct rf_vision_image *cached = embd_cache_put(m, ri->span.sha256, &enc);
+    if (cached != nullptr) {
+        ri->img = cached;
+    } else {
+        ri->owned = enc;
+        ri->img = &ri->owned;
+    }
+    return true;
+}
+
 /* Encodes any deferred images/videos (known from KV cache slots, skipped before reuse_or_reset)
  * that actually fall at or past `reused` and therefore must be prefilled. Spans covered by KV
  * reuse (start + count <= reused) are never decoded or encoded. */
 bool rf_srv_encode_deferred_images(struct generation *g, uint32_t reused, bool *stopped)
 {
-    struct model *m = g->s->m;
+    struct model *m = g->m != nullptr ? g->m : g->s->m;
+    if (g->n_req_images == 0 || g->req_images == nullptr) {
+        return true;
+    }
+    struct req_image *saved_imgs = m->req_images;
+    const size_t saved_n = m->n_req_images;
+    const size_t saved_cap = m->cap_req_images;
+    m->req_images = g->req_images;
+    m->n_req_images = g->n_req_images;
+    m->cap_req_images = g->n_req_images;
     struct encode_ctx ec = {.s = g->s, .c = g->c, .stream = g->stream};
     bool ok = true;
     for (size_t i = 0; i < m->n_req_images && ok && !*stopped; i++) {
@@ -623,49 +708,13 @@ bool rf_srv_encode_deferred_images(struct generation *g, uint32_t reused, bool *
             ri->img = hit;
             continue;
         }
-        if (ri->is_video) {
-            ok = encode_deferred_video(m, i, reused, &ec, stopped);
-            continue;
-        }
-        const struct req_image *src = find_deferred_raw(m, ri->span.sha256);
-        if (src == nullptr) {
-            ok = false;
-            break;
-        }
-        struct rf_image_rgb rgb = {0};
-        char err[128] = "";
-        if (!rf_image_decode(src->raw, src->raw_len, &rgb, err, sizeof err)) {
-            ok = false;
-            break;
-        }
-        struct rf_vision_image enc = {0};
-        bool stop_now = false;
-        const bool enc_ok =
-            rf_engine_encode_image(&m->e, &rgb, on_encode_progress, &ec, &enc, &stop_now);
-        rf_image_rgb_free(&rgb);
-        if (!enc_ok) {
-            ok = false;
-            break;
-        }
-        if (stop_now) {
-            rf_vision_image_free(&enc);
-            *stopped = true;
-            break;
-        }
-        if (enc.n_tokens != ri->span.count) {
-            rf_vision_image_free(&enc);
-            ok = false;
-            break;
-        }
-        const struct rf_vision_image *cached = embd_cache_put(m, ri->span.sha256, &enc);
-        if (cached != nullptr) {
-            ri->img = cached;
-        } else {
-            ri->owned = enc;
-            ri->img = &ri->owned;
-        }
+        ok = ri->is_video ? encode_deferred_video(m, i, reused, &ec, stopped)
+                          : encode_one_deferred_still(m, ri, &ec, stopped);
     }
     free_deferred_raw(m);
+    m->req_images = saved_imgs;
+    m->n_req_images = saved_n;
+    m->cap_req_images = saved_cap;
     return ok;
 }
 
@@ -1102,6 +1151,7 @@ static void link_duplicate_images(struct model *m, const struct expanded_spans *
             if (memcmp(es->hashes[j], es->hashes[i], RF_SHA256_BYTES) == 0 &&
                 m->req_images[j].img != nullptr) {
                 m->req_images[i].img = m->req_images[j].img;
+                embd_cache_pin_ptr(m, m->req_images[i].img);
                 m->req_images[i].known_tokens = m->req_images[j].img->n_tokens;
                 break;
             }

@@ -17,6 +17,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
@@ -496,7 +497,7 @@ enum msg_block_kind {
 struct anthropic_msg {
     struct server *s;
     struct conn *c;
-    const struct params *p;
+    struct params p;
     char id[48];
     struct rf_chat_stream out;
     struct rf_stop stop;
@@ -507,7 +508,6 @@ struct anthropic_msg {
     uint32_t calls_sent;
     uint32_t block_index;
     enum msg_block_kind active_block;
-    struct rf_constraint *constraint;
     bool stream_started;
 };
 
@@ -564,7 +564,7 @@ static void emit_text_delta(struct anthropic_msg *am, enum msg_block_kind kind,
     if (text->length == 0) {
         return;
     }
-    if (!am->p->stream) {
+    if (!am->p.stream) {
         rf_buf_append(kind == BLK_THINKING ? &am->reasoning : &am->content, rf_buf_str(text),
                       text->length);
         return;
@@ -584,7 +584,7 @@ static void emit_text_delta(struct anthropic_msg *am, enum msg_block_kind kind,
 
 static void emit_tool_deltas(struct anthropic_msg *am)
 {
-    if (!am->p->stream) {
+    if (!am->p.stream) {
         return;
     }
     if (am->out.call_started) {
@@ -748,39 +748,9 @@ static void send_message_stop(struct anthropic_msg *am, const struct generation 
     rf_buf_free(&b);
 }
 
-static void run_messages(struct anthropic_msg *am, uint32_t n_prompt, bool *keep_alive)
+static void anthropic_finish_cb(void *ctx, const struct generation *g, bool ok, bool keep_alive)
 {
-    struct server *s = am->s;
-    struct generation g = {.s = s,
-                           .c = am->c,
-                           .stream = am->p->stream,
-                           .chat = true,
-                           .n_prompt = n_prompt,
-                           .head = am->head,
-                           .reply = am->reply,
-                           .max_tokens = am->p->max_tokens,
-                           .constraint = am->constraint,
-                           .on_token = msg_token,
-                           .ctx = am};
-    if (!rf_sampler_init(&g.sampler, s->m->e.vocab, am->p->sample, am->p->seed)) {
-        if (am->stream_started) {
-            stream_anthropic_error(am->c, "out of memory");
-            *keep_alive = false;
-        } else {
-            send_anthropic_error(am->c, 500, "api_error", "out of memory", *keep_alive);
-        }
-        return;
-    }
-    if (am->p->stream) {
-        am->out.stream_calls = true;
-        if (!am->stream_started) {
-            rf_srv_stream_start(am->c);
-        }
-        send_message_start(am, n_prompt);
-        *keep_alive = false;
-    }
-    const bool ok = rf_srv_generate(&g);
-    rf_sampler_free(&g.sampler);
+    struct anthropic_msg *am = ctx;
     rf_chat_stream_finish(&am->out);
     flush_anthropic(am);
     struct rf_buf rest = {0};
@@ -794,24 +764,60 @@ static void run_messages(struct anthropic_msg *am, uint32_t n_prompt, bool *keep
     } else if (am->out.failed) {
         failure = "out of memory";
     }
-    if (failure != nullptr && am->p->stream) {
+    if (failure != nullptr && am->p.stream) {
         stream_anthropic_error(am->c, failure);
     } else if (failure != nullptr) {
-        send_anthropic_error(am->c, 500, "api_error", failure, *keep_alive);
-    } else if (am->p->stream) {
-        send_message_stop(am, &g);
+        send_anthropic_error(am->c, 500, "api_error", failure, keep_alive);
+    } else if (am->p.stream) {
+        send_message_stop(am, g);
     } else {
-        send_anthropic_json(am, &g);
+        send_anthropic_json(am, g);
     }
     rf_srv_log_generation(
-        "messages", &g,
-        anthropic_stop_reason(&g, am->out.n_calls > 0 || am->out.n_streamed > 0, am->stop.hit), ok,
+        "messages", g,
+        anthropic_stop_reason(g, am->out.n_calls > 0 || am->out.n_streamed > 0, am->stop.hit), ok,
         am->c);
+    rf_chat_stream_free(&am->out);
+    rf_stop_free(&am->stop);
+    rf_buf_free(&am->content);
+    rf_buf_free(&am->reasoning);
+    free(am);
 }
 
-void rf_srv_handle_messages(struct server *s, struct conn *c, const struct rf_json *req,
+static bool render_anthropic_prompt(struct server *s, struct conn *c, const struct rf_json *root,
+                                    const struct params *p, struct rf_constraint **constraint,
+                                    uint32_t marks[2], uint32_t *n_prompt, bool *stream_started,
+                                    bool *cancelled, char *message, size_t message_size,
+                                    int *status)
+{
+    struct rf_chat_prompt prompt = {.allow_images = s->m->e.vision, .allow_videos = s->m->e.video};
+    bool ok = rf_chat_render(s->m->e.specials.format, root, &prompt, message, message_size);
+    if (ok) {
+        ok = rf_srv_build_chat_constraint(s, root, &prompt, constraint, message, message_size);
+    }
+    if (ok) {
+        size_t n_images = 0;
+        (void)rf_chat_prompt_images(&prompt, &n_images);
+        if (n_images > 0) {
+            ok = rf_srv_prepare_chat_multimodal(s, c, p, &prompt, marks, n_prompt, stream_started,
+                                                cancelled, message, message_size, status);
+        } else {
+            size_t n_plain = 0;
+            const struct rf_span *plain = rf_chat_prompt_plain(&prompt, &n_plain);
+            const size_t cuts[2] = {prompt.head_end, prompt.reply_start};
+            ok = rf_srv_tokenize_prompt(s, rf_buf_str(&prompt.text), prompt.text.length, plain,
+                                        n_plain, cuts, marks, n_prompt, message, message_size,
+                                        status);
+        }
+    }
+    rf_chat_prompt_free(&prompt);
+    return ok;
+}
+
+bool rf_srv_handle_messages(struct server *s, struct conn *c, struct rf_json_doc *in_doc,
                             bool *keep_alive)
 {
+    const struct rf_json *req = in_doc->root;
     struct rf_buf translated = {0};
     char message[256] = "";
     if (!translate_anthropic_request(req, &translated, message, sizeof message)) {
@@ -819,14 +825,14 @@ void rf_srv_handle_messages(struct server *s, struct conn *c, const struct rf_js
         send_anthropic_error(c, 400, "invalid_request_error",
                              message[0] != '\0' ? message : "invalid messages request",
                              *keep_alive);
-        return;
+        return false;
     }
     struct rf_json_doc doc;
     if (!rf_json_parse(rf_buf_str(&translated), translated.length, &doc, message, sizeof message)) {
         rf_buf_free(&translated);
         send_anthropic_error(c, 500, "api_error", message[0] != '\0' ? message : "out of memory",
                              *keep_alive);
-        return;
+        return false;
     }
     rf_buf_free(&translated);
 
@@ -835,10 +841,9 @@ void rf_srv_handle_messages(struct server *s, struct conn *c, const struct rf_js
     if (!rf_srv_read_params(s, doc.root, &p, &error)) {
         rf_json_free(&doc);
         send_anthropic_error(c, 400, "invalid_request_error", error, *keep_alive);
-        return;
+        return false;
     }
 
-    struct rf_chat_prompt prompt = {.allow_images = s->m->e.vision, .allow_videos = s->m->e.video};
     struct rf_constraint *constraint = nullptr;
     uint32_t n_prompt = 0;
     uint32_t marks[2] = {0, 0};
@@ -847,29 +852,8 @@ void rf_srv_handle_messages(struct server *s, struct conn *c, const struct rf_js
     int status = 400;
     rf_srv_clear_req_images(s->m);
 
-    bool ok = rf_chat_render(s->m->e.specials.format, doc.root, &prompt, message, sizeof message);
-    if (ok) {
-        ok = rf_srv_build_chat_constraint(s, doc.root, &prompt, &constraint, message,
-                                          sizeof message);
-    }
-    if (ok) {
-        size_t n_images = 0;
-        (void)rf_chat_prompt_images(&prompt, &n_images);
-        if (n_images > 0) {
-            ok =
-                rf_srv_prepare_chat_multimodal(s, c, &p, &prompt, marks, &n_prompt, &stream_started,
-                                               &cancelled, message, sizeof message, &status);
-        } else {
-            size_t n_plain = 0;
-            const struct rf_span *plain = rf_chat_prompt_plain(&prompt, &n_plain);
-            const size_t cuts[2] = {prompt.head_end, prompt.reply_start};
-            ok = rf_srv_tokenize_prompt(s, rf_buf_str(&prompt.text), prompt.text.length, plain,
-                                        n_plain, cuts, marks, &n_prompt, message, sizeof message,
-                                        &status);
-        }
-    }
-    rf_chat_prompt_free(&prompt);
-    if (!ok) {
+    if (!render_anthropic_prompt(s, c, doc.root, &p, &constraint, marks, &n_prompt, &stream_started,
+                                 &cancelled, message, sizeof message, &status)) {
         rf_constraint_free(constraint);
         rf_srv_clear_req_images(s->m);
         rf_json_free(&doc);
@@ -882,26 +866,64 @@ void rf_srv_handle_messages(struct server *s, struct conn *c, const struct rf_js
             send_anthropic_error(c, status, status < 500 ? "invalid_request_error" : "api_error",
                                  message, *keep_alive);
         }
-        return;
+        return false;
     }
 
-    struct anthropic_msg am = {.s = s,
-                               .c = c,
-                               .p = &p,
-                               .stop = {.words = p.stop, .n_words = p.n_stop},
-                               .head = marks[0],
-                               .reply = marks[1],
-                               .constraint = constraint,
-                               .stream_started = stream_started};
-    (void)snprintf(am.id, sizeof am.id, "msg_%llx%llx", (unsigned long long)time(nullptr),
+    struct anthropic_msg *am = calloc(1, sizeof *am);
+    struct active_req *ar = calloc(1, sizeof *ar);
+    if (am == nullptr || ar == nullptr ||
+        !rf_sampler_init(&ar->g.sampler, s->m->e.vocab, p.sample, p.seed)) {
+        free(am);
+        free(ar);
+        rf_constraint_free(constraint);
+        rf_srv_clear_req_images(s->m);
+        rf_json_free(&doc);
+        if (stream_started) {
+            stream_anthropic_error(c, "out of memory");
+            *keep_alive = false;
+        } else {
+            send_anthropic_error(c, 500, "api_error", "out of memory", *keep_alive);
+        }
+        return false;
+    }
+    *am = (struct anthropic_msg){.s = s,
+                                 .c = c,
+                                 .p = p,
+                                 .head = marks[0],
+                                 .reply = marks[1],
+                                 .stream_started = stream_started};
+    am->stop = (struct rf_stop){.words = am->p.stop, .n_words = am->p.n_stop};
+    (void)snprintf(am->id, sizeof am->id, "msg_%llx%llx", (unsigned long long)time(nullptr),
                    (unsigned long long)s->requests);
-    rf_chat_stream_init(&am.out, &s->m->e.specials, doc.root);
-    run_messages(&am, n_prompt, keep_alive);
-    rf_constraint_free(constraint);
-    rf_srv_clear_req_images(s->m);
-    rf_chat_stream_free(&am.out);
-    rf_stop_free(&am.stop);
-    rf_buf_free(&am.content);
-    rf_buf_free(&am.reasoning);
-    rf_json_free(&doc);
+    rf_chat_stream_init(&am->out, &s->m->e.specials, doc.root);
+    if (am->p.stream) {
+        am->out.stream_calls = true;
+        if (!am->stream_started) {
+            rf_srv_stream_start(am->c);
+        }
+        send_message_start(am, n_prompt);
+        *keep_alive = false;
+    }
+    ar->s = s;
+    ar->m = s->m;
+    ar->c = c;
+    ar->keep_alive = *keep_alive;
+    ar->on_finish = anthropic_finish_cb;
+    ar->ctx = am;
+    ar->g.stream = am->p.stream;
+    ar->g.chat = true;
+    ar->g.n_prompt = n_prompt;
+    ar->g.head = am->head;
+    ar->g.reply = am->reply;
+    ar->g.max_tokens = am->p.max_tokens;
+    ar->g.constraint = constraint;
+    ar->g.on_token = msg_token;
+    ar->g.ctx = am;
+    /* Translated doc owns strings referenced by am->p.stop and am->out.tools; in_doc can be freed.
+     */
+    rf_srv_sched_set_active_doc(ar, doc);
+    rf_json_free(in_doc);
+    *in_doc = (struct rf_json_doc){0};
+    rf_srv_sched_submit(s, ar);
+    return true;
 }

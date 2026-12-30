@@ -61,6 +61,10 @@ struct rf_engine_model {
     float default_min_p;
     /* Preferred tokens per server prefill step (0: use server default PREFILL_STEP). */
     uint32_t prefill_step;
+    /* Max total tokens per step_batch call (0 if step_batch is null). */
+    uint32_t batch_max;
+    /* True for dense models whose batched verify costs ~1x single-token decode. */
+    bool cheap_verify;
     /* OpenRouter-style reasoning metadata exposed in /v1/models. */
     struct rf_engine_reasoning reasoning;
     /* Video template supported by this family's vision encoder (RF_VIDEO_NONE if still-only). */
@@ -109,6 +113,8 @@ struct rf_engine_model {
     bool (*load_state)(void *impl, struct rf_kvcache_io *io, uint32_t *pos_out);
     /* Optional LM-head logit screening margin (finite <= 0 for min-p-only sampling; NaN off). */
     void (*set_screen_margin)(void *impl, float margin);
+    /* Optional multi-sequence batched step (sum(slots[i].n) <= batch_max). */
+    bool (*step_batch)(void *impl, const struct rf_batch_slot *slots, uint32_t n_slots);
 };
 
 #endif

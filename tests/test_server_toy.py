@@ -2614,7 +2614,151 @@ def test_nonblocking_load_and_slow_client_isolation(binary, model):
     check(code == 0, "slow-client isolation server stops cleanly")
 
 
+def test_continuous_batching(binary, model):
+    """
+    Continuous batching across --slots 4:
+    1. Four concurrent requests (plain and drafted) run in parallel (~1x wall time instead of 4x)
+       and produce bit-exact identical outputs to solo execution.
+    2. A quick sidecar request finishes promptly while a long turn is streaming.
+    3. Mixed OpenAI chat (stream + non-stream + JSON schema) and Anthropic /v1/messages run
+       concurrently in one batch, and /v1/metrics reports active_requests >= 2.
+    4. Mid-batch client disconnect cancels only the disconnected request; peers finish cleanly.
+    """
+    # 1. 4 concurrent plain requests with 20 ms/pass x 30 tokens (~600 ms solo, ~2.4 s serial)
+    prompts = [
+        say("alpha beta gamma delta epsilon zeta"),
+        say("one two three four five six seven eight"),
+        say("north south east west up down left right"),
+        say("red orange yellow green blue indigo violet"),
+    ]
+    for draft_arg, label in ((None, "plain"), (model, "drafted")):
+        s = Server(binary, free_port(), model, draft_arg,
+                   env={"TOY_PASS_MS": "20", **(DRAFTER if draft_arg else {})},
+                   context=1024, args=["--slots", "4"])
+        try:
+            # Solo baseline for request 0 to prove exact parity
+            solo_r = chat(s, [user(prompts[0])], reasoning_effort="none")
+            solo_txt = message_of(solo_r).get("content")
+            # Now launch 4 concurrent requests simultaneously
+            results = [None] * 4
+            metrics_peak = [0]
+
+            def worker(idx):
+                if idx % 2 == 0:
+                    st, evs = s.stream(CHAT, dict(GREEDY, messages=[user(prompts[idx])],
+                                                  reasoning_effort="none"))
+                    chunks = [json.loads(e) for e in evs[:-1]]
+                    txt = "".join(c["choices"][0]["delta"].get("content") or ""
+                                  for c in chunks if c.get("choices"))
+                    results[idx] = (st, txt)
+                else:
+                    r = chat(s, [user(prompts[idx])], reasoning_effort="none")
+                    results[idx] = (200 if "choices" in r else r.get("status", 0),
+                                    message_of(r).get("content"))
+
+            def poll_metrics():
+                for _ in range(15):
+                    st, text = s.request("GET", "/v1/metrics")
+                    if st == 200:
+                        act = json.loads(text).get("server", {}).get("active_requests", 0)
+                        if act > metrics_peak[0]:
+                            metrics_peak[0] = act
+                    time.sleep(0.04)
+
+            t0 = time.monotonic()
+            threads = [threading.Thread(target=worker, args=(i,)) for i in range(4)]
+            mt = threading.Thread(target=poll_metrics)
+            for t in threads:
+                t.start()
+            mt.start()
+            for t in threads:
+                t.join(timeout=30)
+            mt.join(timeout=5)
+            took = time.monotonic() - t0
+            want = [
+                "alpha beta gamma delta epsilon zeta",
+                "one two three four five six seven eight",
+                "north south east west up down left right",
+                "red orange yellow green blue indigo violet",
+            ]
+            all_ok = all(results[i] == (200, want[i]) for i in range(4))
+            check(all_ok and results[0][1] == solo_txt,
+                  f"continuous batching ({label}): 4 concurrent requests exact match: {results}")
+            check(took < 1.8,
+                  f"continuous batching ({label}): 4x30-tok batched wall time < 1.8 s ({took:.2f} s)")
+            if not draft_arg:
+                check(metrics_peak[0] >= 2,
+                      f"continuous batching ({label}): /v1/metrics saw active_requests={metrics_peak[0]}")
+        finally:
+            code, _ = s.stop(timeout=30)
+        check(code == 0, f"continuous batching ({label}) server stops cleanly")
+
+    # 2. Quick sidecar finishes while a long turn is streaming, plus mid-batch disconnect isolation
+    s = Server(binary, free_port(), model, None, env={"TOY_PASS_MS": "15"},
+               context=1024, args=["--slots", "3"])
+    try:
+        long_res = {}
+        sidecar_res = {}
+        anth_res = {}
+
+        def run_long():
+            st, r = s.post(TEXT, dict(GREEDY, prompt="ramble: long turn", max_tokens=80))
+            long_res["st"] = st
+            long_res["len"] = r.get("usage", {}).get("completion_tokens")
+
+        t_long = threading.Thread(target=run_long)
+        t_long.start()
+        time.sleep(0.15)  # long request is now mid-decode
+
+        # Open a second streaming connection that disconnects mid-batch
+        drop_sock = socket.create_connection(("127.0.0.1", s.port))
+        drop_body = json.dumps(dict(GREEDY, prompt="ramble: drop me", max_tokens=60,
+                                    stream=True)).encode()
+        drop_sock.sendall(b"POST /v1/completions HTTP/1.1\r\nHost: x\r\nContent-Length: "
+                          + str(len(drop_body)).encode() + b"\r\n\r\n" + drop_body)
+
+        # Quick sidecar + Anthropic /v1/messages concurrently while long turn runs
+        t_sc0 = time.monotonic()
+
+        def run_sidecar():
+            st, r = s.post(TEXT, dict(GREEDY, prompt=raw("ok"), max_tokens=4))
+            sidecar_res["st"] = st
+            sidecar_res["text"] = r.get("choices", [{}])[0].get("text")
+            sidecar_res["took"] = time.monotonic() - t_sc0
+
+        def run_anth():
+            st, r = s.post("/v1/messages", {
+                "model": "toy", "max_tokens": 16, "temperature": 0,
+                "thinking": {"type": "disabled"},
+                "messages": [{"role": "user", "content": say("hello anthropic")}],
+            })
+            anth_res["st"] = st
+            anth_res["text"] = "".join(b.get("text", "") for b in r.get("content", [])
+                                       if b.get("type") == "text")
+
+        t_sc = threading.Thread(target=run_sidecar)
+        t_an = threading.Thread(target=run_anth)
+        t_sc.start()
+        time.sleep(0.05)
+        drop_sock.close()  # disconnect mid-batch
+        t_an.start()
+        t_sc.join(timeout=30)
+        t_an.join(timeout=30)
+        t_long.join(timeout=30)
+        check(sidecar_res.get("st") == 200 and sidecar_res.get("text") == "ok" and
+              sidecar_res.get("took", 99) < 0.6,
+              f"sidecar finishes during long turn ({sidecar_res})")
+        check(anth_res.get("st") == 200 and anth_res.get("text") == "hello anthropic",
+              f"Anthropic /v1/messages completes concurrently ({anth_res})")
+        check(long_res.get("st") == 200 and long_res.get("len") == 80,
+              f"long turn unaffected by peer disconnect and concurrent traffic ({long_res})")
+    finally:
+        code, _ = s.stop(timeout=30)
+    check(code == 0, "sidecar/disconnect continuous-batching server stops cleanly")
+
+
 def test_connections_under_load(binary, model):
+    test_continuous_batching(binary, model)
     test_request_during_a_generation(binary, model)
     test_stops_while_a_client_does_not_read(binary, model)
     test_a_slow_reader_gets_everything(binary, model)

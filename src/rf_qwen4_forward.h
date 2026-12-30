@@ -107,6 +107,20 @@ void rf_qwen4_forward_free(struct rf_qwen4_forward *f);
 [[nodiscard]] bool rf_qwen4_forward_batch(struct rf_qwen4_forward *f, const int32_t *tokens,
                                           uint32_t n, float *logits, int32_t *argmax);
 
+struct rf_qwen4_batch_slot {
+    const int32_t *tokens;
+    float *logits;
+    int32_t *argmax;
+    uint32_t seq;
+    uint32_t n;
+};
+
+/* Runs `n_slots` distinct sequences in one shared weight pass (total tokens <= RF_QWEN4_BATCH_MAX).
+ */
+[[nodiscard]] bool rf_qwen4_forward_step_batch(struct rf_qwen4_forward *f,
+                                               const struct rf_qwen4_batch_slot *slots,
+                                               uint32_t n_slots);
+
 /*
  * Runs n tokens (1 to RF_QWEN4_PREFILL_MAX) of a prompt at the next n positions: logits and
  * argmax as rf_qwen4_forward_batch's, for the last token only. Its results differ from

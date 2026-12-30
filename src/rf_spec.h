@@ -174,4 +174,38 @@ struct rf_spec_model {
                                const struct rf_spec_sampler *sampler, rf_emit_fn emit, void *ctx,
                                struct rf_spec_stats *stats);
 
+/*
+ * Stateful round-by-round speculative decoder: the same algorithm as rf_spec_run, split so a
+ * server scheduler can run one round per tick (admitting new requests between rounds) and
+ * verify multiple concurrent sequences' linear drafts in a single batched forward pass.
+ *
+ * The caller has already prefilled the prompt, emitted `first_token` (so 1 of `steps` has been
+ * emitted), and left `first_token` unfed in the model (position == n_prompt).
+ */
+struct rf_spec_stepper;
+
+[[nodiscard]] bool rf_spec_stepper_create(const struct rf_spec_model *m, uint32_t steps,
+                                          uint32_t n_draft, float p_min,
+                                          const struct rf_spec_sampler *sampler, rf_emit_fn emit,
+                                          void *ctx, struct rf_spec_stats *stats, int32_t first_tok,
+                                          struct rf_spec_stepper **out);
+
+void rf_spec_stepper_free(struct rf_spec_stepper *st);
+
+/* Runs one full speculative round (linear or tree) on a single sequence. Sets *done_out when
+ * generation has finished (stop, emit returned false, or steps reached). */
+[[nodiscard]] bool rf_spec_stepper_round(struct rf_spec_stepper *st, bool *done_out);
+
+/* Proposes up to `max_drafts` linear drafts (0: plain next token only) into `tokens_out`
+ * (tokens_out[0] is the pending anchor token, *n_out is 1..1+max_drafts). Caller must ensure
+ * the sequence is selected before calling. */
+[[nodiscard]] bool rf_spec_stepper_propose_linear(struct rf_spec_stepper *st, uint32_t max_drafts,
+                                                  int32_t *tokens_out, uint32_t *n_out);
+
+/* Verifies the last proposed linear batch using its target `logits` (sampled) or `picks`
+ * (greedy), rewinds the sequence when n > 1, emits accepted + bonus tokens, and sets *done_out.
+ * Caller must ensure the sequence is selected before calling. */
+[[nodiscard]] bool rf_spec_stepper_commit_linear(struct rf_spec_stepper *st, float *logits,
+                                                 const int32_t *picks, bool *done_out);
+
 #endif

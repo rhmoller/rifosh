@@ -13,6 +13,7 @@
 #include "rf_gpu.h"
 #include "rf_kernels.h"
 #include "rf_muse.h"
+#include "rf_muse_dflash.h"
 #include "rf_muse_ops.h"
 #include "rf_ops.h"
 #include "rf_quant.h"
@@ -356,20 +357,21 @@ static void run_layer_gqa(struct rf_muse_forward *f, const struct rf_muse_layer 
                           const uint16_t *k_cache, const uint16_t *v_cache,
                           const uint8_t *k_cache_q4, const uint8_t *v_cache_q4,
                           const uint16_t *k_pfx, const uint16_t *v_pfx, const uint8_t *k_pfx_q4,
-                          const uint8_t *v_pfx_q4, uint32_t prefix_len, uint32_t pos0, uint32_t n,
-                          uint32_t window, uint32_t ring_cap, float attn_scale)
+                          const uint8_t *v_pfx_q4, uint32_t prefix_len, uint32_t tok_off,
+                          uint32_t pos0, uint32_t n, uint32_t window, uint32_t ring_cap,
+                          float attn_scale)
 {
     const struct muse_scratch *s = &f->s;
     if (muse_use_ref(f)) {
         for (uint32_t t0 = 0; t0 < n; t0 += MUSE_BATCH) {
             const uint32_t tn = n - t0 < MUSE_BATCH ? n - t0 : MUSE_BATCH;
             const struct rf_muse_gqa_f32_args gqa = {
-                .q = s->q + (size_t)t0 * MUSE_Q,
+                .q = s->q + (size_t)(tok_off + t0) * MUSE_Q,
                 .k_cache = k_cache,
                 .v_cache = v_cache,
                 .k_pfx = k_pfx,
                 .v_pfx = v_pfx,
-                .out = s->attn + (size_t)t0 * MUSE_Q,
+                .out = s->attn + (size_t)(tok_off + t0) * MUSE_Q,
                 .tokens = tn,
                 .pos0 = pos0 + t0,
                 .window = window,
@@ -385,7 +387,7 @@ static void run_layer_gqa(struct rf_muse_forward *f, const struct rf_muse_layer 
         const uint32_t kps =
             ly->is_swa ? MUSE_SWA_KPS : pick_dynamic_global_kps(pos0 + n, f->max_splits);
         const struct rf_muse_gqa_decode_args gqa = {
-            .q16 = s->q16,
+            .q16 = s->q16 + (size_t)tok_off * MUSE_Q,
             .k_cache = k_cache,
             .v_cache = v_cache,
             .k_cache_q4 = k_cache_q4,
@@ -397,7 +399,7 @@ static void run_layer_gqa(struct rf_muse_forward *f, const struct rf_muse_layer 
             .part_o = s->part_o,
             .part_m = s->part_m,
             .part_l = s->part_l,
-            .out = s->attn,
+            .out = s->attn + (size_t)tok_off * MUSE_Q,
             .tokens = n,
             .pos0 = pos0,
             .window = window,
@@ -409,7 +411,7 @@ static void run_layer_gqa(struct rf_muse_forward *f, const struct rf_muse_layer 
         return;
     }
     const struct rf_muse_gqa_prefill_args gqa = {
-        .q16 = s->q16,
+        .q16 = s->q16 + (size_t)tok_off * MUSE_Q,
         .k_cache = k_cache,
         .v_cache = v_cache,
         .k_cache_q4 = k_cache_q4,
@@ -418,7 +420,7 @@ static void run_layer_gqa(struct rf_muse_forward *f, const struct rf_muse_layer 
         .v_pfx = v_pfx,
         .k_pfx_q4 = k_pfx_q4,
         .v_pfx_q4 = v_pfx_q4,
-        .out = s->attn,
+        .out = s->attn + (size_t)tok_off * MUSE_Q,
         .tokens = n,
         .pos0 = pos0,
         .window = window,
@@ -649,7 +651,7 @@ static void run_layer(struct rf_muse_forward *f, uint32_t il, uint32_t pos0, uin
     rf_muse_forward_trace(f, "Kcur_rope", (int)il, 0, s->k, MUSE_KV);
 
     run_layer_gqa(f, ly, kv.k, kv.v, kv.k_q4, kv.v_q4, kv.k_pfx, kv.v_pfx, kv.k_pfx_q4, kv.v_pfx_q4,
-                  kv.prefix_len, pos0, n, kv.window, kv.ring_cap, attn_scale);
+                  kv.prefix_len, 0, pos0, n, kv.window, kv.ring_cap, attn_scale);
     rf_muse_forward_trace(f, "attn_out", (int)il, 0, s->attn, MUSE_Q);
     rf_muse_forward_trace(f, "attn_gate_proj", (int)il, 0, s->gate, MUSE_Q);
 
@@ -794,6 +796,248 @@ bool rf_muse_forward_batch(struct rf_muse_forward *f, const int32_t *tokens, uin
 bool rf_muse_forward_token(struct rf_muse_forward *f, int32_t token, float *logits, int32_t *argmax)
 {
     return rf_muse_forward_batch(f, &token, 1, logits, argmax);
+}
+
+static void run_layer_step_batch(struct rf_muse_forward *f, uint32_t il,
+                                 const struct rf_muse_batch_slot *slots, const uint32_t *offs,
+                                 const uint32_t *pos0s, uint32_t n_slots, uint32_t total,
+                                 float *df_features, bool xn_ready)
+{
+    const struct rf_muse_model *m = f->m;
+    const struct rf_muse_layer *ly = &m->layers[il];
+    struct muse_scratch *s = &f->s;
+    const bool ref = muse_use_ref(f);
+    const bool plain_nvfp4_t1 = !ref && total == 1 && !f->o.rewind && !f->o.drafter;
+    const bool use_f32 = ref || plain_nvfp4_t1;
+
+    if (df_features != nullptr) {
+        rf_muse_dflash_capture(f, (int)il, df_features);
+    }
+    if (!xn_ready) {
+        MUSE_LAUNCH(f, rf_rms_norm(s->resid, ly->attn_norm, total, MUSE_HIDDEN, m->rms_eps, s->xn,
+                                   f->stream));
+        if (!use_f32) {
+            MUSE_LAUNCH(f, rf_to_f16(s->xn, MUSE_HIDDEN, total, MUSE_HIDDEN, s->xn16, MUSE_HIDDEN,
+                                     f->stream));
+        }
+    }
+    project_qkvg(f, ly, total, use_f32);
+
+    const float attn_scale = 1.0f / sqrtf((float)RF_MUSE_HEAD_DIM);
+    for (uint32_t b = 0; b < n_slots; b++) {
+        f->sq = &f->seqs[slots[b].seq];
+        if (!f->sq->ok) {
+            continue;
+        }
+        const struct muse_layer_kv kv = resolve_layer_kv(f, ly);
+        const struct rf_muse_qk_rope_args qkr = {
+            .q = s->q + (size_t)offs[b] * MUSE_Q,
+            .k = s->k + (size_t)offs[b] * MUSE_KV,
+            .v = s->v + (size_t)offs[b] * MUSE_KV,
+            .q_norm = ly->attn_q_norm,
+            .k_norm = ly->attn_k_norm,
+            .q16 = ref ? nullptr : s->q16 + (size_t)offs[b] * MUSE_Q,
+            .q_f32 = ref ? s->q + (size_t)offs[b] * MUSE_Q : nullptr,
+            .k_f32 = nullptr,
+            .k_cache = kv.k,
+            .v_cache = kv.v,
+            .k_cache_q4 = kv.k_q4,
+            .v_cache_q4 = kv.v_q4,
+            .tokens = slots[b].n,
+            .pos0 = pos0s[b],
+            .ring_cap = kv.ring_cap,
+            .kv_offset = kv.prefix_len,
+            .eps = m->rms_eps,
+            .rope_theta = ly->is_swa ? m->rope_base : 0.0f,
+            .attn_scale = attn_scale,
+            .neox_rope = m->neox_rope,
+        };
+        MUSE_LAUNCH(f, rf_muse_qk_norm_rope(&qkr, f->stream));
+        run_layer_gqa(f, ly, kv.k, kv.v, kv.k_q4, kv.v_q4, kv.k_pfx, kv.v_pfx, kv.k_pfx_q4,
+                      kv.v_pfx_q4, kv.prefix_len, offs[b], pos0s[b], slots[b].n, kv.window,
+                      kv.ring_cap, attn_scale);
+    }
+    f->sq = &f->seqs[slots[0].seq];
+
+    MUSE_LAUNCH(f, rf_muse_attn_gate(s->attn, s->gate, total * MUSE_Q, use_f32 ? s->gated : nullptr,
+                                     use_f32 ? nullptr : s->gated16, f->stream));
+    rf_muse_forward_linear(f, &ly->wo, use_f32 ? s->gated : nullptr, use_f32 ? nullptr : s->gated16,
+                           total, s->sub_out, nullptr, 0);
+    run_post_add_pre(f, ly->attn_post_norm, ly->ffn_norm, total, use_f32, "attn_post_norm",
+                     "ffn_inp", "ffn_norm", (int)il);
+    run_layer_ffn(f, ly, total, ref, plain_nvfp4_t1);
+    const float *next_w = il + 1 < RF_MUSE_LAYERS ? m->layers[il + 1].attn_norm : m->output_norm;
+    run_post_add_pre(f, ly->ffn_post_norm, next_w, total, use_f32, "ffn_post_norm", "l_out",
+                     nullptr, (int)il);
+}
+
+static bool validate_muse_step_batch(const struct rf_muse_forward *f,
+                                     const struct rf_muse_batch_slot *slots, uint32_t n_slots,
+                                     int32_t *all_tokens, uint32_t *offs, uint32_t *pos0s,
+                                     uint32_t *total_out, bool *any_logits, bool *any_argmax)
+{
+    uint32_t total = 0;
+    for (uint32_t b = 0; b < n_slots; b++) {
+        if (slots[b].seq >= f->n_seqs || slots[b].tokens == nullptr || slots[b].n == 0 ||
+            slots[b].n > MUSE_BATCH - total) {
+            return false;
+        }
+        for (uint32_t j = 0; j < b; j++) {
+            if (slots[j].seq == slots[b].seq) {
+                return false;
+            }
+        }
+        const struct muse_sequence *q = &f->seqs[slots[b].seq];
+        if (!q->ok || q->pos > f->o.max_context - slots[b].n) {
+            return false;
+        }
+        for (uint32_t i = 0; i < slots[b].n; i++) {
+            if (slots[b].tokens[i] < 0 || slots[b].tokens[i] >= MUSE_VOCAB) {
+                return false;
+            }
+            all_tokens[total + i] = slots[b].tokens[i];
+        }
+        offs[b] = total;
+        pos0s[b] = q->pos;
+        total += slots[b].n;
+        *any_logits = *any_logits || slots[b].logits != nullptr;
+        *any_argmax = *any_argmax || slots[b].argmax != nullptr;
+    }
+    *total_out = total;
+    return true;
+}
+
+static bool prepare_muse_step_batch(struct rf_muse_forward *f,
+                                    const struct rf_muse_batch_slot *slots, const uint32_t *pos0s,
+                                    uint32_t n_slots)
+{
+    for (uint32_t b = 0; b < n_slots; b++) {
+        f->sq = &f->seqs[slots[b].seq];
+        if (!rf_muse_ensure_kv(f, pos0s[b] + slots[b].n)) {
+            return false;
+        }
+        if (muse_dflash_active(f)) {
+            rf_muse_dflash_flush(f);
+            if (!f->sq->ok) {
+                return false;
+            }
+            for (uint32_t i = 0; i < slots[b].n; i++) {
+                f->sq->tokens[pos0s[b] + i] = slots[b].tokens[i];
+                rf_muse_active_note(f->sq, slots[b].tokens[i]);
+            }
+        }
+    }
+    return true;
+}
+
+static void output_muse_step_batch(struct rf_muse_forward *f,
+                                   const struct rf_muse_batch_slot *slots, const uint32_t *offs,
+                                   uint32_t n_slots, uint32_t total, bool any_logits,
+                                   bool any_argmax)
+{
+    const bool use_f32 = muse_use_ref(f);
+    if (f->o.trace != nullptr) {
+        MUSE_LAUNCH(f, rf_rms_norm(f->s.resid, f->m->output_norm, total, MUSE_HIDDEN, f->m->rms_eps,
+                                   f->s.xn, f->stream));
+    }
+    if ((any_logits || any_argmax) && f->sq->ok) {
+        rf_muse_forward_linear(f, &f->m->output, use_f32 ? f->s.xn : nullptr,
+                               use_f32 ? nullptr : f->s.xn16, total, f->s.out_logits, nullptr, 0);
+        MUSE_LAUNCH(f, rf_muse_logit_scale_cap(f->s.out_logits, (size_t)total * MUSE_VOCAB,
+                                               f->m->logit_scale, f->m->final_logit_softcap,
+                                               f->stream));
+        if (any_argmax) {
+            MUSE_LAUNCH(f, rf_argmax_rows(f->s.out_logits, total, MUSE_VOCAB, MUSE_VOCAB,
+                                          f->s.argmax, f->stream));
+        }
+        for (uint32_t b = 0; b < n_slots; b++) {
+            if (slots[b].logits != nullptr) {
+                MUSE_LAUNCH(f, hipMemcpyAsync(slots[b].logits,
+                                              f->s.out_logits + (size_t)offs[b] * MUSE_VOCAB,
+                                              (size_t)slots[b].n * MUSE_VOCAB * sizeof(float),
+                                              hipMemcpyDeviceToHost, f->stream));
+            }
+            if (slots[b].argmax != nullptr) {
+                MUSE_LAUNCH(f, hipMemcpyAsync(slots[b].argmax, f->s.argmax + offs[b],
+                                              (size_t)slots[b].n * sizeof(int32_t),
+                                              hipMemcpyDeviceToHost, f->stream));
+            }
+        }
+    }
+    if (muse_dflash_active(f) && f->sq->ok) {
+        for (uint32_t b = 0; b < n_slots; b++) {
+            const struct muse_sequence *q = &f->seqs[slots[b].seq];
+            MUSE_LAUNCH(f,
+                        hipMemcpyAsync(q->df_pending,
+                                       f->s.df.features + (size_t)offs[b] * RF_MUSE_DFLASH_FEATURES,
+                                       (size_t)slots[b].n * RF_MUSE_DFLASH_FEATURES * sizeof(float),
+                                       hipMemcpyDeviceToDevice, f->stream));
+        }
+    }
+}
+
+bool rf_muse_forward_step_batch(struct rf_muse_forward *f, const struct rf_muse_batch_slot *slots,
+                                uint32_t n_slots)
+{
+    if (f == nullptr || slots == nullptr || n_slots == 0 || n_slots > MUSE_BATCH) {
+        return false;
+    }
+    struct muse_sequence *const prev_sq = f->sq;
+    if (n_slots == 1) {
+        if (slots[0].seq >= f->n_seqs) {
+            return false;
+        }
+        f->sq = &f->seqs[slots[0].seq];
+        const bool ok =
+            rf_muse_forward_batch(f, slots[0].tokens, slots[0].n, slots[0].logits, slots[0].argmax);
+        f->sq = prev_sq;
+        return ok;
+    }
+
+    int32_t all_tokens[MUSE_BATCH] = {0};
+    uint32_t offs[MUSE_BATCH];
+    uint32_t pos0s[MUSE_BATCH];
+    uint32_t total = 0;
+    bool any_logits = false;
+    bool any_argmax = false;
+    if (!validate_muse_step_batch(f, slots, n_slots, all_tokens, offs, pos0s, &total, &any_logits,
+                                  &any_argmax) ||
+        !prepare_muse_step_batch(f, slots, pos0s, n_slots)) {
+        f->sq = prev_sq;
+        return false;
+    }
+
+    f->sq = &f->seqs[slots[0].seq];
+    f->n = total;
+    rf_muse_forward_gather(f, all_tokens, total, f->s.resid);
+    MUSE_LAUNCH(f, rf_rms_norm(f->s.resid, nullptr, total, MUSE_HIDDEN, f->m->rms_eps, f->s.resid,
+                               f->stream));
+
+    float *df_features = muse_dflash_active(f) ? f->s.df.features : nullptr;
+    for (uint32_t il = 0; il < RF_MUSE_LAYERS && f->sq->ok; il++) {
+        run_layer_step_batch(f, il, slots, offs, pos0s, n_slots, total, df_features,
+                             il > 0 && f->o.trace == nullptr);
+    }
+    output_muse_step_batch(f, slots, offs, n_slots, total, any_logits, any_argmax);
+
+    MUSE_LAUNCH(f, hipStreamSynchronize(f->stream));
+    bool all_ok = true;
+    for (uint32_t b = 0; b < n_slots; b++) {
+        all_ok = all_ok && f->seqs[slots[b].seq].ok;
+    }
+    for (uint32_t b = 0; b < n_slots; b++) {
+        struct muse_sequence *q = &f->seqs[slots[b].seq];
+        if (all_ok) {
+            q->pos = pos0s[b] + slots[b].n;
+            q->rewindable = f->o.rewind;
+            q->last_pos = pos0s[b];
+            q->last_n = slots[b].n;
+        } else {
+            q->ok = false;
+        }
+    }
+    f->sq = prev_sq;
+    return all_ok;
 }
 
 static bool muse_forward_prefill(struct rf_muse_forward *f, const int32_t *tokens, uint32_t n,

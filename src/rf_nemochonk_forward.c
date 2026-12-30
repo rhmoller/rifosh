@@ -2634,6 +2634,382 @@ bool rf_nemochonk_forward_batch(struct rf_nemochonk_forward *f, const int32_t *t
     return ok;
 }
 
+static void gdp_step_batch(struct rf_nemochonk_forward *f, const struct rf_nemochonk_layer *y,
+                           int layer, const struct rf_nemochonk_batch_slot *slots,
+                           const uint32_t *offs, uint32_t n_slots, bool x_prepped)
+{
+    struct scratch *s = &f->s;
+    const uint32_t channels = RF_NEMOCHONK_SSM_CHANNELS;
+    if (gdp_uses_q3a(f, y)) {
+        const struct rf_nemochonk_q3a_segment q3_segs[4] = {
+            {y->q3_q, s->qkv, channels, y->q.rows},
+            {y->q3_k, s->qkv + RF_NEMOCHONK_SSM_Q, channels, y->k.rows},
+            {y->q3_v, s->qkv + RF_NEMOCHONK_SSM_Q + RF_NEMOCHONK_SSM_K, channels, y->v.rows},
+            {y->q3_gate, s->gate, RF_NEMOCHONK_SSM_INNER, y->gate.rows},
+        };
+        if (y->alpha.type == RF_Q8_0 && y->beta.type == RF_Q8_0) {
+            const struct rf_matvec_segment q8_segs[2] = {
+                {.weights = y->alpha.data,
+                 .rows = y->alpha.rows,
+                 .y = s->gates,
+                 .y_stride = SSM_GATES},
+                {.weights = y->beta.data,
+                 .rows = y->beta.rows,
+                 .y = s->gates + SSM_ALPHA,
+                 .y_stride = SSM_GATES},
+            };
+            LAUNCH(f, rf_nemochonk_q3a_gdp_tokens(q3_segs, 4, q8_segs, 2, HIDDEN, s->x, HIDDEN,
+                                                  f->n, s->q3a_scratch, x_prepped, f->stream));
+        } else {
+            LAUNCH(f, rf_nemochonk_q3a_gdp_tokens(q3_segs, 4, nullptr, 0, HIDDEN, s->x, HIDDEN,
+                                                  f->n, s->q3a_scratch, x_prepped, f->stream));
+            const struct output ab_outs[] = {
+                {&y->alpha, s->gates, SSM_GATES},
+                {&y->beta, s->gates + SSM_ALPHA, SSM_GATES},
+            };
+            products(f, s->x, ab_outs, sizeof ab_outs / sizeof ab_outs[0]);
+        }
+    } else {
+        const struct output outs[] = {
+            {&y->q, s->qkv, channels},
+            {&y->k, s->qkv + RF_NEMOCHONK_SSM_Q, channels},
+            {&y->v, s->qkv + RF_NEMOCHONK_SSM_Q + RF_NEMOCHONK_SSM_K, channels},
+            {&y->alpha, s->gates, SSM_GATES},
+            {&y->beta, s->gates + SSM_ALPHA, SSM_GATES},
+            {&y->gate, s->gate, RF_NEMOCHONK_SSM_INNER},
+        };
+        products(f, s->x, outs, sizeof outs / sizeof outs[0]);
+    }
+    for (uint32_t b = 0; b < n_slots; b++) {
+        f->sq = &f->seqs[slots[b].seq];
+        struct layer_state *st = &f->sq->layers[layer];
+        const uint32_t off = offs[b];
+        const uint32_t nb = slots[b].n;
+        LAUNCH(f, rf_nemochonk_conv(s->qkv + (size_t)off * channels, y->ssm_conv, ring(f, st->conv),
+                                    channels, nb, s->mixed + (size_t)off * channels, f->stream));
+        LAUNCH(f, rf_nemochonk_delta(
+                      s->mixed + (size_t)off * channels, s->gates + (size_t)off * SSM_GATES,
+                      s->gates + (size_t)off * SSM_GATES + SSM_ALPHA, SSM_GATES, y->ssm_dt,
+                      y->ssm_a, RF_NEMOCHONK_SSM_HEADS, nb, ring(f, st->delta),
+                      s->inner + (size_t)off * RF_NEMOCHONK_SSM_INNER, f->stream));
+    }
+    f->sq = &f->seqs[slots[0].seq];
+    LAUNCH(f, rf_nemochonk_gate_norm(s->inner, s->gate, y->ssm_norm, RF_NEMOCHONK_SSM_HEADS,
+                                     RF_NEMOCHONK_SSM_VALUE, f->n, f->m->rms_eps, f->stream));
+    product(f, &y->o, s->inner, s->out);
+}
+
+static void attention_step_batch(struct rf_nemochonk_forward *f, const struct rf_nemochonk_layer *y,
+                                 int layer, const struct rf_nemochonk_batch_slot *slots,
+                                 const uint32_t *offs, uint32_t n_slots)
+{
+    struct scratch *s = &f->s;
+    const uint32_t dim = RF_NEMOCHONK_HEAD_DIM;
+    const uint32_t total = f->n;
+    bool any_sparse = false;
+    for (uint32_t b = 0; b < n_slots; b++) {
+        if (f->seqs[slots[b].seq].position + slots[b].n > IDX_TOP_K) {
+            any_sparse = true;
+        }
+    }
+    float *k = s->qkv + (size_t)total * ATTENTION;
+    float *v = k + dim;
+    float *idx_k = k + (size_t)total * 2 * dim;
+    float *idx_w = idx_k + (size_t)total * IDX_DIM;
+    const struct output outs[5] = {
+        {&y->q, s->qkv, ATTENTION},         {&y->k, k, (size_t)2 * dim},
+        {&y->v, v, (size_t)2 * dim},        {&y->index_k, idx_k, IDX_DIM},
+        {&y->index_proj, idx_w, IDX_HEADS},
+    };
+    products(f, s->x, outs, any_sparse ? 5 : 4);
+
+    float *idx_q = nullptr;
+    if (any_sparse) {
+        float *idx_q_in = s->mixed;
+        idx_q = idx_q_in + (size_t)total * HIDDEN;
+        LAUNCH(f, rf_layer_norm(s->x, y->index_q_norm, y->index_q_bias, total, HIDDEN,
+                                f->m->norm_eps, idx_q_in, nullptr, f->stream));
+        product(f, &y->index_q, idx_q_in, idx_q);
+    }
+
+    const float scale = 1.0f / sqrtf((float)dim);
+    const float idx_scale = 1.0f / sqrtf((float)IDX_Q);
+    for (uint32_t b = 0; b < n_slots; b++) {
+        f->sq = &f->seqs[slots[b].seq];
+        const struct layer_state *st = &f->sq->layers[layer];
+        const uint32_t off = offs[b];
+        const uint32_t nb = slots[b].n;
+        const size_t at = (size_t)f->sq->position * dim;
+        const size_t at_idx = (size_t)f->sq->position * IDX_DIM;
+        const struct rf_nemochonk_kv_store_args kvs = {
+            .k = k + (size_t)off * 2 * dim,
+            .v = v + (size_t)off * 2 * dim,
+            .idx_k = idx_k + (size_t)off * IDX_DIM,
+            .idx_norm = y->index_k_norm,
+            .idx_bias = y->index_k_bias,
+            .k_dst = st->k + at,
+            .v_dst = st->v + at,
+            .idx_dst = st->idx_k + at_idx,
+            .dim = dim,
+            .idx_dim = IDX_DIM,
+            .tokens = nb,
+            .norm_eps = f->m->norm_eps,
+        };
+        LAUNCH(f, rf_nemochonk_kv_store(&kvs, f->stream));
+        if (idx_q != nullptr && f->sq->position + nb > IDX_TOP_K) {
+            for (uint32_t t0 = 0; t0 < nb; t0 += RF_BATCH_MAX) {
+                const uint32_t tn = nb - t0 < RF_BATCH_MAX ? nb - t0 : RF_BATCH_MAX;
+                const uint32_t p0 = f->sq->position + 1 + t0;
+                const size_t stride = (size_t)p0 + tn - 1;
+                LAUNCH(f, rf_nemochonk_indexer_score(idx_q + (size_t)(off + t0) * IDX_Q, st->idx_k,
+                                                     idx_w + (size_t)(off + t0) * IDX_HEADS, p0,
+                                                     IDX_HEADS, IDX_DIM, tn, idx_scale, stride,
+                                                     s->idx_scores, f->stream));
+                LAUNCH(f, rf_nemochonk_indexer_select(s->idx_scores, p0, IDX_TOP_K, tn, stride,
+                                                      s->idx_visible, f->stream));
+                LAUNCH(f, rf_nemochonk_attention_sparse(
+                              s->qkv + (size_t)(off + t0) * ATTENTION, st->k, st->v, s->idx_visible,
+                              p0, IDX_TOP_K, RF_NEMOCHONK_HEADS, dim, tn, scale, s->scores,
+                              s->inner + (size_t)(off + t0) * ATTENTION, f->stream));
+            }
+        } else {
+            for (uint32_t t0 = 0; t0 < nb; t0 += RF_BATCH_MAX) {
+                const uint32_t tn = nb - t0 < RF_BATCH_MAX ? nb - t0 : RF_BATCH_MAX;
+                LAUNCH(f, rf_nemochonk_attention(
+                              s->qkv + (size_t)(off + t0) * ATTENTION, st->k, st->v,
+                              f->sq->position + 1 + t0, RF_NEMOCHONK_HEADS, dim, tn, scale,
+                              s->scores, s->inner + (size_t)(off + t0) * ATTENTION, f->stream));
+            }
+        }
+    }
+    f->sq = &f->seqs[slots[0].seq];
+    product(f, &y->o, s->inner, s->out);
+}
+
+static void block_step_batch(struct rf_nemochonk_forward *f, int layer,
+                             const struct rf_nemochonk_batch_slot *slots, const uint32_t *offs,
+                             uint32_t n_slots)
+{
+    const struct rf_nemochonk_layer *y = &f->m->layers[layer];
+    struct scratch *s = &f->s;
+    const struct rf_nemochonk_read reads[] = {
+        {.weights = y->hc_attn.read, .norm = y->attn_norm, .y = s->x},
+        {.weights = y->hc_moe_read, .norm = y->pre_exp_norm, .y = s->shortcut},
+    };
+    const uint32_t n_reads = y->ffn == RF_NEMOCHONK_FFN_MOE ? 2U : 1U;
+    const bool prep_q3 = gdp_uses_q3a(f, y);
+    if (prep_q3) {
+        LAUNCH(f, rf_nemochonk_hc_read_norm_q3a(s->streams, HIDDEN, f->n, f->m->rms_eps, reads,
+                                                n_reads, s->q3a_scratch, f->stream));
+    } else {
+        read_streams(f, s->streams, f->n, reads, n_reads);
+    }
+    if (has_dflash(f) && layer > 0) {
+        dflash_capture(f, (uint32_t)(layer - 1), s->x);
+    }
+    if (y->attention) {
+        attention_step_batch(f, y, layer, slots, offs, n_slots);
+    } else {
+        gdp_step_batch(f, y, layer, slots, offs, n_slots, prep_q3);
+    }
+    write_streams(f, &y->hc_attn, s->out);
+    if (y->ffn != RF_NEMOCHONK_FFN_NONE) {
+        const struct rf_nemochonk_read read = {
+            .weights = y->hc_ffn.read, .norm = y->ffn_norm, .y = s->x};
+        read_streams(f, s->streams, f->n, &read, 1);
+        if (y->ffn == RF_NEMOCHONK_FFN_MOE) {
+            moe(f, y, layer, &y->hc_ffn);
+        } else {
+            dense_ffn(f, y);
+        }
+    }
+}
+
+static bool validate_nemochonk_step_batch(const struct rf_nemochonk_forward *f,
+                                          const struct rf_nemochonk_batch_slot *slots,
+                                          uint32_t n_slots, int32_t *all_tokens, uint32_t *offs,
+                                          uint32_t *total_out, bool *any_logits, bool *any_argmax)
+{
+    uint32_t total = 0;
+    const uint32_t max_tok =
+        f->s.tokens < RF_NEMOCHONK_BATCH_MAX ? f->s.tokens : RF_NEMOCHONK_BATCH_MAX;
+    for (uint32_t b = 0; b < n_slots; b++) {
+        if (slots[b].seq >= f->n_seqs || slots[b].tokens == nullptr || slots[b].n == 0 ||
+            slots[b].n > max_tok - total) {
+            return false;
+        }
+        for (uint32_t j = 0; j < b; j++) {
+            if (slots[j].seq == slots[b].seq) {
+                return false;
+            }
+        }
+        const struct sequence *q = &f->seqs[slots[b].seq];
+        if (!q->ok || slots[b].n > f->o.max_context - q->position) {
+            return false;
+        }
+        for (uint32_t i = 0; i < slots[b].n; i++) {
+            if (slots[b].tokens[i] < 0 || slots[b].tokens[i] >= RF_NEMOCHONK_VOCAB) {
+                return false;
+            }
+            all_tokens[total + i] = slots[b].tokens[i];
+        }
+        offs[b] = total;
+        total += slots[b].n;
+        *any_logits = *any_logits || slots[b].logits != nullptr;
+        *any_argmax = *any_argmax || slots[b].argmax != nullptr;
+    }
+    *total_out = total;
+    return true;
+}
+
+static void drafter_finish_step_batch(struct rf_nemochonk_forward *f,
+                                      const struct rf_nemochonk_batch_slot *slots,
+                                      const uint32_t *offs, uint32_t n_slots, uint32_t total)
+{
+    struct scratch *s = &f->s;
+    const struct rf_nemochonk_read head_read = {
+        .weights = f->m->hc_head_read, .norm = f->m->output_norm, .y = s->x};
+    read_streams(f, s->streams, total, &head_read, 1);
+
+    if (has_mtp(f)) {
+        for (uint32_t b = 0; b < n_slots; b++) {
+            const struct sequence *q = &f->seqs[slots[b].seq];
+            LAUNCH(f, hipMemcpyAsync(q->h_rows + (size_t)(q->position + 1 - q->mpos) * HIDDEN,
+                                     s->x + (size_t)offs[b] * HIDDEN,
+                                     (size_t)slots[b].n * HIDDEN * sizeof(float),
+                                     hipMemcpyDeviceToDevice, f->stream));
+        }
+    } else if (has_dflash(f)) {
+        dflash_capture(f, RF_NEMOCHONK_LAYERS - 1, s->x);
+        for (uint32_t b = 0; b < n_slots; b++) {
+            const struct sequence *q = &f->seqs[slots[b].seq];
+            const uint32_t df_off = q->position - q->df_injected;
+            LAUNCH(f, hipMemcpyAsync(q->df_pending + (size_t)df_off * DF_FEATURES,
+                                     s->df.features + (size_t)offs[b] * DF_FEATURES,
+                                     (size_t)slots[b].n * DF_FEATURES * sizeof(float),
+                                     hipMemcpyDeviceToDevice, f->stream));
+        }
+    }
+}
+
+static void output_nemochonk_step_batch(struct rf_nemochonk_forward *f,
+                                        const struct rf_nemochonk_batch_slot *slots,
+                                        const uint32_t *offs, uint32_t n_slots, uint32_t total,
+                                        bool any_logits, bool any_argmax)
+{
+    struct scratch *s = &f->s;
+    drafter_finish_step_batch(f, slots, offs, n_slots, total);
+    if (!any_logits && !any_argmax) {
+        return;
+    }
+    const bool screen_ok = f->m->has_screen && !f->o.llama_rounding && f->o.trace == nullptr &&
+                           total <= RF_NEMOCHONK_BATCH_MAX;
+    const bool use_screen =
+        screen_ok && ((!any_logits && any_argmax) || (any_logits && isfinite(f->screen_margin)));
+    if (use_screen) {
+        const float margin = !any_logits ? 0.0f : f->screen_margin;
+        for (uint32_t r0 = 0; r0 < total; r0 += RF_BATCH_MAX) {
+            const uint32_t tile = total - r0 < RF_BATCH_MAX ? total - r0 : RF_BATCH_MAX;
+            LAUNCH(f, rf_nemochonk_screen_head(
+                          f->m->output.type, f->m->output.data, &f->m->screen,
+                          s->x + (size_t)r0 * HIDDEN, tile, margin, s->screen_scratch,
+                          s->logits + (size_t)r0 * RF_NEMOCHONK_VOCAB, f->stream));
+        }
+    } else {
+        product(f, &f->m->output, s->x, s->logits);
+    }
+    if (any_argmax) {
+        LAUNCH(f, rf_argmax_rows(s->logits, total, RF_NEMOCHONK_VOCAB, RF_NEMOCHONK_VOCAB,
+                                 s->argmax, f->stream));
+    }
+    for (uint32_t b = 0; b < n_slots; b++) {
+        if (slots[b].logits != nullptr) {
+            LAUNCH(f,
+                   hipMemcpyAsync(slots[b].logits, s->logits + (size_t)offs[b] * RF_NEMOCHONK_VOCAB,
+                                  (size_t)slots[b].n * RF_NEMOCHONK_VOCAB * sizeof(float),
+                                  hipMemcpyDeviceToHost, f->stream));
+        }
+        if (slots[b].argmax != nullptr) {
+            LAUNCH(f, hipMemcpyAsync(slots[b].argmax, s->argmax + offs[b],
+                                     (size_t)slots[b].n * sizeof(int32_t), hipMemcpyDeviceToHost,
+                                     f->stream));
+        }
+    }
+}
+
+bool rf_nemochonk_forward_step_batch(struct rf_nemochonk_forward *f,
+                                     const struct rf_nemochonk_batch_slot *slots, uint32_t n_slots)
+{
+    if (f == nullptr || slots == nullptr || n_slots == 0 || n_slots > RF_NEMOCHONK_BATCH_MAX) {
+        return false;
+    }
+    struct sequence *const prev_sq = f->sq;
+    if (n_slots == 1) {
+        if (slots[0].seq >= f->n_seqs) {
+            return false;
+        }
+        f->sq = &f->seqs[slots[0].seq];
+        const bool ok = rf_nemochonk_forward_batch(f, slots[0].tokens, slots[0].n, slots[0].logits,
+                                                   slots[0].argmax);
+        f->sq = prev_sq;
+        return ok;
+    }
+
+    int32_t all_tokens[RF_NEMOCHONK_BATCH_MAX] = {0};
+    uint32_t offs[RF_NEMOCHONK_BATCH_MAX];
+    uint32_t total = 0;
+    bool any_logits = false;
+    bool any_argmax = false;
+    if (!validate_nemochonk_step_batch(f, slots, n_slots, all_tokens, offs, &total, &any_logits,
+                                       &any_argmax)) {
+        return false;
+    }
+    for (uint32_t b = 0; b < n_slots; b++) {
+        f->sq = &f->seqs[slots[b].seq];
+        if (!ensure_kv_cap(f, f->sq->position + slots[b].n) ||
+            !drafter_prepare_run(f, slots[b].tokens, slots[b].n)) {
+            f->sq = prev_sq;
+            return false;
+        }
+    }
+
+    f->sq = &f->seqs[slots[0].seq];
+    f->exact_batch = true;
+    f->n = total;
+    if (!embed(f, all_tokens)) {
+        f->exact_batch = false;
+        f->sq = prev_sq;
+        return false;
+    }
+    for (int layer = 0; layer < RF_NEMOCHONK_LAYERS; layer++) {
+        block_step_batch(f, layer, slots, offs, n_slots);
+    }
+    output_nemochonk_step_batch(f, slots, offs, n_slots, total, any_logits, any_argmax);
+
+    LAUNCH(f, hipStreamSynchronize(f->stream));
+    bool all_ok = true;
+    for (uint32_t b = 0; b < n_slots; b++) {
+        all_ok = all_ok && f->seqs[slots[b].seq].ok;
+    }
+    for (uint32_t b = 0; b < n_slots; b++) {
+        struct sequence *q = &f->seqs[slots[b].seq];
+        if (all_ok) {
+            q->rewindable = slots[b].n < f->slots;
+            q->last_is_tree = false;
+            q->last_position = q->position;
+            q->last_slot = q->slot;
+            q->last_n = slots[b].n;
+            q->position += slots[b].n;
+            q->slot = (q->slot + slots[b].n) % f->slots;
+        } else {
+            q->ok = false;
+        }
+    }
+    f->exact_batch = false;
+    f->sq = prev_sq;
+    return all_ok;
+}
+
 bool rf_nemochonk_forward_batch_tree(struct rf_nemochonk_forward *f, const int32_t *tokens,
                                      const int8_t *parents, uint32_t n, float *logits,
                                      int32_t *argmax)

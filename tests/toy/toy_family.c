@@ -429,6 +429,55 @@ static bool step(void *impl, int32_t token, float *logits, int32_t *argmax)
     return pass(of(impl), &token, 1, logits, argmax, false, false);
 }
 
+static bool valid_batch_slot(const struct toy *k, const struct rf_batch_slot *sl)
+{
+    if (sl->seq >= k->n_sequences) {
+        return false;
+    }
+    const struct sequence *q = &k->sequences[sl->seq];
+    if (q->failed || sl->n == 0 || sl->n > k->context - q->n) {
+        return false;
+    }
+    for (uint32_t i = 0; i < sl->n; i++) {
+        if (sl->tokens[i] < 0 || (uint32_t)sl->tokens[i] >= k->vocab) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool step_batch(void *impl, const struct rf_batch_slot *slots, uint32_t n_slots)
+{
+    struct toy *k = of(impl);
+    for (uint32_t b = 0; b < n_slots; b++) {
+        if (!valid_batch_slot(k, &slots[b])) {
+            return false;
+        }
+    }
+    if (pass_fails(k, false)) {
+        for (uint32_t b = 0; b < n_slots; b++) {
+            k->sequences[slots[b].seq].failed = true;
+        }
+        return false;
+    }
+    nap(k->c.pass_ms);
+    for (uint32_t b = 0; b < n_slots; b++) {
+        const struct rf_batch_slot *sl = &slots[b];
+        struct sequence *q = &k->sequences[sl->seq];
+        memcpy(q->tokens + q->n, sl->tokens, sl->n * sizeof *sl->tokens);
+        const uint32_t from = sl->last_only ? sl->n - 1 : 0;
+        for (uint32_t i = from; i < sl->n; i++) {
+            const uint32_t row = sl->last_only ? 0 : i;
+            outputs(k, q->tokens, q->n + i + 1,
+                    sl->logits != nullptr ? sl->logits + (size_t)row * k->vocab : nullptr,
+                    sl->argmax != nullptr ? sl->argmax + row : nullptr);
+        }
+        q->n += sl->n;
+        q->last_n = sl->n;
+    }
+    return true;
+}
+
 /* ---------------------------------------------------------------- with the drafter */
 
 static bool spec_prompt(void *ctx, const int32_t *tokens, size_t n, float *logits, int32_t *next)
@@ -794,6 +843,8 @@ const struct rf_engine_model toy_family = {
     .n_draft = TOY_N_DRAFT,
     .p_min = 0.5f,
     .n_draft_max = TOY_DRAFT_MAX,
+    .batch_max = RF_SPEC_BATCH_MAX,
+    .cheap_verify = true,
     .reasoning = {.supported_efforts = toy_efforts,
                   .default_effort = "high",
                   .default_enabled = true,
@@ -816,4 +867,5 @@ const struct rf_engine_model toy_family = {
     .prefill_chunks = prefill_chunks,
     .save_state = save_state,
     .load_state = load_state,
+    .step_batch = step_batch,
 };

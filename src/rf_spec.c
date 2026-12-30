@@ -6,6 +6,8 @@
 #include <math.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
 #include <time.h>
 
 static double now(void)
@@ -205,6 +207,44 @@ static bool verify_tree(const struct spec_run *run, struct spec_round *r, uint32
     return m->keep_tree(m->ctx, path, r->stop ? r->accepted : r->accepted + 1, n);
 }
 
+static bool verify_linear_outputs(const struct spec_run *run, struct spec_round *r, uint32_t left,
+                                  float *logits, const int32_t *picks, int32_t *next)
+{
+    const struct rf_spec_model *m = run->m;
+    const bool sampled = run->sampler != nullptr;
+    r->accepted = 0;
+    r->stop = false;
+    const bool reject_sample = sampled && r->has_dists && run->sampler->verify != nullptr;
+    while (!r->stop) {
+        int32_t token = -1;
+        bool accept = false;
+        if (reject_sample && r->accepted < r->drafts) {
+            float *row = logits + (size_t)r->accepted * m->vocab;
+            token = run->sampler->verify(run->sampler->ctx, row, r->batch[r->accepted + 1],
+                                         &r->dists[r->accepted], &accept);
+        } else {
+            token = sampled ? run->sampler->pick(run->sampler->ctx,
+                                                 logits + (size_t)r->accepted * m->vocab)
+                            : picks[r->accepted];
+            accept = r->accepted < r->drafts && token == r->batch[r->accepted + 1];
+        }
+        if (token < 0 || (size_t)token >= m->vocab) {
+            return false;
+        }
+        if (!accept) {
+            *next = token;
+            break;
+        }
+        if (run->lookup != nullptr) {
+            rf_lookup_push(run->lookup, token);
+        }
+        r->stop = !run->emit(run->ctx, token);
+        r->accepted++;
+        r->stop = r->stop || r->accepted == left;
+    }
+    return true;
+}
+
 /*
  * Runs the round's batch through the model and emits the drafts it agrees with, up to `left`.
  * Going on, it keeps them and next and sets next to the model's following token; at a stop
@@ -224,33 +264,9 @@ static bool verify(const struct spec_run *run, struct spec_round *r, uint32_t le
                   sampled ? nullptr : picks)) {
         return false;
     }
-    r->accepted = 0;
-    r->stop = false;
-    const bool reject_sample = sampled && r->has_dists && run->sampler->verify != nullptr;
-    while (!r->stop) {
-        int32_t token = -1;
-        bool accept = false;
-        if (reject_sample && r->accepted < r->drafts) {
-            float *row = run->sampler->logits + (size_t)r->accepted * m->vocab;
-            token = run->sampler->verify(run->sampler->ctx, row, r->batch[r->accepted + 1],
-                                         &r->dists[r->accepted], &accept);
-        } else {
-            token = token_after(run, picks, r->accepted);
-            accept = r->accepted < r->drafts && token == r->batch[r->accepted + 1];
-        }
-        if (token < 0 || (size_t)token >= m->vocab) {
-            return false;
-        }
-        if (!accept) {
-            *next = token;
-            break;
-        }
-        if (run->lookup != nullptr) {
-            rf_lookup_push(run->lookup, token);
-        }
-        r->stop = !run->emit(run->ctx, token);
-        r->accepted++;
-        r->stop = r->stop || r->accepted == left;
+    if (!verify_linear_outputs(run, r, left, sampled ? run->sampler->logits : nullptr, picks,
+                               next)) {
+        return false;
     }
     return m->keep(m->ctx, r->stop ? r->accepted : r->accepted + 1, n);
 }
@@ -351,7 +367,7 @@ static bool call_neural_draft(const struct spec_run *run, uint32_t ask, float p_
 /* Proposes drafts for r->batch[0], preferring strong suffix-lookup matches when enabled, then
  * falling back to m->draft with backoff and (when sampled) adaptive draft length. */
 static bool propose_drafts(const struct spec_run *run, struct draft_state *ds, uint32_t most,
-                           uint32_t lookup_most, float p_min, struct spec_round *r,
+                           uint32_t lookup_most, float p_min, bool allow_tree, struct spec_round *r,
                            struct rf_spec_stats *stats)
 {
     if (most == 0) {
@@ -359,8 +375,8 @@ static bool propose_drafts(const struct spec_run *run, struct draft_state *ds, u
         return true;
     }
     const struct rf_spec_sampler *sp = run->sampler;
-    const bool has_tree_ops = run->m->draft_tree != nullptr && run->m->batch_tree != nullptr &&
-                              run->m->keep_tree != nullptr;
+    const bool has_tree_ops = allow_tree && run->m->draft_tree != nullptr &&
+                              run->m->batch_tree != nullptr && run->m->keep_tree != nullptr;
     const bool can_sample_tree =
         sp != nullptr && sp->verify_tree != nullptr && sp->uniform != nullptr;
     const bool use_tree = has_tree_ops && (sp == nullptr || can_sample_tree);
@@ -445,7 +461,7 @@ static bool spec_decode_loop(const struct spec_run *run, int32_t next, uint32_t 
         const uint32_t lookup_cap = run->m->n_draft_max;
         const uint32_t lookup_most = lookup_cap < left ? lookup_cap : left;
         struct spec_round r = {.batch = {next}};
-        if (!propose_drafts(run, &ds, most, lookup_most, p_min, &r, stats) ||
+        if (!propose_drafts(run, &ds, most, lookup_most, p_min, true, &r, stats) ||
             !verify(run, &r, steps - emitted, &next)) {
             return false;
         }
@@ -492,4 +508,181 @@ bool rf_spec_run(const struct rf_spec_model *m, const int32_t *prompt, size_t n_
     const bool ok = spec_decode_loop(&run, next, steps, n_draft, p_min, stats);
     rf_lookup_free(&lookup);
     return ok;
+}
+
+/* ---------------------------------------------------------------- stateful stepper */
+
+struct rf_spec_stepper {
+    struct rf_spec_model m;
+    struct rf_spec_sampler sampler;
+    bool has_sampler;
+    rf_emit_fn emit;
+    void *ctx;
+    struct rf_spec_stats *stats;
+    struct rf_lookup lookup;
+    bool use_lookup;
+    struct draft_state ds;
+    struct spec_round cur;
+    uint32_t steps;
+    uint32_t emitted;
+    uint32_t n_draft;
+    float p_min;
+    int32_t next;
+    bool done;
+};
+
+static struct spec_run stepper_run(struct rf_spec_stepper *st)
+{
+    return (struct spec_run){.m = &st->m,
+                             .sampler = st->has_sampler ? &st->sampler : nullptr,
+                             .emit = st->emit,
+                             .ctx = st->ctx,
+                             .lookup = st->use_lookup ? &st->lookup : nullptr};
+}
+
+bool rf_spec_stepper_create(const struct rf_spec_model *m, uint32_t steps, uint32_t n_draft,
+                            float p_min, const struct rf_spec_sampler *sampler, rf_emit_fn emit,
+                            void *ctx, struct rf_spec_stats *stats, int32_t first_tok,
+                            struct rf_spec_stepper **out)
+{
+    *out = nullptr;
+    if (m == nullptr || stats == nullptr || emit == nullptr || steps == 0 ||
+        !valid_spec_args(m, 1, n_draft, p_min, sampler)) {
+        return false;
+    }
+    struct rf_spec_stepper *st = calloc(1, sizeof *st);
+    if (st == nullptr) {
+        return false;
+    }
+    st->m = *m;
+    if (sampler != nullptr) {
+        st->sampler = *sampler;
+        st->has_sampler = true;
+    }
+    st->emit = emit;
+    st->ctx = ctx;
+    st->stats = stats;
+    st->steps = steps;
+    st->emitted = 1; /* first_tok was already emitted by the caller */
+    st->n_draft = n_draft;
+    st->p_min = p_min;
+    st->next = first_tok;
+    st->done = st->emitted >= st->steps;
+    st->ds.sampled.ema = n_draft < 3U ? (float)n_draft : 3.0f;
+    st->use_lookup =
+        m->lookup_tokens != nullptr || (m->draft == nullptr && m->draft_sample == nullptr);
+    if (st->use_lookup) {
+        const int32_t *seed = m->lookup_tokens != nullptr ? m->lookup_tokens : &first_tok;
+        const size_t n_seed = m->lookup_tokens != nullptr ? m->n_lookup_tokens : 0;
+        if (!rf_lookup_init(&st->lookup, seed, n_seed)) {
+            free(st);
+            return false;
+        }
+        rf_lookup_push(&st->lookup, first_tok);
+    }
+    *out = st;
+    return true;
+}
+
+void rf_spec_stepper_free(struct rf_spec_stepper *st)
+{
+    if (st == nullptr) {
+        return;
+    }
+    if (st->use_lookup) {
+        rf_lookup_free(&st->lookup);
+    }
+    free(st);
+}
+
+static void stepper_emit_bonus(struct rf_spec_stepper *st)
+{
+    if (st->use_lookup) {
+        rf_lookup_push(&st->lookup, st->next);
+    }
+    st->emitted++;
+    if (!st->emit(st->ctx, st->next) || st->emitted >= st->steps) {
+        st->done = true;
+    }
+}
+
+bool rf_spec_stepper_round(struct rf_spec_stepper *st, bool *done_out)
+{
+    if (st->done) {
+        *done_out = true;
+        return true;
+    }
+    const struct spec_run run = stepper_run(st);
+    const uint32_t left = st->steps - st->emitted - 1;
+    const uint32_t most = st->n_draft < left ? st->n_draft : left;
+    const uint32_t lookup_most = st->m.n_draft_max < left ? st->m.n_draft_max : left;
+    struct spec_round r = {.batch = {st->next}};
+    if (!propose_drafts(&run, &st->ds, most, lookup_most, st->p_min, true, &r, st->stats) ||
+        !verify(&run, &r, st->steps - st->emitted, &st->next)) {
+        return false;
+    }
+    st->emitted += r.accepted;
+    record_round(&run, &st->ds, &r, st->stats);
+    if (r.stop) {
+        st->done = true;
+    } else {
+        stepper_emit_bonus(st);
+    }
+    *done_out = st->done;
+    return true;
+}
+
+bool rf_spec_stepper_propose_linear(struct rf_spec_stepper *st, uint32_t max_drafts,
+                                    int32_t *tokens_out, uint32_t *n_out)
+{
+    st->cur = (struct spec_round){.batch = {st->next}};
+    if (!st->done && max_drafts > 0 && st->emitted < st->steps) {
+        const struct spec_run run = stepper_run(st);
+        const uint32_t left = st->steps - st->emitted - 1;
+        uint32_t most = st->n_draft < left ? st->n_draft : left;
+        if (most > max_drafts) {
+            most = max_drafts;
+        }
+        uint32_t lookup_most = st->m.n_draft_max < left ? st->m.n_draft_max : left;
+        if (lookup_most > max_drafts) {
+            lookup_most = max_drafts;
+        }
+        if (!propose_drafts(&run, &st->ds, most, lookup_most, st->p_min, false, &st->cur,
+                            st->stats)) {
+            return false;
+        }
+    } else if (!st->done && max_drafts == 0) {
+        st->stats->skipped++;
+    }
+    const uint32_t n = st->cur.drafts + 1;
+    memcpy(tokens_out, st->cur.batch, (size_t)n * sizeof *tokens_out);
+    *n_out = n;
+    return true;
+}
+
+bool rf_spec_stepper_commit_linear(struct rf_spec_stepper *st, float *logits, const int32_t *picks,
+                                   bool *done_out)
+{
+    if (st->done) {
+        *done_out = true;
+        return true;
+    }
+    const struct spec_run run = stepper_run(st);
+    struct spec_round *r = &st->cur;
+    const uint32_t n = r->drafts + 1;
+    if (!verify_linear_outputs(&run, r, st->steps - st->emitted, logits, picks, &st->next)) {
+        return false;
+    }
+    if (!st->m.keep(st->m.ctx, r->stop ? r->accepted : r->accepted + 1, n)) {
+        return false;
+    }
+    st->emitted += r->accepted;
+    record_round(&run, &st->ds, r, st->stats);
+    if (r->stop) {
+        st->done = true;
+    } else {
+        stepper_emit_bonus(st);
+    }
+    *done_out = st->done;
+    return true;
 }

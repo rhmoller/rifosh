@@ -1,6 +1,6 @@
 # Progress
 
-Last updated 2026-12-29.
+Last updated 2026-12-30.
 
 ## Goal
 
@@ -1017,6 +1017,22 @@ launches a token), is kept in [the entry](2026-12-11-architecture-leftovers.md#4
     **`192.5 tok/s`** (5.68 kept); lifted Inkling `Q4_K_M` decode **`52.0 → 55.9 tok/s`**
     (`+7.5%`), DSpark drafted **`121.5 → 125.6 tok/s`** (`+3.4%`, 5.35 kept unchanged).
     [Entry](2026-12-29-qwen4-inkling-backports.md).
+- **Continuous batching across all four model families** (`src/rf_engine.h`, `src/rf_spec.c`,
+  `src/rf_server.c`, `src/rf_server_sched.c`, `src/rf_*_forward.c`, `src/rf_engine_*.c`, zero
+  `.hip` kernel changes): added `rf_engine_step_batch()`, incremental `struct rf_spec_stepper`,
+  non-blocking `POLLOUT` per-connection output buffering with slow-client backpressure, and a
+  continuous-batching scheduler that interleaves 256-token prefill chunks with multi-slot
+  batched decode and dynamic draft budgeting. Measured on quiet GPU (`--slots 4`, exact B=1 vs
+  B=4 parity on all 8 configs):
+  - **Muse NVFP4**: plain `13.6 → 23.1 (B=2) → 42.9 tok/s (B=4, 3.15×)`, DFlash2 `21.9 → 39.4
+    → 56.9 tok/s (2.60×)`; 16-tok sidecar finishes in `1.55s` / `0.91s` mid-200-tok turn.
+  - **NemoChonk MXFP4**: plain `55.3 → 90.4 → 128.6 tok/s (2.33×)`, MTP `67.4 → 119.0 → 131.9
+    tok/s (1.96×)`; sidecar `0.44s` / `0.37s`.
+  - **Inkling Q4_K_M**: plain `43.7 → 68.7 → 87.2 tok/s (2.00×)`, DSpark `56.7 → 67.8 → 86.5
+    tok/s (1.53×)`; sidecar `0.57s` / `0.69s`.
+  - **Qwen4 Q4_K_M**: plain `66.3 → 97.9 → 119.4 tok/s (1.80×)`, MTP `91.4 → 118.5 → 132.7
+    tok/s (1.45×)`; sidecar `0.50s` / `0.38s`.
+  [Entry](2026-12-30-continuous-batching.md).
 
 ## Next
 

@@ -61,14 +61,19 @@ static struct view dense(const float *p)
 /* A sequence's own state (rf_inkling_forward_use); the current one's buffers and position are
  * also in rf_inkling_forward's kv, history, tier and pos, which the passes use. */
 struct sequence {
-    void *fixed_block; /* history, optional tier, snapshots */
+    void *fixed_block; /* history, backup, optional batch_features/tier, snapshots */
     uint16_t *kv;      /* rings (RING_ROWS) + growable non-ring layers (kv_cap rows) */
     uint32_t kv_cap;
     float *history;
-    uint32_t *tier; /* keys, then values; null without the tier */
+    float *backup; /* RF_INKLING_VISITS x RF_INKLING_CONV_CHANNELS x RF_INKLING_CONV_BACKUP */
+    float *
+        batch_features; /* RF_BATCH_MAX x RF_INKLING_FEATURES x RF_INKLING_HIDDEN (when features) */
+    uint32_t *tier;     /* keys, then values; null without the tier */
     float *saved_history[RF_INKLING_SNAPSHOTS];
     uint16_t *saved_window[RF_INKLING_SNAPSHOTS]; /* the rings' last RF_INKLING_WINDOW rows */
     uint32_t pos;
+    uint32_t last_batch;
+    bool batch_features_valid;
     uint32_t saved[RF_INKLING_SNAPSHOTS]; /* UINT32_MAX: none */
     bool failed;                          /* refused until a reset (rf_inkling_forward_reset) */
 };
@@ -426,12 +431,18 @@ static float *history(const struct rf_inkling_forward *f, int slot, uint32_t cha
 
 /* Where a convolution keeps what rf_inkling_forward_rewind needs; null for a single token, which
  * is never rewound (the backups cost ~0.2 ms a token). */
-static float *backup(const struct rf_inkling_forward *f, int slot, uint32_t channel)
+static float *backup_for(const struct rf_inkling_forward *f, int slot, uint32_t channel,
+                         uint32_t n_tok)
 {
-    if (f->n < 2 || f->n > RF_BATCH_MAX) { /* nor for a prefill batch, never rewound */
+    if (n_tok < 2 || n_tok > RF_BATCH_MAX) { /* nor for a prefill batch, never rewound */
         return nullptr;
     }
     return f->backup + ((size_t)slot * RF_INKLING_CONV_CHANNELS + channel) * RF_INKLING_CONV_BACKUP;
+}
+
+static float *backup(const struct rf_inkling_forward *f, int slot, uint32_t channel)
+{
+    return backup_for(f, slot, channel, f->n);
 }
 
 static uint16_t *cache(const struct rf_inkling_forward *f, int slot, bool value)
@@ -1604,7 +1615,453 @@ static bool run(struct rf_inkling_forward *f, const int32_t *tokens, const float
     } else {
         f->last_batch = 0;
     }
+    f->seqs[f->current].pos = f->pos;
+    f->seqs[f->current].last_batch = f->last_batch;
+    f->seqs[f->current].batch_features_valid = false;
     return settle(f, f->ok);
+}
+
+static void load_sequence(struct rf_inkling_forward *f, uint32_t i);
+
+static void attend_slice(struct rf_inkling_forward *f, const struct rf_inkling_layer *layer,
+                         int slot, uint32_t off, uint32_t n, const float *tau,
+                         struct attention_io io)
+{
+    const uint32_t pos = f->pos;
+    float *q = io.q + (size_t)off * RF_INKLING_Q_WIDTH;
+    float *k = io.k + (size_t)off * RF_INKLING_KV_WIDTH;
+    float *v = io.v + (size_t)off * RF_INKLING_KV_WIDTH;
+    float *rel = io.rel + (size_t)off * RF_INKLING_REL * RF_INKLING_HEADS;
+    const size_t taps = (size_t)off * RF_INKLING_CONV * RF_INKLING_HEADS_KV;
+    struct rf_inkling_attention_prep_args prep = prep_args(f, layer, slot);
+    prep.q = q;
+    prep.k = k;
+    prep.k_taps = io.k_taps != nullptr ? io.k_taps + taps : nullptr;
+    prep.v = v;
+    prep.v_taps = io.v_taps != nullptr ? io.v_taps + taps : nullptr;
+    prep.rel = rel;
+    prep.k_cache = cache(f, slot, false);
+    prep.v_cache = cache(f, slot, true);
+    prep.cache_pos = pos;
+    prep.tokens = n;
+    prep.k_backup = backup_for(f, slot, CONV_K, n);
+    prep.v_backup = backup_for(f, slot, CONV_V, n);
+    for (uint32_t t = 0; t < n; t++) {
+        prep.tau[t] = layer->global ? tau[t] : 1.0f;
+    }
+    LAUNCH(f, rf_inkling_attention_prep(&prep, f->stream));
+
+    const bool has_tier = layer->global && f->tier.keys != nullptr;
+    const struct rf_inkling_tier tier = slot_tier(f, slot);
+    if (has_tier) {
+        LAUNCH(f, rf_inkling_tier_store(cache(f, slot, false), cache(f, slot, true),
+                                        RF_INKLING_HEADS_KV, f->o.max_context, pos, n, tier,
+                                        f->stream));
+    }
+    const bool tiered =
+        has_tier && f->tier_top > 0 && pos + n > (size_t)RF_INKLING_REL_EXTENT + f->tier_top;
+    if (tiered) {
+        select_old_keys(f, tier, q, pos, n, io.sink + (size_t)off * RF_INKLING_HEADS);
+    }
+    float *gate = io.gate + (size_t)off * RF_INKLING_Q_WIDTH;
+    const struct rf_inkling_attention_args args = {
+        .q = q,
+        .k_cache = cache(f, slot, false),
+        .v_cache = cache(f, slot, true),
+        .n_keys = pos + 1,
+        .n_head = RF_INKLING_HEADS,
+        .n_head_kv = RF_INKLING_HEADS_KV,
+        .window = layer->global ? 0 : RF_INKLING_WINDOW,
+        .rel_bias = layer->rel_bias,
+        .rel = rel,
+        .n_rel = RF_INKLING_REL,
+        .extent = RF_INKLING_REL_EXTENT,
+        .sink = io.sink + (size_t)off * RF_INKLING_HEADS,
+        .scale = 1.0f / sqrtf((float)RF_INKLING_HEAD_SIZE),
+        .out = io.kqv + (size_t)off * RF_INKLING_Q_WIDTH,
+        .gate = gate,
+        .gated = gate,
+        .n_queries = n,
+        .ring = f->kv_ring[slot],
+        .scratch = f->attn_scratch,
+        .scratch_floats = f->attn_scratch_floats,
+        .counters = f->attn_counters,
+        .scores = tiered ? f->tier_scores : nullptr,
+        .scores_stride = f->tier_stride,
+        .threshold = f->tier_threshold,
+        .recent = RF_INKLING_REL_EXTENT,
+        .tail = tiered && f->tier_tail_on ? f->tier_tail : nullptr,
+    };
+    LAUNCH(f, rf_inkling_attention(&args, f->stream));
+}
+
+static float *attention_step_batch(struct rf_inkling_forward *f,
+                                   const struct rf_inkling_layer *layer, int slot,
+                                   const struct view normed[3],
+                                   const struct rf_inkling_batch_slot *slots, const uint32_t *offs,
+                                   const float *tau, uint32_t n_slots)
+{
+    const size_t n = f->n;
+    float *q = scratch(f, n * RF_INKLING_Q_WIDTH);
+    float *k = scratch(f, n * RF_INKLING_KV_WIDTH);
+    float *v = scratch(f, n * RF_INKLING_KV_WIDTH);
+    float *rel = scratch(f, n * RF_INKLING_REL * RF_INKLING_HEADS);
+    float *sink = scratch(f, n * RF_INKLING_HEADS);
+    float *gate = scratch(f, n * RF_INKLING_Q_WIDTH);
+    float *k_taps = nullptr;
+    float *v_taps = nullptr;
+    if (f->m->is_exl3) {
+        attention_proj_exl3(f, layer, normed, q, rel, gate, k, v);
+        matvec(f, &layer->sink, normed[0], sink);
+        if (layer->global) {
+            k_taps = scratch(f, n * RF_INKLING_CONV * RF_INKLING_HEADS_KV);
+            v_taps = scratch(f, n * RF_INKLING_CONV * RF_INKLING_HEADS_KV);
+            matvec(f, &layer->k_conv_proj, normed[1], k_taps);
+            matvec(f, &layer->v_conv_proj, normed[2], v_taps);
+        }
+    } else {
+        struct projections p = {0};
+        project(f, &p, &layer->q, normed[0], q);
+        project(f, &p, &layer->rel, normed[0], rel);
+        project(f, &p, &layer->sink, normed[0], sink);
+        project(f, &p, &layer->gate, normed[0], gate);
+        project(f, &p, &layer->k, normed[1], k);
+        project(f, &p, &layer->v, normed[2], v);
+        if (layer->global) {
+            k_taps = scratch(f, n * RF_INKLING_CONV * RF_INKLING_HEADS_KV);
+            v_taps = scratch(f, n * RF_INKLING_CONV * RF_INKLING_HEADS_KV);
+            project(f, &p, &layer->k_conv_proj, normed[1], k_taps);
+            project(f, &p, &layer->v_conv_proj, normed[2], v_taps);
+        }
+        project_run(f, &p);
+    }
+
+    float *kqv = scratch(f, n * RF_INKLING_Q_WIDTH);
+    const struct attention_io io = {.q = q,
+                                    .k = k,
+                                    .v = v,
+                                    .rel = rel,
+                                    .sink = sink,
+                                    .gate = gate,
+                                    .k_taps = k_taps,
+                                    .v_taps = v_taps,
+                                    .kqv = kqv};
+    for (uint32_t b = 0; b < n_slots; b++) {
+        load_sequence(f, slots[b].seq);
+        attend_slice(f, layer, slot, offs[b], slots[b].n, tau + offs[b], io);
+    }
+    load_sequence(f, slots[0].seq);
+
+    float *out = scratch(f, n * RF_INKLING_HIDDEN);
+    if (f->m->is_exl3) {
+        const struct view gv = {.p = gate, .stride = RF_INKLING_Q_WIDTH, .p16 = nullptr};
+        exl3_linear_run(f, &layer->exl3_out, gv, out);
+    } else {
+        matvec(f, &layer->out, (struct view){.p = gate, .stride = RF_INKLING_Q_WIDTH}, out);
+    }
+    return out;
+}
+
+static void conv_add_step_batch(struct rf_inkling_forward *f, const float *weight, int slot,
+                                uint32_t channel, float *x, const float *base, float *sum,
+                                const float *picked, const struct rf_inkling_batch_slot *slots,
+                                const uint32_t *offs, uint32_t n_slots)
+{
+    for (uint32_t b = 0; b < n_slots; b++) {
+        load_sequence(f, slots[b].seq);
+        const uint32_t off = offs[b];
+        const uint32_t nb = slots[b].n;
+        const struct rf_inkling_conv_args args = {
+            .x = x + (size_t)off * RF_INKLING_HIDDEN,
+            .weight = weight,
+            .history = history(f, slot, channel),
+            .backup = backup_for(f, slot, channel, nb),
+            .channels = RF_INKLING_HIDDEN,
+            .inv_scale = 1.0f / sqrtf(5.0f),
+            .y = x + (size_t)off * RF_INKLING_HIDDEN,
+            .base = base != nullptr ? base + (size_t)off * RF_INKLING_HIDDEN : nullptr,
+            .sum = sum != nullptr ? sum + (size_t)off * RF_INKLING_HIDDEN : nullptr,
+            .tokens = nb,
+            .picked = picked != nullptr
+                          ? picked + (size_t)off * RF_INKLING_EXPERTS_USED * RF_INKLING_HIDDEN
+                          : nullptr,
+            .expert_weights = f->expert_weights + (size_t)off * RF_INKLING_EXPERTS_USED,
+            .n_used = RF_INKLING_EXPERTS_USED,
+        };
+        LAUNCH(f, rf_inkling_short_conv(&args, f->stream));
+    }
+    load_sequence(f, slots[0].seq);
+}
+
+static void visit_step_batch(struct rf_inkling_forward *f, int slot, int ip, const float *cur,
+                             struct blocks *blocks, const float *messages,
+                             const struct rf_inkling_batch_slot *slots, const uint32_t *offs,
+                             const float *tau, uint32_t n_slots, float *out)
+{
+    const struct rf_inkling_layer *layer = &f->m->layers[ip];
+    const size_t n = f->n;
+    struct view normed[3] = {0};
+    attention_inputs(f, layer, cur, blocks, messages, normed);
+    float *attn = attention_step_batch(f, layer, slot, normed, slots, offs, tau, n_slots);
+
+    const float *ffn_inp = nullptr;
+    if (ip % RF_INKLING_BLOCK == 0) {
+        if (blocks->n == MAX_BLOCKS) {
+            launch(f, hipErrorInvalidValue, "too many residual blocks");
+            return;
+        }
+        blocks->b[blocks->n++] = cur;
+        conv_add_step_batch(f, layer->attn_post_conv, slot, CONV_ATTN, attn, nullptr, nullptr,
+                            nullptr, slots, offs, n_slots);
+        ffn_inp = attn;
+    } else {
+        float *sum = scratch(f, n * RF_INKLING_HIDDEN);
+        conv_add_step_batch(f, layer->attn_post_conv, slot, CONV_ATTN, attn, cur, sum, nullptr,
+                            slots, offs, n_slots);
+        ffn_inp = sum;
+    }
+
+    const float *x = nullptr;
+    if (messages == nullptr) {
+        x = mix_then(f, blocks, ffn_inp, layer->ffn_res_query, 1, &layer->ffn_norm, 1, nullptr);
+    } else {
+        const float *h = mix(f, blocks, ffn_inp, layer->ffn_res_query, 1);
+        x = control_norm(f, layer, 3, dense(h), column(messages, RF_INKLING_LOOP_CONTROLS, 3),
+                         layer->ffn_norm, nullptr);
+    }
+    const float *picked = nullptr;
+    float *ffn = experts(f, layer, slot, x, nullptr, &picked);
+    conv_add_step_batch(f, layer->ffn_post_conv, slot, CONV_FFN, ffn, ffn_inp, out, picked, slots,
+                        offs, n_slots);
+}
+
+static const float *visit_kept_step_batch(struct rf_inkling_forward *f, int slot, int ip,
+                                          const float *cur, struct blocks *blocks,
+                                          const struct core_bank *bank,
+                                          const struct rf_inkling_batch_slot *slots,
+                                          const uint32_t *offs, const float *tau, uint32_t n_slots)
+{
+    float *out = scratch(f, (size_t)f->n * RF_INKLING_HIDDEN);
+    const size_t mark = f->arena_used;
+    const float *messages = nullptr;
+    if (bank != nullptr) {
+        messages =
+            mix(f, &bank->blocks, bank->out, f->m->layers[ip].msg_query, RF_INKLING_LOOP_CONTROLS);
+    }
+    visit_step_batch(f, slot, ip, cur, blocks, messages, slots, offs, tau, n_slots, out);
+    f->arena_used = mark;
+    return out;
+}
+
+static const float *layers_step_batch(struct rf_inkling_forward *f, const float *x,
+                                      struct blocks *blocks,
+                                      const struct rf_inkling_batch_slot *slots,
+                                      const uint32_t *offs, const float *tau, uint32_t n_slots)
+{
+    const float *cur = x;
+    uint32_t n_visit = 0;
+    for (int il = 0; il < RF_INKLING_CORE_FIRST; il++) {
+        feature(f, n_visit++, cur);
+        cur = visit_kept_step_batch(f, il, il, cur, blocks, nullptr, slots, offs, tau, n_slots);
+    }
+    const float *prelude = cur;
+    const struct blocks prelude_blocks = *blocks;
+    for (int pass = 0; pass < RF_INKLING_PASSES; pass++) {
+        struct core_bank bank = {0};
+        if (pass > 0) {
+            for (uint32_t i = prelude_blocks.n + 1; i < blocks->n; i++) {
+                bank.blocks.b[bank.blocks.n++] = blocks->b[i];
+            }
+            bank.out = cur;
+            cur = prelude;
+            *blocks = prelude_blocks;
+        }
+        for (int ip = RF_INKLING_CORE_FIRST; ip < RF_INKLING_CORE_END; ip++) {
+            feature(f, n_visit++, cur);
+            cur = visit_kept_step_batch(f, core_slot(pass, ip), ip, cur, blocks,
+                                        pass > 0 ? &bank : nullptr, slots, offs, tau, n_slots);
+        }
+    }
+    for (int il = RF_INKLING_CORE_END; il < RF_INKLING_LAYERS; il++) {
+        feature(f, n_visit++, cur);
+        cur = visit_kept_step_batch(f, il, il, cur, blocks, nullptr, slots, offs, tau, n_slots);
+    }
+    return cur;
+}
+
+static bool validate_inkling_step_batch(const struct rf_inkling_forward *f,
+                                        const struct rf_inkling_batch_slot *slots, uint32_t n_slots,
+                                        int32_t *all_tokens, uint32_t *offs, float *tau,
+                                        uint32_t *total_out, bool *any_logits, bool *any_argmax)
+{
+    uint32_t total = 0;
+    for (uint32_t b = 0; b < n_slots; b++) {
+        if (slots[b].seq >= f->n_seqs || slots[b].tokens == nullptr || slots[b].n == 0 ||
+            slots[b].n > RF_BATCH_MAX - total) {
+            return false;
+        }
+        for (uint32_t j = 0; j < b; j++) {
+            if (slots[j].seq == slots[b].seq) {
+                return false;
+            }
+        }
+        const struct sequence *q = &f->seqs[slots[b].seq];
+        if (q->failed || slots[b].n > f->o.max_context - q->pos ||
+            !tokens_valid(slots[b].tokens, slots[b].n)) {
+            return false;
+        }
+        offs[b] = total;
+        for (uint32_t t = 0; t < slots[b].n; t++) {
+            all_tokens[total + t] = slots[b].tokens[t];
+            tau[total + t] = tau_at(f->m, q->pos + t);
+        }
+        total += slots[b].n;
+        *any_logits = *any_logits || slots[b].logits != nullptr;
+        *any_argmax = *any_argmax || slots[b].argmax != nullptr;
+    }
+    *total_out = total;
+    return true;
+}
+
+static void output_inkling_step_batch(struct rf_inkling_forward *f, const float *h,
+                                      const struct rf_inkling_batch_slot *slots,
+                                      const uint32_t *offs, uint32_t n_slots, uint32_t total,
+                                      bool any_logits, bool any_argmax)
+{
+    const struct rf_inkling_model *m = f->m;
+    if (f->features != nullptr) {
+        const size_t feat_tok = (size_t)RF_INKLING_FEATURES * RF_INKLING_HIDDEN;
+        for (uint32_t b = 0; b < n_slots; b++) {
+            const struct sequence *q = &f->seqs[slots[b].seq];
+            LAUNCH(f, hipMemcpyAsync(q->batch_features, f->features + (size_t)offs[b] * feat_tok,
+                                     (size_t)slots[b].n * feat_tok * sizeof(float),
+                                     hipMemcpyDeviceToDevice, f->stream));
+        }
+    }
+    if (!any_logits && !any_argmax) {
+        return;
+    }
+    const struct view hv = dense(h);
+    const bool screen_ok = m->has_screen && !f->o.llama_rounding && f->o.trace == nullptr &&
+                           total <= RF_BATCH_MAX && f->screen_scratch != nullptr;
+    const bool use_screen =
+        screen_ok && ((!any_logits && any_argmax) || (any_logits && isfinite(f->screen_margin)));
+    if (use_screen) {
+        const struct rf_lm_screen_args args = {
+            .type = m->output.type,
+            .weights = m->output.data,
+            .screen = &m->screen,
+            .x = hv.p,
+            .tokens = total,
+            .margin = !any_logits ? 0.0f : f->screen_margin,
+            .softcap = m->logit_softcap,
+            .logits_stride = RF_INKLING_VOCAB_PADDED,
+            .scratch = f->screen_scratch,
+            .logits = f->logits,
+        };
+        LAUNCH(f, rf_lm_screen_head(&args, f->stream));
+    } else {
+        if (m->is_exl3) {
+            exl3_linear_run(f, &m->exl3_output, hv, f->logits);
+        } else {
+            matvec(f, &m->output, hv, f->logits);
+        }
+        LAUNCH(f,
+               rf_softcap(f->logits, total * RF_INKLING_VOCAB_PADDED, m->logit_softcap, f->stream));
+    }
+    if (any_argmax) {
+        LAUNCH(f, rf_argmax_rows(f->logits, total, RF_INKLING_VOCAB, RF_INKLING_VOCAB_PADDED,
+                                 f->argmax, f->stream));
+    }
+    for (uint32_t b = 0; b < n_slots; b++) {
+        if (slots[b].logits != nullptr) {
+            LAUNCH(f, hipMemcpy2DAsync(slots[b].logits, RF_INKLING_VOCAB * sizeof(float),
+                                       f->logits + (size_t)offs[b] * RF_INKLING_VOCAB_PADDED,
+                                       RF_INKLING_VOCAB_PADDED * sizeof(float),
+                                       RF_INKLING_VOCAB * sizeof(float), slots[b].n,
+                                       hipMemcpyDeviceToHost, f->stream));
+        }
+        if (slots[b].argmax != nullptr) {
+            LAUNCH(f, hipMemcpyAsync(slots[b].argmax, f->argmax + offs[b],
+                                     (size_t)slots[b].n * sizeof(int32_t), hipMemcpyDeviceToHost,
+                                     f->stream));
+        }
+    }
+}
+
+bool rf_inkling_forward_step_batch(struct rf_inkling_forward *f,
+                                   const struct rf_inkling_batch_slot *slots, uint32_t n_slots)
+{
+    if (f == nullptr || slots == nullptr || n_slots == 0 || n_slots > RF_BATCH_MAX) {
+        return false;
+    }
+    const uint32_t prev_cur = f->current;
+    f->seqs[prev_cur].pos = f->pos;
+    f->seqs[prev_cur].last_batch = f->last_batch;
+    if (n_slots == 1) {
+        if (slots[0].seq >= f->n_seqs) {
+            return false;
+        }
+        load_sequence(f, slots[0].seq);
+        const bool ok = rf_inkling_forward_batch(f, slots[0].tokens, slots[0].n, slots[0].logits,
+                                                 slots[0].argmax);
+        f->seqs[slots[0].seq].pos = f->pos;
+        f->seqs[slots[0].seq].last_batch = f->last_batch;
+        load_sequence(f, prev_cur);
+        return ok;
+    }
+
+    int32_t all_tokens[RF_BATCH_MAX] = {0};
+    uint32_t offs[RF_BATCH_MAX];
+    float tau[RF_BATCH_MAX];
+    uint32_t total = 0;
+    bool any_logits = false;
+    bool any_argmax = false;
+    if (!validate_inkling_step_batch(f, slots, n_slots, all_tokens, offs, tau, &total, &any_logits,
+                                     &any_argmax) ||
+        !arena_for(f, total)) {
+        return false;
+    }
+    for (uint32_t b = 0; b < n_slots; b++) {
+        load_sequence(f, slots[b].seq);
+        if (!ensure_kv_cap(f, f->pos + slots[b].n)) {
+            load_sequence(f, prev_cur);
+            return false;
+        }
+    }
+
+    load_sequence(f, slots[0].seq);
+    f->ok = true;
+    f->conv_pending = false;
+    f->n = total;
+    f->arena_used = 0;
+    f->tau_global = nullptr;
+    f->tau_window = nullptr;
+
+    struct blocks blocks = {0};
+    const float *inp = embed(f, all_tokens, total);
+    const float *cur = layers_step_batch(f, inp, &blocks, slots, offs, tau, n_slots);
+
+    const struct rf_inkling_model *m = f->m;
+    const float *h = mix_then(f, &blocks, cur, m->output_res_query, 1, &m->output_norm, 1, nullptr);
+    feature(f, RF_INKLING_VISITS, h);
+    output_inkling_step_batch(f, h, slots, offs, n_slots, total, any_logits, any_argmax);
+
+    LAUNCH(f, hipStreamSynchronize(f->stream));
+    for (uint32_t b = 0; b < n_slots; b++) {
+        struct sequence *q = &f->seqs[slots[b].seq];
+        if (f->ok) {
+            q->pos += slots[b].n;
+            q->last_batch = slots[b].n;
+            q->batch_features_valid = f->features != nullptr;
+        } else {
+            q->last_batch = 0;
+            q->batch_features_valid = false;
+            q->failed = true;
+        }
+    }
+    load_sequence(f, prev_cur);
+    return f->ok;
 }
 
 bool rf_inkling_forward_batch(struct rf_inkling_forward *f, const int32_t *tokens, uint32_t n,
@@ -1645,13 +2102,19 @@ bool rf_inkling_forward_rewind(struct rf_inkling_forward *f, uint32_t keep)
     if (ok) {
         f->pos -= f->last_batch - keep;
         f->last_batch = keep;
+        f->seqs[f->current].pos = f->pos;
+        f->seqs[f->current].last_batch = keep;
     }
     return settle(f, ok);
 }
 
 const float *rf_inkling_forward_features(const struct rf_inkling_forward *f)
 {
-    return f->features;
+    if (f->features == nullptr) {
+        return nullptr;
+    }
+    const struct sequence *q = &f->seqs[f->current];
+    return q->batch_features_valid ? q->batch_features : f->features;
 }
 
 uint32_t rf_inkling_forward_position(const struct rf_inkling_forward *f)
@@ -1684,6 +2147,9 @@ bool rf_inkling_forward_seek(struct rf_inkling_forward *f, uint32_t pos)
     }
     f->pos = pos;
     f->last_batch = 0;
+    f->seqs[f->current].pos = pos;
+    f->seqs[f->current].last_batch = 0;
+    f->seqs[f->current].batch_features_valid = false;
     for (uint32_t i = 0; i < RF_INKLING_SNAPSHOTS; i++) {
         f->seqs[f->current].saved[i] = UINT32_MAX;
     }
@@ -1893,6 +2359,9 @@ bool rf_inkling_forward_reset(struct rf_inkling_forward *f)
 {
     f->pos = 0;
     f->last_batch = 0;
+    f->seqs[f->current].pos = 0;
+    f->seqs[f->current].last_batch = 0;
+    f->seqs[f->current].batch_features_valid = false;
     for (uint32_t i = 0; i < RF_INKLING_SNAPSHOTS; i++) {
         f->seqs[f->current].saved[i] = UINT32_MAX;
     }
@@ -1946,10 +2415,11 @@ static void load_sequence(struct rf_inkling_forward *f, uint32_t i)
         plan_kv(f, q->kv_cap);
     }
     f->history = q->history;
+    f->backup = q->backup;
     f->tier.keys = q->tier;
     f->tier.values = q->tier != nullptr ? q->tier + f->tier_key_words : nullptr;
     f->pos = q->pos;
-    f->last_batch = 0;
+    f->last_batch = q->last_batch;
 }
 
 bool rf_inkling_forward_use(struct rf_inkling_forward *f, uint32_t sequence)
@@ -1958,6 +2428,7 @@ bool rf_inkling_forward_use(struct rf_inkling_forward *f, uint32_t sequence)
         return false;
     }
     f->seqs[f->current].pos = f->pos;
+    f->seqs[f->current].last_batch = f->last_batch;
     load_sequence(f, sequence);
     return true;
 }
@@ -1980,6 +2451,7 @@ bool rf_inkling_forward_save(struct rf_inkling_forward *f, uint32_t snapshot)
     copy_window(f, q->saved_window[snapshot], true);
     LAUNCH(f, hipStreamSynchronize(f->stream));
     f->last_batch = 0;
+    q->last_batch = 0;
     if (f->ok) {
         q->saved[snapshot] = f->pos;
     }
@@ -2001,10 +2473,13 @@ bool rf_inkling_forward_restore(struct rf_inkling_forward *f, uint32_t snapshot)
     copy_window(f, q->saved_window[snapshot], false);
     LAUNCH(f, hipStreamSynchronize(f->stream));
     f->last_batch = 0;
+    q->last_batch = 0;
+    q->batch_features_valid = false;
     if (!f->ok) {
         f->pos = pos;
         return settle(f, false);
     }
+    q->pos = f->pos;
     for (uint32_t i = 0; i < RF_INKLING_SNAPSHOTS; i++) {
         if (q->saved[i] != UINT32_MAX && q->saved[i] > f->pos) {
             q->saved[i] = UINT32_MAX;
@@ -2042,6 +2517,8 @@ bool rf_inkling_forward_clone(struct rf_inkling_forward *f, uint32_t from)
     f->pos = source->pos;
     q->pos = source->pos;
     f->last_batch = 0;
+    q->last_batch = 0;
+    q->batch_features_valid = false;
     for (uint32_t i = 0; i < RF_INKLING_SNAPSHOTS; i++) {
         q->saved[i] = source->saved[i];
     }
@@ -2116,6 +2593,8 @@ bool rf_inkling_forward_load_state(struct rf_inkling_forward *f, struct rf_kvcac
     f->pos = hdr.pos;
     f->seqs[f->current].pos = hdr.pos;
     f->last_batch = 0;
+    f->seqs[f->current].last_batch = 0;
+    f->seqs[f->current].batch_features_valid = false;
     *pos_out = hdr.pos;
     return true;
 }
@@ -2137,7 +2616,6 @@ static void carve_buffers(struct rf_inkling_forward *f, const struct sizes *z, s
         (size_t)RF_INKLING_ATTENTION_GROUPS * RF_INKLING_HEADS_KV * sizeof(uint32_t);
     f->attn_scratch = rf_carve(c, f->attn_scratch_floats * sizeof(float));
     f->attn_counters = rf_carve(c, counters);
-    f->backup = rf_carve(c, backup_bytes());
     f->ids = rf_carve(c, used * sizeof(int32_t));
     f->expert_weights = rf_carve(c, used * sizeof(float));
     f->logits = rf_carve(c, (size_t)RF_BATCH_MAX * RF_INKLING_VOCAB_PADDED * sizeof(float));
@@ -2161,6 +2639,10 @@ static void carve_sequence(const struct rf_inkling_forward *f, const struct size
                            struct sequence *q, struct rf_carver *c)
 {
     q->history = rf_carve(c, history_bytes());
+    q->backup = rf_carve(c, backup_bytes());
+    q->batch_features = z->features ? rf_carve(c, (size_t)RF_BATCH_MAX * RF_INKLING_FEATURES *
+                                                      RF_INKLING_HIDDEN * sizeof(float))
+                                    : nullptr;
     q->tier = z->tiers ? rf_carve(c, z->tier_words * sizeof(uint32_t)) : nullptr;
     for (uint32_t i = 0; i < RF_INKLING_SNAPSHOTS; i++) {
         q->saved_history[i] = f->o.snapshot ? rf_carve(c, history_bytes()) : nullptr;

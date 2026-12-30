@@ -107,6 +107,20 @@ void rf_nemochonk_forward_free(struct rf_nemochonk_forward *f);
 [[nodiscard]] bool rf_nemochonk_forward_batch(struct rf_nemochonk_forward *f, const int32_t *tokens,
                                               uint32_t n, float *logits, int32_t *argmax);
 
+struct rf_nemochonk_batch_slot {
+    const int32_t *tokens;
+    float *logits;
+    int32_t *argmax;
+    uint32_t seq;
+    uint32_t n;
+};
+
+/* Runs `n_slots` distinct sequences in one shared weight pass (total tokens <=
+ * RF_NEMOCHONK_BATCH_MAX). */
+[[nodiscard]] bool rf_nemochonk_forward_step_batch(struct rf_nemochonk_forward *f,
+                                                   const struct rf_nemochonk_batch_slot *slots,
+                                                   uint32_t n_slots);
+
 /*
  * Runs a speculative tree of n tokens (1 to RF_BATCH_MAX) in topological order: parents[0] == -1
  * (anchor at the current position) and 0 <= parents[i] < i for each draft node i > 0. Every

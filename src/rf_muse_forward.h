@@ -67,6 +67,20 @@ void rf_muse_forward_free(struct rf_muse_forward *f);
 [[nodiscard]] bool rf_muse_forward_batch(struct rf_muse_forward *f, const int32_t *tokens,
                                          uint32_t n, float *logits, int32_t *argmax);
 
+struct rf_muse_batch_slot {
+    const int32_t *tokens;
+    float *logits;
+    int32_t *argmax;
+    uint32_t seq;
+    uint32_t n;
+};
+
+/* Runs `n_slots` distinct sequences in one shared weight pass (total tokens <= RF_MUSE_BATCH_MAX).
+ */
+[[nodiscard]] bool rf_muse_forward_step_batch(struct rf_muse_forward *f,
+                                              const struct rf_muse_batch_slot *slots,
+                                              uint32_t n_slots);
+
 [[nodiscard]] bool rf_muse_forward_token(struct rf_muse_forward *f, int32_t token, float *logits,
                                          int32_t *argmax);
 

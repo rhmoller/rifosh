@@ -114,42 +114,111 @@ static bool send_bytes(struct conn *c, const char *p, size_t n)
 }
 
 /*
- * Sends all of it, waiting while the client's buffer is full. The client is gone (false) if a
- * write fails, if it takes nothing for c->patience seconds (with a patience of 0, at once), or
- * if the server is told to stop while it waits: a client that does not read holds up neither
- * the others for long nor the stop at all. While waiting for a stalled busy client's TCP
- * window, other connections' light requests (GET /health, /v1/models) keep being served.
+ * Sends all of it. In multi-connection server mode (s->conns != null), writes non-blockingly
+ * and queues any EAGAIN remainder into c->out to be drained by POLLOUT in the main event loop
+ * so a slow client never stalls concurrent requests. In single-connection mode (fuzz_serve),
+ * blocks with poll(POLLOUT) up to c->patience.
  */
 bool rf_srv_send_all(struct conn *c, const char *p, size_t n)
 {
-    double waiting_since = -1.0;
-    while (n > 0 && !c->gone) {
-        const ssize_t k = send(c->fd, p, n, MSG_NOSIGNAL | MSG_DONTWAIT);
-        if (k > 0) {
-            p += k;
-            n -= (size_t)k;
-            waiting_since = -1.0;
-        } else if (k < 0 && errno == EAGAIN) { /* (Linux: EWOULDBLOCK is the same number) */
-            const double now = rf_srv_now();
-            if (waiting_since < 0.0) {
-                waiting_since = now;
-            }
-            if (g_stopping || c->patience <= 0.0 || now - waiting_since > c->patience) {
-                c->gone = true;
-            } else {
-                if (c->s != nullptr && c == c->s->busy && c->s->conns != nullptr &&
-                    now - c->s->checked >= between_seconds) {
-                    c->s->checked = now;
-                    serve_others(c->s);
+    if (c->gone || n == 0) {
+        return !c->gone;
+    }
+    if (c->s != nullptr && c->s->conns != nullptr) {
+        if (c->out.length == c->out_sent) {
+            while (n > 0) {
+                const ssize_t k = send(c->fd, p, n, MSG_NOSIGNAL | MSG_DONTWAIT);
+                if (k > 0) {
+                    p += k;
+                    n -= (size_t)k;
+                    c->last = rf_srv_now();
+                } else if (k < 0 && errno == EAGAIN) {
+                    break;
+                } else if (k >= 0 || errno != EINTR) {
+                    c->gone = true;
+                    return false;
                 }
-                struct pollfd room = {.fd = c->fd, .events = POLLOUT};
-                (void)poll(&room, 1, 50); /* or a signal: then g_stopping says so */
             }
+        }
+        if (n > 0) {
+            rf_buf_append(&c->out, p, n);
+            if (c->out.failed) {
+                c->gone = true;
+                return false;
+            }
+            if (c->out_stalled <= 0.0) {
+                c->out_stalled = rf_srv_now();
+            }
+        }
+        return true;
+    }
+    return send_bytes(c, p, n);
+}
+
+static bool rf_srv_conn_flush_out(struct conn *c)
+{
+    while (c->out_sent < c->out.length && !c->gone) {
+        const ssize_t k = send(c->fd, rf_buf_str(&c->out) + c->out_sent,
+                               c->out.length - c->out_sent, MSG_NOSIGNAL | MSG_DONTWAIT);
+        if (k > 0) {
+            c->out_sent += (size_t)k;
+            const double now = rf_srv_now();
+            c->out_stalled = now;
+            c->last = now;
+        } else if (k < 0 && errno == EAGAIN) {
+            const double now = rf_srv_now();
+            if (c->out_stalled <= 0.0) {
+                c->out_stalled = now;
+            }
+            if (g_stopping || c->patience <= 0.0 || now - c->out_stalled > c->patience) {
+                c->gone = true;
+            }
+            break;
         } else if (k >= 0 || errno != EINTR) {
             c->gone = true;
+            break;
+        }
+    }
+    if (c->out_sent >= c->out.length) {
+        rf_buf_truncate(&c->out, 0);
+        c->out_sent = 0;
+        c->out_stalled = 0.0;
+        if (c->out.capacity > KEPT_BYTES) {
+            rf_buf_free(&c->out);
         }
     }
     return !c->gone;
+}
+
+bool rf_srv_conn_out_full(const struct conn *c)
+{
+    return c->out.length > c->out_sent && (c->out.length - c->out_sent) >= OUT_HIGH_WATER;
+}
+
+static bool client_left(const struct conn *c);
+
+bool rf_srv_conn_check_gone(struct conn *c)
+{
+    if (c->gone) {
+        return true;
+    }
+    if (c->out.length > c->out_sent && !rf_srv_conn_flush_out(c)) {
+        return true;
+    }
+    if (c->s == nullptr || c->s->conns == nullptr) {
+        return false;
+    }
+    return client_left(c);
+}
+
+void rf_srv_conn_finish_active(struct conn *c, bool keep_alive)
+{
+    c->last = rf_srv_now();
+    if (!keep_alive || c->gone) {
+        c->close_after_out = true;
+    } else if (c->in.length > 0) {
+        c->held = true;
+    }
 }
 
 static const char out_of_memory[] =
@@ -188,9 +257,16 @@ static void send_response_plain(struct conn *c, int status, const char *type,
     rf_http_response_head(&head, status, type, body != nullptr ? body->length : 0, keep_alive,
                           cors_of(c));
     if (!cut_short(c, false)) {
-        (void)send_bytes(c, rf_buf_str(&head), head.length);
-        if (body != nullptr) {
-            (void)send_bytes(c, rf_buf_str(body), body->length);
+        if (c->s != nullptr && c->s->conns != nullptr && c->patience > 0.0) {
+            (void)rf_srv_send_all(c, rf_buf_str(&head), head.length);
+            if (body != nullptr) {
+                (void)rf_srv_send_all(c, rf_buf_str(body), body->length);
+            }
+        } else {
+            (void)send_bytes(c, rf_buf_str(&head), head.length);
+            if (body != nullptr) {
+                (void)send_bytes(c, rf_buf_str(body), body->length);
+            }
         }
     }
     rf_buf_free(&head);
@@ -459,7 +535,7 @@ void rf_srv_log_generation(const char *kind, const struct generation *g, const c
     } else if (c->gone) {
         end = "the client left";
     }
-    const long cache = g->s->cache != nullptr ? (long)(g->s->cache - g->s->m->caches) : -1;
+    const long cache = g->slot != UINT32_MAX ? (long)g->slot : -1L;
     const double tok_s =
         g->generate_seconds > 0 ? (double)g->n_generated / g->generate_seconds : 0.0;
     if (g->drafted && g->spec_stats.rounds > 0) {
@@ -833,19 +909,26 @@ static enum post_route classify_post(struct rf_http_span path)
     return POST_NONE;
 }
 
-static void handle_post(struct server *s, struct conn *c, const struct rf_http_request *req,
+/* Returns false if the POST cannot be admitted yet (model switch or slots full while another
+ * request is active); in that case c->held is set and the request stays in c->in. Otherwise
+ * handles or submits the POST and returns true. */
+static bool handle_post(struct server *s, struct conn *c, const struct rf_http_request *req,
                         const char *body, bool *keep_alive)
 {
     const enum post_route kind = classify_post(req->path);
     if (kind == POST_NONE) {
         rf_srv_send_error(c, 404, "no such endpoint", *keep_alive);
-        return;
+        return true;
+    }
+    if ((kind == POST_MODEL_LOAD || kind == POST_MODEL_UNLOAD) && s->n_active > 0) {
+        c->held = true;
+        return false;
     }
     struct rf_json_doc doc;
     char error[128] = "";
     if (!rf_json_parse(body, req->content_length, &doc, error, sizeof error)) {
         rf_srv_send_error(c, doc.out_of_memory ? 500 : 400, error, *keep_alive);
-        return;
+        return true;
     }
     const char *refused = nullptr;
     if (doc.root->type != RF_JSON_OBJECT) {
@@ -855,20 +938,50 @@ static void handle_post(struct server *s, struct conn *c, const struct rf_http_r
     }
     if (refused != nullptr) {
         rf_srv_send_error(c, 400, refused, *keep_alive);
-    } else if (kind == POST_MODEL_LOAD) {
-        handle_model_load(s, c, doc.root, *keep_alive);
-    } else if (kind == POST_MODEL_UNLOAD) {
-        handle_model_unload(s, c, doc.root, *keep_alive);
-    } else if (!choose_model(s, c, doc.root, *keep_alive)) {
-        /* answered */
-    } else if (kind == POST_CHAT) {
-        rf_srv_handle_chat(s, c, doc.root, keep_alive);
-    } else if (kind == POST_MESSAGES) {
-        rf_srv_handle_messages(s, c, doc.root, keep_alive);
-    } else {
-        rf_srv_handle_completion(s, c, doc.root, keep_alive);
+        rf_json_free(&doc);
+        return true;
     }
-    rf_json_free(&doc);
+    if (kind == POST_MODEL_LOAD) {
+        handle_model_load(s, c, doc.root, *keep_alive);
+        rf_json_free(&doc);
+        return true;
+    }
+    if (kind == POST_MODEL_UNLOAD) {
+        handle_model_unload(s, c, doc.root, *keep_alive);
+        rf_json_free(&doc);
+        return true;
+    }
+    if (s->n_active > 0) {
+        const struct rf_json *name = rf_json_get(doc.root, "model");
+        const struct model *want = named_model(s, name);
+        if (want == nullptr) {
+            not_served(s, c, name, *keep_alive);
+            rf_json_free(&doc);
+            return true;
+        }
+        const struct model *cur = s->active[0]->m;
+        if (want != cur || s->n_active >= cur->n_slots || s->n_active >= MAX_ACTIVE_REQS) {
+            rf_json_free(&doc);
+            c->held = true;
+            return false;
+        }
+    }
+    if (!choose_model(s, c, doc.root, *keep_alive)) {
+        rf_json_free(&doc);
+        return true;
+    }
+    bool admitted = false;
+    if (kind == POST_CHAT) {
+        admitted = rf_srv_handle_chat(s, c, &doc, keep_alive);
+    } else if (kind == POST_MESSAGES) {
+        admitted = rf_srv_handle_messages(s, c, &doc, keep_alive);
+    } else {
+        admitted = rf_srv_handle_completion(s, c, &doc, keep_alive);
+    }
+    if (!admitted) {
+        rf_json_free(&doc);
+    }
+    return true;
 }
 
 /* Counts the request and names it for the log. */
@@ -1016,22 +1129,29 @@ static void route_light(struct server *s, struct conn *c, const struct rf_http_r
     }
 }
 
-static void route(struct server *s, struct conn *c, const struct rf_http_request *req,
+/* Returns true if the request was consumed (answered or admitted), false if held for later. */
+static bool route(struct server *s, struct conn *c, const struct rf_http_request *req,
                   const char *body, bool *keep_alive)
 {
     if (!rf_http_span_is(req->method, "POST")) {
         route_light(s, c, req, keep_alive);
-        return;
+        return true;
     }
     name_request(s, c, req);
     if (refused_origin(c, req, *keep_alive) || refused_auth(s, c, req, *keep_alive)) {
-        return;
+        return true;
     }
     s->busy = c;
     s->checked = rf_srv_now();
-    handle_post(s, c, req, body, keep_alive);
-    s->act = (struct server_activity){.slot = -1};
+    const bool consumed = handle_post(s, c, req, body, keep_alive);
+    if (!consumed) {
+        s->requests--; /* held: will be counted again when admitted */
+    }
+    if (s->n_active == 0) {
+        s->act = (struct server_activity){.slot = -1};
+    }
     s->busy = nullptr;
+    return consumed;
 }
 
 static int status_of(enum rf_http_result r)
@@ -1058,6 +1178,7 @@ static int status_of(enum rf_http_result r)
 static void drop(struct conn *c)
 {
     rf_buf_free(&c->in);
+    rf_buf_free(&c->out);
     (void)close(c->fd);
     *c = (struct conn){.fd = -1};
 }
@@ -1142,15 +1263,29 @@ static bool request_done(struct conn *c, const struct rf_http_request *req, bool
 /* Answers the whole requests in c->in, in order. False when the connection is to close. */
 static bool answer_buffered(struct server *s, struct conn *c)
 {
-    while (!g_stopping) {
+    while (!g_stopping && c->active == nullptr) {
+        if (rf_srv_conn_out_full(c)) {
+            c->held = true;
+            return true;
+        }
         struct rf_http_request req;
         const enum next n = next_request(s, c, &req);
         if (n != NEXT_READY) {
             return n == NEXT_WAIT;
         }
         bool keep_alive = req.keep_alive;
-        route(s, c, &req, rf_buf_str(&c->in) + req.head_length, &keep_alive);
-        if (!request_done(c, &req, keep_alive)) {
+        if (!route(s, c, &req, rf_buf_str(&c->in) + req.head_length, &keep_alive)) {
+            return true; /* held in c->in until a slot or model switch is free */
+        }
+        const bool stayed = request_done(c, &req, keep_alive || c->active != nullptr);
+        if (c->active != nullptr) {
+            return true; /* request now owned by scheduler */
+        }
+        if (!stayed) {
+            if (c->out.length > c->out_sent && !c->gone) {
+                c->close_after_out = true;
+                return true;
+            }
             return false;
         }
         if (c->metrics_stream) {
@@ -1158,7 +1293,7 @@ static bool answer_buffered(struct server *s, struct conn *c)
             return true;
         }
     }
-    return false;
+    return !c->gone;
 }
 
 /* Whether c's socket has room for more of what is sent to it. */
@@ -1387,8 +1522,11 @@ static bool load_model(struct server *s, struct model *m)
     m->caches = calloc(m->e.sequences, sizeof *m->caches);
     m->cache_tokens = malloc((size_t)m->e.sequences * context * sizeof *m->cache_tokens);
     m->seq = malloc((size_t)context * sizeof *m->seq);
-    /* a token's, or a round of drafts' rows */
-    const size_t rows = m->e.sample_rows > 0 ? m->e.sample_rows : 1;
+    /* a token's, a round of drafts', or a continuous batch's rows */
+    size_t rows = m->e.sample_rows > 0 ? m->e.sample_rows : 1;
+    if (m->e.batch_max > rows) {
+        rows = m->e.batch_max;
+    }
     m->logits = malloc(rows * m->e.vocab * sizeof *m->logits);
     if (m->caches == nullptr || m->cache_tokens == nullptr || m->seq == nullptr ||
         m->logits == nullptr || !rf_vocab_index_init(&m->vocab_index, &m->e.tokenizer)) {
@@ -1547,19 +1685,24 @@ static void admit(struct server *s, struct conn *conns, int listener)
     }
     const int nodelay = 1;
     (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof nodelay);
-    /* a free slot, or the one idle longest; never the one whose reply is generating */
-    size_t slot = &conns[0] == s->busy ? 1 : 0;
+    /* a free slot, or the one idle longest; never one with an active reply or queued output */
+    size_t slot = MAX_CONNECTIONS;
     for (size_t i = 0; i < MAX_CONNECTIONS; i++) {
-        if (&conns[i] == s->busy) {
+        if (&conns[i] == s->busy || conns[i].active != nullptr ||
+            conns[i].out.length > conns[i].out_sent) {
             continue;
         }
         if (conns[i].fd < 0) {
             slot = i;
             break;
         }
-        if (conns[i].last < conns[slot].last) {
+        if (slot == MAX_CONNECTIONS || conns[i].last < conns[slot].last) {
             slot = i;
         }
+    }
+    if (slot == MAX_CONNECTIONS) {
+        (void)close(fd);
+        return;
     }
     if (conns[slot].fd >= 0) {
         drop(&conns[slot]);
@@ -1575,8 +1718,38 @@ static void admit(struct server *s, struct conn *conns, int listener)
  * answering one before it can take minutes, and a request it sent meanwhile is in its socket,
  * unseen by that poll.
  */
-static bool attend(struct server *s, struct conn *c, bool readable, double polled)
+static bool attend_out(struct conn *c, bool can_write, double polled, bool *keep_out)
 {
+    if (c->out.length > c->out_sent) {
+        if ((can_write || polled - c->out_stalled > c->patience) && !rf_srv_conn_flush_out(c)) {
+            *keep_out = c->active != nullptr;
+            return true;
+        }
+        if (c->close_after_out && c->out.length == c->out_sent && c->active == nullptr) {
+            *keep_out = false;
+            return true;
+        }
+        return false;
+    }
+    if (c->close_after_out && c->active == nullptr) {
+        *keep_out = false;
+        return true;
+    }
+    return false;
+}
+
+static bool attend(struct server *s, struct conn *c, bool readable, bool can_write, double polled)
+{
+    bool out_keep = true;
+    if (attend_out(c, can_write, polled, &out_keep)) {
+        return out_keep;
+    }
+    if (c->active != nullptr) {
+        if (readable && client_left(c)) {
+            c->gone = true;
+        }
+        return true; /* scheduler owns cleanup of active connections */
+    }
     if (c->metrics_stream) {
         if (readable) {
             if (!take_in(c)) {
@@ -1588,7 +1761,14 @@ static bool attend(struct server *s, struct conn *c, bool readable, double polle
     }
     if (readable || c->held) {
         c->held = false;
-        return (!readable || take_in(c)) && answer_buffered(s, c);
+        if (readable && !take_in(c)) {
+            return false;
+        }
+        if (s->n_active > 0 && !writable(c)) {
+            c->held = true;
+            return polled - c->last <= s->idle_seconds;
+        }
+        return answer_buffered(s, c);
     }
     return polled - c->last <= s->idle_seconds;
 }
@@ -1639,7 +1819,7 @@ static void push_metrics_streams(struct server *s)
                 break;
             }
         }
-        c->patience = s->busy != nullptr ? 0.0 : 1.0;
+        c->patience = (s->busy != nullptr || s->n_active > 0) ? 0.0 : 1.0;
         const bool ok = writable(c) && send_bytes(c, rf_buf_str(&frame), frame.length);
         c->patience = s->idle_seconds;
         if (!ok || c->gone) {
@@ -1712,7 +1892,7 @@ static bool serve_others_once(struct server *s, int wake_fd, int timeout_ms)
     const nfds_t first_conn = n;
     for (size_t i = 0; i < MAX_CONNECTIONS; i++) {
         const struct conn *c = &s->conns[i];
-        if (c->fd >= 0 && c != s->busy && !c->held) {
+        if (c->fd >= 0 && c != s->busy && c->active == nullptr && !c->held) {
             index[n] = i;
             fds[n++] = (struct pollfd){.fd = c->fd, .events = POLLIN};
         }
@@ -1758,29 +1938,77 @@ bool rf_srv_between_tokens(struct server *s)
     return c == nullptr || !c->gone;
 }
 
-/* One round: waits up to a second for something to do (no wait if a request is held), then
- * does it. */
+static bool has_runnable_active(const struct server *s)
+{
+    for (uint32_t i = 0; i < s->n_active; i++) {
+        const struct active_req *r = s->active[i];
+        if (r->phase != REQ_PHASE_DECODE || r->c == nullptr || !rf_srv_conn_out_full(r->c)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static short conn_poll_events(const struct conn *c, bool *any_out)
+{
+    unsigned ev = 0;
+    if (c->out.length > c->out_sent) {
+        ev |= (unsigned)POLLOUT;
+        *any_out = true;
+    }
+    if (!c->close_after_out && !rf_srv_conn_out_full(c) && (!c->held || c->active != nullptr)) {
+        ev |= (unsigned)POLLIN;
+    }
+    return (short)ev;
+}
+
+static void drop_finished_conns(struct conn *conns)
+{
+    for (size_t i = 0; i < MAX_CONNECTIONS; i++) {
+        struct conn *c = &conns[i];
+        if (c->fd >= 0 && c->active == nullptr &&
+            (c->gone || (c->close_after_out && c->out.length == c->out_sent))) {
+            drop(c);
+        }
+    }
+}
+
+/* One round: polls connections/listener (0 ms while GPU work is runnable), admits ready
+ * requests up to m->n_slots, drains POLLOUT buffers, pushes metrics, and runs one GPU step. */
 static void serve_round(struct server *s, struct conn *conns, int listener)
 {
     struct pollfd fds[MAX_CONNECTIONS + 1];
     size_t index[MAX_CONNECTIONS + 1];
     nfds_t n = 0;
-    bool held = false;
+    bool held_runnable = false;
+    bool any_out = false;
     fds[n++] = (struct pollfd){.fd = listener, .events = POLLIN};
     for (size_t i = 0; i < MAX_CONNECTIONS; i++) {
         if (conns[i].fd >= 0) {
             index[n] = i;
-            fds[n++] = (struct pollfd){.fd = conns[i].fd, .events = POLLIN};
-            held = held || conns[i].held;
+            fds[n++] =
+                (struct pollfd){.fd = conns[i].fd, .events = conn_poll_events(&conns[i], &any_out)};
+            if (conns[i].held && s->n_active == 0 && !rf_srv_conn_out_full(&conns[i])) {
+                held_runnable = true;
+            }
         }
     }
-    if (poll(fds, n, held ? 0 : next_metrics_timeout_ms(s, 1000)) < 0) {
+    int timeout_ms = next_metrics_timeout_ms(s, 1000);
+    if (has_runnable_active(s) || held_runnable) {
+        timeout_ms = 0;
+    } else if (s->n_active > 0 || any_out) {
+        timeout_ms = next_metrics_timeout_ms(s, 50);
+    }
+    if (poll(fds, n, timeout_ms) < 0) {
         return; /* EINTR at a signal */
     }
     const double polled = rf_srv_now();
     for (nfds_t k = 1; k < n; k++) {
         struct conn *c = &conns[index[k]];
-        if (!attend(s, c, fds[k].revents != 0, polled)) {
+        const bool readable =
+            ((unsigned)fds[k].revents & (unsigned)(POLLIN | POLLHUP | POLLERR)) != 0;
+        const bool can_write = ((unsigned)fds[k].revents & (unsigned)POLLOUT) != 0;
+        if (!attend(s, c, readable, can_write, polled)) {
             drop(c);
         }
     }
@@ -1788,6 +2016,10 @@ static void serve_round(struct server *s, struct conn *conns, int listener)
         admit(s, conns, listener);
     }
     push_metrics_streams(s);
+    if (s->n_active > 0) {
+        rf_srv_sched_step(s);
+    }
+    drop_finished_conns(conns);
 }
 
 int rf_serve(const struct rf_serve_options *o)
@@ -1824,6 +2056,7 @@ int rf_serve(const struct rf_serve_options *o)
     while (!g_stopping) {
         serve_round(&s, conns, fd);
     }
+    rf_srv_sched_cancel_all(&s);
     rf_srv_metrics_stop(&s);
     for (size_t i = 0; i < MAX_CONNECTIONS; i++) {
         if (conns[i].fd >= 0) {
@@ -1844,8 +2077,9 @@ bool rf_serve_connection(const struct rf_serve_options *o, int fd)
     for (bool keep = started; keep && !g_stopping;) {
         struct pollfd in = {.fd = fd, .events = POLLIN};
         const bool polled = poll(&in, 1, 1000) >= 0; /* (not at a signal) */
-        keep = !polled || attend(&s, &c, in.revents != 0, rf_srv_now());
+        keep = !polled || attend(&s, &c, in.revents != 0, true, rf_srv_now());
     }
+    rf_srv_sched_cancel_all(&s);
     drop(&c);
     stop(&s);
     return started;

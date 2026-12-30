@@ -126,6 +126,22 @@ static bool step(void *impl, int32_t token, float *logits, int32_t *argmax)
     return rf_muse_forward_token(of(impl)->f, token, logits, argmax);
 }
 
+static bool step_batch(void *impl, const struct rf_batch_slot *slots, uint32_t n_slots)
+{
+    if (n_slots == 0 || n_slots > RF_MUSE_BATCH_MAX) {
+        return false;
+    }
+    struct rf_muse_batch_slot ms[RF_MUSE_BATCH_MAX];
+    for (uint32_t i = 0; i < n_slots; i++) {
+        ms[i] = (struct rf_muse_batch_slot){.seq = slots[i].seq,
+                                            .tokens = slots[i].tokens,
+                                            .n = slots[i].n,
+                                            .logits = slots[i].logits,
+                                            .argmax = slots[i].argmax};
+    }
+    return rf_muse_forward_step_batch(of(impl)->f, ms, n_slots);
+}
+
 static bool spec(void *impl, struct rf_spec_model *m)
 {
     const struct muse *mu = of(impl);
@@ -216,6 +232,8 @@ const struct rf_engine_model rf_engine_muse = {
     .n_draft = RF_MUSE_SPEC_DFLASH_N_DRAFT,
     .p_min = (float)RF_MUSE_SPEC_DFLASH_P_MIN_PCT / 100.0f,
     .n_draft_max = RF_MUSE_DRAFT_MAX,
+    .batch_max = RF_MUSE_BATCH_MAX,
+    .cheap_verify = true,
     .prefill_step = RF_MUSE_PREFILL_MAX,
     .reasoning = {.supported_efforts = muse_efforts,
                   .default_effort = "xhigh",
@@ -228,6 +246,7 @@ const struct rf_engine_model rf_engine_muse = {
     .reset = reset,
     .prefill = prefill,
     .step = step,
+    .step_batch = step_batch,
     .spec = spec,
     .use = use,
     .save = save,

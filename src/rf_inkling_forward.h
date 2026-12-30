@@ -136,6 +136,19 @@ void rf_inkling_forward_free(struct rf_inkling_forward *f);
 [[nodiscard]] bool rf_inkling_forward_batch(struct rf_inkling_forward *f, const int32_t *tokens,
                                             uint32_t n, float *logits, int32_t *argmax);
 
+struct rf_inkling_batch_slot {
+    const int32_t *tokens;
+    float *logits;
+    int32_t *argmax;
+    uint32_t seq;
+    uint32_t n;
+};
+
+/* Runs `n_slots` distinct sequences in one shared weight pass (total tokens <= RF_BATCH_MAX). */
+[[nodiscard]] bool rf_inkling_forward_step_batch(struct rf_inkling_forward *f,
+                                                 const struct rf_inkling_batch_slot *slots,
+                                                 uint32_t n_slots);
+
 enum {
     RF_INKLING_PREFILL_MAX = 2048 /* tokens of rf_inkling_forward_prefill */
 };

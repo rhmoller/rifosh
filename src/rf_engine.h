@@ -87,6 +87,8 @@ struct rf_engine {
     enum rf_video_template video_template;
     uint32_t vision_embd;  /* floats per encoded image row (0 without vision) */
     uint32_t sequences;    /* held at once: rf_engine_use's choice */
+    uint32_t batch_max;    /* max total tokens per rf_engine_step_batch (0: unsupported) */
+    bool cheap_verify;     /* dense model: batched verify costs ~1x plain decode */
     uint32_t prefill_step; /* preferred tokens per prefill step (0: server default) */
     int32_t reply_header;  /* the token that opens the model's turn in a chat prompt */
     float default_min_p;   /* family fallback min_p when GGUF omits general.sampling.min_p */
@@ -209,9 +211,29 @@ struct rf_prefill_chunk {
                                             const struct rf_prefill_chunk *chunks, size_t n_chunks,
                                             float *logits, int32_t *argmax);
 
+/* One sequence's slice in a multi-sequence batched step (rf_engine_step_batch). */
+struct rf_batch_slot {
+    const int32_t *tokens; /* n >= 1 tokens at seq's next consecutive positions */
+    float *logits;         /* optional host output [(last_only ? 1 : n) * e->vocab] */
+    int32_t *argmax;       /* optional host argmax [last_only ? 1 : n] */
+    uint32_t seq;          /* engine sequence index [0..e->sequences) */
+    uint32_t n;            /* tokens to run for this sequence */
+    bool last_only;        /* true: write logits/argmax for last token only; false: all n */
+};
+
 /* One token: rf_engine_prefill of one, without the batching. */
 [[nodiscard]] bool rf_engine_step(struct rf_engine *e, int32_t token, float *logits,
                                   int32_t *argmax);
+
+/* Multi-sequence batched forward pass (sum of slots[i].n <= e->batch_max). Advances each
+ * distinct sequence by slots[i].n tokens in one shared weight pass. False if unsupported, on
+ * bad arguments, or on a model error. */
+[[nodiscard]] bool rf_engine_step_batch(struct rf_engine *e, const struct rf_batch_slot *slots,
+                                        uint32_t n_slots);
+
+/* Populates `m` with the family's speculative model hooks (using the current sequence) and
+ * returns true if drafting is enabled. Consumes any pending rf_engine_set_lookup_history(). */
+[[nodiscard]] bool rf_engine_spec_model(struct rf_engine *e, struct rf_spec_model *m);
 
 /* Sets the full conversation token history for suffix-lookup drafting on the next
  * rf_engine_speculate* call (cleared after that call). */

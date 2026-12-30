@@ -126,6 +126,22 @@ static bool step(void *impl, int32_t token, float *logits, int32_t *argmax)
     return rf_qwen4_forward_batch(of(impl)->f, &token, 1, logits, argmax);
 }
 
+static bool step_batch(void *impl, const struct rf_batch_slot *slots, uint32_t n_slots)
+{
+    if (n_slots == 0 || n_slots > RF_QWEN4_BATCH_MAX) {
+        return false;
+    }
+    struct rf_qwen4_batch_slot qs[RF_QWEN4_BATCH_MAX];
+    for (uint32_t i = 0; i < n_slots; i++) {
+        qs[i] = (struct rf_qwen4_batch_slot){.seq = slots[i].seq,
+                                             .tokens = slots[i].tokens,
+                                             .n = slots[i].n,
+                                             .logits = slots[i].logits,
+                                             .argmax = slots[i].argmax};
+    }
+    return rf_qwen4_forward_step_batch(of(impl)->f, qs, n_slots);
+}
+
 static bool spec(void *impl, struct rf_spec_model *m)
 {
     const struct qwen4 *q = of(impl);
@@ -227,6 +243,8 @@ const struct rf_engine_model rf_engine_qwen4 = {
     .n_draft = RF_QWEN4_SPEC_N_DRAFT,
     .p_min = RF_QWEN4_SPEC_P_MIN,
     .n_draft_max = RF_QWEN4_DRAFT_MAX,
+    .batch_max = RF_QWEN4_BATCH_MAX,
+    .cheap_verify = false,
     .reasoning = {.supported_efforts = qwen4_efforts,
                   .default_effort = "high",
                   .default_enabled = true,
@@ -238,6 +256,7 @@ const struct rf_engine_model rf_engine_qwen4 = {
     .reset = reset,
     .prefill = prefill,
     .step = step,
+    .step_batch = step_batch,
     .spec = spec,
     .use = use,
     .save = save,

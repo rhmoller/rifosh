@@ -1054,3 +1054,56 @@ RF_TEST(tree_spec_run_verifies_branches_and_falls_back_to_linear_when_unbranched
     }
     rf_sampler_free(&s);
 }
+
+/* Stateful stepper matches rf_spec_run both via rf_spec_stepper_round() and via
+ * propose_linear()/commit_linear() (as used by multi-slot continuous batching). */
+RF_TEST(stepper_matches_spec_run)
+{
+    int32_t want[STEPS] = {0};
+    plain(false, want);
+
+    /* 1. Single-round stepper (rf_spec_stepper_round). */
+    struct fake k1 = {.wrong_every = 4};
+    const struct rf_spec_model m1 = model_of(&k1);
+    int32_t first = -1;
+    RF_REQUIRE(m1.prompt(m1.ctx, prompt, PROMPT, nullptr, &first));
+    struct collected got1 = {.stop_after = never};
+    RF_REQUIRE(collect(&got1, first));
+    struct rf_spec_stats st1 = {0};
+    struct rf_spec_stepper *sp1 = nullptr;
+    RF_REQUIRE(
+        rf_spec_stepper_create(&m1, STEPS, 5, 0.0f, nullptr, collect, &got1, &st1, first, &sp1));
+    bool done = false;
+    while (!done) {
+        RF_REQUIRE(rf_spec_stepper_round(sp1, &done));
+    }
+    rf_spec_stepper_free(sp1);
+    check_tokens(&got1, want, STEPS, 5);
+    RF_CHECK_UINT_EQ(k1.n, PROMPT + STEPS - 1);
+
+    /* 2. Batched linear propose/commit (alternating max_drafts = 3 and max_drafts = 0). */
+    struct fake k2 = {.wrong_every = 3};
+    const struct rf_spec_model m2 = model_of(&k2);
+    first = -1;
+    RF_REQUIRE(m2.prompt(m2.ctx, prompt, PROMPT, nullptr, &first));
+    struct collected got2 = {.stop_after = never};
+    RF_REQUIRE(collect(&got2, first));
+    struct rf_spec_stats st2 = {0};
+    struct rf_spec_stepper *sp2 = nullptr;
+    RF_REQUIRE(
+        rf_spec_stepper_create(&m2, STEPS, 5, 0.0f, nullptr, collect, &got2, &st2, first, &sp2));
+    done = false;
+    uint32_t turn = 0;
+    while (!done) {
+        int32_t toks[RF_SPEC_BATCH_MAX] = {0};
+        int32_t picks[RF_SPEC_BATCH_MAX] = {0};
+        uint32_t n = 0;
+        const uint32_t cap = (turn++ % 2u == 0u) ? 3u : 0u;
+        RF_REQUIRE(rf_spec_stepper_propose_linear(sp2, cap, toks, &n));
+        RF_REQUIRE(m2.batch(m2.ctx, toks, n, nullptr, picks));
+        RF_REQUIRE(rf_spec_stepper_commit_linear(sp2, nullptr, picks, &done));
+    }
+    rf_spec_stepper_free(sp2);
+    check_tokens(&got2, want, STEPS, 3);
+    RF_CHECK_UINT_EQ(k2.n, PROMPT + STEPS - 1);
+}

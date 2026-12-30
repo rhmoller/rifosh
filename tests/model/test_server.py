@@ -20,6 +20,7 @@ import json
 import os
 import re
 import sys
+import threading
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 from serving import (FAILURES, Server, TOOLS, check, free_port, test_connections,  # noqa: E402
@@ -303,6 +304,37 @@ def check_slots(alone, mixed, log):
           "Qwen4, 2 slots: and its answer is the one from scratch: " + repr(e["answer"][:40]))
 
 
+def test_concurrent_batch(s, label, extra=None):
+    """Two concurrent greedy requests on a 2-slot server match their solo answers."""
+    base = {"temperature": 0, "max_tokens": 48, **(extra or {})}
+    prompts = [
+        "Count from 1 to 10 separated by commas.",
+        "List the four seasons of the year.",
+    ]
+    solo = []
+    for p in prompts:
+        st, r = s.post("/v1/chat/completions", dict(base, messages=[{"role": "user", "content": p}]))
+        check(st == 200, f"{label}: solo request for concurrent check succeeded ({st})")
+        solo.append(r["choices"][0]["message"].get("content") or "")
+    # Flush slots so both concurrent requests actually decode together from cold prompts
+    for k in range(2):
+        s.post("/v1/completions", {"prompt": f"flush slot {k} unrelated", "temperature": 0, "max_tokens": 1})
+    got = [None, None]
+
+    def run_one(idx):
+        st, r = s.post("/v1/chat/completions",
+                       dict(base, messages=[{"role": "user", "content": prompts[idx]}]))
+        got[idx] = (st, r["choices"][0]["message"].get("content") or "" if st == 200 else "")
+
+    ts = [threading.Thread(target=run_one, args=(i,)) for i in range(2)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join(timeout=60)
+    check(got[0] == (200, solo[0]) and got[1] == (200, solo[1]),
+          f"{label}: 2 concurrent requests match solo answers exactly")
+
+
 def test_qwen4(binary):
     model, mtp = os.environ["RIFOSH_QWEN4"], os.environ["RIFOSH_QWEN4_MTP"]
     s = Server(binary, free_port(), model, mtp)
@@ -323,6 +355,7 @@ def test_qwen4(binary):
         plain = qwen4_greedy(s)
         plain_sample = qwen4_sampled(s)
         mixed = qwen4_talks(s, "abacabde")
+        test_concurrent_batch(s, "Qwen4", {"reasoning_effort": "none"})
     finally:
         code, log = s.stop()
     check(code == 0, "Qwen4 without the drafter stops cleanly")
@@ -405,7 +438,7 @@ def test_nemochonk(binary):
 def test_muse(binary):
     model = os.environ["RIFOSH_MUSE"]
     draft = os.environ.get("RIFOSH_MUSE_DFLASH")
-    s = Server(binary, free_port(), model, draft)
+    s = Server(binary, free_port(), model, draft, slots=2)
     try:
         test_chat_and_tools(s)
         test_stream(s)
@@ -421,6 +454,7 @@ def test_muse(binary):
               "Jupiter" in (first["choices"][0]["message"]["content"] or ""),
               "Muse: repeated chat answers the same: " +
               repr((again["choices"][0]["message"]["content"] or "")[:60]))
+        test_concurrent_batch(s, "Muse", {"reasoning_effort": "low"})
         test_client_tokens_are_text(s, "<|eot|>", "Muse")
     finally:
         code, log = s.stop()

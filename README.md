@@ -9,7 +9,8 @@ for interactive coding agents.
   external runtime dependencies beyond ROCm.
 - **OpenAI & Anthropic-compatible server** — `/v1/chat/completions`, `/v1/completions`,
   `/v1/messages`, `/v1/models`, and `/v1/metrics` with 128K default context, multi-model hot
-  switching, multi-slot conversation prefix caching, and optional NVMe KV/state persistence.
+  switching, multi-slot continuous batching & prefix caching, and optional NVMe KV/state
+  persistence.
 - **Speculative & suffix-lookup drafting** — neural drafters (DSpark, MTP, DFlash2) with
   lossless rejection sampling plus a zero-VRAM 65K-window suffix-lookup drafter
   (`--draft lookup`, also running automatically in hybrid mode ahead of neural drafters) for
@@ -190,6 +191,13 @@ with zero-copy shared-prefix slabs across cloned slots).
 
 ### Caching, responsiveness & security
 
+- **Continuous batching (`--slots`, default 2)**: concurrent requests on the loaded model
+  share GPU weight reads in a single batched forward pass across all four model families
+  (plain and speculative decoding), while 256-token prefill chunks interleave with decode so
+  subagents and mid-turn sidecars start immediately instead of queuing behind a long reply.
+  At `--slots 4`, aggregate decode throughput scales **1.8–3.15×** plain (`42.9` tok/s on Muse
+  NVFP4, `128.6` on NemoChonk, `119.4` on Qwen4, `87.2` on Inkling) and **1.45–2.60×** drafted,
+  with non-blocking per-connection `POLLOUT` buffering isolating slow clients.
 - **Prefix caching & shared base (`--slots`, default 2)**: reuses matching prefixes across
   turns, resends, edited replies, and multi-turn rollbacks (3-turn rolling checkpoint ring) on
   all four model families. A dedicated pinned shared-base sequence keeps the system prompt and

@@ -134,6 +134,8 @@ bool rf_engine_open(const struct rf_engine_model *const *families,
         e->default_min_p = e->model->default_min_p;
     }
     e->prefill_step = e->model->prefill_step;
+    e->batch_max = e->model->step_batch != nullptr ? e->model->batch_max : 0;
+    e->cheap_verify = e->model->cheap_verify;
     e->reasoning = e->model->reasoning;
     e->video_template = e->model->video_template;
     e->video =
@@ -338,6 +340,43 @@ bool rf_engine_prefill_chunks(struct rf_engine *e, const struct rf_prefill_chunk
 bool rf_engine_step(struct rf_engine *e, int32_t token, float *logits, int32_t *argmax)
 {
     return e->model->step(e->impl, token, logits, argmax);
+}
+
+bool rf_engine_step_batch(struct rf_engine *e, const struct rf_batch_slot *slots, uint32_t n_slots)
+{
+    if (e->model->step_batch == nullptr || e->batch_max == 0 || slots == nullptr || n_slots == 0) {
+        return false;
+    }
+    uint32_t total = 0;
+    for (uint32_t i = 0; i < n_slots; i++) {
+        if (slots[i].seq >= e->sequences || slots[i].n == 0 || slots[i].tokens == nullptr ||
+            slots[i].n > e->batch_max - total) {
+            return false;
+        }
+        for (uint32_t j = 0; j < i; j++) {
+            if (slots[j].seq == slots[i].seq) {
+                return false;
+            }
+        }
+        total += slots[i].n;
+    }
+    return e->model->step_batch(e->impl, slots, n_slots);
+}
+
+bool rf_engine_spec_model(struct rf_engine *e, struct rf_spec_model *m)
+{
+    const int32_t *hist = e->lookup_tokens;
+    const size_t n_hist = e->n_lookup_tokens;
+    e->lookup_tokens = nullptr;
+    e->n_lookup_tokens = 0;
+    if (!e->drafter || !e->model->spec(e->impl, m)) {
+        return false;
+    }
+    if (hist != nullptr && n_hist > 0) {
+        m->lookup_tokens = hist;
+        m->n_lookup_tokens = n_hist;
+    }
+    return true;
 }
 
 void rf_engine_set_lookup_history(struct rf_engine *e, const int32_t *tokens, size_t n)

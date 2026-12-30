@@ -419,13 +419,14 @@ static void write_server_section(const struct server *s, struct rf_buf *b)
             }
         }
     }
-    rf_buf_printf(b,
-                  "\"server\":{\"state\":\"%s\",\"queue_depth\":%u,\"active_connections\":%u,"
-                  "\"metrics_subscribers\":%u,\"requests_total\":%" PRIu64
-                  ",\"prompt_tokens_total\":%" PRIu64 ",\"cached_tokens_total\":%" PRIu64
-                  ",\"generated_tokens_total\":%" PRIu64 "}",
-                  state_name(s->act.state), queue_depth, active_conns, subs, s->requests,
-                  s->prompt_tokens_total, s->cached_tokens_total, s->generated_tokens_total);
+    rf_buf_printf(
+        b,
+        "\"server\":{\"state\":\"%s\",\"active_requests\":%u,\"queue_depth\":%u,"
+        "\"active_connections\":%u,"
+        "\"metrics_subscribers\":%u,\"requests_total\":%" PRIu64 ",\"prompt_tokens_total\":%" PRIu64
+        ",\"cached_tokens_total\":%" PRIu64 ",\"generated_tokens_total\":%" PRIu64 "}",
+        state_name(s->act.state), s->n_active, queue_depth, active_conns, subs, s->requests,
+        s->prompt_tokens_total, s->cached_tokens_total, s->generated_tokens_total);
 }
 
 static void write_active_section(const struct server *s, double now, struct rf_buf *b)
@@ -481,7 +482,8 @@ static void write_model_entry(const struct model *m, struct rf_buf *b)
                       m->e.drafter ? "true" : "false", m->e.vision ? "true" : "false",
                       m->e.video ? "true" : "false");
         for (uint32_t sl = 0; sl < m->n_slots; sl++) {
-            rf_buf_printf(b, "%s{\"tokens\":%u}", sl > 0 ? "," : "", m->caches[sl].n);
+            rf_buf_printf(b, "%s{\"tokens\":%u,\"active\":%s}", sl > 0 ? "," : "", m->caches[sl].n,
+                          m->caches[sl].pinned ? "true" : "false");
         }
         const uint32_t base_tokens = m->base_slot != UINT32_MAX ? m->caches[m->base_slot].n : 0u;
         uint32_t embd_used = 0;

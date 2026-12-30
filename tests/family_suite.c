@@ -644,3 +644,94 @@ RF_TEST(state_io_roundtrip_gives_the_same_tokens)
     must(rf_engine_reset(e), "reset");
     remove_temp_kv_dir(dir);
 }
+
+/* Multi-sequence continuous batching: advancing two independent sequences in one
+ * rf_engine_step_batch() pass matches running each sequence alone, bit for bit, both for n=1
+ * plain decode and n>1 multi-token slices, and leaves drafter state intact afterwards. */
+RF_TEST(step_batch_matches_single_sequences)
+{
+    const int32_t *want0 = reference();
+    struct rf_engine *e = engine();
+    RF_REQUIRE(e->batch_max >= 2);
+    if (e->sequences < 2) {
+        return;
+    }
+    /* Compute solo reference for sequence 1 on a different prompt (prompt + 1). */
+    int32_t want1[STEPS];
+    must(rf_engine_use(e, 1), "use 1");
+    must(rf_engine_reset(e), "reset 1");
+    greedy(e, prompt + 1, n_prompt - 1, want1, STEPS);
+
+    /* Prefill both sequences independently. */
+    int32_t got0[STEPS] = {0};
+    int32_t got1[STEPS] = {0};
+    must(rf_engine_use(e, 0), "use 0");
+    must(rf_engine_reset(e), "reset 0");
+    must(rf_engine_prefill(e, prompt, n_prompt, nullptr, &got0[0]), "prefill 0");
+    must(rf_engine_use(e, 1), "use 1");
+    must(rf_engine_reset(e), "reset 1");
+    must(rf_engine_prefill(e, prompt + 1, n_prompt - 1, nullptr, &got1[0]), "prefill 1");
+
+    /* Step both together with n=1 per slot for half the steps. */
+    const uint32_t mid = 8;
+    for (uint32_t i = 1; i < mid; i++) {
+        int32_t p0 = -1;
+        int32_t p1 = -1;
+        const struct rf_batch_slot slots[2] = {
+            {.seq = 0, .tokens = &got0[i - 1], .n = 1, .argmax = &p0},
+            {.seq = 1, .tokens = &got1[i - 1], .n = 1, .argmax = &p1},
+        };
+        must(rf_engine_step_batch(e, slots, 2), "step_batch n=1");
+        got0[i] = p0;
+        got1[i] = p1;
+    }
+    (void)same_tokens(got0, want0, mid, "step_batch seq 0");
+    (void)same_tokens(got1, want1, mid, "step_batch seq 1");
+
+    /* Also exercise n=2 per slot when batch_max >= 4, plus logits output on seq 0. */
+    if (e->batch_max >= 4) {
+        float *lo0 = malloc((size_t)2 * e->vocab * sizeof *lo0);
+        RF_REQUIRE(lo0 != nullptr);
+        if (lo0 == nullptr) {
+            return;
+        }
+        int32_t p1[2] = {-1, -1};
+        const int32_t t0[2] = {want0[mid - 1], want0[mid]};
+        const int32_t t1[2] = {want1[mid - 1], want1[mid]};
+        const struct rf_batch_slot slots[2] = {
+            {.seq = 0, .tokens = t0, .n = 2, .logits = lo0},
+            {.seq = 1, .tokens = t1, .n = 2, .argmax = p1},
+        };
+        must(rf_engine_step_batch(e, slots, 2), "step_batch n=2");
+        for (uint32_t r = 0; r < 2; r++) {
+            const float *row = lo0 + (size_t)r * e->vocab;
+            int32_t best = 0;
+            for (uint32_t v = 1; v < e->vocab; v++) {
+                if (row[v] > row[best]) {
+                    best = (int32_t)v;
+                }
+            }
+            RF_CHECK_INT_EQ(best, want0[mid + r]);
+            RF_CHECK_INT_EQ(p1[r], want1[mid + r]);
+        }
+        free(lo0);
+        /* Speculation after continuous batching must keep exact parity on both sequences. */
+        if (e->drafter) {
+            for (uint32_t sq = 0; sq < 2; sq++) {
+                const int32_t *w = sq == 0 ? want0 : want1;
+                struct collected got = {0};
+                struct rf_spec_stats stats;
+                must(rf_engine_use(e, sq), "use after batch");
+                must(rf_engine_speculate(e, &w[mid + 1], 1, STEPS - mid - 2, collect, &got, &stats),
+                     "speculate after step_batch");
+                (void)same_tokens(got.tokens, w + mid + 2, STEPS - mid - 2,
+                                  "drafted after step_batch");
+            }
+        }
+    }
+    must(rf_engine_use(e, 0), "use 0");
+    must(rf_engine_reset(e), "reset 0");
+    must(rf_engine_use(e, 1), "use 1");
+    must(rf_engine_reset(e), "reset 1");
+    must(rf_engine_use(e, 0), "use 0");
+}

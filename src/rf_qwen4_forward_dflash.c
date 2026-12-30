@@ -133,6 +133,42 @@ void rf_qwen4_dflash_inject(struct rf_qwen4_forward *f)
     f->n = n;
 }
 
+void rf_qwen4_dflash_inject_batch(struct rf_qwen4_forward *f,
+                                  const struct rf_qwen4_batch_slot *slots, const uint32_t *offs,
+                                  uint32_t n_slots)
+{
+    const struct rf_qwen4_dflash *d = f->m->dflash;
+    struct dflash_scratch *s = &f->s.df;
+    struct sequence *const saved_sq = f->sq;
+    const uint32_t total = f->n;
+    f->sq = &f->seqs[slots[0].seq];
+    product(f, &d->fc, s->features, s->g);
+    norm(f, s->g, d->enc_norm, 1, HIDDEN, s->g);
+    for (int il = 0; il < D_LAYERS; il++) {
+        const struct rf_qwen4_dflash_layer *y = &d->layers[il];
+        f->sq = &f->seqs[slots[0].seq];
+        f->n = total;
+        product(f, &y->k, s->g, s->k);
+        product(f, &y->v, s->g, s->v);
+        norm(f, s->k, y->k_norm, D_KV_HEADS, D_DIM, s->k);
+        for (uint32_t b = 0; b < n_slots; b++) {
+            f->sq = &f->seqs[slots[b].seq];
+            const uint32_t off = offs[b];
+            const uint32_t nb = slots[b].n;
+            const uint32_t rope0 = f->sq->has_mrope ? f->sq->slot_mpos[f->sq->pos].t : f->sq->pos;
+            const size_t row = (size_t)f->sq->pos * D_KV;
+            LAUNCH(f, rf_qwen4_rope(s->k + (size_t)off * D_KV, D_KV_HEADS, D_DIM, D_DIM, rope0, 1,
+                                    nb, d->rope_base, f->stream));
+            LAUNCH(f, rf_to_f16(s->k + (size_t)off * D_KV, D_KV, nb, D_KV, f->sq->df_k[il] + row,
+                                D_KV, f->stream));
+            LAUNCH(f, rf_to_f16(s->v + (size_t)off * D_KV, D_KV, nb, D_KV, f->sq->df_v[il] + row,
+                                D_KV, f->stream));
+        }
+    }
+    f->n = total;
+    f->sq = saved_sq;
+}
+
 /* ------------------------------------------------------------------- the block */
 
 static void conv(struct rf_qwen4_forward *f, const float *x, const float *base, uint32_t side,

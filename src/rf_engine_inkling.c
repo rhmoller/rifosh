@@ -146,23 +146,90 @@ static bool reset(void *impl)
     return rf_inkling_forward_reset(k->live.f);
 }
 
+/* Injects any deferred features left by an earlier step_batch on the current sequence. */
+static bool flush_pending_draft(const struct inkling *k)
+{
+    if (k->live.d == nullptr) {
+        return true;
+    }
+    const uint32_t fpos = rf_inkling_forward_position(k->live.f);
+    const uint32_t dpos = rf_inkling_draft_position(k->live.d);
+    if (dpos < fpos) {
+        const uint32_t pending = fpos - dpos;
+        if (pending > RF_BATCH_MAX ||
+            !rf_inkling_draft_inject(k->live.d, rf_inkling_forward_features(k->live.f), pending)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool prefill(void *impl, const int32_t *tokens, uint32_t n, float *logits, int32_t *argmax)
 {
     struct inkling *k = impl;
-    return rf_inkling_spec_prompt(&k->live, tokens, n, logits, argmax);
+    return flush_pending_draft(k) && rf_inkling_spec_prompt(&k->live, tokens, n, logits, argmax);
 }
 
 static bool step(void *impl, int32_t token, float *logits, int32_t *argmax)
 {
     const struct inkling *k = of(impl);
-    return rf_inkling_forward_batch(k->live.f, &token, 1, logits, argmax) &&
+    return flush_pending_draft(k) &&
+           rf_inkling_forward_batch(k->live.f, &token, 1, logits, argmax) &&
            (k->live.d == nullptr ||
             rf_inkling_draft_inject(k->live.d, rf_inkling_forward_features(k->live.f), 1));
+}
+
+static bool step_batch(void *impl, const struct rf_batch_slot *slots, uint32_t n_slots)
+{
+    struct inkling *k = impl;
+    if (n_slots == 0 || n_slots > RF_BATCH_MAX) {
+        return false;
+    }
+    uint32_t prev_seq = 0;
+    struct rf_inkling_draft *const prev_d = k->live.d;
+    if (k->drafts != nullptr) {
+        for (uint32_t i = 0; i < k->n_drafts; i++) {
+            if (k->drafts[i] == prev_d) {
+                prev_seq = i;
+                break;
+            }
+        }
+    }
+    struct rf_inkling_batch_slot is[RF_BATCH_MAX];
+    for (uint32_t i = 0; i < n_slots; i++) {
+        if (k->drafts != nullptr) {
+            if (slots[i].seq >= k->n_drafts || !rf_inkling_forward_use(k->live.f, slots[i].seq)) {
+                (void)rf_inkling_forward_use(k->live.f, prev_seq);
+                k->live.d = prev_d;
+                return false;
+            }
+            k->live.d = k->drafts[slots[i].seq];
+            const bool ok = flush_pending_draft(k);
+            if (!ok) {
+                (void)rf_inkling_forward_use(k->live.f, prev_seq);
+                k->live.d = prev_d;
+                return false;
+            }
+        }
+        is[i] = (struct rf_inkling_batch_slot){.seq = slots[i].seq,
+                                               .tokens = slots[i].tokens,
+                                               .n = slots[i].n,
+                                               .logits = slots[i].logits,
+                                               .argmax = slots[i].argmax};
+    }
+    if (k->drafts != nullptr) {
+        (void)rf_inkling_forward_use(k->live.f, prev_seq);
+        k->live.d = prev_d;
+    }
+    return rf_inkling_forward_step_batch(k->live.f, is, n_slots);
 }
 
 static bool spec(void *impl, struct rf_spec_model *m)
 {
     struct inkling *k = impl;
+    if (!flush_pending_draft(k)) {
+        return false;
+    }
     return k->lookup_only ? rf_inkling_lookup_spec_model(&k->live, m)
                           : rf_inkling_spec_model(&k->live, m);
 }
@@ -184,7 +251,7 @@ static_assert((unsigned)RF_ENGINE_SNAPSHOTS <= (unsigned)RF_INKLING_SNAPSHOTS &&
 static bool save(void *impl, enum rf_engine_snapshot which)
 {
     const struct inkling *k = of(impl);
-    return rf_inkling_forward_save(k->live.f, (uint32_t)which) &&
+    return flush_pending_draft(k) && rf_inkling_forward_save(k->live.f, (uint32_t)which) &&
            (k->live.d == nullptr || rf_inkling_draft_save(k->live.d, (uint32_t)which));
 }
 
@@ -202,9 +269,33 @@ static uint32_t saved(const void *impl, enum rf_engine_snapshot which)
 
 static bool clone(void *impl, uint32_t from)
 {
-    const struct inkling *k = of(impl);
+    struct inkling *k = impl;
+    if (k->drafts != nullptr && from < k->n_drafts) {
+        struct rf_inkling_draft *prev_d = k->live.d;
+        uint32_t prev_seq = 0;
+        for (uint32_t i = 0; i < k->n_drafts; i++) {
+            if (k->drafts[i] == prev_d) {
+                prev_seq = i;
+                break;
+            }
+        }
+        if (prev_seq != from) {
+            if (!rf_inkling_forward_use(k->live.f, from)) {
+                return false;
+            }
+            k->live.d = k->drafts[from];
+            const bool flushed = flush_pending_draft(k);
+            (void)rf_inkling_forward_use(k->live.f, prev_seq);
+            k->live.d = prev_d;
+            if (!flushed) {
+                return false;
+            }
+        } else if (!flush_pending_draft(k)) {
+            return false;
+        }
+    }
     return rf_inkling_forward_clone(k->live.f, from) &&
-           (k->live.d == nullptr || k->live.d == k->drafts[from] ||
+           (k->live.d == nullptr || k->drafts == nullptr || k->live.d == k->drafts[from] ||
             rf_inkling_draft_copy(k->live.d, k->drafts[from]));
 }
 
@@ -212,7 +303,7 @@ static bool save_state(void *impl, struct rf_kvcache_io *io)
 {
     const struct inkling *k = of(impl);
     const uint8_t has_draft = k->live.d != nullptr ? 1u : 0u;
-    return rf_kvcache_write(io, &has_draft, sizeof has_draft) &&
+    return flush_pending_draft(k) && rf_kvcache_write(io, &has_draft, sizeof has_draft) &&
            rf_inkling_forward_save_state(k->live.f, io) &&
            (k->live.d == nullptr || rf_inkling_draft_save_state(k->live.d, io));
 }
@@ -258,7 +349,8 @@ static bool prefill_embd(void *impl, const struct rf_prefill_chunk *chunk, float
                          int32_t *argmax)
 {
     struct inkling *k = impl;
-    return rf_inkling_spec_embd(&k->live, chunk->embd, chunk->n, logits, argmax);
+    return flush_pending_draft(k) &&
+           rf_inkling_spec_embd(&k->live, chunk->embd, chunk->n, logits, argmax);
 }
 
 static void set_screen_margin(void *impl, float margin)
@@ -278,6 +370,8 @@ const struct rf_engine_model rf_engine_inkling = {
     .n_draft = RF_INKLING_SPEC_N_DRAFT,
     .p_min = RF_INKLING_SPEC_P_MIN,
     .n_draft_max = RF_INKLING_DRAFT_BLOCK - 1,
+    .batch_max = RF_BATCH_MAX,
+    .cheap_verify = false,
     .reasoning = {.supported_efforts = inkling_efforts,
                   .default_effort = "high",
                   .default_enabled = true,
@@ -288,6 +382,7 @@ const struct rf_engine_model rf_engine_inkling = {
     .reset = reset,
     .prefill = prefill,
     .step = step,
+    .step_batch = step_batch,
     .spec = spec,
     .use = use,
     .save = save,

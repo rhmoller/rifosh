@@ -385,6 +385,12 @@ gaps when serving local coding agents:
   Walsh–Hadamard rotation before 3–4 bit KV quantization, generalizing Inkling's two-tier KV
   and Qwen4's NVFP4/FP8 KV idea to keep more 64K–128K agent slots resident in unified RAM.
   **Not tried.**
+- ~~**Continuous batching across concurrent slots**~~: **Done**
+  ([entry](2026-12-30-continuous-batching.md)): `rf_engine_step_batch()`, `rf_spec_stepper`,
+  non-blocking `POLLOUT` streaming with backpressure, and prefill/decode interleaving across
+  all four GPU families with zero `.hip` kernel changes (`3.15×` B=4 aggregate scaling on Muse
+  NVFP4 plain, `2.60×` Muse+DFlash2, `2.33×` NemoChonk plain, `2.00×` Inkling plain, `1.80×`
+  Qwen4 plain; sub-second mid-turn sidecars across all MoE and drafted configs).
 
 ## Muse Glimmer 1.5 & EXL3 (2026-12-24)
 

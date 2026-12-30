@@ -248,6 +248,9 @@ void rf_qwen4_forward_embeddings(struct rf_qwen4_forward *f, const int32_t *toke
  */
 void rf_qwen4_dflash_feature(struct rf_qwen4_forward *f, int il);
 void rf_qwen4_dflash_inject(struct rf_qwen4_forward *f);
+void rf_qwen4_dflash_inject_batch(struct rf_qwen4_forward *f,
+                                  const struct rf_qwen4_batch_slot *slots, const uint32_t *offs,
+                                  uint32_t n_slots);
 [[nodiscard]] bool rf_qwen4_dflash_draft(struct rf_qwen4_forward *f, int32_t next, uint32_t n,
                                          float p_min, const struct rf_sample_params *sp,
                                          rf_uniform_fn uniform, void *rng_ctx, int32_t *drafts,

@@ -25,12 +25,15 @@ enum {
     MAX_BODY = 32 * 1024 * 1024,
     MAX_STOP = 16,
     MAX_CONNECTIONS = 64,
+    MAX_ACTIVE_REQS = RF_SPEC_BATCH_MAX,
     MAX_REQUEST_IMAGES = 64,
     MAX_VISION_SPANS = 512,
     EMBD_CACHE_SLOTS = 16,
     VIDEO_CACHE_SLOTS = 8,
     KEPT_BYTES = 1024 * 1024, /* of a connection's read buffer, between requests */
-    PREFILL_STEP = 2048,      /* prompt tokens a pass, so long prefills stay responsive */
+    OUT_HIGH_WATER = 256 * 1024,
+    PREFILL_STEP = 2048, /* prompt tokens a pass, so long prefills stay responsive */
+    INTERLEAVE_PREFILL_STEP = 512,
     TIMEOUT_SECONDS = 120
 };
 
@@ -44,7 +47,7 @@ struct image_span {
 /* Cached vision encoder output keyed by raw image file SHA-256. */
 struct embd_entry {
     bool used;
-    bool pinned; /* referenced by the current request: do not evict */
+    uint32_t pin_count; /* referenced by active requests: do not evict while > 0 */
     uint8_t sha256[RF_SHA256_BYTES];
     struct rf_vision_image img;
     uint64_t last_used;
@@ -83,9 +86,11 @@ struct cache {
     size_t n_images;
     size_t cap_images;
     uint64_t used; /* 0: never */
+    bool pinned;   /* owned by an active concurrent request: do not reuse or evict */
 };
 
 struct conn;
+struct active_req;
 
 enum server_state {
     SRV_STATE_IDLE = 0,
@@ -197,6 +202,10 @@ struct server {
     int listener;
     struct conn *busy; /* the connection whose POST is being answered, or null */
     double checked;    /* when rf_srv_between_tokens last looked */
+    struct active_req *active[MAX_ACTIVE_REQS];
+    uint32_t n_active;
+    uint32_t prefill_rr;
+    bool prefer_prefill;
 };
 
 /* A connection, with what has been read from it but not yet handled. */
@@ -208,7 +217,12 @@ struct conn {
     double patience;
     size_t failures; /* rf_buf_failures() baseline for c's request (excluding other conns' GETs) */
     struct rf_buf in;
-    int fd;    /* -1: a free slot */
+    struct rf_buf out;         /* queued output bytes when non-blocking send hits EAGAIN */
+    size_t out_sent;           /* bytes of out already written */
+    double out_stalled;        /* when out first stalled on EAGAIN */
+    bool close_after_out;      /* drop connection once out drains */
+    struct active_req *active; /* active concurrent inference request on this conn, or null */
+    int fd;                    /* -1: a free slot */
     bool gone; /* a write failed, or between tokens its end read as closed: it left */
     /* a request is in `in` whole, read during another's reply, to answer after it: a POST, or
      * any request once the client has left no room for its answer */
@@ -230,15 +244,24 @@ struct params {
     size_t n_stop;
 };
 
+struct generation;
+
 /* Called with each generated token; false to stop. */
 typedef bool (*token_fn)(void *ctx, int32_t token);
+/* Called when an active request finishes (or fails/cancels) to send final response and free ctx. */
+typedef void (*finish_fn)(void *ctx, const struct generation *g, bool ok, bool keep_alive);
 
 struct generation {
     struct server *s;
-    struct conn *c;    /* null when none */
-    bool stream;       /* send SSE prefill progress comments between prefill chunks */
-    bool chat;         /* chat completion: head/reply come from the template, not a raw scan */
-    uint32_t n_prompt; /* s->m->seq holds the prompt */
+    struct model *m;
+    struct conn *c; /* null when none */
+    int32_t *seq;   /* prompt + generated tokens (owned by active_req or m->seq) */
+    struct req_image *req_images;
+    size_t n_req_images;
+    uint32_t slot; /* KV cache slot index, UINT32_MAX when unassigned */
+    bool stream;   /* send SSE prefill progress comments between prefill chunks */
+    bool chat;     /* chat completion: head/reply come from the template, not a raw scan */
+    uint32_t n_prompt;
     /* a chat prompt's: where its head ends and the reply's turn begins (rf_chat_prompt), as
      * tokens; unused on a raw prompt, where the family's reply header marks both */
     uint32_t head;
@@ -258,6 +281,38 @@ struct generation {
     double generate_seconds;
 };
 
+enum req_phase {
+    REQ_PHASE_ENCODE = 0,
+    REQ_PHASE_PREFILL,
+    REQ_PHASE_DECODE,
+    REQ_PHASE_DONE,
+};
+
+struct active_req {
+    struct server *s;
+    struct model *m;
+    struct conn *c;
+    struct rf_json_doc doc; /* owned parsed JSON document (keeps tools / stop strings alive) */
+    bool has_doc;
+    bool keep_alive;
+    size_t cap_req_images;
+    struct generation g;
+    struct rf_spec_stepper *stepper;
+    int32_t next_tok;
+    uint32_t prefill_pos;
+    uint32_t snap_head;
+    uint32_t snap_reply;
+    uint32_t img_end;
+    bool head_saved;
+    bool reply_saved;
+    bool ok;
+    bool stopped;
+    double decode_started;
+    enum req_phase phase;
+    finish_fn on_finish;
+    void *ctx;
+};
+
 struct encode_ctx {
     struct server *s;
     struct conn *c;
@@ -269,6 +324,9 @@ bool rf_srv_stopping(void);
 double rf_srv_now(void);
 [[gnu::format(printf, 2, 3)]] void rf_srv_say(const struct server *s, const char *format, ...);
 bool rf_srv_send_all(struct conn *c, const char *p, size_t n);
+bool rf_srv_conn_out_full(const struct conn *c);
+bool rf_srv_conn_check_gone(struct conn *c);
+void rf_srv_conn_finish_active(struct conn *c, bool keep_alive);
 void rf_srv_send_response(struct conn *c, int status, const char *type, const struct rf_buf *body,
                           bool keep_alive);
 void rf_srv_send_error(struct conn *c, int status, const char *message, bool keep_alive);
@@ -288,13 +346,32 @@ const char *rf_srv_finish_reason(const struct generation *g, bool tool_calls);
 void rf_srv_log_generation(const char *kind, const struct generation *g, const char *finish,
                            bool ok, const struct conn *c);
 
-/* Prefix cache, slots, prefill, and generation (rf_server_cache.c). */
+/* Prefix cache, slots, and prefill helpers (rf_server_cache.c). */
 const struct image_span *rf_srv_cache_image_at(const struct cache *c, uint32_t pos);
 void rf_srv_save_model_to_disk(const struct server *s, struct model *m);
-bool rf_srv_generate(struct generation *g);
+uint32_t rf_srv_cache_acquire(struct server *s, struct generation *g);
+bool rf_srv_cache_prefill_range(struct generation *g, uint32_t from, uint32_t to, float *logits,
+                                int32_t *argmax);
+uint32_t rf_srv_cache_prefill_step_of(const struct model *m);
+uint32_t rf_srv_cache_step_end(const struct generation *g, uint32_t from, uint32_t to,
+                               uint32_t max_step);
+void rf_srv_cache_pin_head(struct server *s, const struct generation *g, uint32_t head);
+bool rf_srv_cache_pick_turn_snap(const struct rf_engine *e, uint32_t reply,
+                                 enum rf_engine_snapshot *out);
+void rf_srv_cache_maybe_save_checkpoint(const struct generation *g, uint32_t pos, bool stopped);
+uint32_t rf_srv_cache_last_image_end(const struct generation *g, uint32_t from, uint32_t n_prompt);
+bool rf_srv_cache_has_image_after(const struct generation *g, uint32_t from);
+void rf_srv_cache_release(struct generation *g, bool ok, bool stopped);
+
+/* Continuous-batching scheduler (rf_server_sched.c). */
+void rf_srv_sched_submit(struct server *s, struct active_req *req);
+void rf_srv_sched_step(struct server *s);
+void rf_srv_sched_cancel_all(struct server *s);
+void rf_srv_sched_set_active_doc(struct active_req *req, struct rf_json_doc doc);
 
 /* Vision/video caches, deferred encoding, and prompt tokenization (rf_server_media.c). */
 void rf_srv_clear_req_images(struct model *m);
+void rf_srv_free_req_images(struct model *m, struct req_image *imgs, size_t cap);
 bool rf_srv_encode_deferred_images(struct generation *g, uint32_t reused, bool *stopped);
 bool rf_srv_tokenize_prompt(struct server *s, const char *text, size_t n,
                             const struct rf_span *plain, size_t n_plain, const size_t *cuts,
@@ -311,15 +388,16 @@ void rf_srv_metrics_stop(struct server *s);
 void rf_srv_metrics_json(struct server *s, struct rf_buf *out);
 double rf_srv_metrics_interval(struct rf_http_span query);
 
-/* POST endpoints (rf_server_endpoints.c, rf_server_anthropic.c). */
+/* POST endpoints (rf_server_endpoints.c, rf_server_anthropic.c). Take ownership of *doc when
+ * returning true (admitted asynchronously); caller frees *doc when returning false. */
 bool rf_srv_build_chat_constraint(struct server *s, const struct rf_json *req,
                                   const struct rf_chat_prompt *prompt, struct rf_constraint **out,
                                   char *message, size_t message_size);
-void rf_srv_handle_chat(struct server *s, struct conn *c, const struct rf_json *req,
+bool rf_srv_handle_chat(struct server *s, struct conn *c, struct rf_json_doc *doc,
                         bool *keep_alive);
-void rf_srv_handle_completion(struct server *s, struct conn *c, const struct rf_json *req,
+bool rf_srv_handle_completion(struct server *s, struct conn *c, struct rf_json_doc *doc,
                               bool *keep_alive);
-void rf_srv_handle_messages(struct server *s, struct conn *c, const struct rf_json *req,
+bool rf_srv_handle_messages(struct server *s, struct conn *c, struct rf_json_doc *doc,
                             bool *keep_alive);
 
 #endif

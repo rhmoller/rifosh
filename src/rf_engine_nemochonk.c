@@ -147,6 +147,22 @@ static bool step(void *impl, int32_t token, float *logits, int32_t *argmax)
     return rf_nemochonk_forward_token(of(impl)->f, token, logits, argmax);
 }
 
+static bool step_batch(void *impl, const struct rf_batch_slot *slots, uint32_t n_slots)
+{
+    if (n_slots == 0 || n_slots > RF_NEMOCHONK_BATCH_MAX) {
+        return false;
+    }
+    struct rf_nemochonk_batch_slot ns[RF_NEMOCHONK_BATCH_MAX];
+    for (uint32_t i = 0; i < n_slots; i++) {
+        ns[i] = (struct rf_nemochonk_batch_slot){.seq = slots[i].seq,
+                                                 .tokens = slots[i].tokens,
+                                                 .n = slots[i].n,
+                                                 .logits = slots[i].logits,
+                                                 .argmax = slots[i].argmax};
+    }
+    return rf_nemochonk_forward_step_batch(of(impl)->f, ns, n_slots);
+}
+
 static bool spec(void *impl, struct rf_spec_model *m)
 {
     const struct nemochonk *n = of(impl);
@@ -228,6 +244,8 @@ const struct rf_engine_model rf_engine_nemochonk = {
     .n_draft = RF_NEMOCHONK_SPEC_N_DRAFT,
     .p_min = RF_NEMOCHONK_SPEC_P_MIN,
     .n_draft_max = RF_NEMOCHONK_DRAFT_MAX,
+    .batch_max = RF_NEMOCHONK_BATCH_MAX,
+    .cheap_verify = false,
     .default_min_p = 0.005f, /* Mistral's recommended min_p (omitted in published GGUFs) */
     .prefill_step = PREFILL_TOKENS,
     .reasoning = {.supported_efforts = nemochonk_efforts,
@@ -240,6 +258,7 @@ const struct rf_engine_model rf_engine_nemochonk = {
     .reset = reset,
     .prefill = prefill,
     .step = step,
+    .step_batch = step_batch,
     .spec = spec,
     .use = use,
     .save = save,

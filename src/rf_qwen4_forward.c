@@ -1752,6 +1752,566 @@ bool rf_qwen4_forward_batch(struct rf_qwen4_forward *f, const int32_t *tokens, u
     return run(f, tokens, n, BATCH, false, logits, argmax);
 }
 
+static void ple_step_batch(struct rf_qwen4_forward *f, int il,
+                           const struct rf_qwen4_batch_slot *slots, const uint32_t *offs,
+                           uint32_t n_slots)
+{
+    flush_post(f);
+    const struct rf_qwen4_model *m = f->m;
+    const struct rf_qwen4_layer *y = &m->layers[il];
+    struct scratch *s = &f->s;
+    uint32_t *rows = f->rows;
+    for (uint32_t b = 0; b < n_slots; b++) {
+        const struct sequence *q = &f->seqs[slots[b].seq];
+        for (uint32_t t = 0; t < slots[b].n; t++) {
+            rf_qwen4_ple_rows(m, q->tokens, q->pos + t,
+                              rows + (size_t)(offs[b] + t) * RF_QWEN4_PLE_HEADS);
+        }
+    }
+    gather_ple(f, rows, s->ple_emb);
+    product(f, &y->ple_key, s->ple_emb, s->ple_key);
+    product(f, &y->ple_value, s->ple_emb, s->ple_value);
+    grouped_norm(f, s->ple_key, y->ple_norm_key, s->key_n);
+    grouped_norm(f, s->res, y->ple_norm_query, s->query_n);
+    LAUNCH(f, rf_qwen4_ple_gate(s->key_n, s->query_n, s->ple_value, HIDDEN, HC, f->n, s->ple_gate,
+                                s->ple_gated, f->stream));
+    grouped_norm(f, s->ple_gated, y->ple_norm_conv, s->ple_normed);
+    for (uint32_t b = 0; b < n_slots; b++) {
+        f->sq = &f->seqs[slots[b].seq];
+        const uint32_t off = offs[b];
+        const struct rf_qwen4_ple_conv_args conv = {
+            .x = s->ple_normed + (size_t)off * WIDTH,
+            .weight = y->ple_conv,
+            .history = ring(f, f->sq->ple_history, (size_t)WIDTH * RF_QWEN4_PLE_HISTORY),
+            .gated = s->ple_gated + (size_t)off * WIDTH,
+            .channels = WIDTH,
+            .tokens = slots[b].n,
+            .round_inputs = f->o.llama_rounding,
+            .conv = s->ple_conv + (size_t)off * WIDTH,
+            .res = s->res + (size_t)off * WIDTH};
+        LAUNCH(f, rf_qwen4_ple_conv(&conv, f->stream));
+    }
+    f->sq = &f->seqs[slots[0].seq];
+}
+
+static void deltanet_step_batch(struct rf_qwen4_forward *f, int il,
+                                const struct rf_qwen4_batch_slot *slots, const uint32_t *offs,
+                                uint32_t n_slots)
+{
+    const struct rf_qwen4_layer *y = &f->m->layers[il];
+    struct scratch *s = &f->s;
+    const uint32_t dim = RF_QWEN4_SSM_DIM;
+    if (y->exl3_qkv.trellis != nullptr) {
+        if (y->exl3_qkv.bits == y->exl3_z.bits && y->exl3_qkv.half_bit == y->exl3_z.half_bit &&
+            y->exl3_qkv.cb == y->exl3_z.cb) {
+            const size_t xh_step = (size_t)f->n * HIDDEN;
+            uint16_t *xh0 = s->x16;
+            uint16_t *xh1 = xh0 + xh_step;
+            const struct rf_exl3_had_seg hsegs[2] = {
+                {.x_f32 = s->mixed, .x_stride = HIDDEN, .suh = y->exl3_qkv.suh, .xh = xh0},
+                {.x_f32 = s->mixed, .x_stride = HIDDEN, .suh = y->exl3_z.suh, .xh = xh1},
+            };
+            const struct rf_exl3_linear_seg lsegs[2] = {
+                {.w = &y->exl3_qkv, .xh = xh0, .y = s->qkvz, .y_stride = SSM_QKVZ},
+                {.w = &y->exl3_z, .xh = xh1, .y = s->qkvz + RF_QWEN4_SSM_QKV, .y_stride = SSM_QKVZ},
+            };
+            const bool inv = (f->o.drafter || f->o.rewind) && f->n <= BATCH;
+            LAUNCH(f, rf_exl3_had128_in_multi(hsegs, 2, HIDDEN, f->n, f->stream));
+            LAUNCH(f, rf_exl3_linear_segments(lsegs, 2, f->n, inv, nullptr, f->stream));
+        } else {
+            exl3_linear_run(f, &y->exl3_qkv, s->mixed, s->qkvz, SSM_QKVZ);
+            exl3_linear_run(f, &y->exl3_z, s->mixed, s->qkvz + RF_QWEN4_SSM_QKV, SSM_QKVZ);
+        }
+    } else {
+        product(f, &y->qkv_gate, s->mixed, s->qkvz);
+    }
+    for (uint32_t b = 0; b < n_slots; b++) {
+        f->sq = &f->seqs[slots[b].seq];
+        const uint32_t off = offs[b];
+        LAUNCH(f,
+               rf_qwen4_ssm_conv(s->qkvz + (size_t)off * SSM_QKVZ, SSM_QKVZ, y->ssm_conv,
+                                 ring(f, f->sq->conv_history[il], CONV_STATE), RF_QWEN4_SSM_QKV,
+                                 slots[b].n, s->conv + (size_t)off * RF_QWEN4_SSM_QKV, f->stream));
+    }
+    f->sq = &f->seqs[slots[0].seq];
+    norm(f, (struct rf_qwen4_norm_args){.x = s->conv,
+                                        .x_stride = dim,
+                                        .x_token = RF_QWEN4_SSM_QKV,
+                                        .y = s->q_l2,
+                                        .y_stride = dim,
+                                        .y_token = (size_t)2 * SSM_HALF,
+                                        .rows = 2 * RF_QWEN4_SSM_K_HEADS,
+                                        .n = dim,
+                                        .eps = f->m->rms_eps / (float)dim,
+                                        .post = 1.0f / sqrtf((float)dim)});
+    product(f, &y->beta_alpha, s->mixed, s->ba);
+    for (uint32_t b = 0; b < n_slots; b++) {
+        f->sq = &f->seqs[slots[b].seq];
+        const uint32_t off = offs[b];
+        const struct rf_qwen4_delta_args delta = {
+            .q = s->q_l2 + (size_t)off * 2 * SSM_HALF,
+            .k = s->q_l2 + (size_t)off * 2 * SSM_HALF + SSM_HALF,
+            .qk_token = (size_t)2 * SSM_HALF,
+            .v = s->conv + (size_t)off * RF_QWEN4_SSM_QKV + (size_t)2 * SSM_HALF,
+            .v_token = RF_QWEN4_SSM_QKV,
+            .g = s->g,
+            .beta = s->beta,
+            .ba = s->ba + (size_t)off * 2 * RF_QWEN4_SSM_V_HEADS,
+            .dt = y->ssm_dt,
+            .a = y->ssm_a,
+            .k_heads = RF_QWEN4_SSM_K_HEADS,
+            .v_heads = RF_QWEN4_SSM_V_HEADS,
+            .tokens = slots[b].n,
+            .state = ring(f, f->sq->ssm_state[il], SSM_STATE),
+            .out = s->delta + (size_t)off * RF_QWEN4_SSM_INNER,
+            .k_head_grouped = f->m->is_exl3};
+        LAUNCH(f, rf_qwen4_delta(&delta, f->stream));
+    }
+    f->sq = &f->seqs[slots[0].seq];
+    norm(f, (struct rf_qwen4_norm_args){.x = s->delta,
+                                        .x_stride = dim,
+                                        .x_token = RF_QWEN4_SSM_INNER,
+                                        .weight = y->ssm_norm,
+                                        .y = s->gated,
+                                        .y_stride = dim,
+                                        .y_token = RF_QWEN4_SSM_INNER,
+                                        .rows = RF_QWEN4_SSM_V_HEADS,
+                                        .n = dim,
+                                        .eps = f->m->rms_eps,
+                                        .post = 1.0f,
+                                        .gate = s->qkvz + RF_QWEN4_SSM_QKV,
+                                        .gate_stride = dim,
+                                        .gate_token = SSM_QKVZ});
+    if (y->exl3_ssm_out.trellis != nullptr) {
+        exl3_linear_run(f, &y->exl3_ssm_out, s->gated, s->block, 0);
+    } else {
+        product(f, &y->ssm_out, s->gated, s->block);
+    }
+}
+
+static void attention_qkv_proj(struct rf_qwen4_forward *f, const struct rf_qwen4_layer *y)
+{
+    struct scratch *s = &f->s;
+    if (y->exl3_q.trellis == nullptr) {
+        product(f, &y->q, s->mixed, s->q_full);
+        product(f, &y->k, s->mixed, s->k);
+        product(f, &y->v, s->mixed, s->v);
+        return;
+    }
+    if (y->exl3_q.bits == y->exl3_k.bits && y->exl3_q.bits == y->exl3_v.bits &&
+        y->exl3_q.half_bit == y->exl3_k.half_bit && y->exl3_q.half_bit == y->exl3_v.half_bit &&
+        y->exl3_q.cb == y->exl3_k.cb && y->exl3_q.cb == y->exl3_v.cb) {
+        const size_t xh_step = (size_t)f->n * HIDDEN;
+        uint16_t *xh0 = s->x16;
+        uint16_t *xh1 = xh0 + xh_step;
+        uint16_t *xh2 = xh1 + xh_step;
+        const struct rf_exl3_had_seg hsegs[3] = {
+            {.x_f32 = s->mixed, .x_stride = HIDDEN, .suh = y->exl3_q.suh, .xh = xh0},
+            {.x_f32 = s->mixed, .x_stride = HIDDEN, .suh = y->exl3_k.suh, .xh = xh1},
+            {.x_f32 = s->mixed, .x_stride = HIDDEN, .suh = y->exl3_v.suh, .xh = xh2},
+        };
+        const struct rf_exl3_linear_seg lsegs[3] = {
+            {.w = &y->exl3_q, .xh = xh0, .y = s->q_full, .y_stride = 0},
+            {.w = &y->exl3_k, .xh = xh1, .y = s->k, .y_stride = 0},
+            {.w = &y->exl3_v, .xh = xh2, .y = s->v, .y_stride = 0},
+        };
+        const bool inv = (f->o.drafter || f->o.rewind) && f->n <= BATCH;
+        LAUNCH(f, rf_exl3_had128_in_multi(hsegs, 3, HIDDEN, f->n, f->stream));
+        LAUNCH(f, rf_exl3_linear_segments(lsegs, 3, f->n, inv, nullptr, f->stream));
+        return;
+    }
+    exl3_linear_run(f, &y->exl3_q, s->mixed, s->q_full, 0);
+    exl3_linear_run(f, &y->exl3_k, s->mixed, s->k, 0);
+    exl3_linear_run(f, &y->exl3_v, s->mixed, s->v, 0);
+}
+
+static void index_pool_slot(struct rf_qwen4_forward *f, const struct rf_qwen4_layer *y, int il,
+                            uint32_t off, uint32_t nb)
+{
+    struct scratch *s = &f->s;
+    LAUNCH(f, rf_to_f16(s->idx_k + (size_t)off * IDX_DIM, IDX_DIM, nb, IDX_DIM,
+                        f->sq->idx_raw[il] + (size_t)f->sq->pos * IDX_DIM, IDX_DIM, f->stream));
+    const uint32_t first = f->sq->pos / RF_QWEN4_KPOOL;
+    const uint32_t blocks = (f->sq->pos + nb) / RF_QWEN4_KPOOL - first;
+    if (blocks == 0) {
+        return;
+    }
+    LAUNCH(f, rf_qwen4_pool_mean(f->sq->idx_raw[il], IDX_DIM, first, blocks, s->pooled, f->stream));
+    LAUNCH(f, rf_qwen4_norm(&(struct rf_qwen4_norm_args){.x = s->pooled,
+                                                         .x_token = IDX_DIM,
+                                                         .weight = y->index_k_norm,
+                                                         .y = s->pooled,
+                                                         .y_token = IDX_DIM,
+                                                         .rows = 1,
+                                                         .tokens = blocks,
+                                                         .n = IDX_DIM,
+                                                         .eps = f->m->rms_eps,
+                                                         .post = 1.0f},
+                            f->stream));
+    if (f->sq->has_mrope) {
+        struct rf_qwen4_mpos pool_host[BATCH / RF_QWEN4_KPOOL + 2];
+        for (uint32_t pb = 0; pb < blocks; pb++) {
+            pool_host[pb] = f->sq->slot_mpos[(size_t)(first + pb) * RF_QWEN4_KPOOL];
+        }
+        LAUNCH(f, hipMemcpy(s->pool_mpos, pool_host, (size_t)blocks * sizeof *pool_host,
+                            hipMemcpyHostToDevice));
+        LAUNCH(f, rf_qwen4_mrope(s->pooled, 1, IDX_DIM, RF_QWEN4_ROPE_DIMS, s->pool_mpos,
+                                 f->m->mrope_sections[1], f->m->mrope_sections[2], blocks,
+                                 f->m->rope_base, f->stream));
+    } else {
+        LAUNCH(f, rf_qwen4_rope(s->pooled, 1, IDX_DIM, RF_QWEN4_ROPE_DIMS, first * RF_QWEN4_KPOOL,
+                                RF_QWEN4_KPOOL, blocks, f->m->rope_base, f->stream));
+    }
+    LAUNCH(f, rf_to_f16(s->pooled, IDX_DIM, blocks, IDX_DIM,
+                        f->sq->idx_pooled[il] + (size_t)first * IDX_DIM, IDX_DIM, f->stream));
+}
+
+static void attend_qwen4_slot(struct rf_qwen4_forward *f, const struct rf_qwen4_layer *y, int il,
+                              uint32_t off, uint32_t nb)
+{
+    struct scratch *s = &f->s;
+    const uint32_t dim = RF_QWEN4_HEAD_DIM;
+    index_pool_slot(f, y, il, off, nb);
+
+    const uint32_t *visible = nullptr;
+    if ((f->sq->pos + nb) / RF_QWEN4_KPOOL > TOP_POOLS) {
+        LAUNCH(f, rf_qwen4_rope(s->idx_q + (size_t)off * IDX_Q, RF_QWEN4_INDEXER_HEADS, IDX_DIM,
+                                RF_QWEN4_ROPE_DIMS, f->sq->rope_pos, 1, nb, f->m->rope_base,
+                                f->stream));
+        const struct rf_qwen4_index_args iargs = {.q = s->idx_q + (size_t)off * IDX_Q,
+                                                  .keys = f->sq->idx_pooled[il],
+                                                  .heads = RF_QWEN4_INDEXER_HEADS,
+                                                  .dim = IDX_DIM,
+                                                  .pos = f->sq->pos,
+                                                  .tokens = nb,
+                                                  .weight = 1.0f / sqrtf((float)IDX_DIM),
+                                                  .score = s->idx_score,
+                                                  .score_stride = f->pools};
+        LAUNCH(f, rf_qwen4_index_score(&iargs, f->stream));
+        if (s->pick != nullptr && s->visible != nullptr) {
+            LAUNCH(f, rf_qwen4_index_select(s->idx_score, f->sq->pos, nb, TOP_POOLS, f->pools,
+                                            s->pick, s->visible, VISIBLE, f->stream));
+            visible = s->visible;
+        }
+    }
+
+    const size_t row = (size_t)f->sq->pos * KV_WIDTH;
+    const struct rf_qwen4_attention_prep_args prep = {.q_full =
+                                                          s->q_full + (size_t)off * 2 * Q_WIDTH,
+                                                      .q_stride = (size_t)2 * dim,
+                                                      .q_token = (size_t)2 * Q_WIDTH,
+                                                      .q_norm = y->q_norm,
+                                                      .q = s->q + (size_t)off * Q_WIDTH,
+                                                      .k = s->k + (size_t)off * KV_WIDTH,
+                                                      .k_norm = y->k_norm,
+                                                      .v = s->v + (size_t)off * KV_WIDTH,
+                                                      .k_cache = f->sq->k_cache[il] + row,
+                                                      .v_cache = f->sq->v_cache[il] + row,
+                                                      .heads = RF_QWEN4_HEADS,
+                                                      .kv_heads = RF_QWEN4_KV_HEADS,
+                                                      .dim = dim,
+                                                      .rope_dims = RF_QWEN4_ROPE_DIMS,
+                                                      .pos = f->sq->rope_pos,
+                                                      .mpos = nullptr,
+                                                      .mrope_sec_y = f->m->mrope_sections[1],
+                                                      .mrope_sec_x = f->m->mrope_sections[2],
+                                                      .tokens = nb,
+                                                      .eps = f->m->rms_eps,
+                                                      .rope_base = f->m->rope_base};
+    LAUNCH(f, rf_qwen4_attention_prep(&prep, f->stream));
+
+    const struct rf_qwen4_attention_args aargs = {.q = s->q + (size_t)off * Q_WIDTH,
+                                                  .k_cache = f->sq->k_cache[il],
+                                                  .v_cache = f->sq->v_cache[il],
+                                                  .heads = RF_QWEN4_HEADS,
+                                                  .kv_heads = RF_QWEN4_KV_HEADS,
+                                                  .head_dim = dim,
+                                                  .n_kv = f->sq->pos + 1,
+                                                  .tokens = nb,
+                                                  .scale = 1.0f / sqrtf((float)dim),
+                                                  .visible = visible,
+                                                  .visible_stride = VISIBLE,
+                                                  .partial = s->attn_spans,
+                                                  .out = s->attn + (size_t)off * Q_WIDTH,
+                                                  .gate =
+                                                      s->q_full + (size_t)off * 2 * Q_WIDTH + dim,
+                                                  .gate_stride = (size_t)2 * dim,
+                                                  .gate_token = (size_t)2 * Q_WIDTH};
+    LAUNCH(f, rf_qwen4_attention(&aargs, f->stream));
+}
+
+static void attention_step_batch(struct rf_qwen4_forward *f, int il,
+                                 const struct rf_qwen4_batch_slot *slots, const uint32_t *offs,
+                                 uint32_t n_slots)
+{
+    const struct rf_qwen4_layer *y = &f->m->layers[il];
+    struct scratch *s = &f->s;
+    bool any_selecting = false;
+    for (uint32_t b = 0; b < n_slots; b++) {
+        if ((f->seqs[slots[b].seq].pos + slots[b].n) / RF_QWEN4_KPOOL > TOP_POOLS) {
+            any_selecting = true;
+        }
+    }
+    if (y->exl3_index_qk.trellis != nullptr) {
+        exl3_linear_run(f, &y->exl3_index_qk, s->mixed, s->idx_qk, 0);
+        const size_t qk_pitch = (size_t)(IDX_Q + IDX_DIM) * sizeof(float);
+        LAUNCH(f,
+               hipMemcpy2DAsync(s->idx_k, IDX_DIM * sizeof(float), s->idx_qk + IDX_Q, qk_pitch,
+                                IDX_DIM * sizeof(float), f->n, hipMemcpyDeviceToDevice, f->stream));
+        if (any_selecting) {
+            LAUNCH(f, hipMemcpy2DAsync(s->idx_q, IDX_Q * sizeof(float), s->idx_qk, qk_pitch,
+                                       IDX_Q * sizeof(float), f->n, hipMemcpyDeviceToDevice,
+                                       f->stream));
+        }
+    } else {
+        product(f, &y->index_k, s->mixed, s->idx_k);
+        if (any_selecting) {
+            product(f, &y->index_q, s->mixed, s->idx_q);
+        }
+    }
+    if (any_selecting) {
+        head_norm(f, s->idx_q, y->index_q_norm, RF_QWEN4_INDEXER_HEADS, IDX_DIM, s->idx_q);
+    }
+
+    attention_qkv_proj(f, y);
+    for (uint32_t b = 0; b < n_slots; b++) {
+        f->sq = &f->seqs[slots[b].seq];
+        attend_qwen4_slot(f, y, il, offs[b], slots[b].n);
+    }
+    f->sq = &f->seqs[slots[0].seq];
+    if (y->exl3_o.trellis != nullptr) {
+        exl3_linear_run(f, &y->exl3_o, s->attn, s->block, 0);
+    } else {
+        product(f, &y->o, s->attn, s->block);
+    }
+}
+
+static bool validate_qwen4_step_batch(const struct rf_qwen4_forward *f,
+                                      const struct rf_qwen4_batch_slot *slots, uint32_t n_slots,
+                                      int32_t *all_tokens, uint32_t *offs, uint32_t *total_out,
+                                      bool *any_logits, bool *any_argmax)
+{
+    uint32_t total = 0;
+    for (uint32_t b = 0; b < n_slots; b++) {
+        if (slots[b].seq >= f->n_seqs || slots[b].tokens == nullptr || slots[b].n == 0 ||
+            slots[b].n > BATCH - total) {
+            return false;
+        }
+        for (uint32_t j = 0; j < b; j++) {
+            if (slots[j].seq == slots[b].seq) {
+                return false;
+            }
+        }
+        const struct sequence *q = &f->seqs[slots[b].seq];
+        if (!q->ok || slots[b].n > f->o.max_context - q->pos) {
+            return false;
+        }
+        for (uint32_t i = 0; i < slots[b].n; i++) {
+            if (slots[b].tokens[i] < 0 || slots[b].tokens[i] >= RF_QWEN4_VOCAB) {
+                return false;
+            }
+            all_tokens[total + i] = slots[b].tokens[i];
+        }
+        offs[b] = total;
+        total += slots[b].n;
+        *any_logits = *any_logits || slots[b].logits != nullptr;
+        *any_argmax = *any_argmax || slots[b].argmax != nullptr;
+    }
+    *total_out = total;
+    return true;
+}
+
+static bool prepare_qwen4_step_batch(struct rf_qwen4_forward *f,
+                                     const struct rf_qwen4_batch_slot *slots, uint32_t n_slots,
+                                     bool mtp)
+{
+    for (uint32_t b = 0; b < n_slots; b++) {
+        f->sq = &f->seqs[slots[b].seq];
+        if (!rf_qwen4_ensure_kv(f, f->sq->pos + slots[b].n)) {
+            return false;
+        }
+        if (mtp && f->sq->mpos < f->sq->pos &&
+            f->sq->pos - f->sq->mpos + slots[b].n > RF_QWEN4_CATCH_UP) {
+            catch_up(f);
+            if (!f->sq->ok) {
+                return false;
+            }
+        }
+        memcpy(f->sq->tokens + f->sq->pos, slots[b].tokens, slots[b].n * sizeof(int32_t));
+        for (uint32_t t = 0; t < slots[b].n; t++) {
+            const uint32_t rp = f->sq->rope_pos + t;
+            f->sq->slot_mpos[f->sq->pos + t] = (struct rf_qwen4_mpos){rp, rp, rp};
+        }
+    }
+    return true;
+}
+
+static void output_qwen4_step_batch(struct rf_qwen4_forward *f,
+                                    const struct rf_qwen4_batch_slot *slots, const uint32_t *offs,
+                                    uint32_t n_slots, uint32_t total, bool any_logits,
+                                    bool any_argmax)
+{
+    const struct rf_qwen4_model *m = f->m;
+    struct scratch *s = &f->s;
+    hc_mix(f, &m->hc_head, -1, 0, nullptr);
+    if (!any_logits && !any_argmax) {
+        return;
+    }
+    const bool screen_ok = m->has_screen && !f->o.llama_rounding && f->o.trace == nullptr &&
+                           total <= BATCH && s->screen_scratch != nullptr;
+    const bool use_screen =
+        screen_ok && ((!any_logits && any_argmax) || (any_logits && isfinite(f->screen_margin)));
+    if (use_screen) {
+        const struct rf_lm_screen_args args = {
+            .type = m->output.type,
+            .weights = m->output.data,
+            .screen = &m->screen,
+            .x = s->mixed,
+            .tokens = total,
+            .margin = !any_logits ? 0.0f : f->screen_margin,
+            .softcap = 0.0f,
+            .logits_stride = RF_QWEN4_VOCAB,
+            .scratch = s->screen_scratch,
+            .logits = s->out_logits,
+        };
+        LAUNCH(f, rf_lm_screen_head(&args, f->stream));
+    } else {
+        product(f, &m->output, s->mixed, s->out_logits);
+    }
+    if (any_argmax) {
+        LAUNCH(f, rf_argmax_rows(s->out_logits, total, RF_QWEN4_VOCAB, RF_QWEN4_VOCAB, s->argmax,
+                                 f->stream));
+    }
+    for (uint32_t b = 0; b < n_slots; b++) {
+        if (slots[b].logits != nullptr) {
+            LAUNCH(f,
+                   hipMemcpyAsync(slots[b].logits, s->out_logits + (size_t)offs[b] * RF_QWEN4_VOCAB,
+                                  (size_t)slots[b].n * RF_QWEN4_VOCAB * sizeof(float),
+                                  hipMemcpyDeviceToHost, f->stream));
+        }
+        if (slots[b].argmax != nullptr) {
+            LAUNCH(f, hipMemcpyAsync(slots[b].argmax, s->argmax + offs[b],
+                                     (size_t)slots[b].n * sizeof(int32_t), hipMemcpyDeviceToHost,
+                                     f->stream));
+        }
+    }
+}
+
+static void finish_qwen4_step_batch_drafter(struct rf_qwen4_forward *f,
+                                            const struct rf_qwen4_batch_slot *slots,
+                                            const uint32_t *offs, uint32_t n_slots, bool mtp,
+                                            bool dflash)
+{
+    if (mtp) {
+        flush_post(f);
+        for (uint32_t b = 0; b < n_slots; b++) {
+            struct sequence *q = &f->seqs[slots[b].seq];
+            const size_t row = q->pos + 1 - q->mpos;
+            if (row + slots[b].n > PREFILL + 1) {
+                q->ok = false;
+            } else {
+                LAUNCH(f,
+                       hipMemcpyAsync(q->h_rows + row * WIDTH, f->s.res + (size_t)offs[b] * WIDTH,
+                                      (size_t)slots[b].n * WIDTH * sizeof(float),
+                                      hipMemcpyDeviceToDevice, f->stream));
+            }
+        }
+    }
+    if (dflash) {
+        rf_qwen4_dflash_inject_batch(f, slots, offs, n_slots);
+    }
+}
+
+static void run_layers_qwen4_step_batch(struct rf_qwen4_forward *f,
+                                        const struct rf_qwen4_batch_slot *slots,
+                                        const uint32_t *offs, uint32_t n_slots, bool dflash)
+{
+    const struct rf_qwen4_model *m = f->m;
+    struct scratch *s = &f->s;
+    for (int il = 0; il < RF_QWEN4_LAYERS && f->sq->ok; il++) {
+        if (il == RF_QWEN4_PLE_LAYER) {
+            ple_step_batch(f, il, slots, offs, n_slots);
+        }
+        hc_mix(f, &m->layers[il].hc_attn, il, 0, s->inject_attn);
+        if (dflash) {
+            rf_qwen4_dflash_feature(f, il);
+        }
+        if (m->layers[il].attention) {
+            attention_step_batch(f, il, slots, offs, n_slots);
+        } else {
+            deltanet_step_batch(f, il, slots, offs, n_slots);
+        }
+        hc_post(f, s->inject_attn, "hc_combine", il, 0);
+        hc_mix(f, &m->layers[il].hc_ffn, il, 1, s->inject_ffn);
+        moe(f, il);
+        hc_post(f, s->inject_ffn, "l_last", il, 0);
+    }
+}
+
+bool rf_qwen4_forward_step_batch(struct rf_qwen4_forward *f,
+                                 const struct rf_qwen4_batch_slot *slots, uint32_t n_slots)
+{
+    if (f == nullptr || slots == nullptr || n_slots == 0 || n_slots > BATCH) {
+        return false;
+    }
+    struct sequence *const prev_sq = f->sq;
+    if (n_slots == 1) {
+        if (slots[0].seq >= f->n_seqs) {
+            return false;
+        }
+        f->sq = &f->seqs[slots[0].seq];
+        const bool ok = rf_qwen4_forward_batch(f, slots[0].tokens, slots[0].n, slots[0].logits,
+                                               slots[0].argmax);
+        f->sq = prev_sq;
+        return ok;
+    }
+
+    int32_t all_tokens[BATCH] = {0};
+    uint32_t offs[BATCH];
+    uint32_t total = 0;
+    bool any_logits = false;
+    bool any_argmax = false;
+    const bool mtp = mtp_drafts(f);
+    const bool dflash = dflash_drafts(f);
+    if (!validate_qwen4_step_batch(f, slots, n_slots, all_tokens, offs, &total, &any_logits,
+                                   &any_argmax) ||
+        !prepare_qwen4_step_batch(f, slots, n_slots, mtp)) {
+        f->sq = prev_sq;
+        return false;
+    }
+
+    f->sq = &f->seqs[slots[0].seq];
+    f->n = total;
+    f->post_inject = nullptr;
+    embed(f, all_tokens, total);
+    run_layers_qwen4_step_batch(f, slots, offs, n_slots, dflash);
+    finish_qwen4_step_batch_drafter(f, slots, offs, n_slots, mtp, dflash);
+    output_qwen4_step_batch(f, slots, offs, n_slots, total, any_logits, any_argmax);
+
+    LAUNCH(f, hipStreamSynchronize(f->stream));
+    bool all_ok = true;
+    for (uint32_t b = 0; b < n_slots; b++) {
+        all_ok = all_ok && f->seqs[slots[b].seq].ok;
+    }
+    for (uint32_t b = 0; b < n_slots; b++) {
+        struct sequence *q = &f->seqs[slots[b].seq];
+        if (all_ok) {
+            q->rewindable = slots[b].n < f->slots;
+            q->last_pos = q->pos;
+            q->last_rope_pos = q->rope_pos;
+            q->last_slot = q->slot;
+            q->last_n = slots[b].n;
+            q->pos += slots[b].n;
+            q->rope_pos += slots[b].n;
+            q->slot = (q->slot + slots[b].n) % f->slots;
+        } else {
+            q->ok = false;
+        }
+    }
+    f->sq = prev_sq;
+    return all_ok;
+}
+
 bool rf_qwen4_forward_prefill(struct rf_qwen4_forward *f, const int32_t *tokens, uint32_t n,
                               float *logits, int32_t *argmax)
 {
