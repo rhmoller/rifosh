@@ -1,6 +1,6 @@
 # Progress
 
-Last updated 2026-12-30.
+Last updated 2027-01-01.
 
 ## Goal
 
@@ -1033,6 +1033,24 @@ launches a token), is kept in [the entry](2026-12-11-architecture-leftovers.md#4
   - **Qwen4 Q4_K_M**: plain `66.3 → 97.9 → 119.4 tok/s (1.80×)`, MTP `91.4 → 118.5 → 132.7
     tok/s (1.45×)`; sidecar `0.50s` / `0.38s`.
   [Entry](2026-12-30-continuous-batching.md).
+- **Long-context NemoChonk DSA, sparse LM-head return, and async NVMe KV saves**
+  (`src/rf_kvcache.c`, `src/rf_server_cache.c`, `src/rf_server_sched.c`, `src/rf_sample.c`,
+  `src/kernels/nemochonk_attention.hip`, `src/kernels/nemochonk_screen.hip`,
+  `src/rf_nemochonk_forward.c`):
+  - *Non-blocking NVMe KV saves*: two-phase host-RAM capture + background writer thread,
+    emitting `[DONE]` before saving, raising periodic checkpoint delta `256 → 8192` tokens,
+    and selective `kvwrite_drain_longer` so hot-RAM turns never stall (`0.0–0.1 ms` post-token
+    tail at 97K ctx, down from `1.55–4.14 s` in Dec 29–31 logs).
+  - *Split-FP16 WMMA DSA indexer + per-row INT8 `idx_k` cache + 2-level parallel radix select +
+    MTP draft key reuse*: `idx_k` shrunk `256 → 132 B/pos` (`1.94×`, `test_nemochonk_dsa`
+    exact tokens & `KL = 3.53e-7`); `bench_nemochonk` `dsa_96k_t4` **`3377.6 → 1968.5 us`**
+    (`1.72×`), `dsa_96k_t1` **`1662.3 → 1362.0 us`** (`1.22×`), `dsa_pref_96k`
+    **`126.1 → 117.4 ms`**; 8-layer 196K `T=4..7` DSA **`2.47×–2.75×`** (`-4.90` to `-7.47
+    ms/pass`).
+  - *Sparse-survivor LM-head return*: ~9.2 KiB inline D2H + `rf_sample*_sparse` eliminates
+    1–5.24 MB full-vocab D2H/CPU scans on `min_p` turns (`96.1 tok/s` sampled vs `96.3 tok/s`
+    greedy at 1.5K; `85.7–98.0 tok/s`, `22.4–24.9 ms/rd` at 97K ctx; 96K prefill `1,265 tok/s`).
+  [Entry](2027-01-01-long-context-and-async-kv.md).
 
 ## Next
 
