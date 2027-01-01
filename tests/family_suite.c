@@ -578,6 +578,122 @@ static void remove_temp_kv_dir(const char *dir)
     (void)rmdir(dir);
 }
 
+/* Shared-prefix KV slab invariant: cloning past the slab alignment (64+ tokens) shares the
+ * immutable prefix slab across slots while allowing independent divergence, restore below
+ * prefix_len, and split-slab NVMe state persistence. */
+RF_TEST(a_long_clone_shares_prefix_and_diverges_independently)
+{
+    struct rf_engine *e = engine();
+    if (!e->snapshots || e->sequences < 2) {
+        return;
+    }
+    enum : uint32_t {
+        HEAD = 40,
+        LONG_P = 96,
+        TAIL = 5,
+        DIV = 6
+    };
+    int32_t long_p[LONG_P] = {0};
+    for (uint32_t i = 0; i < LONG_P; i++) {
+        long_p[i] = prompt[i % n_prompt];
+    }
+
+    /* Reference uncloned sequence: long_p[0..96) + long_p[0..5) + long_p[20..26). */
+    must(rf_engine_use(e, 0), "use 0");
+    must(rf_engine_reset(e), "reset 0");
+    int32_t next_96 = -1;
+    must(rf_engine_prefill(e, long_p, LONG_P, nullptr, &next_96), "ref prefill");
+    int32_t dummy = -1;
+    for (uint32_t i = 0; i < TAIL; i++) {
+        must(rf_engine_step(e, long_p[i], nullptr, &dummy), "ref tail");
+    }
+    int32_t want0[DIV] = {0};
+    for (uint32_t i = 0; i < DIV; i++) {
+        must(rf_engine_step(e, long_p[20 + i], nullptr, &want0[i]), "ref div0");
+    }
+
+    /* Now build shared prefix on seq 0 (with a snapshot at HEAD < 64) and clone to seq 1 at 101. */
+    must(rf_engine_reset(e), "reset 0");
+    must(rf_engine_prefill(e, long_p, HEAD, nullptr, &dummy), "head prefill");
+    must(rf_engine_save(e, RF_SNAPSHOT_HEAD), "save head");
+    int32_t got_96 = -1;
+    must(rf_engine_prefill(e, long_p + HEAD, LONG_P - HEAD, nullptr, &got_96), "rest prefill");
+    RF_CHECK_INT_EQ(got_96, next_96);
+    for (uint32_t i = 0; i < TAIL; i++) {
+        must(rf_engine_step(e, long_p[i], nullptr, &dummy), "seq0 tail");
+    }
+    must(rf_engine_use(e, 1), "use 1");
+    must(rf_engine_clone(e, 0), "clone long");
+    RF_CHECK_UINT_EQ(rf_engine_position(e), LONG_P + TAIL);
+
+    /* Diverge seq 1 independently. */
+    int32_t s1_last = -1;
+    for (uint32_t i = 0; i < DIV; i++) {
+        must(rf_engine_step(e, long_p[10 + i], nullptr, &s1_last), "seq1 div");
+    }
+    int32_t s1_after = -1;
+    must(rf_engine_step(e, s1_last, nullptr, &s1_after), "seq1 after");
+
+    /* Restore seq 1 to HEAD (below prefix_len) and verify exact prefill parity. */
+    must(rf_engine_restore(e, RF_SNAPSHOT_HEAD), "restore below prefix");
+    RF_CHECK_UINT_EQ(rf_engine_position(e), HEAD);
+    int32_t got_96_again = -1;
+    must(rf_engine_prefill(e, long_p + HEAD, LONG_P - HEAD, nullptr, &got_96_again),
+         "re-prefill after trim");
+    RF_CHECK_INT_EQ(got_96_again, next_96);
+
+    /* Verify seq 0 was untouched by seq 1's divergence and trim. */
+    must(rf_engine_use(e, 0), "use 0");
+    RF_CHECK_UINT_EQ(rf_engine_position(e), LONG_P + TAIL);
+    for (uint32_t i = 0; i < DIV; i++) {
+        int32_t got = -1;
+        must(rf_engine_step(e, long_p[20 + i], nullptr, &got), "seq0 div");
+        RF_CHECK_INT_EQ(got, want0[i]);
+    }
+    if (e->state_io) {
+        /* Save seq 0 while it still holds a shared prefix slab, reset, reload, and verify. */
+        char dir[256];
+        (void)snprintf(dir, sizeof dir, "/tmp/rifosh-suite-pfx-XXXXXX");
+        RF_REQUIRE(mkdtemp(dir) != nullptr);
+        const uint32_t saved_pos = rf_engine_position(e);
+        int32_t full_seq[LONG_P + TAIL + DIV + 1];
+        memcpy(full_seq, long_p, sizeof long_p);
+        for (uint32_t i = 0; i < TAIL; i++) {
+            full_seq[LONG_P + i] = long_p[i];
+        }
+        for (uint32_t i = 0; i < DIV; i++) {
+            full_seq[LONG_P + TAIL + i] = long_p[20 + i];
+        }
+        full_seq[saved_pos] = want0[DIV - 1];
+        uint8_t fp[RF_SHA256_BYTES];
+        rf_kvcache_fingerprint(e->architecture, suite_family.model(),
+                               suite_family.draft != nullptr ? suite_family.draft() : nullptr,
+                               false, 0, false, fp);
+        uint64_t written = 0;
+        const bool saved_ok = rf_kvcache_save(dir, 0, fp, full_seq, saved_pos, nullptr, 0,
+                                              suite_save_cb, e, &written);
+        RF_CHECK(saved_ok && written > 0);
+        int32_t expect_next = -1;
+        must(rf_engine_step(e, want0[DIV - 1], nullptr, &expect_next), "expect next");
+        must(rf_engine_reset(e), "reset before load");
+        uint32_t restored = 0;
+        const bool loaded_ok = rf_kvcache_restore_best(dir, fp, full_seq, saved_pos + 1, nullptr, 0,
+                                                       1, suite_load_cb, e, &restored);
+        RF_CHECK(loaded_ok && restored == saved_pos);
+        if (loaded_ok && restored == saved_pos) {
+            int32_t loaded_next = -1;
+            must(rf_engine_step(e, want0[DIV - 1], nullptr, &loaded_next), "loaded next");
+            RF_CHECK_INT_EQ(loaded_next, expect_next);
+        }
+        remove_temp_kv_dir(dir);
+    }
+
+    must(rf_engine_reset(e), "reset 0");
+    must(rf_engine_use(e, 1), "use 1");
+    must(rf_engine_reset(e), "reset 1");
+    must(rf_engine_use(e, 0), "use 0");
+}
+
 /* NVMe state persistence: saving mid-sequence, resetting, and restoring reproduces exact plain
  * and (when present) drafted continuation tokens. */
 RF_TEST(state_io_roundtrip_gives_the_same_tokens)

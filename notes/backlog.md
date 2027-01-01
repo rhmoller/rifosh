@@ -153,23 +153,16 @@ Marks: **not tried**; **bounded** (measured, the most it can give is known, not 
 
 All but the last from [DFlash2](2026-12-10-dflash2.md#open-questions-and-next-steps).
 
-## Qwen4: the KV cache (f16, as llama.cpp's)
+## Qwen4: the KV cache (packed INT4 K/V + INT8 QSA pooled keys)
 
-- **A smaller cache, as vLLM's recipe has it.** Qwen trained the model with an NVFP4 K/V
-  cache (quantization-aware), and vLLM keeps the QSA indexer's cache in FP8
-  (`--kv-cache-dtype nvfp4`, `--attention-config.indexer_kv_dtype fp8`). Ours, by arithmetic,
-  not measured: K/V 20 KiB a token in f16, 5.6 in NVFP4 (4.5 bits a value); the indexer's
-  raw and pooled keys 3.1 KiB, 1.6 in FP8. A slot at 1M is ~23 GiB, ~7 so. A gain in memory
-  (1M context, more slots in `rifosh serve`); for speed it is small: attention reads at most
-  2051 positions, ~41 MB a token of ~2.7 GB, so NVFP4 K/V saves ~0.12 ms (guess). The
-  indexer reads every pooled key, ~84 MB a token at 128K, ~670 MB at 1M: there FP8 is the
-  half that pays (guess). Open: the format (the recipe and the model card give no block
-  size or scales; vLLM's NVFP4 is E2M1 with an E4M3 scale per 16 and an f32 scale per
-  tensor), and whether the checkpoint has learned K/V scales that the GGUF drops.
-  rf_quant.c decodes NVFP4 already (Inkling's requants). It would be opt-in, measured as
-  two-tier KV was (KLD and top-1 against f16); the golden tests stay on f16. **Not tried.**
-  ([vLLM recipe](https://recipes.vllm.ai/Qwen/Qwen4-35B-A3B), read 2026-12-12;
-  [two-tier](2026-12-04-two-tier-kv.md))
+- ~~**A smaller cache, as vLLM's recipe has it.**~~ **Done** (2027-01-01,
+  [entry](2027-01-01-kv-quant-shared-slabs-and-sparse-wmma.md)): packed per-32 symmetric INT4
+  K/V (`288 B/layer/tok`, `3.56×` smaller than F16; `attn_2k` `390.1 → 248.6 µs`, `1.57×`;
+  `attn_2k_t4` `1040.7 → 816.0 µs`, `-21.6%`), per-row symmetric INT8 QSA pooled keys
+  (`132 B/block`, `1.94×` smaller; `qsa_96k` `600.4 → 152.0 µs`, `3.95×` at `213.5 GB/s`;
+  `qsa_96k_t4` `900.7 → 351.8 µs`, `2.56×`), and refcounted zero-copy `qwen4_kv_slab`
+  shared-prefix slots (`3.18 → 1.16 GiB`/128K slot w/ MTP, `2.74×` smaller; exact F16 fallback
+  under `llama_rounding || kv_f16`).
 
 ## Server
 
@@ -285,10 +278,12 @@ The plan is [2026-12-17](2026-12-17-nemochonk-nano-plan.md); what is done, in
   context, a prompt that long 476 tok/s, 4 GiB of scores' scratch at 131072. A split over
   positions for decode, a flash kernel for prefill: 29.5 tok/s and 845 there, 30.2 tok/s at
   16384. **Done** ([attention](2026-12-18-nemochonk-attention.md)).
-- **Decode attention reads K and V at ~100 GB/s** (1.3 ms of a 33 ms token at 16384
-  positions; 0.6 at 220 GB/s): q holds 128 of its 212 VGPRs, and more loads in flight
-  spilled. q in LDS, or the matrix instructions with q as two f16s. **Not tried.**
-  ([attention](2026-12-18-nemochonk-attention.md#open))
+- ~~**Decode attention reads K and V at ~100 GB/s**~~: **Done** (2027-01-01,
+  [entry](2027-01-01-kv-quant-shared-slabs-and-sparse-wmma.md)): 4-wave D-split WMMA LDS-Q
+  decode/batch kernel (`rf_nemochonk_attention_wmma`) + packed per-32 symmetric INT4 K/V
+  (`144 B/row`, `3.56×` smaller K/V, `0` scratch, 0-ULP batch-invariant) cut `attention_16k`
+  `1337.6 → 1002.1 µs` (F16) / **`575.4 µs`** (Q4, `2.32×`), `sp2k` `189.8 → 132.1 / 133.7 µs`
+  (`1.44× / 1.42×`), and `dsa_96k_t4` `1962.8 → 1599.0 µs` (`-18.5%`).
 - **Decode at short context**, where its ~5.5 GB of weights take ~25 ms at 220 GB/s: the
   streams' reads with their norms, and GDP's and MQA's products of one input, each in one
   launch: 1037 launches a token to 732, 31.4-31.8 ms to 29.8. **Done**
@@ -366,9 +361,11 @@ gaps when serving local coding agents:
   share the immutable system prompt, tool declarations, and common repo prefix across slots in
   RAM instead of duplicating 10–30K tokens per `--slots` entry (checkpointing recurrent
   conv/DeltaNet states at turn boundaries, which snapshots already support). **Done for Muse
-  Glimmer 1.5** via refcounted zero-copy `muse_kv_slab` shared-prefix Global KV + `base_slot`
-  BPE adoption across all families ([entry](2026-12-26-muse-perf-and-serving.md)); generalizing
-  shared-prefix KV slabs to Qwen4/Inkling/NemoChonk remains open.
+  Glimmer 1.5, NemoChonk, and Qwen4** via refcounted zero-copy shared-prefix KV slabs
+  (`muse_kv_slab`, `nemochonk_kv_slab`, `qwen4_kv_slab`) + `base_slot` BPE adoption across all
+  families ([Muse](2026-12-26-muse-perf-and-serving.md),
+  [NemoChonk & Qwen4](2027-01-01-kv-quant-shared-slabs-and-sparse-wmma.md)); generalizing
+  shared-prefix KV slabs to Inkling remains open.
 - **Prefix-cache diagnostics and `cached_tokens` reporting**: **Done**
   ([entry](2026-12-20-coding-agent-serving.md)): divergence offset + escaped token snippets
   logged on snapshot restore/miss; Inkling reply-boundary snapshot fixed.

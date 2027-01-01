@@ -1088,26 +1088,42 @@ launches a token), is kept in [the entry](2026-12-11-architecture-leftovers.md#4
     (`+60` mutants killed to `72.1%` across sparse/rejection/top-K draft paths, baseline
     refreshed in `tests/surviving_mutants.txt`), and synced `backlog.md`, `progress.md`, and
     `docs/architecture.md`.
+- **Packed Q4 KV cache, INT8 QSA indexer, zero-copy shared-prefix slabs, and NemoChonk 4-wave
+  WMMA decode attention** (`src/kernels/nemochonk_attention.hip`, `src/rf_nemochonk_forward.c`,
+  `src/kernels/qwen4_attention.hip`, `src/kernels/qwen4_prefill.hip`, `src/rf_qwen4_state.c`,
+  `src/rf_qwen4_forward.c`, `src/rf_qwen4_forward_dflash.c`, `tests/family_suite.c`):
+  - *NemoChonk 4-wave D-split WMMA decode/batch attention (`rf_nemochonk_attention_wmma`)*:
+    handles dense, sparse DSA, and dense tree in F16 and packed per-32 symmetric INT4 KV
+    (`144 B/row`, `3.56×` smaller K/V, `2.75×` smaller total KV + NVMe state: `1.27 → 0.46
+    GiB`/128K slot w/ MTP), 0-ULP batch-invariant, 0 scratch across all 1,316 kernels.
+    `bench_nemochonk`: `attention_16k` `1337.6 → 1002.1 µs` (F16) / **`575.4 µs`** (Q4,
+    `2.32×`); `sp2k` `189.8 → 132.1 / 133.7 µs` (`1.44× / 1.42×`); `dsa_96k_t4` `1962.8 →
+    1599.0 µs` (`-18.5%`). Exact greedy parity on golden + 2,282-tok DSA (`KL = 3.22e-7`). Also
+    fixed `mtp_pass` inheriting `f->exact_batch = true` during `catch_up` after 4K+ prefill.
+  - *Qwen4 packed per-32 INT4 K/V + per-row INT8 QSA pooled indexer*: `288 B/layer/tok` K/V
+    (`3.56×` smaller) + `132 B/block` INT8 QSA keys (`1.94×` smaller; `2.74×` smaller total KV
+    + NVMe state: `3.18 → 1.16 GiB`/128K slot w/ MTP). `bench_qwen4`: `attn_2k` `390.1 → 248.6
+    µs` (`1.57×`), `attn_2k_t4` `1040.7 → 816.0 µs` (`-21.6%`), `qsa_96k` `600.4 → 152.0 µs`
+    (`3.95×`, `213.5 GB/s`), `qsa_96k_t4` `900.7 → 351.8 µs` (`2.56×`). 32K `bench_engine`:
+    `64.8 tok/s` plain / `197.8 tok/s` MTP drafted (NemoChonk 32K: `57.7` plain / `148.2` MTP).
+  - *Refcounted zero-copy shared-prefix KV slabs (`nemochonk_kv_slab` 64-tok aligned,
+    `qwen4_kv_slab` 32-tok aligned)*: cloned slots share immutable prefix slabs with zero copy
+    and private tails (`4.4×` less RAM across 4 × 128K sessions sharing a 64K prefix), with
+    prefix trimming on snapshot restore and split-slab NVMe save/load. Exact F16 fallback
+    preserved under `llama_rounding || kv_f16`.
+    [Entry](2027-01-01-kv-quant-shared-slabs-and-sparse-wmma.md).
 
 ## Next
 
 What comes first. Everything else left open is in [backlog.md](backlog.md).
 
-1. **KV-cache quantization & shared-prefix slabs on MoE families (NemoChonk & Qwen4)**:
-   generalize Muse's packed symmetric INT4 Global KV (`3.56×` smaller, `KL = 0.00675`) and
-   refcounted zero-copy `muse_kv_slab` shared-prefix slots to NemoChonk MQA K/V and Qwen4
-   (QAT NVFP4 K/V + FP8 QSA indexer keys) so 2–4 concurrent 128K–256K coding-agent sessions
-   share one prefix in unified RAM and shrink NVMe cache blobs ~3×.
-2. **NemoChonk `attention_sparse` WMMA / LDS-Q kernel**: decode MQA attention still reads K/V
-   at ~100 GB/s (`1.3 ms` at 16K vs `0.6 ms` at bus speed) because `q` uses 128 VGPRs;
-   streaming `q` through LDS or split-FP16 WMMA at `T = 4..7` verify has not been tried.
-3. **Muse Glimmer 1.5 native Meta INT4 QAT safetensors**: peer Strix Halo engines reach
+1. **Muse Glimmer 1.5 native Meta INT4 QAT safetensors**: peer Strix Halo engines reach
    `775–794 tok/s` prefill (`+55%` vs `490` NVFP4 / `514` EXL3) at ~15 GB VRAM while matching
    Meta's DFlash-2 training distribution natively.
-4. **Qwen4 DFlash2 short-turn policy & decode bandwidth**: add a batch-cost draft cutoff and
+2. **Qwen4 DFlash2 short-turn policy & decode bandwidth**: add a batch-cost draft cutoff and
    Q4_K DFlash2 layers (`+9%` sampled) so DFlash2 beats MTP on short sampled agentic turns,
    and audit Qwen4's remaining ~2 ms/tok decode bandwidth gap.
-5. **Vision embedding persistence & Inkling two-tier KV auto-default**: persistent disk
+3. **Vision embedding persistence & Inkling two-tier KV auto-default**: persistent disk
    caching or tuning for repeated screenshot encodes (2.7% of Dec 29–31 session wall time),
    and validating Inkling's two-tier KV (`47.0 → 24.18 ms/tok` at 128K) on more texts to make
    it automatic past ~16K–32K context.
