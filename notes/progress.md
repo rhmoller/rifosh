@@ -1051,6 +1051,26 @@ launches a token), is kept in [the entry](2026-12-11-architecture-leftovers.md#4
     1–5.24 MB full-vocab D2H/CPU scans on `min_p` turns (`96.1 tok/s` sampled vs `96.3 tok/s`
     greedy at 1.5K; `85.7–98.0 tok/s`, `22.4–24.9 ms/rd` at 97K ctx; 96K prefill `1,265 tok/s`).
   [Entry](2027-01-01-long-context-and-async-kv.md).
+- **Commit gate speedup with zero coverage loss** (`CMakeLists.txt`, `CMakePresets.json`,
+  `tools/changed_tests.py`, `tools/check.sh`, `tests/test_server_toy.py`, `tests/model/golden.c`,
+  `tests/model/test_*_golden.c`, `tests/model/test_nemochonk_spec.c`, `tests/CMakeLists.txt`):
+  - Added `"muse"` to `FAMILIES` in `tools/changed_tests.py` and enabled
+    `-ffunction-sections -fdata-sections -Wl,--gc-sections` on non-coverage builds so edits to
+    shared core files (e.g. `rf_kvcache.c`) no longer invalidate untouched golden/spec/vision
+    ELF hashes (`30/106` selected on `rf_kvcache.c` edit, `12/106` on NemoChonk-only edit — 0
+    Inkling, 0 Qwen4, 0 Muse).
+  - Split `test_server_toy.connections` (`34.6 s`) into 5 parallel CTest groups and raised
+    CTest `jobs` `8 → 16`: `release` fast tests dropped **`35 s → 11.6 s`** (`3.0×`), CPU
+    sanitizer suites dropped **`35–38 s → 9–12 s`** (`3.2×`).
+  - Upgraded `tests/model/golden.c` to cache up to 4 dumps per process and merged 6 duplicate
+    multi-reload GPU model test binaries (`test_muse_swa` → `test_muse_golden`,
+    `test_nemochonk_mtp`/`_dsa` → `test_nemochonk_golden`, `test_nemochonk_spec_dflash` →
+    `test_nemochonk_spec`, `test_qwen4_qsa`/`_mtp` → `test_qwen4_golden`), cutting
+    `family_nemochonk` from **`285 s → 233.4 s`** (`-51.6 s`) on a single 55 GiB model load.
+  - Parallelized `tools/check.sh` preset builds (`gcc` + `tidy`, then `asan` + `msan` + `tsan`
+    + `fuzz`), saving ~43 s on full multi-preset rebuilds. Full clean `check.sh commit` dropped
+    from `919 s` to `861 s`, and typical single-family incremental gates dropped from `~503 s`
+    to `~245–265 s`.
 
 ## Next
 

@@ -417,9 +417,15 @@ if [[ $tier == commit ]]; then
     # Finish every compiler/analyzer/tidy build BEFORE launching heavy GPU model tests so a
     # gcc -fanalyzer or clang-tidy/tidy-hip error fails in seconds without wasting minutes on
     # GGUF loads or invalidating model ELF hashes on a follow-up refactor.
-    for preset in gcc tidy asan msan tsan fuzz; do
-        step "$preset: build" build "$preset"
-    done
+    # Run the two analyzer builds side by side first, then the four sanitizer/fuzz builds.
+    parallel_steps \
+        "gcc: build" "build gcc" \
+        "tidy: build" "build tidy"
+    parallel_steps \
+        "asan: build" "build asan" \
+        "msan: build" "build msan" \
+        "tsan: build" "build tsan" \
+        "fuzz: build" "build fuzz"
 
     # Launch clustered GPU model tests in the background while CPU sanitizer/fuzz tests run!
     gpu_log="$tmp_dir/gpu_model.log"
@@ -471,9 +477,14 @@ if [[ $tier == commit ]]; then
 fi
 
 # 3. Full tier: every preset, every test, fuzzing, coverage, mutants, bench.
-for preset in asan msan tsan gcc tidy fuzz; do
-    step "$preset: build" build "$preset"
-done
+parallel_steps \
+    "gcc: build" "build gcc" \
+    "tidy: build" "build tidy"
+parallel_steps \
+    "asan: build" "build asan" \
+    "msan: build" "build msan" \
+    "tsan: build" "build tsan" \
+    "fuzz: build" "build fuzz"
 step "release: test (not model)" run_tests release -LE model
 step "release: test (model)" run_release_model_batches
 step "release: test (long)" run_tests release -L long
