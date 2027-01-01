@@ -8,27 +8,22 @@
  * should match each op to float rounding; free running with the rounding; and in f32, as
  * rifosh runs by default, which drifts further but must still pick the same tokens.
  *
- * Needs RIFOSH_NEMOCHONK_GOLDEN_DIR, RIFOSH_NEMOCHONK (the merged file) and a GPU. Labels:
- * model, gpu.
- *
- * Built again with NEMOCHONK_MTP as test_nemochonk_mtp, on RIFOSH_NEMOCHONK_MTP_GOLDEN_DIR
- * (tools/golden.sh --mtp) and with RIFOSH_NEMOCHONK_MTP: the drafter's catch-up on the prompt
- * and its draft steps.
+ * Needs RIFOSH_NEMOCHONK (loaded once), RIFOSH_NEMOCHONK_GOLDEN_DIR,
+ * RIFOSH_NEMOCHONK_DSA_GOLDEN_DIR, RIFOSH_NEMOCHONK_MTP_GOLDEN_DIR, RIFOSH_NEMOCHONK_MTP, and a
+ * GPU. Labels: model, gpu, slow.
  */
 
 #include "golden.h"
 #include "rf_gpu.h"
+#include "rf_kernels.h"
 #include "rf_nemochonk.h"
 #include "rf_nemochonk_forward.h"
-#include "rf_ops.h"
-#ifdef NEMOCHONK_DSA
-#include "rf_kernels.h"
 #include "rf_nemochonk_ops.h"
+#include "rf_ops.h"
 #include "rf_quant.h"
-#include "rf_vision_ops.h"
-#endif
 #include "rf_tensor_file.h"
 #include "rf_test.h"
+#include "rf_vision_ops.h"
 
 #include <hip/hip_runtime_api.h>
 
@@ -38,8 +33,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-#ifndef NEMOCHONK_DSA
 
 enum {
     MAX_NAMES = 16
@@ -201,10 +194,6 @@ static void print_stats(const char *title, const struct run *r)
     }
 }
 
-#endif
-
-#if !defined(NEMOCHONK_MTP) && !defined(NEMOCHONK_DSA)
-
 /* Feeds the dump's steps, a token a pass or (prefill) a step a pass; checks every step's greedy
  * token. */
 static void run_golden(const struct rf_nemochonk_model *m, const struct golden *g, struct run *r,
@@ -266,8 +255,6 @@ done:
     r->host = nullptr;
 }
 
-#endif
-
 static struct rf_nemochonk_model *load_model(void)
 {
     static struct rf_nemochonk_model *model = nullptr;
@@ -289,11 +276,9 @@ static struct rf_nemochonk_model *load_model(void)
     return model;
 }
 
-#ifdef NEMOCHONK_MTP
-
 /* ---- the drafter (RIFOSH_NEMOCHONK_MTP) against llama.cpp's draft-mtp passes */
 
-static const struct golden *load_golden(void)
+static const struct golden *load_golden_mtp(void)
 {
     return require_golden_from("RIFOSH_NEMOCHONK_MTP_GOLDEN_DIR",
                                "a dump of NemoChonk Nano's drafter by tools/golden.sh --mtp");
@@ -474,7 +459,7 @@ static void run_drafter(const struct rf_nemochonk_model *m, struct mtp_run *mr, 
 
 static void drafter_against_llama_cpp(bool force, bool force_h, bool rounding)
 {
-    const struct golden *g = load_golden();
+    const struct golden *g = load_golden_mtp();
     const struct rf_nemochonk_model *m = load_drafter();
     if (m == nullptr || g == nullptr) {
         return;
@@ -545,11 +530,9 @@ RF_TEST(free_running_drafter_drafts_llama_cpp_tokens)
     drafter_against_llama_cpp(false, false, false);
 }
 
-#elifdef NEMOCHONK_DSA
-
 /* ---- DSA (>2048 tokens) against llama.cpp's CPU backend (RIFOSH_NEMOCHONK_DSA_GOLDEN_DIR) */
 
-static const struct golden *load_golden(void)
+static const struct golden *load_golden_dsa(void)
 {
     return require_golden_from("RIFOSH_NEMOCHONK_DSA_GOLDEN_DIR",
                                "a >2048-token dump of NemoChonk Nano by tools/golden.sh (cpu-dsa)");
@@ -873,7 +856,7 @@ static void check_dsa_layer_ops(const struct rf_nemochonk_model *m, const struct
 
 RF_TEST(dsa_ops_match_llama_cpp)
 {
-    const struct golden *g = load_golden();
+    const struct golden *g = load_golden_dsa();
     const struct rf_nemochonk_model *m = load_model();
     if (m == nullptr || g == nullptr) {
         return;
@@ -885,7 +868,7 @@ RF_TEST(dsa_ops_match_llama_cpp)
 
 RF_TEST(dsa_long_prompt_matches_llama_cpp)
 {
-    const struct golden *g = load_golden();
+    const struct golden *g = load_golden_dsa();
     const struct rf_nemochonk_model *m = load_model();
     if (m == nullptr || g == nullptr) {
         return;
@@ -963,7 +946,7 @@ done:
 
 RF_TEST(dsa_prefill_matches_batches)
 {
-    const struct golden *g = load_golden();
+    const struct golden *g = load_golden_dsa();
     const struct rf_nemochonk_model *m = load_model();
     if (m == nullptr || g == nullptr) {
         return;
@@ -1011,9 +994,7 @@ RF_TEST(dsa_prefill_matches_batches)
     free(logits_batch);
 }
 
-#else
-
-static const struct golden *load_golden(void)
+static const struct golden *load_golden_base(void)
 {
     return require_golden_from("RIFOSH_NEMOCHONK_GOLDEN_DIR",
                                "a dump of NemoChonk Nano by tools/golden.sh");
@@ -1052,7 +1033,7 @@ static void check_ops(const struct run *r)
  */
 RF_TEST(every_op_matches_llama_cpp_on_its_inputs)
 {
-    const struct golden *g = load_golden();
+    const struct golden *g = load_golden_base();
     const struct rf_nemochonk_model *m = load_model();
     RF_REQUIRE(g != nullptr && m != nullptr);
     static struct run r = {.force = true, .tight = 1e-5};
@@ -1065,7 +1046,7 @@ RF_TEST(every_op_matches_llama_cpp_on_its_inputs)
  * and the convolutions and delta rules go through them, within the pass. */
 RF_TEST(a_prompt_pass_matches_llama_cpp_on_its_inputs)
 {
-    const struct golden *g = load_golden();
+    const struct golden *g = load_golden_base();
     const struct rf_nemochonk_model *m = load_model();
     RF_REQUIRE(g != nullptr && m != nullptr);
     static struct run r = {.force = true, .tight = 1e-5};
@@ -1093,7 +1074,7 @@ static void check_experts(const struct run *r)
  * (to ~15% at mid-depth, as some experts differ: check_experts). */
 RF_TEST(forward_with_llama_rounding_picks_llama_cpp_tokens)
 {
-    const struct golden *g = load_golden();
+    const struct golden *g = load_golden_base();
     const struct rf_nemochonk_model *m = load_model();
     RF_REQUIRE(g != nullptr && m != nullptr);
     static struct run r = {.tight = 1e-2};
@@ -1104,7 +1085,7 @@ RF_TEST(forward_with_llama_rounding_picks_llama_cpp_tokens)
 
 RF_TEST(forward_in_f32_picks_llama_cpp_tokens)
 {
-    const struct golden *g = load_golden();
+    const struct golden *g = load_golden_base();
     const struct rf_nemochonk_model *m = load_model();
     RF_REQUIRE(g != nullptr && m != nullptr);
     static struct run r = {.tight = 1e-2};
@@ -1290,5 +1271,3 @@ RF_TEST(a_prefill_pass_matches_batches)
     free(got);
     free(want);
 }
-
-#endif

@@ -3,7 +3,7 @@
  * CPU golden dumps (tools/golden.sh), plus WMMA16 T=1..16 bit-invariance, prefill equivalence,
  * zero-copy SWA rewind, save/restore, clone, and DFlash-2 speculative verification equivalence.
  *
- * Needs RIFOSH_MUSE and RIFOSH_MUSE_GOLDEN_DIR (or RIFOSH_MUSE_SWA_GOLDEN_DIR with MUSE_SWA).
+ * Needs RIFOSH_MUSE, RIFOSH_MUSE_GOLDEN_DIR, and RIFOSH_MUSE_SWA_GOLDEN_DIR.
  * Optionally tests DFlash-2 when RIFOSH_MUSE_DFLASH is set.
  */
 
@@ -11,22 +11,20 @@
 #include "rf_gpu.h"
 #include "rf_muse.h"
 #include "rf_muse_forward.h"
-#ifndef MUSE_SWA
 #include "rf_muse_spec.h"
 #include "rf_spec.h"
-#include <hip/hip_runtime_api.h>
-#include <string.h>
-#endif
 #include "rf_tensor_file.h"
 #include "rf_test.h"
+
+#include <hip/hip_runtime_api.h>
 
 #include <math.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
-#ifndef MUSE_SWA
 enum {
     MAX_NAMES = 24
 };
@@ -165,7 +163,6 @@ static void print_stats(const char *title, const struct run *r)
         printf("    result_output worst KL(golden || ours): %.3g\n", r->worst_kl);
     }
 }
-#endif
 
 static struct rf_muse_model *g_model = nullptr;
 
@@ -214,7 +211,6 @@ static void *xcalloc(size_t n, size_t size)
     return p;
 }
 
-#ifndef MUSE_SWA
 static size_t float_bits_diffs(const float *a, const float *b, size_t n)
 {
     size_t diffs = 0;
@@ -471,8 +467,6 @@ RF_TEST(dflash_speculative_equivalence)
     rf_muse_forward_free(fd);
 }
 
-#else
-
 static void check_swa_step_logits(const struct golden *g, int step, const float *logits,
                                   double *worst_rel, double *worst_kl)
 {
@@ -549,5 +543,3 @@ RF_TEST(golden_swa_long_prompt)
     free(logits);
     rf_muse_forward_free(f);
 }
-
-#endif

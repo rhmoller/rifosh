@@ -57,7 +57,7 @@ struct golden {
  */
 const struct golden *require_golden(void);
 
-/* The same for the dump another variable names (one dump a process); what says how to make it. */
+/* The same for the dump another variable names (cached per variable); what says how to make it. */
 const struct golden *require_golden_from(const char *variable, const char *what);
 
 /*

@@ -5,7 +5,8 @@
  * picks from the short vocabulary and the context's tokens, its arguments, and a rate of accepted
  * drafts that shows it reads the model right (a broken one is accepted almost never).
  *
- * Needs RIFOSH_NEMOCHONK, RIFOSH_NEMOCHONK_MTP and a GPU. Labels: model, gpu.
+ * Needs RIFOSH_NEMOCHONK (loaded once), RIFOSH_NEMOCHONK_MTP, RIFOSH_NEMOCHONK_DFLASH, and a GPU.
+ * Labels: model, gpu, slow.
  */
 
 #include "rf_gpu.h"
@@ -36,32 +37,46 @@ enum {
     PROMPT = sizeof prompt / sizeof prompt[0]
 };
 
-#ifdef NEMOCHONK_DFLASH
-#define DRAFTER_ENV "RIFOSH_NEMOCHONK_DFLASH"
-#else
-#define DRAFTER_ENV "RIFOSH_NEMOCHONK_MTP"
-#endif
+enum drafter_kind {
+    DRAFTER_NONE = 0,
+    DRAFTER_MTP = 1,
+    DRAFTER_DFLASH = 2
+};
 
-static const struct rf_nemochonk_model *model(void)
+static const struct rf_nemochonk_model *model_for(enum drafter_kind kind)
 {
     static struct rf_nemochonk_model *m = nullptr;
-    if (m != nullptr) {
+    static enum drafter_kind loaded = DRAFTER_NONE;
+    if (m == nullptr) {
+        const char *path = getenv("RIFOSH_NEMOCHONK");
+        if (path == nullptr || *path == '\0') {
+            RF_SKIP("RIFOSH_NEMOCHONK is not set");
+        }
+        if (!rf_gpu_available()) {
+            RF_SKIP("no GPU");
+        }
+        char error[256] = "";
+        if (!rf_nemochonk_load(path, &m, error, sizeof error)) {
+            rf_test_fail(__FILE__, __LINE__, "loading %s: %s", path, error);
+            exit(1);
+        }
+    }
+    if (loaded == kind) {
         return m;
     }
-    const char *path = getenv("RIFOSH_NEMOCHONK");
-    const char *drafter = getenv(DRAFTER_ENV);
-    if (path == nullptr || *path == '\0' || drafter == nullptr || *drafter == '\0') {
-        RF_SKIP("RIFOSH_NEMOCHONK or " DRAFTER_ENV " is not set");
-    }
-    if (!rf_gpu_available()) {
-        RF_SKIP("no GPU");
+    const char *env = kind == DRAFTER_DFLASH ? "RIFOSH_NEMOCHONK_DFLASH" : "RIFOSH_NEMOCHONK_MTP";
+    const char *drafter = getenv(env);
+    if (drafter == nullptr || *drafter == '\0') {
+        static char reason[128];
+        (void)snprintf(reason, sizeof reason, "%s is not set", env);
+        RF_SKIP(reason);
     }
     char error[256] = "";
-    if (!rf_nemochonk_load(path, &m, error, sizeof error) ||
-        !rf_nemochonk_load_drafter(m, drafter, error, sizeof error)) {
-        rf_test_fail(__FILE__, __LINE__, "loading: %s", error);
+    if (!rf_nemochonk_load_drafter(m, drafter, error, sizeof error)) {
+        rf_test_fail(__FILE__, __LINE__, "loading %s: %s", drafter, error);
         exit(1);
     }
+    loaded = kind;
     return m;
 }
 
@@ -73,21 +88,23 @@ static void must(bool ok, const char *what)
     }
 }
 
-static struct rf_nemochonk_forward *create_with(struct rf_nemochonk_forward_options o)
+static struct rf_nemochonk_forward *create_with(const struct rf_nemochonk_model *m,
+                                                struct rf_nemochonk_forward_options o)
 {
     struct rf_nemochonk_forward *f = nullptr;
-    must(rf_nemochonk_forward_create(model(), &o, &f), "rf_nemochonk_forward_create");
+    must(rf_nemochonk_forward_create(m, &o, &f), "rf_nemochonk_forward_create");
     return f;
 }
 
 /* A drafting forward pass: passes of up to `tokens`, the drafter's picks from `vocab` rows. */
-static struct rf_nemochonk_forward *create(uint32_t tokens, uint32_t vocab)
+static struct rf_nemochonk_forward *create(const struct rf_nemochonk_model *m, uint32_t tokens,
+                                           uint32_t vocab)
 {
-    return create_with((struct rf_nemochonk_forward_options){.max_context = CONTEXT,
-                                                             .max_tokens = tokens,
-                                                             .rewind = true,
-                                                             .drafter = true,
-                                                             .draft_vocab = vocab});
+    return create_with(m, (struct rf_nemochonk_forward_options){.max_context = CONTEXT,
+                                                                .max_tokens = tokens,
+                                                                .rewind = true,
+                                                                .drafter = true,
+                                                                .draft_vocab = vocab});
 }
 
 struct collected {
@@ -135,11 +152,12 @@ static void same_tokens(const struct collected *got, const struct collected *wan
  * and a token), then drafted decoding: most drafts are kept, with the whole vocabulary and with
  * the default short one.
  */
-RF_TEST(the_drafter_is_usually_right)
+static void check_drafter_usually_right(enum drafter_kind kind)
 {
+    const struct rf_nemochonk_model *m = model_for(kind);
     static const uint32_t vocabs[] = {RF_NEMOCHONK_VOCAB, RF_NEMOCHONK_SPEC_VOCAB};
     for (size_t i = 0; i < sizeof vocabs / sizeof vocabs[0]; i++) {
-        struct rf_nemochonk_forward *f = create(RF_BATCH_MAX, vocabs[i]);
+        struct rf_nemochonk_forward *f = create(m, RF_BATCH_MAX, vocabs[i]);
         struct collected got;
         const struct rf_spec_stats s = speculate(f, prompt, PROMPT, STEPS, &got);
         printf("draft vocabulary %u: %u of %u drafts accepted (%.0f%%), %u rounds\n", vocabs[i],
@@ -168,8 +186,9 @@ static void no_trace(void *ctx, const char *name, int layer, void *data, size_t 
  * as a traced draft does (a pass of up to 8 gives each token the bits it gets alone), round
  * after round; and two drafts with nothing between them are the same.
  */
-RF_TEST(a_round_is_caught_up_with_in_the_first_draft)
+static void check_round_caught_up(enum drafter_kind kind)
 {
+    const struct rf_nemochonk_model *m = model_for(kind);
     enum {
         ROUNDS = 10
     };
@@ -177,12 +196,12 @@ RF_TEST(a_round_is_caught_up_with_in_the_first_draft)
     uint32_t made[2][ROUNDS + 1] = {{0}};
     for (uint32_t way = 0; way < 2; way++) {
         struct rf_nemochonk_forward *f = create_with(
-            (struct rf_nemochonk_forward_options){.max_context = CONTEXT,
-                                                  .max_tokens = RF_BATCH_MAX,
-                                                  .rewind = true,
-                                                  .drafter = true,
-                                                  .draft_vocab = RF_NEMOCHONK_VOCAB,
-                                                  .trace = way == 0 ? nullptr : no_trace});
+            m, (struct rf_nemochonk_forward_options){.max_context = CONTEXT,
+                                                     .max_tokens = RF_BATCH_MAX,
+                                                     .rewind = true,
+                                                     .drafter = true,
+                                                     .draft_vocab = RF_NEMOCHONK_VOCAB,
+                                                     .trace = way == 0 ? nullptr : no_trace});
         must(rf_nemochonk_forward_batch(f, prompt, RF_BATCH_MAX, nullptr, nullptr), "prompt");
         uint32_t at = RF_BATCH_MAX;
         for (uint32_t r = 0; r < ROUNDS; r++) {
@@ -221,12 +240,13 @@ RF_TEST(a_round_is_caught_up_with_in_the_first_draft)
 }
 
 /* With a short vocabulary every draft is one of its tokens. */
-RF_TEST(drafts_come_from_the_short_vocabulary)
+static void check_short_vocab(enum drafter_kind kind)
 {
+    const struct rf_nemochonk_model *m = model_for(kind);
     enum {
         SHORT = 1000
     };
-    struct rf_nemochonk_forward *f = create(RF_BATCH_MAX, SHORT);
+    struct rf_nemochonk_forward *f = create(m, RF_BATCH_MAX, SHORT);
     must(rf_nemochonk_forward_prompt(f, prompt, PROMPT, nullptr, nullptr), "prompt");
     for (uint32_t i = 0; i < PROMPT; i++) {
         int32_t drafts[RF_NEMOCHONK_DRAFT_MAX] = {0};
@@ -277,16 +297,17 @@ enum {
  * vocabulary's picks are of the short one or the context's, drafts from both are the same
  * tokens (each row's logit has the same bits in both), some of them the context's.
  */
-RF_TEST(drafts_come_from_the_context_too)
+static void check_context_tokens(enum drafter_kind kind)
 {
-    struct rf_nemochonk_forward *all = create(RF_BATCH_MAX, RF_NEMOCHONK_VOCAB);
+    const struct rf_nemochonk_model *m = model_for(kind);
+    struct rf_nemochonk_forward *all = create(m, RF_BATCH_MAX, RF_NEMOCHONK_VOCAB);
     struct rf_nemochonk_forward *some =
-        create_with((struct rf_nemochonk_forward_options){.max_context = CONTEXT,
-                                                          .max_tokens = RF_BATCH_MAX,
-                                                          .rewind = true,
-                                                          .drafter = true,
-                                                          .draft_vocab = SHORT_OF_CODE,
-                                                          .draft_context = PROMPT});
+        create_with(m, (struct rf_nemochonk_forward_options){.max_context = CONTEXT,
+                                                             .max_tokens = RF_BATCH_MAX,
+                                                             .rewind = true,
+                                                             .drafter = true,
+                                                             .draft_vocab = SHORT_OF_CODE,
+                                                             .draft_context = PROMPT});
     int32_t context[PROMPT];
     const uint32_t n = context_tokens(prompt, PROMPT, SHORT_OF_CODE, PROMPT, context);
     must(rf_nemochonk_forward_prompt(all, prompt, PROMPT, nullptr, nullptr), "prompt");
@@ -320,19 +341,20 @@ RF_TEST(drafts_come_from_the_context_too)
 }
 
 /* draft_context caps the context's tokens, the first that come; a reset forgets them. */
-RF_TEST(the_context_tokens_are_capped_and_reset)
+static void check_context_capped_and_reset(enum drafter_kind kind)
 {
+    const struct rf_nemochonk_model *m = model_for(kind);
     enum {
         MOST = 2,
         LATER = 5 /* the second prompt starts there: none of its first two is the first's */
     };
     struct rf_nemochonk_forward *f =
-        create_with((struct rf_nemochonk_forward_options){.max_context = CONTEXT,
-                                                          .max_tokens = RF_BATCH_MAX,
-                                                          .rewind = true,
-                                                          .drafter = true,
-                                                          .draft_vocab = SHORT_OF_CODE,
-                                                          .draft_context = MOST});
+        create_with(m, (struct rf_nemochonk_forward_options){.max_context = CONTEXT,
+                                                             .max_tokens = RF_BATCH_MAX,
+                                                             .rewind = true,
+                                                             .drafter = true,
+                                                             .draft_vocab = SHORT_OF_CODE,
+                                                             .draft_context = MOST});
     for (int round = 0; round < 2; round++) {
         const int32_t *from = round == 0 ? prompt : prompt + LATER;
         const uint32_t n = round == 0 ? PROMPT : PROMPT - LATER;
@@ -359,13 +381,14 @@ RF_TEST(the_context_tokens_are_capped_and_reset)
  * after a draft (a snapshot taken just after one too), gives the same tokens each time; the
  * drafter's rows went back with the model.
  */
-RF_TEST(a_snapshot_takes_the_drafter_back)
+static void check_snapshot_takes_drafter_back(enum drafter_kind kind)
 {
+    const struct rf_nemochonk_model *m = model_for(kind);
     enum {
         AT = 12,
         RUN = 24
     };
-    struct rf_nemochonk_forward *f = create(RF_BATCH_MAX, RF_NEMOCHONK_SPEC_VOCAB);
+    struct rf_nemochonk_forward *f = create(m, RF_BATCH_MAX, RF_NEMOCHONK_SPEC_VOCAB);
     must(rf_nemochonk_forward_prompt(f, prompt, AT, nullptr, nullptr), "prompt");
     must(rf_nemochonk_forward_save(f, 0), "save");
     struct collected first;
@@ -392,8 +415,9 @@ RF_TEST(a_snapshot_takes_the_drafter_back)
  * without --draft: a snapshot after a batch, the batch again from it, the same logits (a save
  * once had the absent drafter catch up).
  */
-RF_TEST(a_pass_without_the_drafter_keeps_snapshots)
+static void check_pass_without_drafter_keeps_snapshots(enum drafter_kind kind)
 {
+    const struct rf_nemochonk_model *m = model_for(kind);
     const size_t count = (size_t)RF_BATCH_MAX * RF_NEMOCHONK_VOCAB;
     float *want = malloc(count * sizeof *want);
     float *got = malloc(count * sizeof *got);
@@ -404,8 +428,9 @@ RF_TEST(a_pass_without_the_drafter_keeps_snapshots)
         return;
     }
     for (int rewind = 0; rewind < 2; rewind++) {
-        struct rf_nemochonk_forward *f = create_with((struct rf_nemochonk_forward_options){
-            .max_context = CONTEXT, .max_tokens = RF_BATCH_MAX, .rewind = rewind == 1});
+        struct rf_nemochonk_forward *f = create_with(
+            m, (struct rf_nemochonk_forward_options){
+                   .max_context = CONTEXT, .max_tokens = RF_BATCH_MAX, .rewind = rewind == 1});
         must(rf_nemochonk_forward_prompt(f, prompt, 12, nullptr, nullptr), "prompt");
         must(rf_nemochonk_forward_save(f, 0), "save");
         must(rf_nemochonk_forward_batch(f, prompt + 12, RF_BATCH_MAX, want, nullptr), "batch");
@@ -419,43 +444,45 @@ RF_TEST(a_pass_without_the_drafter_keeps_snapshots)
     free(got);
 }
 
-RF_TEST(drafting_checks_its_arguments)
+static void check_drafting_arguments(enum drafter_kind kind)
 {
+    const struct rf_nemochonk_model *m = model_for(kind);
     struct rf_nemochonk_forward *f = nullptr;
     const struct rf_nemochonk_forward_options good = {.max_context = CONTEXT,
                                                       .max_tokens = RF_BATCH_MAX,
                                                       .rewind = true,
                                                       .drafter = true,
                                                       .draft_vocab = 1};
-    must(rf_nemochonk_forward_create(model(), &good, &f), "a vocabulary of one");
+    must(rf_nemochonk_forward_create(m, &good, &f), "a vocabulary of one");
     rf_nemochonk_forward_free(f);
     struct rf_nemochonk_forward_options o = good;
     o.rewind = false;
-    RF_CHECK(!rf_nemochonk_forward_create(model(), &o, &f));
+    RF_CHECK(!rf_nemochonk_forward_create(m, &o, &f));
     o = good;
     o.draft_vocab = 0;
-    RF_CHECK(!rf_nemochonk_forward_create(model(), &o, &f));
+    RF_CHECK(!rf_nemochonk_forward_create(m, &o, &f));
     o.draft_vocab = RF_NEMOCHONK_VOCAB + 1;
-    RF_CHECK(!rf_nemochonk_forward_create(model(), &o, &f));
+    RF_CHECK(!rf_nemochonk_forward_create(m, &o, &f));
     o = good; /* the short vocabulary and the context's tokens, together the whole at most */
     o.draft_vocab = RF_NEMOCHONK_VOCAB - 10;
     o.draft_context = 11;
-    RF_CHECK(!rf_nemochonk_forward_create(model(), &o, &f));
+    RF_CHECK(!rf_nemochonk_forward_create(m, &o, &f));
     o.draft_context = 10;
-    must(rf_nemochonk_forward_create(model(), &o, &f), "the whole vocabulary");
+    must(rf_nemochonk_forward_create(m, &o, &f), "the whole vocabulary");
     rf_nemochonk_forward_free(f);
     /* without the drafter */
-    struct rf_nemochonk_forward *plain = create_with((struct rf_nemochonk_forward_options){
-        .max_context = CONTEXT, .max_tokens = RF_BATCH_MAX, .rewind = true});
-    struct rf_spec_model m;
-    RF_CHECK(!rf_nemochonk_spec_model(plain, &m));
+    struct rf_nemochonk_forward *plain =
+        create_with(m, (struct rf_nemochonk_forward_options){
+                           .max_context = CONTEXT, .max_tokens = RF_BATCH_MAX, .rewind = true});
+    struct rf_spec_model sm;
+    RF_CHECK(!rf_nemochonk_spec_model(plain, &sm));
     int32_t drafts[RF_NEMOCHONK_DRAFT_MAX + 1] = {0};
     uint32_t made = 0;
     must(rf_nemochonk_forward_batch(plain, prompt, 2, nullptr, nullptr), "pass");
     RF_CHECK(!rf_nemochonk_forward_draft(plain, prompt[2], 1, 0.0f, drafts, &made));
     rf_nemochonk_forward_free(plain);
     /* the draft's own */
-    f = create(RF_BATCH_MAX, RF_NEMOCHONK_SPEC_VOCAB);
+    f = create(m, RF_BATCH_MAX, RF_NEMOCHONK_SPEC_VOCAB);
     RF_CHECK(!rf_nemochonk_forward_draft(f, prompt[0], 1, 0.0f, drafts, &made)); /* position 0 */
     must(rf_nemochonk_forward_batch(f, prompt, 2, nullptr, nullptr), "pass");
     RF_CHECK(!rf_nemochonk_forward_draft(f, prompt[2], 0, 0.0f, drafts, &made));
@@ -478,8 +505,9 @@ RF_TEST(drafting_checks_its_arguments)
  * compacting a non-contiguous winning branch (0 -> 2 -> 4), subsequent token decode matches plain
  * single-token decode bit-for-bit.
  */
-RF_TEST(tree_batch_and_keep_match_single_token_decode_bit_for_bit)
+static void check_tree_batch_and_keep(enum drafter_kind kind)
 {
+    const struct rf_nemochonk_model *m = model_for(kind);
     enum {
         N = 6
     };
@@ -503,7 +531,7 @@ RF_TEST(tree_batch_and_keep_match_single_token_decode_bit_for_bit)
         return;
     }
 
-    struct rf_nemochonk_forward *f = create(RF_BATCH_MAX, RF_NEMOCHONK_SPEC_VOCAB);
+    struct rf_nemochonk_forward *f = create(m, RF_BATCH_MAX, RF_NEMOCHONK_SPEC_VOCAB);
     must(rf_nemochonk_forward_prompt(f, prompt, 10, nullptr, nullptr), "prompt");
     must(rf_nemochonk_forward_save(f, 0), "save");
     must(rf_nemochonk_forward_batch_tree(f, tree_tokens, tree_parents, N, tree_logits, nullptr),
@@ -534,27 +562,103 @@ RF_TEST(tree_batch_and_keep_match_single_token_decode_bit_for_bit)
         }
     }
 
-#ifndef NEMOCHONK_DFLASH
-    /* Greedy Tree-MTP speculative run matches plain single-token decode token-for-token. */
-    must(rf_nemochonk_forward_reset(f), "reset");
-    struct collected tree_out = {0};
-    (void)speculate(f, prompt, PROMPT, 32, &tree_out);
-    must(rf_nemochonk_forward_reset(f), "reset plain");
-    int32_t next = -1;
-    must(rf_nemochonk_forward_prompt(f, prompt, PROMPT, nullptr, &next), "plain prompt");
-    struct collected plain_out = {0};
-    for (uint32_t i = 0; i < 32; i++) {
-        plain_out.tokens[plain_out.n++] = next;
-        if (i + 1 < 32) {
-            must(rf_nemochonk_forward_token(f, next, nullptr, &next), "plain token");
+    if (kind == DRAFTER_MTP) {
+        /* Greedy Tree-MTP speculative run matches plain single-token decode token-for-token. */
+        must(rf_nemochonk_forward_reset(f), "reset");
+        struct collected tree_out = {0};
+        (void)speculate(f, prompt, PROMPT, 32, &tree_out);
+        must(rf_nemochonk_forward_reset(f), "reset plain");
+        int32_t next = -1;
+        must(rf_nemochonk_forward_prompt(f, prompt, PROMPT, nullptr, &next), "plain prompt");
+        struct collected plain_out = {0};
+        for (uint32_t i = 0; i < 32; i++) {
+            plain_out.tokens[plain_out.n++] = next;
+            if (i + 1 < 32) {
+                must(rf_nemochonk_forward_token(f, next, nullptr, &next), "plain token");
+            }
         }
+        same_tokens(&tree_out, &plain_out, "tree_mtp vs plain");
     }
-    same_tokens(&tree_out, &plain_out, "tree_mtp vs plain");
-#endif
 
     rf_nemochonk_forward_free(f);
     free(after_ref);
     free(after_tree);
     free(ref_logits);
     free(tree_logits);
+}
+
+/* MTP drafter (loaded first on the shared 55 GiB base model). */
+RF_TEST(the_drafter_is_usually_right)
+{
+    check_drafter_usually_right(DRAFTER_MTP);
+}
+RF_TEST(a_round_is_caught_up_with_in_the_first_draft)
+{
+    check_round_caught_up(DRAFTER_MTP);
+}
+RF_TEST(drafts_come_from_the_short_vocabulary)
+{
+    check_short_vocab(DRAFTER_MTP);
+}
+RF_TEST(drafts_come_from_the_context_too)
+{
+    check_context_tokens(DRAFTER_MTP);
+}
+RF_TEST(the_context_tokens_are_capped_and_reset)
+{
+    check_context_capped_and_reset(DRAFTER_MTP);
+}
+RF_TEST(a_snapshot_takes_the_drafter_back)
+{
+    check_snapshot_takes_drafter_back(DRAFTER_MTP);
+}
+RF_TEST(a_pass_without_the_drafter_keeps_snapshots)
+{
+    check_pass_without_drafter_keeps_snapshots(DRAFTER_MTP);
+}
+RF_TEST(drafting_checks_its_arguments)
+{
+    check_drafting_arguments(DRAFTER_MTP);
+}
+RF_TEST(tree_batch_and_keep_match_single_token_decode_bit_for_bit)
+{
+    check_tree_batch_and_keep(DRAFTER_MTP);
+}
+
+/* DFlash2 drafter (swapped in place onto the already-loaded base model). */
+RF_TEST(dflash_the_drafter_is_usually_right)
+{
+    check_drafter_usually_right(DRAFTER_DFLASH);
+}
+RF_TEST(dflash_a_round_is_caught_up_with_in_the_first_draft)
+{
+    check_round_caught_up(DRAFTER_DFLASH);
+}
+RF_TEST(dflash_drafts_come_from_the_short_vocabulary)
+{
+    check_short_vocab(DRAFTER_DFLASH);
+}
+RF_TEST(dflash_drafts_come_from_the_context_too)
+{
+    check_context_tokens(DRAFTER_DFLASH);
+}
+RF_TEST(dflash_the_context_tokens_are_capped_and_reset)
+{
+    check_context_capped_and_reset(DRAFTER_DFLASH);
+}
+RF_TEST(dflash_a_snapshot_takes_the_drafter_back)
+{
+    check_snapshot_takes_drafter_back(DRAFTER_DFLASH);
+}
+RF_TEST(dflash_a_pass_without_the_drafter_keeps_snapshots)
+{
+    check_pass_without_drafter_keeps_snapshots(DRAFTER_DFLASH);
+}
+RF_TEST(dflash_drafting_checks_its_arguments)
+{
+    check_drafting_arguments(DRAFTER_DFLASH);
+}
+RF_TEST(dflash_tree_batch_and_keep_match_single_token_decode_bit_for_bit)
+{
+    check_tree_batch_and_keep(DRAFTER_DFLASH);
 }

@@ -13,7 +13,17 @@
 #include <stdlib.h>
 #include <string.h>
 
-static struct golden golden;
+enum {
+    MAX_CACHED_GOLDENS = 4
+};
+
+struct cached_golden {
+    char variable[64];
+    struct golden g;
+};
+
+static struct cached_golden golden_cache[MAX_CACHED_GOLDENS];
+static size_t golden_cache_count = 0;
 
 /* Parses a whole decimal integer; false on junk or overflow. */
 static bool parse_ll(const char *text, long long *out)
@@ -100,15 +110,15 @@ static bool parse_ids(const char *c, int32_t *out, size_t most, size_t *count)
 }
 
 /* A step's "drafts" (is_ids) or "draft_p" line: a block's drafts and their probabilities. */
-static bool parse_drafts(long long step, const char *c, bool is_ids)
+static bool parse_drafts(struct golden *g, long long step, const char *c, bool is_ids)
 {
-    golden.steps = (int)step + 1 > golden.steps ? (int)step + 1 : golden.steps;
+    g->steps = (int)step + 1 > g->steps ? (int)step + 1 : g->steps;
     if (is_ids) {
-        return parse_ids(c, golden.drafts[step], MAX_DRAFTS, &golden.n_drafts[step]);
+        return parse_ids(c, g->drafts[step], MAX_DRAFTS, &g->n_drafts[step]);
     }
     for (size_t i = 0; i < MAX_DRAFTS; i++) {
         char *end = nullptr;
-        golden.draft_p[step][i] = strtof(c, &end);
+        g->draft_p[step][i] = strtof(c, &end);
         if (end == c) {
             return false;
         }
@@ -121,12 +131,12 @@ static bool parse_drafts(long long step, const char *c, bool is_ids)
 }
 
 /* Records one meta.tsv line; lines this test does not need are accepted and ignored. */
-static bool parse_meta_line(char *line)
+static bool parse_meta_line(struct golden *g, char *line)
 {
     const char *f[3];
     size_t n = split_tabs(line, f, 3);
     if (n == 2 && strcmp(f[0], "n_vocab") == 0) {
-        return parse_ll(f[1], &golden.n_vocab);
+        return parse_ll(f[1], &g->n_vocab);
     }
     const bool is_input = strcmp(f[0], "input") == 0;
     const bool is_drafts = strcmp(f[0], "drafts") == 0;
@@ -139,42 +149,42 @@ static bool parse_meta_line(char *line)
         return false;
     }
     if (is_input) {
-        return parse_ids(f[2], golden.tokens[step], MAX_STEP_TOKENS, &golden.input_tokens[step]);
+        return parse_ids(f[2], g->tokens[step], MAX_STEP_TOKENS, &g->input_tokens[step]);
     }
     if (is_drafts || is_draft_p) {
-        return parse_drafts(step, f[2], is_drafts);
+        return parse_drafts(g, step, f[2], is_drafts);
     }
-    if (!parse_ll(f[2], &golden.next_token[step])) {
+    if (!parse_ll(f[2], &g->next_token[step])) {
         return false;
     }
-    golden.steps = (int)step + 1 > golden.steps ? (int)step + 1 : golden.steps;
+    g->steps = (int)step + 1 > g->steps ? (int)step + 1 : g->steps;
     return true;
 }
 
-static bool parse_meta(void)
+static bool parse_meta(struct golden *g)
 {
-    char *cursor = golden.meta_text;
+    char *cursor = g->meta_text;
     char *line = nullptr;
     while ((line = next_line(&cursor)) != nullptr) {
-        if (!parse_meta_line(line)) {
+        if (!parse_meta_line(g, line)) {
             return false;
         }
     }
-    return golden.n_vocab > 0 && golden.steps > 0;
+    return g->n_vocab > 0 && g->steps > 0;
 }
 
-static bool parse_index(void)
+static bool parse_index(struct golden *g)
 {
-    golden.entries = calloc(MAX_ENTRIES, sizeof *golden.entries);
-    if (golden.entries == nullptr) {
+    g->entries = calloc(MAX_ENTRIES, sizeof *g->entries);
+    if (g->entries == nullptr) {
         return false;
     }
-    char *cursor = golden.index_text;
+    char *cursor = g->index_text;
     if (next_line(&cursor) == nullptr) { /* header */
         return false;
     }
     char *line = nullptr;
-    while ((line = next_line(&cursor)) != nullptr && golden.count < MAX_ENTRIES) {
+    while ((line = next_line(&cursor)) != nullptr && g->count < MAX_ENTRIES) {
         const char *f[8]; /* the 8th column, srcs, is newer: dumps without it still load */
         long long step = 0;
         long long order = 0;
@@ -183,7 +193,7 @@ static bool parse_index(void)
             step >= MAX_STEPS) {
             return false;
         }
-        golden.entries[golden.count++] = (struct entry){
+        g->entries[g->count++] = (struct entry){
             .step = (int)step,
             .order = (int)order,
             .name = f[2],
@@ -192,7 +202,7 @@ static bool parse_index(void)
             .file = f[6],
         };
     }
-    return golden.count > 0;
+    return g->count > 0;
 }
 
 const struct golden *require_golden(void)
@@ -202,8 +212,10 @@ const struct golden *require_golden(void)
 
 const struct golden *require_golden_from(const char *variable, const char *what)
 {
-    if (golden.dir != nullptr) {
-        return &golden;
+    for (size_t i = 0; i < golden_cache_count; i++) {
+        if (strcmp(golden_cache[i].variable, variable) == 0) {
+            return &golden_cache[i].g;
+        }
     }
     const char *dir = getenv(variable);
     if (dir == nullptr || *dir == '\0') {
@@ -211,15 +223,28 @@ const struct golden *require_golden_from(const char *variable, const char *what)
         (void)snprintf(reason, sizeof reason, "%s is not set (%s)", variable, what);
         RF_SKIP(reason);
     }
-    golden.index_text = read_text(dir, "index.tsv");
-    golden.meta_text = read_text(dir, "meta.tsv");
-    if (golden.index_text == nullptr || golden.meta_text == nullptr || !parse_meta() ||
-        !parse_index()) {
+    if (golden_cache_count == MAX_CACHED_GOLDENS) {
+        rf_test_fail(__FILE__, __LINE__, "too many golden dumps loaded (max %d)",
+                     MAX_CACHED_GOLDENS);
+        return nullptr;
+    }
+    struct cached_golden *slot = &golden_cache[golden_cache_count];
+    *slot = (struct cached_golden){0};
+    struct golden *g = &slot->g;
+    g->index_text = read_text(dir, "index.tsv");
+    g->meta_text = read_text(dir, "meta.tsv");
+    if (g->index_text == nullptr || g->meta_text == nullptr || !parse_meta(g) || !parse_index(g)) {
+        free(g->index_text);
+        free(g->meta_text);
+        free(g->entries);
+        *g = (struct golden){0};
         rf_test_fail(__FILE__, __LINE__, "%s is not a readable golden dump", dir);
         return nullptr;
     }
-    golden.dir = dir;
-    return &golden;
+    g->dir = dir;
+    (void)snprintf(slot->variable, sizeof slot->variable, "%s", variable);
+    golden_cache_count++;
+    return g;
 }
 
 const struct rf_gguf *require_model(void)

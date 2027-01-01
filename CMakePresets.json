@@ -177,7 +177,7 @@
             },
             "execution": {
                 "noTestsAction": "error",
-                "jobs": 8
+                "jobs": 16
             }
         },
         {

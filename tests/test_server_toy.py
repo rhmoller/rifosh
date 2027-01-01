@@ -2757,23 +2757,43 @@ def test_continuous_batching(binary, model):
     check(code == 0, "sidecar/disconnect continuous-batching server stops cleanly")
 
 
-def test_connections_under_load(binary, model):
-    test_continuous_batching(binary, model)
+def test_connections_gen(binary, model):
     test_request_during_a_generation(binary, model)
-    test_stops_while_a_client_does_not_read(binary, model)
-    test_a_slow_reader_gets_everything(binary, model)
     test_a_client_that_leaves(binary, model)
+
+
+def test_connections_prefill(binary, model):
+    test_during_a_long_prefill(binary, model)
+
+
+def test_connections_io(binary, model):
     test_between_tokens(binary, model)
     test_a_deaf_client_during_a_reply(binary, model)
+
+
+def test_connections_slow(binary, model):
+    test_stops_while_a_client_does_not_read(binary, model)
+    test_a_slow_reader_gets_everything(binary, model)
+    test_many_connections(binary, model)
+    test_stops_with_a_request_half_sent(binary, model)
+
+
+def test_connections_batch(binary, model):
+    test_continuous_batching(binary, model)
+    test_nonblocking_load_and_slow_client_isolation(binary, model)
     test_expect_continue(binary, model)
     test_a_request_behind_a_large_one(binary, model)
-    test_stops_with_a_request_half_sent(binary, model)
-    test_many_connections(binary, model)
+    test_stops_during_a_generation(binary, model)
     test_timings(binary, model, None)
     test_timings(binary, model, model)
-    test_stops_during_a_generation(binary, model)
-    test_during_a_long_prefill(binary, model)
-    test_nonblocking_load_and_slow_client_isolation(binary, model)
+
+
+def test_connections_under_load(binary, model):
+    test_connections_batch(binary, model)
+    test_connections_gen(binary, model)
+    test_connections_slow(binary, model)
+    test_connections_io(binary, model)
+    test_connections_prefill(binary, model)
 
 
 def make_png(w, h, rgb):
@@ -3213,15 +3233,26 @@ def test_vision(binary, model):
         s.stop(timeout=30)
 
 
-GROUPS = {"requests": test_requests, "caches": test_caches, "failures": test_failures,
-          "connections": test_connections_under_load, "vision": test_vision}
+GROUPS = {
+    "requests": test_requests,
+    "caches": test_caches,
+    "failures": test_failures,
+    "connections": test_connections_under_load,
+    "connections_gen": test_connections_gen,
+    "connections_prefill": test_connections_prefill,
+    "connections_io": test_connections_io,
+    "connections_slow": test_connections_slow,
+    "connections_batch": test_connections_batch,
+    "vision": test_vision,
+}
+DEFAULT_GROUPS = ("requests", "caches", "failures", "connections", "vision")
 
 
 def main():
     if len(sys.argv) < 3 or any(g not in GROUPS for g in sys.argv[3:]):
         print(__doc__.strip(), file=sys.stderr)
         return 2
-    for group in sys.argv[3:] or GROUPS:
+    for group in sys.argv[3:] or DEFAULT_GROUPS:
         GROUPS[group](sys.argv[1], sys.argv[2])
     print(f"{len(FAILURES)} failure(s)")
     return 1 if FAILURES else 0

@@ -9,27 +9,17 @@
  * batch; free-running with the rounding and in f32, as rifosh runs by default. Then batches
  * against single tokens: the same bits.
  *
- * Needs RIFOSH_QWEN4, RIFOSH_QWEN4_GOLDEN_DIR and a GPU. Labels: model, gpu.
- *
- * Built again with QWEN4_QSA as test_qwen4_qsa, on RIFOSH_QWEN4_QSA_GOLDEN_DIR: a prompt long
- * enough for QSA to leave blocks out (2631 tokens, notes/2026-12-05-qwen4.md), free-running in
- * batches with llama.cpp's rounding, the picks and attention compared from position 2040 on.
- *
- * Built again with QWEN4_MTP as test_qwen4_mtp, on RIFOSH_QWEN4_MTP_GOLDEN_DIR (tools/golden.sh
- * --mtp) and with RIFOSH_QWEN4_MTP: the drafter's catch-up on the prompt and its draft steps,
- * teacher-forced (llama.cpp's residuals as its inputs too) and free-running; its drafts must be
- * llama.cpp's.
+ * Needs RIFOSH_QWEN4 (loaded once), RIFOSH_QWEN4_GOLDEN_DIR, RIFOSH_QWEN4_QSA_GOLDEN_DIR,
+ * RIFOSH_QWEN4_MTP_GOLDEN_DIR, RIFOSH_QWEN4_MTP, and a GPU. Labels: model, gpu, slow.
  * RIFOSH_TRACE_VERBOSE=1 prints every comparison.
  */
 
 #include "golden.h"
 #include "rf_gpu.h"
+#include "rf_kernels.h"
 #include "rf_qwen4.h"
 #include "rf_qwen4_forward.h"
-#ifdef QWEN4_QSA
-#include "rf_kernels.h"
 #include "rf_qwen4_ops.h"
-#endif
 #include "rf_tensor_file.h"
 #include "rf_test.h"
 
@@ -255,7 +245,6 @@ static struct rf_qwen4_model *model(void)
     return m;
 }
 
-#ifdef QWEN4_MTP
 /* The model with its drafter (RIFOSH_QWEN4_MTP). */
 static struct rf_qwen4_model *mtp_model(void)
 {
@@ -274,7 +263,6 @@ static struct rf_qwen4_model *mtp_model(void)
     }
     return m;
 }
-#endif
 
 /* The step's last token: its greedy token must be llama.cpp's; returns max |logit - golden|.
  * logits: that token's. */
@@ -305,8 +293,7 @@ struct golden_run {
 
 /* Feeds the dump's steps; checks every step's greedy token. Returns the worst max |logit
  * difference| of the steps' last tokens (infinite if the pass failed). */
-[[maybe_unused]] static double run_golden(const struct rf_qwen4_model *m, struct run *r,
-                                          struct golden_run how)
+static double run_golden(const struct rf_qwen4_model *m, struct run *r, struct golden_run how)
 {
     const struct golden *g = r->g;
     size_t total = 0;
@@ -356,18 +343,22 @@ struct golden_run {
     return ok ? worst : (double)INFINITY;
 }
 
-static const struct golden *golden(void)
+static const struct golden *golden_base(void)
 {
-#ifdef QWEN4_QSA
-    return require_golden_from("RIFOSH_QWEN4_QSA_GOLDEN_DIR",
-                               "tools/golden.sh with llama.cpp master, Qwen4 and a long prompt");
-#elifdef QWEN4_MTP
-    return require_golden_from("RIFOSH_QWEN4_MTP_GOLDEN_DIR",
-                               "tools/golden.sh with llama.cpp master, Qwen4 and --mtp");
-#else
     return require_golden_from("RIFOSH_QWEN4_GOLDEN_DIR",
                                "tools/golden.sh with llama.cpp master and Qwen4");
-#endif
+}
+
+static const struct golden *golden_qsa(void)
+{
+    return require_golden_from("RIFOSH_QWEN4_QSA_GOLDEN_DIR",
+                               "tools/golden.sh with llama.cpp master, Qwen4 and a long prompt");
+}
+
+static const struct golden *golden_mtp(void)
+{
+    return require_golden_from("RIFOSH_QWEN4_MTP_GOLDEN_DIR",
+                               "tools/golden.sh with llama.cpp master, Qwen4 and --mtp");
 }
 
 /* The last token's logits (and argmax) after n prompt tokens, in batches of
@@ -412,8 +403,8 @@ static bool prompt_logits(const struct rf_qwen4_model *m, const int32_t *tokens,
  * the same, its distribution within KL divergence `bound` (prefill's products take f16
  * weights and inputs, and sum in another order).
  */
-[[maybe_unused]] static void check_prefill(const struct rf_qwen4_model *m, const int32_t *tokens,
-                                           size_t n, double bound)
+static void check_prefill(const struct rf_qwen4_model *m, const int32_t *tokens, size_t n,
+                          double bound)
 {
     float *want = calloc(RF_QWEN4_VOCAB, sizeof *want);
     float *got = calloc(RF_QWEN4_VOCAB, sizeof *got);
@@ -444,8 +435,6 @@ static bool prompt_logits(const struct rf_qwen4_model *m, const int32_t *tokens,
     free(want);
     free(got);
 }
-
-#ifdef QWEN4_QSA
 
 enum {
     QSA_FROM = 2040 /* QSA leaves blocks out from position 2048 on */
@@ -791,7 +780,7 @@ static void free_check(struct qsa_check *c)
 RF_TEST(qsa_ops_match_llama_cpp)
 {
     const struct rf_qwen4_model *m = model();
-    const struct golden *g = golden();
+    const struct golden *g = golden_qsa();
     if (m == nullptr || g == nullptr) {
         return;
     }
@@ -821,7 +810,7 @@ RF_TEST(qsa_ops_match_llama_cpp)
 RF_TEST(qsa_long_prompt_matches_llama_cpp)
 {
     const struct rf_qwen4_model *m = model();
-    const struct golden *g = golden();
+    const struct golden *g = golden_qsa();
     if (m == nullptr || g == nullptr) {
         return;
     }
@@ -855,7 +844,7 @@ RF_TEST(qsa_long_prompt_matches_llama_cpp)
 RF_TEST(qsa_prefill_matches_batches)
 {
     const struct rf_qwen4_model *m = model();
-    const struct golden *g = golden();
+    const struct golden *g = golden_qsa();
     if (m == nullptr || g == nullptr) {
         return;
     }
@@ -870,7 +859,7 @@ RF_TEST(qsa_prefill_matches_batches)
 RF_TEST(kv_growth_and_clone_across_4096)
 {
     const struct rf_qwen4_model *m = model();
-    const struct golden *g = golden();
+    const struct golden *g = golden_qsa();
     if (m == nullptr || g == nullptr) {
         return;
     }
@@ -927,8 +916,6 @@ RF_TEST(kv_growth_and_clone_across_4096)
     free(seq);
     rf_qwen4_forward_free(f);
 }
-
-#elifdef QWEN4_MTP
 
 /* ---- the drafter (RIFOSH_QWEN4_MTP) against llama.cpp's draft-mtp passes */
 
@@ -1041,7 +1028,7 @@ static void run_drafter(const struct rf_qwen4_model *m, struct mtp_run *mr, bool
 static void drafter_against_llama_cpp(bool force, bool rounding)
 {
     const struct rf_qwen4_model *m = mtp_model();
-    const struct golden *g = golden();
+    const struct golden *g = golden_mtp();
     if (m == nullptr || g == nullptr) {
         return;
     }
@@ -1091,12 +1078,10 @@ RF_TEST(free_running_drafter_drafts_llama_cpp_tokens)
     drafter_against_llama_cpp(false, false);
 }
 
-#else
-
 static void teacher_forced(bool batched)
 {
     const struct rf_qwen4_model *m = model();
-    const struct golden *g = golden();
+    const struct golden *g = golden_base();
     if (m == nullptr || g == nullptr) {
         return;
     }
@@ -1142,7 +1127,7 @@ RF_TEST(teacher_forced_batches_match_llama_cpp)
 RF_TEST(free_running_picks_llama_cpp_tokens)
 {
     const struct rf_qwen4_model *m = model();
-    const struct golden *g = golden();
+    const struct golden *g = golden_base();
     if (m == nullptr || g == nullptr) {
         return;
     }
@@ -1255,7 +1240,7 @@ static void check_batches(const struct rf_qwen4_model *m, bool rounding, bool tr
 RF_TEST(batches_give_single_token_bits)
 {
     const struct rf_qwen4_model *m = model();
-    const struct golden *g = golden();
+    const struct golden *g = golden_base();
     if (m == nullptr || g == nullptr) {
         return;
     }
@@ -1345,7 +1330,7 @@ static void check_rewinds(const struct rf_qwen4_model *m, const int32_t *tokens,
 RF_TEST(rewound_batches_give_single_token_bits)
 {
     const struct rf_qwen4_model *m = model();
-    const struct golden *g = golden();
+    const struct golden *g = golden_base();
     if (m == nullptr || g == nullptr) {
         return;
     }
@@ -1362,7 +1347,7 @@ RF_TEST(rewound_batches_give_single_token_bits)
 RF_TEST(prefill_matches_batches)
 {
     const struct rf_qwen4_model *m = model();
-    const struct golden *g = golden();
+    const struct golden *g = golden_base();
     if (m == nullptr || g == nullptr) {
         return;
     }
@@ -1375,5 +1360,3 @@ RF_TEST(prefill_matches_batches)
     }
     free(logits);
 }
-
-#endif
