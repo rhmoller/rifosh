@@ -1575,6 +1575,63 @@ extern "C" hipError_t rf_nemochonk_moe_weighted_sum_norm(const float *picked,
     return hipGetLastError();
 }
 
+namespace
+{
+
+struct dual_parent_map {
+    uint8_t idx[RF_BATCH_MAX];
+    bool active;
+};
+
+__global__ __launch_bounds__(threads) void dual_rms_norm_kernel(rf_nemochonk_dual_norm_args a,
+                                                                dual_parent_map pmap)
+{
+    const uint32_t t = blockIdx.x;
+    const size_t s0 = a.y0_stride != 0U ? a.y0_stride : a.n;
+    const size_t s1 = a.y1_stride != 0U ? a.y1_stride : a.n;
+    if (blockIdx.y == 0U) {
+        rms_norm_row<true>(a.x0 + static_cast<size_t>(t) * a.n, a.w0, a.n, a.eps, a.y0 + t * s0);
+    } else {
+        const size_t src_t =
+            pmap.active ? static_cast<size_t>(pmap.idx[t]) : static_cast<size_t>(t);
+        rms_norm_row<true>(a.x1 + src_t * a.n, a.w1, a.n, a.eps, a.y1 + t * s1);
+    }
+}
+
+} // namespace
+
+extern "C" hipError_t rf_nemochonk_dual_rms_norm(const struct rf_nemochonk_dual_norm_args *args,
+                                                 hipStream_t stream)
+{
+    if (args == nullptr || args->x0 == nullptr || args->w0 == nullptr || args->y0 == nullptr ||
+        args->x1 == nullptr || args->w1 == nullptr || args->y1 == nullptr ||
+        args->n > RF_NORM_MAX_N || args->rows > 65535U ||
+        (args->y0_stride != 0U && args->y0_stride < args->n) ||
+        (args->y1_stride != 0U && args->y1_stride < args->n)) {
+        return hipErrorInvalidValue;
+    }
+    dual_parent_map pmap = {};
+    if (args->tree1 != nullptr) {
+        const uint32_t first = args->tree1->first;
+        if (first == 0U || args->rows > RF_BATCH_MAX || first + args->rows > RF_BATCH_MAX) {
+            return hipErrorInvalidValue;
+        }
+        pmap.active = true;
+        for (uint32_t r = 0U; r < args->rows; r++) {
+            const int8_t par = args->tree1->parent[first + r];
+            if (par < 0 || static_cast<uint32_t>(par) >= first + r) {
+                return hipErrorInvalidValue;
+            }
+            pmap.idx[r] = static_cast<uint8_t>(par);
+        }
+    }
+    if (args->rows == 0U || args->n == 0U) {
+        return hipSuccess;
+    }
+    dual_rms_norm_kernel<<<dim3(args->rows, 2U), threads, 0, stream>>>(*args, pmap);
+    return hipGetLastError();
+}
+
 extern "C" hipError_t rf_nemochonk_relu2(float *x, uint32_t n, float limit, hipStream_t stream)
 {
     if (n == 0) {

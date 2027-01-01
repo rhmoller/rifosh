@@ -154,7 +154,6 @@ struct scratch {
      * residual before and after the attention (HIDDEN each); its pick's probability,
      * rf_top_prob's scratch, and rf_top_k's scratch/outputs for sampled MTP drafting */
     float *eh, *resid, *resid2;
-    float *h_stage; /* MTP_FRONTIER_MAX x HIDDEN: staged parent hidden states for Tree-MTP */
     float *top_p, *top_parts;
     float *mtp_top;
     int32_t *mtp_ids;
@@ -729,7 +728,7 @@ static bool mtp_try_reuse_dsa(struct rf_nemochonk_forward *f, float scale, int l
 /* Sparse MQA attention (DSA, when position + n > IDX_TOP_K): scores cached indexer keys,
  * selects causal top-IDX_TOP_K positions, and runs sparse MQA attention in chunks of DSA_CHUNK. */
 static void attention_sparse(struct rf_nemochonk_forward *f, const struct rf_nemochonk_layer *y,
-                             const float *idx_w, float scale, int layer)
+                             const float *x_in, const float *idx_w, float scale, int layer)
 {
     if (mtp_try_reuse_dsa(f, scale, layer)) {
         return;
@@ -754,7 +753,7 @@ static void attention_sparse(struct rf_nemochonk_forward *f, const struct rf_nem
     }
     float *idx_q_in = s->mixed;
     float *idx_q = idx_q_in + (size_t)sparse_n * HIDDEN;
-    LAUNCH(f, rf_layer_norm(s->x + (size_t)sparse_from * HIDDEN, y->index_q_norm, y->index_q_bias,
+    LAUNCH(f, rf_layer_norm(x_in + (size_t)sparse_from * HIDDEN, y->index_q_norm, y->index_q_bias,
                             sparse_n, HIDDEN, f->m->norm_eps, idx_q_in, nullptr, f->stream));
     const uint32_t saved_n = f->n;
     f->n = sparse_n;
@@ -907,9 +906,57 @@ static void attention_sparse_tree(struct rf_nemochonk_forward *f,
     }
 }
 
-/* MQA attention over the positions so far: x into f->s.out. Always caches per-row INT8 indexer
+/* Projects and stores only K, V, and normalized INT8/F16 indexer K for `f->n` tokens at
+ * `q->position` (used for historical MTP catch-up / prefix tokens whose outputs are discarded). */
+static void attention_store_kv_only(struct rf_nemochonk_forward *f,
+                                    const struct rf_nemochonk_layer *y, const float *x_in,
+                                    int layer)
+{
+    struct scratch *s = &f->s;
+    const struct sequence *q = f->sq;
+    if (q->position < q->prefix_len || q->kv == nullptr) {
+        f->sq->ok = false;
+        return;
+    }
+    const uint32_t dim = RF_NEMOCHONK_HEAD_DIM;
+    const uint32_t slot = q->position - q->prefix_len;
+    const struct kv_layer_ptrs *dst = kv_layer_of(q->kv, layer);
+    float *k = s->qkv;
+    float *v = k + dim;
+    float *idx_k = k + (size_t)f->n * 2 * dim;
+    const struct output outs[3] = {
+        {&y->k, k, (size_t)2 * dim},
+        {&y->v, v, (size_t)2 * dim},
+        {&y->index_k, idx_k, IDX_DIM},
+    };
+    products(f, x_in, outs, 3);
+    struct rf_nemochonk_kv_store_args kvs = {
+        .k = k,
+        .v = v,
+        .idx_k = idx_k,
+        .idx_norm = y->index_k_norm,
+        .idx_bias = y->index_k_bias,
+        .idx_i8_dst = dst->idx_k + (size_t)slot * IDX_DIM,
+        .idx_scale_dst = dst->idx_k_scale + slot,
+        .dim = dim,
+        .idx_dim = IDX_DIM,
+        .tokens = f->n,
+        .norm_eps = f->m->norm_eps,
+    };
+    if (kv_is_q4(f)) {
+        kvs.k_q4_dst = (uint8_t *)dst->k + (size_t)slot * RF_NEMOCHONK_KV_Q4_ROW_BYTES;
+        kvs.v_q4_dst = (uint8_t *)dst->v + (size_t)slot * RF_NEMOCHONK_KV_Q4_ROW_BYTES;
+    } else {
+        kvs.k_dst = (uint16_t *)dst->k + (size_t)slot * dim;
+        kvs.v_dst = (uint16_t *)dst->v + (size_t)slot * dim;
+    }
+    LAUNCH(f, rf_nemochonk_kv_store(&kvs, f->stream));
+}
+
+/* MQA attention over the positions so far: x_in into f->s.out. Always caches per-row INT8 indexer
  * keys; dense up to IDX_TOP_K positions, DSA sparse past IDX_TOP_K. */
-static void attention(struct rf_nemochonk_forward *f, const struct rf_nemochonk_layer *y, int layer)
+static void attention_from(struct rf_nemochonk_forward *f, const struct rf_nemochonk_layer *y,
+                           const float *x_in, int layer)
 {
     struct scratch *s = &f->s;
     const struct sequence *q = f->sq;
@@ -937,7 +984,7 @@ static void attention(struct rf_nemochonk_forward *f, const struct rf_nemochonk_
         {&y->v, v, (size_t)2 * dim},        {&y->index_k, idx_k, IDX_DIM},
         {&y->index_proj, idx_w, IDX_HEADS},
     };
-    products(f, s->x, outs, sparse ? 5 : 4);
+    products(f, x_in, outs, sparse ? 5 : 4);
     struct rf_nemochonk_kv_store_args kvs = {
         .k = k,
         .v = v,
@@ -983,7 +1030,7 @@ static void attention(struct rf_nemochonk_forward *f, const struct rf_nemochonk_
                                                   s->scores, s->inner, f->stream));
         }
     } else if (sparse) {
-        attention_sparse(f, y, idx_w, scale, layer);
+        attention_sparse(f, y, x_in, idx_w, scale, layer);
     } else if (flash_attention(f)) {
         LAUNCH(f, rf_nemochonk_attention_prefill_kv(s->qkv, &kv, nullptr, q->position + 1, 0, f->n,
                                                     scale, s->inner, f->stream));
@@ -1012,6 +1059,11 @@ static void attention(struct rf_nemochonk_forward *f, const struct rf_nemochonk_
     }
     trace(f, "kqv_out", layer, s->inner, ATTENTION, f->n);
     product(f, &y->o, s->inner, s->out);
+}
+
+static void attention(struct rf_nemochonk_forward *f, const struct rf_nemochonk_layer *y, int layer)
+{
+    attention_from(f, y, f->s.x, layer);
 }
 
 /* Whether a pass's experts go on the matrix instructions: as gemm_product. */
@@ -1810,6 +1862,52 @@ enum mtp_pick {
  * draft_vocab + n_context rows and that token's probability into s.argmax[0] and s.top_p. With
  * MTP_TOPK: its top RF_TOP_K_MAX row indices and logits into s.mtp_ids and s.mtp_vals.
  */
+static void mtp_pick_head(struct rf_nemochonk_forward *f, const struct rf_nemochonk_mtp *d,
+                          const float *tail_resid, uint32_t out_rows, uint32_t draft_off,
+                          enum mtp_pick pick)
+{
+    struct sequence *q = f->sq;
+    struct scratch *s = &f->s;
+    float *h_out = f->h_draft + (size_t)draft_off * HIDDEN;
+    norm_rows(f, tail_resid, d->head_norm, out_rows, h_out);
+    trace(f, "result_norm", -1, h_out, HIDDEN, out_rows);
+    if (f->o.draft_shortlist && f->m->has_sign_head && f->o.draft_vocab == RF_NEMOCHONK_VOCAB &&
+        q->n_context == 0 && !f->o.llama_rounding && f->o.trace == nullptr &&
+        out_rows <= MTP_FRONTIER_MAX) {
+        if (pick == MTP_TOPK) {
+            LAUNCH(f, rf_nemochonk_sign_shortlist_head(
+                          f->m->output.type, f->m->output.data, &f->m->sign_head, h_out, out_rows,
+                          RF_TOP_K_MAX, s->sign_scratch, s->mtp_ids, s->mtp_vals, f->stream));
+        } else {
+            LAUNCH(f, rf_nemochonk_sign_shortlist_head(
+                          f->m->output.type, f->m->output.data, &f->m->sign_head, h_out, out_rows,
+                          1, s->sign_scratch, s->argmax, s->top_p, f->stream));
+        }
+        return;
+    }
+    struct rf_weight out = f->m->output;
+    out.rows = f->o.draft_vocab;
+    const uint32_t vocab_stride = out.rows + q->n_context;
+    f->n = out_rows;
+    if (q->n_context == 0) {
+        product(f, &out, h_out, s->logits);
+    } else { /* the context's rows after the first draft_vocab, in one launch with them */
+        const struct rf_weight context = {
+            .data = q->context_rows, .type = out.type, .rows = q->n_context, .k = out.k};
+        const struct output outs[] = {{&out, s->logits, vocab_stride},
+                                      {&context, s->logits + out.rows, vocab_stride}};
+        products(f, h_out, outs, 2);
+    }
+    trace(f, "result_output", -1, s->logits, out.rows, out_rows);
+    if (pick == MTP_TOPK) {
+        LAUNCH(f, rf_top_k(s->logits, vocab_stride, out_rows, vocab_stride, RF_TOP_K_MAX,
+                           s->mtp_top, s->mtp_ids, s->mtp_vals, f->stream));
+    } else {
+        LAUNCH(f,
+               rf_top_prob(s->logits, vocab_stride, s->top_parts, s->argmax, s->top_p, f->stream));
+    }
+}
+
 static void mtp_pass(struct rf_nemochonk_forward *f, const int32_t *tokens, const float *embd,
                      uint32_t n, uint32_t pos, float *h, const struct rf_nemochonk_tree *tree,
                      uint32_t out_rows, uint32_t draft_off, enum mtp_pick pick)
@@ -1832,61 +1930,62 @@ static void mtp_pass(struct rf_nemochonk_forward *f, const int32_t *tokens, cons
     } else if (!embed_rows(f, tokens, n, s->x)) {
         q->ok = false;
     }
-    norm_rows(f, s->x, d->enorm, n, s->x);
-    norm_rows(f, h, d->hnorm, n, s->shortcut);
-    const size_t row = HIDDEN * sizeof(float);
-    LAUNCH(f,
-           hipMemcpy2DAsync(s->eh, 2 * row, s->x, row, row, n, hipMemcpyDeviceToDevice, f->stream));
-    LAUNCH(f, hipMemcpy2DAsync(s->eh + HIDDEN, 2 * row, s->shortcut, row, row, n,
-                               hipMemcpyDeviceToDevice, f->stream));
+    const struct rf_nemochonk_dual_norm_args eh_norm = {
+        .x0 = s->x,
+        .w0 = d->enorm,
+        .y0 = s->eh,
+        .x1 = h,
+        .w1 = d->hnorm,
+        .y1 = s->eh + HIDDEN,
+        .tree1 = (tree != nullptr && tree->first > 0) ? tree : nullptr,
+        .y0_stride = 2U * HIDDEN,
+        .y1_stride = 2U * HIDDEN,
+        .rows = n,
+        .n = HIDDEN,
+        .eps = f->m->rms_eps,
+    };
+    LAUNCH(f, rf_nemochonk_dual_rms_norm(&eh_norm, f->stream));
     product(f, &d->eh_proj, s->eh, s->resid);
     norm_rows(f, s->resid, y->attn_norm, n, s->x);
-    attention(f, y, MTP_LAYER);
-    LAUNCH(f, rf_add(s->resid, s->out, HIDDEN * n, s->resid2, f->stream));
-    norm_rows(f, s->resid2, y->ffn_norm, n, s->x);
-    norm_rows(f, s->resid, y->pre_exp_norm, n, s->shortcut); /* the experts read the input */
-    moe(f, y, MTP_LAYER, nullptr);
-    LAUNCH(f, rf_add(s->resid2, s->out, HIDDEN * n, s->resid2, f->stream));
-    if (pick != MTP_NO_PICK && out_rows > 0) {
-        float *h_out = f->h_draft + (size_t)draft_off * HIDDEN;
-        norm_rows(f, s->resid2 + (size_t)(n - out_rows) * HIDDEN, d->head_norm, out_rows, h_out);
-        trace(f, "result_norm", -1, h_out, HIDDEN, out_rows);
-        if (f->o.draft_shortlist && f->m->has_sign_head && f->o.draft_vocab == RF_NEMOCHONK_VOCAB &&
-            q->n_context == 0 && !f->o.llama_rounding && f->o.trace == nullptr &&
-            out_rows <= MTP_FRONTIER_MAX) {
-            if (pick == MTP_TOPK) {
-                LAUNCH(f, rf_nemochonk_sign_shortlist_head(f->m->output.type, f->m->output.data,
-                                                           &f->m->sign_head, h_out, out_rows,
-                                                           RF_TOP_K_MAX, s->sign_scratch,
-                                                           s->mtp_ids, s->mtp_vals, f->stream));
-            } else {
-                LAUNCH(f, rf_nemochonk_sign_shortlist_head(
-                              f->m->output.type, f->m->output.data, &f->m->sign_head, h_out,
-                              out_rows, 1, s->sign_scratch, s->argmax, s->top_p, f->stream));
-            }
-        } else {
-            struct rf_weight out = f->m->output;
-            out.rows = f->o.draft_vocab;
-            const uint32_t vocab_stride = out.rows + q->n_context;
-            f->n = out_rows;
-            if (q->n_context == 0) {
-                product(f, &out, h_out, s->logits);
-            } else { /* the context's rows after the first draft_vocab, in one launch with them */
-                const struct rf_weight context = {
-                    .data = q->context_rows, .type = out.type, .rows = q->n_context, .k = out.k};
-                const struct output outs[] = {{&out, s->logits, vocab_stride},
-                                              {&context, s->logits + out.rows, vocab_stride}};
-                products(f, h_out, outs, 2);
-            }
-            trace(f, "result_output", -1, s->logits, out.rows, out_rows);
-            if (pick == MTP_TOPK) {
-                LAUNCH(f, rf_top_k(s->logits, vocab_stride, out_rows, vocab_stride, RF_TOP_K_MAX,
-                                   s->mtp_top, s->mtp_ids, s->mtp_vals, f->stream));
-            } else {
-                LAUNCH(f, rf_top_prob(s->logits, vocab_stride, s->top_parts, s->argmax, s->top_p,
-                                      f->stream));
-            }
+
+    const bool want_out = pick != MTP_NO_PICK && out_rows > 0 && out_rows <= n;
+    const uint32_t kv_only_n =
+        (f->o.trace == nullptr && tree == nullptr) ? (want_out ? n - out_rows : n) : 0U;
+    if (kv_only_n > 0) {
+        f->n = kv_only_n;
+        attention_store_kv_only(f, y, s->x, MTP_LAYER);
+        if (!want_out) {
+            f->exact_batch = prev_exact_batch;
+            f->tree = prev_tree;
+            q->position = model_position;
+            return;
         }
+    }
+
+    const uint32_t tail_n = kv_only_n > 0 ? out_rows : n;
+    const float *x_tail = s->x + (size_t)kv_only_n * HIDDEN;
+    const float *resid_tail = s->resid + (size_t)kv_only_n * HIDDEN;
+    q->position = pos + kv_only_n;
+    f->n = tail_n;
+    attention_from(f, y, x_tail, MTP_LAYER);
+    LAUNCH(f, rf_add(resid_tail, s->out, HIDDEN * tail_n, s->resid2, f->stream));
+    const struct rf_nemochonk_dual_norm_args ffn_norms = {
+        .x0 = s->resid2,
+        .w0 = y->ffn_norm,
+        .y0 = s->x,
+        .x1 = resid_tail,
+        .w1 = y->pre_exp_norm,
+        .y1 = s->shortcut,
+        .rows = tail_n,
+        .n = HIDDEN,
+        .eps = f->m->rms_eps,
+    };
+    LAUNCH(f, rf_nemochonk_dual_rms_norm(&ffn_norms, f->stream));
+    moe(f, y, MTP_LAYER, nullptr);
+    LAUNCH(f, rf_add(s->resid2, s->out, HIDDEN * tail_n, s->resid2, f->stream));
+    if (want_out) {
+        mtp_pick_head(f, d, s->resid2 + (size_t)(tail_n - out_rows) * HIDDEN, out_rows, draft_off,
+                      pick);
     }
     f->exact_batch = prev_exact_batch;
     f->tree = prev_tree;
@@ -2658,16 +2757,10 @@ static bool mtp_tree_run_level(struct rf_nemochonk_forward *f, uint32_t level, u
         took(f, w);
     } else {
         const uint32_t first = fr->nodes[0];
-        for (uint32_t r = 0; r < fr->count; r++) {
-            const uint32_t par = (uint32_t)tree->parent[first + r];
-            LAUNCH(f, hipMemcpyAsync(f->s.h_stage + (size_t)r * HIDDEN,
-                                     f->h_draft + (size_t)par * HIDDEN, HIDDEN * sizeof(float),
-                                     hipMemcpyDeviceToDevice, f->stream));
-        }
         tree->first = (uint8_t)first;
         f->mtp_idx_reuse = true;
         f->mtp_idx_depth = level;
-        mtp_pass(f, fr->tokens, nullptr, fr->count, base_pos + first, f->s.h_stage, tree, fr->count,
+        mtp_pass(f, fr->tokens, nullptr, fr->count, base_pos + first, f->h_draft, tree, fr->count,
                  first, MTP_TOPK);
         f->mtp_idx_reuse = false;
     }
@@ -3489,7 +3582,15 @@ bool rf_nemochonk_forward_prompt(struct rf_nemochonk_forward *f, const int32_t *
         }
         at += take;
     }
-    return true;
+    /* Catch up MTP's KV cache during multi-token prefill (KV-only, skipping block-40 MoE and DSA)
+     * so the first decode step or draft round never stalls on a deferred 4096-token catch_up. */
+    if (has_mtp(f) && f->sq->ok && f->sq->mpos < f->sq->position && n > RF_NEMOCHONK_BATCH_MAX &&
+        f->o.trace == nullptr && !f->o.llama_rounding) {
+        f->sq->rewindable = false;
+        catch_up(f);
+        LAUNCH(f, hipStreamSynchronize(f->stream));
+    }
+    return f->sq->ok;
 }
 
 /* n pre-computed embedding rows at the next positions; output for the last. */
@@ -4304,7 +4405,6 @@ static void lay_out_scratch(struct rf_nemochonk_forward *f, struct carve *c)
     const size_t tokens = s->tokens;
     if (has_mtp(f)) {
         f->h_draft = take(c, (size_t)RF_BATCH_MAX * HIDDEN, sizeof(float));
-        s->h_stage = take(c, (size_t)MTP_FRONTIER_MAX * HIDDEN, sizeof(float));
         s->eh = take(c, tokens * 2 * HIDDEN, sizeof(float));
         s->resid = take(c, tokens * HIDDEN, sizeof(float));
         s->resid2 = take(c, tokens * HIDDEN, sizeof(float));

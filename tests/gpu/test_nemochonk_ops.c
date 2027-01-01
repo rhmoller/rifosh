@@ -4965,3 +4965,87 @@ RF_TEST(indexer_score_view_split_prefix)
     free(iw);
     free(iq);
 }
+
+RF_TEST(dual_rms_norm_matches_separate_and_tree_gather)
+{
+    require_gpu();
+    enum : uint32_t {
+        N = 773, /* awkward non-power-of-two width */
+        ROWS = 2,
+        PAR_ROWS = 4,
+    };
+    const float eps = 1e-5f;
+    float *x0 = zalloc((size_t)ROWS * N * sizeof(float));
+    float *w0 = zalloc(N * sizeof(float));
+    float *x1 = zalloc((size_t)PAR_ROWS * N * sizeof(float));
+    float *w1 = zalloc(N * sizeof(float));
+    float *got_eh = zalloc((size_t)ROWS * 2U * N * sizeof(float));
+    float *ref0 = zalloc((size_t)ROWS * N * sizeof(float));
+    float *ref1 = zalloc((size_t)PAR_ROWS * N * sizeof(float));
+    fill(x0, (size_t)ROWS * N, 10101, 1.5f);
+    fill(w0, N, 10102, 1.2f);
+    fill(x1, (size_t)PAR_ROWS * N, 10103, 1.7f);
+    fill(w1, N, 10104, 0.9f);
+
+    float *d_x0 = upload(x0, (size_t)ROWS * N * sizeof(float));
+    float *d_w0 = upload(w0, N * sizeof(float));
+    float *d_x1 = upload(x1, (size_t)PAR_ROWS * N * sizeof(float));
+    float *d_w1 = upload(w1, N * sizeof(float));
+    float *d_eh = upload(nullptr, (size_t)ROWS * 2U * N * sizeof(float));
+    float *d_ref0 = upload(nullptr, (size_t)ROWS * N * sizeof(float));
+    float *d_ref1 = upload(nullptr, (size_t)PAR_ROWS * N * sizeof(float));
+
+    const struct rf_nemochonk_tree tree = {.parent = {-1, 0, 0, 2, 1}, .first = 3};
+    const struct rf_nemochonk_dual_norm_args eh_args = {
+        .x0 = d_x0,
+        .w0 = d_w0,
+        .y0 = d_eh,
+        .x1 = d_x1,
+        .w1 = d_w1,
+        .y1 = d_eh + N,
+        .tree1 = &tree,
+        .y0_stride = 2U * N,
+        .y1_stride = 2U * N,
+        .rows = ROWS,
+        .n = N,
+        .eps = eps,
+    };
+    if (RF_CHECK(RF_HIP_CHECK(rf_nemochonk_dual_rms_norm(&eh_args, nullptr))) &&
+        RF_CHECK(RF_HIP_CHECK(rf_rms_norm(d_x0, d_w0, ROWS, N, eps, d_ref0, nullptr))) &&
+        RF_CHECK(RF_HIP_CHECK(rf_rms_norm(d_x1, d_w1, PAR_ROWS, N, eps, d_ref1, nullptr))) &&
+        download(got_eh, d_eh, (size_t)ROWS * 2U * N * sizeof(float)) &&
+        download(ref0, d_ref0, (size_t)ROWS * N * sizeof(float)) &&
+        download(ref1, d_ref1, (size_t)PAR_ROWS * N * sizeof(float))) {
+        for (uint32_t r = 0; r < ROWS; r++) {
+            const uint32_t par = (uint32_t)tree.parent[tree.first + r];
+            RF_CHECK_MEM_EQ(got_eh + (size_t)r * 2U * N, ref0 + (size_t)r * N, N * sizeof(float));
+            RF_CHECK_MEM_EQ(got_eh + (size_t)r * 2U * N + N, ref1 + (size_t)par * N,
+                            N * sizeof(float));
+        }
+    }
+
+    struct rf_nemochonk_dual_norm_args bad = eh_args;
+    bad.y0_stride = N - 1U;
+    expect_invalid(rf_nemochonk_dual_rms_norm(nullptr, nullptr));
+    expect_invalid(rf_nemochonk_dual_rms_norm(&bad, nullptr));
+    struct rf_nemochonk_tree bad_tree = tree;
+    bad_tree.first = 0;
+    bad = eh_args;
+    bad.tree1 = &bad_tree;
+    expect_invalid(rf_nemochonk_dual_rms_norm(&bad, nullptr));
+
+    release(d_ref1);
+    release(d_ref0);
+    release(d_eh);
+    release(d_w1);
+    release(d_x1);
+    release(d_w0);
+    release(d_x0);
+    free(ref1);
+    free(ref0);
+    free(got_eh);
+    free(w1);
+    free(x1);
+    free(w0);
+    free(x0);
+}

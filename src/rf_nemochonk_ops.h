@@ -964,6 +964,33 @@ rf_nemochonk_q3a_gdp_tokens(const struct rf_nemochonk_q3a_segment *q3_segs, uint
                             const float *x, size_t x_stride, uint32_t n_tokens, void *scratch,
                             bool x_prepped, hipStream_t stream);
 
+/*
+ * Fused dual RMSNorm for MTP input preparation and pre-MoE dual norm:
+ *   y0[t * s0 + 0 .. n - 1] = rms_norm(x0 + t * n, eps) * w0
+ *   y1[t * s1 + 0 .. n - 1] = rms_norm(x1 + idx1(t) * n, eps) * w1
+ * where s0 = (y0_stride == 0 ? n : y0_stride), s1 = (y1_stride == 0 ? n : y1_stride), and
+ * idx1(t) is t when tree1 == nullptr or (uint32_t)tree1->parent[tree1->first + t] when tree1 !=
+ * nullptr (requiring tree1->first > 0 and valid parent indices). Bit-identical to separate
+ * parent gather, rf_rms_norm x 2, and 2D interleave copies.
+ */
+struct rf_nemochonk_dual_norm_args {
+    const float *x0;
+    const float *w0;
+    float *y0;
+    const float *x1;
+    const float *w1;
+    float *y1;
+    const struct rf_nemochonk_tree *tree1;
+    size_t y0_stride;
+    size_t y1_stride;
+    uint32_t rows;
+    uint32_t n;
+    float eps;
+};
+
+[[nodiscard]] hipError_t rf_nemochonk_dual_rms_norm(const struct rf_nemochonk_dual_norm_args *args,
+                                                    hipStream_t stream);
+
 #ifdef __cplusplus
 }
 #endif
