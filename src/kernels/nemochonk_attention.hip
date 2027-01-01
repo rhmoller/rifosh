@@ -1029,13 +1029,13 @@ __global__ __launch_bounds__(idx_threads) void index_score_kernel(
     }
 }
 
-constexpr unsigned idx_pre_waves = 4;
+constexpr unsigned idx_pre_waves = 8;
 constexpr unsigned idx_pre_threads = idx_pre_waves * wave;
 constexpr unsigned idx_pre_t_waves = 2;                   // 2 waves along tokens = 32 tokens/WG
-constexpr unsigned idx_pre_k_waves = 2;                   // 2 waves along keys = 32 keys/iter
+constexpr unsigned idx_pre_k_waves = 4;                   // 4 waves along keys = 64 keys/iter
 constexpr unsigned idx_pre_t_tile = idx_pre_t_waves * 16; // 32 tokens per WG
-constexpr unsigned idx_pre_k_step = idx_pre_k_waves * 16; // 32 keys per loop iteration
-constexpr unsigned idx_pre_k_iters = 8;                   // 256 keys per WG (Q loaded once)
+constexpr unsigned idx_pre_k_step = idx_pre_k_waves * 16; // 64 keys per loop iteration
+constexpr unsigned idx_pre_k_iters = 8;                   // 512 keys per WG (Q loaded once)
 constexpr unsigned idx_pre_k_tile = idx_pre_k_step * idx_pre_k_iters;
 constexpr unsigned idx_pre_dim = RF_NEMOCHONK_INDEXER_DIM_MAX;
 constexpr unsigned idx_pre_row = idx_pre_dim + 8; // halves; padding spreads LDS banks
@@ -1043,7 +1043,7 @@ constexpr unsigned idx_pre_heads_lds = 4;         // all 4 NemoChonk indexer hea
 
 struct idx_pre_lds {
     _Float16 q[idx_pre_heads_lds][idx_pre_t_tile][idx_pre_row]; // 4 * 32 * 136 * 2 = 34,816 B
-    _Float16 k[idx_pre_k_step][idx_pre_row];                    // 32 * 136 * 2 = 8,704 B
+    _Float16 k[idx_pre_k_step][idx_pre_row];                    // 64 * 136 * 2 = 17,408 B
     float w[idx_pre_heads_lds][idx_pre_t_tile];                 // 4 * 32 * 4 = 512 B
 };
 
@@ -1068,51 +1068,130 @@ __device__ void idx_pre_load_q_head(const float *q, uint32_t wg_t0, uint32_t tok
     }
 }
 
-__device__ void idx_pre_load_k_step(const uint16_t *keys, size_t p_step, size_t max_vis,
-                                    _Float16 dst[idx_pre_k_step][idx_pre_row])
+template <bool Int8> struct idx_pre_k_regs {
+    uint4 v0;
+    uint4 v1;
+    uint4 v2;
+    uint4 v3;
+};
+
+template <> struct idx_pre_k_regs<true> {
+    uint4 v0;
+    uint4 v1;
+};
+
+__device__ __forceinline__ uint4 idx_pre_load_i8_piece(const void *keys, const void *pfx_keys,
+                                                       uint32_t prefix_len, size_t p_step,
+                                                       size_t max_vis, unsigned i)
 {
-    constexpr unsigned k_pieces = idx_pre_dim / 8; // 16 uint4s per key row
-    for (unsigned i = threadIdx.x; i < idx_pre_k_step * k_pieces; i += idx_pre_threads) {
-        const unsigned r = i / k_pieces;
-        const unsigned c = i % k_pieces;
-        const size_t p = p_step + r;
-        const uint4 kp =
-            p < max_vis ? *reinterpret_cast<const uint4 *>(keys + p * idx_pre_dim + size_t{8} * c)
-                        : uint4{};
-        *reinterpret_cast<uint4 *>(&dst[r][size_t{8} * c]) = kp;
+    constexpr unsigned k_pieces = idx_pre_dim / 16U;
+    const unsigned r = i / k_pieces;
+    const unsigned c = i % k_pieces;
+    const size_t p = p_step + r;
+    if (p >= max_vis) {
+        return uint4{};
     }
+    const bool in_pfx = prefix_len > 0U && p < prefix_len;
+    const auto *src = static_cast<const int8_t *>(in_pfx ? pfx_keys : keys);
+    const size_t slot = in_pfx ? p : p - prefix_len;
+    return *reinterpret_cast<const uint4 *>(src + slot * idx_pre_dim + size_t{16} * c);
 }
 
-__device__ void idx_pre_load_k_step_i8(const int8_t *keys, size_t p_step, size_t max_vis,
-                                       _Float16 dst[idx_pre_k_step][idx_pre_row])
+__device__ __forceinline__ uint4 idx_pre_load_f16_piece(const void *keys, const void *pfx_keys,
+                                                        uint32_t prefix_len, size_t p_step,
+                                                        size_t max_vis, unsigned i)
 {
-    constexpr unsigned k_pieces = idx_pre_dim / 16; // 8 uint4s (128 B) per key row
-    for (unsigned i = threadIdx.x; i < idx_pre_k_step * k_pieces; i += idx_pre_threads) {
-        const unsigned r = i / k_pieces;
-        const unsigned c = i % k_pieces;
-        const size_t p = p_step + r;
-        const uint4 kp =
-            p < max_vis ? *reinterpret_cast<const uint4 *>(keys + p * idx_pre_dim + size_t{16} * c)
-                        : uint4{};
-        const auto *b = reinterpret_cast<const int8_t *>(&kp);
-        half8 h0 = {};
-        half8 h1 = {};
-#pragma unroll
-        for (unsigned j = 0; j < 8; j++) {
-            h0[j] = static_cast<_Float16>(b[j]);
-            h1[j] = static_cast<_Float16>(b[j + 8]);
+    constexpr unsigned k_pieces = idx_pre_dim / 8U;
+    const unsigned r = i / k_pieces;
+    const unsigned c = i % k_pieces;
+    const size_t p = p_step + r;
+    if (p >= max_vis) {
+        return uint4{};
+    }
+    const bool in_pfx = prefix_len > 0U && p < prefix_len;
+    const auto *src = static_cast<const uint16_t *>(in_pfx ? pfx_keys : keys);
+    const size_t slot = in_pfx ? p : p - prefix_len;
+    return *reinterpret_cast<const uint4 *>(src + slot * idx_pre_dim + size_t{8} * c);
+}
+
+template <bool Int8>
+__device__ __forceinline__ void
+idx_pre_prefetch_k(const void *keys, const float *key_scales, const void *pfx_keys,
+                   const float *pfx_scales, uint32_t prefix_len, size_t p_step, size_t p_out,
+                   size_t max_vis, idx_pre_k_regs<Int8> &kr, float &ks)
+{
+    if constexpr (Int8) {
+        kr.v0 = idx_pre_load_i8_piece(keys, pfx_keys, prefix_len, p_step, max_vis, threadIdx.x);
+        kr.v1 = idx_pre_load_i8_piece(keys, pfx_keys, prefix_len, p_step, max_vis,
+                                      threadIdx.x + idx_pre_threads);
+        if (p_out < max_vis) {
+            const bool out_pfx = prefix_len > 0U && p_out < prefix_len;
+            const float *sc_src = out_pfx ? pfx_scales : key_scales;
+            ks = sc_src[out_pfx ? p_out : p_out - prefix_len];
+        } else {
+            ks = 1.0f;
         }
-        *reinterpret_cast<half8 *>(&dst[r][size_t{16} * c]) = h0;
-        *reinterpret_cast<half8 *>(&dst[r][size_t{16} * c + 8]) = h1;
+    } else {
+        kr.v0 = idx_pre_load_f16_piece(keys, pfx_keys, prefix_len, p_step, max_vis, threadIdx.x);
+        kr.v1 = idx_pre_load_f16_piece(keys, pfx_keys, prefix_len, p_step, max_vis,
+                                       threadIdx.x + idx_pre_threads);
+        kr.v2 = idx_pre_load_f16_piece(keys, pfx_keys, prefix_len, p_step, max_vis,
+                                       threadIdx.x + 2U * idx_pre_threads);
+        kr.v3 = idx_pre_load_f16_piece(keys, pfx_keys, prefix_len, p_step, max_vis,
+                                       threadIdx.x + 3U * idx_pre_threads);
+        ks = 1.0f;
+    }
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+}
+
+__device__ __forceinline__ void idx_pre_store_i8_piece(uint4 v, unsigned i,
+                                                       _Float16 dst[idx_pre_k_step][idx_pre_row])
+{
+    constexpr unsigned k_pieces = idx_pre_dim / 16U;
+    const unsigned r = i / k_pieces;
+    const unsigned c = i % k_pieces;
+    const auto *b = reinterpret_cast<const int8_t *>(&v);
+    half8 h0 = {};
+    half8 h1 = {};
+#pragma unroll
+    for (unsigned j = 0U; j < 8U; j++) {
+        h0[j] = static_cast<_Float16>(b[j]);
+        h1[j] = static_cast<_Float16>(b[j + 8U]);
+    }
+    *reinterpret_cast<half8 *>(&dst[r][size_t{16} * c]) = h0;
+    *reinterpret_cast<half8 *>(&dst[r][size_t{16} * c + 8U]) = h1;
+}
+
+__device__ __forceinline__ void idx_pre_store_f16_piece(uint4 v, unsigned i,
+                                                        _Float16 dst[idx_pre_k_step][idx_pre_row])
+{
+    constexpr unsigned k_pieces = idx_pre_dim / 8U;
+    const unsigned r = i / k_pieces;
+    const unsigned c = i % k_pieces;
+    *reinterpret_cast<uint4 *>(&dst[r][size_t{8} * c]) = v;
+}
+
+template <bool Int8>
+__device__ __forceinline__ void idx_pre_store_k(const idx_pre_k_regs<Int8> &kr,
+                                                _Float16 dst[idx_pre_k_step][idx_pre_row])
+{
+    if constexpr (Int8) {
+        idx_pre_store_i8_piece(kr.v0, threadIdx.x, dst);
+        idx_pre_store_i8_piece(kr.v1, threadIdx.x + idx_pre_threads, dst);
+    } else {
+        idx_pre_store_f16_piece(kr.v0, threadIdx.x, dst);
+        idx_pre_store_f16_piece(kr.v1, threadIdx.x + idx_pre_threads, dst);
+        idx_pre_store_f16_piece(kr.v2, threadIdx.x + 2U * idx_pre_threads, dst);
+        idx_pre_store_f16_piece(kr.v3, threadIdx.x + 3U * idx_pre_threads, dst);
     }
 }
 
-__device__ float8 idx_pre_wmma_head(const _Float16 q_lds[idx_pre_t_tile][idx_pre_row],
-                                    const _Float16 k_lds[idx_pre_k_step][idx_pre_row], unsigned tw,
-                                    unsigned kw, unsigned col)
+__device__ __forceinline__ float8 idx_pre_wmma_head(
+    const _Float16 q_lds[idx_pre_t_tile][idx_pre_row],
+    const _Float16 k_lds[idx_pre_k_step][idx_pre_row], unsigned tw, unsigned kw, unsigned col)
 {
     float8 d = {};
-#pragma unroll 2
+#pragma unroll 4
     for (unsigned c = 0; c < idx_pre_dim / 16; c++) {
         const half16 qf = *reinterpret_cast<const half16 *>(&q_lds[tw * 16 + col][size_t{16} * c]);
         const half16 kf = *reinterpret_cast<const half16 *>(&k_lds[kw * 16 + col][size_t{16} * c]);
@@ -1161,11 +1240,12 @@ __device__ void idx_pre_overflow_heads(const float *q, const float *weights, uin
                                        unsigned kw, unsigned half, unsigned col, idx_pre_lds &s,
                                        float (&sum)[8])
 {
+    constexpr unsigned scratch_h = idx_pre_heads_lds - 1U;
     for (uint32_t h = q_heads_in_lds; h < heads; h++) {
         __syncthreads();
-        idx_pre_load_q_head(q, wg_t0, tokens, heads, h, s.q[0]);
+        idx_pre_load_q_head(q, wg_t0, tokens, heads, h, s.q[scratch_h]);
         __syncthreads();
-        const float8 d = idx_pre_wmma_head(s.q[0], s.k, tw, kw, col);
+        const float8 d = idx_pre_wmma_head(s.q[scratch_h], s.k, tw, kw, col);
 #pragma unroll
         for (unsigned i = 0; i < 8; i++) {
             const uint32_t t = t_base + 2 * i + half;
@@ -1190,36 +1270,8 @@ __device__ void idx_pre_load_q_all(const float *q, const float *weights, uint32_
     }
 }
 
-template <bool Int8>
-__device__ void idx_pre_load_k_any(const void *keys, size_t p_step, size_t max_vis,
-                                   _Float16 dst[idx_pre_k_step][idx_pre_row])
-{
-    if constexpr (Int8) {
-        idx_pre_load_k_step_i8(static_cast<const int8_t *>(keys), p_step, max_vis, dst);
-    } else {
-        idx_pre_load_k_step(static_cast<const uint16_t *>(keys), p_step, max_vis, dst);
-    }
-}
-
-template <bool Int8>
-__device__ inline float idx_pre_load_split_k(const void *keys, const float *key_scales,
-                                             const void *pfx_keys, const float *pfx_scales,
-                                             uint32_t prefix_len, size_t p_step, size_t p_out,
-                                             size_t max_vis, idx_pre_lds &s)
-{
-    const bool in_pfx = prefix_len > 0U && p_step < prefix_len;
-    const void *step_keys = in_pfx ? pfx_keys : keys;
-    const float *step_scales = in_pfx ? pfx_scales : key_scales;
-    const size_t step_off = in_pfx ? 0U : prefix_len;
-    __syncthreads();
-    idx_pre_load_k_any<Int8>(step_keys, p_step - step_off, max_vis - step_off, s.k);
-    __syncthreads();
-    return (Int8 && p_out < max_vis) ? step_scales[p_out - step_off] : 1.0f;
-}
-
-// Prefill WMMA lightning indexer: 4 waves arranged 2x2 (32 tokens x 32 keys/iter) looping over
-// 256 keys per WG. For heads <= 4 (NemoChonk uses 4), all heads of Q stay resident in LDS across
-// all 8 key tiles (8x fewer Q loads and F32->F16 casts). Output writes are 100% coalesced.
+// Prefill WMMA lightning indexer: 8 waves arranged 2x4 (32 tokens x 64 keys/iter) looping over
+// 512 keys per WG, with next-tile K prefetched into registers behind the 32 WMMAs.
 template <bool Int8>
 __global__ __launch_bounds__(idx_pre_threads) void index_score_prefill_kernel(
     const float *q, const void *keys, const float *key_scales, const void *pfx_keys,
@@ -1229,7 +1281,7 @@ __global__ __launch_bounds__(idx_pre_threads) void index_score_prefill_kernel(
     __shared__ idx_pre_lds s;
     const unsigned w = threadIdx.x / wave;
     const unsigned tw = w / idx_pre_k_waves; // 0..1 (token tile of 16)
-    const unsigned kw = w % idx_pre_k_waves; // 0..1 (key tile of 16)
+    const unsigned kw = w % idx_pre_k_waves; // 0..3 (key tile of 16)
     const unsigned lane = threadIdx.x % wave;
     const unsigned half = lane / 16;
     const unsigned col = lane % 16;
@@ -1248,8 +1300,13 @@ __global__ __launch_bounds__(idx_pre_threads) void index_score_prefill_kernel(
         return;
     }
 
-    const unsigned q_heads_in_lds = heads < idx_pre_heads_lds ? heads : idx_pre_heads_lds;
+    const unsigned q_heads_in_lds = heads <= idx_pre_heads_lds ? heads : (idx_pre_heads_lds - 1U);
     idx_pre_load_q_all(q, weights, wg_t0, tokens, heads, q_heads_in_lds, scale, s);
+
+    idx_pre_k_regs<Int8> kr = {};
+    float ks_next = 1.0f;
+    idx_pre_prefetch_k<Int8>(keys, key_scales, pfx_keys, pfx_scales, prefix_len, wg_p0,
+                             wg_p0 + static_cast<size_t>(kw) * 16 + col, max_vis, kr, ks_next);
 
     for (unsigned it = 0; it < idx_pre_k_iters; it++) {
         const size_t p_step = wg_p0 + static_cast<size_t>(it) * idx_pre_k_step;
@@ -1261,16 +1318,25 @@ __global__ __launch_bounds__(idx_pre_threads) void index_score_prefill_kernel(
             idx_pre_write_neg_inf(scores, score_stride, t_base, tokens, half, p_out);
             continue;
         }
-        const float ks = idx_pre_load_split_k<Int8>(keys, key_scales, pfx_keys, pfx_scales,
-                                                    prefix_len, p_step, p_out, max_vis, s);
+        __syncthreads();
+        idx_pre_store_k<Int8>(kr, s.k);
+        const float ks = ks_next;
+        __syncthreads();
+
+        const size_t next_step = p_step + idx_pre_k_step;
+        if (it + 1U < idx_pre_k_iters && next_step < score_stride && next_step < max_vis) {
+            idx_pre_prefetch_k<Int8>(keys, key_scales, pfx_keys, pfx_scales, prefix_len, next_step,
+                                     next_step + static_cast<size_t>(kw) * 16 + col, max_vis, kr,
+                                     ks_next);
+        }
 
         float sum[8] = {};
 #pragma unroll 1
-        for (unsigned h = 0; h < q_heads_in_lds; h++) {
+        for (unsigned h = 0U; h < q_heads_in_lds; h++) {
             const float8 d = idx_pre_wmma_head(s.q[h], s.k, tw, kw, col);
 #pragma unroll
-            for (unsigned i = 0; i < 8; i++) {
-                sum[i] = fmaf(fmaxf(d[i], 0.0f), s.w[h][tw * 16 + 2 * i + half], sum[i]);
+            for (unsigned i = 0U; i < 8U; i++) {
+                sum[i] = fmaf(fmaxf(d[i], 0.0f), s.w[h][tw * 16U + 2U * i + half], sum[i]);
             }
         }
         if (heads > q_heads_in_lds) {
@@ -1409,48 +1475,6 @@ __device__ void radix_pass_lds(const uint32_t *keys, unsigned n, unsigned bins, 
     select_hist_digit(hist, bins, shift, prefix, need, ignored);
 }
 
-__device__ unsigned select_compact_lds(const float *sc, unsigned n_kv, unsigned cut_hi,
-                                       uint32_t *cand_key, uint32_t *cand_pos)
-{
-    unsigned listed = 0U;
-    for (unsigned base = 0U; base < n_kv; base += select_threads) {
-        const unsigned p = base + threadIdx.x;
-        const unsigned key = p < n_kv ? score_key(sc[p]) : 0U;
-        const bool keep = p < n_kv && (key >> 21U) >= cut_hi;
-        unsigned cnt = 0U;
-        const unsigned rank = rank_among(keep, cnt);
-        if (keep) {
-            cand_key[listed + rank] = key;
-            cand_pos[listed + rank] = p;
-        }
-        listed += cnt;
-    }
-    __syncthreads();
-    return listed;
-}
-
-__device__ void select_emit_lds(const uint32_t *cand_key, const uint32_t *cand_pos, unsigned listed,
-                                unsigned prefix, unsigned need, uint32_t *vis)
-{
-    unsigned taken = 0U;
-    unsigned out_n = 0U;
-    for (unsigned base = 0U; base < listed; base += select_threads) {
-        const unsigned i = base + threadIdx.x;
-        const unsigned key = i < listed ? cand_key[i] : 0U;
-        const bool tie = i < listed && key == prefix;
-        unsigned ties = 0U;
-        const unsigned tie_rank = rank_among(tie, ties);
-        const bool picked = i < listed && (key > prefix || (tie && taken + tie_rank < need));
-        taken += ties;
-        unsigned picked_n = 0U;
-        const unsigned out_rank = rank_among(picked, picked_n);
-        if (picked) {
-            vis[out_n + out_rank] = cand_pos[i];
-        }
-        out_n += picked_n;
-    }
-}
-
 __device__ void select_emit_dram(const float *sc, unsigned n_kv, unsigned prefix, unsigned need,
                                  uint32_t *vis)
 {
@@ -1473,45 +1497,483 @@ __device__ void select_emit_dram(const float *sc, unsigned n_kv, unsigned prefix
     }
 }
 
-// Workgroup per token: 11-bit Pass 0 over VRAM narrows to a single 11-bit bucket; when all
-// candidates >= that bucket fit in LDS (<= select_cand_cap, the common case), Pass 1 compacts
-// them into LDS in ascending order and finishes the remaining 21 bits + output emit in LDS
-// (only 2 VRAM passes instead of 5). Falls back to 3-pass DRAM radix + emit for degenerate ties.
-__global__ __launch_bounds__(select_threads) void index_select_kernel(
-    const float *scores, uint32_t positions, uint32_t top_k, size_t score_stride, uint32_t *visible)
+// --- Vectorized barrier-free DSA top-k selection (256-thread 13-bit prefill + 1024-thread short) -
+
+constexpr unsigned sel_pre_threads = 256;
+constexpr unsigned radix13_bins = 8192;
+constexpr unsigned radix9_bins = 512;
+constexpr unsigned sel_pre_cand_cap = 3552;
+static_assert(2U * sel_pre_cand_cap + radix10_bins + 64U == radix13_bins);
+
+template <unsigned Threads>
+__device__ void sel_pre_hist_digit(uint32_t *hist, unsigned bins, unsigned shift, unsigned &prefix,
+                                   unsigned &need, unsigned &total_ge)
 {
-    __shared__ unsigned hist[radix11_bins];
-    __shared__ uint32_t cand_key[select_cand_cap];
-    __shared__ uint32_t cand_pos[select_cand_cap];
+    constexpr unsigned n_waves = Threads / wave;
+    const unsigned tx = threadIdx.x;
+    const unsigned lane = tx % wave;
+    const unsigned w = tx / wave;
+    const unsigned bpt = bins / Threads;
+    const unsigned d_hi = bins - 1U - tx * bpt;
+    unsigned my_sum = 0U;
+    for (unsigned k = 0U; k < bpt; k++) {
+        my_sum += hist[d_hi - k];
+    }
+    const uint32_t saved_lo = tx < 32U ? hist[tx] : 0U;
+    __syncthreads();
+
+    unsigned scan = my_sum;
+#pragma unroll
+    for (unsigned o = 1U; o < wave; o <<= 1U) {
+        const unsigned u = __shfl_up(scan, o, static_cast<int>(wave));
+        if (lane >= o) {
+            scan += u;
+        }
+    }
+    if (lane == wave - 1U) {
+        hist[w] = scan;
+    }
+    __syncthreads();
+    if (w == 0U) {
+        unsigned wt = lane < n_waves ? hist[lane] : 0U;
+#pragma unroll
+        for (unsigned o = 1U; o < n_waves; o <<= 1U) {
+            const unsigned u = __shfl_up(wt, o, static_cast<int>(wave));
+            if (lane >= o) {
+                wt += u;
+            }
+        }
+        if (lane < n_waves) {
+            hist[lane] = wt;
+        }
+    }
+    __syncthreads();
+    const unsigned wave_before = w > 0U ? hist[w - 1U] : 0U;
+    const unsigned above_me = wave_before + (scan - my_sum);
+    const unsigned with_me = wave_before + scan;
+    __syncthreads();
+    if (tx < 32U) {
+        hist[tx] = saved_lo;
+    }
+    __syncthreads();
+
+    unsigned win_d = 0U;
+    unsigned win_above = above_me;
+    unsigned win_with = with_me;
+    bool have_win = false;
+    if ((with_me >= need && above_me < need) || (tx == Threads - 1U && with_me < need)) {
+        unsigned cur_above = above_me;
+        for (unsigned k = 0U; k < bpt; k++) {
+            const unsigned d = d_hi - k;
+            const unsigned c = hist[d];
+            const unsigned cur_with = cur_above + c;
+            if ((cur_with >= need && cur_above < need) || (d == 0U && cur_with < need)) {
+                win_d = d;
+                win_above = cur_above;
+                win_with = cur_with;
+                have_win = true;
+                break;
+            }
+            cur_above = cur_with;
+        }
+    }
+    __syncthreads();
+    if (have_win) {
+        hist[0] = prefix | (win_d << shift);
+        hist[1] = need - win_above;
+        hist[2] = win_with;
+    }
+    __syncthreads();
+    prefix = hist[0];
+    need = hist[1];
+    total_ge = hist[2];
+    __syncthreads();
+}
+
+template <unsigned Threads>
+__device__ void sel_pre_radix_dram(const float *sc, unsigned n_kv, unsigned bins, unsigned shift,
+                                   unsigned mask, uint32_t *hist, unsigned &prefix, unsigned &need,
+                                   unsigned &total_ge)
+{
+    const unsigned tx = threadIdx.x;
+    for (unsigned i = tx; i < bins; i += Threads) {
+        hist[i] = 0U;
+    }
+    __syncthreads();
+
+    const unsigned bin_mask = bins - 1U;
+    const auto addr = reinterpret_cast<uintptr_t>(sc);
+    unsigned head = (4U - static_cast<unsigned>((addr >> 2U) & 3U)) & 3U;
+    if (head > n_kv) {
+        head = n_kv;
+    }
+    if (tx < head) {
+        const uint32_t key = score_key(sc[tx]);
+        if ((key & mask) == prefix) {
+            atomicAdd(&hist[(key >> shift) & bin_mask], 1U);
+        }
+    }
+    const auto *sc4 = reinterpret_cast<const float4 *>(sc + head);
+    const unsigned n_vec4 = (n_kv - head) >> 2U;
+    for (unsigned v = tx; v < n_vec4; v += Threads) {
+        const float4 x = sc4[v];
+        const uint32_t k0 = score_key(x.x);
+        const uint32_t k1 = score_key(x.y);
+        const uint32_t k2 = score_key(x.z);
+        const uint32_t k3 = score_key(x.w);
+        if ((k0 & mask) == prefix) {
+            atomicAdd(&hist[(k0 >> shift) & bin_mask], 1U);
+        }
+        if ((k1 & mask) == prefix) {
+            atomicAdd(&hist[(k1 >> shift) & bin_mask], 1U);
+        }
+        if ((k2 & mask) == prefix) {
+            atomicAdd(&hist[(k2 >> shift) & bin_mask], 1U);
+        }
+        if ((k3 & mask) == prefix) {
+            atomicAdd(&hist[(k3 >> shift) & bin_mask], 1U);
+        }
+    }
+    const unsigned tail_start = head + (n_vec4 << 2U);
+    const unsigned tail = n_kv - tail_start;
+    if (tx < tail) {
+        const uint32_t key = score_key(sc[tail_start + tx]);
+        if ((key & mask) == prefix) {
+            atomicAdd(&hist[(key >> shift) & bin_mask], 1U);
+        }
+    }
+    __syncthreads();
+    sel_pre_hist_digit<Threads>(hist, bins, shift, prefix, need, total_ge);
+}
+
+template <unsigned Threads>
+__device__ void sel_pre_radix_lds(const uint32_t *keys, unsigned n, unsigned bins, unsigned shift,
+                                  unsigned mask, uint32_t *hist, unsigned &prefix, unsigned &need)
+{
+    for (unsigned i = threadIdx.x; i < bins; i += Threads) {
+        hist[i] = 0U;
+    }
+    __syncthreads();
+    const unsigned bin_mask = bins - 1U;
+    for (unsigned i = threadIdx.x; i < n; i += Threads) {
+        const uint32_t key = keys[i];
+        if ((key & mask) == prefix) {
+            atomicAdd(&hist[(key >> shift) & bin_mask], 1U);
+        }
+    }
+    __syncthreads();
+    unsigned ignored = 0U;
+    sel_pre_hist_digit<Threads>(hist, bins, shift, prefix, need, ignored);
+}
+
+template <unsigned Threads>
+__device__ unsigned sel_pre_compact_lds(const float *sc, unsigned n_kv, unsigned shift,
+                                        unsigned cut_hi, uint32_t *cand_key, uint32_t *cand_pos,
+                                        uint32_t *ctrl)
+{
+    const unsigned tx = threadIdx.x;
+    const unsigned lane = tx % wave;
+    if (tx == 0U) {
+        ctrl[0] = 0U;
+    }
+    __syncthreads();
+
+    const auto addr = reinterpret_cast<uintptr_t>(sc);
+    unsigned head = (4U - static_cast<unsigned>((addr >> 2U) & 3U)) & 3U;
+    if (head > n_kv) {
+        head = n_kv;
+    }
+    if (tx < head) {
+        const uint32_t key = score_key(sc[tx]);
+        if ((key >> shift) >= cut_hi) {
+            const unsigned dst = atomicAdd(&ctrl[0], 1U);
+            if (dst < sel_pre_cand_cap) {
+                cand_key[dst] = key;
+                cand_pos[dst] = tx;
+            }
+        }
+    }
+
+    const auto *sc4 = reinterpret_cast<const float4 *>(sc + head);
+    const unsigned n_vec4 = (n_kv - head) >> 2U;
+    for (unsigned v_base = 0U; v_base < n_vec4; v_base += Threads) {
+        const unsigned v = v_base + tx;
+        const bool in = v < n_vec4;
+        const float4 x = in ? sc4[v] : float4{};
+        const uint32_t k0 = in ? score_key(x.x) : 0U;
+        const uint32_t k1 = in ? score_key(x.y) : 0U;
+        const uint32_t k2 = in ? score_key(x.z) : 0U;
+        const uint32_t k3 = in ? score_key(x.w) : 0U;
+        const unsigned m0 = in && (k0 >> shift) >= cut_hi ? 1U : 0U;
+        const unsigned m1 = in && (k1 >> shift) >= cut_hi ? 1U : 0U;
+        const unsigned m2 = in && (k2 >> shift) >= cut_hi ? 1U : 0U;
+        const unsigned m3 = in && (k3 >> shift) >= cut_hi ? 1U : 0U;
+        const unsigned my_cnt = m0 + m1 + m2 + m3;
+        if (__ballot(my_cnt != 0U) != 0ULL) {
+            unsigned scan = my_cnt;
+#pragma unroll
+            for (unsigned o = 1U; o < wave; o <<= 1U) {
+                const unsigned u = __shfl_up(scan, o, static_cast<int>(wave));
+                if (lane >= o) {
+                    scan += u;
+                }
+            }
+            const unsigned wave_total =
+                __shfl(scan, static_cast<int>(wave - 1U), static_cast<int>(wave));
+            unsigned wave_base = 0U;
+            if (lane == 0U) {
+                wave_base = atomicAdd(&ctrl[0], wave_total);
+            }
+            wave_base = __shfl(wave_base, 0, static_cast<int>(wave));
+            unsigned dst = wave_base + (scan - my_cnt);
+            const unsigned base_p = head + (v << 2U);
+            if (m0 != 0U && dst < sel_pre_cand_cap) {
+                cand_key[dst] = k0;
+                cand_pos[dst] = base_p;
+                dst++;
+            }
+            if (m1 != 0U && dst < sel_pre_cand_cap) {
+                cand_key[dst] = k1;
+                cand_pos[dst] = base_p + 1U;
+                dst++;
+            }
+            if (m2 != 0U && dst < sel_pre_cand_cap) {
+                cand_key[dst] = k2;
+                cand_pos[dst] = base_p + 2U;
+                dst++;
+            }
+            if (m3 != 0U && dst < sel_pre_cand_cap) {
+                cand_key[dst] = k3;
+                cand_pos[dst] = base_p + 3U;
+            }
+        }
+    }
+
+    const unsigned tail_start = head + (n_vec4 << 2U);
+    const unsigned tail = n_kv - tail_start;
+    if (tx < tail) {
+        const unsigned p = tail_start + tx;
+        const uint32_t key = score_key(sc[p]);
+        if ((key >> shift) >= cut_hi) {
+            const unsigned dst = atomicAdd(&ctrl[0], 1U);
+            if (dst < sel_pre_cand_cap) {
+                cand_key[dst] = key;
+                cand_pos[dst] = p;
+            }
+        }
+    }
+    __syncthreads();
+    return min(ctrl[0], sel_pre_cand_cap);
+}
+
+template <unsigned Threads>
+__device__ unsigned sel_pre_rank_lds(bool flag, unsigned &total, uint32_t *wc)
+{
+    constexpr unsigned n_waves = Threads / wave;
+    const unsigned lane = threadIdx.x % wave;
+    const unsigned w = threadIdx.x / wave;
+    const auto bits = static_cast<uint64_t>(__ballot(flag)) & 0xFFFFFFFFULL;
+    if (lane == 0U) {
+        wc[w] = static_cast<uint32_t>(__popcll(bits));
+    }
+    __syncthreads();
+    if (w == 0U) {
+        unsigned v = lane < n_waves ? wc[lane] : 0U;
+#pragma unroll
+        for (unsigned o = 1U; o < n_waves; o <<= 1U) {
+            const unsigned u = __shfl_up(v, o, static_cast<int>(wave));
+            if (lane >= o) {
+                v += u;
+            }
+        }
+        if (lane < n_waves) {
+            wc[lane] = v;
+        }
+    }
+    __syncthreads();
+    const unsigned before = w > 0U ? wc[w - 1U] : 0U;
+    total = wc[n_waves - 1U];
+    __syncthreads();
+    return before + static_cast<unsigned>(__popcll(bits & ((1ULL << lane) - 1ULL)));
+}
+
+template <unsigned Threads>
+__device__ void sel_pre_emit_dram(const float *sc, unsigned n_kv, unsigned prefix, unsigned need,
+                                  uint32_t *wc, uint32_t *vis)
+{
+    unsigned taken = 0U;
+    unsigned listed = 0U;
+    for (unsigned base = 0U; base < n_kv; base += Threads) {
+        const unsigned p = base + threadIdx.x;
+        const unsigned key = p < n_kv ? score_key(sc[p]) : 0U;
+        const bool tie = p < n_kv && key == prefix;
+        unsigned ties = 0U;
+        const unsigned tie_rank = sel_pre_rank_lds<Threads>(tie, ties, wc);
+        const bool picked = p < n_kv && (key > prefix || (tie && taken + tie_rank < need));
+        taken += ties;
+        unsigned picked_n = 0U;
+        const unsigned out_rank = sel_pre_rank_lds<Threads>(picked, picked_n, wc);
+        if (picked) {
+            vis[listed + out_rank] = p;
+        }
+        listed += picked_n;
+    }
+}
+
+__device__ unsigned sel_pre_next_pow2(unsigned n)
+{
+    unsigned p = 1U;
+    while (p < n) {
+        p <<= 1U;
+    }
+    return p;
+}
+
+template <unsigned Threads> __device__ void sel_pre_bitonic_sort(uint32_t *buf, unsigned n_pow2)
+{
+    for (unsigned k = 2U; k <= n_pow2; k <<= 1U) {
+        for (unsigned j = k >> 1U; j > 0U; j >>= 1U) {
+            for (unsigned idx = threadIdx.x; idx < n_pow2 / 2U; idx += Threads) {
+                const unsigned block = idx / j;
+                const unsigned off = idx & (j - 1U);
+                const unsigned i = block * (2U * j) + off;
+                const unsigned ixj = i + j;
+                const bool asc = (i & k) == 0U;
+                const uint32_t a = buf[i];
+                const uint32_t b = buf[ixj];
+                if ((asc && a > b) || (!asc && a < b)) {
+                    buf[i] = b;
+                    buf[ixj] = a;
+                }
+            }
+            __syncthreads();
+        }
+    }
+}
+
+template <unsigned Threads, unsigned Pass0Bins, unsigned Pass0Shift, unsigned Pass1Bins,
+          unsigned Pass1Shift, unsigned Pass2Bins>
+__global__ __launch_bounds__(Threads) void index_select_kernel(const float *scores,
+                                                               uint32_t positions, uint32_t top_k,
+                                                               size_t score_stride,
+                                                               uint32_t *visible)
+{
+    constexpr unsigned refine_words = 2U * sel_pre_cand_cap + Pass1Bins + 64U;
+    constexpr unsigned lds_words = Pass0Bins > refine_words ? Pass0Bins : refine_words;
+    __shared__ uint32_t lds[lds_words];
 
     const size_t t = blockIdx.x;
     const unsigned n_kv = positions + static_cast<unsigned>(t);
     const float *sc = scores + t * score_stride;
     uint32_t *vis = visible + t * top_k;
+    const unsigned tx = threadIdx.x;
     if (n_kv <= top_k) {
-        for (unsigned p = threadIdx.x; p < n_kv; p += select_threads) {
+        for (unsigned p = tx; p < n_kv; p += Threads) {
             vis[p] = p;
         }
         return;
     }
+
     unsigned prefix = 0U;
     unsigned need = top_k;
     unsigned total_ge = 0U;
-    radix_pass_dram(sc, n_kv, radix11_bins, 21U, 0U, hist, prefix, need, total_ge);
+    sel_pre_radix_dram<Threads>(sc, n_kv, Pass0Bins, Pass0Shift, 0U, lds, prefix, need, total_ge);
 
-    if (total_ge <= select_cand_cap) {
-        const unsigned listed = select_compact_lds(sc, n_kv, prefix >> 21U, cand_key, cand_pos);
-        radix_pass_lds(cand_key, listed, radix11_bins, 10U, ~0U << 21U, hist, prefix, need);
-        radix_pass_lds(cand_key, listed, radix10_bins, 0U, ~0U << 10U, hist, prefix, need);
-        select_emit_lds(cand_key, cand_pos, listed, prefix, need, vis);
+    unsigned cut_shift = Pass0Shift;
+    bool have_pass1 = false;
+    if (top_k <= sel_pre_cand_cap && total_ge > sel_pre_cand_cap) {
+        const unsigned strict_above = top_k - need;
+        unsigned in_pfx_ge = 0U;
+        sel_pre_radix_dram<Threads>(sc, n_kv, Pass1Bins, Pass1Shift, ~0U << Pass0Shift, lds, prefix,
+                                    need, in_pfx_ge);
+        total_ge = strict_above + in_pfx_ge;
+        cut_shift = Pass1Shift;
+        have_pass1 = true;
+    }
+
+    if (top_k > sel_pre_cand_cap || total_ge > sel_pre_cand_cap) {
+        unsigned ignored = 0U;
+        if (!have_pass1) {
+            sel_pre_radix_dram<Threads>(sc, n_kv, Pass1Bins, Pass1Shift, ~0U << Pass0Shift, lds,
+                                        prefix, need, ignored);
+        }
+        sel_pre_radix_dram<Threads>(sc, n_kv, Pass2Bins, 0U, ~0U << Pass1Shift, lds, prefix, need,
+                                    ignored);
+        sel_pre_emit_dram<Threads>(sc, n_kv, prefix, need, lds, vis);
         return;
     }
 
-    // Fallback when > select_cand_cap elements share or exceed the top-11-bit threshold.
-    unsigned ignored = 0U;
-    radix_pass_dram(sc, n_kv, radix11_bins, 10U, ~0U << 21U, hist, prefix, need, ignored);
-    radix_pass_dram(sc, n_kv, radix10_bins, 0U, ~0U << 10U, hist, prefix, need, ignored);
-    select_emit_dram(sc, n_kv, prefix, need, vis);
+    uint32_t *cand_key = lds;
+    uint32_t *cand_pos = lds + sel_pre_cand_cap;
+    uint32_t *hist1 = cand_pos + sel_pre_cand_cap;
+    uint32_t *ctrl = hist1 + Pass1Bins;
+
+    const unsigned listed = sel_pre_compact_lds<Threads>(sc, n_kv, cut_shift, prefix >> cut_shift,
+                                                         cand_key, cand_pos, ctrl);
+    if (cut_shift == Pass0Shift) {
+        sel_pre_radix_lds<Threads>(cand_key, listed, Pass1Bins, Pass1Shift, ~0U << Pass0Shift,
+                                   hist1, prefix, need);
+    }
+    sel_pre_radix_lds<Threads>(cand_key, listed, Pass2Bins, 0U, ~0U << Pass1Shift, hist1, prefix,
+                               need);
+
+    if (tx == 0U) {
+        ctrl[1] = 0U;
+        ctrl[2] = 0U;
+    }
+    __syncthreads();
+    for (unsigned base = 0U; base < listed; base += Threads) {
+        const unsigned i = base + tx;
+        const uint32_t key = i < listed ? cand_key[i] : 0U;
+        const uint32_t pos = i < listed ? cand_pos[i] : 0U;
+        const bool is_gt = i < listed && key > prefix;
+        const bool is_tie = i < listed && key == prefix;
+        __syncthreads();
+        if (is_gt) {
+            const unsigned slot = atomicAdd(&ctrl[1], 1U);
+            if (slot < top_k) {
+                vis[slot] = pos;
+            }
+        }
+        if (is_tie) {
+            const unsigned tslot = atomicAdd(&ctrl[2], 1U);
+            cand_key[tslot] = pos;
+        }
+        __syncthreads();
+    }
+
+    const unsigned n_gt = min(ctrl[1], top_k);
+    const unsigned n_tie = ctrl[2];
+    const unsigned want_ties = top_k - n_gt;
+    if (want_ties > 0U) {
+        if (n_tie <= want_ties) {
+            for (unsigned i = tx; i < n_tie; i += Threads) {
+                vis[n_gt + i] = cand_key[i];
+            }
+            __syncthreads();
+        } else {
+            const unsigned tie_pow2 = sel_pre_next_pow2(n_tie);
+            for (unsigned i = n_tie + tx; i < tie_pow2; i += Threads) {
+                lds[i] = UINT32_MAX;
+            }
+            __syncthreads();
+            sel_pre_bitonic_sort<Threads>(lds, tie_pow2);
+            for (unsigned i = tx; i < want_ties; i += Threads) {
+                vis[n_gt + i] = lds[i];
+            }
+            __syncthreads();
+        }
+    }
+
+    const unsigned out_pow2 = sel_pre_next_pow2(top_k);
+    for (unsigned i = tx; i < out_pow2; i += Threads) {
+        lds[i] = i < top_k ? vis[i] : UINT32_MAX;
+    }
+    __syncthreads();
+    sel_pre_bitonic_sort<Threads>(lds, out_pow2);
+    for (unsigned i = tx; i < top_k; i += Threads) {
+        vis[i] = lds[i];
+    }
 }
 
 // --- Multi-workgroup parallel DSA top-k selection (small tokens, long context) ---------------
@@ -1522,6 +1984,120 @@ constexpr unsigned sel_fast_max_tokens = 16;
 constexpr unsigned sel_fast_min_pos = 32768;
 constexpr unsigned sel_fast_wg_buf = 1024;
 constexpr unsigned sel_sort_max = 8192; // >= select_cand_cap (5120), power of 2
+
+// Short-context / few-token single-WG selector (tokens <= 16, n_kv <= 32768): 1024 threads (all 32
+// waves of a WGP), vectorized float4 11-bit Pass 0 with register zero-score accumulator, and direct
+// ascending LDS compaction + emit (no bitonic sort overhead).
+__global__ __launch_bounds__(select_threads) void index_select_short_kernel(
+    const float *scores, uint32_t positions, uint32_t top_k, size_t score_stride, uint32_t *visible)
+{
+    __shared__ unsigned hist[radix11_bins];
+    __shared__ uint32_t cand_key[select_cand_cap];
+    __shared__ uint32_t cand_pos[select_cand_cap];
+
+    const size_t t = blockIdx.x;
+    const unsigned n_kv = positions + static_cast<unsigned>(t);
+    const float *sc = scores + t * score_stride;
+    uint32_t *vis = visible + t * top_k;
+    const unsigned tx = threadIdx.x;
+    if (n_kv <= top_k) {
+        for (unsigned p = tx; p < n_kv; p += select_threads) {
+            vis[p] = p;
+        }
+        return;
+    }
+
+    for (unsigned i = tx; i < radix11_bins; i += select_threads) {
+        hist[i] = 0U;
+    }
+    __syncthreads();
+
+    const auto addr = reinterpret_cast<uintptr_t>(sc);
+    unsigned head = (4U - static_cast<unsigned>((addr >> 2U) & 3U)) & 3U;
+    if (head > n_kv) {
+        head = n_kv;
+    }
+    if (tx < head) {
+        atomicAdd(&hist[score_key(sc[tx]) >> 21U], 1U);
+    }
+    const auto *sc4 = reinterpret_cast<const float4 *>(sc + head);
+    const unsigned n_vec4 = (n_kv - head) >> 2U;
+    for (unsigned v = tx; v < n_vec4; v += select_threads) {
+        const float4 x = sc4[v];
+        atomicAdd(&hist[score_key(x.x) >> 21U], 1U);
+        atomicAdd(&hist[score_key(x.y) >> 21U], 1U);
+        atomicAdd(&hist[score_key(x.z) >> 21U], 1U);
+        atomicAdd(&hist[score_key(x.w) >> 21U], 1U);
+    }
+    const unsigned tail_start = head + (n_vec4 << 2U);
+    if (tx < n_kv - tail_start) {
+        atomicAdd(&hist[score_key(sc[tail_start + tx]) >> 21U], 1U);
+    }
+    __syncthreads();
+
+    unsigned prefix = 0U;
+    unsigned need = top_k;
+    unsigned total_ge = 0U;
+    select_hist_digit(hist, radix11_bins, 21U, prefix, need, total_ge);
+
+    if (total_ge <= select_cand_cap) {
+        const unsigned cut_hi = prefix >> 21U;
+        unsigned listed = 0U;
+        for (unsigned base = 0U; base < n_kv; base += select_threads) {
+            const unsigned p = base + tx;
+            const uint32_t key = p < n_kv ? score_key(sc[p]) : 0U;
+            const bool keep = p < n_kv && (key >> 21U) >= cut_hi;
+            unsigned cnt = 0U;
+            const unsigned rank = rank_among(keep, cnt);
+            if (keep) {
+                cand_key[listed + rank] = key;
+                cand_pos[listed + rank] = p;
+            }
+            listed += cnt;
+        }
+        __syncthreads();
+        radix_pass_lds(cand_key, listed, radix11_bins, 10U, ~0U << 21U, hist, prefix, need);
+        radix_pass_lds(cand_key, listed, radix10_bins, 0U, ~0U << 10U, hist, prefix, need);
+        unsigned taken = 0U;
+        unsigned out_n = 0U;
+        for (unsigned base = 0U; base < listed; base += select_threads) {
+            const unsigned i = base + tx;
+            const uint32_t key = i < listed ? cand_key[i] : 0U;
+            const bool tie = i < listed && key == prefix;
+            unsigned ties = 0U;
+            const unsigned tie_rank = rank_among(tie, ties);
+            const bool picked = i < listed && (key > prefix || (tie && taken + tie_rank < need));
+            taken += ties;
+            unsigned picked_n = 0U;
+            const unsigned out_rank = rank_among(picked, picked_n);
+            if (picked) {
+                vis[out_n + out_rank] = cand_pos[i];
+            }
+            out_n += picked_n;
+        }
+        return;
+    }
+
+    unsigned ignored = 0U;
+    radix_pass_dram(sc, n_kv, radix11_bins, 10U, ~0U << 21U, hist, prefix, need, ignored);
+    radix_pass_dram(sc, n_kv, radix10_bins, 0U, ~0U << 10U, hist, prefix, need, ignored);
+    select_emit_dram(sc, n_kv, prefix, need, vis);
+}
+
+void launch_index_select_single_wg(const float *scores, uint32_t positions, uint32_t top_k,
+                                   uint32_t tokens, size_t score_stride, uint32_t *visible,
+                                   hipStream_t stream)
+{
+    if (tokens <= sel_fast_max_tokens &&
+        static_cast<size_t>(positions) + tokens <= sel_fast_min_pos) {
+        index_select_short_kernel<<<tokens, select_threads, 0, stream>>>(scores, positions, top_k,
+                                                                         score_stride, visible);
+    } else {
+        index_select_kernel<sel_pre_threads, radix13_bins, 19U, radix10_bins, 9U, radix9_bins>
+            <<<tokens, sel_pre_threads, 0, stream>>>(scores, positions, top_k, score_stride,
+                                                     visible);
+    }
+}
 
 // Scratch layout for `tokens` <= sel_fast_max_tokens:
 //   [0]                          hist[max_tokens][radix11_bins]    (uint32_t)
@@ -1953,159 +2529,6 @@ __global__ __launch_bounds__(select_threads) void index_select_finish_kernel(
     const unsigned want_ties = top_k > n_gt ? top_k - n_gt : 0U;
     sel_finish_pick_ties(s.sort_buf, gpos, n_tie, n_gt, want_ties, vis);
     sel_finish_sort_vis(s.sort_buf, vis, top_k);
-}
-
-__device__ uint32_t lane_u32(uint32_t x, uint32_t lane)
-{
-    return __builtin_bit_cast(
-        uint32_t, __builtin_amdgcn_readlane(__builtin_bit_cast(int, x), static_cast<int>(lane)));
-}
-
-struct sparse_pre_lds {
-    _Float16 q[16][row]; // 16 query heads x 264 halves = 8,448 B
-    union {
-        union {
-            _Float16 k[tile_keys][row];   // 8,448 B
-            _Float16 v[flash_dim][v_row]; // 12,288 B
-        } kv[heads_a_group];              // 49,152 B
-        struct {
-            float acc[heads_a_group][4][flash_dim]; // 16,384 B
-            float m[heads_a_group][16];             // 256 B
-            float sum[heads_a_group][16];           // 256 B
-        } merge;
-    };
-};
-
-__device__ __forceinline__ void sparse_pre_load_q(const float *qt, _Float16 dst[16][row])
-{
-    for (unsigned i = threadIdx.x; i < 16 * (flash_dim / 4); i += flash_threads) {
-        const unsigned h = i / (flash_dim / 4);
-        const unsigned c = 4 * (i % (flash_dim / 4));
-        const float4 x =
-            *reinterpret_cast<const float4 *>(qt + static_cast<size_t>(h) * flash_dim + c);
-        dst[h][c] = static_cast<_Float16>(x.x);
-        dst[h][c + 1] = static_cast<_Float16>(x.y);
-        dst[h][c + 2] = static_cast<_Float16>(x.z);
-        dst[h][c + 3] = static_cast<_Float16>(x.w);
-    }
-    __syncthreads();
-}
-
-__device__ void sparse_pre_tile(const uint16_t *k, const uint16_t *v, const uint32_t *vis,
-                                uint32_t p0, uint32_t n, float scale, unsigned lane, unsigned half,
-                                unsigned h_lane, const _Float16 (&q_lds)[16][row],
-                                _Float16 (&k_lds)[tile_keys][row],
-                                _Float16 (&v_lds)[flash_dim][v_row], softmax_sum &o)
-{
-    const uint32_t pos_lane = lane < n ? vis[p0 + lane] : 0U;
-    for (uint32_t r = 0; r < tile_keys; r++) {
-        const uint32_t pos = r < n ? lane_u32(pos_lane, r) : 0U;
-        const uint4 kp = r < n ? *reinterpret_cast<const uint4 *>(
-                                     k + static_cast<size_t>(pos) * flash_dim + size_t{8} * lane)
-                               : uint4{};
-        *reinterpret_cast<uint4 *>(&k_lds[r][size_t{8} * lane]) = kp;
-    }
-    float8 sc = {};
-#pragma unroll
-    for (unsigned c = 0; c < flash_dim / 16; c++) {
-        const half16 kf = *reinterpret_cast<const half16 *>(&k_lds[h_lane][size_t{16} * c]);
-        const half16 qf = *reinterpret_cast<const half16 *>(&q_lds[h_lane][size_t{16} * c]);
-        sc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(kf, qf, sc);
-        if ((c & 1U) == 1U) {
-            __builtin_amdgcn_sched_barrier(0);
-        }
-    }
-    float l[8];
-#pragma unroll
-    for (unsigned i = 0; i < 8; i++) {
-        l[i] = 2 * i + half < n ? sc[i] * scale : -INFINITY;
-    }
-    for (uint32_t r = 0; r < tile_keys; r++) {
-        const uint32_t pos = r < n ? lane_u32(pos_lane, r) : 0U;
-        const uint4 vp = r < n ? *reinterpret_cast<const uint4 *>(
-                                     v + static_cast<size_t>(pos) * flash_dim + size_t{8} * lane)
-                               : uint4{};
-        const auto *vh = reinterpret_cast<const _Float16 *>(&vp);
-#pragma unroll
-        for (unsigned j = 0; j < 8; j++) {
-            v_lds[size_t{8} * lane + j][r] = vh[j];
-        }
-    }
-    o.add(l, half, lane, v_lds);
-}
-
-__device__ __forceinline__ void sparse_pre_merge(const softmax_sum &o, sparse_pre_lds &s,
-                                                 unsigned w, unsigned lane, unsigned half,
-                                                 unsigned h_lane, float *ot)
-{
-    __syncthreads();
-    const float w_sum = o.row_sum();
-    if (half == 0) {
-        s.merge.m[w][h_lane] = o.row_max();
-        s.merge.sum[w][h_lane] = w_sum;
-    }
-    __syncthreads();
-
-    for (unsigned h0 = 0; h0 < 16; h0 += 4) {
-        o.store_heads(s.merge.acc[w], h0, lane);
-        __syncthreads();
-        for (unsigned idx = threadIdx.x; idx < 4 * flash_dim; idx += flash_threads) {
-            const unsigned hd = idx / flash_dim;
-            const unsigned d = idx % flash_dim;
-            const unsigned h = h0 + hd;
-            float most = -INFINITY;
-#pragma unroll
-            for (unsigned ww = 0; ww < heads_a_group; ww++) {
-                most = fmaxf(most, s.merge.m[ww][h]);
-            }
-            float total = 0.0f;
-            float acc = 0.0f;
-#pragma unroll
-            for (unsigned ww = 0; ww < heads_a_group; ww++) {
-                const float mw = s.merge.m[ww][h];
-                const float f = mw > -INFINITY ? expf(mw - most) : 0.0f;
-                total = fmaf(f, s.merge.sum[ww][h], total);
-                acc = fmaf(f, s.merge.acc[ww][hd][d], acc);
-            }
-            ot[static_cast<size_t>(h) * flash_dim + d] = acc / total;
-        }
-        __syncthreads();
-    }
-}
-
-// Prefill WMMA sparse MQA attention: 1 WG (4 waves = 128 threads) per token. All 16 heads of Q
-// sit in LDS; each wave independently processes 1/4 of the selected keys in 16-key tiles (0
-// workgroup barriers in the main loop), then the 4 waves merge their online softmax states.
-__global__ __launch_bounds__(flash_threads) void attention_sparse_prefill_kernel(
-    const float *q, const uint16_t *k, const uint16_t *v, const uint32_t *visible, uint32_t seen,
-    uint32_t top_k, float scale, float *out)
-{
-    __shared__ sparse_pre_lds s;
-    const uint32_t token = blockIdx.x;
-    const uint32_t count = min(seen + token, top_k);
-    const unsigned w = threadIdx.x / wave;
-    const unsigned lane = threadIdx.x % wave;
-    const unsigned half = lane / 16;
-    const unsigned h_lane = lane % 16;
-
-    sparse_pre_load_q(q + static_cast<size_t>(token) * 16 * flash_dim, s.q);
-
-    const uint32_t *vis = visible + static_cast<size_t>(token) * top_k;
-    softmax_sum o;
-    for (uint32_t p0 = w * tile_keys; p0 < count; p0 += heads_a_group * tile_keys) {
-        const uint32_t n = min(tile_keys, count - p0);
-        sparse_pre_tile(k, v, vis, p0, n, scale, lane, half, h_lane, s.q, s.kv[w].k, s.kv[w].v, o);
-    }
-
-    if (count <= tile_keys) {
-        if (w == 0) {
-            o.write(out, static_cast<size_t>(token) * 16 + h_lane, true, half);
-        }
-        return;
-    }
-
-    sparse_pre_merge(o, s, w, lane, half, h_lane,
-                     out + static_cast<size_t>(token) * 16 * flash_dim);
 }
 
 struct split_sparse_lds {
@@ -2658,6 +3081,24 @@ class wmma_split_state
         }
     }
 
+    __device__ __forceinline__ void write_out(float *out, uint32_t token, unsigned w,
+                                              unsigned lane) const
+    {
+        const unsigned h = lane % 16U;
+        const unsigned half = lane / 16U;
+        const float total = sum + __shfl_xor(sum, 16, wave);
+        const float inv = 1.0f / total;
+        float *dst = out + (static_cast<size_t>(token) * 16U + h) * flash_dim;
+#pragma unroll
+        for (unsigned b = 0U; b < 4U; b++) {
+            const unsigned d0 = (4U * w + b) * 16U;
+#pragma unroll
+            for (unsigned i = 0U; i < 8U; i++) {
+                dst[d0 + 2U * i + half] = acc[b][i] * inv;
+            }
+        }
+    }
+
   private:
     float8 acc[4] = {};
     float m = -INFINITY;
@@ -2976,135 +3417,104 @@ __global__ __launch_bounds__(flash_threads) void attention_prefill_kv_kernel(
     o.write(out, static_cast<size_t>(t) * 16U + head, t0 + lane % 16U < tokens, half);
 }
 
+// 4-wave D-split sparse prefill LDS: 8,448 + 4,608 + 12,672 = 25,728 B (5 WGs/WGP = 100 WGs on
+// GPU). Separate sc[][] avoids aliasing k/v, cutting 1 barrier per 16-key tile while issuing all 16
+// scattered K and V rows in parallel across the 128 threads.
+struct sparse_dsplit_lds {
+    _Float16 q[16][row];                       // 8,448 B
+    float sc[wmma_dec_waves][16][wmma_sc_row]; // 4,608 B
+    union {
+        _Float16 k[wmma_kv_tile][row]; // 8,448 B
+        _Float16 v[8][33][v_row];      // 12,672 B
+    };
+};
+
 template <bool Q4>
-__device__ __forceinline__ void sparse_pre_load_k_tile(const void *k_tail, const void *k_pfx,
-                                                       uint32_t prefix_len, uint32_t pos_lane,
-                                                       uint32_t n, unsigned lane,
-                                                       _Float16 (&k_lds)[tile_keys][row])
+__device__ __forceinline__ void wmma_store_v_lds(const wmma_v_reg<Q4> &vr, unsigned r_idx,
+                                                 unsigned grp, _Float16 (&v_lds)[8][33][v_row])
 {
-    constexpr size_t stride =
-        Q4 ? static_cast<size_t>(RF_NEMOCHONK_KV_Q4_ROW_BYTES) : size_t{flash_dim} * 2U;
-#pragma nounroll
-    for (uint32_t r = 0U; r < tile_keys; r++) {
-        const uint32_t pos = r < n ? lane_u32(pos_lane, r) : 0U;
-        const bool in_pfx = prefix_len > 0U && pos < prefix_len;
-        const uint32_t slot = in_pfx ? pos : pos - prefix_len;
-        const uint8_t *kp = static_cast<const uint8_t *>(in_pfx ? k_pfx : k_tail) +
-                            static_cast<size_t>(slot) * stride;
-        if constexpr (Q4) {
-            half4 lo4 = {};
-            half4 hi4 = {};
-            if (r < n) {
-                unpack_q4_8(kp, lane, lo4, hi4);
-            }
-            *reinterpret_cast<half4 *>(&k_lds[r][size_t{8} * lane]) = lo4;
-            *reinterpret_cast<half4 *>(&k_lds[r][size_t{8} * lane + 4U]) = hi4;
-        } else {
-            *reinterpret_cast<uint4 *>(&k_lds[r][size_t{8} * lane]) =
-                r < n ? reinterpret_cast<const uint4 *>(kp)[lane] : uint4{};
-        }
+    if constexpr (Q4) {
+        unpack_q4_group32_to_v(vr.q4, vr.sc, r_idx, v_lds[grp]);
+    } else {
+        const auto store_u4 = [&](unsigned base, uint4 vw) {
+            const half2 p0 = __builtin_bit_cast(half2, vw.x);
+            const half2 p1 = __builtin_bit_cast(half2, vw.y);
+            const half2 p2 = __builtin_bit_cast(half2, vw.z);
+            const half2 p3 = __builtin_bit_cast(half2, vw.w);
+            v_lds[grp][base + 0U][r_idx] = p0.x;
+            v_lds[grp][base + 1U][r_idx] = p0.y;
+            v_lds[grp][base + 2U][r_idx] = p1.x;
+            v_lds[grp][base + 3U][r_idx] = p1.y;
+            v_lds[grp][base + 4U][r_idx] = p2.x;
+            v_lds[grp][base + 5U][r_idx] = p2.y;
+            v_lds[grp][base + 6U][r_idx] = p3.x;
+            v_lds[grp][base + 7U][r_idx] = p3.y;
+        };
+        store_u4(0U, vr.f0);
+        store_u4(8U, vr.f1);
+        store_u4(16U, vr.f2);
+        store_u4(24U, vr.f3);
     }
 }
 
 template <bool Q4>
-__device__ __forceinline__ void sparse_pre_load_v_tile(const void *v_tail, const void *v_pfx,
-                                                       uint32_t prefix_len, uint32_t pos_lane,
-                                                       uint32_t n, unsigned lane,
-                                                       _Float16 (&v_lds)[flash_dim][v_row])
+__global__ __launch_bounds__(wmma_dec_threads) void attention_sparse_prefill_kv_kernel(
+    const float *q, rf_nemochonk_kv_view kv, const uint32_t *visible, uint32_t seen, uint32_t top_k,
+    float scale, float *out)
 {
-    constexpr size_t stride =
-        Q4 ? static_cast<size_t>(RF_NEMOCHONK_KV_Q4_ROW_BYTES) : size_t{flash_dim} * 2U;
-#pragma nounroll
-    for (uint32_t r = 0U; r < tile_keys; r++) {
-        const uint32_t pos = r < n ? lane_u32(pos_lane, r) : 0U;
-        const bool in_pfx = prefix_len > 0U && pos < prefix_len;
-        const uint32_t slot = in_pfx ? pos : pos - prefix_len;
-        const uint8_t *vp = static_cast<const uint8_t *>(in_pfx ? v_pfx : v_tail) +
-                            static_cast<size_t>(slot) * stride;
-        if constexpr (Q4) {
-            half4 lo4 = {};
-            half4 hi4 = {};
-            if (r < n) {
-                unpack_q4_8(vp, lane, lo4, hi4);
-            }
-            v_lds[size_t{8} * lane + 0U][r] = lo4.x;
-            v_lds[size_t{8} * lane + 1U][r] = lo4.y;
-            v_lds[size_t{8} * lane + 2U][r] = lo4.z;
-            v_lds[size_t{8} * lane + 3U][r] = lo4.w;
-            v_lds[size_t{8} * lane + 4U][r] = hi4.x;
-            v_lds[size_t{8} * lane + 5U][r] = hi4.y;
-            v_lds[size_t{8} * lane + 6U][r] = hi4.z;
-            v_lds[size_t{8} * lane + 7U][r] = hi4.w;
-        } else {
-            const uint4 vw = r < n ? reinterpret_cast<const uint4 *>(vp)[lane] : uint4{};
-            const auto *vh = reinterpret_cast<const _Float16 *>(&vw);
-#pragma unroll
-            for (unsigned j = 0U; j < 8U; j++) {
-                v_lds[size_t{8} * lane + j][r] = vh[j];
-            }
-        }
-    }
-}
-
-template <bool Q4>
-__device__ __forceinline__ void
-sparse_pre_tile_kv(const void *k_tail, const void *v_tail, const void *k_pfx, const void *v_pfx,
-                   uint32_t prefix_len, const uint32_t *vis, uint32_t p0, uint32_t n, float scale,
-                   unsigned lane, unsigned half, unsigned h_lane, const _Float16 (&q_lds)[16][row],
-                   _Float16 (&k_lds)[tile_keys][row], _Float16 (&v_lds)[flash_dim][v_row],
-                   softmax_sum &o)
-{
-    const uint32_t pos_lane = lane < n ? vis[p0 + lane] : 0U;
-    sparse_pre_load_k_tile<Q4>(k_tail, k_pfx, prefix_len, pos_lane, n, lane, k_lds);
-    float8 sc = {};
-#pragma unroll 2
-    for (unsigned c = 0U; c < flash_dim / 16U; c++) {
-        const half16 kf = b_vec128(&k_lds[h_lane][size_t{16} * c]);
-        const half16 qf = b_vec128(&q_lds[h_lane][size_t{16} * c]);
-        sc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(kf, qf, sc);
-    }
-    float l[8];
-#pragma unroll
-    for (unsigned i = 0U; i < 8U; i++) {
-        l[i] = 2U * i + half < n ? sc[i] * scale : -INFINITY;
-    }
-    sparse_pre_load_v_tile<Q4>(v_tail, v_pfx, prefix_len, pos_lane, n, lane, v_lds);
-    o.add(l, half, lane, v_lds);
-}
-
-template <bool Q4>
-__global__ __launch_bounds__(flash_threads) void attention_sparse_prefill_kv_kernel(
-    const float *q, const void *k_tail, const void *v_tail, const void *k_pfx, const void *v_pfx,
-    uint32_t prefix_len, const uint32_t *visible, uint32_t seen, uint32_t top_k, float scale,
-    float *out)
-{
-    __shared__ sparse_pre_lds s;
+    __shared__ sparse_dsplit_lds s;
     const uint32_t token = blockIdx.x;
     const uint32_t count = min(seen + token, top_k);
     const unsigned w = threadIdx.x / wave;
     const unsigned lane = threadIdx.x % wave;
     const unsigned half = lane / 16U;
     const unsigned h_lane = lane % 16U;
+    const unsigned r_idx = threadIdx.x / 8U;
+    const unsigned grp = threadIdx.x % 8U;
 
-    sparse_pre_load_q(q + static_cast<size_t>(token) * 16U * flash_dim, s.q);
+    wmma_split_load_q(q + static_cast<size_t>(token) * 16U * flash_dim, s.q);
 
     const uint32_t *vis = visible + static_cast<size_t>(token) * top_k;
-    softmax_sum o;
-    for (uint32_t p0 = w * tile_keys; p0 < count; p0 += heads_a_group * tile_keys) {
-        const uint32_t n = min(tile_keys, count - p0);
-        sparse_pre_tile_kv<Q4>(k_tail, v_tail, k_pfx, v_pfx, prefix_len, vis, p0, n, scale, lane,
-                               half, h_lane, s.q, s.kv[w].k, s.kv[w].v, o);
-    }
+    wmma_split_state st;
+    for (uint32_t p0 = 0U; p0 < count; p0 += wmma_kv_tile) {
+        const uint32_t n = min(wmma_kv_tile, count - p0);
+        const bool live = r_idx < n;
+        const uint32_t pos = live ? vis[p0 + r_idx] : 0U;
+        const wmma_v_reg<Q4> vr = wmma_load_kv_regs<Q4>(kv, pos, live, r_idx, grp, s.k);
+        __syncthreads();
 
-    if (count <= tile_keys) {
-        if (w == 0U) {
-            o.write(out, static_cast<size_t>(token) * 16U + h_lane, true, half);
+        float8 sc_w = {};
+#pragma unroll
+        for (unsigned c = 0U; c < 4U; c++) {
+            const unsigned col = (4U * w + c) * 16U;
+            const half16 kf = b_vec128(&s.k[h_lane][col]);
+            const half16 qf = b_vec128(&s.q[h_lane][col]);
+            sc_w = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(kf, qf, sc_w);
         }
-        return;
-    }
+#pragma unroll
+        for (unsigned i = 0U; i < 8U; i++) {
+            s.sc[w][h_lane][2U * i + half] = sc_w[i];
+        }
+        __syncthreads();
 
-    sparse_pre_merge(o, s, w, lane, half, h_lane,
-                     out + static_cast<size_t>(token) * 16U * flash_dim);
+        float l[8];
+#pragma unroll
+        for (unsigned i = 0U; i < 8U; i++) {
+            const unsigned k_idx = 2U * i + half;
+            const float dot = (s.sc[0][h_lane][k_idx] + s.sc[1][h_lane][k_idx]) +
+                              (s.sc[2][h_lane][k_idx] + s.sc[3][h_lane][k_idx]);
+            l[i] = k_idx < n ? dot * scale : -INFINITY;
+        }
+        const half16 pf = st.weigh(l, half);
+        wmma_store_v_lds<Q4>(vr, r_idx, grp, s.v);
+        __syncthreads();
+
+        st.mma_v_slice(w, h_lane, pf, s.v);
+        if (p0 + wmma_kv_tile < count) {
+            __syncthreads();
+        }
+    }
+    st.write_out(out, token, w, lane);
 }
 
 bool kv_view_valid(const rf_nemochonk_kv_view &kv)
@@ -3263,8 +3673,7 @@ extern "C" hipError_t rf_nemochonk_indexer_select(const float *scores, uint32_t 
     if (score_stride < static_cast<size_t>(positions) + tokens - 1) {
         return hipErrorInvalidValue;
     }
-    index_select_kernel<<<tokens, select_threads, 0, stream>>>(scores, positions, top_k,
-                                                               score_stride, visible);
+    launch_index_select_single_wg(scores, positions, top_k, tokens, score_stride, visible, stream);
     return hipGetLastError();
 }
 
@@ -3291,8 +3700,8 @@ extern "C" hipError_t rf_nemochonk_indexer_select_fast(const float *scores, uint
     }
     if (scratch == nullptr || tokens > sel_fast_max_tokens || positions < sel_fast_min_pos ||
         top_k > select_cand_cap) {
-        index_select_kernel<<<tokens, select_threads, 0, stream>>>(scores, positions, top_k,
-                                                                   score_stride, visible);
+        launch_index_select_single_wg(scores, positions, top_k, tokens, score_stride, visible,
+                                      stream);
         return hipGetLastError();
     }
     const sel_fast_ptrs sp = sel_fast_layout(scratch, tokens);
@@ -3360,8 +3769,12 @@ rf_nemochonk_attention_sparse_prefill(const float *q, const uint16_t *k, const u
     if (tokens == 0) {
         return hipSuccess;
     }
-    attention_sparse_prefill_kernel<<<tokens, flash_threads, 0, stream>>>(
-        q, k, v, visible, positions, top_k, scale, out);
+    rf_nemochonk_kv_view kv = {};
+    kv.k = k;
+    kv.v = v;
+    kv.q4 = false;
+    attention_sparse_prefill_kv_kernel<false>
+        <<<tokens, wmma_dec_threads, 0, stream>>>(q, kv, visible, positions, top_k, scale, out);
     return hipGetLastError();
 }
 
@@ -3514,13 +3927,11 @@ extern "C" hipError_t rf_nemochonk_attention_prefill_kv(const float *q,
     }
     if (visible != nullptr) {
         if (kv->q4) {
-            attention_sparse_prefill_kv_kernel<true><<<tokens, flash_threads, 0, stream>>>(
-                q, kv->k, kv->v, kv->prefix_k, kv->prefix_v, kv->prefix_len, visible, positions,
-                top_k, scale, out);
+            attention_sparse_prefill_kv_kernel<true><<<tokens, wmma_dec_threads, 0, stream>>>(
+                q, *kv, visible, positions, top_k, scale, out);
         } else {
-            attention_sparse_prefill_kv_kernel<false><<<tokens, flash_threads, 0, stream>>>(
-                q, kv->k, kv->v, kv->prefix_k, kv->prefix_v, kv->prefix_len, visible, positions,
-                top_k, scale, out);
+            attention_sparse_prefill_kv_kernel<false><<<tokens, wmma_dec_threads, 0, stream>>>(
+                q, *kv, visible, positions, top_k, scale, out);
         }
         return hipGetLastError();
     }

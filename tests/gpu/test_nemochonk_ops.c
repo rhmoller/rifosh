@@ -5352,3 +5352,235 @@ RF_TEST(delta_gated_and_replay_match_separate_bit_for_bit)
     free(gates);
     free(mixed);
 }
+
+RF_TEST(moe_prefill_fast_matches_reference_bit_for_bit)
+{
+    require_gpu();
+    /* Test both the 256-row-aligned 8x8 byte-transposed fast path (512) and the ragged fallback
+     * path (384 = 256 + 128) bit-for-bit against rf_moe_gemm_mxfp4. */
+    const uint32_t latents[] = {512, 384};
+    for (size_t li = 0; li < sizeof latents / sizeof latents[0]; li++) {
+        const uint32_t latent = latents[li];
+        enum : uint32_t {
+            EXPERTS = 5,
+            FF_K = 384,
+            USED = 2,
+            TOKENS = 115,
+            PICKS = TOKENS * USED,
+        };
+        const size_t up_row_bytes = ((size_t)latent / 32U) * 17U;
+        const size_t up_stride = (size_t)FF_K * up_row_bytes;
+        const size_t down_row_bytes = (FF_K / 32U) * 17U;
+        const size_t down_stride = (size_t)latent * down_row_bytes;
+        uint8_t *up_h = zalloc((size_t)EXPERTS * up_stride);
+        uint8_t *down_h = zalloc((size_t)EXPERTS * down_stride);
+        uint16_t *lat16_h = zalloc((size_t)TOKENS * latent * sizeof(uint16_t));
+        int32_t *ids_h = zalloc((size_t)PICKS * sizeof(int32_t));
+        uint16_t *y16_got = zalloc((size_t)PICKS * FF_K * sizeof(uint16_t));
+        uint16_t *y16_ref = zalloc((size_t)PICKS * FF_K * sizeof(uint16_t));
+        float *up_f32 = zalloc((size_t)PICKS * FF_K * sizeof(float));
+        float *out_ref = zalloc((size_t)PICKS * latent * sizeof(float));
+        float *out_got = zalloc((size_t)PICKS * latent * sizeof(float));
+
+        uint64_t seed = 40401 + li;
+        for (size_t i = 0; i < (size_t)EXPERTS * up_stride; i++) {
+            up_h[i] = (uint8_t)splitmix64(&seed);
+        }
+        for (size_t b = 0; b < (size_t)EXPERTS * up_stride; b += 17U) {
+            up_h[b] = (uint8_t)(122U + (up_h[b] % 8U));
+        }
+        for (size_t i = 0; i < (size_t)EXPERTS * down_stride; i++) {
+            down_h[i] = (uint8_t)splitmix64(&seed);
+        }
+        for (size_t b = 0; b < (size_t)EXPERTS * down_stride; b += 17U) {
+            down_h[b] = (uint8_t)(122U + (down_h[b] % 8U));
+        }
+        for (size_t i = 0; i < (size_t)TOKENS * latent; i++) {
+            lat16_h[i] = rf_float_to_half(random_float(&seed, 1.2f));
+        }
+        const uint32_t target_counts[EXPERTS] = {0, 11, 32, 79, 108};
+        uint32_t idx = 0;
+        for (uint32_t e = 0; e < EXPERTS; e++) {
+            for (uint32_t c = 0; c < target_counts[e]; c++) {
+                ids_h[idx++] = (int32_t)e;
+            }
+        }
+        for (uint32_t i = PICKS - 1U; i > 0U; i--) {
+            const uint32_t j = (uint32_t)(splitmix64(&seed) % (i + 1U));
+            const int32_t tmp = ids_h[i];
+            ids_h[i] = ids_h[j];
+            ids_h[j] = tmp;
+        }
+
+        uint8_t *d_up = upload(up_h, (size_t)EXPERTS * up_stride);
+        uint8_t *d_down_raw = upload(down_h, (size_t)EXPERTS * down_stride);
+        uint8_t *d_down_paired = upload(nullptr, (size_t)EXPERTS * down_stride);
+        uint16_t *d_lat16 = upload(lat16_h, (size_t)TOKENS * latent * sizeof(uint16_t));
+        int32_t *d_ids = upload(ids_h, (size_t)PICKS * sizeof(int32_t));
+        struct rf_moe_sorted *d_sorted = upload(nullptr, sizeof(struct rf_moe_sorted));
+        float *d_up_f32 = upload(nullptr, (size_t)PICKS * FF_K * sizeof(float));
+        uint16_t *d_y16_ref = upload(nullptr, (size_t)PICKS * FF_K * sizeof(uint16_t));
+        uint16_t *d_y16_got = upload(nullptr, (size_t)PICKS * FF_K * sizeof(uint16_t));
+        float *d_out_ref = upload(nullptr, (size_t)PICKS * latent * sizeof(float));
+        float *d_out_got = upload(nullptr, (size_t)PICKS * latent * sizeof(float));
+
+        const float clamp = 7.0f;
+        if (RF_CHECK(RF_HIP_CHECK(rf_nemochonk_mxfp4_pair_repack(d_down_raw, d_down_paired, EXPERTS,
+                                                                 latent, FF_K, nullptr))) &&
+            RF_CHECK(RF_HIP_CHECK(rf_moe_sort(d_ids, PICKS, EXPERTS, d_sorted, nullptr))) &&
+            RF_CHECK(RF_HIP_CHECK(rf_moe_gemm_mxfp4(d_up, up_stride, FF_K, latent, d_sorted, PICKS,
+                                                    USED, d_lat16, d_up_f32, nullptr))) &&
+            RF_CHECK(RF_HIP_CHECK(rf_nemochonk_relu2(d_up_f32, PICKS * FF_K, clamp, nullptr))) &&
+            RF_CHECK(
+                RF_HIP_CHECK(rf_to_f16(d_up_f32, FF_K, PICKS, FF_K, d_y16_ref, FF_K, nullptr))) &&
+            RF_CHECK(RF_HIP_CHECK(rf_moe_gemm_mxfp4_relu2_f16(d_up, up_stride, FF_K, latent,
+                                                              d_sorted, PICKS, USED, d_lat16, clamp,
+                                                              d_y16_got, nullptr))) &&
+            RF_CHECK(RF_HIP_CHECK(rf_moe_gemm_mxfp4(d_down_raw, down_stride, latent, FF_K, d_sorted,
+                                                    PICKS, 1, d_y16_got, d_out_ref, nullptr))) &&
+            RF_CHECK(RF_HIP_CHECK(rf_moe_gemm_mxfp4_paired(d_down_paired, down_stride, latent, FF_K,
+                                                           d_sorted, PICKS, d_y16_got, d_out_got,
+                                                           nullptr))) &&
+            download(y16_ref, d_y16_ref, (size_t)PICKS * FF_K * sizeof(uint16_t)) &&
+            download(y16_got, d_y16_got, (size_t)PICKS * FF_K * sizeof(uint16_t)) &&
+            download(out_ref, d_out_ref, (size_t)PICKS * latent * sizeof(float)) &&
+            download(out_got, d_out_got, (size_t)PICKS * latent * sizeof(float))) {
+            size_t bad_u16 = 0;
+            for (size_t i = 0; i < (size_t)PICKS * FF_K; i++) {
+                const int diff = (int)y16_got[i] - (int)y16_ref[i];
+                if (diff < -1 || diff > 1) {
+                    bad_u16++;
+                }
+            }
+            RF_CHECK_UINT_EQ(bad_u16, 0);
+            RF_CHECK_MEM_EQ(out_got, out_ref, (size_t)PICKS * latent * sizeof(float));
+        }
+
+        release(d_out_got);
+        release(d_out_ref);
+        release(d_y16_got);
+        release(d_y16_ref);
+        release(d_up_f32);
+        release(d_sorted);
+        release(d_ids);
+        release(d_lat16);
+        release(d_down_paired);
+        release(d_down_raw);
+        release(d_up);
+        free(out_got);
+        free(out_ref);
+        free(up_f32);
+        free(y16_ref);
+        free(y16_got);
+        free(ids_h);
+        free(lat16_h);
+        free(down_h);
+        free(up_h);
+    }
+}
+
+/* Exercises 512-key-tile 8-wave indexer_score_prefill (including heads > 4 overflow) and 256-thread
+ * 13-bit vectorized indexer_select (odd score_stride, clustered 36K scores, and 10-bit Pass 1
+ * refinement when a 13-bit bucket holds > 3552 elements without falling back to 4 DRAM passes). */
+RF_TEST(dsa_prefill_long_select_and_overflow_heads_match_reference)
+{
+    require_gpu();
+    enum : uint32_t {
+        HEADS_OVER = 6, /* > 4: exercises s.q[3] overflow scratch across multiple 512-key tiles */
+        IDX_DIM = 128,
+        TOKENS = 35,
+        POSITIONS = 1105, /* > 1024: spans 3 x 512-key tiles + partial tail */
+        LONG_N = 36003,
+        LONG_TOPK = 2048,
+    };
+    const size_t n_keys = POSITIONS + TOKENS - 1;
+    const size_t odd_stride = n_keys + 3; /* odd stride -> unaligned float4 starts on odd tokens */
+    uint64_t seed = 51501;
+    float *q_idx = zalloc((size_t)TOKENS * HEADS_OVER * IDX_DIM * sizeof(float));
+    float *w_idx = zalloc((size_t)TOKENS * HEADS_OVER * sizeof(float));
+    uint16_t *k_idx = zalloc(n_keys * IDX_DIM * sizeof(uint16_t));
+    double *want_sc = zalloc((size_t)TOKENS * odd_stride * sizeof(double));
+    float *got_sc = zalloc((size_t)TOKENS * odd_stride * sizeof(float));
+    fill(q_idx, (size_t)TOKENS * HEADS_OVER * IDX_DIM, seed + 1, 1.0f);
+    fill(w_idx, (size_t)TOKENS * HEADS_OVER, seed + 2, 1.5f);
+    for (size_t i = 0; i < n_keys * IDX_DIM; i++) {
+        k_idx[i] = rf_float_to_half(random_float(&seed, 1.0f));
+    }
+    const float idx_scale = 1.0f / sqrtf((float)(HEADS_OVER * IDX_DIM));
+    reference_indexer_score(q_idx, k_idx, w_idx, POSITIONS, HEADS_OVER, IDX_DIM, TOKENS, idx_scale,
+                            odd_stride, want_sc);
+
+    float *d_qi = upload(q_idx, (size_t)TOKENS * HEADS_OVER * IDX_DIM * sizeof(float));
+    float *d_wi = upload(w_idx, (size_t)TOKENS * HEADS_OVER * sizeof(float));
+    uint16_t *d_ki = upload(k_idx, n_keys * IDX_DIM * sizeof(uint16_t));
+    float *d_sc = upload(nullptr, (size_t)TOKENS * odd_stride * sizeof(float));
+    RF_REQUIRE(RF_HIP_CHECK(
+        rf_nemochonk_indexer_score_prefill(d_qi, d_ki, nullptr, d_wi, POSITIONS, HEADS_OVER,
+                                           IDX_DIM, TOKENS, idx_scale, odd_stride, d_sc, nullptr)));
+    RF_REQUIRE(RF_HIP_CHECK(hipMemcpy(got_sc, d_sc, (size_t)TOKENS * odd_stride * sizeof(float),
+                                      hipMemcpyDeviceToHost)));
+    double worst_sc = 0.0;
+    for (uint32_t t = 0; t < TOKENS; t++) {
+        for (size_t p = 0; p < odd_stride; p++) {
+            const float g = got_sc[t * odd_stride + p];
+            if (p >= POSITIONS + t) {
+                RF_CHECK(isinf(g) && g < 0.0f);
+            } else {
+                const double e = fabs((double)g - want_sc[t * odd_stride + p]);
+                worst_sc = e > worst_sc ? e : worst_sc;
+            }
+        }
+    }
+    RF_CHECK(worst_sc < 5e-3);
+
+    /* 3 tokens x odd stride (36007): token 0 normal clustered scores; token 1 > 3552 scores inside
+     * one 13-bit bucket [1.0, 1.0625) exercising 10-bit Pass 1 -> LDS compaction; token 2 ties. */
+    enum : uint32_t {
+        SEL_TOKS = 3
+    };
+    const size_t long_stride = LONG_N + 4; /* 36007: odd! */
+    float *lsc = zalloc((size_t)SEL_TOKS * long_stride * sizeof(float));
+    for (uint32_t p = 0; p < LONG_N + SEL_TOKS; p++) {
+        lsc[0 * long_stride + p] = random_float(&seed, 4.0f);
+        /* 4200 values in [1.0, 1.0625) share one 13-bit bin, but spread across 1024 10-bit bins. */
+        lsc[1 * long_stride + p] =
+            p < 4200U ? (1.0f + 0.0620f * ((float)p / 4200.0f)) : random_float(&seed, 0.9f);
+        lsc[2 * long_stride + p] = (float)(int32_t)((p * 17U) % 53U) * 0.25f;
+    }
+    float *d_lsc = upload(lsc, (size_t)SEL_TOKS * long_stride * sizeof(float));
+    uint32_t *d_lvis = upload(nullptr, (size_t)SEL_TOKS * LONG_TOPK * sizeof(uint32_t));
+    uint32_t *d_fvis = upload(nullptr, (size_t)SEL_TOKS * LONG_TOPK * sizeof(uint32_t));
+    const size_t sel_bytes = rf_nemochonk_indexer_select_scratch_bytes(SEL_TOKS);
+    void *d_sel_sc = upload(nullptr, sel_bytes);
+    uint32_t *lvis = zalloc((size_t)SEL_TOKS * LONG_TOPK * sizeof(uint32_t));
+    uint32_t *fvis = zalloc((size_t)SEL_TOKS * LONG_TOPK * sizeof(uint32_t));
+    if (RF_CHECK(RF_HIP_CHECK(rf_nemochonk_indexer_select(d_lsc, LONG_N, LONG_TOPK, SEL_TOKS,
+                                                          long_stride, d_lvis, nullptr))) &&
+        RF_CHECK(RF_HIP_CHECK(rf_nemochonk_indexer_select_fast(
+            d_lsc, LONG_N, LONG_TOPK, SEL_TOKS, long_stride, d_sel_sc, d_fvis, nullptr))) &&
+        download(lvis, d_lvis, (size_t)SEL_TOKS * LONG_TOPK * sizeof(uint32_t)) &&
+        download(fvis, d_fvis, (size_t)SEL_TOKS * LONG_TOPK * sizeof(uint32_t))) {
+        for (uint32_t t = 0; t < SEL_TOKS; t++) {
+            check_indexer_selection(lsc + (size_t)t * long_stride, lvis + (size_t)t * LONG_TOPK,
+                                    LONG_N + t, LONG_TOPK);
+        }
+        RF_CHECK_MEM_EQ(lvis, fvis, (size_t)SEL_TOKS * LONG_TOPK * sizeof(uint32_t));
+    }
+
+    release(d_sel_sc);
+    release(d_fvis);
+    release(d_lvis);
+    release(d_lsc);
+    release(d_sc);
+    release(d_ki);
+    release(d_wi);
+    release(d_qi);
+    free(fvis);
+    free(lvis);
+    free(lsc);
+    free(got_sc);
+    free(want_sc);
+    free(k_idx);
+    free(w_idx);
+    free(q_idx);
+}

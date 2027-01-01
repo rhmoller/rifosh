@@ -1034,6 +1034,47 @@ __device__ __forceinline__ void write_picks_relu2_f16(const float8 (&acc)[moe_ti
     }
 }
 
+__device__ __forceinline__ half16 mxfp4_decode_half(const uint32_t (&words)[2], half2 d, unsigned h)
+{
+    half8 av = {};
+#pragma unroll
+    for (unsigned i = 0; i < 2U; i++) {
+        const uint32_t codes = h == 0U ? words[i] : (words[i] >> 4U);
+        const uint32_t doubled = rf_pairs::e2m1_doubled_bytes(codes) ^ 0x80808080U;
+#pragma unroll
+        for (unsigned pair = 0; pair < 2U; pair++) {
+            const half2 wv = (plus_1024(doubled, pair) - half2{1152.0f16, 1152.0f16}) * d;
+            av[4U * i + 2U * pair] = wv.x;
+            av[4U * i + 2U * pair + 1U] = wv.y;
+        }
+    }
+    return join(av);
+}
+
+__device__ __forceinline__ uint32_t paired_transpose_4x4_bytes(uint32_t x, unsigned q)
+{
+    const auto y =
+        static_cast<uint32_t>(__shfl_xor(static_cast<int>(x), 2, static_cast<int>(wave)));
+    const uint32_t z = (q & 2U) == 0U ? __builtin_amdgcn_perm(y, x, 0x05040100U)
+                                      : __builtin_amdgcn_perm(x, y, 0x07060302U);
+    const auto w =
+        static_cast<uint32_t>(__shfl_xor(static_cast<int>(z), 1, static_cast<int>(wave)));
+    return (q & 1U) == 0U ? __builtin_amdgcn_perm(w, z, 0x06020400U)
+                          : __builtin_amdgcn_perm(z, w, 0x07030501U);
+}
+
+__device__ __forceinline__ void paired_transpose_8x8_bytes(uint32_t w0, uint32_t w1, unsigned q,
+                                                           uint32_t (&words)[2])
+{
+    const uint32_t send = (q & 4U) == 0U ? w1 : w0;
+    const auto recv =
+        static_cast<uint32_t>(__shfl_xor(static_cast<int>(send), 4, static_cast<int>(wave)));
+    const uint32_t a0 = (q & 4U) == 0U ? w0 : recv;
+    const uint32_t a1 = (q & 4U) == 0U ? recv : w1;
+    words[0] = paired_transpose_4x4_bytes(a0, q);
+    words[1] = paired_transpose_4x4_bytes(a1, q);
+}
+
 __global__ __launch_bounds__(threads) void moe_gemm_mxfp4_relu2_f16_kernel(
     const uint8_t *weights, size_t expert_stride, uint32_t rows, uint32_t k,
     const rf_moe_sorted *sorted, const _Float16 *x, float limit, float inv_limit, _Float16 *y16,
@@ -1047,12 +1088,13 @@ __global__ __launch_bounds__(threads) void moe_gemm_mxfp4_relu2_f16_kernel(
     }
     const uint32_t count = tile_picks(sorted, blockIdx.y, pick);
     const unsigned lane = threadIdx.x % wave;
+    const unsigned l = lane % 16U;
     const unsigned r0 = blockIdx.x * tile_rows * groups + threadIdx.x / wave * 16U * groups;
     const uint32_t blocks = k / mxfp4_format::block_weights;
     const uint8_t *row[groups];
 #pragma unroll
     for (unsigned grp = 0; grp < groups; grp++) {
-        const unsigned r = min(r0 + 16U * grp + lane % 16U, rows - 1U);
+        const unsigned r = min(r0 + 16U * grp + l, rows - 1U);
         row[grp] = weights + sorted->tile_expert[blockIdx.y] * expert_stride +
                    static_cast<size_t>(r) * blocks * mxfp4_format::bytes;
     }
@@ -1064,21 +1106,33 @@ __global__ __launch_bounds__(threads) void moe_gemm_mxfp4_relu2_f16_kernel(
         next.store(count, xs);
         __syncthreads();
         next.load(x, k, inputs.per_row(), pick, min(k0 + down_width, k - down_width));
+        const uint32_t b0 = k0 / mxfp4_format::block_weights;
 #pragma unroll
-        for (unsigned c = 0; c < down_width / 16U; c++) {
-            half16 a[groups];
+        for (unsigned blk = 0; blk < down_width / mxfp4_format::block_weights; blk++) {
+            uint32_t words[groups][2];
+            half2 d[groups];
 #pragma unroll
             for (unsigned grp = 0; grp < groups; grp++) {
-                a[grp] = mxfp4_format::fragment_at(row[grp], (k0 + 16U * c) / 16U);
+                const uint8_t *bp = row[grp] + static_cast<size_t>(b0 + blk) * mxfp4_format::bytes;
+                __builtin_memcpy(words[grp], bp + 1U + size_t{8} * lane_half(), sizeof words[grp]);
+                d[grp] = splat(rf_pairs::e8m0_half(bp[0]));
             }
 #pragma unroll
-            for (unsigned t = 0; t < moe_tiles; t++) {
-                const _Float16 *xt = &xs[16 * t + lane % 16U][size_t{16} * c];
-                const half16 b = b_joined(xt);
+            for (unsigned h = 0; h < 2U; h++) {
+                half16 a[groups];
 #pragma unroll
                 for (unsigned grp = 0; grp < groups; grp++) {
-                    acc[grp][t] =
-                        __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a[grp], b, acc[grp][t]);
+                    a[grp] = mxfp4_decode_half(words[grp], d[grp], h);
+                }
+#pragma unroll
+                for (unsigned t = 0; t < moe_tiles; t++) {
+                    const _Float16 *xt = &xs[16U * t + l][32U * blk + 16U * h];
+                    const half16 b = b_joined(xt);
+#pragma unroll
+                    for (unsigned grp = 0; grp < groups; grp++) {
+                        acc[grp][t] =
+                            __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a[grp], b, acc[grp][t]);
+                    }
                 }
             }
         }
@@ -1174,6 +1228,84 @@ __global__ __launch_bounds__(threads) void moe_gemm_down_paired_kernel(const uin
                 for (unsigned grp = 0; grp < groups; grp++) {
                     acc[grp][t] =
                         __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a[grp], bfrag, acc[grp][t]);
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (unsigned grp = 0; grp < groups; grp++) {
+        write_picks(acc[grp], r0 + 16U * grp, rows, pick, count, y);
+    }
+}
+
+// Fast coalesced pair-plane MXFP4 down GEMM when rows is a multiple of 256 and weights are 8-byte
+// aligned: replaces 144 strided byte loads per 128-K step with 8 coalesced 64-bit loads + in-wave
+// 8x8 byte butterfly transpose + 2 uint32 scale loads.
+__global__ __launch_bounds__(threads) void moe_gemm_down_paired_fast_kernel(
+    const uint8_t *__restrict__ weights, size_t expert_stride, uint32_t rows, uint32_t k,
+    const rf_moe_sorted *__restrict__ sorted, const _Float16 *__restrict__ x, float *__restrict__ y)
+{
+    constexpr unsigned groups = 2;
+    __shared__ __attribute__((aligned(16))) _Float16 xs[RF_MOE_TILE][down_width + 8];
+    __shared__ uint32_t pick[RF_MOE_TILE];
+    if (blockIdx.y >= sorted->n_tiles) {
+        return;
+    }
+    const uint32_t count = tile_picks(sorted, blockIdx.y, pick);
+    const unsigned lane = threadIdx.x % wave;
+    const unsigned half_l = lane / 16U;
+    const unsigned l = lane % 16U;
+    const unsigned q = l & 7U;
+    const unsigned c_off = (l >> 3U) * 8U;
+    const unsigned r0 = blockIdx.x * tile_rows * groups + threadIdx.x / wave * 16U * groups;
+    const uint32_t blocks = k / 32U;
+    const uint8_t *qs = weights + sorted->tile_expert[blockIdx.y] * expert_stride;
+    const uint8_t *ex = qs + static_cast<size_t>(blocks) * 16U * rows;
+
+    float8 acc[groups][moe_tiles] = {};
+    pick_prefetch<down_width> next;
+    next.load(x, k, 1, pick, 0);
+    for (uint32_t k0 = 0; k0 < k; k0 += down_width) {
+        __syncthreads();
+        next.store(count, xs);
+        __syncthreads();
+        next.load(x, k, 1, pick, min(k0 + down_width, k - down_width));
+        const uint32_t b0 = k0 / 32U;
+        uint32_t ex4[groups];
+#pragma unroll
+        for (unsigned grp = 0; grp < groups; grp++) {
+            ex4[grp] = *reinterpret_cast<const uint32_t *>(
+                ex + (static_cast<size_t>(b0 >> 2U) * rows + r0 + 16U * grp + l) * 4U);
+        }
+#pragma unroll
+        for (unsigned blk = 0; blk < 4U; blk++) {
+            uint32_t words[groups][2];
+            half2 d[groups];
+#pragma unroll
+            for (unsigned grp = 0; grp < groups; grp++) {
+                const size_t addr =
+                    (static_cast<size_t>(b0 + blk) * 16U + static_cast<size_t>(8U * half_l + q)) *
+                        rows +
+                    r0 + 16U * grp + c_off;
+                const uint2 u = *reinterpret_cast<const uint2 *>(qs + addr);
+                paired_transpose_8x8_bytes(u.x, u.y, q, words[grp]);
+                d[grp] = splat(rf_pairs::e8m0_half(static_cast<uint8_t>(ex4[grp] >> (8U * blk))));
+            }
+#pragma unroll
+            for (unsigned h = 0; h < 2U; h++) {
+                half16 a[groups];
+#pragma unroll
+                for (unsigned grp = 0; grp < groups; grp++) {
+                    a[grp] = mxfp4_decode_half(words[grp], d[grp], h);
+                }
+#pragma unroll
+                for (unsigned t = 0; t < moe_tiles; t++) {
+                    const half16 bfrag = b_joined(&xs[16U * t + l][32U * blk + 16U * h]);
+#pragma unroll
+                    for (unsigned grp = 0; grp < groups; grp++) {
+                        acc[grp][t] =
+                            __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a[grp], bfrag, acc[grp][t]);
+                    }
                 }
             }
         }
@@ -1376,8 +1508,13 @@ extern "C" hipError_t rf_moe_gemm_mxfp4_paired(const uint8_t *weights, size_t ex
     }
     const unsigned rows_a_tile = tile_rows * 2U;
     const dim3 grid((rows + rows_a_tile - 1U) / rows_a_tile, moe_max_tiles(n_picks));
-    moe_gemm_down_paired_kernel<<<grid, threads, 0, stream>>>(
-        weights, expert_stride, rows, k, sorted, reinterpret_cast<const _Float16 *>(x), y);
+    if (rows % rows_a_tile == 0U && aligned8(weights) && expert_stride % 8U == 0U) {
+        moe_gemm_down_paired_fast_kernel<<<grid, threads, 0, stream>>>(
+            weights, expert_stride, rows, k, sorted, reinterpret_cast<const _Float16 *>(x), y);
+    } else {
+        moe_gemm_down_paired_kernel<<<grid, threads, 0, stream>>>(
+            weights, expert_stride, rows, k, sorted, reinterpret_cast<const _Float16 *>(x), y);
+    }
     return hipGetLastError();
 }
 
