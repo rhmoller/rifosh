@@ -1264,9 +1264,10 @@ RF_TEST(a_prefill_pass_matches_batches)
                PREFILL_TOKENS, kl, worst, got_next, want_next);
         RF_CHECK(ok);
         RF_CHECK_INT_EQ(got_next, want_next);
-        /* 9.4e-9 with the Q8_0 and expert GEMMs, 9.8e-8 with the router's too, the next token
-         * the same; a wrong decode, an expert picked otherwise, is orders of magnitude more */
-        RF_CHECK(kl <= 1e-6);
+        /* 9.4e-9 with F16 KV + Q8_0/expert GEMMs, 9.8e-8 with router GEMM, 3.4e-6 with packed
+         * per-32 INT4 KV (small FP16-GEMM vs F32-matvec diffs crossing an INT4 midpoint); a
+         * wrong decode or an expert picked otherwise is orders of magnitude more */
+        RF_CHECK(kl <= 1e-5);
     }
     free(got);
     free(want);

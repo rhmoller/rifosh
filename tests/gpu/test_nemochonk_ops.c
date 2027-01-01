@@ -4511,3 +4511,457 @@ RF_TEST(indexer_score_int8_matches_reference)
     free(wi8);
     free(qi8);
 }
+
+static void ref_dequant_q4_row256(const uint8_t *row, float out[256])
+{
+    const uint32_t *words = (const uint32_t *)(const void *)row;
+    const uint16_t *scales = (const uint16_t *)(const void *)(row + 128);
+    for (uint32_t blk8 = 0; blk8 < 32; blk8++) {
+        const uint32_t w = words[blk8];
+        const float sc = rf_half_to_float(scales[blk8 >> 2]);
+        for (uint32_t b = 0; b < 4; b++) {
+            const uint32_t byte = (w >> (8U * b)) & 0xFFU;
+            out[blk8 * 8U + b] = (float)((int)(byte & 0x0FU) - 8) * sc;
+            out[blk8 * 8U + 4U + b] = (float)((int)(byte >> 4U) - 8) * sc;
+        }
+    }
+}
+
+/*
+ * Verifies packed per-32 symmetric INT4 KV store + WMMA Split-K LDS-Q attention
+ * (dense, sparse, tree; F16 and Q4; flat and split shared-prefix+tail) + prefill_kv.
+ */
+static void dequant_q4_kv_rows(const uint8_t *kq4, const uint8_t *vq4, uint32_t total,
+                               uint16_t *kdq, uint16_t *vdq)
+{
+    for (uint32_t p = 0; p < total; p++) {
+        float krow[256];
+        float vrow[256];
+        ref_dequant_q4_row256(kq4 + (size_t)p * RF_NEMOCHONK_KV_Q4_ROW_BYTES, krow);
+        ref_dequant_q4_row256(vq4 + (size_t)p * RF_NEMOCHONK_KV_Q4_ROW_BYTES, vrow);
+        for (uint32_t c = 0; c < 256U; c++) {
+            kdq[(size_t)p * 256U + c] = rf_float_to_half(krow[c]);
+            vdq[(size_t)p * 256U + c] = rf_float_to_half(vrow[c]);
+        }
+    }
+}
+
+static void check_wmma_split_and_t1(const struct rf_nemochonk_attention_wmma_args *flat,
+                                    const struct rf_nemochonk_kv_view *split_kv, const float *d_ref,
+                                    const float *d_got, float *d_got2, float *h_ref, float *h_got,
+                                    float *h_got2, uint32_t h, uint32_t dim, bool check_t1)
+{
+    const size_t n_all = (size_t)flat->tokens * h * dim;
+    const size_t n_one = (size_t)h * dim;
+    struct rf_nemochonk_attention_wmma_args split = *flat;
+    split.kv = *split_kv;
+    split.out = d_got2;
+    if (!RF_CHECK(RF_HIP_CHECK(rf_nemochonk_attention_wmma(flat, nullptr))) ||
+        !RF_CHECK(RF_HIP_CHECK(rf_nemochonk_attention_wmma(&split, nullptr))) ||
+        !download(h_ref, d_ref, n_all * sizeof(float)) ||
+        !download(h_got, d_got, n_all * sizeof(float)) ||
+        !download(h_got2, d_got2, n_all * sizeof(float))) {
+        return;
+    }
+    RF_CHECK(max_abs_diff_f32(h_got, h_ref, n_all) < 2e-3);
+    RF_CHECK_MEM_EQ(h_got, h_got2, n_all * sizeof(float));
+    if (check_t1) {
+        struct rf_nemochonk_attention_wmma_args t1 = *flat;
+        t1.tokens = 1;
+        t1.out = d_got2;
+        if (RF_CHECK(RF_HIP_CHECK(rf_nemochonk_attention_wmma(&t1, nullptr))) &&
+            download(h_got2, d_got2, n_one * sizeof(float))) {
+            RF_CHECK_MEM_EQ(h_got, h_got2, n_one * sizeof(float));
+        }
+    }
+}
+
+RF_TEST(attention_wmma_q4_and_split_prefix)
+{
+    require_gpu();
+    enum : uint32_t {
+        H = 16,
+        DIM = 256,
+        IDX_D = 128,
+        POS = 200,
+        TOKS = 6,
+        TOTAL = POS + TOKS,
+        TOP_K = 140,
+        PFX = 128 /* multiple of RF_NEMOCHONK_ATTENTION_TILE (64) */
+    };
+    const float scale = 1.0f / sqrtf((float)DIM);
+    float *q = zalloc((size_t)TOKS * H * DIM * sizeof(float));
+    float *kv_raw = zalloc((size_t)TOTAL * 2U * DIM * sizeof(float));
+    float *idx_k = zalloc((size_t)TOTAL * IDX_D * sizeof(float));
+    float *idx_n = zalloc(IDX_D * sizeof(float));
+    float *idx_b = zalloc(IDX_D * sizeof(float));
+    uint32_t *vis = zalloc((size_t)TOKS * TOP_K * sizeof(uint32_t));
+    fill(q, (size_t)TOKS * H * DIM, 9501, 0.7f);
+    fill(kv_raw, (size_t)TOTAL * 2U * DIM, 9502, 1.5f);
+    fill(idx_k, (size_t)TOTAL * IDX_D, 9503, 1.0f);
+    fill(idx_n, IDX_D, 9504, 1.0f);
+    fill(idx_b, IDX_D, 9505, 0.2f);
+    /* Pick TOP_K positions spanning both prefix [0..PFX) and tail [PFX..TOTAL). */
+    for (uint32_t t = 0; t < TOKS; t++) {
+        const uint32_t n_vis = POS + t;
+        for (uint32_t i = 0; i < TOP_K; i++) {
+            vis[t * TOP_K + i] = (i * n_vis) / TOP_K;
+        }
+    }
+
+    float *d_q = upload(q, (size_t)TOKS * H * DIM * sizeof(float));
+    float *d_kv = upload(kv_raw, (size_t)TOTAL * 2U * DIM * sizeof(float));
+    float *d_ik = upload(idx_k, (size_t)TOTAL * IDX_D * sizeof(float));
+    float *d_in = upload(idx_n, IDX_D * sizeof(float));
+    float *d_ib = upload(idx_b, IDX_D * sizeof(float));
+    uint32_t *d_vis = upload(vis, (size_t)TOKS * TOP_K * sizeof(uint32_t));
+    uint16_t *d_kf16 = upload(nullptr, (size_t)TOTAL * DIM * sizeof(uint16_t));
+    uint16_t *d_vf16 = upload(nullptr, (size_t)TOTAL * DIM * sizeof(uint16_t));
+    uint8_t *d_kq4 = upload(nullptr, (size_t)TOTAL * RF_NEMOCHONK_KV_Q4_ROW_BYTES);
+    uint8_t *d_vq4 = upload(nullptr, (size_t)TOTAL * RF_NEMOCHONK_KV_Q4_ROW_BYTES);
+    int8_t *d_ii8 = upload(nullptr, (size_t)TOTAL * IDX_D);
+    float *d_isc = upload(nullptr, (size_t)TOTAL * sizeof(float));
+    float *d_scratch =
+        upload(nullptr, rf_nemochonk_attention_scratch(H, DIM, TOKS) * sizeof(float));
+    float *d_ref = upload(nullptr, (size_t)TOKS * H * DIM * sizeof(float));
+    float *d_got = upload(nullptr, (size_t)TOKS * H * DIM * sizeof(float));
+    float *d_got2 = upload(nullptr, (size_t)TOKS * H * DIM * sizeof(float));
+
+    const struct rf_nemochonk_kv_store_args kvs = {
+        .k = d_kv,
+        .v = d_kv + DIM,
+        .idx_k = d_ik,
+        .idx_norm = d_in,
+        .idx_bias = d_ib,
+        .k_dst = d_kf16,
+        .v_dst = d_vf16,
+        .k_q4_dst = d_kq4,
+        .v_q4_dst = d_vq4,
+        .idx_i8_dst = d_ii8,
+        .idx_scale_dst = d_isc,
+        .dim = DIM,
+        .idx_dim = IDX_D,
+        .tokens = TOTAL,
+        .norm_eps = 1e-5f,
+    };
+    bool ok = RF_CHECK(RF_HIP_CHECK(rf_nemochonk_kv_store(&kvs, nullptr)));
+
+    /* Build dequantized-Q4 F16 reference K/V on host so Q4 WMMA matches F32 ref within FP16 err. */
+    uint8_t *h_kq4 = zalloc((size_t)TOTAL * RF_NEMOCHONK_KV_Q4_ROW_BYTES);
+    uint8_t *h_vq4 = zalloc((size_t)TOTAL * RF_NEMOCHONK_KV_Q4_ROW_BYTES);
+    uint16_t *h_kdq = zalloc((size_t)TOTAL * DIM * sizeof(uint16_t));
+    uint16_t *h_vdq = zalloc((size_t)TOTAL * DIM * sizeof(uint16_t));
+    ok = ok && download(h_kq4, d_kq4, (size_t)TOTAL * RF_NEMOCHONK_KV_Q4_ROW_BYTES) &&
+         download(h_vq4, d_vq4, (size_t)TOTAL * RF_NEMOCHONK_KV_Q4_ROW_BYTES);
+    if (ok) {
+        dequant_q4_kv_rows(h_kq4, h_vq4, TOTAL, h_kdq, h_vdq);
+    }
+    uint16_t *d_kdq = upload(h_kdq, (size_t)TOTAL * DIM * sizeof(uint16_t));
+    uint16_t *d_vdq = upload(h_vdq, (size_t)TOTAL * DIM * sizeof(uint16_t));
+
+    float *h_ref = zalloc((size_t)TOKS * H * DIM * sizeof(float));
+    float *h_got = zalloc((size_t)TOKS * H * DIM * sizeof(float));
+    float *h_got2 = zalloc((size_t)TOKS * H * DIM * sizeof(float));
+
+    const struct rf_nemochonk_kv_view kv_f16 = {.k = d_kf16, .v = d_vf16, .q4 = false};
+    const struct rf_nemochonk_kv_view kv_q4 = {.k = d_kq4, .v = d_vq4, .q4 = true};
+    const struct rf_nemochonk_kv_view kv_q4_split = {
+        .k = d_kq4 + (size_t)PFX * RF_NEMOCHONK_KV_Q4_ROW_BYTES,
+        .v = d_vq4 + (size_t)PFX * RF_NEMOCHONK_KV_Q4_ROW_BYTES,
+        .prefix_k = d_kq4,
+        .prefix_v = d_vq4,
+        .prefix_len = PFX,
+        .q4 = true,
+    };
+
+    /* 1. Dense decode WMMA (F16 + Q4 + split prefix + T=1 batch invariance). */
+    const struct rf_nemochonk_attention_wmma_args dense_f16 = {
+        .q = d_q,
+        .kv = kv_f16,
+        .positions = POS,
+        .tokens = TOKS,
+        .scale = scale,
+        .scratch = d_scratch,
+        .out = d_got,
+    };
+    struct rf_nemochonk_attention_wmma_args dense_q4 = dense_f16;
+    dense_q4.kv = kv_q4;
+    if (ok &&
+        RF_CHECK(RF_HIP_CHECK(rf_nemochonk_attention(d_q, d_kf16, d_vf16, POS, H, DIM, TOKS, scale,
+                                                     d_scratch, d_ref, nullptr))) &&
+        RF_CHECK(RF_HIP_CHECK(rf_nemochonk_attention_wmma(&dense_f16, nullptr))) &&
+        download(h_ref, d_ref, (size_t)TOKS * H * DIM * sizeof(float)) &&
+        download(h_got, d_got, (size_t)TOKS * H * DIM * sizeof(float))) {
+        RF_CHECK(max_abs_diff_f32(h_got, h_ref, (size_t)TOKS * H * DIM) < 2e-3);
+    }
+    if (ok && RF_CHECK(RF_HIP_CHECK(rf_nemochonk_attention(d_q, d_kdq, d_vdq, POS, H, DIM, TOKS,
+                                                           scale, d_scratch, d_ref, nullptr)))) {
+        check_wmma_split_and_t1(&dense_q4, &kv_q4_split, d_ref, d_got, d_got2, h_ref, h_got, h_got2,
+                                H, DIM, true);
+    }
+
+    /* 2. Sparse DSA decode WMMA (F16 + Q4 + split prefix + T=1 batch invariance). */
+    const struct rf_nemochonk_attention_wmma_args sparse_q4 = {
+        .q = d_q,
+        .kv = kv_q4,
+        .visible = d_vis,
+        .positions = POS,
+        .top_k = TOP_K,
+        .tokens = TOKS,
+        .scale = scale,
+        .scratch = d_scratch,
+        .out = d_got,
+    };
+    if (ok && RF_CHECK(RF_HIP_CHECK(rf_nemochonk_attention_sparse(d_q, d_kdq, d_vdq, d_vis, POS,
+                                                                  TOP_K, H, DIM, TOKS, scale,
+                                                                  d_scratch, d_ref, nullptr)))) {
+        check_wmma_split_and_t1(&sparse_q4, &kv_q4_split, d_ref, d_got, d_got2, h_ref, h_got,
+                                h_got2, H, DIM, true);
+    }
+
+    /* 3. Dense tree WMMA (Q4 + split prefix matches scalar F32 dequantized reference). */
+    const struct rf_nemochonk_attention_wmma_args tree_q4 = {
+        .q = d_q,
+        .kv = kv_q4,
+        .tree = &sample_tree6,
+        .positions = POS,
+        .tokens = TOKS,
+        .scale = scale,
+        .scratch = d_scratch,
+        .out = d_got,
+    };
+    if (ok && RF_CHECK(RF_HIP_CHECK(rf_nemochonk_attention_tree(d_q, d_kdq, d_vdq, POS, H, DIM,
+                                                                TOKS, &sample_tree6, scale,
+                                                                d_scratch, d_ref, nullptr)))) {
+        check_wmma_split_and_t1(&tree_q4, &kv_q4_split, d_ref, d_got, d_got2, h_ref, h_got, h_got2,
+                                H, DIM, false);
+    }
+
+    /* 4. Prefill KV (dense and sparse, Q4 and split prefix). */
+    if (ok &&
+        RF_CHECK(RF_HIP_CHECK(rf_nemochonk_attention(d_q, d_kdq, d_vdq, POS, H, DIM, TOKS, scale,
+                                                     d_scratch, d_ref, nullptr))) &&
+        RF_CHECK(RF_HIP_CHECK(rf_nemochonk_attention_prefill_kv(d_q, &kv_q4, nullptr, POS, 0, TOKS,
+                                                                scale, d_got, nullptr))) &&
+        RF_CHECK(RF_HIP_CHECK(rf_nemochonk_attention_prefill_kv(d_q, &kv_q4_split, nullptr, POS, 0,
+                                                                TOKS, scale, d_got2, nullptr))) &&
+        download(h_ref, d_ref, (size_t)TOKS * H * DIM * sizeof(float)) &&
+        download(h_got, d_got, (size_t)TOKS * H * DIM * sizeof(float)) &&
+        download(h_got2, d_got2, (size_t)TOKS * H * DIM * sizeof(float))) {
+        RF_CHECK(max_abs_diff_f32(h_got, h_ref, (size_t)TOKS * H * DIM) < 2e-3);
+        RF_CHECK_MEM_EQ(h_got, h_got2, (size_t)TOKS * H * DIM * sizeof(float));
+    }
+    if (ok &&
+        RF_CHECK(
+            RF_HIP_CHECK(rf_nemochonk_attention_sparse(d_q, d_kdq, d_vdq, d_vis, POS, TOP_K, H, DIM,
+                                                       TOKS, scale, d_scratch, d_ref, nullptr))) &&
+        RF_CHECK(RF_HIP_CHECK(rf_nemochonk_attention_prefill_kv(d_q, &kv_q4, d_vis, POS, TOP_K,
+                                                                TOKS, scale, d_got, nullptr))) &&
+        RF_CHECK(RF_HIP_CHECK(rf_nemochonk_attention_prefill_kv(
+            d_q, &kv_q4_split, d_vis, POS, TOP_K, TOKS, scale, d_got2, nullptr))) &&
+        download(h_ref, d_ref, (size_t)TOKS * H * DIM * sizeof(float)) &&
+        download(h_got, d_got, (size_t)TOKS * H * DIM * sizeof(float)) &&
+        download(h_got2, d_got2, (size_t)TOKS * H * DIM * sizeof(float))) {
+        RF_CHECK(max_abs_diff_f32(h_got, h_ref, (size_t)TOKS * H * DIM) < 2e-3);
+        RF_CHECK_MEM_EQ(h_got, h_got2, (size_t)TOKS * H * DIM * sizeof(float));
+    }
+
+    expect_invalid(rf_nemochonk_attention_wmma(nullptr, nullptr));
+    expect_invalid(rf_nemochonk_attention_prefill_kv(nullptr, &kv_q4, nullptr, POS, 0, TOKS, scale,
+                                                     d_got, nullptr));
+    struct rf_nemochonk_kv_view bad_kv = kv_q4_split;
+    bad_kv.prefix_len = 17; /* not a multiple of RF_NEMOCHONK_ATTENTION_TILE */
+    struct rf_nemochonk_attention_wmma_args bad_a = dense_q4;
+    bad_a.kv = bad_kv;
+    expect_invalid(rf_nemochonk_attention_wmma(&bad_a, nullptr));
+    expect_invalid(rf_nemochonk_attention_prefill_kv(d_q, &bad_kv, nullptr, POS, 0, TOKS, scale,
+                                                     d_got, nullptr));
+
+    free(h_got2);
+    free(h_got);
+    free(h_ref);
+    release(d_vdq);
+    release(d_kdq);
+    free(h_vdq);
+    free(h_kdq);
+    free(h_vq4);
+    free(h_kq4);
+    release(d_got2);
+    release(d_got);
+    release(d_ref);
+    release(d_scratch);
+    release(d_isc);
+    release(d_ii8);
+    release(d_vq4);
+    release(d_kq4);
+    release(d_vf16);
+    release(d_kf16);
+    release(d_vis);
+    release(d_ib);
+    release(d_in);
+    release(d_ik);
+    release(d_kv);
+    release(d_q);
+    free(vis);
+    free(idx_b);
+    free(idx_n);
+    free(idx_k);
+    free(kv_raw);
+    free(q);
+}
+
+RF_TEST(indexer_score_view_split_prefix)
+{
+    require_gpu();
+    enum : uint32_t {
+        IH = 4,
+        IDX_D = 128,
+        PFX = 128,
+        POS = 192,
+        TOKS = 6,
+        TOTAL = POS + TOKS - 1
+    };
+    const size_t sc_stride = (size_t)TOTAL + 8U;
+    float *iq = zalloc((size_t)TOKS * IH * IDX_D * sizeof(float));
+    float *iw = zalloc((size_t)TOKS * IH * sizeof(float));
+    float *idx_k = zalloc((size_t)TOTAL * IDX_D * sizeof(float));
+    float *idx_n = zalloc(IDX_D * sizeof(float));
+    float *idx_b = zalloc(IDX_D * sizeof(float));
+    float *kv_raw = zalloc((size_t)TOTAL * 2U * 256U * sizeof(float));
+    uint16_t *ik_f16 = zalloc((size_t)TOTAL * IDX_D * sizeof(uint16_t));
+    fill(iq, (size_t)TOKS * IH * IDX_D, 9551, 0.9f);
+    fill(iw, (size_t)TOKS * IH, 9552, 1.3f);
+    fill(idx_k, (size_t)TOTAL * IDX_D, 9503, 1.0f);
+    fill(idx_n, IDX_D, 9504, 1.0f);
+    fill(idx_b, IDX_D, 9505, 0.2f);
+    fill(kv_raw, (size_t)TOTAL * 2U * 256U, 9502, 1.0f);
+    uint64_t iseed = 9553;
+    for (size_t i = 0; i < (size_t)TOTAL * IDX_D; i++) {
+        ik_f16[i] = rf_float_to_half(random_float(&iseed, 1.0f));
+    }
+    float *d_iq = upload(iq, (size_t)TOKS * IH * IDX_D * sizeof(float));
+    float *d_iw = upload(iw, (size_t)TOKS * IH * sizeof(float));
+    float *d_kv = upload(kv_raw, (size_t)TOTAL * 2U * 256U * sizeof(float));
+    float *d_ik = upload(idx_k, (size_t)TOTAL * IDX_D * sizeof(float));
+    float *d_in = upload(idx_n, IDX_D * sizeof(float));
+    float *d_ib = upload(idx_b, IDX_D * sizeof(float));
+    uint8_t *d_kq4 = upload(nullptr, (size_t)TOTAL * RF_NEMOCHONK_KV_Q4_ROW_BYTES);
+    uint8_t *d_vq4 = upload(nullptr, (size_t)TOTAL * RF_NEMOCHONK_KV_Q4_ROW_BYTES);
+    int8_t *d_ii8 = upload(nullptr, (size_t)TOTAL * IDX_D);
+    float *d_isc = upload(nullptr, (size_t)TOTAL * sizeof(float));
+    uint16_t *d_ik16 = upload(ik_f16, (size_t)TOTAL * IDX_D * sizeof(uint16_t));
+    float *d_sc_flat = upload(nullptr, (size_t)TOKS * sc_stride * sizeof(float));
+    float *d_sc_split = upload(nullptr, (size_t)TOKS * sc_stride * sizeof(float));
+    float *h_sc_flat = zalloc((size_t)TOKS * sc_stride * sizeof(float));
+    float *h_sc_split = zalloc((size_t)TOKS * sc_stride * sizeof(float));
+    const float iscale = 1.0f / sqrtf((float)(IH * IDX_D));
+
+    const struct rf_nemochonk_kv_store_args kvs = {
+        .k = d_kv,
+        .v = d_kv + 256U,
+        .idx_k = d_ik,
+        .idx_norm = d_in,
+        .idx_bias = d_ib,
+        .k_q4_dst = d_kq4,
+        .v_q4_dst = d_vq4,
+        .idx_i8_dst = d_ii8,
+        .idx_scale_dst = d_isc,
+        .dim = 256U,
+        .idx_dim = IDX_D,
+        .tokens = TOTAL,
+        .norm_eps = 1e-5f,
+    };
+    const bool ok = RF_CHECK(RF_HIP_CHECK(rf_nemochonk_kv_store(&kvs, nullptr)));
+
+    const struct rf_nemochonk_idx_view iv_i8_split = {
+        .keys = d_ii8 + (size_t)PFX * IDX_D,
+        .scales = d_isc + PFX,
+        .prefix_keys = d_ii8,
+        .prefix_scales = d_isc,
+        .prefix_len = PFX,
+    };
+    const struct rf_nemochonk_idx_view iv_f16_split = {
+        .keys = d_ik16 + (size_t)PFX * IDX_D,
+        .prefix_keys = d_ik16,
+        .prefix_len = PFX,
+    };
+    const struct rf_nemochonk_indexer_score_args is_dec_i8 = {
+        .q = d_iq,
+        .keys = iv_i8_split,
+        .weights = d_iw,
+        .positions = POS,
+        .heads = IH,
+        .dim = IDX_D,
+        .tokens = TOKS,
+        .scale = iscale,
+        .score_stride = sc_stride,
+        .scores = d_sc_split,
+    };
+    struct rf_nemochonk_indexer_score_args is_dec_f16 = is_dec_i8;
+    is_dec_f16.keys = iv_f16_split;
+    struct rf_nemochonk_indexer_score_args is_pre_i8 = is_dec_i8;
+    is_pre_i8.prefill = true;
+    struct rf_nemochonk_indexer_score_args is_tree_i8 = is_dec_i8;
+    is_tree_i8.tree = &sample_tree6;
+
+    const size_t sc_bytes = (size_t)TOKS * sc_stride * sizeof(float);
+    if (ok &&
+        RF_CHECK(
+            RF_HIP_CHECK(rf_nemochonk_indexer_score(d_iq, d_ii8, d_isc, d_iw, POS, IH, IDX_D, TOKS,
+                                                    iscale, sc_stride, d_sc_flat, nullptr))) &&
+        RF_CHECK(RF_HIP_CHECK(rf_nemochonk_indexer_score_view(&is_dec_i8, nullptr))) &&
+        download(h_sc_flat, d_sc_flat, sc_bytes) && download(h_sc_split, d_sc_split, sc_bytes)) {
+        RF_CHECK_MEM_EQ(h_sc_flat, h_sc_split, sc_bytes);
+    }
+    if (ok &&
+        RF_CHECK(RF_HIP_CHECK(rf_nemochonk_indexer_score(d_iq, d_ik16, nullptr, d_iw, POS, IH,
+                                                         IDX_D, TOKS, iscale, sc_stride, d_sc_flat,
+                                                         nullptr))) &&
+        RF_CHECK(RF_HIP_CHECK(rf_nemochonk_indexer_score_view(&is_dec_f16, nullptr))) &&
+        download(h_sc_flat, d_sc_flat, sc_bytes) && download(h_sc_split, d_sc_split, sc_bytes)) {
+        RF_CHECK_MEM_EQ(h_sc_flat, h_sc_split, sc_bytes);
+    }
+    if (ok &&
+        RF_CHECK(RF_HIP_CHECK(rf_nemochonk_indexer_score_prefill(d_iq, d_ii8, d_isc, d_iw, POS, IH,
+                                                                 IDX_D, TOKS, iscale, sc_stride,
+                                                                 d_sc_flat, nullptr))) &&
+        RF_CHECK(RF_HIP_CHECK(rf_nemochonk_indexer_score_view(&is_pre_i8, nullptr))) &&
+        download(h_sc_flat, d_sc_flat, sc_bytes) && download(h_sc_split, d_sc_split, sc_bytes)) {
+        RF_CHECK_MEM_EQ(h_sc_flat, h_sc_split, sc_bytes);
+    }
+    if (ok &&
+        RF_CHECK(RF_HIP_CHECK(rf_nemochonk_indexer_score_tree(d_iq, d_ii8, d_isc, d_iw, POS, IH,
+                                                              IDX_D, TOKS, &sample_tree6, iscale,
+                                                              sc_stride, d_sc_flat, nullptr))) &&
+        RF_CHECK(RF_HIP_CHECK(rf_nemochonk_indexer_score_view(&is_tree_i8, nullptr))) &&
+        download(h_sc_flat, d_sc_flat, sc_bytes) && download(h_sc_split, d_sc_split, sc_bytes)) {
+        RF_CHECK_MEM_EQ(h_sc_flat, h_sc_split, sc_bytes);
+    }
+    expect_invalid(rf_nemochonk_indexer_score_view(nullptr, nullptr));
+    struct rf_nemochonk_indexer_score_args bad_is = is_dec_i8;
+    bad_is.keys.prefix_len = 32; /* not a multiple of 64 */
+    expect_invalid(rf_nemochonk_indexer_score_view(&bad_is, nullptr));
+
+    free(h_sc_split);
+    free(h_sc_flat);
+    release(d_sc_split);
+    release(d_sc_flat);
+    release(d_ik16);
+    release(d_isc);
+    release(d_ii8);
+    release(d_vq4);
+    release(d_kq4);
+    release(d_ib);
+    release(d_in);
+    release(d_ik);
+    release(d_kv);
+    release(d_iw);
+    release(d_iq);
+    free(ik_f16);
+    free(kv_raw);
+    free(idx_b);
+    free(idx_n);
+    free(idx_k);
+    free(iw);
+    free(iq);
+}

@@ -36,9 +36,11 @@ struct rf_nemochonk_forward_options {
      * take up to RF_BATCH_MAX (rf_ops.h) whatever it is. The scratch grows with it. */
     uint32_t max_tokens;
     /* Round every product's input as llama.cpp's CPU backend does (Q8_0, for the Q8_0 and
-     * MXFP4 weights): closer to its golden dumps, for checking. Otherwise f32 inputs. The KV
-     * cache is f16 either way. */
+     * MXFP4 weights): closer to its golden dumps, for checking. Otherwise f32 inputs. */
     bool llama_rounding;
+    /* Force F16 MQA KV cache instead of packed per-32 symmetric INT4 KV cache (llama_rounding
+     * and tracing always use F16). */
+    bool kv_f16;
     /* Passes of up to RF_BATCH_MAX tokens can be taken back (rf_nemochonk_forward_rewind): GDP's
      * states are kept as they were after each token of a pass (RF_BATCH_MAX + 1 copies, ~225
      * MiB). */

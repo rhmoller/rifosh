@@ -69,6 +69,11 @@ KEPT = {
     "rf_exl3_reconstruct_tile": UNIT,
     "rf_exl3_tile_bytes": BENCH,
     "rf_exl3_tile_u16": UNIT,
+    "rf_nemochonk_attention_prefill": REFERENCE,
+    "rf_nemochonk_attention_sparse_prefill": REFERENCE,
+    "rf_nemochonk_indexer_score": REFERENCE,
+    "rf_nemochonk_indexer_score_prefill": REFERENCE,
+    "rf_nemochonk_indexer_score_tree": REFERENCE,
 }
 
 # Symbols the toolchain makes, not the source.

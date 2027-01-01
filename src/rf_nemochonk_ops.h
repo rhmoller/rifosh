@@ -39,6 +39,7 @@ enum {
     RF_NEMOCHONK_ATTENTION_TILE = 64,    /* positions */
     RF_NEMOCHONK_ATTENTION_SPLITS = 128, /* the most runs of tiles a token's are split into */
     RF_NEMOCHONK_ATTENTION_PREFILL_DIM = 256,
+    RF_NEMOCHONK_KV_Q4_ROW_BYTES = 144, /* 8 groups x (16 B nibbles + 2 B fp16 scale) for dim=256 */
     RF_NEMOCHONK_ROUTE_EXPERTS_MAX = 1024,
     RF_NEMOCHONK_ROUTE_USED_MAX = 16,
 };
@@ -176,8 +177,10 @@ struct rf_nemochonk_kv_store_args {
     const float *idx_k;
     const float *idx_norm;
     const float *idx_bias;
-    uint16_t *k_dst;
-    uint16_t *v_dst;
+    uint16_t *k_dst;   /* optional f16 K [tokens, dim] */
+    uint16_t *v_dst;   /* optional f16 V [tokens, dim] */
+    uint8_t *k_q4_dst; /* optional packed Q4 K [tokens, 144] (dim == 256) */
+    uint8_t *v_q4_dst; /* optional packed Q4 V [tokens, 144] (dim == 256) */
     uint16_t *idx_dst;
     int8_t *idx_i8_dst;
     float *idx_scale_dst;
@@ -307,6 +310,89 @@ rf_nemochonk_attention_sparse_prefill(const float *q, const uint16_t *k, const u
                                       const uint32_t *visible, uint32_t positions, uint32_t top_k,
                                       uint32_t heads, uint32_t dim, uint32_t tokens, float scale,
                                       float *out, hipStream_t stream);
+
+/*
+ * KV view for NemoChonk MQA attention: F16 (256 halves/row) or packed per-32 symmetric INT4
+ * (RF_NEMOCHONK_KV_Q4_ROW_BYTES = 144 B/row), optionally split across an immutable shared prefix
+ * slab [0 .. prefix_len) (prefix_len a multiple of RF_NEMOCHONK_ATTENTION_TILE) and a private
+ * tail slab [prefix_len ..).
+ */
+struct rf_nemochonk_kv_view {
+    const void *k;
+    const void *v;
+    const void *prefix_k;
+    const void *prefix_v;
+    uint32_t prefix_len;
+    bool q4;
+};
+
+struct rf_nemochonk_tree;
+
+/*
+ * Batch-invariant 4-wave/WG D-split WMMA Split-K LDS-Q decode/batch MQA attention (heads == 16,
+ * dim == 256, tokens 1..RF_BATCH_MAX) over F16 or packed Q4 KV, flat or split prefix+tail:
+ * - visible != nullptr: sparse DSA attention over min(positions + t, top_k) indices in visible
+ * - visible == nullptr && tree != nullptr: dense tree attention (positions = tree_base + 1)
+ * - visible == nullptr && tree == nullptr: dense causal attention over positions + t keys
+ * scratch holds rf_nemochonk_attention_scratch(16, 256, tokens) floats.
+ */
+struct rf_nemochonk_attention_wmma_args {
+    const float *q;
+    struct rf_nemochonk_kv_view kv;
+    const uint32_t *visible;
+    const struct rf_nemochonk_tree *tree;
+    uint32_t positions;
+    uint32_t top_k;
+    uint32_t tokens;
+    float scale;
+    float *scratch;
+    float *out;
+};
+
+[[nodiscard]] hipError_t
+rf_nemochonk_attention_wmma(const struct rf_nemochonk_attention_wmma_args *args,
+                            hipStream_t stream);
+
+/*
+ * Prefill WMMA MQA attention (heads == 16, dim == 256, no scratch) over F16 or packed Q4 KV,
+ * flat or split prefix+tail. Dense causal when visible == nullptr; sparse DSA when visible !=
+ * nullptr. Not batch invariant: for prefill only.
+ */
+[[nodiscard]] hipError_t
+rf_nemochonk_attention_prefill_kv(const float *q, const struct rf_nemochonk_kv_view *kv,
+                                  const uint32_t *visible, uint32_t positions, uint32_t top_k,
+                                  uint32_t tokens, float scale, float *out, hipStream_t stream);
+
+/*
+ * Indexer key view supporting optional zero-copy shared prefix [0 .. prefix_len) (prefix_len a
+ * multiple of RF_NEMOCHONK_ATTENTION_TILE = 64) + private tail [prefix_len ..).
+ */
+struct rf_nemochonk_idx_view {
+    const void *keys;
+    const float *scales;
+    const void *prefix_keys;
+    const float *prefix_scales;
+    uint32_t prefix_len;
+};
+
+struct rf_nemochonk_indexer_score_args {
+    const float *q;
+    struct rf_nemochonk_idx_view keys;
+    const float *weights;
+    const struct rf_nemochonk_tree *tree; /* non-null for tree mode (prefill must be false) */
+    uint32_t positions;
+    uint32_t heads;
+    uint32_t dim;
+    uint32_t tokens;
+    float scale;
+    size_t score_stride;
+    float *scores;
+    bool prefill;
+};
+
+[[nodiscard]] hipError_t
+rf_nemochonk_indexer_score_view(const struct rf_nemochonk_indexer_score_args *args,
+                                hipStream_t stream);
 
 /*
  * The router's choice ("ffn_moe_probs", "ffn_moe_topk", "ffn_moe_weights_scaled"):

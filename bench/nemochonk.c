@@ -85,12 +85,13 @@ struct buffers {
     struct rf_moe_groups *groups;
     float *batch_latent, *batch_up, *batch_down, *batch_router, *batch_out;
     double batch_bytes;
-    uint16_t *k[MQA_LAYERS], *v[MQA_LAYERS]; /* CACHE x HEAD_DIM */
-    int8_t *idx_k[MQA_LAYERS];               /* CACHE x IDX_DIM (per-row int8) */
-    float *idx_k_scale[MQA_LAYERS];          /* CACHE (per-row f32 scale) */
-    float *q;                                /* PREFILL_TOKENS x HEADS x HEAD_DIM */
-    float *heads_out;                        /* as q */
-    float *scratch;                          /* rf_nemochonk_attention's, a token */
+    uint16_t *k[MQA_LAYERS], *v[MQA_LAYERS];      /* CACHE x HEAD_DIM */
+    uint8_t *k_q4[MQA_LAYERS], *v_q4[MQA_LAYERS]; /* CACHE x RF_NEMOCHONK_KV_Q4_ROW_BYTES */
+    int8_t *idx_k[MQA_LAYERS];                    /* CACHE x IDX_DIM (per-row int8) */
+    float *idx_k_scale[MQA_LAYERS];               /* CACHE (per-row f32 scale) */
+    float *q;                                     /* PREFILL_TOKENS x HEADS x HEAD_DIM */
+    float *heads_out;                             /* as q */
+    float *scratch;                               /* rf_nemochonk_attention's, a token */
     float *idx_q, *idx_w, *idx_scores; /* DSA scratch (up to PREFILL_TOKENS / DSA_BENCH_CHUNK) */
     uint32_t *idx_vis;
     void *idx_sel_scratch;
@@ -209,9 +210,14 @@ static bool rand_pos_floats(float **device, size_t n, uint64_t *state)
 static bool setup_attention(struct buffers *b, uint64_t *state)
 {
     bool ok = true;
+    const size_t q4_bytes = (size_t)CACHE * RF_NEMOCHONK_KV_Q4_ROW_BYTES;
     for (int l = 0; ok && l < MQA_LAYERS; l++) {
         ok = halves(&b->k[l], (size_t)CACHE * HEAD_DIM, state) &&
              halves(&b->v[l], (size_t)CACHE * HEAD_DIM, state) &&
+             RF_HIP_CHECK(hipMalloc((void **)&b->k_q4[l], q4_bytes)) &&
+             RF_HIP_CHECK(hipMemset(b->k_q4[l], 0x88, q4_bytes)) &&
+             RF_HIP_CHECK(hipMalloc((void **)&b->v_q4[l], q4_bytes)) &&
+             RF_HIP_CHECK(hipMemset(b->v_q4[l], 0x88, q4_bytes)) &&
              rand_i8(&b->idx_k[l], (size_t)CACHE * IDX_DIM, state) &&
              rand_pos_floats(&b->idx_k_scale[l], CACHE, state);
     }
@@ -388,6 +394,153 @@ static bool attention_16k(const struct buffers *b, unsigned token)
         ok = RF_HIP_CHECK(rf_nemochonk_attention(b->q, b->k[l], b->v[l], DECODE_POSITIONS, HEADS,
                                                  HEAD_DIM, 1, 0.0625f, b->scratch, b->heads_out,
                                                  nullptr));
+    }
+    return ok;
+}
+
+static bool attention_16k_wmma_f16(const struct buffers *b, unsigned token)
+{
+    (void)token;
+    bool ok = true;
+    for (int l = 0; ok && l < MQA_LAYERS; l++) {
+        const struct rf_nemochonk_attention_wmma_args a = {
+            .q = b->q,
+            .kv = {.k = b->k[l], .v = b->v[l], .q4 = false},
+            .positions = DECODE_POSITIONS,
+            .tokens = 1,
+            .scale = 0.0625f,
+            .scratch = b->scratch,
+            .out = b->heads_out,
+        };
+        ok = RF_HIP_CHECK(rf_nemochonk_attention_wmma(&a, nullptr));
+    }
+    return ok;
+}
+
+static bool attention_16k_wmma_q4(const struct buffers *b, unsigned token)
+{
+    (void)token;
+    bool ok = true;
+    for (int l = 0; ok && l < MQA_LAYERS; l++) {
+        const struct rf_nemochonk_attention_wmma_args a = {
+            .q = b->q,
+            .kv = {.k = b->k_q4[l], .v = b->v_q4[l], .q4 = true},
+            .positions = DECODE_POSITIONS,
+            .tokens = 1,
+            .scale = 0.0625f,
+            .scratch = b->scratch,
+            .out = b->heads_out,
+        };
+        ok = RF_HIP_CHECK(rf_nemochonk_attention_wmma(&a, nullptr));
+    }
+    return ok;
+}
+
+static bool dsa_16k_wmma_q4(const struct buffers *b, unsigned token)
+{
+    (void)token;
+    bool ok = true;
+    for (int l = 0; ok && l < MQA_LAYERS; l++) {
+        const struct rf_nemochonk_attention_wmma_args a = {
+            .q = b->q,
+            .kv = {.k = b->k_q4[l], .v = b->v_q4[l], .q4 = true},
+            .visible = b->idx_vis,
+            .positions = DECODE_POSITIONS,
+            .top_k = IDX_TOP_K,
+            .tokens = 1,
+            .scale = 0.0625f,
+            .scratch = b->scratch,
+            .out = b->heads_out,
+        };
+        ok = RF_HIP_CHECK(rf_nemochonk_indexer_score(
+                 b->idx_q, b->idx_k[l], b->idx_k_scale[l], b->idx_w, DECODE_POSITIONS, IDX_HEADS,
+                 IDX_DIM, 1, 0.0441941738f, DECODE_POSITIONS, b->idx_scores, nullptr)) &&
+             RF_HIP_CHECK(rf_nemochonk_indexer_select_fast(
+                 b->idx_scores, DECODE_POSITIONS, IDX_TOP_K, 1, DECODE_POSITIONS,
+                 b->idx_sel_scratch, b->idx_vis, nullptr)) &&
+             RF_HIP_CHECK(rf_nemochonk_attention_wmma(&a, nullptr));
+    }
+    return ok;
+}
+
+static bool sparse_2k_f16(const struct buffers *b, unsigned token)
+{
+    (void)token;
+    bool ok = true;
+    for (int l = 0; ok && l < MQA_LAYERS; l++) {
+        ok = RF_HIP_CHECK(rf_nemochonk_attention_sparse(
+            b->q, b->k[l], b->v[l], b->idx_vis, LONG_POSITIONS, IDX_TOP_K, HEADS, HEAD_DIM, 1,
+            0.0625f, b->scratch, b->heads_out, nullptr));
+    }
+    return ok;
+}
+
+static bool sparse_2k_wmma_f16(const struct buffers *b, unsigned token)
+{
+    (void)token;
+    bool ok = true;
+    for (int l = 0; ok && l < MQA_LAYERS; l++) {
+        const struct rf_nemochonk_attention_wmma_args a = {
+            .q = b->q,
+            .kv = {.k = b->k[l], .v = b->v[l], .q4 = false},
+            .visible = b->idx_vis,
+            .positions = LONG_POSITIONS,
+            .top_k = IDX_TOP_K,
+            .tokens = 1,
+            .scale = 0.0625f,
+            .scratch = b->scratch,
+            .out = b->heads_out,
+        };
+        ok = RF_HIP_CHECK(rf_nemochonk_attention_wmma(&a, nullptr));
+    }
+    return ok;
+}
+
+static bool sparse_2k_wmma_q4(const struct buffers *b, unsigned token)
+{
+    (void)token;
+    bool ok = true;
+    for (int l = 0; ok && l < MQA_LAYERS; l++) {
+        const struct rf_nemochonk_attention_wmma_args a = {
+            .q = b->q,
+            .kv = {.k = b->k_q4[l], .v = b->v_q4[l], .q4 = true},
+            .visible = b->idx_vis,
+            .positions = LONG_POSITIONS,
+            .top_k = IDX_TOP_K,
+            .tokens = 1,
+            .scale = 0.0625f,
+            .scratch = b->scratch,
+            .out = b->heads_out,
+        };
+        ok = RF_HIP_CHECK(rf_nemochonk_attention_wmma(&a, nullptr));
+    }
+    return ok;
+}
+
+static bool dsa_96k_t4_wmma_q4(const struct buffers *b, unsigned token)
+{
+    (void)token;
+    bool ok = true;
+    const size_t stride = LONG_POSITIONS + BATCH - 1;
+    for (int l = 0; ok && l < MQA_LAYERS; l++) {
+        const struct rf_nemochonk_attention_wmma_args a = {
+            .q = b->q,
+            .kv = {.k = b->k_q4[l], .v = b->v_q4[l], .q4 = true},
+            .visible = b->idx_vis,
+            .positions = LONG_POSITIONS,
+            .top_k = IDX_TOP_K,
+            .tokens = BATCH,
+            .scale = 0.0625f,
+            .scratch = b->scratch,
+            .out = b->heads_out,
+        };
+        ok = RF_HIP_CHECK(rf_nemochonk_indexer_score(
+                 b->idx_q, b->idx_k[l], b->idx_k_scale[l], b->idx_w, LONG_POSITIONS, IDX_HEADS,
+                 IDX_DIM, BATCH, 0.0441941738f, stride, b->idx_scores, nullptr)) &&
+             RF_HIP_CHECK(rf_nemochonk_indexer_select_fast(b->idx_scores, LONG_POSITIONS, IDX_TOP_K,
+                                                           BATCH, stride, b->idx_sel_scratch,
+                                                           b->idx_vis, nullptr)) &&
+             RF_HIP_CHECK(rf_nemochonk_attention_wmma(&a, nullptr));
     }
     return ok;
 }
@@ -721,9 +874,29 @@ int main(int argc, char **argv)
         {"attention_16k", attention_16k,
          (double)((size_t)MQA_LAYERS * 2 * DECODE_POSITIONS * HEAD_DIM * sizeof(uint16_t)), 0.0,
          false},
+        {"attn16k_wmma", attention_16k_wmma_f16,
+         (double)((size_t)MQA_LAYERS * 2 * DECODE_POSITIONS * HEAD_DIM * sizeof(uint16_t)), 0.0,
+         false},
+        {"attn16k_q4", attention_16k_wmma_q4,
+         (double)((size_t)MQA_LAYERS * 2 * DECODE_POSITIONS * RF_NEMOCHONK_KV_Q4_ROW_BYTES), 0.0,
+         false},
+        {"sp2k_f16", sparse_2k_f16,
+         (double)((size_t)MQA_LAYERS * 2 * IDX_TOP_K * HEAD_DIM * sizeof(uint16_t)), 0.0, false},
+        {"sp2k_wmma_f16", sparse_2k_wmma_f16,
+         (double)((size_t)MQA_LAYERS * 2 * IDX_TOP_K * HEAD_DIM * sizeof(uint16_t)), 0.0, false},
+        {"sp2k_wmma_q4", sparse_2k_wmma_q4,
+         (double)((size_t)MQA_LAYERS * 2 * IDX_TOP_K * RF_NEMOCHONK_KV_Q4_ROW_BYTES), 0.0, false},
         {"dsa_16k", dsa_16k, dsa_bytes, 0.0, false},
+        {"dsa_16k_q4", dsa_16k_wmma_q4,
+         (double)((size_t)MQA_LAYERS * ((size_t)DECODE_POSITIONS * idx_row_bytes +
+                                        (size_t)2 * IDX_TOP_K * RF_NEMOCHONK_KV_Q4_ROW_BYTES)),
+         0.0, false},
         {"dsa_96k_t1", dsa_96k_t1, dsa_96k_bytes, 0.0, false},
         {"dsa_96k_t4", dsa_96k_t4, dsa_96k_bytes, 0.0, true},
+        {"dsa_96k_t4_q4", dsa_96k_t4_wmma_q4,
+         (double)((size_t)MQA_LAYERS * ((size_t)LONG_POSITIONS * idx_row_bytes +
+                                        (size_t)2 * IDX_TOP_K * RF_NEMOCHONK_KV_Q4_ROW_BYTES)),
+         0.0, true},
         {"dsa_pref_96k", dsa_prefill_96k, 0.0, 0.0, true},
         {"prefill_8k", prefill_8k, 0.0, 0.0, false},
     };

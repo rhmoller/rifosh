@@ -19,6 +19,7 @@
 
 #include "prim/math.h"
 #include "prim/reduce.h"
+#include "prim/wmma_blocks.h"
 #include "rf_nemochonk_ops.h"
 
 #include <hip/hip_runtime.h>
@@ -310,15 +311,70 @@ __device__ float group_max_abs(float x)
     return wmax[0];
 }
 
+__device__ inline uint32_t quant_q4_nibble(float v, float inv_sc)
+{
+    const float q = fminf(fmaxf(rintf(v * inv_sc), -7.0f), 7.0f);
+    return static_cast<uint32_t>(static_cast<int32_t>(q) + 8);
+}
+
+// Packs 256 elements (one per thread across 8 waves of 32 lanes) into 144 bytes:
+// 32 uint32s of 8 nibbles (bytes 0..127) + 8 FP16 per-32 scales (bytes 128..143).
+__device__ inline void store_q4_row_256(float val, uint8_t *dst)
+{
+    const unsigned g = threadIdx.x / wave;
+    const unsigned lane = threadIdx.x % wave;
+    const float m = wave_max(fabsf(val));
+    const _Float16 sc_h = static_cast<_Float16>(m * (1.0f / 7.0f));
+    const float sc_f = static_cast<float>(sc_h);
+    const float inv = sc_f > 0.0f ? (1.0f / sc_f) : 0.0f;
+    const uint32_t q = quant_q4_nibble(val, inv);
+    const uint32_t q_hi = __shfl_xor(q, 4, wave);
+    const uint32_t b0 = q | (q_hi << 4U);
+    const uint32_t b1 = __shfl_xor(b0, 1, wave);
+    const uint32_t b2 = __shfl_xor(b0, 2, wave);
+    const uint32_t b3 = __shfl_xor(b1, 2, wave);
+    if ((lane & 7U) == 0U) {
+        reinterpret_cast<uint32_t *>(dst)[g * 4U + (lane >> 3U)] =
+            b0 | (b1 << 8U) | (b2 << 16U) | (b3 << 24U);
+    }
+    if (lane == 0U) {
+        reinterpret_cast<_Float16 *>(dst + 128U)[g] = sc_h;
+    }
+}
+
+__device__ inline void store_idx_i8_row(const rf_nemochonk_kv_store_args &a, size_t t, unsigned i,
+                                        bool in_idx, float r)
+{
+    const float max_abs = group_max_abs(in_idx ? r : 0.0f);
+    const float k_scale = max_abs * (1.0f / 127.0f);
+    const float inv_scale = max_abs > 0.0f ? 127.0f / max_abs : 0.0f;
+    if (in_idx) {
+        int q = static_cast<int>(rintf(r * inv_scale));
+        q = q > 127 ? 127 : q;
+        q = q < -127 ? -127 : q;
+        a.idx_i8_dst[t * a.idx_dim + i] = static_cast<int8_t>(q);
+    }
+    if (i == 0U) {
+        a.idx_scale_dst[t] = k_scale;
+    }
+}
+
 __global__ __launch_bounds__(threads) void kv_store_kernel(rf_nemochonk_kv_store_args a)
 {
     const size_t t = blockIdx.x;
     const unsigned i = threadIdx.x;
-    if (i < a.dim) {
-        const size_t src = t * 2U * a.dim + i;
+    const size_t src = t * 2U * a.dim + i;
+    const float kv_k = i < a.dim ? a.k[src] : 0.0f;
+    const float kv_v = i < a.dim ? a.v[src] : 0.0f;
+    if (a.k_dst != nullptr && i < a.dim) {
         const size_t dst = t * a.dim + i;
-        a.k_dst[dst] = float_to_half_bits(a.k[src]);
-        a.v_dst[dst] = float_to_half_bits(a.v[src]);
+        a.k_dst[dst] = float_to_half_bits(kv_k);
+        a.v_dst[dst] = float_to_half_bits(kv_v);
+    }
+    if (a.k_q4_dst != nullptr) {
+        const size_t qoff = t * static_cast<size_t>(RF_NEMOCHONK_KV_Q4_ROW_BYTES);
+        store_q4_row_256(kv_k, a.k_q4_dst + qoff);
+        store_q4_row_256(kv_v, a.v_q4_dst + qoff);
     }
     const size_t idx_at = t * a.idx_dim;
     const bool in_idx = i < a.idx_dim;
@@ -346,21 +402,7 @@ __global__ __launch_bounds__(threads) void kv_store_kernel(rf_nemochonk_kv_store
         }
     }
     if (a.idx_i8_dst != nullptr) {
-        const float max_abs = group_max_abs(in_idx ? r : 0.0f);
-        const float k_scale = max_abs * (1.0f / 127.0f);
-        const float inv_scale = max_abs > 0.0f ? 127.0f / max_abs : 0.0f;
-        if (in_idx) {
-            int q = static_cast<int>(rintf(r * inv_scale));
-            if (q > 127) {
-                q = 127;
-            } else if (q < -127) {
-                q = -127;
-            }
-            a.idx_i8_dst[idx_at + i] = static_cast<int8_t>(q);
-        }
-        if (i == 0U) {
-            a.idx_scale_dst[t] = k_scale;
-        }
+        store_idx_i8_row(a, t, i, in_idx, r);
     }
 }
 
@@ -396,8 +438,14 @@ __global__ __launch_bounds__(threads) void attention_merge_kernel(const float *p
 // --- prefill ---------------------------------------------------------------------------------
 
 using half8 = _Float16 __attribute__((ext_vector_type(8)));
-using half16 = _Float16 __attribute__((ext_vector_type(16)));
-using float8 = float __attribute__((ext_vector_type(8)));
+
+__device__ inline half16 b_vec128(const _Float16 *x)
+{
+    const half8 lo = *reinterpret_cast<const half8 *>(x);
+    const half8 hi = *reinterpret_cast<const half8 *>(x + 8U);
+    return half16{lo[0], lo[1], lo[2], lo[3], lo[4], lo[5], lo[6], lo[7],
+                  hi[0], hi[1], hi[2], hi[3], hi[4], hi[5], hi[6], hi[7]};
+}
 
 constexpr unsigned flash_dim = RF_NEMOCHONK_ATTENTION_PREFILL_DIM;
 constexpr unsigned heads_a_group = 4; // waves
@@ -463,8 +511,8 @@ class softmax_sum
   public:
     // Keys j0 + 2 i + half (i = 0..7) with logits l (-inf where unseen); partner lane l ^ 16
     // has the others. Key 0, which every query sees, comes first: m is finite after it.
-    __device__ void add(const float (&l)[8], unsigned half, unsigned lane,
-                        const _Float16 (&v)[flash_dim][v_row])
+    __device__ __forceinline__ void add(const float (&l)[8], unsigned half, unsigned lane,
+                                        const _Float16 (&v)[flash_dim][v_row])
     {
         float block_max = -INFINITY;
 #pragma unroll
@@ -500,7 +548,7 @@ class softmax_sum
     }
 
     // out of query (t, head), if t is one of the pass's tokens.
-    __device__ void write(float *out, size_t at, bool live, unsigned half) const
+    __device__ __forceinline__ void write(float *out, size_t at, bool live, unsigned half) const
     {
         const float total = sum + __shfl_xor(sum, 16, wave);
         if (!live) {
@@ -525,7 +573,8 @@ class softmax_sum
         return sum + __shfl_xor(sum, 16, wave);
     }
 
-    __device__ void store_heads(float (&dst)[4][flash_dim], unsigned h0, unsigned lane) const
+    __device__ __forceinline__ void store_heads(float (&dst)[4][flash_dim], unsigned h0,
+                                                unsigned lane) const
     {
         const unsigned h = lane % 16;
         const unsigned half = lane / 16;
@@ -825,8 +874,9 @@ __device__ void idx_wmma_store_4tok(float *scores, size_t score_stride, uint32_t
 
 template <bool Int8>
 __global__ __launch_bounds__(idx_wmma_threads) void index_score_wmma_kernel(
-    const float *q, const void *keys, const float *key_scales, const float *weights,
-    uint32_t positions, uint32_t tokens, float scale, size_t score_stride, float *scores)
+    const float *q, const void *keys, const float *key_scales, const void *pfx_keys,
+    const float *pfx_scales, uint32_t prefix_len, const float *weights, uint32_t positions,
+    uint32_t tokens, float scale, size_t score_stride, float *scores)
 {
     __shared__ idx_wmma_lds s;
     const uint32_t t0 = blockIdx.y * idx_wmma_t_tile;
@@ -855,11 +905,16 @@ __global__ __launch_bounds__(idx_wmma_threads) void index_score_wmma_kernel(
             }
             continue;
         }
+        const bool in_pfx = prefix_len > 0U && p_step < prefix_len;
+        const void *step_keys = in_pfx ? pfx_keys : keys;
+        const float *step_scales = in_pfx ? pfx_scales : key_scales;
+        const size_t step_off = in_pfx ? 0U : prefix_len;
         __syncthreads();
-        idx_wmma_load_k_any<Int8>(keys, p_step, max_vis, s.k);
+        idx_wmma_load_k_any<Int8>(step_keys, p_step - step_off, max_vis - step_off, s.k);
         __syncthreads();
 
-        const float ks = (Int8 && write_lane && p_out < max_vis) ? key_scales[p_out] : 1.0f;
+        const float ks =
+            (Int8 && write_lane && p_out < max_vis) ? step_scales[p_out - step_off] : 1.0f;
         for (unsigned mt = 0; mt < m_tiles; mt++) {
             const float8 d = idx_wmma_dot_tile(s, mt * 16U, kw, col);
             float sc[4];
@@ -916,14 +971,28 @@ __device__ float index_score_eval(const float *qt, const float *wt, const float 
                  : index_score_heads(qt, wt, kv, heads, dim, words, lane16);
 }
 
+template <bool Int8>
+__device__ inline float
+idx_scalar_load_split_k(const void *keys, const float *key_scales, const void *pfx_keys,
+                        const float *pfx_scales, uint32_t prefix_len, size_t p, size_t max_vis,
+                        uint32_t dim, unsigned words, unsigned lane16, float (&kv)[8])
+{
+    const bool in_pfx = prefix_len > 0U && p < prefix_len;
+    const void *step_keys = in_pfx ? pfx_keys : keys;
+    const float *step_scales = in_pfx ? pfx_scales : key_scales;
+    const size_t step_off = in_pfx ? 0U : prefix_len;
+    idx_scalar_load_k<Int8>(step_keys, p - step_off, max_vis - step_off, dim, words, lane16, kv);
+    return (Int8 && lane16 == 0U && p < max_vis) ? step_scales[p - step_off] : 1.0f;
+}
+
 // Workgroup (key_block, token_tile): scores up to idx_t_tile tokens against idx_keys_per_group
 // keys (idx_key_steps x 16 keys); 16 consecutive lanes cooperate on each key row so key loads
 // are 100% coalesced and qs stays hot in LDS across all 64 keys.
 template <bool Int8>
 __global__ __launch_bounds__(idx_threads) void index_score_kernel(
-    const float *q, const void *keys, const float *key_scales, const float *weights,
-    uint32_t positions, uint32_t heads, uint32_t dim, uint32_t tokens, float scale,
-    size_t score_stride, float *scores)
+    const float *q, const void *keys, const float *key_scales, const void *pfx_keys,
+    const float *pfx_scales, uint32_t prefix_len, const float *weights, uint32_t positions,
+    uint32_t heads, uint32_t dim, uint32_t tokens, float scale, size_t score_stride, float *scores)
 {
     __shared__ float qs[idx_t_tile][idx_q_max];
     __shared__ float ws[idx_t_tile][RF_NEMOCHONK_INDEXER_HEADS_MAX];
@@ -945,8 +1014,8 @@ __global__ __launch_bounds__(idx_threads) void index_score_kernel(
             return;
         }
         float kv[8] = {};
-        idx_scalar_load_k<Int8>(keys, p, max_vis, dim, words, lane16, kv);
-        const float ks = (Int8 && lane16 == 0U && p < max_vis) ? key_scales[p] : 1.0f;
+        const float ks = idx_scalar_load_split_k<Int8>(
+            keys, key_scales, pfx_keys, pfx_scales, prefix_len, p, max_vis, dim, words, lane16, kv);
         for (uint32_t dt = 0; dt < t_count; dt++) {
             const size_t n_vis = static_cast<size_t>(positions) + t0 + dt;
             const float raw_score =
@@ -1132,14 +1201,30 @@ __device__ void idx_pre_load_k_any(const void *keys, size_t p_step, size_t max_v
     }
 }
 
+template <bool Int8>
+__device__ inline float idx_pre_load_split_k(const void *keys, const float *key_scales,
+                                             const void *pfx_keys, const float *pfx_scales,
+                                             uint32_t prefix_len, size_t p_step, size_t p_out,
+                                             size_t max_vis, idx_pre_lds &s)
+{
+    const bool in_pfx = prefix_len > 0U && p_step < prefix_len;
+    const void *step_keys = in_pfx ? pfx_keys : keys;
+    const float *step_scales = in_pfx ? pfx_scales : key_scales;
+    const size_t step_off = in_pfx ? 0U : prefix_len;
+    __syncthreads();
+    idx_pre_load_k_any<Int8>(step_keys, p_step - step_off, max_vis - step_off, s.k);
+    __syncthreads();
+    return (Int8 && p_out < max_vis) ? step_scales[p_out - step_off] : 1.0f;
+}
+
 // Prefill WMMA lightning indexer: 4 waves arranged 2x2 (32 tokens x 32 keys/iter) looping over
 // 256 keys per WG. For heads <= 4 (NemoChonk uses 4), all heads of Q stay resident in LDS across
 // all 8 key tiles (8x fewer Q loads and F32->F16 casts). Output writes are 100% coalesced.
 template <bool Int8>
 __global__ __launch_bounds__(idx_pre_threads) void index_score_prefill_kernel(
-    const float *q, const void *keys, const float *key_scales, const float *weights,
-    uint32_t positions, uint32_t heads, uint32_t tokens, float scale, size_t score_stride,
-    float *scores)
+    const float *q, const void *keys, const float *key_scales, const void *pfx_keys,
+    const float *pfx_scales, uint32_t prefix_len, const float *weights, uint32_t positions,
+    uint32_t heads, uint32_t tokens, float scale, size_t score_stride, float *scores)
 {
     __shared__ idx_pre_lds s;
     const unsigned w = threadIdx.x / wave;
@@ -1176,9 +1261,8 @@ __global__ __launch_bounds__(idx_pre_threads) void index_score_prefill_kernel(
             idx_pre_write_neg_inf(scores, score_stride, t_base, tokens, half, p_out);
             continue;
         }
-        __syncthreads();
-        idx_pre_load_k_any<Int8>(keys, p_step, max_vis, s.k);
-        __syncthreads();
+        const float ks = idx_pre_load_split_k<Int8>(keys, key_scales, pfx_keys, pfx_scales,
+                                                    prefix_len, p_step, p_out, max_vis, s);
 
         float sum[8] = {};
 #pragma unroll 1
@@ -1193,7 +1277,6 @@ __global__ __launch_bounds__(idx_pre_threads) void index_score_prefill_kernel(
             idx_pre_overflow_heads(q, weights, wg_t0, t_base, tokens, heads, q_heads_in_lds, scale,
                                    tw, kw, half, col, s, sum);
         }
-        const float ks = (Int8 && p_out < max_vis) ? key_scales[p_out] : 1.0f;
         idx_pre_write_step<Int8>(scores, score_stride, positions, t_base, tokens, half, p_out, ks,
                                  sum);
     }
@@ -1893,7 +1976,7 @@ struct sparse_pre_lds {
     };
 };
 
-__device__ void sparse_pre_load_q(const float *qt, _Float16 dst[16][row])
+__device__ __forceinline__ void sparse_pre_load_q(const float *qt, _Float16 dst[16][row])
 {
     for (unsigned i = threadIdx.x; i < 16 * (flash_dim / 4); i += flash_threads) {
         const unsigned h = i / (flash_dim / 4);
@@ -1951,8 +2034,9 @@ __device__ void sparse_pre_tile(const uint16_t *k, const uint16_t *v, const uint
     o.add(l, half, lane, v_lds);
 }
 
-__device__ void sparse_pre_merge(const softmax_sum &o, sparse_pre_lds &s, unsigned w, unsigned lane,
-                                 unsigned half, unsigned h_lane, float *ot)
+__device__ __forceinline__ void sparse_pre_merge(const softmax_sum &o, sparse_pre_lds &s,
+                                                 unsigned w, unsigned lane, unsigned half,
+                                                 unsigned h_lane, float *ot)
 {
     __syncthreads();
     const float w_sum = o.row_sum();
@@ -2291,9 +2375,9 @@ __device__ void idx_wmma_store_tree_4tok(float *scores, size_t score_stride, siz
 
 template <bool Int8>
 __global__ __launch_bounds__(idx_wmma_threads) void index_score_tree_wmma_kernel(
-    const float *q, const void *keys, const float *key_scales, const float *weights,
-    uint32_t positions, uint32_t tokens, tree_ancestors anc, float scale, size_t score_stride,
-    float *scores)
+    const float *q, const void *keys, const float *key_scales, const void *pfx_keys,
+    const float *pfx_scales, uint32_t prefix_len, const float *weights, uint32_t positions,
+    uint32_t tokens, tree_ancestors anc, float scale, size_t score_stride, float *scores)
 {
     __shared__ idx_wmma_lds s;
     const uint32_t t0 = blockIdx.y * idx_wmma_t_tile;
@@ -2323,11 +2407,16 @@ __global__ __launch_bounds__(idx_wmma_threads) void index_score_tree_wmma_kernel
             }
             continue;
         }
+        const bool in_pfx = prefix_len > 0U && p_step < prefix_len;
+        const void *step_keys = in_pfx ? pfx_keys : keys;
+        const float *step_scales = in_pfx ? pfx_scales : key_scales;
+        const size_t step_off = in_pfx ? 0U : prefix_len;
         __syncthreads();
-        idx_wmma_load_k_any<Int8>(keys, p_step, max_vis, s.k);
+        idx_wmma_load_k_any<Int8>(step_keys, p_step - step_off, max_vis - step_off, s.k);
         __syncthreads();
 
-        const float ks = (Int8 && write_lane && p_out < max_vis) ? key_scales[p_out] : 1.0f;
+        const float ks =
+            (Int8 && write_lane && p_out < max_vis) ? step_scales[p_out - step_off] : 1.0f;
         for (unsigned mt = 0; mt < m_tiles; mt++) {
             const float8 d = idx_wmma_dot_tile(s, mt * 16U, kw, col);
             float sc[4];
@@ -2342,9 +2431,10 @@ __global__ __launch_bounds__(idx_wmma_threads) void index_score_tree_wmma_kernel
 
 template <bool Int8>
 __global__ __launch_bounds__(idx_threads) void index_score_tree_kernel(
-    const float *q, const void *keys, const float *key_scales, const float *weights,
-    uint32_t positions, uint32_t heads, uint32_t dim, uint32_t tokens, tree_ancestors anc,
-    float scale, size_t score_stride, float *scores)
+    const float *q, const void *keys, const float *key_scales, const void *pfx_keys,
+    const float *pfx_scales, uint32_t prefix_len, const float *weights, uint32_t positions,
+    uint32_t heads, uint32_t dim, uint32_t tokens, tree_ancestors anc, float scale,
+    size_t score_stride, float *scores)
 {
     __shared__ float qs[idx_t_tile][idx_q_max];
     __shared__ float ws[idx_t_tile][RF_NEMOCHONK_INDEXER_HEADS_MAX];
@@ -2367,8 +2457,8 @@ __global__ __launch_bounds__(idx_threads) void index_score_tree_kernel(
             return;
         }
         float kv[8] = {};
-        idx_scalar_load_k<Int8>(keys, p, max_vis, dim, words, lane16, kv);
-        const float ks = (Int8 && lane16 == 0U && p < max_vis) ? key_scales[p] : 1.0f;
+        const float ks = idx_scalar_load_split_k<Int8>(
+            keys, key_scales, pfx_keys, pfx_scales, prefix_len, p, max_vis, dim, words, lane16, kv);
         for (uint32_t dt = 0; dt < t_count; dt++) {
             const uint32_t tok = t0 + dt;
             const uint32_t node = static_cast<uint32_t>(anc.first) + tok;
@@ -2382,6 +2472,669 @@ __global__ __launch_bounds__(idx_threads) void index_score_tree_kernel(
             }
         }
     }
+}
+
+// --- WMMA Split-K LDS-Q MQA decode/batch & Q4/split-slab prefill -----------------------------
+
+constexpr unsigned wmma_kv_tile = 16U;
+constexpr unsigned wmma_dec_waves = 4U; // 4 waves = 128 threads, 64 dims (4 D-tiles) per wave
+constexpr unsigned wmma_dec_threads = wmma_dec_waves * wave;
+constexpr unsigned wmma_sparse_splits =
+    32U;                              // 64 keys/split at top_k=2048 -> 32 WGs (128 waves) T=1
+constexpr unsigned wmma_sc_row = 18U; // padded scores stride (bank-conflict-free)
+
+__host__ __device__ split split_of_wmma(uint32_t count, uint32_t limit)
+{
+    const uint32_t tiles = (count + wmma_kv_tile - 1U) / wmma_kv_tile;
+    const uint32_t per = (tiles + limit - 1U) / limit;
+    return {tiles, per, (tiles + per - 1U) / per};
+}
+
+template <bool Q4>
+__device__ inline const uint8_t *kv_row_ptr(const rf_nemochonk_kv_view &kv, bool is_v, uint32_t pos)
+{
+    const bool in_pfx = kv.prefix_len > 0U && pos < kv.prefix_len;
+    const void *pfx_ptr = is_v ? kv.prefix_v : kv.prefix_k;
+    const void *tail_ptr = is_v ? kv.v : kv.k;
+    const void *base = in_pfx ? pfx_ptr : tail_ptr;
+    const uint32_t slot = in_pfx ? pos : pos - kv.prefix_len;
+    constexpr size_t stride =
+        Q4 ? static_cast<size_t>(RF_NEMOCHONK_KV_Q4_ROW_BYTES) : size_t{flash_dim} * 2U;
+    return static_cast<const uint8_t *>(base) + static_cast<size_t>(slot) * stride;
+}
+
+__device__ inline void unpack_q4_8(const uint8_t *row_ptr, unsigned blk8, half4 &lo4, half4 &hi4)
+{
+    const uint32_t w = reinterpret_cast<const uint32_t *>(row_ptr)[blk8];
+    const _Float16 sc_h = reinterpret_cast<const _Float16 *>(row_ptr + 128U)[blk8 >> 2U];
+    const half2 sc{sc_h, sc_h};
+    constexpr half2 bias{1032.0f16, 1032.0f16};
+    const uint32_t lo = w & 0x0F0F0F0FU;
+    const uint32_t hi = (w >> 4U) & 0x0F0F0F0FU;
+    const half2 h0 = (plus_1024(lo, 0) - bias) * sc;
+    const half2 h1 = (plus_1024(lo, 1) - bias) * sc;
+    const half2 h2 = (plus_1024(hi, 0) - bias) * sc;
+    const half2 h3 = (plus_1024(hi, 1) - bias) * sc;
+    lo4 = half4{h0.x, h0.y, h1.x, h1.y};
+    hi4 = half4{h2.x, h2.y, h3.x, h3.y};
+}
+
+// 4-wave D-split LDS layout: 8,448 + 12,672 = 21,120 B (20.6 KiB -> 3 WGs/CU = 12 waves/CU).
+struct wmma_split_lds {
+    _Float16 q[16][row]; // 8,448 B
+    union {
+        _Float16 k[wmma_kv_tile][row];             // 8,448 B
+        float sc[wmma_dec_waves][16][wmma_sc_row]; // 4,608 B
+        _Float16 v[8][33][v_row];                  // 12,672 B
+    };
+};
+
+constexpr float k_log2e = 1.4426950408889634f;
+__device__ __forceinline__ float fast_expf(float x)
+{
+    return exp2f(x * k_log2e);
+}
+
+__device__ __forceinline__ void wmma_split_load_q(const float *qt, _Float16 dst[16][row])
+{
+    for (unsigned i = threadIdx.x; i < 16U * (flash_dim / 4U); i += wmma_dec_threads) {
+        const unsigned h = i / (flash_dim / 4U);
+        const unsigned c = 4U * (i % (flash_dim / 4U));
+        const float4 x =
+            *reinterpret_cast<const float4 *>(qt + static_cast<size_t>(h) * flash_dim + c);
+        *reinterpret_cast<half4 *>(&dst[h][c]) =
+            half4{static_cast<_Float16>(x.x), static_cast<_Float16>(x.y),
+                  static_cast<_Float16>(x.z), static_cast<_Float16>(x.w)};
+    }
+}
+
+__device__ __forceinline__ void unpack_q4_group32_to_k(uint4 kw, _Float16 sc_h, _Float16 *dst)
+{
+    const half2 sc{sc_h, sc_h};
+    constexpr half2 bias{1032.0f16, 1032.0f16};
+    const uint32_t words[4] = {kw.x, kw.y, kw.z, kw.w};
+#pragma unroll
+    for (unsigned u = 0U; u < 4U; u++) {
+        const uint32_t lo = words[u] & 0x0F0F0F0FU;
+        const uint32_t hi = (words[u] >> 4U) & 0x0F0F0F0FU;
+        const half2 h0 = (plus_1024(lo, 0) - bias) * sc;
+        const half2 h1 = (plus_1024(lo, 1) - bias) * sc;
+        const half2 h2 = (plus_1024(hi, 0) - bias) * sc;
+        const half2 h3 = (plus_1024(hi, 1) - bias) * sc;
+        *reinterpret_cast<half4 *>(dst + static_cast<size_t>(u) * 8U) =
+            half4{h0.x, h0.y, h1.x, h1.y};
+        *reinterpret_cast<half4 *>(dst + static_cast<size_t>(u) * 8U + 4U) =
+            half4{h2.x, h2.y, h3.x, h3.y};
+    }
+}
+
+__device__ __forceinline__ void unpack_q4_group32_to_v(uint4 vw, _Float16 sc_h, unsigned row_idx,
+                                                       _Float16 (&v_grp)[33][v_row])
+{
+    const half2 sc{sc_h, sc_h};
+    constexpr half2 bias{1032.0f16, 1032.0f16};
+    const uint32_t words[4] = {vw.x, vw.y, vw.z, vw.w};
+#pragma unroll
+    for (unsigned u = 0U; u < 4U; u++) {
+        const uint32_t lo = words[u] & 0x0F0F0F0FU;
+        const uint32_t hi = (words[u] >> 4U) & 0x0F0F0F0FU;
+        const half2 h0 = (plus_1024(lo, 0) - bias) * sc;
+        const half2 h1 = (plus_1024(lo, 1) - bias) * sc;
+        const half2 h2 = (plus_1024(hi, 0) - bias) * sc;
+        const half2 h3 = (plus_1024(hi, 1) - bias) * sc;
+        v_grp[u * 8U + 0U][row_idx] = h0.x;
+        v_grp[u * 8U + 1U][row_idx] = h0.y;
+        v_grp[u * 8U + 2U][row_idx] = h1.x;
+        v_grp[u * 8U + 3U][row_idx] = h1.y;
+        v_grp[u * 8U + 4U][row_idx] = h2.x;
+        v_grp[u * 8U + 5U][row_idx] = h2.y;
+        v_grp[u * 8U + 6U][row_idx] = h3.x;
+        v_grp[u * 8U + 7U][row_idx] = h3.y;
+    }
+}
+
+// Each wave owns 4 D-tiles (64 dims -> only 32 VGPRs for acc!).
+class wmma_split_state
+{
+  public:
+    __device__ __forceinline__ half16 weigh(const float (&l)[8], unsigned half)
+    {
+        float block_max = -INFINITY;
+#pragma unroll
+        for (unsigned i = 0U; i < 8U; i++) {
+            block_max = fmaxf(block_max, l[i]);
+        }
+        block_max = fmaxf(block_max, __shfl_xor(block_max, 16, wave));
+        const float m_new = fmaxf(m, block_max);
+        const float factor = m > -INFINITY ? fast_expf(m - m_new) : 0.0f;
+        m = m_new;
+        sum *= factor;
+#pragma unroll
+        for (unsigned b = 0U; b < 4U; b++) {
+            acc[b] *= factor;
+        }
+        half16 pf = {};
+#pragma unroll
+        for (unsigned i = 0U; i < 8U; i++) {
+            const float p = l[i] > -INFINITY ? fast_expf(l[i] - m) : 0.0f;
+            sum += p;
+            const float other = __shfl_xor(p, 16, wave);
+            pf[2U * i] = static_cast<_Float16>(half == 0U ? p : other);
+            pf[2U * i + 1U] = static_cast<_Float16>(half == 0U ? other : p);
+        }
+        return pf;
+    }
+
+    __device__ __forceinline__ void mma_v_slice(unsigned w, unsigned h_lane, const half16 &pf,
+                                                const _Float16 (&v_lds)[8][33][v_row])
+    {
+#pragma unroll
+        for (unsigned b = 0U; b < 4U; b++) {
+            const unsigned g = 2U * w + (b >> 1U);
+            const unsigned r = (b & 1U) * 16U + h_lane;
+            const half16 vf = b_vec128(&v_lds[g][r][0]);
+            acc[b] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(vf, pf, acc[b]);
+        }
+    }
+
+    __device__ __forceinline__ void write_part(float *part, size_t part_row, unsigned w,
+                                               unsigned lane) const
+    {
+        const unsigned h = lane % 16U;
+        const unsigned half = lane / 16U;
+        const float total = sum + __shfl_xor(sum, 16, wave);
+        float *dst = part + (part_row + h) * (flash_dim + 2U);
+#pragma unroll
+        for (unsigned b = 0U; b < 4U; b++) {
+            const unsigned d0 = (4U * w + b) * 16U;
+#pragma unroll
+            for (unsigned i = 0U; i < 8U; i++) {
+                dst[d0 + 2U * i + half] = acc[b][i];
+            }
+        }
+        if (w == 0U && half == 0U) {
+            dst[flash_dim] = m;
+            dst[flash_dim + 1U] = total;
+        }
+    }
+
+  private:
+    float8 acc[4] = {};
+    float m = -INFINITY;
+    float sum = 0.0f;
+};
+
+template <bool Q4> struct wmma_v_reg {
+    uint4 f0;
+    uint4 f1;
+    uint4 f2;
+    uint4 f3;
+};
+
+template <> struct wmma_v_reg<true> {
+    uint4 q4;
+    _Float16 sc;
+};
+
+template <bool Q4>
+__device__ __forceinline__ wmma_v_reg<Q4>
+wmma_load_kv_regs(const rf_nemochonk_kv_view &kv, uint32_t pos, bool live, unsigned r_idx,
+                  unsigned grp, _Float16 (&k_lds)[wmma_kv_tile][row])
+{
+    const size_t grp_off = static_cast<size_t>(grp) * 32U;
+    if constexpr (Q4) {
+        uint4 k_q4 = {0x88888888U, 0x88888888U, 0x88888888U, 0x88888888U};
+        _Float16 k_sc = static_cast<_Float16>(0.0f);
+        wmma_v_reg<true> vr = {{0x88888888U, 0x88888888U, 0x88888888U, 0x88888888U},
+                               static_cast<_Float16>(0.0f)};
+        if (live) {
+            const uint8_t *kp = kv_row_ptr<true>(kv, false, pos);
+            const uint8_t *vp = kv_row_ptr<true>(kv, true, pos);
+            k_q4 = reinterpret_cast<const uint4 *>(kp)[grp];
+            k_sc = reinterpret_cast<const _Float16 *>(kp + 128U)[grp];
+            vr.q4 = reinterpret_cast<const uint4 *>(vp)[grp];
+            vr.sc = reinterpret_cast<const _Float16 *>(vp + 128U)[grp];
+        }
+        unpack_q4_group32_to_k(k_q4, k_sc, &k_lds[r_idx][grp_off]);
+        return vr;
+    } else {
+        uint4 kf0 = {};
+        uint4 kf1 = {};
+        uint4 kf2 = {};
+        uint4 kf3 = {};
+        wmma_v_reg<false> vr = {};
+        if (live) {
+            const auto *kp = reinterpret_cast<const uint4 *>(kv_row_ptr<false>(kv, false, pos));
+            const auto *vp = reinterpret_cast<const uint4 *>(kv_row_ptr<false>(kv, true, pos));
+            const size_t v_off = static_cast<size_t>(grp) * 4U;
+            kf0 = kp[v_off + 0U];
+            kf1 = kp[v_off + 1U];
+            kf2 = kp[v_off + 2U];
+            kf3 = kp[v_off + 3U];
+            vr.f0 = vp[v_off + 0U];
+            vr.f1 = vp[v_off + 1U];
+            vr.f2 = vp[v_off + 2U];
+            vr.f3 = vp[v_off + 3U];
+        }
+        *reinterpret_cast<uint4 *>(&k_lds[r_idx][grp_off + 0U]) = kf0;
+        *reinterpret_cast<uint4 *>(&k_lds[r_idx][grp_off + 8U]) = kf1;
+        *reinterpret_cast<uint4 *>(&k_lds[r_idx][grp_off + 16U]) = kf2;
+        *reinterpret_cast<uint4 *>(&k_lds[r_idx][grp_off + 24U]) = kf3;
+        return vr;
+    }
+}
+
+template <bool Q4>
+__device__ __forceinline__ void wmma_split_tile_step(const rf_nemochonk_kv_view &kv, uint32_t pos,
+                                                     uint32_t n, float scale, unsigned w,
+                                                     unsigned half, unsigned h_lane,
+                                                     wmma_split_lds &s, wmma_split_state &st)
+{
+    const unsigned r_idx = (threadIdx.x / 8U) % wmma_kv_tile; // 0..15 (key in tile)
+    const unsigned grp = threadIdx.x % 8U;                    // 0..7 (32-dim group)
+    const bool live = r_idx < n;
+
+    // Issue both K and V loads upfront (128 threads -> all 16 keys + values in flight at once).
+    const wmma_v_reg<Q4> vr = wmma_load_kv_regs<Q4>(kv, pos, live, r_idx, grp, s.k);
+    __syncthreads(); // barrier 1: s.k ready (and s.q ready on iter 0)
+
+    // Each wave computes 1/4 of QK^T (4 WMMAs over its 64 dims).
+    float8 sc_w = {};
+#pragma unroll
+    for (unsigned c = 0U; c < 4U; c++) {
+        const unsigned col = (4U * w + c) * 16U;
+        const half16 kf = b_vec128(&s.k[h_lane][col]);
+        const half16 qf = b_vec128(&s.q[h_lane][col]);
+        sc_w = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(kf, qf, sc_w);
+    }
+    __syncthreads();
+#pragma unroll
+    for (unsigned i = 0U; i < 8U; i++) {
+        s.sc[w][h_lane][2U * i + half] = sc_w[i];
+    }
+    __syncthreads();
+
+    float l[8];
+#pragma unroll
+    for (unsigned i = 0U; i < 8U; i++) {
+        const unsigned k_idx = 2U * i + half;
+        const float dot = s.sc[0][h_lane][k_idx] + s.sc[1][h_lane][k_idx] + s.sc[2][h_lane][k_idx] +
+                          s.sc[3][h_lane][k_idx];
+        l[i] = k_idx < n ? dot * scale : -INFINITY;
+    }
+    const half16 pf = st.weigh(l, half);
+    __syncthreads();
+
+    // Unpack V (already in registers!) into bank-conflict-free s.v[grp][0..31][r_idx].
+    if constexpr (Q4) {
+        unpack_q4_group32_to_v(vr.q4, vr.sc, r_idx, s.v[grp]);
+    } else {
+        const auto store_u4 = [&](unsigned base, uint4 vw) {
+            const half2 p0 = __builtin_bit_cast(half2, vw.x);
+            const half2 p1 = __builtin_bit_cast(half2, vw.y);
+            const half2 p2 = __builtin_bit_cast(half2, vw.z);
+            const half2 p3 = __builtin_bit_cast(half2, vw.w);
+            s.v[grp][base + 0U][r_idx] = p0.x;
+            s.v[grp][base + 1U][r_idx] = p0.y;
+            s.v[grp][base + 2U][r_idx] = p1.x;
+            s.v[grp][base + 3U][r_idx] = p1.y;
+            s.v[grp][base + 4U][r_idx] = p2.x;
+            s.v[grp][base + 5U][r_idx] = p2.y;
+            s.v[grp][base + 6U][r_idx] = p3.x;
+            s.v[grp][base + 7U][r_idx] = p3.y;
+        };
+        store_u4(0U, vr.f0);
+        store_u4(8U, vr.f1);
+        store_u4(16U, vr.f2);
+        store_u4(24U, vr.f3);
+    }
+    __syncthreads(); // barrier 3: s.v ready AND all waves done reading s.sc
+
+    st.mma_v_slice(w, h_lane, pf, s.v);
+    __syncthreads(); // barrier 4: all waves done reading s.v before next iter overwrites s.k
+}
+
+template <int Mode>
+__device__ uint32_t wmma_token_count(uint32_t seen, uint32_t top_k, uint32_t token,
+                                     const tree_ancestors &anc)
+{
+    if constexpr (Mode == 1) {
+        return min(seen + token, top_k);
+    } else if constexpr (Mode == 2) {
+        return seen + anc.depth[static_cast<uint32_t>(anc.first) + token];
+    } else {
+        return seen + token;
+    }
+}
+
+template <int Mode>
+__device__ uint32_t wmma_pos_for_lane(uint32_t p0, uint32_t n, unsigned idx, const uint32_t *vis,
+                                      uint32_t ctx_len, uint32_t node, const tree_ancestors &anc)
+{
+    if (idx >= n) {
+        return 0U;
+    }
+    if constexpr (Mode == 1) {
+        return vis[p0 + idx];
+    } else if constexpr (Mode == 2) {
+        const uint32_t vp = p0 + idx;
+        return vp < ctx_len ? vp : ctx_len + anc.chain[node][vp - ctx_len];
+    } else {
+        return p0 + idx;
+    }
+}
+
+// Mode 0 = dense causal, Mode 1 = sparse DSA, Mode 2 = dense tree.
+template <bool Q4, int Mode>
+__global__ __launch_bounds__(wmma_dec_threads) void attention_split_wmma_kernel(
+    const float *q, rf_nemochonk_kv_view kv, const uint32_t *visible, uint32_t seen, uint32_t top_k,
+    float scale, tree_ancestors anc, float *part)
+{
+    __shared__ wmma_split_lds s;
+    const uint32_t token = blockIdx.y;
+    const uint32_t count = wmma_token_count<Mode>(seen, top_k, token, anc);
+    constexpr uint32_t limit = Mode == 1 ? wmma_sparse_splits : RF_NEMOCHONK_ATTENTION_SPLITS;
+    const split sp = split_of_wmma(count, limit);
+    if (blockIdx.x >= sp.runs) {
+        return;
+    }
+    const unsigned w = threadIdx.x / wave;
+    const unsigned lane = threadIdx.x % wave;
+    const unsigned half = lane / 16U;
+    const unsigned h_lane = lane % 16U;
+    wmma_split_load_q(q + static_cast<size_t>(token) * 16U * flash_dim, s.q);
+
+    const uint32_t *vis = Mode == 1 ? visible + static_cast<size_t>(token) * top_k : nullptr;
+    const uint32_t node = Mode == 2 ? static_cast<uint32_t>(anc.first) + token : 0U;
+    const uint32_t ctx_len = Mode == 2 ? seen - 1U : 0U;
+    wmma_split_state st;
+    const uint32_t first = blockIdx.x * sp.per;
+    const uint32_t end = min(first + sp.per, sp.tiles);
+    const unsigned r_idx = threadIdx.x / 8U;
+    for (uint32_t t = first; t < end; t++) {
+        const uint32_t p0 = t * wmma_kv_tile;
+        const uint32_t n = min(wmma_kv_tile, count - p0);
+        const uint32_t pos = wmma_pos_for_lane<Mode>(p0, n, r_idx, vis, ctx_len, node, anc);
+        wmma_split_tile_step<Q4>(kv, pos, n, scale, w, half, h_lane, s, st);
+    }
+    const size_t part_row =
+        (static_cast<size_t>(token) * RF_NEMOCHONK_ATTENTION_SPLITS + blockIdx.x) * 16U;
+    st.write_part(part, part_row, w, lane);
+}
+
+template <int Mode>
+__global__ __launch_bounds__(threads) void attention_merge_wmma_kernel(
+    const float *part, uint32_t seen, uint32_t top_k, tree_ancestors anc, float *out)
+{
+    const uint32_t token = blockIdx.y;
+    const uint32_t count = wmma_token_count<Mode>(seen, top_k, token, anc);
+    constexpr uint32_t limit = Mode == 1 ? wmma_sparse_splits : RF_NEMOCHONK_ATTENTION_SPLITS;
+    const split sp = split_of_wmma(count, limit);
+    const size_t stride = size_t{16} * (flash_dim + 2U);
+    const float *at =
+        part + (static_cast<size_t>(token) * RF_NEMOCHONK_ATTENTION_SPLITS * 16U + blockIdx.x) *
+                   (flash_dim + 2U);
+    float most = -INFINITY;
+    for (uint32_t r = 0U; r < sp.runs; r++) {
+        most = fmaxf(most, at[r * stride + flash_dim]);
+    }
+    float total = 0.0f;
+    float acc = 0.0f;
+    for (uint32_t r = 0U; r < sp.runs; r++) {
+        const float *run = at + r * stride;
+        const float factor = expf(run[flash_dim] - most);
+        total = fmaf(factor, run[flash_dim + 1U], total);
+        acc = fmaf(factor, run[threadIdx.x], acc);
+    }
+    out[(static_cast<size_t>(token) * 16U + blockIdx.x) * flash_dim + threadIdx.x] = acc / total;
+}
+
+template <bool Q4>
+__device__ void load_keys_kv(const rf_nemochonk_kv_view &kv, uint32_t first, uint32_t last,
+                             flash_lds &s)
+{
+    constexpr unsigned pieces = flash_dim / 8U;
+    for (unsigned i = threadIdx.x; i < tile_keys * pieces; i += flash_threads) {
+        const unsigned r = i / pieces;
+        const unsigned c = i % pieces;
+        if (first + r <= last) {
+            const uint8_t *kp = kv_row_ptr<Q4>(kv, false, first + r);
+            const uint8_t *vp = kv_row_ptr<Q4>(kv, true, first + r);
+            if constexpr (Q4) {
+                half4 klo = {};
+                half4 khi = {};
+                unpack_q4_8(kp, c, klo, khi);
+                *reinterpret_cast<half4 *>(&s.k[r][size_t{8} * c]) = klo;
+                *reinterpret_cast<half4 *>(&s.k[r][size_t{8} * c + 4U]) = khi;
+                half4 vlo = {};
+                half4 vhi = {};
+                unpack_q4_8(vp, c, vlo, vhi);
+                s.v[8U * c + 0U][r] = vlo.x;
+                s.v[8U * c + 1U][r] = vlo.y;
+                s.v[8U * c + 2U][r] = vlo.z;
+                s.v[8U * c + 3U][r] = vlo.w;
+                s.v[8U * c + 4U][r] = vhi.x;
+                s.v[8U * c + 5U][r] = vhi.y;
+                s.v[8U * c + 6U][r] = vhi.z;
+                s.v[8U * c + 7U][r] = vhi.w;
+            } else {
+                *reinterpret_cast<uint4 *>(&s.k[r][size_t{8} * c]) =
+                    reinterpret_cast<const uint4 *>(kp)[c];
+                const uint4 vw = reinterpret_cast<const uint4 *>(vp)[c];
+                const auto *vh = reinterpret_cast<const _Float16 *>(&vw);
+#pragma unroll
+                for (unsigned j = 0U; j < 8U; j++) {
+                    s.v[8U * c + j][r] = vh[j];
+                }
+            }
+        } else {
+            *reinterpret_cast<uint4 *>(&s.k[r][size_t{8} * c]) = uint4{};
+#pragma unroll
+            for (unsigned j = 0U; j < 8U; j++) {
+                s.v[8U * c + j][r] = static_cast<_Float16>(0.0f);
+            }
+        }
+    }
+}
+
+template <bool Q4>
+__global__ __launch_bounds__(flash_threads) void attention_prefill_kv_kernel(
+    const float *q, rf_nemochonk_kv_view kv, uint32_t seen, uint32_t tokens, float scale,
+    float *out)
+{
+    __shared__ flash_lds s;
+    const unsigned w = threadIdx.x / wave;
+    const unsigned lane = threadIdx.x % wave;
+    const unsigned half = lane / 16U;
+    const unsigned head = blockIdx.x * heads_a_group + w;
+    const uint32_t t0 = blockIdx.y * 16U;
+    const uint32_t last_t = min(t0 + 15U, tokens - 1U);
+    const uint32_t t = min(t0 + lane % 16U, last_t);
+    const uint32_t pos = seen - 1U + t;
+    const uint32_t tile_last = seen - 1U + last_t;
+    load_queries(q, 16U, head, t0, tokens, s.q[w]);
+    softmax_sum o;
+    for (uint32_t first = 0U; first <= tile_last; first += tile_keys) {
+        __syncthreads();
+        load_keys_kv<Q4>(kv, first, tile_last, s);
+        __syncthreads();
+        float8 sc = {};
+#pragma unroll
+        for (unsigned c = 0U; c < flash_dim / 16U; c++) {
+            const half16 kf = *reinterpret_cast<const half16 *>(&s.k[lane % 16U][size_t{16} * c]);
+            const half16 qf =
+                *reinterpret_cast<const half16 *>(&s.q[w][lane % 16U][size_t{16} * c]);
+            sc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(kf, qf, sc);
+        }
+        float l[8];
+#pragma unroll
+        for (unsigned i = 0U; i < 8U; i++) {
+            l[i] = first + 2U * i + half <= pos ? sc[i] * scale : -INFINITY;
+        }
+        o.add(l, half, lane, s.v);
+    }
+    o.write(out, static_cast<size_t>(t) * 16U + head, t0 + lane % 16U < tokens, half);
+}
+
+template <bool Q4>
+__device__ __forceinline__ void sparse_pre_load_k_tile(const void *k_tail, const void *k_pfx,
+                                                       uint32_t prefix_len, uint32_t pos_lane,
+                                                       uint32_t n, unsigned lane,
+                                                       _Float16 (&k_lds)[tile_keys][row])
+{
+    constexpr size_t stride =
+        Q4 ? static_cast<size_t>(RF_NEMOCHONK_KV_Q4_ROW_BYTES) : size_t{flash_dim} * 2U;
+#pragma nounroll
+    for (uint32_t r = 0U; r < tile_keys; r++) {
+        const uint32_t pos = r < n ? lane_u32(pos_lane, r) : 0U;
+        const bool in_pfx = prefix_len > 0U && pos < prefix_len;
+        const uint32_t slot = in_pfx ? pos : pos - prefix_len;
+        const uint8_t *kp = static_cast<const uint8_t *>(in_pfx ? k_pfx : k_tail) +
+                            static_cast<size_t>(slot) * stride;
+        if constexpr (Q4) {
+            half4 lo4 = {};
+            half4 hi4 = {};
+            if (r < n) {
+                unpack_q4_8(kp, lane, lo4, hi4);
+            }
+            *reinterpret_cast<half4 *>(&k_lds[r][size_t{8} * lane]) = lo4;
+            *reinterpret_cast<half4 *>(&k_lds[r][size_t{8} * lane + 4U]) = hi4;
+        } else {
+            *reinterpret_cast<uint4 *>(&k_lds[r][size_t{8} * lane]) =
+                r < n ? reinterpret_cast<const uint4 *>(kp)[lane] : uint4{};
+        }
+    }
+}
+
+template <bool Q4>
+__device__ __forceinline__ void sparse_pre_load_v_tile(const void *v_tail, const void *v_pfx,
+                                                       uint32_t prefix_len, uint32_t pos_lane,
+                                                       uint32_t n, unsigned lane,
+                                                       _Float16 (&v_lds)[flash_dim][v_row])
+{
+    constexpr size_t stride =
+        Q4 ? static_cast<size_t>(RF_NEMOCHONK_KV_Q4_ROW_BYTES) : size_t{flash_dim} * 2U;
+#pragma nounroll
+    for (uint32_t r = 0U; r < tile_keys; r++) {
+        const uint32_t pos = r < n ? lane_u32(pos_lane, r) : 0U;
+        const bool in_pfx = prefix_len > 0U && pos < prefix_len;
+        const uint32_t slot = in_pfx ? pos : pos - prefix_len;
+        const uint8_t *vp = static_cast<const uint8_t *>(in_pfx ? v_pfx : v_tail) +
+                            static_cast<size_t>(slot) * stride;
+        if constexpr (Q4) {
+            half4 lo4 = {};
+            half4 hi4 = {};
+            if (r < n) {
+                unpack_q4_8(vp, lane, lo4, hi4);
+            }
+            v_lds[size_t{8} * lane + 0U][r] = lo4.x;
+            v_lds[size_t{8} * lane + 1U][r] = lo4.y;
+            v_lds[size_t{8} * lane + 2U][r] = lo4.z;
+            v_lds[size_t{8} * lane + 3U][r] = lo4.w;
+            v_lds[size_t{8} * lane + 4U][r] = hi4.x;
+            v_lds[size_t{8} * lane + 5U][r] = hi4.y;
+            v_lds[size_t{8} * lane + 6U][r] = hi4.z;
+            v_lds[size_t{8} * lane + 7U][r] = hi4.w;
+        } else {
+            const uint4 vw = r < n ? reinterpret_cast<const uint4 *>(vp)[lane] : uint4{};
+            const auto *vh = reinterpret_cast<const _Float16 *>(&vw);
+#pragma unroll
+            for (unsigned j = 0U; j < 8U; j++) {
+                v_lds[size_t{8} * lane + j][r] = vh[j];
+            }
+        }
+    }
+}
+
+template <bool Q4>
+__device__ __forceinline__ void
+sparse_pre_tile_kv(const void *k_tail, const void *v_tail, const void *k_pfx, const void *v_pfx,
+                   uint32_t prefix_len, const uint32_t *vis, uint32_t p0, uint32_t n, float scale,
+                   unsigned lane, unsigned half, unsigned h_lane, const _Float16 (&q_lds)[16][row],
+                   _Float16 (&k_lds)[tile_keys][row], _Float16 (&v_lds)[flash_dim][v_row],
+                   softmax_sum &o)
+{
+    const uint32_t pos_lane = lane < n ? vis[p0 + lane] : 0U;
+    sparse_pre_load_k_tile<Q4>(k_tail, k_pfx, prefix_len, pos_lane, n, lane, k_lds);
+    float8 sc = {};
+#pragma unroll 2
+    for (unsigned c = 0U; c < flash_dim / 16U; c++) {
+        const half16 kf = b_vec128(&k_lds[h_lane][size_t{16} * c]);
+        const half16 qf = b_vec128(&q_lds[h_lane][size_t{16} * c]);
+        sc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(kf, qf, sc);
+    }
+    float l[8];
+#pragma unroll
+    for (unsigned i = 0U; i < 8U; i++) {
+        l[i] = 2U * i + half < n ? sc[i] * scale : -INFINITY;
+    }
+    sparse_pre_load_v_tile<Q4>(v_tail, v_pfx, prefix_len, pos_lane, n, lane, v_lds);
+    o.add(l, half, lane, v_lds);
+}
+
+template <bool Q4>
+__global__ __launch_bounds__(flash_threads) void attention_sparse_prefill_kv_kernel(
+    const float *q, const void *k_tail, const void *v_tail, const void *k_pfx, const void *v_pfx,
+    uint32_t prefix_len, const uint32_t *visible, uint32_t seen, uint32_t top_k, float scale,
+    float *out)
+{
+    __shared__ sparse_pre_lds s;
+    const uint32_t token = blockIdx.x;
+    const uint32_t count = min(seen + token, top_k);
+    const unsigned w = threadIdx.x / wave;
+    const unsigned lane = threadIdx.x % wave;
+    const unsigned half = lane / 16U;
+    const unsigned h_lane = lane % 16U;
+
+    sparse_pre_load_q(q + static_cast<size_t>(token) * 16U * flash_dim, s.q);
+
+    const uint32_t *vis = visible + static_cast<size_t>(token) * top_k;
+    softmax_sum o;
+    for (uint32_t p0 = w * tile_keys; p0 < count; p0 += heads_a_group * tile_keys) {
+        const uint32_t n = min(tile_keys, count - p0);
+        sparse_pre_tile_kv<Q4>(k_tail, v_tail, k_pfx, v_pfx, prefix_len, vis, p0, n, scale, lane,
+                               half, h_lane, s.q, s.kv[w].k, s.kv[w].v, o);
+    }
+
+    if (count <= tile_keys) {
+        if (w == 0U) {
+            o.write(out, static_cast<size_t>(token) * 16U + h_lane, true, half);
+        }
+        return;
+    }
+
+    sparse_pre_merge(o, s, w, lane, half, h_lane,
+                     out + static_cast<size_t>(token) * 16U * flash_dim);
+}
+
+bool kv_view_valid(const rf_nemochonk_kv_view &kv)
+{
+    if (kv.k == nullptr || kv.v == nullptr || !aligned(kv.k) || !aligned(kv.v)) {
+        return false;
+    }
+    if (kv.prefix_len > 0U &&
+        (kv.prefix_k == nullptr || kv.prefix_v == nullptr || !aligned(kv.prefix_k) ||
+         !aligned(kv.prefix_v) || kv.prefix_len % tile != 0U)) {
+        return false;
+    }
+    return true;
+}
+
+template <int Mode>
+void launch_attention_wmma_mode(const rf_nemochonk_attention_wmma_args &a, uint32_t runs,
+                                const tree_ancestors &anc, hipStream_t stream)
+{
+    if (a.kv.q4) {
+        attention_split_wmma_kernel<true, Mode>
+            <<<dim3(runs, a.tokens), wmma_dec_threads, 0, stream>>>(
+                a.q, a.kv, a.visible, a.positions, a.top_k, a.scale, anc, a.scratch);
+    } else {
+        attention_split_wmma_kernel<false, Mode>
+            <<<dim3(runs, a.tokens), wmma_dec_threads, 0, stream>>>(
+                a.q, a.kv, a.visible, a.positions, a.top_k, a.scale, anc, a.scratch);
+    }
+    attention_merge_wmma_kernel<Mode>
+        <<<dim3(16U, a.tokens), threads, 0, stream>>>(a.scratch, a.positions, a.top_k, anc, a.out);
 }
 
 } // namespace
@@ -2445,21 +3198,24 @@ extern "C" hipError_t rf_nemochonk_indexer_score(const float *q, const void *key
                         groups_for(tokens, idx_wmma_t_tile));
         if (key_scales != nullptr) {
             index_score_wmma_kernel<true><<<grid, idx_wmma_threads, 0, stream>>>(
-                q, keys, key_scales, weights, positions, tokens, scale, score_stride, scores);
+                q, keys, key_scales, nullptr, nullptr, 0U, weights, positions, tokens, scale,
+                score_stride, scores);
         } else {
             index_score_wmma_kernel<false><<<grid, idx_wmma_threads, 0, stream>>>(
-                q, keys, nullptr, weights, positions, tokens, scale, score_stride, scores);
+                q, keys, nullptr, nullptr, nullptr, 0U, weights, positions, tokens, scale,
+                score_stride, scores);
         }
         return hipGetLastError();
     }
     const dim3 grid(groups_for(score_stride, idx_keys_per_group), groups_for(tokens, idx_t_tile));
     if (key_scales != nullptr) {
-        index_score_kernel<true><<<grid, idx_threads, 0, stream>>>(q, keys, key_scales, weights,
-                                                                   positions, heads, dim, tokens,
-                                                                   scale, score_stride, scores);
+        index_score_kernel<true><<<grid, idx_threads, 0, stream>>>(
+            q, keys, key_scales, nullptr, nullptr, 0U, weights, positions, heads, dim, tokens,
+            scale, score_stride, scores);
     } else {
         index_score_kernel<false><<<grid, idx_threads, 0, stream>>>(
-            q, keys, nullptr, weights, positions, heads, dim, tokens, scale, score_stride, scores);
+            q, keys, nullptr, nullptr, nullptr, 0U, weights, positions, heads, dim, tokens, scale,
+            score_stride, scores);
     }
     return hipGetLastError();
 }
@@ -2483,10 +3239,12 @@ rf_nemochonk_indexer_score_prefill(const float *q, const void *keys, const float
     const dim3 grid(groups_for(score_stride, idx_pre_k_tile), groups_for(tokens, idx_pre_t_tile));
     if (key_scales != nullptr) {
         index_score_prefill_kernel<true><<<grid, idx_pre_threads, 0, stream>>>(
-            q, keys, key_scales, weights, positions, heads, tokens, scale, score_stride, scores);
+            q, keys, key_scales, nullptr, nullptr, 0U, weights, positions, heads, tokens, scale,
+            score_stride, scores);
     } else {
         index_score_prefill_kernel<false><<<grid, idx_pre_threads, 0, stream>>>(
-            q, keys, nullptr, weights, positions, heads, tokens, scale, score_stride, scores);
+            q, keys, nullptr, nullptr, nullptr, 0U, weights, positions, heads, tokens, scale,
+            score_stride, scores);
     }
     return hipGetLastError();
 }
@@ -2639,10 +3397,13 @@ extern "C" hipError_t rf_nemochonk_kv_store(const struct rf_nemochonk_kv_store_a
 {
     const bool has_f16 = args != nullptr && args->idx_dst != nullptr;
     const bool has_i8 = args != nullptr && args->idx_i8_dst != nullptr;
+    const bool has_kv_f16 = args != nullptr && args->k_dst != nullptr && args->v_dst != nullptr;
+    const bool has_kv_q4 =
+        args != nullptr && args->k_q4_dst != nullptr && args->v_q4_dst != nullptr;
     if (args == nullptr || args->k == nullptr || args->v == nullptr || args->idx_k == nullptr ||
-        args->k_dst == nullptr || args->v_dst == nullptr || (!has_f16 && !has_i8) ||
-        (has_i8 && args->idx_scale_dst == nullptr) || args->dim == 0U || args->dim > threads ||
-        args->idx_dim == 0U || args->idx_dim > threads) {
+        (!has_kv_f16 && !has_kv_q4) || (has_kv_q4 && args->dim != flash_dim) ||
+        (!has_f16 && !has_i8) || (has_i8 && args->idx_scale_dst == nullptr) || args->dim == 0U ||
+        args->dim > threads || args->idx_dim == 0U || args->idx_dim > threads) {
         return hipErrorInvalidValue;
     }
     if (args->tokens == 0U) {
@@ -2676,22 +3437,226 @@ rf_nemochonk_indexer_score_tree(const float *q, const void *keys, const float *k
                         groups_for(tokens, idx_wmma_t_tile));
         if (key_scales != nullptr) {
             index_score_tree_wmma_kernel<true><<<grid, idx_wmma_threads, 0, stream>>>(
-                q, keys, key_scales, weights, positions, tokens, anc, scale, score_stride, scores);
+                q, keys, key_scales, nullptr, nullptr, 0U, weights, positions, tokens, anc, scale,
+                score_stride, scores);
         } else {
             index_score_tree_wmma_kernel<false><<<grid, idx_wmma_threads, 0, stream>>>(
-                q, keys, nullptr, weights, positions, tokens, anc, scale, score_stride, scores);
+                q, keys, nullptr, nullptr, nullptr, 0U, weights, positions, tokens, anc, scale,
+                score_stride, scores);
         }
         return hipGetLastError();
     }
     const dim3 grid(groups_for(score_stride, idx_keys_per_group), groups_for(tokens, idx_t_tile));
     if (key_scales != nullptr) {
-        index_score_tree_kernel<true>
-            <<<grid, idx_threads, 0, stream>>>(q, keys, key_scales, weights, positions, heads, dim,
-                                               tokens, anc, scale, score_stride, scores);
+        index_score_tree_kernel<true><<<grid, idx_threads, 0, stream>>>(
+            q, keys, key_scales, nullptr, nullptr, 0U, weights, positions, heads, dim, tokens, anc,
+            scale, score_stride, scores);
     } else {
-        index_score_tree_kernel<false>
-            <<<grid, idx_threads, 0, stream>>>(q, keys, nullptr, weights, positions, heads, dim,
-                                               tokens, anc, scale, score_stride, scores);
+        index_score_tree_kernel<false><<<grid, idx_threads, 0, stream>>>(
+            q, keys, nullptr, nullptr, nullptr, 0U, weights, positions, heads, dim, tokens, anc,
+            scale, score_stride, scores);
     }
     return hipGetLastError();
+}
+
+extern "C" hipError_t
+rf_nemochonk_attention_wmma(const struct rf_nemochonk_attention_wmma_args *args, hipStream_t stream)
+{
+    if (args == nullptr || args->q == nullptr || args->scratch == nullptr || args->out == nullptr ||
+        args->positions == 0U || !aligned(args->q) || !kv_view_valid(args->kv)) {
+        return hipErrorInvalidValue;
+    }
+    if (args->tokens == 0U) {
+        return hipSuccess;
+    }
+    if (args->tokens > RF_BATCH_MAX) {
+        return hipErrorInvalidValue;
+    }
+    tree_ancestors anc = {};
+    if (args->visible != nullptr) {
+        if (args->top_k == 0U) {
+            return hipErrorInvalidValue;
+        }
+        const uint32_t max_pos = args->positions + args->tokens - 1U;
+        const uint32_t max_count = max_pos < args->top_k ? max_pos : args->top_k;
+        const uint32_t runs = split_of_wmma(max_count, wmma_sparse_splits).runs;
+        launch_attention_wmma_mode<1>(*args, runs, anc, stream);
+        return hipGetLastError();
+    }
+    if (args->tree != nullptr) {
+        uint32_t max_depth = 0U;
+        if (!build_tree_ancestors(args->tree, args->tokens, anc, max_depth)) {
+            return hipErrorInvalidValue;
+        }
+        const uint32_t runs =
+            split_of_wmma(args->positions + max_depth, RF_NEMOCHONK_ATTENTION_SPLITS).runs;
+        launch_attention_wmma_mode<2>(*args, runs, anc, stream);
+        return hipGetLastError();
+    }
+    const uint32_t runs =
+        split_of_wmma(args->positions + args->tokens - 1U, RF_NEMOCHONK_ATTENTION_SPLITS).runs;
+    launch_attention_wmma_mode<0>(*args, runs, anc, stream);
+    return hipGetLastError();
+}
+
+extern "C" hipError_t rf_nemochonk_attention_prefill_kv(const float *q,
+                                                        const struct rf_nemochonk_kv_view *kv,
+                                                        const uint32_t *visible, uint32_t positions,
+                                                        uint32_t top_k, uint32_t tokens,
+                                                        float scale, float *out, hipStream_t stream)
+{
+    if (q == nullptr || kv == nullptr || out == nullptr || positions == 0U || !aligned(q) ||
+        !kv_view_valid(*kv) || (visible != nullptr && top_k == 0U)) {
+        return hipErrorInvalidValue;
+    }
+    if (tokens == 0U) {
+        return hipSuccess;
+    }
+    if (visible != nullptr) {
+        if (kv->q4) {
+            attention_sparse_prefill_kv_kernel<true><<<tokens, flash_threads, 0, stream>>>(
+                q, kv->k, kv->v, kv->prefix_k, kv->prefix_v, kv->prefix_len, visible, positions,
+                top_k, scale, out);
+        } else {
+            attention_sparse_prefill_kv_kernel<false><<<tokens, flash_threads, 0, stream>>>(
+                q, kv->k, kv->v, kv->prefix_k, kv->prefix_v, kv->prefix_len, visible, positions,
+                top_k, scale, out);
+        }
+        return hipGetLastError();
+    }
+    const dim3 grid(16U / heads_a_group, (tokens + 15U) / 16U);
+    if (kv->q4) {
+        attention_prefill_kv_kernel<true>
+            <<<grid, flash_threads, 0, stream>>>(q, *kv, positions, tokens, scale, out);
+    } else {
+        attention_prefill_kv_kernel<false>
+            <<<grid, flash_threads, 0, stream>>>(q, *kv, positions, tokens, scale, out);
+    }
+    return hipGetLastError();
+}
+
+namespace
+{
+
+hipError_t launch_idx_prefill(const rf_nemochonk_indexer_score_args &a, hipStream_t stream)
+{
+    const rf_nemochonk_idx_view &k = a.keys;
+    if (a.tree != nullptr || a.dim != idx_pre_dim || !aligned(a.q) ||
+        a.score_stride < static_cast<size_t>(a.positions) + a.tokens - 1U) {
+        return hipErrorInvalidValue;
+    }
+    const dim3 grid(groups_for(a.score_stride, idx_pre_k_tile),
+                    groups_for(a.tokens, idx_pre_t_tile));
+    if (k.scales != nullptr) {
+        index_score_prefill_kernel<true><<<grid, idx_pre_threads, 0, stream>>>(
+            a.q, k.keys, k.scales, k.prefix_keys, k.prefix_scales, k.prefix_len, a.weights,
+            a.positions, a.heads, a.tokens, a.scale, a.score_stride, a.scores);
+    } else {
+        index_score_prefill_kernel<false><<<grid, idx_pre_threads, 0, stream>>>(
+            a.q, k.keys, nullptr, k.prefix_keys, nullptr, k.prefix_len, a.weights, a.positions,
+            a.heads, a.tokens, a.scale, a.score_stride, a.scores);
+    }
+    return hipGetLastError();
+}
+
+hipError_t launch_idx_tree(const rf_nemochonk_indexer_score_args &a, hipStream_t stream)
+{
+    const rf_nemochonk_idx_view &k = a.keys;
+    tree_ancestors anc = {};
+    uint32_t max_depth = 0U;
+    if (!build_tree_ancestors(a.tree, a.tokens, anc, max_depth) ||
+        a.score_stride < static_cast<size_t>(a.positions) + a.tree->first + a.tokens - 1U) {
+        return hipErrorInvalidValue;
+    }
+    if (a.heads == 4U && a.dim == idx_wmma_dim && aligned(a.q)) {
+        const dim3 grid(groups_for(a.score_stride, idx_wmma_k_tile),
+                        groups_for(a.tokens, idx_wmma_t_tile));
+        if (k.scales != nullptr) {
+            index_score_tree_wmma_kernel<true><<<grid, idx_wmma_threads, 0, stream>>>(
+                a.q, k.keys, k.scales, k.prefix_keys, k.prefix_scales, k.prefix_len, a.weights,
+                a.positions, a.tokens, anc, a.scale, a.score_stride, a.scores);
+        } else {
+            index_score_tree_wmma_kernel<false><<<grid, idx_wmma_threads, 0, stream>>>(
+                a.q, k.keys, nullptr, k.prefix_keys, nullptr, k.prefix_len, a.weights, a.positions,
+                a.tokens, anc, a.scale, a.score_stride, a.scores);
+        }
+        return hipGetLastError();
+    }
+    const dim3 grid(groups_for(a.score_stride, idx_keys_per_group),
+                    groups_for(a.tokens, idx_t_tile));
+    if (k.scales != nullptr) {
+        index_score_tree_kernel<true><<<grid, idx_threads, 0, stream>>>(
+            a.q, k.keys, k.scales, k.prefix_keys, k.prefix_scales, k.prefix_len, a.weights,
+            a.positions, a.heads, a.dim, a.tokens, anc, a.scale, a.score_stride, a.scores);
+    } else {
+        index_score_tree_kernel<false><<<grid, idx_threads, 0, stream>>>(
+            a.q, k.keys, nullptr, k.prefix_keys, nullptr, k.prefix_len, a.weights, a.positions,
+            a.heads, a.dim, a.tokens, anc, a.scale, a.score_stride, a.scores);
+    }
+    return hipGetLastError();
+}
+
+hipError_t launch_idx_decode(const rf_nemochonk_indexer_score_args &a, hipStream_t stream)
+{
+    const rf_nemochonk_idx_view &k = a.keys;
+    if (a.score_stride < static_cast<size_t>(a.positions) + a.tokens - 1U) {
+        return hipErrorInvalidValue;
+    }
+    if (a.heads == 4U && a.dim == idx_wmma_dim && aligned(a.q)) {
+        const dim3 grid(groups_for(a.score_stride, idx_wmma_k_tile),
+                        groups_for(a.tokens, idx_wmma_t_tile));
+        if (k.scales != nullptr) {
+            index_score_wmma_kernel<true><<<grid, idx_wmma_threads, 0, stream>>>(
+                a.q, k.keys, k.scales, k.prefix_keys, k.prefix_scales, k.prefix_len, a.weights,
+                a.positions, a.tokens, a.scale, a.score_stride, a.scores);
+        } else {
+            index_score_wmma_kernel<false><<<grid, idx_wmma_threads, 0, stream>>>(
+                a.q, k.keys, nullptr, k.prefix_keys, nullptr, k.prefix_len, a.weights, a.positions,
+                a.tokens, a.scale, a.score_stride, a.scores);
+        }
+        return hipGetLastError();
+    }
+    const dim3 grid(groups_for(a.score_stride, idx_keys_per_group),
+                    groups_for(a.tokens, idx_t_tile));
+    if (k.scales != nullptr) {
+        index_score_kernel<true><<<grid, idx_threads, 0, stream>>>(
+            a.q, k.keys, k.scales, k.prefix_keys, k.prefix_scales, k.prefix_len, a.weights,
+            a.positions, a.heads, a.dim, a.tokens, a.scale, a.score_stride, a.scores);
+    } else {
+        index_score_kernel<false><<<grid, idx_threads, 0, stream>>>(
+            a.q, k.keys, nullptr, k.prefix_keys, nullptr, k.prefix_len, a.weights, a.positions,
+            a.heads, a.dim, a.tokens, a.scale, a.score_stride, a.scores);
+    }
+    return hipGetLastError();
+}
+
+} // namespace
+
+extern "C" hipError_t
+rf_nemochonk_indexer_score_view(const struct rf_nemochonk_indexer_score_args *args,
+                                hipStream_t stream)
+{
+    if (args == nullptr || args->q == nullptr || args->weights == nullptr ||
+        args->scores == nullptr || args->positions == 0U || args->heads == 0U ||
+        args->heads > RF_NEMOCHONK_INDEXER_HEADS_MAX || args->dim == 0U ||
+        args->dim > RF_NEMOCHONK_INDEXER_DIM_MAX || args->dim % 8U != 0U ||
+        args->keys.keys == nullptr || !aligned(args->keys.keys)) {
+        return hipErrorInvalidValue;
+    }
+    const struct rf_nemochonk_idx_view &k = args->keys;
+    if (k.prefix_len > 0U &&
+        (k.prefix_keys == nullptr || !aligned(k.prefix_keys) || k.prefix_len % tile != 0U ||
+         (k.scales != nullptr && k.prefix_scales == nullptr))) {
+        return hipErrorInvalidValue;
+    }
+    if (args->tokens == 0U) {
+        return hipSuccess;
+    }
+    if (args->prefill) {
+        return launch_idx_prefill(*args, stream);
+    }
+    if (args->tree != nullptr) {
+        return launch_idx_tree(*args, stream);
+    }
+    return launch_idx_decode(*args, stream);
 }
