@@ -259,6 +259,18 @@ All from the [architecture review](2026-12-11-architecture-review.md), which has
 
 ## The machine and the toolchain
 
+- **Strix Halo's XDNA 2 NPU (~50 TOPS INT8 / Block FP16 on the same unified LPDDR5X fabric)**:
+  explore whether `/dev/accel/accel0` (amdxdna) can accelerate or overlap anything without
+  stealing memory bandwidth from the iGPU's 240 GB/s decode wall — e.g. compute-heavy /
+  low-bandwidth sidecars whose working set fits in NPU SRAM tiles (vision patch encoder prefill,
+  small DFlash2 / MTP drafter projections, DSA lightning-indexer INT8 scoring, or RaBitQ / 1-bit
+  sign shortlist screening overlapped asynchronously with GPU MoE passes): **not tried**.
+  ([first-principles](2027-01-01-nemochonk-first-principles.md#open-questions-and-next-steps))
+- **First-run GPU DPM clock wake after multi-second CPU GGUF load**: under
+  `power_dpm_force_performance_level = auto`, the first short 256-token CLI decode after a `16.6 s`
+  CPU load runs ~6–7% slower (`84.0–87.7` vs `90.09 tok/s` warm); firing a tiny async GPU warmup
+  during final tensor upload could pre-wake GFXCLK/FCLK before token 0: **not tried**.
+  ([first-principles](2027-01-01-nemochonk-first-principles.md#open-questions-and-next-steps))
 - **Kernels reading the file's mapping gave another text.** With `hipHostRegister` of the
   data section, 128 tokens differ from the device copy's, the same in two runs each. Not
   chased, since prefill was 15% slower that way. **Question.**

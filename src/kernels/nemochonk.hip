@@ -1654,6 +1654,23 @@ __device__ __forceinline__ float dg_column_sum(float partial_sum, unsigned cg, u
     return sum;
 }
 
+__device__ __forceinline__ void dg_write_log_header(float *log_t, float decay,
+                                                    const delta_gated_lds &lds)
+{
+    const unsigned tid = threadIdx.x;
+    if (tid == 0U) {
+        log_t[0] = decay;
+        log_t[1] = 0.0f;
+        log_t[2] = 0.0f;
+        log_t[3] = 0.0f;
+    }
+    const float *k_flat = &lds.qk[1][0];
+    log_t[4U + tid] = k_flat[tid];
+    if (tid < delta_dim) {
+        log_t[4U + dg_threads + tid] = k_flat[dg_threads + tid];
+    }
+}
+
 __device__ __forceinline__ void dg_token_gated(const rf_nemochonk_delta_gated_args &a,
                                                const delta_in &in, unsigned h, unsigned cg,
                                                unsigned p, unsigned c, unsigned j, uint32_t t,
@@ -1668,18 +1685,7 @@ __device__ __forceinline__ void dg_token_gated(const rf_nemochonk_delta_gated_ar
             ? (a.log_dst + (static_cast<size_t>(t) * a.heads + h) * RF_NEMOCHONK_DELTA_LOG_STRIDE)
             : nullptr;
     if (log_tok) {
-        const unsigned tid = threadIdx.x;
-        if (tid == 0U) {
-            log_t[0] = decay;
-            log_t[1] = 0.0f;
-            log_t[2] = 0.0f;
-            log_t[3] = 0.0f;
-        }
-        const float *k_flat = &lds.qk[1][0];
-        log_t[4U + tid] = k_flat[tid];
-        if (tid < delta_dim) {
-            log_t[4U + dg_threads + tid] = k_flat[dg_threads + tid];
-        }
+        dg_write_log_header(log_t, decay, lds);
     }
 #pragma unroll
     for (unsigned step = 0; step < delta_steps; step++) {

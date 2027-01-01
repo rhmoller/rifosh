@@ -133,9 +133,9 @@ void launch_bf16(const uint16_t *weights, uint32_t rows, uint32_t k, const float
                                                                       y, y_stride);
         return;
     }
-    constexpr unsigned R = bf16_rows_by_tokens[T];
-    matvec_bf16_tokens_kernel<T, waves_per_group, R>
-        <<<groups_for(rows, waves_per_group * R), threads, 0, stream>>>(weights, rows, k, x,
+    constexpr unsigned r = bf16_rows_by_tokens[T];
+    matvec_bf16_tokens_kernel<T, waves_per_group, r>
+        <<<groups_for(rows, waves_per_group * r), threads, 0, stream>>>(weights, rows, k, x,
                                                                         x_stride, y, y_stride);
 }
 

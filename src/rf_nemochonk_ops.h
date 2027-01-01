@@ -1015,6 +1015,15 @@ enum {
     RF_NEMOCHONK_DELTA_REPLAY_STEPS_MAX = 16,
 };
 
+static inline uint8_t rf_nemochonk_parent_u8(int8_t p)
+{
+#ifdef __cplusplus
+    return static_cast<uint8_t>(p);
+#else
+    return (uint8_t)p;
+#endif
+}
+
 /*
  * Computes a DFS traversal order[0..tokens) of `tree` (valid root-0 topological tree, tokens
  * 1..RF_BATCH_MAX) so linear chains stay in registers across consecutive steps, and sets
@@ -1037,16 +1046,20 @@ static inline void rf_nemochonk_tree_dfs_plan(const struct rf_nemochonk_tree *tr
         const uint8_t u = stack[--sp];
         order_out[n_out++] = u;
         for (uint8_t c = top; c > u; c--) {
-            if (tree->parent[c] == u) {
+            const int8_t pc = tree->parent[c];
+            if (pc >= 0 && rf_nemochonk_parent_u8(pc) == u) {
                 stack[sp++] = c;
             }
         }
     }
     uint32_t mask = 1U;
     for (uint32_t s = 1; s < n_out; s++) {
-        const int par = tree->parent[order_out[s]];
-        if (par >= 0 && par != order_out[s - 1U]) {
-            mask |= 1U << par;
+        const int8_t par = tree->parent[order_out[s]];
+        if (par >= 0) {
+            const uint8_t pu = rf_nemochonk_parent_u8(par);
+            if (pu != order_out[s - 1U]) {
+                mask |= 1U << pu;
+            }
         }
     }
     *write_mask_out = mask;

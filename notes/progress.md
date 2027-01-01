@@ -1112,6 +1112,39 @@ launches a token), is kept in [the entry](2026-12-11-architecture-leftovers.md#4
     prefix trimming on snapshot restore and split-slab NVMe save/load. Exact F16 fallback
     preserved under `llama_rounding || kv_f16`.
     [Entry](2027-01-01-kv-quant-shared-slabs-and-sparse-wmma.md).
+- **NemoChonk Nano first-principles decode & prefill optimizations** (`src/rf_nemochonk_forward.c`,
+  `src/kernels/nemochonk.hip`, `src/kernels/gemm.hip`, `src/kernels/nemochonk_attention.hip`,
+  `src/kernels/nemochonk_sparse.hip`, `src/kernels/ops.hip`, 0 scratch across all 1,335 kernels):
+  - *KV-only MTP prefix ingestion + eager prefill catch-up + fused `dual_rms_norm`*: skips Layer-40
+    `wq`, DSA, MQA, `wo`, and 512-expert `1.6 GiB` MoE on historical `n_wait - 1` waiting tokens
+    (storing only `K`, `V`, and INT8 `idx_k`) and catches MTP up eagerly at the end of
+    `rf_nemochonk_forward_prompt`.
+  - *DFS tree walk, fused `delta_gated`, and deferred deep-node GDP state writes*: walks verify
+    trees in DFS order to keep linear edges in registers, fuses `gate_norm` (`-32` launches/pass,
+    `94` VGPRs), defers depth `>= 2` (`40 MiB/node`) GDP state writes on `nb >= 5` passes to a
+    compact `2,320 B/head` rank-1 log (`28×` smaller), and replays accepted steps `keep >= 3` in a
+    single 32-layer `rf_nemochonk_delta_replay` launch (`93` VGPRs).
+  - *Single-decode / wave-butterfly MXFP4 MoE prefill + 4-WG/WGP 13-bit DSA prefill*: decodes each
+    32-weight MXFP4 block once for both WMMA halves in `moe_gemm_mxfp4_relu2_f16`, replaces `144`
+    strided byte loads in `moe_gemm_down_paired` with `8` coalesced 64-bit loads + in-wave `8×8`
+    byte butterfly transpose, widens `index_score_prefill` to 8 waves (`512 keys/WG`) with K
+    prefetch, replaces 1024-thread `index_select` on long prefill with a 256-thread `32 KiB`
+    (`4` WGs/WGP) 13-bit `float4` radix selector + 10-bit sub-bin refinement, and unifies sparse
+    prefill MQA onto a `25.7 KiB` (`5` WGs/WGP) 4-wave D-split kernel (`dsa_pref_96k`:
+    **`116.86 → 67.22 ms`**, **`1.74×`**).
+  - *`0-ULP` fused `router_latent_q8_0` + wide-batch `ColQ4K` / `col_moe_tail`*: fuses BF16 router
+    + `Q8_0` `latent_down` into one `320`-WG launch (`-29` launches/pass, `28–90` VGPRs) and
+    upgrades `T = 5..8` `ColQ4K` to 1-float/lane 16-col wave-ballot prefetch + 1-barrier LDS
+    `routed_x` staging (after ruling out lossy `3.50-bpw HQ3_A` / `4.50-bpw HQ4_A` on the `4×` MoE
+    latent bottleneck due to MTP draft acceptance sensitivity).
+  - *Measured (`MXFP4_MOE-Q4K` + `mtp-Q4K-imatrix`, quiet GPU)*: `bench_engine` prefill
+    `512/4K/8K/32K` **`1247.5 → 1310.1` (`+5.0%`) / `1498.4 → 1595.3` (`+6.5%`) / `1424.5 →
+    1588.6` (`+11.5%`) / `1355.6 → 1566.9 tok/s` (`+15.6%`)**; plain decode `4K/8K/32K`
+    **`61.5 → 68.8` (`+11.9%`) / `54.1 → 68.9` (`+27.4%`) / `52.0 → 67.0 tok/s` (`+28.8%`)**;
+    Tree-MTP drafted `512/4K/8K/32K` **`208.8 → 224.6` (`+7.6%`) / `148.5 → 240.6` (`+62.0%`) /
+    `122.4 → 230.7` (`+88.5%`) / `115.2 → 225.7 tok/s` (`+95.9%`, `1.96×`)**; CLI `rifosh generate`
+    (`0` bytes diff) greedy C23 quicksort **`78.87 → 90.09 tok/s` (`+14.2%`)** and sampled `[THINK]`
+    **`80.34 → 86.26 tok/s` (`+7.4%`)**. [Entry](2027-01-01-nemochonk-first-principles.md).
 
 ## Next
 

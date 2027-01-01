@@ -564,10 +564,10 @@ static bool gdp_uses_q3a(const struct rf_nemochonk_forward *f, const struct rf_n
 
 static void gdp_launch_delta_gated(struct rf_nemochonk_forward *f,
                                    const struct rf_nemochonk_layer *y, int layer,
-                                   struct sequence *q, struct layer_state *st, uint32_t off,
+                                   struct sequence *q, const struct layer_state *st, uint32_t off,
                                    uint32_t nb)
 {
-    struct scratch *s = &f->s;
+    const struct scratch *s = &f->s;
     const uint32_t channels = RF_NEMOCHONK_SSM_CHANNELS;
     uint32_t write_mask = 0U;
     uint32_t log_mask = 0U;
@@ -1960,8 +1960,8 @@ static void mtp_pick_head(struct rf_nemochonk_forward *f, const struct rf_nemoch
                           const float *tail_resid, uint32_t out_rows, uint32_t draft_off,
                           enum mtp_pick pick)
 {
-    struct sequence *q = f->sq;
-    struct scratch *s = &f->s;
+    const struct sequence *q = f->sq;
+    const struct scratch *s = &f->s;
     float *h_out = f->h_draft + (size_t)draft_off * HIDDEN;
     norm_rows(f, tail_resid, d->head_norm, out_rows, h_out);
     trace(f, "result_norm", -1, h_out, HIDDEN, out_rows);
@@ -2032,8 +2032,8 @@ static void mtp_pass(struct rf_nemochonk_forward *f, const int32_t *tokens, cons
         .w1 = d->hnorm,
         .y1 = s->eh + HIDDEN,
         .tree1 = (tree != nullptr && tree->first > 0) ? tree : nullptr,
-        .y0_stride = 2U * HIDDEN,
-        .y1_stride = 2U * HIDDEN,
+        .y0_stride = (size_t)2U * HIDDEN,
+        .y1_stride = (size_t)2U * HIDDEN,
         .rows = n,
         .n = HIDDEN,
         .eps = f->m->rms_eps,
@@ -2043,8 +2043,10 @@ static void mtp_pass(struct rf_nemochonk_forward *f, const int32_t *tokens, cons
     norm_rows(f, s->resid, y->attn_norm, n, s->x);
 
     const bool want_out = pick != MTP_NO_PICK && out_rows > 0 && out_rows <= n;
-    const uint32_t kv_only_n =
-        (f->o.trace == nullptr && tree == nullptr) ? (want_out ? n - out_rows : n) : 0U;
+    uint32_t kv_only_n = 0U;
+    if (f->o.trace == nullptr && tree == nullptr) {
+        kv_only_n = want_out ? (n - out_rows) : n;
+    }
     if (kv_only_n > 0) {
         f->n = kv_only_n;
         attention_store_kv_only(f, y, s->x, MTP_LAYER);
@@ -3611,6 +3613,26 @@ static bool materialize_delta_target(struct rf_nemochonk_forward *f, struct sequ
     return q->ok;
 }
 
+static bool keep_tree_replay_delta(struct rf_nemochonk_forward *f, struct sequence *q,
+                                   const uint32_t *path, uint32_t keep)
+{
+    const uint32_t target = path[keep - 1U];
+    if (f->n_gdp_layers == 0 || q->delta_log == nullptr ||
+        (q->delta_have_mask & (1U << target)) != 0U) {
+        return true;
+    }
+    uint32_t m = keep - 1U;
+    while (m > 0U && (q->delta_have_mask & (1U << path[m])) == 0U) {
+        m--;
+    }
+    uint8_t steps[RF_NEMOCHONK_DELTA_REPLAY_STEPS_MAX] = {0};
+    const uint32_t n_steps = keep - 1U - m;
+    for (uint32_t k = 0; k < n_steps; k++) {
+        steps[k] = (uint8_t)path[m + 1U + k];
+    }
+    return materialize_delta_target(f, q, path[m], steps, n_steps, target);
+}
+
 bool rf_nemochonk_forward_keep_tree(struct rf_nemochonk_forward *f, const uint32_t *path,
                                     uint32_t keep, uint32_t n)
 {
@@ -3625,21 +3647,8 @@ bool rf_nemochonk_forward_keep_tree(struct rf_nemochonk_forward *f, const uint32
             return false;
         }
     }
-    const uint32_t target = path[keep - 1U];
-    if (f->n_gdp_layers > 0 && q->delta_log != nullptr &&
-        (q->delta_have_mask & (1U << target)) == 0U) {
-        uint32_t m = keep - 1U;
-        while (m > 0U && (q->delta_have_mask & (1U << path[m])) == 0U) {
-            m--;
-        }
-        uint8_t steps[RF_NEMOCHONK_DELTA_REPLAY_STEPS_MAX] = {0};
-        const uint32_t n_steps = keep - 1U - m;
-        for (uint32_t k = 0; k < n_steps; k++) {
-            steps[k] = (uint8_t)path[m + 1U + k];
-        }
-        if (!materialize_delta_target(f, q, path[m], steps, n_steps, target)) {
-            return false;
-        }
+    if (!keep_tree_replay_delta(f, q, path, keep)) {
+        return false;
     }
     const hipMemcpyKind kind = hipMemcpyDeviceToDevice;
     const size_t kv_row = kv_row_bytes(f);

@@ -5033,8 +5033,8 @@ RF_TEST(dual_rms_norm_matches_separate_and_tree_gather)
         .w1 = d_w1,
         .y1 = d_eh + N,
         .tree1 = &tree,
-        .y0_stride = 2U * N,
-        .y1_stride = 2U * N,
+        .y0_stride = (size_t)2U * N,
+        .y1_stride = (size_t)2U * N,
         .rows = ROWS,
         .n = N,
         .eps = eps,
@@ -5046,7 +5046,8 @@ RF_TEST(dual_rms_norm_matches_separate_and_tree_gather)
         download(ref0, d_ref0, (size_t)ROWS * N * sizeof(float)) &&
         download(ref1, d_ref1, (size_t)PAR_ROWS * N * sizeof(float))) {
         for (uint32_t r = 0; r < ROWS; r++) {
-            const uint32_t par = (uint32_t)tree.parent[tree.first + r];
+            const int8_t p = tree.parent[tree.first + r];
+            const uint32_t par = p >= 0 ? (uint32_t)(uint8_t)p : 0U;
             RF_CHECK_MEM_EQ(got_eh + (size_t)r * 2U * N, ref0 + (size_t)r * N, N * sizeof(float));
             RF_CHECK_MEM_EQ(got_eh + (size_t)r * 2U * N + N, ref1 + (size_t)par * N,
                             N * sizeof(float));
@@ -5077,6 +5078,60 @@ RF_TEST(dual_rms_norm_matches_separate_and_tree_gather)
     free(x1);
     free(w0);
     free(x0);
+}
+
+static void verify_delta_replay_tree_nodes(const struct rf_nemochonk_tree *tree, uint32_t toks,
+                                           uint32_t heads, uint32_t layers, uint32_t state,
+                                           uint32_t slot_stride, uint32_t log_floats,
+                                           uint32_t slots, uint32_t from_slot, uint32_t tree_wmask,
+                                           float *d_st_got, const float *d_st_ref,
+                                           const float *d_log, float *st_got, float *st_ref)
+{
+    uint32_t have = tree_wmask;
+    for (uint32_t node = 0; node < toks; node++) {
+        uint32_t chain[RF_BATCH_MAX] = {0};
+        uint32_t len = 0;
+        int32_t cur = (int32_t)node;
+        while (cur >= 0) {
+            chain[len++] = (uint32_t)cur;
+            const int8_t p = tree->parent[cur];
+            cur = p >= 0 ? (int32_t)(uint8_t)p : -1;
+        }
+        uint32_t path[RF_BATCH_MAX] = {0};
+        for (uint32_t i = 0; i < len; i++) {
+            path[i] = chain[len - 1U - i];
+        }
+        if ((have & (1U << node)) == 0U) {
+            uint32_t m = len - 1U;
+            while (m > 0U && (have & (1U << path[m])) == 0U) {
+                m--;
+            }
+            struct rf_nemochonk_delta_replay_args ra = {
+                .state_base = d_st_got,
+                .log_base = d_log,
+                .slot_stride = slot_stride,
+                .layer_log_stride = log_floats,
+                .layer_delta_offs = {0, state},
+                .n_layers = layers,
+                .n_steps = len - 1U - m,
+                .heads = heads,
+                .from_slot = (from_slot + 1U + path[m]) % slots,
+                .to_slot = (from_slot + 1U + node) % slots,
+            };
+            for (uint32_t s = 0; s < ra.n_steps; s++) {
+                ra.step_tokens[s] = (uint8_t)path[m + 1U + s];
+            }
+            RF_CHECK(RF_HIP_CHECK(rf_nemochonk_delta_replay(&ra, nullptr)));
+            have |= 1U << node;
+        }
+        const uint32_t slot_n = (from_slot + 1U + node) % slots;
+        if (download(st_ref, d_st_ref + (size_t)slot_n * slot_stride,
+                     (size_t)slot_stride * sizeof(float)) &&
+            download(st_got, d_st_got + (size_t)slot_n * slot_stride,
+                     (size_t)slot_stride * sizeof(float))) {
+            RF_CHECK_MEM_EQ(st_got, st_ref, (size_t)slot_stride * sizeof(float));
+        }
+    }
 }
 
 RF_TEST(delta_gated_and_replay_match_separate_bit_for_bit)
@@ -5281,50 +5336,9 @@ RF_TEST(delta_gated_and_replay_match_separate_bit_for_bit)
             RF_CHECK_MEM_EQ(out_got, out_ref, (size_t)TOKS * H * V * sizeof(float));
         }
     }
-    uint32_t have = tree_wmask;
-    for (uint32_t node = 0; node < TOKS; node++) {
-        uint32_t chain[RF_BATCH_MAX] = {0};
-        uint32_t len = 0;
-        int32_t cur = (int32_t)node;
-        while (cur >= 0) {
-            chain[len++] = (uint32_t)cur;
-            cur = tree.parent[cur];
-        }
-        uint32_t path[RF_BATCH_MAX] = {0};
-        for (uint32_t i = 0; i < len; i++) {
-            path[i] = chain[len - 1U - i];
-        }
-        if ((have & (1U << node)) == 0U) {
-            uint32_t m = len - 1U;
-            while (m > 0U && (have & (1U << path[m])) == 0U) {
-                m--;
-            }
-            struct rf_nemochonk_delta_replay_args ra = {
-                .state_base = d_st_got,
-                .log_base = d_log,
-                .slot_stride = SLOT_STRIDE,
-                .layer_log_stride = LOG_FLOATS,
-                .layer_delta_offs = {0, STATE},
-                .n_layers = LAYERS,
-                .n_steps = len - 1U - m,
-                .heads = H,
-                .from_slot = (FROM_SLOT + 1U + path[m]) % SLOTS,
-                .to_slot = (FROM_SLOT + 1U + node) % SLOTS,
-            };
-            for (uint32_t s = 0; s < ra.n_steps; s++) {
-                ra.step_tokens[s] = (uint8_t)path[m + 1U + s];
-            }
-            RF_CHECK(RF_HIP_CHECK(rf_nemochonk_delta_replay(&ra, nullptr)));
-            have |= 1U << node;
-        }
-        const uint32_t slot_n = (FROM_SLOT + 1U + node) % SLOTS;
-        if (download(st_ref, d_st_ref + (size_t)slot_n * SLOT_STRIDE,
-                     SLOT_STRIDE * sizeof(float)) &&
-            download(st_got, d_st_got + (size_t)slot_n * SLOT_STRIDE,
-                     SLOT_STRIDE * sizeof(float))) {
-            RF_CHECK_MEM_EQ(st_got, st_ref, SLOT_STRIDE * sizeof(float));
-        }
-    }
+    verify_delta_replay_tree_nodes(&tree, TOKS, H, LAYERS, STATE, SLOT_STRIDE, LOG_FLOATS, SLOTS,
+                                   FROM_SLOT, tree_wmask, d_st_got, d_st_ref, d_log, st_got,
+                                   st_ref);
 
     expect_invalid(rf_nemochonk_delta_gated(nullptr, nullptr));
     expect_invalid(rf_nemochonk_delta_replay(nullptr, nullptr));
@@ -5353,130 +5367,130 @@ RF_TEST(delta_gated_and_replay_match_separate_bit_for_bit)
     free(mixed);
 }
 
+static void check_moe_prefill_fast_latent(uint32_t latent, uint64_t seed)
+{
+    enum : uint32_t {
+        EXPERTS = 5,
+        FF_K = 384,
+        USED = 2,
+        TOKENS = 115,
+        PICKS = TOKENS * USED,
+    };
+    const size_t up_row_bytes = ((size_t)latent / 32U) * 17U;
+    const size_t up_stride = (size_t)FF_K * up_row_bytes;
+    const size_t down_row_bytes = ((size_t)FF_K / 32U) * 17U;
+    const size_t down_stride = (size_t)latent * down_row_bytes;
+    uint8_t *up_h = zalloc((size_t)EXPERTS * up_stride);
+    uint8_t *down_h = zalloc((size_t)EXPERTS * down_stride);
+    uint16_t *lat16_h = zalloc((size_t)TOKENS * latent * sizeof(uint16_t));
+    int32_t *ids_h = zalloc((size_t)PICKS * sizeof(int32_t));
+    uint16_t *y16_got = zalloc((size_t)PICKS * FF_K * sizeof(uint16_t));
+    uint16_t *y16_ref = zalloc((size_t)PICKS * FF_K * sizeof(uint16_t));
+    float *up_f32 = zalloc((size_t)PICKS * FF_K * sizeof(float));
+    float *out_ref = zalloc((size_t)PICKS * latent * sizeof(float));
+    float *out_got = zalloc((size_t)PICKS * latent * sizeof(float));
+
+    for (size_t i = 0; i < (size_t)EXPERTS * up_stride; i++) {
+        up_h[i] = (uint8_t)splitmix64(&seed);
+    }
+    for (size_t b = 0; b < (size_t)EXPERTS * up_stride; b += 17U) {
+        up_h[b] = (uint8_t)(122U + (up_h[b] % 8U));
+    }
+    for (size_t i = 0; i < (size_t)EXPERTS * down_stride; i++) {
+        down_h[i] = (uint8_t)splitmix64(&seed);
+    }
+    for (size_t b = 0; b < (size_t)EXPERTS * down_stride; b += 17U) {
+        down_h[b] = (uint8_t)(122U + (down_h[b] % 8U));
+    }
+    for (size_t i = 0; i < (size_t)TOKENS * latent; i++) {
+        lat16_h[i] = rf_float_to_half(random_float(&seed, 1.2f));
+    }
+    const uint32_t target_counts[EXPERTS] = {0, 11, 32, 79, 108};
+    uint32_t idx = 0;
+    for (uint32_t e = 0; e < EXPERTS; e++) {
+        for (uint32_t c = 0; c < target_counts[e]; c++) {
+            ids_h[idx++] = (int32_t)e;
+        }
+    }
+    for (uint32_t i = PICKS - 1U; i > 0U; i--) {
+        const uint32_t j = (uint32_t)(splitmix64(&seed) % (i + 1U));
+        const int32_t tmp = ids_h[i];
+        ids_h[i] = ids_h[j];
+        ids_h[j] = tmp;
+    }
+
+    uint8_t *d_up = upload(up_h, (size_t)EXPERTS * up_stride);
+    uint8_t *d_down_raw = upload(down_h, (size_t)EXPERTS * down_stride);
+    uint8_t *d_down_paired = upload(nullptr, (size_t)EXPERTS * down_stride);
+    uint16_t *d_lat16 = upload(lat16_h, (size_t)TOKENS * latent * sizeof(uint16_t));
+    int32_t *d_ids = upload(ids_h, (size_t)PICKS * sizeof(int32_t));
+    struct rf_moe_sorted *d_sorted = upload(nullptr, sizeof(struct rf_moe_sorted));
+    float *d_up_f32 = upload(nullptr, (size_t)PICKS * FF_K * sizeof(float));
+    uint16_t *d_y16_ref = upload(nullptr, (size_t)PICKS * FF_K * sizeof(uint16_t));
+    uint16_t *d_y16_got = upload(nullptr, (size_t)PICKS * FF_K * sizeof(uint16_t));
+    float *d_out_ref = upload(nullptr, (size_t)PICKS * latent * sizeof(float));
+    float *d_out_got = upload(nullptr, (size_t)PICKS * latent * sizeof(float));
+
+    const float clamp = 7.0f;
+    if (RF_CHECK(RF_HIP_CHECK(rf_nemochonk_mxfp4_pair_repack(d_down_raw, d_down_paired, EXPERTS,
+                                                             latent, FF_K, nullptr))) &&
+        RF_CHECK(RF_HIP_CHECK(rf_moe_sort(d_ids, PICKS, EXPERTS, d_sorted, nullptr))) &&
+        RF_CHECK(RF_HIP_CHECK(rf_moe_gemm_mxfp4(d_up, up_stride, FF_K, latent, d_sorted, PICKS,
+                                                USED, d_lat16, d_up_f32, nullptr))) &&
+        RF_CHECK(RF_HIP_CHECK(rf_nemochonk_relu2(d_up_f32, PICKS * FF_K, clamp, nullptr))) &&
+        RF_CHECK(RF_HIP_CHECK(rf_to_f16(d_up_f32, FF_K, PICKS, FF_K, d_y16_ref, FF_K, nullptr))) &&
+        RF_CHECK(
+            RF_HIP_CHECK(rf_moe_gemm_mxfp4_relu2_f16(d_up, up_stride, FF_K, latent, d_sorted, PICKS,
+                                                     USED, d_lat16, clamp, d_y16_got, nullptr))) &&
+        RF_CHECK(RF_HIP_CHECK(rf_moe_gemm_mxfp4(d_down_raw, down_stride, latent, FF_K, d_sorted,
+                                                PICKS, 1, d_y16_got, d_out_ref, nullptr))) &&
+        RF_CHECK(RF_HIP_CHECK(rf_moe_gemm_mxfp4_paired(d_down_paired, down_stride, latent, FF_K,
+                                                       d_sorted, PICKS, d_y16_got, d_out_got,
+                                                       nullptr))) &&
+        download(y16_ref, d_y16_ref, (size_t)PICKS * FF_K * sizeof(uint16_t)) &&
+        download(y16_got, d_y16_got, (size_t)PICKS * FF_K * sizeof(uint16_t)) &&
+        download(out_ref, d_out_ref, (size_t)PICKS * latent * sizeof(float)) &&
+        download(out_got, d_out_got, (size_t)PICKS * latent * sizeof(float))) {
+        size_t bad_u16 = 0;
+        for (size_t i = 0; i < (size_t)PICKS * FF_K; i++) {
+            const int diff = (int)y16_got[i] - (int)y16_ref[i];
+            if (diff < -1 || diff > 1) {
+                bad_u16++;
+            }
+        }
+        RF_CHECK_UINT_EQ(bad_u16, 0);
+        RF_CHECK_MEM_EQ(out_got, out_ref, (size_t)PICKS * latent * sizeof(float));
+    }
+
+    release(d_out_got);
+    release(d_out_ref);
+    release(d_y16_got);
+    release(d_y16_ref);
+    release(d_up_f32);
+    release(d_sorted);
+    release(d_ids);
+    release(d_lat16);
+    release(d_down_paired);
+    release(d_down_raw);
+    release(d_up);
+    free(out_got);
+    free(out_ref);
+    free(up_f32);
+    free(y16_ref);
+    free(y16_got);
+    free(ids_h);
+    free(lat16_h);
+    free(down_h);
+    free(up_h);
+}
+
 RF_TEST(moe_prefill_fast_matches_reference_bit_for_bit)
 {
     require_gpu();
     /* Test both the 256-row-aligned 8x8 byte-transposed fast path (512) and the ragged fallback
      * path (384 = 256 + 128) bit-for-bit against rf_moe_gemm_mxfp4. */
-    const uint32_t latents[] = {512, 384};
-    for (size_t li = 0; li < sizeof latents / sizeof latents[0]; li++) {
-        const uint32_t latent = latents[li];
-        enum : uint32_t {
-            EXPERTS = 5,
-            FF_K = 384,
-            USED = 2,
-            TOKENS = 115,
-            PICKS = TOKENS * USED,
-        };
-        const size_t up_row_bytes = ((size_t)latent / 32U) * 17U;
-        const size_t up_stride = (size_t)FF_K * up_row_bytes;
-        const size_t down_row_bytes = (FF_K / 32U) * 17U;
-        const size_t down_stride = (size_t)latent * down_row_bytes;
-        uint8_t *up_h = zalloc((size_t)EXPERTS * up_stride);
-        uint8_t *down_h = zalloc((size_t)EXPERTS * down_stride);
-        uint16_t *lat16_h = zalloc((size_t)TOKENS * latent * sizeof(uint16_t));
-        int32_t *ids_h = zalloc((size_t)PICKS * sizeof(int32_t));
-        uint16_t *y16_got = zalloc((size_t)PICKS * FF_K * sizeof(uint16_t));
-        uint16_t *y16_ref = zalloc((size_t)PICKS * FF_K * sizeof(uint16_t));
-        float *up_f32 = zalloc((size_t)PICKS * FF_K * sizeof(float));
-        float *out_ref = zalloc((size_t)PICKS * latent * sizeof(float));
-        float *out_got = zalloc((size_t)PICKS * latent * sizeof(float));
-
-        uint64_t seed = 40401 + li;
-        for (size_t i = 0; i < (size_t)EXPERTS * up_stride; i++) {
-            up_h[i] = (uint8_t)splitmix64(&seed);
-        }
-        for (size_t b = 0; b < (size_t)EXPERTS * up_stride; b += 17U) {
-            up_h[b] = (uint8_t)(122U + (up_h[b] % 8U));
-        }
-        for (size_t i = 0; i < (size_t)EXPERTS * down_stride; i++) {
-            down_h[i] = (uint8_t)splitmix64(&seed);
-        }
-        for (size_t b = 0; b < (size_t)EXPERTS * down_stride; b += 17U) {
-            down_h[b] = (uint8_t)(122U + (down_h[b] % 8U));
-        }
-        for (size_t i = 0; i < (size_t)TOKENS * latent; i++) {
-            lat16_h[i] = rf_float_to_half(random_float(&seed, 1.2f));
-        }
-        const uint32_t target_counts[EXPERTS] = {0, 11, 32, 79, 108};
-        uint32_t idx = 0;
-        for (uint32_t e = 0; e < EXPERTS; e++) {
-            for (uint32_t c = 0; c < target_counts[e]; c++) {
-                ids_h[idx++] = (int32_t)e;
-            }
-        }
-        for (uint32_t i = PICKS - 1U; i > 0U; i--) {
-            const uint32_t j = (uint32_t)(splitmix64(&seed) % (i + 1U));
-            const int32_t tmp = ids_h[i];
-            ids_h[i] = ids_h[j];
-            ids_h[j] = tmp;
-        }
-
-        uint8_t *d_up = upload(up_h, (size_t)EXPERTS * up_stride);
-        uint8_t *d_down_raw = upload(down_h, (size_t)EXPERTS * down_stride);
-        uint8_t *d_down_paired = upload(nullptr, (size_t)EXPERTS * down_stride);
-        uint16_t *d_lat16 = upload(lat16_h, (size_t)TOKENS * latent * sizeof(uint16_t));
-        int32_t *d_ids = upload(ids_h, (size_t)PICKS * sizeof(int32_t));
-        struct rf_moe_sorted *d_sorted = upload(nullptr, sizeof(struct rf_moe_sorted));
-        float *d_up_f32 = upload(nullptr, (size_t)PICKS * FF_K * sizeof(float));
-        uint16_t *d_y16_ref = upload(nullptr, (size_t)PICKS * FF_K * sizeof(uint16_t));
-        uint16_t *d_y16_got = upload(nullptr, (size_t)PICKS * FF_K * sizeof(uint16_t));
-        float *d_out_ref = upload(nullptr, (size_t)PICKS * latent * sizeof(float));
-        float *d_out_got = upload(nullptr, (size_t)PICKS * latent * sizeof(float));
-
-        const float clamp = 7.0f;
-        if (RF_CHECK(RF_HIP_CHECK(rf_nemochonk_mxfp4_pair_repack(d_down_raw, d_down_paired, EXPERTS,
-                                                                 latent, FF_K, nullptr))) &&
-            RF_CHECK(RF_HIP_CHECK(rf_moe_sort(d_ids, PICKS, EXPERTS, d_sorted, nullptr))) &&
-            RF_CHECK(RF_HIP_CHECK(rf_moe_gemm_mxfp4(d_up, up_stride, FF_K, latent, d_sorted, PICKS,
-                                                    USED, d_lat16, d_up_f32, nullptr))) &&
-            RF_CHECK(RF_HIP_CHECK(rf_nemochonk_relu2(d_up_f32, PICKS * FF_K, clamp, nullptr))) &&
-            RF_CHECK(
-                RF_HIP_CHECK(rf_to_f16(d_up_f32, FF_K, PICKS, FF_K, d_y16_ref, FF_K, nullptr))) &&
-            RF_CHECK(RF_HIP_CHECK(rf_moe_gemm_mxfp4_relu2_f16(d_up, up_stride, FF_K, latent,
-                                                              d_sorted, PICKS, USED, d_lat16, clamp,
-                                                              d_y16_got, nullptr))) &&
-            RF_CHECK(RF_HIP_CHECK(rf_moe_gemm_mxfp4(d_down_raw, down_stride, latent, FF_K, d_sorted,
-                                                    PICKS, 1, d_y16_got, d_out_ref, nullptr))) &&
-            RF_CHECK(RF_HIP_CHECK(rf_moe_gemm_mxfp4_paired(d_down_paired, down_stride, latent, FF_K,
-                                                           d_sorted, PICKS, d_y16_got, d_out_got,
-                                                           nullptr))) &&
-            download(y16_ref, d_y16_ref, (size_t)PICKS * FF_K * sizeof(uint16_t)) &&
-            download(y16_got, d_y16_got, (size_t)PICKS * FF_K * sizeof(uint16_t)) &&
-            download(out_ref, d_out_ref, (size_t)PICKS * latent * sizeof(float)) &&
-            download(out_got, d_out_got, (size_t)PICKS * latent * sizeof(float))) {
-            size_t bad_u16 = 0;
-            for (size_t i = 0; i < (size_t)PICKS * FF_K; i++) {
-                const int diff = (int)y16_got[i] - (int)y16_ref[i];
-                if (diff < -1 || diff > 1) {
-                    bad_u16++;
-                }
-            }
-            RF_CHECK_UINT_EQ(bad_u16, 0);
-            RF_CHECK_MEM_EQ(out_got, out_ref, (size_t)PICKS * latent * sizeof(float));
-        }
-
-        release(d_out_got);
-        release(d_out_ref);
-        release(d_y16_got);
-        release(d_y16_ref);
-        release(d_up_f32);
-        release(d_sorted);
-        release(d_ids);
-        release(d_lat16);
-        release(d_down_paired);
-        release(d_down_raw);
-        release(d_up);
-        free(out_got);
-        free(out_ref);
-        free(up_f32);
-        free(y16_ref);
-        free(y16_got);
-        free(ids_h);
-        free(lat16_h);
-        free(down_h);
-        free(up_h);
-    }
+    check_moe_prefill_fast_latent(512, 40401);
+    check_moe_prefill_fast_latent(384, 40402);
 }
 
 /* Exercises 512-key-tile 8-wave indexer_score_prefill (including heads > 4 overflow) and 256-thread
@@ -5493,8 +5507,8 @@ RF_TEST(dsa_prefill_long_select_and_overflow_heads_match_reference)
         LONG_N = 36003,
         LONG_TOPK = 2048,
     };
-    const size_t n_keys = POSITIONS + TOKENS - 1;
-    const size_t odd_stride = n_keys + 3; /* odd stride -> unaligned float4 starts on odd tokens */
+    const size_t n_keys = (size_t)POSITIONS + TOKENS - 1U;
+    const size_t odd_stride = n_keys + 3U; /* odd stride -> unaligned float4 starts on odd tokens */
     uint64_t seed = 51501;
     float *q_idx = zalloc((size_t)TOKENS * HEADS_OVER * IDX_DIM * sizeof(float));
     float *w_idx = zalloc((size_t)TOKENS * HEADS_OVER * sizeof(float));
@@ -5670,9 +5684,9 @@ RF_TEST(router_latent_q8_0_and_col_moe_tail_are_bit_exact)
         .k = K,
         .tokens = 5,
     };
-    RF_REQUIRE(RF_HIP_CHECK(hipMemset(d_ly_got, 0, 5u * LAT_STRIDE * sizeof(float))));
+    RF_REQUIRE(RF_HIP_CHECK(hipMemset(d_ly_got, 0, (size_t)5U * LAT_STRIDE * sizeof(float))));
     RF_REQUIRE(RF_HIP_CHECK(rf_nemochonk_router_latent_q8_0(&lat_only, nullptr)));
-    RF_CHECK(same_bytes(d_ly_got, d_ly_ref, 5u * LAT_STRIDE * sizeof(float)));
+    RF_CHECK(same_bytes(d_ly_got, d_ly_ref, (size_t)5U * LAT_STRIDE * sizeof(float)));
 
     expect_invalid(rf_nemochonk_router_latent_q8_0(nullptr, nullptr));
     struct rf_nemochonk_router_latent_q8_args bad = lat_only;
@@ -5682,7 +5696,7 @@ RF_TEST(router_latent_q8_0_and_col_moe_tail_are_bit_exact)
     bad.k = 48; /* not multiple of 32 */
     expect_invalid(rf_nemochonk_router_latent_q8_0(&bad, nullptr));
 
-    /* Verify partial-wave col_q4k_partial_kernel (TAIL_ROWS = 100) and multi-tile LDS R=2
+    /* Verify partial-wave col_q4k_partial_kernel (TAIL_ROWS = 100) and multi-tile LDS
      * col_moe_tail_kernel (TAIL_LAT_K = 1024 > 768) across T = 1, 2, 5, 8. */
     uint8_t *d_down_q4 = random_q4_k(TAIL_ROWS, DOWN_K, 63010);
     uint8_t *d_tail_lat = random_q8_0(TAIL_ROWS, TAIL_LAT_K, 63011);
@@ -5692,16 +5706,16 @@ RF_TEST(router_latent_q8_0_and_col_moe_tail_are_bit_exact)
     RF_REQUIRE(RF_HIP_CHECK(
         rf_nemochonk_col_q4k_build(d_down_q4, TAIL_ROWS, DOWN_K, d_col_buf, &col_q4, nullptr)));
 
-    float *h_sh = zalloc(8u * DOWN_K * sizeof(float));
-    for (size_t i = 0; i < 8u * DOWN_K; i++) {
+    float *h_sh = zalloc((size_t)8U * DOWN_K * sizeof(float));
+    for (size_t i = 0; i < (size_t)8U * DOWN_K; i++) {
         const float r = random_float(&seed, 1.0f);
         h_sh[i] = r > 0.3f ? r * r : 0.0f;
     }
-    float *d_sh = upload(h_sh, 8u * DOWN_K * sizeof(float));
+    float *d_sh = upload(h_sh, (size_t)8U * DOWN_K * sizeof(float));
     free(h_sh);
-    float *d_rt = random_device(8u * TAIL_LAT_K, 63012, 1.0f);
-    float *d_tail_t1 = upload(nullptr, 8u * TAIL_ROWS * sizeof(float));
-    float *d_tail_b = upload(nullptr, 8u * TAIL_ROWS * sizeof(float));
+    float *d_rt = random_device((size_t)8U * TAIL_LAT_K, 63012, 1.0f);
+    float *d_tail_t1 = upload(nullptr, (size_t)8U * TAIL_ROWS * sizeof(float));
+    float *d_tail_b = upload(nullptr, (size_t)8U * TAIL_ROWS * sizeof(float));
     for (uint32_t t = 0; t < 8u; t++) {
         const struct rf_nemochonk_col_q4k_moe_tail_args t1 = {
             .down = &col_q4,

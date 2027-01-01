@@ -260,6 +260,76 @@ __device__ __forceinline__ float reduce8(float acc)
     return acc;
 }
 
+template <unsigned T>
+__device__ __forceinline__ void
+col_moe_tail_lat_direct(const uint8_t *__restrict__ wr, const float *__restrict__ routed_x,
+                        uint32_t blocks, uint32_t latent_k, unsigned sub, float (&lat_acc)[T])
+{
+    for (uint32_t b = 0U; b < blocks; b++) {
+        const uint8_t *blk = wr + static_cast<size_t>(b) * q8_bytes;
+        const float d = half_bits_to_float(*reinterpret_cast<const uint16_t *>(blk));
+        const auto *qs =
+            reinterpret_cast<const uint16_t *>(blk + 2U + static_cast<size_t>(4) * sub);
+        const uint16_t q01 = qs[0];
+        const uint16_t q23 = qs[1];
+        const auto w0 = static_cast<float>(static_cast<int8_t>(q01 & 0xFFU));
+        const auto w1 = static_cast<float>(static_cast<int8_t>(q01 >> 8));
+        const auto w2 = static_cast<float>(static_cast<int8_t>(q23 & 0xFFU));
+        const auto w3 = static_cast<float>(static_cast<int8_t>(q23 >> 8));
+        const size_t e = static_cast<size_t>(b) * q8_block + static_cast<size_t>(4) * sub;
+#pragma unroll
+        for (unsigned t = 0U; t < T; t++) {
+            const float4 xv =
+                *reinterpret_cast<const float4 *>(routed_x + static_cast<size_t>(t) * latent_k + e);
+            lat_acc[t] += d * (w0 * xv.x + w1 * xv.y + w2 * xv.z + w3 * xv.w);
+        }
+    }
+}
+
+template <unsigned T>
+__device__ __forceinline__ void
+col_moe_tail_lat_staged(const uint8_t *__restrict__ wr, const float *__restrict__ routed_x,
+                        uint32_t blocks, uint32_t latent_k, bool in_rows, unsigned sub,
+                        float4 (&rx_s)[T][rx_tile_blocks * 8U], float (&lat_acc)[T])
+{
+    for (uint32_t b0 = 0U; b0 < blocks; b0 += rx_tile_blocks) {
+        if (b0 > 0U) {
+            __syncthreads();
+        }
+        const uint32_t nb = (blocks - b0) < rx_tile_blocks ? (blocks - b0) : rx_tile_blocks;
+        const uint32_t n_f4 = nb * 8U;
+        if (threadIdx.x < n_f4) {
+            const size_t b_off = static_cast<size_t>(b0) * q8_block;
+#pragma unroll
+            for (unsigned t = 0U; t < T; t++) {
+                rx_s[t][threadIdx.x] = reinterpret_cast<const float4 *>(
+                    routed_x + static_cast<size_t>(t) * latent_k + b_off)[threadIdx.x];
+            }
+        }
+        __syncthreads();
+
+        if (in_rows) {
+            for (uint32_t bi = 0U; bi < nb; bi++) {
+                const uint8_t *blk = wr + static_cast<size_t>(b0 + bi) * q8_bytes;
+                const float d = half_bits_to_float(*reinterpret_cast<const uint16_t *>(blk));
+                const auto *qs =
+                    reinterpret_cast<const uint16_t *>(blk + 2U + static_cast<size_t>(4) * sub);
+                const uint16_t q01 = qs[0];
+                const uint16_t q23 = qs[1];
+                const auto w0 = static_cast<float>(static_cast<int8_t>(q01 & 0xFFU));
+                const auto w1 = static_cast<float>(static_cast<int8_t>(q01 >> 8));
+                const auto w2 = static_cast<float>(static_cast<int8_t>(q23 & 0xFFU));
+                const auto w3 = static_cast<float>(static_cast<int8_t>(q23 >> 8));
+#pragma unroll
+                for (unsigned t = 0U; t < T; t++) {
+                    const float4 xv = rx_s[t][bi * 8U + sub];
+                    lat_acc[t] += d * (w0 * xv.x + w1 * xv.y + w2 * xv.z + w3 * xv.w);
+                }
+            }
+        }
+    }
+}
+
 // Fuses the Slots-slot reduction of down_shexp's sparse partial sums with Q8_0 latent_up *
 // routed_x and optional hc_write directly into streams (or out for MTP). Uses zero-barrier L1 TCP
 // reads for T <= 4 (routed_x <= 12 KiB) and 32-row LDS broadcast (1 barrier for latent_k = 768)
@@ -285,62 +355,9 @@ __global__ __launch_bounds__(reduce_threads) void col_moe_tail_kernel(
 
     float lat_acc[T] = {};
     if constexpr (!stage_lds) {
-        for (uint32_t b = 0U; b < blocks; b++) {
-            const uint8_t *blk = wr + static_cast<size_t>(b) * q8_bytes;
-            const float d = half_bits_to_float(*reinterpret_cast<const uint16_t *>(blk));
-            const auto *qs =
-                reinterpret_cast<const uint16_t *>(blk + 2U + static_cast<size_t>(4) * sub);
-            const uint16_t q01 = qs[0];
-            const uint16_t q23 = qs[1];
-            const auto w0 = static_cast<float>(static_cast<int8_t>(q01 & 0xFFU));
-            const auto w1 = static_cast<float>(static_cast<int8_t>(q01 >> 8));
-            const auto w2 = static_cast<float>(static_cast<int8_t>(q23 & 0xFFU));
-            const auto w3 = static_cast<float>(static_cast<int8_t>(q23 >> 8));
-            const size_t e = static_cast<size_t>(b) * q8_block + static_cast<size_t>(4) * sub;
-#pragma unroll
-            for (unsigned t = 0U; t < T; t++) {
-                const float4 xv = *reinterpret_cast<const float4 *>(
-                    routed_x + static_cast<size_t>(t) * latent_k + e);
-                lat_acc[t] += d * (w0 * xv.x + w1 * xv.y + w2 * xv.z + w3 * xv.w);
-            }
-        }
+        col_moe_tail_lat_direct<T>(wr, routed_x, blocks, latent_k, sub, lat_acc);
     } else {
-        for (uint32_t b0 = 0U; b0 < blocks; b0 += rx_tile_blocks) {
-            if (b0 > 0U) {
-                __syncthreads();
-            }
-            const uint32_t nb = (blocks - b0) < rx_tile_blocks ? (blocks - b0) : rx_tile_blocks;
-            const uint32_t n_f4 = nb * 8U;
-            if (threadIdx.x < n_f4) {
-#pragma unroll
-                for (unsigned t = 0U; t < T; t++) {
-                    rx_s[t][threadIdx.x] = reinterpret_cast<const float4 *>(
-                        routed_x + static_cast<size_t>(t) * latent_k + b0 * q8_block)[threadIdx.x];
-                }
-            }
-            __syncthreads();
-
-            if (row < rows) {
-                for (uint32_t bi = 0U; bi < nb; bi++) {
-                    const uint32_t b = b0 + bi;
-                    const uint8_t *blk = wr + static_cast<size_t>(b) * q8_bytes;
-                    const float d = half_bits_to_float(*reinterpret_cast<const uint16_t *>(blk));
-                    const auto *qs =
-                        reinterpret_cast<const uint16_t *>(blk + 2U + static_cast<size_t>(4) * sub);
-                    const uint16_t q01 = qs[0];
-                    const uint16_t q23 = qs[1];
-                    const auto w0 = static_cast<float>(static_cast<int8_t>(q01 & 0xFFU));
-                    const auto w1 = static_cast<float>(static_cast<int8_t>(q01 >> 8));
-                    const auto w2 = static_cast<float>(static_cast<int8_t>(q23 & 0xFFU));
-                    const auto w3 = static_cast<float>(static_cast<int8_t>(q23 >> 8));
-#pragma unroll
-                    for (unsigned t = 0U; t < T; t++) {
-                        const float4 xv = rx_s[t][bi * 8U + sub];
-                        lat_acc[t] += d * (w0 * xv.x + w1 * xv.y + w2 * xv.z + w3 * xv.w);
-                    }
-                }
-            }
-        }
+        col_moe_tail_lat_staged<T>(wr, routed_x, blocks, latent_k, row < rows, sub, rx_s, lat_acc);
     }
 
     if (row < rows) {
@@ -524,6 +541,98 @@ col4_apply_subblock(uint32_t sub, const uint32_t (&s0)[4], const uint32_t (&s1)[
     }
 }
 
+template <unsigned T>
+__device__ __forceinline__ void
+col4_accum_16_ballot(const uint8_t *__restrict__ qs, size_t half_n, uint32_t safe_r0_half,
+                     uint32_t c_half, uint32_t hmask, unsigned col_base, const float (&xl)[T],
+                     float (&dot)[T][col_rows_per_thread])
+{
+    uint32_t w[16];
+#pragma unroll
+    for (unsigned i = 0U; i < 16U; i++) {
+        w[i] = ((hmask >> i) & 1U) != 0U
+                   ? *reinterpret_cast<const uint16_t *>(
+                         qs + static_cast<size_t>(c_half + i) * half_n + safe_r0_half)
+                   : 0U;
+    }
+#pragma unroll
+    for (unsigned i = 0U; i < 16U; i++) {
+        if (((hmask >> i) & 1U) != 0U) {
+            col4_fma_one<T>(w[i], xl, col_base + i, dot);
+        }
+    }
+}
+
+template <unsigned T>
+__device__ __forceinline__ void
+col4_subblock_wide(const uint8_t *__restrict__ qs, size_t half_n, uint32_t safe_r0_half,
+                   const float *__restrict__ x, uint32_t k, uint32_t c0, unsigned lane,
+                   uint32_t sub, const uint32_t (&s0)[4], const uint32_t (&s1)[4],
+                   const uint32_t (&s2)[4], const float (&d_r)[4], const float (&dmin_r)[4],
+                   float (&acc)[T][col_rows_per_thread])
+{
+    float xl[T];
+    bool lane_nz = false;
+#pragma unroll
+    for (unsigned t = 0U; t < T; t++) {
+        xl[t] = x[static_cast<size_t>(t) * k + c0 + lane];
+        lane_nz |= (xl[t] != 0.0f);
+    }
+    const uint32_t mask = static_cast<uint32_t>(__builtin_amdgcn_ballot_w32(lane_nz));
+    if (mask == 0U) {
+        return;
+    }
+
+    float xsum[T];
+#pragma unroll
+    for (unsigned t = 0U; t < T; t++) {
+        const float p1 = xl[t] + __shfl_xor(xl[t], 1, 32);
+        const float qsum = p1 + __shfl_xor(p1, 2, 32);
+        const auto rd = [&](int src) {
+            return __int_as_float(__builtin_amdgcn_readlane(__float_as_int(qsum), src));
+        };
+        const float h0 = (((0.0f + rd(0)) + rd(4)) + rd(8)) + rd(12);
+        const float h1 = (((0.0f + rd(16)) + rd(20)) + rd(24)) + rd(28);
+        xsum[t] = h0 + h1;
+    }
+
+    float dot[T][col_rows_per_thread] = {};
+#pragma nounroll
+    for (unsigned half = 0U; half < 2U; half++) {
+        const uint32_t hmask = (mask >> (16U * half)) & 0xFFFFU;
+        if (hmask != 0U) {
+            col4_accum_16_ballot<T>(qs, half_n, safe_r0_half, c0 + 16U * half, hmask, 16U * half,
+                                    xl, dot);
+        }
+    }
+    col4_apply_subblock<T>(sub, s0, s1, s2, d_r, dmin_r, dot, xsum, acc);
+}
+
+template <unsigned T>
+__device__ __forceinline__ void
+col4_subblock_narrow(const uint8_t *__restrict__ qs, size_t half_n, uint32_t safe_r0_half,
+                     const float *__restrict__ x, uint32_t k, uint32_t c0, uint32_t sub,
+                     const uint32_t (&s0)[4], const uint32_t (&s1)[4], const uint32_t (&s2)[4],
+                     const float (&d_r)[4], const float (&dmin_r)[4],
+                     float (&acc)[T][col_rows_per_thread])
+{
+    float dot[T][col_rows_per_thread] = {};
+    float xsum[T] = {};
+    float xv0[16][T];
+    const unsigned n0 = load_x16_mask_sum<T>(x, k, c0, xv0, xsum);
+    if (n0 != 0U) {
+        col4_accum_16<T>(qs, half_n, safe_r0_half, c0, n0, xv0, dot);
+    }
+    float xv1[16][T];
+    const unsigned n1 = load_x16_mask_sum<T>(x, k, c0 + 16U, xv1, xsum);
+    if (n1 != 0U) {
+        col4_accum_16<T>(qs, half_n, safe_r0_half, c0 + 16U, n1, xv1, dot);
+    }
+    if ((n0 | n1) != 0U) {
+        col4_apply_subblock<T>(sub, s0, s1, s2, d_r, dmin_r, dot, xsum, acc);
+    }
+}
+
 // Block (b, slot): rows [256 * b, +256) of slot `slot`'s partial sums across super-blocks
 // sb = slot, slot + 16, ... For T <= 4 uses direct float4 register prefetch (16 loads in flight,
 // pure FMA); for T = 5..8 uses 1-float/lane wave-ballot + 16-col unrolled prefetch (upgrading
@@ -541,10 +650,8 @@ __global__ __launch_bounds__(col_threads) void col_q4k_partial_kernel(
         return;
     }
     const uint32_t r0 = wave_r0 + lane * col_rows_per_thread;
-    if constexpr (T <= 4U) {
-        if (r0 >= rows) {
-            return;
-        }
+    if (T <= 4U && r0 >= rows) {
+        return;
     }
     const uint32_t safe_r0 = r0 < rows ? r0 : wave_r0;
     const size_t n = rows;
@@ -575,72 +682,11 @@ __global__ __launch_bounds__(col_threads) void col_q4k_partial_kernel(
         for (uint32_t sub = 0; sub < 8U; sub++) {
             const uint32_t c0 = col_sb + sub * 32U;
             if constexpr (T <= 4U) {
-                float dot[T][col_rows_per_thread] = {};
-                float xsum[T] = {};
-                float xv0[16][T];
-                const unsigned n0 = load_x16_mask_sum<T>(x, k, c0, xv0, xsum);
-                if (n0 != 0U) {
-                    col4_accum_16<T>(qs, half_n, safe_r0_half, c0, n0, xv0, dot);
-                }
-                float xv1[16][T];
-                const unsigned n1 = load_x16_mask_sum<T>(x, k, c0 + 16U, xv1, xsum);
-                if (n1 != 0U) {
-                    col4_accum_16<T>(qs, half_n, safe_r0_half, c0 + 16U, n1, xv1, dot);
-                }
-                if ((n0 | n1) != 0U) {
-                    col4_apply_subblock<T>(sub, s0, s1, s2, d_r, dmin_r, dot, xsum, acc);
-                }
+                col4_subblock_narrow<T>(qs, half_n, safe_r0_half, x, k, c0, sub, s0, s1, s2, d_r,
+                                        dmin_r, acc);
             } else {
-                float xl[T];
-                bool lane_nz = false;
-#pragma unroll
-                for (unsigned t = 0U; t < T; t++) {
-                    xl[t] = x[static_cast<size_t>(t) * k + c0 + lane];
-                    lane_nz |= (xl[t] != 0.0f);
-                }
-                const uint32_t mask = static_cast<uint32_t>(__builtin_amdgcn_ballot_w32(lane_nz));
-                if (mask == 0U) {
-                    continue;
-                }
-
-                float xsum[T];
-#pragma unroll
-                for (unsigned t = 0U; t < T; t++) {
-                    const float p1 = xl[t] + __shfl_xor(xl[t], 1, 32);
-                    const float qsum = p1 + __shfl_xor(p1, 2, 32);
-                    const auto rd = [&](int src) {
-                        return __int_as_float(__builtin_amdgcn_readlane(__float_as_int(qsum), src));
-                    };
-                    const float h0 = (((0.0f + rd(0)) + rd(4)) + rd(8)) + rd(12);
-                    const float h1 = (((0.0f + rd(16)) + rd(20)) + rd(24)) + rd(28);
-                    xsum[t] = h0 + h1;
-                }
-
-                float dot[T][col_rows_per_thread] = {};
-#pragma nounroll
-                for (unsigned half = 0U; half < 2U; half++) {
-                    const uint32_t hmask = (mask >> (16U * half)) & 0xFFFFU;
-                    if (hmask == 0U) {
-                        continue;
-                    }
-                    const uint32_t c_half = c0 + 16U * half;
-                    uint32_t w[16];
-#pragma unroll
-                    for (unsigned i = 0U; i < 16U; i++) {
-                        w[i] =
-                            ((hmask >> i) & 1U) != 0U
-                                ? *reinterpret_cast<const uint16_t *>(
-                                      qs + static_cast<size_t>(c_half + i) * half_n + safe_r0_half)
-                                : 0U;
-                    }
-#pragma unroll
-                    for (unsigned i = 0U; i < 16U; i++) {
-                        if (((hmask >> i) & 1U) != 0U) {
-                            col4_fma_one<T>(w[i], xl, 16U * half + i, dot);
-                        }
-                    }
-                }
-                col4_apply_subblock<T>(sub, s0, s1, s2, d_r, dmin_r, dot, xsum, acc);
+                col4_subblock_wide<T>(qs, half_n, safe_r0_half, x, k, c0, lane, sub, s0, s1, s2,
+                                      d_r, dmin_r, acc);
             }
         }
     }

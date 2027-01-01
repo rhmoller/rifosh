@@ -1238,6 +1238,42 @@ __global__ __launch_bounds__(threads) void moe_gemm_down_paired_kernel(const uin
     }
 }
 
+template <unsigned Groups>
+__device__ __forceinline__ void moe_down_fast_wmma_blk(
+    const uint8_t *__restrict__ qs, uint32_t rows, uint32_t b0, unsigned blk, unsigned r0,
+    unsigned half_l, unsigned l, unsigned q, unsigned c_off, const uint32_t (&ex4)[Groups],
+    const _Float16 (&xs)[RF_MOE_TILE][down_width + 8], float8 (&acc)[Groups][moe_tiles])
+{
+    uint32_t words[Groups][2];
+    half2 d[Groups];
+#pragma unroll
+    for (unsigned grp = 0; grp < Groups; grp++) {
+        const size_t addr =
+            (static_cast<size_t>(b0 + blk) * 16U + static_cast<size_t>(8U * half_l + q)) * rows +
+            r0 + static_cast<size_t>(16U) * grp + c_off;
+        const uint2 u = *reinterpret_cast<const uint2 *>(qs + addr);
+        paired_transpose_8x8_bytes(u.x, u.y, q, words[grp]);
+        d[grp] = splat(rf_pairs::e8m0_half(static_cast<uint8_t>(ex4[grp] >> (8U * blk))));
+    }
+#pragma unroll
+    for (unsigned h = 0; h < 2U; h++) {
+        half16 a[Groups];
+#pragma unroll
+        for (unsigned grp = 0; grp < Groups; grp++) {
+            a[grp] = mxfp4_decode_half(words[grp], d[grp], h);
+        }
+#pragma unroll
+        for (unsigned t = 0; t < moe_tiles; t++) {
+            const half16 bfrag = b_joined(&xs[16U * t + l][32U * blk + 16U * h]);
+#pragma unroll
+            for (unsigned grp = 0; grp < Groups; grp++) {
+                acc[grp][t] =
+                    __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a[grp], bfrag, acc[grp][t]);
+            }
+        }
+    }
+}
+
 // Fast coalesced pair-plane MXFP4 down GEMM when rows is a multiple of 256 and weights are 8-byte
 // aligned: replaces 144 strided byte loads per 128-K step with 8 coalesced 64-bit loads + in-wave
 // 8x8 byte butterfly transpose + 2 uint32 scale loads.
@@ -1274,40 +1310,15 @@ __global__ __launch_bounds__(threads) void moe_gemm_down_paired_fast_kernel(
         uint32_t ex4[groups];
 #pragma unroll
         for (unsigned grp = 0; grp < groups; grp++) {
-            ex4[grp] = *reinterpret_cast<const uint32_t *>(
-                ex + (static_cast<size_t>(b0 >> 2U) * rows + r0 + 16U * grp + l) * 4U);
+            ex4[grp] =
+                *reinterpret_cast<const uint32_t *>(ex + (static_cast<size_t>(b0 >> 2U) * rows +
+                                                          r0 + static_cast<size_t>(16U) * grp + l) *
+                                                             4U);
         }
 #pragma unroll
         for (unsigned blk = 0; blk < 4U; blk++) {
-            uint32_t words[groups][2];
-            half2 d[groups];
-#pragma unroll
-            for (unsigned grp = 0; grp < groups; grp++) {
-                const size_t addr =
-                    (static_cast<size_t>(b0 + blk) * 16U + static_cast<size_t>(8U * half_l + q)) *
-                        rows +
-                    r0 + 16U * grp + c_off;
-                const uint2 u = *reinterpret_cast<const uint2 *>(qs + addr);
-                paired_transpose_8x8_bytes(u.x, u.y, q, words[grp]);
-                d[grp] = splat(rf_pairs::e8m0_half(static_cast<uint8_t>(ex4[grp] >> (8U * blk))));
-            }
-#pragma unroll
-            for (unsigned h = 0; h < 2U; h++) {
-                half16 a[groups];
-#pragma unroll
-                for (unsigned grp = 0; grp < groups; grp++) {
-                    a[grp] = mxfp4_decode_half(words[grp], d[grp], h);
-                }
-#pragma unroll
-                for (unsigned t = 0; t < moe_tiles; t++) {
-                    const half16 bfrag = b_joined(&xs[16U * t + l][32U * blk + 16U * h]);
-#pragma unroll
-                    for (unsigned grp = 0; grp < groups; grp++) {
-                        acc[grp][t] =
-                            __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a[grp], bfrag, acc[grp][t]);
-                    }
-                }
-            }
+            moe_down_fast_wmma_blk<groups>(qs, rows, b0, blk, r0, half_l, l, q, c_off, ex4, xs,
+                                           acc);
         }
     }
 #pragma unroll

@@ -24,6 +24,7 @@
 
 #include <hip/hip_runtime.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -1506,6 +1507,30 @@ constexpr unsigned sel_pre_cand_cap = 3552;
 static_assert(2U * sel_pre_cand_cap + radix10_bins + 64U == radix13_bins);
 
 template <unsigned Threads>
+__device__ __forceinline__ void
+sel_pre_find_winner(const uint32_t *hist, unsigned d_hi, unsigned bpt, unsigned above_me,
+                    unsigned with_me, unsigned need, unsigned &win_d, unsigned &win_above,
+                    unsigned &win_with, bool &have_win)
+{
+    if ((with_me < need || above_me >= need) && (threadIdx.x != Threads - 1U || with_me >= need)) {
+        return;
+    }
+    unsigned cur_above = above_me;
+    for (unsigned k = 0U; k < bpt; k++) {
+        const unsigned d = d_hi - k;
+        const unsigned cur_with = cur_above + hist[d];
+        if ((cur_with >= need && cur_above < need) || (d == 0U && cur_with < need)) {
+            win_d = d;
+            win_above = cur_above;
+            win_with = cur_with;
+            have_win = true;
+            return;
+        }
+        cur_above = cur_with;
+    }
+}
+
+template <unsigned Threads>
 __device__ void sel_pre_hist_digit(uint32_t *hist, unsigned bins, unsigned shift, unsigned &prefix,
                                    unsigned &need, unsigned &total_ge)
 {
@@ -1561,22 +1586,8 @@ __device__ void sel_pre_hist_digit(uint32_t *hist, unsigned bins, unsigned shift
     unsigned win_above = above_me;
     unsigned win_with = with_me;
     bool have_win = false;
-    if ((with_me >= need && above_me < need) || (tx == Threads - 1U && with_me < need)) {
-        unsigned cur_above = above_me;
-        for (unsigned k = 0U; k < bpt; k++) {
-            const unsigned d = d_hi - k;
-            const unsigned c = hist[d];
-            const unsigned cur_with = cur_above + c;
-            if ((cur_with >= need && cur_above < need) || (d == 0U && cur_with < need)) {
-                win_d = d;
-                win_above = cur_above;
-                win_with = cur_with;
-                have_win = true;
-                break;
-            }
-            cur_above = cur_with;
-        }
-    }
+    sel_pre_find_winner<Threads>(hist, d_hi, bpt, above_me, with_me, need, win_d, win_above,
+                                 win_with, have_win);
     __syncthreads();
     if (have_win) {
         hist[0] = prefix | (win_d << shift);
@@ -1604,9 +1615,7 @@ __device__ void sel_pre_radix_dram(const float *sc, unsigned n_kv, unsigned bins
     const unsigned bin_mask = bins - 1U;
     const auto addr = reinterpret_cast<uintptr_t>(sc);
     unsigned head = (4U - static_cast<unsigned>((addr >> 2U) & 3U)) & 3U;
-    if (head > n_kv) {
-        head = n_kv;
-    }
+    head = std::min(head, n_kv);
     if (tx < head) {
         const uint32_t key = score_key(sc[tx]);
         if ((key & mask) == prefix) {
@@ -1666,12 +1675,43 @@ __device__ void sel_pre_radix_lds(const uint32_t *keys, unsigned n, unsigned bin
     sel_pre_hist_digit<Threads>(hist, bins, shift, prefix, need, ignored);
 }
 
+__device__ __forceinline__ void sel_pre_store_wave_matches(unsigned lane, unsigned my_cnt,
+                                                           unsigned base_p, const uint32_t (&kv)[4],
+                                                           const unsigned (&mv)[4],
+                                                           uint32_t *cand_key, uint32_t *cand_pos,
+                                                           uint32_t *ctrl)
+{
+    unsigned scan = my_cnt;
+#pragma unroll
+    for (unsigned o = 1U; o < wave; o <<= 1U) {
+        const unsigned u = __shfl_up(scan, o, static_cast<int>(wave));
+        if (lane >= o) {
+            scan += u;
+        }
+    }
+    const unsigned wave_total = __shfl(scan, static_cast<int>(wave - 1U), static_cast<int>(wave));
+    unsigned wave_base = 0U;
+    if (lane == 0U) {
+        wave_base = atomicAdd(&ctrl[0], wave_total);
+    }
+    wave_base = __shfl(wave_base, 0, static_cast<int>(wave));
+    unsigned dst = wave_base + (scan - my_cnt);
+#pragma unroll
+    for (unsigned j = 0U; j < 4U; j++) {
+        if (mv[j] != 0U && dst < sel_pre_cand_cap) {
+            cand_key[dst] = kv[j];
+            cand_pos[dst] = base_p + j;
+            dst++;
+        }
+    }
+}
+
 template <unsigned Threads>
 __device__ unsigned sel_pre_compact_lds(const float *sc, unsigned n_kv, unsigned shift,
                                         unsigned cut_hi, uint32_t *cand_key, uint32_t *cand_pos,
                                         uint32_t *ctrl)
 {
-    const unsigned tx = threadIdx.x;
+    const unsigned tx = threadIdx.x % Threads;
     const unsigned lane = tx % wave;
     if (tx == 0U) {
         ctrl[0] = 0U;
@@ -1680,9 +1720,7 @@ __device__ unsigned sel_pre_compact_lds(const float *sc, unsigned n_kv, unsigned
 
     const auto addr = reinterpret_cast<uintptr_t>(sc);
     unsigned head = (4U - static_cast<unsigned>((addr >> 2U) & 3U)) & 3U;
-    if (head > n_kv) {
-        head = n_kv;
-    }
+    head = std::min(head, n_kv);
     if (tx < head) {
         const uint32_t key = score_key(sc[tx]);
         if ((key >> shift) >= cut_hi) {
@@ -1698,54 +1736,23 @@ __device__ unsigned sel_pre_compact_lds(const float *sc, unsigned n_kv, unsigned
     const unsigned n_vec4 = (n_kv - head) >> 2U;
     for (unsigned v_base = 0U; v_base < n_vec4; v_base += Threads) {
         const unsigned v = v_base + tx;
-        const bool in = v < n_vec4;
-        const float4 x = in ? sc4[v] : float4{};
-        const uint32_t k0 = in ? score_key(x.x) : 0U;
-        const uint32_t k1 = in ? score_key(x.y) : 0U;
-        const uint32_t k2 = in ? score_key(x.z) : 0U;
-        const uint32_t k3 = in ? score_key(x.w) : 0U;
-        const unsigned m0 = in && (k0 >> shift) >= cut_hi ? 1U : 0U;
-        const unsigned m1 = in && (k1 >> shift) >= cut_hi ? 1U : 0U;
-        const unsigned m2 = in && (k2 >> shift) >= cut_hi ? 1U : 0U;
-        const unsigned m3 = in && (k3 >> shift) >= cut_hi ? 1U : 0U;
-        const unsigned my_cnt = m0 + m1 + m2 + m3;
+        uint32_t kv[4] = {};
+        unsigned mv[4] = {};
+        if (v < n_vec4) {
+            const float4 x = sc4[v];
+            kv[0] = score_key(x.x);
+            kv[1] = score_key(x.y);
+            kv[2] = score_key(x.z);
+            kv[3] = score_key(x.w);
+            mv[0] = static_cast<unsigned>((kv[0] >> shift) >= cut_hi);
+            mv[1] = static_cast<unsigned>((kv[1] >> shift) >= cut_hi);
+            mv[2] = static_cast<unsigned>((kv[2] >> shift) >= cut_hi);
+            mv[3] = static_cast<unsigned>((kv[3] >> shift) >= cut_hi);
+        }
+        const unsigned my_cnt = mv[0] + mv[1] + mv[2] + mv[3];
         if (__ballot(my_cnt != 0U) != 0ULL) {
-            unsigned scan = my_cnt;
-#pragma unroll
-            for (unsigned o = 1U; o < wave; o <<= 1U) {
-                const unsigned u = __shfl_up(scan, o, static_cast<int>(wave));
-                if (lane >= o) {
-                    scan += u;
-                }
-            }
-            const unsigned wave_total =
-                __shfl(scan, static_cast<int>(wave - 1U), static_cast<int>(wave));
-            unsigned wave_base = 0U;
-            if (lane == 0U) {
-                wave_base = atomicAdd(&ctrl[0], wave_total);
-            }
-            wave_base = __shfl(wave_base, 0, static_cast<int>(wave));
-            unsigned dst = wave_base + (scan - my_cnt);
-            const unsigned base_p = head + (v << 2U);
-            if (m0 != 0U && dst < sel_pre_cand_cap) {
-                cand_key[dst] = k0;
-                cand_pos[dst] = base_p;
-                dst++;
-            }
-            if (m1 != 0U && dst < sel_pre_cand_cap) {
-                cand_key[dst] = k1;
-                cand_pos[dst] = base_p + 1U;
-                dst++;
-            }
-            if (m2 != 0U && dst < sel_pre_cand_cap) {
-                cand_key[dst] = k2;
-                cand_pos[dst] = base_p + 2U;
-                dst++;
-            }
-            if (m3 != 0U && dst < sel_pre_cand_cap) {
-                cand_key[dst] = k3;
-                cand_pos[dst] = base_p + 3U;
-            }
+            sel_pre_store_wave_matches(lane, my_cnt, head + (v << 2U), kv, mv, cand_key, cand_pos,
+                                       ctrl);
         }
     }
 
@@ -1794,7 +1801,7 @@ __device__ unsigned sel_pre_rank_lds(bool flag, unsigned &total, uint32_t *wc)
     const unsigned before = w > 0U ? wc[w - 1U] : 0U;
     total = wc[n_waves - 1U];
     __syncthreads();
-    return before + static_cast<unsigned>(__popcll(bits & ((1ULL << lane) - 1ULL)));
+    return before + __popcll(bits & ((1ULL << lane) - 1ULL));
 }
 
 template <unsigned Threads>
@@ -1848,6 +1855,89 @@ template <unsigned Threads> __device__ void sel_pre_bitonic_sort(uint32_t *buf, 
             }
             __syncthreads();
         }
+    }
+}
+
+template <unsigned Threads>
+__device__ void sel_pre_partition_lds(uint32_t *cand_key, const uint32_t *cand_pos, uint32_t *ctrl,
+                                      unsigned listed, unsigned prefix, uint32_t top_k,
+                                      uint32_t *vis)
+{
+    const unsigned tx = threadIdx.x % Threads;
+    if (tx == 0U) {
+        ctrl[1] = 0U;
+        ctrl[2] = 0U;
+    }
+    __syncthreads();
+    for (unsigned base = 0U; base < listed; base += Threads) {
+        const unsigned i = base + tx;
+        bool is_gt = false;
+        bool is_tie = false;
+        uint32_t pos = 0U;
+        if (i < listed) {
+            const uint32_t key = cand_key[i];
+            pos = cand_pos[i];
+            is_gt = key > prefix;
+            is_tie = key == prefix;
+        }
+        __syncthreads();
+        if (is_gt) {
+            const unsigned slot = atomicAdd(&ctrl[1], 1U);
+            if (slot < top_k) {
+                vis[slot] = pos;
+            }
+        }
+        if (is_tie) {
+            const unsigned tslot = atomicAdd(&ctrl[2], 1U);
+            if (tslot < sel_pre_cand_cap) {
+                cand_key[tslot] = pos;
+            }
+        }
+        __syncthreads();
+    }
+}
+
+template <unsigned Threads, unsigned LdsWords>
+__device__ void sel_pre_finish_lds(uint32_t (&lds)[LdsWords], uint32_t *cand_key,
+                                   const uint32_t *cand_pos, uint32_t *ctrl, unsigned listed_in,
+                                   unsigned prefix, uint32_t top_k, uint32_t *vis)
+{
+    const unsigned tx = threadIdx.x % Threads;
+    const unsigned listed = std::min(listed_in, sel_pre_cand_cap);
+    sel_pre_partition_lds<Threads>(cand_key, cand_pos, ctrl, listed, prefix, top_k, vis);
+
+    const unsigned n_gt = std::min(ctrl[1], top_k);
+    const unsigned n_tie = std::min(ctrl[2], sel_pre_cand_cap);
+    const unsigned want_ties = top_k - n_gt;
+    if (want_ties > 0U) {
+        if (n_tie <= want_ties) {
+            for (unsigned i = tx; i < n_tie; i += Threads) {
+                vis[n_gt + i] = cand_key[i];
+            }
+            __syncthreads();
+        } else {
+            const unsigned tie_pow2 = std::min(sel_pre_next_pow2(n_tie), LdsWords);
+            for (unsigned i = n_tie + tx; i < tie_pow2; i += Threads) {
+                lds[i] = UINT32_MAX;
+            }
+            __syncthreads();
+            sel_pre_bitonic_sort<Threads>(lds, tie_pow2);
+            for (unsigned i = tx; i < want_ties && i < LdsWords; i += Threads) {
+                vis[n_gt + i] = lds[i];
+            }
+            __syncthreads();
+        }
+    }
+
+    const unsigned tk = std::min(top_k, LdsWords);
+    const unsigned out_pow2 = std::min(sel_pre_next_pow2(tk), LdsWords);
+    for (unsigned i = tx; i < out_pow2; i += Threads) {
+        lds[i] = i < tk ? vis[i] : UINT32_MAX;
+    }
+    __syncthreads();
+    sel_pre_bitonic_sort<Threads>(lds, out_pow2);
+    for (unsigned i = tx; i < tk; i += Threads) {
+        vis[i] = lds[i];
     }
 }
 
@@ -1916,64 +2006,7 @@ __global__ __launch_bounds__(Threads) void index_select_kernel(const float *scor
     }
     sel_pre_radix_lds<Threads>(cand_key, listed, Pass2Bins, 0U, ~0U << Pass1Shift, hist1, prefix,
                                need);
-
-    if (tx == 0U) {
-        ctrl[1] = 0U;
-        ctrl[2] = 0U;
-    }
-    __syncthreads();
-    for (unsigned base = 0U; base < listed; base += Threads) {
-        const unsigned i = base + tx;
-        const uint32_t key = i < listed ? cand_key[i] : 0U;
-        const uint32_t pos = i < listed ? cand_pos[i] : 0U;
-        const bool is_gt = i < listed && key > prefix;
-        const bool is_tie = i < listed && key == prefix;
-        __syncthreads();
-        if (is_gt) {
-            const unsigned slot = atomicAdd(&ctrl[1], 1U);
-            if (slot < top_k) {
-                vis[slot] = pos;
-            }
-        }
-        if (is_tie) {
-            const unsigned tslot = atomicAdd(&ctrl[2], 1U);
-            cand_key[tslot] = pos;
-        }
-        __syncthreads();
-    }
-
-    const unsigned n_gt = min(ctrl[1], top_k);
-    const unsigned n_tie = ctrl[2];
-    const unsigned want_ties = top_k - n_gt;
-    if (want_ties > 0U) {
-        if (n_tie <= want_ties) {
-            for (unsigned i = tx; i < n_tie; i += Threads) {
-                vis[n_gt + i] = cand_key[i];
-            }
-            __syncthreads();
-        } else {
-            const unsigned tie_pow2 = sel_pre_next_pow2(n_tie);
-            for (unsigned i = n_tie + tx; i < tie_pow2; i += Threads) {
-                lds[i] = UINT32_MAX;
-            }
-            __syncthreads();
-            sel_pre_bitonic_sort<Threads>(lds, tie_pow2);
-            for (unsigned i = tx; i < want_ties; i += Threads) {
-                vis[n_gt + i] = lds[i];
-            }
-            __syncthreads();
-        }
-    }
-
-    const unsigned out_pow2 = sel_pre_next_pow2(top_k);
-    for (unsigned i = tx; i < out_pow2; i += Threads) {
-        lds[i] = i < top_k ? vis[i] : UINT32_MAX;
-    }
-    __syncthreads();
-    sel_pre_bitonic_sort<Threads>(lds, out_pow2);
-    for (unsigned i = tx; i < top_k; i += Threads) {
-        vis[i] = lds[i];
-    }
+    sel_pre_finish_lds<Threads>(lds, cand_key, cand_pos, ctrl, listed, prefix, top_k, vis);
 }
 
 // --- Multi-workgroup parallel DSA top-k selection (small tokens, long context) ---------------
@@ -1984,6 +2017,50 @@ constexpr unsigned sel_fast_max_tokens = 16;
 constexpr unsigned sel_fast_min_pos = 32768;
 constexpr unsigned sel_fast_wg_buf = 1024;
 constexpr unsigned sel_sort_max = 8192; // >= select_cand_cap (5120), power of 2
+
+__device__ void sel_short_emit_lds(const float *sc, unsigned n_kv, unsigned &prefix, unsigned &need,
+                                   unsigned (&hist)[radix11_bins],
+                                   uint32_t (&cand_key)[select_cand_cap],
+                                   uint32_t (&cand_pos)[select_cand_cap], uint32_t *vis)
+{
+    const unsigned tx = threadIdx.x % select_threads;
+    const unsigned cut_hi = prefix >> 21U;
+    unsigned listed = 0U;
+    for (unsigned base = 0U; base < n_kv; base += select_threads) {
+        const unsigned p = base + tx;
+        const uint32_t key = p < n_kv ? score_key(sc[p]) : 0U;
+        const bool keep = p < n_kv && (key >> 21U) >= cut_hi;
+        unsigned cnt = 0U;
+        const unsigned rank = rank_among(keep, cnt);
+        if (keep && listed + rank < select_cand_cap) {
+            cand_key[listed + rank] = key;
+            cand_pos[listed + rank] = p;
+        }
+        listed += cnt;
+    }
+    listed = std::min(listed, select_cand_cap);
+    __syncthreads();
+    radix_pass_lds(cand_key, listed, radix11_bins, 10U, ~0U << 21U, hist, prefix, need);
+    radix_pass_lds(cand_key, listed, radix10_bins, 0U, ~0U << 10U, hist, prefix, need);
+    unsigned taken = 0U;
+    unsigned out_n = 0U;
+    for (unsigned base = 0U; base < listed; base += select_threads) {
+        const unsigned i = base + tx;
+        const bool in = i < listed && i < select_cand_cap;
+        const uint32_t key = in ? cand_key[i] : 0U;
+        const bool tie = in && key == prefix;
+        unsigned ties = 0U;
+        const unsigned tie_rank = rank_among(tie, ties);
+        const bool picked = in && (key > prefix || (tie && taken + tie_rank < need));
+        taken += ties;
+        unsigned picked_n = 0U;
+        const unsigned out_rank = rank_among(picked, picked_n);
+        if (picked) {
+            vis[out_n + out_rank] = cand_pos[i];
+        }
+        out_n += picked_n;
+    }
+}
 
 // Short-context / few-token single-WG selector (tokens <= 16, n_kv <= 32768): 1024 threads (all 32
 // waves of a WGP), vectorized float4 11-bit Pass 0 with register zero-score accumulator, and direct
@@ -2014,9 +2091,7 @@ __global__ __launch_bounds__(select_threads) void index_select_short_kernel(
 
     const auto addr = reinterpret_cast<uintptr_t>(sc);
     unsigned head = (4U - static_cast<unsigned>((addr >> 2U) & 3U)) & 3U;
-    if (head > n_kv) {
-        head = n_kv;
-    }
+    head = std::min(head, n_kv);
     if (tx < head) {
         atomicAdd(&hist[score_key(sc[tx]) >> 21U], 1U);
     }
@@ -2041,40 +2116,7 @@ __global__ __launch_bounds__(select_threads) void index_select_short_kernel(
     select_hist_digit(hist, radix11_bins, 21U, prefix, need, total_ge);
 
     if (total_ge <= select_cand_cap) {
-        const unsigned cut_hi = prefix >> 21U;
-        unsigned listed = 0U;
-        for (unsigned base = 0U; base < n_kv; base += select_threads) {
-            const unsigned p = base + tx;
-            const uint32_t key = p < n_kv ? score_key(sc[p]) : 0U;
-            const bool keep = p < n_kv && (key >> 21U) >= cut_hi;
-            unsigned cnt = 0U;
-            const unsigned rank = rank_among(keep, cnt);
-            if (keep) {
-                cand_key[listed + rank] = key;
-                cand_pos[listed + rank] = p;
-            }
-            listed += cnt;
-        }
-        __syncthreads();
-        radix_pass_lds(cand_key, listed, radix11_bins, 10U, ~0U << 21U, hist, prefix, need);
-        radix_pass_lds(cand_key, listed, radix10_bins, 0U, ~0U << 10U, hist, prefix, need);
-        unsigned taken = 0U;
-        unsigned out_n = 0U;
-        for (unsigned base = 0U; base < listed; base += select_threads) {
-            const unsigned i = base + tx;
-            const uint32_t key = i < listed ? cand_key[i] : 0U;
-            const bool tie = i < listed && key == prefix;
-            unsigned ties = 0U;
-            const unsigned tie_rank = rank_among(tie, ties);
-            const bool picked = i < listed && (key > prefix || (tie && taken + tie_rank < need));
-            taken += ties;
-            unsigned picked_n = 0U;
-            const unsigned out_rank = rank_among(picked, picked_n);
-            if (picked) {
-                vis[out_n + out_rank] = cand_pos[i];
-            }
-            out_n += picked_n;
-        }
+        sel_short_emit_lds(sc, n_kv, prefix, need, hist, cand_key, cand_pos, vis);
         return;
     }
 
@@ -3465,11 +3507,11 @@ __global__ __launch_bounds__(wmma_dec_threads) void attention_sparse_prefill_kv_
     __shared__ sparse_dsplit_lds s;
     const uint32_t token = blockIdx.x;
     const uint32_t count = min(seen + token, top_k);
-    const unsigned w = threadIdx.x / wave;
+    const unsigned w = (threadIdx.x / wave) % wmma_dec_waves;
     const unsigned lane = threadIdx.x % wave;
     const unsigned half = lane / 16U;
     const unsigned h_lane = lane % 16U;
-    const unsigned r_idx = threadIdx.x / 8U;
+    const unsigned r_idx = (threadIdx.x / 8U) % wmma_kv_tile;
     const unsigned grp = threadIdx.x % 8U;
 
     wmma_split_load_q(q + static_cast<size_t>(token) * 16U * flash_dim, s.q);
