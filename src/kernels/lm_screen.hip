@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 
 namespace
 {
@@ -353,12 +354,19 @@ struct screen_query {
     float add[2];
 };
 
+constexpr unsigned scr_inline_max = 256;
+
+struct screen_inline_sparse {
+    int32_t exact_count;
+    uint32_t codes[scr_inline_max];
+    float vals[scr_inline_max][RF_BATCH_MAX];
+};
+
 struct screen_scratch {
     screen_query query[RF_BATCH_MAX];
     uint32_t lmax[RF_BATCH_MAX];
     int32_t count;
-    int32_t exact_count;
-    int32_t pad[14];
+    screen_inline_sparse sparse;
 };
 
 static_assert(sizeof(screen_scratch) <= 32768U);
@@ -455,7 +463,7 @@ __launch_bounds__(scr_threads) void screen_prepare_kernel(const float *__restric
         sc->lmax[t] = float_key(-INFINITY);
         if (t == 0) {
             sc->count = 0;
-            sc->exact_count = 0;
+            sc->sparse.exact_count = 0;
         }
     }
 }
@@ -816,8 +824,12 @@ __global__ __launch_bounds__(scr_threads) void screen_pass2_kernel(
             }
         }
         if (exact_mask != 0U && lane == 0) {
-            const int32_t at = atomicAdd(&sc->exact_count, 1);
-            exact_list[at] = (exact_mask << 24) | row;
+            const int32_t at = atomicAdd(&sc->sparse.exact_count, 1);
+            const uint32_t entry = (exact_mask << 24) | row;
+            exact_list[at] = entry;
+            if (static_cast<unsigned>(at) < scr_inline_max) {
+                sc->sparse.codes[at] = entry;
+            }
         }
     }
 }
@@ -825,16 +837,25 @@ __global__ __launch_bounds__(scr_threads) void screen_pass2_kernel(
 template <unsigned T>
 __device__ __forceinline__ void
 screen_exact_store_mask(float *logits, size_t logits_stride, uint32_t row, uint32_t exact_mask,
-                        unsigned lane, float softcap, float inv_cap, const float vals[T])
+                        int32_t j, screen_scratch *sc, float *exact_vals, unsigned lane,
+                        float softcap, float inv_cap, const float vals[T])
 {
     if (lane != 0U) {
         return;
     }
+    const bool in_inline = j >= 0 && static_cast<unsigned>(j) < scr_inline_max;
+    const bool in_overflow = j >= 0 && static_cast<unsigned>(j) < RF_SPARSE_LOGITS_MAX;
 #pragma unroll
     for (unsigned t = 0U; t < T; t++) {
         if ((exact_mask & (1U << t)) != 0U) {
             const float v = softcap > 0.0f ? (tanhf(vals[t] * inv_cap) * softcap) : vals[t];
             logits[static_cast<size_t>(t) * logits_stride + row] = v;
+            if (in_inline) {
+                sc->sparse.vals[j][t] = v;
+            }
+            if (in_overflow) {
+                exact_vals[static_cast<size_t>(j) * RF_BATCH_MAX + t] = v;
+            }
         }
     }
 }
@@ -843,7 +864,8 @@ template <unsigned Cols, unsigned T>
 __device__ __forceinline__ void
 screen_exact_q6k_staged_row(const uint8_t *weights, uint32_t rows, size_t logits_stride,
                             const float *x, float *logits, uint32_t row, uint32_t exact_mask,
-                            unsigned lane, float softcap, float inv_cap, float4 xs[T][2][wave])
+                            int32_t j, screen_scratch *sc, float *exact_vals, unsigned lane,
+                            float softcap, float inv_cap, float4 xs[T][2][wave])
 {
     constexpr uint32_t blocks = Cols / 256U;
     const unsigned copy_n = threadIdx.x / 128U;
@@ -886,8 +908,8 @@ screen_exact_q6k_staged_row(const uint8_t *weights, uint32_t rows, size_t logits
             vals[t] = wave_sum(acc[0][t]);
         }
     }
-    screen_exact_store_mask<T>(logits, logits_stride, row, exact_mask, lane, softcap, inv_cap,
-                               vals);
+    screen_exact_store_mask<T>(logits, logits_stride, row, exact_mask, j, sc, exact_vals, lane,
+                               softcap, inv_cap, vals);
 }
 
 template <unsigned Cols, unsigned T>
@@ -964,15 +986,16 @@ __device__ inline void exact_logit_q8_0_mask(const uint8_t *__restrict__ weights
 template <unsigned Cols, int QType, unsigned T>
 __global__ __launch_bounds__(scr_threads) void screen_exact_kernel(
     const uint8_t *__restrict__ weights, uint32_t rows, size_t logits_stride,
-    const float *__restrict__ x, float *__restrict__ logits, const screen_scratch *__restrict__ sc,
-    const uint32_t *__restrict__ exact_list, float softcap, float inv_cap)
+    const float *__restrict__ x, float *__restrict__ logits, screen_scratch *__restrict__ sc,
+    const uint32_t *__restrict__ exact_list, float *__restrict__ exact_vals, float softcap,
+    float inv_cap)
 {
     constexpr bool staged_q6 = (QType == RF_Q6_K) && (T > 1U);
     __shared__ float4 xs[staged_q6 ? T : 1U][2][wave];
     const unsigned lane = threadIdx.x % wave;
     const unsigned wv = threadIdx.x / wave;
     const unsigned total_waves = gridDim.x * scr_waves;
-    const int32_t m = sc->exact_count;
+    const int32_t m = sc->sparse.exact_count;
 
     for (int32_t j_base = static_cast<int32_t>(blockIdx.x * scr_waves); j_base < m;
          j_base += static_cast<int32_t>(total_waves)) {
@@ -983,7 +1006,8 @@ __global__ __launch_bounds__(scr_threads) void screen_exact_kernel(
         const uint32_t row = code & 0x00FFFFFFU;
         if constexpr (staged_q6) {
             screen_exact_q6k_staged_row<Cols, T>(weights, rows, logits_stride, x, logits, row,
-                                                 exact_mask, lane, softcap, inv_cap, xs);
+                                                 exact_mask, j, sc, exact_vals, lane, softcap,
+                                                 inv_cap, xs);
         } else if (exact_mask != 0U) {
             float vals[T] = {};
             if constexpr (QType == RF_Q6_K) {
@@ -993,8 +1017,8 @@ __global__ __launch_bounds__(scr_threads) void screen_exact_kernel(
             } else {
                 exact_logit_q8_0_mask<Cols, T>(weights, row, x, exact_mask, lane, vals);
             }
-            screen_exact_store_mask<T>(logits, logits_stride, row, exact_mask, lane, softcap,
-                                       inv_cap, vals);
+            screen_exact_store_mask<T>(logits, logits_stride, row, exact_mask, j, sc, exact_vals,
+                                       lane, softcap, inv_cap, vals);
         }
     }
 }
@@ -1003,8 +1027,8 @@ template <unsigned Cols, int QType, unsigned T>
 void launch_screen_t(const uint8_t *weights, const uint4 *first, const uint32_t *second,
                      const float2 *scales, const float *x, float *logits, uint32_t rows,
                      size_t logits_stride, screen_scratch *sc, uint32_t *list, uint32_t *exact_list,
-                     int2 *best, uint32_t blocks, float margin, float softcap, float inv_cap,
-                     hipStream_t stream)
+                     float *exact_vals, int2 *best, uint32_t blocks, float margin, float softcap,
+                     float inv_cap, hipStream_t stream)
 {
     screen_pass1_kernel<Cols, T>
         <<<blocks, scr_threads, 0, stream>>>(first, scales, logits, rows, logits_stride, sc, best);
@@ -1017,56 +1041,56 @@ void launch_screen_t(const uint8_t *weights, const uint4 *first, const uint32_t 
     screen_pass2_kernel<Cols, T><<<scr_exact_blocks, scr_threads, 0, stream>>>(
         logits_stride, second, scales, logits, sc, list, exact_list, margin, softcap);
     screen_exact_kernel<Cols, QType, T><<<scr_exact_blocks, scr_threads, 0, stream>>>(
-        weights, rows, logits_stride, x, logits, sc, exact_list, softcap, inv_cap);
+        weights, rows, logits_stride, x, logits, sc, exact_list, exact_vals, softcap, inv_cap);
 }
 
 template <unsigned Cols, int QType>
 void dispatch_tokens(uint32_t tokens, const uint8_t *weights, const uint4 *first,
                      const uint32_t *second, const float2 *scales, const float *x, float *logits,
                      uint32_t rows, size_t logits_stride, screen_scratch *sc, uint32_t *list,
-                     uint32_t *exact_list, int2 *best, uint32_t blocks, float margin, float softcap,
-                     float inv_cap, hipStream_t stream)
+                     uint32_t *exact_list, float *exact_vals, int2 *best, uint32_t blocks,
+                     float margin, float softcap, float inv_cap, hipStream_t stream)
 {
     switch (tokens) {
     case 1:
         launch_screen_t<Cols, QType, 1>(weights, first, second, scales, x, logits, rows,
-                                        logits_stride, sc, list, exact_list, best, blocks, margin,
-                                        softcap, inv_cap, stream);
+                                        logits_stride, sc, list, exact_list, exact_vals, best,
+                                        blocks, margin, softcap, inv_cap, stream);
         break;
     case 2:
         launch_screen_t<Cols, QType, 2>(weights, first, second, scales, x, logits, rows,
-                                        logits_stride, sc, list, exact_list, best, blocks, margin,
-                                        softcap, inv_cap, stream);
+                                        logits_stride, sc, list, exact_list, exact_vals, best,
+                                        blocks, margin, softcap, inv_cap, stream);
         break;
     case 3:
         launch_screen_t<Cols, QType, 3>(weights, first, second, scales, x, logits, rows,
-                                        logits_stride, sc, list, exact_list, best, blocks, margin,
-                                        softcap, inv_cap, stream);
+                                        logits_stride, sc, list, exact_list, exact_vals, best,
+                                        blocks, margin, softcap, inv_cap, stream);
         break;
     case 4:
         launch_screen_t<Cols, QType, 4>(weights, first, second, scales, x, logits, rows,
-                                        logits_stride, sc, list, exact_list, best, blocks, margin,
-                                        softcap, inv_cap, stream);
+                                        logits_stride, sc, list, exact_list, exact_vals, best,
+                                        blocks, margin, softcap, inv_cap, stream);
         break;
     case 5:
         launch_screen_t<Cols, QType, 5>(weights, first, second, scales, x, logits, rows,
-                                        logits_stride, sc, list, exact_list, best, blocks, margin,
-                                        softcap, inv_cap, stream);
+                                        logits_stride, sc, list, exact_list, exact_vals, best,
+                                        blocks, margin, softcap, inv_cap, stream);
         break;
     case 6:
         launch_screen_t<Cols, QType, 6>(weights, first, second, scales, x, logits, rows,
-                                        logits_stride, sc, list, exact_list, best, blocks, margin,
-                                        softcap, inv_cap, stream);
+                                        logits_stride, sc, list, exact_list, exact_vals, best,
+                                        blocks, margin, softcap, inv_cap, stream);
         break;
     case 7:
         launch_screen_t<Cols, QType, 7>(weights, first, second, scales, x, logits, rows,
-                                        logits_stride, sc, list, exact_list, best, blocks, margin,
-                                        softcap, inv_cap, stream);
+                                        logits_stride, sc, list, exact_list, exact_vals, best,
+                                        blocks, margin, softcap, inv_cap, stream);
         break;
     default:
         launch_screen_t<Cols, QType, 8>(weights, first, second, scales, x, logits, rows,
-                                        logits_stride, sc, list, exact_list, best, blocks, margin,
-                                        softcap, inv_cap, stream);
+                                        logits_stride, sc, list, exact_list, exact_vals, best,
+                                        blocks, margin, softcap, inv_cap, stream);
         break;
     }
 }
@@ -1074,24 +1098,27 @@ void dispatch_tokens(uint32_t tokens, const uint8_t *weights, const uint4 *first
 template <unsigned Cols>
 void dispatch_type(const rf_lm_screen_args &a, const uint4 *first, const uint32_t *second,
                    const float2 *scales, size_t logits_stride, screen_scratch *sc, uint32_t *list,
-                   uint32_t *exact_list, int2 *best, uint32_t blocks, float inv_cap,
-                   hipStream_t stream)
+                   uint32_t *exact_list, float *exact_vals, int2 *best, uint32_t blocks,
+                   float inv_cap, hipStream_t stream)
 {
     const float4 slack =
         make_float4(a.screen->slack[0], a.screen->slack[1], a.screen->slack[2], a.screen->slack[3]);
     screen_prepare_kernel<Cols><<<a.tokens, scr_threads, 0, stream>>>(a.x, slack, sc);
     if (a.type == RF_Q6_K) {
         dispatch_tokens<Cols, RF_Q6_K>(a.tokens, a.weights, first, second, scales, a.x, a.logits,
-                                       a.screen->rows, logits_stride, sc, list, exact_list, best,
-                                       blocks, a.margin, a.softcap, inv_cap, stream);
+                                       a.screen->rows, logits_stride, sc, list, exact_list,
+                                       exact_vals, best, blocks, a.margin, a.softcap, inv_cap,
+                                       stream);
     } else if (a.type == RF_Q4_K) {
         dispatch_tokens<Cols, RF_Q4_K>(a.tokens, a.weights, first, second, scales, a.x, a.logits,
-                                       a.screen->rows, logits_stride, sc, list, exact_list, best,
-                                       blocks, a.margin, a.softcap, inv_cap, stream);
+                                       a.screen->rows, logits_stride, sc, list, exact_list,
+                                       exact_vals, best, blocks, a.margin, a.softcap, inv_cap,
+                                       stream);
     } else {
         dispatch_tokens<Cols, RF_Q8_0>(a.tokens, a.weights, first, second, scales, a.x, a.logits,
-                                       a.screen->rows, logits_stride, sc, list, exact_list, best,
-                                       blocks, a.margin, a.softcap, inv_cap, stream);
+                                       a.screen->rows, logits_stride, sc, list, exact_list,
+                                       exact_vals, best, blocks, a.margin, a.softcap, inv_cap,
+                                       stream);
     }
 }
 
@@ -1191,16 +1218,134 @@ extern "C" hipError_t rf_lm_screen_head(const struct rf_lm_screen_args *args, hi
     auto *exact_list = list + static_cast<size_t>(args->screen->rows);
     auto *best = reinterpret_cast<int2 *>(exact_list + static_cast<size_t>(args->screen->rows));
     const uint32_t blocks = groups_for(args->screen->rows, scr_threads);
+    auto *exact_vals = reinterpret_cast<float *>(best + static_cast<size_t>(blocks) * RF_BATCH_MAX);
     const auto *first4 = reinterpret_cast<const uint4 *>(args->screen->first);
     const auto *scales2 = reinterpret_cast<const float2 *>(args->screen->scales);
     const float inv_cap = args->softcap > 0.0f ? (1.0f / args->softcap) : 0.0f;
 
     if (args->screen->k == 2048U) {
         dispatch_type<2048U>(*args, first4, args->screen->second, scales2, stride, sc, list,
-                             exact_list, best, blocks, inv_cap, stream);
+                             exact_list, exact_vals, best, blocks, inv_cap, stream);
     } else {
         dispatch_type<2304U>(*args, first4, args->screen->second, scales2, stride, sc, list,
-                             exact_list, best, blocks, inv_cap, stream);
+                             exact_list, exact_vals, best, blocks, inv_cap, stream);
     }
     return hipGetLastError();
+}
+
+namespace
+{
+
+void sparse_scatter(const uint32_t *codes, const float *vals, uint32_t m, uint32_t tokens,
+                    struct rf_sparse_logits *out)
+{
+    for (uint32_t j = 0; j < m; j++) {
+        const uint32_t code = codes[j];
+        const uint32_t mask = code >> 24U;
+        const auto row = static_cast<int32_t>(code & 0x00FFFFFFU);
+        for (uint32_t t = 0; t < tokens; t++) {
+            if ((mask & (1U << t)) != 0U) {
+                const uint32_t k = out[t].count++;
+                out[t].ids[k] = row;
+                out[t].vals[k] = vals[static_cast<size_t>(j) * RF_BATCH_MAX + t];
+            }
+        }
+    }
+}
+
+hipError_t sparse_read_overflow(const void *scratch, uint32_t rows, uint32_t m, uint32_t tokens,
+                                struct rf_sparse_logits *out, bool *ok_out, hipStream_t stream)
+{
+    *ok_out = false;
+    const auto *list =
+        reinterpret_cast<const uint32_t *>(static_cast<const uint8_t *>(scratch) + 32768U);
+    const uint32_t *exact_list = list + static_cast<size_t>(rows);
+    const uint32_t blocks = groups_for(rows, scr_threads);
+    const auto *best = reinterpret_cast<const int2 *>(exact_list + static_cast<size_t>(rows));
+    const auto *exact_vals =
+        reinterpret_cast<const float *>(best + static_cast<size_t>(blocks) * RF_BATCH_MAX);
+    auto *codes = static_cast<uint32_t *>(malloc(static_cast<size_t>(m) * sizeof(uint32_t)));
+    auto *vals =
+        static_cast<float *>(malloc(static_cast<size_t>(m) * RF_BATCH_MAX * sizeof(float)));
+    if (codes == nullptr || vals == nullptr) {
+        free(codes);
+        free(vals);
+        return hipSuccess; /* OOM: fall back to dense copy */
+    }
+    hipError_t err = hipMemcpyAsync(codes, exact_list, static_cast<size_t>(m) * sizeof(uint32_t),
+                                    hipMemcpyDeviceToHost, stream);
+    if (err == hipSuccess) {
+        err =
+            hipMemcpyAsync(vals, exact_vals, static_cast<size_t>(m) * RF_BATCH_MAX * sizeof(float),
+                           hipMemcpyDeviceToHost, stream);
+    }
+    if (err == hipSuccess) {
+        err = hipStreamSynchronize(stream);
+    }
+    if (err == hipSuccess) {
+        sparse_scatter(codes, vals, m, tokens, out);
+        *ok_out = true;
+    }
+    free(codes);
+    free(vals);
+    return err;
+}
+
+bool sparse_all_nonempty(struct rf_sparse_logits *out, uint32_t tokens)
+{
+    for (uint32_t t = 0; t < tokens; t++) {
+        if (out[t].count == 0) {
+            for (uint32_t u = 0; u < tokens; u++) {
+                out[u].count = 0;
+            }
+            return false;
+        }
+    }
+    return true;
+}
+
+} // namespace
+
+extern "C" hipError_t rf_lm_screen_read_sparse(const void *scratch, uint32_t rows, uint32_t tokens,
+                                               struct rf_sparse_logits *out, bool *fell_back,
+                                               hipStream_t stream)
+{
+    if (scratch == nullptr || out == nullptr || fell_back == nullptr || rows == 0U ||
+        rows >= (1U << 24) || tokens == 0U || tokens > RF_BATCH_MAX) {
+        return hipErrorInvalidValue;
+    }
+    *fell_back = true;
+    for (uint32_t t = 0; t < tokens; t++) {
+        out[t].count = 0;
+    }
+    const auto *sc = static_cast<const screen_scratch *>(scratch);
+    screen_inline_sparse host_inline = {};
+    hipError_t err = hipMemcpyAsync(&host_inline, &sc->sparse, sizeof host_inline,
+                                    hipMemcpyDeviceToHost, stream);
+    if (err != hipSuccess) {
+        return err;
+    }
+    err = hipStreamSynchronize(stream);
+    if (err != hipSuccess) {
+        return err;
+    }
+    const int32_t m = host_inline.exact_count;
+    if (m <= 0 || static_cast<uint32_t>(m) > RF_SPARSE_LOGITS_MAX) {
+        return hipSuccess;
+    }
+    const auto mu = static_cast<uint32_t>(m);
+    if (mu <= scr_inline_max) {
+        sparse_scatter(host_inline.codes, &host_inline.vals[0][0], mu, tokens, out);
+    } else {
+        bool ok = false;
+        err = sparse_read_overflow(scratch, rows, mu, tokens, out, &ok, stream);
+        if (err != hipSuccess || !ok) {
+            return err;
+        }
+    }
+    if (!sparse_all_nonempty(out, tokens)) {
+        return hipSuccess;
+    }
+    *fell_back = false;
+    return hipSuccess;
 }

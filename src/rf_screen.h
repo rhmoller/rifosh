@@ -10,6 +10,7 @@
 
 #include "rf_ops.h"
 #include "rf_quant.h"
+#include "rf_sample.h"
 
 #include <hip/hip_runtime_api.h>
 
@@ -45,7 +46,9 @@ static inline size_t rf_lm_screen_scratch_bytes(uint32_t rows)
     const size_t header = 32768u;
     const size_t lists = n * 2u * sizeof(uint32_t);
     const size_t best = blocks * RF_BATCH_MAX * 2u * sizeof(int32_t);
-    return header + lists + best;
+    const size_t max_sparse = RF_SPARSE_LOGITS_MAX;
+    const size_t exact_vals = max_sparse * RF_BATCH_MAX * sizeof(float);
+    return header + lists + best + exact_vals;
 }
 
 [[nodiscard]] hipError_t rf_lm_screen_build(enum rf_qtype type, const uint8_t *weights,
@@ -67,6 +70,17 @@ struct rf_lm_screen_args {
 
 [[nodiscard]] hipError_t rf_lm_screen_head(const struct rf_lm_screen_args *args,
                                            hipStream_t stream);
+
+/*
+ * Reads the exact surviving (id, logit) pairs produced by the preceding rf_lm_screen_head call
+ * directly from the compact scratch buffer (avoiding a full-vocab D2H copy). Synchronizes `stream`
+ * and populates `out[0..tokens)`. Sets `*fell_back = true` (leaving `out[t].count = 0`) when the
+ * survivor count exceeds RF_SPARSE_LOGITS_MAX or is empty, signaling the caller to fall back to a
+ * dense D2H copy.
+ */
+[[nodiscard]] hipError_t rf_lm_screen_read_sparse(const void *scratch, uint32_t rows,
+                                                  uint32_t tokens, struct rf_sparse_logits *out,
+                                                  bool *fell_back, hipStream_t stream);
 
 #ifdef __cplusplus
 }

@@ -225,6 +225,13 @@ enum {
 /* Set LM-head RaBitQ screening margin (finite <= 0 for min_p screening; NaN to disable). */
 void rf_inkling_forward_set_screen_margin(struct rf_inkling_forward *f, float margin);
 
+struct rf_sparse_logits;
+
+/* Optional host buffer (at least RF_BATCH_MAX entries) populated with exact surviving (id, logit)
+ * pairs when LM-head screening runs, avoiding dense D2H vocab copies. */
+void rf_inkling_forward_set_sparse_logits(struct rf_inkling_forward *f,
+                                          struct rf_sparse_logits *out);
+
 struct rf_kvcache_io;
 
 /* Serializes or restores the current sequence's KV caches and convolution histories. */

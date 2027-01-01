@@ -22,6 +22,7 @@
 #include "rf_kvcache.h"
 #include "rf_ops.h"
 #include "rf_quant.h"
+#include "rf_sample.h"
 #include "rf_spec.h"
 #include "rf_tokenizer.h"
 
@@ -358,6 +359,11 @@ static void set_screen_margin(void *impl, float margin)
     rf_inkling_forward_set_screen_margin(of(impl)->live.f, margin);
 }
 
+static void set_sparse_logits(void *impl, struct rf_sparse_logits *out)
+{
+    rf_inkling_forward_set_sparse_logits(of(impl)->live.f, out);
+}
+
 /* the command line's limits (rf_engine.h) fit this family's */
 static_assert((uint32_t)RF_ENGINE_CONTEXT_MAX == (uint32_t)RF_INKLING_ATTENTION_MAX_KEYS);
 static_assert((uint32_t)RF_INKLING_DRAFT_BLOCK - 1 <= (uint32_t)RF_ENGINE_DRAFT_MAX);
@@ -394,4 +400,5 @@ const struct rf_engine_model rf_engine_inkling = {
     .save_state = save_state,
     .load_state = load_state,
     .set_screen_margin = set_screen_margin,
+    .set_sparse_logits = set_sparse_logits,
 };

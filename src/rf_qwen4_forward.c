@@ -1257,6 +1257,30 @@ static void ple(struct rf_qwen4_forward *f, int il)
     trace(f, "ple_conv_out", il, 0, s->ple_conv, WIDTH);
 }
 
+static void clear_sparse_range(struct rf_qwen4_forward *f, uint32_t rows)
+{
+    if (f->sparse_logits == nullptr) {
+        return;
+    }
+    const uint32_t clr = rows <= BATCH ? rows : BATCH;
+    for (uint32_t i = 0; i < clr; i++) {
+        f->sparse_logits[i].count = 0;
+    }
+}
+
+static bool range_has_sparse(const struct rf_qwen4_forward *f, uint32_t off, uint32_t count)
+{
+    if (f->sparse_logits == nullptr) {
+        return false;
+    }
+    for (uint32_t i = 0; i < count; i++) {
+        if (f->sparse_logits[off + i].count == 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static void output(struct rf_qwen4_forward *f, float *logits, int32_t *argmax)
 {
     struct scratch *s = &f->s;
@@ -1269,6 +1293,9 @@ static void output(struct rf_qwen4_forward *f, float *logits, int32_t *argmax)
                            f->n <= BATCH && s->screen_scratch != nullptr;
     const bool use_screen = screen_ok && ((logits == nullptr && argmax != nullptr) ||
                                           (logits != nullptr && isfinite(f->screen_margin)));
+    const bool want_sparse =
+        use_screen && logits != nullptr && argmax == nullptr && f->sparse_logits != nullptr;
+    bool sparse_ok = false;
     if (use_screen) {
         const struct rf_lm_screen_args args = {
             .type = f->m->output.type,
@@ -1283,7 +1310,14 @@ static void output(struct rf_qwen4_forward *f, float *logits, int32_t *argmax)
             .logits = s->out_logits,
         };
         LAUNCH(f, rf_lm_screen_head(&args, f->stream));
+        if (want_sparse) {
+            bool fell_back = true;
+            LAUNCH(f, rf_lm_screen_read_sparse(s->screen_scratch, RF_QWEN4_VOCAB, f->n,
+                                               f->sparse_logits, &fell_back, f->stream));
+            sparse_ok = !fell_back;
+        }
     } else {
+        clear_sparse_range(f, f->n);
         product(f, &f->m->output, s->mixed, s->out_logits);
     }
     trace(f, "result_output", -1, 0, s->out_logits, RF_QWEN4_VOCAB);
@@ -1293,7 +1327,7 @@ static void output(struct rf_qwen4_forward *f, float *logits, int32_t *argmax)
         LAUNCH(f, hipMemcpyAsync(argmax, s->argmax, f->n * sizeof *argmax, hipMemcpyDeviceToHost,
                                  f->stream));
     }
-    if (logits != nullptr) {
+    if (logits != nullptr && !sparse_ok) {
         LAUNCH(f,
                hipMemcpyAsync(logits, s->out_logits, (size_t)f->n * RF_QWEN4_VOCAB * sizeof *logits,
                               hipMemcpyDeviceToHost, f->stream));
@@ -1303,6 +1337,11 @@ static void output(struct rf_qwen4_forward *f, float *logits, int32_t *argmax)
 void rf_qwen4_forward_set_screen_margin(struct rf_qwen4_forward *f, float margin)
 {
     f->screen_margin = margin;
+}
+
+void rf_qwen4_forward_set_sparse_logits(struct rf_qwen4_forward *f, struct rf_sparse_logits *out)
+{
+    f->sparse_logits = out;
 }
 
 /* The batch's embeddings, as 4 streams each. */
@@ -2161,6 +2200,7 @@ static void output_qwen4_step_batch(struct rf_qwen4_forward *f,
                            total <= BATCH && s->screen_scratch != nullptr;
     const bool use_screen =
         screen_ok && ((!any_logits && any_argmax) || (any_logits && isfinite(f->screen_margin)));
+    const bool want_sparse = use_screen && any_logits && f->sparse_logits != nullptr;
     if (use_screen) {
         const struct rf_lm_screen_args args = {
             .type = m->output.type,
@@ -2175,7 +2215,14 @@ static void output_qwen4_step_batch(struct rf_qwen4_forward *f,
             .logits = s->out_logits,
         };
         LAUNCH(f, rf_lm_screen_head(&args, f->stream));
+        if (want_sparse) {
+            bool fell_back = true;
+            LAUNCH(f, rf_lm_screen_read_sparse(s->screen_scratch, RF_QWEN4_VOCAB, total,
+                                               f->sparse_logits, &fell_back, f->stream));
+            (void)fell_back;
+        }
     } else {
+        clear_sparse_range(f, total);
         product(f, &m->output, s->mixed, s->out_logits);
     }
     if (any_argmax) {
@@ -2183,7 +2230,8 @@ static void output_qwen4_step_batch(struct rf_qwen4_forward *f,
                                  f->stream));
     }
     for (uint32_t b = 0; b < n_slots; b++) {
-        if (slots[b].logits != nullptr) {
+        if (slots[b].logits != nullptr &&
+            !(want_sparse && range_has_sparse(f, offs[b], slots[b].n))) {
             LAUNCH(f,
                    hipMemcpyAsync(slots[b].logits, s->out_logits + (size_t)offs[b] * RF_QWEN4_VOCAB,
                                   (size_t)slots[b].n * RF_QWEN4_VOCAB * sizeof(float),

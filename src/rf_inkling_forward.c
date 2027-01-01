@@ -119,8 +119,9 @@ struct rf_inkling_forward {
     float *expert_weights;
     float *logits; /* RF_BATCH_MAX x RF_INKLING_VOCAB_PADDED */
     void *screen_scratch;
-    float screen_margin; /* finite <= 0 to screen host logits; NaN to disable */
-    int32_t *argmax;     /* RF_BATCH_MAX */
+    float screen_margin;                    /* finite <= 0 to screen host logits; NaN to disable */
+    struct rf_sparse_logits *sparse_logits; /* optional host sparse survivors [RF_BATCH_MAX] */
+    int32_t *argmax;                        /* RF_BATCH_MAX */
     uint32_t *counter; /* rf_inkling_router_f32's, RF_INKLING_PREFILL_MAX / RF_BATCH_MAX, 0 between
                           launches */
     uint32_t *moe_counters; /* rf_inkling_moe_decode's, after the router's in the same allocation */
@@ -1503,40 +1504,78 @@ static bool tokens_valid(const int32_t *tokens, uint32_t n)
 
 static bool ensure_kv_cap(struct rf_inkling_forward *f, uint32_t need);
 
+static void clear_sparse_range(struct rf_inkling_forward *f, uint32_t rows)
+{
+    if (f->sparse_logits == nullptr) {
+        return;
+    }
+    const uint32_t clr = rows <= RF_BATCH_MAX ? rows : RF_BATCH_MAX;
+    for (uint32_t i = 0; i < clr; i++) {
+        f->sparse_logits[i].count = 0;
+    }
+}
+
+static bool range_has_sparse(const struct rf_inkling_forward *f, uint32_t off, uint32_t count)
+{
+    if (f->sparse_logits == nullptr) {
+        return false;
+    }
+    for (uint32_t i = 0; i < count; i++) {
+        if (f->sparse_logits[off + i].count == 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool run_output_head(struct rf_inkling_forward *f, struct view hv, uint32_t tokens,
+                            bool any_logits, bool any_argmax, bool allow_sparse)
+{
+    const struct rf_inkling_model *m = f->m;
+    const bool screen_ok = m->has_screen && !f->o.llama_rounding && f->o.trace == nullptr &&
+                           tokens <= RF_BATCH_MAX && f->screen_scratch != nullptr;
+    const bool want_screen = any_logits ? isfinite(f->screen_margin) : any_argmax;
+    if (screen_ok && want_screen) {
+        const struct rf_lm_screen_args args = {
+            .type = m->output.type,
+            .weights = m->output.data,
+            .screen = &m->screen,
+            .x = hv.p,
+            .tokens = tokens,
+            .margin = any_logits ? f->screen_margin : 0.0f,
+            .softcap = m->logit_softcap,
+            .logits_stride = RF_INKLING_VOCAB_PADDED,
+            .scratch = f->screen_scratch,
+            .logits = f->logits,
+        };
+        LAUNCH(f, rf_lm_screen_head(&args, f->stream));
+        if (allow_sparse && any_logits && f->sparse_logits != nullptr) {
+            bool fell_back = true;
+            LAUNCH(f, rf_lm_screen_read_sparse(f->screen_scratch, RF_INKLING_VOCAB, tokens,
+                                               f->sparse_logits, &fell_back, f->stream));
+            return !fell_back;
+        }
+        return false;
+    }
+    clear_sparse_range(f, tokens);
+    if (m->is_exl3) {
+        exl3_linear_run(f, &m->exl3_output, hv, f->logits);
+    } else {
+        matvec(f, &m->output, hv, f->logits);
+    }
+    LAUNCH(f, rf_softcap(f->logits, tokens * RF_INKLING_VOCAB_PADDED, m->logit_softcap, f->stream));
+    return false;
+}
+
 static void project_output(struct rf_inkling_forward *f, const float *h, uint32_t n, uint32_t n_out,
                            float *logits, int32_t *argmax)
 {
-    const struct rf_inkling_model *m = f->m;
+    bool sparse_ok = false;
     if (logits != nullptr || argmax != nullptr) {
         f->n = n_out; /* the output of the last n_out tokens only */
         const struct view hv = dense(h + (size_t)(n - n_out) * RF_INKLING_HIDDEN);
-        const bool screen_ok = m->has_screen && !f->o.llama_rounding && f->o.trace == nullptr &&
-                               n_out <= RF_BATCH_MAX && f->screen_scratch != nullptr;
-        const bool use_screen = screen_ok && ((logits == nullptr && argmax != nullptr) ||
-                                              (logits != nullptr && isfinite(f->screen_margin)));
-        if (use_screen) {
-            const struct rf_lm_screen_args args = {
-                .type = m->output.type,
-                .weights = m->output.data,
-                .screen = &m->screen,
-                .x = hv.p,
-                .tokens = n_out,
-                .margin = logits == nullptr ? 0.0f : f->screen_margin,
-                .softcap = m->logit_softcap,
-                .logits_stride = RF_INKLING_VOCAB_PADDED,
-                .scratch = f->screen_scratch,
-                .logits = f->logits,
-            };
-            LAUNCH(f, rf_lm_screen_head(&args, f->stream));
-        } else {
-            if (m->is_exl3) {
-                exl3_linear_run(f, &m->exl3_output, hv, f->logits);
-            } else {
-                matvec(f, &m->output, hv, f->logits);
-            }
-            LAUNCH(f, rf_softcap(f->logits, n_out * RF_INKLING_VOCAB_PADDED, m->logit_softcap,
-                                 f->stream));
-        }
+        sparse_ok =
+            run_output_head(f, hv, n_out, logits != nullptr, argmax != nullptr, argmax == nullptr);
         /* per token RF_INKLING_VOCAB_PADDED values, the padding included */
         if (f->o.trace != nullptr) {
             trace(f, "result_output", -1, f->logits,
@@ -1544,7 +1583,7 @@ static void project_output(struct rf_inkling_forward *f, const float *h, uint32_
         }
         f->n = n;
     }
-    if (logits != nullptr) {
+    if (logits != nullptr && !sparse_ok) {
         LAUNCH(f, hipMemcpy2DAsync(logits, RF_INKLING_VOCAB * sizeof *logits, f->logits,
                                    RF_INKLING_VOCAB_PADDED * sizeof(float),
                                    RF_INKLING_VOCAB * sizeof *logits, n_out, hipMemcpyDeviceToHost,
@@ -1561,6 +1600,12 @@ static void project_output(struct rf_inkling_forward *f, const float *h, uint32_
 void rf_inkling_forward_set_screen_margin(struct rf_inkling_forward *f, float margin)
 {
     f->screen_margin = margin;
+}
+
+void rf_inkling_forward_set_sparse_logits(struct rf_inkling_forward *f,
+                                          struct rf_sparse_logits *out)
+{
+    f->sparse_logits = out;
 }
 
 /* n tokens or raw embedding rows; the output (logits and argmax, either may be null) of the last
@@ -1928,7 +1973,6 @@ static void output_inkling_step_batch(struct rf_inkling_forward *f, const float 
                                       const uint32_t *offs, uint32_t n_slots, uint32_t total,
                                       bool any_logits, bool any_argmax)
 {
-    const struct rf_inkling_model *m = f->m;
     if (f->features != nullptr) {
         const size_t feat_tok = (size_t)RF_INKLING_FEATURES * RF_INKLING_HIDDEN;
         for (uint32_t b = 0; b < n_slots; b++) {
@@ -1941,40 +1985,13 @@ static void output_inkling_step_batch(struct rf_inkling_forward *f, const float 
     if (!any_logits && !any_argmax) {
         return;
     }
-    const struct view hv = dense(h);
-    const bool screen_ok = m->has_screen && !f->o.llama_rounding && f->o.trace == nullptr &&
-                           total <= RF_BATCH_MAX && f->screen_scratch != nullptr;
-    const bool use_screen =
-        screen_ok && ((!any_logits && any_argmax) || (any_logits && isfinite(f->screen_margin)));
-    if (use_screen) {
-        const struct rf_lm_screen_args args = {
-            .type = m->output.type,
-            .weights = m->output.data,
-            .screen = &m->screen,
-            .x = hv.p,
-            .tokens = total,
-            .margin = !any_logits ? 0.0f : f->screen_margin,
-            .softcap = m->logit_softcap,
-            .logits_stride = RF_INKLING_VOCAB_PADDED,
-            .scratch = f->screen_scratch,
-            .logits = f->logits,
-        };
-        LAUNCH(f, rf_lm_screen_head(&args, f->stream));
-    } else {
-        if (m->is_exl3) {
-            exl3_linear_run(f, &m->exl3_output, hv, f->logits);
-        } else {
-            matvec(f, &m->output, hv, f->logits);
-        }
-        LAUNCH(f,
-               rf_softcap(f->logits, total * RF_INKLING_VOCAB_PADDED, m->logit_softcap, f->stream));
-    }
+    (void)run_output_head(f, dense(h), total, any_logits, any_argmax, true);
     if (any_argmax) {
         LAUNCH(f, rf_argmax_rows(f->logits, total, RF_INKLING_VOCAB, RF_INKLING_VOCAB_PADDED,
                                  f->argmax, f->stream));
     }
     for (uint32_t b = 0; b < n_slots; b++) {
-        if (slots[b].logits != nullptr) {
+        if (slots[b].logits != nullptr && !range_has_sparse(f, offs[b], slots[b].n)) {
             LAUNCH(f, hipMemcpy2DAsync(slots[b].logits, RF_INKLING_VOCAB * sizeof(float),
                                        f->logits + (size_t)offs[b] * RF_INKLING_VOCAB_PADDED,
                                        RF_INKLING_VOCAB_PADDED * sizeof(float),

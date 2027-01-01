@@ -16,6 +16,7 @@
 #include "rf_qwen4_forward.h"
 #include "rf_qwen4_spec.h"
 #include "rf_qwen4_vision.h"
+#include "rf_sample.h"
 #include "rf_spec.h"
 #include "rf_tokenizer.h"
 #include "rf_video.h"
@@ -233,6 +234,11 @@ static void set_screen_margin(void *impl, float margin)
     rf_qwen4_forward_set_screen_margin(of(impl)->f, margin);
 }
 
+static void set_sparse_logits(void *impl, struct rf_sparse_logits *out)
+{
+    rf_qwen4_forward_set_sparse_logits(of(impl)->f, out);
+}
+
 /* the command line's limit (rf_engine.h) */
 static_assert((uint32_t)RF_QWEN4_DRAFT_MAX <= (uint32_t)RF_ENGINE_DRAFT_MAX);
 
@@ -269,4 +275,5 @@ const struct rf_engine_model rf_engine_qwen4 = {
     .save_state = save_state,
     .load_state = load_state,
     .set_screen_margin = set_screen_margin,
+    .set_sparse_logits = set_sparse_logits,
 };

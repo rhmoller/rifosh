@@ -204,8 +204,9 @@ struct rf_qwen4_forward {
 
     void *scratch_block;
     struct scratch s;
-    float screen_margin; /* finite <= 0 to screen host logits; NaN to disable */
-    float *h_draft;      /* the drafter's last residual: its next step's input */
+    float screen_margin;                    /* finite <= 0 to screen host logits; NaN to disable */
+    struct rf_sparse_logits *sparse_logits; /* optional host sparse survivors [BATCH] */
+    float *h_draft;                         /* the drafter's last residual: its next step's input */
     float host_rows[(size_t)HIDDEN * PREFILL];           /* staging for the gathers */
     uint32_t rows[(size_t)RF_QWEN4_PLE_HEADS * PREFILL]; /* the gathers' rows */
 };

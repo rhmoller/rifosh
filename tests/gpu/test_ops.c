@@ -12,6 +12,7 @@
 #include "rf_kernels.h"
 #include "rf_ops.h"
 #include "rf_quant.h"
+#include "rf_sample.h"
 #include "rf_screen.h"
 #include "rf_test.h"
 
@@ -1896,6 +1897,42 @@ static void verify_screen_token(const float *rt, const float *gt, uint32_t rows,
     }
 }
 
+static void verify_sparse_token(const float *rt, const struct rf_sparse_logits *sp, uint32_t rows,
+                                float margin)
+{
+    RF_CHECK(sp->count > 0U && sp->count <= RF_SPARSE_LOGITS_MAX);
+    uint32_t r_best = 0;
+    for (uint32_t r = 1; r < rows; r++) {
+        if (rt[r] > rt[r_best]) {
+            r_best = r;
+        }
+    }
+    bool found_best = false;
+    for (uint32_t i = 0; i < sp->count; i++) {
+        RF_REQUIRE(sp->ids[i] >= 0 && (uint32_t)sp->ids[i] < rows);
+        RF_CHECK(rf_test_same_float(sp->vals[i], rt[sp->ids[i]]));
+        if ((uint32_t)sp->ids[i] == r_best) {
+            found_best = true;
+        }
+    }
+    RF_CHECK(found_best);
+    if (margin < 0.0f) {
+        const float cut = rt[r_best] + margin;
+        for (uint32_t r = 0; r < rows; r++) {
+            if (rt[r] >= cut) {
+                bool seen = false;
+                for (uint32_t i = 0; i < sp->count; i++) {
+                    if ((uint32_t)sp->ids[i] == r) {
+                        seen = true;
+                        break;
+                    }
+                }
+                RF_CHECK(seen);
+            }
+        }
+    }
+}
+
 static void check_lm_screen_case(enum rf_qtype type, uint32_t rows, uint32_t stride, uint32_t k,
                                  uint32_t tokens, float softcap, uint64_t seed)
 {
@@ -1943,6 +1980,8 @@ static void check_lm_screen_case(enum rf_qtype type, uint32_t rows, uint32_t str
     float *got = zalloc((size_t)tokens * stride * sizeof *got);
     RF_REQUIRE(download(ref, d_ref, (size_t)tokens * stride * sizeof *ref));
 
+    struct rf_sparse_logits *sp = calloc(tokens, sizeof *sp);
+    RF_REQUIRE(sp != nullptr);
     const float margins[2] = {0.0f, -4.0f};
     for (int mi = 0; mi < 2; mi++) {
         const struct rf_lm_screen_args args = {
@@ -1958,13 +1997,19 @@ static void check_lm_screen_case(enum rf_qtype type, uint32_t rows, uint32_t str
             .logits = d_got,
         };
         RF_REQUIRE(RF_HIP_CHECK(rf_lm_screen_head(&args, nullptr)));
+        bool fell_back = true;
+        RF_REQUIRE(RF_HIP_CHECK(
+            rf_lm_screen_read_sparse(d_scratch, rows, tokens, sp, &fell_back, nullptr)));
+        RF_CHECK(!fell_back);
         RF_REQUIRE(download(got, d_got, (size_t)tokens * stride * sizeof *got));
         for (uint32_t t = 0; t < tokens; t++) {
             verify_screen_token(ref + (size_t)t * stride, got + (size_t)t * stride, rows,
                                 margins[mi]);
+            verify_sparse_token(ref + (size_t)t * stride, &sp[t], rows, margins[mi]);
         }
     }
 
+    free(sp);
     free(got);
     free(ref);
     release(d_got);
@@ -1988,6 +2033,8 @@ RF_TEST(lm_screen_matches_exact_q6k_q4k_q8_0)
     check_lm_screen_case(RF_Q8_0, 512, 512, 2048, 3, 0.0f, 106);
 
     struct rf_lm_screen scr = {0};
+    bool fell_back = false;
     expect_invalid(rf_lm_screen_build(RF_F32, nullptr, 256, 2048, nullptr, &scr, nullptr));
     expect_invalid(rf_lm_screen_head(nullptr, nullptr));
+    expect_invalid(rf_lm_screen_read_sparse(nullptr, 256, 1, nullptr, &fell_back, nullptr));
 }
