@@ -1071,39 +1071,46 @@ launches a token), is kept in [the entry](2026-12-11-architecture-leftovers.md#4
     + `fuzz`), saving ~43 s on full multi-preset rebuilds. Full clean `check.sh commit` dropped
     from `919 s` to `861 s`, and typical single-family incremental gates dropped from `~503 s`
     to `~245–265 s`.
+- **Cross-family backports, VGPR headroom, and hygiene** (`src/kernels/lm_screen.hip`,
+  `src/rf_inkling_draft.c`, `src/kernels/inkling_draft.hip`, `src/kernels/nemochonk.hip`,
+  `src/kernels/gemm.hip`, `src/kernels/inkling_attention.hip`, `src/rf_server.c`,
+  `tests/test_http.c`, `tests/test_sample.c`, `tests/model/test_server.py`, `docs/`, `notes/`):
+  - Backported inline sparse-survivor LM-head return (`rf_lm_screen_read_sparse`) to Qwen4 and
+    Inkling, avoiding 1–8 MB dense D2H logit copies on screened `min_p` rounds.
+  - Backported lossless top-K rejection sampling (`rf_inkling_draft_block_sample`) to Inkling
+    DSpark so all four model families share `rf_sample_topk_draft` + `rf_sample_verify`.
+  - Reclaimed VGPR headroom on the top 3 kernels near 256 (`moe_tail_q4_k_kernel<8u>` `251 →
+    239`, `inkling_attention.hip::attention_kernel<5u>` `249 → 239` & `<4u>` `246 → <230`,
+    `gemm_bf16_k16_kernel` `246 → <230`, max VGPR across all kernels `251 → 244`).
+  - Flattened control bytes in `rf_srv_say()` against log/escape injection, added Qwen4
+    DFlash2 HTTP coverage in `test_server.py`, closed real mutation-test gaps in `test_http.c`
+    (`rf_http.c` `94.3%` killed, all 14 remaining survivors triaged) and `test_sample.c`
+    (`+60` mutants killed to `72.1%` across sparse/rejection/top-K draft paths, baseline
+    refreshed in `tests/surviving_mutants.txt`), and synced `backlog.md`, `progress.md`, and
+    `docs/architecture.md`.
 
 ## Next
 
 What comes first. Everything else left open is in [backlog.md](backlog.md).
 
-1. Cheaper rounds: on the code prompt a round is ~44 ms for 4.1 tokens, the target's batch
-   most of it (its grouped MoE reads each distinct expert near the bus); the drafter ~6 ms
-   (Markov pick 1.9, base logits 1.9, its Q8_0 layers 1.4; a 4-bit w2 costs acceptance,
-   [entry](2026-12-04-batch-segments.md#the-markov-pick-loads-up-front-2026-12-05)); ~2.5 ms
-   of launch gaps. Then
-   the remaining ~464 launches a token (580 before the convolutions went into the mixes and
-   the controllers shared launches). Measured again: the verify batch's MoE and each
-   drafter part run at ~190-205 GB/s; what is left is fewer bytes or fewer launches
-   ([entry](2026-12-04-batch-segments.md#next)).
-2. Prefill (~1740 tok/s in batches of 2048; llama.cpp 936-971): the GEMMs at ~45-50% of the
-   measured WMMA peak are ~65% of its kernel time; dequantization was ~65 ms of gate+up's 372
-   before the f16 inputs; the loop controllers are ~85 ms (the down kernel resisted three
-   layouts, [entry](2026-12-04-prefill.md#again-2026-12-05)).
-3. Long context, the rest: the 8
-   global visits read 32 KiB of K/V per key per step (42.0 ms a token at 128K, ~180 GB/s
-   by a rough count).
-   Two-tier KV is in (opt-in), with the tail; the scan is now by table
-   lookup (147 -> 108 us a call at 64K, [entry](2026-12-04-two-tier-kv.md#the-scan-by-table-lookup-2026-12-05));
-   the old keys' attention reads only the keys taken
-   ([entry](2026-12-04-two-tier-kv.md#the-old-keys-on-their-own-2026-12-05)); the select's
-   loads 8 at a time (50 -> 38 us). Fusing the tail into the old-keys kernel is bounded at
-   ~0.2 ms of 23.9 a token at 64K and not done ([entry](2026-12-04-two-tier-kv.md#next)).
-   Next for it: making it the default past some context if its fidelity holds on more texts.
-4. Qwen4's drafted round (code, DFlash2: 42 ms for 5 tokens): the model's batch of 8 is ~34
-   ms of it, the drafter's block 7.1 (0.9 GB read: its BF16 layers and the output head for 7
-   rows). Q4_K layers are measured (~9% faster); a cut of the draft by what a wider batch
-   costs is not, and might stop DFlash2 losing on an agent's short sampled turns
-   ([entry](2026-12-12-qwen4-drafters.md#open-questions-and-next-steps)).
+1. **KV-cache quantization & shared-prefix slabs on MoE families (NemoChonk & Qwen4)**:
+   generalize Muse's packed symmetric INT4 Global KV (`3.56×` smaller, `KL = 0.00675`) and
+   refcounted zero-copy `muse_kv_slab` shared-prefix slots to NemoChonk MQA K/V and Qwen4
+   (QAT NVFP4 K/V + FP8 QSA indexer keys) so 2–4 concurrent 128K–256K coding-agent sessions
+   share one prefix in unified RAM and shrink NVMe cache blobs ~3×.
+2. **NemoChonk `attention_sparse` WMMA / LDS-Q kernel**: decode MQA attention still reads K/V
+   at ~100 GB/s (`1.3 ms` at 16K vs `0.6 ms` at bus speed) because `q` uses 128 VGPRs;
+   streaming `q` through LDS or split-FP16 WMMA at `T = 4..7` verify has not been tried.
+3. **Muse Glimmer 1.5 native Meta INT4 QAT safetensors**: peer Strix Halo engines reach
+   `775–794 tok/s` prefill (`+55%` vs `490` NVFP4 / `514` EXL3) at ~15 GB VRAM while matching
+   Meta's DFlash-2 training distribution natively.
+4. **Qwen4 DFlash2 short-turn policy & decode bandwidth**: add a batch-cost draft cutoff and
+   Q4_K DFlash2 layers (`+9%` sampled) so DFlash2 beats MTP on short sampled agentic turns,
+   and audit Qwen4's remaining ~2 ms/tok decode bandwidth gap.
+5. **Vision embedding persistence & Inkling two-tier KV auto-default**: persistent disk
+   caching or tuning for repeated screenshot encodes (2.7% of Dec 29–31 session wall time),
+   and validating Inkling's two-tier KV (`47.0 → 24.18 ms/tok` at 128K) on more texts to make
+   it automatic past ~16K–32K context.
 
 ## Open questions
 

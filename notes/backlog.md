@@ -111,9 +111,9 @@ Marks: **not tried**; **bounded** (measured, the most it can give is known, not 
 - **Sampled decoding.** ~0.4 ms a token between sampling and the greedy path was not found.
   Temperature alone took ~1.3 ms a token (a double `exp` over the vocabulary): the sampler's
   own `exp`, vectorized, makes a draw over NemoChonk's vocabulary 0.16 ms. **Done**
-  ([sampler](2026-12-18-sampler-and-drafts.md)); Qwen4 not measured again. A drafted batch's rows are all
-  copied to the host (1 MiB each) though the picks may stop at the first (as the note has
-  it; not checked in the code again). ([Qwen4](2026-12-05-qwen4.md), [server](2026-12-05-server.md))
+  ([sampler](2026-12-18-sampler-and-drafts.md)). Dense D2H logit copies on screened `min_p`
+  rounds are now replaced by ~9.2 KiB inline sparse-survivor reads across NemoChonk, Qwen4,
+  and Inkling ([long-context](2027-01-01-long-context-and-async-kv.md), `lm_screen.hip`).
 
 ## Qwen4: prefill (~2063 tok/s on 1024 tokens)
 
@@ -178,35 +178,35 @@ All but the last from [DFlash2](2026-12-10-dflash2.md#open-questions-and-next-st
   (`"text"`, `"json_object"`, `"json_schema"`), and vision (`inkling2v`, `pixtral`,
   `qwen3vl_merger`) are implemented.
   ([server](2026-12-05-server.md), [looked into](2026-12-11-server-backlog.md#5-parameters-ignored-or-refused))
-- **No key, and a log that takes a request's text as it came**: with `--host` other than
-  loopback anyone on the network can call (web pages cannot, since 2026-12-12); a request's
-  `model` (64 bytes at most) reaches the log unescaped. A GET by a DNS rebinding page is
-  answered (the models' names). ([entry](2026-12-12-serve-hardening.md#open))
-- **One request at a time**: no batching across requests. A POST during a reply waits for it;
-  `GET` and `OPTIONS` are answered between its tokens (since 2026-12-11).
-  ([looked into](2026-12-11-server-backlog.md#2-one-request-at-a-time-and-health-waits-too))
+- ~~**No key, and a log that takes a request's text as it came**~~: **Done** — `--api-key` /
+  `RIFOSH_API_KEY` Bearer auth with non-loopback startup warning, and `rf_srv_say()` flattens
+  control bytes (`< 0x20`, `0x7F`) so client strings cannot inject log lines or escapes.
+- ~~**One request at a time**~~: **Done** ([continuous batching](2026-12-30-continuous-batching.md)):
+  `rf_server_sched.c` interleaves prefill chunks and multi-slot batched decode across all 4
+  GPU families.
 - ~~**Inkling keeps one sequence and no snapshot**~~: it keeps both since phase 4
   ([entry](2026-12-11-phase4-contract.md#2-inkling-keeps-sequences-and-snapshots-the-engine-runs-the-speculation-loop)).
   A failed pass refuses its sequence until a reset, as Qwen4's does (since 2026-12-11,
   [entry](2026-12-11-architecture-leftovers.md#7-phase-4s-leftovers)).
-- **A client that stops reading** holds the others up for up to 120 s, once 2.7 MB of its
-  reply are unread (13000 tokens of a stream). Replies queued per connection: **bounded**, not
-  built. ([audit](2026-12-06-audit.md#finding-4-a-client-that-stops-reading))
+- ~~**A client that stops reading** holds the others up for up to 120 s~~: **Done**
+  ([continuous batching](2026-12-30-continuous-batching.md)): bounded non-blocking `POLLOUT`
+  per-connection output buffering pauses decoding for full slow sockets without stalling
+  concurrent clients.
 - ~~**A prefill of several passes does not look whether its client left**~~: fixed (`PREFILL_STEP`
   2048-token chunking checks disconnects between chunks and preserves the partial prefix,
   [entry](2026-12-19-prefill-cancel-and-nemochonk-slots.md)).
 - **A model's load stalls the server** for its seconds (1.9 s from the page cache, 6.9-8.7
   s from disk), `GET`s too; and eviction cannot tell a lack of memory from another failure.
   ([several models](2026-12-11-serve-several.md#open))
-- **Inkling's DSpark keeps few sampled tokens**: 56-66 tok/s on code at temperature 1, 49
-  without it, where greedy gives 122. The `-w2q8` drafter and `--draft-p-min` not tried.
-  ([serve by name](2026-12-11-serve-by-name.md#open))
+- ~~**Inkling's DSpark keeps few sampled tokens**~~: DSpark now supports lossless top-K
+  rejection sampling (`rf_inkling_draft_block_sample` + `rf_sample_verify`, 2027-01-01).
 - ~~**Inkling has no snapshot at the reply**~~: fixed (`rf_chat_inkling.c` sets `reply_start`
-  before `<|end_message|>`), divergence is logged, and all three families now keep a 3-turn
+  before `<|end_message|>`), divergence is logged, and all families keep a 3-turn
   rolling checkpoint ring plus a pinned shared-base sequence with grow-on-demand KV
   ([entry](2026-12-20-shared-prefix-slots.md)).
-- **A buffer that fails in a request answered during a reply** counts against the reply too
-  (`rf_buf_failures` is one count), which then ends as out of memory. Not tested.
+- ~~**A buffer that fails in a request answered during a reply** counts against the reply too~~:
+  **Done** (`rf_server.c` adjusts `s->busy->failures` by `rf_buf_failures() - before` around
+  background requests).
 
 ## Tests and tools
 
@@ -220,17 +220,17 @@ All but the last from [DFlash2](2026-12-10-dflash2.md#open-questions-and-next-st
   the [whole-model entry](2026-12-04-whole-model.md) were in a session's scratchpad.
 - An SMT check that the kernels' 32-bit index arithmetic cannot overflow at the largest
   contexts (guess, **not tried**).
-- **The server with the DFlash2 drafter** is covered only through the engine's tests;
-  `test_server.py` runs the MTP head. ([DFlash2](2026-12-10-dflash2.md))
+- ~~**The server with the DFlash2 drafter** is covered only through the engine's tests~~:
+  **Done** (`tests/model/test_server.py` now tests Muse DFlash-2 and Qwen4 DFlash2 end to end
+  over HTTP).
 - The server's side of a failed `realloc` is not tested: nothing fails one in a running
   server, and a third hook was not added. The non-blocking `accept` was read from the code,
   not reproduced. ([server](2026-12-05-server.md))
 - **The benchmarks' 5% tolerance and the short kernels.** `ops.control` and `ops.mix` moved
   4-9% with the machine's state alone, twice.
   ([test overhead](2026-12-04-test-overhead.md), [audit](2026-12-06-audit.md))
-- **A stale baseline.** `qwen4.prefill_hc_down` reads 20.6% better than `bench/baseline.json`
-  (29.1 → 23.1 ms a pass) with the same kernel code. It wants a commit of its own.
-  ([DFlash2](2026-12-10-dflash2.md))
+- ~~**A stale baseline.** `qwen4.prefill_hc_down` reads 20.6% better than `bench/baseline.json`~~:
+  **Done** (`bench/baseline.json` updated to `23443.0 us`).
 - No benchmark of attention or of the DeltaNet recurrence; the model's profile covers them.
 - `test_golden_moe_gpu` is 37 s under ASan (guess: the CPU's Σ|w·x|). Profile it before
   shortening it.
@@ -305,11 +305,10 @@ The plan is [2026-12-17](2026-12-17-nemochonk-nano-plan.md); what is done, in
 - **One sequence**: the server caches one NemoChonk conversation whatever `--slots` says; a
   sequence is its KV caches (1 GiB at 131072) and states. **Done**
   ([entry](2026-12-19-prefill-cancel-and-nemochonk-slots.md)).
-- **GDP's delta rule runs a pass's tokens in order**: chunked 64-token conv + prefetched
-  delta + 1536-token prefill cut 2K–16K prefill by +14–19%
-  ([speed](2026-12-23-nemochonk-speed.md)). A chunked/matrix-instruction delta rule would go
-  further (changing rounding vs decode). **Not tried.**
-  ([prefill](2026-12-18-nemochonk-prefill.md#open-questions-and-next-steps))
+- ~~**GDP's delta rule runs a pass's tokens in order**~~: **Done**
+  ([WY-WMMA](2026-12-28-nemochonk-delta-wy-prefill.md)): 2-stage chunkwise parallel WY-WMMA
+  (`CT = 16`, 0 scratch) sped up 32-layer GDP prefill `2.97×` (`435.0 → 146.5 ms`), lifting 4k
+  prefill `1,357.7 → 1,529.8 tok/s` and 8k `1,339.0 → 1,486.7 tok/s` (`KL = 1.03e-8`).
 - **Grouped expert kernels for batches**: the ~7% bound from random picks was wrong; 4
   consecutive tokens pick 28.5 distinct experts of 40. A batch of 4 47.3 to 41.8 ms.
   **Done** ([batch experts](2026-12-18-nemochonk-batch-experts.md))
@@ -403,10 +402,10 @@ gaps when serving local coding agents:
   smaller in RAM and NVMe disk cache, `0.47 GiB`/slot at 128K, greedy-exact on `test_muse_swa`,
   `worst KL = 0.00675`), `gqa16_wmma_split16_kernel` (`0.58 → 0.428 ms` at 32K, `-26.2%`), and
   dynamic Global Split-K sizing (`164.3 tok/s` drafted decode at 32K context).
-- **Inkling 2 Mini DSpark rejection sampling**: reuse `rf_sample_topk_draft` +
-  `rf_sample_verify` (already used by Muse DFlash-2, Qwen4 MTP/DFlash2, and NemoChonk MTP)
-  if Inkling sampled traffic becomes a priority. **Not tried.**
-  ([rejection sampling](2026-12-22-rejection-sampling.md))
+- ~~**Inkling 2 Mini DSpark rejection sampling**~~: **Done** (2027-01-01):
+  `rf_inkling_markov_pick` optional `logits_out` + `rf_top_k` + `rf_inkling_draft_block_sample`
+  wired into `rf_inkling_spec_model` so Inkling DSpark uses `rf_sample_topk_draft` +
+  `rf_sample_verify` like the other three families.
 
 ## Beyond the dense roofline: algorithmic optimization ventures (2026-12-27)
 

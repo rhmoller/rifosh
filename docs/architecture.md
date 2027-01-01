@@ -464,14 +464,14 @@ verify up to 16 tokens for nearly the same weight read, reaching 63+ tok/s on co
 | Folder or files | What | Used by |
 |---|---|---|
 | `prim/` | building blocks inlined into kernels: wave and block reductions, compensated sums, RMS norm, quantized block decoders, WMMA fragment layouts, recurrent state rings | every kernel |
-| `ops.hip`, `gemm.hip`, `gemm_dense.hip`, `gemm_f32.hip`, `exl3.hip`, `exl3_moe.hip`, `moe_q4_k.hip`, `moe_legacy.hip`, `dflash.hip`, `vision_ops.hip`, `vision_attention.hip` | shared kernels by format or role: dense Q4_K/Q6_K/Q8_0/NVFP4 and EXL3 (all 11 bitrates & 3 codebooks) matvecs and WMMA16/prefill GEMMs, MoE products (Q4_K, Q8_0, Q5_0, MXFP4, EXL3), DFlash helpers, and ViT vision ops/attention | all models |
+| `ops.hip`, `gemm.hip`, `gemm_dense.hip`, `gemm_f32.hip`, `lm_screen.hip`, `exl3.hip`, `exl3_moe.hip`, `moe_q4_k.hip`, `moe_legacy.hip`, `dflash.hip`, `vision_ops.hip`, `vision_attention.hip` | shared kernels by format or role: dense Q4_K/Q6_K/Q8_0/NVFP4 and EXL3 (all 11 bitrates & 3 codebooks) matvecs and WMMA16/prefill GEMMs, RaBitQ LM-head screening with inline sparse survivors, MoE products (Q4_K, Q8_0, Q5_0, MXFP4, EXL3), DFlash helpers, and ViT vision ops/attention | all models |
 | `inkling_*.hip` | attention (decode and flash), loop control, depth mix, two-tier keys, DSpark, fused MoE decode | Inkling |
-| `qwen4_*.hip` | DeltaNet, sparse attention, hyper-connections, MoE, prefill, DFlash2 | Qwen4 |
-| `nemochonk.hip`, `nemochonk_attention.hip` | wide residual, GDP, MQA + DSA (decode and flash), router, clamped ReLU² | NemoChonk |
-| `muse_ops.hip`, `muse_attention.hip` | QK RMSNorm + RoPE, sigmoid attention gate, post-norm, WMMA Split-K 16:1 GQA, 2×2 video pool | Muse Glimmer |
+| `qwen4_*.hip` | DeltaNet (decode & WY-WMMA prefill), sparse attention, hyper-connections, MoE, prefill, DFlash2 | Qwen4 |
+| `nemochonk*.hip` | wide residual, GDP (decode & WY-WMMA prefill, `Q3_A`), MQA + WMMA/INT8 DSA, router, clamped ReLU², `ColQ4K`, RaBitQ LM-head/`up_exps` screens, DFlash2 | NemoChonk |
+| `muse_ops.hip`, `muse_attention.hip` | QK RMSNorm + RoPE, sigmoid attention gate, post-norm, packed Q4 Global KV + shared-prefix slabs, WMMA Split-K 16:1 GQA, 2×2 video pool | Muse Glimmer |
 
 The C host code reaches kernels only through small launcher functions declared in
-`rf_ops.h`, `rf_kernels.h`, `rf_dense_ops.h`, `rf_exl3_ops.h`, `rf_dflash_ops.h`,
+`rf_ops.h`, `rf_kernels.h`, `rf_screen.h`, `rf_dense_ops.h`, `rf_exl3_ops.h`, `rf_dflash_ops.h`,
 `rf_vision_ops.h`, and each model's `*_ops.h`. A host file never sees HIP device code, and a
 kernel never sees host structures.
 
@@ -480,12 +480,12 @@ kernel never sees host structures.
 | Area | Files |
 |---|---|
 | Command line | `main.c`, `rf_families.c`, `rf_config.c` (the models file) |
-| Serving | `rf_server.c`, `rf_server_cache.c`, `rf_server_media.c`, `rf_server_endpoints.c`, `rf_server_anthropic.c`, `rf_server_metrics.c`, `rf_kvcache.c`, `rf_http.c`, `rf_json.c` |
+| Serving | `rf_server.c`, `rf_server_sched.c` (continuous batching), `rf_server_cache.c` (async NVMe KV + prefix cache), `rf_server_media.c`, `rf_server_endpoints.c`, `rf_server_anthropic.c`, `rf_server_metrics.c`, `rf_kvcache.c`, `rf_http.c`, `rf_json.c` |
 | Chat & constraints | `rf_chat.c`, `rf_chat_inkling.c`, `rf_chat_qwen4.c`, `rf_chat_nemochonk.c`, `rf_chat_muse.c`, `rf_chat_constraint*.c` |
-| Multimodal I/O | `rf_base64.c`, `rf_sha256.c`, `rf_image.c` (Wuffs + resize), `rf_video.c` (ffprobe/ffmpeg), `rf_vision_common.c` |
+| Multimodal I/O | `rf_base64.c`, `rf_sha256.c`, `rf_image.c` (Wuffs + WebP + resize), `rf_video.c` (ffprobe/ffmpeg), `rf_vision_common.c` |
 | Engine | `rf_engine.c`, `rf_engine_model.h`, `rf_engine_inkling.c`, `rf_engine_qwen4.c`, `rf_engine_nemochonk.c`, `rf_engine_muse.c` |
 | Text | `rf_tokenizer.c` (GGUF and HuggingFace `tokenizer.json` BPE), `rf_vocab.c` (ids back to text) |
-| Decoding | `rf_sample.c` (penalties, top-k, top-p, min-p, temperature, rejection sampling), `rf_spec.c` (speculative loop), `rf_lookup.c` (suffix lookup), `rf_dflash_walk.c` |
+| Decoding | `rf_sample.c` (penalties, top-k, top-p, min-p, temperature, rejection sampling, sparse-survivor sampling), `rf_spec.c` (speculative loop & continuous stepper), `rf_lookup.c` (suffix lookup), `rf_dflash_walk.c` |
 | Model files | `rf_gguf.c` (GGUF), `rf_safetensors.c` (sharded safetensors), `rf_exl3.c` (EXL3 trellis & ring-trellis CPU reference), `rf_loader.c` (checked loading), `rf_quant.c` (block formats) |
 | Inkling | `rf_inkling_model.c`, `rf_inkling_forward.c`, `rf_inkling_draft.c`, `rf_inkling_spec.c`, `rf_inkling_vision.c` |
 | Qwen4 | `rf_qwen4.c`, `rf_qwen4_forward.c`, `rf_qwen4_state.c`, `rf_qwen4_spec.c`, `rf_qwen4_dflash*.c`, `rf_qwen4_vision.c` |
