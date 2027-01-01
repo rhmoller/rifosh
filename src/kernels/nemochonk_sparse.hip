@@ -27,6 +27,7 @@ constexpr unsigned col_rows_per_block = col_threads * col_rows_per_thread; // 25
 constexpr unsigned reduce_threads = 256;
 constexpr unsigned tail_lanes_per_row = 8;
 constexpr unsigned tail_rows_per_wg = reduce_threads / tail_lanes_per_row; // 32
+constexpr unsigned rx_tile_blocks = 24; // full 768-dim latent_k staged in 1 barrier at T >= 5
 constexpr unsigned q8_block = 32;
 constexpr unsigned q8_bytes = 34;
 constexpr unsigned hc_streams = 3;
@@ -260,7 +261,9 @@ __device__ __forceinline__ float reduce8(float acc)
 }
 
 // Fuses the Slots-slot reduction of down_shexp's sparse partial sums with Q8_0 latent_up *
-// routed_x and optional hc_write directly into streams (or out for MTP). Uses 8 lanes per row.
+// routed_x and optional hc_write directly into streams (or out for MTP). Uses zero-barrier L1 TCP
+// reads for T <= 4 (routed_x <= 12 KiB) and 32-row LDS broadcast (1 barrier for latent_k = 768)
+// for T >= 5 so all 96 WGs stay co-resident without L1 thrashing.
 template <unsigned T, unsigned Slots>
 __global__ __launch_bounds__(reduce_threads) void col_moe_tail_kernel(
     const float *__restrict__ partial, const uint8_t *__restrict__ latent_w,
@@ -268,58 +271,102 @@ __global__ __launch_bounds__(reduce_threads) void col_moe_tail_kernel(
     float *__restrict__ streams, const uint16_t *__restrict__ hc_mix,
     const float *__restrict__ hc_write, float *__restrict__ out)
 {
+    constexpr bool stage_lds = T >= 5U;
+    __shared__ float4 rx_s[stage_lds ? T : 1U][stage_lds ? (rx_tile_blocks * 8U) : 1U];
+
     const unsigned sub = threadIdx.x % tail_lanes_per_row;
     const uint32_t row = blockIdx.x * tail_rows_per_wg + threadIdx.x / tail_lanes_per_row;
-    if (row >= rows) {
+    if (!stage_lds && row >= rows) {
         return;
     }
     const size_t n = rows;
     const uint32_t blocks = latent_k / q8_block;
-    const uint8_t *wr = latent_w + static_cast<size_t>(row) * blocks * q8_bytes;
+    const uint8_t *wr = latent_w + static_cast<size_t>(row < rows ? row : 0U) * blocks * q8_bytes;
 
     float lat_acc[T] = {};
-    for (uint32_t b = 0; b < blocks; b++) {
-        const uint8_t *blk = wr + static_cast<size_t>(b) * q8_bytes;
-        const float d = half_bits_to_float(*reinterpret_cast<const uint16_t *>(blk));
-        const auto *qs =
-            reinterpret_cast<const uint16_t *>(blk + 2U + static_cast<size_t>(4) * sub);
-        const uint16_t q01 = qs[0];
-        const uint16_t q23 = qs[1];
-        const auto w0 = static_cast<float>(static_cast<int8_t>(q01 & 0xFFU));
-        const auto w1 = static_cast<float>(static_cast<int8_t>(q01 >> 8));
-        const auto w2 = static_cast<float>(static_cast<int8_t>(q23 & 0xFFU));
-        const auto w3 = static_cast<float>(static_cast<int8_t>(q23 >> 8));
-        const size_t e = static_cast<size_t>(b) * q8_block + static_cast<size_t>(4) * sub;
+    if constexpr (!stage_lds) {
+        for (uint32_t b = 0U; b < blocks; b++) {
+            const uint8_t *blk = wr + static_cast<size_t>(b) * q8_bytes;
+            const float d = half_bits_to_float(*reinterpret_cast<const uint16_t *>(blk));
+            const auto *qs =
+                reinterpret_cast<const uint16_t *>(blk + 2U + static_cast<size_t>(4) * sub);
+            const uint16_t q01 = qs[0];
+            const uint16_t q23 = qs[1];
+            const auto w0 = static_cast<float>(static_cast<int8_t>(q01 & 0xFFU));
+            const auto w1 = static_cast<float>(static_cast<int8_t>(q01 >> 8));
+            const auto w2 = static_cast<float>(static_cast<int8_t>(q23 & 0xFFU));
+            const auto w3 = static_cast<float>(static_cast<int8_t>(q23 >> 8));
+            const size_t e = static_cast<size_t>(b) * q8_block + static_cast<size_t>(4) * sub;
 #pragma unroll
-        for (unsigned t = 0; t < T; t++) {
-            const float4 xv =
-                *reinterpret_cast<const float4 *>(routed_x + static_cast<size_t>(t) * latent_k + e);
-            lat_acc[t] += d * (w0 * xv.x + w1 * xv.y + w2 * xv.z + w3 * xv.w);
+            for (unsigned t = 0U; t < T; t++) {
+                const float4 xv = *reinterpret_cast<const float4 *>(
+                    routed_x + static_cast<size_t>(t) * latent_k + e);
+                lat_acc[t] += d * (w0 * xv.x + w1 * xv.y + w2 * xv.z + w3 * xv.w);
+            }
+        }
+    } else {
+        for (uint32_t b0 = 0U; b0 < blocks; b0 += rx_tile_blocks) {
+            if (b0 > 0U) {
+                __syncthreads();
+            }
+            const uint32_t nb = (blocks - b0) < rx_tile_blocks ? (blocks - b0) : rx_tile_blocks;
+            const uint32_t n_f4 = nb * 8U;
+            if (threadIdx.x < n_f4) {
+#pragma unroll
+                for (unsigned t = 0U; t < T; t++) {
+                    rx_s[t][threadIdx.x] = reinterpret_cast<const float4 *>(
+                        routed_x + static_cast<size_t>(t) * latent_k + b0 * q8_block)[threadIdx.x];
+                }
+            }
+            __syncthreads();
+
+            if (row < rows) {
+                for (uint32_t bi = 0U; bi < nb; bi++) {
+                    const uint32_t b = b0 + bi;
+                    const uint8_t *blk = wr + static_cast<size_t>(b) * q8_bytes;
+                    const float d = half_bits_to_float(*reinterpret_cast<const uint16_t *>(blk));
+                    const auto *qs =
+                        reinterpret_cast<const uint16_t *>(blk + 2U + static_cast<size_t>(4) * sub);
+                    const uint16_t q01 = qs[0];
+                    const uint16_t q23 = qs[1];
+                    const auto w0 = static_cast<float>(static_cast<int8_t>(q01 & 0xFFU));
+                    const auto w1 = static_cast<float>(static_cast<int8_t>(q01 >> 8));
+                    const auto w2 = static_cast<float>(static_cast<int8_t>(q23 & 0xFFU));
+                    const auto w3 = static_cast<float>(static_cast<int8_t>(q23 >> 8));
+#pragma unroll
+                    for (unsigned t = 0U; t < T; t++) {
+                        const float4 xv = rx_s[t][bi * 8U + sub];
+                        lat_acc[t] += d * (w0 * xv.x + w1 * xv.y + w2 * xv.z + w3 * xv.w);
+                    }
+                }
+            }
         }
     }
 
+    if (row < rows) {
 #pragma unroll
-    for (unsigned t = 0; t < T; t++) {
-        const float *p = partial + static_cast<size_t>(t) * Slots * n + row;
-        float lane_sum;
-        if constexpr (Slots == 16U) {
-            lane_sum = p[static_cast<size_t>(sub) * n] + p[static_cast<size_t>(sub + 8U) * n];
-        } else {
-            const float s0 =
-                p[static_cast<size_t>(sub) * n] + p[static_cast<size_t>(sub + 16U) * n];
-            const float s1 =
-                p[static_cast<size_t>(sub + 8U) * n] + p[static_cast<size_t>(sub + 24U) * n];
-            lane_sum = s0 + s1;
-        }
-        const float sd = reduce8(lane_sum);
-        const float s_lat = reduce8(lat_acc[t]);
-        if (sub == 0U) {
-            const float update = sd + s_lat;
-            const size_t idx = static_cast<size_t>(t) * n + row;
-            if (streams != nullptr) {
-                hc_write_one(streams, hc_mix, hc_write, idx, update);
+        for (unsigned t = 0U; t < T; t++) {
+            const float *p = partial + static_cast<size_t>(t) * Slots * n + row;
+            float lane_sum;
+            if constexpr (Slots == 16U) {
+                lane_sum = p[static_cast<size_t>(sub) * n] + p[static_cast<size_t>(sub + 8U) * n];
             } else {
-                out[idx] = update;
+                const float s0 =
+                    p[static_cast<size_t>(sub) * n] + p[static_cast<size_t>(sub + 16U) * n];
+                const float s1 =
+                    p[static_cast<size_t>(sub + 8U) * n] + p[static_cast<size_t>(sub + 24U) * n];
+                lane_sum = s0 + s1;
+            }
+            const float sd = reduce8(lane_sum);
+            const float s_lat = reduce8(lat_acc[t]);
+            if (sub == 0U) {
+                const float update = sd + s_lat;
+                const size_t idx = static_cast<size_t>(t) * n + row;
+                if (streams != nullptr) {
+                    hc_write_one(streams, hc_mix, hc_write, idx, update);
+                } else {
+                    out[idx] = update;
+                }
             }
         }
     }
@@ -438,75 +485,22 @@ col4_accum_16(const uint8_t *__restrict__ qs, size_t half_n, uint32_t r0_half, u
 }
 
 template <unsigned T>
-__device__ __forceinline__ void
-col4_accum_4(const uint8_t *__restrict__ qs, size_t half_n, uint32_t r0_half, uint32_t off,
-             unsigned need, const float (&xv)[4][T], float (&dot)[T][col_rows_per_thread])
+__device__ __forceinline__ void col4_fma_one(uint32_t word, const float (&xl)[T], unsigned col,
+                                             float (&dot)[T][col_rows_per_thread])
 {
-    uint32_t w[4];
+    const float q0 = static_cast<float>((word >> 0U) & 0x0FU);
+    const float q1 = static_cast<float>((word >> 4U) & 0x0FU);
+    const float q2 = static_cast<float>((word >> 8U) & 0x0FU);
+    const float q3 = static_cast<float>((word >> 12U) & 0x0FU);
 #pragma unroll
-    for (unsigned i = 0; i < 4U; i++) {
-        w[i] = ((need >> i) & 1U) != 0U ? *reinterpret_cast<const uint16_t *>(
-                                              qs + static_cast<size_t>(off + i) * half_n + r0_half)
-                                        : 0U;
+    for (unsigned t = 0U; t < T; t++) {
+        const float xv =
+            __int_as_float(__builtin_amdgcn_readlane(__float_as_int(xl[t]), static_cast<int>(col)));
+        dot[t][0] = fmaf(q0, xv, dot[t][0]);
+        dot[t][1] = fmaf(q1, xv, dot[t][1]);
+        dot[t][2] = fmaf(q2, xv, dot[t][2]);
+        dot[t][3] = fmaf(q3, xv, dot[t][3]);
     }
-#pragma unroll
-    for (unsigned i = 0; i < 4U; i++) {
-        if (((need >> i) & 1U) == 0U) {
-            continue;
-        }
-        const uint32_t word = w[i];
-#pragma unroll
-        for (unsigned r = 0; r < col_rows_per_thread; r++) {
-            const float qv = static_cast<float>((word >> (4U * r)) & 0x0FU);
-#pragma unroll
-            for (unsigned t = 0; t < T; t++) {
-                dot[t][r] = fmaf(qv, xv[i][t], dot[t][r]);
-            }
-        }
-    }
-}
-
-template <unsigned T>
-__device__ __forceinline__ unsigned
-col4_half_subblock_small(const uint8_t *__restrict__ qs, size_t half_n, uint32_t r0_half,
-                         const float *__restrict__ x, uint32_t k, uint32_t off,
-                         float (&dot)[T][col_rows_per_thread], float (&xsum)[T])
-{
-    float s_half[T] = {};
-    unsigned any_half = 0U;
-#pragma nounroll
-    for (unsigned q = 0; q < 4U; q++) {
-        const uint32_t c = off + 4U * q;
-        float xv[4][T];
-#pragma unroll
-        for (unsigned t = 0; t < T; t++) {
-            const float4 v = *reinterpret_cast<const float4 *>(x + static_cast<size_t>(t) * k + c);
-            xv[0][t] = v.x;
-            xv[1][t] = v.y;
-            xv[2][t] = v.z;
-            xv[3][t] = v.w;
-            s_half[t] += (v.x + v.y) + (v.z + v.w);
-        }
-        unsigned need = 0U;
-#pragma unroll
-        for (unsigned i = 0; i < 4U; i++) {
-            bool any = false;
-#pragma unroll
-            for (unsigned t = 0; t < T; t++) {
-                any |= xv[i][t] != 0.0f;
-            }
-            need |= any ? (1U << i) : 0U;
-        }
-        any_half |= need;
-        if (need != 0U) {
-            col4_accum_4<T>(qs, half_n, r0_half, c, need, xv, dot);
-        }
-    }
-#pragma unroll
-    for (unsigned t = 0; t < T; t++) {
-        xsum[t] += s_half[t];
-    }
-    return any_half;
 }
 
 template <unsigned T>
@@ -531,30 +525,40 @@ col4_apply_subblock(uint32_t sub, const uint32_t (&s0)[4], const uint32_t (&s1)[
 }
 
 // Block (b, slot): rows [256 * b, +256) of slot `slot`'s partial sums across super-blocks
-// sb = slot, slot + 16, ... handles T = 1..RF_BATCH_MAX in a single weight pass (16-col prefetch
-// for T <= 4, 4-col chunks for T = 5..8 so VGPRs stay low with 0 scratch and 0-ULP T=1 parity).
+// sb = slot, slot + 16, ... For T <= 4 uses direct float4 register prefetch (16 loads in flight,
+// pure FMA); for T = 5..8 uses 1-float/lane wave-ballot + 16-col unrolled prefetch (upgrading
+// wide batches from 4-col chunks to full 16-load MLP without register explosion, 0-ULP T=1 parity).
 template <unsigned T>
 __global__ __launch_bounds__(col_threads) void col_q4k_partial_kernel(
     const uint8_t *__restrict__ qs, const uint32_t *__restrict__ hdr, uint32_t rows, uint32_t k,
     const float *__restrict__ x, float *__restrict__ partial)
 {
     const uint32_t slot = blockIdx.y;
-    const uint32_t r0 = blockIdx.x * col_rows_per_block + threadIdx.x * col_rows_per_thread;
-    if (r0 >= rows) {
+    const unsigned lane = threadIdx.x & 31U;
+    const uint32_t wave_r0 =
+        blockIdx.x * col_rows_per_block + (threadIdx.x & ~31U) * col_rows_per_thread;
+    if (wave_r0 >= rows) {
         return;
     }
+    const uint32_t r0 = wave_r0 + lane * col_rows_per_thread;
+    if constexpr (T <= 4U) {
+        if (r0 >= rows) {
+            return;
+        }
+    }
+    const uint32_t safe_r0 = r0 < rows ? r0 : wave_r0;
     const size_t n = rows;
     const size_t half_n = rows / 2U;
-    const uint32_t r0_half = r0 / 2U;
+    const uint32_t safe_r0_half = safe_r0 / 2U;
     const uint32_t n_sb = k / rf_q4k::block_weights;
 
     float acc[T][col_rows_per_thread] = {};
     for (uint32_t sb = slot; sb < n_sb; sb += col4_slots) {
         const uint32_t *hsb = hdr + static_cast<size_t>(sb) * 4U * n;
-        const uint4 ddv = *reinterpret_cast<const uint4 *>(hsb + r0);
-        const uint4 s0v = *reinterpret_cast<const uint4 *>(hsb + n + r0);
-        const uint4 s1v = *reinterpret_cast<const uint4 *>(hsb + 2U * n + r0);
-        const uint4 s2v = *reinterpret_cast<const uint4 *>(hsb + 3U * n + r0);
+        const uint4 ddv = *reinterpret_cast<const uint4 *>(hsb + safe_r0);
+        const uint4 s0v = *reinterpret_cast<const uint4 *>(hsb + n + safe_r0);
+        const uint4 s1v = *reinterpret_cast<const uint4 *>(hsb + 2U * n + safe_r0);
+        const uint4 s2v = *reinterpret_cast<const uint4 *>(hsb + 3U * n + safe_r0);
         const uint32_t dd[4] = {ddv.x, ddv.y, ddv.z, ddv.w};
         const uint32_t s0[4] = {s0v.x, s0v.y, s0v.z, s0v.w};
         const uint32_t s1[4] = {s1v.x, s1v.y, s1v.z, s1v.w};
@@ -570,34 +574,83 @@ __global__ __launch_bounds__(col_threads) void col_q4k_partial_kernel(
         const uint32_t col_sb = sb * rf_q4k::block_weights;
         for (uint32_t sub = 0; sub < 8U; sub++) {
             const uint32_t c0 = col_sb + sub * 32U;
-            float xsum[T] = {};
-            float dot[T][col_rows_per_thread] = {};
-            unsigned any_sub = 0U;
             if constexpr (T <= 4U) {
-                float xv[16][T];
-                const unsigned m0 = load_x16_mask_sum<T>(x, k, c0, xv, xsum);
-                if (m0 != 0U) {
-                    col4_accum_16<T>(qs, half_n, r0_half, c0, m0, xv, dot);
+                float dot[T][col_rows_per_thread] = {};
+                float xsum[T] = {};
+                float xv0[16][T];
+                const unsigned n0 = load_x16_mask_sum<T>(x, k, c0, xv0, xsum);
+                if (n0 != 0U) {
+                    col4_accum_16<T>(qs, half_n, safe_r0_half, c0, n0, xv0, dot);
                 }
-                const unsigned m1 = load_x16_mask_sum<T>(x, k, c0 + 16U, xv, xsum);
-                if (m1 != 0U) {
-                    col4_accum_16<T>(qs, half_n, r0_half, c0 + 16U, m1, xv, dot);
+                float xv1[16][T];
+                const unsigned n1 = load_x16_mask_sum<T>(x, k, c0 + 16U, xv1, xsum);
+                if (n1 != 0U) {
+                    col4_accum_16<T>(qs, half_n, safe_r0_half, c0 + 16U, n1, xv1, dot);
                 }
-                any_sub = m0 | m1;
+                if ((n0 | n1) != 0U) {
+                    col4_apply_subblock<T>(sub, s0, s1, s2, d_r, dmin_r, dot, xsum, acc);
+                }
             } else {
-                any_sub |= col4_half_subblock_small<T>(qs, half_n, r0_half, x, k, c0, dot, xsum);
-                any_sub |=
-                    col4_half_subblock_small<T>(qs, half_n, r0_half, x, k, c0 + 16U, dot, xsum);
-            }
-            if (any_sub != 0U) {
+                float xl[T];
+                bool lane_nz = false;
+#pragma unroll
+                for (unsigned t = 0U; t < T; t++) {
+                    xl[t] = x[static_cast<size_t>(t) * k + c0 + lane];
+                    lane_nz |= (xl[t] != 0.0f);
+                }
+                const uint32_t mask = static_cast<uint32_t>(__builtin_amdgcn_ballot_w32(lane_nz));
+                if (mask == 0U) {
+                    continue;
+                }
+
+                float xsum[T];
+#pragma unroll
+                for (unsigned t = 0U; t < T; t++) {
+                    const float p1 = xl[t] + __shfl_xor(xl[t], 1, 32);
+                    const float qsum = p1 + __shfl_xor(p1, 2, 32);
+                    const auto rd = [&](int src) {
+                        return __int_as_float(__builtin_amdgcn_readlane(__float_as_int(qsum), src));
+                    };
+                    const float h0 = (((0.0f + rd(0)) + rd(4)) + rd(8)) + rd(12);
+                    const float h1 = (((0.0f + rd(16)) + rd(20)) + rd(24)) + rd(28);
+                    xsum[t] = h0 + h1;
+                }
+
+                float dot[T][col_rows_per_thread] = {};
+#pragma nounroll
+                for (unsigned half = 0U; half < 2U; half++) {
+                    const uint32_t hmask = (mask >> (16U * half)) & 0xFFFFU;
+                    if (hmask == 0U) {
+                        continue;
+                    }
+                    const uint32_t c_half = c0 + 16U * half;
+                    uint32_t w[16];
+#pragma unroll
+                    for (unsigned i = 0U; i < 16U; i++) {
+                        w[i] =
+                            ((hmask >> i) & 1U) != 0U
+                                ? *reinterpret_cast<const uint16_t *>(
+                                      qs + static_cast<size_t>(c_half + i) * half_n + safe_r0_half)
+                                : 0U;
+                    }
+#pragma unroll
+                    for (unsigned i = 0U; i < 16U; i++) {
+                        if (((hmask >> i) & 1U) != 0U) {
+                            col4_fma_one<T>(w[i], xl, 16U * half + i, dot);
+                        }
+                    }
+                }
                 col4_apply_subblock<T>(sub, s0, s1, s2, d_r, dmin_r, dot, xsum, acc);
             }
         }
     }
+    if (r0 < rows) {
 #pragma unroll
-    for (unsigned t = 0; t < T; t++) {
-        *reinterpret_cast<float4 *>(partial + (static_cast<size_t>(t) * col4_slots + slot) * n +
-                                    r0) = make_float4(acc[t][0], acc[t][1], acc[t][2], acc[t][3]);
+        for (unsigned t = 0; t < T; t++) {
+            *reinterpret_cast<float4 *>(partial + (static_cast<size_t>(t) * col4_slots + slot) * n +
+                                        r0) =
+                make_float4(acc[t][0], acc[t][1], acc[t][2], acc[t][3]);
+        }
     }
 }
 
@@ -1352,4 +1405,165 @@ rf_nemochonk_moe_down_paired_wide(const uint8_t *weights, size_t expert_stride, 
     moe_down_paired_wide_kernel<<<grid, moe_down_threads, 0, stream>>>(weights, expert_stride, rows,
                                                                        k, groups, x, y);
     return hipGetLastError();
+}
+
+namespace
+{
+
+constexpr unsigned router_lat_threads = 128; // 4 waves/WG -> 192 + 128 = 320 WGs (100% of 40 CUs)
+
+template <unsigned T>
+__device__ __forceinline__ void
+router_bf16_part(const uint16_t *__restrict__ weights, uint32_t rows, uint32_t k,
+                 const float *__restrict__ x, size_t x_stride, float *__restrict__ y,
+                 size_t y_stride, uint32_t wg_idx)
+{
+    constexpr unsigned r_waves = router_lat_threads / wave;
+    const unsigned lane = threadIdx.x % wave;
+    const uint32_t row = wg_idx * r_waves + threadIdx.x / wave;
+    if (row >= rows) {
+        return;
+    }
+    const uint16_t *rw = weights + static_cast<size_t>(row) * k;
+    float acc[T] = {};
+#pragma unroll 2
+    for (unsigned i = lane; i < k / 4U; i += wave) {
+        const float4 a = weights4(rw, true, i);
+#pragma unroll
+        for (unsigned t = 0U; t < T; t++) {
+            const float4 b =
+                reinterpret_cast<const float4 *>(x + static_cast<size_t>(t) * x_stride)[i];
+            acc[t] += a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+        }
+    }
+#pragma unroll
+    for (unsigned t = 0U; t < T; t++) {
+        const float sum = wave_sum(acc[t]);
+        if (lane == 0U) {
+            y[static_cast<size_t>(t) * y_stride + row] = sum;
+        }
+    }
+}
+
+template <unsigned T>
+__global__ __launch_bounds__(router_lat_threads) void router_latent_q8_0_kernel(
+    const uint16_t *__restrict__ router_bf16, float *__restrict__ router_y, size_t router_y_stride,
+    uint32_t router_rows, const uint8_t *__restrict__ latent_q8_0, float *__restrict__ latent_y,
+    size_t latent_y_stride, uint32_t latent_rows, const float *__restrict__ x, size_t x_stride,
+    uint32_t k, uint32_t lat_wgs)
+{
+    if (blockIdx.x >= lat_wgs) {
+        router_bf16_part<T>(router_bf16, router_rows, k, x, x_stride, router_y, router_y_stride,
+                            blockIdx.x - lat_wgs);
+        return;
+    }
+    constexpr unsigned l_waves = router_lat_threads / wave;
+    constexpr unsigned lanes_per_blk = 8U;
+    const unsigned lane = threadIdx.x % wave;
+    const uint32_t row = blockIdx.x * l_waves + threadIdx.x / wave;
+    if (row >= latent_rows) {
+        return;
+    }
+    const uint32_t blocks = k / q8_block;
+    const uint8_t *wr = latent_q8_0 + static_cast<size_t>(row) * blocks * q8_bytes;
+    const unsigned sub = lane % lanes_per_blk;
+    float acc[T] = {};
+#pragma unroll 2
+    for (uint32_t b = lane / lanes_per_blk; b < blocks; b += wave / lanes_per_blk) {
+        const uint8_t *blk = wr + static_cast<size_t>(b) * q8_bytes;
+        const float d = half_bits_to_float(*reinterpret_cast<const uint16_t *>(blk));
+        const auto *qs =
+            reinterpret_cast<const uint16_t *>(blk + 2U + static_cast<size_t>(4) * sub);
+        const uint16_t q01 = qs[0];
+        const uint16_t q23 = qs[1];
+        const auto w0 = static_cast<float>(static_cast<int8_t>(q01 & 0xFFU));
+        const auto w1 = static_cast<float>(static_cast<int8_t>(q01 >> 8));
+        const auto w2 = static_cast<float>(static_cast<int8_t>(q23 & 0xFFU));
+        const auto w3 = static_cast<float>(static_cast<int8_t>(q23 >> 8));
+        const size_t e = static_cast<size_t>(b) * q8_block + static_cast<size_t>(4) * sub;
+#pragma unroll
+        for (unsigned t = 0U; t < T; t++) {
+            const float4 xv =
+                *reinterpret_cast<const float4 *>(x + static_cast<size_t>(t) * x_stride + e);
+            acc[t] += d * (w0 * xv.x + w1 * xv.y + w2 * xv.z + w3 * xv.w);
+        }
+    }
+#pragma unroll
+    for (unsigned t = 0U; t < T; t++) {
+        const float sum = wave_sum(acc[t]);
+        if (lane == 0U) {
+            latent_y[static_cast<size_t>(t) * latent_y_stride + row] = sum;
+        }
+    }
+}
+
+template <unsigned T>
+hipError_t launch_router_latent_q8_chunk(const rf_nemochonk_router_latent_q8_args &a,
+                                         uint32_t tok_base, hipStream_t stream)
+{
+    constexpr uint32_t w_per_wg = router_lat_threads / wave;
+    const uint32_t lat_wgs = groups_for(a.latent_rows, w_per_wg);
+    const uint32_t rot_wgs = a.router_bf16 != nullptr ? groups_for(a.router_rows, w_per_wg) : 0U;
+    const float *x_ptr = a.x + static_cast<size_t>(tok_base) * a.x_stride;
+    float *ry_ptr = a.router_bf16 != nullptr
+                        ? (a.router_y + static_cast<size_t>(tok_base) * a.router_y_stride)
+                        : nullptr;
+    float *ly_ptr = a.latent_y + static_cast<size_t>(tok_base) * a.latent_y_stride;
+    router_latent_q8_0_kernel<T><<<lat_wgs + rot_wgs, router_lat_threads, 0, stream>>>(
+        a.router_bf16, ry_ptr, a.router_y_stride, a.router_rows, a.latent_q8_0, ly_ptr,
+        a.latent_y_stride, a.latent_rows, x_ptr, a.x_stride, a.k, lat_wgs);
+    return hipGetLastError();
+}
+
+hipError_t dispatch_router_latent_q8_chunk(const rf_nemochonk_router_latent_q8_args &a,
+                                           uint32_t tok_base, uint32_t chunk, hipStream_t stream)
+{
+    switch (chunk) {
+    case 1U:
+        return launch_router_latent_q8_chunk<1U>(a, tok_base, stream);
+    case 2U:
+        return launch_router_latent_q8_chunk<2U>(a, tok_base, stream);
+    case 3U:
+        return launch_router_latent_q8_chunk<3U>(a, tok_base, stream);
+    case 4U:
+        return launch_router_latent_q8_chunk<4U>(a, tok_base, stream);
+    case 5U:
+        return launch_router_latent_q8_chunk<5U>(a, tok_base, stream);
+    case 6U:
+        return launch_router_latent_q8_chunk<6U>(a, tok_base, stream);
+    case 7U:
+        return launch_router_latent_q8_chunk<7U>(a, tok_base, stream);
+    default:
+        return launch_router_latent_q8_chunk<8U>(a, tok_base, stream);
+    }
+}
+
+} // namespace
+
+extern "C" hipError_t
+rf_nemochonk_router_latent_q8_0(const struct rf_nemochonk_router_latent_q8_args *args,
+                                hipStream_t stream)
+{
+    if (args == nullptr || args->latent_q8_0 == nullptr || args->latent_y == nullptr ||
+        args->latent_rows == 0U || args->latent_y_stride < args->latent_rows ||
+        args->x == nullptr || args->k == 0U || (args->k % q8_block) != 0U ||
+        args->x_stride < args->k || (args->x_stride % 4U) != 0U || !aligned16(args->x) ||
+        args->tokens == 0U || args->tokens > RF_NEMOCHONK_BATCH_MAX ||
+        device_wave_size() != static_cast<int>(wave)) {
+        return hipErrorInvalidValue;
+    }
+    if (args->router_bf16 != nullptr &&
+        (args->router_y == nullptr || args->router_rows == 0U ||
+         args->router_y_stride < args->router_rows || !aligned8(args->router_bf16))) {
+        return hipErrorInvalidValue;
+    }
+    for (uint32_t base = 0U; base < args->tokens; base += RF_BATCH_MAX) {
+        const uint32_t chunk =
+            (args->tokens - base) > RF_BATCH_MAX ? RF_BATCH_MAX : (args->tokens - base);
+        const hipError_t err = dispatch_router_latent_q8_chunk(*args, base, chunk, stream);
+        if (err != hipSuccess) {
+            return err;
+        }
+    }
+    return hipSuccess;
 }

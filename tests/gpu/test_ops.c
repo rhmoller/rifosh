@@ -1766,12 +1766,14 @@ RF_TEST(matvec_f32_tokens_matches_single_token)
 }
 
 /* Multi-token BF16 matvec gives bit-identical output to rf_matvec_f32_tokens across T = 1..8
- * when weights are exact BF16 values, and rejects invalid arguments. */
+ * when weights are exact BF16 values (both <= 1024-row and > 1024-row paths), and rejects invalid
+ * arguments. */
 RF_TEST(matvec_bf16_tokens_matches_f32_bit_for_bit)
 {
     require_gpu();
     enum : uint32_t {
-        ROWS = 513,
+        ROWS = 1091,
+        SMALL_ROWS = 513,
         K = 384,
         X_STRIDE = K + 4,
         Y_STRIDE = ROWS + 3
@@ -1809,22 +1811,26 @@ RF_TEST(matvec_bf16_tokens_matches_f32_bit_for_bit)
         hipMemcpy(dw16, wbf16, (size_t)ROWS * K * sizeof *wbf16, hipMemcpyHostToDevice)));
     RF_REQUIRE(RF_HIP_CHECK(
         hipMemcpy(dx, x, (size_t)RF_BATCH_MAX * X_STRIDE * sizeof *x, hipMemcpyHostToDevice)));
-    RF_REQUIRE(RF_HIP_CHECK(
-        rf_matvec_f32_tokens(dw32, ROWS, K, dx, X_STRIDE, d1, Y_STRIDE, RF_BATCH_MAX, nullptr)));
-    RF_REQUIRE(RF_HIP_CHECK(hipMemcpy(want, d1, (size_t)RF_BATCH_MAX * Y_STRIDE * sizeof *want,
-                                      hipMemcpyDeviceToHost)));
-    for (uint32_t toks = 1; toks <= RF_BATCH_MAX; toks++) {
-        RF_REQUIRE(RF_HIP_CHECK(
-            rf_matvec_bf16_tokens(dw16, ROWS, K, dx, X_STRIDE, dy, Y_STRIDE, toks, nullptr)));
-        RF_REQUIRE(RF_HIP_CHECK(
-            hipMemcpy(got, dy, (size_t)toks * Y_STRIDE * sizeof *got, hipMemcpyDeviceToHost)));
-        for (uint32_t t = 0; t < toks; t++) {
-            bool exact = true;
-            for (uint32_t r = 0; r < ROWS && exact; r++) {
-                exact = rf_test_same_float(got[(size_t)t * Y_STRIDE + r],
-                                           want[(size_t)t * Y_STRIDE + r]);
+    const uint32_t row_cases[2] = {SMALL_ROWS, ROWS};
+    for (size_t ci = 0; ci < 2; ci++) {
+        const uint32_t nrows = row_cases[ci];
+        RF_REQUIRE(RF_HIP_CHECK(rf_matvec_f32_tokens(dw32, nrows, K, dx, X_STRIDE, d1, Y_STRIDE,
+                                                     RF_BATCH_MAX, nullptr)));
+        RF_REQUIRE(RF_HIP_CHECK(hipMemcpy(want, d1, (size_t)RF_BATCH_MAX * Y_STRIDE * sizeof *want,
+                                          hipMemcpyDeviceToHost)));
+        for (uint32_t toks = 1; toks <= RF_BATCH_MAX; toks++) {
+            RF_REQUIRE(RF_HIP_CHECK(
+                rf_matvec_bf16_tokens(dw16, nrows, K, dx, X_STRIDE, dy, Y_STRIDE, toks, nullptr)));
+            RF_REQUIRE(RF_HIP_CHECK(
+                hipMemcpy(got, dy, (size_t)toks * Y_STRIDE * sizeof *got, hipMemcpyDeviceToHost)));
+            for (uint32_t t = 0; t < toks; t++) {
+                bool exact = true;
+                for (uint32_t r = 0; r < nrows && exact; r++) {
+                    exact = rf_test_same_float(got[(size_t)t * Y_STRIDE + r],
+                                               want[(size_t)t * Y_STRIDE + r]);
+                }
+                RF_CHECK(exact);
             }
-            RF_CHECK(exact);
         }
     }
     expect_invalid(rf_matvec_bf16_tokens(dw16, 4, 8, dx, 8, dy, 4, 0, nullptr));

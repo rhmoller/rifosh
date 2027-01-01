@@ -959,6 +959,30 @@ rf_nemochonk_q3a_gdp_tokens(const struct rf_nemochonk_q3a_segment *q3_segs, uint
                             bool x_prepped, hipStream_t stream);
 
 /*
+ * Fused MoE BF16 router matvec + Q8_0 latent_down matvec on shared input `x` for
+ * 1..RF_NEMOCHONK_BATCH_MAX tokens (k a multiple of 32, x 16-byte aligned, router_bf16 8-byte
+ * aligned). Bit-identical (0 ULP) to separate rf_matvec_bf16_tokens and rf_matvec_q8_0_tokens.
+ */
+struct rf_nemochonk_router_latent_q8_args {
+    const uint16_t *router_bf16;
+    float *router_y;
+    size_t router_y_stride;
+    uint32_t router_rows;
+    const uint8_t *latent_q8_0;
+    float *latent_y;
+    size_t latent_y_stride;
+    uint32_t latent_rows;
+    const float *x;
+    size_t x_stride;
+    uint32_t k;
+    uint32_t tokens;
+};
+
+[[nodiscard]] hipError_t
+rf_nemochonk_router_latent_q8_0(const struct rf_nemochonk_router_latent_q8_args *args,
+                                hipStream_t stream);
+
+/*
  * Fused dual RMSNorm for MTP input preparation and pre-MoE dual norm:
  *   y0[t * s0 + 0 .. n - 1] = rms_norm(x0 + t * n, eps) * w0
  *   y1[t * s1 + 0 .. n - 1] = rms_norm(x1 + idx1(t) * n, eps) * w1

@@ -1649,7 +1649,28 @@ static void moe(struct rf_nemochonk_forward *f, const struct rf_nemochonk_layer 
     const struct rf_nemochonk_model *m = f->m;
     const uint32_t n = f->n;
     const bool wide_grp = experts_use_wide(f, y, USED);
-    router_logits(f, y);
+    const bool fused_router_lat = y->router_bf16 != nullptr && y->latent_down.type == RF_Q8_0 &&
+                                  !f->o.llama_rounding && !gemm_product(f, &y->latent_down) &&
+                                  n <= RF_NEMOCHONK_BATCH_MAX;
+    if (fused_router_lat) {
+        const struct rf_nemochonk_router_latent_q8_args rla = {
+            .router_bf16 = y->router_bf16,
+            .router_y = s->router,
+            .router_y_stride = RF_NEMOCHONK_EXPERTS,
+            .router_rows = RF_NEMOCHONK_EXPERTS,
+            .latent_q8_0 = y->latent_down.data,
+            .latent_y = s->latent,
+            .latent_y_stride = RF_NEMOCHONK_LATENT,
+            .latent_rows = RF_NEMOCHONK_LATENT,
+            .x = s->shortcut,
+            .x_stride = HIDDEN,
+            .k = HIDDEN,
+            .tokens = n,
+        };
+        LAUNCH(f, rf_nemochonk_router_latent_q8_0(&rla, f->stream));
+    } else {
+        router_logits(f, y);
+    }
     if (wide_grp) {
         LAUNCH(f, rf_nemochonk_route_group(s->router, y->router_bias, RF_NEMOCHONK_EXPERTS, USED,
                                            m->bias_on_logits, n, m->expert_scale, s->probs, s->ids,
@@ -1663,7 +1684,9 @@ static void moe(struct rf_nemochonk_forward *f, const struct rf_nemochonk_layer 
     trace(f, "ffn_moe_topk", layer, s->ids, USED, n);
     trace(f, "ffn_moe_weights_scaled", layer, s->weights, USED, n);
 
-    product(f, &y->latent_down, s->shortcut, s->latent);
+    if (!fused_router_lat) {
+        product(f, &y->latent_down, s->shortcut, s->latent);
+    }
     if (!experts(f, y, layer, USED, wide_grp)) {
         LAUNCH(f, rf_rms_norm(s->routed, y->routed_norm, n, RF_NEMOCHONK_LATENT, m->rms_eps,
                               s->routed, f->stream));

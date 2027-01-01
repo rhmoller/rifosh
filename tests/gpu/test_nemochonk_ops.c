@@ -5584,3 +5584,167 @@ RF_TEST(dsa_prefill_long_select_and_overflow_heads_match_reference)
     free(w_idx);
     free(q_idx);
 }
+
+RF_TEST(router_latent_q8_0_and_col_moe_tail_are_bit_exact)
+{
+    require_gpu();
+    enum : uint32_t {
+        ROT_ROWS = 99, /* awkward non-multiple-of-32 router rows */
+        LAT_ROWS = 70, /* awkward non-multiple-of-32 latent rows */
+        K = 640,       /* 20 Q8_0 blocks */
+        X_STRIDE = 644,
+        ROT_STRIDE = 104,
+        LAT_STRIDE = 77,
+        MAX_T = 13,      /* > 8: exercises 8 + 5 chunking and R_LAT/R_ROT = 1, 2, 3, 4 */
+        TAIL_ROWS = 100, /* multiple of 4, NOT multiple of 32 or 128: partial tail wave & WG */
+        DOWN_K = 512,
+        TAIL_LAT_K = 1024, /* 32 Q8_0 blocks > rx_tile_blocks (24): multi-tile LDS loop */
+    };
+    uint64_t seed = 63001;
+    uint16_t *h_rot = zalloc((size_t)ROT_ROWS * K * sizeof(uint16_t));
+    for (size_t i = 0; i < (size_t)ROT_ROWS * K; i++) {
+        const float f = random_float(&seed, 1.0f);
+        uint32_t u = 0;
+        memcpy(&u, &f, sizeof u);
+        h_rot[i] = (uint16_t)(u >> 16);
+    }
+    uint16_t *d_rot = upload(h_rot, (size_t)ROT_ROWS * K * sizeof(uint16_t));
+    free(h_rot);
+
+    float *d_x = random_device((size_t)MAX_T * X_STRIDE, 63002, 1.2f);
+    uint8_t *d_lat_q8 = random_q8_0(LAT_ROWS, K, 63003);
+    float *d_ry_ref = upload(nullptr, (size_t)MAX_T * ROT_STRIDE * sizeof(float));
+    float *d_ly_ref = upload(nullptr, (size_t)MAX_T * LAT_STRIDE * sizeof(float));
+    float *d_ry_got = upload(nullptr, (size_t)MAX_T * ROT_STRIDE * sizeof(float));
+    float *d_ly_got = upload(nullptr, (size_t)MAX_T * LAT_STRIDE * sizeof(float));
+    RF_REQUIRE(RF_HIP_CHECK(hipMemset(d_ry_ref, 0, (size_t)MAX_T * ROT_STRIDE * sizeof(float))));
+    RF_REQUIRE(RF_HIP_CHECK(hipMemset(d_ly_ref, 0, (size_t)MAX_T * LAT_STRIDE * sizeof(float))));
+
+    for (uint32_t t = 0; t < MAX_T; t++) {
+        RF_REQUIRE(RF_HIP_CHECK(
+            rf_matvec_bf16_tokens(d_rot, ROT_ROWS, K, d_x + (size_t)t * X_STRIDE, X_STRIDE,
+                                  d_ry_ref + (size_t)t * ROT_STRIDE, ROT_STRIDE, 1, nullptr)));
+        RF_REQUIRE(RF_HIP_CHECK(
+            rf_matvec_q8_0_tokens(d_lat_q8, LAT_ROWS, K, d_x + (size_t)t * X_STRIDE, X_STRIDE,
+                                  d_ly_ref + (size_t)t * LAT_STRIDE, LAT_STRIDE, 1, nullptr)));
+    }
+
+    const uint32_t counts[] = {1, 2, 3, 4, 5, 7, 8, MAX_T};
+    for (size_t ci = 0; ci < sizeof counts / sizeof counts[0]; ci++) {
+        const uint32_t n = counts[ci];
+        RF_REQUIRE(RF_HIP_CHECK(hipMemset(d_ry_got, 0, (size_t)n * ROT_STRIDE * sizeof(float))));
+        RF_REQUIRE(RF_HIP_CHECK(hipMemset(d_ly_got, 0, (size_t)n * LAT_STRIDE * sizeof(float))));
+        const struct rf_nemochonk_router_latent_q8_args ab = {
+            .router_bf16 = d_rot,
+            .router_y = d_ry_got,
+            .router_y_stride = ROT_STRIDE,
+            .router_rows = ROT_ROWS,
+            .latent_q8_0 = d_lat_q8,
+            .latent_y = d_ly_got,
+            .latent_y_stride = LAT_STRIDE,
+            .latent_rows = LAT_ROWS,
+            .x = d_x,
+            .x_stride = X_STRIDE,
+            .k = K,
+            .tokens = n,
+        };
+        RF_REQUIRE(RF_HIP_CHECK(rf_nemochonk_router_latent_q8_0(&ab, nullptr)));
+        RF_CHECK(same_bytes(d_ry_got, d_ry_ref, (size_t)n * ROT_STRIDE * sizeof(float)));
+        RF_CHECK(same_bytes(d_ly_got, d_ly_ref, (size_t)n * LAT_STRIDE * sizeof(float)));
+        if (n <= RF_BATCH_MAX) {
+            RF_REQUIRE(
+                RF_HIP_CHECK(hipMemset(d_ry_got, 0, (size_t)n * ROT_STRIDE * sizeof(float))));
+            RF_REQUIRE(RF_HIP_CHECK(rf_matvec_bf16_tokens(d_rot, ROT_ROWS, K, d_x, X_STRIDE,
+                                                          d_ry_got, ROT_STRIDE, n, nullptr)));
+            RF_CHECK(same_bytes(d_ry_got, d_ry_ref, (size_t)n * ROT_STRIDE * sizeof(float)));
+        }
+    }
+
+    const struct rf_nemochonk_router_latent_q8_args lat_only = {
+        .latent_q8_0 = d_lat_q8,
+        .latent_y = d_ly_got,
+        .latent_y_stride = LAT_STRIDE,
+        .latent_rows = LAT_ROWS,
+        .x = d_x,
+        .x_stride = X_STRIDE,
+        .k = K,
+        .tokens = 5,
+    };
+    RF_REQUIRE(RF_HIP_CHECK(hipMemset(d_ly_got, 0, 5u * LAT_STRIDE * sizeof(float))));
+    RF_REQUIRE(RF_HIP_CHECK(rf_nemochonk_router_latent_q8_0(&lat_only, nullptr)));
+    RF_CHECK(same_bytes(d_ly_got, d_ly_ref, 5u * LAT_STRIDE * sizeof(float)));
+
+    expect_invalid(rf_nemochonk_router_latent_q8_0(nullptr, nullptr));
+    struct rf_nemochonk_router_latent_q8_args bad = lat_only;
+    bad.tokens = RF_NEMOCHONK_BATCH_MAX + 1u;
+    expect_invalid(rf_nemochonk_router_latent_q8_0(&bad, nullptr));
+    bad = lat_only;
+    bad.k = 48; /* not multiple of 32 */
+    expect_invalid(rf_nemochonk_router_latent_q8_0(&bad, nullptr));
+
+    /* Verify partial-wave col_q4k_partial_kernel (TAIL_ROWS = 100) and multi-tile LDS R=2
+     * col_moe_tail_kernel (TAIL_LAT_K = 1024 > 768) across T = 1, 2, 5, 8. */
+    uint8_t *d_down_q4 = random_q4_k(TAIL_ROWS, DOWN_K, 63010);
+    uint8_t *d_tail_lat = random_q8_0(TAIL_ROWS, TAIL_LAT_K, 63011);
+    void *d_col_buf = upload(nullptr, rf_nemochonk_col_q4k_bytes(TAIL_ROWS, DOWN_K));
+    float *d_scratch = upload(nullptr, rf_nemochonk_col_q8_scratch_bytes(TAIL_ROWS));
+    struct rf_nemochonk_col_q4k col_q4 = {0};
+    RF_REQUIRE(RF_HIP_CHECK(
+        rf_nemochonk_col_q4k_build(d_down_q4, TAIL_ROWS, DOWN_K, d_col_buf, &col_q4, nullptr)));
+
+    float *h_sh = zalloc(8u * DOWN_K * sizeof(float));
+    for (size_t i = 0; i < 8u * DOWN_K; i++) {
+        const float r = random_float(&seed, 1.0f);
+        h_sh[i] = r > 0.3f ? r * r : 0.0f;
+    }
+    float *d_sh = upload(h_sh, 8u * DOWN_K * sizeof(float));
+    free(h_sh);
+    float *d_rt = random_device(8u * TAIL_LAT_K, 63012, 1.0f);
+    float *d_tail_t1 = upload(nullptr, 8u * TAIL_ROWS * sizeof(float));
+    float *d_tail_b = upload(nullptr, 8u * TAIL_ROWS * sizeof(float));
+    for (uint32_t t = 0; t < 8u; t++) {
+        const struct rf_nemochonk_col_q4k_moe_tail_args t1 = {
+            .down = &col_q4,
+            .shared_x = d_sh + (size_t)t * DOWN_K,
+            .latent_w = d_tail_lat,
+            .routed_x = d_rt + (size_t)t * TAIL_LAT_K,
+            .latent_k = TAIL_LAT_K,
+            .tokens = 1,
+            .scratch = d_scratch,
+            .out = d_tail_t1 + (size_t)t * TAIL_ROWS,
+        };
+        RF_REQUIRE(RF_HIP_CHECK(rf_nemochonk_col_gemv_q4k_moe_tail(&t1, nullptr)));
+    }
+    const uint32_t tail_ns[] = {2, 4, 5, 8};
+    for (size_t bi = 0; bi < sizeof tail_ns / sizeof tail_ns[0]; bi++) {
+        const uint32_t n = tail_ns[bi];
+        const struct rf_nemochonk_col_q4k_moe_tail_args tb = {
+            .down = &col_q4,
+            .shared_x = d_sh,
+            .latent_w = d_tail_lat,
+            .routed_x = d_rt,
+            .latent_k = TAIL_LAT_K,
+            .tokens = n,
+            .scratch = d_scratch,
+            .out = d_tail_b,
+        };
+        RF_REQUIRE(RF_HIP_CHECK(rf_nemochonk_col_gemv_q4k_moe_tail(&tb, nullptr)));
+        RF_CHECK(same_bytes(d_tail_b, d_tail_t1, (size_t)n * TAIL_ROWS * sizeof(float)));
+    }
+
+    release(d_tail_b);
+    release(d_tail_t1);
+    release(d_rt);
+    release(d_sh);
+    release(d_scratch);
+    release(d_col_buf);
+    release(d_tail_lat);
+    release(d_down_q4);
+    release(d_ly_got);
+    release(d_ry_got);
+    release(d_ly_ref);
+    release(d_ry_ref);
+    release(d_lat_q8);
+    release(d_x);
+    release(d_rot);
+}

@@ -71,34 +71,54 @@ void launch_f32(const float *weights, uint32_t rows, uint32_t k, const float *x,
         weights, rows, k, x, x_stride, y, y_stride);
 }
 
-// One wave per row (4 waves/WG), reading BF16 weights in 4-element uint2 chunks in the exact
-// lane order of matvec_f32_tokens_kernel so exact-BF16 routers produce bit-identical logits.
-template <unsigned T>
-__global__ __launch_bounds__(f32_threads) void matvec_bf16_tokens_kernel(
+// One wave per row: 4 waves/WG with R = 1 for <= 1024-row matrices (128 WGs on 512-row routers
+// so all 40 CUs stay saturated), and 8 waves/WG with R rows/wave above 1024 rows for multi-token
+// input reuse. Both read BF16 weights in 4-element uint2 chunks in exact matvec_f32_tokens_kernel
+// lane order (0-ULP bit-identical across T = 1..RF_BATCH_MAX).
+constexpr unsigned bf16_rows_by_tokens[RF_BATCH_MAX + 1] = {1, 1, 2, 2, 2, 4, 4, 4, 4};
+
+template <unsigned T, unsigned W, unsigned R>
+__global__ __launch_bounds__(W *wave) void matvec_bf16_tokens_kernel(
     const uint16_t *__restrict__ weights, uint32_t rows, uint32_t k, const float *__restrict__ x,
     size_t x_stride, float *__restrict__ y, size_t y_stride)
 {
     const unsigned lane = threadIdx.x % wave;
-    const unsigned row = blockIdx.x * f32_waves + threadIdx.x / wave;
-    if (row >= rows) {
+    const uint32_t first = blockIdx.x * W * R + threadIdx.x / wave;
+    if (first >= rows) {
         return;
     }
-    const uint16_t *row_w = weights + static_cast<size_t>(row) * k;
-    float acc[T] = {};
+    const uint16_t *rw[R];
+#pragma unroll
+    for (unsigned r = 0; r < R; r++) {
+        const uint32_t row = first + r * W;
+        rw[r] = weights + static_cast<size_t>(row < rows ? row : first) * k;
+    }
+    float acc[R][T] = {};
 #pragma unroll 6
     for (unsigned i = lane; i < k / 4; i += wave) {
-        const float4 a = weights4(row_w, true, i);
+        float4 a[R];
+#pragma unroll
+        for (unsigned r = 0; r < R; r++) {
+            a[r] = weights4(rw[r], true, i);
+        }
 #pragma unroll
         for (unsigned t = 0; t < T; t++) {
             const float4 b = reinterpret_cast<const float4 *>(x + t * x_stride)[i];
-            acc[t] += a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+#pragma unroll
+            for (unsigned r = 0; r < R; r++) {
+                acc[r][t] += a[r].x * b.x + a[r].y * b.y + a[r].z * b.z + a[r].w * b.w;
+            }
         }
     }
 #pragma unroll
-    for (unsigned t = 0; t < T; t++) {
-        const float sum = wave_sum(acc[t]);
-        if (lane == 0) {
-            y[t * y_stride + row] = sum;
+    for (unsigned r = 0; r < R; r++) {
+        const uint32_t row = first + r * W;
+#pragma unroll
+        for (unsigned t = 0; t < T; t++) {
+            const float sum = wave_sum(acc[r][t]);
+            if (lane == 0 && row < rows) {
+                y[t * y_stride + row] = sum;
+            }
         }
     }
 }
@@ -107,8 +127,16 @@ template <unsigned T>
 void launch_bf16(const uint16_t *weights, uint32_t rows, uint32_t k, const float *x,
                  size_t x_stride, float *y, size_t y_stride, hipStream_t stream)
 {
-    matvec_bf16_tokens_kernel<T><<<groups_for(rows, f32_waves), f32_threads, 0, stream>>>(
-        weights, rows, k, x, x_stride, y, y_stride);
+    if (rows <= 1024U) {
+        matvec_bf16_tokens_kernel<T, f32_waves, 1>
+            <<<groups_for(rows, f32_waves), f32_threads, 0, stream>>>(weights, rows, k, x, x_stride,
+                                                                      y, y_stride);
+        return;
+    }
+    constexpr unsigned R = bf16_rows_by_tokens[T];
+    matvec_bf16_tokens_kernel<T, waves_per_group, R>
+        <<<groups_for(rows, waves_per_group * R), threads, 0, stream>>>(weights, rows, k, x,
+                                                                        x_stride, y, y_stride);
 }
 
 // One wave per row; lane l takes, in each block, weights 128n + l + 32i for n = 0, 1 and
