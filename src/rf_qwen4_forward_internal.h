@@ -130,6 +130,23 @@ struct snapshot {
     float *rows;
 };
 
+/* Refcounted KV + QSA indexer + DFlash2 slab (packed per-32 INT4 K/V + INT8 QSA pooled keys in
+ * production; F16 under llama_rounding or kv_f16). Shared read-only across cloned sequences as
+ * prefix_kv [0 .. prefix_len) (prefix_len aligned to RF_QWEN4_PREFIX_ALIGN = 32), while each
+ * sequence owns a private tail slab kv. */
+struct qwen4_kv_slab {
+    void *block;
+    uint32_t cap;
+    uint32_t refcount;
+    void *k_cache[RF_QWEN4_LAYERS + 1]; /* F16 [cap, KV_WIDTH] or Q4 [cap, KV_HEADS * 144] */
+    void *v_cache[RF_QWEN4_LAYERS + 1];
+    uint16_t *idx_raw[RF_QWEN4_LAYERS + 1];       /* F16 [cap, IDX_DIM] */
+    void *idx_pooled[RF_QWEN4_LAYERS + 1];        /* F16 or INT8 [pools, IDX_DIM] */
+    float *idx_pooled_scale[RF_QWEN4_LAYERS + 1]; /* F32 [pools] when INT8, else nullptr */
+    uint16_t *df_k[RF_QWEN4_DFLASH_LAYERS];       /* F16 [cap + DFLASH_BLOCK, DFLASH_KV] */
+    uint16_t *df_v[RF_QWEN4_DFLASH_LAYERS];
+};
+
 /*
  * A sequence's state (o.sequences of them, the current one f->sq): its positions, caches,
  * recurrent states and the drafter's, all on the device but `tokens` and `slot_mpos`.
@@ -154,24 +171,14 @@ struct sequence {
     int32_t *tokens;                 /* host: the sequence so far, for the PLE's n-grams */
     struct rf_qwen4_mpos *slot_mpos; /* host: 3D M-RoPE position per KV slot */
 
-    void *state_block; /* recurrent rings & h_rows, f->state_bytes */
-    void *kv_block;    /* growable KV + indexer + dflash caches for kv_cap tokens */
-    uint32_t kv_cap;   /* allocated KV rows (initial <= 4096, grows up to max_context) */
+    void *state_block;                    /* recurrent rings & h_rows, f->state_bytes */
+    struct qwen4_kv_slab *prefix_kv;      /* shared immutable KV [0 .. prefix_len), nullable */
+    uint32_t prefix_len;                  /* multiple of RF_QWEN4_PREFIX_ALIGN (32) */
+    struct qwen4_kv_slab *kv;             /* private tail KV [prefix_len .. prefix_len + cap) */
     float *conv_history[RF_QWEN4_LAYERS]; /* DeltaNet: `slots` of 8192 x 3 */
     float *ssm_state[RF_QWEN4_LAYERS];    /* DeltaNet: `slots` of 32 x 128 x 128 */
-    /* attention (and the drafter's, at MTP): kv_cap x 512, f16 */
-    uint16_t *k_cache[RF_QWEN4_LAYERS + 1];
-    uint16_t *v_cache[RF_QWEN4_LAYERS + 1];
-    uint16_t *idx_raw[RF_QWEN4_LAYERS + 1];    /* QSA: kv_cap x 128 raw indexer keys, f16 */
-    uint16_t *idx_pooled[RF_QWEN4_LAYERS + 1]; /* and a pooled key a block of 4 */
-    float *ple_history;                        /* `slots` of WIDTH x 9 */
-    float *h_rows;                             /* the drafter's: (PREFILL + 1) x WIDTH */
-    /* The DFlash2 drafter's caches (dflash_drafts), by position: kv_cap +
-     * RF_QWEN4_DFLASH_BLOCK rows of RF_QWEN4_DFLASH_KV, f16. Row p is what the model's token at
-     * p left; a block writes its own rows from the model's position on, and the model's
-     * later passes write over them. */
-    uint16_t *df_k[RF_QWEN4_DFLASH_LAYERS];
-    uint16_t *df_v[RF_QWEN4_DFLASH_LAYERS];
+    float *ple_history;                   /* `slots` of WIDTH x 9 */
+    float *h_rows;                        /* the drafter's: (PREFILL + 1) x WIDTH */
 
     void *snap_block; /* the snapshots' (o.snapshot), f->snap_bytes */
     struct snapshot snaps[RF_QWEN4_SNAPSHOTS];
@@ -220,6 +227,17 @@ static inline bool mtp_drafts(const struct rf_qwen4_forward *f)
 static inline bool dflash_drafts(const struct rf_qwen4_forward *f)
 {
     return f->o.drafter && f->m->dflash != nullptr;
+}
+
+static inline bool qwen4_kv_q4(const struct rf_qwen4_forward *f)
+{
+    return !f->o.llama_rounding && !f->o.kv_f16;
+}
+
+static inline size_t qwen4_kv_row_bytes(const struct rf_qwen4_forward *f)
+{
+    return qwen4_kv_q4(f) ? (size_t)RF_QWEN4_KV_HEADS * RF_QWEN4_KV_Q4_HEAD_BYTES
+                          : (size_t)KV_WIDTH * sizeof(uint16_t);
 }
 
 /* Ensures f->sq's KV cache holds at least `need` rows (up to max_context). */

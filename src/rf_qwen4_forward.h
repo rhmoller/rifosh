@@ -49,6 +49,9 @@ struct rf_qwen4_forward_options {
     /* Round every product's input as llama.cpp's CPU backend does (Q8_K, bf16): closer to its
      * golden dumps, for checking. Otherwise f32 inputs. */
     bool llama_rounding;
+    /* Force F16 K/V and F16 QSA indexer keys instead of packed per-32 INT4 K/V + INT8 QSA
+     * indexer keys (llama_rounding always uses F16). */
+    bool kv_f16;
     rf_qwen4_trace_fn trace; /* may be null */
     void *trace_ctx;
     /* Drafting with the model's drafter (rf_qwen4_load_drafter before), for

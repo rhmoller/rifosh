@@ -31,7 +31,9 @@ enum {
     RF_QWEN4_PLE_HIST = 9,        /* and the inputs it keeps (taps - 1, 3 apart) */
     RF_QWEN4_TOKENS_MAX = 8,      /* tokens of the launchers that say "up to" */
     RF_QWEN4_KPOOL = 4,
-    RF_QWEN4_SPLIT_ROWS = 1024 /* cells a QSA block pools */
+    RF_QWEN4_SPLIT_ROWS = 1024,      /* cells a QSA block pools */
+    RF_QWEN4_KV_Q4_HEAD_BYTES = 144, /* 8 groups x (16 B nibbles + 2 B fp16 scale) for dim=256 */
+    RF_QWEN4_PREFIX_ALIGN = 32       /* shared KV prefix alignment (multiple of tile=32, kpool=4) */
 };
 
 /*
@@ -324,8 +326,10 @@ struct rf_qwen4_attention_prep_args {
     float *k;
     const float *k_norm;
     const float *v;
-    uint16_t *k_cache; /* the row of the first token */
-    uint16_t *v_cache;
+    uint16_t *k_cache;   /* optional f16 K [tokens, kv_heads, dim] */
+    uint16_t *v_cache;   /* optional f16 V [tokens, kv_heads, dim] */
+    uint8_t *k_cache_q4; /* optional packed Q4 K [tokens, kv_heads, 144] (dim == 256) */
+    uint8_t *v_cache_q4; /* optional packed Q4 V [tokens, kv_heads, 144] (dim == 256) */
     uint32_t heads;
     uint32_t kv_heads;
     uint32_t dim;
@@ -341,6 +345,12 @@ struct rf_qwen4_attention_prep_args {
 
 [[nodiscard]] hipError_t rf_qwen4_attention_prep(const struct rf_qwen4_attention_prep_args *args,
                                                  hipStream_t stream);
+
+/* Packs already-normed/roped K and V [tokens, kv_heads, 256] into per-32 symmetric INT4
+ * [tokens, kv_heads, RF_QWEN4_KV_Q4_HEAD_BYTES] (for traced paths where prep runs separately). */
+[[nodiscard]] hipError_t rf_qwen4_kv_store_q4(const float *k, const float *v, uint32_t kv_heads,
+                                              uint32_t tokens, uint8_t *k_q4, uint8_t *v_q4,
+                                              hipStream_t stream);
 
 /*
  * Attention of queries (heads x head_dim a token) over cached positions: token t sees the
@@ -368,8 +378,13 @@ enum {
 
 struct rf_qwen4_attention_args {
     const float *q;
-    const uint16_t *k_cache;
-    const uint16_t *v_cache;
+    const uint16_t *k_cache;   /* f16 tail [cap, kv_heads, head_dim] */
+    const uint16_t *v_cache;   /* f16 tail [cap, kv_heads, head_dim] */
+    const uint8_t *k_cache_q4; /* optional packed Q4 tail [cap, kv_heads, 144] (head_dim == 256) */
+    const uint8_t *v_cache_q4; /* optional packed Q4 tail [cap, kv_heads, 144] (head_dim == 256) */
+    const void *prefix_k;      /* optional shared immutable prefix [0 .. prefix_len) (F16 or Q4) */
+    const void *prefix_v;      /* optional shared immutable prefix [0 .. prefix_len) (F16 or Q4) */
+    uint32_t prefix_len;
     uint32_t heads;
     uint32_t kv_heads;
     uint32_t head_dim;
@@ -425,6 +440,11 @@ struct rf_qwen4_prefill_attention_args {
     const float *q;
     const uint16_t *k_cache;
     const uint16_t *v_cache;
+    const uint8_t *k_cache_q4; /* optional packed Q4 tail [cap, kv_heads, 144] */
+    const uint8_t *v_cache_q4;
+    const void *prefix_k; /* optional shared prefix [0 .. prefix_len) (F16 or Q4) */
+    const void *prefix_v;
+    uint32_t prefix_len;
     uint32_t heads;
     uint32_t kv_heads;
     uint32_t pos;
@@ -449,15 +469,30 @@ rf_qwen4_attention_prefill(const struct rf_qwen4_prefill_attention_args *args, h
                                             uint32_t n_blocks, float *out, hipStream_t stream);
 
 /*
+ * Per-row symmetric INT8 quantization for QSA pooled indexer keys: for each row r of dim floats
+ * (1 <= dim <= 256), scales[r] = max(|row|) / 127 and out[r, d] = clamp(rintf(row[d] / scale),
+ * -127, 127).
+ */
+[[nodiscard]] hipError_t rf_qwen4_quantize_i8(const float *x, uint32_t dim, uint32_t rows,
+                                              int8_t *out, float *scales, hipStream_t stream);
+
+/*
  * QSA's lightning indexer ("indexer_score"): token t (at position pos + t) sees the blocks
  * complete by then, n_vis = (pos + t + 1) / RF_QWEN4_KPOOL, and scores each b < n_vis as
  *   sum over heads h of max(q[t][h] . key[b], 0) * weight
- * q: tokens x heads x dim; keys: f16 rows of dim, 16-byte aligned. Into score[t *
- * score_stride + b]. dim a multiple of 8 up to 128, heads x dim up to 1024.
+ * q: tokens x heads x dim; keys: f16 rows of dim (or per-row symmetric int8 when keys_i8 and
+ * key_scales are set), 16-byte aligned. Optionally split across prefix_keys [0 .. prefix_blocks)
+ * and tail [prefix_blocks ..). Into score[t * score_stride + b]. dim a multiple of 8 up to 128,
+ * heads x dim up to 1024.
  */
 struct rf_qwen4_index_args {
     const float *q;
     const uint16_t *keys;
+    const int8_t *keys_i8;
+    const float *key_scales;
+    const void *prefix_keys;
+    const float *prefix_key_scales;
+    uint32_t prefix_blocks;
     uint32_t heads;
     uint32_t dim;
     uint32_t pos;

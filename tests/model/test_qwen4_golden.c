@@ -848,10 +848,10 @@ RF_TEST(qsa_prefill_matches_batches)
     if (m == nullptr || g == nullptr) {
         return;
     }
-    /* 0.006 seen (0.011 with the dense products alone on f16 GEMMs, the mixers' BF16 in f32);
-     * llama.cpp's input rounding alone, batches of 8 against batches of 8 in f32, moves this
-     * prompt's by 0.024 */
-    check_prefill(m, g->tokens[0], g->input_tokens[0], 0.02);
+    /* 0.006 seen with F16 KV/QSA, 0.0213 with packed per-32 INT4 KV + INT8 QSA (small
+     * FP16-GEMM vs F32-matvec diffs crossing a quant midpoint); llama.cpp's input rounding
+     * alone, batches of 8 against batches of 8 in f32, moves this prompt's by 0.024 */
+    check_prefill(m, g->tokens[0], g->input_tokens[0], 0.05);
 }
 
 /* Grow-on-demand KV across the 4096 initial cap + proportional clone from a grown slot into

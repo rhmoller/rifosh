@@ -2,6 +2,7 @@
 // chunks of the positions a token sees, and QSA's indexer: pooled keys, scores and selection.
 // The prefill pass's are in qwen4_prefill.hip.
 
+#include "prim/wmma_blocks.h"
 #include "qwen4_common.h"
 #include "rf_qwen4_ops.h"
 
@@ -94,8 +95,57 @@ __global__ void mrope_kernel(float *x, uint32_t heads, uint32_t head_dim, uint32
               mpos[blockIdx.y], sec_y, sec_x, theta_scale);
 }
 
+__device__ inline uint32_t quant_q4_nibble(float v, float inv_scale)
+{
+    int q = static_cast<int>(rintf(v * inv_scale));
+    if (q > 7) {
+        q = 7;
+    } else if (q < -7) {
+        q = -7;
+    }
+    return static_cast<uint32_t>(q + 8);
+}
+
+// Packs a 256-dim row (8 waves x 32 lanes) into 144 B (128 B nibbles + 16 B fp16 scales).
+__device__ inline void store_q4_head_256(float val, uint8_t *dst)
+{
+    const unsigned g = threadIdx.x / wave;
+    const unsigned lane = threadIdx.x % wave;
+    const float m = wave_max(fabsf(val));
+    const _Float16 sc_h = static_cast<_Float16>(m * (1.0f / 7.0f));
+    const float sc_f = static_cast<float>(sc_h);
+    const float inv = sc_f > 0.0f ? (1.0f / sc_f) : 0.0f;
+    const uint32_t q = quant_q4_nibble(val, inv);
+    const uint32_t q_hi = __shfl_xor(q, 4, wave);
+    const uint32_t b0 = q | (q_hi << 4U);
+    const uint32_t b1 = __shfl_xor(b0, 1, wave);
+    const uint32_t b2 = __shfl_xor(b0, 2, wave);
+    const uint32_t b3 = __shfl_xor(b1, 2, wave);
+    if ((lane & 7U) == 0U) {
+        reinterpret_cast<uint32_t *>(dst)[g * 4U + (lane >> 3U)] =
+            b0 | (b1 << 8U) | (b2 << 16U) | (b3 << 24U);
+    }
+    if (lane == 0U) {
+        reinterpret_cast<_Float16 *>(dst + 128U)[g] = sc_h;
+    }
+}
+
+__global__ __launch_bounds__(threads) void kv_store_q4_kernel(const float *k, const float *v,
+                                                              uint32_t kv_heads, uint8_t *k_q4,
+                                                              uint8_t *v_q4)
+{
+    const size_t t = blockIdx.y;
+    const size_t h = blockIdx.x;
+    const size_t row = t * kv_heads + h;
+    const unsigned i = threadIdx.x;
+    const size_t src = row * threads + i;
+    const size_t dst = row * RF_QWEN4_KV_Q4_HEAD_BYTES;
+    store_q4_head_256(k[src], k_q4 + dst);
+    store_q4_head_256(v[src], v_q4 + dst);
+}
+
 // rf_qwen4_attention_prep. Workgroup (row, token), a thread a dimension: the query heads, then
-// the key heads, then the value heads. A head's norm, its turn and its f16 one after another,
+// the key heads, then the value heads. A head's norm, its turn and its f16/q4 one after another,
 // each as its own kernel computes it, from memory after a barrier.
 __global__ __launch_bounds__(threads) void attention_prep_kernel(rf_qwen4_attention_prep_args a,
                                                                  float theta_scale)
@@ -105,9 +155,15 @@ __global__ __launch_bounds__(threads) void attention_prep_kernel(rf_qwen4_attent
     const unsigned i = threadIdx.x;
     const size_t kv_token = static_cast<size_t>(a.kv_heads) * a.dim;
     if (b >= a.heads + a.kv_heads) {
-        const size_t at = t * kv_token + static_cast<size_t>(b - a.heads - a.kv_heads) * a.dim + i;
-        if (i < a.dim) {
-            a.v_cache[at] = float_to_half_bits(a.v[at]);
+        const size_t h = b - a.heads - a.kv_heads;
+        const size_t at = t * kv_token + h * a.dim + i;
+        const float val = i < a.dim ? a.v[at] : 0.0f;
+        if (a.v_cache != nullptr && i < a.dim) {
+            a.v_cache[at] = float_to_half_bits(val);
+        }
+        if (a.v_cache_q4 != nullptr) {
+            const size_t qoff = (t * a.kv_heads + h) * RF_QWEN4_KV_Q4_HEAD_BYTES;
+            store_q4_head_256(val, a.v_cache_q4 + qoff);
         }
         return;
     }
@@ -133,8 +189,13 @@ __global__ __launch_bounds__(threads) void attention_prep_kernel(rf_qwen4_attent
         return;
     }
     __syncthreads();
-    if (i < a.dim) {
-        a.k_cache[t * kv_token + h * a.dim + i] = float_to_half_bits(out[i]);
+    const float kval = i < a.dim ? out[i] : 0.0f;
+    if (a.k_cache != nullptr && i < a.dim) {
+        a.k_cache[t * kv_token + h * a.dim + i] = float_to_half_bits(kval);
+    }
+    if (a.k_cache_q4 != nullptr) {
+        const size_t qoff = (t * a.kv_heads + h) * RF_QWEN4_KV_Q4_HEAD_BYTES;
+        store_q4_head_256(kval, a.k_cache_q4 + qoff);
     }
 }
 
@@ -170,6 +231,48 @@ struct attn_shared {
     uint32_t at[attn_chunk]; // the chunk's positions
 };
 
+__device__ inline const uint16_t *kv_f16_head_ptr(const rf_qwen4_attention_args &a, bool is_v,
+                                                  uint32_t pos, size_t width, size_t head_at)
+{
+    const bool in_pfx = a.prefix_len > 0U && pos < a.prefix_len;
+    const void *pfx_ptr = is_v ? a.prefix_v : a.prefix_k;
+    const void *tail_ptr = is_v ? a.v_cache : a.k_cache;
+    const auto *base = static_cast<const uint16_t *>(in_pfx ? pfx_ptr : tail_ptr);
+    const uint32_t slot = in_pfx ? pos : pos - a.prefix_len;
+    return base + static_cast<size_t>(slot) * width + head_at;
+}
+
+__device__ inline const uint8_t *kv_q4_head_ptr(const rf_qwen4_attention_args &a, bool is_v,
+                                                uint32_t pos, unsigned kvh)
+{
+    const bool in_pfx = a.prefix_len > 0U && pos < a.prefix_len;
+    const void *pfx_ptr = is_v ? a.prefix_v : a.prefix_k;
+    const void *tail_ptr = is_v ? a.v_cache_q4 : a.k_cache_q4;
+    const auto *base = static_cast<const uint8_t *>(in_pfx ? pfx_ptr : tail_ptr);
+    const uint32_t slot = in_pfx ? pos : pos - a.prefix_len;
+    return base + (static_cast<size_t>(slot) * a.kv_heads + kvh) * RF_QWEN4_KV_Q4_HEAD_BYTES;
+}
+
+__device__ __forceinline__ void unpack_q4_group32_words(uint4 kw, _Float16 sc_h, uint32_t *dst16)
+{
+    const half2 sc{sc_h, sc_h};
+    constexpr half2 bias{1032.0f16, 1032.0f16};
+    const uint32_t words[4] = {kw.x, kw.y, kw.z, kw.w};
+#pragma unroll
+    for (unsigned u = 0U; u < 4U; u++) {
+        const uint32_t lo = words[u] & 0x0F0F0F0FU;
+        const uint32_t hi = (words[u] >> 4U) & 0x0F0F0F0FU;
+        const half2 h0 = (plus_1024(lo, 0) - bias) * sc;
+        const half2 h1 = (plus_1024(lo, 1) - bias) * sc;
+        const half2 h2 = (plus_1024(hi, 0) - bias) * sc;
+        const half2 h3 = (plus_1024(hi, 1) - bias) * sc;
+        dst16[u * 4U + 0U] = __builtin_bit_cast(uint32_t, h0);
+        dst16[u * 4U + 1U] = __builtin_bit_cast(uint32_t, h1);
+        dst16[u * 4U + 2U] = __builtin_bit_cast(uint32_t, h2);
+        dst16[u * 4U + 3U] = __builtin_bit_cast(uint32_t, h3);
+    }
+}
+
 // The keys of the tile's n positions from sh.at[at] into LDS: every load issued before
 // the first store, so that they wait together.
 constexpr unsigned attn_key_loads = attn_tile * (attn_dim_max / 2) / threads;
@@ -183,8 +286,9 @@ __device__ void attn_load_keys(const rf_qwen4_attention_args &a, size_t width, s
     for (unsigned k = 0; k < attn_key_loads; k++) {
         const unsigned i = threadIdx.x + k * threads;
         const unsigned j = i / words;
-        const uint32_t *row = reinterpret_cast<const uint32_t *>(
-            a.k_cache + sh.at[at + (j < n ? j : 0)] * width + head_at);
+        const uint32_t p = sh.at[at + (j < n ? j : 0)];
+        const auto *row =
+            reinterpret_cast<const uint32_t *>(kv_f16_head_ptr(a, false, p, width, head_at));
         // unconditional (the row is one the tile has), so that the loads go out together
         const uint32_t word = row[i % words];
         got[k] = j < n ? word : 0U;
@@ -210,7 +314,31 @@ __device__ void attn_load_values(const rf_qwen4_attention_args &a, size_t width,
 #pragma unroll
     for (unsigned j = 0; j < attn_tile; j++) {
         const uint32_t p = sh.at[at + (j < n ? j : 0)];
-        word[j] = reinterpret_cast<const uint32_t *>(a.v_cache + p * width + head_at)[d / 2];
+        word[j] =
+            reinterpret_cast<const uint32_t *>(kv_f16_head_ptr(a, true, p, width, head_at))[d / 2];
+    }
+}
+
+// Adds values unpacked in sh.key (reused as [tile][129] f16 pairs) into o.
+__device__ void attn_add_values_lds(uint32_t n, unsigned group, const attn_shared &sh,
+                                    float (&o)[attn_group_max])
+{
+    const unsigned w_idx = threadIdx.x / 2U;
+    const unsigned shift = (threadIdx.x % 2U) * 16U;
+    float v[attn_tile];
+#pragma unroll
+    for (unsigned j = 0; j < attn_tile; j++) {
+        v[j] = j < n ? half_bits_to_float(static_cast<uint16_t>(sh.key[j][w_idx] >> shift)) : 0.0f;
+    }
+#pragma unroll
+    for (unsigned g = 0; g < attn_group_max; g++) {
+        if (g < group) {
+            o[g] *= sh.rescale[g];
+#pragma unroll
+            for (unsigned j = 0; j < attn_tile; j++) {
+                o[g] += sh.weight[g][j] * v[j];
+            }
+        }
     }
 }
 
@@ -323,6 +451,7 @@ __device__ void attn_store(float *part, size_t chunks_max, unsigned head_dim, un
     }
 }
 
+template <bool Q4>
 __global__ __launch_bounds__(threads) void attention_chunk_kernel(rf_qwen4_attention_args a,
                                                                   uint32_t chunks_max)
 {
@@ -352,17 +481,47 @@ __global__ __launch_bounds__(threads) void attention_chunk_kernel(rf_qwen4_atten
     float o[attn_group_max] = {};
     for (uint32_t at = 0; at < count; at += attn_tile) {
         const uint32_t n = count - at < attn_tile ? count - at : attn_tile;
-        uint32_t values[attn_tile];
-        attn_load_values(a, width, head_at, at, n, sh, values);
-        attn_load_keys(a, width, head_at, at, n, sh);
-        if (h < group) {
-            attn_tile_weights(a, h, n, run, sh);
+        if constexpr (Q4) {
+            // 256 threads = 32 keys x 8 groups of 32 dims: load both K and V in parallel upfront.
+            const unsigned j = (threadIdx.x / 8U) % attn_tile;
+            const unsigned grp = threadIdx.x % 8U;
+            const size_t grp_off = static_cast<size_t>(grp) * 16U;
+            uint4 k_nib = {0x88888888U, 0x88888888U, 0x88888888U, 0x88888888U};
+            _Float16 k_sc = static_cast<_Float16>(0.0f);
+            uint4 v_nib = {0x88888888U, 0x88888888U, 0x88888888U, 0x88888888U};
+            _Float16 v_sc = static_cast<_Float16>(0.0f);
+            if (j < n) {
+                const uint32_t p = sh.at[at + j];
+                const uint8_t *kp = kv_q4_head_ptr(a, false, p, kvh);
+                const uint8_t *vp = kv_q4_head_ptr(a, true, p, kvh);
+                k_nib = reinterpret_cast<const uint4 *>(kp)[grp];
+                k_sc = reinterpret_cast<const _Float16 *>(kp + 128U)[grp];
+                v_nib = reinterpret_cast<const uint4 *>(vp)[grp];
+                v_sc = reinterpret_cast<const _Float16 *>(vp + 128U)[grp];
+            }
+            unpack_q4_group32_words(k_nib, k_sc, &sh.key[j][grp_off]);
+            __syncthreads();
+            if (h < group) {
+                attn_tile_weights(a, h, n, run, sh);
+            }
+            __syncthreads();
+            unpack_q4_group32_words(v_nib, v_sc, &sh.key[j][grp_off]);
+            __syncthreads();
+            attn_add_values_lds(n, group, sh, o);
+            __syncthreads();
+        } else {
+            uint32_t values[attn_tile];
+            attn_load_values(a, width, head_at, at, n, sh, values);
+            attn_load_keys(a, width, head_at, at, n, sh);
+            if (h < group) {
+                attn_tile_weights(a, h, n, run, sh);
+            }
+            __syncthreads();
+            if (threadIdx.x < a.head_dim) {
+                attn_add_values(n, group, sh, values, o);
+            }
+            __syncthreads();
         }
-        __syncthreads();
-        if (threadIdx.x < a.head_dim) {
-            attn_add_values(n, group, sh, values, o);
-        }
-        __syncthreads();
     }
     attn_store(a.partial + (first_head * chunks_max + chunk) * (a.head_dim + 2), chunks_max,
                a.head_dim, group, run, o);
@@ -435,29 +594,83 @@ __global__ void pool_mean_kernel(const uint16_t *raw, uint32_t dim, uint32_t fir
         sum * (1.0f / static_cast<float>(RF_QWEN4_KPOOL));
 }
 
+// Workgroup per row (up to 256 dims): per-row symmetric INT8 quantization + FP32 scale.
+__global__ __launch_bounds__(threads) void quantize_i8_kernel(const float *x, uint32_t dim,
+                                                              int8_t *out, float *scales)
+{
+    const size_t row = blockIdx.x;
+    const unsigned i = threadIdx.x;
+    const float v = i < dim ? x[row * dim + i] : 0.0f;
+    const float max_abs = group_max(fabsf(v));
+    const float sc = max_abs * (1.0f / 127.0f);
+    const float inv = max_abs > 0.0f ? 127.0f / max_abs : 0.0f;
+    if (i < dim) {
+        int q = static_cast<int>(rintf(v * inv));
+        if (q > 127) {
+            q = 127;
+        } else if (q < -127) {
+            q = -127;
+        }
+        out[row * dim + i] = static_cast<int8_t>(q);
+    }
+    if (i == 0U) {
+        scales[row] = sc;
+    }
+}
+
 constexpr unsigned index_q_max = 1024;
 constexpr unsigned index_dim_max = 128;
-constexpr unsigned index_words = index_dim_max / 8; // a key row's 16-byte words, at most
-constexpr unsigned index_threads = 64;              // 100 workgroups for 6400 blocks, not 25
+constexpr unsigned index_words = index_dim_max / 8;     // a key row's 16-byte words, at most (F16)
+constexpr unsigned index_i8_words = index_dim_max / 16; // 16-byte words for INT8 (half the bytes)
+constexpr unsigned index_threads = 64;                  // 100 workgroups for 6400 blocks, not 25
 
-// Workgroup (blocks, token), thread per block: its key row loaded at once, in 16-byte words
-// (an f16 at a time, each load waited for the last: 43 us for 6400 blocks), then the dots
-// over it in order.
-__global__ __launch_bounds__(index_threads) void index_score_kernel(rf_qwen4_index_args a)
+__device__ inline float index_score_eval_i8(const float *qs, const rf_qwen4_index_args &a,
+                                            bool in_pfx, size_t slot)
 {
-    __shared__ float qs[index_q_max];
-    const size_t t = blockIdx.y;
-    const unsigned width = a.heads * a.dim;
-    for (unsigned i = threadIdx.x; i < width; i += index_threads) {
-        qs[i] = a.q[t * width + i];
+    const auto *base =
+        static_cast<const int8_t *>(in_pfx ? a.prefix_keys : static_cast<const void *>(a.keys_i8));
+    const float *sc_base = in_pfx ? a.prefix_key_scales : a.key_scales;
+    const auto *row = reinterpret_cast<const uint4 *>(base + slot * a.dim);
+    const unsigned words = a.dim / 16U;
+    uint4 raw[index_i8_words];
+#pragma unroll
+    for (unsigned c = 0U; c < index_i8_words; c++) {
+        raw[c] = row[c < words ? c : 0U];
     }
-    __syncthreads();
-    const size_t n_vis = (a.pos + t + 1) / RF_QWEN4_KPOOL;
-    const size_t b = static_cast<size_t>(blockIdx.x) * index_threads + threadIdx.x;
-    if (b >= n_vis) {
-        return;
+    const float ks = sc_base[slot] * a.weight;
+    float score = 0.0f;
+    for (unsigned h = 0U; h < a.heads; h++) {
+        const float *qh = qs + static_cast<size_t>(h) * a.dim;
+        float dot = 0.0f;
+#pragma unroll
+        for (unsigned c = 0U; c < index_i8_words; c++) {
+            if (c < words) {
+                const uint32_t ws[4] = {raw[c].x, raw[c].y, raw[c].z, raw[c].w};
+#pragma unroll
+                for (unsigned w = 0U; w < 4U; w++) {
+                    const uint32_t pack = ws[w];
+                    dot = fmaf(qh[c * 16U + w * 4U + 0U],
+                               static_cast<float>(static_cast<int8_t>(pack & 0xFFU)), dot);
+                    dot = fmaf(qh[c * 16U + w * 4U + 1U],
+                               static_cast<float>(static_cast<int8_t>((pack >> 8U) & 0xFFU)), dot);
+                    dot = fmaf(qh[c * 16U + w * 4U + 2U],
+                               static_cast<float>(static_cast<int8_t>((pack >> 16U) & 0xFFU)), dot);
+                    dot = fmaf(qh[c * 16U + w * 4U + 3U],
+                               static_cast<float>(static_cast<int8_t>(pack >> 24U)), dot);
+                }
+            }
+        }
+        score += fmaxf(dot, 0.0f) * ks;
     }
-    const auto *row = reinterpret_cast<const uint4 *>(a.keys + b * a.dim);
+    return score;
+}
+
+__device__ inline float index_score_eval_f16(const float *qs, const rf_qwen4_index_args &a,
+                                             bool in_pfx, size_t slot)
+{
+    const auto *base =
+        static_cast<const uint16_t *>(in_pfx ? a.prefix_keys : static_cast<const void *>(a.keys));
+    const auto *row = reinterpret_cast<const uint4 *>(base + slot * a.dim);
     const unsigned words = a.dim / 8;
     uint4 raw[index_words];
 #pragma unroll
@@ -479,7 +692,33 @@ __global__ __launch_bounds__(index_threads) void index_score_kernel(rf_qwen4_ind
         }
         score += fmaxf(dot, 0.0f) * a.weight;
     }
-    a.score[t * a.score_stride + b] = score;
+    return score;
+}
+
+// Workgroup (blocks, token), thread per block: its key row loaded at once, in 16-byte words
+// (F16: 16 words, INT8: 8 words + 1 float scale), supporting optional shared prefix slabs.
+template <bool Int8>
+__global__ __launch_bounds__(index_threads) void index_score_kernel(rf_qwen4_index_args a)
+{
+    __shared__ float qs[index_q_max];
+    const size_t t = blockIdx.y;
+    const unsigned width = a.heads * a.dim;
+    for (unsigned i = threadIdx.x; i < width; i += index_threads) {
+        qs[i] = a.q[t * width + i];
+    }
+    __syncthreads();
+    const size_t n_vis = (a.pos + t + 1) / RF_QWEN4_KPOOL;
+    const size_t b = static_cast<size_t>(blockIdx.x) * index_threads + threadIdx.x;
+    if (b >= n_vis) {
+        return;
+    }
+    const bool in_pfx = a.prefix_blocks > 0U && b < a.prefix_blocks;
+    const size_t slot = in_pfx ? b : b - a.prefix_blocks;
+    if constexpr (Int8) {
+        a.score[t * a.score_stride + b] = index_score_eval_i8(qs, a, in_pfx, slot);
+    } else {
+        a.score[t * a.score_stride + b] = index_score_eval_f16(qs, a, in_pfx, slot);
+    }
 }
 
 constexpr unsigned select_threads = 1024;
@@ -713,10 +952,18 @@ extern "C" hipError_t rf_qwen4_mrope(float *x, uint32_t heads, uint32_t head_dim
 
 extern "C" hipError_t rf_qwen4_attention(const rf_qwen4_attention_args *args, hipStream_t stream)
 {
+    if (args == nullptr) {
+        return hipErrorInvalidValue;
+    }
+    const bool use_q4 = args->k_cache_q4 != nullptr || args->v_cache_q4 != nullptr;
     if (args->head_dim > attn_dim_max || args->head_dim % 2 != 0 || args->kv_heads == 0 ||
         args->heads % args->kv_heads != 0 || args->heads / args->kv_heads > attn_group_max ||
         args->n_kv == 0 || args->partial == nullptr ||
-        (args->visible != nullptr && args->visible_stride == 0)) {
+        (args->visible != nullptr && args->visible_stride == 0) ||
+        (use_q4 && (args->k_cache_q4 == nullptr || args->v_cache_q4 == nullptr ||
+                    args->head_dim != attn_dim_max)) ||
+        (!use_q4 && (args->k_cache == nullptr || args->v_cache == nullptr)) ||
+        (args->prefix_len > 0U && (args->prefix_k == nullptr || args->prefix_v == nullptr))) {
         return hipErrorInvalidValue;
     }
     if (args->heads == 0 || args->tokens == 0) {
@@ -727,8 +974,15 @@ extern "C" hipError_t rf_qwen4_attention(const rf_qwen4_attention_args *args, hi
         return hipErrorInvalidValue;
     }
     const auto chunks_max = static_cast<uint32_t>(chunks);
-    attention_chunk_kernel<<<dim3(args->kv_heads, chunks_max, args->tokens), threads, 0, stream>>>(
-        *args, chunks_max);
+    if (use_q4) {
+        attention_chunk_kernel<true>
+            <<<dim3(args->kv_heads, chunks_max, args->tokens), threads, 0, stream>>>(*args,
+                                                                                     chunks_max);
+    } else {
+        attention_chunk_kernel<false>
+            <<<dim3(args->kv_heads, chunks_max, args->tokens), threads, 0, stream>>>(*args,
+                                                                                     chunks_max);
+    }
     attention_combine_kernel<<<dim3(args->heads, args->tokens), threads, 0, stream>>>(*args,
                                                                                       chunks_max);
     return hipGetLastError();
@@ -737,10 +991,17 @@ extern "C" hipError_t rf_qwen4_attention(const rf_qwen4_attention_args *args, hi
 extern "C" hipError_t rf_qwen4_attention_prep(const rf_qwen4_attention_prep_args *args,
                                               hipStream_t stream)
 {
+    if (args == nullptr) {
+        return hipErrorInvalidValue;
+    }
     const rf_qwen4_attention_prep_args &a = *args;
+    const bool has_f16 = a.k_cache != nullptr && a.v_cache != nullptr;
+    const bool has_q4 = a.k_cache_q4 != nullptr && a.v_cache_q4 != nullptr;
     if (a.dim == 0 || a.dim > threads || a.rope_dims % 2 != 0 || a.rope_dims > a.dim ||
         a.heads == 0 || a.kv_heads == 0 || a.q_full == nullptr || a.q == nullptr ||
-        a.k == nullptr || a.v == nullptr || a.k_cache == nullptr || a.v_cache == nullptr) {
+        a.k == nullptr || a.v == nullptr || (!has_f16 && !has_q4) ||
+        (a.k_cache != nullptr) != (a.v_cache != nullptr) ||
+        (a.k_cache_q4 != nullptr) != (a.v_cache_q4 != nullptr) || (has_q4 && a.dim != threads)) {
         return hipErrorInvalidValue;
     }
     if (a.tokens == 0) {
@@ -750,6 +1011,20 @@ extern "C" hipError_t rf_qwen4_attention_prep(const rf_qwen4_attention_prep_args
     const float theta_scale = powf(a.rope_base, -2.0f / static_cast<float>(a.rope_dims));
     attention_prep_kernel<<<dim3(a.heads + 2 * a.kv_heads, a.tokens), threads, 0, stream>>>(
         a, theta_scale);
+    return hipGetLastError();
+}
+
+extern "C" hipError_t rf_qwen4_kv_store_q4(const float *k, const float *v, uint32_t kv_heads,
+                                           uint32_t tokens, uint8_t *k_q4, uint8_t *v_q4,
+                                           hipStream_t stream)
+{
+    if (kv_heads == 0 || k == nullptr || v == nullptr || k_q4 == nullptr || v_q4 == nullptr) {
+        return hipErrorInvalidValue;
+    }
+    if (tokens == 0) {
+        return hipSuccess;
+    }
+    kv_store_q4_kernel<<<dim3(kv_heads, tokens), threads, 0, stream>>>(k, v, kv_heads, k_q4, v_q4);
     return hipGetLastError();
 }
 
@@ -766,18 +1041,47 @@ extern "C" hipError_t rf_qwen4_pool_mean(const uint16_t *raw, uint32_t dim, uint
     return hipGetLastError();
 }
 
+extern "C" hipError_t rf_qwen4_quantize_i8(const float *x, uint32_t dim, uint32_t rows, int8_t *out,
+                                           float *scales, hipStream_t stream)
+{
+    if (dim == 0 || dim > threads || x == nullptr || out == nullptr || scales == nullptr) {
+        return hipErrorInvalidValue;
+    }
+    if (rows == 0) {
+        return hipSuccess;
+    }
+    quantize_i8_kernel<<<rows, threads, 0, stream>>>(x, dim, out, scales);
+    return hipGetLastError();
+}
+
 extern "C" hipError_t rf_qwen4_index_score(const rf_qwen4_index_args *args, hipStream_t stream)
 {
+    if (args == nullptr) {
+        return hipErrorInvalidValue;
+    }
+    const bool use_i8 = args->keys_i8 != nullptr || args->key_scales != nullptr;
     if (args->dim > index_dim_max || args->dim % 8 != 0 ||
-        static_cast<size_t>(args->heads) * args->dim > index_q_max) {
+        static_cast<size_t>(args->heads) * args->dim > index_q_max ||
+        (use_i8 &&
+         (args->keys_i8 == nullptr || args->key_scales == nullptr || args->dim % 16U != 0U)) ||
+        (!use_i8 && args->keys == nullptr) ||
+        (args->prefix_blocks > 0U &&
+         (args->prefix_keys == nullptr || (use_i8 && args->prefix_key_scales == nullptr)))) {
         return hipErrorInvalidValue;
     }
     const uint32_t n_vis = (args->pos + args->tokens) / RF_QWEN4_KPOOL; // the last token's
     if (args->tokens == 0 || n_vis == 0) {
         return hipSuccess;
     }
-    index_score_kernel<<<dim3(groups_for(n_vis, index_threads), args->tokens), index_threads, 0,
-                         stream>>>(*args);
+    if (use_i8) {
+        index_score_kernel<true>
+            <<<dim3(groups_for(n_vis, index_threads), args->tokens), index_threads, 0, stream>>>(
+                *args);
+    } else {
+        index_score_kernel<false>
+            <<<dim3(groups_for(n_vis, index_threads), args->tokens), index_threads, 0, stream>>>(
+                *args);
+    }
     return hipGetLastError();
 }
 

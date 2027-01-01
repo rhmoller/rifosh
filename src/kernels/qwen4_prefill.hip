@@ -19,6 +19,7 @@
 // and P^T's B fragment another 8.
 
 #include "prim/math.h"
+#include "prim/wmma_blocks.h"
 #include "rf_qwen4_ops.h"
 
 #include <hip/hip_runtime.h>
@@ -30,9 +31,6 @@
 namespace
 {
 
-using half16 = _Float16 __attribute__((ext_vector_type(16)));
-using float8 = float __attribute__((ext_vector_type(8)));
-
 using rf_device::wave;
 
 constexpr unsigned dim = RF_QWEN4_PREFILL_HEAD_DIM;
@@ -40,9 +38,9 @@ constexpr unsigned dim_blocks = dim / 16;
 constexpr unsigned group = RF_QWEN4_PREFILL_GROUP; // query heads per KV head
 constexpr unsigned halves = 2;                     // of the dims, a wave each
 constexpr unsigned half_blocks = dim_blocks / halves;
-constexpr unsigned tile_tokens = 16;
-constexpr unsigned waves = group * halves;
-constexpr unsigned threads = waves * wave;
+constexpr unsigned pre_tile_tokens = 16;
+constexpr unsigned pre_waves = group * halves;
+constexpr unsigned pre_threads = pre_waves * wave;
 constexpr unsigned tile_keys = 16;
 constexpr unsigned k_row = dim + 8;       // halves; padding spreads LDS banks
 constexpr unsigned v_row = tile_keys + 8; // halves
@@ -94,28 +92,92 @@ class visibility
     uint32_t pick_from;
 };
 
+__device__ inline const uint8_t *pre_kv_q4_ptr(const rf_qwen4_prefill_attention_args &a, bool is_v,
+                                               uint32_t pos, unsigned g)
+{
+    const bool in_pfx = a.prefix_len > 0U && pos < a.prefix_len;
+    const void *pfx_ptr = is_v ? a.prefix_v : a.prefix_k;
+    const void *tail_ptr = is_v ? a.v_cache_q4 : a.k_cache_q4;
+    const auto *base = static_cast<const uint8_t *>(in_pfx ? pfx_ptr : tail_ptr);
+    const uint32_t slot = in_pfx ? pos : pos - a.prefix_len;
+    return base + (static_cast<size_t>(slot) * a.kv_heads + g) * RF_QWEN4_KV_Q4_HEAD_BYTES;
+}
+
+__device__ inline const uint16_t *pre_kv_f16_ptr(const rf_qwen4_prefill_attention_args &a,
+                                                 bool is_v, uint32_t pos, unsigned g)
+{
+    const bool in_pfx = a.prefix_len > 0U && pos < a.prefix_len;
+    const void *pfx_ptr = is_v ? a.prefix_v : a.prefix_k;
+    const void *tail_ptr = is_v ? a.v_cache : a.k_cache;
+    const auto *base = static_cast<const uint16_t *>(in_pfx ? pfx_ptr : tail_ptr);
+    const uint32_t slot = in_pfx ? pos : pos - a.prefix_len;
+    return base + (static_cast<size_t>(slot) * a.kv_heads + g) * dim;
+}
+
+__device__ inline void unpack_q4_8_pre(const uint8_t *row_ptr, unsigned blk8, half4 &lo4,
+                                       half4 &hi4)
+{
+    const uint32_t w = reinterpret_cast<const uint32_t *>(row_ptr)[blk8];
+    const _Float16 sc_h = reinterpret_cast<const _Float16 *>(row_ptr + 128U)[blk8 >> 2U];
+    const half2 sc{sc_h, sc_h};
+    constexpr half2 bias{1032.0f16, 1032.0f16};
+    const uint32_t lo = w & 0x0F0F0F0FU;
+    const uint32_t hi = (w >> 4U) & 0x0F0F0F0FU;
+    const half2 h0 = (plus_1024(lo, 0) - bias) * sc;
+    const half2 h1 = (plus_1024(lo, 1) - bias) * sc;
+    const half2 h2 = (plus_1024(hi, 0) - bias) * sc;
+    const half2 h3 = (plus_1024(hi, 1) - bias) * sc;
+    lo4 = half4{h0.x, h0.y, h1.x, h1.y};
+    hi4 = half4{h2.x, h2.y, h3.x, h3.y};
+}
+
 // K and V of keys first .. first + tile_keys - 1 (those up to last) into LDS.
+template <bool Q4>
 __device__ void load_tile(const rf_qwen4_prefill_attention_args &a, unsigned g, uint32_t first,
                           uint32_t last, _Float16 (&k)[tile_keys][k_row], _Float16 (&v)[dim][v_row])
 {
     constexpr unsigned pieces = dim / 8; // 16-byte pieces of a row
-    const size_t row_width = static_cast<size_t>(a.kv_heads) * dim;
-    for (unsigned i = threadIdx.x; i < tile_keys * pieces; i += threads) {
+    for (unsigned i = threadIdx.x; i < tile_keys * pieces; i += pre_threads) {
         const unsigned r = i / pieces;
         const unsigned c = i % pieces;
-        uint4 kp = {};
-        uint4 vp = {};
         if (first + r <= last) {
-            const size_t at =
-                (first + r) * row_width + static_cast<size_t>(g) * dim + size_t{8} * c;
-            kp = *reinterpret_cast<const uint4 *>(a.k_cache + at);
-            vp = *reinterpret_cast<const uint4 *>(a.v_cache + at);
-        }
-        *reinterpret_cast<uint4 *>(&k[r][size_t{8} * c]) = kp;
-        const auto *vh = reinterpret_cast<const _Float16 *>(&vp);
+            if constexpr (Q4) {
+                const uint8_t *kp = pre_kv_q4_ptr(a, false, first + r, g);
+                const uint8_t *vp = pre_kv_q4_ptr(a, true, first + r, g);
+                half4 klo = {};
+                half4 khi = {};
+                unpack_q4_8_pre(kp, c, klo, khi);
+                *reinterpret_cast<half4 *>(&k[r][size_t{8} * c]) = klo;
+                *reinterpret_cast<half4 *>(&k[r][size_t{8} * c + 4U]) = khi;
+                half4 vlo = {};
+                half4 vhi = {};
+                unpack_q4_8_pre(vp, c, vlo, vhi);
+                v[8U * c + 0U][r] = vlo.x;
+                v[8U * c + 1U][r] = vlo.y;
+                v[8U * c + 2U][r] = vlo.z;
+                v[8U * c + 3U][r] = vlo.w;
+                v[8U * c + 4U][r] = vhi.x;
+                v[8U * c + 5U][r] = vhi.y;
+                v[8U * c + 6U][r] = vhi.z;
+                v[8U * c + 7U][r] = vhi.w;
+            } else {
+                const uint4 kp =
+                    reinterpret_cast<const uint4 *>(pre_kv_f16_ptr(a, false, first + r, g))[c];
+                const uint4 vp =
+                    reinterpret_cast<const uint4 *>(pre_kv_f16_ptr(a, true, first + r, g))[c];
+                *reinterpret_cast<uint4 *>(&k[r][size_t{8} * c]) = kp;
+                const auto *vh = reinterpret_cast<const _Float16 *>(&vp);
 #pragma unroll
-        for (unsigned j = 0; j < 8; j++) {
-            v[8 * c + j][r] = vh[j];
+                for (unsigned j = 0; j < 8; j++) {
+                    v[8 * c + j][r] = vh[j];
+                }
+            }
+        } else {
+            *reinterpret_cast<uint4 *>(&k[r][size_t{8} * c]) = uint4{};
+#pragma unroll
+            for (unsigned j = 0; j < 8; j++) {
+                v[8 * c + j][r] = static_cast<_Float16>(0.0f);
+            }
         }
     }
 }
@@ -181,12 +243,13 @@ class softmax_sum
     float sum = 0.0f;
 };
 
+template <bool Q4>
 __global__
-__launch_bounds__(threads) void attention_prefill_kernel(rf_qwen4_prefill_attention_args a)
+__launch_bounds__(pre_threads) void attention_prefill_kernel(rf_qwen4_prefill_attention_args a)
 {
     __shared__ _Float16 k[tile_keys][k_row];
     __shared__ _Float16 v[dim][v_row];
-    __shared__ float8 part[waves][wave]; // each wave's S over its dims
+    __shared__ float8 part[pre_waves][wave]; // each wave's S over its dims
 
     const visibility vis(a);
     const unsigned g = blockIdx.x;
@@ -195,9 +258,9 @@ __launch_bounds__(threads) void attention_prefill_kernel(rf_qwen4_prefill_attent
     const unsigned half = lane / 16;
     const unsigned head = g * group + w / halves;
     const unsigned b0 = half_blocks * (w % halves); // the wave's dims from 16 b0 on
-    const uint32_t t0 = blockIdx.y * tile_tokens;
+    const uint32_t t0 = blockIdx.y * pre_tile_tokens;
     const uint32_t t = t0 + lane % 16; // the lane's query
-    const uint32_t last_t = min(t0 + tile_tokens, a.tokens) - 1;
+    const uint32_t last_t = min(t0 + pre_tile_tokens, a.tokens) - 1;
     const uint32_t last = vis.position(last_t); // the last key any query here sees
 
     // Q^T's B fragments over the wave's dims: query lane % 16, dims 16 (b0 + c) + 0..15
@@ -218,13 +281,13 @@ __launch_bounds__(threads) void attention_prefill_kernel(rf_qwen4_prefill_attent
         // thread: (token, block of the tile); is the tile seen at all?
         constexpr unsigned blocks = tile_keys / pool;
         const bool seen =
-            threadIdx.x < tile_tokens * blocks &&
+            threadIdx.x < pre_tile_tokens * blocks &&
             vis.sees_any(t0 + threadIdx.x / blocks, j0 + pool * (threadIdx.x % blocks), pool);
         // also: the last tile's K, V and S are read
         if (__syncthreads_or(static_cast<int>(seen)) == 0) {
             continue;
         }
-        load_tile(a, g, j0, last, k, v);
+        load_tile<Q4>(a, g, j0, last, k, v);
         __syncthreads();
         // S^T = K Q^T over the wave's dims; lane: keys j0 + 2 i + half
         float8 s = {};
@@ -268,6 +331,49 @@ constexpr unsigned idx_threads = idx_waves * wave;
 constexpr unsigned idx_tokens = idx_waves * idx_wave_tokens;
 constexpr unsigned idx_blocks = 256;
 
+template <bool Int8>
+__device__ inline float8 idx_pre_wmma_tile(const rf_qwen4_index_args &a, uint32_t blk,
+                                           const half16 (&q)[idx_dim / 16], float &lane_scale)
+{
+    const bool in_pfx = a.prefix_blocks > 0U && blk < a.prefix_blocks;
+    const size_t slot = in_pfx ? blk : blk - a.prefix_blocks;
+    float8 s = {};
+    if constexpr (Int8) {
+        const auto *kbase = static_cast<const int8_t *>(
+            in_pfx ? a.prefix_keys : static_cast<const void *>(a.keys_i8));
+        const float *sbase = in_pfx ? a.prefix_key_scales : a.key_scales;
+        const int8_t *key = kbase + slot * idx_dim;
+        lane_scale = sbase[slot];
+#pragma unroll
+        for (unsigned c = 0; c < idx_dim / 16; c++) {
+            const uint4 kw = *reinterpret_cast<const uint4 *>(key + size_t{16} * c);
+            const uint32_t ws[4] = {kw.x, kw.y, kw.z, kw.w};
+            half16 kf = {};
+#pragma unroll
+            for (unsigned j = 0; j < 4; j++) {
+                const uint32_t pack = ws[j];
+                kf[j * 4 + 0] = static_cast<_Float16>(static_cast<int8_t>(pack & 0xFFU));
+                kf[j * 4 + 1] = static_cast<_Float16>(static_cast<int8_t>((pack >> 8U) & 0xFFU));
+                kf[j * 4 + 2] = static_cast<_Float16>(static_cast<int8_t>((pack >> 16U) & 0xFFU));
+                kf[j * 4 + 3] = static_cast<_Float16>(static_cast<int8_t>(pack >> 24U));
+            }
+            s = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(kf, q[c], s);
+        }
+    } else {
+        lane_scale = 1.0f;
+        const auto *kbase = static_cast<const uint16_t *>(
+            in_pfx ? a.prefix_keys : static_cast<const void *>(a.keys));
+        const uint16_t *key = kbase + slot * idx_dim;
+#pragma unroll
+        for (unsigned c = 0; c < idx_dim / 16; c++) {
+            const half16 kf = *reinterpret_cast<const half16 *>(key + size_t{16} * c);
+            s = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(kf, q[c], s);
+        }
+    }
+    return s;
+}
+
+template <bool Int8>
 __global__ __launch_bounds__(idx_threads) void index_score_prefill_kernel(rf_qwen4_index_args a)
 {
     const unsigned w = threadIdx.x / wave;
@@ -292,16 +398,14 @@ __global__ __launch_bounds__(idx_threads) void index_score_prefill_kernel(rf_qwe
     }
     const uint32_t first = blockIdx.x * idx_blocks;
     for (uint32_t b0 = first; b0 < min(first + idx_blocks, n_last); b0 += 16) {
-        const uint16_t *key = a.keys + static_cast<size_t>(min(b0 + col, n_last - 1)) * idx_dim;
-        float8 s = {};
-#pragma unroll
-        for (unsigned c = 0; c < idx_dim / 16; c++) {
-            const half16 kf = *reinterpret_cast<const half16 *>(key + size_t{16} * c);
-            s = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(kf, q[c], s);
-        }
+        const uint32_t blk = min(b0 + col, n_last - 1);
+        float lane_scale = 1.0f;
+        const float8 s = idx_pre_wmma_tile<Int8>(a, blk, q, lane_scale);
 #pragma unroll
         for (unsigned i = 0; i < 8; i++) {
-            float score = fmaxf(s[i], 0.0f) * a.weight;
+            const float ks =
+                Int8 ? __shfl(lane_scale, static_cast<int>(2U * i + half), wave) : 1.0f;
+            float score = fmaxf(s[i], 0.0f) * (a.weight * ks);
             score += __shfl_xor(score, 1, wave);
             score += __shfl_xor(score, 2, wave);
             const uint32_t b = b0 + 2 * i + half;
@@ -317,26 +421,44 @@ __global__ __launch_bounds__(idx_threads) void index_score_prefill_kernel(rf_qwe
 extern "C" hipError_t rf_qwen4_attention_prefill(const rf_qwen4_prefill_attention_args *args,
                                                  hipStream_t stream)
 {
+    if (args == nullptr) {
+        return hipErrorInvalidValue;
+    }
     const rf_qwen4_prefill_attention_args &a = *args;
-    if (a.q == nullptr || a.k_cache == nullptr || a.v_cache == nullptr || a.out == nullptr ||
-        a.kv_heads == 0 || a.heads != group * a.kv_heads ||
+    const bool use_q4 = a.k_cache_q4 != nullptr || a.v_cache_q4 != nullptr;
+    if (a.q == nullptr || a.out == nullptr || a.kv_heads == 0 || a.heads != group * a.kv_heads ||
+        (use_q4 && (a.k_cache_q4 == nullptr || a.v_cache_q4 == nullptr)) ||
+        (!use_q4 && (a.k_cache == nullptr || a.v_cache == nullptr)) ||
+        (a.prefix_len > 0U && (a.prefix_k == nullptr || a.prefix_v == nullptr)) ||
         (a.pick != nullptr && a.pick_stride < (static_cast<size_t>(a.pos) + a.tokens) / pool)) {
         return hipErrorInvalidValue;
     }
     if (a.tokens == 0) {
         return hipSuccess;
     }
-    const dim3 grid(a.kv_heads, (a.tokens + tile_tokens - 1) / tile_tokens);
-    attention_prefill_kernel<<<grid, threads, 0, stream>>>(a);
+    const dim3 grid(a.kv_heads, (a.tokens + pre_tile_tokens - 1) / pre_tile_tokens);
+    if (use_q4) {
+        attention_prefill_kernel<true><<<grid, pre_threads, 0, stream>>>(a);
+    } else {
+        attention_prefill_kernel<false><<<grid, pre_threads, 0, stream>>>(a);
+    }
     return hipGetLastError();
 }
 
 extern "C" hipError_t rf_qwen4_index_score_prefill(const rf_qwen4_index_args *args,
                                                    hipStream_t stream)
 {
+    if (args == nullptr) {
+        return hipErrorInvalidValue;
+    }
     const rf_qwen4_index_args &a = *args;
-    if (a.q == nullptr || a.keys == nullptr || a.score == nullptr || a.heads != idx_heads ||
-        a.dim != idx_dim || a.score_stride < (static_cast<size_t>(a.pos) + a.tokens) / pool) {
+    const bool use_i8 = a.keys_i8 != nullptr || a.key_scales != nullptr;
+    if (a.q == nullptr || a.score == nullptr || a.heads != idx_heads || a.dim != idx_dim ||
+        (use_i8 && (a.keys_i8 == nullptr || a.key_scales == nullptr)) ||
+        (!use_i8 && a.keys == nullptr) ||
+        (a.prefix_blocks > 0U &&
+         (a.prefix_keys == nullptr || (use_i8 && a.prefix_key_scales == nullptr))) ||
+        a.score_stride < (static_cast<size_t>(a.pos) + a.tokens) / pool) {
         return hipErrorInvalidValue;
     }
     const uint32_t n_last = (a.pos + a.tokens) / pool;
@@ -345,6 +467,10 @@ extern "C" hipError_t rf_qwen4_index_score_prefill(const rf_qwen4_index_args *ar
     }
     const dim3 grid((n_last + idx_blocks - 1) / idx_blocks,
                     (a.tokens + idx_tokens - 1) / idx_tokens);
-    index_score_prefill_kernel<<<grid, idx_threads, 0, stream>>>(a);
+    if (use_i8) {
+        index_score_prefill_kernel<true><<<grid, idx_threads, 0, stream>>>(a);
+    } else {
+        index_score_prefill_kernel<false><<<grid, idx_threads, 0, stream>>>(a);
+    }
     return hipGetLastError();
 }

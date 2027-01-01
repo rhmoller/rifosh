@@ -998,7 +998,7 @@ static void spoil(struct rf_qwen4_forward *f, uint32_t position, uint32_t rows, 
     for (uint32_t i = 0; i < D_CACHE; i++) {
         infinite[i] = 0x7c00;
     }
-    uint16_t *at = f->sq->df_v[0] + (size_t)position * D_CACHE;
+    uint16_t *at = f->sq->kv->df_v[0] + (size_t)position * D_CACHE;
     const size_t bytes = (size_t)rows * D_CACHE * sizeof *saved;
     must(RF_HIP_CHECK(hipDeviceSynchronize()), "sync");
     if (put_back) {
@@ -1106,9 +1106,9 @@ static uint16_t *caches(struct rf_qwen4_forward *f, uint32_t n)
     uint16_t *host = must_alloc((size_t)2 * RF_QWEN4_DFLASH_LAYERS * layer * sizeof *host);
     must(RF_HIP_CHECK(hipDeviceSynchronize()), "sync");
     for (size_t il = 0; il < RF_QWEN4_DFLASH_LAYERS; il++) {
-        must(RF_HIP_CHECK(hipMemcpy(host + 2 * il * layer, f->sq->df_k[il], layer * sizeof *host,
-                                    hipMemcpyDeviceToHost)) &&
-                 RF_HIP_CHECK(hipMemcpy(host + (2 * il + 1) * layer, f->sq->df_v[il],
+        must(RF_HIP_CHECK(hipMemcpy(host + 2 * il * layer, f->sq->kv->df_k[il],
+                                    layer * sizeof *host, hipMemcpyDeviceToHost)) &&
+                 RF_HIP_CHECK(hipMemcpy(host + (2 * il + 1) * layer, f->sq->kv->df_v[il],
                                         layer * sizeof *host, hipMemcpyDeviceToHost)),
              "reading the caches");
     }
@@ -1157,8 +1157,8 @@ RF_TEST(a_long_pass_fills_the_drafter_caches_in_parts)
          "reading the features");
     for (size_t il = 0; il < RF_QWEN4_DFLASH_LAYERS; il++) { /* nothing of the pass stays */
         const size_t bytes = (size_t)LONG * D_CACHE * sizeof(uint16_t);
-        must(RF_HIP_CHECK(hipMemset(f->sq->df_k[il], 0, bytes)) &&
-                 RF_HIP_CHECK(hipMemset(f->sq->df_v[il], 0, bytes)),
+        must(RF_HIP_CHECK(hipMemset(f->sq->kv->df_k[il], 0, bytes)) &&
+                 RF_HIP_CHECK(hipMemset(f->sq->kv->df_v[il], 0, bytes)),
              "clearing the caches");
     }
     for (size_t i = 0; i < sizeof parts_of / sizeof parts_of[0]; i++) {

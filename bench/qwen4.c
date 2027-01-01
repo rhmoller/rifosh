@@ -66,6 +66,15 @@ enum {
     QKV_ROWS = RF_QWEN4_SSM_QKV + RF_QWEN4_SSM_INNER,
     QKV_POOL = 8,
     QKV_CALLS = 30,
+    ATTN_LAYERS = 10,
+    ATTN_HEADS = RF_QWEN4_HEADS,
+    ATTN_KV_HEADS = RF_QWEN4_KV_HEADS,
+    ATTN_DIM = RF_QWEN4_HEAD_DIM,
+    ATTN_KV_LEN = 2048,
+    QSA_CTX = 98304,
+    QSA_BLOCKS = QSA_CTX / RF_QWEN4_KPOOL,
+    IDX_HEADS = RF_QWEN4_INDEXER_HEADS,
+    IDX_DIM = RF_QWEN4_INDEXER_DIM,
     MAX_TOKENS = 1000,
 };
 
@@ -84,6 +93,14 @@ struct buffers {
     uint8_t *qkv[QKV_POOL];
     float *wide, *partial, *y; /* PREFILL inputs of WIDTH; the parts; PREFILL outputs */
     uint16_t *x16;
+    /* attention + QSA (10 attention layers) */
+    float *attn_q, *attn_out, *attn_part;
+    uint16_t *kv_k_f16[ATTN_LAYERS], *kv_v_f16[ATTN_LAYERS];
+    uint8_t *kv_k_q4[ATTN_LAYERS], *kv_v_q4[ATTN_LAYERS];
+    float *idx_q, *idx_score;
+    uint16_t *idx_k_f16[ATTN_LAYERS];
+    int8_t *idx_k_i8[ATTN_LAYERS];
+    float *idx_k_scale[ATTN_LAYERS];
     hipEvent_t start, stop;
 };
 
@@ -183,7 +200,27 @@ static bool setup(struct buffers *b)
         ok = random_bytes((void **)&b->qkv[q], quant_bytes(RF_Q4_K, QKV_ROWS, HIDDEN),
                           3000 + (uint64_t)q);
     }
+    for (int l = 0; ok && l < ATTN_LAYERS; l++) {
+        const uint64_t seed = 4000 + (uint64_t)l * 7;
+        const size_t f16_kv = (size_t)ATTN_KV_LEN * ATTN_KV_HEADS * ATTN_DIM * sizeof(uint16_t);
+        const size_t q4_kv = (size_t)ATTN_KV_LEN * ATTN_KV_HEADS * RF_QWEN4_KV_Q4_HEAD_BYTES;
+        ok = random_bytes((void **)&b->kv_k_f16[l], f16_kv, seed) &&
+             random_bytes((void **)&b->kv_v_f16[l], f16_kv, seed + 1) &&
+             random_bytes((void **)&b->kv_k_q4[l], q4_kv, seed + 2) &&
+             random_bytes((void **)&b->kv_v_q4[l], q4_kv, seed + 3) &&
+             random_bytes((void **)&b->idx_k_f16[l],
+                          (size_t)QSA_BLOCKS * IDX_DIM * sizeof(uint16_t), seed + 4) &&
+             random_bytes((void **)&b->idx_k_i8[l], (size_t)QSA_BLOCKS * IDX_DIM, seed + 5) &&
+             floats(&b->idx_k_scale[l], QSA_BLOCKS, 0.1f, &state);
+    }
+    const size_t part_floats =
+        rf_qwen4_attention_partial_floats(ATTN_HEADS, ATTN_DIM, BATCH, ATTN_KV_LEN + BATCH);
     return ok && floats(&b->norm, WIDTH, 1.0f, &state) &&
+           floats(&b->attn_q, (size_t)BATCH * ATTN_HEADS * ATTN_DIM, 1.0f, &state) &&
+           floats(&b->attn_out, (size_t)BATCH * ATTN_HEADS * ATTN_DIM, 0.0f, &state) &&
+           floats(&b->attn_part, part_floats, 0.0f, &state) &&
+           floats(&b->idx_q, (size_t)BATCH * IDX_HEADS * IDX_DIM, 1.0f, &state) &&
+           floats(&b->idx_score, (size_t)BATCH * QSA_BLOCKS, 0.0f, &state) &&
            floats(&b->res, (size_t)WIDTH * BATCH, 1.0f, &state) &&
            floats(&b->xn, (size_t)WIDTH * BATCH, 0.0f, &state) &&
            floats(&b->low, (size_t)DOWN_ROWS * BATCH, 0.0f, &state) &&
@@ -347,6 +384,103 @@ static bool dense_q4_k(const struct buffers *b, unsigned token, uint32_t tokens)
     return true;
 }
 
+/* 10 attention layers at QSA top-K (2048 keys): F16 vs packed Q4 KV. */
+static bool attn_2k_f16(const struct buffers *b, unsigned token, uint32_t tokens)
+{
+    (void)token;
+    const float scale = 1.0f / 16.0f;
+    for (int l = 0; l < ATTN_LAYERS; l++) {
+        const struct rf_qwen4_attention_args a = {
+            .q = b->attn_q,
+            .k_cache = b->kv_k_f16[l],
+            .v_cache = b->kv_v_f16[l],
+            .heads = ATTN_HEADS,
+            .kv_heads = ATTN_KV_HEADS,
+            .head_dim = ATTN_DIM,
+            .n_kv = ATTN_KV_LEN - tokens + 1U,
+            .tokens = tokens,
+            .scale = scale,
+            .partial = b->attn_part,
+            .out = b->attn_out,
+        };
+        if (!RF_HIP_CHECK(rf_qwen4_attention(&a, nullptr))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool attn_2k_q4(const struct buffers *b, unsigned token, uint32_t tokens)
+{
+    (void)token;
+    const float scale = 1.0f / 16.0f;
+    for (int l = 0; l < ATTN_LAYERS; l++) {
+        const struct rf_qwen4_attention_args a = {
+            .q = b->attn_q,
+            .k_cache_q4 = b->kv_k_q4[l],
+            .v_cache_q4 = b->kv_v_q4[l],
+            .heads = ATTN_HEADS,
+            .kv_heads = ATTN_KV_HEADS,
+            .head_dim = ATTN_DIM,
+            .n_kv = ATTN_KV_LEN - tokens + 1U,
+            .tokens = tokens,
+            .scale = scale,
+            .partial = b->attn_part,
+            .out = b->attn_out,
+        };
+        if (!RF_HIP_CHECK(rf_qwen4_attention(&a, nullptr))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* 10 attention layers' QSA indexer score scan at 96K context (24,576 blocks): F16 vs INT8. */
+static bool qsa_96k_f16(const struct buffers *b, unsigned token, uint32_t tokens)
+{
+    (void)token;
+    for (int l = 0; l < ATTN_LAYERS; l++) {
+        const struct rf_qwen4_index_args a = {
+            .q = b->idx_q,
+            .keys = b->idx_k_f16[l],
+            .heads = IDX_HEADS,
+            .dim = IDX_DIM,
+            .pos = QSA_CTX - tokens,
+            .tokens = tokens,
+            .weight = 1.0f / 11.313708f,
+            .score = b->idx_score,
+            .score_stride = QSA_BLOCKS,
+        };
+        if (!RF_HIP_CHECK(rf_qwen4_index_score(&a, nullptr))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool qsa_96k_i8(const struct buffers *b, unsigned token, uint32_t tokens)
+{
+    (void)token;
+    for (int l = 0; l < ATTN_LAYERS; l++) {
+        const struct rf_qwen4_index_args a = {
+            .q = b->idx_q,
+            .keys_i8 = b->idx_k_i8[l],
+            .key_scales = b->idx_k_scale[l],
+            .heads = IDX_HEADS,
+            .dim = IDX_DIM,
+            .pos = QSA_CTX - tokens,
+            .tokens = tokens,
+            .weight = 1.0f / 11.313708f,
+            .score = b->idx_score,
+            .score_stride = QSA_BLOCKS,
+        };
+        if (!RF_HIP_CHECK(rf_qwen4_index_score(&a, nullptr))) {
+            return false;
+        }
+    }
+    return true;
+}
+
 struct part {
     const char *name;
     bool (*run)(const struct buffers *, unsigned token, uint32_t tokens);
@@ -416,6 +550,12 @@ int main(int argc, char **argv)
                      (size_t)(USED + 1) * quant_bytes(down_type(l % POOL), HIDDEN, FF) +
                      (size_t)(EXPERTS + 1) * HIDDEN * sizeof(uint16_t);
     }
+    const size_t attn_f16_bytes =
+        (size_t)ATTN_LAYERS * 2U * ATTN_KV_LEN * ATTN_KV_HEADS * ATTN_DIM * sizeof(uint16_t);
+    const size_t attn_q4_bytes =
+        (size_t)ATTN_LAYERS * 2U * ATTN_KV_LEN * ATTN_KV_HEADS * RF_QWEN4_KV_Q4_HEAD_BYTES;
+    const size_t qsa_f16_bytes = (size_t)ATTN_LAYERS * QSA_BLOCKS * IDX_DIM * sizeof(uint16_t);
+    const size_t qsa_i8_bytes = (size_t)ATTN_LAYERS * QSA_BLOCKS * (IDX_DIM + sizeof(float));
     struct part parts[] = {
         {"hc", hc_token, (double)hc_bytes, "token", 0.0, 1, 1},
         {"moe", moe_token, (double)moe_bytes, "token", 0.0, 1, 1},
@@ -424,6 +564,14 @@ int main(int argc, char **argv)
         {"prefill_q4_k", prefill_q4_k, 0.0, "pass", 0.0, PREFILL, 10},
         {"dense_q4_k", dense_q4_k, (double)dense_bytes, "token", 0.0, 1, 1},
         {"dense_q4_k_batch4", dense_q4_k, 0.0, "pass", 0.0, BATCH, 1},
+        {"attn_2k_f16", attn_2k_f16, (double)attn_f16_bytes, "token", 0.0, 1, 1},
+        {"attn_2k_q4", attn_2k_q4, (double)attn_q4_bytes, "token", 0.0, 1, 1},
+        {"attn_2k_f16_t4", attn_2k_f16, (double)attn_f16_bytes, "pass", 0.0, BATCH, 1},
+        {"attn_2k_q4_t4", attn_2k_q4, (double)attn_q4_bytes, "pass", 0.0, BATCH, 1},
+        {"qsa_96k_f16", qsa_96k_f16, (double)qsa_f16_bytes, "token", 0.0, 1, 1},
+        {"qsa_96k_i8", qsa_96k_i8, (double)qsa_i8_bytes, "token", 0.0, 1, 1},
+        {"qsa_96k_f16_t4", qsa_96k_f16, (double)qsa_f16_bytes, "pass", 0.0, BATCH, 1},
+        {"qsa_96k_i8_t4", qsa_96k_i8, (double)qsa_i8_bytes, "pass", 0.0, BATCH, 1},
     };
     static struct buffers b; /* (device memory is the process's to give back) */
     bool ok = setup(&b);

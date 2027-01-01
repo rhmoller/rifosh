@@ -52,34 +52,78 @@ static void carve_state(struct rf_qwen4_forward *f, struct rf_carver *c)
     }
 }
 
-static void carve_kv(const struct rf_qwen4_forward *f, struct sequence *q, uint32_t cap,
-                     struct rf_carver *c)
+static void carve_kv_slab(const struct rf_qwen4_forward *f, struct qwen4_kv_slab *slab,
+                          uint32_t cap, struct rf_carver *c)
 {
-    const size_t kv = (size_t)cap * KV_WIDTH;
+    const bool q4 = qwen4_kv_q4(f);
+    const size_t kv_bytes = (size_t)cap * qwen4_kv_row_bytes(f);
     const size_t pools = (size_t)cap / RF_QWEN4_KPOOL + 1;
+    const size_t pool_elem = q4 ? sizeof(int8_t) : sizeof(uint16_t);
     const int layers = mtp_drafts(f) ? RF_QWEN4_LAYERS + 1 : RF_QWEN4_LAYERS;
     for (int il = 0; il < layers; il++) {
         if (f->m->layers[il].attention) {
-            q->k_cache[il] = rf_carve(c, kv * sizeof(uint16_t));
-            q->v_cache[il] = rf_carve(c, kv * sizeof(uint16_t));
-            q->idx_raw[il] = rf_carve(c, (size_t)cap * IDX_DIM * sizeof(uint16_t));
-            q->idx_pooled[il] = rf_carve(c, pools * IDX_DIM * sizeof(uint16_t));
+            slab->k_cache[il] = rf_carve(c, kv_bytes);
+            slab->v_cache[il] = rf_carve(c, kv_bytes);
+            slab->idx_raw[il] = rf_carve(c, (size_t)cap * IDX_DIM * sizeof(uint16_t));
+            slab->idx_pooled[il] = rf_carve(c, pools * IDX_DIM * pool_elem);
+            slab->idx_pooled_scale[il] = q4 ? FLOATS(c, pools) : nullptr;
         }
     }
     if (dflash_drafts(f)) {
         const size_t rows = (size_t)cap + RF_QWEN4_DFLASH_BLOCK;
         for (int il = 0; il < RF_QWEN4_DFLASH_LAYERS; il++) {
-            q->df_k[il] = rf_carve(c, rows * RF_QWEN4_DFLASH_KV * sizeof(uint16_t));
-            q->df_v[il] = rf_carve(c, rows * RF_QWEN4_DFLASH_KV * sizeof(uint16_t));
+            slab->df_k[il] = rf_carve(c, rows * RF_QWEN4_DFLASH_KV * sizeof(uint16_t));
+            slab->df_v[il] = rf_carve(c, rows * RF_QWEN4_DFLASH_KV * sizeof(uint16_t));
         }
     }
 }
 
-/* Copies live KV/indexer/DFlash2 rows [0..n_main) (and [0..n_mtp) for MTP) from src to dst. */
-static void copy_kv_rows(struct rf_qwen4_forward *f, struct sequence *dst,
-                         const struct sequence *src, uint32_t n_main, uint32_t n_mtp)
+static struct qwen4_kv_slab *slab_alloc(const struct rf_qwen4_forward *f, uint32_t cap)
+{
+    struct qwen4_kv_slab *slab = calloc(1, sizeof *slab);
+    if (slab == nullptr) {
+        return nullptr;
+    }
+    struct rf_carver count = {0};
+    carve_kv_slab(f, slab, cap, &count);
+    void *block = nullptr;
+    if (!RF_HIP_CHECK(hipMalloc(&block, count.used))) {
+        free(slab);
+        return nullptr;
+    }
+    struct rf_carver c = {.base = block};
+    carve_kv_slab(f, slab, cap, &c);
+    slab->block = block;
+    slab->cap = cap;
+    slab->refcount = 1;
+    return slab;
+}
+
+static void slab_release(struct qwen4_kv_slab *slab)
+{
+    if (slab == nullptr) {
+        return;
+    }
+    if (--slab->refcount == 0) {
+        if (slab->block != nullptr) {
+            (void)RF_HIP_CHECK(hipFree(slab->block));
+        }
+        free(slab);
+    }
+}
+
+/* Copies KV/indexer/DFlash2 rows [src_off .. src_off + rows) into dst at dst_off.
+ * src_off and dst_off must be multiples of RF_QWEN4_KPOOL when pooled rows are copied. */
+static void copy_slab_range(struct rf_qwen4_forward *f, struct qwen4_kv_slab *dst, uint32_t dst_off,
+                            const struct qwen4_kv_slab *src, uint32_t src_off, uint32_t n_main,
+                            uint32_t n_mtp)
 {
     const hipMemcpyKind kind = hipMemcpyDeviceToDevice;
+    const bool q4 = qwen4_kv_q4(f);
+    const size_t rb = qwen4_kv_row_bytes(f);
+    const size_t pool_row = (size_t)IDX_DIM * (q4 ? sizeof(int8_t) : sizeof(uint16_t));
+    const uint32_t dst_poff = dst_off / RF_QWEN4_KPOOL;
+    const uint32_t src_poff = src_off / RF_QWEN4_KPOOL;
     const int layers = mtp_drafts(f) ? RF_QWEN4_LAYERS + 1 : RF_QWEN4_LAYERS;
     for (int il = 0; il < layers; il++) {
         if (!f->m->layers[il].attention) {
@@ -89,22 +133,38 @@ static void copy_kv_rows(struct rf_qwen4_forward *f, struct sequence *dst,
         if (rows == 0) {
             continue;
         }
-        const size_t kv_bytes = (size_t)rows * KV_WIDTH * sizeof(uint16_t);
-        LAUNCH(f, hipMemcpyAsync(dst->k_cache[il], src->k_cache[il], kv_bytes, kind, f->stream));
-        LAUNCH(f, hipMemcpyAsync(dst->v_cache[il], src->v_cache[il], kv_bytes, kind, f->stream));
-        LAUNCH(f, hipMemcpyAsync(dst->idx_raw[il], src->idx_raw[il],
+        const size_t kv_bytes = (size_t)rows * rb;
+        LAUNCH(f, hipMemcpyAsync((uint8_t *)dst->k_cache[il] + (size_t)dst_off * rb,
+                                 (const uint8_t *)src->k_cache[il] + (size_t)src_off * rb, kv_bytes,
+                                 kind, f->stream));
+        LAUNCH(f, hipMemcpyAsync((uint8_t *)dst->v_cache[il] + (size_t)dst_off * rb,
+                                 (const uint8_t *)src->v_cache[il] + (size_t)src_off * rb, kv_bytes,
+                                 kind, f->stream));
+        LAUNCH(f, hipMemcpyAsync(dst->idx_raw[il] + (size_t)dst_off * IDX_DIM,
+                                 src->idx_raw[il] + (size_t)src_off * IDX_DIM,
                                  (size_t)rows * IDX_DIM * sizeof(uint16_t), kind, f->stream));
         const uint32_t pools = rows / RF_QWEN4_KPOOL;
         if (pools > 0) {
-            LAUNCH(f, hipMemcpyAsync(dst->idx_pooled[il], src->idx_pooled[il],
-                                     (size_t)pools * IDX_DIM * sizeof(uint16_t), kind, f->stream));
+            LAUNCH(f, hipMemcpyAsync((uint8_t *)dst->idx_pooled[il] + (size_t)dst_poff * pool_row,
+                                     (const uint8_t *)src->idx_pooled[il] +
+                                         (size_t)src_poff * pool_row,
+                                     (size_t)pools * pool_row, kind, f->stream));
+            if (q4) {
+                LAUNCH(f, hipMemcpyAsync(dst->idx_pooled_scale[il] + dst_poff,
+                                         src->idx_pooled_scale[il] + src_poff,
+                                         (size_t)pools * sizeof(float), kind, f->stream));
+            }
         }
     }
     if (dflash_drafts(f) && n_main > 0) {
         const size_t df_bytes = (size_t)n_main * RF_QWEN4_DFLASH_KV * sizeof(uint16_t);
         for (int il = 0; il < RF_QWEN4_DFLASH_LAYERS; il++) {
-            LAUNCH(f, hipMemcpyAsync(dst->df_k[il], src->df_k[il], df_bytes, kind, f->stream));
-            LAUNCH(f, hipMemcpyAsync(dst->df_v[il], src->df_v[il], df_bytes, kind, f->stream));
+            LAUNCH(f, hipMemcpyAsync(dst->df_k[il] + (size_t)dst_off * RF_QWEN4_DFLASH_KV,
+                                     src->df_k[il] + (size_t)src_off * RF_QWEN4_DFLASH_KV, df_bytes,
+                                     kind, f->stream));
+            LAUNCH(f, hipMemcpyAsync(dst->df_v[il] + (size_t)dst_off * RF_QWEN4_DFLASH_KV,
+                                     src->df_v[il] + (size_t)src_off * RF_QWEN4_DFLASH_KV, df_bytes,
+                                     kind, f->stream));
         }
     }
 }
@@ -115,55 +175,40 @@ bool rf_qwen4_ensure_kv(struct rf_qwen4_forward *f, uint32_t need)
     if (!q->ok) {
         return false;
     }
-    if (need <= q->kv_cap) {
-        return true;
-    }
     if (need > f->o.max_context) {
         return false;
     }
-    uint32_t cap = q->kv_cap > 0 ? q->kv_cap : initial_kv_cap(f->o.max_context);
-    while (cap < need) {
-        cap = cap <= f->o.max_context / 2 ? cap * 2 : f->o.max_context;
+    const uint32_t tail_need = need > q->prefix_len ? need - q->prefix_len : 0U;
+    const uint32_t min_cap = tail_need > 0 ? tail_need : 1U;
+    if (q->kv != nullptr && min_cap <= q->kv->cap) {
+        return true;
     }
-    struct sequence next = {0};
-    struct rf_carver count = {0};
-    carve_kv(f, &next, cap, &count);
-    void *block = nullptr;
-    if (!RF_HIP_CHECK(hipMalloc(&block, count.used))) {
+    const uint32_t max_tail = f->o.max_context - q->prefix_len;
+    uint32_t cap = q->kv != nullptr ? q->kv->cap : initial_kv_cap(f->o.max_context);
+    if (cap > max_tail && max_tail > 0) {
+        cap = max_tail;
+    }
+    while (cap < min_cap) {
+        cap = cap <= max_tail / 2 ? cap * 2 : max_tail;
+    }
+    struct qwen4_kv_slab *next = slab_alloc(f, cap);
+    if (next == nullptr) {
         q->ok = false;
         return false;
     }
-    struct rf_carver c = {.base = block};
-    carve_kv(f, &next, cap, &c);
-    const uint32_t n_mtp = mtp_drafts(f) ? q->mpos : 0;
-    if (q->kv_block != nullptr && (q->pos > 0 || n_mtp > 0)) {
-        copy_kv_rows(f, &next, q, q->pos, n_mtp);
+    const uint32_t tail_main = q->pos > q->prefix_len ? q->pos - q->prefix_len : 0U;
+    const uint32_t tail_mtp =
+        mtp_drafts(f) && q->mpos > q->prefix_len ? q->mpos - q->prefix_len : 0U;
+    if (q->kv != nullptr && (tail_main > 0 || tail_mtp > 0)) {
+        copy_slab_range(f, next, 0, q->kv, 0, tail_main, tail_mtp);
         LAUNCH(f, hipStreamSynchronize(f->stream));
     }
     if (!q->ok) {
-        (void)RF_HIP_CHECK(hipFree(block));
+        slab_release(next);
         return false;
     }
-    if (q->kv_block != nullptr) {
-        (void)RF_HIP_CHECK(hipFree(q->kv_block));
-    }
-    q->kv_block = block;
-    q->kv_cap = cap;
-    const int layers = mtp_drafts(f) ? RF_QWEN4_LAYERS + 1 : RF_QWEN4_LAYERS;
-    for (int il = 0; il < layers; il++) {
-        if (f->m->layers[il].attention) {
-            q->k_cache[il] = next.k_cache[il];
-            q->v_cache[il] = next.v_cache[il];
-            q->idx_raw[il] = next.idx_raw[il];
-            q->idx_pooled[il] = next.idx_pooled[il];
-        }
-    }
-    if (dflash_drafts(f)) {
-        for (int il = 0; il < RF_QWEN4_DFLASH_LAYERS; il++) {
-            q->df_k[il] = next.df_k[il];
-            q->df_v[il] = next.df_v[il];
-        }
-    }
+    slab_release(q->kv);
+    q->kv = next;
     return true;
 }
 
@@ -352,6 +397,9 @@ static void carve_scratch(struct rf_qwen4_forward *f, struct rf_carver *c)
 bool rf_qwen4_forward_reset(struct rf_qwen4_forward *f)
 {
     /* a sequence a call failed on starts again here: nothing of it is kept */
+    slab_release(f->sq->prefix_kv);
+    f->sq->prefix_kv = nullptr;
+    f->sq->prefix_len = 0;
     f->sq->ok = RF_HIP_CHECK(hipMemsetAsync(f->sq->state_block, 0, f->state_bytes, f->stream)) &&
                 RF_HIP_CHECK(hipStreamSynchronize(f->stream));
     f->sq->pos = 0;
@@ -430,6 +478,42 @@ bool rf_qwen4_forward_save(struct rf_qwen4_forward *f, uint32_t snapshot)
     return f->sq->ok;
 }
 
+static bool trim_prefix_kv(struct rf_qwen4_forward *f, struct sequence *q, uint32_t pos,
+                           uint32_t mpos)
+{
+    const uint32_t min_pos = mtp_drafts(f) && mpos < pos ? mpos : pos;
+    if (min_pos >= q->prefix_len) {
+        return true;
+    }
+    const uint32_t align = RF_QWEN4_PREFIX_ALIGN;
+    const uint32_t new_pfx = (min_pos / align) * align;
+    const uint32_t rem_main = pos - new_pfx;
+    const uint32_t rem_mtp = mtp_drafts(f) ? mpos - new_pfx : 0U;
+    const uint32_t rem_max = rem_main > rem_mtp ? rem_main : rem_mtp;
+    if (rem_max > 0) {
+        if (q->kv == nullptr || q->kv->cap < rem_max) {
+            uint32_t cap = initial_kv_cap(f->o.max_context);
+            if (cap < rem_max) {
+                cap = rem_max;
+            }
+            struct qwen4_kv_slab *tail = slab_alloc(f, cap);
+            if (tail == nullptr) {
+                q->ok = false;
+                return false;
+            }
+            slab_release(q->kv);
+            q->kv = tail;
+        }
+        copy_slab_range(f, q->kv, 0, q->prefix_kv, new_pfx, rem_main, rem_mtp);
+    }
+    q->prefix_len = new_pfx;
+    if (new_pfx == 0) {
+        slab_release(q->prefix_kv);
+        q->prefix_kv = nullptr;
+    }
+    return true;
+}
+
 bool rf_qwen4_forward_restore(struct rf_qwen4_forward *f, uint32_t snapshot)
 {
     if (!f->sq->ok || snapshot >= RF_QWEN4_SNAPSHOTS) {
@@ -438,6 +522,9 @@ bool rf_qwen4_forward_restore(struct rf_qwen4_forward *f, uint32_t snapshot)
     struct sequence *q = f->sq;
     const struct snapshot *sn = &q->snaps[snapshot];
     if (sn->pos == UINT32_MAX || sn->pos > q->pos) {
+        return false;
+    }
+    if (!trim_prefix_kv(f, q, sn->pos, sn->mpos)) {
         return false;
     }
     copy_snapshot(f, sn, false);
@@ -459,6 +546,69 @@ uint32_t rf_qwen4_forward_saved(const struct rf_qwen4_forward *f, uint32_t snaps
     return snapshot < RF_QWEN4_SNAPSHOTS ? f->sq->snaps[snapshot].pos : UINT32_MAX;
 }
 
+static bool promote_src_prefix(struct rf_qwen4_forward *f, struct sequence *dst,
+                               struct sequence *src, uint32_t src_mtp)
+{
+    const uint32_t align = RF_QWEN4_PREFIX_ALIGN;
+    const uint32_t min_pos = mtp_drafts(f) && src_mtp < src->pos ? src_mtp : src->pos;
+    if (src->prefix_len != 0 || min_pos < align) {
+        return true;
+    }
+    const uint32_t shared = (min_pos / align) * align;
+    const uint32_t rem_main = src->pos - shared;
+    const uint32_t rem_mtp = mtp_drafts(f) && src_mtp > shared ? src_mtp - shared : 0U;
+    const uint32_t rem_max = rem_main > rem_mtp ? rem_main : rem_mtp;
+    uint32_t tail_cap = initial_kv_cap(f->o.max_context);
+    if (tail_cap < rem_max) {
+        tail_cap = rem_max;
+    }
+    struct qwen4_kv_slab *src_tail = slab_alloc(f, tail_cap);
+    if (src_tail == nullptr) {
+        dst->ok = false;
+        return false;
+    }
+    if (rem_main > 0 || rem_mtp > 0) {
+        copy_slab_range(f, src_tail, 0, src->kv, shared, rem_main, rem_mtp);
+    }
+    src->prefix_kv = src->kv;
+    src->prefix_len = shared;
+    src->kv = src_tail;
+    return true;
+}
+
+/* Shares src's KV/QSA/DFlash2 prefix [0 .. shared) via refcounted qwen4_kv_slab (0-copy for
+ * shared prefixes aligned to RF_QWEN4_PREFIX_ALIGN = 32) and copies only the short private tail
+ * into dst->kv. */
+static bool clone_kv_shared(struct rf_qwen4_forward *f, struct sequence *dst, struct sequence *src)
+{
+    slab_release(dst->prefix_kv);
+    dst->prefix_kv = nullptr;
+    dst->prefix_len = 0;
+
+    const uint32_t src_mtp = mtp_drafts(f) ? src->mpos : 0U;
+    if (src->pos == 0 && src_mtp == 0) {
+        return true;
+    }
+    if (!promote_src_prefix(f, dst, src, src_mtp)) {
+        return false;
+    }
+    if (src->prefix_len > 0) {
+        dst->prefix_kv = src->prefix_kv;
+        dst->prefix_kv->refcount++;
+        dst->prefix_len = src->prefix_len;
+    }
+    const uint32_t tail_main = src->pos > dst->prefix_len ? src->pos - dst->prefix_len : 0U;
+    const uint32_t tail_mtp = src_mtp > dst->prefix_len ? src_mtp - dst->prefix_len : 0U;
+    const uint32_t need = src->pos > src_mtp ? src->pos : src_mtp;
+    if (tail_main > 0 || tail_mtp > 0) {
+        if (!rf_qwen4_ensure_kv(f, need)) {
+            return false;
+        }
+        copy_slab_range(f, dst->kv, 0, src->kv, 0, tail_main, tail_mtp);
+    }
+    return true;
+}
+
 bool rf_qwen4_forward_clone(struct rf_qwen4_forward *f, uint32_t from)
 {
     if (from >= f->n_seqs || !f->seqs[from].ok) {
@@ -469,17 +619,22 @@ bool rf_qwen4_forward_clone(struct rf_qwen4_forward *f, uint32_t from)
     if (src == dst) {
         return true;
     }
+    if (mtp_drafts(f) && src->mpos < src->pos) {
+        f->sq = src;
+        rf_qwen4_mtp_catch_up(f);
+        f->sq = dst;
+        if (!src->ok) {
+            return false;
+        }
+    }
     dst->ok = true; /* whatever a failed call left in it is written over */
     dst->pos = 0;
     dst->mpos = 0;
-    const uint32_t src_mtp = mtp_drafts(f) ? src->mpos : 0;
-    const uint32_t need = src->pos > src_mtp ? src->pos : src_mtp;
-    if (need > 0 && !rf_qwen4_ensure_kv(f, need)) {
+    if (!clone_kv_shared(f, dst, src)) {
         return false;
     }
     const hipMemcpyKind kind = hipMemcpyDeviceToDevice;
     LAUNCH(f, hipMemcpyAsync(dst->state_block, src->state_block, f->state_bytes, kind, f->stream));
-    copy_kv_rows(f, dst, src, src->pos, src_mtp);
     if (f->snap_bytes > 0) {
         LAUNCH(f, hipMemcpyAsync(dst->snap_block, src->snap_block, f->snap_bytes, kind, f->stream));
     }
@@ -596,9 +751,8 @@ void rf_qwen4_forward_free(struct rf_qwen4_forward *f)
         if (q->state_block != nullptr) {
             (void)RF_HIP_CHECK(hipFree(q->state_block));
         }
-        if (q->kv_block != nullptr) {
-            (void)RF_HIP_CHECK(hipFree(q->kv_block));
-        }
+        slab_release(q->prefix_kv);
+        slab_release(q->kv);
         if (q->snap_block != nullptr) {
             (void)RF_HIP_CHECK(hipFree(q->snap_block));
         }
@@ -636,6 +790,7 @@ struct qwen4_state_hdr {
     uint32_t rope_pos;
     uint32_t has_mrope;
     uint32_t drafter_kind; /* 0: none, 1: MTP, 2: DFlash2 */
+    uint32_t kv_q4;
 };
 
 static constexpr uint32_t qwen4_state_magic = 0x51344B56u; /* "Q4KV" */
@@ -677,16 +832,80 @@ static bool qwen4_io_recurrent(struct rf_qwen4_forward *f, struct rf_kvcache_io 
     return qwen4_io_device(io, ple, ple_floats * sizeof(float), f->stream, save);
 }
 
+static bool qwen4_save_split(struct rf_kvcache_io *io, const void *pfx_ptr, size_t pfx_bytes,
+                             const void *tail_ptr, size_t tail_bytes, hipStream_t stream)
+{
+    if (pfx_bytes > 0 && !rf_gpu_save_device(io, pfx_ptr, pfx_bytes, stream)) {
+        return false;
+    }
+    if (tail_bytes > 0 && !rf_gpu_save_device(io, tail_ptr, tail_bytes, stream)) {
+        return false;
+    }
+    return true;
+}
+
 static bool qwen4_io_attn_layer(struct rf_qwen4_forward *f, struct rf_kvcache_io *io,
                                 struct sequence *q, int il, uint32_t pos, bool save)
 {
-    const size_t kv_bytes = (size_t)pos * KV_WIDTH * sizeof(uint16_t);
-    const size_t idx_bytes = (size_t)pos * IDX_DIM * sizeof(uint16_t);
-    const size_t pool_bytes = (size_t)(pos / RF_QWEN4_KPOOL) * IDX_DIM * sizeof(uint16_t);
-    return qwen4_io_device(io, q->k_cache[il], kv_bytes, f->stream, save) &&
-           qwen4_io_device(io, q->v_cache[il], kv_bytes, f->stream, save) &&
-           qwen4_io_device(io, q->idx_raw[il], idx_bytes, f->stream, save) &&
-           qwen4_io_device(io, q->idx_pooled[il], pool_bytes, f->stream, save);
+    const bool q4 = qwen4_kv_q4(f);
+    const size_t rb = qwen4_kv_row_bytes(f);
+    const size_t raw_rb = IDX_DIM * sizeof(uint16_t);
+    const size_t pool_rb = (size_t)IDX_DIM * (q4 ? sizeof(int8_t) : sizeof(uint16_t));
+    const uint32_t total_pools = pos / RF_QWEN4_KPOOL;
+    if (!save) {
+        bool ok =
+            rf_gpu_load_device(io, q->kv->k_cache[il], (size_t)pos * rb, f->stream) &&
+            rf_gpu_load_device(io, q->kv->v_cache[il], (size_t)pos * rb, f->stream) &&
+            rf_gpu_load_device(io, q->kv->idx_raw[il], (size_t)pos * raw_rb, f->stream) &&
+            rf_gpu_load_device(io, q->kv->idx_pooled[il], (size_t)total_pools * pool_rb, f->stream);
+        if (ok && q4) {
+            ok = rf_gpu_load_device(io, q->kv->idx_pooled_scale[il],
+                                    (size_t)total_pools * sizeof(float), f->stream);
+        }
+        return ok;
+    }
+    const uint32_t pfx = q->prefix_len;
+    const uint32_t rem = pos - pfx;
+    const uint32_t pfx_pools = pfx / RF_QWEN4_KPOOL;
+    const uint32_t rem_pools = total_pools - pfx_pools;
+    const struct qwen4_kv_slab *p = q->prefix_kv;
+    bool ok = qwen4_save_split(io, p != nullptr ? p->k_cache[il] : nullptr, (size_t)pfx * rb,
+                               q->kv->k_cache[il], (size_t)rem * rb, f->stream) &&
+              qwen4_save_split(io, p != nullptr ? p->v_cache[il] : nullptr, (size_t)pfx * rb,
+                               q->kv->v_cache[il], (size_t)rem * rb, f->stream) &&
+              qwen4_save_split(io, p != nullptr ? p->idx_raw[il] : nullptr, (size_t)pfx * raw_rb,
+                               q->kv->idx_raw[il], (size_t)rem * raw_rb, f->stream) &&
+              qwen4_save_split(io, p != nullptr ? p->idx_pooled[il] : nullptr,
+                               (size_t)pfx_pools * pool_rb, q->kv->idx_pooled[il],
+                               (size_t)rem_pools * pool_rb, f->stream);
+    if (ok && q4) {
+        ok = qwen4_save_split(io, p != nullptr ? p->idx_pooled_scale[il] : nullptr,
+                              (size_t)pfx_pools * sizeof(float), q->kv->idx_pooled_scale[il],
+                              (size_t)rem_pools * sizeof(float), f->stream);
+    }
+    return ok;
+}
+
+static bool qwen4_io_dflash(const struct rf_qwen4_forward *f, struct rf_kvcache_io *io,
+                            const struct sequence *q, uint32_t pos, bool save)
+{
+    const size_t df_rb = (size_t)RF_QWEN4_DFLASH_KV * sizeof(uint16_t);
+    const uint32_t pfx = save ? q->prefix_len : 0U;
+    const uint32_t rem = pos - pfx;
+    const struct qwen4_kv_slab *p = q->prefix_kv;
+    for (int il = 0; il < RF_QWEN4_DFLASH_LAYERS; il++) {
+        const bool ok =
+            save ? (qwen4_save_split(io, p != nullptr ? p->df_k[il] : nullptr, (size_t)pfx * df_rb,
+                                     q->kv->df_k[il], (size_t)rem * df_rb, f->stream) &&
+                    qwen4_save_split(io, p != nullptr ? p->df_v[il] : nullptr, (size_t)pfx * df_rb,
+                                     q->kv->df_v[il], (size_t)rem * df_rb, f->stream))
+                 : (rf_gpu_load_device(io, q->kv->df_k[il], (size_t)pos * df_rb, f->stream) &&
+                    rf_gpu_load_device(io, q->kv->df_v[il], (size_t)pos * df_rb, f->stream));
+        if (!ok) {
+            return false;
+        }
+    }
+    return true;
 }
 
 static bool qwen4_io_body(struct rf_qwen4_forward *f, struct rf_kvcache_io *io, struct sequence *q,
@@ -712,18 +931,11 @@ static bool qwen4_io_body(struct rf_qwen4_forward *f, struct rf_kvcache_io *io, 
         }
     }
     if (mtp_drafts(f)) {
-        if (!qwen4_io_device(io, q->h_rows, WIDTH * sizeof(float), f->stream, save) ||
-            !qwen4_io_attn_layer(f, io, q, MTP, pos, save)) {
-            return false;
-        }
-    } else if (dflash_drafts(f)) {
-        const size_t df_bytes = (size_t)pos * RF_QWEN4_DFLASH_KV * sizeof(uint16_t);
-        for (int il = 0; il < RF_QWEN4_DFLASH_LAYERS; il++) {
-            if (!qwen4_io_device(io, q->df_k[il], df_bytes, f->stream, save) ||
-                !qwen4_io_device(io, q->df_v[il], df_bytes, f->stream, save)) {
-                return false;
-            }
-        }
+        return qwen4_io_device(io, q->h_rows, WIDTH * sizeof(float), f->stream, save) &&
+               qwen4_io_attn_layer(f, io, q, MTP, pos, save);
+    }
+    if (dflash_drafts(f)) {
+        return qwen4_io_dflash(f, io, q, pos, save);
     }
     return true;
 }
@@ -742,11 +954,12 @@ bool rf_qwen4_forward_save_state(struct rf_qwen4_forward *f, struct rf_kvcache_i
     }
     const struct qwen4_state_hdr hdr = {
         .magic = qwen4_state_magic,
-        .version = 1u,
+        .version = 2u,
         .pos = q->pos,
         .rope_pos = q->rope_pos,
         .has_mrope = q->has_mrope ? 1u : 0u,
         .drafter_kind = qwen4_drafter_kind(f),
+        .kv_q4 = qwen4_kv_q4(f) ? 1u : 0u,
     };
     return rf_kvcache_write(io, &hdr, sizeof hdr) && qwen4_io_body(f, io, q, q->pos, q->slot, true);
 }
@@ -759,8 +972,8 @@ bool rf_qwen4_forward_load_state(struct rf_qwen4_forward *f, struct rf_kvcache_i
     }
     struct qwen4_state_hdr hdr = {0};
     if (!rf_kvcache_read(io, &hdr, sizeof hdr) || hdr.magic != qwen4_state_magic ||
-        hdr.version != 1u || hdr.pos > f->o.max_context ||
-        hdr.drafter_kind != qwen4_drafter_kind(f)) {
+        hdr.version != 2u || hdr.pos > f->o.max_context ||
+        hdr.drafter_kind != qwen4_drafter_kind(f) || hdr.kv_q4 != (qwen4_kv_q4(f) ? 1u : 0u)) {
         return false;
     }
     struct sequence *q = f->sq;

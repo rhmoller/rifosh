@@ -3016,3 +3016,410 @@ RF_TEST(delta_prefill_wy_matches_exact)
     free(v);
     free(qk);
 }
+
+static void ref_dequant_q4_head256(const uint8_t *row, float out[256])
+{
+    const uint16_t *scales = (const uint16_t *)(const void *)(row + 128);
+    for (uint32_t g = 0; g < 8; g++) {
+        const float sc = rf_half_to_float(scales[g]);
+        const uint8_t *bytes = row + (size_t)g * 16;
+        for (uint32_t u = 0; u < 4; u++) {
+            const uint8_t *b = bytes + (size_t)u * 4;
+            for (uint32_t j = 0; j < 4; j++) {
+                const int lo = (int)(b[j] & 0x0FU) - 8;
+                const int hi = (int)(b[j] >> 4U) - 8;
+                out[g * 32 + u * 8 + j] = (float)lo * sc;
+                out[g * 32 + u * 8 + 4 + j] = (float)hi * sc;
+            }
+        }
+    }
+}
+
+static double max_abs_diff_f32(const float *a, const float *b, size_t n)
+{
+    double worst = 0.0;
+    for (size_t i = 0; i < n; i++) {
+        const double d = fabs((double)a[i] - (double)b[i]);
+        worst = d > worst ? d : worst;
+    }
+    return worst;
+}
+
+static void dequant_q4_kv_to_f16(const uint8_t *kq4, const uint8_t *vq4, uint32_t total,
+                                 uint32_t kvh, uint16_t *kdq, uint16_t *vdq)
+{
+    for (uint32_t p = 0; p < total; p++) {
+        for (uint32_t kh = 0; kh < kvh; kh++) {
+            float kr[256];
+            float vr[256];
+            const size_t qoff = ((size_t)p * kvh + kh) * RF_QWEN4_KV_Q4_HEAD_BYTES;
+            const size_t foff = ((size_t)p * kvh + kh) * 256U;
+            ref_dequant_q4_head256(kq4 + qoff, kr);
+            ref_dequant_q4_head256(vq4 + qoff, vr);
+            for (uint32_t d = 0; d < 256U; d++) {
+                kdq[foff + d] = rf_float_to_half(kr[d]);
+                vdq[foff + d] = rf_float_to_half(vr[d]);
+            }
+        }
+    }
+}
+
+RF_TEST(q4_kv_attention_and_split_prefix)
+{
+    require_gpu();
+    enum : uint32_t {
+        H = 16,
+        KVH = 2,
+        DIM = 256,
+        PFX = 64,
+        POS = 100,
+        TOKS = 5,
+        TOTAL = POS + TOKS - 1
+    };
+    const size_t q_tok = (size_t)H * DIM;
+    const size_t kv_tok = (size_t)KVH * DIM;
+    const size_t q4_row = (size_t)KVH * RF_QWEN4_KV_Q4_HEAD_BYTES;
+    const float scale = 1.0f / sqrtf((float)DIM);
+    uint64_t rng = 8801;
+
+    float *q_full = zalloc((size_t)TOTAL * 2U * q_tok * sizeof *q_full);
+    float *k_in = zalloc((size_t)TOTAL * kv_tok * sizeof *k_in);
+    float *v_in = zalloc((size_t)TOTAL * kv_tok * sizeof *v_in);
+    float *q_norm = zalloc(DIM * sizeof *q_norm);
+    float *k_norm = zalloc(DIM * sizeof *k_norm);
+    for (size_t i = 0; i < (size_t)TOTAL * 2U * q_tok; i++) {
+        q_full[i] = random_float(&rng, 1.0f);
+    }
+    for (size_t i = 0; i < (size_t)TOTAL * kv_tok; i++) {
+        k_in[i] = random_float(&rng, 1.2f);
+        v_in[i] = random_float(&rng, 1.2f);
+    }
+    for (size_t i = 0; i < DIM; i++) {
+        q_norm[i] = 1.0f + random_float(&rng, 0.2f);
+        k_norm[i] = 1.0f + random_float(&rng, 0.2f);
+    }
+
+    float *d_qfull = upload(q_full, (size_t)TOTAL * 2U * q_tok * sizeof *q_full);
+    float *d_k = upload(k_in, (size_t)TOTAL * kv_tok * sizeof *k_in);
+    float *d_v = upload(v_in, (size_t)TOTAL * kv_tok * sizeof *v_in);
+    float *d_qn = upload(q_norm, DIM * sizeof *q_norm);
+    float *d_kn = upload(k_norm, DIM * sizeof *k_norm);
+    float *d_q = upload(nullptr, (size_t)TOTAL * q_tok * sizeof(float));
+    uint8_t *d_kq4 = upload(nullptr, (size_t)TOTAL * q4_row);
+    uint8_t *d_vq4 = upload(nullptr, (size_t)TOTAL * q4_row);
+    uint8_t *d_kq4_2 = upload(nullptr, (size_t)TOTAL * q4_row);
+    uint8_t *d_vq4_2 = upload(nullptr, (size_t)TOTAL * q4_row);
+
+    const struct rf_qwen4_attention_prep_args prep = {
+        .q_full = d_qfull,
+        .q_stride = (size_t)2 * DIM,
+        .q_token = (size_t)2 * q_tok,
+        .q_norm = d_qn,
+        .q = d_q,
+        .k = d_k,
+        .k_norm = d_kn,
+        .v = d_v,
+        .k_cache_q4 = d_kq4,
+        .v_cache_q4 = d_vq4,
+        .heads = H,
+        .kv_heads = KVH,
+        .dim = DIM,
+        .rope_dims = 64,
+        .pos = 0,
+        .tokens = TOTAL,
+        .eps = 1e-6f,
+        .rope_base = 1e6f,
+    };
+    bool ok = RF_CHECK(RF_HIP_CHECK(rf_qwen4_attention_prep(&prep, nullptr))) &&
+              RF_CHECK(RF_HIP_CHECK(
+                  rf_qwen4_kv_store_q4(d_k, d_v, KVH, TOTAL, d_kq4_2, d_vq4_2, nullptr)));
+
+    /* kv_store_q4 must match attention_prep's Q4 bytes bit-for-bit. */
+    uint8_t *h_kq4 = zalloc((size_t)TOTAL * q4_row);
+    uint8_t *h_vq4 = zalloc((size_t)TOTAL * q4_row);
+    uint8_t *h_kq4_2 = zalloc((size_t)TOTAL * q4_row);
+    uint8_t *h_vq4_2 = zalloc((size_t)TOTAL * q4_row);
+    ok = ok && download(h_kq4, d_kq4, (size_t)TOTAL * q4_row) &&
+         download(h_vq4, d_vq4, (size_t)TOTAL * q4_row) &&
+         download(h_kq4_2, d_kq4_2, (size_t)TOTAL * q4_row) &&
+         download(h_vq4_2, d_vq4_2, (size_t)TOTAL * q4_row);
+    if (ok) {
+        RF_CHECK_MEM_EQ(h_kq4, h_kq4_2, (size_t)TOTAL * q4_row);
+        RF_CHECK_MEM_EQ(h_vq4, h_vq4_2, (size_t)TOTAL * q4_row);
+    }
+
+    /* Dequantize Q4 K/V to F16 so F16 attention serves as exact reference for Q4 attention. */
+    uint16_t *h_kdq = zalloc((size_t)TOTAL * kv_tok * sizeof *h_kdq);
+    uint16_t *h_vdq = zalloc((size_t)TOTAL * kv_tok * sizeof *h_vdq);
+    if (ok) {
+        dequant_q4_kv_to_f16(h_kq4, h_vq4, TOTAL, KVH, h_kdq, h_vdq);
+    }
+    uint16_t *d_kdq = upload(h_kdq, (size_t)TOTAL * kv_tok * sizeof *h_kdq);
+    uint16_t *d_vdq = upload(h_vdq, (size_t)TOTAL * kv_tok * sizeof *h_vdq);
+    const size_t part_n = rf_qwen4_attention_partial_floats(H, DIM, TOKS, TOTAL);
+    float *d_part = upload(nullptr, part_n * sizeof(float));
+    float *d_ref = upload(nullptr, (size_t)TOKS * q_tok * sizeof(float));
+    float *d_got = upload(nullptr, (size_t)TOKS * q_tok * sizeof(float));
+    float *d_got2 = upload(nullptr, (size_t)TOKS * q_tok * sizeof(float));
+    float *h_ref = zalloc((size_t)TOKS * q_tok * sizeof(float));
+    float *h_got = zalloc((size_t)TOKS * q_tok * sizeof(float));
+    float *h_got2 = zalloc((size_t)TOKS * q_tok * sizeof(float));
+
+    const float *d_q_tail = d_q + (size_t)(POS - 1) * q_tok;
+    const struct rf_qwen4_attention_args a_ref = {
+        .q = d_q_tail,
+        .k_cache = d_kdq,
+        .v_cache = d_vdq,
+        .heads = H,
+        .kv_heads = KVH,
+        .head_dim = DIM,
+        .n_kv = POS,
+        .tokens = TOKS,
+        .scale = scale,
+        .partial = d_part,
+        .out = d_ref,
+    };
+    const struct rf_qwen4_attention_args a_q4 = {
+        .q = d_q_tail,
+        .k_cache_q4 = d_kq4,
+        .v_cache_q4 = d_vq4,
+        .heads = H,
+        .kv_heads = KVH,
+        .head_dim = DIM,
+        .n_kv = POS,
+        .tokens = TOKS,
+        .scale = scale,
+        .partial = d_part,
+        .out = d_got,
+    };
+    struct rf_qwen4_attention_args a_q4_split = a_q4;
+    a_q4_split.k_cache_q4 = d_kq4 + (size_t)PFX * q4_row;
+    a_q4_split.v_cache_q4 = d_vq4 + (size_t)PFX * q4_row;
+    a_q4_split.prefix_k = d_kq4;
+    a_q4_split.prefix_v = d_vq4;
+    a_q4_split.prefix_len = PFX;
+    a_q4_split.out = d_got2;
+
+    if (ok && RF_CHECK(RF_HIP_CHECK(rf_qwen4_attention(&a_ref, nullptr))) &&
+        RF_CHECK(RF_HIP_CHECK(rf_qwen4_attention(&a_q4, nullptr))) &&
+        RF_CHECK(RF_HIP_CHECK(rf_qwen4_attention(&a_q4_split, nullptr))) &&
+        download(h_ref, d_ref, (size_t)TOKS * q_tok * sizeof(float)) &&
+        download(h_got, d_got, (size_t)TOKS * q_tok * sizeof(float)) &&
+        download(h_got2, d_got2, (size_t)TOKS * q_tok * sizeof(float))) {
+        RF_CHECK(max_abs_diff_f32(h_got, h_ref, (size_t)TOKS * q_tok) < 1e-4);
+        RF_CHECK_MEM_EQ(h_got, h_got2, (size_t)TOKS * q_tok * sizeof(float));
+        /* T=1 must match token 0 of T=5 bit-for-bit. */
+        struct rf_qwen4_attention_args a_t1 = a_q4_split;
+        a_t1.tokens = 1;
+        a_t1.out = d_got2;
+        if (RF_CHECK(RF_HIP_CHECK(rf_qwen4_attention(&a_t1, nullptr))) &&
+            download(h_got2, d_got2, q_tok * sizeof(float))) {
+            RF_CHECK_MEM_EQ(h_got, h_got2, q_tok * sizeof(float));
+        }
+    }
+
+    /* Prefill attention Q4 flat & split prefix match dequantized F16 prefill bit-for-bit. */
+    const struct rf_qwen4_prefill_attention_args p_ref = {
+        .q = d_q_tail,
+        .k_cache = d_kdq,
+        .v_cache = d_vdq,
+        .heads = H,
+        .kv_heads = KVH,
+        .pos = POS - 1,
+        .tokens = TOKS,
+        .scale = scale,
+        .out = d_ref,
+    };
+    const struct rf_qwen4_prefill_attention_args p_q4 = {
+        .q = d_q_tail,
+        .k_cache_q4 = d_kq4,
+        .v_cache_q4 = d_vq4,
+        .heads = H,
+        .kv_heads = KVH,
+        .pos = POS - 1,
+        .tokens = TOKS,
+        .scale = scale,
+        .out = d_got,
+    };
+    struct rf_qwen4_prefill_attention_args p_q4_split = p_q4;
+    p_q4_split.k_cache_q4 = d_kq4 + (size_t)PFX * q4_row;
+    p_q4_split.v_cache_q4 = d_vq4 + (size_t)PFX * q4_row;
+    p_q4_split.prefix_k = d_kq4;
+    p_q4_split.prefix_v = d_vq4;
+    p_q4_split.prefix_len = PFX;
+    p_q4_split.out = d_got2;
+    if (ok && RF_CHECK(RF_HIP_CHECK(rf_qwen4_attention_prefill(&p_ref, nullptr))) &&
+        RF_CHECK(RF_HIP_CHECK(rf_qwen4_attention_prefill(&p_q4, nullptr))) &&
+        RF_CHECK(RF_HIP_CHECK(rf_qwen4_attention_prefill(&p_q4_split, nullptr))) &&
+        download(h_ref, d_ref, (size_t)TOKS * q_tok * sizeof(float)) &&
+        download(h_got, d_got, (size_t)TOKS * q_tok * sizeof(float)) &&
+        download(h_got2, d_got2, (size_t)TOKS * q_tok * sizeof(float))) {
+        RF_CHECK(max_abs_diff_f32(h_got, h_ref, (size_t)TOKS * q_tok) < 1e-4);
+        RF_CHECK_MEM_EQ(h_got, h_got2, (size_t)TOKS * q_tok * sizeof(float));
+    }
+
+    RF_CHECK(rf_qwen4_kv_store_q4(nullptr, d_v, KVH, 1, d_kq4, d_vq4, nullptr) ==
+             hipErrorInvalidValue);
+    struct rf_qwen4_attention_args bad_a = a_q4_split;
+    bad_a.prefix_k = nullptr;
+    RF_CHECK(rf_qwen4_attention(&bad_a, nullptr) == hipErrorInvalidValue);
+
+    free(h_got2);
+    free(h_got);
+    free(h_ref);
+    release(d_got2);
+    release(d_got);
+    release(d_ref);
+    release(d_part);
+    release(d_vdq);
+    release(d_kdq);
+    free(h_vdq);
+    free(h_kdq);
+    free(h_vq4_2);
+    free(h_kq4_2);
+    free(h_vq4);
+    free(h_kq4);
+    release(d_vq4_2);
+    release(d_kq4_2);
+    release(d_vq4);
+    release(d_kq4);
+    release(d_q);
+    release(d_kn);
+    release(d_qn);
+    release(d_v);
+    release(d_k);
+    release(d_qfull);
+    free(k_norm);
+    free(q_norm);
+    free(v_in);
+    free(k_in);
+    free(q_full);
+}
+
+RF_TEST(int8_qsa_indexer_and_split_prefix)
+{
+    require_gpu();
+    enum : uint32_t {
+        IH = 4,
+        IDIM = 128,
+        PFX = 64,
+        POS = 100,
+        TOKS = 5,
+        TOTAL = POS + TOKS - 1,
+        BLOCKS = TOTAL / RF_QWEN4_KPOOL,
+        PFX_BLKS = PFX / RF_QWEN4_KPOOL
+    };
+    uint64_t rng = 8899;
+    float *iq = zalloc((size_t)TOKS * IH * IDIM * sizeof *iq);
+    float *ik = zalloc((size_t)BLOCKS * IDIM * sizeof *ik);
+    for (size_t i = 0; i < (size_t)TOKS * IH * IDIM; i++) {
+        iq[i] = random_float(&rng, 1.0f);
+    }
+    for (size_t i = 0; i < (size_t)BLOCKS * IDIM; i++) {
+        ik[i] = random_float(&rng, 1.0f);
+    }
+    float *d_iq = upload(iq, (size_t)TOKS * IH * IDIM * sizeof *iq);
+    float *d_ik = upload(ik, (size_t)BLOCKS * IDIM * sizeof *ik);
+    int8_t *d_iki8 = upload(nullptr, (size_t)BLOCKS * IDIM);
+    float *d_iksc = upload(nullptr, (size_t)BLOCKS * sizeof(float));
+    bool ok =
+        RF_CHECK(RF_HIP_CHECK(rf_qwen4_quantize_i8(d_ik, IDIM, BLOCKS, d_iki8, d_iksc, nullptr)));
+    int8_t *h_iki8 = zalloc((size_t)BLOCKS * IDIM);
+    float *h_iksc = zalloc((size_t)BLOCKS * sizeof(float));
+    uint16_t *h_ikdq = zalloc((size_t)BLOCKS * IDIM * sizeof(uint16_t));
+    ok = ok && download(h_iki8, d_iki8, (size_t)BLOCKS * IDIM) &&
+         download(h_iksc, d_iksc, (size_t)BLOCKS * sizeof(float));
+    if (ok) {
+        for (uint32_t b = 0; b < BLOCKS; b++) {
+            for (uint32_t d = 0; d < IDIM; d++) {
+                h_ikdq[(size_t)b * IDIM + d] =
+                    rf_float_to_half((float)h_iki8[(size_t)b * IDIM + d] * h_iksc[b]);
+            }
+        }
+    }
+    uint16_t *d_ikdq = upload(h_ikdq, (size_t)BLOCKS * IDIM * sizeof(uint16_t));
+    const size_t stride = BLOCKS + 3U;
+    float *d_sc_ref = upload(nullptr, (size_t)TOKS * stride * sizeof(float));
+    float *d_sc_flat = upload(nullptr, (size_t)TOKS * stride * sizeof(float));
+    float *d_sc_split = upload(nullptr, (size_t)TOKS * stride * sizeof(float));
+    float *h_sc_ref = zalloc((size_t)TOKS * stride * sizeof(float));
+    float *h_sc_flat = zalloc((size_t)TOKS * stride * sizeof(float));
+    float *h_sc_split = zalloc((size_t)TOKS * stride * sizeof(float));
+    const float iweight = 1.0f / sqrtf((float)IDIM);
+
+    const struct rf_qwen4_index_args ia_ref = {
+        .q = d_iq,
+        .keys = d_ikdq,
+        .heads = IH,
+        .dim = IDIM,
+        .pos = POS - 1,
+        .tokens = TOKS,
+        .weight = iweight,
+        .score = d_sc_ref,
+        .score_stride = stride,
+    };
+    const struct rf_qwen4_index_args ia_flat = {
+        .q = d_iq,
+        .keys_i8 = d_iki8,
+        .key_scales = d_iksc,
+        .heads = IH,
+        .dim = IDIM,
+        .pos = POS - 1,
+        .tokens = TOKS,
+        .weight = iweight,
+        .score = d_sc_flat,
+        .score_stride = stride,
+    };
+    struct rf_qwen4_index_args ia_split = ia_flat;
+    ia_split.keys_i8 = d_iki8 + (size_t)PFX_BLKS * IDIM;
+    ia_split.key_scales = d_iksc + PFX_BLKS;
+    ia_split.prefix_keys = d_iki8;
+    ia_split.prefix_key_scales = d_iksc;
+    ia_split.prefix_blocks = PFX_BLKS;
+    ia_split.score = d_sc_split;
+
+    for (int prefill = 0; prefill < 2; prefill++) {
+        if (ok &&
+            RF_CHECK(RF_HIP_CHECK(prefill ? rf_qwen4_index_score_prefill(&ia_ref, nullptr)
+                                          : rf_qwen4_index_score(&ia_ref, nullptr))) &&
+            RF_CHECK(RF_HIP_CHECK(prefill ? rf_qwen4_index_score_prefill(&ia_flat, nullptr)
+                                          : rf_qwen4_index_score(&ia_flat, nullptr))) &&
+            RF_CHECK(RF_HIP_CHECK(prefill ? rf_qwen4_index_score_prefill(&ia_split, nullptr)
+                                          : rf_qwen4_index_score(&ia_split, nullptr))) &&
+            download(h_sc_ref, d_sc_ref, (size_t)TOKS * stride * sizeof(float)) &&
+            download(h_sc_flat, d_sc_flat, (size_t)TOKS * stride * sizeof(float)) &&
+            download(h_sc_split, d_sc_split, (size_t)TOKS * stride * sizeof(float))) {
+            for (uint32_t t = 0; t < TOKS; t++) {
+                const uint32_t n_vis = (POS + t) / RF_QWEN4_KPOOL;
+                RF_CHECK(max_abs_diff_f32(h_sc_flat + t * stride, h_sc_ref + t * stride, n_vis) <
+                         5e-3);
+                RF_CHECK_MEM_EQ(h_sc_flat + t * stride, h_sc_split + t * stride,
+                                (size_t)n_vis * sizeof(float));
+            }
+        }
+    }
+
+    RF_CHECK(rf_qwen4_quantize_i8(d_ik, 0, BLOCKS, d_iki8, d_iksc, nullptr) ==
+             hipErrorInvalidValue);
+    struct rf_qwen4_index_args bad_i = ia_split;
+    bad_i.prefix_key_scales = nullptr;
+    RF_CHECK(rf_qwen4_index_score(&bad_i, nullptr) == hipErrorInvalidValue);
+    RF_CHECK(rf_qwen4_index_score_prefill(&bad_i, nullptr) == hipErrorInvalidValue);
+
+    free(h_sc_split);
+    free(h_sc_flat);
+    free(h_sc_ref);
+    release(d_sc_split);
+    release(d_sc_flat);
+    release(d_sc_ref);
+    release(d_ikdq);
+    free(h_ikdq);
+    free(h_iksc);
+    free(h_iki8);
+    release(d_iksc);
+    release(d_iki8);
+    release(d_ik);
+    release(d_iq);
+    free(ik);
+    free(iq);
+}
