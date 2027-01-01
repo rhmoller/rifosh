@@ -62,6 +62,16 @@ endif()
 # the CPU reference rounded differently (notes/2026-12-04-fp-contract.md).
 target_compile_options(rifosh_options INTERFACE "$<$<COMPILE_LANGUAGE:C,HIP>:-ffp-contract=on>")
 
+# Put each C function and static object in its own section and garbage-collect unreferenced
+# sections at link time (off under coverage so uncalled functions stay counted). This keeps
+# unrelated tests' ELF hashes stable when new helpers are added to shared core files like
+# rf_kvcache.c or rf_sample.c.
+if(NOT RIFOSH_COVERAGE)
+    target_compile_options(rifosh_options INTERFACE
+        "$<$<COMPILE_LANGUAGE:C>:-ffunction-sections;-fdata-sections>")
+    target_link_options(rifosh_options INTERFACE -Wl,--gc-sections)
+endif()
+
 include(cmake/Warnings.cmake)
 include(cmake/Sanitizers.cmake)
 include(cmake/Analysis.cmake)

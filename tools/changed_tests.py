@@ -50,7 +50,7 @@ SHT_REL = 9
 SHF_ALLOC = 2
 
 # Families isolated by tools/layers.py.
-FAMILIES = ("inkling", "qwen4", "nemochonk")
+FAMILIES = ("inkling", "qwen4", "nemochonk", "muse")
 
 
 def _elf_semantic_hash(data: bytes) -> str | None:
