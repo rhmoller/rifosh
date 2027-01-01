@@ -689,3 +689,63 @@ RF_TEST(verify_tree_multi_child_rejection_sampling_is_lossless)
                                         &next));
     rf_sampler_free(&rng);
 }
+
+RF_TEST(sparse_logits_match_dense_bit_for_bit)
+{
+    enum : uint32_t {
+        VOCAB = 1024
+    };
+    const struct rf_sample_params p = {.temperature = 0.7f, .top_p = 1.0f, .min_p = 0.005f};
+    const float margin = logf(p.min_p) - 1e-2f;
+    float dense[VOCAB];
+    for (uint32_t i = 0; i < VOCAB; i++) {
+        dense[i] = -1e30f;
+    }
+    /* Unsorted sparse survivors (including out-of-order IDs and values below min_p floor). */
+    struct rf_sparse_logits sp = {0};
+    const int32_t ids[] = {900, 12, 513, 7, 300, 999, 42, 100};
+    const float vals[] = {8.5f, 9.2f, 6.1f, 9.2f, 3.0f, 8.9f, 7.4f, 4.1f};
+    for (size_t i = 0; i < sizeof ids / sizeof ids[0]; i++) {
+        dense[ids[i]] = vals[i];
+        if (vals[i] >= 9.2f + margin) {
+            sp.ids[sp.count] = ids[i];
+            sp.vals[sp.count] = vals[i];
+            sp.count++;
+        }
+    }
+    const int32_t drafts[2] = {12, 999};
+    const struct rf_draft_dist qs[2] = {
+        {.ids = {12, 7, 900}, .probs = {0.4f, 0.4f, 0.2f}, .count = 3},
+        {.ids = {999, 900}, .probs = {0.6f, 0.4f}, .count = 2},
+    };
+    for (uint64_t seed = 1; seed <= 200; seed++) {
+        struct rf_sampler sd = {0};
+        struct rf_sampler ss = {0};
+        RF_REQUIRE(rf_sampler_init(&sd, VOCAB, p, seed));
+        RF_REQUIRE(rf_sampler_init(&ss, VOCAB, p, seed));
+        RF_CHECK_INT_EQ(rf_sample(&sd, dense), rf_sample_sparse(&ss, &sp));
+
+        bool ad = false;
+        bool as = false;
+        RF_CHECK_INT_EQ(rf_sample_verify(&sd, dense, drafts[0], &qs[0], &ad),
+                        rf_sample_verify_sparse(&ss, &sp, drafts[0], &qs[0], &as));
+        RF_CHECK(ad == as);
+
+        int32_t idxd = -2;
+        int32_t idxs = -2;
+        RF_CHECK_INT_EQ(rf_sample_verify_tree(&sd, dense, drafts, qs, 2, &idxd),
+                        rf_sample_verify_tree_sparse(&ss, &sp, drafts, qs, 2, &idxs));
+        RF_CHECK_INT_EQ(idxd, idxs);
+        rf_sampler_free(&sd);
+        rf_sampler_free(&ss);
+    }
+
+    /* Non-finite or empty sparse input rejected cleanly. */
+    struct rf_sampler s = {0};
+    RF_REQUIRE(rf_sampler_init(&s, VOCAB, p, 1));
+    struct rf_sparse_logits bad = {.count = 1, .ids = {5}, .vals = {NAN}};
+    RF_CHECK_INT_EQ(rf_sample_sparse(&s, &bad), -1);
+    bad.count = 0;
+    RF_CHECK_INT_EQ(rf_sample_sparse(&s, &bad), -1);
+    rf_sampler_free(&s);
+}

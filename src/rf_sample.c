@@ -415,20 +415,8 @@ static uint32_t candidates(struct rf_sampler *s, const float *logits, float max)
     return s->p.min_p > 0.0f ? min_p_cut(s->cand, n, max, s->p.min_p) : n;
 }
 
-int32_t rf_sample(struct rf_sampler *s, float *logits)
+static int32_t sample_cands(struct rf_sampler *s, uint32_t n, float max, int32_t best, double u01)
 {
-    penalize(s, logits);
-    const int32_t best = argmax(logits, s->n_vocab);
-    if (s->p.temperature <= 0.0f) {
-        return best;
-    }
-    const float max = logits[best];
-    /* one draw per token, however many candidates: a seed repeats whatever the filters cut */
-    const double u01 = rf_sampler_uniform(s);
-    if (unfiltered(s)) {
-        return draw_unfiltered(s, logits, max, u01);
-    }
-    const uint32_t n = candidates(s, logits, max);
     if (n <= 1) {
         return n == 1 ? s->cand[0].id : best;
     }
@@ -446,6 +434,23 @@ int32_t rf_sample(struct rf_sampler *s, float *logits)
         }
     }
     return s->cand[n - 1].id;
+}
+
+int32_t rf_sample(struct rf_sampler *s, float *logits)
+{
+    penalize(s, logits);
+    const int32_t best = argmax(logits, s->n_vocab);
+    if (s->p.temperature <= 0.0f) {
+        return best;
+    }
+    const float max = logits[best];
+    /* one draw per token, however many candidates: a seed repeats whatever the filters cut */
+    const double u01 = rf_sampler_uniform(s);
+    if (unfiltered(s)) {
+        return draw_unfiltered(s, logits, max, u01);
+    }
+    const uint32_t n = candidates(s, logits, max);
+    return sample_cands(s, n, max, best, u01);
 }
 
 static double draft_prob(const struct rf_draft_dist *q, int32_t id)
@@ -565,12 +570,10 @@ static double cand_prob_of(const struct rf_sampler *s, uint32_t n, int32_t id, d
     return 0.0;
 }
 
-static int32_t verify_tree_filtered(struct rf_sampler *s, const float *logits, float max,
-                                    int32_t best, const int32_t *drafts,
-                                    const struct rf_draft_dist *qs, uint32_t n_drafts,
-                                    int32_t *accepted_index)
+static int32_t verify_tree_cands(struct rf_sampler *s, uint32_t n, float max, int32_t best,
+                                 const int32_t *drafts, const struct rf_draft_dist *qs,
+                                 uint32_t n_drafts, int32_t *accepted_index)
 {
-    const uint32_t n = candidates(s, logits, max);
     if (n <= 1) {
         const int32_t only = n == 1 ? s->cand[0].id : best;
         match_forced_draft(drafts, qs, n_drafts, only, true, accepted_index);
@@ -602,6 +605,15 @@ static int32_t verify_tree_filtered(struct rf_sampler *s, const float *logits, f
         }
     }
     return pick_cand_weights(s->cand, s->weights, n, z, rf_sampler_uniform(s));
+}
+
+static int32_t verify_tree_filtered(struct rf_sampler *s, const float *logits, float max,
+                                    int32_t best, const int32_t *drafts,
+                                    const struct rf_draft_dist *qs, uint32_t n_drafts,
+                                    int32_t *accepted_index)
+{
+    const uint32_t n = candidates(s, logits, max);
+    return verify_tree_cands(s, n, max, best, drafts, qs, n_drafts, accepted_index);
 }
 
 int32_t rf_sample_verify_tree(struct rf_sampler *s, float *logits, const int32_t *drafts,
@@ -641,6 +653,106 @@ int32_t rf_sample_verify(struct rf_sampler *s, float *logits, int32_t draft,
     }
     int32_t idx = -1;
     const int32_t tok = rf_sample_verify_tree(s, logits, &draft, q, 1, &idx);
+    *accepted = idx == 0;
+    return tok;
+}
+
+/* Validates sp, finds exact argmax (tie broken by lowest id), and fills s->cand[0..*n_out) in
+ * ascending id order with every survivor >= max + logf(min_p) (matching dense candidates()). */
+static bool sparse_prepare_cands(struct rf_sampler *s, const struct rf_sparse_logits *sp,
+                                 int32_t *best_out, float *max_out, uint32_t *n_out)
+{
+    if (sp == nullptr || sp->count == 0 || sp->count > RF_SPARSE_LOGITS_MAX) {
+        return false;
+    }
+    int32_t best = -1;
+    float max = -INFINITY;
+    for (uint32_t i = 0; i < sp->count; i++) {
+        const int32_t id = sp->ids[i];
+        const float v = sp->vals[i];
+        if (id < 0 || (uint32_t)id >= s->n_vocab || !isfinite(v)) {
+            return false;
+        }
+        if (best < 0 || v > max || (v == max && id < best)) {
+            best = id;
+            max = v;
+        }
+    }
+    *best_out = best;
+    *max_out = max;
+    if (s->p.temperature <= 0.0f) {
+        *n_out = 1;
+        return true;
+    }
+    const float floor = max + logf(s->p.min_p);
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < sp->count; i++) {
+        const float v = sp->vals[i];
+        if (v >= floor) {
+            const struct rf_sample_candidate cur = {.logit = v, .id = sp->ids[i]};
+            uint32_t j = n++;
+            while (j > 0 && cur.id < s->cand[j - 1].id) {
+                s->cand[j] = s->cand[j - 1];
+                j--;
+            }
+            s->cand[j] = cur;
+        }
+    }
+    *n_out = n;
+    return true;
+}
+
+int32_t rf_sample_sparse(struct rf_sampler *s, const struct rf_sparse_logits *sp)
+{
+    int32_t best = -1;
+    float max = 0.0f;
+    uint32_t n = 0;
+    if (!sparse_prepare_cands(s, sp, &best, &max, &n)) {
+        return -1;
+    }
+    if (s->p.temperature <= 0.0f) {
+        return best;
+    }
+    return sample_cands(s, n, max, best, rf_sampler_uniform(s));
+}
+
+int32_t rf_sample_verify_tree_sparse(struct rf_sampler *s, const struct rf_sparse_logits *sp,
+                                     const int32_t *drafts, const struct rf_draft_dist *qs,
+                                     uint32_t n_drafts, int32_t *accepted_index)
+{
+    *accepted_index = -1;
+    if (drafts == nullptr || qs == nullptr || n_drafts == 0) {
+        return rf_sample_sparse(s, sp);
+    }
+    int32_t best = -1;
+    float max = 0.0f;
+    uint32_t n = 0;
+    if (!sparse_prepare_cands(s, sp, &best, &max, &n)) {
+        return -1;
+    }
+    if (s->p.temperature <= 0.0f) {
+        for (uint32_t j = 0; j < n_drafts; j++) {
+            if (drafts[j] == best) {
+                *accepted_index = (int32_t)j;
+                return best;
+            }
+        }
+        return best;
+    }
+    return verify_tree_cands(s, n, max, best, drafts, qs, n_drafts, accepted_index);
+}
+
+int32_t rf_sample_verify_sparse(struct rf_sampler *s, const struct rf_sparse_logits *sp,
+                                int32_t draft, const struct rf_draft_dist *q, bool *accepted)
+{
+    *accepted = false;
+    if (q == nullptr || q->count == 0) {
+        const int32_t tok = rf_sample_sparse(s, sp);
+        *accepted = tok == draft;
+        return tok;
+    }
+    int32_t idx = -1;
+    const int32_t tok = rf_sample_verify_tree_sparse(s, sp, &draft, q, 1, &idx);
     *accepted = idx == 0;
     return tok;
 }

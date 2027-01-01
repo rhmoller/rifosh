@@ -16,8 +16,21 @@
 #include <stddef.h>
 #include <stdint.h>
 
-enum {
-    RF_DRAFT_DIST_MAX = 32 /* max distinct candidate tokens in a sparse draft distribution */
+enum : uint16_t {
+    RF_DRAFT_DIST_MAX = 32,     /* max distinct candidate tokens in a sparse draft distribution */
+    RF_SPARSE_LOGITS_MAX = 4096 /* max surviving exact (id, logit) pairs from a screened LM head */
+};
+
+/*
+ * Compact exact survivor logits returned by a screened LM head (e.g. RaBitQ screen under
+ * min_p-only sampling): when count > 0, ids[0..count) and vals[0..count) hold every vocabulary
+ * token within the screening margin of the row maximum, enabling O(count) sampling without
+ * copying or scanning the full vocabulary. count == 0 indicates dense host logits were returned.
+ */
+struct rf_sparse_logits {
+    uint32_t count;
+    int32_t ids[RF_SPARSE_LOGITS_MAX];
+    float vals[RF_SPARSE_LOGITS_MAX];
 };
 
 /*
@@ -95,6 +108,22 @@ int32_t rf_sample(struct rf_sampler *s, float *logits);
 [[nodiscard]] int32_t rf_sample_verify_tree(struct rf_sampler *s, float *logits,
                                             const int32_t *drafts, const struct rf_draft_dist *qs,
                                             uint32_t n_drafts, int32_t *accepted_index);
+
+/*
+ * Sparse-survivor equivalents of rf_sample / rf_sample_verify / rf_sample_verify_tree for
+ * unconstrained min_p-only sampling (top_p >= 1, top_k == 0, penalties == 0): bit-identical to
+ * their dense counterparts on any screened survivor set containing all tokens >= max + log(min_p).
+ * Returns -1 on invalid/empty input or any non-finite survivor logit.
+ */
+[[nodiscard]] int32_t rf_sample_sparse(struct rf_sampler *s, const struct rf_sparse_logits *sp);
+[[nodiscard]] int32_t rf_sample_verify_sparse(struct rf_sampler *s,
+                                              const struct rf_sparse_logits *sp, int32_t draft,
+                                              const struct rf_draft_dist *q, bool *accepted);
+[[nodiscard]] int32_t rf_sample_verify_tree_sparse(struct rf_sampler *s,
+                                                   const struct rf_sparse_logits *sp,
+                                                   const int32_t *drafts,
+                                                   const struct rf_draft_dist *qs,
+                                                   uint32_t n_drafts, int32_t *accepted_index);
 
 /*
  * Shapes up to RF_DRAFT_DIST_MAX candidate (id, logit) pairs through top-k, top-p, min-p, and
