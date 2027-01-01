@@ -756,6 +756,8 @@ def answers(binary, model, draft):
                          test_client_tokens_are_text, test_reuse_is_exact, test_sampling,
                          test_errors):
                 test(s)
+            st_bad, _ = s.post(TEXT, {"model": "evil\ninjected\x1b[31m", "prompt": "hi"})
+            check(st_bad == 404, "unknown model with control chars gets 404")
         test_end_at_the_limit(s, "drafted" if draft else "plain")
         got["greedy"] = s.post(TEXT, dict(GREEDY, prompt="ramble: once upon a time",
                                           max_tokens=200))[1]["choices"][0]["text"]
@@ -1124,6 +1126,8 @@ def test_requests(binary, model):
     check(any(" error 400 POST /v1/chat/completions: " in line for line in lines) and
           any(" error 404 POST /v1/nope: " in line for line in lines),
           "errors are logged with the request")
+    check("\x1b" not in log and any("evil injected [31m" in line for line in lines),
+          "control chars in logged client strings are flattened to spaces")
 
 
 def ask(port, head, body=b""):

@@ -36,7 +36,11 @@ RF_TEST(a_post_with_a_body)
     RF_CHECK(req.keep_alive);
     const struct rf_http_span *type = rf_http_header(&req, "CONTENT-TYPE");
     RF_CHECK(type != nullptr && rf_http_span_is(*type, "application/json"));
+    RF_CHECK(!rf_http_span_is(req.method, "PUT"));
+    RF_CHECK(!rf_http_span_is(req.method, "POSX"));
     RF_CHECK(rf_http_header(&req, "Accept") == nullptr);
+    /* Same length and first letter as Content-Type must not match. */
+    RF_CHECK(rf_http_header(&req, "Content-Test") == nullptr);
 }
 
 RF_TEST(bare_line_feeds_and_http_1_0)
@@ -82,9 +86,12 @@ RF_TEST(malformed_heads_are_bad_requests)
     struct rf_http_request req;
     const char *bad[] = {
         "\r\n\r\n",
+        "\n\n",
+        " / HTTP/1.1\r\n\r\n",
         "GET  / HTTP/1.1\r\n\r\n",
         "GET / HTTP/1.1 \r\n\r\n",
         "GET /\r\n\r\n",
+        "GET /\x7f HTTP/1.1\r\n\r\n",
         "G(T / HTTP/1.1\r\n\r\n",
         "GET / http/1.1\r\n\r\n",
         "GET / HTTP/1.10\r\n\r\n",
@@ -95,6 +102,7 @@ RF_TEST(malformed_heads_are_bad_requests)
         "GET / HTTP/1.1\r\nA: 1\r\n folded\r\n\r\n",
         "GET / HTTP/1.1\r\nA: 1\rB: 2\r\n\r\n",
         "GET / HTTP/1.1\r\nA: \x01\r\n\r\n",
+        "GET / HTTP/1.1\r\nA: x\x01\r\n\r\n",
         "POST / HTTP/1.1\r\nContent-Length: -1\r\n\r\n",
         "POST / HTTP/1.1\r\nContent-Length: 1, 1\r\n\r\n",
         "POST / HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n",
@@ -109,6 +117,13 @@ RF_TEST(malformed_heads_are_bad_requests)
     /* equal repeats are one length */
     RF_CHECK(parse("POST / HTTP/1.1\r\nContent-Length: 3\r\ncontent-length: 3\r\n\r\n", &req) ==
              RF_HTTP_OK);
+    /* Exact (SIZE_MAX - 9) / 10 boundary before the final digit succeeds. */
+    char max_len_req[128];
+    const size_t boundary = ((SIZE_MAX - 9) / 10) * 10;
+    (void)snprintf(max_len_req, sizeof max_len_req,
+                   "POST / HTTP/1.1\r\nContent-Length: %zu\r\n\r\n", boundary);
+    RF_REQUIRE(parse(max_len_req, &req) == RF_HTTP_OK);
+    RF_CHECK_UINT_EQ(req.content_length, boundary);
 }
 
 /* A version is HTTP/ digit . digit: anything else is malformed (400); other digits than 1.0
@@ -330,5 +345,25 @@ RF_PROPERTY(generated_heads_parse_into_their_parts, 400)
             break;
         }
     }
+    rf_buf_free(&b);
+}
+
+/* Exactly RF_HTTP_MAX_HEADERS headers (including uppercase 'Z') must parse and look up without
+ * reading past req->headers[n_headers - 1]. */
+RF_TEST(max_headers_boundary_and_uppercase_z)
+{
+    struct rf_buf b = {0};
+    rf_buf_append_str(&b, "GET / HTTP/1.1\r\n");
+    for (size_t i = 0; i < RF_HTTP_MAX_HEADERS - 1; i++) {
+        rf_buf_printf(&b, "X-H-%zu: v%zu\r\n", i, i);
+    }
+    rf_buf_append_str(&b, "X-Z: zebra\r\n\r\n");
+    struct rf_http_request req;
+    RF_REQUIRE(rf_http_parse(b.data, b.length, &req) == RF_HTTP_OK);
+    RF_CHECK_UINT_EQ(req.n_headers, RF_HTTP_MAX_HEADERS);
+    const struct rf_http_span *z = rf_http_header(&req, "x-z");
+    RF_REQUIRE(z != nullptr);
+    RF_CHECK(span_equals(*z, "zebra"));
+    RF_CHECK(rf_http_header(&req, "X-Missing") == nullptr);
     rf_buf_free(&b);
 }

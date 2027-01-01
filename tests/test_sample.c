@@ -521,7 +521,7 @@ RF_TEST(verify_rejection_sampling_is_lossless)
     check_verify_distribution(masked, 8, unfilt, &q_skew, false);
     check_verify_distribution(masked, 8, filt, &q_skew, false);
 
-    /* 4. Greedy mode & null/empty q fallback. */
+    /* 4. Greedy mode, null/empty q fallback, and single-candidate forced draft matching. */
     struct rf_sampler sg = {0};
     RF_REQUIRE(rf_sampler_init(&sg, 8, (struct rf_sample_params){.temperature = 0.0f}, 1));
     float work[8];
@@ -532,7 +532,36 @@ RF_TEST(verify_rejection_sampling_is_lossless)
     memcpy(work, logits, sizeof work);
     RF_CHECK_INT_EQ(rf_sample_verify(&sg, work, 3, &q_skew, &acc), 0);
     RF_CHECK(!acc);
+    memcpy(work, logits, sizeof work);
+    RF_CHECK_INT_EQ(rf_sample_verify(&sg, work, 0, nullptr, &acc), 0);
+    RF_CHECK(acc);
+    memcpy(work, logits, sizeof work);
+    RF_CHECK_INT_EQ(rf_sample_verify(&sg, work, 3, nullptr, &acc), 0);
+    RF_CHECK(!acc);
+    int32_t acc_idx = -2;
+    const int32_t greedy_drafts[2] = {3, 0};
+    const struct rf_draft_dist greedy_qs[2] = {q_skew, q_skew};
+    memcpy(work, logits, sizeof work);
+    RF_CHECK_INT_EQ(rf_sample_verify_tree(&sg, work, greedy_drafts, greedy_qs, 2, &acc_idx), 0);
+    RF_CHECK_INT_EQ(acc_idx, 1);
+    memcpy(work, logits, sizeof work);
+    RF_CHECK_INT_EQ(rf_sample_verify_tree(&sg, work, nullptr, nullptr, 0, &acc_idx), 0);
+    RF_CHECK_INT_EQ(acc_idx, -1);
     rf_sampler_free(&sg);
+
+    /* Single surviving candidate (top_k=1) exercises match_forced_draft (check_q=true). */
+    struct rf_sampler s1 = {0};
+    RF_REQUIRE(rf_sampler_init(
+        &s1, 8, (struct rf_sample_params){.temperature = 1.0f, .top_k = 1, .top_p = 1.0f}, 7));
+    memcpy(work, logits, sizeof work);
+    RF_CHECK_INT_EQ(rf_sample_verify_tree(&s1, work, greedy_drafts, greedy_qs, 2, &acc_idx), 0);
+    RF_CHECK_INT_EQ(acc_idx, 1);
+    const struct rf_draft_dist q_no0 = {.ids = {1, 2}, .probs = {0.6f, 0.4f}, .count = 2};
+    const struct rf_draft_dist no0_qs[2] = {q_no0, q_no0};
+    memcpy(work, logits, sizeof work);
+    RF_CHECK_INT_EQ(rf_sample_verify_tree(&s1, work, greedy_drafts, no0_qs, 2, &acc_idx), 0);
+    RF_CHECK_INT_EQ(acc_idx, -1); /* draft 0 has q_prob == 0 -> not accepted */
+    rf_sampler_free(&s1);
 }
 
 static double sampler_uniform_cb(void *ctx)
@@ -567,14 +596,47 @@ RF_TEST(topk_draft_shapes_filters_and_skips_padding)
     RF_CHECK_NEAR(sum, 1.0, 1e-5, 0.0);
     RF_CHECK(pick == 2 || pick == 4 || pick == 10);
 
-    /* p_min above top probability (~0.468) stops drafting. */
+    /* p_min below top probability (~0.468) passes; above stops drafting. */
+    RF_CHECK(
+        rf_sample_topk_draft(ids, logits, 6, 0.40f, &sp, sampler_uniform_cb, &rng, &pick, &dist));
     RF_CHECK(
         !rf_sample_topk_draft(ids, logits, 6, 0.6f, &sp, sampler_uniform_cb, &rng, &pick, &dist));
-    /* All padded/invalid or greedy temperature returns false. */
+    /* Non-unit temperature, top_p cut, and min_p cut alter dist.probs and count as expected. */
+    const struct rf_sample_params sp_temp = {.temperature = 0.5f, .top_p = 1.0f, .top_k = 3};
+    RF_REQUIRE(rf_sample_topk_draft(ids, logits, 6, 0.0f, &sp_temp, sampler_uniform_cb, &rng, &pick,
+                                    &dist));
+    RF_CHECK_UINT_EQ(dist.count, 3);
+    /* Weights at T=0.5: exp(0)=1, exp(0)=1, exp(-2/0.5)=exp(-4)=0.0183156 -> p2 ~= 0.009075. */
+    RF_CHECK_NEAR((double)dist.probs[0], 1.0 / (2.0 + exp(-4.0)), 1e-4, 0.0);
+    RF_CHECK_NEAR((double)dist.probs[2], exp(-4.0) / (2.0 + exp(-4.0)), 1e-4, 0.0);
+    /* top_p=0.50 cuts (2, 4, 10) down to (2, 4) (0.468 + 0.468 >= 0.50). */
+    const struct rf_sample_params sp_topp = {.temperature = 1.0f, .top_p = 0.50f, .top_k = 3};
+    RF_REQUIRE(rf_sample_topk_draft(ids, logits, 6, 0.0f, &sp_topp, sampler_uniform_cb, &rng, &pick,
+                                    &dist));
+    RF_CHECK_UINT_EQ(dist.count, 2);
+    /* min_p=0.20 drops id 10 (exp(-2)=0.135 < 0.20) while keeping tied ids 2 and 4. */
+    const struct rf_sample_params sp_minp = {.temperature = 1.0f, .top_p = 1.0f, .min_p = 0.20f};
+    RF_REQUIRE(rf_sample_topk_draft(ids, logits, 6, 0.0f, &sp_minp, sampler_uniform_cb, &rng, &pick,
+                                    &dist));
+    RF_CHECK_UINT_EQ(dist.count, 2);
+    /* All padded/invalid, bad args, or greedy temperature returns false. */
     const int32_t bad_ids[2] = {-1, -1};
     const float bad_logits[2] = {-INFINITY, -INFINITY};
     RF_CHECK(!rf_sample_topk_draft(bad_ids, bad_logits, 2, 0.0f, &sp, sampler_uniform_cb, &rng,
                                    &pick, &dist));
+    RF_CHECK(!rf_sample_topk_draft(nullptr, logits, 6, 0.0f, &sp, sampler_uniform_cb, &rng, &pick,
+                                   &dist));
+    RF_CHECK(
+        !rf_sample_topk_draft(ids, nullptr, 6, 0.0f, &sp, sampler_uniform_cb, &rng, &pick, &dist));
+    RF_CHECK(
+        !rf_sample_topk_draft(ids, logits, 0, 0.0f, &sp, sampler_uniform_cb, &rng, &pick, &dist));
+    RF_CHECK(!rf_sample_topk_draft(ids, logits, RF_DRAFT_DIST_MAX + 1, 0.0f, &sp,
+                                   sampler_uniform_cb, &rng, &pick, &dist));
+    RF_CHECK(!rf_sample_topk_draft(ids, logits, 6, 0.0f, nullptr, sampler_uniform_cb, &rng, &pick,
+                                   &dist));
+    RF_CHECK(!rf_sample_topk_draft(ids, logits, 6, 0.0f, &sp, nullptr, &rng, &pick, &dist));
+    RF_CHECK(
+        !rf_sample_topk_draft(ids, logits, 6, 0.0f, &sp, sampler_uniform_cb, &rng, nullptr, &dist));
     const struct rf_sample_params greedy = {.temperature = 0.0f, .top_p = 1.0f};
     RF_CHECK(!rf_sample_topk_draft(ids, logits, 6, 0.0f, &greedy, sampler_uniform_cb, &rng, &pick,
                                    &dist));
@@ -673,7 +735,7 @@ RF_TEST(verify_tree_multi_child_rejection_sampling_is_lossless)
     check_verify_tree_distribution(masked, 8, unfilt, &q_skew);
     check_verify_tree_distribution(masked, 8, filt, &q_skew);
 
-    /* rf_sample_topk_draft_next validation and min_mass gate. */
+    /* rf_sample_topk_draft_next validation, multi-exclude, and min_mass gate. */
     struct rf_sampler rng = {0};
     RF_REQUIRE(rf_sampler_init(&rng, 1, rf_sample_defaults(), 99));
     int32_t pick = -1;
@@ -683,9 +745,25 @@ RF_TEST(verify_tree_multi_child_rejection_sampling_is_lossless)
                                          &next));
     RF_CHECK(pick != 1);
     RF_CHECK_UINT_EQ(next.count, 3);
+    RF_CHECK_NEAR((double)next.probs[0], 0.15 / 0.55, 1e-4, 0.0);
+    const int32_t excl2[2] = {1, 2}; /* excludes 2nd entry too: remaining mass = 0.30 */
+    RF_REQUIRE(rf_sample_topk_draft_next(&q_skew, excl2, 2, 0.25f, sampler_uniform_cb, &rng, &pick,
+                                         &next));
+    RF_CHECK(pick == 0 || pick == 7);
+    RF_CHECK_UINT_EQ(next.count, 2);
+    RF_CHECK_NEAR((double)next.probs[0], 0.5, 1e-4, 0.0);
     RF_CHECK(!rf_sample_topk_draft_next(&q_skew, excl1, 1, 0.60f, sampler_uniform_cb, &rng, &pick,
                                         &next));
     RF_CHECK(!rf_sample_topk_draft_next(nullptr, excl1, 1, 0.10f, sampler_uniform_cb, &rng, &pick,
+                                        &next));
+    const struct rf_draft_dist q_empty = {.count = 0};
+    RF_CHECK(!rf_sample_topk_draft_next(&q_empty, excl1, 1, 0.10f, sampler_uniform_cb, &rng, &pick,
+                                        &next));
+    const struct rf_draft_dist q_over = {.count = RF_DRAFT_DIST_MAX + 1};
+    RF_CHECK(!rf_sample_topk_draft_next(&q_over, excl1, 1, 0.10f, sampler_uniform_cb, &rng, &pick,
+                                        &next));
+    RF_CHECK(!rf_sample_topk_draft_next(&q_skew, excl1, 1, 0.10f, nullptr, &rng, &pick, &next));
+    RF_CHECK(!rf_sample_topk_draft_next(&q_skew, excl1, 1, 0.10f, sampler_uniform_cb, &rng, nullptr,
                                         &next));
     rf_sampler_free(&rng);
 }
@@ -740,12 +818,90 @@ RF_TEST(sparse_logits_match_dense_bit_for_bit)
         rf_sampler_free(&ss);
     }
 
-    /* Non-finite or empty sparse input rejected cleanly. */
+    /* Greedy sparse, null/empty q fallback, and invalid sparse input rejection. */
+    struct rf_sampler sg = {0};
+    RF_REQUIRE(rf_sampler_init(&sg, VOCAB, (struct rf_sample_params){.temperature = 0.0f}, 1));
+    /* Tied max 9.2 at ids 12 and 7 -> lowest id 7 wins. */
+    RF_CHECK_INT_EQ(rf_sample_sparse(&sg, &sp), 7);
+    bool acc = false;
+    RF_CHECK_INT_EQ(rf_sample_verify_sparse(&sg, &sp, 7, nullptr, &acc), 7);
+    RF_CHECK(acc);
+    RF_CHECK_INT_EQ(rf_sample_verify_sparse(&sg, &sp, 12, nullptr, &acc), 7);
+    RF_CHECK(!acc);
+    const int32_t gdrafts[2] = {12, 7};
+    int32_t gidx = -2;
+    RF_CHECK_INT_EQ(rf_sample_verify_tree_sparse(&sg, &sp, gdrafts, qs, 2, &gidx), 7);
+    RF_CHECK_INT_EQ(gidx, 1);
+    RF_CHECK_INT_EQ(rf_sample_verify_tree_sparse(&sg, &sp, nullptr, nullptr, 0, &gidx), 7);
+    RF_CHECK_INT_EQ(gidx, -1);
+    rf_sampler_free(&sg);
+
     struct rf_sampler s = {0};
     RF_REQUIRE(rf_sampler_init(&s, VOCAB, p, 1));
+    RF_CHECK_INT_EQ(rf_sample_sparse(&s, nullptr), -1);
     struct rf_sparse_logits bad = {.count = 1, .ids = {5}, .vals = {NAN}};
+    RF_CHECK_INT_EQ(rf_sample_sparse(&s, &bad), -1);
+    RF_CHECK_INT_EQ(rf_sample_verify_tree_sparse(&s, &bad, drafts, qs, 2, &gidx), -1);
+    bad = (struct rf_sparse_logits){.count = 1, .ids = {-1}, .vals = {1.0f}};
+    RF_CHECK_INT_EQ(rf_sample_sparse(&s, &bad), -1);
+    bad = (struct rf_sparse_logits){.count = 1, .ids = {VOCAB}, .vals = {1.0f}};
     RF_CHECK_INT_EQ(rf_sample_sparse(&s, &bad), -1);
     bad.count = 0;
     RF_CHECK_INT_EQ(rf_sample_sparse(&s, &bad), -1);
+    bad.count = RF_SPARSE_LOGITS_MAX + 1;
+    RF_CHECK_INT_EQ(rf_sample_sparse(&s, &bad), -1);
     rf_sampler_free(&s);
+}
+
+/* Exercises top_k's bucket-counting fallback (gather_near returns 0 both when fewer than k tokens
+ * fall inside NEAR_BUCKET and when more than NEAR_MAX tokens cluster near max). */
+RF_TEST(top_k_bucket_fallback_matches_reference)
+{
+    enum : uint32_t {
+        VOCAB = 4096
+    };
+    static float logits[VOCAB];
+    static float copy[VOCAB];
+
+    /* Case 1: 1 outlier near max, rest far below NEAR_BUCKET -> gather_near has n=1 < k=5. */
+    for (uint32_t i = 0; i < VOCAB; i++) {
+        logits[i] = -50.0f - 0.01f * (float)i;
+    }
+    logits[17] = 100.0f;
+    logits[500] = 40.0f;
+    logits[501] = 39.5f;
+    logits[502] = 39.0f;
+    logits[503] = 38.5f;
+    logits[504] = 38.0f;
+    const struct rf_sample_params p1 = {
+        .temperature = 100.0f, .top_k = 5, .top_p = 1.0f, .min_p = 0.0f};
+    for (uint64_t seed = 1; seed <= 12; seed++) {
+        memcpy(copy, logits, VOCAB * sizeof *logits);
+        struct rf_sampler s = {0};
+        RF_REQUIRE(rf_sampler_init(&s, VOCAB, p1, seed));
+        const int32_t got = rf_sample(&s, copy);
+        RF_CHECK(got == 17 || (got >= 500 && got <= 503));
+        rf_sampler_free(&s);
+    }
+
+    /* Case 2: > NEAR_MAX (2048) tokens near max -> gather_near overflows and falls back to
+     * full bucket counting; top-k=5 must still pick strictly from the top 5 tokens. */
+    for (uint32_t i = 0; i < VOCAB; i++) {
+        logits[i] = 1.0f - 0.0001f * (float)i;
+    }
+    logits[3000] = 2.00f;
+    logits[3001] = 1.99f;
+    logits[3002] = 1.98f;
+    logits[3003] = 1.97f;
+    logits[3004] = 1.96f;
+    const struct rf_sample_params p2 = {
+        .temperature = 1.0f, .top_k = 5, .top_p = 0.99f, .min_p = 0.0f};
+    for (uint64_t seed = 1; seed <= 20; seed++) {
+        memcpy(copy, logits, VOCAB * sizeof *logits);
+        struct rf_sampler s = {0};
+        RF_REQUIRE(rf_sampler_init(&s, VOCAB, p2, seed));
+        const int32_t got = rf_sample(&s, copy);
+        RF_CHECK(got >= 3000 && got <= 3004);
+        rf_sampler_free(&s);
+    }
 }

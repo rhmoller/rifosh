@@ -12,7 +12,18 @@
 # Triaged
 src/rf_http.c: request_line: < -> <=: while (i < line.n && is_tchar((unsigned char)line.p[i])) {  # reads the line end, never a tchar
 src/rf_http.c: request_line: >= -> >: if (i == 0 || i >= line.n || line.p[i] != ' ') {  # at i == line.n it reads the line end, never ' ': BAD either way
+src/rf_http.c: request_line: || #2 -> &&: if (i == 0 || i >= line.n || line.p[i] != ' ') {  # at i == line.n it reads the line end, never ' ': BAD either way
+src/rf_http.c: request_line: < -> <=: while (i < line.n && line.p[i] > ' ' && line.p[i] < 0x7F) {  # at i == line.n it reads the line end (\r or \n <= ' ')
 src/rf_http.c: request_line: >= -> >: if (i == target || i >= line.n || line.p[i] != ' ') {  # at i == line.n it reads the line end, never ' ': BAD either way
+src/rf_http.c: request_line: || -> &&: if (i == target || i >= line.n || line.p[i] != ' ') {  # empty target with space still fails version parse: BAD either way
+src/rf_http.c: request_line: || #2 -> &&: if (i == target || i >= line.n || line.p[i] != ' ') {  # at i == line.n it reads the line end, never ' ': BAD either way
+src/rf_http.c: header_line: < -> <=: while (i < line.n && is_tchar((unsigned char)line.p[i])) {  # reads the line end, never a tchar
+src/rf_http.c: header_line: >= -> >: if (i == 0 || i >= line.n || line.p[i] != ':') {  # at i == line.n it reads the line end, never ':': BAD either way
+src/rf_http.c: header_line: < -> <=: while (start < end && (line.p[start] == ' ' || line.p[start] == '\t')) {  # when start == end, line.p[end] is the line end, never space or tab
+src/rf_http.c: list_has: < -> <=: while (i < v.n && (v.p[i] == ' ' || v.p[i] == '\t' || v.p[i] == ',')) {  # at i == v.n it reads the line end, never space, tab, or comma
+src/rf_http.c: list_has: > -> >=: if (i > start &&  # empty span never matches a non-empty token
+src/rf_http.c: framing: < -> <=: for (size_t i = 0; i < req->n_headers; i++) {  # reads zeroed slot or adjacent struct field; never matches a header name
+src/rf_http.c: rf_http_parse: < -> <=: const size_t scan = length < RF_HTTP_MAX_HEAD ? length : RF_HTTP_MAX_HEAD;  # at length == RF_HTTP_MAX_HEAD both give RF_HTTP_MAX_HEAD
 src/rf_engine.c: list_models: < -> <=: const size_t k = n < room ? n : room;  # at n == room both give n
 src/rf_engine.c: model_of: < -> <=: const int shown = arch.size < 64 ? (int)arch.size : 64; /* a name, not the file's bytes */  # at 64 both give 64
 src/rf_engine.c: draft_settings: > -> >=: if (model->n_draft_max != 0 && *n_draft > model->n_draft_max) {  # at the most, it is set to the most
@@ -229,26 +240,6 @@ src/rf_gguf.c: rf_gguf_get_uint: false #3 -> true: return false;
 src/rf_gguf.c: rf_gguf_get_float: false -> true: return false;
 src/rf_gguf.c: rf_gguf_get_uint: true #2 -> false: return true;
 src/rf_gguf.c: rf_gguf_get_float: || -> &&: if (kv == nullptr || (kv->type != RF_GGUF_F32 && kv->type != RF_GGUF_F64)) {
-src/rf_http.c: lower: <= -> <: return c >= 'A' && c <= 'Z' ? (char)(c - 'A' + 'a') : c;
-src/rf_http.c: equals_ignoring_case: ++ -> --: for (size_t i = 0; i < n; i++) {
-src/rf_http.c: rf_http_span_is: && -> ||: return s.n == strlen(text) && memcmp(s.p, text, s.n) == 0;
-src/rf_http.c: next_line: > -> >=: if (stop > *at && buf[stop - 1] == '\r') {
-src/rf_http.c: request_line: || -> &&: if (i == 0 || i >= line.n || line.p[i] != ' ') {
-src/rf_http.c: request_line: < -> <=: while (i < line.n && line.p[i] > ' ' && line.p[i] < 0x7F) {
-src/rf_http.c: request_line: || #2 -> &&: if (i == 0 || i >= line.n || line.p[i] != ' ') {
-src/rf_http.c: request_line: || -> &&: if (i == target || i >= line.n || line.p[i] != ' ') {
-src/rf_http.c: request_line: < #2 -> <=: while (i < line.n && line.p[i] > ' ' && line.p[i] < 0x7F) {
-src/rf_http.c: request_line: || #2 -> &&: if (i == target || i >= line.n || line.p[i] != ' ') {
-src/rf_http.c: header_line: < -> <=: while (i < line.n && is_tchar((unsigned char)line.p[i])) {
-src/rf_http.c: header_line: >= -> >: if (i == 0 || i >= line.n || line.p[i] != ':') {
-src/rf_http.c: header_line: < -> <=: while (start < end && (line.p[start] == ' ' || line.p[start] == '\t')) {
-src/rf_http.c: header_line: ++ -> --: for (size_t k = start; k < end; k++) {
-src/rf_http.c: parse_length: > #2 -> >=: if (v.p[i] < '0' || v.p[i] > '9' || n > (SIZE_MAX - 9) / 10) {
-src/rf_http.c: list_has: < -> <=: while (i < v.n && (v.p[i] == ' ' || v.p[i] == '\t' || v.p[i] == ',')) {
-src/rf_http.c: list_has: > -> >=: if (i > start &&
-src/rf_http.c: framing: < -> <=: for (size_t i = 0; i < req->n_headers; i++) {
-src/rf_http.c: rf_http_parse: < -> <=: const size_t scan = length < RF_HTTP_MAX_HEAD ? length : RF_HTTP_MAX_HEAD;
-src/rf_http.c: rf_http_header: < -> <=: for (size_t i = 0; i < req->n_headers; i++) {
 src/rf_json.c: arena_alloc: - -> +: n = (n + alignof(max_align_t) - 1) & ~(alignof(max_align_t) - 1);
 src/rf_json.c: arena_alloc: < -> <=: if (b == nullptr || b->size - b->used < n) {
 src/rf_json.c: arena_alloc: > -> >=: const size_t size = n > BLOCK_BYTES ? n : BLOCK_BYTES;
@@ -326,48 +317,51 @@ src/rf_quant.c: round_q8_k: > -> >=: if (fabsf(x[j]) > amax) {
 src/rf_quant.c: round_q8_k: - -> (nothing): const float iscale = -127.0f / max;
 src/rf_quant.c: round_q8_0: ++ -> --: for (size_t j = 0; j < 32; j++) {
 src/rf_sample.c: splitmix64: += -> -=: uint64_t z = (*x += 0x9E3779B97F4A7C15ull);
-src/rf_sample.c: splitmix64: * -> /: z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
-src/rf_sample.c: splitmix64: >> -> <<: return z ^ (z >> 31);
+src/rf_sample.c: splitmix64: * -> /: z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
 src/rf_sample.c: splitmix64: >> -> <<: z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
 src/rf_sample.c: splitmix64: >> -> <<: z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
-src/rf_sample.c: splitmix64: * -> /: z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
 src/rf_sample.c: next: * -> /: const uint64_t result = rotl(s[1] * 5, 7) * 9;
 src/rf_sample.c: next: << -> >>: const uint64_t t = s[1] << 17;
-src/rf_sample.c: rf_sampler_init: || -> &&: if (n_vocab == 0 || s->counts == nullptr || s->touched == nullptr || s->cand == nullptr ||
+src/rf_sample.c: splitmix64: >> -> <<: return z ^ (z >> 31);
 src/rf_sample.c: rf_sampler_init: || #2 -> &&: if (n_vocab == 0 || s->counts == nullptr || s->touched == nullptr || s->cand == nullptr ||
+src/rf_sample.c: rf_sampler_init: || -> &&: if (n_vocab == 0 || s->counts == nullptr || s->touched == nullptr || s->cand == nullptr ||
 src/rf_sample.c: rf_sampler_init: || #3 -> &&: if (n_vocab == 0 || s->counts == nullptr || s->touched == nullptr || s->cand == nullptr ||
 src/rf_sample.c: rf_sampler_init: || #4 -> &&: if (n_vocab == 0 || s->counts == nullptr || s->touched == nullptr || s->cand == nullptr ||
 src/rf_sample.c: rf_sampler_init: || -> &&: s->weights == nullptr || s->counts_per_bucket == nullptr || s->mass_per_bucket == nullptr) {
-src/rf_sample.c: rf_sampler_init: || #2 -> &&: s->weights == nullptr || s->counts_per_bucket == nullptr || s->mass_per_bucket == nullptr) {
 src/rf_sample.c: rf_sampler_init: false -> true: return false;
+src/rf_sample.c: rf_sampler_init: || #2 -> &&: s->weights == nullptr || s->counts_per_bucket == nullptr || s->mass_per_bucket == nullptr) {
 src/rf_sample.c: rf_sampler_greedy: && #2 -> ||: return s->p.temperature <= 0.0f && s->p.presence_penalty == 0.0f &&
 src/rf_sample.c: rf_sampler_accept: >= -> >: if (token < 0 || (uint32_t)token >= s->n_vocab) {
 src/rf_sample.c: argmax: + -> -: for (; i + LANES <= n; i += LANES) {
 src/rf_sample.c: argmax: <= -> <: for (; i + LANES <= n; i += LANES) {
 src/rf_sample.c: argmax: > -> >=: lane[j] = logits[i + j] > lane[j] ? logits[i + j] : lane[j];
 src/rf_sample.c: argmax: > -> >=: max = lane[j] > max ? lane[j] : max;
-src/rf_sample.c: argmax: < -> <=: for (uint32_t b = 0; b < n; b++) {
 src/rf_sample.c: argmax: > -> >=: max = logits[i] > max ? logits[i] : max;
-src/rf_sample.c: bucket_of: - -> +: return d < (float)(BUCKETS - 1) ? (uint32_t)d : BUCKETS - 1;
+src/rf_sample.c: argmax: < -> <=: for (uint32_t b = 0; b < n; b++) {
+src/rf_sample.c: exp_nonpositive: - #2 -> (nothing): const double c = x >= -708.0 ? x : -708.0; /* NaN too, so that k below is a number */
+src/rf_sample.c: exp_nonpositive: >= -> >: const double c = x >= -708.0 ? x : -708.0; /* NaN too, so that k below is a number */
+src/rf_sample.c: exp_nonpositive: + -> -: const double k = floor(c * 0x1.71547652b82fep0 + 0.5); /* c / ln 2, rounded */
+src/rf_sample.c: exp_nonpositive: - #2 -> +: const double r = (c - k * 0x1.62e42fefa3800p-1) - k * 0x1.ef35793c76730p-45; /* ln 2's parts */
+src/rf_sample.c: exp_nonpositive: >= -> >: return x >= -708.0 ? e * scale : below;
+src/rf_sample.c: weigh: < -> <=: for (uint32_t i = 0; i < n; i++) {
 src/rf_sample.c: bucket_of: < -> <=: return d < (float)(BUCKETS - 1) ? (uint32_t)d : BUCKETS - 1;
-src/rf_sample.c: bucket_of: - #2 -> +: return d < (float)(BUCKETS - 1) ? (uint32_t)d : BUCKETS - 1;
+src/rf_sample.c: bucket_of: - -> +: return d < (float)(BUCKETS - 1) ? (uint32_t)d : BUCKETS - 1;
 src/rf_sample.c: by_logit: < -> <=: return a->logit < b->logit ? 1 : -1;
 src/rf_sample.c: by_logit: > -> <=: return (a->id > b->id) - (a->id < b->id);
-src/rf_sample.c: by_logit: > -> >=: return (a->id > b->id) - (a->id < b->id);
-src/rf_sample.c: by_logit: < -> <=: return (a->id > b->id) - (a->id < b->id);
 src/rf_sample.c: bucket_of: * -> /: const float d = (max - logit) * (float)BUCKETS_PER_NAT;
+src/rf_sample.c: by_logit: > -> >=: return (a->id > b->id) - (a->id < b->id);
 src/rf_sample.c: by_logit: < -> >=: return (a->id > b->id) - (a->id < b->id);
-src/rf_sample.c: bucket_of: < -> >=: return d < (float)(BUCKETS - 1) ? (uint32_t)d : BUCKETS - 1;
+src/rf_sample.c: by_logit: < -> <=: return (a->id > b->id) - (a->id < b->id);
 src/rf_sample.c: gather_near: ++ -> --: for (uint32_t i = 0; i < s->n_vocab; i++) {
-src/rf_sample.c: gather_near: <= -> <: if (bucket_of(max, logits[i]) <= NEAR_BUCKET) {
 src/rf_sample.c: gather_near: < -> >=: for (uint32_t i = 0; i < s->n_vocab; i++) {
-src/rf_sample.c: gather_near: == -> !=: if (n == NEAR_MAX) {
+src/rf_sample.c: gather_near: <= -> <: if (bucket_of(max, logits[i]) <= NEAR_BUCKET) {
 src/rf_sample.c: gather_near: < -> <=: if (n < k) {
+src/rf_sample.c: gather_near: == -> !=: if (n == NEAR_MAX) {
 src/rf_sample.c: bucket_reaching: - -> +: for (; b < BUCKETS - 1; b++) {
 src/rf_sample.c: bucket_reaching: < -> <=: for (; b < BUCKETS - 1; b++) {
 src/rf_sample.c: bucket_reaching: >= -> >: if (cum >= target) {
-src/rf_sample.c: bucket_reaching: < -> <=: return b < BUCKETS - 1 ? b + 1 : b;
 src/rf_sample.c: bucket_reaching: ++ -> --: for (; b < BUCKETS - 1; b++) {
+src/rf_sample.c: bucket_reaching: < -> <=: return b < BUCKETS - 1 ? b + 1 : b;
 src/rf_sample.c: bucket_reaching: += -> -=: cum += per_bucket[b];
 src/rf_sample.c: bucket_reaching: < -> >=: return b < BUCKETS - 1 ? b + 1 : b;
 src/rf_sample.c: bucket_reaching: - -> +: return b < BUCKETS - 1 ? b + 1 : b;
@@ -375,8 +369,8 @@ src/rf_sample.c: top_p_cut: < -> <=: for (uint32_t i = 0; i < n; i++) {
 src/rf_sample.c: top_p_cut: >= -> >: if (cum >= (double)top_p) {
 src/rf_sample.c: top_k: < -> <=: for (; last < BUCKETS - 1 && running + count[last] < k; last++) {
 src/rf_sample.c: top_k: - -> +: for (; last < BUCKETS - 1 && running + count[last] < k; last++) {
-src/rf_sample.c: top_k: + -> -: for (; last < BUCKETS - 1 && running + count[last] < k; last++) {
 src/rf_sample.c: top_k: < -> >=: for (uint32_t i = 0; i < s->n_vocab; i++) {
+src/rf_sample.c: top_k: + -> -: for (; last < BUCKETS - 1 && running + count[last] < k; last++) {
 src/rf_sample.c: top_k: ++ -> --: for (uint32_t i = 0; i < s->n_vocab; i++) {
 src/rf_sample.c: top_k: < #2 -> <=: for (; last < BUCKETS - 1 && running + count[last] < k; last++) {
 src/rf_sample.c: top_k: += -> -=: running += count[last];
@@ -384,25 +378,136 @@ src/rf_sample.c: top_k: > -> >=: n = n > k ? k : n;
 src/rf_sample.c: top_k: && -> ||: for (; last < BUCKETS - 1 && running + count[last] < k; last++) {
 src/rf_sample.c: top_k: >= -> >: if (s->p.top_p >= 1.0f) {
 src/rf_sample.c: top_k: ++ -> --: for (; last < BUCKETS - 1 && running + count[last] < k; last++) {
+src/rf_sample.c: top_k: < -> <=: for (uint32_t i = 0; i < n; i++) {
 src/rf_sample.c: min_p_cut: < -> <=: while (keep < n && cand[keep].logit >= floor) {
 src/rf_sample.c: min_p_cut: >= -> >: while (keep < n && cand[keep].logit >= floor) {
 src/rf_sample.c: min_p_cut: < -> <=: return keep < n ? keep : n;
+src/rf_sample.c: unfiltered: || -> &&: return (s->p.top_k == 0 || s->p.top_k >= s->n_vocab) && s->p.top_p >= 1.0f &&
+src/rf_sample.c: unfiltered: >= -> >: return (s->p.top_k == 0 || s->p.top_k >= s->n_vocab) && s->p.top_p >= 1.0f &&
+src/rf_sample.c: unfiltered: >= #2 -> >: return (s->p.top_k == 0 || s->p.top_k >= s->n_vocab) && s->p.top_p >= 1.0f &&
+src/rf_sample.c: unfiltered: <= -> <: s->p.min_p <= 0.0f;
+src/rf_sample.c: weigh_unfiltered: >= -> >: w[i] = logits[i] >= -INFINITY ? exp_nonpositive((double)(logits[i] - max) / t) : 0.0;
+src/rf_sample.c: weigh_unfiltered: + -> -: for (; i + LANES <= n; i += LANES) {
+src/rf_sample.c: weigh_unfiltered: <= -> <: for (; i + LANES <= n; i += LANES) {
+src/rf_sample.c: pick_weighted_array: < -> <=: for (uint32_t i = 0; i < n; i++) {
+src/rf_sample.c: pick_weighted_array: > -> >=: if (w[i] > 0.0) {
+src/rf_sample.c: pick_weighted_array: < -> <=: if (u < cum) {
 src/rf_sample.c: candidates: < -> <=: const bool by_k = s->p.top_k > 0 && s->p.top_k < s->n_vocab;
 src/rf_sample.c: candidates: >= -> >: if (logits[i] >= floor) {
+src/rf_sample.c: candidates: += -> -=: mass[bucket_of(max, logits[i])] += w[i];
 src/rf_sample.c: candidates: > -> >=: return s->p.min_p > 0.0f ? min_p_cut(s->cand, n, max, s->p.min_p) : n;
-src/rf_sample.c: rf_sample: <= -> <: if (n <= 1) {
-src/rf_sample.c: rf_sample: == -> !=: return n == 1 ? s->cand[0].id : best;
+src/rf_sample.c: sample_cands: <= -> <: if (n <= 1) {
+src/rf_sample.c: sample_cands: == -> !=: return n == 1 ? s->cand[0].id : best;
+src/rf_sample.c: sample_cands: < #2 -> <=: for (uint32_t i = 0; i < n; i++) {
+src/rf_sample.c: sample_cands: < -> <=: if (u < cum) {
+src/rf_sample.c: sample_cands: - -> +: return s->cand[n - 1].id;
+src/rf_sample.c: draft_prob: <= -> <: const uint32_t n = q->count <= RF_DRAFT_DIST_MAX ? q->count : RF_DRAFT_DIST_MAX;
+src/rf_sample.c: draft_prob: < -> <=: for (uint32_t i = 0; i < n; i++) {
+src/rf_sample.c: draft_prob: <= -> >: const uint32_t n = q->count <= RF_DRAFT_DIST_MAX ? q->count : RF_DRAFT_DIST_MAX;
+src/rf_sample.c: draft_prob: > -> >=: if (q->ids[i] == id && q->probs[i] > 0.0f) {
+src/rf_sample.c: pick_cand_weights: < -> <=: for (uint32_t i = 0; i < n; i++) {
+src/rf_sample.c: pick_cand_weights: > -> >=: if (w[i] > 0.0) {
+src/rf_sample.c: pick_cand_weights: < -> <=: if (u < cum) {
+src/rf_sample.c: subtract_unfiltered: <= -> <: const uint32_t qn = q->count <= RF_DRAFT_DIST_MAX ? q->count : RF_DRAFT_DIST_MAX;
+src/rf_sample.c: subtract_unfiltered: < -> <=: for (uint32_t c = 0; c < qn; c++) {
+src/rf_sample.c: subtract_unfiltered: <= -> >: const uint32_t qn = q->count <= RF_DRAFT_DIST_MAX ? q->count : RF_DRAFT_DIST_MAX;
+src/rf_sample.c: subtract_unfiltered: || -> &&: if (id < 0 || (uint32_t)id >= s->n_vocab || !(q->probs[c] > 0.0f)) {
+src/rf_sample.c: subtract_unfiltered: >= -> >: if (id < 0 || (uint32_t)id >= s->n_vocab || !(q->probs[c] > 0.0f)) {
+src/rf_sample.c: subtract_unfiltered: || #2 -> &&: if (id < 0 || (uint32_t)id >= s->n_vocab || !(q->probs[c] > 0.0f)) {
+src/rf_sample.c: subtract_unfiltered: > -> >=: if (id < 0 || (uint32_t)id >= s->n_vocab || !(q->probs[c] > 0.0f)) {
+src/rf_sample.c: subtract_unfiltered: < -> <=: const double cut = cur < sub ? cur : sub;
+src/rf_sample.c: verify_tree_unfiltered: > -> >=: if (!(z0 > 0.0)) {
+src/rf_sample.c: verify_tree_unfiltered: < -> <=: for (uint32_t j = 0; j < n_drafts; j++) {
+src/rf_sample.c: verify_tree_unfiltered: < -> >=: for (uint32_t j = 0; j < n_drafts; j++) {
+src/rf_sample.c: verify_tree_unfiltered: ++ -> --: for (uint32_t j = 0; j < n_drafts; j++) {
+src/rf_sample.c: verify_tree_unfiltered: == -> !=: if (drafts[j] == best) {
+src/rf_sample.c: verify_tree_unfiltered: && -> ||: const double p_d = d >= 0 && (uint32_t)d < s->n_vocab ? s->weights[d] / z : 0.0;
+src/rf_sample.c: verify_tree_unfiltered: < -> <=: const double p_d = d >= 0 && (uint32_t)d < s->n_vocab ? s->weights[d] / z : 0.0;
+src/rf_sample.c: verify_tree_unfiltered: > #2 -> >=: if (p_d > 0.0 && q_d > 0.0 && (p_d >= q_d || u * q_d < p_d)) {
+src/rf_sample.c: verify_tree_unfiltered: > -> >=: if (p_d > 0.0 && q_d > 0.0 && (p_d >= q_d || u * q_d < p_d)) {
+src/rf_sample.c: verify_tree_unfiltered: >= -> >: if (p_d > 0.0 && q_d > 0.0 && (p_d >= q_d || u * q_d < p_d)) {
+src/rf_sample.c: verify_tree_unfiltered: < -> <=: if (p_d > 0.0 && q_d > 0.0 && (p_d >= q_d || u * q_d < p_d)) {
+src/rf_sample.c: verify_tree_unfiltered: > -> >=: if (!(z > 1e-15 * z0)) {
+src/rf_sample.c: verify_tree_unfiltered: * -> /: if (!(z > 1e-15 * z0)) {
+src/rf_sample.c: subtract_filtered: > -> >=: const double ri = pi > qi ? pi - qi : 0.0;
+src/rf_sample.c: cand_prob_of: < -> <=: for (uint32_t i = 0; i < n; i++) {
+src/rf_sample.c: verify_tree_cands: <= -> <: if (n <= 1) {
+src/rf_sample.c: verify_tree_cands: == -> !=: const int32_t only = n == 1 ? s->cand[0].id : best;
+src/rf_sample.c: verify_tree_cands: > -> >=: if (!(z > 0.0)) {
+src/rf_sample.c: verify_tree_cands: false -> true: match_forced_draft(drafts, qs, n_drafts, best, false, accepted_index);
+src/rf_sample.c: verify_tree_cands: > -> >=: if (p_d > 0.0 && q_d > 0.0 && (p_d >= q_d || u * q_d < p_d)) {
+src/rf_sample.c: verify_tree_cands: > #2 -> >=: if (p_d > 0.0 && q_d > 0.0 && (p_d >= q_d || u * q_d < p_d)) {
+src/rf_sample.c: verify_tree_cands: >= -> >: if (p_d > 0.0 && q_d > 0.0 && (p_d >= q_d || u * q_d < p_d)) {
+src/rf_sample.c: verify_tree_cands: < -> <=: if (p_d > 0.0 && q_d > 0.0 && (p_d >= q_d || u * q_d < p_d)) {
+src/rf_sample.c: verify_tree_cands: > -> >=: if (!(z > 1e-15)) {
+src/rf_sample.c: rf_sample_verify_tree: || -> &&: if (drafts == nullptr || qs == nullptr || n_drafts == 0) {
+src/rf_sample.c: rf_sample_verify_tree: || #2 -> &&: if (drafts == nullptr || qs == nullptr || n_drafts == 0) {
+src/rf_sample.c: rf_sample_verify_tree: <= -> <: if (s->p.temperature <= 0.0f) {
+src/rf_sample.c: rf_sample_verify: false -> true: *accepted = false;
+src/rf_sample.c: rf_sample_verify: - -> (nothing): int32_t idx = -1;
+src/rf_sample.c: sparse_prepare_cands: || #2 -> &&: if (sp == nullptr || sp->count == 0 || sp->count > RF_SPARSE_LOGITS_MAX) {
+src/rf_sample.c: sparse_prepare_cands: > -> >=: if (sp == nullptr || sp->count == 0 || sp->count > RF_SPARSE_LOGITS_MAX) {
+src/rf_sample.c: sparse_prepare_cands: - -> (nothing): int32_t best = -1;
+src/rf_sample.c: sparse_prepare_cands: false -> true: return false;
+src/rf_sample.c: sparse_prepare_cands: < -> <=: for (uint32_t i = 0; i < sp->count; i++) {
+src/rf_sample.c: sparse_prepare_cands: - -> (nothing): float max = -INFINITY;
+src/rf_sample.c: sparse_prepare_cands: < -> <=: if (id < 0 || (uint32_t)id >= s->n_vocab || !isfinite(v)) {
+src/rf_sample.c: sparse_prepare_cands: false #2 -> true: return false;
+src/rf_sample.c: sparse_prepare_cands: < -> <=: if (best < 0 || v > max || (v == max && id < best)) {
+src/rf_sample.c: sparse_prepare_cands: > -> >=: if (best < 0 || v > max || (v == max && id < best)) {
+src/rf_sample.c: sparse_prepare_cands: && -> ||: if (best < 0 || v > max || (v == max && id < best)) {
+src/rf_sample.c: sparse_prepare_cands: < #2 -> <=: if (best < 0 || v > max || (v == max && id < best)) {
+src/rf_sample.c: sparse_prepare_cands: <= -> <: if (s->p.temperature <= 0.0f) {
+src/rf_sample.c: sparse_prepare_cands: < #2 -> <=: for (uint32_t i = 0; i < sp->count; i++) {
+src/rf_sample.c: sparse_prepare_cands: >= -> >: if (v >= floor) {
+src/rf_sample.c: sparse_prepare_cands: < -> <=: while (j > 0 && cur.id < s->cand[j - 1].id) {
+src/rf_sample.c: rf_sample_sparse: - -> (nothing): int32_t best = -1;
+src/rf_sample.c: rf_sample_verify_tree_sparse: || -> &&: if (drafts == nullptr || qs == nullptr || n_drafts == 0) {
+src/rf_sample.c: rf_sample_verify_tree_sparse: || #2 -> &&: if (drafts == nullptr || qs == nullptr || n_drafts == 0) {
+src/rf_sample.c: rf_sample_verify_tree_sparse: - -> (nothing): int32_t best = -1;
+src/rf_sample.c: rf_sample_verify_tree_sparse: < -> <=: for (uint32_t j = 0; j < n_drafts; j++) {
+src/rf_sample.c: rf_sample_verify_sparse: false -> true: *accepted = false;
+src/rf_sample.c: rf_sample_verify_sparse: - -> (nothing): int32_t idx = -1;
+src/rf_sample.c: sort_valid_topk: < -> <=: if (ids[c] < 0 || !isfinite(logits[c])) {
+src/rf_sample.c: sort_valid_topk: > #2 -> >=: while (j > 0 && (cur.logit > out[j - 1].logit ||
+src/rf_sample.c: sort_valid_topk: - -> +: while (j > 0 && (cur.logit > out[j - 1].logit ||
+src/rf_sample.c: sort_valid_topk: < -> <=: (cur.logit == out[j - 1].logit && cur.id < out[j - 1].id))) {
+src/rf_sample.c: filter_topk: > -> >=: if (p_min > 0.0f) {
+src/rf_sample.c: sort_valid_topk: - #2 -> +: (cur.logit == out[j - 1].logit && cur.id < out[j - 1].id))) {
+src/rf_sample.c: filter_topk: < -> <=: for (uint32_t i = 0; i < n; i++) {
+src/rf_sample.c: filter_topk: > -> >=: if (!(raw_z > 0.0) || !(1.0 / raw_z >= (double)p_min)) {
+src/rf_sample.c: filter_topk: >= -> >: if (!(raw_z > 0.0) || !(1.0 / raw_z >= (double)p_min)) {
+src/rf_sample.c: filter_topk: < -> <=: if (sp->top_k > 0 && sp->top_k < n) {
+src/rf_sample.c: filter_topk: < -> <=: if (sp->top_p < 1.0f && n > 1) {
+src/rf_sample.c: filter_topk: && -> ||: if (sp->top_p < 1.0f && n > 1) {
+src/rf_sample.c: filter_topk: > -> >=: if (sp->top_p < 1.0f && n > 1) {
+src/rf_sample.c: filter_topk: < #2 -> <=: for (uint32_t i = 0; i < n; i++) {
+src/rf_sample.c: filter_topk: > -> >=: if (z > 0.0) {
+src/rf_sample.c: filter_topk: && -> ||: return sp->min_p > 0.0f && n > 1 ? min_p_cut(cands, n, max_s, sp->min_p) : n;
+src/rf_sample.c: filter_topk: > -> >=: return sp->min_p > 0.0f && n > 1 ? min_p_cut(cands, n, max_s, sp->min_p) : n;
+src/rf_sample.c: filter_topk: > #2 -> >=: return sp->min_p > 0.0f && n > 1 ? min_p_cut(cands, n, max_s, sp->min_p) : n;
+src/rf_sample.c: rf_sample_topk_draft: > -> >=: if (ids == nullptr || logits == nullptr || count == 0 || count > RF_DRAFT_DIST_MAX ||
+src/rf_sample.c: rf_sample_topk_draft: - -> +: w[i] = exp_nonpositive((double)(cands[i].logit - max_s) / t);
+src/rf_sample.c: rf_sample_topk_draft: > -> >=: if (!(z > 0.0) || !isfinite(z)) {
+src/rf_sample.c: rf_sample_topk_draft: || -> &&: if (!(z > 0.0) || !isfinite(z)) {
+src/rf_sample.c: rf_sample_topk_draft: false #4 -> true: return false;
+src/rf_sample.c: rf_sample_topk_draft: < #2 -> <=: for (uint32_t i = 0; i < n; i++) {
+src/rf_sample.c: rf_sample_topk_draft_next: > -> >=: if (base == nullptr || base->count == 0 || base->count > RF_DRAFT_DIST_MAX ||
+src/rf_sample.c: rf_sample_topk_draft_next: < -> <=: for (uint32_t i = 0; i < base->count; i++) {
+src/rf_sample.c: rf_sample_topk_draft_next: || -> &&: if (id < 0 || !(pr > 0.0f) || excluded_id(exclude, n_exclude, id)) {
+src/rf_sample.c: rf_sample_topk_draft_next: > -> >=: if (id < 0 || !(pr > 0.0f) || excluded_id(exclude, n_exclude, id)) {
+src/rf_sample.c: rf_sample_topk_draft_next: || -> &&: if (n == 0 || !(rem > 1e-7) || rem < (double)min_mass) {
+src/rf_sample.c: rf_sample_topk_draft_next: < -> <=: if (n == 0 || !(rem > 1e-7) || rem < (double)min_mass) {
+src/rf_sample.c: rf_sample_topk_draft_next: > -> >=: if (n == 0 || !(rem > 1e-7) || rem < (double)min_mass) {
+src/rf_sample.c: rf_sample_topk_draft_next: < -> <=: for (uint32_t i = 0; i < n; i++) {
 src/rf_spec.c: now: + -> -: return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
 src/rf_spec.c: now: * -> /: return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
 src/rf_spec.c: rf_spec_backoff_made: < -> <=: } else if (b->misses < 8) {
 src/rf_spec.c: rf_spec_backoff_made: < -> <=: b->skip = skip < RF_SPEC_MAX_SKIP ? skip : RF_SPEC_MAX_SKIP;
 src/rf_spec.c: first_token: false -> true: return false;
 src/rf_spec.c: rf_spec_run: - -> +: stats->prompt_seconds = now() - start;
-src/rf_sample.c: rf_sample: < #2 -> <=: for (uint32_t i = 0; i < n; i++) {
 src/rf_tokenizer.c: table_size: < -> <=: while (size < 2 * n) {
 src/rf_tokenizer.c: hash_pair: + -> -: return hash_bytes(h * 0x9E3779B97F4A7C15ULL + left_size, right, right_size);
-src/rf_sample.c: rf_sample: < -> <=: if (u < cum) {
-src/rf_sample.c: rf_sample: - -> +: return s->cand[n - 1].id;
 src/rf_tokenizer.c: merge_rank: - -> +: return (int32_t)(slot - 1);
 src/rf_tokenizer.c: fail: > -> >=: if (size > 0) {
 src/rf_tokenizer.c: fail: - -> +: const size_t n = strnlen(message, size - 1);

@@ -54,7 +54,9 @@ double rf_srv_now(void)
     return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
 }
 
-/* A line on stderr, after the local time: "2026-12-05 14:03:22.123 ". */
+/* A single sanitized line on stderr, after the local time: "2026-12-05 14:03:22.123 ".
+ * Control bytes (< 0x20 or 0x7F) are flattened to spaces so client strings cannot inject lines
+ * or terminal escapes into the log. */
 void rf_srv_say(const struct server *s, const char *format, ...)
 {
     if (s != nullptr && s->o != nullptr && s->o->quiet) {
@@ -67,12 +69,22 @@ void rf_srv_say(const struct server *s, const char *format, ...)
     if (localtime_r(&t.tv_sec, &local) != nullptr) {
         (void)strftime(stamp, sizeof stamp, "%Y-%m-%d %H:%M:%S", &local);
     }
-    (void)fprintf(stderr, "%s.%03ld ", stamp, t.tv_nsec / 1000000);
+    char msg[1024];
     va_list args;
     va_start(args, format);
-    (void)vfprintf(stderr, format, args);
+    const int n = vsnprintf(msg, sizeof msg, format, args);
     va_end(args);
-    (void)fputc('\n', stderr);
+    if (n < 0) {
+        return;
+    }
+    const size_t len = (size_t)n < sizeof msg ? (size_t)n : sizeof msg - 1;
+    for (size_t i = 0; i < len; i++) {
+        const unsigned char ch = (unsigned char)msg[i];
+        if (ch < 0x20u || ch == 0x7Fu) {
+            msg[i] = ' ';
+        }
+    }
+    (void)fprintf(stderr, "%s.%03ld %.*s\n", stamp, t.tv_nsec / 1000000, (int)len, msg);
 }
 
 static const char *cors_of(const struct conn *c)

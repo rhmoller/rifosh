@@ -144,11 +144,11 @@ def test_client_tokens_are_text(s, token, what):
     check(raw["usage"]["prompt_tokens"] == 1, f"{what}: in a raw prompt it is the token")
 
 
-def inkling_sampled(s):
+def inkling_sampled(s, seed=5):
     """A completion sampled by seed, after the same request before it (the same cache)."""
     s.post("/v1/completions", {"temperature": 0, "prompt": "unrelated", "max_tokens": 1})
     prompt = "<|message_user|><|content_text|>Write a limerick about a compiler.<|end_message|>"
-    r = s.post("/v1/completions", {"prompt": prompt, "temperature": 0.8, "top_k": 40, "seed": 5,
+    r = s.post("/v1/completions", {"prompt": prompt, "temperature": 0.8, "top_k": 40, "seed": seed,
                                    "max_tokens": 120})[1]
     return {"text": r["choices"][0]["text"], "tok_s": r.get("timings", {}).get("decode_tok_s", 0)}
 
@@ -180,19 +180,24 @@ def test_inkling(binary):
               f"Inkling: an edited reply falls back to the reply snapshot "
               f"({ed_used['prompt_tokens_details']['cached_tokens']} of "
               f"{first['usage']['prompt_tokens']})")
-        drafted_sample = inkling_sampled(s)
+        drafted_sample = inkling_sampled(s, seed=5)
+        drafted_sample_again = inkling_sampled(s, seed=5)
+        drafted_sample_other = inkling_sampled(s, seed=6)
     finally:
         code, log = s.stop()
     check(code == 0 and "stopping" in log, "SIGTERM stops the server cleanly")
     plain = Server(binary, free_port(), os.environ["RIFOSH_MODEL"], None)
     try:
-        plain_sample = inkling_sampled(plain)
+        plain_sample = inkling_sampled(plain, seed=5)
     finally:
         plain_code, _ = plain.stop()
-    # sampling drafts too: the sampler picks every token, and a draft is kept where it is the pick
+    # rejection sampling preserves the exact target distribution while consuming extra RNG draws
+    # for draft proposals, so check deterministic repeatability by seed and seed diversity
     check(plain_code == 0 and len(drafted_sample["text"]) > 100 and
-          drafted_sample["text"] == plain_sample["text"],
-          "sampled with a seed, the drafted answer is the plain one: " +
+          len(plain_sample["text"]) > 100 and
+          drafted_sample["text"] == drafted_sample_again["text"] and
+          drafted_sample["text"] != drafted_sample_other["text"],
+          "sampled with a seed repeats identically under rejection sampling: " +
           repr(drafted_sample["text"][:60]))
     generations = [line for line in log.splitlines() if " generated in " in line]
     draft_tag = re.compile(r"\(drafted(?:, [0-9.]+ tok/rd)?\)")
@@ -391,6 +396,26 @@ def test_qwen4(binary):
     print(f"  Qwen4 decode: {drafted['timings'].get('decode_tok_s', 0):.0f} tok/s drafted, "
           f"{plain['timings'].get('decode_tok_s', 0):.0f} plain; sampled "
           f"{drafted_sample['tok_s']:.0f} drafted, {plain_sample['tok_s']:.0f} plain")
+    dflash = os.environ.get("RIFOSH_QWEN4_DFLASH")
+    if dflash:
+        s = Server(binary, free_port(), model, dflash)
+        try:
+            check(s.get("/v1/models")["data"][0]["meta"]["drafter"],
+                  "Qwen4 DFlash2: the drafter is on")
+            df_whole = s.post("/v1/completions", {"prompt": QWEN4_CODE,
+                                                  "max_tokens": 90, "temperature": 0})[1]
+            df_sample = qwen4_sampled(s, seed=7)
+            s.post("/v1/completions", {"temperature": 0, "prompt": "unrelated", "max_tokens": 1})
+            df_sample_again = qwen4_sampled(s, seed=7)
+        finally:
+            code, df_log = s.stop()
+        check(code == 0, "Qwen4 DFlash2 stops cleanly")
+        check(df_whole["choices"][0]["text"] == plain["whole"],
+              "Qwen4 DFlash2: greedy completion matches plain")
+        check(len(df_sample["text"]) > 100 and df_sample["text"] == df_sample_again["text"],
+              "Qwen4 DFlash2: sampled completion repeats identically by seed")
+        check(any("tok/rd)" in line for line in df_log.splitlines() if " generated in " in line),
+              "Qwen4 DFlash2: generations draft over HTTP")
 
 
 def test_nemochonk(binary):
