@@ -82,6 +82,7 @@ struct req_image {
 struct cache {
     int32_t *tokens;
     uint32_t n;
+    uint32_t disk_saved_n; /* token length already persisted/restored on disk */
     struct image_span *images;
     size_t n_images;
     size_t cap_images;
@@ -161,6 +162,8 @@ struct model {
     int32_t *cache_tokens; /* theirs, context each, in one allocation */
     int32_t *seq;          /* a request's prompt, then what it generates */
     float *logits;
+    struct rf_sparse_logits *sparse_logits; /* parallel sparse survivor rows [logits_rows] */
+    size_t logits_rows;
     struct embd_entry embd_cache[EMBD_CACHE_SLOTS];
     uint64_t embd_clock;
     struct video_entry video_cache[VIDEO_CACHE_SLOTS];
@@ -175,6 +178,25 @@ struct model {
     bool loaded;
     char id[128];
     char file_id[128]; /* the file's name without .gguf, which names it too */
+};
+
+struct rf_kvcache_blob;
+
+/* Background NVMe KV writer thread state (rf_server_cache.c). */
+struct server_kv_writer {
+    bool running;
+    bool stop;
+    bool writing;
+    uint32_t writing_tokens;
+    uint8_t writing_fp[RF_SHA256_BYTES];
+    struct rf_kvcache_blob *pending;
+    uint32_t pending_slot;
+    uint32_t pending_tokens;
+    bool pending_ckpt;
+    uint8_t pending_fp[RF_SHA256_BYTES];
+    pthread_t thread;
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
 };
 
 struct server {
@@ -192,6 +214,7 @@ struct server {
     uint64_t generated_tokens_total;
     struct server_activity act;
     struct server_hw_cache hw;
+    struct server_kv_writer kv_writer;
     /* How long a connection may idle, and a client take nothing of a response:
      * TIMEOUT_SECONDS, or for the server's tests RIFOSH_IDLE_SECONDS. */
     double idle_seconds;
@@ -348,7 +371,10 @@ void rf_srv_log_generation(const char *kind, const struct generation *g, const c
 
 /* Prefix cache, slots, and prefill helpers (rf_server_cache.c). */
 const struct image_span *rf_srv_cache_image_at(const struct cache *c, uint32_t pos);
-void rf_srv_save_model_to_disk(const struct server *s, struct model *m);
+void rf_srv_kvwrite_start(struct server *s);
+void rf_srv_kvwrite_stop(struct server *s);
+void rf_srv_save_model_to_disk(struct server *s, struct model *m);
+void rf_srv_cache_save_slot_async(struct server *s, struct model *m, uint32_t slot);
 uint32_t rf_srv_cache_acquire(struct server *s, struct generation *g);
 bool rf_srv_cache_prefill_range(struct generation *g, uint32_t from, uint32_t to, float *logits,
                                 int32_t *argmax);
@@ -361,7 +387,7 @@ bool rf_srv_cache_pick_turn_snap(const struct rf_engine *e, uint32_t reply,
 void rf_srv_cache_maybe_save_checkpoint(const struct generation *g, uint32_t pos, bool stopped);
 uint32_t rf_srv_cache_last_image_end(const struct generation *g, uint32_t from, uint32_t n_prompt);
 bool rf_srv_cache_has_image_after(const struct generation *g, uint32_t from);
-void rf_srv_cache_release(struct generation *g, bool ok, bool stopped);
+bool rf_srv_cache_release(struct generation *g, bool ok, bool stopped);
 
 /* Continuous-batching scheduler (rf_server_sched.c). */
 void rf_srv_sched_submit(struct server *s, struct active_req *req);

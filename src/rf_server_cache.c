@@ -10,6 +10,7 @@
 #include "rf_sha256.h"
 #include "rf_vocab.h"
 
+#include <pthread.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -111,19 +112,160 @@ static void cache_store_prefix(struct cache *dst, const struct generation *g, ui
     cache_store_spans(dst, g, n);
 }
 
+enum {
+    KVCACHE_PERIODIC_DELTA = 8192u /* tokens grown since last save before periodic checkpoint */
+};
+
 static bool engine_save_cb(void *ctx, struct rf_kvcache_io *io)
 {
     return rf_engine_save_state(ctx, io);
 }
 
-static void save_slot_to_disk(const struct server *s, struct model *m, uint32_t slot)
+static void *kvwrite_worker(void *arg)
+{
+    struct server *s = arg;
+    struct server_kv_writer *w = &s->kv_writer;
+    (void)pthread_mutex_lock(&w->mu);
+    for (;;) {
+        while (w->pending == nullptr && !w->stop) {
+            (void)pthread_cond_wait(&w->cv, &w->mu);
+        }
+        if (w->pending == nullptr && w->stop) {
+            break;
+        }
+        struct rf_kvcache_blob *blob = w->pending;
+        const uint32_t slot = w->pending_slot;
+        const uint32_t tokens = w->pending_tokens;
+        const bool ckpt = w->pending_ckpt;
+        memcpy(w->writing_fp, w->pending_fp, RF_SHA256_BYTES);
+        w->writing_tokens = tokens;
+        w->writing = true;
+        w->pending = nullptr;
+        w->pending_tokens = 0;
+        (void)pthread_cond_broadcast(&w->cv);
+        (void)pthread_mutex_unlock(&w->mu);
+
+        const double t0 = rf_srv_now();
+        uint64_t written = 0;
+        const bool ok = rf_kvcache_flush_blob(blob, &written);
+        if (ok) {
+            rf_srv_say(s, "cache %u: saved %s%u tokens to disk (%.1f MiB in %.2f s)", slot,
+                       ckpt ? "checkpoint " : "", tokens, (double)written / (1024.0 * 1024.0),
+                       rf_srv_now() - t0);
+        } else {
+            rf_srv_say(s, "cache %u: failed to save %s%u tokens to %s", slot,
+                       ckpt ? "checkpoint " : "", tokens, s->o->cache_dir);
+        }
+
+        (void)pthread_mutex_lock(&w->mu);
+        w->writing = false;
+        w->writing_tokens = 0;
+        (void)pthread_cond_broadcast(&w->cv);
+    }
+    (void)pthread_mutex_unlock(&w->mu);
+    return nullptr;
+}
+
+void rf_srv_kvwrite_start(struct server *s)
+{
+    if (s->o->cache_dir == nullptr || s->kv_writer.running) {
+        return;
+    }
+    struct server_kv_writer *w = &s->kv_writer;
+    if (pthread_mutex_init(&w->mu, nullptr) != 0) {
+        return;
+    }
+    if (pthread_cond_init(&w->cv, nullptr) != 0) {
+        (void)pthread_mutex_destroy(&w->mu);
+        return;
+    }
+    w->stop = false;
+    if (pthread_create(&w->thread, nullptr, kvwrite_worker, s) != 0) {
+        (void)pthread_cond_destroy(&w->cv);
+        (void)pthread_mutex_destroy(&w->mu);
+        return;
+    }
+    w->running = true;
+}
+
+static void rf_srv_kvwrite_drain(struct server *s)
+{
+    struct server_kv_writer *w = &s->kv_writer;
+    if (!w->running) {
+        return;
+    }
+    (void)pthread_mutex_lock(&w->mu);
+    while (w->pending != nullptr || w->writing) {
+        (void)pthread_cond_wait(&w->cv, &w->mu);
+    }
+    (void)pthread_mutex_unlock(&w->mu);
+}
+
+/* Waits only if an in-flight or queued disk write for `model_fp` has more tokens than
+ * `min_tokens`, so hot-RAM turns never stall on unrelated background writes. */
+static void kvwrite_drain_longer(struct server *s, const uint8_t model_fp[RF_SHA256_BYTES],
+                                 uint32_t min_tokens)
+{
+    struct server_kv_writer *w = &s->kv_writer;
+    if (!w->running) {
+        return;
+    }
+    (void)pthread_mutex_lock(&w->mu);
+    while ((w->pending != nullptr && w->pending_tokens > min_tokens &&
+            memcmp(w->pending_fp, model_fp, RF_SHA256_BYTES) == 0) ||
+           (w->writing && w->writing_tokens > min_tokens &&
+            memcmp(w->writing_fp, model_fp, RF_SHA256_BYTES) == 0)) {
+        (void)pthread_cond_wait(&w->cv, &w->mu);
+    }
+    (void)pthread_mutex_unlock(&w->mu);
+}
+
+void rf_srv_kvwrite_stop(struct server *s)
+{
+    struct server_kv_writer *w = &s->kv_writer;
+    if (!w->running) {
+        return;
+    }
+    (void)pthread_mutex_lock(&w->mu);
+    w->stop = true;
+    (void)pthread_cond_broadcast(&w->cv);
+    (void)pthread_mutex_unlock(&w->mu);
+    (void)pthread_join(w->thread, nullptr);
+    (void)pthread_cond_destroy(&w->cv);
+    (void)pthread_mutex_destroy(&w->mu);
+    w->running = false;
+}
+
+static void kvwrite_enqueue(struct server *s, struct rf_kvcache_blob *blob, uint32_t slot,
+                            uint32_t tokens, bool ckpt, const uint8_t model_fp[RF_SHA256_BYTES])
+{
+    struct server_kv_writer *w = &s->kv_writer;
+    (void)pthread_mutex_lock(&w->mu);
+    while (w->pending != nullptr && !w->stop) {
+        (void)pthread_cond_wait(&w->cv, &w->mu);
+    }
+    if (w->stop) {
+        (void)pthread_mutex_unlock(&w->mu);
+        rf_kvcache_blob_free(blob);
+        return;
+    }
+    w->pending = blob;
+    w->pending_slot = slot;
+    w->pending_tokens = tokens;
+    w->pending_ckpt = ckpt;
+    memcpy(w->pending_fp, model_fp, RF_SHA256_BYTES);
+    (void)pthread_cond_broadcast(&w->cv);
+    (void)pthread_mutex_unlock(&w->mu);
+}
+
+static void save_slot_to_disk(struct server *s, struct model *m, uint32_t slot, bool async_ok)
 {
     if (s->o->cache_dir == nullptr || !m->loaded || !m->e.state_io || m->caches == nullptr ||
         slot >= m->e.sequences) {
         return;
     }
-    const struct cache *c = &m->caches[slot];
-    if (c->n < s->kvcache_min_tokens || !rf_engine_use(&m->e, slot) ||
+    struct cache *c = &m->caches[slot];
+    if (c->n < s->kvcache_min_tokens || c->n == c->disk_saved_n || !rf_engine_use(&m->e, slot) ||
         rf_engine_position(&m->e) != c->n) {
         return;
     }
@@ -136,6 +278,28 @@ static void save_slot_to_disk(const struct server *s, struct model *m, uint32_t 
         spans[i].count = c->images[i].count;
         memcpy(spans[i].sha256, c->images[i].sha256, RF_SHA256_BYTES);
     }
+    if (async_ok && s->kv_writer.running) {
+        struct rf_kvcache_blob *blob =
+            rf_kvcache_capture(s->o->cache_dir, s->o->cache_max_bytes, m->fingerprint, c->tokens,
+                               c->n, spans, c->n_images, engine_save_cb, &m->e);
+        free(spans);
+        if (blob != nullptr) {
+            c->disk_saved_n = c->n;
+            kvwrite_enqueue(s, blob, slot, c->n, false, m->fingerprint);
+            return;
+        }
+        /* Capture OOM/failure: fall through to synchronous streaming save. */
+        spans = c->n_images > 0 ? malloc(c->n_images * sizeof *spans) : nullptr;
+        if (c->n_images > 0 && spans == nullptr) {
+            return;
+        }
+        for (size_t i = 0; i < c->n_images; i++) {
+            spans[i].start = c->images[i].start;
+            spans[i].count = c->images[i].count;
+            memcpy(spans[i].sha256, c->images[i].sha256, RF_SHA256_BYTES);
+        }
+    }
+    rf_srv_kvwrite_drain(s);
     const double t0 = rf_srv_now();
     uint64_t written = 0;
     const bool ok =
@@ -143,6 +307,7 @@ static void save_slot_to_disk(const struct server *s, struct model *m, uint32_t 
                         spans, c->n_images, engine_save_cb, &m->e, &written);
     free(spans);
     if (ok) {
+        c->disk_saved_n = c->n;
         rf_srv_say(s, "cache %u: saved %u tokens to disk (%.1f MiB in %.2f s)", slot, c->n,
                    (double)written / (1024.0 * 1024.0), rf_srv_now() - t0);
     } else {
@@ -150,42 +315,79 @@ static void save_slot_to_disk(const struct server *s, struct model *m, uint32_t 
     }
 }
 
-static void save_prefix_to_disk(const struct generation *g, uint32_t pos)
+void rf_srv_cache_save_slot_async(struct server *s, struct model *m, uint32_t slot)
 {
-    const struct server *s = g->s;
-    struct model *m = g->m;
-    if (s->o->cache_dir == nullptr || !m->loaded || !m->e.state_io || pos < s->kvcache_min_tokens ||
-        !rf_engine_use(&m->e, g->slot) || rf_engine_position(&m->e) != pos) {
-        return;
-    }
+    save_slot_to_disk(s, m, slot, true);
+}
+
+static struct rf_kvcache_span *collect_prefix_spans(const struct generation *g, uint32_t pos,
+                                                    size_t *count_out)
+{
     size_t n_spans = 0;
     for (size_t i = 0; i < g->n_req_images; i++) {
         if (g->req_images[i].span.start + g->req_images[i].span.count <= pos) {
             n_spans++;
         }
     }
-    struct rf_kvcache_span *spans = nullptr;
+    *count_out = n_spans;
+    if (n_spans == 0) {
+        return nullptr;
+    }
+    struct rf_kvcache_span *spans = malloc(n_spans * sizeof *spans);
+    if (spans == nullptr) {
+        return nullptr;
+    }
     size_t k = 0;
-    if (n_spans > 0) {
-        spans = malloc(n_spans * sizeof *spans);
-        if (spans == nullptr) {
-            return;
-        }
-        for (size_t i = 0; i < g->n_req_images && k < n_spans; i++) {
-            if (g->req_images[i].span.start + g->req_images[i].span.count <= pos) {
-                spans[k].start = g->req_images[i].span.start;
-                spans[k].count = g->req_images[i].span.count;
-                memcpy(spans[k].sha256, g->req_images[i].span.sha256, RF_SHA256_BYTES);
-                k++;
-            }
+    for (size_t i = 0; i < g->n_req_images && k < n_spans; i++) {
+        if (g->req_images[i].span.start + g->req_images[i].span.count <= pos) {
+            spans[k].start = g->req_images[i].span.start;
+            spans[k].count = g->req_images[i].span.count;
+            memcpy(spans[k].sha256, g->req_images[i].span.sha256, RF_SHA256_BYTES);
+            k++;
         }
     }
+    return spans;
+}
+
+static void record_disk_saved_pos(const struct generation *g, uint32_t pos)
+{
+    if (g->slot < g->m->e.sequences && pos > g->m->caches[g->slot].disk_saved_n) {
+        g->m->caches[g->slot].disk_saved_n = pos;
+    }
+}
+
+static void save_prefix_to_disk(const struct generation *g, uint32_t pos)
+{
+    struct server *s = g->s;
+    struct model *m = g->m;
+    if (s->o->cache_dir == nullptr || !m->loaded || !m->e.state_io || pos < s->kvcache_min_tokens ||
+        !rf_engine_use(&m->e, g->slot) || rf_engine_position(&m->e) != pos) {
+        return;
+    }
+    size_t n_spans = 0;
+    struct rf_kvcache_span *spans = collect_prefix_spans(g, pos, &n_spans);
+    if (n_spans > 0 && spans == nullptr) {
+        return;
+    }
+    if (s->kv_writer.running) {
+        struct rf_kvcache_blob *blob =
+            rf_kvcache_capture(s->o->cache_dir, s->o->cache_max_bytes, m->fingerprint, g->seq, pos,
+                               spans, n_spans, engine_save_cb, &m->e);
+        if (blob != nullptr) {
+            free(spans);
+            record_disk_saved_pos(g, pos);
+            kvwrite_enqueue(s, blob, g->slot, pos, true, m->fingerprint);
+            return;
+        }
+    }
+    rf_srv_kvwrite_drain(s);
     const double t0 = rf_srv_now();
     uint64_t written = 0;
     const bool ok = rf_kvcache_save(s->o->cache_dir, s->o->cache_max_bytes, m->fingerprint, g->seq,
-                                    pos, spans, k, engine_save_cb, &m->e, &written);
+                                    pos, spans, n_spans, engine_save_cb, &m->e, &written);
     free(spans);
     if (ok) {
+        record_disk_saved_pos(g, pos);
         rf_srv_say(s, "cache %u: saved checkpoint %u tokens to disk (%.1f MiB in %.2f s)", g->slot,
                    pos, (double)written / (1024.0 * 1024.0), rf_srv_now() - t0);
     } else {
@@ -194,16 +396,17 @@ static void save_prefix_to_disk(const struct generation *g, uint32_t pos)
     }
 }
 
-void rf_srv_save_model_to_disk(const struct server *s, struct model *m)
+void rf_srv_save_model_to_disk(struct server *s, struct model *m)
 {
     if (s->o->cache_dir == nullptr || !m->loaded || !m->e.state_io || m->caches == nullptr) {
         return;
     }
+    rf_srv_kvwrite_drain(s);
     for (uint32_t i = 0; i < m->n_slots; i++) {
-        save_slot_to_disk(s, m, i);
+        save_slot_to_disk(s, m, i, false);
     }
     if (m->base_slot != UINT32_MAX) {
-        save_slot_to_disk(s, m, m->base_slot);
+        save_slot_to_disk(s, m, m->base_slot, false);
     }
 }
 
@@ -217,7 +420,7 @@ struct disk_load_ctx {
 static bool disk_load_cb(void *ctx, struct rf_kvcache_io *io, uint32_t *pos_out)
 {
     const struct disk_load_ctx *lc = ctx;
-    save_slot_to_disk(lc->s, lc->m, lc->slot);
+    save_slot_to_disk(lc->s, lc->m, lc->slot, true);
     if (!rf_engine_use(&lc->m->e, lc->slot)) {
         return false;
     }
@@ -233,6 +436,7 @@ static uint32_t try_restore_from_disk(struct server *s, struct generation *g, ui
     if (s->o->cache_dir == nullptr || !m->e.state_io || g->n_prompt <= min_tokens + 1u) {
         return 0;
     }
+    kvwrite_drain_longer(s, m->fingerprint, min_tokens);
     struct rf_kvcache_span *spans =
         g->n_req_images > 0 ? malloc(g->n_req_images * sizeof *spans) : nullptr;
     if (g->n_req_images > 0 && spans == nullptr) {
@@ -252,6 +456,7 @@ static uint32_t try_restore_from_disk(struct server *s, struct generation *g, ui
     free(spans);
     if (!ok) {
         m->caches[target_slot].n = 0;
+        m->caches[target_slot].disk_saved_n = 0;
         m->caches[target_slot].n_images = 0;
         if (rf_engine_use(&m->e, target_slot)) {
             (void)rf_engine_reset(&m->e);
@@ -263,6 +468,7 @@ static uint32_t try_restore_from_disk(struct server *s, struct generation *g, ui
         g->slot = target_slot;
         m->caches[target_slot].used = ++s->clock;
         m->caches[target_slot].pinned = true;
+        m->caches[target_slot].disk_saved_n = restored;
         cache_store_prefix(&m->caches[target_slot], g, restored);
         rf_srv_say(s, "cache %u: restored %u tokens from disk in %.2f s", target_slot, restored,
                    rf_srv_now() - t0);
@@ -361,7 +567,7 @@ static uint32_t fork_of(struct generation *g, uint32_t i, int *snap_out)
     return best;
 }
 
-static uint32_t start_conversation(const struct server *s, struct generation *g, uint32_t oldest,
+static uint32_t start_conversation(struct server *s, struct generation *g, uint32_t oldest,
                                    uint32_t donor, int donor_snap, uint32_t fork_pos)
 {
     struct model *m = g->m;
@@ -372,10 +578,11 @@ static uint32_t start_conversation(const struct server *s, struct generation *g,
         return UINT32_MAX;
     }
     if (c->n > 0) {
-        save_slot_to_disk(s, m, oldest);
+        save_slot_to_disk(s, m, oldest, true);
         rf_srv_say(s, "cache %u: starts over (it held %u tokens)", oldest, c->n);
     }
     c->n = 0;
+    c->disk_saved_n = 0;
     c->n_images = 0;
     if (fork_pos > 0) {
         const bool cloned = donor == oldest || rf_engine_clone(&m->e, donor);
@@ -570,10 +777,14 @@ uint32_t rf_srv_cache_acquire(struct server *s, struct generation *g)
     rf_srv_say(s, "cache %u: back to its snapshot at token %u of %u", sm.best, sm.from, c->n);
     if (rf_engine_restore(&m->e, (enum rf_engine_snapshot)sm.best_snap)) {
         c->n = sm.from;
+        if (c->disk_saved_n > sm.from) {
+            c->disk_saved_n = 0;
+        }
         cache_truncate_images(c, sm.from);
         return sm.from;
     }
     c->n = 0;
+    c->disk_saved_n = 0;
     c->n_images = 0;
     return rf_engine_reset(&m->e) ? 0 : UINT32_MAX;
 }
@@ -723,30 +934,37 @@ bool rf_srv_cache_has_image_after(const struct generation *g, uint32_t from)
     return false;
 }
 
-/* Finalizes KV cache metadata for g->slot (saving to NVMe if eligible) and unpins the slot. */
-void rf_srv_cache_release(struct generation *g, bool ok, bool stopped)
+/* Finalizes KV cache metadata for g->slot and unpins the slot (zero disk I/O). Returns true when
+ * the slot has grown enough since its last disk checkpoint to warrant a post-response async save.
+ */
+bool rf_srv_cache_release(struct generation *g, bool ok, bool stopped)
 {
-    struct server *s = g->s;
+    const struct server *s = g->s;
     struct model *m = g->m;
     if (g->slot == UINT32_MAX || m == nullptr || m->caches == nullptr) {
-        return;
+        return false;
     }
     struct cache *c = &m->caches[g->slot];
     c->pinned = false;
     if (!rf_engine_use(&m->e, g->slot)) {
         c->n = 0;
+        c->disk_saved_n = 0;
         c->n_images = 0;
-        return;
+        return false;
     }
     const uint32_t pos = rf_engine_position(&m->e);
     if (!ok || pos > g->n_prompt + g->n_generated) {
         c->n = 0;
+        c->disk_saved_n = 0;
         c->n_images = 0;
-        return;
+        return false;
     }
     cache_store_prefix(c, g, pos);
-    const uint32_t save_thresh = s->kvcache_min_tokens < 2048u ? s->kvcache_min_tokens : 2048u;
-    if (!stopped && g->n_prompt > g->n_reused && g->n_prompt - g->n_reused >= save_thresh) {
-        save_slot_to_disk(s, m, g->slot);
+    if (stopped || s->o->cache_dir == nullptr || !m->e.state_io || c->n < s->kvcache_min_tokens) {
+        return false;
     }
+    const uint32_t periodic_delta = s->kvcache_min_tokens > KVCACHE_PERIODIC_DELTA
+                                        ? s->kvcache_min_tokens
+                                        : KVCACHE_PERIODIC_DELTA;
+    return c->n >= c->disk_saved_n + periodic_delta;
 }

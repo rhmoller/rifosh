@@ -10,6 +10,7 @@
 #include "rf_nemochonk_ops.h"
 #include "rf_ops.h"
 #include "rf_quant.h"
+#include "rf_sample.h"
 #include "rf_test.h"
 #include "rf_vision_ops.h"
 
@@ -1465,9 +1466,9 @@ RF_TEST(dsa_indexer_and_sparse_attention_match_reference)
     uint16_t *d_ki = upload(k_idx, n_keys * IDX_DIM * sizeof(uint16_t));
     float *d_sc = upload(nullptr, (size_t)TOKENS * stride * sizeof(float));
     uint32_t *d_vis = upload(nullptr, (size_t)TOKENS * TOP_K * sizeof(uint32_t));
-    RF_REQUIRE(
-        RF_HIP_CHECK(rf_nemochonk_indexer_score(d_qi, d_ki, d_wi, POSITIONS, IDX_HEADS, IDX_DIM,
-                                                TOKENS, idx_scale, stride, d_sc, nullptr)));
+    RF_REQUIRE(RF_HIP_CHECK(rf_nemochonk_indexer_score(d_qi, d_ki, nullptr, d_wi, POSITIONS,
+                                                       IDX_HEADS, IDX_DIM, TOKENS, idx_scale,
+                                                       stride, d_sc, nullptr)));
     RF_REQUIRE(RF_HIP_CHECK(
         hipMemcpy(got_sc, d_sc, (size_t)TOKENS * stride * sizeof(float), hipMemcpyDeviceToHost)));
     double worst_sc = 0.0;
@@ -1555,9 +1556,9 @@ RF_TEST(dsa_indexer_and_sparse_attention_match_reference)
     RF_CHECK(worst_error(got_attn, want_attn, q_n, 1e-1) < 1e-5);
 
     /* Bad arguments rejected cleanly. */
-    RF_CHECK(rf_nemochonk_indexer_score(d_qi, d_ki, d_wi, 0, IDX_HEADS, IDX_DIM, 1, idx_scale,
-                                        stride, d_sc, nullptr) == hipErrorInvalidValue);
-    RF_CHECK(rf_nemochonk_indexer_score_prefill(d_qi, d_ki, d_wi, 0, IDX_HEADS, IDX_DIM, 1,
+    RF_CHECK(rf_nemochonk_indexer_score(d_qi, d_ki, nullptr, d_wi, 0, IDX_HEADS, IDX_DIM, 1,
+                                        idx_scale, stride, d_sc, nullptr) == hipErrorInvalidValue);
+    RF_CHECK(rf_nemochonk_indexer_score_prefill(d_qi, d_ki, nullptr, d_wi, 0, IDX_HEADS, IDX_DIM, 1,
                                                 idx_scale, stride, d_sc,
                                                 nullptr) == hipErrorInvalidValue);
     RF_CHECK(rf_nemochonk_indexer_select(d_sc, POSITIONS, 0, 1, stride, d_vis, nullptr) ==
@@ -1630,7 +1631,7 @@ RF_TEST(dsa_prefill_wmma_and_select_fallback_match_reference)
     uint16_t *d_ki = upload(k_idx, n_keys * IDX_DIM * sizeof(uint16_t));
     float *d_sc = upload(nullptr, (size_t)TOKENS * stride * sizeof(float));
     uint32_t *d_vis = upload(nullptr, (size_t)TOKENS * TOP_K * sizeof(uint32_t));
-    RF_REQUIRE(RF_HIP_CHECK(rf_nemochonk_indexer_score_prefill(d_qi, d_ki, d_wi, POSITIONS,
+    RF_REQUIRE(RF_HIP_CHECK(rf_nemochonk_indexer_score_prefill(d_qi, d_ki, nullptr, d_wi, POSITIONS,
                                                                IDX_HEADS, IDX_DIM, TOKENS,
                                                                idx_scale, stride, d_sc, nullptr)));
     RF_REQUIRE(RF_HIP_CHECK(
@@ -2690,16 +2691,16 @@ RF_TEST(indexer_score_tree_matches_single_token_dsa_paths_bit_for_bit)
 
     struct rf_nemochonk_tree slice_tree = sample_tree6;
     slice_tree.first = 3;
-    bool ok = RF_CHECK(RF_HIP_CHECK(rf_nemochonk_indexer_score_tree(d_q, d_keys, d_w, CTX + 1U, IH,
-                                                                    IDIM, N, &sample_tree6, scale,
-                                                                    STRIDE, d_scores, nullptr))) &&
+    bool ok = RF_CHECK(RF_HIP_CHECK(rf_nemochonk_indexer_score_tree(
+                  d_q, d_keys, nullptr, d_w, CTX + 1U, IH, IDIM, N, &sample_tree6, scale, STRIDE,
+                  d_scores, nullptr))) &&
               RF_CHECK(RF_HIP_CHECK(rf_nemochonk_indexer_select(d_scores, CTX + 1U, TOP_K, N,
                                                                 STRIDE, d_vis, nullptr))) &&
               download(got_scores, d_scores, (size_t)N * STRIDE * sizeof(float)) &&
               download(got_vis, d_vis, (size_t)N * TOP_K * sizeof(uint32_t)) &&
               RF_CHECK(RF_HIP_CHECK(rf_nemochonk_indexer_score_tree(
-                  d_q + (size_t)3 * IH * IDIM, d_keys, d_w + (size_t)3 * IH, CTX + 1U, IH, IDIM, 2,
-                  &slice_tree, scale, STRIDE, d_slice, nullptr))) &&
+                  d_q + (size_t)3 * IH * IDIM, d_keys, nullptr, d_w + (size_t)3 * IH, CTX + 1U, IH,
+                  IDIM, 2, &slice_tree, scale, STRIDE, d_slice, nullptr))) &&
               download(slice_scores, d_slice, (size_t)2 * STRIDE * sizeof(float));
 
     if (ok) {
@@ -2725,8 +2726,8 @@ RF_TEST(indexer_score_tree_matches_single_token_dsa_paths_bit_for_bit)
                                              (size_t)(CTX + len) * IDIM * sizeof(uint16_t),
                                              hipMemcpyHostToDevice))) &&
              RF_CHECK(RF_HIP_CHECK(rf_nemochonk_indexer_score(
-                 d_q + (size_t)node * IH * IDIM, d_pkeys, d_w + (size_t)node * IH, CTX + len, IH,
-                 IDIM, 1, scale, STRIDE, d_ref_scores, nullptr))) &&
+                 d_q + (size_t)node * IH * IDIM, d_pkeys, nullptr, d_w + (size_t)node * IH,
+                 CTX + len, IH, IDIM, 1, scale, STRIDE, d_ref_scores, nullptr))) &&
              RF_CHECK(RF_HIP_CHECK(rf_nemochonk_indexer_select(d_ref_scores, CTX + len, TOP_K, 1,
                                                                STRIDE, d_ref_vis, nullptr))) &&
              download(ref_scores, d_ref_scores, (size_t)STRIDE * sizeof(float)) &&
@@ -2748,11 +2749,11 @@ RF_TEST(indexer_score_tree_matches_single_token_dsa_paths_bit_for_bit)
         }
     }
 
-    expect_invalid(rf_nemochonk_indexer_score_tree(d_q, d_keys, d_w, CTX + 1U, IH, IDIM, N,
+    expect_invalid(rf_nemochonk_indexer_score_tree(d_q, d_keys, nullptr, d_w, CTX + 1U, IH, IDIM, N,
                                                    &sample_tree6, scale, CTX + N - 1U, d_scores,
                                                    nullptr));
-    expect_invalid(rf_nemochonk_indexer_score_tree(d_q, d_keys, d_w, CTX + 1U, IH, IDIM, N, nullptr,
-                                                   scale, STRIDE, d_scores, nullptr));
+    expect_invalid(rf_nemochonk_indexer_score_tree(d_q, d_keys, nullptr, d_w, CTX + 1U, IH, IDIM, N,
+                                                   nullptr, scale, STRIDE, d_scores, nullptr));
 
     release(d_ref_vis);
     release(d_vis);
@@ -2772,6 +2773,81 @@ RF_TEST(indexer_score_tree_matches_single_token_dsa_paths_bit_for_bit)
     free(keys);
     free(w);
     free(q);
+}
+
+RF_TEST(indexer_select_fast_matches_single_wg_bit_for_bit)
+{
+    require_gpu();
+    enum : uint32_t {
+        POSITIONS = 40013, /* awkward non-multiple > sel_fast_min_pos (32768) */
+        TOP_K = 2048,
+        TOKENS = 7, /* exercises T > 4 as well as odd split sizes */
+        STRIDE = POSITIONS + TOKENS,
+    };
+    const size_t total = (size_t)TOKENS * STRIDE;
+    float *sc = zalloc(total * sizeof(float));
+    uint64_t seed = 0x5E1EC7ULL;
+    fill(sc, total, seed, 5.0f);
+    /* Inject explicit ties, extreme positives, negative zeros, and -INF at token 0 and 4. */
+    for (uint32_t i = 0; i < 40; i++) {
+        sc[1000u + (size_t)i * 37u] = 4.25f;
+        sc[(size_t)4 * STRIDE + 500u + (size_t)i * 53u] = 4.25f;
+    }
+    sc[7] = -0.0f;
+    sc[19] = 0.0f;
+    sc[23] = -INFINITY;
+
+    float *d_sc = upload(sc, total * sizeof(float));
+    uint32_t *d_ref = upload(nullptr, (size_t)TOKENS * TOP_K * sizeof(uint32_t));
+    uint32_t *d_got = upload(nullptr, (size_t)TOKENS * TOP_K * sizeof(uint32_t));
+    const size_t sbytes = rf_nemochonk_indexer_select_scratch_bytes(TOKENS);
+    RF_REQUIRE(sbytes > 0);
+    void *d_scratch = upload(nullptr, sbytes);
+
+    RF_REQUIRE(RF_HIP_CHECK(
+        rf_nemochonk_indexer_select(d_sc, POSITIONS, TOP_K, TOKENS, STRIDE, d_ref, nullptr)));
+    RF_REQUIRE(RF_HIP_CHECK(rf_nemochonk_indexer_select_fast(d_sc, POSITIONS, TOP_K, TOKENS, STRIDE,
+                                                             d_scratch, d_got, nullptr)));
+    uint32_t *ref = zalloc((size_t)TOKENS * TOP_K * sizeof(uint32_t));
+    uint32_t *got = zalloc((size_t)TOKENS * TOP_K * sizeof(uint32_t));
+    RF_REQUIRE(download(ref, d_ref, (size_t)TOKENS * TOP_K * sizeof(uint32_t)));
+    RF_REQUIRE(download(got, d_got, (size_t)TOKENS * TOP_K * sizeof(uint32_t)));
+    RF_CHECK_MEM_EQ(got, ref, (size_t)TOKENS * TOP_K * sizeof(uint32_t));
+
+    /* T = 1 (MTP draft shape) exact match. */
+    RF_REQUIRE(RF_HIP_CHECK(
+        rf_nemochonk_indexer_select(d_sc, POSITIONS, TOP_K, 1, STRIDE, d_ref, nullptr)));
+    RF_REQUIRE(RF_HIP_CHECK(rf_nemochonk_indexer_select_fast(d_sc, POSITIONS, TOP_K, 1, STRIDE,
+                                                             d_scratch, d_got, nullptr)));
+    RF_REQUIRE(download(ref, d_ref, TOP_K * sizeof(uint32_t)));
+    RF_REQUIRE(download(got, d_got, TOP_K * sizeof(uint32_t)));
+    RF_CHECK_MEM_EQ(got, ref, TOP_K * sizeof(uint32_t));
+
+    /* Degenerate all-equal fallback (> select_cand_cap in top bucket) matches bit-for-bit. */
+    float *flat = zalloc(POSITIONS * sizeof(float));
+    for (uint32_t i = 0; i < POSITIONS; i++) {
+        flat[i] = 1.5f;
+    }
+    flat[999] = 3.0f;
+    flat[12345] = 2.0f;
+    float *d_flat = upload(flat, POSITIONS * sizeof(float));
+    RF_REQUIRE(RF_HIP_CHECK(
+        rf_nemochonk_indexer_select(d_flat, POSITIONS, TOP_K, 1, POSITIONS, d_ref, nullptr)));
+    RF_REQUIRE(RF_HIP_CHECK(rf_nemochonk_indexer_select_fast(d_flat, POSITIONS, TOP_K, 1, POSITIONS,
+                                                             d_scratch, d_got, nullptr)));
+    RF_REQUIRE(download(ref, d_ref, TOP_K * sizeof(uint32_t)));
+    RF_REQUIRE(download(got, d_got, TOP_K * sizeof(uint32_t)));
+    RF_CHECK_MEM_EQ(got, ref, TOP_K * sizeof(uint32_t));
+
+    release(d_flat);
+    release(d_scratch);
+    release(d_got);
+    release(d_ref);
+    release(d_sc);
+    free(flat);
+    free(got);
+    free(ref);
+    free(sc);
 }
 
 static uint8_t *random_q6_k(uint32_t rows, uint32_t k, uint64_t seed)
@@ -2832,6 +2908,55 @@ static void verify_screen_row(const float *wr, const float *gr, uint32_t rows, f
     }
 }
 
+static bool same_f32_bits(float a, float b)
+{
+    uint32_t ua = 0;
+    uint32_t ub = 0;
+    memcpy(&ua, &a, sizeof ua);
+    memcpy(&ub, &b, sizeof ub);
+    return ua == ub;
+}
+
+static bool sparse_contains_id(const struct rf_sparse_logits *sp, int32_t target)
+{
+    for (uint32_t i = 0; i < sp->count; i++) {
+        if (sp->ids[i] == target) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void verify_screen_sparse_row(const struct rf_sparse_logits *sp, const float *wrow,
+                                     uint32_t rows, float margin)
+{
+    RF_CHECK(sp->count > 0);
+    float smax = -INFINITY;
+    for (uint32_t i = 0; i < sp->count; i++) {
+        const int32_t id = sp->ids[i];
+        if (id < 0 || (uint32_t)id >= rows) {
+            RF_CHECK(id >= 0 && (uint32_t)id < rows);
+            return;
+        }
+        RF_CHECK(same_f32_bits(sp->vals[i], wrow[id]));
+        if (sp->vals[i] > smax) {
+            smax = sp->vals[i];
+        }
+    }
+    float wmax = -INFINITY;
+    for (uint32_t r = 0; r < rows; r++) {
+        if (wrow[r] > wmax) {
+            wmax = wrow[r];
+        }
+    }
+    RF_CHECK(same_f32_bits(smax, wmax));
+    for (uint32_t r = 0; r < rows; r++) {
+        if (wrow[r] >= wmax + margin) {
+            RF_CHECK(sparse_contains_id(sp, (int32_t)r));
+        }
+    }
+}
+
 static void check_screen_type(enum rf_qtype type, const uint8_t *d_w, const float *d_x)
 {
     enum : uint32_t {
@@ -2844,6 +2969,7 @@ static void check_screen_type(enum rf_qtype type, const uint8_t *d_w, const floa
     float *d_want = upload(nullptr, (size_t)RF_BATCH_MAX * ROWS * sizeof(float));
     float *got = zalloc((size_t)RF_BATCH_MAX * ROWS * sizeof(float));
     float *want = zalloc((size_t)RF_BATCH_MAX * ROWS * sizeof(float));
+    struct rf_sparse_logits *sparse = zalloc((size_t)RF_BATCH_MAX * sizeof *sparse);
 
     struct rf_nemochonk_screen screen = {0};
     bool ok = RF_CHECK(
@@ -2860,14 +2986,22 @@ static void check_screen_type(enum rf_qtype type, const uint8_t *d_w, const floa
         ok = RF_CHECK(RF_HIP_CHECK(ref_err)) && download(want, d_want, bytes);
         for (size_t mi = 0; ok && mi < sizeof margins / sizeof margins[0]; mi++) {
             const float margin = margins[mi];
+            bool fell_back = true;
             ok = RF_CHECK(RF_HIP_CHECK(rf_nemochonk_screen_head(
                      type, d_w, &screen, d_x, tokens, margin, d_scratch, d_got, nullptr))) &&
-                 download(got, d_got, bytes);
+                 download(got, d_got, bytes) &&
+                 RF_CHECK(RF_HIP_CHECK(rf_nemochonk_screen_read_sparse(
+                     d_scratch, ROWS, tokens, sparse, &fell_back, nullptr)));
             for (uint32_t t = 0; ok && t < tokens; t++) {
-                verify_screen_row(want + (size_t)t * ROWS, got + (size_t)t * ROWS, ROWS, margin);
+                const float *wrow = want + (size_t)t * ROWS;
+                verify_screen_row(wrow, got + (size_t)t * ROWS, ROWS, margin);
+                if (!fell_back) {
+                    verify_screen_sparse_row(&sparse[t], wrow, ROWS, margin);
+                }
             }
         }
     }
+    free(sparse);
 
     expect_invalid(rf_nemochonk_screen_build(RF_Q4_K, d_w, ROWS, K, d_table, &screen, nullptr));
     expect_invalid(rf_nemochonk_screen_build(type, d_w, ROWS, 2048, d_table, &screen, nullptr));
@@ -4185,4 +4319,195 @@ RF_TEST(fused_route_group_sum_norm_and_kv_store_are_bit_exact)
     release(d_pr_ref);
     release(d_rbias);
     release(d_rlog);
+}
+
+static double ref_indexer_score_i8_point(const float *q, const int8_t *k, float scale_k,
+                                         const float *w, uint32_t heads, uint32_t dim, float scale)
+{
+    double want = 0.0;
+    for (uint32_t h = 0; h < heads; h++) {
+        double dot = 0.0;
+        for (uint32_t c = 0; c < dim; c++) {
+            dot += (double)q[(size_t)h * dim + c] * ((double)k[c] * (double)scale_k);
+        }
+        if (dot > 0.0) {
+            want += dot * (double)w[h] * (double)scale;
+        }
+    }
+    return want;
+}
+
+RF_TEST(kv_store_int8_matches_f16_reference)
+{
+    require_gpu();
+    enum : uint32_t {
+        TOKENS = 7,
+        DIM = 256,
+        IDX_DIM = 128,
+    };
+    float *d_kv = random_device((size_t)TOKENS * 2 * DIM, 9340, 1.0f);
+    float *d_ik = random_device((size_t)TOKENS * IDX_DIM, 9341, 1.0f);
+    float *d_in = random_device(IDX_DIM, 9342, 1.0f);
+    float *d_ib = random_device(IDX_DIM, 9343, 0.1f);
+    uint16_t *d_k_got = upload(nullptr, (size_t)TOKENS * DIM * sizeof(uint16_t));
+    uint16_t *d_v_got = upload(nullptr, (size_t)TOKENS * DIM * sizeof(uint16_t));
+    uint16_t *d_i_ref = upload(nullptr, (size_t)TOKENS * IDX_DIM * sizeof(uint16_t));
+    int8_t *d_i8 = upload(nullptr, (size_t)TOKENS * IDX_DIM * sizeof(int8_t));
+    float *d_i8s = upload(nullptr, (size_t)TOKENS * sizeof(float));
+    uint16_t *h_f16 = zalloc((size_t)TOKENS * IDX_DIM * sizeof(uint16_t));
+    int8_t *h_i8 = zalloc((size_t)TOKENS * IDX_DIM * sizeof(int8_t));
+    float *h_i8s = zalloc((size_t)TOKENS * sizeof(float));
+
+    const struct rf_nemochonk_kv_store_args kvs_i8 = {.k = d_kv,
+                                                      .v = d_kv + DIM,
+                                                      .idx_k = d_ik,
+                                                      .idx_norm = d_in,
+                                                      .idx_bias = d_ib,
+                                                      .k_dst = d_k_got,
+                                                      .v_dst = d_v_got,
+                                                      .idx_i8_dst = d_i8,
+                                                      .idx_scale_dst = d_i8s,
+                                                      .dim = DIM,
+                                                      .idx_dim = IDX_DIM,
+                                                      .tokens = TOKENS,
+                                                      .norm_eps = 1e-5f};
+    const bool kv_ok =
+        RF_CHECK(RF_HIP_CHECK(
+            rf_layer_norm(d_ik, d_in, d_ib, TOKENS, IDX_DIM, 1e-5f, nullptr, d_i_ref, nullptr))) &&
+        RF_CHECK(RF_HIP_CHECK(rf_nemochonk_kv_store(&kvs_i8, nullptr))) &&
+        RF_CHECK(download(h_f16, d_i_ref, (size_t)TOKENS * IDX_DIM * sizeof(uint16_t))) &&
+        RF_CHECK(download(h_i8, d_i8, (size_t)TOKENS * IDX_DIM * sizeof(int8_t))) &&
+        RF_CHECK(download(h_i8s, d_i8s, (size_t)TOKENS * sizeof(float)));
+    if (kv_ok) {
+        double worst_deq = 0.0;
+        for (uint32_t t = 0; t < TOKENS; t++) {
+            RF_CHECK(h_i8s[t] >= 0.0f);
+            for (uint32_t c = 0; c < IDX_DIM; c++) {
+                const double ref_v = (double)rf_half_to_float(h_f16[(size_t)t * IDX_DIM + c]);
+                const double got_v = (double)h_i8[(size_t)t * IDX_DIM + c] * (double)h_i8s[t];
+                const double err = fabs(got_v - ref_v);
+                worst_deq = err > worst_deq ? err : worst_deq;
+            }
+        }
+        RF_CHECK(worst_deq < 0.05);
+    }
+
+    struct rf_nemochonk_kv_store_args bad_kvs = kvs_i8;
+    bad_kvs.idx_scale_dst = nullptr;
+    expect_invalid(rf_nemochonk_kv_store(&bad_kvs, nullptr));
+    bad_kvs.idx_i8_dst = nullptr;
+    expect_invalid(rf_nemochonk_kv_store(&bad_kvs, nullptr));
+
+    free(h_i8s);
+    free(h_i8);
+    free(h_f16);
+    release(d_i8s);
+    release(d_i8);
+    release(d_i_ref);
+    release(d_v_got);
+    release(d_k_got);
+    release(d_ib);
+    release(d_in);
+    release(d_ik);
+    release(d_kv);
+}
+
+RF_TEST(indexer_score_int8_matches_reference)
+{
+    require_gpu();
+    enum : uint32_t {
+        IDX_DIM = 128,
+        I8_POS = 300,
+        I8_TOK = 6,
+        I8_H = 4,
+        I8_STRIDE = I8_POS + I8_TOK + 3,
+    };
+    const size_t i8_keys_n = (size_t)I8_POS + I8_TOK;
+    float *qi8 = zalloc((size_t)I8_TOK * I8_H * IDX_DIM * sizeof(float));
+    float *wi8 = zalloc((size_t)I8_TOK * I8_H * sizeof(float));
+    int8_t *ki8 = zalloc(i8_keys_n * IDX_DIM * sizeof(int8_t));
+    float *si8 = zalloc(i8_keys_n * sizeof(float));
+    fill(qi8, (size_t)I8_TOK * I8_H * IDX_DIM, 9401, 1.0f);
+    fill(wi8, (size_t)I8_TOK * I8_H, 9402, 1.5f);
+    uint64_t i8_seed = 9403;
+    for (size_t p = 0; p < i8_keys_n; p++) {
+        si8[p] = p == 19 ? 0.0f : (0.005f + 0.02f * fabsf(random_float(&i8_seed, 1.0f)));
+        for (uint32_t c = 0; c < IDX_DIM; c++) {
+            ki8[p * IDX_DIM + c] = p == 19 ? 0 : (int8_t)lrintf(random_float(&i8_seed, 127.0f));
+        }
+    }
+    const float i8_sc = 1.0f / sqrtf((float)(I8_H * IDX_DIM));
+    float *d_qi8 = upload(qi8, (size_t)I8_TOK * I8_H * IDX_DIM * sizeof(float));
+    float *d_wi8 = upload(wi8, (size_t)I8_TOK * I8_H * sizeof(float));
+    int8_t *d_ki8 = upload(ki8, i8_keys_n * IDX_DIM * sizeof(int8_t));
+    float *d_si8 = upload(si8, i8_keys_n * sizeof(float));
+    float *d_sc_dec = upload(nullptr, (size_t)I8_TOK * I8_STRIDE * sizeof(float));
+    float *d_sc_pre = upload(nullptr, (size_t)I8_TOK * I8_STRIDE * sizeof(float));
+    float *d_sc_tree = upload(nullptr, (size_t)I8_TOK * I8_STRIDE * sizeof(float));
+    float *d_sc_t1 = upload(nullptr, (size_t)I8_STRIDE * sizeof(float));
+    float *h_dec = zalloc((size_t)I8_TOK * I8_STRIDE * sizeof(float));
+    float *h_pre = zalloc((size_t)I8_TOK * I8_STRIDE * sizeof(float));
+    float *h_tree = zalloc((size_t)I8_TOK * I8_STRIDE * sizeof(float));
+    float *h_t1 = zalloc((size_t)I8_STRIDE * sizeof(float));
+
+    const bool sc_ok =
+        RF_CHECK(RF_HIP_CHECK(rf_nemochonk_indexer_score(d_qi8, d_ki8, d_si8, d_wi8, I8_POS, I8_H,
+                                                         IDX_DIM, I8_TOK, i8_sc, I8_STRIDE,
+                                                         d_sc_dec, nullptr))) &&
+        RF_CHECK(RF_HIP_CHECK(rf_nemochonk_indexer_score_prefill(d_qi8, d_ki8, d_si8, d_wi8, I8_POS,
+                                                                 I8_H, IDX_DIM, I8_TOK, i8_sc,
+                                                                 I8_STRIDE, d_sc_pre, nullptr))) &&
+        RF_CHECK(RF_HIP_CHECK(rf_nemochonk_indexer_score_tree(
+            d_qi8, d_ki8, d_si8, d_wi8, I8_POS, I8_H, IDX_DIM, I8_TOK, &sample_tree6, i8_sc,
+            I8_STRIDE, d_sc_tree, nullptr))) &&
+        RF_CHECK(RF_HIP_CHECK(rf_nemochonk_indexer_score(d_qi8, d_ki8, d_si8, d_wi8, I8_POS, I8_H,
+                                                         IDX_DIM, 1, i8_sc, I8_STRIDE, d_sc_t1,
+                                                         nullptr))) &&
+        RF_CHECK(download(h_dec, d_sc_dec, (size_t)I8_TOK * I8_STRIDE * sizeof(float))) &&
+        RF_CHECK(download(h_pre, d_sc_pre, (size_t)I8_TOK * I8_STRIDE * sizeof(float))) &&
+        RF_CHECK(download(h_tree, d_sc_tree, (size_t)I8_TOK * I8_STRIDE * sizeof(float))) &&
+        RF_CHECK(download(h_t1, d_sc_t1, (size_t)I8_STRIDE * sizeof(float)));
+    if (sc_ok) {
+        RF_CHECK_MEM_EQ(h_dec, h_t1, (size_t)I8_POS * sizeof(float));
+        RF_CHECK_MEM_EQ(h_tree, h_t1, (size_t)I8_POS * sizeof(float));
+        double worst_dec = 0.0;
+        double worst_pre = 0.0;
+        for (uint32_t t = 0; t < I8_TOK; t++) {
+            for (size_t p = 0; p < I8_STRIDE; p++) {
+                const float gd = h_dec[(size_t)t * I8_STRIDE + p];
+                const float gp = h_pre[(size_t)t * I8_STRIDE + p];
+                if (p >= (size_t)I8_POS + t) {
+                    RF_CHECK(isinf(gd) && gd < 0.0f);
+                    RF_CHECK(isinf(gp) && gp < 0.0f);
+                    continue;
+                }
+                const double want = ref_indexer_score_i8_point(
+                    qi8 + (size_t)t * I8_H * IDX_DIM, ki8 + p * IDX_DIM, si8[p],
+                    wi8 + (size_t)t * I8_H, I8_H, IDX_DIM, i8_sc);
+                const double ed = fabs((double)gd - want);
+                const double ep = fabs((double)gp - want);
+                worst_dec = fmax(worst_dec, ed);
+                worst_pre = fmax(worst_pre, ep);
+            }
+        }
+        RF_CHECK(worst_dec < 1e-4);
+        RF_CHECK(worst_pre < 5e-3);
+    }
+
+    free(h_t1);
+    free(h_tree);
+    free(h_pre);
+    free(h_dec);
+    release(d_sc_t1);
+    release(d_sc_tree);
+    release(d_sc_pre);
+    release(d_sc_dec);
+    release(d_si8);
+    release(d_ki8);
+    release(d_wi8);
+    release(d_qi8);
+    free(si8);
+    free(ki8);
+    free(wi8);
+    free(qi8);
 }

@@ -17,6 +17,7 @@
 #include "rf_nemochonk_ops.h"
 #include "rf_nemochonk_spec.h"
 #include "rf_nemochonk_vision.h"
+#include "rf_sample.h"
 #include "rf_spec.h"
 #include "rf_tokenizer.h"
 
@@ -213,6 +214,11 @@ static void set_screen_margin(void *impl, float margin)
     rf_nemochonk_forward_set_screen_margin(of(impl)->f, margin);
 }
 
+static void set_sparse_logits(void *impl, struct rf_sparse_logits *out)
+{
+    rf_nemochonk_forward_set_sparse_logits(of(impl)->f, out);
+}
+
 static bool encode_image(void *impl, const struct rf_image_rgb *img, rf_encode_progress_fn progress,
                          void *ctx, struct rf_vision_image *out, bool *cancelled)
 {
@@ -270,4 +276,5 @@ const struct rf_engine_model rf_engine_nemochonk = {
     .save_state = save_state,
     .load_state = load_state,
     .set_screen_margin = set_screen_margin,
+    .set_sparse_logits = set_sparse_logits,
 };

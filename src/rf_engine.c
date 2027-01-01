@@ -392,6 +392,13 @@ void rf_engine_set_screen_margin(struct rf_engine *e, float margin)
     }
 }
 
+void rf_engine_set_sparse_logits(struct rf_engine *e, struct rf_sparse_logits *out)
+{
+    if (e->model->set_sparse_logits != nullptr) {
+        e->model->set_sparse_logits(e->impl, out);
+    }
+}
+
 static float screen_margin_for(const struct rf_spec_sampler *sampler)
 {
     if (sampler == nullptr || sampler->constrained) {

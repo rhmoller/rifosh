@@ -173,6 +173,14 @@ struct rf_nemochonk_batch_slot {
  */
 void rf_nemochonk_forward_set_screen_margin(struct rf_nemochonk_forward *f, float margin);
 
+/*
+ * Sets an optional host buffer of RF_NEMOCHONK_BATCH_MAX sparse-logit rows populated by the
+ * RaBitQ LM-head screen on screened sampled passes (avoiding full-vocab D2H copies). Null
+ * disables sparse output; when a pass falls back to dense logits, count is set to 0.
+ */
+void rf_nemochonk_forward_set_sparse_logits(struct rf_nemochonk_forward *f,
+                                            struct rf_sparse_logits *out);
+
 /* The position the next token takes. */
 [[nodiscard]] uint32_t rf_nemochonk_forward_position(const struct rf_nemochonk_forward *f);
 

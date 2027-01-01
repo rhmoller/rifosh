@@ -1396,6 +1396,7 @@ static void unload_model(struct server *s, struct model *m)
     free(m->caches);
     free(m->seq);
     free(m->logits);
+    free(m->sparse_logits);
     rf_vocab_index_free(&m->vocab_index);
     if (m->loaded || m->e.model != nullptr) {
         rf_engine_close(&m->e);
@@ -1404,6 +1405,8 @@ static void unload_model(struct server *s, struct model *m)
     m->caches = nullptr;
     m->seq = nullptr;
     m->logits = nullptr;
+    m->sparse_logits = nullptr;
+    m->logits_rows = 0;
     m->loaded = false;
     if (s->m == m) {
         s->m = nullptr;
@@ -1528,8 +1531,11 @@ static bool load_model(struct server *s, struct model *m)
         rows = m->e.batch_max;
     }
     m->logits = malloc(rows * m->e.vocab * sizeof *m->logits);
+    m->sparse_logits = calloc(rows, sizeof *m->sparse_logits);
+    m->logits_rows = rows;
     if (m->caches == nullptr || m->cache_tokens == nullptr || m->seq == nullptr ||
-        m->logits == nullptr || !rf_vocab_index_init(&m->vocab_index, &m->e.tokenizer)) {
+        m->logits == nullptr || m->sparse_logits == nullptr ||
+        !rf_vocab_index_init(&m->vocab_index, &m->e.tokenizer)) {
         rf_srv_say(s, "rifosh: %s: out of memory", m->id);
         unload_model(s, m);
         return false;
@@ -2053,6 +2059,7 @@ int rf_serve(const struct rf_serve_options *o)
     s.conns = conns;
     s.listener = fd;
     rf_srv_metrics_start(&s);
+    rf_srv_kvwrite_start(&s);
     while (!g_stopping) {
         serve_round(&s, conns, fd);
     }
@@ -2066,6 +2073,7 @@ int rf_serve(const struct rf_serve_options *o)
     rf_srv_say(&s, "rifosh: stopping");
     (void)close(fd);
     stop(&s);
+    rf_srv_kvwrite_stop(&s);
     return EXIT_SUCCESS;
 }
 

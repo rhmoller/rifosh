@@ -113,6 +113,8 @@ struct rf_engine_model {
     bool (*load_state)(void *impl, struct rf_kvcache_io *io, uint32_t *pos_out);
     /* Optional LM-head logit screening margin (finite <= 0 for min-p-only sampling; NaN off). */
     void (*set_screen_margin)(void *impl, float margin);
+    /* Optional sparse survivor output buffer [max(sample_rows, batch_max)] for screened passes. */
+    void (*set_sparse_logits)(void *impl, struct rf_sparse_logits *out);
     /* Optional multi-sequence batched step (sum(slots[i].n) <= batch_max). */
     bool (*step_batch)(void *impl, const struct rf_batch_slot *slots, uint32_t n_slots);
 };

@@ -244,6 +244,10 @@ void rf_engine_set_lookup_history(struct rf_engine *e, const int32_t *tokens, si
  * screen. */
 void rf_engine_set_screen_margin(struct rf_engine *e, float margin);
 
+/* Sets an optional host buffer of sparse survivor logits (at least max(sample_rows, batch_max)
+ * entries) populated on screened sampled passes instead of copying full-vocab dense logits. */
+void rf_engine_set_sparse_logits(struct rf_engine *e, struct rf_sparse_logits *out);
+
 /* Greedy generation with the drafter (e->drafter): rf_spec_run's contract. */
 [[nodiscard]] bool rf_engine_speculate(struct rf_engine *e, const int32_t *prompt, size_t n_prompt,
                                        uint32_t steps, rf_emit_fn emit, void *ctx,

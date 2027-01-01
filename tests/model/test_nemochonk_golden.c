@@ -835,8 +835,9 @@ static void check_dsa_layer_ops(const struct rf_nemochonk_model *m, const struct
                                                 d_iq + (size_t)i * idx_q, idx_q, b, nullptr));
     }
     ok = ok &&
-         RF_HIP_CHECK(rf_nemochonk_indexer_score(d_iq, d_ik16, d_iw, t0 + 1, idx_h, idx_d, tail,
-                                                 1.0f / sqrtf((float)idx_q), n, d_sc, nullptr)) &&
+         RF_HIP_CHECK(rf_nemochonk_indexer_score(d_iq, d_ik16, nullptr, d_iw, t0 + 1, idx_h, idx_d,
+                                                 tail, 1.0f / sqrtf((float)idx_q), n, d_sc,
+                                                 nullptr)) &&
          RF_HIP_CHECK(rf_nemochonk_indexer_select(d_sc, t0 + 1, top_k, tail, n, d_vis, nullptr)) &&
          RF_HIP_CHECK(rf_nemochonk_attention_sparse(
              d_q, d_k16, d_v16, d_vis, t0 + 1, top_k, RF_NEMOCHONK_HEADS, dim, tail,

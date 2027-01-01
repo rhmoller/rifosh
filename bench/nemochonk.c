@@ -86,12 +86,14 @@ struct buffers {
     float *batch_latent, *batch_up, *batch_down, *batch_router, *batch_out;
     double batch_bytes;
     uint16_t *k[MQA_LAYERS], *v[MQA_LAYERS]; /* CACHE x HEAD_DIM */
-    uint16_t *idx_k[MQA_LAYERS];             /* CACHE x IDX_DIM */
+    int8_t *idx_k[MQA_LAYERS];               /* CACHE x IDX_DIM (per-row int8) */
+    float *idx_k_scale[MQA_LAYERS];          /* CACHE (per-row f32 scale) */
     float *q;                                /* PREFILL_TOKENS x HEADS x HEAD_DIM */
     float *heads_out;                        /* as q */
     float *scratch;                          /* rf_nemochonk_attention's, a token */
     float *idx_q, *idx_w, *idx_scores; /* DSA scratch (up to PREFILL_TOKENS / DSA_BENCH_CHUNK) */
     uint32_t *idx_vis;
+    void *idx_sel_scratch;
     /* Router + MoE tail benchmarks (across 28 layers, weights cold per token) */
     float *router_w[LAYERS];         /* ROUTER_EXPERTS x HIDDEN F32 */
     uint16_t *router_bf16_w[LAYERS]; /* ROUTER_EXPERTS x HIDDEN BF16 */
@@ -174,13 +176,44 @@ static bool rand_floats(float **device, size_t n, uint64_t *state)
     return ok;
 }
 
+static bool rand_i8(int8_t **device, size_t n, uint64_t *state)
+{
+    int8_t *host = malloc(n);
+    if (host == nullptr) {
+        return false;
+    }
+    for (size_t i = 0; i < n; i++) {
+        host[i] = (int8_t)((int)(splitmix64(state) % 255U) - 127);
+    }
+    const bool ok = RF_HIP_CHECK(hipMalloc((void **)device, n)) &&
+                    RF_HIP_CHECK(hipMemcpy(*device, host, n, hipMemcpyHostToDevice));
+    free(host);
+    return ok;
+}
+
+static bool rand_pos_floats(float **device, size_t n, uint64_t *state)
+{
+    float *host = malloc(n * sizeof *host);
+    if (host == nullptr) {
+        return false;
+    }
+    for (size_t i = 0; i < n; i++) {
+        host[i] = 0.004f + 0.01f * (float)(splitmix64(state) >> 40) / (float)(1 << 24);
+    }
+    const bool ok = RF_HIP_CHECK(hipMalloc((void **)device, n * sizeof *host)) &&
+                    RF_HIP_CHECK(hipMemcpy(*device, host, n * sizeof *host, hipMemcpyHostToDevice));
+    free(host);
+    return ok;
+}
+
 static bool setup_attention(struct buffers *b, uint64_t *state)
 {
     bool ok = true;
     for (int l = 0; ok && l < MQA_LAYERS; l++) {
         ok = halves(&b->k[l], (size_t)CACHE * HEAD_DIM, state) &&
              halves(&b->v[l], (size_t)CACHE * HEAD_DIM, state) &&
-             halves(&b->idx_k[l], (size_t)CACHE * IDX_DIM, state);
+             rand_i8(&b->idx_k[l], (size_t)CACHE * IDX_DIM, state) &&
+             rand_pos_floats(&b->idx_k_scale[l], CACHE, state);
     }
     return ok && zeros(&b->q, (size_t)PREFILL_TOKENS * HEADS * HEAD_DIM) &&
            zeros(&b->heads_out, (size_t)PREFILL_TOKENS * HEADS * HEAD_DIM) &&
@@ -191,7 +224,9 @@ static bool setup_attention(struct buffers *b, uint64_t *state)
            RF_HIP_CHECK(hipMalloc((void **)&b->idx_vis,
                                   (size_t)DSA_BENCH_CHUNK * IDX_TOP_K * sizeof(uint32_t))) &&
            RF_HIP_CHECK(
-               hipMemset(b->idx_vis, 0, (size_t)DSA_BENCH_CHUNK * IDX_TOP_K * sizeof(uint32_t)));
+               hipMemset(b->idx_vis, 0, (size_t)DSA_BENCH_CHUNK * IDX_TOP_K * sizeof(uint32_t))) &&
+           RF_HIP_CHECK(
+               hipMalloc(&b->idx_sel_scratch, rf_nemochonk_indexer_select_scratch_bytes(8)));
 }
 
 static bool setup_tail(struct buffers *b, uint64_t *state)
@@ -363,10 +398,11 @@ static bool dsa_16k(const struct buffers *b, unsigned token)
     bool ok = true;
     for (int l = 0; ok && l < MQA_LAYERS; l++) {
         ok = RF_HIP_CHECK(rf_nemochonk_indexer_score(
-                 b->idx_q, b->idx_k[l], b->idx_w, DECODE_POSITIONS, IDX_HEADS, IDX_DIM, 1,
-                 0.0441941738f, DECODE_POSITIONS, b->idx_scores, nullptr)) &&
-             RF_HIP_CHECK(rf_nemochonk_indexer_select(b->idx_scores, DECODE_POSITIONS, IDX_TOP_K, 1,
-                                                      DECODE_POSITIONS, b->idx_vis, nullptr)) &&
+                 b->idx_q, b->idx_k[l], b->idx_k_scale[l], b->idx_w, DECODE_POSITIONS, IDX_HEADS,
+                 IDX_DIM, 1, 0.0441941738f, DECODE_POSITIONS, b->idx_scores, nullptr)) &&
+             RF_HIP_CHECK(rf_nemochonk_indexer_select_fast(
+                 b->idx_scores, DECODE_POSITIONS, IDX_TOP_K, 1, DECODE_POSITIONS,
+                 b->idx_sel_scratch, b->idx_vis, nullptr)) &&
              RF_HIP_CHECK(rf_nemochonk_attention_sparse(
                  b->q, b->k[l], b->v[l], b->idx_vis, DECODE_POSITIONS, IDX_TOP_K, HEADS, HEAD_DIM,
                  1, 0.0625f, b->scratch, b->heads_out, nullptr));
@@ -380,10 +416,11 @@ static bool dsa_96k_t1(const struct buffers *b, unsigned token)
     bool ok = true;
     for (int l = 0; ok && l < MQA_LAYERS; l++) {
         ok = RF_HIP_CHECK(rf_nemochonk_indexer_score(
-                 b->idx_q, b->idx_k[l], b->idx_w, LONG_POSITIONS, IDX_HEADS, IDX_DIM, 1,
-                 0.0441941738f, LONG_POSITIONS, b->idx_scores, nullptr)) &&
-             RF_HIP_CHECK(rf_nemochonk_indexer_select(b->idx_scores, LONG_POSITIONS, IDX_TOP_K, 1,
-                                                      LONG_POSITIONS, b->idx_vis, nullptr)) &&
+                 b->idx_q, b->idx_k[l], b->idx_k_scale[l], b->idx_w, LONG_POSITIONS, IDX_HEADS,
+                 IDX_DIM, 1, 0.0441941738f, LONG_POSITIONS, b->idx_scores, nullptr)) &&
+             RF_HIP_CHECK(rf_nemochonk_indexer_select_fast(b->idx_scores, LONG_POSITIONS, IDX_TOP_K,
+                                                           1, LONG_POSITIONS, b->idx_sel_scratch,
+                                                           b->idx_vis, nullptr)) &&
              RF_HIP_CHECK(rf_nemochonk_attention_sparse(
                  b->q, b->k[l], b->v[l], b->idx_vis, LONG_POSITIONS, IDX_TOP_K, HEADS, HEAD_DIM, 1,
                  0.0625f, b->scratch, b->heads_out, nullptr));
@@ -398,10 +435,11 @@ static bool dsa_96k_t4(const struct buffers *b, unsigned token)
     const size_t stride = LONG_POSITIONS + BATCH - 1;
     for (int l = 0; ok && l < MQA_LAYERS; l++) {
         ok = RF_HIP_CHECK(rf_nemochonk_indexer_score(
-                 b->idx_q, b->idx_k[l], b->idx_w, LONG_POSITIONS, IDX_HEADS, IDX_DIM, BATCH,
-                 0.0441941738f, stride, b->idx_scores, nullptr)) &&
-             RF_HIP_CHECK(rf_nemochonk_indexer_select(b->idx_scores, LONG_POSITIONS, IDX_TOP_K,
-                                                      BATCH, stride, b->idx_vis, nullptr)) &&
+                 b->idx_q, b->idx_k[l], b->idx_k_scale[l], b->idx_w, LONG_POSITIONS, IDX_HEADS,
+                 IDX_DIM, BATCH, 0.0441941738f, stride, b->idx_scores, nullptr)) &&
+             RF_HIP_CHECK(rf_nemochonk_indexer_select_fast(b->idx_scores, LONG_POSITIONS, IDX_TOP_K,
+                                                           BATCH, stride, b->idx_sel_scratch,
+                                                           b->idx_vis, nullptr)) &&
              RF_HIP_CHECK(rf_nemochonk_attention_sparse(
                  b->q, b->k[l], b->v[l], b->idx_vis, LONG_POSITIONS, IDX_TOP_K, HEADS, HEAD_DIM,
                  BATCH, 0.0625f, b->scratch, b->heads_out, nullptr));
@@ -420,7 +458,7 @@ static bool dsa_prefill_96k(const struct buffers *b, unsigned token)
             const uint32_t p0 = LONG_POSITIONS + 1 + t0;
             const size_t stride = (size_t)p0 + n - 1;
             ok = RF_HIP_CHECK(rf_nemochonk_indexer_score_prefill(
-                     b->idx_q + (size_t)t0 * IDX_HEADS * IDX_DIM, b->idx_k[l],
+                     b->idx_q + (size_t)t0 * IDX_HEADS * IDX_DIM, b->idx_k[l], b->idx_k_scale[l],
                      b->idx_w + (size_t)t0 * IDX_HEADS, p0, IDX_HEADS, IDX_DIM, n, 0.0441941738f,
                      stride, b->idx_scores, nullptr)) &&
                  RF_HIP_CHECK(rf_nemochonk_indexer_select(b->idx_scores, p0, IDX_TOP_K, n, stride,
@@ -661,14 +699,13 @@ int main(int argc, char **argv)
         (double)((size_t)LAYERS * ((size_t)EXPERT_FF * rf_qtype_row_bytes(RF_Q4_K, HIDDEN) +
                                    (size_t)HIDDEN * rf_qtype_row_bytes(RF_Q4_K, EXPERT_FF) +
                                    (size_t)HIDDEN * rf_qtype_row_bytes(RF_Q8_0, LATENT)));
+    const size_t idx_row_bytes = (size_t)IDX_DIM * sizeof(int8_t) + sizeof(float);
     const double dsa_bytes =
-        (double)((size_t)MQA_LAYERS *
-                 ((size_t)DECODE_POSITIONS * IDX_DIM + (size_t)2 * IDX_TOP_K * HEAD_DIM) *
-                 sizeof(uint16_t));
+        (double)((size_t)MQA_LAYERS * ((size_t)DECODE_POSITIONS * idx_row_bytes +
+                                       (size_t)2 * IDX_TOP_K * HEAD_DIM * sizeof(uint16_t)));
     const double dsa_96k_bytes =
-        (double)((size_t)MQA_LAYERS *
-                 ((size_t)LONG_POSITIONS * IDX_DIM + (size_t)2 * IDX_TOP_K * HEAD_DIM) *
-                 sizeof(uint16_t));
+        (double)((size_t)MQA_LAYERS * ((size_t)LONG_POSITIONS * idx_row_bytes +
+                                       (size_t)2 * IDX_TOP_K * HEAD_DIM * sizeof(uint16_t)));
     struct part parts[] = {
         {"moe_up", moe_up, (double)((size_t)LAYERS * USED * b.up_stride), 0.0, false},
         {"moe_down_sum", moe_down_sum, (double)((size_t)LAYERS * USED * b.down_stride), 0.0, false},

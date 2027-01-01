@@ -18,6 +18,7 @@
 
 #include "rf_kernels.h"
 #include "rf_ops.h"
+#include "rf_sample.h"
 
 #include <hip/hip_runtime_api.h>
 
@@ -166,7 +167,8 @@ size_t rf_nemochonk_delta_wy_scratch_bytes(uint32_t heads);
 /*
  * Fused MQA KV cache store + DSA indexer key LayerNorm: converts k and v (strided by 2 * dim)
  * to f16 in k_dst / v_dst and applies LayerNorm(idx_k, idx_norm, idx_bias, norm_eps) -> f16
- * idx_dst in a single launch. Bit-identical to separate rf_to_f16 x 2 + rf_layer_norm.
+ * idx_dst and/or per-row symmetric int8 (idx_i8_dst + idx_scale_dst) in a single launch.
+ * F16 output is bit-identical to separate rf_to_f16 x 2 + rf_layer_norm.
  */
 struct rf_nemochonk_kv_store_args {
     const float *k;
@@ -177,6 +179,8 @@ struct rf_nemochonk_kv_store_args {
     uint16_t *k_dst;
     uint16_t *v_dst;
     uint16_t *idx_dst;
+    int8_t *idx_i8_dst;
+    float *idx_scale_dst;
     uint32_t dim;
     uint32_t idx_dim;
     uint32_t tokens;
@@ -216,28 +220,30 @@ enum {
  * positions + t - 1); for each key p < positions + t,
  *   scores[t * score_stride + p] = sum_{h < heads} max(0, q[t, h] . keys[p]) * weights[t, h] *
  * scale,
- * and -INFINITY for positions + t <= p < score_stride. keys holds dim f16 values a position
- * (16-byte aligned); dim a multiple of 8 up to RF_NEMOCHONK_INDEXER_DIM_MAX; heads 1 to
- * RF_NEMOCHONK_INDEXER_HEADS_MAX.
+ * and -INFINITY for positions + t <= p < score_stride. When key_scales == nullptr, keys holds
+ * dim f16 values (uint16_t) per position; when key_scales != nullptr, keys holds dim symmetric
+ * int8_t values per position scaled by key_scales[p] >= 0. keys must be 16-byte aligned; dim a
+ * multiple of 8 up to RF_NEMOCHONK_INDEXER_DIM_MAX; heads 1 to RF_NEMOCHONK_INDEXER_HEADS_MAX.
  */
-[[nodiscard]] hipError_t rf_nemochonk_indexer_score(const float *q, const uint16_t *keys,
-                                                    const float *weights, uint32_t positions,
-                                                    uint32_t heads, uint32_t dim, uint32_t tokens,
-                                                    float scale, size_t score_stride, float *scores,
+[[nodiscard]] hipError_t rf_nemochonk_indexer_score(const float *q, const void *keys,
+                                                    const float *key_scales, const float *weights,
+                                                    uint32_t positions, uint32_t heads,
+                                                    uint32_t dim, uint32_t tokens, float scale,
+                                                    size_t score_stride, float *scores,
                                                     hipStream_t stream);
 
 /*
- * Prefill variant of rf_nemochonk_indexer_score using F16 WMMA (64 tokens x 32 keys per WG):
- * rounds q to f16 on the way into the products, accumulates in f32. Requires dim ==
+ * Prefill variant of rf_nemochonk_indexer_score using F16 WMMA (32 tokens x 32 keys per iter):
+ * rounds q to f16 on the way into the products, accumulates in f32. Supports f16 keys
+ * (key_scales == nullptr) or per-row int8 keys (key_scales != nullptr). Requires dim ==
  * RF_NEMOCHONK_INDEXER_DIM_MAX (128), heads 1..RF_NEMOCHONK_INDEXER_HEADS_MAX, keys 16-byte
  * aligned. Not batch invariant: for prefill only.
  */
-[[nodiscard]] hipError_t rf_nemochonk_indexer_score_prefill(const float *q, const uint16_t *keys,
-                                                            const float *weights,
-                                                            uint32_t positions, uint32_t heads,
-                                                            uint32_t dim, uint32_t tokens,
-                                                            float scale, size_t score_stride,
-                                                            float *scores, hipStream_t stream);
+[[nodiscard]] hipError_t
+rf_nemochonk_indexer_score_prefill(const float *q, const void *keys, const float *key_scales,
+                                   const float *weights, uint32_t positions, uint32_t heads,
+                                   uint32_t dim, uint32_t tokens, float scale, size_t score_stride,
+                                   float *scores, hipStream_t stream);
 
 /*
  * DSA top-k selection ("indexer_top_k"): for each token t (seeing n_kv = positions + t keys),
@@ -249,6 +255,18 @@ enum {
                                                      uint32_t top_k, uint32_t tokens,
                                                      size_t score_stride, uint32_t *visible,
                                                      hipStream_t stream);
+
+/*
+ * Multi-workgroup parallel variant of rf_nemochonk_indexer_select for small token counts at long
+ * context (bit-identical output and tie-breaking to rf_nemochonk_indexer_select). scratch holds
+ * at least rf_nemochonk_indexer_select_scratch_bytes(max_tokens) bytes (or null to fall back to
+ * single-workgroup selection).
+ */
+size_t rf_nemochonk_indexer_select_scratch_bytes(uint32_t max_tokens);
+[[nodiscard]] hipError_t rf_nemochonk_indexer_select_fast(const float *scores, uint32_t positions,
+                                                          uint32_t top_k, uint32_t tokens,
+                                                          size_t score_stride, void *scratch,
+                                                          uint32_t *visible, hipStream_t stream);
 
 static inline uint32_t rf_nemochonk_attention_sparse_runs(uint32_t top_k)
 {
@@ -452,10 +470,11 @@ rf_nemochonk_delta_tree(const float *mixed, const float *alpha, const float *bet
                                                      hipStream_t stream);
 
 [[nodiscard]] hipError_t
-rf_nemochonk_indexer_score_tree(const float *q, const uint16_t *keys, const float *weights,
-                                uint32_t positions, uint32_t heads, uint32_t dim, uint32_t tokens,
-                                const struct rf_nemochonk_tree *tree, float scale,
-                                size_t score_stride, float *scores, hipStream_t stream);
+rf_nemochonk_indexer_score_tree(const float *q, const void *keys, const float *key_scales,
+                                const float *weights, uint32_t positions, uint32_t heads,
+                                uint32_t dim, uint32_t tokens, const struct rf_nemochonk_tree *tree,
+                                float scale, size_t score_stride, float *scores,
+                                hipStream_t stream);
 
 /*
  * RaBitQ 1+2-bit Walsh-Hadamard rotated LM-head screen (k == 3072, Q6_K or Q8_0 weights).
@@ -486,7 +505,9 @@ static inline size_t rf_nemochonk_screen_scratch_bytes(uint32_t rows)
     const size_t header = 32768u;
     const size_t list = n * RF_BATCH_MAX * sizeof(int32_t);
     const size_t best = blocks * RF_BATCH_MAX * 2u * sizeof(int32_t);
-    return header + list + best;
+    const size_t sparse_max = RF_SPARSE_LOGITS_MAX;
+    const size_t sparse_vals = sparse_max * RF_BATCH_MAX * sizeof(float);
+    return header + list + best + sparse_vals;
 }
 
 [[nodiscard]] hipError_t rf_nemochonk_screen_build(enum rf_qtype type, const uint8_t *weights,
@@ -498,6 +519,18 @@ static inline size_t rf_nemochonk_screen_scratch_bytes(uint32_t rows)
                                                   const struct rf_nemochonk_screen *screen,
                                                   const float *x, uint32_t tokens, float margin,
                                                   void *scratch, float *logits, hipStream_t stream);
+
+/*
+ * Reads the exact surviving (id, logit) pairs produced by the preceding rf_nemochonk_screen_head
+ * call directly into host out[0..tokens) (transferring ~9 KiB instead of tokens * rows floats).
+ * Sets *fell_back = true (and zeroes out[0..tokens).count) if exact survivors exceeded
+ * RF_SPARSE_LOGITS_MAX or any token produced zero survivors, signaling the caller to copy the
+ * dense logits buffer instead.
+ */
+[[nodiscard]] hipError_t rf_nemochonk_screen_read_sparse(const void *scratch, uint32_t rows,
+                                                         uint32_t tokens,
+                                                         struct rf_sparse_logits *out,
+                                                         bool *fell_back, hipStream_t stream);
 
 /*
  * Column-major Q8_0 activation-sparse GEMV for ReLU^2 FFN down projections (dense_down and

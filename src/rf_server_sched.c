@@ -112,10 +112,47 @@ static bool rf_srv_sched_emit_token(void *ctx, int32_t token)
     return more;
 }
 
+static const struct rf_sparse_logits *sparse_for_row(const struct model *m, const float *logits)
+{
+    if (m == nullptr || m->sparse_logits == nullptr || m->logits == nullptr || logits == nullptr ||
+        m->e.vocab == 0 || logits < m->logits) {
+        return nullptr;
+    }
+    const size_t diff = (size_t)(logits - m->logits);
+    if (diff % m->e.vocab != 0) {
+        return nullptr;
+    }
+    const size_t row = diff / m->e.vocab;
+    if (row >= m->logits_rows || m->sparse_logits[row].count == 0) {
+        return nullptr;
+    }
+    return &m->sparse_logits[row];
+}
+
+static void clear_sparse_logits(struct model *m)
+{
+    if (m == nullptr || m->sparse_logits == nullptr) {
+        return;
+    }
+    for (size_t i = 0; i < m->logits_rows; i++) {
+        m->sparse_logits[i].count = 0;
+    }
+}
+
 static int32_t pick_from_logits(void *ctx, float *logits)
 {
     struct active_req *r = ctx;
     struct generation *g = &r->g;
+    if (g->constraint == nullptr) {
+        const struct rf_sparse_logits *sp = sparse_for_row(r->m, logits);
+        if (sp != nullptr) {
+            const int32_t token = rf_sample_sparse(&g->sampler, sp);
+            if (token >= 0) {
+                rf_sampler_accept(&g->sampler, token);
+            }
+            return token;
+        }
+    }
     if (!logits_finite(logits, r->m->e.vocab)) {
         return -1;
     }
@@ -131,6 +168,16 @@ static int32_t verify_draft(void *ctx, float *logits, int32_t draft, const struc
 {
     struct active_req *r = ctx;
     struct generation *g = &r->g;
+    if (g->constraint == nullptr) {
+        const struct rf_sparse_logits *sp = sparse_for_row(r->m, logits);
+        if (sp != nullptr) {
+            const int32_t token = rf_sample_verify_sparse(&g->sampler, sp, draft, q, accepted);
+            if (token >= 0) {
+                rf_sampler_accept(&g->sampler, token);
+            }
+            return token;
+        }
+    }
     if (!logits_finite(logits, r->m->e.vocab)) {
         return -1;
     }
@@ -147,6 +194,17 @@ static int32_t verify_draft_tree(void *ctx, float *logits, const int32_t *drafts
 {
     struct active_req *r = ctx;
     struct generation *g = &r->g;
+    if (g->constraint == nullptr) {
+        const struct rf_sparse_logits *sp = sparse_for_row(r->m, logits);
+        if (sp != nullptr) {
+            const int32_t token =
+                rf_sample_verify_tree_sparse(&g->sampler, sp, drafts, qs, n_drafts, accepted_index);
+            if (token >= 0) {
+                rf_sampler_accept(&g->sampler, token);
+            }
+            return token;
+        }
+    }
     if (!logits_finite(logits, r->m->e.vocab)) {
         return -1;
     }
@@ -205,14 +263,19 @@ static void finish_req_at(struct server *s, uint32_t idx)
     s->prompt_tokens_total += r->g.n_prompt;
     s->cached_tokens_total += r->g.n_reused;
     s->generated_tokens_total += r->g.n_generated;
-    rf_srv_cache_release(&r->g, r->ok, r->stopped);
-    s->m = r->m;
+    const uint32_t slot = r->g.slot;
+    struct model *m = r->m;
+    const bool want_disk_save = rf_srv_cache_release(&r->g, r->ok, r->stopped);
+    s->m = m;
     r->on_finish(r->ctx, &r->g, r->ok, r->keep_alive);
     if (c != nullptr) {
         rf_srv_conn_finish_active(c, r->keep_alive);
     }
     free_active_req(r);
     sync_activity(s);
+    if (want_disk_save && slot != UINT32_MAX) {
+        rf_srv_cache_save_slot_async(s, m, slot);
+    }
 }
 
 static void compute_snap_targets(struct active_req *r)
@@ -352,13 +415,24 @@ static void finish_prefill_first(struct active_req *r, bool greedy, int32_t argm
 {
     int32_t first_tok = argmax;
     if (!greedy) {
-        if (!logits_finite(logits, r->m->e.vocab)) {
-            r->ok = false;
-            r->phase = REQ_PHASE_DONE;
-            return;
+        const struct rf_sparse_logits *sp =
+            r->g.constraint == nullptr ? sparse_for_row(r->m, logits) : nullptr;
+        if (sp != nullptr) {
+            first_tok = rf_sample_sparse(&r->g.sampler, sp);
+            if (first_tok < 0) {
+                r->ok = false;
+                r->phase = REQ_PHASE_DONE;
+                return;
+            }
+        } else {
+            if (!logits_finite(logits, r->m->e.vocab)) {
+                r->ok = false;
+                r->phase = REQ_PHASE_DONE;
+                return;
+            }
+            rf_constraint_mask(r->g.constraint, logits);
+            first_tok = rf_sample(&r->g.sampler, logits);
         }
-        rf_constraint_mask(r->g.constraint, logits);
-        first_tok = rf_sample(&r->g.sampler, logits);
     }
     enter_decode_after_first(r, first_tok);
 }
@@ -380,23 +454,28 @@ static void step_prefill_chunk(struct active_req *r, uint32_t max_step)
     float *logits = final_prompt && !greedy ? m->logits : nullptr;
     int32_t argmax = 0;
     const float margin = final_prompt ? req_screen_margin(g) : NAN;
-    if (final_prompt && !greedy && isfinite(margin)) {
+    const bool screen_sparse = final_prompt && !greedy && isfinite(margin);
+    if (screen_sparse) {
         rf_engine_set_screen_margin(&m->e, margin);
+        rf_engine_set_sparse_logits(&m->e, m->sparse_logits);
     }
     const double t0 = rf_srv_now();
     const bool ok = rf_srv_cache_prefill_range(g, r->prefill_pos, end, logits,
                                                final_prompt && greedy ? &argmax : nullptr);
     g->prompt_seconds += rf_srv_now() - t0;
-    if (final_prompt && !greedy && isfinite(margin)) {
+    if (screen_sparse) {
         rf_engine_set_screen_margin(&m->e, NAN);
+        rf_engine_set_sparse_logits(&m->e, nullptr);
     }
     if (!ok) {
+        clear_sparse_logits(m);
         r->ok = false;
         r->phase = REQ_PHASE_DONE;
         return;
     }
     r->prefill_pos = end;
     if (!save_pending_snaps_at_pos(r)) {
+        clear_sparse_logits(m);
         r->ok = false;
         r->phase = REQ_PHASE_DONE;
         return;
@@ -409,6 +488,7 @@ static void step_prefill_chunk(struct active_req *r, uint32_t max_step)
     if (final_prompt) {
         finish_prefill_first(r, greedy, argmax, logits);
     }
+    clear_sparse_logits(m);
 }
 
 static void step_decode_single(struct active_req *r)
@@ -425,14 +505,18 @@ static void step_decode_single(struct active_req *r)
     }
     const bool greedy = req_is_greedy(g);
     const float margin = req_screen_margin(g);
-    if (!greedy && isfinite(margin)) {
+    const bool screen_sparse = !greedy && isfinite(margin);
+    if (screen_sparse) {
         rf_engine_set_screen_margin(&m->e, margin);
+        rf_engine_set_sparse_logits(&m->e, m->sparse_logits);
     }
     if (r->stepper != nullptr) {
         bool done = false;
         const bool ok = rf_spec_stepper_round(r->stepper, &done);
-        if (!greedy && isfinite(margin)) {
+        if (screen_sparse) {
             rf_engine_set_screen_margin(&m->e, NAN);
+            rf_engine_set_sparse_logits(&m->e, nullptr);
+            clear_sparse_logits(m);
         }
         if (!ok) {
             r->ok = false;
@@ -445,15 +529,18 @@ static void step_decode_single(struct active_req *r)
     int32_t next = 0;
     float *logits = greedy ? nullptr : m->logits;
     const bool ok = rf_engine_step(&m->e, r->next_tok, logits, greedy ? &next : nullptr);
-    if (!greedy && isfinite(margin)) {
+    if (screen_sparse) {
         rf_engine_set_screen_margin(&m->e, NAN);
+        rf_engine_set_sparse_logits(&m->e, nullptr);
     }
     if (!ok) {
+        clear_sparse_logits(m);
         r->ok = false;
         r->phase = REQ_PHASE_DONE;
         return;
     }
     const int32_t tok = greedy ? next : pick_from_logits(r, logits);
+    clear_sparse_logits(m);
     if (tok < 0 || (uint32_t)tok >= m->e.vocab) {
         r->ok = false;
         r->phase = REQ_PHASE_DONE;
@@ -592,12 +679,15 @@ static void step_decode_batch(struct server *s, struct active_req **ready, uint3
     }
     if (scr.any_host_logits && scr.screen_ok) {
         rf_engine_set_screen_margin(&m->e, scr.margin);
+        rf_engine_set_sparse_logits(&m->e, m->sparse_logits);
     }
     const bool ok = rf_engine_step_batch(&m->e, slots, count);
     if (scr.any_host_logits && scr.screen_ok) {
         rf_engine_set_screen_margin(&m->e, NAN);
+        rf_engine_set_sparse_logits(&m->e, nullptr);
     }
     if (!ok) {
+        clear_sparse_logits(m);
         for (uint32_t b = 0; b < count; b++) {
             ready[b]->ok = false;
             ready[b]->phase = REQ_PHASE_DONE;
@@ -607,6 +697,7 @@ static void step_decode_batch(struct server *s, struct active_req **ready, uint3
     for (uint32_t b = 0; b < count; b++) {
         commit_batch_slot(m, ready[b], &slots[b]);
     }
+    clear_sparse_logits(m);
     (void)s;
 }
 
@@ -653,7 +744,7 @@ void rf_srv_sched_submit(struct server *s, struct active_req *req)
     }
     if (reused == UINT32_MAX) {
         req->ok = false;
-        rf_srv_cache_release(g, false, false);
+        (void)rf_srv_cache_release(g, false, false);
         s->m = m;
         req->on_finish(req->ctx, g, false, req->keep_alive);
         if (req->c != nullptr) {
