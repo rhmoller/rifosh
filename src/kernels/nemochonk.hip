@@ -616,58 +616,6 @@ __global__ void __launch_bounds__(dp_threads)
     }
 }
 
-// Tree delta rule for up to RF_BATCH_MAX nodes in topological order: reloads s from
-// state.from + 1 + parent[t] only when branching (parent[t] != t - 1), keeping identical register
-// usage to delta_kernel<true> and bit-identical states along every root-to-leaf path.
-__global__ void __launch_bounds__(delta_threads)
-    delta_tree_kernel(const float *mixed, const float *alpha, const float *beta, size_t gate_token,
-                      const float *dt_bias, const float *a, uint32_t heads, uint32_t tokens,
-                      rf_ring state, rf_nemochonk_tree tree, float *out)
-{
-    __shared__ delta_lds lds;
-    const unsigned h = blockIdx.x;
-    const unsigned p = threadIdx.x / wave;
-    const unsigned j = blockIdx.y * wave + threadIdx.x % wave;
-    const size_t column = static_cast<size_t>(h) * delta_dim * delta_value +
-                          static_cast<size_t>(p) * delta_rows * delta_value + j;
-    float s[delta_rows];
-    const float *from = ring_at(state, state.from, column);
-#pragma unroll
-    for (unsigned r = 0; r < delta_rows; r++) {
-        s[r] = from[static_cast<size_t>(r) * delta_value];
-    }
-    const size_t mixed_token =
-        static_cast<size_t>(heads) * (delta_dim * (1 + delta_steps) + delta_steps * delta_value);
-    const size_t out_token = static_cast<size_t>(heads) * delta_value;
-    delta_in next = delta_load(mixed, alpha, beta, heads, h, j);
-    int8_t prev_node = -1;
-    for (uint32_t t = 0; t < tokens; t++) {
-        const delta_in in = next;
-        delta_normalize(in.v, lds);
-        if (t + 1 < tokens) {
-            next = delta_load(mixed + (t + 1) * mixed_token, alpha + (t + 1) * gate_token,
-                              beta + (t + 1) * gate_token, heads, h, j);
-            __atomic_signal_fence(__ATOMIC_SEQ_CST);
-        }
-        const int8_t par = tree.parent[t];
-        if (par != prev_node) {
-            const float *src = ring_at(
-                state, par < 0 ? state.from : state.from + 1U + static_cast<uint32_t>(par), column);
-#pragma unroll
-            for (unsigned r = 0; r < delta_rows; r++) {
-                s[r] = src[static_cast<size_t>(r) * delta_value];
-            }
-        }
-        delta_token(in, dt_bias, a, j, s, out + t * out_token, lds);
-        float *kept = ring_at(state, state.from + 1U + t, column);
-#pragma unroll
-        for (unsigned r = 0; r < delta_rows; r++) {
-            kept[static_cast<size_t>(r) * delta_value] = s[r];
-        }
-        prev_node = static_cast<int8_t>(t);
-    }
-}
-
 bool valid_tree(const rf_nemochonk_tree *tree, uint32_t tokens)
 {
     if (tree == nullptr || tree->first != 0 || tokens == 0 || tokens > RF_BATCH_MAX ||
@@ -1466,28 +1414,6 @@ extern "C" hipError_t rf_nemochonk_conv_tree(const float *x, const float *weight
     return hipGetLastError();
 }
 
-extern "C" hipError_t rf_nemochonk_delta_tree(const float *mixed, const float *alpha,
-                                              const float *beta, size_t gate_token,
-                                              const float *dt_bias, const float *a, uint32_t heads,
-                                              uint32_t tokens, rf_ring state,
-                                              const struct rf_nemochonk_tree *tree, float *out,
-                                              hipStream_t stream)
-{
-    if (tokens == 0) {
-        return hipSuccess;
-    }
-    if (!valid_tree(tree, tokens) || state.slots <= tokens) {
-        return hipErrorInvalidValue;
-    }
-    if (heads == 0) {
-        return hipSuccess;
-    }
-    const dim3 grid(heads, delta_value / wave);
-    delta_tree_kernel<<<grid, delta_threads, 0, stream>>>(mixed, alpha, beta, gate_token, dt_bias,
-                                                          a, heads, tokens, state, *tree, out);
-    return hipGetLastError();
-}
-
 extern "C" hipError_t rf_nemochonk_gate_norm(float *x, const float *gate, const float *weight,
                                              uint32_t heads, uint32_t dim, uint32_t tokens,
                                              float eps, hipStream_t stream)
@@ -1629,6 +1555,369 @@ extern "C" hipError_t rf_nemochonk_dual_rms_norm(const struct rf_nemochonk_dual_
         return hipSuccess;
     }
     dual_rms_norm_kernel<<<dim3(args->rows, 2U), threads, 0, stream>>>(*args, pmap);
+    return hipGetLastError();
+}
+
+namespace
+{
+
+constexpr unsigned dg_col_groups = delta_value / wave;
+constexpr unsigned dg_threads = dg_col_groups * delta_threads;
+static_assert(dg_col_groups == 2U && dg_threads == 256U);
+
+struct delta_gated_walk {
+    uint8_t order[RF_NEMOCHONK_BATCH_MAX];
+    int8_t parent[RF_BATCH_MAX];
+    bool is_tree;
+};
+
+struct delta_gated_lds {
+    float qk[1 + delta_steps][delta_dim];
+    pair_sum partial[delta_parts][1 + delta_steps];
+    float sk_sums[dg_col_groups][delta_parts][wave];
+    float o_sums[dg_col_groups][delta_parts][wave];
+    pair_sum gn_partial[dg_col_groups];
+};
+
+__device__ __forceinline__ delta_in dg_load(const float *mixed, const float *alpha,
+                                            const float *beta, uint32_t heads, unsigned h,
+                                            unsigned cg, unsigned local, unsigned j)
+{
+    const size_t head_dim = static_cast<size_t>(heads) * delta_dim;
+    const size_t values = head_dim * (1 + delta_steps);
+    delta_in in = {};
+    if (cg == 0U) {
+        in.v[0] = mixed[static_cast<size_t>(h) * delta_dim + local];
+#pragma unroll
+        for (unsigned s = 0; s < delta_steps; s++) {
+            in.v[1 + s] = mixed[head_dim * (1 + s) + static_cast<size_t>(h) * delta_dim + local];
+        }
+    }
+#pragma unroll
+    for (unsigned s = 0; s < delta_steps; s++) {
+        in.val[s] = mixed[values + (static_cast<size_t>(s) * heads + h) * delta_value + j];
+        in.beta[s] = beta[static_cast<size_t>(s) * heads + h];
+    }
+    in.alpha = alpha[h];
+    return in;
+}
+
+__device__ __forceinline__ void dg_normalize(const float (&v)[1 + delta_steps], unsigned cg,
+                                             unsigned local, unsigned p, unsigned c,
+                                             delta_gated_lds &lds)
+{
+#pragma clang fp contract(off)
+    if (cg == 0U) {
+        pair_sum sums[1 + delta_steps];
+#pragma unroll
+        for (unsigned s = 0; s < 1 + delta_steps; s++) {
+            sums[s] = add_square(pair_sum{}, v[s]);
+        }
+        wave_sum_each(sums);
+        if (c == 0U) {
+#pragma unroll
+            for (unsigned s = 0; s < 1 + delta_steps; s++) {
+                lds.partial[p][s] = sums[s];
+            }
+        }
+    }
+    __syncthreads();
+    if (cg == 0U) {
+        const float eps = 1e-6f / static_cast<float>(delta_dim);
+        const float unit = 1.0f / sqrtf(static_cast<float>(delta_dim));
+#pragma unroll
+        for (unsigned s = 0; s < 1 + delta_steps; s++) {
+            pair_sum total{};
+#pragma unroll
+            for (unsigned part = 0; part < delta_parts; part++) {
+                total = total + lds.partial[part][s];
+            }
+            const float scale = 1.0f / sqrtf(divide(total, static_cast<float>(delta_dim)) + eps);
+            lds.qk[s][local] = v[s] * scale * unit;
+        }
+    }
+    __syncthreads();
+}
+
+__device__ __forceinline__ float dg_column_sum(float partial_sum, unsigned cg, unsigned p,
+                                               unsigned c,
+                                               float (&sums)[dg_col_groups][delta_parts][wave])
+{
+#pragma clang fp contract(off)
+    sums[cg][p][c] = partial_sum;
+    __syncthreads();
+    float sum = sums[cg][0][c];
+#pragma unroll
+    for (unsigned part = 1; part < delta_parts; part++) {
+        sum += sums[cg][part][c];
+    }
+    return sum;
+}
+
+__device__ __forceinline__ void dg_token_gated(const rf_nemochonk_delta_gated_args &a,
+                                               const delta_in &in, unsigned h, unsigned cg,
+                                               unsigned p, unsigned c, unsigned j, uint32_t t,
+                                               float (&s)[delta_rows], delta_gated_lds &lds)
+{
+#pragma clang fp contract(off)
+    const float g = softplus(in.alpha + a.dt_bias[h]) * a.a[h];
+    const float decay = expf(g);
+    const bool log_tok = a.log_dst != nullptr && ((a.log_mask >> t) & 1U) != 0U;
+    float *log_t =
+        log_tok
+            ? (a.log_dst + (static_cast<size_t>(t) * a.heads + h) * RF_NEMOCHONK_DELTA_LOG_STRIDE)
+            : nullptr;
+    if (log_tok) {
+        const unsigned tid = threadIdx.x;
+        if (tid == 0U) {
+            log_t[0] = decay;
+            log_t[1] = 0.0f;
+            log_t[2] = 0.0f;
+            log_t[3] = 0.0f;
+        }
+        const float *k_flat = &lds.qk[1][0];
+        log_t[4U + tid] = k_flat[tid];
+        if (tid < delta_dim) {
+            log_t[4U + dg_threads + tid] = k_flat[dg_threads + tid];
+        }
+    }
+#pragma unroll
+    for (unsigned step = 0; step < delta_steps; step++) {
+        const float *k = lds.qk[1 + step] + static_cast<size_t>(p) * delta_rows;
+        float dot = 0.0f;
+        if (step == 0U) {
+#pragma unroll
+            for (unsigned r = 0; r < delta_rows; r++) {
+                s[r] *= decay;
+                dot = fmaf(s[r], k[r], dot);
+            }
+        } else {
+#pragma unroll
+            for (unsigned r = 0; r < delta_rows; r++) {
+                dot = fmaf(s[r], k[r], dot);
+            }
+        }
+        const float sum = dg_column_sum(dot, cg, p, c, lds.sk_sums);
+        const float d = (in.val[step] - sum) * sigmoid(in.beta[step]);
+        if (log_tok && p == 0U) {
+            log_t[4U + delta_steps * delta_dim + step * delta_value + j] = d;
+        }
+#pragma unroll
+        for (unsigned r = 0; r < delta_rows; r++) {
+            s[r] = fmaf(k[r], d, s[r]);
+        }
+    }
+    const float *q = lds.qk[0] + static_cast<size_t>(p) * delta_rows;
+    float dot = 0.0f;
+#pragma unroll
+    for (unsigned r = 0; r < delta_rows; r++) {
+        dot = fmaf(s[r], q[r], dot);
+    }
+    const float sum = dg_column_sum(dot, cg, p, c, lds.o_sums);
+    const size_t out_token = static_cast<size_t>(a.heads) * delta_value;
+    const size_t at = static_cast<size_t>(t) * out_token + static_cast<size_t>(h) * delta_value + j;
+    float y = 0.0f;
+    if (p == 0U) {
+        const float x_val = sum * (1.0f / sqrtf(static_cast<float>(delta_dim)));
+        y = x_val * silu(a.gate[at]);
+        pair_sum ps[1] = {add_square(pair_sum{}, y)};
+        wave_sum_each(ps);
+        if (c == 0U) {
+            lds.gn_partial[cg] = ps[0];
+        }
+    }
+    __syncthreads();
+    if (p == 0U) {
+        const pair_sum total = (pair_sum{} + lds.gn_partial[0]) + lds.gn_partial[1];
+        const float gn_scale =
+            1.0f / sqrtf(divide(total, static_cast<float>(delta_value)) + a.norm_eps);
+        a.out[at] = y * gn_scale * a.norm_weight[static_cast<size_t>(h) * delta_value + j];
+    }
+}
+
+__global__ void __launch_bounds__(dg_threads)
+    delta_gated_kernel(rf_nemochonk_delta_gated_args a, delta_gated_walk walk)
+{
+    __shared__ delta_gated_lds lds;
+    const unsigned h = blockIdx.x;
+    const unsigned cg = threadIdx.x / delta_threads;
+    const unsigned local = threadIdx.x % delta_threads;
+    const unsigned p = local / wave;
+    const unsigned c = local % wave;
+    const unsigned j = cg * wave + c;
+    const size_t column = static_cast<size_t>(h) * delta_dim * delta_value +
+                          static_cast<size_t>(p) * delta_rows * delta_value + j;
+    float s[delta_rows];
+    const float *from = ring_at(a.state, a.state.from, column);
+#pragma unroll
+    for (unsigned r = 0; r < delta_rows; r++) {
+        s[r] = from[static_cast<size_t>(r) * delta_value];
+    }
+    const size_t mixed_token =
+        static_cast<size_t>(a.heads) * (delta_dim * (1 + delta_steps) + delta_steps * delta_value);
+    const uint32_t t0 = walk.order[0];
+    delta_in next =
+        dg_load(a.mixed + static_cast<size_t>(t0) * mixed_token,
+                a.alpha + static_cast<size_t>(t0) * a.gate_token,
+                a.beta + static_cast<size_t>(t0) * a.gate_token, a.heads, h, cg, local, j);
+    int8_t prev_node = -1;
+    for (uint32_t step = 0; step < a.tokens; step++) {
+        const uint32_t t = walk.order[step];
+        const delta_in in = next;
+        dg_normalize(in.v, cg, local, p, c, lds);
+        if (step + 1U < a.tokens) {
+            const uint32_t nt = walk.order[step + 1U];
+            next =
+                dg_load(a.mixed + static_cast<size_t>(nt) * mixed_token,
+                        a.alpha + static_cast<size_t>(nt) * a.gate_token,
+                        a.beta + static_cast<size_t>(nt) * a.gate_token, a.heads, h, cg, local, j);
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        }
+        if (walk.is_tree) {
+            const int8_t par = walk.parent[t];
+            if (par != prev_node) {
+                const float *src =
+                    ring_at(a.state,
+                            par < 0 ? a.state.from : a.state.from + 1U + static_cast<uint32_t>(par),
+                            column);
+#pragma unroll
+                for (unsigned r = 0; r < delta_rows; r++) {
+                    s[r] = src[static_cast<size_t>(r) * delta_value];
+                }
+            }
+        }
+        dg_token_gated(a, in, h, cg, p, c, j, t, s, lds);
+        if (((a.write_state_mask >> t) & 1U) != 0U) {
+            float *kept = ring_at(a.state, a.state.from + 1U + t, column);
+#pragma unroll
+            for (unsigned r = 0; r < delta_rows; r++) {
+                kept[static_cast<size_t>(r) * delta_value] = s[r];
+            }
+        }
+        prev_node = static_cast<int8_t>(t);
+    }
+}
+
+__global__ void __launch_bounds__(delta_threads)
+    delta_replay_kernel(rf_nemochonk_delta_replay_args a)
+{
+#pragma clang fp contract(off)
+    __shared__ float k_lds[delta_steps][delta_dim];
+    const unsigned h = blockIdx.x;
+    const unsigned cg = blockIdx.y;
+    const unsigned gl = blockIdx.z;
+    const unsigned tid = threadIdx.x;
+    const unsigned p = tid / wave;
+    const unsigned j = cg * wave + tid % wave;
+    const size_t column = static_cast<size_t>(h) * delta_dim * delta_value +
+                          static_cast<size_t>(p) * delta_rows * delta_value + j;
+    const size_t layer_off = a.layer_delta_offs[gl];
+    const float *src =
+        a.state_base + static_cast<size_t>(a.from_slot) * a.slot_stride + layer_off + column;
+    float s[delta_rows];
+#pragma unroll
+    for (unsigned r = 0; r < delta_rows; r++) {
+        s[r] = src[static_cast<size_t>(r) * delta_value];
+    }
+    const float *layer_log = a.log_base + static_cast<size_t>(gl) * a.layer_log_stride;
+    for (uint32_t si = 0; si < a.n_steps; si++) {
+        const uint32_t tok = a.step_tokens[si];
+        const float *entry =
+            layer_log + (static_cast<size_t>(tok) * a.heads + h) * RF_NEMOCHONK_DELTA_LOG_STRIDE;
+        const float decay = entry[0];
+#pragma unroll
+        for (unsigned step = 0; step < delta_steps; step++) {
+            k_lds[step][tid] = entry[4U + step * delta_dim + tid];
+        }
+        const float d0 = entry[4U + delta_steps * delta_dim + j];
+        const float d1 = entry[4U + delta_steps * delta_dim + delta_value + j];
+        const float d2 = entry[4U + delta_steps * delta_dim + 2U * delta_value + j];
+        __syncthreads();
+        const float *k0 = k_lds[0] + static_cast<size_t>(p) * delta_rows;
+        const float *k1 = k_lds[1] + static_cast<size_t>(p) * delta_rows;
+        const float *k2 = k_lds[2] + static_cast<size_t>(p) * delta_rows;
+#pragma unroll
+        for (unsigned r = 0; r < delta_rows; r++) {
+            s[r] *= decay;
+            s[r] = fmaf(k0[r], d0, s[r]);
+        }
+#pragma unroll
+        for (unsigned r = 0; r < delta_rows; r++) {
+            s[r] = fmaf(k1[r], d1, s[r]);
+        }
+#pragma unroll
+        for (unsigned r = 0; r < delta_rows; r++) {
+            s[r] = fmaf(k2[r], d2, s[r]);
+        }
+        __syncthreads();
+    }
+    float *dst = a.state_base + static_cast<size_t>(a.to_slot) * a.slot_stride + layer_off + column;
+#pragma unroll
+    for (unsigned r = 0; r < delta_rows; r++) {
+        dst[static_cast<size_t>(r) * delta_value] = s[r];
+    }
+}
+
+} // namespace
+
+extern "C" hipError_t rf_nemochonk_delta_gated(const struct rf_nemochonk_delta_gated_args *args,
+                                               hipStream_t stream)
+{
+    if (args == nullptr || args->tokens > RF_NEMOCHONK_BATCH_MAX) {
+        return hipErrorInvalidValue;
+    }
+    if (args->tokens == 0U || args->heads == 0U) {
+        return hipSuccess;
+    }
+    if (args->mixed == nullptr || args->alpha == nullptr || args->beta == nullptr ||
+        args->dt_bias == nullptr || args->a == nullptr || args->gate == nullptr ||
+        args->norm_weight == nullptr || args->state.base == nullptr || args->out == nullptr ||
+        (args->log_mask != 0U && args->log_dst == nullptr)) {
+        return hipErrorInvalidValue;
+    }
+    delta_gated_walk walk = {};
+    if (args->tree != nullptr) {
+        if (!valid_tree(args->tree, args->tokens) || args->state.slots <= args->tokens) {
+            return hipErrorInvalidValue;
+        }
+        walk.is_tree = true;
+        uint32_t needed = 0U;
+        rf_nemochonk_tree_dfs_plan(args->tree, args->tokens, walk.order, &needed);
+        if ((args->write_state_mask & (needed & ~1U)) != (needed & ~1U)) {
+            return hipErrorInvalidValue;
+        }
+        for (uint32_t t = 0U; t < args->tokens; t++) {
+            walk.parent[t] = args->tree->parent[t];
+        }
+    } else {
+        for (uint32_t t = 0U; t < args->tokens; t++) {
+            walk.order[t] = static_cast<uint8_t>(t);
+        }
+    }
+    delta_gated_kernel<<<args->heads, dg_threads, 0, stream>>>(*args, walk);
+    return hipGetLastError();
+}
+
+extern "C" hipError_t rf_nemochonk_delta_replay(const struct rf_nemochonk_delta_replay_args *args,
+                                                hipStream_t stream)
+{
+    if (args == nullptr || args->n_layers > RF_NEMOCHONK_DELTA_REPLAY_LAYERS_MAX ||
+        args->n_steps > RF_NEMOCHONK_DELTA_REPLAY_STEPS_MAX) {
+        return hipErrorInvalidValue;
+    }
+    if (args->n_layers == 0U || args->n_steps == 0U || args->heads == 0U) {
+        return hipSuccess;
+    }
+    if (args->state_base == nullptr || args->log_base == nullptr) {
+        return hipErrorInvalidValue;
+    }
+    for (uint32_t s = 0U; s < args->n_steps; s++) {
+        if (args->step_tokens[s] >= RF_NEMOCHONK_DELTA_REPLAY_STEPS_MAX) {
+            return hipErrorInvalidValue;
+        }
+    }
+    const dim3 grid(args->heads, dg_col_groups, args->n_layers);
+    delta_replay_kernel<<<grid, delta_threads, 0, stream>>>(*args);
     return hipGetLastError();
 }
 

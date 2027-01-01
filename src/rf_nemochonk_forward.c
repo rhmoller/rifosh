@@ -211,6 +211,8 @@ struct sequence {
     /* the last pass, for a rewind: where it started, its tokens, and whether each token's
      * states were kept (fewer tokens than slots) and nothing ran since */
     uint32_t last_position, last_slot, last_n;
+    uint32_t delta_have_mask;
+    float *delta_log;
     int8_t last_parents[RF_BATCH_MAX];
     bool rewindable;
     bool last_is_tree;
@@ -255,6 +257,10 @@ struct rf_nemochonk_forward {
     size_t scratch_bytes;
     size_t seq_bytes;
     size_t slot_bytes;
+    size_t delta_layer_log_floats;
+    uint32_t n_gdp_layers;
+    uint32_t gdp_layer_idx[RF_NEMOCHONK_LAYERS];
+    uint32_t gdp_delta_offs[RF_NEMOCHONK_LAYERS];
     uint32_t slots;
     uint32_t h_rows_max;
     float *h_draft;   /* HIDDEN */
@@ -556,7 +562,70 @@ static bool gdp_uses_q3a(const struct rf_nemochonk_forward *f, const struct rf_n
            y->q3_q != nullptr && f->s.q3a_scratch != nullptr;
 }
 
-static void gdp(struct rf_nemochonk_forward *f, const struct rf_nemochonk_layer *y,
+static void gdp_launch_delta_gated(struct rf_nemochonk_forward *f,
+                                   const struct rf_nemochonk_layer *y, int layer,
+                                   struct sequence *q, struct layer_state *st, uint32_t off,
+                                   uint32_t nb)
+{
+    struct scratch *s = &f->s;
+    const uint32_t channels = RF_NEMOCHONK_SSM_CHANNELS;
+    uint32_t write_mask = 0U;
+    uint32_t log_mask = 0U;
+    if (f->tree != nullptr) {
+        uint8_t order[RF_BATCH_MAX] = {0};
+        uint32_t wmask = 1U;
+        rf_nemochonk_tree_dfs_plan(f->tree, nb, order, &wmask);
+        if (q->delta_log != nullptr && nb >= 5U && nb < f->slots) {
+            for (uint32_t t = 1U; t < nb; t++) {
+                if (f->tree->parent[t] == 0) {
+                    wmask |= 1U << t;
+                }
+            }
+            write_mask = wmask;
+            log_mask = ((1U << nb) - 1U) & ~wmask;
+        } else {
+            write_mask = (1U << nb) - 1U;
+        }
+    } else if (nb >= f->slots) {
+        write_mask = 1U << (nb - 1U);
+    } else if (q->delta_log != nullptr && nb >= 5U) {
+        write_mask = 3U | (1U << (nb - 1U));
+        log_mask = ((1U << nb) - 1U) & ~write_mask;
+    } else {
+        write_mask = (1U << nb) - 1U;
+    }
+    q->delta_have_mask = write_mask;
+    float *log_dst =
+        log_mask != 0U
+            ? (q->delta_log + (size_t)f->gdp_layer_idx[layer] * f->delta_layer_log_floats)
+            : nullptr;
+    const struct rf_ring delta_ring = {.base = st->delta,
+                                       .stride = f->slot_bytes / sizeof(float),
+                                       .slots = f->slots,
+                                       .from = q->slot};
+    const struct rf_nemochonk_delta_gated_args dga = {
+        .mixed = s->mixed + (size_t)off * channels,
+        .alpha = s->gates + (size_t)off * SSM_GATES,
+        .beta = s->gates + (size_t)off * SSM_GATES + SSM_ALPHA,
+        .gate_token = SSM_GATES,
+        .dt_bias = y->ssm_dt,
+        .a = y->ssm_a,
+        .gate = s->gate + (size_t)off * RF_NEMOCHONK_SSM_INNER,
+        .norm_weight = y->ssm_norm,
+        .tree = f->tree,
+        .state = delta_ring,
+        .log_dst = log_dst,
+        .out = s->inner + (size_t)off * RF_NEMOCHONK_SSM_INNER,
+        .heads = RF_NEMOCHONK_SSM_HEADS,
+        .tokens = nb,
+        .write_state_mask = write_mask,
+        .log_mask = log_mask,
+        .norm_eps = f->m->rms_eps,
+    };
+    LAUNCH(f, rf_nemochonk_delta_gated(&dga, f->stream));
+}
+
+static void gdp(struct rf_nemochonk_forward *f, const struct rf_nemochonk_layer *y, int layer,
                 struct layer_state *st, bool x_prepped)
 {
     struct scratch *s = &f->s;
@@ -604,9 +673,11 @@ static void gdp(struct rf_nemochonk_forward *f, const struct rf_nemochonk_layer 
     if (f->tree != nullptr) {
         LAUNCH(f, rf_nemochonk_conv_tree(s->qkv, y->ssm_conv, ring(f, st->conv), channels, f->n,
                                          f->tree, s->mixed, f->stream));
-        LAUNCH(f, rf_nemochonk_delta_tree(s->mixed, s->gates, s->gates + SSM_ALPHA, SSM_GATES,
-                                          y->ssm_dt, y->ssm_a, RF_NEMOCHONK_SSM_HEADS, f->n,
-                                          ring(f, st->delta), f->tree, s->inner, f->stream));
+        gdp_launch_delta_gated(f, y, layer, f->sq, st, 0, f->n);
+    } else if (f->n <= RF_NEMOCHONK_BATCH_MAX) {
+        LAUNCH(f, rf_nemochonk_conv(s->qkv, y->ssm_conv, ring(f, st->conv), channels, f->n,
+                                    s->mixed, f->stream));
+        gdp_launch_delta_gated(f, y, layer, f->sq, st, 0, f->n);
     } else {
         LAUNCH(f, rf_nemochonk_conv(s->qkv, y->ssm_conv, ring(f, st->conv), channels, f->n,
                                     s->mixed, f->stream));
@@ -621,9 +692,9 @@ static void gdp(struct rf_nemochonk_forward *f, const struct rf_nemochonk_layer 
                                          y->ssm_dt, y->ssm_a, RF_NEMOCHONK_SSM_HEADS, f->n,
                                          ring(f, st->delta), s->inner, f->stream));
         }
+        LAUNCH(f, rf_nemochonk_gate_norm(s->inner, s->gate, y->ssm_norm, RF_NEMOCHONK_SSM_HEADS,
+                                         RF_NEMOCHONK_SSM_VALUE, f->n, f->m->rms_eps, f->stream));
     }
-    LAUNCH(f, rf_nemochonk_gate_norm(s->inner, s->gate, y->ssm_norm, RF_NEMOCHONK_SSM_HEADS,
-                                     RF_NEMOCHONK_SSM_VALUE, f->n, f->m->rms_eps, f->stream));
     product(f, &y->o, s->inner, s->out);
 }
 
@@ -1669,7 +1740,7 @@ static void block(struct rf_nemochonk_forward *f, int layer)
     if (y->attention) {
         attention(f, y, layer);
     } else {
-        gdp(f, y, st, prep_q3);
+        gdp(f, y, layer, st, prep_q3);
     }
     write_streams(f, &y->hc_attn, s->out);
     if (y->ffn != RF_NEMOCHONK_FFN_NONE) {
@@ -3111,15 +3182,9 @@ static void gdp_step_batch(struct rf_nemochonk_forward *f, const struct rf_nemoc
         const uint32_t nb = slots[b].n;
         LAUNCH(f, rf_nemochonk_conv(s->qkv + (size_t)off * channels, y->ssm_conv, ring(f, st->conv),
                                     channels, nb, s->mixed + (size_t)off * channels, f->stream));
-        LAUNCH(f, rf_nemochonk_delta(
-                      s->mixed + (size_t)off * channels, s->gates + (size_t)off * SSM_GATES,
-                      s->gates + (size_t)off * SSM_GATES + SSM_ALPHA, SSM_GATES, y->ssm_dt,
-                      y->ssm_a, RF_NEMOCHONK_SSM_HEADS, nb, ring(f, st->delta),
-                      s->inner + (size_t)off * RF_NEMOCHONK_SSM_INNER, f->stream));
+        gdp_launch_delta_gated(f, y, layer, f->sq, st, off, nb);
     }
     f->sq = &f->seqs[slots[0].seq];
-    LAUNCH(f, rf_nemochonk_gate_norm(s->inner, s->gate, y->ssm_norm, RF_NEMOCHONK_SSM_HEADS,
-                                     RF_NEMOCHONK_SSM_VALUE, f->n, f->m->rms_eps, f->stream));
     product(f, &y->o, s->inner, s->out);
 }
 
@@ -3499,6 +3564,30 @@ bool rf_nemochonk_forward_batch_tree(struct rf_nemochonk_forward *f, const int32
     return ok;
 }
 
+static bool materialize_delta_target(struct rf_nemochonk_forward *f, struct sequence *q,
+                                     uint32_t base_tok, const uint8_t *steps, uint32_t n_steps,
+                                     uint32_t target_tok)
+{
+    struct rf_nemochonk_delta_replay_args ra = {
+        .state_base = q->state,
+        .log_base = q->delta_log,
+        .slot_stride = f->slot_bytes / sizeof(float),
+        .layer_log_stride = f->delta_layer_log_floats,
+        .n_layers = f->n_gdp_layers,
+        .n_steps = n_steps,
+        .heads = RF_NEMOCHONK_SSM_HEADS,
+        .from_slot = (q->last_slot + 1U + base_tok) % f->slots,
+        .to_slot = (q->last_slot + 1U + target_tok) % f->slots,
+    };
+    memcpy(ra.layer_delta_offs, f->gdp_delta_offs, f->n_gdp_layers * sizeof *ra.layer_delta_offs);
+    memcpy(ra.step_tokens, steps, n_steps * sizeof *ra.step_tokens);
+    LAUNCH(f, rf_nemochonk_delta_replay(&ra, f->stream));
+    if (q->ok) {
+        q->delta_have_mask |= 1U << target_tok;
+    }
+    return q->ok;
+}
+
 bool rf_nemochonk_forward_keep_tree(struct rf_nemochonk_forward *f, const uint32_t *path,
                                     uint32_t keep, uint32_t n)
 {
@@ -3510,6 +3599,22 @@ bool rf_nemochonk_forward_keep_tree(struct rf_nemochonk_forward *f, const uint32
     for (uint32_t i = 1; i < keep; i++) {
         if (path[i] <= path[i - 1] || path[i] >= n ||
             q->last_parents[path[i]] != (int8_t)path[i - 1]) {
+            return false;
+        }
+    }
+    const uint32_t target = path[keep - 1U];
+    if (f->n_gdp_layers > 0 && q->delta_log != nullptr &&
+        (q->delta_have_mask & (1U << target)) == 0U) {
+        uint32_t m = keep - 1U;
+        while (m > 0U && (q->delta_have_mask & (1U << path[m])) == 0U) {
+            m--;
+        }
+        uint8_t steps[RF_NEMOCHONK_DELTA_REPLAY_STEPS_MAX] = {0};
+        const uint32_t n_steps = keep - 1U - m;
+        for (uint32_t k = 0; k < n_steps; k++) {
+            steps[k] = (uint8_t)path[m + 1U + k];
+        }
+        if (!materialize_delta_target(f, q, path[m], steps, n_steps, target)) {
             return false;
         }
     }
@@ -3709,6 +3814,22 @@ bool rf_nemochonk_forward_rewind(struct rf_nemochonk_forward *f, uint32_t keep)
     struct sequence *q = f->sq;
     if (!q->ok || !q->rewindable || q->last_is_tree || keep == 0 || keep > q->last_n) {
         return false;
+    }
+    const uint32_t target = keep - 1U;
+    if (f->n_gdp_layers > 0 && q->delta_log != nullptr &&
+        (q->delta_have_mask & (1U << target)) == 0U) {
+        uint32_t base = target;
+        while (base > 0U && (q->delta_have_mask & (1U << base)) == 0U) {
+            base--;
+        }
+        uint8_t steps[RF_NEMOCHONK_DELTA_REPLAY_STEPS_MAX] = {0};
+        const uint32_t n_steps = target - base;
+        for (uint32_t k = 0; k < n_steps; k++) {
+            steps[k] = (uint8_t)(base + 1U + k);
+        }
+        if (!materialize_delta_target(f, q, base, steps, n_steps, target)) {
+            return false;
+        }
     }
     q->position = q->last_position + keep;
     q->slot = (q->last_slot + keep) % f->slots;
@@ -4221,12 +4342,19 @@ static void lay_out_sequence(struct rf_nemochonk_forward *f, struct sequence *q,
     size_t conv_at[RF_NEMOCHONK_LAYERS] = {0};
     size_t delta_at[RF_NEMOCHONK_LAYERS] = {0};
     struct carve slot = {0};
+    uint32_t n_gdp = 0;
     for (int i = 0; i < RF_NEMOCHONK_LAYERS; i++) {
         if (!f->m->layers[i].attention) {
             conv_at[i] = place(&slot, CONV_STATE * sizeof(float));
             delta_at[i] = place(&slot, DELTA_STATE * sizeof(float));
+            f->gdp_layer_idx[i] = n_gdp;
+            f->gdp_delta_offs[n_gdp] = (uint32_t)(delta_at[i] / sizeof(float));
+            n_gdp++;
         }
     }
+    f->n_gdp_layers = n_gdp;
+    f->delta_layer_log_floats =
+        (size_t)RF_NEMOCHONK_BATCH_MAX * RF_NEMOCHONK_SSM_HEADS * RF_NEMOCHONK_DELTA_LOG_STRIDE;
     f->slot_bytes = place(&slot, 0);
     q->state = take(c, f->slots * f->slot_bytes, 1);
     for (int i = 0; i < RF_NEMOCHONK_LAYERS; i++) {
@@ -4541,8 +4669,18 @@ static bool make_sequence(struct rf_nemochonk_forward *f, struct sequence *q)
         }
     }
     if (!RF_HIP_CHECK(hipMalloc(&q->device, f->seq_bytes)) ||
-        !RF_HIP_CHECK(hipMemsetAsync(q->device, 0, f->seq_bytes, f->stream)) ||
-        !RF_HIP_CHECK(hipStreamSynchronize(f->stream))) {
+        !RF_HIP_CHECK(hipMemsetAsync(q->device, 0, f->seq_bytes, f->stream))) {
+        return false;
+    }
+    if (f->slots > 1 && f->n_gdp_layers > 0) {
+        const size_t log_bytes =
+            (size_t)f->n_gdp_layers * f->delta_layer_log_floats * sizeof(float);
+        if (!RF_HIP_CHECK(hipMalloc((void **)&q->delta_log, log_bytes)) ||
+            !RF_HIP_CHECK(hipMemsetAsync(q->delta_log, 0, log_bytes, f->stream))) {
+            return false;
+        }
+    }
+    if (!RF_HIP_CHECK(hipStreamSynchronize(f->stream))) {
         return false;
     }
     struct carve c = {.base = q->device};
@@ -4633,6 +4771,9 @@ void rf_nemochonk_forward_free(struct rf_nemochonk_forward *f)
             struct sequence *q = &f->seqs[i];
             if (q->device != nullptr) {
                 (void)RF_HIP_CHECK(hipFree(q->device));
+            }
+            if (q->delta_log != nullptr) {
+                (void)RF_HIP_CHECK(hipFree(q->delta_log));
             }
             slab_release(q->prefix_kv);
             slab_release(q->kv);

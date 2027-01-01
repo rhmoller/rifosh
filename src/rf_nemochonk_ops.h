@@ -542,12 +542,6 @@ struct rf_nemochonk_tree {
                                                 const struct rf_nemochonk_tree *tree, float *out,
                                                 hipStream_t stream);
 
-[[nodiscard]] hipError_t
-rf_nemochonk_delta_tree(const float *mixed, const float *alpha, const float *beta,
-                        size_t gate_token, const float *dt_bias, const float *a, uint32_t heads,
-                        uint32_t tokens, struct rf_ring state, const struct rf_nemochonk_tree *tree,
-                        float *out, hipStream_t stream);
-
 [[nodiscard]] hipError_t rf_nemochonk_attention_tree(const float *q, const uint16_t *k,
                                                      const uint16_t *v, uint32_t positions,
                                                      uint32_t heads, uint32_t dim, uint32_t tokens,
@@ -990,6 +984,101 @@ struct rf_nemochonk_dual_norm_args {
 
 [[nodiscard]] hipError_t rf_nemochonk_dual_rms_norm(const struct rf_nemochonk_dual_norm_args *args,
                                                     hipStream_t stream);
+
+enum {
+    RF_NEMOCHONK_DELTA_LOG_STRIDE = 580, /* 4 (decay + pad) + 3*128 (k) + 3*64 (d) floats */
+    RF_NEMOCHONK_DELTA_REPLAY_LAYERS_MAX = 40,
+    RF_NEMOCHONK_DELTA_REPLAY_STEPS_MAX = 16,
+};
+
+/*
+ * Computes a DFS traversal order[0..tokens) of `tree` (valid root-0 topological tree, tokens
+ * 1..RF_BATCH_MAX) so linear chains stay in registers across consecutive steps, and sets
+ * *write_mask_out to the bitmask of nodes (always including root 0) whose state is revisited by a
+ * later branch.
+ */
+static inline void rf_nemochonk_tree_dfs_plan(const struct rf_nemochonk_tree *tree, uint32_t tokens,
+                                              uint8_t order_out[RF_BATCH_MAX],
+                                              uint32_t *write_mask_out)
+{
+    uint8_t top = 0;
+    while (top + 1U < tokens && top + 1U < RF_BATCH_MAX) {
+        top++;
+    }
+    uint8_t stack[RF_BATCH_MAX];
+    uint32_t sp = 0;
+    uint32_t n_out = 0;
+    stack[sp++] = 0;
+    while (sp > 0 && n_out < tokens) {
+        const uint8_t u = stack[--sp];
+        order_out[n_out++] = u;
+        for (uint8_t c = top; c > u; c--) {
+            if (tree->parent[c] == u) {
+                stack[sp++] = c;
+            }
+        }
+    }
+    uint32_t mask = 1U;
+    for (uint32_t s = 1; s < n_out; s++) {
+        const int par = tree->parent[order_out[s]];
+        if (par >= 0 && par != order_out[s - 1U]) {
+            mask |= 1U << par;
+        }
+    }
+    *write_mask_out = mask;
+}
+
+/*
+ * Fused single-WG-per-head GDP delta rule + gated RMSNorm (V = 64, D = 128, 3 steps, tokens
+ * 1..RF_NEMOCHONK_BATCH_MAX linear or 1..RF_BATCH_MAX tree in DFS order) with sparse state ring
+ * commits (`write_state_mask`) and compact rank-1 update logging (`log_mask` -> `log_dst`) for
+ * deferred rewind/keep_tree materialization. Bit-identical (0 ULP) to rf_nemochonk_delta /
+ * rf_nemochonk_delta_tree followed by rf_nemochonk_gate_norm.
+ */
+struct rf_nemochonk_delta_gated_args {
+    const float *mixed;
+    const float *alpha;
+    const float *beta;
+    size_t gate_token;
+    const float *dt_bias;
+    const float *a;
+    const float *gate;
+    const float *norm_weight;
+    const struct rf_nemochonk_tree *tree;
+    struct rf_ring state;
+    float *log_dst;
+    float *out;
+    uint32_t heads;
+    uint32_t tokens;
+    uint32_t write_state_mask;
+    uint32_t log_mask;
+    float norm_eps;
+};
+
+[[nodiscard]] hipError_t rf_nemochonk_delta_gated(const struct rf_nemochonk_delta_gated_args *args,
+                                                  hipStream_t stream);
+
+/*
+ * Replays `n_steps` logged rank-1 GDP updates (`step_tokens[0..n_steps)`) from `from_slot` into
+ * `to_slot` across all `n_layers` GDP blocks in a single kernel launch. Bit-identical (0 ULP) to
+ * per-token state writes in rf_nemochonk_delta / rf_nemochonk_delta_tree.
+ */
+struct rf_nemochonk_delta_replay_args {
+    float *state_base;
+    const float *log_base;
+    size_t slot_stride;
+    size_t layer_log_stride;
+    uint32_t layer_delta_offs[RF_NEMOCHONK_DELTA_REPLAY_LAYERS_MAX];
+    uint8_t step_tokens[RF_NEMOCHONK_DELTA_REPLAY_STEPS_MAX];
+    uint32_t n_layers;
+    uint32_t n_steps;
+    uint32_t heads;
+    uint32_t from_slot;
+    uint32_t to_slot;
+};
+
+[[nodiscard]] hipError_t
+rf_nemochonk_delta_replay(const struct rf_nemochonk_delta_replay_args *args, hipStream_t stream);
 
 #ifdef __cplusplus
 }

@@ -2464,6 +2464,8 @@ RF_TEST(delta_tree_matches_single_token_paths_bit_for_bit)
     };
     float *mixed = zalloc((size_t)N * MIXED * sizeof(float));
     float *gates = zalloc((size_t)N * GATES * sizeof(float));
+    float *gate = zalloc((size_t)N * H * V * sizeof(float));
+    float *nw = zalloc((size_t)H * V * sizeof(float));
     float *dt = zalloc(H * sizeof(float));
     float *a = zalloc(H * sizeof(float));
     float *init_state = zalloc(STATE * sizeof(float));
@@ -2473,14 +2475,19 @@ RF_TEST(delta_tree_matches_single_token_paths_bit_for_bit)
     float *ref_state = zalloc(STATE * sizeof(float));
     fill(mixed, (size_t)N * MIXED, 3201, 1.0f);
     fill(gates, (size_t)N * GATES, 3202, 1.5f);
+    fill(gate, (size_t)N * H * V, 3205, 1.2f);
+    fill(nw, (size_t)H * V, 3206, 1.1f);
     fill(dt, H, 3203, 0.5f);
     for (uint32_t h = 0; h < H; h++) {
         a[h] = -0.3f - 0.1f * (float)h;
     }
     fill(init_state, STATE, 3204, 0.5f);
+    const float eps = 1e-5f;
 
     float *d_mixed = upload(mixed, (size_t)N * MIXED * sizeof(float));
     float *d_gates = upload(gates, (size_t)N * GATES * sizeof(float));
+    float *d_gate = upload(gate, (size_t)N * H * V * sizeof(float));
+    float *d_nw = upload(nw, (size_t)H * V * sizeof(float));
     float *d_dt = upload(dt, H * sizeof(float));
     float *d_a = upload(a, H * sizeof(float));
     float *d_ring = upload(nullptr, (size_t)SLOTS * STATE * sizeof(float));
@@ -2489,11 +2496,26 @@ RF_TEST(delta_tree_matches_single_token_paths_bit_for_bit)
     float *d_ref_out = upload(nullptr, (size_t)H * V * sizeof(float));
 
     const struct rf_ring r = {.base = d_ring, .stride = STATE, .slots = SLOTS, .from = FROM};
+    const struct rf_nemochonk_delta_gated_args dga = {
+        .mixed = d_mixed,
+        .alpha = d_gates,
+        .beta = d_gates + H,
+        .gate_token = GATES,
+        .dt_bias = d_dt,
+        .a = d_a,
+        .gate = d_gate,
+        .norm_weight = d_nw,
+        .tree = &sample_tree6,
+        .state = r,
+        .out = d_out,
+        .heads = H,
+        .tokens = N,
+        .write_state_mask = (1U << N) - 1U,
+        .norm_eps = eps,
+    };
     bool ok = RF_CHECK(RF_HIP_CHECK(hipMemcpy(d_ring + (size_t)FROM * STATE, init_state,
                                               STATE * sizeof(float), hipMemcpyHostToDevice))) &&
-              RF_CHECK(RF_HIP_CHECK(rf_nemochonk_delta_tree(d_mixed, d_gates, d_gates + H, GATES,
-                                                            d_dt, d_a, H, N, r, &sample_tree6,
-                                                            d_out, nullptr))) &&
+              RF_CHECK(RF_HIP_CHECK(rf_nemochonk_delta_gated(&dga, nullptr))) &&
               download(got_out, d_out, (size_t)N * H * V * sizeof(float)) &&
               download(got_ring, d_ring, (size_t)SLOTS * STATE * sizeof(float));
 
@@ -2512,6 +2534,8 @@ RF_TEST(delta_tree_matches_single_token_paths_bit_for_bit)
                                    d_gates + (size_t)p * GATES + H, GATES, d_dt, d_a, H, 1,
                                    in_place(d_ref_state), d_ref_out, nullptr)));
         }
+        ok = ok && RF_CHECK(RF_HIP_CHECK(rf_nemochonk_gate_norm(
+                       d_ref_out, d_gate + (size_t)node * H * V, d_nw, H, V, 1, eps, nullptr)));
         if (ok && download(ref_out, d_ref_out, (size_t)H * V * sizeof(float)) &&
             download(ref_state, d_ref_state, STATE * sizeof(float))) {
             RF_CHECK_MEM_EQ(got_out + (size_t)node * H * V, ref_out, (size_t)H * V * sizeof(float));
@@ -2522,8 +2546,9 @@ RF_TEST(delta_tree_matches_single_token_paths_bit_for_bit)
 
     struct rf_nemochonk_tree bad = sample_tree6;
     bad.parent[0] = 0;
-    expect_invalid(rf_nemochonk_delta_tree(d_mixed, d_gates, d_gates + H, GATES, d_dt, d_a, H, N, r,
-                                           &bad, d_out, nullptr));
+    struct rf_nemochonk_delta_gated_args bad_dga = dga;
+    bad_dga.tree = &bad;
+    expect_invalid(rf_nemochonk_delta_gated(&bad_dga, nullptr));
 
     release(d_ref_out);
     release(d_ref_state);
@@ -2531,6 +2556,8 @@ RF_TEST(delta_tree_matches_single_token_paths_bit_for_bit)
     release(d_ring);
     release(d_a);
     release(d_dt);
+    release(d_nw);
+    release(d_gate);
     release(d_gates);
     release(d_mixed);
     free(ref_state);
@@ -2538,6 +2565,8 @@ RF_TEST(delta_tree_matches_single_token_paths_bit_for_bit)
     free(got_ring);
     free(got_out);
     free(init_state);
+    free(nw);
+    free(gate);
     free(a);
     free(dt);
     free(gates);
@@ -5048,4 +5077,278 @@ RF_TEST(dual_rms_norm_matches_separate_and_tree_gather)
     free(x1);
     free(w0);
     free(x0);
+}
+
+RF_TEST(delta_gated_and_replay_match_separate_bit_for_bit)
+{
+    require_gpu();
+    enum : uint32_t {
+        H = 5, /* awkward non-power-of-two head count */
+        TOKS = 7,
+        LAYERS = 2,
+        SLOTS = 9,
+        FROM_SLOT = 6,
+        GATE_TOK = H * (1U + STEPS),
+        MIXED_TOK = H * D * (1U + STEPS) + STEPS * H * V,
+        STATE = H * D * V,
+        SLOT_STRIDE = LAYERS * STATE,
+        LOG_FLOATS = 16U * H * RF_NEMOCHONK_DELTA_LOG_STRIDE,
+    };
+    const float eps = 1e-5f;
+    float *mixed = zalloc((size_t)LAYERS * TOKS * MIXED_TOK * sizeof(float));
+    float *gates = zalloc((size_t)LAYERS * TOKS * GATE_TOK * sizeof(float));
+    float *gate = zalloc((size_t)LAYERS * TOKS * H * V * sizeof(float));
+    float *dt = zalloc((size_t)LAYERS * H * sizeof(float));
+    float *a = zalloc((size_t)LAYERS * H * sizeof(float));
+    float *nw = zalloc((size_t)LAYERS * H * V * sizeof(float));
+    float *st0 = zalloc(SLOT_STRIDE * sizeof(float));
+    float *out_ref = zalloc((size_t)TOKS * H * V * sizeof(float));
+    float *out_got = zalloc((size_t)TOKS * H * V * sizeof(float));
+    float *st_ref = zalloc(SLOT_STRIDE * sizeof(float));
+    float *st_got = zalloc(SLOT_STRIDE * sizeof(float));
+
+    fill(mixed, (size_t)LAYERS * TOKS * MIXED_TOK, 20201, 1.0f);
+    fill(gates, (size_t)LAYERS * TOKS * GATE_TOK, 20202, 2.0f);
+    fill(gate, (size_t)LAYERS * TOKS * H * V, 20203, 1.5f);
+    fill(dt, (size_t)LAYERS * H, 20204, 0.5f);
+    fill(a, (size_t)LAYERS * H, 20205, 0.4f);
+    fill(nw, (size_t)LAYERS * H * V, 20206, 1.2f);
+    fill(st0, SLOT_STRIDE, 20207, 0.3f);
+    for (uint32_t i = 0; i < LAYERS * H; i++) {
+        a[i] = -fabsf(a[i]) - 0.1f;
+    }
+
+    float *d_mixed = upload(mixed, (size_t)LAYERS * TOKS * MIXED_TOK * sizeof(float));
+    float *d_gates = upload(gates, (size_t)LAYERS * TOKS * GATE_TOK * sizeof(float));
+    float *d_gate = upload(gate, (size_t)LAYERS * TOKS * H * V * sizeof(float));
+    float *d_dt = upload(dt, (size_t)LAYERS * H * sizeof(float));
+    float *d_a = upload(a, (size_t)LAYERS * H * sizeof(float));
+    float *d_nw = upload(nw, (size_t)LAYERS * H * V * sizeof(float));
+    float *d_st_ref = upload(nullptr, (size_t)SLOTS * SLOT_STRIDE * sizeof(float));
+    float *d_st_got = upload(nullptr, (size_t)SLOTS * SLOT_STRIDE * sizeof(float));
+    float *d_log = upload(nullptr, (size_t)LAYERS * LOG_FLOATS * sizeof(float));
+    float *d_out_ref = upload(nullptr, (size_t)TOKS * H * V * sizeof(float));
+    float *d_out_got = upload(nullptr, (size_t)TOKS * H * V * sizeof(float));
+
+    /* 1. Linear 7-token pass (writing only t=0 and t=6, replaying t=1..keep-1). */
+    RF_CHECK(RF_HIP_CHECK(hipMemset(d_st_ref, 0, (size_t)SLOTS * SLOT_STRIDE * sizeof(float))));
+    RF_CHECK(RF_HIP_CHECK(hipMemset(d_st_got, 0, (size_t)SLOTS * SLOT_STRIDE * sizeof(float))));
+    RF_CHECK(RF_HIP_CHECK(hipMemcpy(d_st_ref + (size_t)FROM_SLOT * SLOT_STRIDE, st0,
+                                    SLOT_STRIDE * sizeof(float), hipMemcpyHostToDevice)));
+    RF_CHECK(RF_HIP_CHECK(hipMemcpy(d_st_got + (size_t)FROM_SLOT * SLOT_STRIDE, st0,
+                                    SLOT_STRIDE * sizeof(float), hipMemcpyHostToDevice)));
+    const uint32_t lin_wmask = 1U | (1U << (TOKS - 1U));
+    const uint32_t lin_lmask = ((1U << TOKS) - 1U) & ~lin_wmask;
+    for (uint32_t ly = 0; ly < LAYERS; ly++) {
+        const struct rf_ring r_ref = {.base = d_st_ref + (size_t)ly * STATE,
+                                      .stride = SLOT_STRIDE,
+                                      .slots = SLOTS,
+                                      .from = FROM_SLOT};
+        const struct rf_ring r_got = {.base = d_st_got + (size_t)ly * STATE,
+                                      .stride = SLOT_STRIDE,
+                                      .slots = SLOTS,
+                                      .from = FROM_SLOT};
+        const float *m_ly = d_mixed + (size_t)ly * TOKS * MIXED_TOK;
+        const float *g_ly = d_gates + (size_t)ly * TOKS * GATE_TOK;
+        const float *gt_ly = d_gate + (size_t)ly * TOKS * H * V;
+        const float *dt_ly = d_dt + (size_t)ly * H;
+        const float *a_ly = d_a + (size_t)ly * H;
+        const float *nw_ly = d_nw + (size_t)ly * H * V;
+        const struct rf_nemochonk_delta_gated_args dga = {
+            .mixed = m_ly,
+            .alpha = g_ly,
+            .beta = g_ly + H,
+            .gate_token = GATE_TOK,
+            .dt_bias = dt_ly,
+            .a = a_ly,
+            .gate = gt_ly,
+            .norm_weight = nw_ly,
+            .state = r_got,
+            .log_dst = d_log + (size_t)ly * LOG_FLOATS,
+            .out = d_out_got,
+            .heads = H,
+            .tokens = TOKS,
+            .write_state_mask = lin_wmask,
+            .log_mask = lin_lmask,
+            .norm_eps = eps,
+        };
+        if (RF_CHECK(RF_HIP_CHECK(rf_nemochonk_delta(m_ly, g_ly, g_ly + H, GATE_TOK, dt_ly, a_ly, H,
+                                                     TOKS, r_ref, d_out_ref, nullptr))) &&
+            RF_CHECK(RF_HIP_CHECK(
+                rf_nemochonk_gate_norm(d_out_ref, gt_ly, nw_ly, H, V, TOKS, eps, nullptr))) &&
+            RF_CHECK(RF_HIP_CHECK(rf_nemochonk_delta_gated(&dga, nullptr))) &&
+            download(out_ref, d_out_ref, (size_t)TOKS * H * V * sizeof(float)) &&
+            download(out_got, d_out_got, (size_t)TOKS * H * V * sizeof(float))) {
+            RF_CHECK_MEM_EQ(out_got, out_ref, (size_t)TOKS * H * V * sizeof(float));
+        }
+    }
+    for (uint32_t keep = 1; keep <= TOKS; keep++) {
+        const uint32_t slot_k = (FROM_SLOT + keep) % SLOTS;
+        if (keep > 1 && keep < TOKS) {
+            struct rf_nemochonk_delta_replay_args ra = {
+                .state_base = d_st_got,
+                .log_base = d_log,
+                .slot_stride = SLOT_STRIDE,
+                .layer_log_stride = LOG_FLOATS,
+                .layer_delta_offs = {0, STATE},
+                .n_layers = LAYERS,
+                .n_steps = keep - 1U,
+                .heads = H,
+                .from_slot = (FROM_SLOT + 1U) % SLOTS,
+                .to_slot = slot_k,
+            };
+            for (uint32_t s = 0; s < ra.n_steps; s++) {
+                ra.step_tokens[s] = (uint8_t)(1U + s);
+            }
+            RF_CHECK(RF_HIP_CHECK(rf_nemochonk_delta_replay(&ra, nullptr)));
+        }
+        if (download(st_ref, d_st_ref + (size_t)slot_k * SLOT_STRIDE,
+                     SLOT_STRIDE * sizeof(float)) &&
+            download(st_got, d_st_got + (size_t)slot_k * SLOT_STRIDE,
+                     SLOT_STRIDE * sizeof(float))) {
+            RF_CHECK_MEM_EQ(st_got, st_ref, SLOT_STRIDE * sizeof(float));
+        }
+    }
+
+    /* 2. Branching BFS tree (parents = {-1, 0, 0, 1, 2, 1, 4}): DFS walk + replay along every
+     * root-to-node path matches delta_tree + gate_norm bit-for-bit. */
+    const struct rf_nemochonk_tree tree = {.parent = {-1, 0, 0, 1, 2, 1, 4}, .first = 0};
+    uint8_t dfs_ord[RF_BATCH_MAX] = {0};
+    uint32_t tree_wmask = 0U;
+    rf_nemochonk_tree_dfs_plan(&tree, TOKS, dfs_ord, &tree_wmask);
+    const uint32_t tree_lmask = ((1U << TOKS) - 1U) & ~tree_wmask;
+    RF_CHECK(RF_HIP_CHECK(hipMemset(d_st_ref, 0, (size_t)SLOTS * SLOT_STRIDE * sizeof(float))));
+    RF_CHECK(RF_HIP_CHECK(hipMemset(d_st_got, 0, (size_t)SLOTS * SLOT_STRIDE * sizeof(float))));
+    RF_CHECK(RF_HIP_CHECK(hipMemcpy(d_st_ref + (size_t)FROM_SLOT * SLOT_STRIDE, st0,
+                                    SLOT_STRIDE * sizeof(float), hipMemcpyHostToDevice)));
+    RF_CHECK(RF_HIP_CHECK(hipMemcpy(d_st_got + (size_t)FROM_SLOT * SLOT_STRIDE, st0,
+                                    SLOT_STRIDE * sizeof(float), hipMemcpyHostToDevice)));
+    for (uint32_t ly = 0; ly < LAYERS; ly++) {
+        const struct rf_ring r_ref = {.base = d_st_ref + (size_t)ly * STATE,
+                                      .stride = SLOT_STRIDE,
+                                      .slots = SLOTS,
+                                      .from = FROM_SLOT};
+        const struct rf_ring r_got = {.base = d_st_got + (size_t)ly * STATE,
+                                      .stride = SLOT_STRIDE,
+                                      .slots = SLOTS,
+                                      .from = FROM_SLOT};
+        const float *m_ly = d_mixed + (size_t)ly * TOKS * MIXED_TOK;
+        const float *g_ly = d_gates + (size_t)ly * TOKS * GATE_TOK;
+        const float *gt_ly = d_gate + (size_t)ly * TOKS * H * V;
+        const float *dt_ly = d_dt + (size_t)ly * H;
+        const float *a_ly = d_a + (size_t)ly * H;
+        const float *nw_ly = d_nw + (size_t)ly * H * V;
+        struct rf_nemochonk_delta_gated_args dga_ref = {
+            .mixed = m_ly,
+            .alpha = g_ly,
+            .beta = g_ly + H,
+            .gate_token = GATE_TOK,
+            .dt_bias = dt_ly,
+            .a = a_ly,
+            .gate = gt_ly,
+            .norm_weight = nw_ly,
+            .tree = &tree,
+            .state = r_ref,
+            .out = d_out_ref,
+            .heads = H,
+            .tokens = TOKS,
+            .write_state_mask = (1U << TOKS) - 1U,
+            .norm_eps = eps,
+        };
+        const struct rf_nemochonk_delta_gated_args dga = {
+            .mixed = m_ly,
+            .alpha = g_ly,
+            .beta = g_ly + H,
+            .gate_token = GATE_TOK,
+            .dt_bias = dt_ly,
+            .a = a_ly,
+            .gate = gt_ly,
+            .norm_weight = nw_ly,
+            .tree = &tree,
+            .state = r_got,
+            .log_dst = d_log + (size_t)ly * LOG_FLOATS,
+            .out = d_out_got,
+            .heads = H,
+            .tokens = TOKS,
+            .write_state_mask = tree_wmask,
+            .log_mask = tree_lmask,
+            .norm_eps = eps,
+        };
+        if (RF_CHECK(RF_HIP_CHECK(rf_nemochonk_delta_gated(&dga_ref, nullptr))) &&
+            RF_CHECK(RF_HIP_CHECK(rf_nemochonk_delta_gated(&dga, nullptr))) &&
+            download(out_ref, d_out_ref, (size_t)TOKS * H * V * sizeof(float)) &&
+            download(out_got, d_out_got, (size_t)TOKS * H * V * sizeof(float))) {
+            RF_CHECK_MEM_EQ(out_got, out_ref, (size_t)TOKS * H * V * sizeof(float));
+        }
+    }
+    uint32_t have = tree_wmask;
+    for (uint32_t node = 0; node < TOKS; node++) {
+        uint32_t chain[RF_BATCH_MAX] = {0};
+        uint32_t len = 0;
+        int32_t cur = (int32_t)node;
+        while (cur >= 0) {
+            chain[len++] = (uint32_t)cur;
+            cur = tree.parent[cur];
+        }
+        uint32_t path[RF_BATCH_MAX] = {0};
+        for (uint32_t i = 0; i < len; i++) {
+            path[i] = chain[len - 1U - i];
+        }
+        if ((have & (1U << node)) == 0U) {
+            uint32_t m = len - 1U;
+            while (m > 0U && (have & (1U << path[m])) == 0U) {
+                m--;
+            }
+            struct rf_nemochonk_delta_replay_args ra = {
+                .state_base = d_st_got,
+                .log_base = d_log,
+                .slot_stride = SLOT_STRIDE,
+                .layer_log_stride = LOG_FLOATS,
+                .layer_delta_offs = {0, STATE},
+                .n_layers = LAYERS,
+                .n_steps = len - 1U - m,
+                .heads = H,
+                .from_slot = (FROM_SLOT + 1U + path[m]) % SLOTS,
+                .to_slot = (FROM_SLOT + 1U + node) % SLOTS,
+            };
+            for (uint32_t s = 0; s < ra.n_steps; s++) {
+                ra.step_tokens[s] = (uint8_t)path[m + 1U + s];
+            }
+            RF_CHECK(RF_HIP_CHECK(rf_nemochonk_delta_replay(&ra, nullptr)));
+            have |= 1U << node;
+        }
+        const uint32_t slot_n = (FROM_SLOT + 1U + node) % SLOTS;
+        if (download(st_ref, d_st_ref + (size_t)slot_n * SLOT_STRIDE,
+                     SLOT_STRIDE * sizeof(float)) &&
+            download(st_got, d_st_got + (size_t)slot_n * SLOT_STRIDE,
+                     SLOT_STRIDE * sizeof(float))) {
+            RF_CHECK_MEM_EQ(st_got, st_ref, SLOT_STRIDE * sizeof(float));
+        }
+    }
+
+    expect_invalid(rf_nemochonk_delta_gated(nullptr, nullptr));
+    expect_invalid(rf_nemochonk_delta_replay(nullptr, nullptr));
+
+    release(d_out_got);
+    release(d_out_ref);
+    release(d_log);
+    release(d_st_got);
+    release(d_st_ref);
+    release(d_nw);
+    release(d_a);
+    release(d_dt);
+    release(d_gate);
+    release(d_gates);
+    release(d_mixed);
+    free(st_got);
+    free(st_ref);
+    free(out_got);
+    free(out_ref);
+    free(st0);
+    free(nw);
+    free(a);
+    free(dt);
+    free(gate);
+    free(gates);
+    free(mixed);
 }
