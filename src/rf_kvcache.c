@@ -37,14 +37,31 @@ static_assert(sizeof(struct kv_header) == 80);
 struct rf_kvcache_io {
     int fd;
     bool writing;
+    bool mem_mode;
     bool failed;
     uint64_t payload_bytes;
     uint64_t hash[2];
     uint8_t *io_buf;
     size_t io_used;
     size_t io_pos;
+    uint8_t *mem_buf;
+    size_t mem_used;
+    size_t mem_cap;
     uint8_t *staging;
     size_t staging_cap;
+};
+
+struct rf_kvcache_blob {
+    char dir[448];
+    uint64_t max_bytes;
+    uint8_t model_fp[RF_SHA256_BYTES];
+    int32_t *tokens;
+    uint32_t n_tokens;
+    struct rf_kvcache_span *spans;
+    size_t n_spans;
+    uint8_t *payload;
+    size_t payload_bytes;
+    uint64_t payload_hash[2];
 };
 
 /* Fast 128-bit streaming mix (splitmix64-inspired two-lane accumulator, >10 GB/s on CPU). */
@@ -148,8 +165,51 @@ static bool io_init(struct rf_kvcache_io *io, int fd, bool writing)
 static void io_free(struct rf_kvcache_io *io)
 {
     free(io->io_buf);
+    free(io->mem_buf);
     free(io->staging);
     *io = (struct rf_kvcache_io){.fd = -1};
+}
+
+static bool io_init_mem(struct rf_kvcache_io *io)
+{
+    *io = (struct rf_kvcache_io){.fd = -1, .writing = true, .mem_mode = true};
+    hash_init(io->hash);
+    io->staging = malloc(RF_KVCACHE_STAGING_BYTES);
+    if (io->staging == nullptr) {
+        io->failed = true;
+        return false;
+    }
+    io->staging_cap = RF_KVCACHE_STAGING_BYTES;
+    return true;
+}
+
+static bool io_mem_append(struct rf_kvcache_io *io, const void *buf, size_t n)
+{
+    if (n > SIZE_MAX - io->mem_used) {
+        io->failed = true;
+        return false;
+    }
+    const size_t need = io->mem_used + n;
+    if (need > io->mem_cap) {
+        size_t cap = io->mem_cap > 0 ? io->mem_cap : IO_BUF_BYTES;
+        while (cap < need) {
+            if (cap > SIZE_MAX / 2u) {
+                cap = need;
+                break;
+            }
+            cap *= 2u;
+        }
+        uint8_t *grown = realloc(io->mem_buf, cap);
+        if (grown == nullptr) {
+            io->failed = true;
+            return false;
+        }
+        io->mem_buf = grown;
+        io->mem_cap = cap;
+    }
+    memcpy(io->mem_buf + io->mem_used, buf, n);
+    io->mem_used += n;
+    return true;
 }
 
 bool rf_kvcache_write(struct rf_kvcache_io *io, const void *buf, size_t n)
@@ -163,6 +223,14 @@ bool rf_kvcache_write(struct rf_kvcache_io *io, const void *buf, size_t n)
     if (buf == nullptr) {
         io->failed = true;
         return false;
+    }
+    if (io->mem_mode) {
+        if (!io_mem_append(io, buf, n)) {
+            return false;
+        }
+        hash_update(io->hash, buf, n);
+        io->payload_bytes += (uint64_t)n;
+        return true;
     }
     hash_update(io->hash, buf, n);
     io->payload_bytes += (uint64_t)n;
@@ -526,6 +594,136 @@ bool rf_kvcache_save(const char *dir, uint64_t max_bytes, const uint8_t model_fp
     const uint64_t budget = max_bytes > 0 ? max_bytes : RF_KVCACHE_DEFAULT_MAX_BYTES;
     evict_to_budget(dir, budget, final_path);
     return true;
+}
+
+void rf_kvcache_blob_free(struct rf_kvcache_blob *blob)
+{
+    if (blob == nullptr) {
+        return;
+    }
+    free(blob->tokens);
+    free(blob->spans);
+    free(blob->payload);
+    free(blob);
+}
+
+struct rf_kvcache_blob *rf_kvcache_capture(const char *dir, uint64_t max_bytes,
+                                           const uint8_t model_fp[RF_SHA256_BYTES],
+                                           const int32_t *tokens, uint32_t n_tokens,
+                                           const struct rf_kvcache_span *spans, size_t n_spans,
+                                           rf_kvcache_save_fn save_cb, void *ctx)
+{
+    if (dir == nullptr || dir[0] == '\0' ||
+        strlen(dir) >= sizeof((struct rf_kvcache_blob){0}.dir) || model_fp == nullptr ||
+        tokens == nullptr || n_tokens == 0 || n_tokens > KVCACHE_MAX_TOKENS ||
+        n_spans > RF_KVCACHE_MAX_IMAGES || (n_spans > 0 && spans == nullptr) ||
+        save_cb == nullptr) {
+        return nullptr;
+    }
+    struct rf_kvcache_blob *blob = calloc(1, sizeof *blob);
+    if (blob == nullptr) {
+        return nullptr;
+    }
+    (void)snprintf(blob->dir, sizeof blob->dir, "%s", dir);
+    blob->max_bytes = max_bytes;
+    memcpy(blob->model_fp, model_fp, RF_SHA256_BYTES);
+    blob->n_tokens = n_tokens;
+    blob->n_spans = n_spans;
+    blob->tokens = malloc((size_t)n_tokens * sizeof *blob->tokens);
+    if (n_spans > 0) {
+        blob->spans = malloc(n_spans * sizeof *blob->spans);
+    }
+    if (blob->tokens == nullptr || (n_spans > 0 && blob->spans == nullptr)) {
+        rf_kvcache_blob_free(blob);
+        return nullptr;
+    }
+    memcpy(blob->tokens, tokens, (size_t)n_tokens * sizeof *blob->tokens);
+    if (n_spans > 0) {
+        memcpy(blob->spans, spans, n_spans * sizeof *blob->spans);
+    }
+
+    struct rf_kvcache_io io = {.fd = -1};
+    const bool ok = io_init_mem(&io) && save_cb(ctx, &io) && !io.failed;
+    if (!ok) {
+        io_free(&io);
+        rf_kvcache_blob_free(blob);
+        return nullptr;
+    }
+    blob->payload = io.mem_buf;
+    blob->payload_bytes = io.mem_used;
+    blob->payload_hash[0] = io.hash[0];
+    blob->payload_hash[1] = io.hash[1];
+    io.mem_buf = nullptr;
+    io_free(&io);
+    return blob;
+}
+
+bool rf_kvcache_flush_blob(struct rf_kvcache_blob *blob, uint64_t *bytes_written_out)
+{
+    if (bytes_written_out != nullptr) {
+        *bytes_written_out = 0;
+    }
+    if (blob == nullptr) {
+        return false;
+    }
+    bool ok = ensure_dir(blob->dir);
+    char final_path[512];
+    char tmp_path[512];
+    if (ok) {
+        char key[24];
+        char final_name[32];
+        key_hex_for(blob->model_fp, blob->tokens, blob->n_tokens, blob->spans, blob->n_spans, key);
+        (void)snprintf(final_name, sizeof final_name, "%s.rfkv", key);
+        const int tn = snprintf(tmp_path, sizeof tmp_path, "%s/.tmp-%ld-%s.rfkv", blob->dir,
+                                (long)getpid(), key);
+        ok = join_path(blob->dir, final_name, final_path, sizeof final_path) && tn > 0 &&
+             (size_t)tn < sizeof tmp_path;
+    }
+    if (!ok) {
+        rf_kvcache_blob_free(blob);
+        return false;
+    }
+    const int fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) {
+        rf_kvcache_blob_free(blob);
+        return false;
+    }
+    struct kv_header hdr = {
+        .version = KVCACHE_VERSION,
+        .n_tokens = blob->n_tokens,
+        .n_images = (uint32_t)blob->n_spans,
+        .payload_bytes = (uint64_t)blob->payload_bytes,
+        .payload_hash = {blob->payload_hash[0], blob->payload_hash[1]},
+    };
+    memcpy(hdr.magic, kvcache_magic, sizeof kvcache_magic);
+    memcpy(hdr.model_fp, blob->model_fp, RF_SHA256_BYTES);
+
+    ok = write_all_fd(fd, &hdr, sizeof hdr) &&
+         write_all_fd(fd, blob->tokens, (size_t)blob->n_tokens * sizeof *blob->tokens) &&
+         (blob->n_spans == 0 ||
+          write_all_fd(fd, blob->spans, blob->n_spans * sizeof *blob->spans)) &&
+         (blob->payload_bytes == 0 || write_all_fd(fd, blob->payload, blob->payload_bytes));
+    const uint64_t total_written = sizeof hdr + (uint64_t)blob->n_tokens * sizeof *blob->tokens +
+                                   (uint64_t)blob->n_spans * sizeof *blob->spans +
+                                   (uint64_t)blob->payload_bytes;
+    if (close(fd) != 0) {
+        ok = false;
+    }
+    if (ok && rename(tmp_path, final_path) != 0) {
+        ok = false;
+    }
+    if (!ok) {
+        (void)unlink(tmp_path);
+    } else {
+        if (bytes_written_out != nullptr) {
+            *bytes_written_out = total_written;
+        }
+        const uint64_t budget =
+            blob->max_bytes > 0 ? blob->max_bytes : RF_KVCACHE_DEFAULT_MAX_BYTES;
+        evict_to_budget(blob->dir, budget, final_path);
+    }
+    rf_kvcache_blob_free(blob);
+    return ok;
 }
 
 static const struct rf_kvcache_span *span_at(const struct rf_kvcache_span *spans, size_t n_spans,

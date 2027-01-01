@@ -294,3 +294,55 @@ RF_TEST(nested_cache_dir_is_created)
     (void)rmdir(mid);
     (void)rmdir(root);
 }
+
+RF_TEST(capture_and_flush_blob_roundtrip)
+{
+    char dir[256];
+    RF_REQUIRE(make_temp_dir(dir));
+
+    uint8_t fp[RF_SHA256_BYTES];
+    rf_kvcache_fingerprint("toy", "async.gguf", nullptr, false, 0, false, fp);
+
+    const int32_t toks[] = {5, 10, 15, 20, 25};
+    const int32_t prompt[] = {5, 10, 15, 20, 25, 30};
+    /* Larger than 1 MiB to exercise dynamic growth of the in-memory capture buffer. */
+    const size_t nbytes = (1u << 20) + 12345u;
+    uint8_t *payload = malloc(nbytes);
+    if (payload == nullptr) {
+        RF_CHECK(payload != nullptr);
+        remove_rfkv_dir(dir);
+        return;
+    }
+    for (size_t i = 0; i < nbytes; i++) {
+        payload[i] = (uint8_t)((i * 31u + 7u) & 0xffu);
+    }
+    struct blob b = {.pos = 5, .data = payload, .len = nbytes};
+
+    struct rf_kvcache_blob *discarded =
+        rf_kvcache_capture(dir, 0, fp, toks, 5, nullptr, 0, save_blob, &b);
+    RF_REQUIRE(discarded != nullptr);
+    RF_CHECK_UINT_EQ(count_rfkv_files(dir), 0u);
+    rf_kvcache_blob_free(discarded);
+
+    struct rf_kvcache_blob *captured =
+        rf_kvcache_capture(dir, 0, fp, toks, 5, nullptr, 0, save_blob, &b);
+    RF_REQUIRE(captured != nullptr);
+    RF_CHECK_UINT_EQ(count_rfkv_files(dir), 0u);
+
+    uint64_t written = 0;
+    RF_REQUIRE(rf_kvcache_flush_blob(captured, &written));
+    RF_CHECK(written > nbytes);
+    RF_CHECK_UINT_EQ(count_rfkv_files(dir), 1u);
+
+    struct blob loaded = {0};
+    uint32_t restored = 0;
+    RF_REQUIRE(
+        rf_kvcache_restore_best(dir, fp, prompt, 6, nullptr, 0, 1, load_blob, &loaded, &restored));
+    RF_CHECK_UINT_EQ(restored, 5u);
+    RF_CHECK_UINT_EQ(loaded.len, nbytes);
+    RF_CHECK_MEM_EQ(loaded.data, payload, nbytes);
+
+    free(loaded.data);
+    free(payload);
+    remove_rfkv_dir(dir);
+}

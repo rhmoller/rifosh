@@ -31,6 +31,10 @@ struct rf_kvcache_span {
 /* Streaming binary writer/reader passed to model save_state / load_state hooks. */
 struct rf_kvcache_io;
 
+/* Serialized in-memory KV+state snapshot produced by rf_kvcache_capture() for deferred or
+ * background disk persistence via rf_kvcache_flush_blob(). */
+struct rf_kvcache_blob;
+
 /* Writes or reads exact `n` bytes of payload, updating the streaming integrity checksum. */
 [[nodiscard]] bool rf_kvcache_write(struct rf_kvcache_io *io, const void *buf, size_t n);
 [[nodiscard]] bool rf_kvcache_read(struct rf_kvcache_io *io, void *buf, size_t n);
@@ -58,6 +62,23 @@ typedef bool (*rf_kvcache_load_fn)(void *ctx, struct rf_kvcache_io *io, uint32_t
                                    uint32_t n_tokens, const struct rf_kvcache_span *spans,
                                    size_t n_spans, rf_kvcache_save_fn save_cb, void *ctx,
                                    uint64_t *bytes_written_out);
+
+/*
+ * Captures a sequence's tokens, vision spans, and serialized model payload into host memory
+ * (zero disk I/O), returning an owned blob to persist later via rf_kvcache_flush_blob().
+ * Returns null on invalid arguments, OOM, or callback failure.
+ */
+[[nodiscard]] struct rf_kvcache_blob *
+rf_kvcache_capture(const char *dir, uint64_t max_bytes, const uint8_t model_fp[RF_SHA256_BYTES],
+                   const int32_t *tokens, uint32_t n_tokens, const struct rf_kvcache_span *spans,
+                   size_t n_spans, rf_kvcache_save_fn save_cb, void *ctx);
+
+/* Atomically writes `blob` to disk, enforces the LRU byte budget, and frees `blob`. Thread-safe
+ * with respect to GPU/engine state (touches only host memory and the filesystem). */
+[[nodiscard]] bool rf_kvcache_flush_blob(struct rf_kvcache_blob *blob, uint64_t *bytes_written_out);
+
+/* Frees a captured blob without writing it to disk (null-safe). */
+void rf_kvcache_blob_free(struct rf_kvcache_blob *blob);
 
 /*
  * Searches `dir` for the longest saved *.rfkv matching `model_fp` whose entire token+span
