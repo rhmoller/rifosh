@@ -1253,14 +1253,50 @@ __global__ __launch_bounds__(threads) void q4_k_relu2_kernel(const uint8_t *__re
     }
 }
 
+__device__ __forceinline__ void moe_tail_store(const rf_nemochonk_moe_tail_args &a, uint32_t row,
+                                               unsigned t, float update)
+{
+    const size_t idx = static_cast<size_t>(t) * a.rows + row;
+    if (a.streams != nullptr) {
+        hc_write_one(a.streams, a.hc_mix, a.hc_write, idx, update);
+    } else {
+        a.out[idx] = update;
+    }
+}
+
+template <unsigned T, unsigned Nr, bool Spill>
+__device__ __forceinline__ void moe_tail_stash_sd(float (&acc)[Nr][T], unsigned sub,
+                                                  unsigned wg_row, float *sd_lds,
+                                                  float (&sd)[Spill ? 1U : Nr][Spill ? 1U : T])
+{
+#pragma unroll
+    for (unsigned r = 0; r < Nr; r++) {
+#pragma unroll
+        for (unsigned t = 0; t < T; t++) {
+            const float s = q4k_reduce8(acc[r][t]);
+            if constexpr (Spill) {
+                if (sub == 0) {
+                    sd_lds[(r * q4k_rows_per_wg + wg_row) * T + t] = s;
+                }
+            } else {
+                sd[r][t] = s;
+            }
+            acc[r][t] = 0.0f;
+        }
+    }
+}
+
 template <unsigned T>
 __global__ __launch_bounds__(threads) void moe_tail_q4_k_kernel(rf_nemochonk_moe_tail_args a)
 {
     constexpr q4k_plan plan = q4k_plans[T];
     constexpr unsigned nr = plan.rows;
+    constexpr bool spill_sd = T >= 7U;
     extern __shared__ float q4k_tail_sums[];
+    __shared__ float sd_lds[spill_sd ? q4k_rows_per_wg * nr * T : 1U];
     const unsigned sub = threadIdx.x % q4k_lanes_per_row;
-    const uint32_t first = blockIdx.x * q4k_rows_per_wg * nr + threadIdx.x / q4k_lanes_per_row;
+    const unsigned wg_row = threadIdx.x / q4k_lanes_per_row;
+    const uint32_t first = blockIdx.x * q4k_rows_per_wg * nr + wg_row;
     if constexpr (!plan.sums) {
         if (first >= a.rows) {
             return;
@@ -1270,15 +1306,8 @@ __global__ __launch_bounds__(threads) void moe_tail_q4_k_kernel(rf_nemochonk_moe
     q4_k_accum<T, nr, plan.sums, plan.barrier>(a.down_w, first, a.rows,
                                                a.down_k / rf_q4k::block_weights, a.shared_x,
                                                a.down_k, sub, q4k_tail_sums, acc);
-    float sd[nr][T];
-#pragma unroll
-    for (unsigned r = 0; r < nr; r++) {
-#pragma unroll
-        for (unsigned t = 0; t < T; t++) {
-            sd[r][t] = q4k_reduce8(acc[r][t]);
-            acc[r][t] = 0.0f;
-        }
-    }
+    float sd[spill_sd ? 1U : nr][spill_sd ? 1U : T];
+    moe_tail_stash_sd<T, nr, spill_sd>(acc, sub, wg_row, sd_lds, sd);
     q8_0_accum8<T, nr>(a.latent_w, first, a.rows, a.latent_k, a.routed_x, a.latent_k, sub, acc);
 #pragma unroll
     for (unsigned r = 0; r < nr; r++) {
@@ -1287,13 +1316,9 @@ __global__ __launch_bounds__(threads) void moe_tail_q4_k_kernel(rf_nemochonk_moe
         for (unsigned t = 0; t < T; t++) {
             const float sl = q4k_reduce8(acc[r][t]);
             if (sub == 0 && row < a.rows) {
-                const float update = sd[r][t] + sl;
-                const size_t idx = static_cast<size_t>(t) * a.rows + row;
-                if (a.streams != nullptr) {
-                    hc_write_one(a.streams, a.hc_mix, a.hc_write, idx, update);
-                } else {
-                    a.out[idx] = update;
-                }
+                const float sv =
+                    spill_sd ? sd_lds[(r * q4k_rows_per_wg + wg_row) * T + t] : sd[r][t];
+                moe_tail_store(a, row, t, sv + sl);
             }
         }
     }

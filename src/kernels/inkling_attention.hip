@@ -184,7 +184,7 @@ constexpr unsigned unroll_for(unsigned batch, unsigned small)
     if (batch <= 3) {
         return 8;
     }
-    return 4;
+    return 2;
 }
 // the combine: thread (s, c) adds up dimensions 4c..4c+3 of the chunks whose index is s mod this
 constexpr unsigned combine_slices = threads / (RF_INKLING_HEAD_DIM / 4);

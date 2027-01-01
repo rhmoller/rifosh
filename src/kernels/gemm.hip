@@ -242,11 +242,7 @@ __global__ __launch_bounds__(threads) void gemm_bf16_k16_kernel(segment_table ta
                 acc[1][t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, bf, acc[1][t]);
             }
         };
-        if (k_len == block_weights) {
-            block_a.each2(block_b, run_frag);
-        } else {
-            block_a.each2_n(block_b, k_len / 16, run_frag);
-        }
+        block_a.each2_n(block_b, k_len / 16, run_frag);
     }
     const bool split = table.splits > 1;
     const size_t y_stride = s.y_stride != 0 && !split ? s.y_stride : s.rows;
