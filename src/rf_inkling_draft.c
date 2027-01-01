@@ -2,6 +2,7 @@
 
 #include "rf_carver.h"
 
+#include "rf_dflash_ops.h"
 #include "rf_exl3.h"
 #include "rf_exl3_ops.h"
 #include "rf_gguf.h"
@@ -13,6 +14,7 @@
 #include "rf_loader.h"
 #include "rf_ops.h"
 #include "rf_quant.h"
+#include "rf_sample.h"
 #include "rf_weight.h"
 
 #include <hip/hip_runtime_api.h>
@@ -314,6 +316,9 @@ struct rf_inkling_draft {
     float *state[2];
     float *markov;
     int32_t *prev; /* T + 1: the anchor, then each draft, then the stop step (0: none) */
+    float *top_scratch;
+    float *top_vals;
+    int32_t *top_ids;
     uint16_t *exl3_xh;
     float embd[RF_INKLING_HIDDEN];
 };
@@ -343,6 +348,9 @@ static void carve_buffers(struct rf_inkling_draft *d, struct rf_carver *c)
     d->state[1] = rf_carve(c, RF_INKLING_DRAFT_RANK * sizeof(float));
     d->markov = rf_carve(c, RF_INKLING_DRAFT_RANK * sizeof(float));
     d->prev = rf_carve(c, (T + 1) * sizeof(int32_t));
+    d->top_scratch = rf_carve(c, RF_TOP_K_SCRATCH * sizeof(float));
+    d->top_vals = rf_carve(c, RF_TOP_K_MAX * sizeof(float));
+    d->top_ids = rf_carve(c, RF_TOP_K_MAX * sizeof(int32_t));
     d->exl3_xh = rf_carve(c, (T - 1) * RF_INKLING_HIDDEN * sizeof(uint16_t));
 }
 
@@ -774,13 +782,12 @@ static void block_layer(struct rf_inkling_draft *d, int i, uint32_t pos0, uint32
     LAUNCH(d, rf_add(d->h, d->x, tokens * RF_INKLING_HIDDEN, d->x, d->stream));
 }
 
-bool rf_inkling_draft_block(struct rf_inkling_draft *d, int32_t anchor, uint32_t n, float p_min,
-                            int32_t *drafts, uint32_t *made)
+static bool draft_block_base(struct rf_inkling_draft *d, int32_t anchor, uint32_t n, float p_min)
 {
     const uint32_t tokens = n + 1;
-    if (n == 0 || tokens > T || anchor < 0 || anchor >= RF_INKLING_VOCAB || drafts == nullptr ||
-        made == nullptr || !(p_min >= 0.0f && p_min <= 1.0f) || d->pos == 0 ||
-        d->pos + tokens > d->max_context + T || !ensure_kv_cap(d, d->pos)) {
+    if (n == 0 || tokens > T || anchor < 0 || anchor >= RF_INKLING_VOCAB ||
+        !(p_min >= 0.0f && p_min <= 1.0f) || d->pos == 0 || d->pos + tokens > d->max_context + T ||
+        !ensure_kv_cap(d, d->pos)) {
         return false;
     }
     d->ok = true;
@@ -805,9 +812,19 @@ bool rf_inkling_draft_block(struct rf_inkling_draft *d, int32_t anchor, uint32_t
                                         d->h + RF_INKLING_HIDDEN, RF_INKLING_HIDDEN, d->base,
                                         RF_INKLING_VOCAB_PADDED, n, d->stream));
     }
+    LAUNCH(d, hipMemsetAsync(d->state[0], 0, RF_INKLING_DRAFT_RANK * sizeof(float), d->stream));
+    return true;
+}
+
+bool rf_inkling_draft_block(struct rf_inkling_draft *d, int32_t anchor, uint32_t n, float p_min,
+                            int32_t *drafts, uint32_t *made)
+{
+    if (drafts == nullptr || made == nullptr || !draft_block_base(d, anchor, n, p_min)) {
+        return false;
+    }
+    const struct rf_inkling_draft_model *m = d->m;
     /* the Markov chain: one position after another, greedy, until a draft is less likely
      * than p_min (that draft is dropped, and the steps after it do nothing) */
-    LAUNCH(d, hipMemsetAsync(d->state[0], 0, RF_INKLING_DRAFT_RANK * sizeof(float), d->stream));
     LAUNCH(d, hipMemsetAsync(d->prev + T, 0, sizeof(int32_t), d->stream));
     int32_t *stop = p_min > 0.0f ? d->prev + T : nullptr;
     for (uint32_t i = 1; i <= n; i++) {
@@ -853,4 +870,81 @@ bool rf_inkling_draft_block(struct rf_inkling_draft *d, int32_t anchor, uint32_t
         drafts[i] = picked[i + 1];
     }
     return true;
+}
+
+bool rf_inkling_draft_block_sample(struct rf_inkling_draft *d, int32_t anchor, uint32_t n,
+                                   float p_min, const struct rf_sample_params *sp,
+                                   rf_uniform_fn uniform, void *rng_ctx, int32_t *drafts,
+                                   struct rf_draft_dist *dists, uint32_t *made)
+{
+    if (drafts == nullptr || dists == nullptr || made == nullptr || sp == nullptr ||
+        uniform == nullptr) {
+        return false;
+    }
+    *made = 0;
+    if (sp->temperature <= 0.0f) {
+        if (!rf_inkling_draft_block(d, anchor, n, p_min, drafts, made)) {
+            return false;
+        }
+        for (uint32_t i = 0; i < *made; i++) {
+            dists[i] = (struct rf_draft_dist){.ids = {drafts[i]}, .probs = {1.0f}, .count = 1};
+        }
+        return true;
+    }
+    if (!draft_block_base(d, anchor, n, p_min)) {
+        return false;
+    }
+    const struct rf_inkling_draft_model *m = d->m;
+    for (uint32_t i = 1; i <= n && d->ok; i++) {
+        float *row_logits = d->base + (size_t)(i - 1) * RF_INKLING_VOCAB_PADDED;
+        const struct rf_inkling_markov_step_args s = {.w1 = m->markov_w1,
+                                                      .vocab = RF_INKLING_VOCAB,
+                                                      .prev = d->prev + (i - 1),
+                                                      .state_in = d->state[(i - 1) % 2],
+                                                      .hidden =
+                                                          d->h + (size_t)i * RF_INKLING_HIDDEN,
+                                                      .f_rnn = d->f_rnn,
+                                                      .n = RF_INKLING_HIDDEN,
+                                                      .joint = m->joint,
+                                                      .joint_bias = m->joint_bias,
+                                                      .state_out = d->state[i % 2],
+                                                      .markov = d->markov};
+        LAUNCH(d, rf_inkling_markov_step(&s, d->stream));
+        const struct rf_inkling_markov_pick_args p = {.w2_q = m->markov_w2_q,
+                                                      .w2_d = m->markov_w2_d,
+                                                      .bias = m->markov_w2_bias,
+                                                      .markov = d->markov,
+                                                      .base = row_logits,
+                                                      .rows = RF_INKLING_VOCAB,
+                                                      .softcap = d->target->logit_softcap,
+                                                      .partials = d->partials,
+                                                      .pick = d->prev + i,
+                                                      .p = d->p + i,
+                                                      .step = (int32_t)i,
+                                                      .logits_out = row_logits};
+        LAUNCH(d, rf_inkling_markov_pick(&p, d->stream));
+        LAUNCH(d, rf_top_k(row_logits, RF_INKLING_VOCAB, 1, RF_INKLING_VOCAB_PADDED, RF_TOP_K_MAX,
+                           d->top_scratch, d->top_ids, d->top_vals, d->stream));
+        int32_t ids[RF_TOP_K_MAX] = {0};
+        float vals[RF_TOP_K_MAX] = {0};
+        LAUNCH(d, hipMemcpyAsync(ids, d->top_ids, sizeof ids, hipMemcpyDeviceToHost, d->stream));
+        LAUNCH(d, hipMemcpyAsync(vals, d->top_vals, sizeof vals, hipMemcpyDeviceToHost, d->stream));
+        LAUNCH(d, hipStreamSynchronize(d->stream));
+        if (!d->ok) {
+            return false;
+        }
+        int32_t pick = -1;
+        if (!rf_sample_topk_draft(ids, vals, RF_TOP_K_MAX, p_min, sp, uniform, rng_ctx, &pick,
+                                  &dists[i - 1]) ||
+            pick < 0 || pick >= RF_INKLING_VOCAB) {
+            break;
+        }
+        drafts[i - 1] = pick;
+        (*made)++;
+        if (i < n) {
+            LAUNCH(d, hipMemcpyAsync(d->prev + i, &pick, sizeof pick, hipMemcpyHostToDevice,
+                                     d->stream));
+        }
+    }
+    return d->ok;
 }

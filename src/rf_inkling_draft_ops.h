@@ -147,6 +147,7 @@ struct rf_inkling_markov_pick_args {
     int32_t *stop;
     int32_t step;
     float p_min;
+    float *logits_out; /* optional: rows floats (may alias base); writes each row's logit */
 };
 
 size_t rf_inkling_markov_pick_partials(uint32_t rows);

@@ -24,6 +24,7 @@
  */
 
 #include "rf_inkling_model.h"
+#include "rf_sample.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -101,6 +102,18 @@ enum {
  */
 [[nodiscard]] bool rf_inkling_draft_block(struct rf_inkling_draft *d, int32_t anchor, uint32_t n,
                                           float p_min, int32_t *drafts, uint32_t *made);
+
+/*
+ * Like rf_inkling_draft_block, but samples each draft from the Markov head's top-16 candidates
+ * shaped by `sp` and writes each step's sparse proposal distribution to `dists[0 .. *made)` for
+ * lossless rejection sampling (rf_sample_verify).
+ */
+[[nodiscard]] bool rf_inkling_draft_block_sample(struct rf_inkling_draft *d, int32_t anchor,
+                                                 uint32_t n, float p_min,
+                                                 const struct rf_sample_params *sp,
+                                                 rf_uniform_fn uniform, void *rng_ctx,
+                                                 int32_t *drafts, struct rf_draft_dist *dists,
+                                                 uint32_t *made);
 
 struct rf_kvcache_io;
 

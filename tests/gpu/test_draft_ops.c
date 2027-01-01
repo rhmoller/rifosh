@@ -896,6 +896,29 @@ static void check_pick(struct pick_case c)
     }
     RF_CHECK(fabs((double)got_p - want_p) <= 1e-5 * want_p + 1e-7);
     RF_CHECK_INT_EQ(got[1], 0); /* p_min 0 never stops */
+    /* logits_out (in-place over base) writes every row's exact softcapped logit */
+    if (!c.tie && rows <= 2000) {
+        float *got_logits = host_alloc(rows * sizeof *got_logits);
+        a.logits_out = dev.floats[2]; /* alias base in place */
+        RF_CHECK(RF_HIP_CHECK(rf_inkling_markov_pick(&a, nullptr)));
+        from_device(got_logits, dev.floats[2], rows * sizeof *got_logits);
+        for (uint32_t r = 0; r < rows; r++) {
+            double dot = 0.0;
+            for (uint32_t j = 0; j < RF_INKLING_DRAFT_RANK; j++) {
+                dot += w[(size_t)r * RF_INKLING_DRAFT_RANK + j] * (double)markov[j];
+            }
+            double want_l = dot + (double)bias[r] + (double)base[r];
+            if (c.softcap > 0.0f) {
+                want_l = (double)c.softcap * tanh(want_l / (double)c.softcap);
+            }
+            RF_CHECK(fabs((double)got_logits[r] - want_l) <= 1e-4 * fabs(want_l) + 1e-4);
+        }
+        /* restore base for the stop checks below */
+        RF_CHECK(RF_HIP_CHECK(
+            hipMemcpy(dev.floats[2], base, rows * sizeof(float), hipMemcpyHostToDevice)));
+        a.logits_out = nullptr;
+        free(got_logits);
+    }
     /* p_min above p stops at this step; a set stop leaves the pick alone */
     a.p_min = 1.0f;
     RF_CHECK(RF_HIP_CHECK(rf_inkling_markov_pick(&a, nullptr)));

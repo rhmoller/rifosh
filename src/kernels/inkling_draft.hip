@@ -518,6 +518,7 @@ __device__ summary group_combine(summary v, summary *slots)
 
 // Each wave takes logits_rows_per_wave rows: all their loads first (one 16-byte load per lane
 // per row), then the dot products; lane j keeps row j's logit. One summary per workgroup.
+template <bool WriteLogits>
 __global__ __launch_bounds__(threads) void markov_pick_kernel(rf_inkling_markov_pick_args a)
 {
     __shared__ summary slots[waves_per_group];
@@ -564,6 +565,9 @@ __global__ __launch_bounds__(threads) void markov_pick_kernel(rf_inkling_markov_
             if (a.softcap > 0.0f) {
                 l = a.softcap * tanhf(l / a.softcap);
             }
+            if constexpr (WriteLogits) {
+                a.logits_out[r] = l;
+            }
             mine = {l, 1.0f, r};
         }
     }
@@ -583,6 +587,7 @@ __global__ __launch_bounds__(threads) void markov_pick_kernel(rf_inkling_markov_
 constexpr unsigned q8_rows_per_wave = 32;
 constexpr unsigned q8_pick_group_rows = waves_per_group * q8_rows_per_wave;
 
+template <bool WriteLogits>
 __global__ __launch_bounds__(threads) void markov_pick_q8_kernel(rf_inkling_markov_pick_args a)
 {
     __shared__ summary slots[waves_per_group];
@@ -651,6 +656,9 @@ __global__ __launch_bounds__(threads) void markov_pick_q8_kernel(rf_inkling_mark
         float l = (mine_dot + row_bias) + row_base;
         if (a.softcap > 0.0f) {
             l = a.softcap * tanhf(l / a.softcap);
+        }
+        if constexpr (WriteLogits) {
+            a.logits_out[mine_row] = l;
         }
         mine = {l, 1.0f, mine_row};
     }
@@ -843,10 +851,17 @@ extern "C" hipError_t rf_inkling_markov_pick(const rf_inkling_markov_pick_args *
     }
     const unsigned groups =
         groups_for(args->rows, quantized ? q8_pick_group_rows : pick_group_rows);
+    const bool write_logits = args->logits_out != nullptr;
     if (quantized) {
-        markov_pick_q8_kernel<<<groups, threads, 0, stream>>>(*args);
+        if (write_logits) {
+            markov_pick_q8_kernel<true><<<groups, threads, 0, stream>>>(*args);
+        } else {
+            markov_pick_q8_kernel<false><<<groups, threads, 0, stream>>>(*args);
+        }
+    } else if (write_logits) {
+        markov_pick_kernel<true><<<groups, threads, 0, stream>>>(*args);
     } else {
-        markov_pick_kernel<<<groups, threads, 0, stream>>>(*args);
+        markov_pick_kernel<false><<<groups, threads, 0, stream>>>(*args);
     }
     markov_pick_final_kernel<<<1, pick_final_threads, 0, stream>>>(*args, groups);
     return hipGetLastError();
