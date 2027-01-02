@@ -77,14 +77,47 @@ projectors work directly with EXL3 trunks.
 
 ## Building
 
-Requires Linux with **ROCm 10.2+** (in `/opt/rocm`), **CMake 3.28+**, and **Ninja**:
+Requires Linux on AMD Strix Halo (`gfx1151`), **CMake 3.28+**, a **ROCm HIP SDK** with `gfx1151`
+support (auto-detected across `$ROCM_PATH`, `/opt/rocm*`, and `/usr`), a C23-capable host
+compiler (ROCm's bundled `clang`, system `clang` 19+, or `gcc` 14+), and **Ninja** or **Make**.
+
+- **Optional dependencies**: `libwebp` headers/library (`libwebp-devel` / `libwebp-dev`) for
+  WebP image inputs (PNG, JPEG, GIF, and BMP use vendored Wuffs with no extra packages);
+  `ffmpeg` / `ffprobe` on `$PATH` at runtime for video inputs.
 
 ```sh
+# Release preset (requires Ninja; builds build/release/src/rifosh)
 cmake --preset release
-cmake --build --preset release
+cmake --build --preset release --target rifosh
+cmake --install build/release --prefix ~/.local
+
+# Or standard CMake (works with Make or Ninja; lean binary-only build)
+cmake -B build -DRIFOSH_BUILD_TESTS=OFF -DRIFOSH_BUILD_BENCH=OFF
+cmake --build build -j
+cmake --install build --prefix ~/.local
 ```
 
-This builds `build/release/src/rifosh`.
+Useful CMake flags: `-DRIFOSH_ROCM_PATH=/path/to/rocm` (or `ROCM_PATH=...`) when ROCm lives in a
+non-standard prefix, `-DRIFOSH_NATIVE=OFF` when building portable packages for another Strix Halo
+machine, and `-DRIFOSH_WEBP=OFF` to disable `libwebp` even if installed.
+
+### Strix Halo Linux setup
+
+- **GPU device access (`/dev/kfd`)**: ensure your user can access `/dev/kfd` and
+  `/dev/dri/renderD*` (`sudo usermod -aG render,video "$USER"` and re-login; in containers pass
+  `--device=/dev/kfd --device=/dev/dri --group-add video`).
+- **Unified memory (GTT) limit**: stock Linux kernels cap `amdgpu` GTT allocations to ~50% of
+  system RAM (~62 GiB on a 128 GB Strix Halo), which is too small for NemoChonk (~50–61 GB) or
+  multi-model 128K serving. Keep BIOS dedicated UMA carve-out small (e.g. 512 MB–1 GB) so memory
+  remains in the shared Linux/GTT pool, and raise the GTT aperture on the kernel command line
+  (for a 128 GB machine, ~120 GiB = `122880` MiB = `31457280` 4 KiB pages):
+  ```text
+  amdgpu.gttsize=122880 ttm.pages_limit=31457280
+  ```
+  After rebooting, confirm the available GTT pool:
+  ```sh
+  awk '{printf "%.1f GiB\n", $1 / 1073741824}' /sys/class/drm/card*/device/mem_info_gtt_total
+  ```
 
 ## Serving
 
@@ -302,11 +335,12 @@ dives into the internals, see [How rifosh works](docs/architecture.md),
 
 ### Requirements
 
-CMake 3.28+, Ninja, clang (with compiler-rt, `clang-tidy`, `clang-format`, `llvm-cov`), gcc,
-cppcheck, python3, jq, and ROCm 10.2+ in `/opt/rocm` (ROCm's clang 24 builds all presets with
-GPU code; system clang builds host-only presets and provides `clang-tidy`, `clang-format`, and
-`llvm-cov`). For generating golden dumps, a llama.cpp checkout built with HIP (default
-`~/code/3rdparty/llama.cpp/build-hip`; override via `LLAMA_CPP_DIR`).
+For running the full development gate (`tools/check.sh`): CMake 3.28+, Ninja, clang (with
+compiler-rt, `clang-tidy`, `clang-format`, `llvm-cov`), gcc, cppcheck, python3, jq, and ROCm
+10.2+ (auto-detected across `$ROCM_PATH`, `/opt/rocm*`, and `/usr`; ROCm's clang 24+ is required
+for HIP + ASan sanitizer builds, while system clang builds host-only presets and provides
+`clang-tidy`, `clang-format`, and `llvm-cov`). For generating golden dumps, a llama.cpp checkout
+built with HIP (default `~/code/3rdparty/llama.cpp/build-hip`; override via `LLAMA_CPP_DIR`).
 
 ### Layout
 
@@ -340,7 +374,9 @@ cmake --workflow --preset asan
 | `coverage` | ROCm clang | yes | `llvm-cov` instrumentation of host C; use `tools/coverage.sh`. |
 | `fuzz` | clang | no | libFuzzer with AddressSanitizer and UBSan; use `tools/fuzz.sh`. |
 
-Warnings are errors in every preset, and any sanitizer report fails the test. Every non-Release
+Warnings are errors in the development presets and in `tools/check.sh` (`release` and standalone
+`cmake -B build` leave `-Werror` off by default; pass `-DRIFOSH_WERROR=ON` to enable), and any
+sanitizer report fails the test. Every non-Release
 HIP preset (`asan`, `gcc`, `tidy`, `coverage`) builds device kernels at `-O3`, matching
 `release`: gfx1151 has no device-side sanitizer, `-O0` kernels made model tests ~50× slower,
 and `RelWithDebInfo`'s `-O2 -g` spilled kernels to scratch (`asan` builds host code at

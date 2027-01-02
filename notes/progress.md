@@ -1,6 +1,6 @@
 # Progress
 
-Last updated 2027-01-01.
+Last updated 2027-01-02.
 
 ## Goal
 
@@ -1145,6 +1145,20 @@ launches a token), is kept in [the entry](2026-12-11-architecture-leftovers.md#4
     `122.4 → 230.7` (`+88.5%`) / `115.2 → 225.7 tok/s` (`+95.9%`, `1.96×`)**; CLI `rifosh generate`
     (`0` bytes diff) greedy C23 quicksort **`78.87 → 90.09 tok/s` (`+14.2%`)** and sampled `[THINK]`
     **`80.34 → 86.26 tok/s` (`+7.4%`)**. [Entry](2027-01-01-nemochonk-first-principles.md).
+- **Linux distribution & Strix Halo prerequisite flexibility** (`cmake/Rocm.cmake`,
+  `CMakeLists.txt`, `CMakePresets.json`, `cmake/Warnings.cmake`, `src/rf_gpu_diag.[ch]`,
+  `src/rf_gpu.[ch]`, `src/rf_image.c`, `tests/test_gpu_diag.c`, `README.md`, 1,335 / 1,335 kernel
+  hashes unchanged):
+  - Auto-discovers ROCm and HIP Clang across `$ROCM_PATH`, `/opt/rocm*`, and `/usr` (Fedora
+    `lib64/cmake/hip` and Debian/Ubuntu multiarch `lib/*-linux-gnu/cmake/hip`), probes
+    compiler-version-dependent flags, defaults `CMAKE_BUILD_TYPE=Release` and `RIFOSH_WERROR=OFF`
+    for user builds (keeping `-Werror` in dev presets and `tools/check.sh`), adds
+    `RIFOSH_BUILD_TESTS` / `RIFOSH_BUILD_BENCH` and `cmake --install`, and fixes `-Wunused-macros`
+    + test failures when building without optional `libwebp`.
+  - Adds Linux `/dev/kfd` & `/dev/dri/renderD*` permission hints, GPU ISA mismatch hints, and
+    stock-Linux 50%-RAM `amdgpu` GTT cap (`ttm.pages_limit` / `amdgpu.gttsize`) diagnostics to
+    `rf_gpu` and all GGUF/EXL3 loaders, covered by `test_gpu_diag`.
+    [Entry](2027-01-02-linux-install-flexibility.md).
 
 ## Next
 
