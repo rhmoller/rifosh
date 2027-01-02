@@ -1438,7 +1438,7 @@ static bool load_exl3(const char *path, struct rf_qwen4_model *m, char *error, s
     const size_t total = align256(el.offset);
     void *dev = nullptr;
     if (!RF_HIP_CHECK(hipMalloc(&dev, total))) {
-        (void)snprintf(error, error_size, "cannot allocate %zu bytes on device", total);
+        rf_gpu_alloc_error(total, error, error_size);
         return false;
     }
     m->device = dev;

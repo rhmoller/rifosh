@@ -2884,11 +2884,15 @@ def test_vision(binary, model):
             r = chat(s, [user([img_part(url), {"type": "text", "text": "hi"}])])
             check(r.get("status") == 400, f"{label} returns 400: {r.get('status')}")
 
-        # Valid WebP data URI succeeds
+        # Valid WebP data URI succeeds when built with libwebp, or returns 400 without it
         r_webp = chat(s, [user([img_part(img_uri(valid_webp, "image/webp")),
                                 {"type": "text", "text": say("webp ok")}])])
-        check("status" not in r_webp and message_of(r_webp).get("content") == "webp ok",
-              f"valid WebP chat succeeds: {r_webp}")
+        if os.environ.get("RIFOSH_HAVE_WEBP", "1") == "1":
+            check("status" not in r_webp and message_of(r_webp).get("content") == "webp ok",
+                  f"valid WebP chat succeeds: {r_webp}")
+        else:
+            check(r_webp.get("status") == 400 and "libwebp" in json.dumps(r_webp),
+                  f"WebP refused cleanly without libwebp: {r_webp}")
 
         # Video/audio remain refused
         for mtype in ("video_url", "audio_url"):

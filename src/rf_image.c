@@ -4,7 +4,6 @@
 
 #ifdef RIFOSH_HAVE_WEBP
 #include <webp/decode.h>
-#endif
 #ifdef __has_feature
 #if __has_feature(memory_sanitizer)
 #include <sanitizer/msan_interface.h>
@@ -13,6 +12,7 @@
 #endif
 #ifndef RF_MSAN_UNPOISON
 #define RF_MSAN_UNPOISON(ptr, sz) ((void)(ptr), (void)(sz))
+#endif
 #endif
 
 #include <limits.h>
@@ -74,7 +74,7 @@ static bool decode_webp(const uint8_t *bytes, size_t len, struct rf_image_rgb *o
     (void)bytes;
     (void)len;
     (void)out;
-    return fail(error, error_size, "WebP images are not supported");
+    return fail(error, error_size, "WebP images are not supported (built without libwebp)");
 #endif
 }
 

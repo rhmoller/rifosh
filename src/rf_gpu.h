@@ -35,6 +35,12 @@ void rf_hip_latch(bool *ok, hipError_t err, const char *what);
 /* True when at least one HIP device is visible; says why on stderr when not. */
 [[nodiscard]] bool rf_gpu_available(void);
 
+/*
+ * Formats a concise GPU memory allocation failure message for `requested` bytes into `out`,
+ * including free/total memory and a Linux GTT aperture hint when amdgpu's GTT limit is capped.
+ */
+void rf_gpu_alloc_error(size_t requested, char *out, size_t out_size);
+
 struct rf_kvcache_io;
 
 /* Streams `bytes` between device memory and an NVMe KV-cache I/O stream in staging chunks. */

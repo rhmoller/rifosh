@@ -29,9 +29,6 @@
             "hidden": true,
             "inherits": "base",
             "cacheVariables": {
-                "CMAKE_C_COMPILER": "/opt/rocm/lib/llvm/bin/clang",
-                "CMAKE_HIP_COMPILER": "/opt/rocm/lib/llvm/bin/clang++",
-                "CMAKE_PREFIX_PATH": "/opt/rocm",
                 "RIFOSH_HIP": "ON"
             }
         },
@@ -41,7 +38,8 @@
             "inherits": "clang",
             "cacheVariables": {
                 "CMAKE_BUILD_TYPE": "Debug",
-                "CMAKE_C_FLAGS_DEBUG": "-O1 -g3"
+                "CMAKE_C_FLAGS_DEBUG": "-O1 -g3",
+                "RIFOSH_WERROR": "ON"
             }
         },
         {
@@ -52,6 +50,7 @@
                 "sanitizer"
             ],
             "cacheVariables": {
+                "CMAKE_C_COMPILER": "",
                 "RIFOSH_SANITIZE": "address;undefined"
             }
         },
@@ -87,9 +86,8 @@
                 "CMAKE_C_COMPILER": "gcc",
                 "CMAKE_BUILD_TYPE": "RelWithDebInfo",
                 "RIFOSH_GCC_ANALYZER": "ON",
-                "CMAKE_HIP_COMPILER": "/opt/rocm/lib/llvm/bin/clang++",
-                "CMAKE_PREFIX_PATH": "/opt/rocm",
-                "RIFOSH_HIP": "ON"
+                "RIFOSH_HIP": "ON",
+                "RIFOSH_WERROR": "ON"
             }
         },
         {
@@ -98,7 +96,8 @@
             "inherits": "rocm",
             "cacheVariables": {
                 "CMAKE_BUILD_TYPE": "Debug",
-                "RIFOSH_CLANG_TIDY": "ON"
+                "RIFOSH_CLANG_TIDY": "ON",
+                "RIFOSH_WERROR": "ON"
             }
         },
         {
@@ -107,7 +106,8 @@
             "inherits": "rocm",
             "cacheVariables": {
                 "CMAKE_BUILD_TYPE": "Debug",
-                "RIFOSH_COVERAGE": "ON"
+                "RIFOSH_COVERAGE": "ON",
+                "RIFOSH_WERROR": "ON"
             }
         },
         {
@@ -117,7 +117,8 @@
             "cacheVariables": {
                 "CMAKE_BUILD_TYPE": "RelWithDebInfo",
                 "RIFOSH_FUZZ": "ON",
-                "RIFOSH_SANITIZE": "address;undefined"
+                "RIFOSH_SANITIZE": "address;undefined",
+                "RIFOSH_WERROR": "ON"
             }
         },
         {

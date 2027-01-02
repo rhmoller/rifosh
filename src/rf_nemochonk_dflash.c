@@ -597,7 +597,9 @@ bool rf_nemochonk_dflash_load(const char *dir, struct rf_nemochonk_dflash **out,
     void *dev = nullptr;
     if (!RF_HIP_CHECK(hipMalloc(&dev, total))) {
         free(host);
-        (void)snprintf(error, error_size, "dflash2: hipMalloc failed (%zu bytes)", total);
+        char detail[200];
+        rf_gpu_alloc_error(total, detail, sizeof detail);
+        (void)snprintf(error, error_size, "dflash2: %s", detail);
         rf_nemochonk_dflash_free(d);
         return false;
     }

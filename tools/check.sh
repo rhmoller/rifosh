@@ -316,7 +316,7 @@ parallel_steps() {
 ensure_configured() {
     local preset=$1
     if [[ ! -f build/$preset/build.ninja ]]; then
-        cmake --preset "$preset" >/dev/null
+        cmake --preset "$preset" -DRIFOSH_WERROR=ON >/dev/null
     fi
 }
 

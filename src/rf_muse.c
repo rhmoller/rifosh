@@ -547,9 +547,8 @@ static bool load_exl3(const char *path, struct rf_muse_model *m, char *error, si
         return false;
     }
     const size_t total = align256(el.offset);
-    if (hipMalloc((void **)&m->device, total) != hipSuccess) {
-        (void)snprintf(error, error_size, "cannot allocate %.2f GiB on GPU",
-                       (double)total / (1024.0 * 1024.0 * 1024.0));
+    if (!RF_HIP_CHECK(hipMalloc((void **)&m->device, total))) {
+        rf_gpu_alloc_error(total, error, error_size);
         return false;
     }
     m->device_size = total;

@@ -31,11 +31,12 @@ if(RIFOSH_HIP AND RIFOSH_SANITIZE)
             "C is ${CMAKE_C_COMPILER} ${CMAKE_C_COMPILER_VERSION}, "
             "HIP is ${CMAKE_HIP_COMPILER} ${CMAKE_HIP_COMPILER_VERSION}")
     endif()
-    if(CMAKE_C_COMPILER MATCHES "^/opt/rocm" AND CMAKE_C_COMPILER_VERSION VERSION_LESS 24)
+    if("address" IN_LIST RIFOSH_SANITIZE AND "undefined" IN_LIST RIFOSH_SANITIZE AND
+       CMAKE_C_COMPILER_ID MATCHES "Clang" AND CMAKE_C_COMPILER_VERSION VERSION_LESS 24)
         # ROCm's clang 22 registered string-literal globals twice when ASan and UBSan were
-        # combined, and ASan then aborted every test with a false odr-violation. Its clang 24
-        # (ROCm 10.2) does not, and is what the sanitizer preset with HIP uses.
-        message(FATAL_ERROR "Sanitizer builds with ROCm's clang need its clang 24 or later")
+        # combined, and ASan then aborted every test with a false odr-violation. Clang 24+
+        # does not, and is what the sanitizer preset with HIP uses.
+        message(FATAL_ERROR "ASan+UBSan builds with HIP need clang 24 or later")
     endif()
     if("memory" IN_LIST RIFOSH_SANITIZE OR "thread" IN_LIST RIFOSH_SANITIZE)
         # The ROCm runtime is not instrumented, which MSan cannot tolerate and which floods

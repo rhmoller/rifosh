@@ -256,7 +256,9 @@ bool rf_loader_copy(struct rf_loader *l, size_t *size)
     }
     void *device = nullptr;
     if (!RF_HIP_CHECK(hipMalloc(&device, *size))) {
-        rf_loader_fail(l, "cannot allocate %zu bytes of device memory", *size);
+        char detail[224];
+        rf_gpu_alloc_error(*size, detail, sizeof detail);
+        rf_loader_fail(l, "%s", detail);
         return false;
     }
     l->device = device;

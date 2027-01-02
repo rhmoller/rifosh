@@ -16,6 +16,7 @@ add_library(rifosh_core STATIC
     rf_exl3.c
     rf_file.c
     rf_gguf.c
+    rf_gpu_diag.c
     rf_http.c
     rf_image.c
     rf_json.c
@@ -38,15 +39,33 @@ add_library(rifosh_core STATIC
     rf_vocab.c
     rf_tokenizer.c)
 find_package(Threads REQUIRED)
-find_package(PkgConfig QUIET)
-if(PkgConfig_FOUND)
-    pkg_check_modules(WEBP QUIET IMPORTED_TARGET libwebp)
+set(WEBP_FOUND FALSE)
+if(RIFOSH_WEBP)
+    find_package(PkgConfig QUIET)
+    if(PkgConfig_FOUND)
+        pkg_check_modules(WEBP QUIET IMPORTED_TARGET libwebp)
+    endif()
+    if(NOT WEBP_FOUND)
+        find_path(WEBP_INCLUDE_DIR NAMES webp/decode.h)
+        find_library(WEBP_LIBRARY NAMES webp)
+        if(WEBP_INCLUDE_DIR AND WEBP_LIBRARY)
+            set(WEBP_FOUND TRUE)
+        endif()
+    endif()
 endif()
 target_include_directories(rifosh_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(rifosh_core PUBLIC m Threads::Threads PRIVATE rf_wuffs rifosh_options)
 if(WEBP_FOUND)
-    target_link_libraries(rifosh_core PRIVATE PkgConfig::WEBP)
+    if(TARGET PkgConfig::WEBP)
+        target_link_libraries(rifosh_core PRIVATE PkgConfig::WEBP)
+    else()
+        target_include_directories(rifosh_core SYSTEM PRIVATE "${WEBP_INCLUDE_DIR}")
+        target_link_libraries(rifosh_core PRIVATE "${WEBP_LIBRARY}")
+    endif()
     target_compile_definitions(rifosh_core PRIVATE RIFOSH_HAVE_WEBP=1)
+    set(RIFOSH_WEBP_ENABLED ON PARENT_SCOPE)
+else()
+    set(RIFOSH_WEBP_ENABLED OFF PARENT_SCOPE)
 endif()
 # rf_gguf.c maps files (mmap, fstat) and lets go of their pages: madvise is not POSIX, and
 # glibc's posix_madvise(POSIX_MADV_DONTNEED) does nothing. rf_server.c and rf_spec.c time
@@ -130,6 +149,9 @@ if(RIFOSH_HIP)
         kernels/vision_ops.hip)
     target_include_directories(rifosh_gpu PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
     target_link_libraries(rifosh_gpu PUBLIC rifosh_core hip::host PRIVATE rifosh_options)
+    target_compile_definitions(rifosh_gpu PRIVATE
+        RIFOSH_HIP_ARCH="${CMAKE_HIP_ARCHITECTURES}"
+        _POSIX_C_SOURCE=200809L)
 endif()
 
 # main.c knows no model: rf_families.c names the families, which need the GPU. Without one the
@@ -142,6 +164,7 @@ if(RIFOSH_HIP)
     target_link_libraries(rifosh PRIVATE rifosh_gpu)
     target_compile_definitions(rifosh PRIVATE RIFOSH_HAVE_GPU)
 endif()
+install(TARGETS rifosh RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
 set_property(GLOBAL APPEND PROPERTY RIFOSH_COVERAGE_BINARIES "$<TARGET_FILE:rifosh>")
 
 if(RIFOSH_GCC_ANALYZER)

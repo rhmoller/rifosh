@@ -49,6 +49,7 @@ RF_TEST(decode_ppm_and_reject_invalid)
         0x50, 0x38, 0x4c, 0x11, 0x00, 0x00, 0x00, 0x2f, 0x03, 0x80, 0x00, 0x00, 0x07,
         0x50, 0x8a, 0x2a, 0xd4, 0xa3, 0xff, 0x81, 0x88, 0xe8, 0x7f, 0x00, 0x00,
     };
+#ifdef RIFOSH_HAVE_WEBP
     RF_REQUIRE(rf_image_decode(valid_webp, sizeof valid_webp, &img, err, sizeof err));
     RF_CHECK_UINT_EQ(img.width, 4);
     RF_CHECK_UINT_EQ(img.height, 3);
@@ -56,6 +57,10 @@ RF_TEST(decode_ppm_and_reject_invalid)
     RF_CHECK_UINT_EQ(img.pixels[1], 20);
     RF_CHECK_UINT_EQ(img.pixels[2], 30);
     rf_image_rgb_free(&img);
+#else
+    RF_CHECK(!rf_image_decode(valid_webp, sizeof valid_webp, &img, err, sizeof err));
+    RF_CHECK(strstr(err, "libwebp") != nullptr);
+#endif
 
     const uint8_t bad_webp[] = "RIFF\x10\x00\x00\x00WEBPVP8 ";
     RF_CHECK(!rf_image_decode(bad_webp, sizeof bad_webp - 1, &img, err, sizeof err));
