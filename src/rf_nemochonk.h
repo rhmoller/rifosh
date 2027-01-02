@@ -170,9 +170,9 @@ struct rf_nemochonk_model {
 };
 
 /*
- * Maps the file, checks it, and copies its tensors to the device. On failure returns false
- * with a message in error (if not null) and *out untouched. One file: a split model is merged
- * first (llama-gguf-split --merge).
+ * Maps the file (or multi-shard -00001-of-0000N.gguf set), checks it, and copies its tensors
+ * to the device. On failure returns false with a message in error (if not null) and *out
+ * untouched.
  */
 [[nodiscard]] bool rf_nemochonk_load(const char *path, struct rf_nemochonk_model **out, char *error,
                                      size_t error_size);

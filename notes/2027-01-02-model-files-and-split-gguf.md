@@ -23,10 +23,12 @@ After the Linux distribution & Strix Halo setup pass (`8840936`), an external us
 
 ## What changed
 
-### 1. Native multi-shard split-GGUF loading (`src/rf_gguf.[ch]`, `src/rf_loader.c`, `tests/test_gguf.c`, `tests/gpu/test_loader.c`)
+### 1. Native multi-shard split-GGUF loading (`src/rf_gguf.[ch]`, `src/rf_loader.c`, `src/rf_nemochonk.[ch]`, `tests/test_gguf.c`, `tests/gpu/test_loader.c`)
 
-- **`rf_gguf_open` (`src/rf_gguf.c`)**: recognizes `<prefix>-NNNNN-of-MMMMM.gguf` (`1 <= N <= M`,
-  `2 <= M <= 1024`; opening any shard opens the full ordered set `00001..MMMMM`). Maps and parses
+- **`rf_gguf_open` (`src/rf_gguf.c`) & `rf_nemochonk_load` (`src/rf_nemochonk.c`)**: `rf_gguf_open`
+  recognizes `<prefix>-NNNNN-of-MMMMM.gguf` (`1 <= N <= M`, `2 <= M <= 1024`; opening any shard
+  opens the full ordered set `00001..MMMMM`), and `rf_nemochonk_load` drops its legacy
+  `split.count > 1` refusal now that multi-shard GGUFs open natively. Maps and parses
   each shard, retains shard 0's KV metadata, validates matching `general.alignment` and optional
   `split.no` / `split.count` / `split.tensors.count`, rejects duplicate tensor names across
   shards, aligns each shard's virtual offset in the combined data section to `alignment`, and
@@ -89,5 +91,17 @@ After the Linux distribution & Strix Halo setup pass (`8840936`), an external us
     `RIFOSH_QWEN4_MTP=~/models/qwen4-35b-a3b/mtp-1207/mtp-Qwen4-35B-A3B-BF16.gguf`: **15 / 15
     tests passed** (`96%` / `91%` / `85%` / `70%` draft acceptance at `n_draft = 1 / 2 / 3 / 7`,
     `89%` at `n_draft = 3, p_min = 0.5`).
+- **Live 2-shard split NemoChonk (`51.6 GB` across `-00001-of-00002.gguf` + `-00002-of-00002.gguf`)
+  vs single-file parity**:
+  - Command:
+    ```sh
+    build/release/src/rifosh generate \
+        ~/models/nemochonk/hf-upload/NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-Q4K-00001-of-00002.gguf \
+        -p "def quicksort(arr):" -n 64 \
+        --draft ~/models/nemochonk/hf-upload/mtp-NemoChonk-Nano-95B-A7B-Preview-Q4K-imatrix.gguf
+    ```
+  - Loaded 2-shard trunk + MTP drafter in `23.2 s` (vs `23.0 s` single-file), decoded at
+    **`112.02 tok/s` (`8.93 ms/token`)**, **`40 / 64` drafts accepted (`62.5%`, `2.74`
+    tokens/pass)**, with **`0` bytes diff** (`diff -u`) against the unsplit `MXFP4_MOE-Q4K.gguf`.
 - **Kernel ISA parity**: `tools/kernel_code.sh` before and after: **1,335 / 1,335 kernel hashes
   identical** (`0` diff lines).

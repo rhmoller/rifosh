@@ -867,11 +867,6 @@ bool rf_nemochonk_load(const char *path, struct rf_nemochonk_model **out, char *
         free(m);
         return false;
     }
-    uint64_t splits = 0;
-    if (rf_gguf_get_uint(&m->gguf, "split.count", &splits) && splits > 1) {
-        rf_loader_fail(&l, "the file is one of %llu splits: merge them with llama-gguf-split",
-                       (unsigned long long)splits);
-    }
     check_architecture(&l, m);
     if (l.ok) {
         load_tensors(&l, m); /* the checking pass, which also names the host tensor */
