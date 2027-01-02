@@ -17,6 +17,8 @@
 
 enum {
     DEFAULT_ALIGNMENT = 32,
+    MAX_SPLIT_SHARDS = 1024,
+    SPLIT_SUFFIX_LEN = 20, /* strlen("-00001-of-00002.gguf") */
 };
 
 [[gnu::format(printf, 3, 4)]] static bool fail(char *error, size_t error_size, const char *format,
@@ -360,6 +362,7 @@ static bool place_tensors(const struct rf_cursor *c, struct rf_gguf *g, char *er
     }
     g->data = c->data + data_start;
     const size_t data_size = c->size - data_start;
+    g->total_data_size = data_size;
 
     size_t expected = 0;
     for (size_t i = 0; i < g->tensor_count; i++) {
@@ -436,7 +439,7 @@ bool rf_gguf_parse(const uint8_t *file, size_t size, struct rf_gguf *out, char *
     return true;
 }
 
-bool rf_gguf_open(const char *path, struct rf_gguf *out, char *error, size_t error_size)
+static bool map_and_parse(const char *path, struct rf_gguf *out, char *error, size_t error_size)
 {
     *out = (struct rf_gguf){0};
     const int fd = open(path, O_RDONLY | O_CLOEXEC);
@@ -469,6 +472,227 @@ bool rf_gguf_open(const char *path, struct rf_gguf *out, char *error, size_t err
     return true;
 }
 
+static bool parse_five_digits(const char *p, uint32_t *out)
+{
+    uint32_t v = 0;
+    for (size_t i = 0; i < 5; i++) {
+        if (p[i] < '0' || p[i] > '9') {
+            return false;
+        }
+        v = v * 10U + (uint32_t)(p[i] - '0');
+    }
+    *out = v;
+    return true;
+}
+
+enum split_path_kind {
+    SPLIT_NONE,
+    SPLIT_VALID,
+    SPLIT_INVALID,
+};
+
+/* Recognizes llama.cpp's <prefix>-NNNNN-of-MMMMM.gguf split-shard naming. */
+static enum split_path_kind classify_split_path(const char *path, size_t *prefix_len, uint32_t *idx,
+                                                uint32_t *count)
+{
+    const size_t len = strlen(path);
+    if (len <= SPLIT_SUFFIX_LEN) {
+        return SPLIT_NONE;
+    }
+    const size_t pfx = len - SPLIT_SUFFIX_LEN;
+    if (path[pfx - 1] == '/' || path[pfx] != '-' || memcmp(path + pfx + 6, "-of-", 4) != 0 ||
+        memcmp(path + pfx + 15, ".gguf", 5) != 0 || !parse_five_digits(path + pfx + 1, idx) ||
+        !parse_five_digits(path + pfx + 10, count)) {
+        return SPLIT_NONE;
+    }
+    if (*idx == 1U && *count == 1U) {
+        return SPLIT_NONE;
+    }
+    if (*idx == 0U || *count < 2U || *idx > *count || *count > MAX_SPLIT_SHARDS) {
+        return SPLIT_INVALID;
+    }
+    *prefix_len = pfx;
+    return SPLIT_VALID;
+}
+
+static bool check_split_shard_meta(const char *shard_path, const struct rf_gguf *part,
+                                   size_t shard_index, size_t shard_count, size_t alignment,
+                                   char *error, size_t error_size)
+{
+    if (part->alignment != alignment) {
+        return fail(error, error_size, "%s: alignment %zu does not match shard 1 (%zu)", shard_path,
+                    part->alignment, alignment);
+    }
+    uint64_t split_count = 0;
+    if (rf_gguf_find_kv(part, "split.count") != nullptr &&
+        (!rf_gguf_get_uint(part, "split.count", &split_count) || split_count != shard_count)) {
+        return fail(error, error_size, "%s: split.count does not match %zu shards", shard_path,
+                    shard_count);
+    }
+    uint64_t split_no = 0;
+    if (rf_gguf_find_kv(part, "split.no") != nullptr &&
+        (!rf_gguf_get_uint(part, "split.no", &split_no) || split_no != shard_index)) {
+        return fail(error, error_size, "%s: split.no is not %zu", shard_path, shard_index);
+    }
+    return true;
+}
+
+static bool append_shard_tensors(struct rf_gguf *combined, size_t *placed,
+                                 const struct rf_gguf *part, size_t data_offset,
+                                 const char *shard_path, char *error, size_t error_size)
+{
+    if (part->tensor_count == 0) {
+        return true;
+    }
+    if (part->tensor_count > SIZE_MAX / sizeof *combined->tensors - *placed) {
+        return fail(error, error_size, "%s: split GGUF tensor count overflows", shard_path);
+    }
+    struct rf_gguf_tensor *grown =
+        realloc(combined->tensors, (*placed + part->tensor_count) * sizeof *grown);
+    if (grown == nullptr) {
+        return fail(error, error_size, "out of memory");
+    }
+    combined->tensors = grown;
+    const size_t prior = *placed;
+    for (size_t i = 0; i < part->tensor_count; i++) {
+        struct rf_gguf_tensor t = part->tensors[i];
+        for (size_t j = 0; j < prior; j++) {
+            if (string_eq(combined->tensors[j].name, t.name)) {
+                return fail(error, error_size, "%s: tensor %.*s is a duplicate across shards",
+                            shard_path, (int)t.name.size, t.name.data);
+            }
+        }
+        t.offset += data_offset;
+        combined->tensors[(*placed)++] = t;
+    }
+    return true;
+}
+
+static bool load_one_split_shard(struct rf_gguf *g, size_t s, size_t count, const char *shard_path,
+                                 size_t *placed, size_t *virtual_pos, char *error,
+                                 size_t error_size)
+{
+    struct rf_gguf part = {0};
+    if (!map_and_parse(shard_path, &part, error, error_size)) {
+        return false;
+    }
+    const size_t data_size = part.total_data_size;
+    g->shards[s] = (struct rf_gguf_shard){
+        .file = part.file,
+        .file_size = part.file_size,
+        .mapping = part.mapping,
+        .data = part.data,
+        .data_size = data_size,
+    };
+    part.mapping = nullptr;
+    g->shard_count = s + 1U;
+    if (s == 0) {
+        g->alignment = part.alignment;
+    }
+    bool ok = check_split_shard_meta(shard_path, &part, s, count, g->alignment, error, error_size);
+    if (s == 0) {
+        g->version = part.version;
+        g->kv_count = part.kv_count;
+        g->kv = part.kv;
+        part.kv = nullptr;
+        part.kv_count = 0;
+        g->file = part.file;
+        g->file_size = part.file_size;
+        g->data = part.data;
+    }
+    size_t data_offset = 0;
+    if (ok && s > 0 && !align_up(*virtual_pos, g->alignment, &data_offset)) {
+        ok = fail(error, error_size, "%s: split GGUF data section size overflows", shard_path);
+    }
+    if (ok && data_size > SIZE_MAX - data_offset) {
+        ok = fail(error, error_size, "%s: split GGUF data section size overflows", shard_path);
+    }
+    if (ok) {
+        g->shards[s].data_offset = data_offset;
+        *virtual_pos = data_offset + data_size;
+        ok = append_shard_tensors(g, placed, &part, data_offset, shard_path, error, error_size);
+    }
+    rf_gguf_free(&part);
+    return ok;
+}
+
+static bool open_split_gguf(const char *path, size_t prefix_len, size_t count, struct rf_gguf *out,
+                            char *error, size_t error_size)
+{
+    enum {
+        SPLIT_BUF_EXTRA = 32 /* room for "-%05u-of-%05u.gguf\0" for any uint32 */
+    };
+    struct rf_gguf g = {0};
+    g.shards = calloc(count, sizeof *g.shards);
+    char *shard_path = malloc(prefix_len + SPLIT_BUF_EXTRA);
+    if (g.shards == nullptr || shard_path == nullptr) {
+        free(g.shards);
+        free(shard_path);
+        return fail(error, error_size, "out of memory");
+    }
+    memcpy(shard_path, path, prefix_len);
+
+    size_t placed = 0;
+    size_t virtual_pos = 0;
+    bool ok = true;
+    for (size_t s = 0; s < count && ok; s++) {
+        (void)snprintf(shard_path + prefix_len, SPLIT_BUF_EXTRA, "-%05u-of-%05u.gguf",
+                       (unsigned)(s + 1U), (unsigned)count);
+        ok = load_one_split_shard(&g, s, count, shard_path, &placed, &virtual_pos, error,
+                                  error_size);
+    }
+
+    uint64_t expected_tensors = 0;
+    if (ok && rf_gguf_find_kv(&g, "split.tensors.count") != nullptr &&
+        (!rf_gguf_get_uint(&g, "split.tensors.count", &expected_tensors) ||
+         expected_tensors != placed)) {
+        ok = fail(error, error_size, "%s: split.tensors.count is %llu, found %zu tensors", path,
+                  (unsigned long long)expected_tensors, placed);
+    }
+    if (ok && g.tensors == nullptr) {
+        g.tensors = calloc(1, sizeof *g.tensors);
+        if (g.tensors == nullptr) {
+            ok = fail(error, error_size, "out of memory");
+        }
+    }
+    free(shard_path);
+    if (!ok) {
+        rf_gguf_free(&g);
+        return false;
+    }
+    g.tensor_count = placed;
+    g.total_data_size = virtual_pos;
+    *out = g;
+    return true;
+}
+
+bool rf_gguf_open(const char *path, struct rf_gguf *out, char *error, size_t error_size)
+{
+    *out = (struct rf_gguf){0};
+    size_t prefix_len = 0;
+    uint32_t idx = 0;
+    uint32_t count = 0;
+    const enum split_path_kind kind = classify_split_path(path, &prefix_len, &idx, &count);
+    if (kind == SPLIT_INVALID) {
+        return fail(error, error_size, "%s: invalid split GGUF shard %u of %u", path, idx, count);
+    }
+    if (kind == SPLIT_VALID) {
+        return open_split_gguf(path, prefix_len, count, out, error, error_size);
+    }
+    if (!map_and_parse(path, out, error, error_size)) {
+        return false;
+    }
+    uint64_t split_count = 0;
+    if (rf_gguf_get_uint(out, "split.count", &split_count) && split_count > 1) {
+        rf_gguf_free(out);
+        return fail(error, error_size,
+                    "%s: split GGUF shard (split.count is %llu); keep the -00001-of-%05llu.gguf "
+                    "filename with all shards beside it",
+                    path, (unsigned long long)split_count, (unsigned long long)split_count);
+    }
+    return true;
+}
+
 void rf_gguf_release(const struct rf_gguf *gguf, size_t at, size_t n)
 {
     const long size = sysconf(_SC_PAGESIZE);
@@ -488,6 +712,12 @@ void rf_gguf_free(struct rf_gguf *gguf)
 {
     free(gguf->kv);
     free(gguf->tensors);
+    for (size_t i = 0; i < gguf->shard_count; i++) {
+        if (gguf->shards[i].mapping != nullptr) {
+            munmap(gguf->shards[i].mapping, gguf->shards[i].file_size);
+        }
+    }
+    free(gguf->shards);
     if (gguf->mapping != nullptr) {
         munmap(gguf->mapping, gguf->file_size);
     }

@@ -88,6 +88,15 @@ struct rf_gguf_tensor {
     const uint8_t *data; /* inside the file image */
 };
 
+struct rf_gguf_shard {
+    const uint8_t *file;
+    size_t file_size;
+    void *mapping;
+    const uint8_t *data; /* start of this shard's data section */
+    size_t data_size;    /* bytes of this shard's data section */
+    size_t data_offset;  /* aligned offset in the combined data section */
+};
+
 struct rf_gguf {
     uint32_t version;
     size_t alignment;
@@ -95,13 +104,21 @@ struct rf_gguf {
     struct rf_gguf_kv *kv;
     size_t tensor_count;
     struct rf_gguf_tensor *tensors;
-    const uint8_t *data; /* start of the data section */
+    const uint8_t *data; /* start of the data section (shard 0 for a split file) */
 
     /* The file image. After rf_gguf_parse it belongs to the caller and must outlive this
-     * struct; after rf_gguf_open, `mapping` is its mapping, which rf_gguf_free unmaps. */
+     * struct; after rf_gguf_open on a single file, `mapping` is its mapping, which
+     * rf_gguf_free unmaps. */
     const uint8_t *file;
     size_t file_size;
     void *mapping;
+
+    /* For a multi-shard split GGUF (-00001-of-0000N.gguf), rf_gguf_open maps every shard
+     * here and shifts each tensor's `offset` into the combined data section of
+     * `total_data_size` bytes; empty (shard_count == 0) for a single file. */
+    size_t shard_count;
+    struct rf_gguf_shard *shards;
+    size_t total_data_size;
 };
 
 /*

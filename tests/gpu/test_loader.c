@@ -275,3 +275,104 @@ RF_TEST(the_copy_leaves_host_tensors_out_and_keeps_the_alignment)
     RF_CHECK(RF_HIP_CHECK(hipFree(l.device)));
     rf_gguf_free(&g);
 }
+
+static bool write_shard(const char *path, const struct writer *w)
+{
+    FILE *f = fopen(path, "wb");
+    if (f == nullptr) {
+        return false;
+    }
+    const bool ok = fwrite(w->bytes, 1, w->size, f) == w->size;
+    return fclose(f) == 0 && ok;
+}
+
+static bool device_matches_host(const void *dev, const void *expected, size_t n)
+{
+    uint8_t got[128];
+    return dev != nullptr && n <= sizeof got &&
+           RF_HIP_CHECK(hipMemcpy(got, dev, n, hipMemcpyDeviceToHost)) &&
+           memcmp(got, expected, n) == 0;
+}
+
+RF_TEST(the_copy_handles_split_gguf_shards_and_host_skips)
+{
+    if (!rf_gpu_available()) {
+        RF_SKIP("no GPU");
+    }
+    static const char p1[] = "test_loader_split-00001-of-00002.gguf";
+    static const char p2[] = "test_loader_split-00002-of-00002.gguf";
+    struct writer w1;
+    struct writer w2;
+
+    /* Shard 1 ends unaligned at 52 bytes: `a` (32 bytes at 0), `host0` (20 bytes at 32). */
+    header(&w1, 3, 2, 3);
+    kv_str(&w1, "general.architecture", "toy");
+    kv_u32(&w1, "split.no", 0);
+    kv_u32(&w1, "split.count", 2);
+    tensor_info(&w1, "a", 1, (const uint64_t[]){8}, RF_F32, 0);
+    tensor_info(&w1, "host0", 1, (const uint64_t[]){5}, RF_F32, 32);
+    data_section(&w1, ALIGNMENT, 52);
+
+    /* Shard 2 starts at virtual 64: `b` (32B at 64), `host1` (12B at 96), `c` (20B at 128). */
+    header(&w2, 3, 3, 2);
+    kv_u32(&w2, "split.no", 1);
+    kv_u32(&w2, "split.count", 2);
+    tensor_info(&w2, "b", 2, (const uint64_t[]){4, 2}, RF_F32, 0);
+    tensor_info(&w2, "host1", 1, (const uint64_t[]){3}, RF_F32, 32);
+    tensor_info(&w2, "c", 1, (const uint64_t[]){5}, RF_F32, 64);
+    data_section(&w2, ALIGNMENT, 84);
+
+    RF_REQUIRE(write_shard(p1, &w1) && write_shard(p2, &w2));
+    struct rf_gguf g;
+    char error[256] = "";
+    RF_REQUIRE(rf_gguf_open(p1, &g, error, sizeof error));
+    RF_CHECK_UINT_EQ(rf_loader_data_size(&g), 148);
+
+    /* Copy everything, including the 12-byte inter-shard alignment gap [52, 64). */
+    struct rf_loader l = loader(&g, error, sizeof error);
+    size_t size = 0;
+    RF_REQUIRE(rf_loader_copy(&l, &size));
+    RF_CHECK_UINT_EQ(size, 148);
+    const struct rf_gguf_tensor *ta = rf_gguf_find_tensor(&g, "a");
+    const struct rf_gguf_tensor *tb = rf_gguf_find_tensor(&g, "b");
+    const struct rf_gguf_tensor *tc = rf_gguf_find_tensor(&g, "c");
+    RF_CHECK(ta != nullptr && tb != nullptr && tc != nullptr);
+    if (ta != nullptr && tb != nullptr && tc != nullptr) {
+        RF_CHECK(device_matches_host(rf_loader_vector(&l, "a", 8, 1, false), ta->data, ta->size));
+        RF_CHECK(device_matches_host(rf_loader_vector(&l, "b", 4, 2, false), tb->data, tb->size));
+        RF_CHECK(device_matches_host(rf_loader_vector(&l, "c", 5, 1, false), tc->data, tc->size));
+    }
+    RF_CHECK(RF_HIP_CHECK(hipFree(l.device)));
+
+    /* Skip host0 (end of shard 1 + inter-shard gap) and host1 (middle of shard 2), and
+     * test rf_loader_upload on a tensor residing in shard 2. */
+    l = loader(&g, error, sizeof error);
+    l.host[0] = rf_loader_find(&l, "host0", 1, (const uint64_t[]){5}, false);
+    l.host[1] = rf_loader_find(&l, "host1", 1, (const uint64_t[]){3}, false);
+    if (l.host[0] == nullptr || l.host[1] == nullptr || tb == nullptr || tc == nullptr) {
+        RF_CHECK(false);
+        rf_gguf_free(&g);
+        (void)remove(p1);
+        (void)remove(p2);
+        return;
+    }
+    RF_REQUIRE(rf_loader_copy(&l, &size));
+    RF_CHECK_UINT_EQ(size, 148 - 32 - 32);
+    const void *b_dev = rf_loader_vector(&l, "b", 4, 2, false);
+    const void *c_dev = rf_loader_vector(&l, "c", 5, 1, false);
+    RF_CHECK(b_dev == l.device + 32);
+    RF_CHECK(c_dev == l.device + 64);
+    RF_CHECK(device_matches_host(b_dev, tb->data, tb->size));
+    RF_CHECK(device_matches_host(c_dev, tc->data, tc->size));
+
+    void *uploaded = nullptr;
+    RF_REQUIRE(RF_HIP_CHECK(hipMalloc(&uploaded, l.host[1]->size)));
+    RF_CHECK(rf_loader_upload(&l, l.host[1], uploaded));
+    RF_CHECK(device_matches_host(uploaded, l.host[1]->data, l.host[1]->size));
+    RF_CHECK(RF_HIP_CHECK(hipFree(uploaded)));
+    RF_CHECK(RF_HIP_CHECK(hipFree(l.device)));
+
+    rf_gguf_free(&g);
+    (void)remove(p1);
+    (void)remove(p2);
+}

@@ -449,3 +449,174 @@ RF_TEST(open_reports_a_missing_file)
     RF_CHECK(strstr(error, "no-such-file.gguf") != nullptr);
     rf_gguf_free(&g);
 }
+
+static bool write_test_file(const char *path, const struct writer *w)
+{
+    FILE *f = fopen(path, "wb");
+    if (f == nullptr) {
+        return false;
+    }
+    const bool ok = fwrite(w->bytes, 1, w->size, f) == w->size;
+    return fclose(f) == 0 && ok;
+}
+
+static void fill_pattern(struct writer *w, size_t alignment, size_t data_size, uint8_t seed)
+{
+    while (w->size % alignment != 0) {
+        put(w, "", 1);
+    }
+    for (size_t i = 0; i < data_size; i++) {
+        const uint8_t b = (uint8_t)(seed + i * 13U);
+        put(w, &b, 1);
+    }
+}
+
+RF_TEST(split_gguf_shards_open_as_one_combined_file)
+{
+    static const char p1[] = "test_split_ok-00001-of-00003.gguf";
+    static const char p2[] = "test_split_ok-00002-of-00003.gguf";
+    static const char p3[] = "test_split_ok-00003-of-00003.gguf";
+    struct writer w1;
+    struct writer w2;
+    struct writer w3;
+
+    /* Shard 1: 20 bytes at 0, 12 bytes at 32 -> data_size = 44 (unaligned end). */
+    header(&w1, 3, 2, 5);
+    kv_str(&w1, "general.architecture", "split_test");
+    kv_u32(&w1, "split_test.n", 42);
+    kv_u32(&w1, "split.no", 0);
+    kv_u32(&w1, "split.count", 3);
+    kv_u32(&w1, "split.tensors.count", 4);
+    tensor_info(&w1, "t0", 1, (const uint64_t[]){5}, RF_F32, 0);
+    tensor_info(&w1, "t1", 1, (const uint64_t[]){3}, RF_F32, 32);
+    fill_pattern(&w1, 32, 44, 10);
+
+    /* Shard 2: 68 bytes at local 0 -> virtual offset align_up(44, 32) = 64. */
+    header(&w2, 3, 1, 2);
+    kv_u32(&w2, "split.no", 1);
+    kv_u32(&w2, "split.count", 3);
+    tensor_info(&w2, "t2", 1, (const uint64_t[]){64}, RF_Q8_0, 0);
+    fill_pattern(&w2, 32, 68, 70);
+
+    /* Shard 3: 16 bytes at local 0 -> virtual offset align_up(64 + 68, 32) = 160. */
+    header(&w3, 3, 1, 2);
+    kv_u32(&w3, "split.no", 2);
+    kv_u32(&w3, "split.count", 3);
+    tensor_info(&w3, "t3", 1, (const uint64_t[]){4}, RF_F32, 0);
+    fill_pattern(&w3, 32, 16, 130);
+
+    RF_REQUIRE(write_test_file(p1, &w1) && write_test_file(p2, &w2) && write_test_file(p3, &w3));
+
+    /* Opening either shard 1 or shard 2 loads all three shards in order. */
+    const char *const paths[2] = {p1, p2};
+    for (size_t k = 0; k < 2; k++) {
+        struct rf_gguf g;
+        char error[512] = "";
+        RF_REQUIRE(rf_gguf_open(paths[k], &g, error, sizeof error));
+        RF_CHECK_UINT_EQ(g.shard_count, 3);
+        RF_CHECK_UINT_EQ(g.tensor_count, 4);
+        RF_CHECK_UINT_EQ(g.total_data_size, 176);
+
+        uint64_t n = 0;
+        struct rf_gguf_string arch = {0};
+        RF_CHECK(rf_gguf_get_string(&g, "general.architecture", &arch) &&
+                 rf_gguf_string_eq(arch, "split_test"));
+        RF_CHECK(rf_gguf_get_uint(&g, "split_test.n", &n) && n == 42);
+
+        const struct rf_gguf_tensor *t0 = rf_gguf_find_tensor(&g, "t0");
+        const struct rf_gguf_tensor *t1 = rf_gguf_find_tensor(&g, "t1");
+        const struct rf_gguf_tensor *t2 = rf_gguf_find_tensor(&g, "t2");
+        const struct rf_gguf_tensor *t3 = rf_gguf_find_tensor(&g, "t3");
+        RF_CHECK(t0 != nullptr && t1 != nullptr && t2 != nullptr && t3 != nullptr);
+        if (t0 != nullptr && t1 != nullptr && t2 != nullptr && t3 != nullptr) {
+            RF_CHECK_UINT_EQ(t0->offset, 0);
+            RF_CHECK_UINT_EQ(t1->offset, 32);
+            RF_CHECK_UINT_EQ(t2->offset, 64);
+            RF_CHECK_UINT_EQ(t3->offset, 160);
+            RF_CHECK_UINT_EQ(t0->data[0], 10);
+            RF_CHECK_UINT_EQ(t1->data[0], (uint8_t)(10 + 32 * 13U));
+            RF_CHECK_UINT_EQ(t2->data[0], 70);
+            RF_CHECK_UINT_EQ(t3->data[0], 130);
+        }
+        rf_gguf_free(&g);
+    }
+
+    /* Missing shard 2 is reported by filename. */
+    (void)remove(p2);
+    struct rf_gguf g;
+    char error[512] = "";
+    RF_CHECK(!rf_gguf_open(p1, &g, error, sizeof error));
+    RF_CHECK(strstr(error, p2) != nullptr);
+    rf_gguf_free(&g);
+
+    /* A shard renamed without -NNNNN-of-MMMMM.gguf is refused with a helpful hint. */
+    static const char renamed[] = "test_split_renamed.gguf";
+    RF_REQUIRE(write_test_file(renamed, &w1));
+    RF_CHECK(!rf_gguf_open(renamed, &g, error, sizeof error));
+    RF_CHECK(strstr(error, "split GGUF shard") != nullptr);
+    rf_gguf_free(&g);
+
+    (void)remove(p1);
+    (void)remove(p3);
+    (void)remove(renamed);
+}
+
+RF_TEST(malformed_split_gguf_sets_are_refused)
+{
+    struct rf_gguf g;
+    char error[512] = "";
+
+    /* Invalid shard numbers in filename. */
+    RF_CHECK(!rf_gguf_open("bad-00000-of-00002.gguf", &g, error, sizeof error));
+    RF_CHECK(strstr(error, "invalid split GGUF shard") != nullptr);
+    RF_CHECK(!rf_gguf_open("bad-00003-of-00002.gguf", &g, error, sizeof error));
+    RF_CHECK(strstr(error, "invalid split GGUF shard") != nullptr);
+    RF_CHECK(!rf_gguf_open("bad-00001-of-02000.gguf", &g, error, sizeof error));
+    RF_CHECK(strstr(error, "invalid split GGUF shard") != nullptr);
+
+    static const char s1[] = "test_split_bad-00001-of-00002.gguf";
+    static const char s2[] = "test_split_bad-00002-of-00002.gguf";
+    struct writer w1;
+    struct writer w2;
+
+    /* Duplicate tensor name across shard 1 and shard 2. */
+    header(&w1, 3, 1, 0);
+    tensor_info(&w1, "dup", 1, (const uint64_t[]){4}, RF_F32, 0);
+    data_section(&w1, 32, 16);
+    header(&w2, 3, 1, 0);
+    tensor_info(&w2, "dup", 1, (const uint64_t[]){4}, RF_F32, 0);
+    data_section(&w2, 32, 16);
+    RF_REQUIRE(write_test_file(s1, &w1) && write_test_file(s2, &w2));
+    RF_CHECK(!rf_gguf_open(s1, &g, error, sizeof error));
+    RF_CHECK(strstr(error, "duplicate across shards") != nullptr);
+    rf_gguf_free(&g);
+
+    /* Mismatched split.tensors.count across the set. */
+    header(&w1, 3, 1, 1);
+    kv_u32(&w1, "split.tensors.count", 5);
+    tensor_info(&w1, "a", 1, (const uint64_t[]){4}, RF_F32, 0);
+    data_section(&w1, 32, 16);
+    header(&w2, 3, 1, 0);
+    tensor_info(&w2, "b", 1, (const uint64_t[]){4}, RF_F32, 0);
+    data_section(&w2, 32, 16);
+    RF_REQUIRE(write_test_file(s1, &w1) && write_test_file(s2, &w2));
+    RF_CHECK(!rf_gguf_open(s1, &g, error, sizeof error));
+    RF_CHECK(strstr(error, "split.tensors.count") != nullptr);
+    rf_gguf_free(&g);
+
+    /* Mismatched alignment between shards. */
+    header(&w1, 3, 1, 0);
+    tensor_info(&w1, "a", 1, (const uint64_t[]){4}, RF_F32, 0);
+    data_section(&w1, 32, 16);
+    header(&w2, 3, 1, 1);
+    kv_u32(&w2, "general.alignment", 64);
+    tensor_info(&w2, "b", 1, (const uint64_t[]){4}, RF_F32, 0);
+    data_section(&w2, 64, 16);
+    RF_REQUIRE(write_test_file(s1, &w1) && write_test_file(s2, &w2));
+    RF_CHECK(!rf_gguf_open(s1, &g, error, sizeof error));
+    RF_CHECK(strstr(error, "alignment") != nullptr);
+    rf_gguf_free(&g);
+
+    (void)remove(s1);
+    (void)remove(s2);
+}

@@ -139,7 +139,7 @@ const struct rf_gguf_tensor *rf_loader_find(struct rf_loader *l, const char *nam
 
 size_t rf_loader_data_size(const struct rf_gguf *g)
 {
-    return g->file_size - (size_t)(g->data - g->file);
+    return g->shard_count > 0 ? g->total_data_size : g->file_size - (size_t)(g->data - g->file);
 }
 
 /* What host tensor i takes of the data section: its bytes and the padding after them, up to
@@ -213,20 +213,16 @@ enum : size_t {
 
 /*
  * Copies n bytes of the mapped file g at `from`, a pointer into it, to device memory at `to`,
- * and lets go of the file's pages as it goes (rf_gguf_release). False on a HIP error, which is
- * printed.
+ * using `pinned` (PIECE bytes) and letting go of the file's pages as it goes (rf_gguf_release).
  *
  * Not hipMemcpy from the mapping: the runtime pins what it copies from, past 1 MiB, and keeps
  * it (ROCm 7.2.4). The file's pages then stay resident for as long as the process lives, and
  * the kernel cannot take them back: the model is in memory twice. This copies through pinned
  * memory of its own, which costs a second copy on the host (notes/2026-12-06-audit.md).
  */
-static bool upload(const struct rf_gguf *g, const uint8_t *from, size_t n, uint8_t *to)
+static bool upload_mapping(const struct rf_gguf *g, void *pinned, const uint8_t *from, size_t n,
+                           uint8_t *to)
 {
-    void *pinned = nullptr;
-    if (n == 0 || !RF_HIP_CHECK(hipHostMalloc(&pinned, PIECE, hipHostMallocDefault))) {
-        return n == 0;
-    }
     bool ok = true;
     for (size_t done = 0; done < n && ok; done += PIECE) {
         const size_t piece = n - done < PIECE ? n - done : PIECE;
@@ -234,12 +230,60 @@ static bool upload(const struct rf_gguf *g, const uint8_t *from, size_t n, uint8
         ok = RF_HIP_CHECK(hipMemcpy(to + done, pinned, piece, hipMemcpyHostToDevice));
         rf_gguf_release(g, (size_t)(from - g->file) + done, piece);
     }
+    return ok;
+}
+
+static bool zero_device_range(void *pinned, size_t n, uint8_t *to)
+{
+    bool ok = true;
+    for (size_t done = 0; done < n && ok; done += PIECE) {
+        const size_t piece = n - done < PIECE ? n - done : PIECE;
+        memset(pinned, 0, piece);
+        ok = RF_HIP_CHECK(hipMemcpy(to + done, pinned, piece, hipMemcpyHostToDevice));
+    }
+    return ok;
+}
+
+/* Copies `n` bytes starting at virtual data offset `from` of `g` (across shards, if split). */
+static bool upload_data_range(const struct rf_gguf *g, size_t from, size_t n, uint8_t *to)
+{
+    void *pinned = nullptr;
+    if (n == 0 || !RF_HIP_CHECK(hipHostMalloc(&pinned, PIECE, hipHostMallocDefault))) {
+        return n == 0;
+    }
+    bool ok = true;
+    if (g->shard_count == 0) {
+        ok = upload_mapping(g, pinned, g->data + from, n, to);
+    } else {
+        size_t cur = from;
+        const size_t end = from + n;
+        for (size_t s = 0; s < g->shard_count && cur < end && ok; s++) {
+            const struct rf_gguf_shard *sh = &g->shards[s];
+            if (cur < sh->data_offset) {
+                const size_t gap_end = end < sh->data_offset ? end : sh->data_offset;
+                ok = zero_device_range(pinned, gap_end - cur, to + (cur - from));
+                cur = gap_end;
+            }
+            const size_t sh_end = sh->data_offset + sh->data_size;
+            if (ok && cur < end && cur < sh_end) {
+                const size_t take_end = end < sh_end ? end : sh_end;
+                const struct rf_gguf view = {
+                    .file = sh->file,
+                    .file_size = sh->file_size,
+                    .mapping = sh->mapping,
+                };
+                ok = upload_mapping(&view, pinned, sh->data + (cur - sh->data_offset),
+                                    take_end - cur, to + (cur - from));
+                cur = take_end;
+            }
+        }
+    }
     return RF_HIP_CHECK(hipHostFree(pinned)) && ok;
 }
 
 bool rf_loader_upload(struct rf_loader *l, const struct rf_gguf_tensor *t, void *to)
 {
-    if (!upload(l->g, t->data, t->size, to)) {
+    if (!upload_data_range(l->g, (size_t)t->offset, t->size, to)) {
         rf_loader_fail(l, "copying a tensor to the device failed");
         return false;
     }
@@ -273,7 +317,7 @@ bool rf_loader_copy(struct rf_loader *l, size_t *size)
                 skip = host_extent(l, i);
             }
         }
-        if (!upload(g, g->data + from, end - from, l->device + to)) {
+        if (!upload_data_range(g, from, end - from, l->device + to)) {
             rf_loader_fail(l, "copying the weights to the device failed");
             return false;
         }
