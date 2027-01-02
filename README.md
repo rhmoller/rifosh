@@ -4,9 +4,9 @@
 AMD Strix Halo (Ryzen AI Max+ 395, Radeon 8060S, `gfx1151`, 128 GB unified memory), designed
 for interactive coding agents.
 
-- **Fast local inference on GGUF & EXL3 checkpoints** — runs stock llama.cpp GGUFs and
-  ExLlamaV3 (EXL3) safetensors directly with model-tuned zero-scratch HIP kernels and no
-  external runtime dependencies beyond ROCm.
+- **Fast local inference on GGUF & EXL3 checkpoints** — runs stock single-file and multi-shard
+  (`-00001-of-0000N.gguf`) GGUFs and ExLlamaV3 (EXL3) safetensors directly in C23 + HIP with
+  model-tuned zero-scratch kernels, zero Python dependencies, and no external conversion steps.
 - **OpenAI & Anthropic-compatible server** — `/v1/chat/completions`, `/v1/completions`,
   `/v1/messages`, `/v1/models`, and `/v1/metrics` with 128K default context, multi-model hot
   switching, multi-slot continuous batching & prefix caching, and optional NVMe KV/state
@@ -38,40 +38,79 @@ safetensors `config.json`.
 | Model | Format / Quant (GPU VRAM) | Setting / Use Case | Prefill (avg / peak) | Decode — Agentic Coding Avg | Decode — Peak |
 |---|---|---|---:|---:|---:|
 | **Qwen4 35B-A3B** | **GGUF `Q4_K_M`** (`21.5 GB` + `14.5 GB` mmap PLE) | Plain (no drafter, WY-WMMA DeltaNet + RaBitQ head) | 2063 / **2108** tok/s | 57–67 tok/s | **67.2** tok/s |
-| | | **MTP `Q4_K_M` (`mtp-1207`)** *(rec. coding agent)* | 2063 / **2108** tok/s | **77.8+** tok/s avg (62–74 think · 89–95 code/tools) | **185.0** tok/s |
-| | | **DFlash2 `BF16` / `Q4_K`** *(greedy / low-effort code)* | 2063 / **2108** tok/s | 60–65 tok/s think · 81–83 code · **115–120** greedy code | **192.5–194.4** tok/s |
+| | | **MTP** (`mtp-Qwen4-35B-A3B-BF16.gguf` quantized on load, *rec. coding agent*) | 2063 / **2108** tok/s | **77.8+** tok/s avg (62–74 think · 89–95 code/tools) | **185.0** tok/s |
 | | **EXL3 `3.17bpw`** (`14.5 GB` + `20.8 GB` mmap PLE) | Plain (no drafter, `-7 GB` VRAM) | 1557 / **1697** tok/s | 50.5–55.6 tok/s | **55.6** tok/s |
-| | | **MTP `Q4_K_M` (`mtp-1207`)** *(low-VRAM agent)* | 1557 / **1672** tok/s | **67–77** tok/s (76.9 think · 66.6 code · 80.0 greedy) | **176.7** tok/s |
-| | | **DFlash2 `BF16`** *(low-VRAM bursts / edits)* | 1557 / **1655** tok/s | 52.4 think · 64.3 code · 69.2 greedy code | **241.9** tok/s |
+| | | **MTP** (`mtp-Qwen4-35B-A3B-BF16.gguf` quantized on load, *low-VRAM agent*) | 1557 / **1672** tok/s | **67–77** tok/s (76.9 think · 66.6 code · 80.0 greedy) | **176.7** tok/s |
 | **Inkling 2 Mini** | **GGUF `Q4_K_M`** (`15.1 GB`) | Plain / `--draft lookup` (RaBitQ head, 0 draft VRAM) | 1453 / **1740** tok/s | **55.9** tok/s novel | **131.5** tok/s *(edits)* |
-| | | **DSpark `Q8_0` + hybrid lookup** *(coding agent)* | 1453 / **1740** tok/s | **93.8+** tok/s sampled code · 56–126 greedy | **131.5** tok/s |
+| | | **DSpark `Q8_0` + hybrid lookup** *(rec. coding agent)* | 1453 / **1740** tok/s | **93.8+** tok/s sampled code · 56–126 greedy | **131.5** tok/s |
 | | **EXL3 `sc_3.10bpw`** (`11.1 GB`) | Plain / `--draft lookup` (`-4 GB` VRAM) | 1069 / **1168** tok/s | **54.3** tok/s novel | **112.2** tok/s *(edits)* |
 | | | **DSpark `Q8_0` + hybrid lookup** *(low-VRAM agent)* | 1054 / **1168** tok/s | **91.6** tok/s sampled code · 81.7 greedy | **131.4** tok/s |
 | **NemoChonk Nano 95B-A7B** | **GGUF Hybrid `MXFP4` + `Q4_K`/`Q6_K` (imatrix)** (`49.2 GB` + `11.7 GB` `up_screen`+`Q3_A`) *(rec.)* | Plain (no drafter, RaBitQ head+`up_exps` + `ColQ4K` + paired MXFP4 + `Q3_A` GDP) | 753 / **1530** tok/s | **68.9** tok/s (`1487` @ 8K pf) | **68.9** tok/s |
-| | | **Tree-MTP `Q4_K` imatrix** (MTP `up_screen` + sign shortlist + wide `T=16`, *coding agent*) | 753 / **1530** tok/s | **110.9** tok/s 5-wl mean (79 prose · 93–116 code) | **163.7** tok/s |
-| | | **DFlash2-Code `NVFP4`** (`5 / 0.40` on-load NVFP4 + 262k `sign_head`, *code edits*) | 753 / **1530** tok/s | **89.3** tok/s 5-wl mean (66 prose · 70–82 code) | **157.4** tok/s |
+| | | **Tree-MTP `Q4_K` imatrix** (MTP `up_screen` + sign shortlist + wide `T=16`, *rec. coding agent*) | 753 / **1530** tok/s | **110.9** tok/s 5-wl mean (79 prose · 93–116 code) | **163.7** tok/s |
 | | **GGUF Stock `MXFP4_MOE`** (`50.9 GB` + `11.7 GB` `up_screen`+`Q3_A`, `Q8_0` dense) | Plain (no drafter, RaBitQ + `ColGemv` + paired MXFP4 + `Q3_A` GDP) | 715 / **938** tok/s | **58.6** tok/s | **58.6** tok/s |
 | | | **Tree-MTP `Q4_K` imatrix** (`4 / 0.30` rej. samp., *high-precision agent*) | 715 / **938** tok/s | **99.4** tok/s 5-wl mean (73 prose · 88–93 code) | **154.5** tok/s |
 | **Muse Glimmer 1.5 30B** | **GGUF `NVFP4`** (`~18 GB` + `1.75 GB` DFlash-2) | Plain (no drafter) | 536 / **569** tok/s | 13.8 tok/s (~225 GB/s eff.) | **13.8** tok/s |
-| | | **DFlash-2 `NVFP4`** *(rej. samp., coding agent)* | 536 / **569** tok/s | **26.2** think (`high`) · **57.3** code (`low`) · 63.2 greedy | **180.7** tok/s |
+| | | **DFlash-2 `NVFP4`** *(rej. samp., rec. coding agent)* | 536 / **569** tok/s | **26.2** think (`high`) · **57.3** code (`low`) · 63.2 greedy | **180.7** tok/s |
 | | **EXL3 `3.5bpw`** (`~15 GB` + `1.75 GB` DFlash-2) | Plain (no drafter, `-3 GB` VRAM) | 498 / **514** tok/s | **15.4** tok/s | **15.4** tok/s |
 | | | **DFlash-2 `NVFP4`** *(rej. samp., low-VRAM)* | 498 / **505** tok/s | 21.1 think (`high`) · 30.2 code (`low`) · 36.6 greedy | **183.5** tok/s |
 
 ### Model Files & Multimodal Encoders
 
-| Model | Checkpoints, Drafters & Vision Projectors | Vision / Video |
-|---|---|---|
-| **Qwen4 35B-A3B** | GGUF: `Qwen4-35B-A3B-Q4_K_M.gguf` · EXL3: `turboderp/Qwen4-35B-A3B-exl3` (`3.17bpw_h4_ng8`)<br>MTP: `mtp-Qwen4-35B-A3B-Q4_K_M.gguf` · DFlash2: `Qwen4-35B-A3B-DFlash2-BF16.gguf`<br>Vision: `mmproj-Qwen4-35B-A3B-BF16.gguf` | `qwen3vl_merger`: 91 ms (640×488), 735 ms (1540×1174, cap 2116); native temporal-Conv3d video |
-| **Inkling 2 Mini** | GGUF: `Inkling-2-Mini-Q4_K_M.gguf` · EXL3: `turboderp/Inkling-2-Mini-exl3` (`sc_3.10bpw`)<br>DSpark: `dspark-Inkling-2-Mini-Q8_0.gguf`<br>Vision: `mmproj-Inkling-2-Mini-BF16.gguf` | `inkling2v`: 73 ms (640×488), 291 ms (1540×1174, cap 1024) |
-| **NemoChonk Nano 95B-A7B Preview** | GGUF: `NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE.gguf` *(merged via `llama-gguf-split --merge`)* or imatrix hybrid `MXFP4_MOE-Q4K.gguf` ([recipe](notes/2026-12-27-nemochonk-dflash2-and-imatrix.md))<br>MTP: `mtp-NemoChonk-Nano-95B-A7B-Preview-Q4K-imatrix.gguf` / `Q8_0.gguf` · DFlash2: `sh0wie/NemoChonk-Nano-95B-A7B-DFlash2-Code` (safetensors dir)<br>Vision: `mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf` | `pixtral`: 247 ms (640×488), 913 ms (1540×1174, cap 2116) |
-| **Muse Glimmer 1.5 30B** | GGUF: `Muse-Glimmer-1.5-30B-NVFP4.gguf` · EXL3: `Honkware/Muse-Glimmer-1.5-30B-exl3-3.5bpw`<br>DFlash-2: `dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf`<br>Vision: `mmproj-Muse-Glimmer-1.5-30B-BF16.gguf` | `ViT-G/14`: 420 ms (640×488); native temporal-Conv3d video (275 ms for 4 frames @ 224×224) |
+Every recommended checkpoint, drafter, and vision projector loads directly as downloaded from
+Hugging Face — including multi-shard split GGUFs (`-00001-of-0000N.gguf`, pass shard `00001`)
+and `ggml-org`'s official Qwen4 MTP helper (quantized on load in pure C to ~536 MiB `Q4_K`/`Q6_K`,
+with its unused embedding/output tables skipped).
 
-*Drafter & quant notes:* Qwen4's MTP head is quantized from the 2026-12-07 head
-([notes](notes/2026-12-12-qwen4-drafters.md#the-drafters)); NemoChonk's MTP head is exported
+| Model | Checkpoints, Recommended Drafter & Vision Projector | Vision / Video |
+|---|---|---|
+| **Qwen4 35B-A3B** | **GGUF + MTP**: [`ggml-org/Qwen4-35B-A3B-GGUF`](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF) (`Qwen4-35B-A3B-Q4_K_M.gguf`, `mtp-Qwen4-35B-A3B-BF16.gguf`)<br>**EXL3**: [`turboderp/Qwen4-35B-A3B-exl3`](https://huggingface.co/turboderp/Qwen4-35B-A3B-exl3) (branch `3.17bpw_h4_ng8`)<br>**Vision**: [`lmstudio-community/Qwen4-35B-A3B-GGUF`](https://huggingface.co/lmstudio-community/Qwen4-35B-A3B-GGUF) (`mmproj-Qwen4-35B-A3B-BF16.gguf`) | `qwen3vl_merger`: 91 ms (640×488), 735 ms (1540×1174, cap 2116); native temporal-Conv3d video |
+| **Inkling 2 Mini** | **GGUF + Vision**: [`lmstudio-community/Inkling-2-Mini-GGUF`](https://huggingface.co/lmstudio-community/Inkling-2-Mini-GGUF) (`Inkling-2-Mini-Q4_K_M.gguf`, `mmproj-Inkling-2-Mini-BF16.gguf`)<br>**EXL3**: [`turboderp/Inkling-2-Mini-exl3`](https://huggingface.co/turboderp/Inkling-2-Mini-exl3) (branch `sc_3.10bpw`)<br>**DSpark**: [`ggml-org/Inkling-2-Mini-GGUF`](https://huggingface.co/ggml-org/Inkling-2-Mini-GGUF) (`dspark-Inkling-2-Mini-Q8_0.gguf`) | `inkling2v`: 73 ms (640×488), 291 ms (1540×1174, cap 1024) |
+| **NemoChonk Nano 95B-A7B Preview** | **Hybrid GGUF + Tree-MTP *(rec.)***: [`rhmoller/NemoChonk-Nano-95B-A7B-Preview-Hybrid-Q4K-GGUF`](https://huggingface.co/rhmoller/NemoChonk-Nano-95B-A7B-Preview-Hybrid-Q4K-GGUF) (`NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-Q4K-00001-of-00002.gguf` + `00002`, `mtp-NemoChonk-Nano-95B-A7B-Preview-Q4K-imatrix.gguf`)<br>**Stock `MXFP4_MOE` GGUF**: [`AtomicChat/NemoChonk-Nano-95B-A7B-Preview-GGUF`](https://huggingface.co/AtomicChat/NemoChonk-Nano-95B-A7B-Preview-GGUF) (`NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-00001-of-00002.gguf` + `00002`)<br>**Vision**: [`lmstudio-community/NemoChonk-Nano-95B-A7B-Preview-GGUF`](https://huggingface.co/lmstudio-community/NemoChonk-Nano-95B-A7B-Preview-GGUF) (`mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf`) | `pixtral`: 247 ms (640×488), 913 ms (1540×1174, cap 2116) |
+| **Muse Glimmer 1.5 30B** | **GGUF + DFlash-2 + Vision**: [`unsloth/Muse-Glimmer-1.5-30B-GGUF`](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF) (`Muse-Glimmer-1.5-30B-NVFP4.gguf`, `dflash/dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf`, `mmproj-Muse-Glimmer-1.5-30B-BF16.gguf`)<br>**EXL3**: [`Honkware/Muse-Glimmer-1.5-30B-exl3-3.5bpw`](https://huggingface.co/Honkware/Muse-Glimmer-1.5-30B-exl3-3.5bpw) | `ViT-G/14`: 420 ms (640×488); native temporal-Conv3d video (275 ms for 4 frames @ 224×224) |
+
+#### Downloading model files (`hf download`)
+
+```sh
+# Qwen4 35B-A3B (Q4_K_M trunk + official BF16 MTP drafter + vision mmproj)
+hf download ggml-org/Qwen4-35B-A3B-GGUF \
+    Qwen4-35B-A3B-Q4_K_M.gguf mtp-Qwen4-35B-A3B-BF16.gguf \
+    --local-dir ~/models/qwen4-35b-a3b
+hf download lmstudio-community/Qwen4-35B-A3B-GGUF \
+    mmproj-Qwen4-35B-A3B-BF16.gguf --local-dir ~/models/qwen4-35b-a3b
+
+# Inkling 2 Mini (Q4_K_M trunk + DSpark Q8_0 drafter + vision mmproj)
+hf download lmstudio-community/Inkling-2-Mini-GGUF \
+    Inkling-2-Mini-Q4_K_M.gguf mmproj-Inkling-2-Mini-BF16.gguf \
+    --local-dir ~/models/inkling2
+hf download ggml-org/Inkling-2-Mini-GGUF \
+    dspark-Inkling-2-Mini-Q8_0.gguf --local-dir ~/models/inkling2
+
+# NemoChonk Nano 95B-A7B Preview (2-shard Hybrid MXFP4_MOE+Q4K trunk + Tree-MTP drafter + vision)
+hf download rhmoller/NemoChonk-Nano-95B-A7B-Preview-Hybrid-Q4K-GGUF \
+    NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-Q4K-00001-of-00002.gguf \
+    NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-Q4K-00002-of-00002.gguf \
+    mtp-NemoChonk-Nano-95B-A7B-Preview-Q4K-imatrix.gguf \
+    --local-dir ~/models/nemochonk
+hf download lmstudio-community/NemoChonk-Nano-95B-A7B-Preview-GGUF \
+    mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf --local-dir ~/models/nemochonk
+
+# Muse Glimmer 1.5 30B (NVFP4 trunk + DFlash-2 NVFP4 drafter + vision mmproj)
+hf download unsloth/Muse-Glimmer-1.5-30B-GGUF \
+    Muse-Glimmer-1.5-30B-NVFP4.gguf \
+    dflash/dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf \
+    mmproj-Muse-Glimmer-1.5-30B-BF16.gguf \
+    --local-dir ~/models/muse-glimmer-1.5
+```
+
+*Drafter & quant notes:* Qwen4's official `mtp-Qwen4-35B-A3B-BF16.gguf` (`Q8_0` and `Q4_0`
+variants also work) is quantized on load in ~0.1 s across CPU threads into the same ~536 MiB
+`Q4_K`/`Q6_K` device layout as a pre-quantized `Q4_K_M` sidecar
+([notes](notes/2027-01-02-model-files-and-split-gguf.md)); NemoChonk's MTP head is exported
 from Mistral's safetensors ([notes](notes/2026-12-18-nemochonk-drafter.md#the-file)) and its
 hybrid `Q4_K`/`Q6_K` dense requant recipe is in
-[notes/2026-12-23-nemochonk-hybrid-q4k.md](notes/2026-12-23-nemochonk-hybrid-q4k.md); EXL3
-benchmarks and kernel details are in
+[notes/2026-12-23-nemochonk-hybrid-q4k.md](notes/2026-12-23-nemochonk-hybrid-q4k.md) and
+[notes/2026-12-27-nemochonk-dflash2-and-imatrix.md](notes/2026-12-27-nemochonk-dflash2-and-imatrix.md);
+EXL3 benchmarks and kernel details are in
 [notes/2026-12-24-exl3.md](notes/2026-12-24-exl3.md). Existing GGUF drafters and vision
 projectors work directly with EXL3 trunks.
 
@@ -132,17 +171,18 @@ Configure your models once in `~/.config/rifosh/models.conf` (or `$RIFOSH_CONFIG
 ```ini
 [qwen4]
 model = ~/models/qwen4-35b-a3b/Qwen4-35B-A3B-Q4_K_M.gguf
-draft = ~/models/qwen4-35b-a3b/mtp-1207/mtp-Qwen4-35B-A3B-Q4_K_M.gguf
+draft = ~/models/qwen4-35b-a3b/mtp-Qwen4-35B-A3B-BF16.gguf
+mmproj = ~/models/qwen4-35b-a3b/mmproj-Qwen4-35B-A3B-BF16.gguf
 
 [inkling]
-model = ~/models/Inkling-2-Mini-Q4_K_M.gguf
-draft = ~/models/dspark-Inkling-2-Mini-Q8_0.gguf
-mmproj = ~/models/mmproj-Inkling-2-Mini-BF16.gguf
+model = ~/models/inkling2/Inkling-2-Mini-Q4_K_M.gguf
+draft = ~/models/inkling2/dspark-Inkling-2-Mini-Q8_0.gguf
+mmproj = ~/models/inkling2/mmproj-Inkling-2-Mini-BF16.gguf
 
 [nemochonk]
-model = ~/models/nemochonk/NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE.gguf
-draft = ~/models/nemochonk/mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf
-mmproj = ~/models/nemochonk/mmproj/mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf
+model = ~/models/nemochonk/NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-Q4K-00001-of-00002.gguf
+draft = ~/models/nemochonk/mtp-NemoChonk-Nano-95B-A7B-Preview-Q4K-imatrix.gguf
+mmproj = ~/models/nemochonk/mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf
 
 [muse]
 model = ~/models/muse-glimmer-1.5/Muse-Glimmer-1.5-30B-NVFP4.gguf
@@ -288,12 +328,12 @@ build/release/src/rifosh generate path/to/Inkling-2-Mini-Q4_K_M.gguf \
 
 # Multimodal image or video prompt (place <__media__> in prompt text; --image repeats up to 16 times)
 build/release/src/rifosh generate path/to/Inkling-2-Mini-Q4_K_M.gguf \
-    --mmproj path/to/mmproj-Inkling-2-Mini-BF16.gguf --image photo.png \
     -p "<|message_user|><|content_image|><__media__><|end_message|><|message_user|><|content_text|>Describe this image.<|end_message|><|message_model|><|content_text|>" \
+    --mmproj path/to/mmproj-Inkling-2-Mini-BF16.gguf --image photo.png \
     -n 120
 build/release/src/rifosh generate path/to/Muse-Glimmer-1.5-30B-NVFP4.gguf \
-    --mmproj path/to/mmproj-Muse-Glimmer-1.5-30B-BF16.gguf --video clip.mp4 \
     -p "<|start|>user<|message|><__media__>Describe this video.<|eot|><|start|>assistant<|message|>" \
+    --mmproj path/to/mmproj-Muse-Glimmer-1.5-30B-BF16.gguf --video clip.mp4 \
     -n 120
 
 # Raw token IDs or file tokenization (no GPU needed for tokenize)

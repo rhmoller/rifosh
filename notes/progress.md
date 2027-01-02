@@ -1159,6 +1159,22 @@ launches a token), is kept in [the entry](2026-12-11-architecture-leftovers.md#4
     stock-Linux 50%-RAM `amdgpu` GTT cap (`ttm.pages_limit` / `amdgpu.gttsize`) diagnostics to
     `rf_gpu` and all GGUF/EXL3 loaders, covered by `test_gpu_diag`.
     [Entry](2027-01-02-linux-install-flexibility.md).
+- **Native multi-shard split-GGUF loading & official `ggml-org` Qwen4 MTP helpers**
+  (`src/rf_gguf.[ch]`, `src/rf_loader.c`, `src/rf_quant.[ch]`, `src/rf_qwen4.c`,
+  `src/rf_inkling_model.c`, `src/rf_nemochonk.c`, `tests/test_gguf.c`, `tests/gpu/test_loader.c`,
+  `tests/test_quant.c`, `tests/model/test_qwen4_model.c`, `README.md`, 1,335 / 1,335 kernel
+  hashes unchanged):
+  - `rf_gguf_open` and `rf_loader` now open and stream multi-shard `-00001-of-0000N.gguf` split
+    checkpoints directly (zero-filling inter-shard alignment gaps, skipping host tables across
+    shards, and dropping mapped pages per shard) without `llama-gguf-split --merge`.
+  - `rf_quant` adds `RF_Q4_0` dequantization plus CPU `Q4_K` and `Q6_K` encoders, and `rf_qwen4`
+    converts official `ggml-org/Qwen4-35B-A3B-GGUF` MTP helpers (`BF16`, `Q8_0`, `Q4_0`) across
+    CPU pthreads on load into the ~536 MiB `Q4_K`/`Q6_K` GPU layout (`128.4 tok/s`, `86.1%`
+    acceptance on `mtp-Qwen4-35B-A3B-BF16.gguf`, `15 / 15` `test_qwen4_spec` green).
+  - Updated unsupported-quant loader messages with family checkpoint hints and documented exact
+    Hugging Face repositories and `hf download` commands in `README.md` with MTP as sole
+    recommended drafter for Qwen4 and NemoChonk.
+    [Entry](2027-01-02-model-files-and-split-gguf.md).
 
 ## Next
 
