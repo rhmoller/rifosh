@@ -7,6 +7,24 @@
 #include <stdint.h>
 #include <string.h>
 
+static void store_half(uint8_t *p, uint16_t h)
+{
+    p[0] = (uint8_t)h;
+    p[1] = (uint8_t)(h >> 8);
+}
+
+static int round_clamped(float v, int lo, int hi)
+{
+    const float r = roundf(v);
+    if (!(r > (float)lo)) {
+        return lo;
+    }
+    if (r >= (float)hi) {
+        return hi;
+    }
+    return (int)r;
+}
+
 static float load_half(const uint8_t *p)
 {
     return rf_half_to_float((uint16_t)((unsigned)p[0] | (unsigned)p[1] << 8));
@@ -73,8 +91,9 @@ size_t rf_qtype_row_bytes(enum rf_qtype type, uint64_t k)
 
 bool rf_qtype_supported(enum rf_qtype type)
 {
-    return type == RF_F32 || type == RF_BF16 || type == RF_Q4_K || type == RF_Q6_K ||
-           type == RF_Q8_0 || type == RF_Q5_0 || type == RF_MXFP4 || type == RF_NVFP4;
+    return type == RF_F32 || type == RF_BF16 || type == RF_Q4_0 || type == RF_Q4_K ||
+           type == RF_Q6_K || type == RF_Q8_0 || type == RF_Q5_0 || type == RF_MXFP4 ||
+           type == RF_NVFP4;
 }
 
 static void q4_k_scale_min(const uint8_t *scales, unsigned j, unsigned *sc, unsigned *m)
@@ -138,6 +157,16 @@ static void dequantize_q6_k(const uint8_t *block, float *out)
 static void dequantize_f32(const uint8_t *block, float *out)
 {
     memcpy(out, block, sizeof *out);
+}
+
+static void dequantize_q4_0(const uint8_t *block, float *out)
+{
+    const float d = load_half(block);
+    const uint8_t *qs = block + 2;
+    for (unsigned i = 0; i < 16; i++) {
+        out[i] = d * (float)((int)(qs[i] & 15U) - 8);
+        out[16 + i] = d * (float)((qs[i] >> 4) - 8);
+    }
 }
 
 static void dequantize_q8_0(const uint8_t *block, float *out)
@@ -230,15 +259,19 @@ bool rf_f32_as_bf16(const uint8_t *f32, size_t n, uint16_t *out)
     return exact;
 }
 
-float rf_round_bf16(float x)
+uint16_t rf_float_to_bf16(float x)
 {
     uint32_t u = 0;
     memcpy(&u, &x, sizeof u);
     if ((u & 0x7FFFFFFFU) > 0x7F800000U) {
-        u = (u >> 16 | 64U) << 16; /* a quiet NaN, as ggml keeps it */
-    } else {
-        u = (u + (0x7FFFU + ((u >> 16) & 1U))) >> 16 << 16;
+        return (uint16_t)((u >> 16) | 64U); /* a quiet NaN, as ggml keeps it */
     }
+    return (uint16_t)((u + (0x7FFFU + ((u >> 16) & 1U))) >> 16);
+}
+
+float rf_round_bf16(float x)
+{
+    const uint32_t u = (uint32_t)rf_float_to_bf16(x) << 16;
     float y = 0.0f;
     memcpy(&y, &u, sizeof y);
     return y;
@@ -258,6 +291,8 @@ bool rf_dequantize(enum rf_qtype type, const uint8_t *src, size_t blocks, float 
         one = dequantize_q6_k;
     } else if (type == RF_F32) {
         one = dequantize_f32;
+    } else if (type == RF_Q4_0) {
+        one = dequantize_q4_0;
     } else if (type == RF_Q8_0) {
         one = dequantize_q8_0;
     } else if (type == RF_Q5_0) {
@@ -364,8 +399,8 @@ bool rf_ggml_round_input(enum rf_qtype weight_type, const float *x, size_t k, fl
     if (weight_type == RF_Q4_K || weight_type == RF_Q6_K) {
         block = 256;
         round_block = round_q8_k;
-    } else if (weight_type == RF_Q8_0 || weight_type == RF_Q5_0 || weight_type == RF_MXFP4 ||
-               weight_type == RF_NVFP4) {
+    } else if (weight_type == RF_Q4_0 || weight_type == RF_Q8_0 || weight_type == RF_Q5_0 ||
+               weight_type == RF_MXFP4 || weight_type == RF_NVFP4) {
         block = 32;
         round_block = round_q8_0;
     } else if (weight_type == RF_BF16) {
@@ -379,4 +414,234 @@ bool rf_ggml_round_input(enum rf_qtype weight_type, const float *x, size_t k, fl
         round_block(x + b, out + b);
     }
     return true;
+}
+
+static void q4_k_eval_step(const float *x, const float *w, float sum_w, float sum_x, float max_v,
+                           int step, float *best_scale, float *best_min, float *best_err)
+{
+    const float numer = step < 0 ? 15.0f : 14.0f + 0.1f * (float)step;
+    const float iscale = numer / (max_v - *best_min);
+    float sum_l = 0.0f;
+    float sum_l2 = 0.0f;
+    float sum_xl = 0.0f;
+    uint8_t l[32];
+    for (size_t i = 0; i < 32; i++) {
+        const int q = round_clamped((x[i] - *best_min) * iscale, 0, 15);
+        l[i] = (uint8_t)q;
+        const float fq = (float)q;
+        sum_l += w[i] * fq;
+        sum_l2 += w[i] * fq * fq;
+        sum_xl += w[i] * fq * x[i];
+    }
+    float cand_scale = step < 0 ? *best_scale : 0.0f;
+    float cand_min = *best_min;
+    const float det = sum_w * sum_l2 - sum_l * sum_l;
+    if (step >= 0 && det > 0.0f) {
+        cand_scale = (sum_w * sum_xl - sum_x * sum_l) / det;
+        cand_min = (sum_l2 * sum_x - sum_l * sum_xl) / det;
+        if (cand_min > 0.0f) {
+            cand_min = 0.0f;
+            cand_scale = sum_l2 > 0.0f ? sum_xl / sum_l2 : 0.0f;
+        }
+    }
+    if (cand_scale < 0.0f) {
+        return;
+    }
+    float err = 0.0f;
+    for (size_t i = 0; i < 32; i++) {
+        const float diff = (cand_scale * (float)l[i] + cand_min) - x[i];
+        err += w[i] * diff * diff;
+    }
+    if (err < *best_err) {
+        *best_err = err;
+        *best_scale = cand_scale;
+        *best_min = cand_min;
+    }
+}
+
+/* Weighted least-squares sub-block scale and min for 32 Q4_K weights (ggml's make_qkx2_quants). */
+static void q4_k_subblock_params(const float *x, float *scale_out, float *min_out)
+{
+    float min_v = x[0];
+    float max_v = x[0];
+    float sum_x2 = 0.0f;
+    for (size_t i = 0; i < 32; i++) {
+        min_v = fminf(min_v, x[i]);
+        max_v = fmaxf(max_v, x[i]);
+        sum_x2 += x[i] * x[i];
+    }
+    min_v = fminf(min_v, 0.0f);
+    if (!(max_v > min_v)) {
+        *scale_out = 0.0f;
+        *min_out = -min_v;
+        return;
+    }
+    float w[32];
+    float sum_w = 0.0f;
+    float sum_x = 0.0f;
+    for (size_t i = 0; i < 32; i++) {
+        w[i] = sum_x2 + x[i] * x[i];
+        sum_w += w[i];
+        sum_x += w[i] * x[i];
+    }
+    float best_scale = (max_v - min_v) / 15.0f;
+    float best_min = min_v;
+    float best_err = INFINITY;
+    for (int step = -1; step <= 20; step++) {
+        q4_k_eval_step(x, w, sum_w, sum_x, max_v, step, &best_scale, &best_min, &best_err);
+    }
+    *scale_out = best_scale;
+    *min_out = -best_min;
+}
+
+static void quantize_q4_k_one(const float *x, uint8_t *block)
+{
+    float scales_f[8];
+    float mins_f[8];
+    float max_scale = 0.0f;
+    float max_min = 0.0f;
+    for (size_t j = 0; j < 8; j++) {
+        q4_k_subblock_params(x + 32 * j, &scales_f[j], &mins_f[j]);
+        max_scale = fmaxf(max_scale, scales_f[j]);
+        max_min = fmaxf(max_min, mins_f[j]);
+    }
+    const uint16_t d_half = rf_float_to_half(max_scale / 63.0f);
+    const uint16_t dmin_half = rf_float_to_half(max_min / 63.0f);
+    store_half(block, d_half);
+    store_half(block + 2, dmin_half);
+    const float d = rf_half_to_float(d_half);
+    const float dmin = rf_half_to_float(dmin_half);
+    const float inv_scale = max_scale > 0.0f ? 63.0f / max_scale : 0.0f;
+    const float inv_min = max_min > 0.0f ? 63.0f / max_min : 0.0f;
+
+    uint8_t sc[8];
+    uint8_t m[8];
+    for (size_t j = 0; j < 8; j++) {
+        sc[j] = (uint8_t)round_clamped(inv_scale * scales_f[j], 0, 63);
+        m[j] = (uint8_t)round_clamped(inv_min * mins_f[j], 0, 63);
+    }
+    uint8_t *packed = block + 4;
+    for (size_t j = 0; j < 4; j++) {
+        packed[j] = (uint8_t)(((unsigned)sc[j] & 63U) | (((unsigned)sc[j + 4] >> 4) << 6));
+        packed[j + 4] = (uint8_t)(((unsigned)m[j] & 63U) | (((unsigned)m[j + 4] >> 4) << 6));
+        packed[j + 8] = (uint8_t)(((unsigned)sc[j + 4] & 15U) | (((unsigned)m[j + 4] & 15U) << 4));
+    }
+
+    uint8_t l[256];
+    for (size_t j = 0; j < 8; j++) {
+        const float d_sub = d * (float)sc[j];
+        const float m_sub = dmin * (float)m[j];
+        for (size_t i = 0; i < 32; i++) {
+            const int q = d_sub > 0.0f ? round_clamped((x[32 * j + i] + m_sub) / d_sub, 0, 15) : 0;
+            l[32 * j + i] = (uint8_t)q;
+        }
+    }
+    uint8_t *qs = block + 16;
+    for (size_t g = 0; g < 4; g++) {
+        for (size_t i = 0; i < 32; i++) {
+            qs[32 * g + i] =
+                (uint8_t)((unsigned)l[64 * g + i] | ((unsigned)l[64 * g + 32 + i] << 4));
+        }
+    }
+}
+
+void rf_quantize_q4_k(const float *src, size_t blocks, uint8_t *dst)
+{
+    for (size_t b = 0; b < blocks; b++) {
+        quantize_q4_k_one(src + b * RF_Q4_K_BLOCK_WEIGHTS, dst + b * RF_Q4_K_BLOCK_BYTES);
+    }
+}
+
+/* RMSE-refined signed scale for 16 Q6_K weights (ggml's make_qx_quants with nmax=32). */
+static float q6_k_subblock_scale(const float *x)
+{
+    float amax = 0.0f;
+    float max_val = 0.0f;
+    for (size_t i = 0; i < 16; i++) {
+        const float ax = fabsf(x[i]);
+        if (ax > amax) {
+            amax = ax;
+            max_val = x[i];
+        }
+    }
+    if (!(amax > 0.0f)) {
+        return 0.0f;
+    }
+    float best_scale = -max_val / 32.0f;
+    float best_score = 0.0f;
+    for (int id = -4; id <= 4; id++) {
+        const float iscale = (-32.0f - 0.1f * (float)id) / max_val;
+        float sum_lx = 0.0f;
+        float sum_l2 = 0.0f;
+        for (size_t i = 0; i < 16; i++) {
+            const int l = round_clamped(iscale * x[i], -32, 31);
+            const float w = x[i] * x[i];
+            sum_lx += w * x[i] * (float)l;
+            sum_l2 += w * (float)(l * l);
+        }
+        if (sum_l2 > 0.0f) {
+            const float scale = sum_lx / sum_l2;
+            const float score = scale * sum_lx;
+            if (score > best_score) {
+                best_score = score;
+                best_scale = scale;
+            }
+        }
+    }
+    return best_scale;
+}
+
+static void quantize_q6_k_one(const float *x, uint8_t *block)
+{
+    float scales_f[16];
+    float max_abs_scale = 0.0f;
+    float max_scale = 0.0f;
+    for (size_t j = 0; j < 16; j++) {
+        scales_f[j] = q6_k_subblock_scale(x + 16 * j);
+        const float as = fabsf(scales_f[j]);
+        if (as > max_abs_scale) {
+            max_abs_scale = as;
+            max_scale = scales_f[j];
+        }
+    }
+    if (!(max_abs_scale > 0.0f)) {
+        memset(block, 0, RF_Q6_K_BLOCK_BYTES);
+        return;
+    }
+    const float iscale = -128.0f / max_scale;
+    const uint16_t d_half = rf_float_to_half(1.0f / iscale);
+    store_half(block + 208, d_half);
+    const float d = rf_half_to_float(d_half);
+
+    int8_t *sc = (int8_t *)(block + 192);
+    uint8_t l[256];
+    for (size_t j = 0; j < 16; j++) {
+        sc[j] = (int8_t)round_clamped(iscale * scales_f[j], -128, 127);
+        const float d_sub = d * (float)sc[j];
+        for (size_t i = 0; i < 16; i++) {
+            const int q = d_sub != 0.0f ? round_clamped(x[16 * j + i] / d_sub, -32, 31) : 0;
+            l[16 * j + i] = (uint8_t)(q + 32);
+        }
+    }
+    for (size_t n = 0; n < 2; n++) {
+        uint8_t *low = block + 64 * n;
+        uint8_t *high = block + 128 + 32 * n;
+        const uint8_t *ln = l + 128 * n;
+        for (size_t i = 0; i < 32; i++) {
+            const unsigned q1 = ln[i];
+            const unsigned q2 = ln[i + 32];
+            const unsigned q3 = ln[i + 64];
+            const unsigned q4 = ln[i + 96];
+            low[i] = (uint8_t)((q1 & 15U) | ((q3 & 15U) << 4));
+            low[i + 32] = (uint8_t)((q2 & 15U) | ((q4 & 15U) << 4));
+            high[i] = (uint8_t)((q1 >> 4) | ((q2 >> 4) << 2) | ((q3 >> 4) << 4) | ((q4 >> 4) << 6));
+        }
+    }
+}
+
+void rf_quantize_q6_k(const float *src, size_t blocks, uint8_t *dst)
+{
+    for (size_t b = 0; b < blocks; b++) {
+        quantize_q6_k_one(src + b * RF_Q6_K_BLOCK_WEIGHTS, dst + b * RF_Q6_K_BLOCK_BYTES);
+    }
 }

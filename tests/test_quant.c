@@ -137,19 +137,20 @@ RF_TEST(type_table)
     RF_CHECK_UINT_EQ(rf_qtype_row_bytes(RF_Q4_K, 2304), 9 * 144);
     RF_CHECK_UINT_EQ(rf_qtype_row_bytes(RF_Q4_K, 2300), 0);
     RF_CHECK_UINT_EQ(rf_qtype_row_bytes(RF_F32, UINT64_MAX / 2), 0); /* overflows */
-    RF_CHECK(rf_qtype_supported(RF_Q5_0) && rf_qtype_supported(RF_Q6_K) &&
-             rf_qtype_supported(RF_F32) && rf_qtype_supported(RF_BF16) &&
-             rf_qtype_supported(RF_MXFP4) && !rf_qtype_supported(RF_F16));
+    RF_CHECK(rf_qtype_supported(RF_Q4_0) && rf_qtype_supported(RF_Q5_0) &&
+             rf_qtype_supported(RF_Q6_K) && rf_qtype_supported(RF_F32) &&
+             rf_qtype_supported(RF_BF16) && rf_qtype_supported(RF_MXFP4) &&
+             !rf_qtype_supported(RF_F16));
 
-    /* A type with a size but no dequantizer (Q4_0 is 2) is refused, not guessed at. */
+    /* A type with a size but no dequantizer (Q4_1 is 3) is refused, not guessed at. */
     // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange)
-    const enum rf_qtype q4_0 = (enum rf_qtype)2;
-    RF_CHECK_STR_EQ(rf_qtype_name(q4_0), "q4_0");
-    RF_CHECK(!rf_qtype_supported(q4_0));
+    const enum rf_qtype q4_1 = (enum rf_qtype)3;
+    RF_CHECK_STR_EQ(rf_qtype_name(q4_1), "q4_1");
+    RF_CHECK(!rf_qtype_supported(q4_1));
     const uint8_t block[34] = {0};
     float out[32] = {0};
-    RF_CHECK(!rf_dequantize(q4_0, block, 1, out));
-    RF_CHECK(!rf_matvec_ref(q4_0, block, 1, 32, out, out, nullptr));
+    RF_CHECK(!rf_dequantize(q4_1, block, 1, out));
+    RF_CHECK(!rf_matvec_ref(q4_1, block, 1, 32, out, out, nullptr));
     RF_CHECK(!rf_matvec_ref(RF_Q8_0, block, 1, 48, out, out, nullptr)); /* k not whole blocks */
 }
 
@@ -574,4 +575,62 @@ RF_TEST(dequantize_row_is_its_rows_blocks)
     }
     float out[N];
     RF_CHECK(!rf_dequantize_row(RF_Q4_K, table, 0, 100, out));
+}
+
+RF_TEST(q4_0_dequantize_and_q4_k_q6_k_quantize_roundtrip)
+{
+    /* Q4_0: scale 0.5 (0x3800), nibble 0 -> -4.0, nibble 8 -> 0.0, nibble 15 -> +3.5. */
+    uint8_t q4_0_block[RF_Q4_0_BLOCK_BYTES] = {0x00, 0x38};
+    for (unsigned i = 0; i < 16; i++) {
+        q4_0_block[2 + i] = (uint8_t)((i & 15U) | ((15U - i) << 4));
+    }
+    float q4_0_out[RF_Q4_0_BLOCK_WEIGHTS] = {0};
+    RF_REQUIRE(rf_dequantize(RF_Q4_0, q4_0_block, 1, q4_0_out));
+    for (unsigned i = 0; i < 16; i++) {
+        RF_CHECK(q4_0_out[i] == 0.5f * ((float)i - 8.0f));
+        RF_CHECK(q4_0_out[16 + i] == 0.5f * ((float)(15U - i) - 8.0f));
+    }
+
+    /* Q4_K and Q6_K encoders: non-trivial + all-zero + negative-only blocks round-trip cleanly. */
+    enum {
+        BLOCKS = 3,
+        COUNT = BLOCKS * 256
+    };
+    float src[COUNT] = {0};
+    for (size_t i = 0; i < 256; i++) {
+        src[i] = sinf((float)i * 0.17f) * 1.8f + 0.25f * cosf((float)i * 0.05f);
+    }
+    /* block 1 stays all-zero; block 2 is strictly negative */
+    for (size_t i = 0; i < 256; i++) {
+        src[512 + i] = -0.4f - 0.8f * (float)(i % 32) / 31.0f;
+    }
+
+    uint8_t q4k[BLOCKS * RF_Q4_K_BLOCK_BYTES];
+    uint8_t q6k[BLOCKS * RF_Q6_K_BLOCK_BYTES];
+    float dec4[COUNT] = {0};
+    float dec6[COUNT] = {0};
+    rf_quantize_q4_k(src, BLOCKS, q4k);
+    rf_quantize_q6_k(src, BLOCKS, q6k);
+    RF_REQUIRE(rf_dequantize(RF_Q4_K, q4k, BLOCKS, dec4));
+    RF_REQUIRE(rf_dequantize(RF_Q6_K, q6k, BLOCKS, dec6));
+
+    double err4 = 0.0;
+    double err6 = 0.0;
+    for (size_t i = 0; i < COUNT; i++) {
+        const double d4 = (double)dec4[i] - (double)src[i];
+        const double d6 = (double)dec6[i] - (double)src[i];
+        err4 += d4 * d4;
+        err6 += d6 * d6;
+    }
+    const double rmse4 = sqrt(err4 / (double)COUNT);
+    const double rmse6 = sqrt(err6 / (double)COUNT);
+    RF_CHECK(rmse4 < 0.09);
+    RF_CHECK(rmse6 < 0.025);
+    RF_CHECK(rmse6 < rmse4);
+    for (size_t i = 256; i < 512; i++) {
+        RF_CHECK(dec4[i] == 0.0f && dec6[i] == 0.0f);
+    }
+
+    RF_CHECK_UINT_EQ(rf_float_to_bf16(1.0f), 0x3F80);
+    RF_CHECK_UINT_EQ(rf_float_to_bf16(-2.5f), 0xC020);
 }

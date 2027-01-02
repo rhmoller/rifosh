@@ -15,12 +15,15 @@
 #include <hip/hip_runtime_api.h>
 
 #include <math.h>
+#include <pthread.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 /*
  * The tensors the device copy leaves out (rf_loader.host): in the model's file the ones that
@@ -223,7 +226,9 @@ static void load_ffn(struct rf_loader *l, uint32_t i, struct rf_qwen4_layer *y)
     if (l->ok && (y->gate_exps.type == RF_F32 || y->gate_exps.type == RF_BF16 ||
                   y->up_exps.type != y->gate_exps.type || y->down_exps.type == RF_F32 ||
                   y->down_exps.type == RF_BF16)) {
-        rf_loader_fail(l, "layer %u's experts are not quantized as rifosh expects", i);
+        rf_loader_fail(
+            l, "layer %u's experts are not quantized as rifosh expects (Qwen4 GGUF expects Q4_K_M)",
+            i);
     }
 #undef NAME
 }
@@ -256,7 +261,10 @@ static void load_tensors(struct rf_loader *l, struct rf_qwen4_model *m)
     const uint64_t embd_ne[2] = {RF_QWEN4_HIDDEN, RF_QWEN4_VOCAB};
     const struct rf_gguf_tensor *embd = rf_loader_find(l, "token_embd.weight", 2, embd_ne, false);
     if (embd != nullptr && embd->type != RF_Q4_K) {
-        rf_loader_fail(l, "token_embd.weight is not q4_K");
+        rf_loader_fail(l,
+                       "token_embd.weight is %s, not q4_K (Qwen4 GGUF expects Q4_K_M; EXL3 uses a "
+                       "safetensors directory)",
+                       rf_qtype_name(embd->type));
     }
     const struct rf_gguf_tensor *ple = rf_gguf_find_tensor(l->g, "per_layer_token_embd.weight");
     if (ple == nullptr || ple->ndim != 2 || ple->ne[0] != RF_QWEN4_PLE_DIM ||
@@ -335,8 +343,8 @@ static void narrow_routers(struct rf_loader *l, struct rf_qwen4_model *m, uint32
         uint16_t *to = host + (size_t)narrow * ROUTER_WEIGHTS;
         const size_t router_weights = (size_t)RF_QWEN4_EXPERTS * RF_QWEN4_HIDDEN;
         /* (found, F32 and of these sizes: load_ffn checked) */
-        is_narrow[i] = router != nullptr && shared != nullptr &&
-                       rf_f32_as_bf16(router->data, router_weights, to) &&
+        is_narrow[i] = router != nullptr && shared != nullptr && router->type == RF_F32 &&
+                       shared->type == RF_F32 && rf_f32_as_bf16(router->data, router_weights, to) &&
                        rf_f32_as_bf16(shared->data, RF_QWEN4_HIDDEN, to + router_weights);
         narrow += is_narrow[i] ? 1 : 0;
     }
@@ -1570,11 +1578,6 @@ static void load_mtp_tensors(struct rf_loader *l, struct rf_qwen4_model *m)
     if (!l->ok || embd == nullptr || out == nullptr) {
         return;
     }
-    if (!m->is_exl3 && (embd->type != RF_Q4_K || out->type != m->output.type)) {
-        rf_loader_fail(l,
-                       "the drafter's token_embd.weight or output.weight is not the model's type");
-        return;
-    }
     l->host[0] = embd;
     l->host[1] = out;
     const uint32_t i = RF_QWEN4_MTP_LAYER;
@@ -1615,6 +1618,306 @@ static void free_mtp(struct rf_qwen4_model *m)
     m->layers[RF_QWEN4_MTP_LAYER] = (struct rf_qwen4_layer){0};
 }
 
+static bool mtp_layer_is_fast(const struct rf_qwen4_model *m)
+{
+    const struct rf_qwen4_layer *y = &m->layers[RF_QWEN4_MTP_LAYER];
+    const struct rf_qwen4_mtp *d = m->mtp;
+    const bool hc_ok = y->hc_attn.down.type == RF_BF16 && y->hc_attn.up.type == RF_BF16 &&
+                       y->hc_ffn.down.type == RF_BF16 && y->hc_ffn.up.type == RF_BF16 &&
+                       d->hc_head.down.type == RF_BF16 && d->hc_head.up.type == RF_BF16;
+    const bool attn_ok = (y->q.type == RF_Q4_K || y->q.type == RF_Q6_K) &&
+                         (y->k.type == RF_Q4_K || y->k.type == RF_Q6_K) &&
+                         (y->v.type == RF_Q4_K || y->v.type == RF_Q6_K) &&
+                         (y->o.type == RF_Q4_K || y->o.type == RF_Q6_K) &&
+                         (d->eh_proj.type == RF_Q4_K || d->eh_proj.type == RF_Q6_K);
+    const bool moe_ok = y->gate_exps.type == RF_Q4_K && y->up_exps.type == RF_Q4_K &&
+                        y->shared_gate.type == RF_Q4_K && y->shared_up.type == RF_Q4_K &&
+                        (y->down_exps.type == RF_Q4_K || y->down_exps.type == RF_Q6_K) &&
+                        y->shared_down.type == y->down_exps.type;
+    return hc_ok && attn_ok && moe_ok;
+}
+
+static bool string_contains(struct rf_gguf_string s, const char *sub)
+{
+    const size_t n = strlen(sub);
+    if (n == 0 || s.size < n) {
+        return false;
+    }
+    for (size_t i = 0; i <= s.size - n; i++) {
+        if (memcmp(s.data + i, sub, n) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Target device format for an official ggml-org MTP sidecar's blk.40 tensor (matches Q4_K_M). */
+static enum rf_qtype mtp_target_type(const struct rf_gguf_tensor *t)
+{
+    if (t->ndim == 1 || rf_gguf_string_eq(t->name, "blk.40.ffn_gate_inp.weight") ||
+        rf_gguf_string_eq(t->name, "blk.40.ffn_gate_inp_shexp.weight")) {
+        return RF_F32;
+    }
+    if (string_contains(t->name, ".hc_") ||
+        (t->name.size > 15 && memcmp(t->name.data, "blk.40.indexer.", 15) == 0)) {
+        return RF_BF16;
+    }
+    if (rf_gguf_string_eq(t->name, "blk.40.attn_v.weight") ||
+        rf_gguf_string_eq(t->name, "blk.40.ffn_down_exps.weight") ||
+        rf_gguf_string_eq(t->name, "blk.40.ffn_down_shexp.weight")) {
+        return t->type == RF_Q4_K ? RF_Q4_K : RF_Q6_K;
+    }
+    return t->type == RF_Q6_K ? RF_Q6_K : RF_Q4_K;
+}
+
+static bool dequantize_mtp_row(enum rf_qtype src_type, const uint8_t *src, size_t k, float *out)
+{
+    if (src_type == RF_F16) {
+        for (size_t i = 0; i < k; i++) {
+            const uint16_t h = (uint16_t)((unsigned)src[2 * i] | ((unsigned)src[2 * i + 1] << 8));
+            out[i] = f16_bits_to_f32(h);
+        }
+        return true;
+    }
+    const size_t bw = rf_qtype_block_weights(src_type);
+    return bw > 0 && k % bw == 0 && rf_dequantize(src_type, src, k / bw, out);
+}
+
+static void encode_mtp_row(enum rf_qtype dst_type, const float *src, size_t k, uint8_t *dst)
+{
+    if (dst_type == RF_F32) {
+        memcpy(dst, src, k * sizeof(float));
+        return;
+    }
+    if (dst_type == RF_BF16) {
+        for (size_t i = 0; i < k; i++) {
+            const uint16_t b = rf_float_to_bf16(src[i]);
+            dst[2 * i] = (uint8_t)b;
+            dst[2 * i + 1] = (uint8_t)(b >> 8);
+        }
+        return;
+    }
+    if (dst_type == RF_Q6_K) {
+        rf_quantize_q6_k(src, k / RF_Q6_K_BLOCK_WEIGHTS, dst);
+        return;
+    }
+    rf_quantize_q4_k(src, k / RF_Q4_K_BLOCK_WEIGHTS, dst);
+}
+
+struct mtp_convert_job {
+    enum rf_qtype src_type;
+    enum rf_qtype dst_type;
+    const uint8_t *src;
+    uint8_t *dst;
+    size_t k;
+    size_t rows;
+    size_t src_row_bytes;
+    size_t dst_row_bytes;
+    _Atomic size_t next_row;
+};
+
+static void *mtp_convert_worker(void *arg)
+{
+    struct mtp_convert_job *job = arg;
+    float row[RF_QWEN4_HC_WIDTH];
+    enum {
+        CHUNK = 64
+    };
+    for (;;) {
+        const size_t first = atomic_fetch_add_explicit(&job->next_row, CHUNK, memory_order_relaxed);
+        if (first >= job->rows) {
+            break;
+        }
+        const size_t end = first + CHUNK < job->rows ? first + CHUNK : job->rows;
+        for (size_t r = first; r < end; r++) {
+            (void)dequantize_mtp_row(job->src_type, job->src + r * job->src_row_bytes, job->k, row);
+            encode_mtp_row(job->dst_type, row, job->k, job->dst + r * job->dst_row_bytes);
+        }
+    }
+    return nullptr;
+}
+
+static uint32_t mtp_worker_count(size_t rows)
+{
+    enum {
+        MAX_WORKERS = 16
+    };
+    const long online = sysconf(_SC_NPROCESSORS_ONLN);
+    uint32_t n = online > 1 ? (uint32_t)online : 1U;
+    if (n > MAX_WORKERS) {
+        n = MAX_WORKERS;
+    }
+    const size_t chunks = (rows + 63U) / 64U;
+    if ((size_t)n > chunks) {
+        n = chunks > 0 ? (uint32_t)chunks : 1U;
+    }
+    return n;
+}
+
+static void convert_mtp_tensor(const struct rf_gguf_tensor *src, const struct rf_gguf_tensor *dst_t,
+                               uint8_t *dst)
+{
+    if (src->type == dst_t->type) {
+        memcpy(dst, src->data, dst_t->size);
+        return;
+    }
+    const size_t k = (size_t)src->ne[0];
+    const size_t rows = (size_t)(src->ne[1] * src->ne[2] * src->ne[3]);
+    struct mtp_convert_job job = {
+        .src_type = src->type,
+        .dst_type = dst_t->type,
+        .src = src->data,
+        .dst = dst,
+        .k = k,
+        .rows = rows,
+        .src_row_bytes = rf_qtype_row_bytes(src->type, k),
+        .dst_row_bytes = rf_qtype_row_bytes(dst_t->type, k),
+        .next_row = 0,
+    };
+    const uint32_t n_workers = mtp_worker_count(rows);
+    pthread_t threads[16];
+    uint32_t spawned = 0;
+    for (uint32_t i = 1; i < n_workers; i++) {
+        if (pthread_create(&threads[spawned], nullptr, mtp_convert_worker, &job) == 0) {
+            spawned++;
+        }
+    }
+    (void)mtp_convert_worker(&job);
+    for (uint32_t i = 0; i < spawned; i++) {
+        (void)pthread_join(threads[i], nullptr);
+    }
+}
+
+static void release_gguf_pages(const struct rf_gguf *g)
+{
+    if (g->shard_count == 0) {
+        rf_gguf_release(g, 0, g->file_size);
+        return;
+    }
+    for (size_t s = 0; s < g->shard_count; s++) {
+        const struct rf_gguf view = {
+            .file = g->shards[s].file,
+            .file_size = g->shards[s].file_size,
+            .mapping = g->shards[s].mapping,
+        };
+        rf_gguf_release(&view, 0, view.file_size);
+    }
+}
+
+static bool plan_mtp_conversion(struct rf_loader *l, const struct rf_gguf *src,
+                                struct rf_gguf_tensor *vt, size_t *total_bytes)
+{
+    size_t pos = 0;
+    const size_t align = src->alignment;
+    for (size_t i = 0; i < src->tensor_count; i++) {
+        const struct rf_gguf_tensor *t = &src->tensors[i];
+        vt[i] = *t;
+        const bool is_mtp_blk = t->name.size > 7 && memcmp(t->name.data, "blk.40.", 7) == 0;
+        if (!is_mtp_blk) {
+            vt[i].size = 0;
+            continue;
+        }
+        const enum rf_qtype dst_type = mtp_target_type(t);
+        const size_t dst_row = rf_qtype_row_bytes(dst_type, t->ne[0]);
+        const bool can_read =
+            t->type == dst_type || t->type == RF_F16 || rf_qtype_supported(t->type);
+        if (!can_read || dst_row == 0 || (t->type != dst_type && t->ne[0] > RF_QWEN4_HC_WIDTH)) {
+            rf_loader_fail(l, "tensor %.*s is %s, which rifosh cannot convert for the MTP drafter",
+                           (int)t->name.size, t->name.data, rf_qtype_name(t->type));
+            return false;
+        }
+        const size_t rows = (size_t)(t->ne[1] * t->ne[2] * t->ne[3]);
+        const size_t dst_size = rows * dst_row;
+        vt[i].type = dst_type;
+        vt[i].offset = pos;
+        vt[i].size = dst_size;
+        pos += dst_size + (align - dst_size % align) % align;
+    }
+    for (size_t i = 0; i < src->tensor_count; i++) {
+        if (vt[i].size == 0) {
+            vt[i].offset = pos;
+        }
+    }
+    *total_bytes = pos;
+    return true;
+}
+
+static bool convert_and_load_mtp(struct rf_loader *l, struct rf_qwen4_model *m)
+{
+    const struct rf_gguf *src = &m->mtp->gguf;
+    struct rf_gguf_tensor *vt = calloc(src->tensor_count > 0 ? src->tensor_count : 1, sizeof *vt);
+    if (vt == nullptr) {
+        rf_loader_fail(l, "out of memory");
+        return false;
+    }
+    size_t dev_bytes = 0;
+    if (!plan_mtp_conversion(l, src, vt, &dev_bytes)) {
+        free(vt);
+        return false;
+    }
+    struct rf_gguf view = *src;
+    view.tensors = vt;
+    view.shard_count = 0;
+    view.file = nullptr;
+    view.data = nullptr;
+    view.file_size = dev_bytes;
+    view.total_data_size = dev_bytes;
+
+    struct rf_loader vl = {
+        .g = &view,
+        .arch = "qwen4exp",
+        .error = l->error,
+        .error_size = l->error_size,
+        .ok = true,
+    };
+    load_mtp_tensors(&vl, m);
+    if (!vl.ok) {
+        l->ok = false;
+        free(vt);
+        return false;
+    }
+
+    uint8_t *host_buf = calloc(1, dev_bytes > 0 ? dev_bytes : 1);
+    if (host_buf == nullptr) {
+        rf_loader_fail(l, "out of memory");
+        free(vt);
+        return false;
+    }
+    for (size_t i = 0; i < src->tensor_count; i++) {
+        if (vt[i].size > 0) {
+            convert_mtp_tensor(&src->tensors[i], &vt[i], host_buf + vt[i].offset);
+        }
+    }
+    void *dev = nullptr;
+    if (!RF_HIP_CHECK(hipMalloc(&dev, dev_bytes))) {
+        char detail[224];
+        rf_gpu_alloc_error(dev_bytes, detail, sizeof detail);
+        rf_loader_fail(l, "%s", detail);
+        free(host_buf);
+        free(vt);
+        return false;
+    }
+    m->mtp->device = dev;
+    m->mtp->device_size = dev_bytes;
+    const bool copied = RF_HIP_CHECK(hipMemcpy(dev, host_buf, dev_bytes, hipMemcpyHostToDevice));
+    free(host_buf);
+    if (!copied) {
+        rf_loader_fail(l, "copying the converted MTP weights to the device failed");
+        free(vt);
+        return false;
+    }
+    vl.device = dev;
+    load_mtp_tensors(&vl, m);
+    free(vt);
+    if (!vl.ok) {
+        l->ok = false;
+        return false;
+    }
+    narrow_routers(l, m, RF_QWEN4_MTP_LAYER, 1, &m->mtp->router_bf16);
+    release_gguf_pages(src);
+    return l->ok;
+}
+
 static bool load_mtp(struct rf_qwen4_model *m, const char *path, char *error, size_t error_size)
 {
     if (m->mtp != nullptr || m->dflash != nullptr) {
@@ -1638,14 +1941,21 @@ static bool load_mtp(struct rf_qwen4_model *m, const char *path, char *error, si
     }
     check_mtp_architecture(&l, m);
     if (l.ok) {
-        load_mtp_tensors(&l, m);
-    }
-    if (l.ok && rf_loader_copy(&l, &m->mtp->device_size)) {
-        load_mtp_tensors(&l, m);
-    }
-    m->mtp->device = l.device;
-    if (l.ok) {
-        narrow_routers(&l, m, RF_QWEN4_MTP_LAYER, 1, &m->mtp->router_bf16);
+        struct rf_loader probe = {.g = &m->mtp->gguf, .arch = "qwen4exp", .ok = true};
+        load_mtp_tensors(&probe, m);
+        if (probe.ok && mtp_layer_is_fast(m)) {
+            load_mtp_tensors(&l, m);
+            if (l.ok && rf_loader_copy(&l, &m->mtp->device_size)) {
+                load_mtp_tensors(&l, m);
+            }
+            m->mtp->device = l.device;
+            if (l.ok) {
+                narrow_routers(&l, m, RF_QWEN4_MTP_LAYER, 1, &m->mtp->router_bf16);
+            }
+        } else {
+            m->layers[RF_QWEN4_MTP_LAYER] = (struct rf_qwen4_layer){0};
+            (void)convert_and_load_mtp(&l, m);
+        }
     }
     if (!l.ok) {
         free_mtp(m);

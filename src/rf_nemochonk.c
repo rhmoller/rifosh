@@ -35,7 +35,9 @@ static struct rf_weight matrix(struct rf_loader *l, const char *name, uint64_t k
 {
     const struct rf_weight w = rf_loader_matrix(l, name, k, rows, experts, multiplies);
     if (l->ok && w.type != type) {
-        rf_loader_fail(l, "%s is not of the type rifosh multiplies it as", name);
+        rf_loader_fail(
+            l, "%s is %s, not %s (NemoChonk expects MXFP4_MOE or Hybrid MXFP4_MOE-Q4K GGUF)", name,
+            rf_qtype_name(w.type), rf_qtype_name(type));
     }
     return w;
 }
@@ -45,7 +47,10 @@ static struct rf_weight dense_matrix(struct rf_loader *l, const char *name, uint
 {
     const struct rf_weight w = rf_loader_matrix(l, name, k, rows, 1, multiplies);
     if (l->ok && !is_dense_type(w.type)) {
-        rf_loader_fail(l, "%s is not q8_0, q4_K or q6_K", name);
+        rf_loader_fail(l,
+                       "%s is %s, not q8_0, q4_K or q6_K (NemoChonk expects MXFP4_MOE or Hybrid "
+                       "MXFP4_MOE-Q4K GGUF)",
+                       name, rf_qtype_name(w.type));
     }
     if (l->ok && (w.type == RF_Q4_K || w.type == RF_Q6_K) && k % 256 != 0) {
         rf_loader_fail(l, "%s has k not a multiple of 256 for %s", name, rf_qtype_name(w.type));
@@ -274,7 +279,10 @@ static void load_tensors(struct rf_loader *l, struct rf_nemochonk_model *m)
     const uint64_t embd_ne[2] = {RF_NEMOCHONK_HIDDEN, RF_NEMOCHONK_VOCAB};
     const struct rf_gguf_tensor *embd = rf_loader_find(l, "token_embd.weight", 2, embd_ne, false);
     if (embd != nullptr && !is_dense_type(embd->type)) {
-        rf_loader_fail(l, "token_embd.weight is not q8_0, q4_K or q6_K");
+        rf_loader_fail(l,
+                       "token_embd.weight is %s, not q8_0, q4_K or q6_K (NemoChonk expects "
+                       "MXFP4_MOE or Hybrid MXFP4_MOE-Q4K GGUF)",
+                       rf_qtype_name(embd->type));
     }
     if (!l->ok || embd == nullptr) {
         return;

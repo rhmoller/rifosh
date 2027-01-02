@@ -168,7 +168,8 @@ static void load_ffn(struct rf_loader *l, int i, struct rf_inkling_layer *layer)
     }
     if (layer->router.type != RF_F32 || layer->gate_up.type != RF_Q4_K ||
         (layer->down.type != RF_Q8_0 && layer->down.type != RF_Q5_0)) {
-        rf_loader_fail(l, "layer %d: unexpected router or expert types", i);
+        rf_loader_fail(
+            l, "layer %d: unexpected router or expert types (Inkling GGUF expects Q4_K_M)", i);
         return;
     }
     layer->gate_up_stride =
@@ -182,7 +183,10 @@ static void load_tensors(struct rf_loader *l, struct rf_inkling_model *m)
     const uint64_t embd_ne[2] = {RF_INKLING_HIDDEN, RF_INKLING_VOCAB_PADDED};
     const struct rf_gguf_tensor *embd = rf_loader_find(l, "token_embd.weight", 2, embd_ne, false);
     if (embd != nullptr && embd->type != RF_Q4_K) {
-        rf_loader_fail(l, "token_embd is not q4_K");
+        rf_loader_fail(l,
+                       "token_embd.weight is %s, not q4_K (Inkling GGUF expects Q4_K_M; EXL3 uses "
+                       "a safetensors directory)",
+                       rf_qtype_name(embd->type));
     }
     l->host[0] = embd; /* read a row a token on the host: left out of the copy */
     m->token_embd = embd != nullptr ? embd->data : nullptr;

@@ -354,3 +354,103 @@ RF_TEST(drafter_refuses_the_model_and_a_second_load)
     RF_CHECK(strstr(error, "loaded already") != nullptr);
     RF_CHECK(m->mtp == loaded);
 }
+
+static size_t tensor_bytes_as(const struct rf_gguf_tensor *t, enum rf_qtype type)
+{
+    const uint64_t rows = t->ne[1] * t->ne[2] * t->ne[3];
+    return (size_t)rows * rf_qtype_row_bytes(type, t->ne[0]);
+}
+
+/* Rewrites an MTP GGUF header into a sparse BF16 sidecar matching ggml-org's official layout. */
+static bool write_sparse_bf16_mtp(const struct rf_gguf *g, const char *path, size_t *q_file_offset)
+{
+    const size_t head = (size_t)(g->data - g->file);
+    uint8_t *copy = malloc(head);
+    if (copy == nullptr) {
+        return false;
+    }
+    memcpy(copy, g->file, head);
+    uint64_t at = 0;
+    *q_file_offset = 0;
+    for (size_t i = 0; i < g->tensor_count; i++) {
+        const struct rf_gguf_tensor *t = &g->tensors[i];
+        uint8_t *entry = copy + ((const uint8_t *)t->name.data - g->file) + t->name.size +
+                         sizeof(uint32_t) + t->ndim * sizeof(uint64_t);
+        enum rf_qtype as_type = t->type;
+        if (t->type == RF_Q4_K || t->type == RF_Q6_K) {
+            as_type = RF_BF16;
+        }
+        const uint32_t raw_type = (uint32_t)as_type;
+        memcpy(entry, &raw_type, sizeof raw_type);
+        memcpy(entry + sizeof(uint32_t), &at, sizeof at);
+        if (rf_gguf_string_eq(t->name, "blk.40.attn_q.weight")) {
+            *q_file_offset = head + (size_t)at;
+        }
+        const size_t sz = tensor_bytes_as(t, as_type);
+        at = (at + sz + g->alignment - 1U) / g->alignment * g->alignment;
+    }
+    FILE *f = fopen(path, "wb");
+    bool ok = f != nullptr && fwrite(copy, 1, head, f) == head && at > 0 &&
+              fseek(f, (long)(head + at - 1U), SEEK_SET) == 0 && fwrite("", 1, 1, f) == 1;
+    if (ok && *q_file_offset > 0) {
+        uint16_t pattern[RF_Q4_K_BLOCK_WEIGHTS];
+        for (size_t i = 0; i < RF_Q4_K_BLOCK_WEIGHTS; i++) {
+            pattern[i] = (i & 1U) == 0 ? 0x3F80U : 0xBF00U; /* +1.0f, -0.5f in BF16 */
+        }
+        ok = fseek(f, (long)*q_file_offset, SEEK_SET) == 0 &&
+             fwrite(pattern, sizeof pattern[0], RF_Q4_K_BLOCK_WEIGHTS, f) == RF_Q4_K_BLOCK_WEIGHTS;
+    }
+    if (f != nullptr) {
+        ok = fclose(f) == 0 && ok;
+    }
+    free(copy);
+    return ok;
+}
+
+RF_TEST(official_bf16_mtp_helper_quantizes_on_load)
+{
+    const struct rf_qwen4_model *m = with_mtp();
+    if (m == nullptr) {
+        return;
+    }
+    static const char tmp[] = "test_qwen4_official_bf16_mtp.tmp";
+    size_t q_offset = 0;
+    RF_REQUIRE(write_sparse_bf16_mtp(&m->mtp->gguf, tmp, &q_offset));
+
+    struct rf_qwen4_model *shallow = calloc(1, sizeof *shallow);
+    if (shallow == nullptr) {
+        rf_test_fail(__FILE__, __LINE__, "out of memory");
+        (void)remove(tmp);
+        return;
+    }
+    shallow->rms_eps = m->rms_eps;
+    shallow->rope_base = m->rope_base;
+
+    char error[256] = "";
+    const bool ok = rf_qwen4_load_drafter(shallow, tmp, error, sizeof error);
+    if (!RF_CHECK(ok)) {
+        printf("  %s\n", error);
+    } else {
+        const struct rf_qwen4_layer *y = &shallow->layers[RF_QWEN4_MTP_LAYER];
+        RF_CHECK_UINT_EQ(shallow->mtp->device_size, m->mtp->device_size);
+        RF_CHECK(y->q.type == RF_Q4_K && y->k.type == RF_Q4_K && y->v.type == RF_Q6_K &&
+                 y->o.type == RF_Q4_K);
+        RF_CHECK(y->gate_exps.type == RF_Q4_K && y->up_exps.type == RF_Q4_K &&
+                 y->down_exps.type == RF_Q6_K);
+        RF_CHECK(y->shared_gate.type == RF_Q4_K && y->shared_up.type == RF_Q4_K &&
+                 y->shared_down.type == RF_Q6_K);
+        RF_CHECK(shallow->mtp->eh_proj.type == RF_Q4_K);
+
+        uint8_t dev_block[RF_Q4_K_BLOCK_BYTES] = {0};
+        float dec[RF_Q4_K_BLOCK_WEIGHTS] = {0};
+        RF_REQUIRE(
+            RF_HIP_CHECK(hipMemcpy(dev_block, y->q.data, sizeof dev_block, hipMemcpyDeviceToHost)));
+        RF_REQUIRE(rf_dequantize(RF_Q4_K, dev_block, 1, dec));
+        for (size_t i = 0; i < RF_Q4_K_BLOCK_WEIGHTS; i++) {
+            const float want = (i & 1U) == 0 ? 1.0f : -0.5f;
+            RF_CHECK(fabsf(dec[i] - want) < 0.05f);
+        }
+    }
+    rf_qwen4_free(shallow);
+    (void)remove(tmp);
+}

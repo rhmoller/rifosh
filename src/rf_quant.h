@@ -79,6 +79,7 @@
 enum rf_qtype : uint32_t { // NOLINT(performance-enum-size): GGUF stores it as uint32
     RF_F32 = 0,
     RF_F16 = 1,
+    RF_Q4_0 = 2,
     RF_Q5_0 = 6,
     RF_Q8_0 = 8,
     RF_Q4_K = 12,
@@ -89,6 +90,8 @@ enum rf_qtype : uint32_t { // NOLINT(performance-enum-size): GGUF stores it as u
     RF_NVFP4 = 40,
 };
 
+#define RF_Q4_0_BLOCK_WEIGHTS 32
+#define RF_Q4_0_BLOCK_BYTES 18
 #define RF_Q4_K_BLOCK_WEIGHTS 256
 #define RF_Q4_K_BLOCK_BYTES 144
 #define RF_Q8_0_BLOCK_WEIGHTS 32
@@ -118,9 +121,12 @@ enum rf_qtype : uint32_t { // NOLINT(performance-enum-size): GGUF stores it as u
  */
 [[nodiscard]] size_t rf_qtype_row_bytes(enum rf_qtype type, uint64_t k);
 
-/* Whether rf_dequantize and rf_matvec_ref handle the type: F32, BF16, Q4_K, Q6_K, Q8_0, Q5_0,
- * MXFP4 and NVFP4. */
+/* Whether rf_dequantize and rf_matvec_ref handle the type: F32, BF16, Q4_0, Q4_K, Q6_K, Q8_0,
+ * Q5_0, MXFP4 and NVFP4. */
 [[nodiscard]] bool rf_qtype_supported(enum rf_qtype type);
+
+/* x rounded to bf16 bits (to nearest, ties to even; NaN quieted), as ggml_compute_fp32_to_bf16. */
+[[nodiscard]] uint16_t rf_float_to_bf16(float x);
 
 /* x rounded to bf16 and back, as ggml_compute_fp32_to_bf16 rounds it. */
 [[nodiscard]] float rf_round_bf16(float x);
@@ -178,5 +184,10 @@ enum rf_qtype : uint32_t { // NOLINT(performance-enum-size): GGUF stores it as u
  */
 [[nodiscard]] bool rf_ggml_round_input(enum rf_qtype weight_type, const float *x, size_t k,
                                        float *out);
+
+/* Encodes `blocks` consecutive 256-weight blocks of floats into Q4_K or Q6_K (ggml's
+ * quantize_row_q4_K_ref / quantize_row_q6_K_ref layout). */
+void rf_quantize_q4_k(const float *src, size_t blocks, uint8_t *dst);
+void rf_quantize_q6_k(const float *src, size_t blocks, uint8_t *dst);
 
 #endif
